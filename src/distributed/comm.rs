@@ -1,5 +1,26 @@
-//! Multi-GPU & distributed communication primitives (`Communicator`, `InProcessComm`, `MpiComm`,
-//! CUDA P2P transport, and [`MultiGpuContext`]).
+//! Multi-GPU and distributed communication primitives ([`Communicator`], [`SingleRankComm`],
+//! [`InProcessComm`], [`MpiComm`], CUDA NVLink/PCIe P2P transport, and [`MultiGpuContext`]).
+//!
+//! This module abstracts collective and irregular sparse data exchange across three deployment
+//! topologies:
+//! - **Single-GPU (`P = 1`)**: [`SingleRankComm`] provides zero-overhead local copies with no
+//!   locks, barriers, or external libraries.
+//! - **Single-node multi-GPU (`P = 2..8`)**: [`InProcessComm`] and [`MultiGpuContext`] coordinate
+//!   multiple GPUs within a single process via scoped OS threads and a low-latency hybrid
+//!   spin-then-yield barrier. On CUDA systems with peer access (NVLink or shared PCIe root
+//!   complex), `InProcessComm::new_cuda_p2p` enables zero-host-copy `cuMemcpyPeerAsync`
+//!   device-to-device halo transfers.
+//! - **Multi-node clusters (MPI)**: [`MpiComm`] dynamically loads `libmpi.so` at runtime via
+//!   `dlopen`, supporting both OpenMPI and MPICH / Intel MPI ABIs with zero compile-time MPI
+//!   dependency.
+//!
+//! # References
+//!
+//! - Message Passing Interface Forum, *MPI: A Message-Passing Interface Standard*, Version 4.0,
+//!   2021.
+//! - S. Balay et al., *PETSc/TAO Users Manual*, Argonne National Laboratory, 2024.
+//! - M. A. Heroux et al., "An overview of the Trilinos project," *ACM Trans. Math. Softw.*,
+//!   31(3):397–423, 2005.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,44 +33,207 @@ use crate::error::{LibreSparseError, Result};
 // Communicator Trait
 // ============================================================================
 
-/// Collective and point-to-point communication backend for distributed / multi-GPU linear algebra.
+/// Collective and irregular all-to-all communication backend for distributed and multi-GPU
+/// linear algebra.
 ///
-/// Implemented by:
+/// Commonly used to decouple distributed sparse BLAS ([`crate::distributed::spblas`]) and
+/// domain-decomposition direct solvers ([`crate::distributed::direct`]) from the underlying
+/// transport layer so the same solver code runs unchanged on a single GPU, a multi-GPU NVLink
+/// workstation, or an MPI cluster.
+///
+/// Ranks are indexed `0, 1, …, P - 1` where `P = self.size()`. Every collective method
+/// (`barrier`, `allreduce_*`, `bcast_bytes`, `allgatherv_bytes`, `alltoallv_bytes`,
+/// `try_cuda_p2p_alltoallv`) must be called simultaneously by all `P` ranks in the communicator
+/// group.
+///
+/// # Implementations
+///
 /// - [`SingleRankComm`]: zero-overhead single-GPU communicator (`size == 1`).
 /// - [`InProcessComm`]: multi-GPU communicator inside a single process (threaded across distinct
-///   GPUs, with automatic CUDA NVLink / PCIe P2P `cuMemcpyPeer` fast path when available and
+///   GPUs, with automatic CUDA NVLink / PCIe P2P `cuMemcpyPeerAsync` fast path when available and
 ///   host-staged fallback on Vulkan/WGPU or single-GPU topologies).
 /// - [`MpiComm`]: multi-process / multi-node MPI communicator loaded dynamically from `libmpi.so`
 ///   (supports both OpenMPI and MPICH ABIs with zero compile-time MPI dependency).
+///
+/// # References
+///
+/// - Message Passing Interface Forum, *MPI: A Message-Passing Interface Standard*, Version 4.0,
+///   2021.
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003 (Ch. 11).
 pub trait Communicator: Send + Sync {
-    /// Zero-based rank index of the calling worker (`0..self.size()`).
+    /// Return the zero-based rank index of the calling worker in `0..self.size()`.
+    ///
+    /// # Returns
+    ///
+    /// This worker's unique rank `p ∈ {0, …, P - 1}` within the communicator group.
     fn rank(&self) -> usize;
 
-    /// Total number of ranks in this communicator (`>= 1`).
+    /// Return the total number of ranks `P ≥ 1` in this communicator group.
+    ///
+    /// # Returns
+    ///
+    /// Communicator size `P`.
     fn size(&self) -> usize;
 
-    /// Synchronize all ranks in the communicator.
+    /// Synchronize all ranks in the communicator until every rank has entered the barrier.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once all `P` ranks have reached the barrier.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DeviceError`] if the underlying transport (e.g., `MPI_Barrier`) fails
+    ///   or is unavailable on the current platform.
     fn barrier(&self) -> Result<()>;
 
-    /// Element-wise global sum reduction of `f64` slices across all ranks.
+    /// Compute the element-wise global sum reduction `global[i] = Σ_{p=0}^{P-1} local_p[i]`
+    /// across all ranks for `f64` slices.
+    ///
+    /// Used for distributed dot products, Euclidean norms, GMRES orthogonalization inner
+    /// products, and double-precision Schur-complement matrix reductions.
+    ///
+    /// # Parameters
+    ///
+    /// - `local`: This rank's input slice of length `k`.
+    /// - `global`: Output slice of length `k` receiving the element-wise sum across all ranks.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` after `global` holds the identical reduced sum on every rank.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `local.len() != global.len()`.
+    /// - [`LibreSparseError::DeviceError`] if the transport backend fails (e.g., poisoned
+    ///   in-process mutex or non-zero `MPI_Allreduce` status).
     fn allreduce_sum_f64(&self, local: &[f64], global: &mut [f64]) -> Result<()>;
 
-    /// Element-wise global sum reduction of `f32` slices across all ranks.
+    /// Compute the element-wise global sum reduction `global[i] = Σ_{p=0}^{P-1} local_p[i]`
+    /// across all ranks for `f32` slices.
+    ///
+    /// Used for single-precision Schur-complement matrix and right-hand-side reductions.
+    ///
+    /// # Parameters
+    ///
+    /// - `local`: This rank's input slice of length `k`.
+    /// - `global`: Output slice of length `k` receiving the element-wise sum across all ranks.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` after `global` holds the identical reduced sum on every rank.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `local.len() != global.len()`.
+    /// - [`LibreSparseError::DeviceError`] if the transport backend fails.
     fn allreduce_sum_f32(&self, local: &[f32], global: &mut [f32]) -> Result<()>;
 
-    /// Element-wise global sum reduction of `u64` slices across all ranks.
+    /// Compute the element-wise global sum reduction `global[i] = Σ_{p=0}^{P-1} local_p[i]`
+    /// across all ranks for `u64` slices.
+    ///
+    /// Used to accumulate global nonzero counts and exact Sylvester inertia triples
+    /// `(n_pos, n_neg, n_zero)` across subdomains in distributed LDLᵀ factorizations.
+    ///
+    /// # Parameters
+    ///
+    /// - `local`: This rank's input slice of length `k`.
+    /// - `global`: Output slice of length `k` receiving the element-wise sum across all ranks.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` after `global` holds the identical reduced sum on every rank.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `local.len() != global.len()`.
+    /// - [`LibreSparseError::DeviceError`] if the transport backend fails.
     fn allreduce_sum_u64(&self, local: &[u64], global: &mut [u64]) -> Result<()>;
 
-    /// Element-wise global maximum reduction of `f64` slices across all ranks.
+    /// Compute the element-wise global maximum `global[i] = max_p local_p[i]` across all ranks
+    /// for `f64` slices.
+    ///
+    /// # Parameters
+    ///
+    /// - `local`: This rank's input slice of length `k`.
+    /// - `global`: Output slice of length `k` receiving the element-wise maximum across all ranks.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` after `global` holds the identical reduced maxima on every rank.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `local.len() != global.len()`.
+    /// - [`LibreSparseError::DeviceError`] if the transport backend fails.
     fn allreduce_max_f64(&self, local: &[f64], global: &mut [f64]) -> Result<()>;
 
-    /// Element-wise global minimum reduction of `i32` slices across all ranks.
+    /// Compute the element-wise global minimum `global[i] = min_p local_p[i]` across all ranks
+    /// for `i32` slices.
+    ///
+    /// Commonly used to propagate collective factorization success/failure flags across all ranks
+    /// without deadlocking when a single rank detects a non-positive or singular pivot.
+    ///
+    /// # Parameters
+    ///
+    /// - `local`: This rank's input slice of length `k`.
+    /// - `global`: Output slice of length `k` receiving the element-wise minimum across all ranks.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` after `global` holds the identical reduced minima on every rank.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `local.len() != global.len()`.
+    /// - [`LibreSparseError::DeviceError`] if the transport backend fails.
     fn allreduce_min_i32(&self, local: &[i32], global: &mut [i32]) -> Result<()>;
 
-    /// Broadcast `buf` from `root` to every rank.
+    /// Broadcast raw bytes in `buf` from rank `root` to every rank in the communicator.
+    ///
+    /// Used to distribute rank-0 interface solutions `x_Γ` to all subdomains prior to parallel
+    /// interior back-substitution.
+    ///
+    /// # Parameters
+    ///
+    /// - `root`: Source rank index in `0..self.size()` whose `buf` contents are broadcast.
+    /// - `buf`: On `root`, the source byte buffer; on all other ranks, the destination buffer of
+    ///   matching length overwritten with `root`'s data.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once every rank holds a copy of `root`'s buffer.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if `root >= self.size()`.
+    /// - [`LibreSparseError::DimensionMismatch`] if a non-root rank supplies a buffer whose length
+    ///   differs from `root`'s buffer (in [`InProcessComm`]).
+    /// - [`LibreSparseError::DeviceError`] if the transport backend fails.
     fn bcast_bytes(&self, root: usize, buf: &mut [u8]) -> Result<()>;
 
-    /// Variable-size `Allgatherv` over raw byte slices (`recv_counts[r]` is byte count from rank `r`).
+    /// Variable-size `Allgatherv` concatenating each rank's byte slice into `recv` on all ranks.
+    ///
+    /// Rank `r`'s contribution of `recv_counts[r]` bytes is placed contiguously at offset
+    /// `Σ_{q < r} recv_counts[q]` inside `recv`. Used to assemble global vectors and matrices from
+    /// 1D row-partitioned or subdomain-partitioned local slices.
+    ///
+    /// # Parameters
+    ///
+    /// - `send`: This rank's outgoing byte slice of length `recv_counts[self.rank()]`.
+    /// - `recv_counts`: Slice of length `self.size()` specifying the byte count contributed by
+    ///   each rank `r`.
+    /// - `recv`: Destination byte buffer of length at least `Σ_r recv_counts[r]`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once `recv` contains all ranks' concatenated slices on every rank.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] or [`LibreSparseError::DimensionMismatch`] if
+    ///   `recv_counts.len() != self.size()` or buffer lengths do not match the declared counts.
+    /// - [`LibreSparseError::DeviceError`] if the transport backend fails.
     fn allgatherv_bytes(
         &self,
         send: &[u8],
@@ -57,8 +241,36 @@ pub trait Communicator: Send + Sync {
         recv: &mut [u8],
     ) -> Result<()>;
 
-    /// Variable-size `Alltoallv` over raw byte slices (`send_counts`, `send_displs`, `recv_counts`,
-    /// `recv_displs` all in bytes, each of length `self.size()`).
+    /// Variable-size `Alltoallv` exchanging arbitrary byte slices between every pair of ranks.
+    ///
+    /// Rank `p` sends `send[send_displs[q] .. send_displs[q] + send_counts[q]]` to rank `q` and
+    /// receives rank `q`'s payload into `recv[recv_displs[q] .. recv_displs[q] + recv_counts[q]]`.
+    /// This is the core primitive backing sparse halo-plan discovery, host-staged halo exchanges,
+    /// and Restricted Additive Schwarz overlap row exchange.
+    ///
+    /// # Parameters
+    ///
+    /// - `send`: Contiguous outgoing byte buffer containing slices for all destination ranks.
+    /// - `send_counts`: Slice of length `self.size()` giving the number of bytes sent to each rank.
+    /// - `send_displs`: Slice of length `self.size()` giving the byte offset in `send` for each
+    ///   destination rank.
+    /// - `recv`: Contiguous incoming byte buffer receiving slices from all source ranks.
+    /// - `recv_counts`: Slice of length `self.size()` giving the number of bytes expected from
+    ///   each rank.
+    /// - `recv_displs`: Slice of length `self.size()` giving the byte offset in `recv` for each
+    ///   source rank.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once all peer-to-peer payloads have been delivered into `recv`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if any metadata slice length differs from
+    ///   `self.size()`.
+    /// - [`LibreSparseError::DimensionMismatch`] if a source rank's `send_counts[dst]` disagrees
+    ///   with the destination rank's `recv_counts[src]`.
+    /// - [`LibreSparseError::DeviceError`] if the transport backend fails.
     #[allow(clippy::too_many_arguments)]
     fn alltoallv_bytes(
         &self,
@@ -70,20 +282,56 @@ pub trait Communicator: Send + Sync {
         recv_displs: &[usize],
     ) -> Result<()>;
 
-    /// Returns `true` if direct GPU-to-GPU CUDA peer transfers are enabled on this communicator.
+    /// Report whether direct GPU-to-GPU CUDA peer transfers are enabled on this communicator.
+    ///
+    /// # Returns
+    ///
+    /// `true` when all distinct GPU pairs in this communicator have CUDA P2P access enabled and
+    /// [`Self::try_cuda_p2p_alltoallv`] can bypass host staging; `false` otherwise.
     fn cuda_p2p_enabled(&self) -> bool {
         false
     }
 
-    /// Optional CUDA device ordinal owned by this rank (when backed by CUDA P2P).
+    /// Return the CUDA device ordinal owned by this rank, if bound to a CUDA P2P communicator.
+    ///
+    /// # Returns
+    ///
+    /// `Some(device_id)` when constructed with explicit CUDA ordinals (e.g., via
+    /// `InProcessComm::new_cuda_p2p`), or `None` for backend-agnostic communicators.
     fn cuda_device_id(&self) -> Option<i32> {
         None
     }
 
-    /// Optional zero-host-copy CUDA P2P `alltoallv` operating directly on raw `CUdeviceptr`s.
+    /// Attempt a zero-host-copy CUDA P2P `Alltoallv` operating directly on raw `CUdeviceptr`
+    /// addresses across peer GPUs.
     ///
-    /// Returns `Ok(true)` if the transfer completed directly over NVLink / PCIe P2P, or `Ok(false)`
-    /// if the caller should use the host-staged [`Self::alltoallv_bytes`] path.
+    /// Callers must ensure that any GPU kernels writing to `send_dev_ptr` have completed (via
+    /// device synchronization) before invoking this method. Each rank batches its incoming
+    /// `cuMemcpyPeerAsync` (or `cuMemcpyDtoDAsync` for self-copies) operations onto its own
+    /// primary CUDA context and synchronizes once, avoiding CPU memory traffic during tight SpMV
+    /// and Krylov iterations.
+    ///
+    /// # Parameters
+    ///
+    /// - `send_dev_ptr`: Raw `CUdeviceptr` (as `u64`) of this rank's packed outgoing GPU buffer.
+    /// - `send_counts_bytes`: Byte counts sent from this rank to each destination rank `0..P`.
+    /// - `send_displs_bytes`: Byte offsets within `send_dev_ptr` for each destination rank `0..P`.
+    /// - `recv_dev_ptr`: Raw `CUdeviceptr` (as `u64`) of this rank's incoming GPU halo buffer.
+    /// - `recv_counts_bytes`: Byte counts received by this rank from each source rank `0..P`.
+    /// - `recv_displs_bytes`: Byte offsets within `recv_dev_ptr` for each source rank `0..P`.
+    ///
+    /// # Returns
+    ///
+    /// - `Ok(true)` if the transfer completed directly over NVLink / PCIe P2P.
+    /// - `Ok(false)` if P2P is unavailable and the caller should fall back to host-staged
+    ///   [`Self::alltoallv_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if peer send/receive byte counts disagree.
+    /// - [`LibreSparseError::DeviceError`] if a CUDA driver API call (`cuCtxPushCurrent`,
+    ///   `cuMemcpyPeerAsync`, `cuMemcpyDtoDAsync`, `cuCtxSynchronize`) fails or an internal lock
+    ///   is poisoned.
     #[allow(clippy::too_many_arguments)]
     fn try_cuda_p2p_alltoallv(
         &self,
@@ -115,7 +363,12 @@ pub(crate) fn allreduce_min_scalar_i32(comm: &dyn Communicator, val: i32) -> Res
 // SingleRankComm (size = 1, zero overhead)
 // ============================================================================
 
-/// Zero-overhead communicator for single-GPU (`size == 1`) execution.
+/// Zero-overhead [`Communicator`] implementation for single-GPU (`size == 1`) execution.
+///
+/// Commonly used for unit testing distributed algorithms on a single GPU, providing a single-node
+/// baseline without MPI or thread spawning, or invoking generic distributed APIs when only one
+/// device is available. Every reduction reduces to a local slice copy and [`Communicator::barrier`]
+/// is a no-op.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SingleRankComm;
 
@@ -498,14 +751,42 @@ mod cuda_p2p {
     }
 }
 
-/// Query the number of available NVIDIA CUDA GPUs on this host.
+/// Query the number of available NVIDIA CUDA GPUs visible on this host.
+///
+/// Dynamically loads `libcuda.so.1` via `dlopen`, initializes the CUDA driver API (`cuInit(0)`),
+/// and calls `cuDeviceGetCount`. Commonly used before constructing a [`MultiGpuContext`] via
+/// `MultiGpuContext::from_cuda_ordinals` or `MultiGpuContext::all_cuda_gpus`.
+///
+/// # Returns
+///
+/// Number of CUDA-capable GPUs `N ≥ 0` reported by the driver.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DeviceError`] if `libcuda.so.1` cannot be loaded, required driver
+///   symbols cannot be resolved, or `cuInit` / `cuDeviceGetCount` returns a non-zero error code
+///   (or on non-Unix platforms).
 #[cfg(feature = "cuda")]
 pub fn cuda_device_count() -> Result<usize> {
     cuda_p2p::device_count()
 }
 
-/// Query the `N × N` CUDA peer-to-peer accessibility matrix (`matrix[i][j] == true` when GPU `i`
-/// can directly access GPU `j` over NVLink / PCIe P2P).
+/// Query the `N × N` CUDA peer-to-peer (P2P) accessibility matrix across all visible GPUs.
+///
+/// Entry `matrix[i][j]` is `true` when GPU `i` can directly access GPU `j`'s device memory over
+/// NVLink or a shared PCIe root complex (as reported by `cuDeviceCanAccessPeer`, with
+/// `matrix[i][i] == true`). Commonly used to diagnose multi-GPU interconnect topology and verify
+/// whether [`InProcessComm`] can use the zero-host-copy CUDA P2P halo fast path.
+///
+/// # Returns
+///
+/// An `N × N` boolean adjacency matrix of length `cuda_device_count()`, where `matrix[i][j]`
+/// indicates direct peer access from device `i` to device `j`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DeviceError`] if the CUDA driver API cannot be initialized or
+///   `cuDeviceGetCount` / `cuDeviceCanAccessPeer` fails.
 #[cfg(feature = "cuda")]
 pub fn cuda_peer_matrix() -> Result<Vec<Vec<bool>>> {
     let n = cuda_p2p::device_count()?;
@@ -586,11 +867,23 @@ struct InProcessShared {
     p2p_all_pairs: bool,
 }
 
-/// Thread-safe in-process multi-GPU communicator.
+/// Thread-safe in-process multi-GPU [`Communicator`] for single-node multi-GPU servers.
 ///
-/// Created via [`InProcessComm::new`] (portable across CUDA, Vulkan/WGPU, and simulated multi-rank
-/// testing) or `InProcessComm::new_cuda_p2p` (enabling direct NVLink / PCIe `cuMemcpyPeerAsync`
-/// transfers between distinct CUDA GPUs).
+/// Commonly paired with [`MultiGpuContext`] to scale sparse Krylov and direct solvers across
+/// `2–8` GPUs on a single workstation or NVLink node without `mpirun` or process-spawning
+/// boilerplate. Internally coordinates worker threads through shared memory slots guarded by a
+/// hybrid spin-then-yield barrier (spinning briefly to avoid Linux `futex` latency during tight
+/// Krylov iterations before yielding on longer GPU kernels).
+///
+/// Constructed via [`InProcessComm::new`] (backend-agnostic host-staged collectives across CUDA,
+/// Vulkan/WGPU, or simulated multi-rank tests on a single GPU) or `InProcessComm::new_cuda_p2p`
+/// (which additionally enables direct GPU-to-GPU `cuMemcpyPeerAsync` transfers across NVLink or
+/// same-root-complex PCIe peers with zero host copies).
+///
+/// # References
+///
+/// - NVIDIA Corporation, *CUDA Driver API: Peer Device Memory Access (`cuDeviceCanAccessPeer`,
+///   `cuCtxEnablePeerAccess`, `cuMemcpyPeerAsync`)*.
 #[derive(Clone)]
 pub struct InProcessComm {
     rank: usize,
@@ -608,7 +901,25 @@ impl core::fmt::Debug for InProcessComm {
 }
 
 impl InProcessComm {
-    /// Create a group of `size` connected [`InProcessComm`] endpoints (`rank = 0..size`).
+    /// Create a connected group of `size` in-process [`InProcessComm`] endpoints with ranks
+    /// `0..size`.
+    ///
+    /// All collectives use shared host buffers synchronized by a hybrid spin-then-yield barrier,
+    /// making this constructor portable across all CubeCL backends (CUDA, Vulkan/WGPU, CPU) and
+    /// ideal for simulated multi-rank testing on a single device.
+    ///
+    /// # Parameters
+    ///
+    /// - `size`: Number of ranks `P ≥ 1` in the communicator group.
+    ///
+    /// # Returns
+    ///
+    /// A `Vec<InProcessComm>` of length `size` where element `r` has `rank() == r` and
+    /// `size() == size`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if `size == 0`.
     pub fn new(size: usize) -> Result<Vec<Self>> {
         if size == 0 {
             return Err(LibreSparseError::InvalidConfig(
@@ -639,12 +950,31 @@ impl InProcessComm {
             .collect())
     }
 
-    /// Create an in-process CUDA communicator bound to `device_ids` (one CUDA ordinal per rank).
+    /// Create an in-process CUDA communicator bound to `device_ids` (one CUDA device ordinal per
+    /// rank) with automatic NVLink / PCIe P2P negotiation.
     ///
-    /// Automatically probes `cuDeviceCanAccessPeer` and enables `cuCtxEnablePeerAccess` across all
-    /// distinct device pairs. When all pairs support P2P (e.g. NVLink / same PCIe root complex),
-    /// [`Communicator::try_cuda_p2p_alltoallv`] performs direct GPU-to-GPU transfers with zero host
-    /// copies; otherwise it transparently falls back to host-staged transfers.
+    /// When `device_ids` contains at least two distinct physical GPUs, this constructor retains
+    /// each device's primary CUDA context, probes `cuDeviceCanAccessPeer`, and calls
+    /// `cuCtxEnablePeerAccess` for every distinct pair `(i, j)`. If all pairs support peer access,
+    /// [`Communicator::cuda_p2p_enabled`] returns `true` and
+    /// [`Communicator::try_cuda_p2p_alltoallv`] transfers halo buffers directly between GPU
+    /// memories via batched `cuMemcpyPeerAsync` with zero host copies; otherwise it transparently
+    /// falls back to host-staged [`Communicator::alltoallv_bytes`].
+    ///
+    /// # Parameters
+    ///
+    /// - `device_ids`: Non-empty vector of CUDA device ordinals of length `P`, where
+    ///   `device_ids[r]` is the GPU assigned to rank `r` (repeated ordinals such as `vec![0, 0]`
+    ///   are allowed for simulated multi-rank execution and disable P2P).
+    ///
+    /// # Returns
+    ///
+    /// A `Vec<InProcessComm>` of length `device_ids.len()` where rank `r` is bound to
+    /// `device_ids[r]`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if `device_ids` is empty.
     #[cfg(feature = "cuda")]
     pub fn new_cuda_p2p(device_ids: Vec<i32>) -> Result<Vec<Self>> {
         let size = device_ids.len();
@@ -1545,8 +1875,31 @@ mod mpi_dyn {
     }
 }
 
-/// Multi-process / multi-node MPI communicator loaded dynamically from `libmpi.so`
-/// (supports OpenMPI and MPICH with zero build-time MPI dependency).
+/// Multi-process / multi-node MPI [`Communicator`] dynamically loaded from `libmpi.so` at runtime.
+///
+/// Commonly used to scale `libresparse`'s distributed Krylov and Schur-complement direct solvers
+/// across multi-node HPC clusters (launched with `mpirun`, `mpiexec`, or `srun`) where each MPI
+/// rank controls a dedicated GPU. Unlike crates that link `libmpi` at build time, `MpiComm`
+/// resolves symbols via `dlopen` (`libmpi.so.40`, `libmpi.so.12`, `libmpi.so`, or `libmpich.so`)
+/// and automatically detects whether the runtime follows the **OpenMPI** pointer-handle ABI
+/// (`ompi_mpi_comm_world`) or the **MPICH / Intel MPI / MVAPICH** 32-bit integer-handle ABI,
+/// requiring zero compile-time MPI headers or linker flags.
+///
+/// When running on a GPU-aware MPI distribution, host-staged collectives work out of the box
+/// across InfiniBand / Slingshot fabrics while single-node multi-GPU workloads can alternatively
+/// use [`MultiGpuContext`] + [`InProcessComm`] for NVLink P2P without MPI.
+///
+/// # Lifecycle
+///
+/// If MPI was not yet initialized when [`MpiComm::init_world`] is called, `MpiComm` invokes
+/// `MPI_Init_thread(..., MPI_THREAD_FUNNELED, ...)` and calls `MPI_Finalize` on `Drop`. If the
+/// host application already initialized MPI, `MpiComm` attaches to `MPI_COMM_WORLD` without
+/// finalizing MPI when dropped.
+///
+/// # References
+///
+/// - Message Passing Interface Forum, *MPI: A Message-Passing Interface Standard*, Version 4.0,
+///   2021.
 pub struct MpiComm {
     rank: usize,
     size: usize,
@@ -1563,7 +1916,14 @@ impl core::fmt::Debug for MpiComm {
 }
 
 impl MpiComm {
-    /// Returns `true` if `libmpi.so` can be dynamically loaded on this host.
+    /// Probe whether a compatible MPI shared library (`libmpi.so` / `libmpich.so`) can be
+    /// dynamically loaded on this host.
+    ///
+    /// # Returns
+    ///
+    /// `true` on Unix hosts where a supported OpenMPI or MPICH shared library is present and all
+    /// required MPI collective symbols resolve cleanly; `false` otherwise (including non-Unix
+    /// platforms).
     pub fn is_available() -> bool {
         #[cfg(unix)]
         {
@@ -1575,10 +1935,25 @@ impl MpiComm {
         }
     }
 
-    /// Initialize (if not already initialized) and wrap `MPI_COMM_WORLD`.
+    /// Dynamically load `libmpi.so`, initialize MPI if needed, and wrap `MPI_COMM_WORLD`.
     ///
-    /// If `MPI_Init` was already called by the host application, `MpiComm` attaches to
-    /// `MPI_COMM_WORLD` without calling `MPI_Finalize` on drop.
+    /// Queries `MPI_Initialized` first: if MPI has not been started yet, calls
+    /// `MPI_Init_thread` requesting `MPI_THREAD_FUNNELED` and marks this handle as owning
+    /// finalization (so `Drop` invokes `MPI_Finalize`). If the caller or runtime already called
+    /// `MPI_Init` / `MPI_Init_thread`, this constructor attaches to `MPI_COMM_WORLD` without
+    /// calling `MPI_Finalize` on drop.
+    ///
+    /// # Returns
+    ///
+    /// An [`MpiComm`] handle configured with the calling process's `MPI_Comm_rank` and
+    /// `MPI_Comm_size` on `MPI_COMM_WORLD`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DeviceError`] if called on a non-Unix platform, if `libmpi.so` /
+    ///   `libmpich.so` cannot be loaded via `dlopen`, if any required MPI symbol fails to resolve,
+    ///   or if `MPI_Initialized`, `MPI_Init_thread`, `MPI_Comm_rank`, or `MPI_Comm_size` returns a
+    ///   non-zero MPI error code.
     pub fn init_world() -> Result<Self> {
         #[cfg(not(unix))]
         {
@@ -2202,18 +2577,43 @@ impl Communicator for MpiComm {
 // MultiGpuContext<R> (Single-Process Multi-GPU SPMD Orchestrator)
 // ============================================================================
 
-/// Single-process multi-GPU execution context (`cuDSS MG` / `cuSPARSE Mg` style).
+/// Single-process multi-GPU SPMD execution context (`cuDSS MG` / `cuSPARSE Mg` style).
 ///
-/// Owns `P >= 1` [`ComputeClient<R>`] handles (e.g., multiple NVIDIA CUDA GPUs with automatic P2P,
-/// heterogeneous Vulkan GPUs such as discrete + integrated GPU, or multiple logical ranks sharing
-/// one GPU) paired with a connected [`InProcessComm`] group.
+/// Commonly used on single-node multi-GPU workstations and NVLink servers (e.g., 2–8× NVIDIA
+/// GPUs or heterogeneous Vulkan discrete + integrated GPUs) to drive distributed Krylov solvers
+/// ([`crate::distributed::dist_pcg_solve`], [`crate::distributed::dist_gmres_solve`]) and
+/// multi-GPU direct solvers ([`crate::distributed::MultiGpuSparseCholesky`],
+/// [`crate::distributed::MultiGpuSparseLdlt`], [`crate::distributed::MultiGpuSparseLu`]) without
+/// MPI launcher setup.
+///
+/// Owns `P ≥ 1` CubeCL `ComputeClient<R>` handles paired with a connected group of `P`
+/// [`InProcessComm`] endpoints. On CUDA builds, `MultiGpuContext::from_cuda_ordinals` and
+/// `MultiGpuContext::all_cuda_gpus` automatically negotiate direct NVLink / PCIe P2P memory access
+/// across all distinct GPU pairs.
 pub struct MultiGpuContext<R: Runtime> {
     clients: Vec<ComputeClient<R>>,
     comms: Vec<InProcessComm>,
 }
 
 impl<R: Runtime> MultiGpuContext<R> {
-    /// Build a multi-GPU context from an explicit list of CubeCL [`ComputeClient<R>`] handles.
+    /// Build a multi-GPU context from an explicit list of CubeCL `ComputeClient<R>` handles.
+    ///
+    /// Pairs the `P = clients.len()` clients with a host-staged [`InProcessComm`] group created
+    /// via [`InProcessComm::new`]. On CUDA systems where NVLink/PCIe P2P is desired, prefer
+    /// `MultiGpuContext::from_cuda_ordinals` or `MultiGpuContext::all_cuda_gpus`.
+    ///
+    /// # Parameters
+    ///
+    /// - `clients`: Non-empty vector of `P ≥ 1` CubeCL [`ComputeClient`] handles (one per rank;
+    ///   multiple entries may point to the same physical GPU for simulated multi-rank testing).
+    ///
+    /// # Returns
+    ///
+    /// A [`MultiGpuContext`] owning `clients` and `P` connected [`InProcessComm`] endpoints.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if `clients` is empty.
     pub fn from_clients(clients: Vec<ComputeClient<R>>) -> Result<Self> {
         if clients.is_empty() {
             return Err(LibreSparseError::InvalidConfig(
@@ -2224,32 +2624,70 @@ impl<R: Runtime> MultiGpuContext<R> {
         Ok(Self { clients, comms })
     }
 
-    /// Number of GPU ranks in this context.
+    /// Return the number of GPU ranks `P ≥ 1` managed by this context.
+    ///
+    /// # Returns
+    ///
+    /// Total rank count `P`.
     #[inline]
     pub fn num_devices(&self) -> usize {
         self.clients.len()
     }
 
-    /// Slice of underlying CubeCL clients (`0..num_devices()`).
+    /// Return the slice of underlying CubeCL [`ComputeClient`] handles indexed by rank
+    /// `0..self.num_devices()`.
+    ///
+    /// # Returns
+    ///
+    /// Slice of length `P` containing rank `r`'s GPU client at index `r`.
     #[inline]
     pub fn clients(&self) -> &[ComputeClient<R>] {
         &self.clients
     }
 
-    /// Slice of connected in-process communicators (`0..num_devices()`).
+    /// Return the slice of connected [`InProcessComm`] endpoints indexed by rank
+    /// `0..self.num_devices()`.
+    ///
+    /// # Returns
+    ///
+    /// Slice of length `P` containing rank `r`'s communicator endpoint at index `r`.
     #[inline]
     pub fn comms(&self) -> &[InProcessComm] {
         &self.comms
     }
 
-    /// Returns `true` if direct CUDA GPU-to-GPU P2P transfers are active across all device pairs.
+    /// Report whether direct CUDA GPU-to-GPU P2P transfers are active across all device pairs.
+    ///
+    /// # Returns
+    ///
+    /// `true` if constructed on at least two distinct peer-accessible CUDA GPUs with P2P enabled;
+    /// `false` otherwise.
     #[inline]
     pub fn cuda_p2p_enabled(&self) -> bool {
         self.comms[0].cuda_p2p_enabled()
     }
 
-    /// Execute an SPMD closure concurrently across all `P` GPUs using scoped OS threads,
-    /// collecting per-rank results in rank order `0..P`.
+    /// Execute an SPMD closure concurrently across all `P` GPUs using scoped OS threads.
+    ///
+    /// When `P == 1`, runs `f` inline on the calling thread with zero thread-spawning overhead.
+    /// When `P > 1`, spawns `P` scoped threads (`std::thread::scope`), invoking
+    /// `f(rank, &clients[rank], &comms[rank])` concurrently for each `rank ∈ {0, …, P - 1}` and
+    /// joining all threads before returning.
+    ///
+    /// # Parameters
+    ///
+    /// - `f`: `Sync` closure receiving `(rank, client, comm)` for each GPU rank and returning
+    ///   `Result<T>`. Every rank must participate symmetrically in any collectives invoked on
+    ///   `comm`.
+    ///
+    /// # Returns
+    ///
+    /// A `Vec<T>` of length `P` containing each rank's return value in rank order `0..P`.
+    ///
+    /// # Errors
+    ///
+    /// - Propagates the first `Err` returned by any rank's invocation of `f`.
+    /// - [`LibreSparseError::DeviceError`] if any worker thread panics.
     pub fn run_spmd<T, F>(&self, f: F) -> Result<Vec<T>>
     where
         T: Send,
@@ -2283,9 +2721,27 @@ impl<R: Runtime> MultiGpuContext<R> {
 
 #[cfg(feature = "cuda")]
 impl MultiGpuContext<cubecl::cuda::CudaRuntime> {
-    /// Create a multi-GPU CUDA context on the specified CUDA device ordinals (e.g. `&[0, 1]`, or
-    /// `&[0, 0]` for simulated 2-rank execution on a single GPU). Automatically enables NVLink/PCIe
-    /// P2P when distinct peer-capable GPUs are provided.
+    /// Create a multi-GPU CUDA context on the specified CUDA device ordinals with automatic
+    /// NVLink / PCIe P2P enablement.
+    ///
+    /// Instantiates one CubeCL `CudaRuntime` client per ordinal and initializes
+    /// [`InProcessComm::new_cuda_p2p`]. Repeated ordinals (such as `&[0, 0]`) are supported for
+    /// simulated multi-rank testing on a single GPU and automatically fall back to host-staged
+    /// collectives.
+    ///
+    /// # Parameters
+    ///
+    /// - `ordinals`: Non-empty slice of 0-based CUDA device ordinals (e.g., `&[0, 1]` or
+    ///   `&[0, 1, 2, 3]`).
+    ///
+    /// # Returns
+    ///
+    /// A CUDA [`MultiGpuContext`] spanning `ordinals`, with direct P2P enabled whenever all
+    /// distinct GPU pairs support peer access.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if `ordinals` is empty.
     pub fn from_cuda_ordinals(ordinals: &[usize]) -> Result<Self> {
         if ordinals.is_empty() {
             return Err(LibreSparseError::InvalidConfig(
@@ -2304,6 +2760,18 @@ impl MultiGpuContext<cubecl::cuda::CudaRuntime> {
     }
 
     /// Create a multi-GPU CUDA context spanning all visible NVIDIA GPUs (`0..cuda_device_count()`).
+    ///
+    /// Queries [`cuda_device_count`] and delegates to [`Self::from_cuda_ordinals`], automatically
+    /// enabling NVLink / PCIe P2P across all peer-capable devices.
+    ///
+    /// # Returns
+    ///
+    /// A CUDA [`MultiGpuContext`] covering every GPU visible to the CUDA driver.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DeviceError`] if the CUDA driver cannot be queried or reports zero
+    ///   CUDA devices.
     pub fn all_cuda_gpus() -> Result<Self> {
         let count = cuda_device_count()?;
         if count == 0 {
@@ -2318,8 +2786,24 @@ impl MultiGpuContext<cubecl::cuda::CudaRuntime> {
 
 #[cfg(feature = "wgpu")]
 impl MultiGpuContext<cubecl::wgpu::WgpuRuntime> {
-    /// Create a multi-GPU WGPU/Vulkan context from an explicit list of [`cubecl::wgpu::WgpuDevice`]
-    /// targets (e.g. `&[WgpuDevice::DiscreteGpu(0), WgpuDevice::IntegratedGpu(0)]`).
+    /// Create a multi-GPU WGPU/Vulkan/Metal context from an explicit list of
+    /// [`cubecl::wgpu::WgpuDevice`] targets.
+    ///
+    /// Supports both homogeneous multi-GPU Vulkan rigs and heterogeneous combinations such as
+    /// `&[WgpuDevice::DiscreteGpu(0), WgpuDevice::IntegratedGpu(0)]`, using host-staged
+    /// [`InProcessComm`] collectives.
+    ///
+    /// # Parameters
+    ///
+    /// - `devices`: Non-empty slice of [`cubecl::wgpu::WgpuDevice`] targets (one per rank).
+    ///
+    /// # Returns
+    ///
+    /// A WGPU [`MultiGpuContext`] bound to `devices`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if `devices` is empty.
     pub fn from_wgpu_devices(devices: &[cubecl::wgpu::WgpuDevice]) -> Result<Self> {
         if devices.is_empty() {
             return Err(LibreSparseError::InvalidConfig(

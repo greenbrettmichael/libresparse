@@ -1,14 +1,35 @@
-//! Krylov spectral eigensolvers for large sparse or matrix-free operators (ARPACK / SLEPc parity):
+//! Krylov spectral eigensolvers for large sparse or matrix-free operators (ARPACK / SLEPc parity).
 //!
-//! - **Thick-Restart Lanczos** ([`lanczos_eig`] and $B$-inner-product [`lanczos_eig_b_inner`]) for
-//!   symmetric operators (Wu–Simon 2000).
+//! # Solvers
+//! - **Thick-Restart Lanczos** ([`lanczos_eig`] and `B`-inner-product [`lanczos_eig_b_inner`]) for
+//!   symmetric operators (Wu & Simon 2000). Supports standard symmetric eigenproblems `A x = λ x`
+//!   and `B`-symmetric spectral transformations `M x = μ x` (`Mᵀ B = B M`, such as shift-and-invert
+//!   `(A - σ B)⁻¹ B`) under the `B`-inner product `⟨u, v⟩_B = uᵀ B v`.
 //! - **Krylov–Schur / Implicitly Restarted Arnoldi** ([`arnoldi_eig`]) for general non-symmetric
-//!   operators (Stewart 2001), supporting real and complex conjugate eigenpairs via LAPACK `dgeev`
-//!   column packing.
+//!   operators (Stewart 2001, 2002; Sorensen 1992). Mathematically equivalent to ARPACK's
+//!   Implicitly Restarted Arnoldi (`dnaupd`), with unconditionally backward-stable real-Schur
+//!   thick restarts and LAPACK `dgeev` column packing for complex conjugate eigenpairs.
 //!
-//! Both solvers keep the Krylov basis `V` (`n x (m + 1)`) entirely GPU-resident, perform CGS2 full
-//! reorthogonalization via BLAS-2 [`gemv_submatrix`], execute thick restarts via BLAS-3 [`gemm`],
-//! and solve only the small `m x m` (`m <= 256`) projected problems in `f64` on CPU.
+//! # GPU Architecture
+//! Both solvers keep the Krylov basis `V` (`n × (m + 1)`) entirely GPU-resident, perform full
+//! two-pass Classical Gram–Schmidt (CGS2) reorthogonalization via GPU BLAS-2 `gemv_submatrix`,
+//! execute thick restarts via GPU BLAS-3 `gemm` into pre-allocated scratch buffers, and solve
+//! only the small `m × m` projected eigen/Schur problems in `f64` on CPU.
+//!
+//! # References
+//! - Lanczos, C. (1950). An iteration method for the solution of the eigenvalue problem of linear
+//!   differential and integral operators. *Journal of Research of the National Bureau of
+//!   Standards*, 45(4), 255–282.
+//! - Arnoldi, W. E. (1951). The principle of minimized iterations in the solution of the matrix
+//!   eigenvalue problem. *Quarterly of Applied Mathematics*, 9(1), 17–29.
+//! - Sorensen, D. C. (1992). Implicit application of polynomial filters in a k-step Arnoldi
+//!   method. *SIAM Journal on Matrix Analysis and Applications*, 13(1), 357–385.
+//! - Lehoucq, R. B., Sorensen, D. C., & Yang, C. (1998). *ARPACK Users' Guide: Solution of
+//!   Large-Scale Eigenvalue Problems with Implicitly Restarted Arnoldi Methods*. SIAM.
+//! - Wu, K., & Simon, H. (2000). Thick-restart Lanczos method for large symmetric eigenvalue
+//!   problems. *SIAM Journal on Matrix Analysis and Applications*, 22(2), 602–616.
+//! - Stewart, G. W. (2001, 2002). A Krylov–Schur algorithm for large eigenproblems; Addendum.
+//!   *SIAM Journal on Matrix Analysis and Applications*, 23(3), 601–614; 24(2), 599–601.
 
 use cubecl::prelude::*;
 
@@ -30,23 +51,30 @@ use crate::types::DeviceVec;
 // Thick-Restart Lanczos (Symmetric Operators)
 // ============================================================================
 
-/// Configuration for [`lanczos_eig`] and [`lanczos_eig_b_inner`].
+/// Configuration for [`lanczos_eig`] and [`lanczos_eig_b_inner`] (Thick-Restart Lanczos).
+///
+/// Controls the number of wanted symmetric eigenpairs, the spectral target, Krylov basis
+/// dimension `ncv` before restart, relative residual tolerance, restart budget, and PRNG seed.
 #[derive(Debug, Clone)]
 pub struct LanczosConfig {
-    /// Number of eigenpairs `k` to compute.
+    /// Number of eigenpairs `k` to compute (`1 <= k <= n`).
     pub num_eigenvalues: usize,
-    /// Target portion of the real spectrum.
+    /// Target portion of the real spectrum (`SmallestAlgebraic`, `LargestAlgebraic`,
+    /// `LargestMagnitude`, or `SmallestMagnitude`).
     pub target: EigenTarget,
-    /// Maximum Krylov subspace dimension `m` before thick restart.
+    /// Maximum Krylov subspace dimension `m` before thick restart (ARPACK `NCV`).
     ///
-    /// Defaults to `None` -> `max(2 * k + 8, 24).min(n)`.
+    /// Larger `ncv` reduces restart count at the cost of `O(n · m)` GPU memory and CGS2
+    /// reorthogonalization work. Defaults to `None` -> `max(2 * k + 8, 24).min(n)`, clamped to
+    /// `[min(k + 2, n), n]`.
     pub ncv: Option<usize>,
-    /// Relative residual convergence tolerance:
-    /// $\|A x_j - \lambda_j x_j\|_2 \le \text{tol} \cdot (1 + |\lambda_j|)$.
+    /// Relative residual convergence tolerance: eigenpair `j` is considered converged when
+    /// `‖A xⱼ - λⱼ xⱼ‖₂ ≤ tol_eff · (1 + |λⱼ|)` (where `tol_eff = max(tol, 4 · ε)`).
     pub tol: f64,
-    /// Maximum number of thick-restart cycles.
+    /// Maximum number of thick-restart cycles (`max(1)` cycles are always executed).
     pub max_restarts: usize,
-    /// Deterministic PRNG seed for the initial Krylov starting vector (and breakdown restarts).
+    /// Deterministic PRNG seed for the initial Krylov starting vector and invariant-subspace
+    /// random restarts.
     pub seed: u64,
 }
 
@@ -173,11 +201,40 @@ fn b_norm_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 }
 
-/// Compute `k` eigenpairs of a symmetric sparse or matrix-free operator $A$ via
-/// **Thick-Restart Lanczos** (Wu–Simon 2000).
+/// Compute `k` eigenpairs of a symmetric sparse or matrix-free operator `A` via
+/// **Thick-Restart Lanczos** (Wu & Simon 2000).
 ///
 /// Supports all four [`EigenTarget`]s (`SmallestAlgebraic`, `LargestAlgebraic`,
 /// `LargestMagnitude`, `SmallestMagnitude`) with full GPU-resident CGS2 reorthogonalization.
+/// Delegates to [`lanczos_eig_b_inner`] with `b_op = None` (Euclidean inner product).
+///
+/// # Algorithm
+/// Builds an `m`-dimensional Lanczos factorization `A Vₘ = Vₘ Hₘ + βₘ vₘ₊₁ eₘᵀ` on GPU with
+/// full two-pass Classical Gram–Schmidt (CGS2) reorthogonalization, solves the small `m × m`
+/// projected eigenproblem in `f64`, and thick-restarts by retaining the `p` best Ritz vectors in
+/// an arrowhead projected matrix until all `k` wanted eigenpairs converge.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used to allocate the Krylov basis and launch GPU kernels.
+/// - `a`: Symmetric `n × n` sparse or matrix-free [`LinearOperator`].
+/// - `config`: Lanczos configuration ([`LanczosConfig`]) specifying `num_eigenvalues`, `target`,
+///   `ncv`, `tol`, `max_restarts`, and `seed`.
+///
+/// # Returns
+/// A [`SparseEigenResult`] containing the `k` eigenvalues sorted by `config.target`,
+/// Euclidean-orthonormal eigenvectors (`Vᵀ V = Iₖ`), exact residual 2-norms `‖A xⱼ - λⱼ xⱼ‖₂`,
+/// convergence status, restart cycle count, and total matvecs.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidConfig`] if `n == 0`, `num_eigenvalues == 0`,
+///   `num_eigenvalues > n`, or the random starting vector has zero norm.
+///
+/// # References
+/// - Lanczos, C. (1950). An iteration method for the solution of the eigenvalue problem of linear
+///   differential and integral operators. *J. Res. Natl. Bur. Stand.*, 45(4), 255–282.
+/// - Wu, K., & Simon, H. (2000). Thick-restart Lanczos method for large symmetric eigenvalue
+///   problems. *SIAM Journal on Matrix Analysis and Applications*, 22(2), 602–616.
+/// - Lehoucq, R. B., Sorensen, D. C., & Yang, C. (1998). *ARPACK Users' Guide*. SIAM.
 pub fn lanczos_eig<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &dyn LinearOperator<R, F>,
@@ -186,12 +243,50 @@ pub fn lanczos_eig<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     lanczos_eig_b_inner(client, a, None, config)
 }
 
-/// Compute `k` eigenpairs of a $B$-symmetric operator $M$ (satisfying $M^T B = B M$, e.g.
-/// $M = (A - \sigma B)^{-1} B$ in shift-and-invert) using **Thick-Restart Lanczos** in the
-/// $B$-inner product $\langle u, v \rangle_B = u^T B v$.
+/// Compute `k` eigenpairs of a `B`-symmetric operator `M` (satisfying `Mᵀ B = B M`, such as the
+/// shift-and-invert operator `M = (A - σ B)⁻¹ B`) using **Thick-Restart Lanczos** in the
+/// `B`-inner product `⟨u, v⟩_B = uᵀ B v`.
 ///
 /// When `b_op` is `None`, reduces identically to Euclidean [`lanczos_eig`]. Returned eigenvectors
-/// satisfy $X^T B X = I_k$ (or $X^T X = I_k$ when `b_op` is `None`).
+/// satisfy `Xᵀ B X = Iₖ` (or `Xᵀ X = Iₖ` when `b_op` is `None`).
+///
+/// # Algorithm
+/// 1. Generates a deterministic unit-`B`-norm starting vector `v₀` on GPU and maintains both the
+///    Krylov basis `V` (`n × (m + 1)`) and (when `b_op` is `Some`) `B V` on GPU.
+/// 2. At each step `j`, applies `w = op(vⱼ)`, performs full CGS2 `B`-reorthogonalization
+///    against `V[:, 0..=j]` via `B V[:, 0..=j]ᵀ w`, handles invariant-subspace breakdowns by
+///    injecting fresh `B`-orthogonal random directions, and normalizes `vⱼ₊₁ = w / ‖w‖_B`.
+/// 3. Solves the small symmetric `m × m` projected eigenproblem `H Q = Q Θ` in `f64`, checks Ritz
+///    residual bounds `|β_last · Q[m - 1, idx]| ≤ tol_eff · (1 + |θ|)`, and performs a Wu–Simon
+///    thick restart keeping `p = clamp((max(k, conv) + m) / 2, k, m - 1)` Ritz vectors via GPU
+///    BLAS-3 `gemm` while forming the symmetric arrowhead projected matrix.
+/// 4. Lifts the final `k` eigenvectors `X = V Qₖ` via GPU `gemm` and computes exact Euclidean
+///    residuals `‖op(xⱼ) - λⱼ xⱼ‖₂`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used to allocate GPU buffers and launch kernels.
+/// - `op`: `B`-symmetric `n × n` [`LinearOperator`] (e.g., [`crate::ShiftInvertSymOperator`] or a
+///   standard symmetric matrix when `b_op` is `None`).
+/// - `b_op`: Optional symmetric positive-definite `n × n` inner-product operator `B` (`None` for
+///   standard Euclidean inner product).
+/// - `config`: Lanczos configuration ([`LanczosConfig`]).
+///
+/// # Returns
+/// A [`SparseEigenResult`] containing the `k` eigenvalues of `op` ordered by `config.target`,
+/// `B`-orthonormal eigenvectors `X` (`Xᵀ B X = Iₖ`), exact residuals `‖op(xⱼ) - λⱼ xⱼ‖₂`, and
+/// solver telemetry.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidConfig`] if `n == 0`, `num_eigenvalues == 0`,
+///   `num_eigenvalues > n`, or the starting vector has zero `B`-norm.
+/// - [`LibreSparseError::DimensionMismatch`] if `b_op` is `Some` and `b_op.nrows() != op.nrows()`.
+///
+/// # References
+/// - Wu, K., & Simon, H. (2000). Thick-restart Lanczos method for large symmetric eigenvalue
+///   problems. *SIAM Journal on Matrix Analysis and Applications*, 22(2), 602–616.
+/// - Ericsson, T., & Ruhe, A. (1980). The spectral transformation Lanczos method for the
+///   numerical solution of large sparse generalized symmetric eigenvalue problems. *Mathematics
+///   of Computation*, 35(152), 1251–1268.
 pub fn lanczos_eig_b_inner<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     op: &dyn LinearOperator<R, F>,
@@ -556,25 +651,31 @@ pub fn lanczos_eig_b_inner<R: Runtime, F: Float + CubeElement + num_traits::Floa
 // ============================================================================
 
 /// Configuration for [`arnoldi_eig`] (Krylov–Schur / Implicitly Restarted Arnoldi).
+///
+/// Controls the number of wanted non-symmetric eigenpairs, complex spectral target (`LM`, `SM`,
+/// `LR`, `SR`, `LI`), Krylov subspace dimension `ncv`, relative residual tolerance, restart
+/// budget, and PRNG seed.
 #[derive(Debug, Clone)]
 pub struct ArnoldiConfig {
-    /// Number of eigenpairs `k` to compute.
+    /// Number of eigenpairs `k` to compute (`1 <= k <= n`).
     ///
-    /// Note: if the `k`-th wanted eigenvalue is part of a complex conjugate pair, `k + 1`
-    /// eigenpairs are returned so conjugate pairs are never split.
+    /// Note: if the `k`-th wanted eigenvalue is the first member of a complex conjugate pair,
+    /// `k + 1` eigenpairs are returned so conjugate pairs are never split.
     pub num_eigenvalues: usize,
-    /// Target portion of the complex spectrum (`LM`, `SM`, `LR`, `SR`, `LI`).
+    /// Target portion of the complex spectrum ([`NonSymEigenTarget`]: `LargestMagnitude`,
+    /// `SmallestMagnitude`, `LargestReal`, `SmallestReal`, or `LargestImag`).
     pub target: NonSymEigenTarget,
-    /// Maximum Krylov subspace dimension `m` before Krylov–Schur restart.
+    /// Maximum Krylov subspace dimension `m` before Krylov–Schur restart (ARPACK `NCV`).
     ///
-    /// Defaults to `None` -> `max(2 * k + 10, 28).min(n)`.
+    /// Defaults to `None` -> `max(2 * k + 10, 28).min(n)`, clamped to `[min(k + 3, n), n]`.
     pub ncv: Option<usize>,
-    /// Relative residual convergence tolerance:
-    /// $\|A x_j - \lambda_j x_j\|_2 \le \text{tol} \cdot (1 + |\lambda_j|)$.
+    /// Relative residual convergence tolerance: eigenpair `j` is considered converged when
+    /// `‖A xⱼ - λⱼ xⱼ‖₂ ≤ tol_eff · (1 + |λⱼ|)` (where `tol_eff = max(tol, 8 · ε)`).
     pub tol: f64,
-    /// Maximum number of Krylov–Schur restart cycles.
+    /// Maximum number of Krylov–Schur restart cycles (`max(1)` cycles are always executed).
     pub max_restarts: usize,
-    /// Deterministic PRNG seed for the initial Krylov starting vector.
+    /// Deterministic PRNG seed for the initial Krylov starting vector and invariant-subspace
+    /// random restarts.
     pub seed: u64,
 }
 
@@ -591,12 +692,52 @@ impl Default for ArnoldiConfig {
     }
 }
 
-/// Compute `k` eigenpairs of a general non-symmetric sparse or matrix-free operator $A$ via
-/// **Krylov–Schur** (Stewart 2001 — mathematically equivalent to ARPACK's Implicitly Restarted
-/// Arnoldi `dnaupd` with unconditionally backward-stable real-Schur restarts).
+/// Compute `k` eigenpairs of a general non-symmetric sparse or matrix-free operator `A` via
+/// **Krylov–Schur** (Stewart 2001, 2002) — mathematically equivalent to ARPACK's Implicitly
+/// Restarted Arnoldi (`dnaupd`) with unconditionally backward-stable real-Schur thick restarts.
 ///
-/// Complex conjugate eigenpairs are returned using standard LAPACK `dgeev` real/imag column
-/// packing in [`NonSymEigenResult`].
+/// Complex conjugate eigenpairs are kept intact and returned using standard LAPACK `dgeev`
+/// real/imaginary column packing in [`NonSymEigenResult`].
+///
+/// # Algorithm
+/// 1. Initializes a deterministic unit-2-norm starting vector `v₀` on GPU and expands an
+///    `m`-step Arnoldi / Krylov–Schur relation `A Vₘ = Vₘ Hₘ + βₘ vₘ₊₁ eₘᵀ` using GPU-resident
+///    CGS2 full reorthogonalization (injecting orthogonal random vectors upon invariant-subspace
+///    breakdown).
+/// 2. Computes the real Schur decomposition `Hₘ = Q S Qᵀ` of the small `m × m` projected matrix
+///    in `f64`, reorders the `p` wanted Schur blocks to the top-left according to `config.target`
+///    without splitting `2 × 2` conjugate blocks, and computes right eigenvectors and Ritz
+///    residuals `‖b_trans · yⱼ‖` of the top-left `p × p` Schur block.
+/// 3. If not yet converged, performs a Stewart Krylov–Schur thick restart by rotating
+///    `V_new[:, 0..p] = V[:, 0..m] Q[:, 0..p]` via GPU BLAS-3 `gemm`, appending `vₘ`, and
+///    updating the projected matrix with `S[0..p, 0..p]` and `b_trans`.
+/// 4. Lifts the final eigenvectors `X = V Z` via GPU `gemm`, sorts eigenpairs strictly by
+///    `config.target` (keeping conjugate pairs together), and computes exact residuals
+///    `‖A xⱼ - λⱼ xⱼ‖₂`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used to allocate the Krylov basis and launch GPU kernels.
+/// - `a`: General (possibly non-symmetric) `n × n` sparse or matrix-free [`LinearOperator`].
+/// - `config`: Solver configuration ([`ArnoldiConfig`]) specifying `num_eigenvalues`, `target`,
+///   `ncv`, `tol`, `max_restarts`, and `seed`.
+///
+/// # Returns
+/// A [`NonSymEigenResult`] containing the `k` (or `k + 1` if a conjugate pair straddles index
+/// `k - 1`) real/imaginary eigenvalue parts sorted by `config.target`, eigenvectors in LAPACK
+/// `dgeev` column packing, exact residual 2-norms, convergence flags, and restart/matvec counts.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidConfig`] if `n == 0`, `num_eigenvalues == 0`,
+///   `num_eigenvalues > n`, or the random starting vector has zero norm.
+///
+/// # References
+/// - Arnoldi, W. E. (1951). The principle of minimized iterations in the solution of the matrix
+///   eigenvalue problem. *Quarterly of Applied Mathematics*, 9(1), 17–29.
+/// - Sorensen, D. C. (1992). Implicit application of polynomial filters in a k-step Arnoldi
+///   method. *SIAM Journal on Matrix Analysis and Applications*, 13(1), 357–385.
+/// - Stewart, G. W. (2001, 2002). A Krylov–Schur algorithm for large eigenproblems; Addendum.
+///   *SIAM Journal on Matrix Analysis and Applications*, 23(3), 601–614; 24(2), 599–601.
+/// - Lehoucq, R. B., Sorensen, D. C., & Yang, C. (1998). *ARPACK Users' Guide*. SIAM.
 pub fn arnoldi_eig<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &dyn LinearOperator<R, F>,

@@ -1,23 +1,51 @@
 //! Variable-size batched dense BLAS/LAPACK (`*_vbatched`) and strided-batched small
-//! spectral solvers (`syevd_strided_batched`, `gesvd_strided_batched`).
+//! spectral solvers (`syevd_strided_batched`, `gesvd_strided_batched`) on GPU.
 //!
+//! Designed for heterogeneous-dimension batches—such as variable-sized multifrontal supernode
+//! frontal matrices, irregular Finite Element Method (FEM) element groups, and Variable Block
+//! Sparse Row (VBSR) / multi-block graph diagonal preconditioners—as well as high-throughput
+//! strided-batched small symmetric eigensolvers and SVDs (FEM hyperelasticity / polar
+//! decomposition, robotics kinematics, computer vision, and batched PCA).
+//!
+//! # Containers & Metadata
 //! - [`VariableBatchedMatrix`]: packed contiguous device container for heterogeneous matrix
-//!   dimensions `(m_b, n_b)` across a batch.
+//!   dimensions `(m_b, n_b)` with shared layout metadata and lazily cached execution schedules.
+//! - [`VariableBatchedPivots`], [`VariableBatchedTau`], [`VariableBatchedStatus`]: device-resident
+//!   packed LU pivots, Householder reflector scalars `τ`, and zero-sync per-matrix status codes.
+//! - [`BatchedEigenResult`], [`BatchedSvdResult`]: device-resident outputs for batched spectral
+//!   factorizations.
+//!
+//! # Operations
 //! - Variable-dimension batched BLAS & LAPACK:
-//!   - [`gemm_vbatched`] (flat tile-mapped 2D tiled GEMM with zero idle CTAs across mixed sizes)
-//!   - [`trsm_vbatched`] (all 16 `Side x Uplo x Transpose x Diag` modes)
-//!   - [`potrf_vbatched`], [`potrf_vbatched_device_status`], [`potrs_vbatched`]
-//!   - [`getrf_vbatched`], [`getrf_vbatched_device_status`], [`getrs_vbatched`]
-//!   - [`geqrf_vbatched`], [`ormqr_vbatched`], [`qr_solve_vbatched`]
-//! - Strided-batched small spectral solvers (FEM elasticity / polar decomposition, robotics,
-//!   computer vision, batched PCA):
-//!   - [`syevd_strided_batched`] (1-thread-per-matrix fast path for `n <= 4`, parallel
-//!     Brent–Luk round-robin SMEM Jacobi for `5 <= n <= 32`, `syevd` fallback for `n > 32`)
-//!   - [`gesvd_strided_batched`] (1-thread-per-matrix fast path for `m, n <= 4`, parallel
-//!     Brent–Luk round-robin one-sided SMEM Jacobi for `<= 32`, `gesvd` fallback for `> 32`)
+//!   - [`gemm_vbatched`]: flat tile-mapped 2D tiled GEMM with zero idle CTAs across mixed sizes,
+//!   - [`trsm_vbatched`]: all 16 `Side × Uplo × Transpose × Diag` modes,
+//!   - [`potrf_vbatched`], [`potrf_vbatched_device_status`], [`potrs_vbatched`],
+//!   - [`getrf_vbatched`], [`getrf_vbatched_device_status`], [`getrs_vbatched`],
+//!   - [`geqrf_vbatched`], [`ormqr_vbatched`], [`qr_solve_vbatched`].
+//! - Strided-batched small spectral solvers:
+//!   - [`syevd_strided_batched`]: 1-thread-per-matrix fast path for `n <= 4`, parallel
+//!     Brent–Luk round-robin SMEM Jacobi for `5 <= n <= 32`, [`syevd`] fallback for `n > 32`,
+//!   - [`gesvd_strided_batched`]: 1-thread-per-matrix Hestenes Jacobi fast path for `m, n <= 4`,
+//!     parallel Brent–Luk round-robin one-sided SMEM Jacobi for `<= 32`, [`gesvd`] fallback for
+//!     `> 32`.
 //!
 //! Every kernel uses size-bucketed uniform loop bounds so all `sync_cube()` barriers are
 //! 100% WGSL-uniform across CUDA, Vulkan SPIR-V, and WebGPU/WGSL.
+//!
+//! # References
+//! - Dongarra, J., Duff, I., Gates, M., Haidar, A., Hammarling, S., Higham, N. J., Hogg, J.,
+//!   Valero-Lara, P., Relton, S. D., Tomov, S., & Zounon, M. (2017). *The Design and Performance
+//!   of Batched BLAS on Modern High-Performance Computing Systems*. Procedia Computer Science,
+//!   108, 495–504.
+//! - Abdelfattah, A., Haidar, A., Tomov, S., & Dongarra, J. (2016). *Performance, Design, and
+//!   Autotuning of Batched GEMM for GPUs*. ISC High Performance 2016, LNCS 9697, 21–38.
+//! - Haidar, A., Dong, T., Luszczek, P., Tomov, S., & Dongarra, J. (2015). *Batched Matrix
+//!   Computations on Hardware Accelerators Based on GPUs*. Int. J. High Perform. Comput. Appl.,
+//!   29(2), 193–208.
+//! - Brent, R. P., & Luk, F. T. (1985). *The Solution of Singular-Value and Symmetric Eigenvalue
+//!   Problems on Multiprocessor Arrays*. SIAM J. Sci. Stat. Comput., 6(1), 69–84.
+//! - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.). Johns Hopkins
+//!   University Press.
 
 use core::marker::PhantomData;
 use core::mem::size_of;
@@ -231,26 +259,61 @@ impl<R: Runtime> VariableBatchedLayout<R> {
 
 /// Packed contiguous device container holding `batch_count` column-major dense matrices with
 /// heterogeneous dimensions `(nrows_b, ncols_b)`.
+///
+/// All matrices are concatenated back-to-back in a single GPU buffer (`offset_b = sum_{j < b} m_j n_j`,
+/// `ld_b = m_b`), accompanied by an immutable shared layout holding device-resident dimension/offset
+/// arrays and lazily cached execution schedules (`GEMM`, `TRSM`, `POTRF`, `LU`).
+///
+/// # Common Uses
+/// This opinionated heterogeneous-dimension batched container eliminates both per-matrix GPU
+/// allocations and wasteful zero-padding to `max_b m_b × max_b n_b`, making it ideal for:
+/// - Variable-sized multifrontal sparse Cholesky / LU supernode frontal matrices,
+/// - Irregular Finite Element Method (FEM) element groups mixing element orders or physics types,
+/// - Multi-block graph Laplacian and Variable Block Sparse Row (VBSR) diagonal preconditioner blocks,
+/// - Variable-horizon or multi-agent batched optimization subproblems.
+///
+/// For batches whose matrices all share the same `(m, n)` shape, prefer
+/// [`BatchedDenseMatrix`] for even tighter strided indexing.
 pub struct VariableBatchedMatrix<R: Runtime, F: Float> {
     handle: Handle,
     layout: Arc<VariableBatchedLayout<R>>,
     _marker: PhantomData<(R, F)>,
 }
 
-/// Device-resident partial-pivoting LU pivot indices for [`getrf_vbatched`] / [`getrs_vbatched`].
+/// Device-resident packed partial-pivoting LU permutation indices returned by [`getrf_vbatched`]
+/// and [`getrf_vbatched_device_status`], consumed by [`getrs_vbatched`].
+///
+/// Stores `min(m_b, n_b)` 1-based LAPACK-style pivot row indices for each batch matrix `b` packed
+/// contiguously on device along with the cached LU schedule's per-block offset metadata.
+///
+/// # Common Uses
+/// Stays entirely on GPU between heterogeneous-dimension LU factorizations and subsequent
+/// triangular solves (e.g., multifrontal supernode solves, VBSR non-symmetric block-Jacobi
+/// preconditioners, or irregular FEM local solves).
 pub struct VariableBatchedPivots<R: Runtime> {
     pivots_dev: DeviceVec<R, i32>,
     schedule: Arc<VbatLuSchedule<R>>,
 }
 
 impl<R: Runtime> VariableBatchedPivots<R> {
-    /// Number of matrices in the batch.
+    /// Return the number of matrices (`batch_count`) represented in this pivot buffer.
     #[inline]
     pub fn batch_count(&self) -> usize {
         self.schedule.piv_offsets.len()
     }
 
-    /// Download all packed 1-based pivot arrays to host (one `Vec<i32>` per batch matrix).
+    /// Download all packed 1-based pivot arrays from device to host, returning one `Vec<i32>` of
+    /// length `min(m_b, n_b)` per batch matrix.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client used for the device-to-host readback.
+    ///
+    /// # Returns
+    /// A `Vec<Vec<i32>>` of length `self.batch_count()` containing each matrix's 1-based pivot
+    /// indices.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`]: if reading the device pivot buffer fails.
     pub fn to_host_vecs(&self, client: &ComputeClient<R>) -> Result<Vec<Vec<i32>>> {
         let raw = self.pivots_dev.to_vec(client)?;
         let mut out = Vec::with_capacity(self.schedule.piv_offsets.len());
@@ -266,7 +329,16 @@ impl<R: Runtime> VariableBatchedPivots<R> {
     }
 }
 
-/// Device-resident Householder reflector scalar factors $\tau$ for [`geqrf_vbatched`] / [`ormqr_vbatched`].
+/// Device-resident packed Householder reflector scalar factors `τ` returned by [`geqrf_vbatched`]
+/// and consumed by [`ormqr_vbatched`].
+///
+/// Stores `min(m_b, n_b)` Householder scalars `τ_{b,j}` for each batch matrix `b` in one
+/// contiguous GPU buffer alongside device-resident per-matrix offsets and lengths.
+///
+/// # Common Uses
+/// Keeps variable-length Householder reflector metadata on GPU across heterogeneous-dimension QR
+/// factorizations and orthogonal applications (`Q_b` or `Q_bᵀ`) in batched least-squares solvers,
+/// multifrontal QR fronts, and irregular FEM/graph orthogonalization workloads.
 pub struct VariableBatchedTau<R: Runtime, F: Float> {
     tau_dev: DeviceVec<R, F>,
     offsets: Vec<usize>,
@@ -276,13 +348,24 @@ pub struct VariableBatchedTau<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement> VariableBatchedTau<R, F> {
-    /// Number of matrices in the batch.
+    /// Return the number of matrices (`batch_count`) represented in this reflector scalar buffer.
     #[inline]
     pub fn batch_count(&self) -> usize {
         self.offsets.len()
     }
 
-    /// Download all packed $\tau$ vectors to host (one `Vec<F>` per batch matrix).
+    /// Download all packed `τ` scalar vectors from device to host, returning one `Vec<F>` of
+    /// length `min(m_b, n_b)` per batch matrix.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client used for the device-to-host readback.
+    ///
+    /// # Returns
+    /// A `Vec<Vec<F>>` of length `self.batch_count()` containing the Householder scalar factors
+    /// `τ` for each matrix.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`]: if reading the device buffer fails.
     pub fn to_host_vecs(&self, client: &ComputeClient<R>) -> Result<Vec<Vec<F>>> {
         let raw = self.tau_dev.to_vec(client)?;
         let mut out = Vec::with_capacity(self.offsets.len());
@@ -293,19 +376,46 @@ impl<R: Runtime, F: Float + CubeElement> VariableBatchedTau<R, F> {
     }
 }
 
-/// Device-resident per-matrix status codes (`0` = ok, `> 0` = 1-based failing pivot index)
-/// for [`potrf_vbatched_device_status`] and [`getrf_vbatched_device_status`].
+/// Device-resident per-matrix LAPACK status codes (`0` = success, `k > 0` = 1-based failing pivot
+/// index) returned by [`potrf_vbatched_device_status`] and [`getrf_vbatched_device_status`].
+///
+/// # Common Uses
+/// Allows variable-size batched Cholesky and LU pipelines (such as multifrontal elimination trees
+/// or VBSR preconditioner setup) to execute asynchronously on GPU without forcing a host-blocking
+/// readback after each factorization stage.
 pub struct VariableBatchedStatus<R: Runtime> {
     info_dev: DeviceVec<R, i32>,
 }
 
 impl<R: Runtime> VariableBatchedStatus<R> {
-    /// Read all per-matrix status codes (`0` = success, `> 0` = 1-based failing pivot).
+    /// Download all per-matrix LAPACK `info` status codes from device to host (`0` = success,
+    /// `k > 0` = 1-based failing pivot index).
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client used for the device-to-host readback.
+    ///
+    /// # Returns
+    /// A `Vec<i32>` containing the status code for every matrix in the batch.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`]: if reading the device status buffer fails.
     pub fn read_info(&self, client: &ComputeClient<R>) -> Result<Vec<i32>> {
         self.info_dev.to_vec(client)
     }
 
-    /// Verify that every matrix in the batch succeeded, returning the first failure if any.
+    /// Download status codes to host and verify that every matrix in the batch succeeded in
+    /// Cholesky factorization (symmetric positive definite).
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client used to read the status buffer.
+    ///
+    /// # Returns
+    /// `Ok(())` if every matrix status code is `0`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`]: if reading the device status buffer fails.
+    /// - [`LibreSparseError::BatchedNotPositiveDefinite`]: for the first batch index `batch` whose
+    ///   status code `pivot != 0` indicates a non-positive-definite leading minor.
     pub fn check_spd(&self, client: &ComputeClient<R>) -> Result<()> {
         let info = self.read_info(client)?;
         for (b, &code) in info.iter().enumerate() {
@@ -319,7 +429,19 @@ impl<R: Runtime> VariableBatchedStatus<R> {
         Ok(())
     }
 
-    /// Verify that every matrix in the batch was nonsingular in LU.
+    /// Download status codes to host and verify that every matrix in the batch was nonsingular in
+    /// LU factorization.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client used to read the status buffer.
+    ///
+    /// # Returns
+    /// `Ok(())` if every matrix status code is `0`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`]: if reading the device status buffer fails.
+    /// - [`LibreSparseError::SingularMatrix`]: for the first matrix whose status code `pivot != 0`
+    ///   reports a 1-based zero-pivot column index.
     pub fn check_nonsingular(&self, client: &ComputeClient<R>) -> Result<()> {
         let info = self.read_info(client)?;
         for &code in &info {
@@ -356,7 +478,20 @@ fn vbatch_copy_kernel<F: Float>(src: &Array<F>, dst: &mut Array<F>, len_u32: u32
 }
 
 impl<R: Runtime, F: Float + CubeElement> VariableBatchedMatrix<R, F> {
-    /// Allocate an uninitialized packed variable-size batch with dimensions `dims[b] = (m_b, n_b)`.
+    /// Allocate an uninitialized tightly packed variable-size batch on device with per-matrix
+    /// column-major dimensions `dims[b] = (m_b, n_b)` (`ld_b = m_b`).
+    ///
+    /// Uploads compact device-side metadata arrays (`nrows`, `ncols`, `lds`, `offsets`) once in an
+    /// immutable shared layout that is automatically reused by [`Self::clone_device`] and cached
+    /// execution schedules.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client used to allocate the device buffer and upload
+    ///   per-block dimension/offset metadata.
+    /// - `dims`: Slice of `(nrows, ncols)` pairs, one per matrix in the batch.
+    ///
+    /// # Returns
+    /// A newly allocated `VariableBatchedMatrix<R, F>` with uninitialized matrix entries.
     pub fn uninit(client: &ComputeClient<R>, dims: &[(usize, usize)]) -> Self {
         let layout = VariableBatchedLayout::new(client, dims);
         let bytes = layout.total_elements.max(1) * size_of::<F>();
@@ -367,7 +502,18 @@ impl<R: Runtime, F: Float + CubeElement> VariableBatchedMatrix<R, F> {
         }
     }
 
-    /// Allocate a zero-initialized packed variable-size batch.
+    /// Allocate a zero-initialized tightly packed variable-size batch on device with per-matrix
+    /// dimensions `dims[b] = (m_b, n_b)`.
+    ///
+    /// Zeroes the contiguous device payload using a 1D GPU fill kernel with zero host transfers
+    /// for the matrix values.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client used to allocate and zero-fill device storage.
+    /// - `dims`: Slice of `(nrows, ncols)` pairs, one per matrix in the batch.
+    ///
+    /// # Returns
+    /// A newly allocated `VariableBatchedMatrix<R, F>` whose entries are all `0.0`.
     pub fn zeros(client: &ComputeClient<R>, dims: &[(usize, usize)]) -> Self {
         let mat = Self::uninit(client, dims);
         if mat.layout.total_elements > 0 {
@@ -388,6 +534,20 @@ impl<R: Runtime, F: Float + CubeElement> VariableBatchedMatrix<R, F> {
 
     /// Upload heterogeneous column-major host blocks `(nrows, ncols, col_major_slice)` into one
     /// packed contiguous device buffer.
+    ///
+    /// Packs all slices sequentially on host into a single contiguous upload so the GPU receives
+    /// all matrices in one H2D transfer instead of one transfer per block.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client performing the host-to-device upload.
+    /// - `blocks`: Slice of `(nrows, ncols, data)` tuples where `data` is a column-major slice of
+    ///   length `nrows * ncols` for each batch block.
+    ///
+    /// # Returns
+    /// A packed device-resident `VariableBatchedMatrix<R, F>`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidMatrix`]: if any block `b` has `slice.len() != nrows * ncols`.
     pub fn from_host_blocks(
         client: &ComputeClient<R>,
         blocks: &[(usize, usize, &[F])],
@@ -422,8 +582,15 @@ impl<R: Runtime, F: Float + CubeElement> VariableBatchedMatrix<R, F> {
         })
     }
 
-    /// Clone this variable-size batch on device, sharing immutable layout metadata and cached
-    /// execution schedules with zero H2D uploads.
+    /// Allocate a deep device-resident copy of this variable-size batch while sharing its
+    /// immutable layout metadata and cached execution schedules (`GEMM`, `TRSM`, `POTRF`, `LU`)
+    /// with zero host-to-device uploads.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client executing the device-to-device copy kernel.
+    ///
+    /// # Returns
+    /// A new `VariableBatchedMatrix<R, F>` with independent device storage and identical entries.
     pub fn clone_device(&self, client: &ComputeClient<R>) -> Self {
         let bytes = self.layout.total_elements.max(1) * size_of::<F>();
         let dst = Self {
@@ -447,7 +614,22 @@ impl<R: Runtime, F: Float + CubeElement> VariableBatchedMatrix<R, F> {
         dst
     }
 
-    /// Download all heterogeneous blocks back to host as `(nrows, ncols, col_major_vec)`.
+    /// Download all heterogeneous matrices back to host memory as a `Vec` of
+    /// `(nrows, ncols, col_major_vec)` tuples in batch order.
+    ///
+    /// Performs a single contiguous device-to-host readback and splits the buffer according to each
+    /// matrix's stored offset and dimensions.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client used for the device-to-host readback.
+    ///
+    /// # Returns
+    /// A `Vec<(usize, usize, Vec<F>)>` of length `self.batch_count()` containing the dimensions
+    /// and column-major element values of every matrix.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`]: if the device readback fails or returns fewer elements
+    ///   than `self.total_elements()`.
     pub fn to_host_blocks(&self, client: &ComputeClient<R>) -> Result<Vec<(usize, usize, Vec<F>)>> {
         if self.layout.dims.is_empty() {
             return Ok(Vec::new());
@@ -478,46 +660,67 @@ impl<R: Runtime, F: Float + CubeElement> VariableBatchedMatrix<R, F> {
         Ok(out)
     }
 
+    /// Return the number of matrices (`batch_count`) stored in this variable-size batch.
     #[inline]
     pub fn batch_count(&self) -> usize {
         self.layout.dims.len()
     }
 
+    /// Return the slice of `(nrows, ncols)` dimensions for all matrices in batch order.
     #[inline]
     pub fn dims(&self) -> &[(usize, usize)] {
         &self.layout.dims
     }
 
+    /// Return the number of rows `m_b` of matrix `batch`.
+    ///
+    /// # Parameters
+    /// - `batch`: Zero-based batch index (`0 <= batch < self.batch_count()`).
     #[inline]
     pub fn nrows(&self, batch: usize) -> usize {
         self.layout.dims[batch].0
     }
 
+    /// Return the number of columns `n_b` of matrix `batch`.
+    ///
+    /// # Parameters
+    /// - `batch`: Zero-based batch index (`0 <= batch < self.batch_count()`).
     #[inline]
     pub fn ncols(&self, batch: usize) -> usize {
         self.layout.dims[batch].1
     }
 
+    /// Return the column leading dimension `ld_b` of matrix `batch`.
+    ///
+    /// # Parameters
+    /// - `batch`: Zero-based batch index (`0 <= batch < self.batch_count()`).
     #[inline]
     pub fn ld(&self, batch: usize) -> usize {
         self.layout.lds[batch]
     }
 
+    /// Return the starting linear element offset of matrix `batch` within the packed device buffer.
+    ///
+    /// # Parameters
+    /// - `batch`: Zero-based batch index (`0 <= batch < self.batch_count()`).
     #[inline]
     pub fn offset(&self, batch: usize) -> usize {
         self.layout.offsets[batch]
     }
 
+    /// Return the maximum row count `max_b m_b` across all matrices in the batch (`0` if empty).
     #[inline]
     pub fn max_nrows(&self) -> usize {
         self.layout.max_nrows
     }
 
+    /// Return the maximum column count `max_b n_b` across all matrices in the batch (`0` if empty).
     #[inline]
     pub fn max_ncols(&self) -> usize {
         self.layout.max_ncols
     }
 
+    /// Return the total packed element count `sum_b (m_b * n_b)` across all matrices in the batch.
     #[inline]
     pub fn total_elements(&self) -> usize {
         self.layout.total_elements
@@ -1337,9 +1540,57 @@ fn get_or_build_gemm_plan<R: Runtime, F: Float + CubeElement>(
     Ok(plan)
 }
 
-/// Variable-dimension batched matrix multiplication:
-/// $C_b \leftarrow \alpha \operatorname{op}(A_b) \operatorname{op}(B_b) + \beta C_b$
-/// for every matrix `b in 0..batch_count` with heterogeneous dimensions `(m_b, n_b, k_b)`.
+/// Variable-dimension batched general matrix-matrix multiplication (`GEMM`): computes
+/// `C_b ← α op(A_b) op(B_b) + β C_b` for every matrix `b` in `0..batch_count` with heterogeneous
+/// dimensions `(m_b, n_b, k_b)`.
+///
+/// Here `op(X) = X` for [`Transpose::NoTrans`] and `op(X) = Xᵀ` for [`Transpose::Trans`], with
+/// `op(A_b)` of shape `m_b × k_b`, `op(B_b)` of shape `k_b × n_b`, and `C_b` of shape `m_b × n_b`.
+///
+/// # Algorithm & Cached Tile-Mapped GPU Scheduling
+/// Avoids idle CTAs caused by naive max-dimension padding across mixed block sizes by lazily
+/// building and caching a flat tile-mapped execution plan on `c`'s layout (reused with zero
+/// H2D uploads on subsequent calls sharing the same layouts and transpose modes):
+/// - **Small blocks (`m_b, n_b, k_b <= 16`)**: single-barrier `8×8` CTA kernel (`2×2` register
+///   blocking per thread, bank-conflict-free `16×17` SMEM tiles, zero `k`-loop).
+/// - **General blocks**: partitions matrices into `k`-dimension buckets (`<= 64`, `<= 256`, `> 256`)
+///   and expands every output block into a flat table of `32×32` output tiles `[batch, tm, tn]`,
+///   dispatched to a register-blocked `32×32×16` kernel (`8×8` threads computing `4×4` outputs per
+///   thread, bank-conflict-free `16×33` SMEM tiles, uniform `max_k_tiles` loop bound for strict
+///   WGSL barrier uniformity).
+///
+/// When `beta == 0`, existing entries of `C_b` are not read (safe for uninitialized `c` or buffers
+/// containing `NaN`/`Inf`).
+///
+/// # References
+/// - Dongarra, J., et al. (2017). *The Design and Performance of Batched BLAS on Modern
+///   High-Performance Computing Systems*. Procedia Computer Science, 108, 495–504.
+/// - Abdelfattah, A., Haidar, A., Tomov, S., & Dongarra, J. (2016). *Performance, Design, and
+///   Autotuning of Batched GEMM for GPUs*. ISC High Performance 2016, LNCS 9697, 21–38.
+/// - Haidar, A., Dong, T., Luszczek, P., Tomov, S., & Dongarra, J. (2015). *Batched Matrix
+///   Computations on Hardware Accelerators Based on GPUs*. Int. J. High Perform. Comput. Appl.,
+///   29(2), 193–208.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §1.1. Johns Hopkins
+///   University Press.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client executing the variable-batched GEMM kernels.
+/// - `trans_a`: [`Transpose::NoTrans`] to use `A_b`, or [`Transpose::Trans`] to use `A_bᵀ`.
+/// - `trans_b`: [`Transpose::NoTrans`] to use `B_b`, or [`Transpose::Trans`] to use `B_bᵀ`.
+/// - `alpha`: Scalar multiplier `α`.
+/// - `a`: Left variable-size operand batch with `op(A_b)` of shape `(m_b, k_b)`.
+/// - `b`: Right variable-size operand batch with `op(B_b)` of shape `(k_b, n_b)`.
+/// - `beta`: Scalar multiplier `β` applied to `C_b`.
+/// - `c`: Mutable variable-size output batch of shape `(m_b, n_b)`. **Updated in-place** with
+///   `α op(A_b) op(B_b) + β C_b`.
+///
+/// # Returns
+/// `Ok(())` once all tile buckets have been queued (no-op when `batch_count == 0`).
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`]: if `batch_count` differs across `a`, `b`, and `c`.
+/// - [`LibreSparseError::InvalidMatrix`]: if any batch `b` has incompatible `op(A_b)`, `op(B_b)`,
+///   and `C_b` dimensions (`am != cm`, `bn != cn`, or `ak != bk`).
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
@@ -3104,8 +3355,57 @@ fn get_or_build_trsm_plan<R: Runtime, F: Float + CubeElement>(
     plan
 }
 
-/// Variable-dimension batched triangular solve (`trsm_vbatched`) supporting all 16
-/// `Side x Uplo x Transpose x Diag` modes.
+/// Variable-dimension batched triangular matrix equation solver (`TRSM`) supporting all 16
+/// `Side × Uplo × Transpose × Diag` combinations for heterogeneous matrix dimensions
+/// `(m_b, n_b)`, overwriting `b` in-place with `X`:
+/// - [`Side::Left`]: solves `op(A_b) X_b = α B_b` where `A_b` is `m_b × m_b` and `B_b` is
+///   `m_b × n_b`.
+/// - [`Side::Right`]: solves `X_b op(A_b) = α B_b` where `A_b` is `n_b × n_b` and `B_b` is
+///   `m_b × n_b`.
+///
+/// # Algorithm & Cached GPU Scheduling
+/// Builds and caches a layout-keyed TRSM plan on `b` (zero H2D plan uploads on subsequent solves
+/// with the same batch shapes) partitioning tiles across three WGSL-uniform execution tiers:
+/// - **Panel-blocked Left TRSM (`panel_buckets`)**: multi-panel SMEM triangular solves with
+///   register-blocked trailing updates for medium-to-large Left systems.
+/// - **Multi-slot SMEM TRSM (`smem_tiles_dev`)**: packs multiple small triangular tiles per CTA
+///   in bank-conflict-free shared memory for both Left (`16×slots`) and Right modes.
+/// - **General 2D-CTA TRSM (`gen_buckets`)**: `16×16` cooperative CTA fallback bucketed by
+///   `max_dim` so all `sync_cube()` barriers remain strictly WGSL-uniform across CUDA, Vulkan
+///   SPIR-V, and WebGPU.
+///
+/// Compile-time specialization handles `alpha == 0`, `alpha == 1`, and general `alpha`, as well
+/// as all `(uplo, trans, diag)` combinations.
+///
+/// # References
+/// - Dongarra, J., et al. (2017). *The Design and Performance of Batched BLAS on Modern
+///   High-Performance Computing Systems*. Procedia Computer Science, 108, 495–504.
+/// - Haidar, A., Dong, T., Luszczek, P., Tomov, S., & Dongarra, J. (2015). *Batched Matrix
+///   Computations on Hardware Accelerators Based on GPUs*. Int. J. High Perform. Comput. Appl.,
+///   29(2), 193–208.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §3.1. Johns Hopkins
+///   University Press.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client executing the variable-batched TRSM kernels.
+/// - `side`: [`Side::Left`] for `op(A_b) X_b = α B_b`, or [`Side::Right`] for `X_b op(A_b) = α B_b`.
+/// - `uplo`: [`Uplo::Lower`] if `A_b` is lower triangular, or [`Uplo::Upper`] if upper triangular.
+/// - `trans`: [`Transpose::NoTrans`] to use `A_b`, or [`Transpose::Trans`] to use `A_bᵀ`.
+/// - `diag`: [`Diag::Unit`] to assume unit diagonal (`1.0`, diagonal entries not read), or
+///   [`Diag::NonUnit`] to divide by stored diagonal entries `A_b[i, i]`.
+/// - `alpha`: Scalar multiplier `α` applied to `B_b`.
+/// - `a`: Variable-size batch of square triangular matrices (`m_b × m_b` for Left, `n_b × n_b` for
+///   Right).
+/// - `b`: Mutable variable-size right-hand-side batch of shape `(m_b, n_b)`. **Overwritten
+///   in-place** with the solution batch `X`.
+///
+/// # Returns
+/// `Ok(())` once all TRSM bucket kernels have been queued (no-op when `batch_count == 0`).
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`]: if `a.batch_count() != b.batch_count()`.
+/// - [`LibreSparseError::InvalidMatrix`]: if any matrix `A_b` is not square or its order does not
+///   match `b.nrows(b)` ([`Side::Left`]) or `b.ncols(b)` ([`Side::Right`]).
 #[allow(clippy::too_many_arguments)]
 pub fn trsm_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
@@ -4866,8 +5166,50 @@ fn get_or_build_potrf_schedule<R: Runtime, F: Float + CubeElement>(
     sched
 }
 
-/// Variable-dimension batched Cholesky factorization returning device-resident per-matrix status
-/// without blocking the host.
+/// Variable-dimension batched Cholesky factorization (`A_b = L_b L_bᵀ` for [`Uplo::Lower`] or
+/// `A_b = U_bᵀ U_b` for [`Uplo::Upper`]) returning device-resident per-matrix status codes without
+/// blocking the host.
+///
+/// # Algorithm & Multi-Tier GPU Scheduling
+/// Lazily constructs and caches an immutable execution schedule on `a`'s shared layout so repeated
+/// factorizations of identically shaped batches (e.g., multifrontal supernode frontal matrices or
+/// VBSR/Block-Jacobi preconditioner updates) incur zero host-to-device metadata uploads. Blocks
+/// are grouped into hardware-aware tiers with WGSL-uniform barriers:
+/// - **Tiny blocks (`Smem16`, `n_b <= 16`)**: multi-matrix-per-CTA (`16×2` threads, 2 matrices per
+///   warp) `NB = 4` blocked SMEM Cholesky with bank-conflict-free stride `17` and at most 8
+///   barriers total.
+/// - **Small blocks (`Smem32`, `Smem48`, `Smem64`)**: 2D cooperative SMEM Cholesky using
+///   Rectangular Full Packed (RFP) symmetric triangle indexing (halving SMEM footprint with zero
+///   bank conflicts) and Newton–Raphson-refined reciprocal square roots.
+/// - **Medium blocks (`L2Panel64`, `L2Panel96`, `L2Panel128`)**: L2-cache-resident blocked panel
+///   Cholesky kernels caching active panels in SMEM while applying trailing updates through L2.
+/// - **Large blocks (`General`)**: cooperative 2D CTA (`32×8`) global-memory Cholesky for
+///   arbitrarily large heterogeneous SPD blocks.
+///
+/// # References
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §4.2.5. Johns Hopkins
+///   University Press.
+/// - Dongarra, J., et al. (2017). *The Design and Performance of Batched BLAS on Modern
+///   High-Performance Computing Systems*. Procedia Computer Science, 108, 495–504.
+/// - Haidar, A., Dong, T., Luszczek, P., Tomov, S., & Dongarra, J. (2015). *Batched Matrix
+///   Computations on Hardware Accelerators Based on GPUs*. Int. J. High Perform. Comput. Appl.,
+///   29(2), 193–208.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client executing the factorization kernels.
+/// - `uplo`: [`Uplo::Lower`] to factor `A_b = L_b L_bᵀ` in the lower triangle, or [`Uplo::Upper`]
+///   to factor `A_b = U_bᵀ U_b` in the upper triangle. The opposite triangle is left untouched.
+/// - `a`: Mutable variable-size batch of square `n_b × n_b` SPD matrices. **Overwritten in-place**
+///   on the selected triangle with the Cholesky factor.
+///
+/// # Returns
+/// A [`VariableBatchedStatus`] containing one LAPACK-style `i32` status code per matrix (`0` =
+/// SPD success, `k > 0` = 1-based non-positive-definite pivot index) with zero host readback. Call
+/// [`VariableBatchedStatus::check_spd`] or [`VariableBatchedStatus::read_info`] to inspect on host.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidMatrix`]: if any matrix in `a` is not square
+///   (`a.nrows(b) != a.ncols(b)`).
 pub fn potrf_vbatched_device_status<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     uplo: Uplo,
@@ -5009,7 +5351,39 @@ pub fn potrf_vbatched_device_status<R: Runtime, F: Float + CubeElement + num_tra
     Ok(VariableBatchedStatus { info_dev })
 }
 
-/// Variable-dimension batched Cholesky factorization (`potrf_vbatched`).
+/// Variable-dimension batched Cholesky factorization (`A_b = L_b L_bᵀ` for [`Uplo::Lower`] or
+/// `A_b = U_bᵀ U_b` for [`Uplo::Upper`]) with host-side positive-definiteness verification.
+///
+/// Convenience wrapper around [`potrf_vbatched_device_status`] that runs the multi-tier
+/// variable-batched Cholesky factorization on GPU and immediately calls
+/// [`VariableBatchedStatus::check_spd`] to check all batch blocks on host. Use
+/// [`potrf_vbatched_device_status`] directly when you want zero host synchronization.
+///
+/// # References
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §4.2.5. Johns Hopkins
+///   University Press.
+/// - Dongarra, J., et al. (2017). *The Design and Performance of Batched BLAS on Modern
+///   High-Performance Computing Systems*. Procedia Computer Science, 108, 495–504.
+/// - Haidar, A., Dong, T., Luszczek, P., Tomov, S., & Dongarra, J. (2015). *Batched Matrix
+///   Computations on Hardware Accelerators Based on GPUs*. Int. J. High Perform. Comput. Appl.,
+///   29(2), 193–208.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client executing the factorization and status readback.
+/// - `uplo`: [`Uplo::Lower`] to factor into lower-triangular `L_b` (`A_b = L_b L_bᵀ`), or
+///   [`Uplo::Upper`] to factor into upper-triangular `U_b` (`A_b = U_bᵀ U_b`). Only the selected
+///   triangle is read and overwritten; the opposite triangle is untouched.
+/// - `a`: Mutable variable-size batch of square `n_b × n_b` SPD matrices. **Overwritten in-place**
+///   on the triangle indicated by `uplo`.
+///
+/// # Returns
+/// `Ok(())` if every matrix in the batch is symmetric positive definite and has been factored.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidMatrix`]: if any batch matrix `a` is not square.
+/// - [`LibreSparseError::DeviceError`]: if reading the device status buffer fails.
+/// - [`LibreSparseError::BatchedNotPositiveDefinite`]: if any batch matrix encounters a
+///   non-positive pivot (reports the first failing `batch` index and 1-based `pivot` index).
 pub fn potrf_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     uplo: Uplo,
@@ -5019,8 +5393,38 @@ pub fn potrf_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     status.check_spd(client)
 }
 
-/// Variable-dimension batched Cholesky solve (`potrs_vbatched`), solving $A_b X_b = B_b$
-/// in-place in `b` using factors from [`potrf_vbatched`].
+/// Variable-dimension batched Cholesky triangular solve (`A_b X_b = B_b`), overwriting `b`
+/// in-place using factors produced by [`potrf_vbatched`] or [`potrf_vbatched_device_status`].
+///
+/// Executes two consecutive [`trsm_vbatched`] triangular solves on GPU:
+/// - [`Uplo::Lower`] (`A_b = L_b L_bᵀ`): solves `L_b Y_b = B_b` followed by `L_bᵀ X_b = Y_b`.
+/// - [`Uplo::Upper`] (`A_b = U_bᵀ U_b`): solves `U_bᵀ Y_b = B_b` followed by `U_b X_b = Y_b`.
+///
+/// # References
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §4.2.5. Johns Hopkins
+///   University Press.
+/// - Dongarra, J., et al. (2017). *The Design and Performance of Batched BLAS on Modern
+///   High-Performance Computing Systems*. Procedia Computer Science, 108, 495–504.
+/// - Haidar, A., Dong, T., Luszczek, P., Tomov, S., & Dongarra, J. (2015). *Batched Matrix
+///   Computations on Hardware Accelerators Based on GPUs*. Int. J. High Perform. Comput. Appl.,
+///   29(2), 193–208.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client executing the triangular solve kernels.
+/// - `uplo`: [`Uplo::Lower`] if `factor` stores lower-triangular `L_b`, or [`Uplo::Upper`] if
+///   `factor` stores upper-triangular `U_b` (must match the `uplo` passed to [`potrf_vbatched`]).
+/// - `factor`: Variable-size batch of square `n_b × n_b` Cholesky factors produced by
+///   [`potrf_vbatched`] or [`potrf_vbatched_device_status`].
+/// - `b`: Mutable variable-size right-hand-side batch with per-matrix dimensions `(n_b, nrhs_b)`.
+///   **Overwritten in-place** with the solution batch `X`.
+///
+/// # Returns
+/// `Ok(())` once both triangular solve passes have been queued.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`]: if `factor.batch_count() != b.batch_count()`.
+/// - [`LibreSparseError::InvalidMatrix`]: if any batch `b` has a non-square factor or
+///   `b.nrows(b) != factor.nrows(b)`.
 pub fn potrs_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     uplo: Uplo,
@@ -6224,8 +6628,49 @@ fn get_or_build_lu_schedule<R: Runtime, F: Float + CubeElement>(
     sched
 }
 
-/// Variable-dimension batched partial-pivoting LU returning `(pivots, device_status)` without
-/// blocking the host.
+/// Variable-dimension batched partial-pivoting LU factorization (`P_b A_b = L_b U_b`) returning
+/// device-resident pivots and per-matrix singularity status codes without blocking the host.
+///
+/// # Algorithm & Multi-Tier GPU Scheduling
+/// Lazily constructs and caches an immutable execution schedule on `a`'s shared layout (reused
+/// across repeated factorizations of identically shaped batches—such as iterative nonlinear or
+/// multifrontal solves—with zero host-to-device metadata transfers). Blocks are partitioned by
+/// dimension into hardware-aware tiers with WGSL-uniform barrier counts:
+/// - **Tiny/small blocks (`Smem16`, `Smem32`, `Smem48`, `Smem64`)**: bank-conflict-free
+///   shared-memory kernels (`16×2` multi-matrix-per-CTA for `<= 16`, and 2D cooperative SMEM
+///   kernels up to `64×64` subject to shared-memory limits).
+/// - **Medium blocks (`L2Panel64`, `L2Panel96`, `L2Panel128`)**: L2-cache-resident 2D and
+///   4-column panel-blocked kernels keeping active panels in SMEM while streaming trailing updates
+///   through L2.
+/// - **Large blocks (`General`)**: cooperative 2D CTA (`32×8`) global-memory right-looking LU
+///   supporting arbitrary heterogeneous dimensions.
+///
+/// # References
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §3.4. Johns Hopkins
+///   University Press.
+/// - Dongarra, J., et al. (2017). *The Design and Performance of Batched BLAS on Modern
+///   High-Performance Computing Systems*. Procedia Computer Science, 108, 495–504.
+/// - Haidar, A., Dong, T., Luszczek, P., Tomov, S., & Dongarra, J. (2015). *Batched Matrix
+///   Computations on Hardware Accelerators Based on GPUs*. Int. J. High Perform. Comput. Appl.,
+///   29(2), 193–208.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client executing the LU factorization kernels.
+/// - `a`: Mutable variable-size matrix batch with heterogeneous dimensions `(m_b, n_b)`.
+///   **Overwritten in-place** with unit lower-triangular `L_b` (below diagonal) and
+///   upper-triangular `U_b` (on and above diagonal).
+///
+/// # Returns
+/// A tuple `(VariableBatchedPivots<R>, VariableBatchedStatus<R>)` containing:
+/// - `VariableBatchedPivots<R>`: packed device-resident 1-based pivot indices (length
+///   `sum_b min(m_b, n_b)`) for use with [`getrs_vbatched`].
+/// - `VariableBatchedStatus<R>`: per-matrix LAPACK `info` codes (`0` = nonsingular, `k > 0` =
+///   1-based column of the first zero pivot).
+///
+/// # Errors
+/// Currently infallible for all valid [`VariableBatchedMatrix`] inputs (singularity is recorded
+/// per-matrix inside the returned [`VariableBatchedStatus`]; call
+/// [`VariableBatchedStatus::check_nonsingular`] to surface errors on host).
 pub fn getrf_vbatched_device_status<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &mut VariableBatchedMatrix<R, F>,
@@ -6442,7 +6887,37 @@ pub fn getrf_vbatched_device_status<R: Runtime, F: Float + CubeElement + num_tra
     ))
 }
 
-/// Variable-dimension batched partial-pivoting LU factorization (`getrf_vbatched`).
+/// Variable-dimension batched partial-pivoting LU factorization (`P_b A_b = L_b U_b`) with
+/// host-side nonsingularity verification.
+///
+/// Convenience wrapper around [`getrf_vbatched_device_status`] that runs the multi-tier
+/// variable-batched LU factorization on GPU and immediately calls
+/// [`VariableBatchedStatus::check_nonsingular`] to verify every block on host. Use
+/// [`getrf_vbatched_device_status`] directly for zero-synchronization pipelines.
+///
+/// # References
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §3.4. Johns Hopkins
+///   University Press.
+/// - Dongarra, J., et al. (2017). *The Design and Performance of Batched BLAS on Modern
+///   High-Performance Computing Systems*. Procedia Computer Science, 108, 495–504.
+/// - Haidar, A., Dong, T., Luszczek, P., Tomov, S., & Dongarra, J. (2015). *Batched Matrix
+///   Computations on Hardware Accelerators Based on GPUs*. Int. J. High Perform. Comput. Appl.,
+///   29(2), 193–208.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client executing the factorization and status readback.
+/// - `a`: Mutable variable-size matrix batch with heterogeneous dimensions `(m_b, n_b)`.
+///   **Overwritten in-place** with unit lower-triangular `L_b` below the diagonal and
+///   upper-triangular `U_b` on and above the diagonal.
+///
+/// # Returns
+/// [`VariableBatchedPivots`] storing the packed 1-based partial-pivoting row swaps for every
+/// matrix in the batch.
+///
+/// # Errors
+/// - [`LibreSparseError::DeviceError`]: if reading the device status buffer fails.
+/// - [`LibreSparseError::SingularMatrix`]: if any matrix in the batch encounters an exact zero
+///   pivot (`pivot` gives the 1-based column index of the first singular pivot).
 pub fn getrf_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &mut VariableBatchedMatrix<R, F>,
@@ -6452,8 +6927,45 @@ pub fn getrf_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(piv)
 }
 
-/// Variable-dimension batched LU solve (`getrs_vbatched`), solving $\operatorname{op}(A_b) X_b = B_b$
-/// in-place in `b` using factors & pivots from [`getrf_vbatched`].
+/// Variable-dimension batched LU triangular solve (`op(A_b) X_b = B_b`), overwriting `b` in-place
+/// using factors and pivots produced by [`getrf_vbatched`] or [`getrf_vbatched_device_status`].
+///
+/// # Algorithm & GPU Pipeline
+/// Flattens every `(batch_b, rhs_col)` across all heterogeneous right-hand-side blocks into a
+/// parallel `laswp` permutation pass combined with two [`trsm_vbatched`] solves:
+/// - [`Transpose::NoTrans`]: applies forward row swaps `P_b B_b`, solves unit lower
+///   `L_b Y_b = P_b B_b`, and solves non-unit upper `U_b X_b = Y_b`.
+/// - [`Transpose::Trans`]: solves non-unit transposed upper `U_bᵀ Y_b = B_b`, solves unit
+///   transposed lower `L_bᵀ Z_b = Y_b`, and applies reverse row swaps `X_b = P_bᵀ Z_b`.
+///
+/// # References
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §3.4. Johns Hopkins
+///   University Press.
+/// - Dongarra, J., et al. (2017). *The Design and Performance of Batched BLAS on Modern
+///   High-Performance Computing Systems*. Procedia Computer Science, 108, 495–504.
+/// - Haidar, A., Dong, T., Luszczek, P., Tomov, S., & Dongarra, J. (2015). *Batched Matrix
+///   Computations on Hardware Accelerators Based on GPUs*. Int. J. High Perform. Comput. Appl.,
+///   29(2), 193–208.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client executing the row-swap and triangular solve kernels.
+/// - `trans`: [`Transpose::NoTrans`] to solve `A_b X_b = B_b`, or [`Transpose::Trans`] to solve
+///   `A_bᵀ X_b = B_b`.
+/// - `factor`: Variable-size batch of square `n_b × n_b` LU factors produced by [`getrf_vbatched`]
+///   or [`getrf_vbatched_device_status`].
+/// - `pivots`: Matching [`VariableBatchedPivots`] returned by the LU factorization.
+/// - `b`: Mutable variable-size right-hand-side batch with per-matrix shape `(n_b, nrhs_b)`.
+///   **Overwritten in-place** with the solution batch `X`.
+///
+/// # Returns
+/// `Ok(())` once all kernels have been queued (no-op when `batch_count == 0` or total RHS columns
+/// is `0`).
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`]: if `factor.batch_count()` or `pivots.batch_count()`
+///   does not equal `b.batch_count()`.
+/// - [`LibreSparseError::InvalidMatrix`]: if any batch `b` has a non-square factor or
+///   `b.nrows(b) != factor.nrows(b)`.
 pub fn getrs_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     trans: Transpose,
@@ -6847,7 +7359,40 @@ fn ormqr_vbatched_kernel<F: Float>(
     }
 }
 
-/// Variable-dimension batched Householder QR factorization (`geqrf_vbatched`).
+/// Variable-dimension batched Householder QR factorization (`A_b = Q_b R_b`) for heterogeneous
+/// rectangular matrices `A_b` of dimensions `(m_b, n_b)`.
+///
+/// # Algorithm & GPU Scheduling
+/// Partitions batch indices into power-of-two size buckets (`k_b = min(m_b, n_b)` in `<= 8`,
+/// `<= 16`, `<= 32`, `<= 64`, and `> 64`) so each bucket launches with a tight, WGSL-uniform
+/// reflector loop bound `max_k` and an appropriately sized CTA (`64`, `128`, or `256` threads per
+/// matrix). Within each CTA, threads collaboratively perform parallel sum-of-squares norm
+/// reductions, scale the reflector tail `v_{b,j}[j+1..m_b]`, and update trailing columns
+/// `j + 1 .. n_b` in parallel.
+///
+/// # References
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §5.2.1. Johns Hopkins
+///   University Press.
+/// - Dongarra, J., et al. (2017). *The Design and Performance of Batched BLAS on Modern
+///   High-Performance Computing Systems*. Procedia Computer Science, 108, 495–504.
+/// - Haidar, A., Dong, T., Luszczek, P., Tomov, S., & Dongarra, J. (2015). *Batched Matrix
+///   Computations on Hardware Accelerators Based on GPUs*. Int. J. High Perform. Comput. Appl.,
+///   29(2), 193–208.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client executing the batched QR kernels.
+/// - `a`: Mutable variable-size matrix batch with per-matrix dimensions `(m_b, n_b)`.
+///   **Overwritten in-place**: on return, the upper-trapezoidal part (`row <= col`) stores `R_b`
+///   and the strictly lower part (`row > col`) stores the scaled Householder reflector tails
+///   `v_{b,j}[j+1..m_b]`.
+///
+/// # Returns
+/// A device-resident [`VariableBatchedTau`] storing the packed Householder scalar factors `τ`
+/// (with `min(m_b, n_b)` entries for batch `b`) for use with [`ormqr_vbatched`].
+///
+/// # Errors
+/// Currently infallible for all valid [`VariableBatchedMatrix`] inputs (returns `Ok` with an empty
+/// [`VariableBatchedTau`] when `batch_count == 0`).
 pub fn geqrf_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &mut VariableBatchedMatrix<R, F>,
@@ -6914,8 +7459,44 @@ pub fn geqrf_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     })
 }
 
-/// Apply orthogonal Householder factors $Q_b$ (`Transpose::NoTrans`) or $Q_b^T$ (`Transpose::Trans`)
-/// from [`geqrf_vbatched`] to `c` in-place (`C_b <- op(Q_b) * C_b`).
+/// Variable-dimension batched orthogonal Householder reflector application: overwrites `c`
+/// in-place with `C_b ← op(Q_b) C_b` for every matrix `b` in `0..batch_count`, where
+/// `op(Q_b) = Q_b` ([`Transpose::NoTrans`]) or `Q_bᵀ` ([`Transpose::Trans`]).
+///
+/// # Algorithm & GPU Scheduling
+/// Flattens every `(batch_b, col)` pair across all matrices in `c` into a 1D work list so every
+/// GPU thread independently applies the `k_b = min(m_b, n_b)` elementary Householder reflectors
+/// `H_{b,j} = I - τ_{b,j} v_{b,j} v_{b,j}ᵀ` stored in `(qr, tau)` to one column of `C_b`—in
+/// forward order (`j = 0..k_b`) for `Q_bᵀ C_b` and reverse order (`j = k_b - 1..=0`) for
+/// `Q_b C_b`—achieving full load balance across heterogeneous column counts.
+///
+/// # References
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §5.1.6. Johns Hopkins
+///   University Press.
+/// - Dongarra, J., et al. (2017). *The Design and Performance of Batched BLAS on Modern
+///   High-Performance Computing Systems*. Procedia Computer Science, 108, 495–504.
+/// - Haidar, A., Dong, T., Luszczek, P., Tomov, S., & Dongarra, J. (2015). *Batched Matrix
+///   Computations on Hardware Accelerators Based on GPUs*. Int. J. High Perform. Comput. Appl.,
+///   29(2), 193–208.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client executing the reflector application kernel.
+/// - `trans`: [`Transpose::NoTrans`] to apply `Q_b` from the left, or [`Transpose::Trans`] to
+///   apply `Q_bᵀ` from the left.
+/// - `qr`: Variable-size factored batch produced in-place by [`geqrf_vbatched`], storing the
+///   sub-diagonal Householder vectors `v_{b,j}`.
+/// - `tau`: Matching [`VariableBatchedTau`] returned by [`geqrf_vbatched`].
+/// - `c`: Mutable variable-size target batch with `c.nrows(b) == qr.nrows(b)` for every `b`.
+///   **Overwritten in-place** with `op(Q_b) C_b`.
+///
+/// # Returns
+/// `Ok(())` once the kernel has been queued (no-op when `batch_count == 0` or total columns is
+/// `0`).
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`]: if `qr.batch_count()` or `tau.batch_count()` does
+///   not match `c.batch_count()`.
+/// - [`LibreSparseError::InvalidMatrix`]: if any batch `b` has `c.nrows(b) != qr.nrows(b)`.
 pub fn ormqr_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     trans: Transpose,
@@ -7019,8 +7600,43 @@ fn extract_top_blocks_vbatched_kernel<F: Float>(
     }
 }
 
-/// Variable-dimension batched linear least-squares solve (`qr_solve_vbatched`), solving
-/// $\min_{X_b} \|A_b X_b - B_b\|_F$ for heterogeneous `m_b >= n_b` blocks.
+/// Variable-dimension batched linear least-squares and square QR solver: computes
+/// `X_b = argmin_X ‖A_b X - B_b‖_F` for every block `b` in `0..batch_count` with heterogeneous
+/// dimensions `(m_b, n_b)` satisfying `m_b >= n_b`.
+///
+/// # Algorithm & GPU Pipeline
+/// Executes a four-stage out-of-place GPU pipeline leaving both `a` and `b` unmodified:
+/// 1. Clones `a` on device and factors `A_b = Q_b R_b` via [`geqrf_vbatched`].
+/// 2. Clones `b` on device and applies `Q_bᵀ` from the left via [`ormqr_vbatched`].
+/// 3. Extracts each top `n_b × n_b` upper-triangular block `R_b` and top `n_b × nrhs_b` slice of
+///    `Q_bᵀ B_b` into packed [`VariableBatchedMatrix`] buffers on device.
+/// 4. Solves `R_b X_b = (Q_bᵀ B_b)[0..n_b, :]` via [`trsm_vbatched`] (`Side::Left`,
+///    `Uplo::Upper`, `Transpose::NoTrans`, `Diag::NonUnit`).
+///
+/// # References
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §5.3.3. Johns Hopkins
+///   University Press.
+/// - Dongarra, J., et al. (2017). *The Design and Performance of Batched BLAS on Modern
+///   High-Performance Computing Systems*. Procedia Computer Science, 108, 495–504.
+/// - Haidar, A., Dong, T., Luszczek, P., Tomov, S., & Dongarra, J. (2015). *Batched Matrix
+///   Computations on Hardware Accelerators Based on GPUs*. Int. J. High Perform. Comput. Appl.,
+///   29(2), 193–208.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client executing the variable-batched QR solve pipeline.
+/// - `a`: Variable-size coefficient batch with per-matrix dimensions `(m_b, n_b)` (`m_b >= n_b`),
+///   left unmodified.
+/// - `b`: Variable-size right-hand-side batch with per-matrix dimensions `(m_b, nrhs_b)`, left
+///   unmodified.
+///
+/// # Returns
+/// A freshly allocated [`VariableBatchedMatrix`] with per-matrix dimensions `(n_b, nrhs_b)`
+/// containing the least-squares (or exact square) solution `X_b` for every batch `b`.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`]: if `b.batch_count() != a.batch_count()`.
+/// - [`LibreSparseError::InvalidMatrix`]: if any batch `b` has `m_b < n_b` or
+///   `b.nrows(b) != a.nrows(b)`.
 pub fn qr_solve_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &VariableBatchedMatrix<R, F>,
@@ -7108,16 +7724,26 @@ pub fn qr_solve_vbatched<R: Runtime, F: Float + CubeElement + num_traits::Float>
 // 6. Strided-Batched Small Symmetric Eigensolver (`syevd_strided_batched`)
 // ============================================================================
 
-/// Output of [`syevd_strided_batched`].
+/// Device-resident output of [`syevd_strided_batched`] representing the batched symmetric
+/// eigendecomposition `A_b = Q_b diag(λ_b) Q_bᵀ` for `b` in `0..batch_count`.
+///
+/// # Common Uses
+/// Keeps per-matrix eigenvalues and orthonormal eigenvectors packed as [`BatchedDenseMatrix`]
+/// allocations on GPU for downstream batched spectral workflows such as principal stress/strain
+/// analysis in continuum mechanics and FEM elasticity, batched covariance PCA / point-cloud normal
+/// estimation, diffusion tensor imaging (DTI), and spectral projection onto the SPD cone.
 pub struct BatchedEigenResult<R: Runtime, F: Float> {
-    /// Ascending eigenvalues per batch matrix, stored as `(batch_count, n, 1)`.
+    /// Ascending eigenvalues (`λ_0 <= λ_1 <= ... <= λ_{n-1}`) per batch matrix, stored as a
+    /// `(batch_count, n, 1)` [`BatchedDenseMatrix`].
     pub eigenvalues: BatchedDenseMatrix<R, F>,
-    /// Optional orthonormal eigenvectors `(batch_count, n, n)` such that
-    /// $A_b = Q_b \operatorname{diag}(\lambda_b) Q_b^T$.
+    /// Optional orthonormal eigenvectors `Q_b` stored as a `(batch_count, n, n)`
+    /// [`BatchedDenseMatrix`] satisfying `A_b = Q_b diag(λ_b) Q_bᵀ` (column `j` corresponds to
+    /// eigenvalue `j`) when [`EigJob::ValuesAndVectors`] is requested, or `None` for
+    /// [`EigJob::ValuesOnly`].
     pub eigenvectors: Option<BatchedDenseMatrix<R, F>>,
 }
 
-/// Exact symmetric $2{\times}2$ Jacobi angle `(c, s)` zeroing `a_pq` in
+/// Exact symmetric `2×2` Jacobi angle `(c, s)` zeroing `a_pq` in
 /// `[[a_pp, a_pq], [a_pq, a_qq]]`.
 #[cube]
 fn sym_jacobi_cs<F: Float>(a_pp: F, a_qq: F, a_pq: F, eps: F) -> (F, F) {
@@ -7553,12 +8179,51 @@ fn syevd_batched_smem_kernel<F: Float + CubeElement>(
     }
 }
 
-/// Strided-batched symmetric eigensolver (`syevd_strided_batched`), computing ascending
-/// eigenvalues and optional orthonormal eigenvectors for every matrix in `a`.
+/// Strided-batched symmetric eigensolver (`A_b = Q_b diag(λ_b) Q_bᵀ`), computing ascending
+/// eigenvalues and optional orthonormal eigenvectors for every symmetric `n × n` matrix in `a`.
 ///
-/// - `n <= 4`: 1-thread-per-matrix warp-packed Jacobi (`32` matrices/CTA, zero barriers).
-/// - `5 <= n <= 32`: 2D-CTA parallel Brent–Luk round-robin SMEM Jacobi (`1` CTA/matrix).
-/// - `n > 32`: falls back to per-matrix [`syevd`] so arbitrary dimensions work seamlessly.
+/// # Algorithm & GPU Dispatch
+/// Reads only the triangle specified by `uplo` (mirroring it internally into symmetric storage)
+/// and dispatches across three size-tuned execution tiers:
+/// - **Tiny matrices (`n <= 4`)**: 1-thread-per-matrix warp-packed cyclic Jacobi eigensolver
+///   (`32` independent matrices per CTA, zero barriers, `7` sweeps in `f32`, `10` in `f64`)—ideal
+///   for `3×3` stress/strain tensors, covariance ellipsoids, and inertia matrices.
+/// - **Small matrices (`5 <= n <= 32`)**: 1-CTA-per-matrix 2D parallel Brent–Luk round-robin
+///   Jacobi eigensolver completely in shared memory (`8` sweeps in `f32`, `11` in `f64`) with
+///   WGSL-uniform barriers and in-CTA ascending eigenvalue sorting.
+/// - **Larger matrices (`n > 32`)**: falls back to per-matrix [`syevd`] (Householder
+///   tridiagonalization + divide-and-conquer / QR) so arbitrary matrix dimensions work seamlessly.
+///
+/// # References
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §8.5. Johns Hopkins
+///   University Press.
+/// - Brent, R. P., & Luk, F. T. (1985). *The Solution of Singular-Value and Symmetric Eigenvalue
+///   Problems on Multiprocessor Arrays*. SIAM J. Sci. Stat. Comput., 6(1), 69–84.
+/// - Dongarra, J., et al. (2017). *The Design and Performance of Batched BLAS on Modern
+///   High-Performance Computing Systems*. Procedia Computer Science, 108, 495–504.
+/// - Haidar, A., Dong, T., Luszczek, P., Tomov, S., & Dongarra, J. (2015). *Batched Matrix
+///   Computations on Hardware Accelerators Based on GPUs*. Int. J. High Perform. Comput. Appl.,
+///   29(2), 193–208.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client executing the batched eigensolver.
+/// - `uplo`: [`Uplo::Lower`] if the symmetric matrices are stored in the lower triangle, or
+///   [`Uplo::Upper`] if stored in the upper triangle. The opposite triangle is ignored.
+/// - `job`: [`EigJob::ValuesOnly`] to compute only eigenvalues, or [`EigJob::ValuesAndVectors`] to
+///   also compute orthonormal eigenvectors `Q_b`.
+/// - `a`: Input square symmetric batch of shape `batch_count × n × n` (unmodified).
+///
+/// # Returns
+/// A [`BatchedEigenResult`] containing:
+/// - `eigenvalues`: ascending eigenvalues (`λ_0 <= λ_1 <= ... <= λ_{n-1}`) of shape
+///   `(batch_count, n, 1)`.
+/// - `eigenvectors`: `Some` `(batch_count, n, n)` orthonormal eigenvector batch when
+///   `job == EigJob::ValuesAndVectors`, or `None`.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidMatrix`]: if `a` is not square (`a.nrows() != a.ncols()`).
+/// - [`LibreSparseError::DeviceError`] / [`LibreSparseError::NonConvergence`]: propagated from
+///   host readback or per-matrix [`syevd`] in the `n > 32` fallback path.
 pub fn syevd_strided_batched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     uplo: Uplo,
@@ -7710,14 +8375,26 @@ pub fn syevd_strided_batched<R: Runtime, F: Float + CubeElement + num_traits::Fl
 // 7. Strided-Batched Small SVD (`gesvd_strided_batched`)
 // ============================================================================
 
-/// Output of [`gesvd_strided_batched`].
+/// Device-resident output of [`gesvd_strided_batched`] representing the batched singular value
+/// decomposition `A_b = U_b diag(σ_b) V_bᵀ` for `b` in `0..batch_count`.
+///
+/// # Common Uses
+/// Keeps all singular values and economy singular vector matrices packed as
+/// [`BatchedDenseMatrix`] buffers on the GPU so downstream batched operations—such as `3×3` FEM
+/// hyperelasticity / polar decomposition (`R = U Vᵀ`), batched Procrustes / ICP point-cloud
+/// alignment, robotics kinematics, computer-vision essential/homography matrix decomposition, and
+/// batched PCA—can consume `u`, `s`, and `vt` directly without host round-trips.
 pub struct BatchedSvdResult<R: Runtime, F: Float> {
-    /// Optional left singular vectors `U` (`batch_count`, `m x k` for `Thin` or `m x m` for `All`).
+    /// Optional left singular vectors `U_b` with orthonormal columns, stored as a
+    /// `(batch_count, m, k)` [`BatchedDenseMatrix`] (`k = min(m, n)`) when [`SvdJob::Thin`] is
+    /// requested, or `None` for [`SvdJob::ValuesOnly`].
     pub u: Option<BatchedDenseMatrix<R, F>>,
-    /// Descending singular values per batch matrix (`batch_count`, `k x 1`, `k = min(m, n)`).
+    /// Descending non-negative singular values (`σ_0 >= σ_1 >= ... >= σ_{k-1} >= 0`) for each
+    /// batch matrix, stored as a `(batch_count, k, 1)` [`BatchedDenseMatrix`] (`k = min(m, n)`).
     pub s: BatchedDenseMatrix<R, F>,
-    /// Optional transposed right singular vectors `V^T` (`batch_count`, `k x n` for `Thin` or
-    /// `n x n` for `All`).
+    /// Optional transposed right singular vectors `V_bᵀ` with orthonormal rows, stored as a
+    /// `(batch_count, k, n)` [`BatchedDenseMatrix`] (`k = min(m, n)`) when [`SvdJob::Thin`] is
+    /// requested, or `None` for [`SvdJob::ValuesOnly`].
     pub vt: Option<BatchedDenseMatrix<R, F>>,
 }
 
@@ -8463,14 +9140,53 @@ fn gesvd_batched_smem_kernel<F: Float + CubeElement>(
     }
 }
 
-/// Strided-batched singular value decomposition (`gesvd_strided_batched`), computing descending
-/// singular values and optional left (`U`) / right (`V^T`) singular vectors for every `m x n`
-/// matrix in `a`.
+/// Strided-batched singular value decomposition (`A_b = U_b diag(σ_b) V_bᵀ`), computing
+/// descending non-negative singular values and optional economy (thin) left (`U_b`) and
+/// transposed right (`V_bᵀ`) singular vectors for every `m × n` matrix in `a`.
 ///
-/// - `m <= 4 && n <= 4` (`3x3`, `4x4` polar decomposition / robotics / vision): 1-thread-per-matrix
-///   one-sided Hestenes Jacobi (`32` matrices/CTA, zero barriers).
-/// - `m <= 32 && n <= 32`: 2D-CTA parallel Brent–Luk round-robin SMEM one-sided Jacobi (`1` CTA/matrix).
-/// - Larger matrices: falls back to per-matrix [`gesvd`].
+/// # Algorithm & GPU Dispatch
+/// When `m < n`, internally transposes the computation onto `A_bᵀ` and swaps the resulting
+/// singular vector factors so both tall (`m >= n`) and wide (`m < n`) batches are supported
+/// uniformly. Three size-tuned execution tiers are dispatched automatically:
+/// - **Tiny matrices (`m <= 4 && n <= 4`)**: 1-thread-per-matrix one-sided Hestenes Jacobi SVD
+///   packing 32 independent matrices per CTA with zero barriers (`8` sweeps in `f32`, `12` in
+///   `f64`)—ideal for `3×3` FEM deformation gradients / polar decomposition, `3×3` essential/
+///   homography estimation, and `4×4` rigid transforms.
+/// - **Small matrices (`m <= 32 && n <= 32`)**: 1-CTA-per-matrix 2D parallel Brent–Luk
+///   round-robin one-sided Jacobi SVD entirely in shared memory (`10` sweeps in `f32`, `14` in
+///   `f64`) with WGSL-uniform barriers.
+/// - **Larger matrices (`max(m, n) > 32`)**: falls back to per-matrix [`gesvd`] so arbitrary
+///   matrix dimensions are supported seamlessly.
+///
+/// # References
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §8.6. Johns Hopkins
+///   University Press.
+/// - Brent, R. P., & Luk, F. T. (1985). *The Solution of Singular-Value and Symmetric Eigenvalue
+///   Problems on Multiprocessor Arrays*. SIAM J. Sci. Stat. Comput., 6(1), 69–84.
+/// - Dongarra, J., et al. (2017). *The Design and Performance of Batched BLAS on Modern
+///   High-Performance Computing Systems*. Procedia Computer Science, 108, 495–504.
+/// - Haidar, A., Dong, T., Luszczek, P., Tomov, S., & Dongarra, J. (2015). *Batched Matrix
+///   Computations on Hardware Accelerators Based on GPUs*. Int. J. High Perform. Comput. Appl.,
+///   29(2), 193–208.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client executing the batched SVD kernels.
+/// - `job`: [`SvdJob::ValuesOnly`] to compute only singular values `s`, or [`SvdJob::Thin`] to
+///   also compute economy left (`m × k`) and transposed right (`k × n`) singular vectors, where
+///   `k = min(m, n)`.
+/// - `a`: Input strided batch of shape `batch_count × m × n` (unmodified).
+///
+/// # Returns
+/// A [`BatchedSvdResult`] containing:
+/// - `s`: descending singular values (`σ_0 >= σ_1 >= ... >= σ_{k-1} >= 0`) of shape
+///   `(batch_count, k, 1)`.
+/// - `u`: `Some` `(batch_count, m, k)` left singular vectors when `job == SvdJob::Thin`, or `None`.
+/// - `vt`: `Some` `(batch_count, k, n)` transposed right singular vectors when `job == SvdJob::Thin`,
+///   or `None`.
+///
+/// # Errors
+/// - [`LibreSparseError::DeviceError`] / [`LibreSparseError::NonConvergence`]: propagated from
+///   host readback or per-matrix [`gesvd`] in the `max(m, n) > 32` fallback path.
 pub fn gesvd_strided_batched<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     job: SvdJob,

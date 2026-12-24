@@ -61,4 +61,4 @@ features:
   <img src="/figures/headline_speedup_vs_cuda.svg" alt="libresparse speedup vs native NVIDIA CUDA libraries across CUDA, Vulkan SPIR-V, and WebGPU WGSL" />
 </div>
 
-Explore interactive precision/backend charts in the [Benchmark Explorer](/benchmarks/), browse modules by domain starting with [Dense & Batched](/modules/dense), or jump directly to the <a href="/libresparse/api/libresparse/index.html" target="_self">Rustdoc API Reference</a>.
+Explore interactive precision/backend charts in the [Benchmark Explorer](/benchmarks/), browse modules by domain starting with [Dense & Batched](/modules/dense), or jump directly to the <a href="/libresparse/api/libresparse/index.html" target="_self">Rustdoc API Reference</a>, [C / C++ API Reference](/api-c/), or [Python API Reference](/api-python/).

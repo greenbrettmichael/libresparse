@@ -1,23 +1,47 @@
 //! GPU ADMM / Primal-Dual Quadratic Programming Solver (OSQP-style).
 //!
-//! Solves convex quadratic programs of the form:
-//! $$\min_{x \in \mathbb{R}^n} \frac{1}{2} x^T P x + q^T x \quad \text{subject to} \quad l \le A x \le u$$
-//! where $P \in \mathbb{R}^{n \times n}$ is symmetric positive semidefinite (CSR), $q \in \mathbb{R}^n$,
-//! $A \in \mathbb{R}^{m \times n}$ (CSR), and $l, u \in (\mathbb{R} \cup \{\pm\infty\})^m$.
+//! Solves sparse convex quadratic programs (QPs) of the form:
+//!
+//! ```text
+//! min   ½ xᵀ P x + qᵀ x
+//! s.t.  l ≤ A x ≤ u
+//! ```
+//!
+//! where `P ∈ ℝ^(n × n)` is symmetric positive semidefinite (CSR), `q ∈ ℝⁿ`,
+//! `A ∈ ℝ^(m × n)` (CSR), and `l, u ∈ (ℝ ∪ {±∞})ᵐ`.
 //!
 //! ## Architecture & GPU Features
-//! - **Modified Ruiz KKT equilibration** ($D, E, c$) improving convergence on ill-scaled QPs.
-//! - **Single SQD KKT [`SparseLdlt`] factorization** of
-//!   $\begin{bmatrix}\bar{P} + \sigma I & \bar{A}^T \\ \bar{A} & -R^{-1}\end{bmatrix}$
-//!   with zero-reanalysis [`SparseLdlt::factorize_shifted_diag`] on adaptive $\rho$ updates.
-//! - **Fused zero-SpMV over-relaxed ADMM GPU iterations** ($\tilde{z} = z + R^{-1}(\nu - y)$) with
-//!   **zero per-iteration host synchronization** (residuals checked every `check_interval` iterations).
+//! - **Modified Ruiz KKT equilibration** (`D`, `E`, `c`) reducing condition numbers and
+//!   accelerating ADMM convergence on poorly scaled QPs.
+//! - **Single symmetric quasi-definite (SQD) KKT [`SparseLdlt`] factorization** of
+//!   `[[P̄ + σ I, Āᵀ], [Ā, -R⁻¹]]` with zero-reanalysis
+//!   [`SparseLdlt::factorize_shifted_diag`] on adaptive `ρ` updates.
+//! - **Fused zero-SpMV over-relaxed ADMM GPU iterations** (`z̃ = z + R⁻¹(ν - y)`) with
+//!   **zero per-iteration host synchronization** (residuals checked every `check_interval`
+//!   iterations).
 //! - **Primal & dual Farkas infeasibility certificates** ([`QpStatus::PrimalInfeasible`],
 //!   [`QpStatus::DualInfeasible`]).
-//! - **Warm-starting** ([`AdmmQpSolver::warm_start`]) and **zero-refactorization parametric updates**
-//!   ([`AdmmQpSolver::update_q`], [`AdmmQpSolver::update_bounds`]) for MPC and sequential QP loops.
-//! - **Optional active-set KKT solution polishing** (`polish: true`) using [`SparseLdlt`] +
-//!   [`SparseLdlt::solve_refined`] for high-accuracy ($< 10^{-9}$) solutions.
+//! - **Warm-starting** ([`AdmmQpSolver::warm_start`]) and **zero-refactorization parametric
+//!   updates** ([`AdmmQpSolver::update_q`], [`AdmmQpSolver::update_bounds`]) for rolling-
+//!   horizon MPC and sequential QP (SQP) loops.
+//! - **Optional active-set KKT solution polishing** (`polish: true`) using [`SparseLdlt`]
+//!   and [`SparseLdlt::solve_refined`] for high-accuracy (`< 10⁻⁹`) solutions.
+//!
+//! ## Typical Applications
+//! Model Predictive Control (MPC), robotics trajectory optimization and rigid-body contact /
+//! friction-cone QPs, Markowitz portfolio optimization, support vector machines / LASSO /
+//! elastic-net estimation, optimal power flow, and inner QP subproblems in Sequential
+//! Quadratic Programming (SQP).
+//!
+//! ## References
+//! - B. Stellato, G. Banjac, P. Goulart, A. Bemporad & S. Boyd (2020), *OSQP: An Operator
+//!   Splitting Solver for Quadratic Programs*, Mathematical Programming Computation 12(4),
+//!   637–672.
+//! - S. Boyd, N. Parikh, E. Chu, B. Peleato & J. Eckstein (2011), *Distributed Optimization
+//!   and Statistical Learning via the Alternating Direction Method of Multipliers*,
+//!   Foundations and Trends in Machine Learning 3(1), 1–122.
+//! - D. Ruiz (2001), *A Scaling Algorithm to Equilibrate Both Rows and Columns Norms in
+//!   Matrices*, Technical Report RAL-TR-2001-034, Rutherford Appleton Laboratory.
 
 use cubecl::prelude::*;
 
@@ -30,7 +54,11 @@ use crate::sparse_ldlt::{LdltConfig, SparseLdlt};
 use crate::spmm::{csr_spmv_op, csr_transpose};
 use crate::types::{CsrMatrix, DeviceVec, launch_config_1d};
 
-/// Threshold above which a constraint bound is treated as infinite ($\pm\infty$).
+/// Magnitude threshold above which a constraint bound is treated as infinite (`±∞`).
+///
+/// Any lower bound `l_i <= -QP_INFTY` (or `-∞`) is treated as unbounded below, and any
+/// upper bound `u_i >= QP_INFTY` (or `+∞`) is treated as unbounded above. Constraints
+/// unbounded on both sides are classified as loose (inactive) constraints.
 pub const QP_INFTY: f64 = 1e20;
 const EQ_TOL: f64 = 1e-6;
 const RHO_EQ_MULT: f64 = 1e3;
@@ -363,58 +391,70 @@ fn launch_sum3_vec<R: Runtime, F: Float + CubeElement>(
 /// Termination status of [`AdmmQpSolver::solve`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QpStatus {
-    /// Converged to primal/dual optimality within `eps_abs` / `eps_rel`.
+    /// Converged to primal and dual optimality within `eps_abs` and `eps_rel`.
     Solved,
-    /// Reached `max_iters` with acceptable accuracy (within `10x` of requested tolerances).
+    /// Reached `max_iters` with acceptable accuracy (within `10×` of requested primal and dual
+    /// tolerances).
     SolvedInaccurate,
-    /// Primal problem is infeasible (Farkas dual ray certificate found).
+    /// Primal problem is infeasible; a Farkas dual ray certificate `δy` satisfying
+    /// `Aᵀ δy ≈ 0` and `uᵀ (δy)_+ + lᵀ (δy)_- < 0` was detected.
     PrimalInfeasible,
-    /// Dual problem is infeasible / primal objective is unbounded below (primal ray found).
+    /// Dual problem is infeasible (primal objective is unbounded below); a Farkas primal ray
+    /// certificate `δx` satisfying `P δx ≈ 0`, `qᵀ δx < 0`, and bound-consistent `A δx` was
+    /// detected.
     DualInfeasible,
-    /// Reached `max_iters` without satisfying convergence or infeasibility criteria.
+    /// Reached `max_iters` without satisfying optimality or infeasibility criteria.
     MaxItersReached,
 }
 
 /// Configuration for [`AdmmQpSolver`].
+///
+/// Controls convergence tolerances, ADMM over-relaxation and step-size adaptation, Ruiz KKT
+/// equilibration, optional active-set KKT polishing, and sparse LDLᵀ fill-reducing ordering.
 #[derive(Debug, Clone)]
 pub struct AdmmQpConfig {
-    /// Maximum ADMM iterations (default: `4000`).
+    /// Maximum number of ADMM iterations per [`AdmmQpSolver::solve`] call (default: `4000`).
     pub max_iters: usize,
-    /// Absolute primal/dual residual tolerance $\varepsilon_{\text{abs}}$ (default: `1e-4`).
+    /// Absolute primal and dual residual tolerance `ε_abs` (default: `1e-4`).
     pub eps_abs: f64,
-    /// Relative primal/dual residual tolerance $\varepsilon_{\text{rel}}$ (default: `1e-4`).
+    /// Relative primal and dual residual tolerance `ε_rel` (default: `1e-4`).
     pub eps_rel: f64,
-    /// Primal infeasibility certificate tolerance (default: `1e-5`).
+    /// Farkas primal infeasibility certificate tolerance `ε_prim_inf` (default: `1e-5`).
     pub eps_prim_inf: f64,
-    /// Dual infeasibility certificate tolerance (default: `1e-5`).
+    /// Farkas dual infeasibility certificate tolerance `ε_dual_inf` (default: `1e-5`).
     pub eps_dual_inf: f64,
-    /// Over-relaxation parameter $\alpha \in (0, 2)$ (OSQP default: `1.6`).
+    /// ADMM over-relaxation parameter `α ∈ (0, 2)` (OSQP default: `1.6`).
     pub alpha: f64,
-    /// Initial ADMM step size $\rho > 0$ (default: `0.1`).
+    /// Initial ADMM penalty step size `ρ > 0` for inequality constraints (default: `0.1`).
+    /// Equality constraints use `10³ · ρ`, clamped to `[rho_min, rho_max]`.
     pub rho: f64,
-    /// Minimum allowed $\rho$ during adaptive updates (default: `1e-6`).
+    /// Lower bound on `ρ` during adaptive updates (default: `1e-6`).
     pub rho_min: f64,
-    /// Maximum allowed $\rho$ during adaptive updates (default: `1e6`).
+    /// Upper bound on `ρ` during adaptive updates (default: `1e6`).
     pub rho_max: f64,
-    /// Primal KKT regularization $\sigma > 0$ (default: `1e-6`).
+    /// Primal KKT regularization `σ > 0` added to `P̄ + σ I` (default: `1e-6`).
     pub sigma: f64,
-    /// Enable adaptive $\rho$ updates with zero-reanalysis `SparseLdlt::factorize_shifted_diag`
-    /// (default: `true`).
+    /// Enable adaptive `ρ` updates using zero-reanalysis
+    /// [`SparseLdlt::factorize_shifted_diag`] (default: `true`).
     pub adaptive_rho: bool,
-    /// Hysteresis ratio for triggering a $\rho$ refactorization (default: `5.0`).
+    /// Hysteresis ratio threshold for triggering a `ρ` update and KKT refactorization
+    /// (default: `5.0`).
     pub adaptive_rho_tolerance: f64,
-    /// Iterations between convergence/infeasibility/rho checks (zero sync in between; default: `25`).
+    /// Number of ADMM iterations between host-synchronized convergence, infeasibility, and
+    /// adaptive-`ρ` checks (zero host sync between checks; default: `25`).
     pub check_interval: usize,
     /// Number of modified Ruiz KKT equilibration sweeps (`0` disables scaling; default: `10`).
     pub scaling_iters: usize,
-    /// Enable active-set KKT solution polishing via [`SparseLdlt`] + iterative refinement
-    /// (default: `false`).
+    /// Enable active-set KKT solution polishing via [`SparseLdlt`] and iterative refinement
+    /// after ADMM terminates (default: `false`).
     pub polish: bool,
-    /// Diagonal regularization $\delta$ used during active-set polishing (default: `1e-6`).
+    /// Diagonal regularization `δ` used in the regularized active-set polishing KKT matrix
+    /// (default: `1e-6`).
     pub polish_delta: f64,
-    /// Iterative refinement steps during active-set polishing (default: `3`).
+    /// Number of iterative refinement steps during active-set polishing (default: `3`).
     pub polish_refine_iter: usize,
-    /// Fill-reducing ordering for the SQD KKT [`SparseLdlt`] factorization (default: `Ordering::Amd`).
+    /// Fill-reducing ordering for the SQD KKT [`SparseLdlt`] factorization
+    /// (default: [`Ordering::Amd`]).
     pub ordering: Ordering,
 }
 
@@ -477,32 +517,36 @@ impl AdmmQpConfig {
 /// Convergence diagnostics returned by [`AdmmQpSolver::solve`].
 #[derive(Debug, Clone, Copy)]
 pub struct AdmmQpReport {
-    /// Termination status.
+    /// Termination status ([`QpStatus`]).
     pub status: QpStatus,
-    /// Number of ADMM iterations executed.
+    /// Number of ADMM iterations executed during this `solve` call.
     pub iterations: usize,
-    /// Number of numeric KKT refactorizations performed (including initial factorization if counted,
-    /// or adaptive-$\rho$ updates during this `solve` call).
+    /// Number of adaptive-`ρ` numeric KKT refactorizations performed during this `solve` call.
     pub rho_updates: usize,
-    /// Final unscaled objective value $\frac{1}{2} x^T P x + q^T x$.
+    /// Final unscaled quadratic objective value `½ xᵀ P x + qᵀ x` (`+∞` when
+    /// [`QpStatus::PrimalInfeasible`], `-∞` when [`QpStatus::DualInfeasible`]).
     pub obj_val: f64,
-    /// Final unscaled primal residual $\|A x - z\|_\infty$.
+    /// Final unscaled primal residual infinity-norm `‖A x - z‖_∞`.
     pub prim_res: f64,
-    /// Final unscaled dual residual $\|P x + q + A^T y\|_\infty$.
+    /// Final unscaled dual residual infinity-norm `‖P x + q + Aᵀ y‖_∞`.
     pub dual_res: f64,
-    /// Whether active-set KKT polishing succeeded and improved the solution.
+    /// `true` if active-set KKT polishing ran, satisfied feasibility/sign checks, and improved
+    /// (or matched) the ADMM KKT residuals.
     pub polished: bool,
 }
 
 /// Solution bundle returned by [`AdmmQpSolver::solve`].
+///
+/// Holds the unscaled GPU-resident primal variables, constraint slacks, dual multipliers, and
+/// solver convergence report.
 pub struct AdmmQpSolution<R: Runtime, F: Float> {
-    /// Optimal primal solution $x \in \mathbb{R}^n$ (unscaled, GPU-resident).
+    /// Optimal primal solution `x ∈ ℝⁿ` (unscaled, GPU-resident).
     pub x: DeviceVec<R, F>,
-    /// Optimal slack vector $z = A x \in \mathbb{R}^m$ (unscaled, GPU-resident).
+    /// Optimal slack vector `z ≈ A x ∈ ℝᵐ` satisfying `l ≤ z ≤ u` (unscaled, GPU-resident).
     pub z: DeviceVec<R, F>,
-    /// Optimal dual multiplier $y \in \mathbb{R}^m$ (unscaled, GPU-resident).
+    /// Optimal dual multiplier vector `y ∈ ℝᵐ` (unscaled, GPU-resident).
     pub y: DeviceVec<R, F>,
-    /// Solver status and residual diagnostics.
+    /// Termination status, objective value, and primal/dual residual diagnostics.
     pub report: AdmmQpReport,
 }
 
@@ -864,10 +908,13 @@ fn build_rho_vectors<R: Runtime, F: Float + CubeElement>(
 
 /// GPU OSQP-style ADMM primal-dual quadratic programming solver.
 ///
-/// Setup performs modified Ruiz equilibration, builds the SQD KKT matrix, and runs symbolic +
-/// initial numeric [`SparseLdlt`] factorization once. Subsequent [`Self::solve`] calls reuse the
-/// factorization and support warm-starting ([`Self::warm_start`]) and zero-refactorization
-/// parametric updates ([`Self::update_q`], [`Self::update_bounds`]).
+/// Solves sparse convex quadratic programs `min ½ xᵀ P x + qᵀ x` subject to `l ≤ A x ≤ u`.
+/// [`Self::setup`] performs modified Ruiz KKT equilibration, assembles the symmetric
+/// quasi-definite (SQD) KKT matrix, and runs symbolic plus initial numeric [`SparseLdlt`]
+/// factorization once. Subsequent [`Self::solve`] calls reuse this factorization and support
+/// warm-starting ([`Self::warm_start`]) and zero-refactorization parametric updates
+/// ([`Self::update_q`], [`Self::update_bounds`]) for rolling-horizon MPC, robotics trajectory
+/// optimization, portfolio optimization, and Sequential Quadratic Programming (SQP).
 pub struct AdmmQpSolver<R: Runtime, F: Float + CubeElement> {
     n: usize,
     m: usize,
@@ -883,8 +930,7 @@ pub struct AdmmQpSolver<R: Runtime, F: Float + CubeElement> {
     q_orig: DeviceVec<R, F>,
     l_orig_host: Vec<f64>,
     u_orig_host: Vec<f64>,
-    /// Equilibration scaling vectors $D, D^{-1} \in \mathbb{R}^n$, $E, E^{-1} \in \mathbb{R}^m$,
-    /// and cost scalar $c$.
+    /// Equilibration scaling vectors `D, D⁻¹ ∈ ℝⁿ`, `E, E⁻¹ ∈ ℝᵐ`, and cost scalar `c`.
     d_dev: DeviceVec<R, F>,
     d_inv_dev: DeviceVec<R, F>,
     e_dev: DeviceVec<R, F>,
@@ -898,13 +944,13 @@ pub struct AdmmQpSolver<R: Runtime, F: Float + CubeElement> {
     /// Base KKT matrix `[[P_bar + sigma I, A_bar^T], [A_bar, 0]]` + persistent `SparseLdlt`.
     kkt_base: CsrMatrix<R, F>,
     kkt_solver: SparseLdlt<R, F>,
-    /// Per-constraint classification & current $\rho$ schedule.
+    /// Per-constraint classification & current `ρ` schedule.
     ctypes: Vec<ConstraintType>,
     rho_scalar: f64,
     rho_vec: DeviceVec<R, F>,
     rho_inv_vec: DeviceVec<R, F>,
     diag_shift: DeviceVec<R, F>,
-    /// Persistent scaled ADMM state $(\bar{x}, \bar{z}, \bar{y})$ enabling warm-starting.
+    /// Persistent scaled ADMM state `(x̄, z̄, ȳ)` enabling warm-starting.
     x_bar: DeviceVec<R, F>,
     z_bar: DeviceVec<R, F>,
     y_bar: DeviceVec<R, F>,
@@ -926,13 +972,44 @@ pub struct AdmmQpSolver<R: Runtime, F: Float + CubeElement> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> {
-    /// Set up a GPU ADMM QP solver for $\min \frac{1}{2} x^T P x + q^T x$ s.t. $l \le A x \le u$.
+    /// Set up a GPU ADMM QP solver for `min ½ xᵀ P x + qᵀ x` subject to `l ≤ A x ≤ u`.
     ///
-    /// - `p`: $n \times n$ symmetric PSD CSR matrix (full symmetric or upper/lower triangle).
-    /// - `q`: length-$n$ linear cost vector.
-    /// - `a`: $m \times n$ constraint CSR matrix.
-    /// - `l`, `u`: length-$m$ lower and upper constraint bounds (values $\le -10^{20}$ / $\ge 10^{20}$
-    ///   or $\pm\infty$ are treated as unbounded).
+    /// Canonicalizes `P` to full symmetric CSR (accepting full symmetric or upper/lower
+    /// triangular input), classifies each constraint as loose, equality (`|u_i - l_i| ≤ 1e-6`),
+    /// or inequality, applies `config.scaling_iters` sweeps of modified Ruiz equilibration,
+    /// builds the SQD KKT matrix `[[P̄ + σ I, Āᵀ], [Ā, -R⁻¹]]`, and runs symbolic + initial
+    /// numeric [`SparseLdlt`] factorization.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `p`: Square `n × n` symmetric positive-semidefinite CSR Hessian matrix `P` (full
+    ///   symmetric or upper/lower triangle).
+    /// - `q`: Length-`n` linear cost vector `q`.
+    /// - `a`: Sparse `m × n` CSR linear constraint matrix `A`.
+    /// - `l`: Length-`m` lower constraint bounds (`l_i ≤ -QP_INFTY` or `-∞` treated as
+    ///   unbounded below).
+    /// - `u`: Length-`m` upper constraint bounds (`u_i ≥ QP_INFTY` or `+∞` treated as
+    ///   unbounded above).
+    /// - `config`: Solver configuration ([`AdmmQpConfig`]).
+    ///
+    /// # Returns
+    /// An initialized [`AdmmQpSolver`] ready for repeated [`Self::solve`], [`Self::warm_start`],
+    /// [`Self::update_q`], and [`Self::update_bounds`] calls.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidConfig`] if `config` fails validation (`max_iters == 0`,
+    ///   `alpha ∉ (0, 2)`, `rho <= 0`, `sigma <= 0`, `check_interval == 0`) or if any
+    ///   constraint has inconsistent bounds (`l_i > u_i + 1e-12`).
+    /// - [`LibreSparseError::DimensionMismatch`] if `p` is not square, `a.ncols() != n`,
+    ///   `q.len() != n`, `l.len() != m`, or `u.len() != m`.
+    /// - Propagates any [`SparseLdlt`] analysis/factorization or GPU transfer error.
+    ///
+    /// # References
+    /// - B. Stellato, G. Banjac, P. Goulart, A. Bemporad & S. Boyd (2020), *OSQP: An Operator
+    ///   Splitting Solver for Quadratic Programs*, Mathematical Programming Computation 12(4),
+    ///   637–672.
+    /// - D. Ruiz (2001), *A Scaling Algorithm to Equilibrate Both Rows and Columns Norms in
+    ///   Matrices*, Technical Report RAL-TR-2001-034.
     pub fn setup(
         client: &ComputeClient<R>,
         p: &CsrMatrix<R, F>,
@@ -1132,20 +1209,43 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
         })
     }
 
-    /// Number of primal decision variables $n$.
+    /// Return the number of primal decision variables `n`.
+    ///
+    /// # Returns
+    /// The primal dimension `n`.
     #[inline]
     pub fn num_vars(&self) -> usize {
         self.n
     }
 
-    /// Number of linear constraints $m$.
+    /// Return the number of linear constraints `m`.
+    ///
+    /// # Returns
+    /// The constraint dimension `m`.
     #[inline]
     pub fn num_constraints(&self) -> usize {
         self.m
     }
 
     /// Warm-start the internal ADMM state from unscaled primal `x0` and/or dual `y0` iterates
-    /// (zero refactorization). Passing `None` leaves that component unchanged (or zeroed on reset).
+    /// with zero KKT refactorization.
+    ///
+    /// Transforms `x0` into scaled coordinates `x̄ = D⁻¹ x₀`, `z̄ = E (A x₀)` and `y0` into
+    /// `ȳ = c E⁻¹ y₀` on GPU. Passing `None` leaves the corresponding component unchanged.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `x0`: Optional unscaled primal warm-start vector of length `self.num_vars()`.
+    /// - `y0`: Optional unscaled dual multiplier warm-start vector of length
+    ///   `self.num_constraints()`.
+    ///
+    /// # Returns
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `x0` does not have length `n` or `y0`
+    ///   does not have length `m`.
+    /// - Propagates any GPU SpMV error when computing `A x₀`.
     pub fn warm_start(
         &mut self,
         client: &ComputeClient<R>,
@@ -1198,15 +1298,32 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
         Ok(())
     }
 
-    /// Reset internal primal/dual iterates to zero without re-factorizing.
+    /// Reset internal primal, slack, and dual ADMM iterates (`x̄`, `z̄`, `ȳ`) to zero on GPU
+    /// without re-factorizing the KKT matrix.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
     pub fn reset_state(&mut self, client: &ComputeClient<R>) {
         self.x_bar.fill_zero(client);
         self.z_bar.fill_zero(client);
         self.y_bar.fill_zero(client);
     }
 
-    /// Update the linear cost vector $q$ on GPU with **zero KKT refactorization** (ideal for
-    /// parametric MPC / rolling-horizon QPs).
+    /// Update the linear cost vector `q` on GPU with **zero KKT refactorization**.
+    ///
+    /// Re-scales `q̄ = c D q` using the cached Ruiz equilibration factors, making repeated
+    /// parametric solves in rolling-horizon MPC and SQP loops inexpensive.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `new_q`: New unscaled linear cost vector of length `self.num_vars()`.
+    ///
+    /// # Returns
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `new_q.len() != self.num_vars()`.
+    /// - Propagates any GPU device-copy error.
     pub fn update_q(
         &mut self,
         client: &ComputeClient<R>,
@@ -1230,12 +1347,26 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
         Ok(())
     }
 
-    /// Update the constraint bounds $(l, u)$ on GPU.
+    /// Update the lower and upper constraint bounds `(l, u)` on GPU.
     ///
-    /// Performs **zero KKT refactorization** whenever constraint classifications
-    /// (equality vs inequality vs loose) remain unchanged; if any constraint transitions between
-    /// equality and inequality, automatically updates $\rho_i$ via zero-reanalysis
+    /// Performs **zero KKT refactorization** whenever per-constraint classifications
+    /// (equality vs. inequality vs. loose) remain unchanged. If any constraint changes type,
+    /// automatically updates `ρ_i` and re-factorizes the diagonal shift via zero-reanalysis
     /// [`SparseLdlt::factorize_shifted_diag`].
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `new_l`: New unscaled lower bound vector of length `self.num_constraints()`.
+    /// - `new_u`: New unscaled upper bound vector of length `self.num_constraints()`.
+    ///
+    /// # Returns
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `new_l.len() != m` or `new_u.len() != m`.
+    /// - [`LibreSparseError::InvalidConfig`] if any constraint has inconsistent bounds
+    ///   (`new_l[i] > new_u[i] + 1e-12`).
+    /// - Propagates any [`SparseLdlt`] numeric refactorization or GPU transfer error.
     pub fn update_bounds(
         &mut self,
         client: &ComputeClient<R>,
@@ -1303,7 +1434,48 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
         Ok(())
     }
 
-    /// Solve the QP on GPU, returning primal `x`, slack `z`, dual `y`, and [`AdmmQpReport`].
+    /// Solve the convex quadratic program on GPU using over-relaxed ADMM.
+    ///
+    /// ## Algorithm
+    /// Runs up to `config.max_iters` zero-allocation, zero-SpMV over-relaxed ADMM iterations
+    /// in Ruiz-equilibrated coordinates:
+    /// 1. Assembles the `(n + m)` KKT right-hand side on GPU and solves the SQD KKT system via
+    ///    the cached [`SparseLdlt`] factorization.
+    /// 2. Applies fused GPU over-relaxed updates to `(x̄, z̄, ȳ)` using the zero-SpMV identity
+    ///    `z̃ = z + R⁻¹(ν - y)` and box projection onto `[l̄, ū]`.
+    /// 3. Every `config.check_interval` iterations (and on the final iteration), unscales
+    ///    `(x, z, y)` and evaluates unscaled primal (`‖A x - z‖_∞`) and dual
+    ///    (`‖P x + q + Aᵀ y‖_∞`) residuals, tests Farkas primal/dual infeasibility
+    ///    certificates, and optionally adapts `ρ` with zero-reanalysis
+    ///    [`SparseLdlt::factorize_shifted_diag`].
+    /// 4. If `config.polish` is enabled and ADMM reached [`QpStatus::Solved`] or
+    ///    [`QpStatus::SolvedInaccurate`], attempts active-set KKT polishing via [`SparseLdlt`]
+    ///    plus [`SparseLdlt::solve_refined`], accepting the polished solution only when dual
+    ///    signs are consistent and residuals improve (or match to machine precision).
+    ///
+    /// The internal scaled ADMM state `(x̄, z̄, ȳ)` persists after `solve` returns, so
+    /// subsequent calls after [`Self::update_q`] or [`Self::update_bounds`] automatically
+    /// warm-start unless [`Self::reset_state`] is called.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    ///
+    /// # Returns
+    /// An [`AdmmQpSolution`] containing unscaled GPU vectors `x`, `z`, `y`, and an
+    /// [`AdmmQpReport`] with termination status, iteration count, `ρ` updates, objective
+    /// value, residuals, and polishing flag.
+    ///
+    /// # Errors
+    /// Propagates any [`SparseLdlt`] solve/refactorization, GPU SpMV, dot-product, or
+    /// host-transfer error.
+    ///
+    /// # References
+    /// - B. Stellato, G. Banjac, P. Goulart, A. Bemporad & S. Boyd (2020), *OSQP: An Operator
+    ///   Splitting Solver for Quadratic Programs*, Mathematical Programming Computation 12(4),
+    ///   637–672.
+    /// - G. Banjac, P. Goulart, B. Stellato & S. Boyd (2019), *Infeasibility Detection in the
+    ///   Alternating Direction Method of Multipliers for Convex Optimization*, Journal of
+    ///   Optimization Theory and Applications 183, 490–519.
     pub fn solve(&mut self, client: &ComputeClient<R>) -> Result<AdmmQpSolution<R, F>> {
         if self.n == 0 {
             return Ok(AdmmQpSolution {
@@ -1639,7 +1811,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
         Ok(0.5 * xpx + qx)
     }
 
-    /// Farkas primal infeasibility certificate check on $\delta y = y^k - y^{k-1}$.
+    /// Farkas primal infeasibility certificate check on `δy = y^k - y^(k-1)`.
     fn check_primal_infeasibility(&mut self, client: &ComputeClient<R>) -> Result<bool> {
         if self.m == 0 {
             return Ok(false);
@@ -1693,7 +1865,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
         Ok(support < -self.config.eps_prim_inf * dy_inf)
     }
 
-    /// Farkas dual infeasibility certificate check on $\delta x = x^k - x^{k-1}$.
+    /// Farkas dual infeasibility certificate check on δx = x^(k) − x^(k−1).
     fn check_dual_infeasibility(&mut self, client: &ComputeClient<R>) -> Result<bool> {
         launch_sub_vec(
             client,

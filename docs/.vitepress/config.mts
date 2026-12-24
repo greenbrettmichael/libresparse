@@ -39,8 +39,21 @@ export default defineConfig({
       { text: 'Bindings', link: '/bindings/c-cpp' },
       {
         text: 'API Reference',
-        link: '/api/libresparse/index.html',
-        target: '_self',
+        items: [
+          {
+            text: 'Rust API (Rustdoc)',
+            link: '/api/libresparse/index.html',
+            target: '_self',
+          },
+          {
+            text: 'C / C++ API Reference',
+            link: '/api-c/',
+          },
+          {
+            text: 'Python API Reference',
+            link: '/api-python/',
+          },
+        ],
       },
     ],
 
@@ -84,8 +97,10 @@ export default defineConfig({
         {
           text: 'Language Bindings',
           items: [
-            { text: 'C / C++ ABI', link: '/bindings/c-cpp' },
-            { text: 'Python & DLPack', link: '/bindings/python' },
+            { text: 'C / C++ ABI Guide', link: '/bindings/c-cpp' },
+            { text: 'C / C++ API Reference', link: '/api-c/' },
+            { text: 'Python & DLPack Guide', link: '/bindings/python' },
+            { text: 'Python API Reference', link: '/api-python/' },
           ],
         },
       ],
@@ -93,8 +108,10 @@ export default defineConfig({
         {
           text: 'Language Bindings',
           items: [
-            { text: 'C / C++ ABI (libresparse-capi)', link: '/bindings/c-cpp' },
-            { text: 'Python & Zero-Copy DLPack', link: '/bindings/python' },
+            { text: 'C / C++ ABI Guide', link: '/bindings/c-cpp' },
+            { text: 'C / C++ API Reference', link: '/api-c/' },
+            { text: 'Python & Zero-Copy DLPack Guide', link: '/bindings/python' },
+            { text: 'Python API Reference', link: '/api-python/' },
           ],
         },
         {
@@ -102,6 +119,43 @@ export default defineConfig({
           items: [
             { text: 'Quickstart & Backends', link: '/guide/getting-started' },
             { text: 'Benchmarks', link: '/benchmarks/' },
+          ],
+        },
+      ],
+      '/api-c/': [
+        {
+          text: 'C / C++ API Reference',
+          items: [
+            { text: 'Overview, Status & Types', link: '/api-c/' },
+            { text: 'Core, Dense, Batched & Tensor Cores', link: '/api-c/core-and-dense' },
+            { text: 'Sparse, Direct, Banded & Krylov', link: '/api-c/sparse-and-solvers' },
+            { text: 'Spectral, Complex, Opt & Multi-GPU', link: '/api-c/spectral-complex-opt' },
+          ],
+        },
+        {
+          text: 'Other Language APIs',
+          items: [
+            { text: 'C / C++ Guide & Build', link: '/bindings/c-cpp' },
+            { text: 'Python API Reference', link: '/api-python/' },
+            { text: 'Rust API (Rustdoc)', link: '/api/libresparse/index.html', target: '_self' },
+          ],
+        },
+      ],
+      '/api-python/': [
+        {
+          text: 'Python API Reference',
+          items: [
+            { text: 'Overview, DLPack & Index', link: '/api-python/' },
+            { text: 'Core, Sparse, Precond & Krylov', link: '/api-python/core-and-solvers' },
+            { text: 'Spectral, Tensors, Opt & Multi-GPU', link: '/api-python/advanced-and-distributed' },
+          ],
+        },
+        {
+          text: 'Other Language APIs',
+          items: [
+            { text: 'Python & DLPack Guide', link: '/bindings/python' },
+            { text: 'C / C++ API Reference', link: '/api-c/' },
+            { text: 'Rust API (Rustdoc)', link: '/api/libresparse/index.html', target: '_self' },
           ],
         },
       ],

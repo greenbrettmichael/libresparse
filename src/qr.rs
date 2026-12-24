@@ -1,13 +1,33 @@
-//! Blocked Householder QR factorization (`geqrf`), orthogonal application (`ormqr`, `ormqr_vec`),
-//! and least-squares direct solvers (`qr_solve`, `qr_solve_mat`) using the compact WY block
-//! representation ($Q_{\text{panel}} = I - Y T Y^T$).
+//! Blocked Householder QR factorization ([`geqrf`]), orthogonal matrix application
+//! ([`ormqr`], [`ormqr_vec`]), and full-column-rank least-squares direct solvers
+//! ([`qr_solve`], [`qr_solve_mat`]).
 //!
-//! Conventions match LAPACK (`dgeqrf`/`dormqr`) and cuSOLVER (`cusolverDn*geqrf`/`ormqr`):
-//! - Upper triangle (`row <= col`) of the factored matrix holds $R$.
-//! - Strictly lower triangle (`row > col`, `col < min(m, n)`) holds the essential Householder
-//!   reflector vectors $v_j$ (with implicit unit diagonal $v_j[j] = 1$).
-//! - `tau` (length $k = \min(m, n)$) holds the Householder scalars $\tau_j$ such that
-//!   $H_j = I - \tau_j v_j v_j^T$ and $Q = H_0 H_1 \cdots H_{k-1}$.
+//! # Mathematical Formulation & Storage Conventions
+//!
+//! Given a dense column-major `m × n` matrix `A`, Householder QR computes `A = Q R`, where
+//! `Q` is an `m × m` orthogonal matrix and `R` is an `m × n` upper-trapezoidal matrix.
+//! Storage conventions match LAPACK (`xGEQRF` / `xORMQR`) and cuSOLVER (`cusolverDnXgeqrf`):
+//! - The upper triangle (`row <= col`) of the factored matrix holds `R`.
+//! - The strictly lower triangle (`row > col`, `col < min(m, n)`) holds the essential
+//!   Householder reflector vectors `v_j` with implicit unit diagonal `v_j[j] = 1`.
+//! - The vector `tau` of length `k = min(m, n)` holds the Householder scalars `τ_j` such
+//!   that `H_j = I - τ_j v_j v_jᵀ` and `Q = H_0 H_1 ⋯ H_{k-1}`.
+//!
+//! Trailing matrix updates aggregate panels into the compact WY block representation
+//! `Q_panel = I - Y T Yᵀ` (Schreiber & Van Loan, 1989) to cast updates as BLAS-3 matrix
+//! multiplications, and tall panels use Multi-CTA Tall-Skinny QR with Householder
+//! Reconstruction (Ballard et al., 2014).
+//!
+//! # References
+//!
+//! - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), Section 5.2.
+//!   Johns Hopkins University Press.
+//! - Schreiber, R., & Van Loan, C. (1989). A storage-efficient WY representation for
+//!   products of Householder transformations. *SIAM J. Sci. Stat. Comput.*, 10(1), 53–57.
+//! - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), routines `xGEQRF`,
+//!   `xORMQR`, and `xGELS`. SIAM.
+//! - Ballard, G., Demmel, J., Grigori, L., Jacquelin, M., Nguyen, H. D., & Solomonik, E.
+//!   (2014). Reconstructing Householder vectors from Tall-Skinny QR. *Proc. IEEE IPDPS / SC*.
 
 use cubecl::prelude::*;
 
@@ -2731,15 +2751,49 @@ pub(crate) fn ormqr_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
     }
 }
 
-/// Blocked in-place Householder QR factorization ($A = Q R$) with zero host synchronization.
+/// Computes an in-place blocked Householder QR factorization `A = Q R` with zero host
+/// synchronization.
 ///
-/// Uses a two-level blocked schedule (`NB = 64`, micro-panel `ib = 32`) with Multi-CTA Tall-Skinny
-/// QR + Householder Reconstruction (Ballard et al., SC'14) for tall panels (`m - j0 >= 1024` in
-/// `f64`, `>= 1536` in `f32`), saturating SMs during both panel factorization and wide trailing
-/// compact-WY BLAS-3 updates.
+/// Uses a two-level blocked schedule (outer macro-panel `NB = 64`, micro-panel `ib = 32`)
+/// aggregating reflectors into compact WY blocks `Q_panel = I - Y T Yᵀ` for BLAS-3 trailing
+/// updates, and automatically switches to Multi-CTA Tall-Skinny QR with Householder
+/// Reconstruction (Ballard et al., 2014) for tall panels (`m - j0 >= 1024` in `f64`,
+/// `m - j0 >= 1536` in `f32`) to saturate GPU multiprocessors during panel factorization.
 ///
-/// Overwrites `a` (`m x n`) with $R$ in the upper triangle and the essential Householder vectors
-/// in the strictly lower triangle, and returns the device vector `tau` of length $\min(m, n)$.
+/// On return, `a` (`m × n`) is overwritten in place:
+/// - The upper triangle (`row <= col`) holds the `m × n` upper-trapezoidal factor `R`.
+/// - The strictly lower triangle (`row > col`, `col < min(m, n)`) holds the essential
+///   Householder reflector vectors `v_j` (implicit unit diagonal `v_j[j] = 1`).
+/// - The returned vector `tau` of length `k = min(m, n)` holds the scalars `τ_j` defining
+///   `H_j = I - τ_j v_j v_jᵀ` with `Q = H_0 H_1 ⋯ H_{k-1}`.
+///
+/// The resulting `(a, tau)` pair is directly compatible with [`ormqr`] and [`ormqr_vec`].
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to allocate scratch buffers and launch kernels.
+/// - `a`: Dense `m × n` column-major matrix on device; overwritten in place with `R` and the
+///   essential Householder reflectors.
+///
+/// # Returns
+///
+/// A [`DeviceVec`] `tau` of length `min(m, n)` holding the Householder reflector scalars.
+/// If `min(m, n) == 0`, returns an empty vector without modifying `a`.
+///
+/// # Errors
+///
+/// Returns `Ok(tau)` for any valid `m × n` [`DenseMatrix`] (including rectangular and empty
+/// matrices); this routine currently does not return an error variant.
+///
+/// # References
+///
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), Section 5.2.
+///   Johns Hopkins University Press.
+/// - Schreiber, R., & Van Loan, C. (1989). A storage-efficient WY representation for
+///   products of Householder transformations. *SIAM J. Sci. Stat. Comput.*, 10(1), 53–57.
+/// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), routine `xGEQRF`. SIAM.
+/// - Ballard, G., Demmel, J., Grigori, L., Jacquelin, M., Nguyen, H. D., & Solomonik, E.
+///   (2014). Reconstructing Householder vectors from Tall-Skinny QR. *Proc. IEEE IPDPS / SC*.
 pub fn geqrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &mut DenseMatrix<R, F>,
@@ -3148,9 +3202,43 @@ pub fn geqrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(tau)
 }
 
-/// Apply the orthogonal matrix $Q$ (`Transpose::NoTrans`) or $Q^T$ (`Transpose::Trans`) from the
-/// left to a matrix `c` ($C \leftarrow \operatorname{op}(Q)\, C$), where `qr` (`m x n`) and `tau`
-/// (length $\min(m, n)$) were produced by [`geqrf`].
+/// Applies the orthogonal matrix `Q` or its transpose `Qᵀ` from the left to a dense
+/// matrix `C`: `C ← op(Q) C`.
+///
+/// Reconstructs and applies the product of Householder reflectors `Q = H_0 H_1 ⋯ H_{k-1}`
+/// (or `Qᵀ = H_{k-1} ⋯ H_1 H_0`) stored in compact form by [`geqrf`] or [`crate::geqp3`],
+/// using blocked compact WY transformations (`I - Y T Yᵀ`) and BLAS-3 updates without
+/// explicitly forming `Q`.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to allocate scratch buffers and launch kernels.
+/// - `trans`: Operation to apply: [`Transpose::NoTrans`] applies `Q`, while
+///   [`Transpose::Trans`] applies `Qᵀ`.
+/// - `qr`: Dense `m × n` column-major matrix whose strictly lower triangle holds the
+///   essential Householder reflector vectors produced by [`geqrf`] (or [`crate::geqp3`]).
+/// - `tau`: Device vector of length `k = min(m, n)` containing the Householder reflector
+///   scalars corresponding to `qr`.
+/// - `c`: Dense `m × p` column-major target matrix on device; overwritten in place with
+///   `op(Q) C`.
+///
+/// # Returns
+///
+/// `Ok(())` on success. If `min(m, n) == 0` or `c.ncols() == 0`, returns immediately without
+/// modifying `c`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `tau.len() != min(qr.nrows(), qr.ncols())`
+///   or `c.nrows() != qr.nrows()`.
+///
+/// # References
+///
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), Section 5.1.6.
+///   Johns Hopkins University Press.
+/// - Schreiber, R., & Van Loan, C. (1989). A storage-efficient WY representation for
+///   products of Householder transformations. *SIAM J. Sci. Stat. Comput.*, 10(1), 53–57.
+/// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), routine `xORMQR`. SIAM.
 pub fn ormqr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     trans: Transpose,
@@ -3197,9 +3285,40 @@ pub fn ormqr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// Apply $Q$ (`Transpose::NoTrans`) or $Q^T$ (`Transpose::Trans`) to a single device vector `x`
-/// of length `m` ($x \leftarrow \operatorname{op}(Q)\, x$), where `qr` and `tau` were produced by
-/// [`geqrf`].
+/// Applies the orthogonal matrix `Q` or its transpose `Qᵀ` to a single device vector `x`:
+/// `x ← op(Q) x`.
+///
+/// Reconstructs and applies panels of Householder reflectors stored in compact form by
+/// [`geqrf`] or [`crate::geqp3`] using the compact WY block representation (`I - Y T Yᵀ`)
+/// specialized for a single column vector without explicitly forming `Q`.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to allocate scratch buffers and launch kernels.
+/// - `trans`: Operation to apply: [`Transpose::NoTrans`] applies `Q`, while
+///   [`Transpose::Trans`] applies `Qᵀ`.
+/// - `qr`: Dense `m × n` column-major matrix whose strictly lower triangle holds the
+///   essential Householder reflector vectors produced by [`geqrf`] (or [`crate::geqp3`]).
+/// - `tau`: Device vector of length `k = min(m, n)` containing the Householder reflector
+///   scalars corresponding to `qr`.
+/// - `x`: Device vector of length `m`; overwritten in place with `op(Q) x`.
+///
+/// # Returns
+///
+/// `Ok(())` on success. If `min(m, n) == 0`, returns immediately without modifying `x`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `tau.len() != min(qr.nrows(), qr.ncols())`
+///   or `x.len() != qr.nrows()`.
+///
+/// # References
+///
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), Section 5.1.6.
+///   Johns Hopkins University Press.
+/// - Schreiber, R., & Van Loan, C. (1989). A storage-efficient WY representation for
+///   products of Householder transformations. *SIAM J. Sci. Stat. Comput.*, 10(1), 53–57.
+/// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), routine `xORMQR`. SIAM.
 pub fn ormqr_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     trans: Transpose,
@@ -3300,10 +3419,35 @@ pub fn ormqr_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// Solve the full-column-rank linear / least-squares problem $\min_x \|A x - b\|_2$ via Householder
-/// QR factorization ($m \ge n$), without mutating `a` or `b`.
+/// Solves the full-column-rank linear or overdetermined least-squares problem
+/// `min_x ||A x - b||_2` via Householder QR factorization, without mutating `a` or `b`.
 ///
-/// Returns the length-$n$ solution vector on device.
+/// Requires `m >= n` (where `A` is `m × n`). Internally clones `a` and `b` on device,
+/// computes `A = Q R` via [`geqrf`], forms `c = Qᵀ b` via [`ormqr_vec`], and solves the
+/// `n × n` upper-triangular system `R[0..n, 0..n] x = c[0..n]` by back-substitution.
+/// For rank-deficient or underdetermined (`m < n`) problems, use [`crate::qr_pivoted_solve`].
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to allocate workspace and launch kernels.
+/// - `a`: Dense `m × n` column-major coefficient matrix on device (`m >= n`, not modified).
+/// - `b`: Device right-hand-side vector of length `m` (not modified).
+///
+/// # Returns
+///
+/// A [`DeviceVec`] of length `n` containing the least-squares solution `x`. If `n == 0`,
+/// returns an empty vector.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::InvalidConfig`] if `a.nrows() < a.ncols()` (`m < n`).
+/// - [`LibreSparseError::DimensionMismatch`] if `b.len() != a.nrows()`.
+///
+/// # References
+///
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), Section 5.3.3.
+///   Johns Hopkins University Press.
+/// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), routine `xGELS`. SIAM.
 pub fn qr_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,
@@ -3366,10 +3510,35 @@ pub fn qr_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 }
 
-/// Solve the multi-RHS full-column-rank least-squares problem $\min_X \|A X - B\|_F$ via
-/// Householder QR factorization ($m \ge n$), without mutating `a` or `b`.
+/// Solves the multi-right-hand-side full-column-rank linear or overdetermined least-squares
+/// problem `min_X ||A X - B||_F` via Householder QR factorization, without mutating `a` or `b`.
 ///
-/// Returns the $n \times p$ solution matrix on device.
+/// Requires `m >= n` (where `A` is `m × n`). Internally clones `a` and `b` on device,
+/// computes `A = Q R` via [`geqrf`], forms `C = Qᵀ B` via [`ormqr`], and solves the
+/// `n × n` upper-triangular system `R[0..n, 0..n] X = C[0..n, 0..nrhs]` via BLAS-3 `TRSM`.
+/// For rank-deficient or underdetermined (`m < n`) problems, use [`crate::qr_pivoted_solve_mat`].
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to allocate workspace and launch kernels.
+/// - `a`: Dense `m × n` column-major coefficient matrix on device (`m >= n`, not modified).
+/// - `b`: Dense `m × nrhs` column-major right-hand-side matrix on device (not modified).
+///
+/// # Returns
+///
+/// A [`DenseMatrix`] of shape `n × nrhs` containing the least-squares solution matrix `X`.
+/// If `n == 0` or `nrhs == 0`, returns an `n × nrhs` zero matrix.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::InvalidConfig`] if `a.nrows() < a.ncols()` (`m < n`).
+/// - [`LibreSparseError::DimensionMismatch`] if `b.nrows() != a.nrows()`.
+///
+/// # References
+///
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), Section 5.3.3.
+///   Johns Hopkins University Press.
+/// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), routine `xGELS`. SIAM.
 pub fn qr_solve_mat<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,

@@ -1,17 +1,46 @@
 //! First-class complex arithmetic (`Complex<f32>` / `Complex<f64>`), GPU containers,
-//! Complex BLAS L1–L3 (`zdotc`, `zdotu`, `znrm2`, `zscal`, `zdscal`, `zaxpy`, `zaxpby`,
-//! `ziamax`, `zgemv`, `ztrsv`, `zgemm`, `zherk`, `zsyrk`, `ztrsm`), and Complex Sparse
-//! Linear Algebra (`zcsr_spmv`, `zcsr_spmv_op`, `zcsr_spmm`, `zcsr_sptrsv`).
+//! Complex BLAS L1–L3 (`zdotc`, `zdotu`, `znrm2`, `zscal`, `zdscal`, `zconj`, `zaxpy`, `zaxpby`,
+//! `ziamax`, `zgemv`, `ztrsv`, `zgemm`, `zherk`, `zsyrk`, `ztrsm`), and Complex Sparse Linear
+//! Algebra (`zcsr_spmv`, `zcsr_spmv_op`, `zcsr_spmm`, `zcsr_sptrsv`).
+//!
+//! # Target Problem Domains
+//!
+//! Complex-valued dense and sparse linear algebra is central to frequency-domain
+//! electromagnetics (time-harmonic Maxwell and Helmholtz equations with absorbing / PML
+//! boundary conditions), quantum mechanics and density functional theory (Hamiltonians,
+//! Green's functions), acoustic and seismic wave propagation, RF/microwave circuit
+//! harmonic balance, and array signal processing.
 //!
 //! # Device Memory Layout (Split-Buffer SoA)
 //!
 //! GPU containers ([`ComplexDeviceVec`], [`ComplexDenseMatrix`], [`ComplexCsrMatrix`]) store real
-//! and imaginary components in paired contiguous device buffers (`re`, `im`). This layout:
-//! - achieves 100% portable coalesced `vec4` / `LDG.128` memory transactions across CUDA, Vulkan
-//!   SPIR-V, and WebGPU WGSL with zero struct-alignment hazards,
-//! - shares a single CSR index structure (`row_ptr`, `col_ind`) across both components, and
-//! - routes complex BLAS-3 (`zgemm`, `zherk`, `zsyrk`, `ztrsm`) directly onto the tuned
-//!   real `gemm_submatrix` / `syrk_submatrix` / `gemm_tri_submatrix` engines.
+//! and imaginary components in paired contiguous device buffers (`re`, `im`) using a
+//! Structure-of-Arrays (SoA) layout rather than interleaved `struct { re, im }` arrays. This
+//! layout:
+//! - achieves portable coalesced `vec4` / `LDG.128` memory transactions across CUDA, Vulkan
+//!   SPIR-V, and WebGPU WGSL without 16-byte struct alignment or padding hazards,
+//! - shares a single 0-based CSR sparsity structure (`row_ptr`, `col_ind`) across both value
+//!   components, halving index bandwidth and metadata storage, and
+//! - routes complex BLAS Level 3 ([`zgemm`], [`zherk`], [`zsyrk`], [`ztrsm`]) directly onto the
+//!   tuned real `gemm_submatrix` / `syrk_submatrix` / `gemm_tri_submatrix` engines, including
+//!   Gauss 3M complex matrix multiplication for large matrices (Higham, 1992; Van Zee & Smith,
+//!   2017).
+//!
+//! # References
+//!
+//! - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
+//!   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
+//! - Dongarra, J. J., Du Croz, J., Hammarling, S., & Hanson, R. J. (1988). *An Extended Set of
+//!   FORTRAN Basic Linear Algebra Subprograms*. ACM Trans. Math. Softw. 14(1), 1–17.
+//! - Dongarra, J. J., Du Croz, J., Hammarling, S., & Duff, I. S. (1990). *A Set of Level 3 Basic
+//!   Linear Algebra Subprograms*. ACM Trans. Math. Softw. 16(1), 1–17.
+//! - Higham, N. J. (1992). *Stability of a Method for Multiplying Complex Matrices with Three
+//!   Real Matrix Multiplications*. SIAM J. Matrix Anal. Appl. 13(3), 681–687.
+//! - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.). SIAM.
+//! - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.). Johns Hopkins
+//!   University Press.
+//! - Van Zee, F. G., & Smith, T. M. (2017). *Implementing High-Performance Complex Matrix
+//!   Multiplication via the 3m and 4m Methods*. ACM Trans. Math. Softw. 44(1), Article 7.
 
 use core::fmt;
 use core::marker::PhantomData;
@@ -39,24 +68,54 @@ use crate::types::{
 // Core Complex<F> scalar type and ComplexOp descriptor
 // ============================================================================
 
-/// Complex scalar $z = \operatorname{re} + i\,\operatorname{im}$ with C-compatible layout.
+/// Host-side complex scalar `z = re + i·im` with C-compatible interleaved layout (`#[repr(C)]`).
+///
+/// Used for passing scalar multipliers (`alpha`, `beta`), retrieving reductions (`zdotc`, `zdotu`),
+/// and staging host-side dense/sparse entries before uploading them into split-buffer SoA GPU
+/// containers ([`ComplexDeviceVec`], [`ComplexDenseMatrix`], [`ComplexCsrMatrix`]). Common in
+/// frequency-domain electromagnetics (Maxwell/Helmholtz), quantum mechanics/DFT, acoustic/seismic
+/// wave propagation, RF/circuit harmonic balance, and signal processing.
+///
+/// Division (`Div`) and multiplicative inversion ([`Self::inv`]) use Smith's rescaled formula to
+/// avoid intermediate overflow/underflow near the floating-point exponent limits.
+///
+/// # References
+///
+/// - Smith, R. L. (1962). *Algorithm 116: Complex Division*. Commun. ACM 5(8), 435.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Complex<F> {
-    /// Real part.
+    /// Real component `Re(z)`.
     pub re: F,
-    /// Imaginary part.
+    /// Imaginary component `Im(z)`.
     pub im: F,
 }
 
-/// Single-precision complex scalar (`Complex<f32>`).
+/// Single-precision complex scalar (`Complex<f32>`), matching BLAS `C`-prefix routines (`cdotc`,
+/// `cgemm`, `cpotrf`, etc.).
+///
+/// Suitable for bandwidth-bound GPU workloads (e.g., single-precision signal processing, acoustic
+/// wavefield modeling, or mixed-precision preconditioners) where 32-bit IEEE 754 precision
+/// suffices.
 pub type Complex32 = Complex<f32>;
 
-/// Double-precision complex scalar (`Complex<f64>`).
+/// Double-precision complex scalar (`Complex<f64>`), matching BLAS `Z`-prefix routines (`zdotc`,
+/// `zgemm`, `zpotrf`, etc.).
+///
+/// Recommended default for scientific and engineering solvers (frequency-domain FEM/BEM
+/// electromagnetics, quantum DFT Hamiltonians, RF harmonic balance, and stiff Helmholtz systems)
+/// requiring full 53-bit significand accuracy.
 pub type Complex64 = Complex<f64>;
 
 impl<F> Complex<F> {
-    /// Construct a new complex scalar `re + i * im`.
+    /// Construct a new complex scalar `z = re + i·im`.
+    ///
+    /// # Parameters
+    /// - `re`: Real component `Re(z)`.
+    /// - `im`: Imaginary component `Im(z)`.
+    ///
+    /// # Returns
+    /// A [`Complex`] value with components `(re, im)`.
     #[inline]
     pub const fn new(re: F, im: F) -> Self {
         Self { re, im }
@@ -64,7 +123,13 @@ impl<F> Complex<F> {
 }
 
 impl<F: num_traits::Float> Complex<F> {
-    /// Construct a purely real complex scalar `re + 0i`.
+    /// Construct a purely real complex scalar `z = re + 0i`.
+    ///
+    /// # Parameters
+    /// - `re`: Real component `Re(z)`.
+    ///
+    /// # Returns
+    /// A [`Complex`] value with `im = 0`.
     #[inline]
     pub fn from_real(re: F) -> Self {
         Self {
@@ -74,6 +139,9 @@ impl<F: num_traits::Float> Complex<F> {
     }
 
     /// Additive identity `0 + 0i`.
+    ///
+    /// # Returns
+    /// The complex zero `Complex::new(0, 0)`.
     #[inline]
     pub fn zero() -> Self {
         Self {
@@ -83,6 +151,9 @@ impl<F: num_traits::Float> Complex<F> {
     }
 
     /// Multiplicative identity `1 + 0i`.
+    ///
+    /// # Returns
+    /// The complex unit `Complex::new(1, 0)`.
     #[inline]
     pub fn one() -> Self {
         Self {
@@ -91,7 +162,10 @@ impl<F: num_traits::Float> Complex<F> {
         }
     }
 
-    /// Imaginary unit `0 + 1i`.
+    /// Imaginary unit `i = 0 + 1i` satisfying `i² = -1`.
+    ///
+    /// # Returns
+    /// The imaginary unit `Complex::new(0, 1)`.
     #[inline]
     pub fn i() -> Self {
         Self {
@@ -100,7 +174,10 @@ impl<F: num_traits::Float> Complex<F> {
         }
     }
 
-    /// Complex conjugate $\bar{z} = \operatorname{re} - i\,\operatorname{im}$.
+    /// Complex conjugate `z̄ = re - i·im`.
+    ///
+    /// # Returns
+    /// The complex conjugate with negated imaginary part.
     #[inline]
     pub fn conj(self) -> Self {
         Self {
@@ -109,19 +186,38 @@ impl<F: num_traits::Float> Complex<F> {
         }
     }
 
-    /// Squared modulus $|z|^2 = \operatorname{re}^2 + \operatorname{im}^2$.
+    /// Squared modulus `|z|² = re² + im²`.
+    ///
+    /// Avoids the square root of [`Self::norm`] when only relative magnitudes or squared norms are
+    /// needed; note that very large or very small components may overflow/underflow `F`.
+    ///
+    /// # Returns
+    /// Real scalar `re² + im²`.
     #[inline]
     pub fn norm_sqr(self) -> F {
         self.re * self.re + self.im * self.im
     }
 
-    /// Modulus $|z| = \sqrt{\operatorname{re}^2 + \operatorname{im}^2}$ (overflow-safe via `hypot`).
+    /// Euclidean modulus `|z| = √(re² + im²)`, computed in an overflow-safe manner via `hypot`.
+    ///
+    /// # Returns
+    /// Non-negative real scalar `|z|`.
     #[inline]
     pub fn norm(self) -> F {
         self.re.hypot(self.im)
     }
 
-    /// Multiplicative inverse $1 / z = \bar{z} / |z|^2$ using Smith's scaling to avoid overflow.
+    /// Multiplicative inverse `1 / z = z̄ / |z|²` using Smith's scaling formula to avoid
+    /// intermediate overflow or underflow.
+    ///
+    /// When `|re| >= |im|`, writes `r = im / re` and `denom = re + im·r`, returning
+    /// `(1 / denom) - i·(r / denom)`; otherwise scales by `r = re / im`.
+    ///
+    /// # Returns
+    /// Complex scalar `1 / z`. If `z == 0`, IEEE 754 `NaN`/`Inf` semantics apply.
+    ///
+    /// # References
+    /// - Smith, R. L. (1962). *Algorithm 116: Complex Division*. Commun. ACM 5(8), 435.
     #[inline]
     pub fn inv(self) -> Self {
         let ar = self.re.abs();
@@ -143,13 +239,20 @@ impl<F: num_traits::Float> Complex<F> {
         }
     }
 
-    /// Returns `true` if both real and imaginary parts are finite.
+    /// Returns `true` if both real and imaginary components are finite (neither `NaN` nor `±Inf`).
+    ///
+    /// # Returns
+    /// `true` iff `self.re.is_finite() && self.im.is_finite()`.
     #[inline]
     pub fn is_finite(self) -> bool {
         self.re.is_finite() && self.im.is_finite()
     }
 
-    /// Convert to `Complex<f64>`.
+    /// Convert this complex scalar to double precision (`Complex<f64>`).
+    ///
+    /// # Returns
+    /// `Complex<f64>` with components converted via `to_f64()` (falling back to `0.0` if
+    /// unrepresentable).
     #[inline]
     pub fn to_c64(self) -> Complex<f64> {
         Complex::new(
@@ -158,7 +261,13 @@ impl<F: num_traits::Float> Complex<F> {
         )
     }
 
-    /// Convert from `Complex<f64>`.
+    /// Convert from double precision (`Complex<f64>`) into `Complex<F>`.
+    ///
+    /// # Parameters
+    /// - `z`: Source `Complex<f64>` scalar.
+    ///
+    /// # Returns
+    /// `Complex<F>` with components cast to `F` (falling back to `0` if unrepresentable).
     #[inline]
     pub fn from_c64(z: Complex<f64>) -> Self {
         Self {
@@ -306,15 +415,33 @@ impl<F: fmt::Display + PartialOrd + num_traits::Zero + Neg<Output = F> + Copy> f
     }
 }
 
-/// Complex matrix operation specifier (matching BLAS `CBLAS_TRANSPOSE` / `cublasOperation_t`
-/// with full Hermitian conjugate transpose support).
+/// Complex matrix transposition / conjugation specifier (matching BLAS `CBLAS_TRANSPOSE` and
+/// cuBLAS `cublasOperation_t`).
+///
+/// Crucially distinguishes between the unconjugated transpose `Aᵀ` ([`ComplexOp::Trans`]) and
+/// the Hermitian conjugate transpose `Aᴴ = Āᵀ` ([`ComplexOp::ConjTrans`]):
+/// - **Hermitian operators** (`A = Aᴴ`, e.g., quantum Hamiltonians, covariance matrices, lossless
+///   modal analysis) pair with `ConjTrans` (used by [`zherk`], Hermitian Cholesky, and unitary QR).
+/// - **Complex-symmetric operators** (`A = Aᵀ ≠ Aᴴ`, e.g., frequency-domain Helmholtz, Maxwell
+///   with PML / lossy dielectrics, RF/circuit impedance matrices) pair with `Trans` (used by
+///   [`zsyrk`] and complex-symmetric solvers).
+///
+/// # References
+/// - Dongarra, J. J., Du Croz, J., Hammarling, S., & Duff, I. S. (1990). *A Set of Level 3 Basic
+///   Linear Algebra Subprograms*. ACM Trans. Math. Softw. 16(1), 1–17.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ComplexOp {
-    /// Use the matrix as-is ($A$).
+    /// Use the matrix as-is (`op(A) = A`).
     NoTrans,
-    /// Use the unconjugated transpose ($A^T$).
+    /// Use the unconjugated transpose (`op(A) = Aᵀ`, where `(Aᵀ)[i, j] = A[j, i]`).
+    ///
+    /// Appropriate for complex-symmetric bilinear forms (`xᵀ A y`), [`zsyrk`], and transposed
+    /// solves where entries must not be conjugated.
     Trans,
-    /// Use the Hermitian conjugate transpose ($A^H = \overline{A}^T$).
+    /// Use the Hermitian conjugate transpose (`op(A) = Aᴴ = Āᵀ`, where `(Aᴴ)[i, j] = conj(A[j, i])`).
+    ///
+    /// Appropriate for Hermitian inner products (`xᴴ A y`), [`zherk`], adjoint operators, and
+    /// unitary transformations (`Qᴴ Q = I`).
     ConjTrans,
 }
 
@@ -351,14 +478,29 @@ impl From<Transpose> for ComplexOp {
     }
 }
 
-/// Symmetry structure selector for complex sparse $L D L^*$ factorizations.
+/// Symmetry structure selector for complex symmetric / Hermitian sparse factorizations (`L D L*`).
+///
+/// Distinguishes between Hermitian indefinite matrices (`A = Aᴴ`) and non-Hermitian
+/// complex-symmetric matrices (`A = Aᵀ ≠ Aᴴ`), which require different pivoting, diagonal block
+/// structures, and triangular solve transposes. For general unsymmetric complex matrices, use
+/// complex LU (`zgetrf` / sparse complex LU) or non-symmetric Krylov solvers (`zgmres_solve`,
+/// `zbicgstab_solve`).
+///
+/// # References
+/// - Bunch, J. R., & Kaufman, L. (1977). *Some Stable Methods for Calculating Inertia and Solving
+///   Symmetric Linear Systems*. Math. Comp. 31(137), 163–179.
+/// - Duff, I. S., & Pralet, S. (2005). *Strategies for Scaling and Pivoting for Sparse Symmetric
+///   Indefinite Problems*. SIAM J. Matrix Anal. Appl. 27(2), 313–340.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ComplexSymmetry {
-    /// Hermitian matrix ($A = A^H$): factors $P A P^T = L D L^H$ with real diagonal / $2\times 2$
-    /// Hermitian pivots and exact [`crate::Inertia`].
+    /// Hermitian matrix (`A = Aᴴ`): factors `P A Pᵀ = L D Lᴴ` using conjugate-transposed `Lᴴ`,
+    /// real `1×1` or Hermitian `2×2` diagonal pivots, and yields exact real eigenvalue
+    /// [`crate::Inertia`] (`n_pos`, `n_neg`, `n_zero`).
     Hermitian,
-    /// Complex-symmetric matrix ($A = A^T \ne A^H$, e.g. frequency-domain Helmholtz / EM / RF):
-    /// factors $P A P^T = L D L^T$ with unconjugated $L^T$ and complex diagonal / $2\times 2$ pivots.
+    /// Complex-symmetric matrix (`A = Aᵀ ≠ Aᴴ`, ubiquitous in frequency-domain Helmholtz,
+    /// time-harmonic Maxwell with PML/loss, acoustic scattering, and RF/circuit harmonic balance):
+    /// factors `P A Pᵀ = L D Lᵀ` with unconjugated `Lᵀ` and complex `1×1` or complex-symmetric
+    /// `2×2` pivots.
     Symmetric,
 }
 
@@ -366,14 +508,36 @@ pub enum ComplexSymmetry {
 // GPU Containers: ComplexDeviceVec, ComplexDenseMatrix, ComplexCsrMatrix
 // ============================================================================
 
-/// Complex vector residing in GPU memory in split-buffer (SoA) `(re, im)` layout.
+/// Complex vector residing in GPU memory using a split-buffer Structure-of-Arrays (SoA)
+/// `(re, im)` layout.
+///
+/// Stores real components in `re: DeviceVec<R, F>` and imaginary components in
+/// `im: DeviceVec<R, F>` of identical length. Compared with interleaved AoS arrays, split-SoA:
+/// - guarantees coalesced scalar and vector (`vec4` / `LDG.128`) memory transactions across CUDA,
+///   Vulkan SPIR-V, and WebGPU WGSL without struct alignment pitfalls,
+/// - allows in-place complex conjugation ([`zconj`]) to touch only the imaginary buffer, and
+/// - lets real-valued views (`re()`, `im()`) interoperate directly with real GPU routines.
+///
+/// Used across all complex BLAS L1–L2 routines, sparse matrix-vector products, dense direct
+/// solves, and complex Krylov solvers (`zpcg_solve`, `zcocg_solve`, `zcsym_solve`, `zgmres_solve`,
+/// `zbicgstab_solve`, `zminres_solve`).
 pub struct ComplexDeviceVec<R: Runtime, F: Float> {
     pub(crate) re: DeviceVec<R, F>,
     pub(crate) im: DeviceVec<R, F>,
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDeviceVec<R, F> {
-    /// Upload an interleaved host slice `&[Complex<F>]` into split SoA GPU buffers.
+    /// Upload an interleaved host slice `&[Complex<F>]` into split-buffer SoA GPU storage.
+    ///
+    /// De-interleaves `data` on the host into contiguous `re` and `im` vectors and transfers both
+    /// buffers to the device.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `data`: Host slice of complex elements `z[i] = re[i] + i·im[i]`.
+    ///
+    /// # Returns
+    /// A newly allocated [`ComplexDeviceVec`] of length `data.len()`.
     pub fn from_slice(client: &ComputeClient<R>, data: &[Complex<F>]) -> Self {
         let mut re_host = Vec::with_capacity(data.len());
         let mut im_host = Vec::with_capacity(data.len());
@@ -387,7 +551,21 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDeviceVec<R,
         }
     }
 
-    /// Upload separate real and imaginary host slices of equal length.
+    /// Upload separate real and imaginary host slices of equal length into split-SoA GPU buffers.
+    ///
+    /// Avoids host de-interleaving when real and imaginary components are already stored
+    /// separately.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `re`: Host slice of real components.
+    /// - `im`: Host slice of imaginary components; must satisfy `im.len() == re.len()`.
+    ///
+    /// # Returns
+    /// A newly allocated [`ComplexDeviceVec`] of length `re.len()`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `re.len() != im.len()`.
     pub fn from_real_imag(client: &ComputeClient<R>, re: &[F], im: &[F]) -> Result<Self> {
         if re.len() != im.len() {
             return Err(LibreSparseError::DimensionMismatch {
@@ -402,7 +580,18 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDeviceVec<R,
         })
     }
 
-    /// Construct from pre-existing real and imaginary [`DeviceVec`]s of equal length.
+    /// Construct a [`ComplexDeviceVec`] with zero copies from existing real and imaginary
+    /// [`DeviceVec`] buffers of equal length.
+    ///
+    /// # Parameters
+    /// - `re`: Device vector holding the real components.
+    /// - `im`: Device vector holding the imaginary components; must satisfy `im.len() == re.len()`.
+    ///
+    /// # Returns
+    /// A [`ComplexDeviceVec`] owning `re` and `im`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `re.len() != im.len()`.
     pub fn from_parts(re: DeviceVec<R, F>, im: DeviceVec<R, F>) -> Result<Self> {
         if re.len() != im.len() {
             return Err(LibreSparseError::DimensionMismatch {
@@ -414,7 +603,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDeviceVec<R,
         Ok(Self { re, im })
     }
 
-    /// Allocate a zero-initialized complex vector of length `len` on device.
+    /// Allocate a zero-initialized complex vector (`0 + 0i`) of length `len` on the device.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `len`: Number of complex elements to allocate.
+    ///
+    /// # Returns
+    /// A zero-filled [`ComplexDeviceVec`] of length `len`.
     pub fn zeros(client: &ComputeClient<R>, len: usize) -> Self {
         Self {
             re: DeviceVec::zeros(client, len),
@@ -422,7 +618,17 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDeviceVec<R,
         }
     }
 
-    /// Allocate an uninitialized complex vector of length `len` on device.
+    /// Allocate an uninitialized complex vector of length `len` on the device.
+    ///
+    /// Contents are undefined until overwritten by a kernel or copy; useful for output/scratch
+    /// buffers in iterative and direct solvers to avoid redundant zero-fills.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `len`: Number of complex elements to allocate.
+    ///
+    /// # Returns
+    /// An uninitialized [`ComplexDeviceVec`] of length `len`.
     pub fn uninit(client: &ComputeClient<R>, len: usize) -> Self {
         Self {
             re: DeviceVec::uninit(client, len),
@@ -430,49 +636,82 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDeviceVec<R,
         }
     }
 
-    /// Number of complex elements.
+    /// Number of complex elements stored in the vector.
+    ///
+    /// # Returns
+    /// Element count `n` (identical for both `re` and `im` buffers).
     #[inline]
     pub fn len(&self) -> usize {
         self.re.len()
     }
 
-    /// Returns `true` if the vector has zero elements.
+    /// Returns `true` if the vector contains zero complex elements.
+    ///
+    /// # Returns
+    /// `true` iff `self.len() == 0`.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.re.is_empty()
     }
 
-    /// Real component [`DeviceVec`].
+    /// Shared reference to the underlying real component [`DeviceVec`].
+    ///
+    /// # Returns
+    /// `&DeviceVec<R, F>` containing `Re(x)`.
     #[inline]
     pub fn re(&self) -> &DeviceVec<R, F> {
         &self.re
     }
 
-    /// Imaginary component [`DeviceVec`].
+    /// Shared reference to the underlying imaginary component [`DeviceVec`].
+    ///
+    /// # Returns
+    /// `&DeviceVec<R, F>` containing `Im(x)`.
     #[inline]
     pub fn im(&self) -> &DeviceVec<R, F> {
         &self.im
     }
 
-    /// Mutable real component [`DeviceVec`].
+    /// Mutable reference to the underlying real component [`DeviceVec`].
+    ///
+    /// # Returns
+    /// `&mut DeviceVec<R, F>` containing `Re(x)`.
     #[inline]
     pub fn re_mut(&mut self) -> &mut DeviceVec<R, F> {
         &mut self.re
     }
 
-    /// Mutable imaginary component [`DeviceVec`].
+    /// Mutable reference to the underlying imaginary component [`DeviceVec`].
+    ///
+    /// # Returns
+    /// `&mut DeviceVec<R, F>` containing `Im(x)`.
     #[inline]
     pub fn im_mut(&mut self) -> &mut DeviceVec<R, F> {
         &mut self.im
     }
 
-    /// Mutable borrow of both `(re, im)` parts simultaneously.
+    /// Simultaneous mutable borrows of both `(re, im)` component buffers.
+    ///
+    /// # Returns
+    /// Tuple `(&mut DeviceVec<R, F>, &mut DeviceVec<R, F>)` referencing `(Re(x), Im(x))`.
     #[inline]
     pub fn parts_mut(&mut self) -> (&mut DeviceVec<R, F>, &mut DeviceVec<R, F>) {
         (&mut self.re, &mut self.im)
     }
 
-    /// Download to host as `Vec<Complex<F>>`.
+    /// Download the complex vector to host memory as an interleaved `Vec<Complex<F>>`.
+    ///
+    /// Synchronizes with the device to read both `re` and `im` buffers and zips them into
+    /// interleaved [`Complex`] values.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    ///
+    /// # Returns
+    /// Host `Vec<Complex<F>>` of length `self.len()`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`] if reading either device buffer fails.
     pub fn to_vec(&self, client: &ComputeClient<R>) -> Result<Vec<Complex<F>>> {
         let re = self.re.to_vec(client)?;
         let im = self.im.to_vec(client)?;
@@ -483,25 +722,56 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDeviceVec<R,
             .collect())
     }
 
-    /// Download to host as separate `(re, im)` vectors.
+    /// Download the complex vector to host memory as separate `(re, im)` vectors.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    ///
+    /// # Returns
+    /// Tuple `(Vec<F>, Vec<F>)` containing `(Re(x), Im(x))`, each of length `self.len()`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`] if reading either device buffer fails.
     pub fn to_real_imag(&self, client: &ComputeClient<R>) -> Result<(Vec<F>, Vec<F>)> {
         Ok((self.re.to_vec(client)?, self.im.to_vec(client)?))
     }
 
-    /// Copy `src` into `self` on device without host synchronization.
+    /// Copy `src` into `self` on the device without host synchronization.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `src`: Source complex vector of the same length as `self`.
+    ///
+    /// # Returns
+    /// `Ok(())` on success; `self` is overwritten in place.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `src.len() != self.len()`.
     pub fn copy_from(&mut self, client: &ComputeClient<R>, src: &Self) -> Result<()> {
         self.re.copy_from(client, &src.re)?;
         self.im.copy_from(client, &src.im)
     }
 
-    /// Deep device-to-device clone.
+    /// Allocate a new [`ComplexDeviceVec`] and perform a deep device-to-device copy of `self`.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    ///
+    /// # Returns
+    /// A newly allocated [`ComplexDeviceVec`] containing an independent device copy of `self`.
+    ///
+    /// # Errors
+    /// - Propagates any error from [`Self::copy_from`].
     pub fn clone_device(&self, client: &ComputeClient<R>) -> Result<Self> {
         let mut out = Self::uninit(client, self.len());
         out.copy_from(client, self)?;
         Ok(out)
     }
 
-    /// Fill with zeros on device.
+    /// Overwrite all entries of `self` with `0 + 0i` on the device in place.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
     pub fn fill_zero(&mut self, client: &ComputeClient<R>) {
         self.re.fill_zero(client);
         self.im.fill_zero(client);
@@ -516,14 +786,41 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDeviceVec<R,
     }
 }
 
-/// Column-major dense complex matrix residing in GPU memory in split-buffer (SoA) `(re, im)` layout.
+/// Column-major dense complex matrix residing in GPU memory using a split-buffer
+/// Structure-of-Arrays (SoA) `(re, im)` layout.
+///
+/// Entry `(r, c)` is stored at offset `r + c * ld` in both `re` and `im` (`DenseMatrix<R, F>`),
+/// matching Fortran / BLAS / LAPACK column-major storage conventions. Both underlying buffers are
+/// guaranteed to share identical dimensions `(nrows, ncols)` and leading dimension `ld >= nrows`.
+///
+/// Storing real and imaginary matrices separately allows complex BLAS-3 ([`zgemm`], [`zherk`],
+/// [`zsyrk`], [`ztrsm`]) and complex dense factorizations (`zpotrf`, `zgetrf`, `zgeqrf`) to
+/// achieve portable coalesced memory accesses across CUDA, Vulkan SPIR-V, and WebGPU WGSL while
+/// delegating compute-bound tiles directly to the tuned real GEMM / SYRK kernels (including 3M
+/// Gauss complex multiplication). Used in dense boundary-element (BEM) electromagnetics, dense
+/// frontal matrices in multifrontal sparse solvers, quantum Hamiltonian diagonalization, and
+/// multi-RHS Krylov / direct solves.
 pub struct ComplexDenseMatrix<R: Runtime, F: Float> {
     pub(crate) re: DenseMatrix<R, F>,
     pub(crate) im: DenseMatrix<R, F>,
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<R, F> {
-    /// Upload a column-major interleaved slice `&[Complex<F>]` (`len == nrows * ncols`).
+    /// Upload a column-major interleaved host slice `&[Complex<F>]` into split-SoA GPU buffers.
+    ///
+    /// Entry `(r, c)` is read from `data[r + c * nrows]`.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `nrows`: Number of matrix rows.
+    /// - `ncols`: Number of matrix columns.
+    /// - `data`: Column-major host slice of length `nrows * ncols`.
+    ///
+    /// # Returns
+    /// A newly allocated [`ComplexDenseMatrix`] of shape `(nrows, ncols)` with `ld == nrows`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `data.len() != nrows * ncols`.
     pub fn from_col_major(
         client: &ComputeClient<R>,
         nrows: usize,
@@ -550,7 +847,22 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<
         })
     }
 
-    /// Upload a row-major interleaved slice `&[Complex<F>]` (`len == nrows * ncols`).
+    /// Upload a row-major interleaved host slice `&[Complex<F>]`, transposing to column-major
+    /// split-SoA storage on the host before uploading.
+    ///
+    /// Entry `(r, c)` is read from `data[r * ncols + c]`.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `nrows`: Number of matrix rows.
+    /// - `ncols`: Number of matrix columns.
+    /// - `data`: Row-major host slice of length `nrows * ncols`.
+    ///
+    /// # Returns
+    /// A newly allocated column-major [`ComplexDenseMatrix`] of shape `(nrows, ncols)`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `data.len() != nrows * ncols`.
     pub fn from_row_major(
         client: &ComputeClient<R>,
         nrows: usize,
@@ -580,7 +892,22 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<
         })
     }
 
-    /// Upload separate column-major real and imaginary slices.
+    /// Upload separate column-major real and imaginary host slices directly into split-SoA GPU
+    /// buffers without host de-interleaving.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `nrows`: Number of matrix rows.
+    /// - `ncols`: Number of matrix columns.
+    /// - `re`: Column-major real entries of length `nrows * ncols`.
+    /// - `im`: Column-major imaginary entries of length `nrows * ncols`.
+    ///
+    /// # Returns
+    /// A newly allocated [`ComplexDenseMatrix`] of shape `(nrows, ncols)`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if either `re.len()` or `im.len()` differs from
+    ///   `nrows * ncols`.
     pub fn from_real_imag_col_major(
         client: &ComputeClient<R>,
         nrows: usize,
@@ -594,7 +921,20 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<
         })
     }
 
-    /// Construct from pre-existing [`DenseMatrix`] components with identical shape and `ld`.
+    /// Construct a [`ComplexDenseMatrix`] with zero copies from existing real and imaginary
+    /// [`DenseMatrix`] buffers sharing identical shape and leading dimension.
+    ///
+    /// # Parameters
+    /// - `re`: Column-major device matrix storing `Re(A)`.
+    /// - `im`: Column-major device matrix storing `Im(A)`; must have identical `nrows`, `ncols`,
+    ///   and `ld` as `re`.
+    ///
+    /// # Returns
+    /// A [`ComplexDenseMatrix`] owning `re` and `im`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidMatrix`] if `re` and `im` differ in `nrows()`, `ncols()`, or
+    ///   `ld()`.
     pub fn from_parts(re: DenseMatrix<R, F>, im: DenseMatrix<R, F>) -> Result<Self> {
         if re.nrows() != im.nrows() || re.ncols() != im.ncols() || re.ld() != im.ld() {
             return Err(LibreSparseError::InvalidMatrix(format!(
@@ -610,7 +950,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<
         Ok(Self { re, im })
     }
 
-    /// Allocate a zero-initialized `nrows x ncols` complex matrix on device.
+    /// Allocate a zero-initialized (`0 + 0i`) `nrows × ncols` complex matrix on the device.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `nrows`: Number of rows.
+    /// - `ncols`: Number of columns.
+    ///
+    /// # Returns
+    /// A zero-filled column-major [`ComplexDenseMatrix`].
     pub fn zeros(client: &ComputeClient<R>, nrows: usize, ncols: usize) -> Self {
         Self {
             re: DenseMatrix::zeros(client, nrows, ncols),
@@ -618,7 +966,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<
         }
     }
 
-    /// Allocate an `n x n` complex identity matrix on device.
+    /// Allocate an `n × n` complex identity matrix (`I` with `1 + 0i` on the diagonal and `0 + 0i`
+    /// elsewhere) on the device.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `n`: Matrix order (`nrows == ncols == n`).
+    ///
+    /// # Returns
+    /// A column-major `n × n` identity [`ComplexDenseMatrix`].
     pub fn identity(client: &ComputeClient<R>, n: usize) -> Self {
         Self {
             re: DenseMatrix::identity(client, n),
@@ -626,7 +982,18 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<
         }
     }
 
-    /// Allocate an uninitialized `nrows x ncols` complex matrix on device.
+    /// Allocate an uninitialized `nrows × ncols` complex matrix on the device.
+    ///
+    /// Contents are undefined until overwritten by a kernel or copy; avoids redundant zero-fills
+    /// when allocating output matrices for [`zgemm`] (`beta = 0`) or workspace buffers.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `nrows`: Number of rows.
+    /// - `ncols`: Number of columns.
+    ///
+    /// # Returns
+    /// An uninitialized column-major [`ComplexDenseMatrix`].
     pub fn uninit(client: &ComputeClient<R>, nrows: usize, ncols: usize) -> Self {
         Self {
             re: DenseMatrix::uninit(client, nrows, ncols),
@@ -634,55 +1001,90 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<
         }
     }
 
-    /// Number of rows.
+    /// Number of rows `m`.
+    ///
+    /// # Returns
+    /// Row count `nrows`.
     #[inline]
     pub fn nrows(&self) -> usize {
         self.re.nrows()
     }
 
-    /// Number of columns.
+    /// Number of columns `n`.
+    ///
+    /// # Returns
+    /// Column count `ncols`.
     #[inline]
     pub fn ncols(&self) -> usize {
         self.re.ncols()
     }
 
-    /// Leading dimension (`ld >= nrows`).
+    /// Column-major leading dimension `ld` (stride between adjacent columns, `ld >= nrows`).
+    ///
+    /// # Returns
+    /// Leading dimension in elements.
     #[inline]
     pub fn ld(&self) -> usize {
         self.re.ld()
     }
 
-    /// Real component [`DenseMatrix`].
+    /// Shared reference to the underlying real component [`DenseMatrix`].
+    ///
+    /// # Returns
+    /// `&DenseMatrix<R, F>` containing `Re(A)`.
     #[inline]
     pub fn re(&self) -> &DenseMatrix<R, F> {
         &self.re
     }
 
-    /// Imaginary component [`DenseMatrix`].
+    /// Shared reference to the underlying imaginary component [`DenseMatrix`].
+    ///
+    /// # Returns
+    /// `&DenseMatrix<R, F>` containing `Im(A)`.
     #[inline]
     pub fn im(&self) -> &DenseMatrix<R, F> {
         &self.im
     }
 
-    /// Mutable real component [`DenseMatrix`].
+    /// Mutable reference to the underlying real component [`DenseMatrix`].
+    ///
+    /// # Returns
+    /// `&mut DenseMatrix<R, F>` containing `Re(A)`.
     #[inline]
     pub fn re_mut(&mut self) -> &mut DenseMatrix<R, F> {
         &mut self.re
     }
 
-    /// Mutable imaginary component [`DenseMatrix`].
+    /// Mutable reference to the underlying imaginary component [`DenseMatrix`].
+    ///
+    /// # Returns
+    /// `&mut DenseMatrix<R, F>` containing `Im(A)`.
     #[inline]
     pub fn im_mut(&mut self) -> &mut DenseMatrix<R, F> {
         &mut self.im
     }
 
-    /// Mutable borrow of both `(re, im)` parts simultaneously.
+    /// Simultaneous mutable borrows of both `(re, im)` component matrices.
+    ///
+    /// # Returns
+    /// Tuple `(&mut DenseMatrix<R, F>, &mut DenseMatrix<R, F>)` referencing `(Re(A), Im(A))`.
     #[inline]
     pub fn parts_mut(&mut self) -> (&mut DenseMatrix<R, F>, &mut DenseMatrix<R, F>) {
         (&mut self.re, &mut self.im)
     }
 
-    /// Download to host as column-major `Vec<Complex<F>>`.
+    /// Download the matrix to host memory as a column-major interleaved `Vec<Complex<F>>`.
+    ///
+    /// Entry `(r, c)` is placed at index `r + c * self.nrows()`.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    ///
+    /// # Returns
+    /// Host `Vec<Complex<F>>` of length `self.nrows() * self.ncols()`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`] if reading either device buffer fails.
     pub fn to_col_major(&self, client: &ComputeClient<R>) -> Result<Vec<Complex<F>>> {
         let re = self.re.to_col_major_vec(client)?;
         let im = self.im.to_col_major_vec(client)?;
@@ -693,7 +1095,18 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<
             .collect())
     }
 
-    /// Download to host as row-major `Vec<Complex<F>>`.
+    /// Download the matrix to host memory as a row-major interleaved `Vec<Complex<F>>`.
+    ///
+    /// Entry `(r, c)` is placed at index `r * self.ncols() + c`.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    ///
+    /// # Returns
+    /// Host `Vec<Complex<F>>` of length `self.nrows() * self.ncols()`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`] if reading either device buffer fails.
     pub fn to_row_major(&self, client: &ComputeClient<R>) -> Result<Vec<Complex<F>>> {
         let col = self.to_col_major(client)?;
         let m = self.nrows();
@@ -707,20 +1120,51 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<
         Ok(row)
     }
 
-    /// Copy `src` into `self` on device.
+    /// Copy `src` into `self` on the device without host synchronization.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `src`: Source complex matrix with the same shape `(nrows, ncols)` as `self`.
+    ///
+    /// # Returns
+    /// `Ok(())` on success; `self` is overwritten in place.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `src` and `self` have different dimensions.
     pub fn copy_from(&mut self, client: &ComputeClient<R>, src: &Self) -> Result<()> {
         self.re.copy_from(client, &src.re)?;
         self.im.copy_from(client, &src.im)
     }
 
-    /// Deep device-to-device clone.
+    /// Allocate a new [`ComplexDenseMatrix`] and perform a deep device-to-device copy of `self`.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    ///
+    /// # Returns
+    /// A newly allocated [`ComplexDenseMatrix`] containing an independent copy of `self`.
+    ///
+    /// # Errors
+    /// - Propagates any error from [`Self::copy_from`].
     pub fn clone_device(&self, client: &ComputeClient<R>) -> Result<Self> {
         let mut out = Self::uninit(client, self.nrows(), self.ncols());
         out.copy_from(client, self)?;
         Ok(out)
     }
 
-    /// Copy column `col` into a [`ComplexDeviceVec`] on device.
+    /// Copy column `col` of `self` into a [`ComplexDeviceVec`] on the device.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `col`: 0-based column index (`col < self.ncols()`).
+    /// - `dst`: Destination complex vector of length `self.nrows()`, overwritten in place.
+    ///
+    /// # Returns
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `col >= self.ncols()` or
+    ///   `dst.len() != self.nrows()`.
     pub fn copy_col_to_vec(
         &self,
         client: &ComputeClient<R>,
@@ -731,7 +1175,19 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<
         self.im.copy_col_to_vec(client, col, &mut dst.im)
     }
 
-    /// Copy a [`ComplexDeviceVec`] into column `col` on device.
+    /// Copy a [`ComplexDeviceVec`] into column `col` of `self` on the device.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `col`: 0-based column index (`col < self.ncols()`).
+    /// - `src`: Source complex vector of length `self.nrows()`.
+    ///
+    /// # Returns
+    /// `Ok(())` on success; column `col` of `self` is overwritten in place.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `col >= self.ncols()` or
+    ///   `src.len() != self.nrows()`.
     pub fn copy_vec_to_col(
         &mut self,
         client: &ComputeClient<R>,
@@ -748,10 +1204,26 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseMatrix<
     }
 }
 
-/// 0-based Compressed Sparse Row (CSR) complex matrix residing in GPU memory.
+/// 0-based Compressed Sparse Row (CSR) complex matrix residing in GPU memory in split-buffer SoA
+/// layout.
 ///
-/// Shares a single pair of index buffers (`row_ptr`, `col_ind`) across split real (`val_re`) and
-/// imaginary (`val_im`) value arrays.
+/// Shares a single validated 0-based sparsity structure (`row_ptr` of length `nrows + 1`,
+/// `col_ind` of length `nnz`) across two contiguous device value buffers (`val_re` and `val_im`,
+/// each of length `nnz`). Storing real and imaginary entries separately:
+/// - eliminates struct-alignment and padding overhead across CUDA, Vulkan SPIR-V, and WebGPU WGSL,
+/// - halves sparsity index memory and bandwidth relative to maintaining separate real/imaginary
+///   CSR matrices, and
+/// - enables fast in-place numeric updates ([`Self::update_values`]) for frequency sweeps and
+///   nonlinear Newton / harmonic-balance iterations where the sparsity pattern is fixed.
+///
+/// Designed for large sparse complex systems arising in FEM/FDTD frequency-domain electromagnetics
+/// (Maxwell/Helmholtz), acoustic/seismic wave modeling, quantum transport / DFT, and RF circuit
+/// simulation. Implements [`ComplexLinearOperator`] for direct use with complex Krylov solvers
+/// (`zpcg_solve`, `zcocg_solve`, `zcsym_solve`, `zgmres_solve`, `zbicgstab_solve`,
+/// `zminres_solve`).
+///
+/// # References
+/// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.), Ch. 3. SIAM.
 pub struct ComplexCsrMatrix<R: Runtime, F: Float> {
     nrows: usize,
     ncols: usize,
@@ -765,8 +1237,27 @@ pub struct ComplexCsrMatrix<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix<R, F> {
-    /// Construct a device-resident [`ComplexCsrMatrix`] from validated 0-based CSR arrays and
-    /// interleaved `&[Complex<F>]` values.
+    /// Construct a device-resident [`ComplexCsrMatrix`] from validated 0-based CSR index arrays
+    /// and an interleaved `&[Complex<F>]` value slice.
+    ///
+    /// De-interleaves `values` on the host into split `(val_re, val_im)` buffers before uploading.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `nrows`: Number of matrix rows.
+    /// - `ncols`: Number of matrix columns.
+    /// - `row_ptr`: 0-based CSR row offsets of length `nrows + 1` (monotonically non-decreasing,
+    ///   `row_ptr[0] == 0`, `row_ptr[nrows] == col_ind.len()`).
+    /// - `col_ind`: 0-based column indices of length `nnz` (`0 <= col_ind[k] < ncols`, strictly
+    ///   increasing / sorted within each row if required by downstream triangular/direct routines).
+    /// - `values`: Interleaved complex nonzero values of length `col_ind.len()`.
+    ///
+    /// # Returns
+    /// A newly allocated [`ComplexCsrMatrix`] on device with a unique `pattern_id`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidCsr`] if CSR pattern validation fails or
+    ///   `values.len() != col_ind.len()`.
     pub fn from_csr(
         client: &ComputeClient<R>,
         nrows: usize,
@@ -785,6 +1276,20 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix<R,
     }
 
     /// Alias for [`Self::from_csr`], matching [`crate::CsrMatrix::from_host`].
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `nrows`: Number of matrix rows.
+    /// - `ncols`: Number of matrix columns.
+    /// - `row_ptr`: 0-based CSR row pointers of length `nrows + 1`.
+    /// - `col_ind`: 0-based CSR column indices of length `nnz`.
+    /// - `values`: Interleaved complex nonzero values of length `nnz`.
+    ///
+    /// # Returns
+    /// A newly allocated [`ComplexCsrMatrix`] on device.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidCsr`] if the CSR structure or value length is invalid.
     #[inline]
     pub fn from_host(
         client: &ComputeClient<R>,
@@ -797,8 +1302,27 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix<R,
         Self::from_csr(client, nrows, ncols, row_ptr, col_ind, values)
     }
 
-    /// Construct a device-resident [`ComplexCsrMatrix`] from validated 0-based CSR arrays and
-    /// separate real/imaginary value slices.
+    /// Construct a device-resident [`ComplexCsrMatrix`] from validated 0-based CSR index arrays
+    /// and separate real and imaginary value slices.
+    ///
+    /// Uploads `row_ptr`, `col_ind`, `val_re`, and `val_im` directly to device memory without
+    /// host de-interleaving.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `nrows`: Number of matrix rows.
+    /// - `ncols`: Number of matrix columns.
+    /// - `row_ptr`: 0-based CSR row pointers of length `nrows + 1`.
+    /// - `col_ind`: 0-based CSR column indices of length `nnz`.
+    /// - `val_re`: Real components of the nonzeros, length `nnz`.
+    /// - `val_im`: Imaginary components of the nonzeros, length `nnz`.
+    ///
+    /// # Returns
+    /// A newly allocated [`ComplexCsrMatrix`] on device.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidCsr`] if `row_ptr`/`col_ind` fail rectangular CSR validation
+    ///   or if `val_re.len() != nnz` or `val_im.len() != nnz`.
     pub fn from_csr_real_imag(
         client: &ComputeClient<R>,
         nrows: usize,
@@ -849,8 +1373,30 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix<R,
         })
     }
 
-    /// Construct a [`ComplexCsrMatrix`] from COO triplets `(row, col, val)`, sorting columns within
-    /// each row and summing duplicates.
+    /// Construct a canonical 0-based sorted [`ComplexCsrMatrix`] from COO triplets
+    /// `(rows[k], cols[k], vals[k])`.
+    ///
+    /// Sorts entries lexicographically by `(row, col)`, sums duplicate `(row, col)` entries
+    /// (standard FEM/BEM element assembly semantics), compresses into 0-based CSR arrays, and
+    /// uploads split real/imaginary buffers to the GPU.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `nrows`: Number of matrix rows.
+    /// - `ncols`: Number of matrix columns.
+    /// - `rows`: 0-based row indices of the triplets.
+    /// - `cols`: 0-based column indices of the triplets; must have the same length as `rows`.
+    /// - `vals`: Complex values corresponding to each `(rows[k], cols[k])` entry; must have the
+    ///   same length as `rows`.
+    ///
+    /// # Returns
+    /// A newly allocated [`ComplexCsrMatrix`] with strictly sorted unique column indices per row.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `rows`, `cols`, and `vals` do not all have the
+    ///   same length.
+    /// - [`LibreSparseError::InvalidCsr`] if any triplet satisfies `rows[i] >= nrows` or
+    ///   `cols[i] >= ncols`.
     pub fn from_triplets(
         client: &ComputeClient<R>,
         nrows: usize,
@@ -902,21 +1448,41 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix<R,
         Self::from_csr_real_imag(client, nrows, ncols, &row_ptr, &col_ind, &val_re, &val_im)
     }
 
+    /// Number of rows `m` in the sparse matrix.
+    ///
+    /// # Returns
+    /// Row count `nrows`.
     #[inline]
     pub fn nrows(&self) -> usize {
         self.nrows
     }
 
+    /// Number of columns `n` in the sparse matrix.
+    ///
+    /// # Returns
+    /// Column count `ncols`.
     #[inline]
     pub fn ncols(&self) -> usize {
         self.ncols
     }
 
+    /// Number of explicitly stored nonzero entries (`nnz`).
+    ///
+    /// # Returns
+    /// Length of `col_ind`, `val_re`, and `val_im`.
     #[inline]
     pub fn nnz(&self) -> usize {
         self.nnz
     }
 
+    /// Opaque structural identifier associated with this matrix's CSR sparsity pattern.
+    ///
+    /// Preserved across [`Self::update_values`] calls so symbolic analyses (such as
+    /// [`CsrTriangularAnalysis`] or symbolic sparse direct factorizations) can verify pattern
+    /// compatibility without downloading `row_ptr`/`col_ind` from the device.
+    ///
+    /// # Returns
+    /// 64-bit structural pattern identifier.
     #[inline]
     pub fn pattern_id(&self) -> u64 {
         self.pattern_id
@@ -984,7 +1550,18 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix<R,
         unsafe { ArrayArg::from_raw_parts(self.val_im.clone(), self.nnz.max(1)) }
     }
 
-    /// Download CSR index structure `(row_ptr, col_ind)` to host.
+    /// Download the 0-based CSR index structure `(row_ptr, col_ind)` to host memory without
+    /// transferring the numerical values.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    ///
+    /// # Returns
+    /// Tuple `(row_ptr, col_ind)` where `row_ptr.len() == self.nrows() + 1` and
+    /// `col_ind.len() == self.nnz()`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`] if reading `row_ptr` or `col_ind` from the GPU fails.
     pub fn pattern_to_host(&self, client: &ComputeClient<R>) -> Result<(Vec<i32>, Vec<i32>)> {
         let rp_bytes = client
             .read_one(self.row_ptr.clone())
@@ -1001,7 +1578,18 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix<R,
         Ok((row_ptr, col_ind))
     }
 
-    /// Download `(row_ptr, col_ind, val_re, val_im)` to host.
+    /// Download the complete CSR representation `(row_ptr, col_ind, val_re, val_im)` to host
+    /// memory in split real/imaginary arrays.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    ///
+    /// # Returns
+    /// Tuple `(row_ptr, col_ind, val_re, val_im)` with `row_ptr.len() == self.nrows() + 1` and
+    /// `col_ind.len() == val_re.len() == val_im.len() == self.nnz()`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`] if reading any device buffer fails.
     #[allow(clippy::type_complexity)]
     pub fn to_host_real_imag(
         &self,
@@ -1022,7 +1610,18 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix<R,
         Ok((row_ptr, col_ind, val_re, val_im))
     }
 
-    /// Download `(row_ptr, col_ind, values)` to host.
+    /// Download the complete CSR representation `(row_ptr, col_ind, values)` to host memory with
+    /// interleaved `Complex<F>` values.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    ///
+    /// # Returns
+    /// Tuple `(row_ptr, col_ind, values)` with `row_ptr.len() == self.nrows() + 1` and
+    /// `col_ind.len() == values.len() == self.nnz()`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`] if reading any device buffer fails.
     #[allow(clippy::type_complexity)]
     pub fn to_host(
         &self,
@@ -1037,7 +1636,19 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix<R,
         Ok((rp, ci, vals))
     }
 
-    /// Convert to a dense column-major [`ComplexDenseMatrix`] (for testing / small matrices).
+    /// Convert this sparse CSR matrix into a column-major [`ComplexDenseMatrix`] on the device.
+    ///
+    /// Downloads the CSR arrays to host, scatters entries into a dense `nrows × ncols` array, and
+    /// uploads the result; intended for small matrices, debugging, and verification tests.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    ///
+    /// # Returns
+    /// A newly allocated [`ComplexDenseMatrix`] of shape `(self.nrows(), self.ncols())`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`] if downloading the CSR buffers fails.
     pub fn to_dense(&self, client: &ComputeClient<R>) -> Result<ComplexDenseMatrix<R, F>> {
         let (rp, ci, vals) = self.to_host(client)?;
         let mut dense = vec![Complex::zero(); self.nrows * self.ncols];
@@ -1050,8 +1661,23 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix<R,
         ComplexDenseMatrix::from_col_major(client, self.nrows, self.ncols, &dense)
     }
 
-    /// Update the numeric values of an existing [`ComplexCsrMatrix`] in-place without changing its
-    /// sparsity pattern (`values.len() == self.nnz()`).
+    /// Replace the numerical values of an existing [`ComplexCsrMatrix`] in place without altering
+    /// its CSR sparsity pattern or `pattern_id`.
+    ///
+    /// Useful for frequency-sweep simulations (e.g., Helmholtz / Maxwell / RF sweeps) and nonlinear
+    /// iterations where the mesh topology stays fixed while matrix entries vary, allowing symbolic
+    /// analyses such as [`CsrTriangularAnalysis`] to be reused without recomputation.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `values`: New interleaved complex nonzero values in exact CSR order; must satisfy
+    ///   `values.len() == self.nnz()`.
+    ///
+    /// # Returns
+    /// `Ok(())` on success; `val_re` and `val_im` device buffers are replaced in place.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `values.len() != self.nnz()`.
     pub fn update_values(
         &mut self,
         client: &ComputeClient<R>,
@@ -1078,7 +1704,24 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix<R,
         Ok(())
     }
 
-    /// Build a transposed (optionally conjugated) [`ComplexCsrMatrix`] on host and upload to device.
+    /// Form the explicit transpose `Aᵀ` (`conj == false`) or Hermitian conjugate transpose
+    /// `Aᴴ = Āᵀ` (`conj == true`) as a new 0-based sorted [`ComplexCsrMatrix`].
+    ///
+    /// Performs a linear-time `O(nrows + ncols + nnz)` two-pass counting transpose on the host
+    /// (preserving sorted column indices within each output row) and uploads the resulting CSR
+    /// matrix to the device.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `conj`: If `false`, returns the unconjugated transpose `Aᵀ`; if `true`, negates the
+    ///   imaginary parts to return the Hermitian adjoint `Aᴴ`.
+    ///
+    /// # Returns
+    /// A newly allocated `(self.ncols() × self.nrows())` [`ComplexCsrMatrix`] on the device.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`] if downloading `self` from the device fails.
+    /// - [`LibreSparseError::InvalidCsr`] if the transposed pattern fails validation.
     pub fn transpose(&self, client: &ComputeClient<R>, conj: bool) -> Result<Self> {
         let (rp, ci, re, im) = self.to_host_real_imag(client)?;
         let m = self.nrows;
@@ -1113,7 +1756,33 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix<R,
 }
 
 impl<R: Runtime> CsrTriangularAnalysis<R> {
-    /// Analyze a device-resident square [`ComplexCsrMatrix`] for a lower or upper triangular solve.
+    /// Build a reusable level-set (wavefront) dependency schedule for GPU sparse triangular
+    /// solves ([`zcsr_sptrsv`]) on a square [`ComplexCsrMatrix`].
+    ///
+    /// Computes the directed acyclic graph (DAG) of row dependencies in the lower or upper
+    /// triangle selected by `uplo`, partitions rows into independent wavefront levels, groups
+    /// narrow consecutive levels into single-CTA fused kernels and wide levels into multi-CTA
+    /// launches, and records `a.pattern_id()` for structural reuse across numeric updates.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `a`: Square 0-based [`ComplexCsrMatrix`] whose triangular sparsity pattern is analyzed.
+    /// - `uplo`: Selects whether to analyze the lower triangle (`Uplo::Lower`) or upper triangle
+    ///   (`Uplo::Upper`) of `a`.
+    ///
+    /// # Returns
+    /// A device-resident [`CsrTriangularAnalysis`] reusable across any number of [`zcsr_sptrsv`]
+    /// calls sharing the same sparsity pattern.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+    /// - [`LibreSparseError::DeviceError`] if downloading `a`'s CSR pattern fails.
+    /// - [`LibreSparseError::InvalidCsr`] if the underlying CSR structure is invalid.
+    ///
+    /// # References
+    /// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.), Ch. 11. SIAM.
+    /// - Naumov, M. (2011). *Parallel Solution of Sparse Triangular Linear Systems in the
+    ///   Preconditioned Iterative Methods on the GPU*. NVIDIA Technical Report NVR-2011-001.
     pub fn analyze_complex_csr<F: Float + CubeElement + num_traits::Float>(
         client: &ComputeClient<R>,
         a: &ComplexCsrMatrix<R, F>,
@@ -1137,12 +1806,37 @@ impl<R: Runtime> CsrTriangularAnalysis<R> {
 // Object-safe Complex Linear Operator & Preconditioner Traits
 // ============================================================================
 
-/// Square complex linear operator `y <- A * x` usable by complex iterative solvers.
+/// Object-safe abstraction for a square `n × n` complex linear operator `y ← A x`.
+///
+/// Enables both explicit matrix storage ([`ComplexCsrMatrix`] via [`zcsr_spmv`]/[`zcsr_spmm`],
+/// [`ComplexDenseMatrix`] via [`zgemv`]/[`zgemm`]) and **matrix-free** GPU operators (e.g.,
+/// FFT-accelerated BEM / FMM, spectral-element Helmholtz stencils, Schur-complement operators,
+/// or shifted Hamiltonians `(A - σ M)`) to plug directly into complex Krylov iterative solvers
+/// (`zpcg_solve`, `zcocg_solve`, `zcsym_solve`, `zgmres_solve`, `zbicgstab_solve`,
+/// `zminres_solve`).
+///
+/// # References
+/// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.). SIAM.
 pub trait ComplexLinearOperator<R: Runtime, F: Float + CubeElement + num_traits::Float> {
-    /// Dimension `n` of the square `n x n` operator.
+    /// Dimension `n` of the square `n × n` complex operator.
+    ///
+    /// # Returns
+    /// Operator dimension `n` (matching both input and output vector lengths).
     fn nrows(&self) -> usize;
 
-    /// Apply the operator: overwrite `y` with `A * x`.
+    /// Apply the linear operator to a single complex vector: overwrite `y` with `A x`.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `x`: Input complex vector of length `self.nrows()`.
+    /// - `y`: Output complex vector of length `self.nrows()`, overwritten in place.
+    ///
+    /// # Returns
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `x.len() != self.nrows()` or
+    ///   `y.len() != self.nrows()`.
     fn apply(
         &self,
         client: &ComputeClient<R>,
@@ -1150,7 +1844,23 @@ pub trait ComplexLinearOperator<R: Runtime, F: Float + CubeElement + num_traits:
         y: &mut ComplexDeviceVec<R, F>,
     ) -> Result<()>;
 
-    /// Apply the operator to a block of column vectors: overwrite `y` with `A * x`.
+    /// Apply the linear operator to a block of `k` column vectors: overwrite `y` with `A X`.
+    ///
+    /// The default implementation iterates over columns calling [`Self::apply`]; explicit matrix
+    /// types ([`ComplexCsrMatrix`] and [`ComplexDenseMatrix`]) override this with batched
+    /// [`zcsr_spmm`] / [`zgemm`] for higher GPU arithmetic intensity.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `x`: Input `n × k` column-major complex matrix (`x.nrows() == self.nrows()`).
+    /// - `y`: Output `n × k` column-major complex matrix, overwritten in place.
+    ///
+    /// # Returns
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `x.nrows() != self.nrows()`,
+    ///   `y.nrows() != self.nrows()`, or `y.ncols() != x.ncols()`.
     fn apply_mat(
         &self,
         client: &ComputeClient<R>,
@@ -1186,9 +1896,35 @@ pub trait ComplexLinearOperator<R: Runtime, F: Float + CubeElement + num_traits:
     }
 }
 
-/// Complex preconditioner `z <- M^{-1} * r` usable by complex iterative solvers.
+/// Object-safe abstraction for a complex preconditioner `z ← M⁻¹ r` used to accelerate complex
+/// Krylov iterative solvers.
+///
+/// Consumed by preconditioned complex Krylov methods (`zpcg_solve`, `zcocg_solve`, `zcsym_solve`,
+/// `zgmres_solve`, `zbicgstab_solve`, `zminres_solve`) to approximate `A⁻¹` via complex Jacobi,
+/// complex ILU(0)/ILUT, complex IC(0), shifted-Laplacian / Helmholtz multigrid, or custom
+/// domain-decomposition preconditioners.
+///
+/// Note on symmetry requirements:
+/// - `zpcg_solve` and `zminres_solve` require `M` to be Hermitian positive definite (`M = Mᴴ > 0`).
+/// - `zcocg_solve` and `zcsym_solve` require `M` to be complex-symmetric (`M = Mᵀ`).
+/// - `zgmres_solve` and `zbicgstab_solve` accept arbitrary nonsingular complex preconditioners.
+///
+/// # References
+/// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.), Ch. 9–10. SIAM.
 pub trait ComplexPreconditioner<R: Runtime, F: Float + CubeElement + num_traits::Float> {
-    /// Apply the preconditioner: overwrite `z` with `M^{-1} * r`.
+    /// Apply the preconditioner to a single residual vector: overwrite `z` with `M⁻¹ r`.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `r`: Input residual vector of length `n`.
+    /// - `z`: Output preconditioned vector of length `n`, overwritten in place.
+    ///
+    /// # Returns
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `r` or `z` does not match the preconditioner
+    ///   dimension.
     fn apply(
         &self,
         client: &ComputeClient<R>,
@@ -1196,7 +1932,22 @@ pub trait ComplexPreconditioner<R: Runtime, F: Float + CubeElement + num_traits:
         z: &mut ComplexDeviceVec<R, F>,
     ) -> Result<()>;
 
-    /// Apply the preconditioner to a block of column vectors.
+    /// Apply the preconditioner to a block of `k` column vectors: overwrite `z` with `M⁻¹ R`.
+    ///
+    /// The default implementation applies [`Self::apply`] column-by-column; block preconditioners
+    /// may override this for batched execution.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `r`: Input `n × k` column-major complex matrix.
+    /// - `z`: Output `n × k` column-major complex matrix of identical shape, overwritten in place.
+    ///
+    /// # Returns
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `z` does not have the same shape as `r` or
+    ///   `r.nrows()` mismatches the preconditioner dimension.
     fn apply_mat(
         &self,
         client: &ComputeClient<R>,
@@ -1566,7 +2317,21 @@ fn zscale_tri_submatrix_kernel<F: Float + CubeElement>(
     }
 }
 
-/// Scale a complex vector in-place: `x <- alpha * x` (NaN-safe when `alpha == 0`).
+/// Scale a complex GPU vector in place by a complex scalar: `x ← α x` (`zscal` / `cscal`).
+///
+/// Updates both split-SoA buffers via `(α_r + i α_i)(x_r + i x_i) = (α_r x_r - α_i x_i) +
+/// i (α_r x_i + α_i x_r)` in a single 1D coalesced GPU kernel launch. When `α == 1 + 0i` or `x`
+/// is empty, returns immediately without launching a kernel. When `α == 0 + 0i`, writes exact
+/// zeros directly without reading `x` (NaN-safe, preventing `0 · NaN = NaN` propagation).
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `alpha`: Complex scalar multiplier `α`.
+/// - `x`: Complex device vector to scale in place.
+///
+/// # References
+/// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
+///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
 pub fn zscal<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     alpha: Complex<F>,
@@ -1593,7 +2358,20 @@ pub fn zscal<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 }
 
-/// Scale a complex vector by a real scalar in-place: `x <- alpha * x` (`zdscal`/`csscal`).
+/// Scale a complex GPU vector in place by a real scalar: `x ← α x` (`zdscal` / `csscal`).
+///
+/// Equivalent to `zscal(client, Complex::from_real(alpha), x)`, scaling both real and imaginary
+/// components by the real scalar `α` (NaN-safe when `α == 0`, no-op when `α == 1`). Common when
+/// normalizing Krylov basis vectors by their real Euclidean norm `1 / ‖v‖₂`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `alpha`: Real scalar multiplier `α`.
+/// - `x`: Complex device vector to scale in place.
+///
+/// # References
+/// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
+///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
 pub fn zdscal<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     alpha: F,
@@ -1602,7 +2380,15 @@ pub fn zdscal<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     zscal(client, Complex::from_real(alpha), x);
 }
 
-/// Conjugate a complex vector in-place: `x <- conj(x)`.
+/// Replace a complex GPU vector in place with its elementwise complex conjugate: `x ← x̄`.
+///
+/// Exploits the split-SoA layout by negating only the imaginary buffer `x.im` in a single
+/// coalesced pass while leaving `x.re` untouched (halving memory bandwidth relative to
+/// interleaved AoS storage).
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `x`: Complex device vector conjugated in place (`x_i ← Re(x_i) - i·Im(x_i)`).
 pub fn zconj<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     x: &mut ComplexDeviceVec<R, F>,
@@ -1617,7 +2403,27 @@ pub fn zconj<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 }
 
-/// Complex AXPY: `y <- alpha * x + y`.
+/// Complex BLAS Level 1 AXPY: `y ← α x + y` (`zaxpy` / `caxpy`).
+///
+/// Accumulates `α x` into `y` in place across the paired split-SoA `(re, im)` buffers in a
+/// single coalesced GPU launch. Returns immediately without launching a kernel when `x` is empty
+/// or `α == 0 + 0i`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `alpha`: Complex scalar multiplier `α`.
+/// - `x`: Input complex device vector of length `n`.
+/// - `y`: Input/output complex device vector of length `n`, updated in place.
+///
+/// # Returns
+/// `Ok(())` on success.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `x.len() != y.len()`.
+///
+/// # References
+/// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
+///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
 pub fn zaxpy<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     alpha: Complex<F>,
@@ -1653,7 +2459,28 @@ pub fn zaxpy<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// Complex AXPBY: `y <- alpha * x + beta * y` (NaN-safe when `beta == 0`).
+/// Complex BLAS Level 1 fused linear combination (AXPBY): `y ← α x + β y` (`zaxpby` / `caxpby`).
+///
+/// Fuses scaling `y` by `β` and adding `α x` into a single memory-bound GPU pass (avoiding
+/// separate [`zscal`] + [`zaxpy`] traffic). When `β == 0 + 0i`, overwrites `y ← α x` without
+/// reading the prior contents of `y` (NaN-safe, suitable for uninitialized destination vectors).
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `alpha`: Complex scalar multiplier `α` applied to `x`.
+/// - `x`: Input complex device vector of length `n`.
+/// - `beta`: Complex scalar multiplier `β` applied to `y`.
+/// - `y`: Input/output complex device vector of length `n`, updated in place.
+///
+/// # Returns
+/// `Ok(())` on success.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `x.len() != y.len()`.
+///
+/// # References
+/// - Blackford, L. S., et al. (2002). *An Updated Set of Basic Linear Algebra Subprograms (BLAS)*.
+///   ACM Trans. Math. Softw. 28(2), 135–151.
 pub fn zaxpby<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     alpha: Complex<F>,
@@ -1694,9 +2521,13 @@ pub fn zaxpby<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// Reusable GPU scratch workspace for complex dot products (`zdotc`, `zdotu`) and norms (`znrm2`).
+/// Reusable GPU reduction scratch workspace for complex inner products ([`zdotc`], [`zdotu`]) and
+/// Euclidean norms ([`znrm2`]).
 ///
-/// Eliminates per-iteration device allocations and enables single-sync or zero-sync Krylov loops.
+/// Pre-allocates partial-sum reduction buffers and a packed 2-element scalar readback slot so
+/// iterative Krylov solvers (`zpcg_solve`, `zcocg_solve`, `zcsym_solve`, `zgmres_solve`,
+/// `zbicgstab_solve`, `zminres_solve`) avoid per-iteration GPU allocations and complete each
+/// complex dot-product host readback in a single device-to-host synchronization.
 pub struct ComplexDotScratch<R: Runtime, F: Float> {
     pub(crate) dot_scratch: DotScratch<R, F>,
     pub(crate) out_re: DeviceScalar<R, F>,
@@ -1717,7 +2548,16 @@ fn zpack_scalar_pair_kernel<F: Float>(
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDotScratch<R, F> {
-    /// Allocate reusable reduction scratch buffers for vectors up to length `max_n`.
+    /// Allocate reusable GPU reduction scratch buffers sized for complex vectors up to length
+    /// `max_n`.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `max_n`: Expected maximum vector length; buffers grow automatically if a longer vector
+    ///   is later encountered.
+    ///
+    /// # Returns
+    /// A newly allocated [`ComplexDotScratch`] ready for repeated complex reductions.
     pub fn new(client: &ComputeClient<R>, max_n: usize) -> Self {
         let dot_scratch = DotScratch::new(client, max_n);
         let out_re = DeviceScalar::uninit(client);
@@ -1802,7 +2642,7 @@ pub(crate) fn zdot_into_with_scratch<R: Runtime, F: Float + CubeElement + num_tr
     Ok(())
 }
 
-/// Zero-sync device-resident squared Euclidean norm `||x||_2^2` into `out_sq`.
+/// Zero-sync device-resident squared Euclidean norm `‖x‖₂²` into `out_sq`.
 pub(crate) fn znrm2_sq_into_with_scratch<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     x: &ComplexDeviceVec<R, F>,
@@ -1924,7 +2764,34 @@ fn zdot_impl<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     zdot_with_scratch(client, x, y, conj_x, &mut scratch)
 }
 
-/// Hermitian conjugate dot product: $x^H y = \sum_i \overline{x_i} y_i$ (`zdotc`/`cdotc`).
+/// Hermitian (sesquilinear) complex inner product: `xᴴ y = ∑ᵢ conj(xᵢ) yᵢ` (`zdotc` / `cdotc`).
+///
+/// Conjugates the first vector `x` so that `xᴴ x = ‖x‖₂² ≥ 0` is strictly real and non-negative.
+/// This is the standard Euclidean inner product on `ℂⁿ` required by Hermitian Krylov solvers
+/// (`zpcg_solve`, `zminres_solve`), GMRES orthogonalization (`zgmres_solve`), and unitary
+/// Householder / Arnoldi projections. Contrast with [`zdotu`], which omits conjugation for
+/// complex-symmetric bilinear forms (`xᵀ y`).
+///
+/// Executes a two-stage parallel GPU reduction over the split-SoA `(re, im)` buffers using
+/// warp/plane reductions where available and packs `(re, im)` for a single host readback.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `x`: Left complex vector (conjugated in the inner product) of length `n`.
+/// - `y`: Right complex vector of length `n`.
+///
+/// # Returns
+/// Complex scalar `xᴴ y` (`0 + 0i` if `n == 0`).
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `x.len() != y.len()`.
+/// - [`LibreSparseError::DeviceError`] if reading the reduced scalar back to host fails.
+///
+/// # References
+/// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
+///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §1.1. Johns Hopkins
+///   University Press.
 pub fn zdotc<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     x: &ComplexDeviceVec<R, F>,
@@ -1933,7 +2800,34 @@ pub fn zdotc<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     zdot_impl(client, x, y, true, "zdotc")
 }
 
-/// Unconjugated complex dot product: $x^T y = \sum_i x_i y_i$ (`zdotu`/`cdotu`).
+/// Unconjugated complex bilinear dot product: `xᵀ y = ∑ᵢ xᵢ yᵢ` (`zdotu` / `cdotu`).
+///
+/// Computes the bilinear form without conjugating `x` (`Re = x_r y_r - x_i y_i`,
+/// `Im = x_r y_i + x_i y_r`). Essential for complex-symmetric Krylov solvers (`zcocg_solve`,
+/// `zcsym_solve`, complex-symmetric Lanczos) where `A = Aᵀ ≠ Aᴴ` (e.g., frequency-domain
+/// Helmholtz / Maxwell with PML) and `xᵀ x` may be complex or zero for non-zero `x`. Contrast
+/// with [`zdotc`], which computes the Hermitian inner product `xᴴ y`.
+///
+/// Executes a two-stage parallel GPU reduction over the split-SoA `(re, im)` buffers and packs
+/// `(re, im)` for a single host readback.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `x`: Left complex vector (unconjugated) of length `n`.
+/// - `y`: Right complex vector of length `n`.
+///
+/// # Returns
+/// Complex scalar `xᵀ y` (`0 + 0i` if `n == 0`).
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `x.len() != y.len()`.
+/// - [`LibreSparseError::DeviceError`] if reading the reduced scalar back to host fails.
+///
+/// # References
+/// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
+///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
+/// - van der Vorst, H. A., & Melissen, J. B. M. (1990). *A Petrov-Galerkin Type Method for
+///   Solving `Ax = b`, Where `A` Is Symmetric Complex*. IEEE Trans. Magn. 26(2), 706–708.
 pub fn zdotu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     x: &ComplexDeviceVec<R, F>,
@@ -1942,7 +2836,25 @@ pub fn zdotu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     zdot_impl(client, x, y, false, "zdotu")
 }
 
-/// Euclidean 2-norm of a complex vector: $\|x\|_2 = \sqrt{\sum_i (|x_{r,i}|^2 + |x_{i,i}|^2)}$ (`dznrm2`/`scnrm2`).
+/// Euclidean (ℓ₂) norm of a complex GPU vector: `‖x‖₂ = √(∑ᵢ (Re(xᵢ)² + Im(xᵢ)²))`
+/// (`dznrm2` / `scnrm2`).
+///
+/// Reduces the squared modulus sum `∑ᵢ |xᵢ|²` on the GPU in a single real-valued reduction over
+/// both split-SoA buffers and takes the square root on the host.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `x`: Input complex device vector of length `n`.
+///
+/// # Returns
+/// Non-negative real scalar `‖x‖₂` (`0` if `x` is empty).
+///
+/// # Errors
+/// - [`LibreSparseError::DeviceError`] if reading the reduced scalar back to host fails.
+///
+/// # References
+/// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
+///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
 pub fn znrm2<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     x: &ComplexDeviceVec<R, F>,
@@ -1954,8 +2866,27 @@ pub fn znrm2<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     znrm2_with_scratch(client, x, &mut scratch)
 }
 
-/// 0-based index of the element maximizing $|\operatorname{Re}(x_i)| + |\operatorname{Im}(x_i)|$
-/// (matching BLAS `izamax`/`icamax`).
+/// 0-based index of the element maximizing the ℓ₁ component magnitude `|Re(xᵢ)| + |Im(xᵢ)|`
+/// (matching BLAS `izamax` / `icamax`, converted to 0-based indexing).
+///
+/// Follows the standard BLAS/LAPACK convention of maximizing `|Re(xᵢ)| + |Im(xᵢ)|` rather than
+/// `|xᵢ| = √(Re(xᵢ)² + Im(xᵢ)²)` (breaking ties in favor of the smallest index), matching pivot
+/// selection in complex partial-pivoted LU (`zgetrf`).
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `x`: Non-empty input complex device vector.
+///
+/// # Returns
+/// 0-based index `i ∈ [0, x.len())` achieving the maximum `|Re(xᵢ)| + |Im(xᵢ)|`.
+///
+/// # Errors
+/// - [`LibreSparseError::EmptyInput`] if `x.is_empty()`.
+/// - [`LibreSparseError::DeviceError`] if transferring `x` to host fails.
+///
+/// # References
+/// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
+///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
 pub fn ziamax<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     x: &ComplexDeviceVec<R, F>,
@@ -2282,7 +3213,41 @@ pub(crate) fn zgemv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
     }
 }
 
-/// Complex dense matrix-vector product: `y <- alpha * op(A) * x + beta * y` (`zgemv`/`cgemv`).
+/// Complex BLAS Level 2 dense matrix-vector product: `y ← α op(A) x + β y` (`zgemv` / `cgemv`).
+///
+/// Dispatches a fused single-launch 2D GPU workgroup (`32×8 = 256` threads) operating directly on
+/// the split-SoA `(re, im)` column-major buffers:
+/// - [`ComplexOp::NoTrans`]: `tx ∈ 0..32` maps to 32 consecutive rows for coalesced column-major
+///   loads of `A`, while `ty ∈ 0..8` stripes across columns and reduces partial sums in shared
+///   memory.
+/// - [`ComplexOp::Trans`] (`Aᵀ`) and [`ComplexOp::ConjTrans`] (`Aᴴ`): `ty ∈ 0..8` assigns 8
+///   columns per workgroup and `tx ∈ 0..32` reduces along each column with coalesced loads of `A`
+///   and `x` (negating `Im(A)` when `ConjTrans`).
+///
+/// When `β == 0 + 0i`, overwrites `y` without reading its prior contents (NaN-safe).
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `op`: Matrix transformation [`ComplexOp`]: `NoTrans` (`A`), `Trans` (`Aᵀ`), or `ConjTrans`
+///   (`Aᴴ`).
+/// - `alpha`: Complex scalar multiplier `α`.
+/// - `a`: Column-major `m × n` [`ComplexDenseMatrix`].
+/// - `x`: Input [`ComplexDeviceVec`] of length `n` (for `NoTrans`) or `m` (for `Trans` /
+///   `ConjTrans`).
+/// - `beta`: Complex scalar multiplier `β` applied to `y`.
+/// - `y`: Input/output [`ComplexDeviceVec`] of length `m` (for `NoTrans`) or `n` (for `Trans` /
+///   `ConjTrans`), updated in place.
+///
+/// # Returns
+/// `Ok(())` on success.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `x.len()` or `y.len()` does not match the
+///   dimensions of `op(A)`.
+///
+/// # References
+/// - Dongarra, J. J., Du Croz, J., Hammarling, S., & Hanson, R. J. (1988). *An Extended Set of
+///   FORTRAN Basic Linear Algebra Subprograms*. ACM Trans. Math. Softw. 14(1), 1–17.
 #[allow(clippy::too_many_arguments)]
 pub fn zgemv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
@@ -2428,8 +3393,7 @@ fn zgemm3m_epilogue_beta_kernel<F: Float + CubeElement>(
     }
 }
 
-/// Complex submatrix GEMM:
-/// $C \leftarrow \alpha \operatorname{op}_A(A) \operatorname{op}_B(B) + \beta C$.
+/// Complex submatrix GEMM: `C ← α op_A(A) op_B(B) + β C`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn zgemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
@@ -2846,8 +3810,47 @@ pub(crate) fn zgemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
     }
 }
 
-/// Complex general matrix-matrix multiplication:
-/// $C \leftarrow \alpha \operatorname{op}_A(A) \operatorname{op}_B(B) + \beta C$ (`zgemm`/`cgemm`).
+/// Complex BLAS Level 3 general matrix-matrix multiplication:
+/// `C ← α op_A(A) op_B(B) + β C` (`zgemm` / `cgemm`).
+///
+/// Exploits the split-SoA `(re, im)` column-major representation of [`ComplexDenseMatrix`] to
+/// delegate directly to the tuned real GPU GEMM engine (`gemm_submatrix`):
+/// - **4M method** (small/medium matrices, zero workspace): computes the real and imaginary
+///   products via 4 real GEMMs (`Re = A_r B_r - s_a s_b A_i B_i`,
+///   `Im = s_b A_r B_i + s_a A_i B_r`, where `s_a, s_b ∈ {+1, -1}` encode conjugation).
+/// - **3M Gauss method** (large matrices: `m, n, k ≥ 64` and `m·n·k ≥ 2.4×10⁷` in `f64`, or
+///   `m, n, k ≥ 256` in `f32`): forms `T_A = A_r + s_a A_i` and `T_B = B_r + s_b B_i` and
+///   evaluates `P₁ = A_r B_r`, `P₂ = A_i B_i`, `P₃ = T_A T_B` in 3 real GEMMs (25% FLOP
+///   reduction), reconstructing `Re = P₁ - s P₂` and `Im = P₃ - P₁ - s P₂` in a fused epilogue
+///   (Higham, 1992; Van Zee & Smith, 2017).
+/// - When `α` has a non-zero imaginary part, pre-scales the smaller of `A` or `B` into a compact
+///   temporary buffer (`O(mk)` or `O(kn)`) and dispatches through the real-`α` path. When `β` has
+///   a non-zero imaginary part, pre-scales `C` in place first.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `op_a`: Transformation [`ComplexOp`] applied to `a` (`NoTrans`, `Trans`, or `ConjTrans`).
+/// - `op_b`: Transformation [`ComplexOp`] applied to `b` (`NoTrans`, `Trans`, or `ConjTrans`).
+/// - `alpha`: Complex scalar multiplier `α`.
+/// - `a`: Left column-major [`ComplexDenseMatrix`] such that `op_A(A)` has shape `m × k`.
+/// - `b`: Right column-major [`ComplexDenseMatrix`] such that `op_B(B)` has shape `k × n`.
+/// - `beta`: Complex scalar multiplier `β` applied to `c` (NaN-safe overwrite when `β == 0 + 0i`).
+/// - `c`: Column-major `m × n` [`ComplexDenseMatrix`], updated in place.
+///
+/// # Returns
+/// `Ok(())` on success.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if the inner dimensions `k` of `op_A(A)` and
+///   `op_B(B)` do not match, or if `c` does not have shape `m × n`.
+///
+/// # References
+/// - Dongarra, J. J., Du Croz, J., Hammarling, S., & Duff, I. S. (1990). *A Set of Level 3 Basic
+///   Linear Algebra Subprograms*. ACM Trans. Math. Softw. 16(1), 1–17.
+/// - Higham, N. J. (1992). *Stability of a Method for Multiplying Complex Matrices with Three
+///   Real Matrix Multiplications*. SIAM J. Matrix Anal. Appl. 13(3), 681–687.
+/// - Van Zee, F. G., & Smith, T. M. (2017). *Implementing High-Performance Complex Matrix
+///   Multiplication via the 3m and 4m Methods*. ACM Trans. Math. Softw. 44(1), Article 7.
 #[allow(clippy::too_many_arguments)]
 pub fn zgemm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
@@ -2909,11 +3912,11 @@ pub fn zgemm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// Internal submatrix Hermitian rank-$k$ update (`zherk`):
-/// - `NoTrans`: $C \leftarrow \alpha A A^H + \beta C$
-/// - `ConjTrans`: $C \leftarrow \alpha A^H A + \beta C$
+/// Internal submatrix Hermitian rank-`k` update (`zherk`):
+/// - `NoTrans`: `C ← α A Aᴴ + β C`
+/// - `ConjTrans`: `C ← α Aᴴ A + β C`
 ///
-/// Updates ONLY the triangle selected by `uplo`, zeroing the imaginary part of the diagonal of $C$.
+/// Updates ONLY the triangle selected by `uplo`, zeroing the imaginary part of the diagonal of `C`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn zherk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
@@ -3028,12 +4031,46 @@ pub(crate) fn zherk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
     }
 }
 
-/// Hermitian rank-$k$ update (`zherk`/`cherk`):
-/// - `ComplexOp::NoTrans`: $C \leftarrow \alpha A A^H + \beta C$
-/// - `ComplexOp::ConjTrans`: $C \leftarrow \alpha A^H A + \beta C$
+/// Complex BLAS Level 3 Hermitian rank-`k` update (`zherk` / `cherk`):
+/// - [`ComplexOp::NoTrans`]: `C ← α A Aᴴ + β C`
+/// - [`ComplexOp::ConjTrans`]: `C ← α Aᴴ A + β C`
 ///
-/// Both `alpha` and `beta` are real scalars (matching BLAS `zherk`). Only the triangle selected
-/// by `uplo` is read and modified, and the diagonal of `C` is forced strictly real.
+/// Updates a Hermitian matrix `C = Cᴴ` in place by computing only the active triangle selected by
+/// `uplo` (leaving the opposite triangle untouched). Exploits split-SoA storage by evaluating the
+/// symmetric real part (`α (op(A_r) op(A_r)ᵀ + op(A_i) op(A_i)ᵀ) + β C_r`) via two real
+/// `syrk_submatrix` calls and the skew-symmetric imaginary part (`±α (A_i A_rᵀ - A_r A_iᵀ)`) via
+/// two triangular `gemm_tri_submatrix` calls, then explicitly zeroing `Im(diag(C))` to enforce a
+/// strictly real Hermitian diagonal.
+///
+/// Because `α` and `β` must be real scalars to preserve Hermiticity (`(α A Aᴴ + β C)ᴴ = α A Aᴴ +
+/// β C`), both take type `F`. Contrast with [`zsyrk`], which computes the unconjugated
+/// complex-symmetric rank-`k` update `C ← α A Aᵀ + β C` with complex scalars `α, β`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `uplo`: Active triangle [`Uplo`] of `c` to read and overwrite (`Uplo::Lower` or
+///   `Uplo::Upper`).
+/// - `op`: Matrix operation [`ComplexOp`]: must be [`ComplexOp::NoTrans`] (`A` is `n × k`) or
+///   [`ComplexOp::ConjTrans`] (`A` is `k × n`). [`ComplexOp::Trans`] is rejected.
+/// - `alpha`: Real scalar multiplier `α`.
+/// - `a`: Column-major [`ComplexDenseMatrix`] of shape `n × k` (`NoTrans`) or `k × n`
+///   (`ConjTrans`).
+/// - `beta`: Real scalar multiplier `β` applied to the active triangle of `c` (NaN-safe overwrite
+///   when `β == 0`).
+/// - `c`: Square `n × n` column-major [`ComplexDenseMatrix`] whose active `uplo` triangle is
+///   updated in place with a strictly real diagonal.
+///
+/// # Returns
+/// `Ok(())` on success.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidConfig`] if `op == ComplexOp::Trans`.
+/// - [`LibreSparseError::DimensionMismatch`] if `c` is not square or `c.nrows() != n`.
+///
+/// # References
+/// - Dongarra, J. J., Du Croz, J., Hammarling, S., & Duff, I. S. (1990). *A Set of Level 3 Basic
+///   Linear Algebra Subprograms*. ACM Trans. Math. Softw. 16(1), 1–17.
+/// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.). SIAM.
 #[allow(clippy::too_many_arguments)]
 pub fn zherk<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
@@ -3090,9 +4127,9 @@ pub fn zherk<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// Internal submatrix complex-symmetric rank-$k$ update (`zsyrk`):
-/// - `NoTrans`: $C \leftarrow \alpha A A^T + \beta C$
-/// - `Trans`: $C \leftarrow \alpha A^T A + \beta C$
+/// Internal submatrix complex-symmetric rank-`k` update (`zsyrk`):
+/// - `NoTrans`: `C ← α A Aᵀ + β C`
+/// - `Trans`: `C ← α Aᵀ A + β C`
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn zsyrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
@@ -3285,9 +4322,45 @@ pub(crate) fn zsyrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
     }
 }
 
-/// Complex-symmetric rank-$k$ update (`zsyrk`/`csyrk`):
-/// - `ComplexOp::NoTrans`: $C \leftarrow \alpha A A^T + \beta C$
-/// - `ComplexOp::Trans`: $C \leftarrow \alpha A^T A + \beta C$
+/// Complex BLAS Level 3 complex-symmetric rank-`k` update (`zsyrk` / `csyrk`):
+/// - [`ComplexOp::NoTrans`]: `C ← α A Aᵀ + β C`
+/// - [`ComplexOp::Trans`]: `C ← α Aᵀ A + β C`
+///
+/// Updates a complex-symmetric matrix (`C = Cᵀ ≠ Cᴴ`, ubiquitous in frequency-domain Helmholtz,
+/// Maxwell with PML/lossy media, acoustic scattering, and RF/circuit impedance modeling) in place
+/// by reading and writing only the triangle selected by `uplo`. Exploits split-SoA storage by
+/// evaluating `Re(A Aᵀ) = A_r A_rᵀ - A_i A_iᵀ` via two real `syrk_submatrix` calls and
+/// `Im(A Aᵀ) = A_r A_iᵀ + A_i A_rᵀ` via two triangular `gemm_tri_submatrix` calls (pre-scaling a
+/// compact copy of `A` when `Im(α) ≠ 0`, and pre-scaling `C` when `Im(β) ≠ 0`).
+///
+/// Unlike [`zherk`], both `α` and `β` are general complex scalars (`Complex<F>`), the diagonal of
+/// `C` remains complex-valued, and transposition is unconjugated (`Aᵀ`). Use [`zherk`] for
+/// Hermitian rank-`k` updates (`A Aᴴ` / `Aᴴ A`).
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `uplo`: Active triangle [`Uplo`] of `c` to read and overwrite (`Uplo::Lower` or
+///   `Uplo::Upper`).
+/// - `op`: Matrix operation [`ComplexOp`]: must be [`ComplexOp::NoTrans`] (`A` is `n × k`) or
+///   [`ComplexOp::Trans`] (`A` is `k × n`). [`ComplexOp::ConjTrans`] is rejected.
+/// - `alpha`: Complex scalar multiplier `α`.
+/// - `a`: Column-major [`ComplexDenseMatrix`] of shape `n × k` (`NoTrans`) or `k × n` (`Trans`).
+/// - `beta`: Complex scalar multiplier `β` applied to the active triangle of `c` (NaN-safe
+///   overwrite when `β == 0 + 0i`).
+/// - `c`: Square `n × n` column-major [`ComplexDenseMatrix`] whose active `uplo` triangle is
+///   updated in place.
+///
+/// # Returns
+/// `Ok(())` on success.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidConfig`] if `op == ComplexOp::ConjTrans`.
+/// - [`LibreSparseError::DimensionMismatch`] if `c` is not square or `c.nrows() != n`.
+///
+/// # References
+/// - Dongarra, J. J., Du Croz, J., Hammarling, S., & Duff, I. S. (1990). *A Set of Level 3 Basic
+///   Linear Algebra Subprograms*. ACM Trans. Math. Softw. 16(1), 1–17.
+/// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.). SIAM.
 #[allow(clippy::too_many_arguments)]
 pub fn zsyrk<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
@@ -4100,8 +5173,8 @@ fn ztrsm_recursive<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 }
 
 /// Internal recursive divide-and-conquer complex submatrix triangular solve (`ztrsm`):
-/// - `Side::Left`: $\operatorname{op}(A) X = \alpha B$
-/// - `Side::Right`: $X \operatorname{op}(A) = \alpha B$
+/// - `Side::Left`: `op(A) X = α B`
+/// - `Side::Right`: `X op(A) = α B`
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn ztrsm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
@@ -4163,9 +5236,45 @@ pub(crate) fn ztrsm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
     );
 }
 
-/// Complex triangular matrix solve (`ztrsm`/`ctrsm`):
-/// - `Side::Left`: $\operatorname{op}(A) X = \alpha B$
-/// - `Side::Right`: $X \operatorname{op}(A) = \alpha B$
+/// Complex BLAS Level 3 triangular matrix solve (`ztrsm` / `ctrsm`):
+/// - [`Side::Left`]: solves `op(A) X = α B`, overwriting `B` with `X`
+/// - [`Side::Right`]: solves `X op(A) = α B`, overwriting `B` with `X`
+///
+/// Uses a recursive divide-and-conquer blocked algorithm on the GPU: partitions the triangular
+/// dimension until subblocks fit within `≤ 32×32` shared-memory diagonal tiles (solved via
+/// Smith-scaled complex division without host sync), and delegates all off-diagonal panel updates
+/// (`B₂ ← B₂ - op(A₂₁) X₁`) to [`zgemm`] (including 3M Gauss GEMM on large trailing panels).
+///
+/// Only the triangle of `a` selected by `uplo` is accessed; when `diag == Diag::Unit`, the
+/// diagonal of `a` is assumed to be `1 + 0i` and is not read. When `α == 0 + 0i`, `b` is zeroed
+/// directly without reading `a` or `b` (NaN-safe).
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `side`: [`Side::Left`] (`op(A) X = α B`) or [`Side::Right`] (`X op(A) = α B`).
+/// - `uplo`: [`Uplo::Lower`] or [`Uplo::Upper`] selecting which triangle of `a` is stored.
+/// - `op`: Matrix operation [`ComplexOp`] applied to `a`: `NoTrans` (`A`), `Trans` (`Aᵀ`), or
+///   `ConjTrans` (`Aᴴ`).
+/// - `diag`: [`Diag::Unit`] (implicit unit diagonal `1 + 0i`) or [`Diag::NonUnit`] (explicit
+///   complex diagonal stored in `a`).
+/// - `alpha`: Complex scalar multiplier `α` applied to `b`.
+/// - `a`: Square column-major [`ComplexDenseMatrix`] of order `b.nrows()` (`Side::Left`) or
+///   `b.ncols()` (`Side::Right`).
+/// - `b`: Column-major `m × n` [`ComplexDenseMatrix`] holding `B` on entry and overwritten in
+///   place with the solution `X`.
+///
+/// # Returns
+/// `Ok(())` on success.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square or its order does not match
+///   `b.nrows()` (`Side::Left`) or `b.ncols()` (`Side::Right`).
+///
+/// # References
+/// - Dongarra, J. J., Du Croz, J., Hammarling, S., & Duff, I. S. (1990). *A Set of Level 3 Basic
+///   Linear Algebra Subprograms*. ACM Trans. Math. Softw. 16(1), 1–17.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §3.1. Johns Hopkins
+///   University Press.
 #[allow(clippy::too_many_arguments)]
 pub fn ztrsm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
@@ -4218,7 +5327,32 @@ pub fn ztrsm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// Complex dense triangular solve with a single vector: $\operatorname{op}(A) x = b$ (`ztrsv`/`ctrsv`).
+/// Complex BLAS Level 2 dense triangular vector solve: `op(A) x = b` (`ztrsv` / `ctrsv`).
+///
+/// Overwrites `x` in place with `op(A)⁻¹ x` by dispatching to the recursive blocked triangular
+/// solver (`ztrsm_submatrix` with `Side::Left`, `nrhs = 1`, `α = 1 + 0i`). Only the triangle
+/// selected by `uplo` is read; when `diag == Diag::Unit`, the diagonal of `a` is treated as
+/// `1 + 0i` and not accessed.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `uplo`: [`Uplo::Lower`] or [`Uplo::Upper`] selecting the stored triangle of `a`.
+/// - `op`: Matrix operation [`ComplexOp`] applied to `a`: `NoTrans` (`A`), `Trans` (`Aᵀ`), or
+///   `ConjTrans` (`Aᴴ`).
+/// - `diag`: [`Diag::Unit`] (unit diagonal `1 + 0i`) or [`Diag::NonUnit`] (explicit diagonal).
+/// - `a`: Square `n × n` column-major [`ComplexDenseMatrix`].
+/// - `x`: Complex device vector of length `n` holding the right-hand side `b` on entry and
+///   overwritten in place with the solution `x`.
+///
+/// # Returns
+/// `Ok(())` on success.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square or `x.len() != a.nrows()`.
+///
+/// # References
+/// - Dongarra, J. J., Du Croz, J., Hammarling, S., & Hanson, R. J. (1988). *An Extended Set of
+///   FORTRAN Basic Linear Algebra Subprograms*. ACM Trans. Math. Softw. 14(1), 1–17.
 #[allow(clippy::too_many_arguments)]
 pub fn ztrsv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
@@ -4318,7 +5452,29 @@ fn zcsr_spmv_kernel<F: Float + CubeElement>(
     }
 }
 
-/// Complex CSR sparse matrix-vector multiply: `y <- alpha * A * x + beta * y`.
+/// Complex CSR sparse matrix-vector multiply: `y ← α A x + β y`.
+///
+/// Launches a 1D GPU kernel assigning one thread per row of `a`, streaming the shared 0-based CSR
+/// indices (`row_ptr`, `col_ind`) alongside split-SoA real/imaginary values (`val_re`, `val_im`)
+/// and split-SoA vectors (`x`, `y`). When `β == 0 + 0i`, overwrites `y ← α A x` directly without
+/// reading `y` (NaN-safe).
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `alpha`: Complex scalar multiplier `α`.
+/// - `a`: 0-based `m × n` [`ComplexCsrMatrix`] in split-SoA GPU layout.
+/// - `x`: Input [`ComplexDeviceVec`] of length `a.ncols()`.
+/// - `beta`: Complex scalar multiplier `β` applied to `y`.
+/// - `y`: Input/output [`ComplexDeviceVec`] of length `a.nrows()`, updated in place.
+///
+/// # Returns
+/// `Ok(())` on success.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `x.len() != a.ncols()` or `y.len() != a.nrows()`.
+///
+/// # References
+/// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.), Ch. 3. SIAM.
 pub fn zcsr_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     alpha: Complex<F>,
@@ -4370,7 +5526,34 @@ pub fn zcsr_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// Complex CSR sparse matrix-vector multiply with operation (`NoTrans`, `Trans`, `ConjTrans`).
+/// Complex CSR sparse matrix-vector multiply with matrix operation: `y ← α op(A) x + β y`.
+///
+/// Supports [`ComplexOp::NoTrans`] (`A`), [`ComplexOp::Trans`] (`Aᵀ`, unconjugated), and
+/// [`ComplexOp::ConjTrans`] (`Aᴴ`, Hermitian adjoint). For `NoTrans`, dispatches directly to
+/// [`zcsr_spmv`]; for `Trans` and `ConjTrans`, forms the explicit transposed/conjugated CSR
+/// matrix via [`ComplexCsrMatrix::transpose`] and invokes [`zcsr_spmv`]. If applying `Aᵀ` or `Aᴴ`
+/// repeatedly in a solver loop, precompute `a.transpose(client, conj)` once and call [`zcsr_spmv`]
+/// directly to avoid repeated transpositions.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `op`: Matrix operation [`ComplexOp`] (`NoTrans`, `Trans`, or `ConjTrans`).
+/// - `alpha`: Complex scalar multiplier `α`.
+/// - `a`: 0-based `m × n` [`ComplexCsrMatrix`].
+/// - `x`: Input [`ComplexDeviceVec`] of length `n` (`NoTrans`) or `m` (`Trans` / `ConjTrans`).
+/// - `beta`: Complex scalar multiplier `β` applied to `y` (NaN-safe when `β == 0 + 0i`).
+/// - `y`: Input/output [`ComplexDeviceVec`] of length `m` (`NoTrans`) or `n` (`Trans` /
+///   `ConjTrans`), updated in place.
+///
+/// # Returns
+/// `Ok(())` on success.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `x` or `y` length mismatches `op(A)`.
+/// - [`LibreSparseError::DeviceError`] if transposing `a` fails to read device buffers.
+///
+/// # References
+/// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.), Ch. 3. SIAM.
 #[allow(clippy::too_many_arguments)]
 pub fn zcsr_spmv_op<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
@@ -4455,7 +5638,32 @@ fn zcsr_spmm_kernel<F: Float + CubeElement>(
     }
 }
 
-/// Complex CSR sparse matrix-dense matrix multiply: `C <- alpha * A * B + beta * C`.
+/// Complex CSR sparse matrix–dense matrix multiplication: `C ← α A B + β C`.
+///
+/// Computes the product of a 0-based sparse [`ComplexCsrMatrix`] `A` (`m × k`) with a column-major
+/// dense [`ComplexDenseMatrix`] `B` (`k × n`) into `C` (`m × n`) in a single GPU launch assigning
+/// one thread per output element `(row, col_rhs)`. Used for block Krylov methods (block GMRES,
+/// LOBPCG / Lanczos subspace iterations) and multi-RHS sparse operators (`ComplexLinearOperator::apply_mat`).
+/// When `β == 0 + 0i`, overwrites `C ← α A B` directly without reading `C` (NaN-safe).
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `alpha`: Complex scalar multiplier `α`.
+/// - `a`: 0-based `m × k` [`ComplexCsrMatrix`] in split-SoA GPU layout.
+/// - `b`: Column-major `k × n` [`ComplexDenseMatrix`] (`b.nrows() == a.ncols()`).
+/// - `beta`: Complex scalar multiplier `β` applied to `c`.
+/// - `c`: Column-major `m × n` [`ComplexDenseMatrix`] (`c.nrows() == a.nrows()`,
+///   `c.ncols() == b.ncols()`), updated in place.
+///
+/// # Returns
+/// `Ok(())` on success.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `b.nrows() != a.ncols()`, `c.nrows() != a.nrows()`,
+///   or `c.ncols() != b.ncols()`.
+///
+/// # References
+/// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.), Ch. 3. SIAM.
 pub fn zcsr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     alpha: Complex<F>,
@@ -4645,10 +5853,41 @@ fn zcsr_sptrsv_level_kernel<F: Float>(
     }
 }
 
-/// Level-scheduled GPU complex CSR sparse triangular solve: computes `x = T^{-1} b` where `T` is
-/// the lower or upper triangle of `a` (selected by `analysis.uplo()`).
+/// Level-scheduled GPU complex CSR sparse triangular solve: `T x = b` (`x ← T⁻¹ b`).
 ///
-/// Set `conj = true` to solve with $\bar{T}$ (conjugate values, same triangle).
+/// Extracts the lower or upper triangular part `T` of a square 0-based [`ComplexCsrMatrix`] `a`
+/// (as selected by `analysis.uplo()`) and solves `T x = b` in parallel across wavefront levels
+/// precomputed by [`CsrTriangularAnalysis::analyze_complex_csr`]. Narrow consecutive dependency
+/// levels execute inside a single fused GPU workgroup with `sync_storage()` barriers to amortize
+/// kernel launch overhead, while wide levels dispatch across the full GPU grid. Diagonal
+/// divisions (when `diag == Diag::NonUnit`) use overflow-resistant Smith-scaled complex division.
+///
+/// Entries outside the active triangle (`col > row` for `Uplo::Lower`, `col < row` for
+/// `Uplo::Upper`) are ignored, allowing combined `L + U` factors (such as complex ILU(0)/ILUT
+/// preconditioners) to be stored in a single CSR matrix.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `analysis`: Precomputed [`CsrTriangularAnalysis`] matching `a`'s sparsity pattern and
+///   selecting `Uplo::Lower` or `Uplo::Upper`.
+/// - `diag`: [`Diag::Unit`] (assumes unit diagonal `1 + 0i`, ignoring stored diagonal entries) or
+///   [`Diag::NonUnit`] (divides by the explicit complex diagonal entry in each row of `a`).
+/// - `a`: Square `n × n` 0-based [`ComplexCsrMatrix`] whose triangular part defines `T`.
+/// - `b`: Right-hand side [`ComplexDeviceVec`] of length `n`.
+/// - `x`: Solution [`ComplexDeviceVec`] of length `n`, overwritten in place with `T⁻¹ b` (must
+///   not alias `b` for out-of-place level-scheduled reads/writes).
+///
+/// # Returns
+/// `Ok(())` on success.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not `n × n` matching `analysis`, or if
+///   `b.len() != n` or `x.len() != n`.
+///
+/// # References
+/// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.), Ch. 11. SIAM.
+/// - Naumov, M. (2011). *Parallel Solution of Sparse Triangular Linear Systems in the
+///   Preconditioned Iterative Methods on the GPU*. NVIDIA Technical Report NVR-2011-001.
 #[allow(clippy::too_many_arguments)]
 pub fn zcsr_sptrsv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,

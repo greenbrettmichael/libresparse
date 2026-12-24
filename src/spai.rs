@@ -1,28 +1,51 @@
 //! Sparse Approximate Inverse (`SPAI`) and Factorized Sparse Approximate Inverse
 //! (`AINV` / `SAINV`) preconditioners with **100% triangular-solve-free** GPU apply.
 //!
-//! Because [`Preconditioner::apply`] executes purely as GPU `SpMV` (and [`Preconditioner::apply_mat`]
-//! as GPU `SpMM`), these preconditioners completely eliminate triangular DAG wavefront bottlenecks
-//! on massively parallel GPUs and pair naturally with block Krylov methods and [`lobpcg_solve`](crate::lobpcg_solve):
+//! Unlike incomplete factorizations (`IC` / `ILU`), approximate inverse preconditioners apply
+//! `z = M r` purely via GPU `SpMV` (and block preconditioning `Z = M R` purely via GPU `SpMM`).
+//! Because there are **zero sparse triangular solves** and **zero DAG wavefront barriers**,
+//! [`Preconditioner::apply`] and [`Preconditioner::apply_mat`] achieve full GPU parallelism even
+//! on matrices with irregular graphs, deep triangular DAGs, or strong nonsymmetry, and pair
+//! naturally with block Krylov solvers and [`lobpcg_solve`](crate::lobpcg_solve):
 //!
-//! - [`SpaiPreconditioner`]: Left Sparse Approximate Inverse minimizing $\|M A - I\|_F^2$:
-//!   - [`SpaiPattern::SparsityOfA`] and [`SpaiPattern::PowerOfA`]: **100% GPU-native setup &
-//!     zero-allocation GPU [`refactorize`](SpaiPreconditioner::refactorize)** via GPU $H = A A^T$
-//!     (`CsrSpgemmPlan`) + warp-parallel batched Cholesky normal-equations kernel in shared memory
-//!     (with automatic host `f64` Householder QR fallback for hub rows wider than 36 nonzeros).
-//!   - [`SpaiPattern::Adaptive`]: Grote–Huckle (1997) adaptive residual-reduction pattern
-//!     enrichment via exact `f64` Householder QR.
-//!   - Single-`csr_spmv` apply ($z = M r$) and single-`csr_spmm` block apply ($Z = M R$).
-//! - [`AinvPreconditioner`]: Benzi–Cullum–Tůma (2000) stabilized SPD `SAINV` ($M = Z D^{-1} Z^T$,
-//!   mathematically guaranteed positive definite for [`pcg_solve`](crate::pcg_solve) and
-//!   [`lobpcg_solve`](crate::lobpcg_solve)) and nonsymmetric `AINV` ($M = Z D^{-1} W^T$ for
-//!   [`gmres_solve`](crate::gmres_solve) / [`bicgstab_solve`](crate::bicgstab_solve)).
-//!   - Pure GPU apply: 2 `csr_spmv` launches + 1 diagonal scale kernel (and 2 `csr_spmm` launches
-//!     for `apply_mat`), with optional symmetric reordering fused into $Z$ and $W^T$ at zero extra
-//!     apply cost.
+//! - [`SpaiPreconditioner`]: Frobenius-norm Left Sparse Approximate Inverse minimizing
+//!   `‖M A - I‖_F² = ∑_i ‖m_iᵀ A - e_iᵀ‖_2²` via `n` independent row-wise least-squares solves:
+//!   - [`SpaiPattern::SparsityOfA`] and [`SpaiPattern::PowerOfA`]: **100% GPU-native setup and
+//!     zero-allocation GPU [`SpaiPreconditioner::refactorize`]** via GPU Gram matrix `H = A Aᵀ`
+//!     ([`CsrSpgemmPlan`]) + warp-parallel batched Cholesky normal-equations solve in shared
+//!     memory (with automatic exact host `f64` Householder QR fallback for rare hub rows wider
+//!     than `36` nonzeros).
+//!   - [`SpaiPattern::Adaptive`]: Grote & Huckle (1997) adaptive residual-reduction pattern
+//!     enrichment solved via exact `f64` Householder QR least squares per row.
+//!   - Single `csr_spmv` apply (`z = M r`) and single `csr_spmm` block apply (`Z = M R`). Best
+//!     paired with [`gmres_solve`](crate::gmres_solve), [`fgmres_solve`](crate::fgmres_solve),
+//!     [`bicgstab_solve`](crate::bicgstab_solve), and [`idrs_solve`](crate::idrs_solve) because
+//!     `M` is generally nonsymmetric even when `A` is symmetric.
+//! - [`AinvPreconditioner`]: Factored Sparse Approximate Inverse via sparse `A`-biconjugation:
+//!   - **Stabilized SPD `SAINV`** (`symmetric: true`, Benzi, Cullum & Tůma 2000; Benzi & Tůma
+//!     2003): `M = Z D⁻¹ Zᵀ` with `d_j = z_jᵀ A z_j > 0`, mathematically guaranteed positive
+//!     definite and breakdown-free for any SPD matrix — ideal for [`pcg_solve`](crate::pcg_solve)
+//!     and [`lobpcg_solve`](crate::lobpcg_solve).
+//!   - **Nonsymmetric `AINV`** (`symmetric: false`, Benzi, Meyer & Tůma 1996): `M = Z D⁻¹ Wᵀ`
+//!     for [`gmres_solve`](crate::gmres_solve) and [`bicgstab_solve`](crate::bicgstab_solve).
+//!   - Pure GPU apply: 2 `csr_spmv` launches and 1 diagonal scale kernel (or 2 `csr_spmm` launches
+//!     and 1 row scale for `apply_mat`), with optional symmetric reordering fused into `Z` and `Wᵀ`
+//!     at zero extra apply cost.
 //!
-//! All GPU kernels use $\le 7$ storage buffers, $\le 6\text{ KB}$ shared memory, zero `u64`, and
-//! zero float atomics for full portability across CUDA, Vulkan SPIR-V, and WebGPU/WGSL.
+//! All GPU kernels use `≤ 7` storage buffers, `≤ 6 KB` shared memory, zero `u64`, and zero
+//! floating-point atomics for full portability across CUDA, Vulkan SPIR-V, and WebGPU/WGSL.
+//!
+//! # References
+//! - M. J. Grote and T. Huckle, *Parallel Preconditioning with Sparse Approximate Inverses*,
+//!   SIAM J. Sci. Comput., 18(3):838–853, 1997.
+//! - M. Benzi, C. D. Meyer, and M. Tůma, *A Sparse Approximate Inverse Preconditioner for the
+//!   Conjugate Gradient Method*, SIAM J. Sci. Comput., 17(5):1135–1149, 1996.
+//! - M. Benzi, J. K. Cullum, and M. Tůma, *Robust Approximate Inverse Preconditioning for the
+//!   Conjugate Gradient Method*, SIAM J. Sci. Comput., 22(4):1318–1332, 2000.
+//! - M. Benzi and M. Tůma, *A Robust Incomplete Factorization Preconditioner for Positive
+//!   Definite Matrices*, Numer. Linear Algebra Appl., 10(5–6):385–400, 2003.
+//! - R. Bridson and W.-P. Tang, *Ordering, Anisotropy, and Factored Sparse Approximate
+//!   Inverses*, SIAM J. Sci. Comput., 21(3):867–882, 1999.
 
 use core::mem::size_of;
 
@@ -52,36 +75,54 @@ const SPAI_WG_THREADS: u32 = 32;
 // Public Configuration Types
 // ============================================================================
 
-/// Sparsity pattern strategy for [`SpaiPreconditioner`].
+/// Sparsity pattern selection strategy for [`SpaiPreconditioner`].
+///
+/// Determines the prescribed or adaptively discovered support `J_i` of each row `m_iᵀ` in the
+/// left sparse approximate inverse `M ≈ A⁻¹`.
+///
+/// # References
+/// - M. J. Grote and T. Huckle, *Parallel Preconditioning with Sparse Approximate Inverses*,
+///   SIAM J. Sci. Comput., 18(3):838–853, 1997.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum SpaiPattern {
-    /// Static pattern matching the sparsity of $A$ (with mandatory diagonal; default).
-    /// Supports 100% GPU setup and zero-allocation GPU [`refactorize`](SpaiPreconditioner::refactorize).
+    /// Static sparsity pattern matching `S(A)` augmented with a mandatory diagonal (default).
+    ///
+    /// Fastest setup and supports 100% GPU construction plus zero-allocation GPU
+    /// [`SpaiPreconditioner::refactorize`].
     #[default]
     SparsityOfA,
-    /// Static pattern matching the sparsity of $I + A + \dots + A^p$ (computed via GPU
-    /// [`csr_spgemm`]). Typically `PowerOfA(2)` gives substantially stronger preconditioning than
-    /// `SparsityOfA` while remaining 100% GPU-refactorizable.
+    /// Static sparsity pattern matching the union `S(I + A + ... + A^p)` computed via GPU
+    /// [`csr_spgemm`] (clamped to `p >= 1`).
+    ///
+    /// Typically `PowerOfA(2)` yields substantially stronger preconditioning than
+    /// `SparsityOfA` while remaining 100% GPU-refactorizable via
+    /// [`SpaiPreconditioner::refactorize`].
     PowerOfA(usize),
-    /// Grote–Huckle (1997) adaptive pattern enrichment: starts from the diagonal and greedily adds
-    /// columns maximizing 1-step residual reduction until `residual_tol` or `max_nnz_per_row` is
-    /// reached.
+    /// Grote–Huckle (1997) adaptive pattern enrichment via exact `f64` Householder QR.
+    ///
+    /// Starts from the diagonal entry and greedily adds candidate column indices maximizing
+    /// 1-step reduction in `‖m_iᵀ A - e_iᵀ‖_2` until either `residual_tol` or `max_nnz_per_row`
+    /// is reached. Does not support [`SpaiPreconditioner::refactorize`] (rebuild via
+    /// [`SpaiPreconditioner::from_csr_with_config`]).
     Adaptive {
-        /// Maximum number of nonzeros allowed per row of $M$.
+        /// Maximum number of nonzeros allowed per row of `M` (clamped to `>= 1`).
         max_nnz_per_row: usize,
-        /// Target Euclidean norm $\|m_i^T A - e_i^T\|_2$ per row.
+        /// Target per-row Euclidean least-squares residual `‖m_iᵀ A - e_iᵀ‖_2` (clamped to `>= 0.0`).
         residual_tol: f64,
     },
 }
 
 /// Configuration for [`SpaiPreconditioner`].
+///
+/// Controls the sparsity pattern strategy and Tikhonov regularization for the independent
+/// row-wise least-squares problems minimizing `‖M A - I‖_F²`.
 #[derive(Debug, Clone, Copy)]
 pub struct SpaiConfig {
-    /// Sparsity pattern mode (default: [`SpaiPattern::SparsityOfA`]).
+    /// Sparsity pattern strategy (default: [`SpaiPattern::SparsityOfA`]).
     pub pattern: SpaiPattern,
-    /// Tikhonov ridge regularization $\lambda \ge 0$ added to the local normal equations
-    /// $(A_{\mathcal{J},:} A_{\mathcal{J},:}^T + \lambda I)$ for numerical robustness on singular
-    /// or ill-conditioned subblocks (default: `1e-12`).
+    /// Tikhonov ridge regularization `λ ≥ 0` added to the local normal equations
+    /// `(A_{J,:} A_{J,:}ᵀ + λ I)` (or used as a pivot threshold in QR fallback) for numerical
+    /// robustness on rank-deficient or ill-conditioned subblocks (default: `1e-12`).
     pub regularization: f64,
 }
 
@@ -95,20 +136,35 @@ impl Default for SpaiConfig {
 }
 
 /// Configuration for [`AinvPreconditioner`] (Factorized Sparse Approximate Inverse `SAINV` / `AINV`).
+///
+/// Controls drop-tolerance sparsification, per-column fill caps, symmetric SPD stabilization vs.
+/// nonsymmetric two-sided `A`-biconjugation, and fill-reducing symmetric reordering.
+///
+/// # References
+/// - M. Benzi, C. D. Meyer, and M. Tůma, *A Sparse Approximate Inverse Preconditioner for the
+///   Conjugate Gradient Method*, SIAM J. Sci. Comput., 17(5):1135–1149, 1996.
+/// - M. Benzi, J. K. Cullum, and M. Tůma, *Robust Approximate Inverse Preconditioning for the
+///   Conjugate Gradient Method*, SIAM J. Sci. Comput., 22(4):1318–1332, 2000.
+/// - R. Bridson and W.-P. Tang, *Ordering, Anisotropy, and Factored Sparse Approximate
+///   Inverses*, SIAM J. Sci. Comput., 21(3):867–882, 1999.
 #[derive(Debug, Clone)]
 pub struct AinvConfig {
-    /// Magnitude drop tolerance for off-diagonal entries of the inverse factors $Z$ (and $W$)
-    /// during $A$-biconjugation (default: `0.05`).
+    /// Magnitude drop tolerance for strictly upper off-diagonal entries of the inverse factors
+    /// `Z` (and `W` when `symmetric == false`) during sparse `A`-biconjugation (default: `0.05`).
     pub drop_tol: f64,
-    /// Maximum number of off-diagonal entries retained per column of $Z$ (and $W$) (default: `32`).
+    /// Maximum number of off-diagonal entries retained per column of `Z` (and `W`) after
+    /// drop-tolerance filtering (default: `32`).
     pub max_nnz_per_col: usize,
-    /// If `true` (default), computes Benzi–Cullum–Tůma stabilized SPD `SAINV`
-    /// ($M = Z D^{-1} Z^T$ with $d_j = z_j^T A z_j > 0$ guaranteed for any SPD matrix).
-    /// If `false`, computes nonsymmetric `AINV` ($M = Z D^{-1} W^T$) for general matrices.
+    /// If `true` (default), computes Benzi–Cullum–Tůma stabilized SPD `SAINV` (`M = Z D⁻¹ Zᵀ`
+    /// with `d_j = z_jᵀ A z_j > 0`, guaranteed SPD for any SPD matrix and safe for
+    /// [`pcg_solve`](crate::pcg_solve) / [`lobpcg_solve`](crate::lobpcg_solve)).
+    /// If `false`, computes nonsymmetric two-sided `AINV` (`M = Z D⁻¹ Wᵀ`) for general systems
+    /// solved with [`gmres_solve`](crate::gmres_solve) or [`bicgstab_solve`](crate::bicgstab_solve).
     pub symmetric: bool,
-    /// Optional symmetric reordering applied before $A$-biconjugation (default:
-    /// [`Ordering::Natural`]; [`Ordering::Rcm`] or [`Ordering::Amd`] often improve sparsity of
-    /// $Z$). Fused directly into $Z$ and $W^T$ at zero extra apply cost.
+    /// Optional symmetric reordering `P A Pᵀ` applied before `A`-biconjugation (default:
+    /// [`Ordering::Natural`]). [`Ordering::Rcm`] or [`Ordering::Amd`] often reduce fill in `Z`
+    /// and improve preconditioning quality (Bridson & Tang 1999). The permutation is fused
+    /// directly into `Z` and `Wᵀ` at zero extra apply cost.
     pub ordering: Ordering,
 }
 
@@ -566,13 +622,33 @@ struct StaticSpaiPlan<R: Runtime, F: Float> {
     m_ci_host: Vec<i32>,
 }
 
-/// Left Sparse Approximate Inverse preconditioner (`SPAI`: $\min_M \|M A - I\|_F^2$).
+/// Left Sparse Approximate Inverse preconditioner (`SPAI`: minimizes `‖M A - I‖_F²`).
 ///
-/// Applies $z = M r$ in a **single GPU `csr_spmv`** (and $Z = M R$ in a **single GPU `csr_spmm`**),
-/// with zero triangular solves and zero wavefront barriers. For static patterns
-/// ([`SpaiPattern::SparsityOfA`] and [`SpaiPattern::PowerOfA`]), both initial construction and
-/// [`refactorize`](Self::refactorize) execute on GPU via $H = A A^T$ (`CsrSpgemmPlan`) +
-/// warp-parallel batched Cholesky in shared memory.
+/// Computes an explicit sparse matrix `M ≈ A⁻¹` by decoupling the Frobenius-norm objective
+/// `‖M A - I‖_F² = ∑_i ‖m_iᵀ A - e_iᵀ‖_2²` into `n` completely independent row-wise least-squares
+/// problems.
+/// - For static patterns ([`SpaiPattern::SparsityOfA`] and [`SpaiPattern::PowerOfA`]), setup and
+///   [`Self::refactorize`] form `H = A Aᵀ` on GPU via [`CsrSpgemmPlan`] and solve each row's
+///   Tikhonov-regularized normal equations `(A_{J,:} A_{J,:}ᵀ + λ I) m_i = (Aᵀ)_{i, J}` in
+///   parallel using a 1-warp-per-row batched Cholesky solver in GPU shared memory (with automatic
+///   host `f64` Householder QR fallback for rare hub rows wider than `36` nonzeros).
+/// - For [`SpaiPattern::Adaptive`], Grote & Huckle's (1997) adaptive pattern enrichment solves
+///   each row via exact `f64` Householder QR.
+///
+/// # Use Cases & Krylov Pairing
+/// - **Zero triangular solves (100% GPU SpMV/SpMM apply)**: executes `z = M r` in a **single
+///   `csr_spmv`** and block `Z = M R` in a **single `csr_spmm`**. Ideal for poorly parallelizable
+///   graphs (deep triangular DAGs) or strongly nonsymmetric/indefinite matrices where `ILU(0)`
+///   breaks down or stalls.
+/// - Because `M` is generally nonsymmetric even when `A` is symmetric, pair with nonsymmetric
+///   Krylov solvers: [`gmres_solve`](crate::gmres_solve), [`fgmres_solve`](crate::fgmres_solve),
+///   [`bicgstab_solve`](crate::bicgstab_solve), or [`idrs_solve`](crate::idrs_solve). For an
+///   SPD SpMV-only preconditioner compatible with [`pcg_solve`](crate::pcg_solve), use
+///   [`AinvPreconditioner`] (`SAINV`).
+///
+/// # References
+/// - M. J. Grote and T. Huckle, *Parallel Preconditioning with Sparse Approximate Inverses*,
+///   SIAM J. Sci. Comput., 18(3):838–853, 1997.
 pub struct SpaiPreconditioner<R: Runtime, F: Float> {
     n: usize,
     m_mat: CsrMatrix<R, F>,
@@ -581,13 +657,55 @@ pub struct SpaiPreconditioner<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SpaiPreconditioner<R, F> {
-    /// Construct a Left-SPAI preconditioner with default [`SpaiConfig`]
+    /// Construct a Left-SPAI preconditioner with the default [`SpaiConfig`]
     /// ([`SpaiPattern::SparsityOfA`], `regularization = 1e-12`).
+    ///
+    /// Convenience wrapper around [`Self::from_csr_with_config`].
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client used for GPU allocations and kernel launches.
+    /// - `a`: Square sparse matrix in CSR format.
+    ///
+    /// # Returns
+    /// A ready-to-apply [`SpaiPreconditioner`] supporting fast GPU [`Self::refactorize`].
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square.
+    /// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if GPU pattern
+    ///   analysis or SpGEMM setup fails.
+    ///
+    /// # References
+    /// - M. J. Grote and T. Huckle, *Parallel Preconditioning with Sparse Approximate Inverses*,
+    ///   SIAM J. Sci. Comput., 18(3):838–853, 1997.
     pub fn from_csr(client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Self> {
         Self::from_csr_with_config(client, a, &SpaiConfig::default())
     }
 
-    /// Construct a Left-SPAI preconditioner with explicit [`SpaiConfig`].
+    /// Construct a Left-SPAI preconditioner minimizing `‖M A - I‖_F²` with explicit
+    /// [`SpaiConfig`].
+    ///
+    /// For static patterns ([`SpaiPattern::SparsityOfA`] / [`SpaiPattern::PowerOfA`]), builds
+    /// reusable GPU [`CsrTransposePlan`] and [`CsrSpgemmPlan`] plans for `Aᵀ` and `H = A Aᵀ`,
+    /// then solves all rows with `s ≤ 36` nonzeros in parallel on GPU (and wider hub rows via
+    /// host `f64` Householder QR). For [`SpaiPattern::Adaptive`], runs Grote–Huckle adaptive
+    /// QR enrichment on host and uploads the resulting sparse matrix `M` to GPU.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client used for GPU allocations and kernel launches.
+    /// - `a`: Square sparse matrix in CSR format.
+    /// - `config`: Configuration selecting [`SpaiPattern`] and Tikhonov `regularization`.
+    ///
+    /// # Returns
+    /// A ready-to-apply [`SpaiPreconditioner`] implementing [`Preconditioner`].
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+    /// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if device-to-host
+    ///   readout, transpose analysis, or SpGEMM fails.
+    ///
+    /// # References
+    /// - M. J. Grote and T. Huckle, *Parallel Preconditioning with Sparse Approximate Inverses*,
+    ///   SIAM J. Sci. Comput., 18(3):838–853, 1997.
     pub fn from_csr_with_config(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
@@ -704,9 +822,33 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SpaiPreconditioner<
         }
     }
 
-    /// Recompute numeric Left-SPAI values on GPU for an updated matrix `a` sharing the same
-    /// sparsity pattern (supported for [`SpaiPattern::SparsityOfA`] and
-    /// [`SpaiPattern::PowerOfA`]; zero GPU allocations when all rows have $\le 36$ nonzeros).
+    /// Recompute numeric Left-SPAI values `M ≈ A⁻¹` on GPU for an updated matrix `a` sharing the
+    /// same sparsity pattern (supported for [`SpaiPattern::SparsityOfA`] and
+    /// [`SpaiPattern::PowerOfA`]; **zero GPU allocations** when all rows of `M` have `≤ 36`
+    /// nonzeros).
+    ///
+    /// Reuses the cached [`CsrTransposePlan`] (`A → Aᵀ`) and [`CsrSpgemmPlan`] (`H = A Aᵀ`) to
+    /// refresh the Gram matrix in place, then re-runs the warp-parallel batched Cholesky solver
+    /// across all rows on GPU (plus host QR fallback for any hub rows with `s > 36`).
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `a`: Updated square CSR matrix with identical dimensions, `nnz`, and sparsity
+    ///   `pattern_id` as the matrix used during construction.
+    ///
+    /// # Returns
+    /// `Ok(())` once `self.matrix()` holds the updated sparse approximate inverse.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidConfig`] if this preconditioner was constructed with
+    ///   [`SpaiPattern::Adaptive`] (rebuild with [`Self::from_csr_with_config`] instead).
+    /// - [`LibreSparseError::InvalidCsr`] if `a`'s dimensions, `nnz`, or `pattern_id` do not
+    ///   match the analyzed sparsity pattern.
+    /// - [`LibreSparseError::DeviceError`] if host fallback readout fails on hub rows.
+    ///
+    /// # References
+    /// - M. J. Grote and T. Huckle, *Parallel Preconditioning with Sparse Approximate Inverses*,
+    ///   SIAM J. Sci. Comput., 18(3):838–853, 1997.
     pub fn refactorize(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
         let Some(ref mut plan) = self.static_plan else {
             return Err(LibreSparseError::InvalidConfig(
@@ -866,13 +1008,19 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SpaiPreconditioner<
         Ok(())
     }
 
-    /// Borrow the underlying GPU sparse approximate inverse matrix $M \approx A^{-1}$.
+    /// Borrow the underlying GPU sparse approximate inverse matrix `M ≈ A⁻¹`.
+    ///
+    /// # Returns
+    /// Immutable reference to the `n × n` CSR matrix `M` stored on GPU.
     #[inline]
     pub fn matrix(&self) -> &CsrMatrix<R, F> {
         &self.m_mat
     }
 
-    /// Number of stored nonzeros in $M$.
+    /// Return the total number of stored nonzeros in the sparse approximate inverse `M`.
+    ///
+    /// # Returns
+    /// Nonzero count `nnz(M)`.
     #[inline]
     pub fn nnz(&self) -> usize {
         self.m_mat.nnz()
@@ -882,6 +1030,19 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SpaiPreconditioner<
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F>
     for SpaiPreconditioner<R, F>
 {
+    /// Apply the Left-SPAI preconditioner `z = M r` on GPU using a single `csr_spmv` launch
+    /// (zero triangular solves, zero allocations).
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `r`: Input residual vector of length `n`.
+    /// - `z`: Output preconditioned vector of length `n` (overwritten in place).
+    ///
+    /// # Returns
+    /// `Ok(())` once `z = M r` has been computed on GPU.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `r.len() != n` or `z.len() != n`.
     fn apply(
         &self,
         client: &ComputeClient<R>,
@@ -903,6 +1064,20 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
         csr_spmv(client, one, &self.m_mat, r, zero, z)
     }
 
+    /// Apply the Left-SPAI preconditioner to a block of right-hand sides `Z = M R` on GPU using
+    /// a single `csr_spmm` launch (zero triangular solves).
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `r`: Input dense `n × k` right-hand-side block.
+    /// - `z`: Output dense `n × k` preconditioned block (overwritten in place).
+    ///
+    /// # Returns
+    /// `Ok(())` once `Z = M R` has been computed on GPU.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `r.nrows() != n`, `z.nrows() != n`, or
+    ///   `z.ncols() != r.ncols()`.
     fn apply_mat(
         &self,
         client: &ComputeClient<R>,
@@ -1143,18 +1318,40 @@ fn build_adaptive_spai<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 // AinvPreconditioner (Stabilized SPD SAINV & Nonsymmetric AINV)
 // ============================================================================
 
-/// Factorized Sparse Approximate Inverse preconditioner:
-/// - **Stabilized SPD `SAINV`** (`symmetric: true`, Benzi–Cullum–Tůma 2000):
-///   $A^{-1} \approx M = Z D^{-1} Z^T$ with $d_j = z_j^T A z_j > 0$ mathematically guaranteed
-///   positive for every SPD matrix — breakdown-free for [`pcg_solve`](crate::pcg_solve) and
-///   [`lobpcg_solve`](crate::lobpcg_solve).
-/// - **Nonsymmetric `AINV`** (`symmetric: false`): $A^{-1} \approx M = Z D^{-1} W^T$ via sparse
-///   $A$-biconjugation for [`gmres_solve`](crate::gmres_solve) and
-///   [`bicgstab_solve`](crate::bicgstab_solve).
+/// Factorized Sparse Approximate Inverse preconditioner (`SAINV` / `AINV`).
 ///
-/// GPU [`Preconditioner::apply`] executes in **2 `csr_spmv` launches + 1 diagonal scale** (and
-/// [`Preconditioner::apply_mat`] in **2 `csr_spmm` launches + 1 diagonal scale**) with zero
-/// triangular solves and zero per-apply allocations.
+/// Computes sparse unit upper-triangular inverse factors via left-looking sparse `A`-biconjugation
+/// (generalized Gram–Schmidt in the `A` inner product) with drop-tolerance and per-column fill
+/// dropping:
+/// - **Stabilized SPD `SAINV`** (`config.symmetric == true`, Benzi, Cullum & Tůma 2000; Benzi &
+///   Tůma 2003): `A⁻¹ ≈ M = Z D⁻¹ Zᵀ` where each pivot is computed directly as
+///   `d_j = z_jᵀ A z_j > 0`, which is mathematically guaranteed positive for every SPD matrix —
+///   eliminating breakdown and guaranteeing an SPD preconditioner.
+/// - **Nonsymmetric `AINV`** (`config.symmetric == false`, Benzi, Meyer & Tůma 1996):
+///   `A⁻¹ ≈ M = Z D⁻¹ Wᵀ` via two-sided `A`-biconjugation with `d_j = w_jᵀ A z_j`.
+///
+/// # Use Cases & Krylov Pairing
+/// - **Zero triangular solves (100% GPU SpMV/SpMM apply)**: [`Preconditioner::apply`] executes
+///   in **2 `csr_spmv` launches + 1 diagonal scale** (with zero per-apply allocations) and
+///   [`Preconditioner::apply_mat`] executes in **2 `csr_spmm` launches + 1 row scale**, avoiding
+///   all triangular DAG wavefront bottlenecks.
+/// - With `symmetric: true` (`SAINV`), pairs with [`pcg_solve`](crate::pcg_solve) and
+///   [`lobpcg_solve`](crate::lobpcg_solve) for SPD linear systems and symmetric eigensolvers.
+/// - With `symmetric: false` (`AINV`), pairs with [`gmres_solve`](crate::gmres_solve),
+///   [`fgmres_solve`](crate::fgmres_solve), [`bicgstab_solve`](crate::bicgstab_solve), and
+///   [`idrs_solve`](crate::idrs_solve) for general nonsymmetric systems.
+/// - Optional symmetric reordering ([`AinvConfig::ordering`]) is fused directly into `Z` and `Wᵀ`
+///   at zero extra apply cost (Bridson & Tang 1999).
+///
+/// # References
+/// - M. Benzi, C. D. Meyer, and M. Tůma, *A Sparse Approximate Inverse Preconditioner for the
+///   Conjugate Gradient Method*, SIAM J. Sci. Comput., 17(5):1135–1149, 1996.
+/// - M. Benzi, J. K. Cullum, and M. Tůma, *Robust Approximate Inverse Preconditioning for the
+///   Conjugate Gradient Method*, SIAM J. Sci. Comput., 22(4):1318–1332, 2000.
+/// - M. Benzi and M. Tůma, *A Robust Incomplete Factorization Preconditioner for Positive
+///   Definite Matrices*, Numer. Linear Algebra Appl., 10(5–6):385–400, 2003.
+/// - R. Bridson and W.-P. Tang, *Ordering, Anisotropy, and Factored Sparse Approximate
+///   Inverses*, SIAM J. Sci. Comput., 21(3):867–882, 1999.
 pub struct AinvPreconditioner<R: Runtime, F: Float> {
     n: usize,
     symmetric: bool,
@@ -1322,13 +1519,69 @@ fn sparse_bilinear_form(
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AinvPreconditioner<R, F> {
-    /// Construct a stabilized SPD `SAINV` preconditioner with default [`AinvConfig`].
+    /// Construct a stabilized SPD `SAINV` preconditioner (`M = Z D⁻¹ Zᵀ`) using the default
+    /// [`AinvConfig`] (`drop_tol = 0.05`, `max_nnz_per_col = 32`, `symmetric = true`,
+    /// [`Ordering::Natural`]).
+    ///
+    /// Convenience wrapper around [`Self::from_csr_with_config`].
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client used to upload the computed inverse factors and
+    ///   allocate GPU workspace vectors.
+    /// - `a`: Square symmetric positive-definite sparse matrix in CSR format.
+    ///
+    /// # Returns
+    /// A ready-to-apply SPD [`AinvPreconditioner`] suitable for [`pcg_solve`](crate::pcg_solve)
+    /// and [`lobpcg_solve`](crate::lobpcg_solve).
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square.
+    /// - [`LibreSparseError::DeviceError`] if device-to-host matrix readout fails.
+    ///
+    /// # References
+    /// - M. Benzi, J. K. Cullum, and M. Tůma, *Robust Approximate Inverse Preconditioning for the
+    ///   Conjugate Gradient Method*, SIAM J. Sci. Comput., 22(4):1318–1332, 2000.
     pub fn from_csr(client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Self> {
         Self::from_csr_with_config(client, a, &AinvConfig::default())
     }
 
-    /// Construct a `SAINV` (symmetric SPD) or `AINV` (nonsymmetric) preconditioner with explicit
-    /// [`AinvConfig`].
+    /// Construct a stabilized SPD `SAINV` (`M = Z D⁻¹ Zᵀ`) or nonsymmetric `AINV`
+    /// (`M = Z D⁻¹ Wᵀ`) preconditioner with explicit [`AinvConfig`].
+    ///
+    /// Runs left-looking sparse `A`-biconjugation in `f64` on the symmetrically reordered matrix
+    /// `P A Pᵀ`, dropping off-diagonal entries below `config.drop_tol` and capping each column to
+    /// at most `config.max_nnz_per_col` off-diagonals. In symmetric mode (`SAINV`), computes each
+    /// pivot via the positive bilinear form `d_j = z_jᵀ A z_j` (clamped below at `1e-12`). In
+    /// nonsymmetric mode (`AINV`), computes both `z_j` and `w_j` and pivot `d_j = w_jᵀ A z_j`.
+    /// The ordering `P` is fused directly into the uploaded GPU CSR matrices `Pᵀ Z` and `Wᵀ P` so
+    /// [`Preconditioner::apply`] incurs zero extra permutation cost.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client used to read `a` and upload the GPU inverse
+    ///   factors and apply workspace.
+    /// - `a`: Square sparse matrix in CSR format (must be symmetric positive definite when
+    ///   `config.symmetric == true`).
+    /// - `config`: Configuration specifying `drop_tol`, `max_nnz_per_col`, `symmetric`, and
+    ///   `ordering`.
+    ///
+    /// # Returns
+    /// A ready-to-apply [`AinvPreconditioner`] implementing [`Preconditioner`].
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+    /// - [`LibreSparseError::InvalidConfig`] if `config.ordering` specifies an invalid custom
+    ///   permutation.
+    /// - [`LibreSparseError::DeviceError`] if device-to-host matrix readout fails.
+    ///
+    /// # References
+    /// - M. Benzi, C. D. Meyer, and M. Tůma, *A Sparse Approximate Inverse Preconditioner for the
+    ///   Conjugate Gradient Method*, SIAM J. Sci. Comput., 17(5):1135–1149, 1996.
+    /// - M. Benzi, J. K. Cullum, and M. Tůma, *Robust Approximate Inverse Preconditioning for the
+    ///   Conjugate Gradient Method*, SIAM J. Sci. Comput., 22(4):1318–1332, 2000.
+    /// - M. Benzi and M. Tůma, *A Robust Incomplete Factorization Preconditioner for Positive
+    ///   Definite Matrices*, Numer. Linear Algebra Appl., 10(5–6):385–400, 2003.
+    /// - R. Bridson and W.-P. Tang, *Ordering, Anisotropy, and Factored Sparse Approximate
+    ///   Inverses*, SIAM J. Sci. Comput., 21(3):867–882, 1999.
     pub fn from_csr_with_config(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
@@ -1662,13 +1915,23 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AinvPreconditioner<
         })
     }
 
-    /// Whether this preconditioner is symmetric positive definite (`SAINV`).
+    /// Return whether this preconditioner is symmetric positive definite (`SAINV`:
+    /// `M = Z D⁻¹ Zᵀ`) rather than nonsymmetric (`AINV`: `M = Z D⁻¹ Wᵀ`).
+    ///
+    /// # Returns
+    /// `true` if built with `AinvConfig::symmetric == true`, `false` otherwise.
     #[inline]
     pub fn is_symmetric(&self) -> bool {
         self.symmetric
     }
 
-    /// Total nonzeros stored across $Z$ (and $W^T$ if nonsymmetric; for `SAINV`, reports `nnz(Z)`).
+    /// Return the total number of stored nonzeros across the inverse factor(s).
+    ///
+    /// For symmetric `SAINV`, reports `nnz(Z)` (since `Wᵀ = Zᵀ` is the transpose of `Z`). For
+    /// nonsymmetric `AINV`, reports `nnz(Z) + nnz(Wᵀ)`.
+    ///
+    /// # Returns
+    /// Total factor nonzero count.
     #[inline]
     pub fn factor_nnz(&self) -> usize {
         if self.symmetric {
@@ -1682,6 +1945,20 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AinvPreconditioner<
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F>
     for AinvPreconditioner<R, F>
 {
+    /// Apply the factored sparse approximate inverse preconditioner `z = Z D⁻¹ Wᵀ r` (or
+    /// `z = Z D⁻¹ Zᵀ r` for `SAINV`) on GPU in 2 `csr_spmv` launches + 1 diagonal scale kernel
+    /// with zero triangular solves and zero per-apply allocations.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `r`: Input residual vector of length `n`.
+    /// - `z`: Output preconditioned vector of length `n` (overwritten in place).
+    ///
+    /// # Returns
+    /// `Ok(())` once `z` holds the preconditioned vector.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `r.len() != n` or `z.len() != n`.
     fn apply(
         &self,
         client: &ComputeClient<R>,
@@ -1712,6 +1989,21 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
         csr_spmv(client, one, &self.z_mat, &tmp_b, zero, z)
     }
 
+    /// Apply the factored sparse approximate inverse preconditioner to a block of right-hand
+    /// sides `Z_out = Z D⁻¹ Wᵀ R` (or `Z D⁻¹ Zᵀ R` for `SAINV`) on GPU using 2 `csr_spmm`
+    /// launches + 1 row-scaling kernel (zero triangular solves).
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `r`: Input dense `n × k` right-hand-side block.
+    /// - `z`: Output dense `n × k` preconditioned block (overwritten in place).
+    ///
+    /// # Returns
+    /// `Ok(())` once `z` holds the preconditioned block.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `r.nrows() != n`, `z.nrows() != n`, or
+    ///   `z.ncols() != r.ncols()`.
     fn apply_mat(
         &self,
         client: &ComputeClient<R>,

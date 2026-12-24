@@ -1,9 +1,36 @@
-//! Blocked dense LU factorization with partial pivoting (`getrf`, `getrf_device_status`) and
-//! triangular solves (`getrs`, `getrs_vec`, `lu_solve`, `lu_solve_mat`).
+//! Blocked dense LU factorization with partial pivoting ([`getrf`], [`getrf_device_status`]),
+//! triangular solves ([`getrs`], [`getrs_vec`], [`lu_solve`], [`lu_solve_mat`]), and the
+//! stateful [`DenseLu`] direct solver.
 //!
-//! Computes $P A = L U$ in-place on a column-major `m x n` [`DenseMatrix`] (unit lower $L$,
-//! upper $U$, 0-based row-interchange pivots [`LuPivots`]), with zero-sync device-resident
-//! singularity status reporting ([`LuStatus`]) matching LAPACK / cuSOLVER `info` semantics.
+//! Computes `P A = L U` in place on a column-major `m × n` [`DenseMatrix`], storing unit lower
+//! triangular `L` strictly below the diagonal, upper triangular `U` on and above the diagonal,
+//! 0-based row-interchange pivots in [`LuPivots`], and device-resident singularity status in
+//! [`LuStatus`].
+//!
+//! # Algorithm
+//! Uses a two-level blocked right-looking LU factorization:
+//! - Outer macro-panels (`NB = 256` for `f32`, `NB = 128` for `f64`) are partitioned into
+//!   inner L1-resident micro-panels (`ib = 16`).
+//! - Tall panels (`m - j ≥ 512`) use multi-CTA Communication-Avoiding Tournament Pivoting
+//!   (CALU) across up to 32 SMs to find strong pivots in parallel, while smaller panels run a
+//!   single-CTA warp-shuffle partial-pivoting kernel (`getf2`).
+//! - Intra-panel row swaps and triangular solves are fused (`laswp + trsm`), trailing Schur
+//!   complements (`A₂₂ ← A₂₂ - L₂₁ U₁₂`) run on BLAS-3 tiled `GEMM`, and left-panel row
+//!   interchanges are deferred into a single coalesced `laswp` pass.
+//!
+//! # High-Level vs Low-Level API
+//! - Use [`DenseLu`] for reusable factorization handles with buffer reuse, out-of-place solves
+//!   (including transpose solves), and [`DirectSolver`](crate::DirectSolver) integration.
+//! - Use [`getrf`] / [`getrs`] / [`getrs_vec`] for LAPACK-style in-place control, or
+//!   [`getrf_device_status`] to defer singularity checks without host synchronization.
+//!
+//! # References
+//! - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §3.4. Johns
+//!   Hopkins University Press.
+//! - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+//!   `xGETRF` / `xGETRS`. SIAM.
+//! - Grigori, L., Demmel, J. W., & Xiang, H. (2011). *CALU: A Communication Optimal LU
+//!   Factorization Algorithm*. SIAM J. Matrix Anal. Appl. 32(4), 1317–1350.
 
 use core::marker::PhantomData;
 use core::mem::size_of;
@@ -30,10 +57,17 @@ const GETRF_IB_F64: usize = 16;
 const GETRF_IB_F32: usize = 16;
 const PANEL_THREADS: usize = 256;
 
-/// Device-resident LAPACK/cuSOLVER-style status buffer returned by [`getrf_device_status`].
+/// Device-resident LAPACK/cuSOLVER-style singularity status buffer returned by
+/// [`getrf_device_status`].
 ///
-/// - `0`: factorization succeeded ($U$ has all nonzero diagonal pivots).
-/// - `k > 0`: $U_{k-1, k-1}$ (1-based index `k`) is exactly zero (matrix is singular).
+/// Enables zero-sync GPU failure reporting in batched or asynchronous pipelines: the LU
+/// factorization kernels record the first zero diagonal pivot directly in GPU memory without
+/// stalling the host. Inspect the result later via [`LuStatus::read_info`] or
+/// [`LuStatus::check`].
+///
+/// Contains a single `i32` (`info`):
+/// - `0`: factorization succeeded (`U` has all nonzero diagonal pivots).
+/// - `k > 0`: `U[k - 1, k - 1]` (1-based index `k`) is exactly zero, so `A` is singular.
 #[derive(Debug)]
 pub struct LuStatus<R: Runtime> {
     handle: Handle,
@@ -41,6 +75,14 @@ pub struct LuStatus<R: Runtime> {
 }
 
 impl<R: Runtime> LuStatus<R> {
+    /// Allocate a zero-initialized (`info = 0`) device status buffer.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used to allocate and initialize the `1 × i32` GPU
+    ///   buffer.
+    ///
+    /// # Returns
+    /// A [`LuStatus`] handle initialized to `0` (nonsingular).
     pub fn zero(client: &ComputeClient<R>) -> Self {
         let handle = client.create_from_slice(i32::as_bytes(&[0i32]));
         Self {
@@ -62,7 +104,18 @@ impl<R: Runtime> LuStatus<R> {
         &self.handle
     }
 
-    /// Read the raw `i32` status value back to the host.
+    /// Synchronize and read the raw LAPACK-style `i32` status code back to the host.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used to transfer the status word from device to host.
+    ///
+    /// # Returns
+    /// `0` if all pivots of `U` are nonzero, or a 1-based index `k > 0` of the first zero
+    /// pivot `U[k - 1, k - 1]`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`] if the device read fails or returns fewer than 4
+    ///   bytes.
     pub fn read_info(&self, client: &ComputeClient<R>) -> Result<i32> {
         let bytes = client
             .read_one(self.handle.clone())
@@ -74,7 +127,19 @@ impl<R: Runtime> LuStatus<R> {
             .ok_or_else(|| LibreSparseError::DeviceError("short LuStatus read".to_string()))
     }
 
-    /// Read status from device and return [`LibreSparseError::SingularMatrix`] if singular.
+    /// Synchronize, read the device status, and return [`LibreSparseError::SingularMatrix`] if
+    /// any diagonal pivot of `U` was zero.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used to read the status word from device memory.
+    ///
+    /// # Returns
+    /// `Ok(())` when `info == 0`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::SingularMatrix`] with `pivot = info as usize` (1-based) if the
+    ///   matrix is singular.
+    /// - [`LibreSparseError::DeviceError`] if reading from the device fails.
     pub fn check(&self, client: &ComputeClient<R>) -> Result<()> {
         let info = self.read_info(client)?;
         if info == 0 {
@@ -87,11 +152,15 @@ impl<R: Runtime> LuStatus<R> {
     }
 }
 
-/// Device-resident partial-pivoting row interchange array produced by [`getrf`] /
+/// Device-resident partial-pivoting row interchange array produced by [`getrf`] and
 /// [`getrf_device_status`].
 ///
-/// Entry `ipiv[k]` (`0 <= k < min(m, n)`) stores the **0-based** row index swapped with row `k`
-/// at elimination step `k`.
+/// Represents the permutation matrix `P` in `P A = L U` as a sequence of `min(m, n)`
+/// elementary row transpositions stored directly in GPU memory so [`getrs`] and [`getrs_vec`]
+/// can permute right-hand sides without host-device transfers.
+///
+/// Entry `ipiv[k]` (`0 ≤ k < min(m, n)`) stores the **0-based** row index swapped with row `k`
+/// at elimination step `k` (note: 0-based, unlike Fortran LAPACK's 1-based `IPIV`).
 #[derive(Debug)]
 pub struct LuPivots<R: Runtime> {
     handle: Handle,
@@ -100,11 +169,19 @@ pub struct LuPivots<R: Runtime> {
 }
 
 impl<R: Runtime> LuPivots<R> {
+    /// Return the number of pivot entries (`min(m, n)`).
+    ///
+    /// # Returns
+    /// Length of the pivot array.
     #[inline]
     pub fn len(&self) -> usize {
         self.len
     }
 
+    /// Return `true` if the pivot array has length `0`.
+    ///
+    /// # Returns
+    /// `true` when `self.len() == 0`.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
@@ -115,7 +192,17 @@ impl<R: Runtime> LuPivots<R> {
         &self.handle
     }
 
-    /// Download the 0-based pivot array to the host.
+    /// Download the 0-based pivot interchange array from GPU memory to a host `Vec<i32>`.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used to read back the device buffer.
+    ///
+    /// # Returns
+    /// A host `Vec<i32>` of length `self.len()` where entry `k` is the 0-based row swapped
+    /// with row `k`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`] if reading from the device fails.
     pub fn to_vec(&self, client: &ComputeClient<R>) -> Result<Vec<i32>> {
         if self.len == 0 {
             return Ok(Vec::new());
@@ -1208,15 +1295,44 @@ fn laswp_vec_kernel<F: Float>(
 // Public API
 // ============================================================================
 
-/// Blocked right-looking dense LU factorization with partial pivoting ($P A = L U$) and **zero
-/// host synchronization**.
+/// Blocked right-looking dense LU factorization with partial pivoting (`P A = L U`, LAPACK
+/// `GETRF`) and **zero host synchronization**.
 ///
-/// Uses a two-level blocked schedule (`NB = 128` outer macro-panels, `ib = 16` L1-resident
-/// micro-panels with fused intra-panel `laswp + trsm`, and a single deferred left-column `laswp`
-/// pass at the end) to maximize BLAS-3 GPU utilization across all SMs.
+/// Overwrites the column-major `m × n` matrix `a` in place with unit-lower triangular `L`
+/// (strictly below the diagonal; unit diagonal is implicit) and upper triangular `U` (on and
+/// above the diagonal), returning device-resident `(LuPivots, LuStatus)`. Call
+/// [`LuStatus::check`] (or use [`getrf`]) to synchronize and verify nonsingularity on the host.
 ///
-/// Overwrites `a` in-place with unit-lower $L$ (strictly below diagonal) and upper $U$ (on and
-/// above diagonal), returning `(LuPivots, LuStatus)`.
+/// # Algorithm
+/// Uses a two-level blocked right-looking schedule (`NB = 256` for `f32`, `NB = 128` for `f64`
+/// outer macro-panels; `ib = 16` L1-resident inner micro-panels):
+/// - Tall panels (`m - j ≥ 512`) run multi-CTA Communication-Avoiding Tournament Pivoting
+///   (CALU) across up to 32 SMs; shorter panels run a single-CTA warp-shuffle `getf2` kernel.
+/// - Intra-panel swaps and triangular solves are fused (`laswp + trsm`), trailing Schur
+///   complements (`A₂₂ ← A₂₂ - L₂₁ U₁₂`) run on BLAS-3 tiled `GEMM`, and left-panel row swaps
+///   are deferred into a single coalesced pass at the end.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the factorization kernels are enqueued.
+/// - `a`: Column-major `m × n` [`DenseMatrix`] overwritten in place with packed `L` and `U`.
+///   Rectangular matrices (`m ≠ n`) are supported.
+///
+/// # Returns
+/// A tuple `(pivots, status)` where `pivots` is a [`LuPivots`] of length `min(m, n)` storing
+/// 0-based row interchanges and `status` is a [`LuStatus`] recording the first zero diagonal
+/// pivot of `U` (or `0` if nonsingular).
+///
+/// # Errors
+/// This function is currently infallible for valid `DenseMatrix` inputs (singularity is
+/// reported asynchronously through the returned [`LuStatus`]).
+///
+/// # References
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §3.4. Johns
+///   Hopkins University Press.
+/// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+///   `xGETRF`. SIAM.
+/// - Grigori, L., Demmel, J. W., & Xiang, H. (2011). *CALU: A Communication Optimal LU
+///   Factorization Algorithm*. SIAM J. Matrix Anal. Appl. 32(4), 1317–1350.
 pub fn getrf_device_status<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &mut DenseMatrix<R, F>,
@@ -1610,7 +1726,31 @@ fn getrf_device_status_impl<R: Runtime, F: Float + CubeElement + num_traits::Flo
     Ok((ipiv, status))
 }
 
-/// Blocked dense LU factorization with partial pivoting ($P A = L U$), checking singularity on host.
+/// Blocked dense LU factorization with partial pivoting (`P A = L U`, LAPACK `GETRF`),
+/// synchronizing to check for singularity on the host.
+///
+/// Calls [`getrf_device_status`] and immediately validates the returned [`LuStatus`] via
+/// [`LuStatus::check`], returning [`LibreSparseError::SingularMatrix`] if any diagonal entry
+/// of `U` is exactly zero. Overwrites `a` in place with packed unit-lower `L` and upper `U`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used to run the factorization and read back status.
+/// - `a`: Column-major `m × n` [`DenseMatrix`] overwritten in place with `L` (strictly below
+///   diagonal) and `U` (on and above diagonal).
+///
+/// # Returns
+/// A GPU-resident [`LuPivots`] handle storing `min(m, n)` 0-based row interchanges.
+///
+/// # Errors
+/// - [`LibreSparseError::SingularMatrix`] with the 1-based index of the first zero diagonal
+///   pivot of `U` if `a` is singular.
+/// - [`LibreSparseError::DeviceError`] if reading the device status fails.
+///
+/// # References
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §3.4. Johns
+///   Hopkins University Press.
+/// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+///   `xGETRF`. SIAM.
 pub fn getrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &mut DenseMatrix<R, F>,
@@ -1620,8 +1760,38 @@ pub fn getrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(ipiv)
 }
 
-/// Solve $\operatorname{op}(A) X = B$ for a matrix of right-hand sides `b` given the LU factors
-/// `(lu, ipiv)` produced by [`getrf`], overwriting `b` with $X$.
+/// Solve `op(A) X = B` in place for multiple column-major right-hand sides `b` given LU
+/// factors `(lu, ipiv)` produced by [`getrf`] (LAPACK `GETRS`).
+///
+/// # Algorithm
+/// - [`Transpose::NoTrans`] (`A X = B`, i.e., `L U X = P B`): applies forward row permutations
+///   `B ← P B` via `laswp`, solves unit-lower `L Y = P B` via BLAS-3 `TRSM`, and solves upper
+///   `U X = Y` via BLAS-3 `TRSM`.
+/// - [`Transpose::Trans`] (`Aᵀ X = B`, i.e., `Pᵀ Uᵀ Lᵀ X = B`): solves `Uᵀ Y = B` via `TRSM`,
+///   solves unit-lower-transposed `Lᵀ Z = Y` via `TRSM`, and applies inverse row permutations
+///   `X ← Pᵀ Z` via reverse `laswp`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the permutation and solve kernels are enqueued.
+/// - `trans`: [`Transpose::NoTrans`] to solve `A X = B`, or [`Transpose::Trans`] to solve
+///   `Aᵀ X = B`.
+/// - `lu`: Square `n × n` column-major [`DenseMatrix`] containing packed `L` and `U` from
+///   [`getrf`].
+/// - `ipiv`: Device-resident [`LuPivots`] of length `n` from [`getrf`].
+/// - `b`: Column-major `n × nrhs` [`DenseMatrix`] holding `B` on entry and overwritten in
+///   place with `X` on exit.
+///
+/// # Returns
+/// `Ok(())` once all permutation and triangular solve kernels are enqueued.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `lu` is not square, `ipiv.len() != lu.nrows()`,
+///   or `b.nrows() != lu.nrows()`.
+///
+/// # References
+/// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+///   `xGETRS`. SIAM.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §3.4.
 pub fn getrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     trans: Transpose,
@@ -1762,8 +1932,33 @@ pub fn getrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// Solve $\operatorname{op}(A) x = b$ for a single vector right-hand side `x` given `(lu, ipiv)`
-/// produced by [`getrf`], overwriting `x` in-place.
+/// Solve `op(A) x = b` in place for a single right-hand side vector `x` given `(lu, ipiv)`
+/// produced by [`getrf`].
+///
+/// Applies the device-resident row permutation `P` (or `Pᵀ`) and two blocked BLAS-2
+/// triangular solves ([`trsv`]) with unit-lower `L` and upper `U`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the permutation and triangular solves are
+///   enqueued.
+/// - `trans`: [`Transpose::NoTrans`] to solve `A x = b`, or [`Transpose::Trans`] to solve
+///   `Aᵀ x = b`.
+/// - `lu`: Square `n × n` column-major [`DenseMatrix`] holding packed `L` and `U` from
+///   [`getrf`].
+/// - `ipiv`: Device-resident [`LuPivots`] of length `n` from [`getrf`].
+/// - `x`: Length-`n` [`DeviceVec`] containing `b` on entry and overwritten in place with `x`.
+///
+/// # Returns
+/// `Ok(())` once the permutation and triangular solves are enqueued.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `lu` is not square, `ipiv.len() != lu.nrows()`,
+///   or `x.len() != lu.nrows()`.
+///
+/// # References
+/// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+///   `xGETRS`. SIAM.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §3.4.
 pub fn getrs_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     trans: Transpose,
@@ -1846,8 +2041,29 @@ pub fn getrs_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// Convenience one-shot solver for $A x = b$ via LU with partial pivoting (overwrites `a` with LU
-/// factors and overwrites `x` with the solution).
+/// One-shot convenience solver for a general square linear system `A x = b` via LU
+/// factorization with partial pivoting (LAPACK `GESV` for a single RHS).
+///
+/// Factorizes `a` in place via [`getrf`] and immediately solves for `x` in place via
+/// [`getrs_vec`]. For solving multiple right-hand sides sequentially against the same matrix,
+/// prefer [`DenseLu`] or call [`getrf`] once followed by repeated [`getrs_vec`] calls.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used for factorization and solve.
+/// - `a`: Square `n × n` column-major [`DenseMatrix`] overwritten in place with packed `L / U`.
+/// - `x`: Length-`n` [`DeviceVec`] containing `b` on entry and overwritten in place with `x`.
+///
+/// # Returns
+/// `Ok(())` once the solution has been computed in `x`.
+///
+/// # Errors
+/// - [`LibreSparseError::SingularMatrix`] if `a` is singular.
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square or `x.len() != a.nrows()`.
+/// - [`LibreSparseError::DeviceError`] if reading the factorization status fails.
+///
+/// # References
+/// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+///   `xGESV`. SIAM.
 pub fn lu_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &mut DenseMatrix<R, F>,
@@ -1857,8 +2073,28 @@ pub fn lu_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     getrs_vec(client, Transpose::NoTrans, a, &ipiv, x)
 }
 
-/// Convenience one-shot multi-RHS solver for $A X = B$ via LU with partial pivoting (overwrites
-/// `a` with LU factors and overwrites `b` with $X$).
+/// One-shot convenience solver for a general square multi-RHS linear system `A X = B` via LU
+/// factorization with partial pivoting (LAPACK `GESV`).
+///
+/// Factorizes `a` in place via [`getrf`] and solves `A X = B` in place via [`getrs`].
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used for factorization and solve.
+/// - `a`: Square `n × n` column-major [`DenseMatrix`] overwritten in place with packed `L / U`.
+/// - `b`: Column-major `n × nrhs` [`DenseMatrix`] containing `B` on entry and overwritten in
+///   place with `X` on exit.
+///
+/// # Returns
+/// `Ok(())` once the solution has been computed in `b`.
+///
+/// # Errors
+/// - [`LibreSparseError::SingularMatrix`] if `a` is singular.
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square or `b.nrows() != a.nrows()`.
+/// - [`LibreSparseError::DeviceError`] if reading the factorization status fails.
+///
+/// # References
+/// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+///   `xGESV`. SIAM.
 pub fn lu_solve_mat<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &mut DenseMatrix<R, F>,
@@ -1868,13 +2104,16 @@ pub fn lu_solve_mat<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     getrs(client, Transpose::NoTrans, a, &ipiv, b)
 }
 
-/// Stateful dense LU direct solver ($P A = L U$ with partial pivoting) implementing
+/// Reusable stateful dense LU direct solver (`P A = L U` with partial pivoting) implementing
 /// [`DirectSolver`](crate::DirectSolver).
 ///
-/// Wraps [`getrf`], [`getrs`], and [`getrs_vec`] with out-of-place solve semantics, buffer reuse
-/// across repeated `factorize` calls of the same dimension, and
-/// [`NotFactorized`](LibreSparseError::NotFactorized) protection before or after a failed
-/// factorization.
+/// Designed for repeated solves (including adjoint/transpose solves `Aᵀ x = b`) against a
+/// general nonsymmetric square matrix and repeated refactorizations of same-sized matrices
+/// (e.g., implicit ODE/DAE time-stepping, nonlinear Newton-Raphson iterations, and dense
+/// Schur-complement solves). Unlike the low-level in-place [`getrf`]/[`getrs`] routines,
+/// `DenseLu` owns and reuses its GPU factor buffer across same-dimension
+/// [`factorize`](DenseLu::factorize) calls, preserves right-hand side buffers via out-of-place
+/// solves, and prevents use of invalid factors via [`LibreSparseError::NotFactorized`].
 pub struct DenseLu<R: Runtime, F: Float> {
     dim: usize,
     factor: Option<DenseMatrix<R, F>>,
@@ -1889,7 +2128,10 @@ impl<R: Runtime, F: Float> Default for DenseLu<R, F> {
 }
 
 impl<R: Runtime, F: Float> DenseLu<R, F> {
-    /// Create an empty, unfactorized dense LU solver.
+    /// Create an empty, unfactorized dense LU solver handle.
+    ///
+    /// # Returns
+    /// An unfactorized [`DenseLu`] with `dim() == 0`.
     pub fn new() -> Self {
         Self {
             dim: 0,
@@ -1899,19 +2141,31 @@ impl<R: Runtime, F: Float> DenseLu<R, F> {
         }
     }
 
-    /// Dimension `n` of the most recently factorized `n x n` matrix (`0` if never factorized).
+    /// Return the dimension `n` of the most recently factorized `n × n` matrix (`0` if never
+    /// factorized).
+    ///
+    /// # Returns
+    /// Matrix order `n`.
     #[inline]
     pub fn dim(&self) -> usize {
         self.dim
     }
 
-    /// Returns `true` if valid LU factors and pivots are currently stored.
+    /// Return `true` if valid LU factors and pivots are currently stored and ready for solves.
+    ///
+    /// # Returns
+    /// `true` after a successful factorization, `false` initially or after a failed
+    /// factorization.
     #[inline]
     pub fn is_factorized(&self) -> bool {
         self.factorized
     }
 
-    /// Borrow the packed `L / U` factor matrix if a valid factorization is stored.
+    /// Borrow the packed column-major `L / U` factor matrix if a valid factorization is stored.
+    ///
+    /// # Returns
+    /// `Some(&DenseMatrix)` when [`is_factorized`](DenseLu::is_factorized) is `true`, or
+    /// `None` otherwise.
     #[inline]
     pub fn factor(&self) -> Option<&DenseMatrix<R, F>> {
         if self.factorized {
@@ -1921,7 +2175,12 @@ impl<R: Runtime, F: Float> DenseLu<R, F> {
         }
     }
 
-    /// Borrow the partial-pivoting row interchange array if a valid factorization is stored.
+    /// Borrow the device-resident partial-pivoting row interchange array if a valid
+    /// factorization is stored.
+    ///
+    /// # Returns
+    /// `Some(&LuPivots)` when [`is_factorized`](DenseLu::is_factorized) is `true`, or `None`
+    /// otherwise.
     #[inline]
     pub fn pivots(&self) -> Option<&LuPivots<R>> {
         if self.factorized {
@@ -1933,18 +2192,49 @@ impl<R: Runtime, F: Float> DenseLu<R, F> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseLu<R, F> {
-    /// Convenience constructor that clones `a` on device and immediately factorizes it.
+    /// Convenience constructor that clones `a` on the device and immediately computes its LU
+    /// factorization with partial pivoting (`P A = L U`).
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used for cloning and factorization.
+    /// - `a`: Square `n × n` column-major [`DenseMatrix`] (left unmodified).
+    ///
+    /// # Returns
+    /// A factorized [`DenseLu`] ready for solves.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square.
+    /// - [`LibreSparseError::SingularMatrix`] if `a` is singular.
+    /// - [`LibreSparseError::DeviceError`] if reading the factorization status fails.
+    ///
+    /// # References
+    /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §3.4.
     pub fn factorize_new(client: &ComputeClient<R>, a: &DenseMatrix<R, F>) -> Result<Self> {
         let mut solver = Self::new();
         solver.factorize(client, a)?;
         Ok(solver)
     }
 
-    /// Copy `a` into internal device storage (reusing existing GPU allocation when the dimension
-    /// matches) and compute its partial-pivoting LU factorization.
+    /// Copy `a` into internal device storage (reusing the existing GPU allocation when the
+    /// dimension matches) and compute its partial-pivoting LU factorization via [`getrf`].
     ///
-    /// If `a` is singular, `self.is_factorized()` becomes `false` and
+    /// If `a` is singular, `self.is_factorized()` is reset to `false` and
     /// [`LibreSparseError::SingularMatrix`] is returned.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used for device copies and factorization.
+    /// - `a`: Square `n × n` column-major [`DenseMatrix`] (left unmodified).
+    ///
+    /// # Returns
+    /// `Ok(())` once the factorization succeeds.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square.
+    /// - [`LibreSparseError::SingularMatrix`] if `a` is singular.
+    /// - [`LibreSparseError::DeviceError`] if reading the factorization status fails.
+    ///
+    /// # References
+    /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §3.4.
     pub fn factorize(&mut self, client: &ComputeClient<R>, a: &DenseMatrix<R, F>) -> Result<()> {
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
@@ -1976,7 +2266,24 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseLu<R, F> {
         Ok(())
     }
 
-    /// Factorize `a` in-place without an extra device copy, taking ownership of its buffer.
+    /// Factorize `a` in place without an extra device copy, taking ownership of its GPU buffer.
+    ///
+    /// Overwrites `a` with packed `L / U` via [`getrf`] and stores it inside `self`.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used for factorization.
+    /// - `a`: Owned square `n × n` column-major [`DenseMatrix`] consumed and factored in place.
+    ///
+    /// # Returns
+    /// `Ok(())` once the factorization succeeds.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square.
+    /// - [`LibreSparseError::SingularMatrix`] if `a` is singular.
+    /// - [`LibreSparseError::DeviceError`] if reading the factorization status fails.
+    ///
+    /// # References
+    /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §3.4.
     pub fn factorize_in_place(
         &mut self,
         client: &ComputeClient<R>,
@@ -1999,7 +2306,30 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseLu<R, F> {
         Ok(())
     }
 
-    /// Solve $\operatorname{op}(A) x = b$ out-of-place, writing the solution into `x`.
+    /// Solve `op(A) x = b` out of place for a single right-hand side vector, writing the
+    /// solution into `x` (leaving `b` unmodified).
+    ///
+    /// Copies `b` into `x` on the device and delegates to [`getrs_vec`].
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client on which the copy, permutation, and solves are
+    ///   enqueued.
+    /// - `trans`: [`Transpose::NoTrans`] to solve `A x = b`, or [`Transpose::Trans`] to solve
+    ///   `Aᵀ x = b`.
+    /// - `b`: Right-hand side [`DeviceVec`] of length `self.dim()`.
+    /// - `x`: Output [`DeviceVec`] of length `self.dim()`, overwritten with `op(A)⁻¹ b`.
+    ///
+    /// # Returns
+    /// `Ok(())` once the solve kernels are enqueued.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::NotFactorized`] if no valid factorization is currently stored.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.len() != self.dim()` or
+    ///   `x.len() != self.dim()`.
+    ///
+    /// # References
+    /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+    ///   `xGETRS`. SIAM.
     pub fn solve_op(
         &mut self,
         client: &ComputeClient<R>,
@@ -2040,7 +2370,26 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseLu<R, F> {
         getrs_vec(client, trans, factor, ipiv, x)
     }
 
-    /// Solve $A x = b$ out-of-place, writing the solution into `x`.
+    /// Solve `A x = b` out of place for a single right-hand side vector, writing the solution
+    /// into `x` (leaving `b` unmodified).
+    ///
+    /// Shorthand for `self.solve_op(client, Transpose::NoTrans, b, x)`.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client on which the solve kernels are enqueued.
+    /// - `b`: Right-hand side [`DeviceVec`] of length `self.dim()`.
+    /// - `x`: Output [`DeviceVec`] of length `self.dim()`, overwritten with `A⁻¹ b`.
+    ///
+    /// # Returns
+    /// `Ok(())` once the solve kernels are enqueued.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::NotFactorized`] if no valid factorization is currently stored.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b` or `x` has length `!= self.dim()`.
+    ///
+    /// # References
+    /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+    ///   `xGETRS`. SIAM.
     pub fn solve(
         &mut self,
         client: &ComputeClient<R>,
@@ -2050,7 +2399,30 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseLu<R, F> {
         self.solve_op(client, Transpose::NoTrans, b, x)
     }
 
-    /// Solve $\operatorname{op}(A) X = B$ out-of-place for multiple column-major right-hand sides.
+    /// Solve `op(A) X = B` out of place for multiple column-major right-hand sides `b`, writing
+    /// `X` into `x` (leaving `b` unmodified).
+    ///
+    /// Copies `b` into `x` on the device and delegates to [`getrs`].
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client on which the copy, permutation, and solves are
+    ///   enqueued.
+    /// - `trans`: [`Transpose::NoTrans`] to solve `A X = B`, or [`Transpose::Trans`] to solve
+    ///   `Aᵀ X = B`.
+    /// - `b`: Column-major `n × nrhs` right-hand side [`DenseMatrix`].
+    /// - `x`: Column-major `n × nrhs` output [`DenseMatrix`], overwritten with `op(A)⁻¹ B`.
+    ///
+    /// # Returns
+    /// `Ok(())` once the solve kernels are enqueued.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::NotFactorized`] if no valid factorization is currently stored.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.nrows() != self.dim()`,
+    ///   `x.nrows() != self.dim()`, or `b.ncols() != x.ncols()`.
+    ///
+    /// # References
+    /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+    ///   `xGETRS`. SIAM.
     pub fn solve_mat_op(
         &mut self,
         client: &ComputeClient<R>,
@@ -2098,7 +2470,27 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseLu<R, F> {
         getrs(client, trans, factor, ipiv, x)
     }
 
-    /// Solve $A X = B$ out-of-place for multiple column-major right-hand sides.
+    /// Solve `A X = B` out of place for multiple column-major right-hand sides `b`, writing `X`
+    /// into `x` (leaving `b` unmodified).
+    ///
+    /// Shorthand for `self.solve_mat_op(client, Transpose::NoTrans, b, x)`.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client on which the solve kernels are enqueued.
+    /// - `b`: Column-major `n × nrhs` right-hand side [`DenseMatrix`].
+    /// - `x`: Column-major `n × nrhs` output [`DenseMatrix`], overwritten with `A⁻¹ B`.
+    ///
+    /// # Returns
+    /// `Ok(())` once the solve kernels are enqueued.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::NotFactorized`] if no valid factorization is currently stored.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b` and `x` dimensions are incompatible
+    ///   with `self.dim()`.
+    ///
+    /// # References
+    /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+    ///   `xGETRS`. SIAM.
     pub fn solve_mat(
         &mut self,
         client: &ComputeClient<R>,

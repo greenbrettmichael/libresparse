@@ -1,12 +1,47 @@
-//! Complex preconditioners and Krylov iterative linear solvers:
-//! - Preconditioners: [`ComplexIdentityPreconditioner`], [`ComplexJacobiPreconditioner`],
-//!   [`ComplexIc0Preconditioner`] (Hermitian $L L^H$), [`ComplexIlu0Preconditioner`] ($L U$)
-//! - Hermitian Positive Definite: [`ComplexPcgSolver`] / [`zpcg_solve`]
-//! - General Non-Hermitian: [`ComplexGmresSolver`] / [`zgmres_solve`],
-//!   [`ComplexBiCgStabSolver`] / [`zbicgstab_solve`]
-//! - Hermitian Indefinite: [`ComplexMinresSolver`] / [`zminres_solve`]
-//! - Complex-Symmetric ($A = A^T \ne A^H$, Helmholtz/EM/RF): [`ComplexCocgSolver`] /
-//!   [`zcocg_solve`], [`ComplexCsymSolver`] / [`zcsym_solve`]
+//! Complex preconditioners and Krylov subspace iterative linear solvers on GPU.
+//!
+//! Choosing the right complex Krylov solver and preconditioner depends critically on the
+//! algebraic symmetry of `A` in `A x = b`:
+//!
+//! - **Hermitian Positive Definite (`A = Aᴴ ≻ 0`)**:
+//!   - [`ComplexPcgSolver`] / [`zpcg_solve`] — zero-sync GPU-resident Preconditioned
+//!     Conjugate Gradient using the Hermitian inner product `xᴴ y`. Requires a Hermitian
+//!     positive-definite preconditioner `M = Mᴴ ≻ 0` such as [`ComplexIc0Preconditioner`],
+//!     [`ComplexJacobiPreconditioner`] (when `diag(A)` is strictly positive real), or
+//!     [`ComplexIdentityPreconditioner`]. Typical applications include regularized quantum
+//!     Hamiltonians, complex covariance systems, and Hermitian SPD PDE blocks.
+//! - **Hermitian Indefinite (`A = Aᴴ`, real eigenvalues of both signs)**:
+//!   - [`ComplexMinresSolver`] / [`zminres_solve`] — Complex Minimum Residual method based
+//!     on the Hermitian Lanczos process with an HPD preconditioner `M = Mᴴ ≻ 0`. Ideal for
+//!     shifted Hermitian Hamiltonians `(H − σ I) x = b`, Hermitian saddle-point systems,
+//!     and acoustics/quantum mechanics shift-and-invert solves.
+//! - **Complex-Symmetric (`A = Aᵀ ≠ Aᴴ`, non-Hermitian symmetric)**:
+//!   - [`ComplexCocgSolver`] / [`zcocg_solve`] — Conjugate Orthogonal Conjugate Gradient
+//!     (van der Vorst & Melissen 1990) using the unconjugated bilinear form `xᵀ y` with a
+//!     complex-symmetric preconditioner `M = Mᵀ` (e.g., [`ComplexJacobiPreconditioner`] or
+//!     [`ComplexIdentityPreconditioner`]).
+//!   - [`ComplexCsymSolver`] / [`zcsym_solve`] — Complex-Symmetric MINRES (Bunse-Gerstner
+//!     & Stöver 1999) minimizing `‖b − A xₖ‖₂` monotonically in `O(n)` memory without
+//!     quasi-orthogonal breakdown.
+//!   - Both exploit `A = Aᵀ` in a single matrix-vector product per iteration and are
+//!     tailored to frequency-domain Maxwell equations, Helmholtz problems with absorbing
+//!     boundary conditions or perfectly matched layers (PML), RF/microwave finite elements,
+//!     and damped harmonic structural dynamics.
+//! - **General Non-Hermitian / Nonsymmetric (`A ≠ Aᴴ`, `A ≠ Aᵀ`)**:
+//!   - [`ComplexGmresSolver`] / [`zgmres_solve`] — right-preconditioned restarted
+//!     `GMRES(m)` with two-pass BLAS-2 Classical Gram–Schmidt (`CGS2`) orthogonalization.
+//!   - [`ComplexBiCgStabSolver`] / [`zbicgstab_solve`] — right-preconditioned short-recurrence
+//!     `BiCGSTAB` in `O(n)` memory.
+//!   - Pair with [`ComplexIlu0Preconditioner`], [`ComplexJacobiPreconditioner`], or
+//!     [`ComplexIdentityPreconditioner`] for non-reciprocal waveguiding, frequency-domain
+//!     advection-diffusion, and general coupled multiphysics systems.
+//!
+//! # Preconditioners
+//!
+//! - [`ComplexIdentityPreconditioner`] (`M = I`)
+//! - [`ComplexJacobiPreconditioner`] (`M = diag(A)`)
+//! - [`ComplexIc0Preconditioner`] (Hermitian zero-fill incomplete Cholesky `M = L Lᴴ`)
+//! - [`ComplexIlu0Preconditioner`] (general complex zero-fill incomplete LU `M = L U`)
 
 use cubecl::prelude::*;
 use cubecl::server::Handle;
@@ -410,7 +445,13 @@ fn zcsym_update_d_x_kernel<F: Float + CubeElement>(
 // Complex Preconditioners: Identity, Jacobi, IC(0), ILU(0)
 // ============================================================================
 
-/// Identity complex preconditioner ($M = I$): copies `r` into `z`.
+/// Identity (no-op) complex preconditioner (`M = I`): copies `r` directly into `z`.
+///
+/// Valid for **all** complex Krylov solvers — Hermitian ([`ComplexPcgSolver`],
+/// [`ComplexMinresSolver`]), complex-symmetric ([`ComplexCocgSolver`]), and general
+/// non-Hermitian ([`ComplexGmresSolver`], [`ComplexBiCgStabSolver`]) — because `I` is
+/// simultaneously Hermitian positive definite (`I = Iᴴ ≻ 0`) and complex-symmetric (`I = Iᵀ`).
+/// Use this when solving unpreconditioned systems or benchmarking solver convergence.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ComplexIdentityPreconditioner;
 
@@ -448,15 +489,53 @@ fn complex_jacobi_apply_kernel<F: Float>(
     }
 }
 
-/// Complex diagonal (Jacobi) preconditioner ($M = \operatorname{diag}(A)$).
+/// Complex diagonal (Jacobi) preconditioner (`M = diag(A)`, applying `zᵢ = rᵢ / aᵢᵢ`).
+///
+/// Precomputes and stores the complex reciprocals `1 / aᵢᵢ` on the GPU and applies them in a
+/// single coalesced 1-D kernel launch with zero host synchronization.
+///
+/// # Solver Compatibility
+///
+/// - **Hermitian SPD ([`ComplexPcgSolver`]) & Hermitian Indefinite ([`ComplexMinresSolver`])**:
+///   valid whenever `diag(A)` is strictly real and positive (so `M = Mᴴ ≻ 0`).
+/// - **Complex-Symmetric ([`ComplexCocgSolver`])**: always valid (`M = Mᵀ` for any complex
+///   diagonal) and often effective for diagonally dominant Helmholtz / PML / RF systems.
+/// - **General Non-Hermitian ([`ComplexGmresSolver`], [`ComplexBiCgStabSolver`])**: always
+///   valid for arbitrary complex diagonally scaled systems.
+///
+/// # References
+///
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
+///   Section 10.2.
 pub struct ComplexJacobiPreconditioner<R: Runtime, F: Float> {
     inv_diag: ComplexDeviceVec<R, F>,
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexJacobiPreconditioner<R, F> {
-    /// Extract the complex diagonal of a square [`ComplexCsrMatrix`] and precompute $1 / a_{ii}$.
+    /// Extract the complex diagonal of a square [`ComplexCsrMatrix`] and precompute `1 / aᵢᵢ`.
     ///
-    /// Zero diagonal entries fall back to `1 + 0i` to avoid NaN/Inf.
+    /// Missing or exact-zero diagonal entries (`|aᵢᵢ|² = 0`) fall back to `1 + 0i` to prevent
+    /// division by zero (`NaN`/`Inf`).
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to read the CSR diagonal and upload `inv_diag`.
+    /// - `a`: square `n × n` complex sparse matrix in CSR format.
+    ///
+    /// # Returns
+    ///
+    /// A GPU-resident [`ComplexJacobiPreconditioner`] ready for use via
+    /// [`ComplexPreconditioner::apply`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+    /// - [`LibreSparseError::DeviceError`] if reading `a` from the device fails.
+    ///
+    /// # References
+    ///
+    /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
+    ///   Section 10.2.
     pub fn from_csr(client: &ComputeClient<R>, a: &ComplexCsrMatrix<R, F>) -> Result<Self> {
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
@@ -524,8 +603,31 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexPrecondition
     }
 }
 
-/// Hermitian zero-fill Incomplete Cholesky preconditioner ($M = L L^H$) with level-packed
-/// circular SMEM ring-buffer GPU triangular solves (zero per-call allocations).
+/// Hermitian zero-fill Incomplete Cholesky preconditioner (`M = L Lᴴ`) for Hermitian
+/// positive-definite systems (`A = Aᴴ ≻ 0`).
+///
+/// Computes a sparse lower-triangular factor `L` preserving the exact sparsity pattern of the
+/// lower triangle of `A` (`IC(0)`), constructs its conjugate transpose `Lᴴ`, and packs both
+/// factors into GPU level-scheduled circular shared-memory ring buffers so every
+/// [`ComplexPreconditioner::apply`] solves `L y = r` and `Lᴴ z = y` on the GPU with zero per-call
+/// allocations.
+///
+/// # Solver Compatibility
+///
+/// - **Use with**: [`ComplexPcgSolver`] (Hermitian SPD `A = Aᴴ ≻ 0`) and
+///   [`ComplexMinresSolver`] (Hermitian indefinite `A = Aᴴ`, when constructed from an HPD
+///   preconditioning operator `M`). Because `M = L Lᴴ` is Hermitian positive definite by
+///   construction, it preserves the Hermitian symmetry and positivity required by PCG and
+///   MINRES.
+/// - **Do NOT use with**: [`ComplexCocgSolver`] on non-Hermitian complex-symmetric matrices
+///   (`A = Aᵀ ≠ Aᴴ`), which requires a complex-symmetric (`M = Mᵀ`) preconditioner; use
+///   [`ComplexJacobiPreconditioner`] with COCG or [`ComplexIlu0Preconditioner`] with
+///   [`ComplexGmresSolver`] / [`ComplexBiCgStabSolver`].
+///
+/// # References
+///
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
+///   Section 10.3.2.
 pub struct ComplexIc0Preconditioner<R: Runtime, F: Float> {
     l_packed: ComplexLevelPackedTriangular<R, F>,
     lh_packed: ComplexLevelPackedTriangular<R, F>,
@@ -533,7 +635,40 @@ pub struct ComplexIc0Preconditioner<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexIc0Preconditioner<R, F> {
-    /// Build a Hermitian IC(0) preconditioner ($M = L L^H$) from a Hermitian SPD [`ComplexCsrMatrix`].
+    /// Build a Hermitian zero-fill Incomplete Cholesky preconditioner (`M = L Lᴴ`) from a
+    /// square Hermitian positive-definite [`ComplexCsrMatrix`].
+    ///
+    /// # Algorithm
+    ///
+    /// 1. Extracts the lower triangle (`col ≤ row`) of `a` with real diagonal entries (inserting
+    ///    a unit diagonal if missing).
+    /// 2. Computes row-by-row complex `IC(0)` in `f64` precision:
+    ///    `L[i, k] = (A[i, k] − ∑_{j < k} L[i, j] conj(L[k, j])) / L[k, k]` for `k < i`, and
+    ///    `L[i, i] = sqrt(Re(A[i, i] − ∑_{j < i} |L[i, j]|²))` (clamping tiny/non-positive
+    ///    pivots `≤ 1e-14` to `sqrt(max(|sum.re|, 1e-6))` to maintain an HPD preconditioner).
+    /// 3. Builds the conjugate transpose `Lᴴ` in `O(nnz)` time and uploads both `L` and `Lᴴ` as
+    ///    level-packed GPU triangular schedules with a composed permutation between levels.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to read `a` and upload level-packed factors.
+    /// - `a`: square `n × n` Hermitian positive-definite [`ComplexCsrMatrix`]. Only the lower
+    ///   triangle (`col ≤ row`) is used.
+    ///
+    /// # Returns
+    ///
+    /// A GPU-resident [`ComplexIc0Preconditioner`] ready for [`ComplexPreconditioner::apply`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+    /// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if host readback
+    ///   or level-packed triangular schedule construction fails.
+    ///
+    /// # References
+    ///
+    /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
+    ///   Section 10.3.2.
     pub fn from_csr(client: &ComputeClient<R>, a: &ComplexCsrMatrix<R, F>) -> Result<Self> {
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
@@ -701,8 +836,27 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexPrecondition
     }
 }
 
-/// Complex zero-fill Incomplete LU preconditioner ($M = L U$) with level-packed
-/// circular SMEM ring-buffer GPU triangular solves (zero per-call allocations).
+/// General complex zero-fill Incomplete LU preconditioner (`M = L U`) with GPU level-packed
+/// triangular solves.
+///
+/// Computes a unit-lower triangular factor `L` and upper triangular factor `U` restricted to the
+/// original sparsity pattern of `A` (`ILU(0)`), and stores both factors in GPU level-scheduled
+/// circular shared-memory ring buffers so every [`ComplexPreconditioner::apply`] solves `L y = r`
+/// and `U z = y` with zero per-call allocations.
+///
+/// # Solver Compatibility
+///
+/// - **Use with**: [`ComplexGmresSolver`] and [`ComplexBiCgStabSolver`] for general
+///   non-Hermitian, nonsymmetric, or heavily indefinite complex-symmetric systems (e.g.,
+///   frequency-domain Maxwell/Helmholtz with PML, advection-diffusion, and non-reciprocal
+///   waveguides).
+/// - **Do NOT use with**: [`ComplexPcgSolver`] or [`ComplexMinresSolver`] (which require a
+///   Hermitian positive-definite preconditioner `M = Mᴴ ≻ 0`).
+///
+/// # References
+///
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
+///   Section 10.3.1.
 pub struct ComplexIlu0Preconditioner<R: Runtime, F: Float> {
     l_packed: ComplexLevelPackedTriangular<R, F>,
     u_packed: ComplexLevelPackedTriangular<R, F>,
@@ -710,7 +864,39 @@ pub struct ComplexIlu0Preconditioner<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexIlu0Preconditioner<R, F> {
-    /// Build a complex ILU(0) preconditioner ($M = L U$) from a square [`ComplexCsrMatrix`].
+    /// Build a complex zero-fill Incomplete LU preconditioner (`M = L U`) from a square
+    /// [`ComplexCsrMatrix`].
+    ///
+    /// # Algorithm
+    ///
+    /// 1. Sorts column indices within each row of `a` (inserting a unit diagonal entry `1 + 0i`
+    ///    if missing).
+    /// 2. Runs the standard `IKJ` zero-fill complex `ILU(0)` factorization in `f64` precision,
+    ///    computing `L[i, k] = A[i, k] / U[k, k]` for `k < i` and updating in-pattern entries
+    ///    `A[i, j] -= L[i, k] U[k, j]` for `j > k`. Near-zero pivots (`|U[i, i]| ≤ 1e-14`) are
+    ///    safeguarded with a small real shift (`1e-6`) to keep triangular solves well-defined.
+    /// 3. Packs unit-lower `L` and non-unit upper `U` into level-scheduled GPU triangular
+    ///    structures with a fused inter-factor permutation.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to read `a` and upload level-packed factors.
+    /// - `a`: square `n × n` general complex [`ComplexCsrMatrix`].
+    ///
+    /// # Returns
+    ///
+    /// A GPU-resident [`ComplexIlu0Preconditioner`] ready for [`ComplexPreconditioner::apply`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+    /// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if host readback
+    ///   or level-packed triangular schedule construction fails.
+    ///
+    /// # References
+    ///
+    /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
+    ///   Section 10.3.1.
     pub fn from_csr(client: &ComputeClient<R>, a: &ComplexCsrMatrix<R, F>) -> Result<Self> {
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
@@ -935,10 +1121,34 @@ fn make_report(
 // 1. Complex PCG (Hermitian Positive Definite: A = A^H > 0, zero-sync loop)
 // ============================================================================
 
-/// Workspace-reusable GPU-resident Complex Preconditioned Conjugate Gradient solver for Hermitian
-/// Positive Definite systems ($A = A^H \succ 0$).
+/// Workspace-reusable GPU-resident Complex Preconditioned Conjugate Gradient (`PCG`) solver
+/// for **Hermitian positive-definite** linear systems (`A = Aᴴ ≻ 0`).
 ///
-/// Runs zero-sync device-resident iterations between `config.check_interval` convergence checks.
+/// Use this solver when `A` is Hermitian positive definite (such as regularized quantum
+/// Hamiltonians, complex covariance systems, or HPD preconditioner blocks in acoustics/EM) and
+/// `M` is a Hermitian positive-definite preconditioner (`M = Mᴴ ≻ 0`, e.g.,
+/// [`ComplexIc0Preconditioner`], [`ComplexJacobiPreconditioner`] with positive real diagonal,
+/// or [`ComplexIdentityPreconditioner`]).
+///
+/// For Hermitian **indefinite** systems use [`ComplexMinresSolver`]; for non-Hermitian
+/// **complex-symmetric** systems (`A = Aᵀ ≠ Aᴴ`) use [`ComplexCocgSolver`] or
+/// [`ComplexCsymSolver`]; for general nonsymmetric systems use [`ComplexGmresSolver`] or
+/// [`ComplexBiCgStabSolver`].
+///
+/// # Algorithm & GPU Execution
+///
+/// Executes the Hermitian Conjugate Gradient recurrence using the conjugated inner product
+/// `⟨u, v⟩ = uᴴ v`, keeping scalars (`ρ = rᴴ z`, `pᴴ q`) strictly real on the device and
+/// fusing `x ← x + α p`, `r ← r − α q`, and `p ← z + β p` into zero-sync GPU kernels between
+/// `config.check_interval` residual norm checks. Pre-allocating a `ComplexPcgSolver` avoids
+/// repeated GPU buffer allocations across multiple right-hand sides or time/nonlinear steps.
+///
+/// # References
+///
+/// - M. R. Hestenes & E. Stiefel (1952), *Methods of conjugate gradients for solving linear
+///   systems*, J. Research Nat. Bur. Standards 49(6), 409–436.
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
+///   Sections 6.7 and 9.2.
 pub struct ComplexPcgSolver<R: Runtime, F: Float> {
     r: ComplexDeviceVec<R, F>,
     z: ComplexDeviceVec<R, F>,
@@ -957,7 +1167,20 @@ pub struct ComplexPcgSolver<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexPcgSolver<R, F> {
-    /// Pre-allocate GPU working vectors, reduction scratch, and device scalars for dimension `n`.
+    /// Pre-allocate GPU working vectors, reduction scratch, and device scalars for a system of
+    /// dimension `n`.
+    ///
+    /// If [`solve`](Self::solve) is later called with a different dimension, the workspace is
+    /// automatically reallocated to match.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to allocate device buffers.
+    /// - `n`: dimension (number of rows/columns) of the linear system `A x = b`.
+    ///
+    /// # Returns
+    ///
+    /// A reusable [`ComplexPcgSolver`] workspace sized for `n`-element complex vectors.
     pub fn new(client: &ComputeClient<R>, n: usize) -> Self {
         Self {
             r: ComplexDeviceVec::uninit(client, n),
@@ -977,7 +1200,52 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexPcgSolver<R,
         }
     }
 
-    /// Solve $A x = b$ using initial guess `x`, updating `x` in-place.
+    /// Solve the Hermitian positive-definite linear system `A x = b` (`A = Aᴴ ≻ 0`), updating
+    /// the initial guess `x` in-place.
+    ///
+    /// # Algorithm
+    ///
+    /// 1. Computes initial residual `r₀ = b − A x₀` and stopping threshold
+    ///    `tol = max(config.atol, config.rtol · ‖b‖₂)`.
+    /// 2. Applies `z₀ = M⁻¹ r₀`, sets `p₀ = z₀`, and verifies `ρ₀ = Re(r₀ᴴ z₀) > 0`.
+    /// 3. At each iteration `k`, computes `q = A p`, real curvature `pᴴ q`, fused device-resident
+    ///    updates `α = ρ / (pᴴ q)`, `x ← x + α p`, `r ← r − α q`, `z = M⁻¹ r`,
+    ///    `ρ_new = Re(rᴴ z)`, `β = ρ_new / ρ`, and `p ← z + β p`.
+    /// 4. Every `config.check_interval` iterations (and at `max_iters`), reads back `‖r‖₂²` and
+    ///    the device breakdown flag in a single host transfer to test convergence or detect
+    ///    non-positive curvature (`pᴴ A p ≤ 0`) or non-positive preconditioner (`rᴴ z ≤ 0`).
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to launch GPU kernels.
+    /// - `op`: linear operator representing the `n × n` Hermitian positive-definite matrix `A`.
+    /// - `precond`: Hermitian positive-definite preconditioner `M⁻¹` (`M = Mᴴ ≻ 0`).
+    /// - `b`: right-hand side complex vector of length `n`.
+    /// - `x`: in/out solution vector of length `n`; holds the initial guess on entry and the
+    ///   approximate solution on return.
+    /// - `config`: stopping tolerances (`rtol`, `atol`), `max_iters`, and `check_interval`.
+    ///
+    /// # Returns
+    ///
+    /// A [`SolveReport`] with convergence status (`converged`), iteration count, initial and
+    /// final residual 2-norms, and relative residual `‖r‖₂ / ‖b‖₂`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if `config.validate()` fails.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.len() != op.nrows()` or
+    ///   `x.len() != op.nrows()`, or if `op` / `precond` report a dimension mismatch.
+    /// - [`LibreSparseError::NumericalBreakdown`] if `r₀ᴴ z₀ ≤ 0`, curvature `pᴴ A p ≤ 0`,
+    ///   `rᴴ z ≤ 0`, or the residual norm becomes non-finite (typically indicating a
+    ///   non-Hermitian or indefinite `A` or `M`).
+    /// - [`LibreSparseError::DeviceError`] if GPU operations or scalar readbacks fail.
+    ///
+    /// # References
+    ///
+    /// - M. R. Hestenes & E. Stiefel (1952), *Methods of conjugate gradients for solving linear
+    ///   systems*, J. Research Nat. Bur. Standards 49(6), 409–436.
+    /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
+    ///   Sections 6.7 and 9.2.
     pub fn solve<Op, P>(
         &mut self,
         client: &ComputeClient<R>,
@@ -1152,8 +1420,39 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexPcgSolver<R,
     }
 }
 
-/// One-shot Complex Preconditioned Conjugate Gradient solve (`zpcg_solve`) for Hermitian Positive
-/// Definite systems ($A = A^H \succ 0$).
+/// One-shot Complex Preconditioned Conjugate Gradient (`PCG`) solve for a Hermitian
+/// positive-definite linear system `A x = b` (`A = Aᴴ ≻ 0`).
+///
+/// Convenience wrapper that allocates a temporary [`ComplexPcgSolver`] and invokes
+/// [`ComplexPcgSolver::solve`]. For repeated solves of the same size, prefer reusing a
+/// [`ComplexPcgSolver`] instance to avoid repeated device allocations.
+///
+/// # Parameters
+///
+/// - `client`: CubeCL compute client used to allocate buffers and launch kernels.
+/// - `op`: linear operator representing the `n × n` Hermitian positive-definite matrix `A`.
+/// - `precond`: Hermitian positive-definite preconditioner `M⁻¹` (`M = Mᴴ ≻ 0`).
+/// - `b`: right-hand side complex vector of length `n`.
+/// - `x`: in/out solution vector of length `n`; holds the initial guess on entry and the
+///   approximate solution on return.
+/// - `config`: iterative solver tolerances, iteration cap, and convergence-check interval.
+///
+/// # Returns
+///
+/// A [`SolveReport`] describing convergence, iteration count, and residual norms.
+///
+/// # Errors
+///
+/// Returns the same errors as [`ComplexPcgSolver::solve`]:
+/// [`LibreSparseError::InvalidConfig`], [`LibreSparseError::DimensionMismatch`],
+/// [`LibreSparseError::NumericalBreakdown`], or [`LibreSparseError::DeviceError`].
+///
+/// # References
+///
+/// - M. R. Hestenes & E. Stiefel (1952), *Methods of conjugate gradients for solving linear
+///   systems*, J. Research Nat. Bur. Standards 49(6), 409–436.
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
+///   Sections 6.7 and 9.2.
 pub fn zpcg_solve<R, F, Op, P>(
     client: &ComputeClient<R>,
     op: &Op,
@@ -1196,8 +1495,30 @@ fn complex_givens(a: Complex<f64>, b: Complex<f64>) -> (f64, Complex<f64>, Compl
     (c, s, r)
 }
 
-/// Workspace-reusable right-preconditioned complex restarted GMRES($m$) solver using
-/// contiguous column-major Arnoldi basis and two-pass BLAS-2 CGS2 orthogonalization.
+/// Workspace-reusable right-preconditioned Complex Restarted `GMRES(m)` solver for **general
+/// non-Hermitian / nonsymmetric** complex linear systems (`A x = b`).
+///
+/// Use `ComplexGmresSolver` when `A` has no usable Hermitian or complex-symmetric structure
+/// (e.g., frequency-domain advection-diffusion, non-reciprocal electromagnetic/optical
+/// waveguides, coupled multiphysics) or when robust, monotonic residual minimization over
+/// `K_m(A M⁻¹, r₀)` is preferred over short-recurrence solvers like [`ComplexBiCgStabSolver`]
+/// or [`ComplexCocgSolver`]. Pairs naturally with [`ComplexIlu0Preconditioner`],
+/// [`ComplexJacobiPreconditioner`], or [`ComplexIdentityPreconditioner`].
+///
+/// # Algorithm & GPU Execution
+///
+/// Maintains a contiguous column-major Arnoldi basis `V` (`n × (m + 1)`) on the GPU and uses
+/// two-pass Classical Gram–Schmidt (`CGS2`) expressed as four coalesced BLAS-2 `zgemv` calls
+/// with a single batched GPU→CPU readback per Arnoldi step. Because right preconditioning
+/// (`A M⁻¹ u = b`, `x = M⁻¹ u`) is used, the minimized residual norm `‖b − A xₖ‖₂` equals the
+/// true unpreconditioned residual norm without extra back-solves. Memory scales as `O(m n)`.
+///
+/// # References
+///
+/// - Y. Saad & M. H. Schultz (1986), *GMRES: A generalized minimal residual algorithm for
+///   solving nonsymmetric linear systems*, SIAM J. Sci. Stat. Comput. 7(3), 856–869.
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
+///   Sections 6.5 and 9.3.
 pub struct ComplexGmresSolver<R: Runtime, F: Float> {
     n: usize,
     restart: usize,
@@ -1214,7 +1535,22 @@ pub struct ComplexGmresSolver<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexGmresSolver<R, F> {
-    /// Allocate workspace for dimension `n` and Krylov restart dimension `restart`.
+    /// Allocate GPU Arnoldi basis and working buffers for system dimension `n` and Krylov
+    /// restart length `restart`.
+    ///
+    /// Values `restart == 0` are clamped to `1`. If [`solve`](Self::solve) is later called with
+    /// a different `n` or larger `config.restart`, the workspace is automatically reallocated.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to allocate device memory.
+    /// - `n`: dimension of the linear system `A x = b`.
+    /// - `restart`: Krylov subspace dimension `m` per restart cycle (allocates `m + 1` basis
+    ///   vectors of length `n`).
+    ///
+    /// # Returns
+    ///
+    /// A reusable [`ComplexGmresSolver`] workspace.
     pub fn new(client: &ComputeClient<R>, n: usize, restart: usize) -> Self {
         let m = restart.max(1);
         Self {
@@ -1233,7 +1569,53 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexGmresSolver<
         }
     }
 
-    /// Solve general complex $A x = b$ with right preconditioning $M^{-1}$.
+    /// Solve a general complex linear system `A x = b` with right preconditioning `M⁻¹`,
+    /// updating the initial guess `x` in-place.
+    ///
+    /// # Algorithm
+    ///
+    /// 1. Computes initial residual `r₀ = b − A x₀` and threshold
+    ///    `tol = max(config.atol, config.rtol · ‖b‖₂)`.
+    /// 2. In each restart cycle of up to `m = max(config.restart, 1)` steps:
+    ///    - Normalizes `v₀ = r / ‖r‖₂` and sets `g = ‖r‖₂ e₀`.
+    ///    - Builds the Arnoldi decomposition `A M⁻¹ V_k = V_{k+1} H̄_k` via
+    ///      `w = A (M⁻¹ v_j)` and two-pass BLAS-2 `CGS2` reorthogonalization against `V[:, 0..=j]`.
+    ///    - Updates the QR factorization of `H̄_k` incrementally using unitary complex Givens
+    ///      rotations and tracks the exact residual estimate `|g_{j+1}|`.
+    ///    - On convergence, happy breakdown (`h_{j+1, j} == 0`), or end of cycle, solves the
+    ///      upper-triangular Hessenberg system `R y = g`, applies `x ← x + M⁻¹ (V_k y)`, and
+    ///      recomputes the true residual `r = b − A x`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to launch GPU kernels.
+    /// - `op`: linear operator representing the general square `n × n` complex matrix `A`.
+    /// - `precond`: right preconditioner `M⁻¹` (e.g., [`ComplexIlu0Preconditioner`],
+    ///   [`ComplexJacobiPreconditioner`], or [`ComplexIdentityPreconditioner`]).
+    /// - `b`: right-hand side complex vector of length `n`.
+    /// - `x`: in/out solution vector of length `n`; holds the initial guess on entry and the
+    ///   approximate solution on return.
+    /// - `config`: [`GmresConfig`] specifying `restart` (`m`), `rtol`, `atol`, and `max_iters`.
+    ///
+    /// # Returns
+    ///
+    /// A [`SolveReport`] reporting convergence status, total Arnoldi iterations performed,
+    /// initial residual norm, final true residual norm, and relative residual `‖r‖₂ / ‖b‖₂`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.len() != op.nrows()` or
+    ///   `x.len() != op.nrows()`, or if `op` / `precond` report a dimension mismatch.
+    /// - [`LibreSparseError::NumericalBreakdown`] if the rotated upper Hessenberg matrix has a
+    ///   zero diagonal entry during back-substitution or the residual norm becomes non-finite.
+    /// - [`LibreSparseError::DeviceError`] if underlying GPU operations fail.
+    ///
+    /// # References
+    ///
+    /// - Y. Saad & M. H. Schultz (1986), *GMRES: A generalized minimal residual algorithm for
+    ///   solving nonsymmetric linear systems*, SIAM J. Sci. Stat. Comput. 7(3), 856–869.
+    /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
+    ///   Sections 6.5 and 9.3.
     pub fn solve<Op, P>(
         &mut self,
         client: &ComputeClient<R>,
@@ -1559,7 +1941,40 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexGmresSolver<
     }
 }
 
-/// One-shot right-preconditioned Complex Restarted GMRES($m$) solve (`zgmres_solve`).
+/// One-shot right-preconditioned Complex Restarted `GMRES(m)` solve for a general complex
+/// linear system `A x = b`.
+///
+/// Convenience wrapper that allocates a temporary [`ComplexGmresSolver`] and calls
+/// [`ComplexGmresSolver::solve`]. For repeated solves of the same dimension and restart length,
+/// reuse a [`ComplexGmresSolver`] instance directly.
+///
+/// # Parameters
+///
+/// - `client`: CubeCL compute client used to allocate buffers and launch kernels.
+/// - `op`: linear operator representing the general square `n × n` complex matrix `A`.
+/// - `precond`: right preconditioner `M⁻¹` (e.g., [`ComplexIlu0Preconditioner`],
+///   [`ComplexJacobiPreconditioner`], or [`ComplexIdentityPreconditioner`]).
+/// - `b`: right-hand side complex vector of length `n`.
+/// - `x`: in/out solution vector of length `n`; holds the initial guess on entry and the
+///   approximate solution on return.
+/// - `config`: [`GmresConfig`] specifying `restart` (`m`), `rtol`, `atol`, and `max_iters`.
+///
+/// # Returns
+///
+/// A [`SolveReport`] with convergence status, total Arnoldi iterations, and residual norms.
+///
+/// # Errors
+///
+/// Returns the same errors as [`ComplexGmresSolver::solve`]:
+/// [`LibreSparseError::DimensionMismatch`], [`LibreSparseError::NumericalBreakdown`], or
+/// [`LibreSparseError::DeviceError`].
+///
+/// # References
+///
+/// - Y. Saad & M. H. Schultz (1986), *GMRES: A generalized minimal residual algorithm for
+///   solving nonsymmetric linear systems*, SIAM J. Sci. Stat. Comput. 7(3), 856–869.
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
+///   Sections 6.5 and 9.3.
 pub fn zgmres_solve<R, F, Op, P>(
     client: &ComputeClient<R>,
     op: &Op,
@@ -1582,8 +1997,32 @@ where
 // 3. Complex BiCGSTAB (General Non-Hermitian Complex)
 // ============================================================================
 
-/// Workspace-reusable right-preconditioned Complex BiCGSTAB solver with fused vector kernels,
-/// reusable reduction scratch, and batched dot-product readbacks.
+/// Workspace-reusable right-preconditioned Complex Bi-Conjugate Gradient Stabilized
+/// (`BiCGSTAB`) solver for **general non-Hermitian / nonsymmetric** complex linear systems
+/// (`A x = b`).
+///
+/// Use `ComplexBiCgStabSolver` when `A` is general non-Hermitian and memory is constrained
+/// (`O(n)` storage with 8 working vectors, compared to `O(m n)` for [`ComplexGmresSolver`]),
+/// or when avoiding `GMRES(m)` restart stagnation. Each iteration performs two operator
+/// applications (`A`) and two preconditioner applications (`M⁻¹`) without requiring `Aᴴ`.
+/// Pairs well with [`ComplexIlu0Preconditioner`], [`ComplexJacobiPreconditioner`], or
+/// [`ComplexIdentityPreconditioner`].
+///
+/// # Algorithm & GPU Execution
+///
+/// Implements van der Vorst's right-preconditioned BiCGSTAB using the Hermitian inner product
+/// `⟨u, v⟩ = uᴴ v` against the shadow residual `r̂ = r₀`. Vector updates
+/// (`p = r + β (p − ω v)`, `s = r − α v`, and simultaneous `x += α p̂ + ω ŝ`, `r = s − ω t`)
+/// are fused into single GPU kernels, and the stabilization inner products `‖t‖₂²` and `tᴴ s`
+/// are fetched in a single batched GPU→CPU readback.
+///
+/// # References
+///
+/// - H. A. van der Vorst (1992), *Bi-CGSTAB: A fast and smoothly converging variant of Bi-CG
+///   for the solution of nonsymmetric linear systems*, SIAM J. Sci. Stat. Comput. 13(2),
+///   631–644.
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
+///   Section 7.4.2.
 pub struct ComplexBiCgStabSolver<R: Runtime, F: Float> {
     r: ComplexDeviceVec<R, F>,
     r_hat: ComplexDeviceVec<R, F>,
@@ -1601,7 +2040,20 @@ pub struct ComplexBiCgStabSolver<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexBiCgStabSolver<R, F> {
-    /// Allocate workspace for dimension `n`.
+    /// Allocate GPU working vectors, reduction scratch, and device scalars for a system of
+    /// dimension `n`.
+    ///
+    /// If [`solve`](Self::solve) is later called with a different dimension, the workspace is
+    /// automatically resized.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to allocate device buffers.
+    /// - `n`: dimension of the linear system `A x = b`.
+    ///
+    /// # Returns
+    ///
+    /// A reusable [`ComplexBiCgStabSolver`] workspace.
     pub fn new(client: &ComputeClient<R>, n: usize) -> Self {
         Self {
             r: ComplexDeviceVec::uninit(client, n),
@@ -1620,7 +2072,53 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexBiCgStabSolv
         }
     }
 
-    /// Solve general complex $A x = b$ with right preconditioning $M^{-1}$.
+    /// Solve a general non-Hermitian complex linear system `A x = b` with right
+    /// preconditioning `M⁻¹`, updating the initial guess `x` in-place.
+    ///
+    /// # Algorithm
+    ///
+    /// 1. Computes initial residual `r₀ = b − A x₀`, sets shadow residual `r̂ = r₀`, and
+    ///    computes threshold `tol = max(config.atol, config.rtol · ‖b‖₂)`.
+    /// 2. At each iteration `k`:
+    ///    - Computes `ρ = r̂ᴴ r`, updates `p = r + β (p − ω v)` (or `p = r` on iteration 1),
+    ///      applies `p̂ = M⁻¹ p`, `v = A p̂`, `α = ρ / (r̂ᴴ v)`, and `s = r − α v`.
+    ///    - Checks early half-step convergence (`‖s‖₂ ≤ tol`); if satisfied, applies
+    ///      `x ← x + α p̂` and returns immediately.
+    ///    - Otherwise applies `ŝ = M⁻¹ s`, `t = A ŝ`, computes `ω = (tᴴ s) / ‖t‖₂²`,
+    ///      performs the fused update `x ← x + α p̂ + ω ŝ` and `r ← s − ω t`, and tests
+    ///      `‖r‖₂ ≤ tol`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to launch GPU kernels.
+    /// - `op`: linear operator representing the general square `n × n` complex matrix `A`.
+    /// - `precond`: right preconditioner `M⁻¹` (e.g., [`ComplexIlu0Preconditioner`],
+    ///   [`ComplexJacobiPreconditioner`], or [`ComplexIdentityPreconditioner`]).
+    /// - `b`: right-hand side complex vector of length `n`.
+    /// - `x`: in/out solution vector of length `n`; holds the initial guess on entry and the
+    ///   approximate solution on return.
+    /// - `config`: [`IterativeConfig`] specifying `rtol`, `atol`, and `max_iters`.
+    ///
+    /// # Returns
+    ///
+    /// A [`SolveReport`] with convergence status, iteration count, and residual norms.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if `config.validate()` fails.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.len() != op.nrows()` or
+    ///   `x.len() != op.nrows()`, or if `op` / `precond` report a dimension mismatch.
+    /// - [`LibreSparseError::NumericalBreakdown`] if `ρ = r̂ᴴ r == 0`, `r̂ᴴ v == 0`,
+    ///   `‖t‖₂ == 0`, `ω == 0`, `β` becomes non-finite, or the residual norm becomes non-finite.
+    /// - [`LibreSparseError::DeviceError`] if underlying GPU operations fail.
+    ///
+    /// # References
+    ///
+    /// - H. A. van der Vorst (1992), *Bi-CGSTAB: A fast and smoothly converging variant of Bi-CG
+    ///   for the solution of nonsymmetric linear systems*, SIAM J. Sci. Stat. Comput. 13(2),
+    ///   631–644.
+    /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
+    ///   Section 7.4.2.
     pub fn solve<Op, P>(
         &mut self,
         client: &ComputeClient<R>,
@@ -1847,7 +2345,41 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexBiCgStabSolv
     }
 }
 
-/// One-shot Complex BiCGSTAB solve (`zbicgstab_solve`) for general non-Hermitian complex systems.
+/// One-shot Complex BiCGSTAB solve for a general non-Hermitian complex linear system
+/// `A x = b`.
+///
+/// Convenience wrapper that allocates a temporary [`ComplexBiCgStabSolver`] and invokes
+/// [`ComplexBiCgStabSolver::solve`]. For repeated solves of the same dimension, reuse a
+/// [`ComplexBiCgStabSolver`] instance directly.
+///
+/// # Parameters
+///
+/// - `client`: CubeCL compute client used to allocate buffers and launch kernels.
+/// - `op`: linear operator representing the general square `n × n` complex matrix `A`.
+/// - `precond`: right preconditioner `M⁻¹` (e.g., [`ComplexIlu0Preconditioner`],
+///   [`ComplexJacobiPreconditioner`], or [`ComplexIdentityPreconditioner`]).
+/// - `b`: right-hand side complex vector of length `n`.
+/// - `x`: in/out solution vector of length `n`; holds the initial guess on entry and the
+///   approximate solution on return.
+/// - `config`: [`IterativeConfig`] specifying `rtol`, `atol`, and `max_iters`.
+///
+/// # Returns
+///
+/// A [`SolveReport`] with convergence status, iteration count, and residual norms.
+///
+/// # Errors
+///
+/// Returns the same errors as [`ComplexBiCgStabSolver::solve`]:
+/// [`LibreSparseError::InvalidConfig`], [`LibreSparseError::DimensionMismatch`],
+/// [`LibreSparseError::NumericalBreakdown`], or [`LibreSparseError::DeviceError`].
+///
+/// # References
+///
+/// - H. A. van der Vorst (1992), *Bi-CGSTAB: A fast and smoothly converging variant of Bi-CG
+///   for the solution of nonsymmetric linear systems*, SIAM J. Sci. Stat. Comput. 13(2),
+///   631–644.
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
+///   Section 7.4.2.
 pub fn zbicgstab_solve<R, F, Op, P>(
     client: &ComputeClient<R>,
     op: &Op,
@@ -1870,8 +2402,34 @@ where
 // 4. Complex MINRES (Hermitian Indefinite: A = A^H, HPD Preconditioner M)
 // ============================================================================
 
-/// Workspace-reusable Complex MINRES solver for Hermitian indefinite systems ($A = A^H$) with
-/// Hermitian Positive Definite preconditioner $M = M^H \succ 0$.
+/// Workspace-reusable Complex Minimum Residual (`MINRES`) solver for **Hermitian indefinite**
+/// linear systems (`A = Aᴴ`, real eigenvalues of either sign) with a **Hermitian
+/// positive-definite** preconditioner (`M = Mᴴ ≻ 0`).
+///
+/// Use `ComplexMinresSolver` when `A` is Hermitian (`A = Aᴴ`) but indefinite — where
+/// [`ComplexPcgSolver`] would fail due to non-positive curvature `pᴴ A p ≤ 0`. Typical
+/// applications include shifted Hermitian Hamiltonians `(H − σ I) x = b` in quantum mechanics
+/// and DFT shift-and-invert eigensolvers, Hermitian saddle-point systems, and lossless
+/// Hermitian wave/acoustic equations.
+///
+/// Note: if `A` is **complex-symmetric** (`A = Aᵀ ≠ Aᴴ`, such as frequency-domain Helmholtz
+/// with PML or lossy RF/Maxwell finite elements), `A` is NOT Hermitian; use
+/// [`ComplexCsymSolver`] or [`ComplexCocgSolver`] instead.
+///
+/// # Algorithm & GPU Execution
+///
+/// Runs the preconditioned Hermitian Lanczos three-term recurrence (`A M⁻¹`-Krylov subspace)
+/// which produces a strictly real symmetric tridiagonal matrix `T̄_k`, updates its QR
+/// factorization incrementally with real Givens rotations, and updates the direction vector `w`
+/// and iterate `x` in a fused GPU kernel in `O(n)` memory and 1 matrix-vector product per
+/// iteration. Minimizes `‖rₖ‖_{M⁻¹}` monotonically.
+///
+/// # References
+///
+/// - C. C. Paige & M. A. Saunders (1975), *Solution of sparse indefinite systems of linear
+///   equations*, SIAM J. Numer. Anal. 12(4), 617–629.
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
+///   Sections 6.6 and 9.2.
 pub struct ComplexMinresSolver<R: Runtime, F: Float> {
     v_prev: ComplexDeviceVec<R, F>,
     v_curr: ComplexDeviceVec<R, F>,
@@ -1888,7 +2446,19 @@ pub struct ComplexMinresSolver<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexMinresSolver<R, F> {
-    /// Allocate workspace for dimension `n`.
+    /// Allocate GPU Lanczos and direction vectors for a system of dimension `n`.
+    ///
+    /// If [`solve`](Self::solve) is later called with a different dimension, the workspace is
+    /// automatically reallocated.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to allocate device buffers.
+    /// - `n`: dimension of the linear system `A x = b`.
+    ///
+    /// # Returns
+    ///
+    /// A reusable [`ComplexMinresSolver`] workspace.
     pub fn new(client: &ComputeClient<R>, n: usize) -> Self {
         Self {
             v_prev: ComplexDeviceVec::uninit(client, n),
@@ -1906,7 +2476,58 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexMinresSolver
         }
     }
 
-    /// Solve Hermitian indefinite $A x = b$ with HPD preconditioner `precond`.
+    /// Solve a Hermitian indefinite linear system `A x = b` (`A = Aᴴ`) with a Hermitian
+    /// positive-definite preconditioner `M = Mᴴ ≻ 0`, updating the initial guess `x` in-place.
+    ///
+    /// # Algorithm
+    ///
+    /// 1. Computes initial residual `v₁ = b − A x₀`, `z₁ = M⁻¹ v₁`, and `β₁ = sqrt(Re(v₁ᴴ z₁))`
+    ///    (failing if `v₁ᴴ z₁ ≤ 0`), normalizing both `v₁` and `z₁` by `1 / β₁`.
+    /// 2. At each iteration `k`:
+    ///    - Performs one Hermitian Lanczos step: `v_next = A z_curr − β_old v_prev`,
+    ///      real diagonal `α = Re(z_currᴴ v_next)`, `v_next ← v_next − α v_curr`,
+    ///      `z_next = M⁻¹ v_next`, `β_next = sqrt(max(0, Re(v_nextᴴ z_next)))`.
+    ///    - Applies the previous two real Givens rotations and computes the new rotation
+    ///      annihilating `β_next` in the tridiagonal column `[β_old, α, β_next]ᵀ`.
+    ///    - Executes a fused GPU update of the three-term direction recurrence
+    ///      `w_curr = (z_curr − δ₂ w_prev − ε w_prev2) / γ₂` and `x ← x + φ w_curr`.
+    /// 3. Verifies the true residual `‖b − A x‖₂` whenever `|φ̄| ≤ tol`, `β_next == 0`, or
+    ///    `iter % config.check_interval == 0`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to launch GPU kernels.
+    /// - `op`: linear operator representing the `n × n` Hermitian matrix `A = Aᴴ`.
+    /// - `precond`: Hermitian positive-definite preconditioner `M⁻¹` (`M = Mᴴ ≻ 0`, e.g.,
+    ///   [`ComplexIdentityPreconditioner`], [`ComplexIc0Preconditioner`] on an HPD
+    ///   auxiliary operator, or [`ComplexJacobiPreconditioner`] with positive real diagonal).
+    /// - `b`: right-hand side complex vector of length `n`.
+    /// - `x`: in/out solution vector of length `n`; holds the initial guess on entry and the
+    ///   approximate solution on return.
+    /// - `config`: [`IterativeConfig`] specifying `rtol`, `atol`, `max_iters`, and
+    ///   `check_interval`.
+    ///
+    /// # Returns
+    ///
+    /// A [`SolveReport`] containing convergence status, iteration count, initial residual norm,
+    /// final verified true residual norm, and relative residual `‖r‖₂ / ‖b‖₂`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if `config.validate()` fails.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.len() != op.nrows()` or
+    ///   `x.len() != op.nrows()`, or if `op` / `precond` report a dimension mismatch.
+    /// - [`LibreSparseError::NumericalBreakdown`] if `r₀ᴴ M⁻¹ r₀ ≤ 0` (non-HPD preconditioner),
+    ///   the projected tridiagonal system is singular (`γ₂ == 0`), or the residual norm becomes
+    ///   non-finite.
+    /// - [`LibreSparseError::DeviceError`] if underlying GPU operations fail.
+    ///
+    /// # References
+    ///
+    /// - C. C. Paige & M. A. Saunders (1975), *Solution of sparse indefinite systems of linear
+    ///   equations*, SIAM J. Numer. Anal. 12(4), 617–629.
+    /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
+    ///   Sections 6.6 and 9.2.
     pub fn solve<Op, P>(
         &mut self,
         client: &ComputeClient<R>,
@@ -2119,7 +2740,40 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexMinresSolver
     }
 }
 
-/// One-shot Complex MINRES solve (`zminres_solve`) for Hermitian indefinite systems ($A = A^H$).
+/// One-shot Complex `MINRES` solve for a Hermitian indefinite linear system `A x = b`
+/// (`A = Aᴴ`) with a Hermitian positive-definite preconditioner `M = Mᴴ ≻ 0`.
+///
+/// Convenience wrapper that allocates a temporary [`ComplexMinresSolver`] and calls
+/// [`ComplexMinresSolver::solve`]. For repeated solves of the same dimension, reuse a
+/// [`ComplexMinresSolver`] instance directly.
+///
+/// # Parameters
+///
+/// - `client`: CubeCL compute client used to allocate buffers and launch kernels.
+/// - `op`: linear operator representing the `n × n` Hermitian matrix `A = Aᴴ`.
+/// - `precond`: Hermitian positive-definite preconditioner `M⁻¹` (`M = Mᴴ ≻ 0`).
+/// - `b`: right-hand side complex vector of length `n`.
+/// - `x`: in/out solution vector of length `n`; holds the initial guess on entry and the
+///   approximate solution on return.
+/// - `config`: [`IterativeConfig`] specifying `rtol`, `atol`, `max_iters`, and
+///   `check_interval`.
+///
+/// # Returns
+///
+/// A [`SolveReport`] with convergence status, iteration count, and residual norms.
+///
+/// # Errors
+///
+/// Returns the same errors as [`ComplexMinresSolver::solve`]:
+/// [`LibreSparseError::InvalidConfig`], [`LibreSparseError::DimensionMismatch`],
+/// [`LibreSparseError::NumericalBreakdown`], or [`LibreSparseError::DeviceError`].
+///
+/// # References
+///
+/// - C. C. Paige & M. A. Saunders (1975), *Solution of sparse indefinite systems of linear
+///   equations*, SIAM J. Numer. Anal. 12(4), 617–629.
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
+///   Sections 6.6 and 9.2.
 pub fn zminres_solve<R, F, Op, P>(
     client: &ComputeClient<R>,
     op: &Op,
@@ -2142,13 +2796,38 @@ where
 // 5. Complex-Symmetric COCG (A = A^T != A^H, zero-sync device-resident loop)
 // ============================================================================
 
-/// Workspace-reusable GPU-resident Conjugate Orthogonal Conjugate Gradient (`COCG`, van der Vorst
-/// & Melissen 1990) solver for **complex-symmetric** systems ($A = A^T \ne A^H$) with
-/// complex-symmetric preconditioner ($M = M^T$, e.g. [`ComplexIdentityPreconditioner`] or
-/// [`ComplexJacobiPreconditioner`]).
+/// Workspace-reusable GPU-resident Conjugate Orthogonal Conjugate Gradient (`COCG`) solver for
+/// **complex-symmetric** linear systems (`A = Aᵀ ≠ Aᴴ`) with a complex-symmetric
+/// preconditioner (`M = Mᵀ`).
 ///
-/// Uses unconjugated bilinear inner products (`zdotu`: $x^T y$), runs zero-sync between
-/// `config.check_interval` checks, and requires only 1 matrix-vector product per iteration.
+/// Complex-symmetric (non-Hermitian) systems arise ubiquitously in frequency-domain
+/// computational electromagnetics (Maxwell's curl-curl equations), Helmholtz wave propagation
+/// with absorbing boundary conditions or perfectly matched layers (PML), RF/microwave finite
+/// elements, eddy-current modeling, and damped harmonic structural mechanics. In these
+/// systems `A` is symmetric without conjugation (`A = Aᵀ`), so Hermitian solvers
+/// ([`ComplexPcgSolver`], [`ComplexMinresSolver`]) do **not** apply.
+///
+/// Compared to general nonsymmetric solvers ([`ComplexGmresSolver`], [`ComplexBiCgStabSolver`]),
+/// `COCG` exploits `A = Aᵀ` to achieve a short three-term recurrence requiring only **1**
+/// matrix-vector product per iteration and `O(n)` storage. Pair only with a complex-symmetric
+/// preconditioner (`M = Mᵀ`) such as [`ComplexIdentityPreconditioner`] or
+/// [`ComplexJacobiPreconditioner`]. If quasi-orthogonal breakdown (`pᵀ A p = 0`) occurs on
+/// strongly indefinite complex-symmetric systems, prefer [`ComplexCsymSolver`] or
+/// [`ComplexGmresSolver`].
+///
+/// # Algorithm & GPU Execution
+///
+/// Implements the Petrov–Galerkin COCG method of van der Vorst & Melissen (1990) using the
+/// **unconjugated** bilinear form `⟨u, v⟩_T = uᵀ v` (`zdotu`), complex step lengths
+/// `α = (rᵀ z) / (pᵀ q)` and `β = (r_newᵀ z_new) / (rᵀ z)` computed via Smith-safe complex
+/// division on the device, and fused zero-sync GPU kernels between `config.check_interval`
+/// residual checks.
+///
+/// # References
+///
+/// - H. A. van der Vorst & J. B. M. Melissen (1990), *A Petrov-Galerkin type method for
+///   solving Ax = b, where A is symmetric complex*, IEEE Trans. Magnetics 26(2), 706–708.
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
 pub struct ComplexCocgSolver<R: Runtime, F: Float> {
     r: ComplexDeviceVec<R, F>,
     z: ComplexDeviceVec<R, F>,
@@ -2167,7 +2846,20 @@ pub struct ComplexCocgSolver<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCocgSolver<R, F> {
-    /// Allocate workspace for dimension `n`.
+    /// Pre-allocate GPU working vectors, reduction scratch, and device scalars for a
+    /// complex-symmetric system of dimension `n`.
+    ///
+    /// If [`solve`](Self::solve) is later called with a different dimension, the workspace is
+    /// automatically reallocated.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to allocate device buffers.
+    /// - `n`: dimension of the linear system `A x = b`.
+    ///
+    /// # Returns
+    ///
+    /// A reusable [`ComplexCocgSolver`] workspace.
     pub fn new(client: &ComputeClient<R>, n: usize) -> Self {
         Self {
             r: ComplexDeviceVec::uninit(client, n),
@@ -2187,7 +2879,50 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCocgSolver<R
         }
     }
 
-    /// Solve complex-symmetric $A x = b$ ($A = A^T$) with complex-symmetric preconditioner $M = M^T$.
+    /// Solve a complex-symmetric linear system `A x = b` (`A = Aᵀ ≠ Aᴴ`) with a
+    /// complex-symmetric preconditioner `M = Mᵀ`, updating the initial guess `x` in-place.
+    ///
+    /// # Algorithm
+    ///
+    /// 1. Computes initial residual `r₀ = b − A x₀`, `z₀ = M⁻¹ r₀`, `p₀ = z₀`, and initial
+    ///    unconjugated bilinear form `ρ₀ = r₀ᵀ z₀` (failing if `ρ₀ == 0`).
+    /// 2. At each iteration `k`, evaluates `q = A p` and `pᵀ q` (unconjugated), runs fused
+    ///    device-resident updates `α = ρ / (pᵀ q)`, `x ← x + α p`, `r ← r − α q`, applies
+    ///    `z = M⁻¹ r`, computes `ρ_new = rᵀ z`, `β = ρ_new / ρ`, and updates `p ← z + β p`.
+    /// 3. Every `config.check_interval` iterations (and at `max_iters`), fetches `‖r‖₂²` and
+    ///    the device breakdown flag in one readback to test `‖r‖₂ ≤ max(atol, rtol · ‖b‖₂)` or
+    ///    report quasi-orthogonal breakdown (`pᵀ A p == 0` or `rᵀ z == 0`).
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to launch GPU kernels.
+    /// - `op`: linear operator representing the `n × n` complex-symmetric matrix `A = Aᵀ`.
+    /// - `precond`: complex-symmetric preconditioner `M⁻¹` (`M = Mᵀ`, e.g.,
+    ///   [`ComplexIdentityPreconditioner`] or [`ComplexJacobiPreconditioner`]).
+    /// - `b`: right-hand side complex vector of length `n`.
+    /// - `x`: in/out solution vector of length `n`; holds the initial guess on entry and the
+    ///   approximate solution on return.
+    /// - `config`: [`IterativeConfig`] specifying `rtol`, `atol`, `max_iters`, and
+    ///   `check_interval`.
+    ///
+    /// # Returns
+    ///
+    /// A [`SolveReport`] with convergence status, iteration count, and residual norms.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if `config.validate()` fails.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.len() != op.nrows()` or
+    ///   `x.len() != op.nrows()`, or if `op` / `precond` report a dimension mismatch.
+    /// - [`LibreSparseError::NumericalBreakdown`] if `r₀ᵀ z₀ == 0`, quasi-orthogonal
+    ///   breakdown `pᵀ A p == 0` or `rᵀ z == 0` occurs, or the residual norm becomes non-finite.
+    /// - [`LibreSparseError::DeviceError`] if underlying GPU operations fail.
+    ///
+    /// # References
+    ///
+    /// - H. A. van der Vorst & J. B. M. Melissen (1990), *A Petrov-Galerkin type method for
+    ///   solving Ax = b, where A is symmetric complex*, IEEE Trans. Magnetics 26(2), 706–708.
+    /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
     pub fn solve<Op, P>(
         &mut self,
         client: &ComputeClient<R>,
@@ -2380,8 +3115,40 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCocgSolver<R
     }
 }
 
-/// One-shot Conjugate Orthogonal Conjugate Gradient solve (`zcocg_solve`) for complex-symmetric
-/// systems ($A = A^T \ne A^H$).
+/// One-shot Conjugate Orthogonal Conjugate Gradient (`COCG`) solve for a complex-symmetric
+/// linear system `A x = b` (`A = Aᵀ ≠ Aᴴ`).
+///
+/// Convenience wrapper that allocates a temporary [`ComplexCocgSolver`] and invokes
+/// [`ComplexCocgSolver::solve`]. For repeated solves of the same dimension, reuse a
+/// [`ComplexCocgSolver`] instance directly.
+///
+/// # Parameters
+///
+/// - `client`: CubeCL compute client used to allocate buffers and launch kernels.
+/// - `op`: linear operator representing the `n × n` complex-symmetric matrix `A = Aᵀ`.
+/// - `precond`: complex-symmetric preconditioner `M⁻¹` (`M = Mᵀ`, e.g.,
+///   [`ComplexIdentityPreconditioner`] or [`ComplexJacobiPreconditioner`]).
+/// - `b`: right-hand side complex vector of length `n`.
+/// - `x`: in/out solution vector of length `n`; holds the initial guess on entry and the
+///   approximate solution on return.
+/// - `config`: [`IterativeConfig`] specifying `rtol`, `atol`, `max_iters`, and
+///   `check_interval`.
+///
+/// # Returns
+///
+/// A [`SolveReport`] with convergence status, iteration count, and residual norms.
+///
+/// # Errors
+///
+/// Returns the same errors as [`ComplexCocgSolver::solve`]:
+/// [`LibreSparseError::InvalidConfig`], [`LibreSparseError::DimensionMismatch`],
+/// [`LibreSparseError::NumericalBreakdown`], or [`LibreSparseError::DeviceError`].
+///
+/// # References
+///
+/// - H. A. van der Vorst & J. B. M. Melissen (1990), *A Petrov-Galerkin type method for
+///   solving Ax = b, where A is symmetric complex*, IEEE Trans. Magnetics 26(2), 706–708.
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
 pub fn zcocg_solve<R, F, Op, P>(
     client: &ComputeClient<R>,
     op: &Op,
@@ -2404,12 +3171,36 @@ where
 // 6. Complex-Symmetric MINRES: CSYM (Bunse-Gerstner & Stöver 1999)
 // ============================================================================
 
-/// Workspace-reusable Complex-Symmetric MINRES (`CSYM`, Bunse-Gerstner & Stöver 1999) solver for
-/// indefinite **complex-symmetric** systems ($A = A^T \ne A^H$).
+/// Workspace-reusable Complex-Symmetric Minimum Residual (`CSYM`) solver for indefinite
+/// **complex-symmetric** linear systems (`A = Aᵀ ≠ Aᴴ`).
 ///
-/// Builds a unitary conjugate-orthogonal Lanczos basis $A \bar{Q}_k = Q_{k+1} \underline{T}_k$
-/// with complex tridiagonal $\underline{T}_k$ and minimizes $\|b - A x_k\|_2$ monotonically via
-/// complex Givens QR rotations in $O(n)$ memory and 1 matrix-vector product per iteration.
+/// Like [`ComplexCocgSolver`], `CSYM` targets complex-symmetric (non-Hermitian) matrices from
+/// frequency-domain Maxwell equations, Helmholtz / PML acoustics and photonics, RF/microwave
+/// finite elements, and damped structural dynamics. Unlike `COCG`, `CSYM` uses a **unitary**
+/// (Hermitian-orthonormal) tridiagonalization basis `Q_k` rather than unconjugated
+/// quasi-orthogonality, which eliminates quasi-orthogonal breakdown (`pᵀ A p = 0`) and
+/// guarantees **monotonically non-increasing Euclidean residual norm** `‖b − A xₖ‖₂` in `O(n)`
+/// memory and only **1** matrix-vector product per iteration.
+///
+/// Note: `CSYM` is an unpreconditioned short-recurrence minimum-residual method for `A = Aᵀ`.
+/// If heavy preconditioning (e.g., [`ComplexIlu0Preconditioner`]) is needed, use
+/// [`ComplexGmresSolver`] or [`ComplexBiCgStabSolver`].
+///
+/// # Algorithm & GPU Execution
+///
+/// Implements the Takagi/conjugate-orthogonal Lanczos reduction
+/// `A conj(Q_k) = Q_{k+1} T̄_k` of Bunse-Gerstner & Stöver (1999), where `Q_k` has unitary
+/// columns (`Q_kᴴ Q_k = I`), diagonal entries `α_k = q_kᴴ A conj(q_k)` are complex, and
+/// subdiagonal entries `β_k = ‖v_k‖₂` are real and non-negative. The complex tridiagonal
+/// least-squares problem is solved incrementally via unitary complex Givens QR rotations,
+/// with a fused GPU kernel updating the three-term direction recurrence `d_curr` and solution
+/// `x ← x + φ d_curr`.
+///
+/// # References
+///
+/// - A. Bunse-Gerstner & R. Stöver (1999), *On a conjugate gradient-type method for solving
+///   complex symmetric linear systems*, Linear Algebra Appl. 287(1–3), 105–123.
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
 pub struct ComplexCsymSolver<R: Runtime, F: Float> {
     q_prev: ComplexDeviceVec<R, F>,
     q_curr: ComplexDeviceVec<R, F>,
@@ -2425,7 +3216,20 @@ pub struct ComplexCsymSolver<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsymSolver<R, F> {
-    /// Allocate workspace for dimension `n`.
+    /// Allocate GPU Lanczos basis and direction vectors for a complex-symmetric system of
+    /// dimension `n`.
+    ///
+    /// If [`solve`](Self::solve) is later called with a different dimension, the workspace is
+    /// automatically reallocated.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to allocate device buffers.
+    /// - `n`: dimension of the linear system `A x = b`.
+    ///
+    /// # Returns
+    ///
+    /// A reusable [`ComplexCsymSolver`] workspace.
     pub fn new(client: &ComputeClient<R>, n: usize) -> Self {
         Self {
             q_prev: ComplexDeviceVec::uninit(client, n),
@@ -2442,7 +3246,52 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsymSolver<R
         }
     }
 
-    /// Solve complex-symmetric $A x = b$ ($A = A^T$).
+    /// Solve a complex-symmetric linear system `A x = b` (`A = Aᵀ ≠ Aᴴ`), updating the initial
+    /// guess `x` in-place.
+    ///
+    /// # Algorithm
+    ///
+    /// 1. Computes initial residual `r₀ = b − A x₀`, sets `q₁ = r₀ / ‖r₀‖₂` and
+    ///    `φ̄ = ‖r₀‖₂`, and computes threshold `tol = max(config.atol, config.rtol · ‖b‖₂)`.
+    /// 2. At each iteration `k`:
+    ///    - Forms `q̄ = conj(q_curr)`, `v = A q̄ − β_k q_prev`, complex diagonal
+    ///      `α_k = q_currᴴ v`, `v ← v − α_k q_curr`, and real `β_{k+1} = ‖v‖₂`.
+    ///    - Applies the previous two unitary complex Givens rotations and computes the new
+    ///      complex Givens rotation annihilating `β_{k+1}`.
+    ///    - Runs a fused GPU kernel to update
+    ///      `d_curr = (conj(q_curr) − δ₂ d_prev − ε d_prev2) / γ₂` and `x ← x + φ d_curr`.
+    /// 3. Verifies the true residual `‖b − A x‖₂` whenever `|φ̄| ≤ tol`, `β_{k+1} == 0`, or
+    ///    `iter % config.check_interval == 0`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to launch GPU kernels.
+    /// - `op`: linear operator representing the `n × n` complex-symmetric matrix `A = Aᵀ`.
+    /// - `b`: right-hand side complex vector of length `n`.
+    /// - `x`: in/out solution vector of length `n`; holds the initial guess on entry and the
+    ///   approximate solution on return.
+    /// - `config`: [`IterativeConfig`] specifying `rtol`, `atol`, `max_iters`, and
+    ///   `check_interval`.
+    ///
+    /// # Returns
+    ///
+    /// A [`SolveReport`] with convergence status, iteration count, initial residual norm,
+    /// final verified true residual norm, and relative residual `‖r‖₂ / ‖b‖₂`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if `config.validate()` fails.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.len() != op.nrows()` or
+    ///   `x.len() != op.nrows()`, or if `op` reports a dimension mismatch.
+    /// - [`LibreSparseError::NumericalBreakdown`] if the projected complex tridiagonal system
+    ///   is singular (`|γ₂| == 0`) or the residual norm becomes non-finite.
+    /// - [`LibreSparseError::DeviceError`] if underlying GPU operations fail.
+    ///
+    /// # References
+    ///
+    /// - A. Bunse-Gerstner & R. Stöver (1999), *On a conjugate gradient-type method for solving
+    ///   complex symmetric linear systems*, Linear Algebra Appl. 287(1–3), 105–123.
+    /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
     pub fn solve<Op>(
         &mut self,
         client: &ComputeClient<R>,
@@ -2624,8 +3473,38 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsymSolver<R
     }
 }
 
-/// One-shot Complex-Symmetric MINRES solve (`zcsym_solve`) for complex-symmetric systems
-/// ($A = A^T \ne A^H$).
+/// One-shot Complex-Symmetric Minimum Residual (`CSYM`) solve for a complex-symmetric linear
+/// system `A x = b` (`A = Aᵀ ≠ Aᴴ`).
+///
+/// Convenience wrapper that allocates a temporary [`ComplexCsymSolver`] and calls
+/// [`ComplexCsymSolver::solve`]. For repeated solves of the same dimension, reuse a
+/// [`ComplexCsymSolver`] instance directly.
+///
+/// # Parameters
+///
+/// - `client`: CubeCL compute client used to allocate buffers and launch kernels.
+/// - `op`: linear operator representing the `n × n` complex-symmetric matrix `A = Aᵀ`.
+/// - `b`: right-hand side complex vector of length `n`.
+/// - `x`: in/out solution vector of length `n`; holds the initial guess on entry and the
+///   approximate solution on return.
+/// - `config`: [`IterativeConfig`] specifying `rtol`, `atol`, `max_iters`, and
+///   `check_interval`.
+///
+/// # Returns
+///
+/// A [`SolveReport`] with convergence status, iteration count, and residual norms.
+///
+/// # Errors
+///
+/// Returns the same errors as [`ComplexCsymSolver::solve`]:
+/// [`LibreSparseError::InvalidConfig`], [`LibreSparseError::DimensionMismatch`],
+/// [`LibreSparseError::NumericalBreakdown`], or [`LibreSparseError::DeviceError`].
+///
+/// # References
+///
+/// - A. Bunse-Gerstner & R. Stöver (1999), *On a conjugate gradient-type method for solving
+///   complex symmetric linear systems*, Linear Algebra Appl. 287(1–3), 105–123.
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
 pub fn zcsym_solve<R, F, Op>(
     client: &ComputeClient<R>,
     op: &Op,

@@ -1,9 +1,39 @@
-//! Mixed-precision (`f32` factorization + `f64` residual correction) iterative refinement for
-//! dense and sparse SPD Cholesky solves.
+//! Mixed-precision (`f32` factorization + `f64` residual correction) iterative refinement
+//! for dense and sparse linear systems.
 //!
-//! Mirrors Ceres Solver's `use_mixed_precision_solves` strategy: performs the $O(n^3)$ / multifrontal
-//! factorization in `f32` (3×–10× faster on consumer GPUs with high FP32:FP64 throughput ratios)
-//! and refines the solution with `f64` residual evaluations to full double-precision accuracy.
+//! # Overview
+//!
+//! Performing the dominant `O(n³)` dense or multifrontal sparse factorization in single
+//! precision (`f32`) and refining the solution using double-precision (`f64`) residual
+//! evaluations (`r = b - A x`) recovers full `f64` accuracy while exploiting consumer and
+//! datacenter GPUs' much higher FP32 throughput and halved factor memory bandwidth (similar
+//! to Ceres Solver's `use_mixed_precision_solves` and MAGMA/cuSOLVER mixed-precision
+//! solvers).
+//!
+//! Two families of refinement are provided:
+//! - **Classical stationary iterative refinement** (`f32` triangular solve on `f64` residual,
+//!   accumulated into `x` in `f64`): [`mixed_precision_dense_cholesky_solve`],
+//!   [`mixed_precision_dense_lu_solve`], [`mixed_precision_sparse_cholesky_refine`],
+//!   [`mixed_precision_sparse_cholesky_solve`], [`mixed_precision_sparse_ldlt_refine`],
+//!   [`mixed_precision_sparse_ldlt_solve`], [`mixed_precision_sparse_lu_refine`], and
+//!   [`mixed_precision_sparse_lu_solve`]. Converges rapidly when `κ(A) ≲ 10⁷`.
+//! - **GMRES-based iterative refinement (GMRES-IR)** (Carson & Higham, 2017, 2018):
+//!   [`mixed_precision_gmres_ir_refine`], using any `f32` [`DirectSolver`] as a right
+//!   preconditioner inside `f64` Flexible GMRES. Extends reliable convergence to much worse-
+//!   conditioned systems (`κ(A)` up to `~10¹¹`).
+//!
+//! # References
+//!
+//! - Carson, E., & Higham, N. J. (2017). A new analysis of iterative refinement and its
+//!   application to accurate solution of ill-conditioned sparse linear systems. *SIAM J.
+//!   Sci. Comput.*, 39(6), A2834–A2856.
+//! - Carson, E., & Higham, N. J. (2018). Accelerating the solution of linear systems by
+//!   iterative refinement in three precisions. *SIAM J. Sci. Comput.*, 40(2), A817–A847.
+//! - Buttari, A., Dongarra, J., Langou, J., Langou, J., Luszczek, P., & Kurzak, J. (2007).
+//!   Mixed precision iterative refinement techniques for the solution of dense linear
+//!   systems. *Int. J. High Perform. Comput. Appl.*, 21(4), 457–466.
+//! - Higham, N. J. (2002). *Accuracy and Stability of Numerical Algorithms* (2nd ed.),
+//!   Chapter 12. SIAM.
 
 use std::cell::RefCell;
 
@@ -25,14 +55,24 @@ use crate::spmv::csr_spmv;
 use crate::traits::{DirectSolver, LinearOperator, Preconditioner};
 use crate::types::{CsrMatrix, DeviceVec, csr_cast_values, launch_config_1d};
 
-/// Configuration for mixed-precision iterative refinement.
+/// Stopping criteria and iteration budget for mixed-precision iterative refinement.
+///
+/// Passed to all `mixed_precision_*` solvers and refinement routines in this module.
+/// Refinement terminates as soon as the `f64` Euclidean residual norm satisfies
+/// `||b - A x||_2 <= max(atol, rtol * ||b||_2)` or `max_iters` correction steps have been
+/// executed.
+///
+/// Defaults (`RefinementConfig::default()`): `max_iters = 10`, `rtol = 1e-12`, `atol = 0.0`.
 #[derive(Debug, Clone, Copy)]
 pub struct RefinementConfig {
-    /// Maximum number of refinement correction steps (typically 2–5 suffice for well-conditioned SPD).
+    /// Maximum number of correction steps after the initial `f32` solve (for classical IR,
+    /// typically 2–5 steps suffice on well-conditioned problems; for [`mixed_precision_gmres_ir_refine`],
+    /// controls the maximum FGMRES iterations).
     pub max_iters: usize,
-    /// Target relative residual tolerance in `f64`: `||b - A x||_2 <= max(atol, rtol * ||b||_2)`.
+    /// Target relative residual tolerance in `f64`: convergence requires
+    /// `||b - A x||_2 <= max(atol, rtol * ||b||_2)`.
     pub rtol: f64,
-    /// Absolute residual tolerance floor in `f64`.
+    /// Absolute residual tolerance floor in `f64` (useful when `||b||_2` is zero or very small).
     pub atol: f64,
 }
 
@@ -46,22 +86,47 @@ impl Default for RefinementConfig {
     }
 }
 
-/// Convergence report from mixed-precision iterative refinement.
+/// Diagnostic convergence summary returned by mixed-precision iterative refinement routines.
+///
+/// Reports the number of refinement iterations performed, final absolute and relative `f64`
+/// residual norms, and whether the stopping criterion in [`RefinementConfig`] was satisfied.
+/// Call [`RefinementReport::into_result`] to treat non-convergence as an error.
 #[must_use = "check report.converged or call .into_result()?"]
 #[derive(Debug, Clone, Copy)]
 pub struct RefinementReport {
-    /// Number of `f32` correction solves applied after the initial solve.
+    /// Number of correction iterations applied after the initial `f32` solve (for
+    /// [`mixed_precision_gmres_ir_refine`], the number of FGMRES iterations performed).
     pub iterations: usize,
     /// Final `f64` Euclidean residual norm `||b - A x||_2`.
     pub residual_norm: f64,
-    /// Final `f64` relative residual norm `||b - A x||_2 / ||b||_2`.
+    /// Final `f64` relative residual norm `||b - A x||_2 / ||b||_2` (equals `residual_norm`
+    /// when `||b||_2 == 0`).
     pub relative_residual: f64,
-    /// Whether the target tolerance was reached.
+    /// `true` if `residual_norm <= max(atol, rtol * ||b||_2)` was reached within `max_iters`.
     pub converged: bool,
 }
 
 impl RefinementReport {
-    /// Convert a non-converged refinement report into [`LibreSparseError::NonConvergence`].
+    /// Converts this report into a [`Result`], turning non-convergence into
+    /// [`LibreSparseError::NonConvergence`].
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: The refinement report to validate.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(self)` if `self.converged` is `true`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NonConvergence`] if `self.converged` is `false`, carrying
+    ///   `self.iterations` and `self.residual_norm`.
+    ///
+    /// # References
+    ///
+    /// - Higham, N. J. (2002). *Accuracy and Stability of Numerical Algorithms* (2nd ed.),
+    ///   Chapter 12. SIAM.
     pub fn into_result(self) -> Result<Self> {
         if self.converged {
             Ok(self)
@@ -85,8 +150,51 @@ fn add_f32_to_f64_kernel(dx: &Array<f32>, x: &mut Array<f64>, n_u32: u32) {
     }
 }
 
-/// Solve an `f64` dense SPD system `A x = b` using `f32` Cholesky factorization followed by
-/// `f64`-residual iterative refinement.
+/// Solves an `f64` dense symmetric positive-definite (SPD) linear system `A x = b` using an
+/// `f32` Cholesky factorization followed by `f64`-residual iterative refinement.
+///
+/// Casts `a` to single precision (`f32`), computes its lower-triangular Cholesky factor
+/// `L_32` (`A_32 = L_32 L_32ᵀ`) via [`potrf`], obtains an initial solution `x_0` via
+/// [`potrs_vec`], and iteratively computes the double-precision residual `r_k = b - A x_k`
+/// via `f64` [`gemv`], solves `L_32 L_32ᵀ d_k = r_k` in `f32`, and accumulates
+/// `x_{k+1} = x_k + d_k` in `f64` until `||r_k||_2 <= max(atol, rtol * ||b||_2)` or
+/// `config.max_iters` steps have elapsed.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to allocate buffers and launch kernels.
+/// - `a`: Square `n × n` column-major `f64` SPD coefficient matrix on device (not modified;
+///   only the lower triangle is referenced by `potrf`, while the full matrix is used by
+///   `f64` `gemv` to form residuals, so `a` must store both triangles symmetrically).
+/// - `b`: Device right-hand-side vector of length `n` in `f64` (not modified).
+/// - `x`: Device solution vector of length `n` in `f64`; overwritten in place with the
+///   refined solution.
+/// - `config`: Stopping tolerances (`rtol`, `atol`) and maximum refinement iterations.
+///
+/// # Returns
+///
+/// A [`RefinementReport`] summarizing the number of correction iterations, final `f64`
+/// residual norm, relative residual norm, and convergence flag.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square or `b.len() != n` or
+///   `x.len() != n`.
+/// - [`LibreSparseError::EmptyInput`] if `n == 0`.
+/// - [`LibreSparseError::NotPositiveDefinite`] if the `f32` Cholesky factorization fails
+///   because `A` (rounded to `f32`) is not positive definite.
+/// - [`LibreSparseError::DeviceError`] if reading scalar norms or factorization status from
+///   device memory fails.
+///
+/// # References
+///
+/// - Buttari, A., Dongarra, J., Langou, J., Langou, J., Luszczek, P., & Kurzak, J. (2007).
+///   Mixed precision iterative refinement techniques for the solution of dense linear
+///   systems. *Int. J. High Perform. Comput. Appl.*, 21(4), 457–466.
+/// - Higham, N. J. (2002). *Accuracy and Stability of Numerical Algorithms* (2nd ed.),
+///   Chapter 12. SIAM.
+/// - Carson, E., & Higham, N. J. (2018). Accelerating the solution of linear systems by
+///   iterative refinement in three precisions. *SIAM J. Sci. Comput.*, 40(2), A817–A847.
 pub fn mixed_precision_dense_cholesky_solve<R: Runtime>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, f64>,
@@ -177,8 +285,50 @@ pub fn mixed_precision_dense_cholesky_solve<R: Runtime>(
     })
 }
 
-/// Refine an `f64` sparse SPD solve `A x = b` using an already-factored `f32` [`SparseCholesky`]
-/// solver and `f64` [`csr_spmv`] residuals.
+/// Refines an `f64` sparse SPD linear system `A x = b` using an already-factorized `f32`
+/// [`SparseCholesky`] solver and `f64` sparse matrix-vector residuals.
+///
+/// Useful when the same `f32` factorization is reused across multiple right-hand sides `b`.
+/// Computes an initial solution `x_0` by casting `b` to `f32` and solving with `solver_f32`,
+/// then iteratively evaluates `r_k = b - A x_k` in `f64` via [`csr_spmv`], solves for the
+/// correction `d_k` in `f32` using `solver_f32`, and accumulates `x_{k+1} = x_k + d_k` in
+/// `f64` until convergence or `config.max_iters`.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to allocate buffers and launch kernels.
+/// - `a`: Square `n × n` sparse SPD matrix in CSR format with `f64` values on device (full
+///   symmetric pattern required for [`csr_spmv`] residual evaluation; not modified).
+/// - `solver_f32`: Pre-factorized [`SparseCholesky`] solver in `f32` matching `a`'s
+///   dimension `n`.
+/// - `b`: Device right-hand-side vector of length `n` in `f64` (not modified).
+/// - `x`: Device solution vector of length `n` in `f64`; overwritten in place with the
+///   refined solution.
+/// - `config`: Stopping tolerances (`rtol`, `atol`) and maximum refinement iterations.
+///
+/// # Returns
+///
+/// A [`RefinementReport`] summarizing the number of correction iterations, final `f64`
+/// residual norm, relative residual norm, and convergence flag.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square, `solver_f32.dim() != n`,
+///   `b.len() != n`, or `x.len() != n`.
+/// - [`LibreSparseError::EmptyInput`] if `n == 0`.
+/// - Any error returned by `solver_f32.solve` (for example,
+///   [`LibreSparseError::NotFactorized`] if `solver_f32` has not been factorized yet) or
+///   [`LibreSparseError::DeviceError`] on norm readback failure.
+///
+/// # References
+///
+/// - Buttari, A., Dongarra, J., Kurzak, J., Luszczek, P., & Tomov, S. (2008). Using mixed
+///   precision for sparse matrix computations to enhance the performance while achieving
+///   64-bit accuracy. *ACM Trans. Math. Softw.*, 34(4), Article 17.
+/// - Carson, E., & Higham, N. J. (2018). Accelerating the solution of linear systems by
+///   iterative refinement in three precisions. *SIAM J. Sci. Comput.*, 40(2), A817–A847.
+/// - Higham, N. J. (2002). *Accuracy and Stability of Numerical Algorithms* (2nd ed.),
+///   Chapter 12. SIAM.
 pub fn mixed_precision_sparse_cholesky_refine<R: Runtime>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, f64>,
@@ -269,9 +419,48 @@ pub fn mixed_precision_sparse_cholesky_refine<R: Runtime>(
     })
 }
 
-/// Factor an `f64` sparse SPD matrix in `f32` via a pre-analyzed [`SparseCholesky<R, f32>`]
-/// (sharing `row_ptr`/`col_ind` on device with zero index copy) and solve `A x = b` to full `f64`
-/// precision via iterative refinement.
+/// Factorizes an `f64` sparse SPD matrix in `f32` via a pre-analyzed [`SparseCholesky`]
+/// solver and solves `A x = b` to full `f64` precision via iterative refinement.
+///
+/// Casts the nonzero values of `a` from `f64` to `f32` on device (sharing `row_ptr` and
+/// `col_ind` buffers with zero index copy via [`csr_cast_values`]), calls
+/// `solver_f32.factorize`, and then delegates to [`mixed_precision_sparse_cholesky_refine`]
+/// using `f64` sparse residuals.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to allocate buffers and launch kernels.
+/// - `a`: Square `n × n` sparse SPD matrix in CSR format with `f64` values on device (full
+///   symmetric pattern required for [`csr_spmv`] residual evaluation; not modified).
+/// - `solver_f32`: Pre-analyzed [`SparseCholesky`] solver in `f32` matching `a`'s sparsity
+///   pattern; its numerical factors are computed in place.
+/// - `b`: Device right-hand-side vector of length `n` in `f64` (not modified).
+/// - `x`: Device solution vector of length `n` in `f64`; overwritten in place with the
+///   refined solution.
+/// - `config`: Stopping tolerances (`rtol`, `atol`) and maximum refinement iterations.
+///
+/// # Returns
+///
+/// A [`RefinementReport`] summarizing the number of correction iterations, final `f64`
+/// residual norm, relative residual norm, and convergence flag.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::NotPositiveDefinite`] or any factorization error returned by
+///   `solver_f32.factorize`.
+/// - [`LibreSparseError::DimensionMismatch`] or [`LibreSparseError::EmptyInput`] from
+///   [`mixed_precision_sparse_cholesky_refine`].
+/// - [`LibreSparseError::DeviceError`] on device readback failure.
+///
+/// # References
+///
+/// - Buttari, A., Dongarra, J., Kurzak, J., Luszczek, P., & Tomov, S. (2008). Using mixed
+///   precision for sparse matrix computations to enhance the performance while achieving
+///   64-bit accuracy. *ACM Trans. Math. Softw.*, 34(4), Article 17.
+/// - Carson, E., & Higham, N. J. (2018). Accelerating the solution of linear systems by
+///   iterative refinement in three precisions. *SIAM J. Sci. Comput.*, 40(2), A817–A847.
+/// - Higham, N. J. (2002). *Accuracy and Stability of Numerical Algorithms* (2nd ed.),
+///   Chapter 12. SIAM.
 pub fn mixed_precision_sparse_cholesky_solve<R: Runtime>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, f64>,
@@ -285,8 +474,48 @@ pub fn mixed_precision_sparse_cholesky_solve<R: Runtime>(
     mixed_precision_sparse_cholesky_refine(client, a, solver_f32, b, x, config)
 }
 
-/// Solve an `f64` general square dense system `A x = b` using `f32` LU factorization ([`getrf`])
-/// followed by `f64`-residual iterative refinement.
+/// Solves an `f64` general square dense linear system `A x = b` using an `f32` LU
+/// factorization with partial pivoting followed by `f64`-residual iterative refinement.
+///
+/// Casts `a` to single precision (`f32`), computes `P A_32 = L_32 U_32` via [`getrf`],
+/// obtains an initial solution `x_0` via [`getrs_vec`], and iteratively computes the
+/// double-precision residual `r_k = b - A x_k` via `f64` [`gemv`], solves
+/// `P⁻¹ L_32 U_32 d_k = r_k` in `f32`, and accumulates `x_{k+1} = x_k + d_k` in `f64` until
+/// `||r_k||_2 <= max(atol, rtol * ||b||_2)` or `config.max_iters` steps have elapsed.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to allocate buffers and launch kernels.
+/// - `a`: Square `n × n` column-major `f64` coefficient matrix on device (not modified).
+/// - `b`: Device right-hand-side vector of length `n` in `f64` (not modified).
+/// - `x`: Device solution vector of length `n` in `f64`; overwritten in place with the
+///   refined solution.
+/// - `config`: Stopping tolerances (`rtol`, `atol`) and maximum refinement iterations.
+///
+/// # Returns
+///
+/// A [`RefinementReport`] summarizing the number of correction iterations, final `f64`
+/// residual norm, relative residual norm, and convergence flag.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square or `b.len() != n` or
+///   `x.len() != n`.
+/// - [`LibreSparseError::EmptyInput`] if `n == 0`.
+/// - [`LibreSparseError::SingularMatrix`] if the `f32` LU factorization encounters a zero
+///   pivot.
+/// - [`LibreSparseError::DeviceError`] if reading scalar norms or factorization status from
+///   device memory fails.
+///
+/// # References
+///
+/// - Buttari, A., Dongarra, J., Langou, J., Langou, J., Luszczek, P., & Kurzak, J. (2007).
+///   Mixed precision iterative refinement techniques for the solution of dense linear
+///   systems. *Int. J. High Perform. Comput. Appl.*, 21(4), 457–466.
+/// - Carson, E., & Higham, N. J. (2018). Accelerating the solution of linear systems by
+///   iterative refinement in three precisions. *SIAM J. Sci. Comput.*, 40(2), A817–A847.
+/// - Higham, N. J. (2002). *Accuracy and Stability of Numerical Algorithms* (2nd ed.),
+///   Chapter 12. SIAM.
 pub fn mixed_precision_dense_lu_solve<R: Runtime>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, f64>,
@@ -461,8 +690,48 @@ fn refine_sparse_direct_f32<R: Runtime, S: DirectSolver<R, f32> + ?Sized>(
     })
 }
 
-/// Refine an `f64` sparse symmetric indefinite solve `A x = b` using an already-factored `f32`
-/// [`SparseLdlt`] solver and `f64` [`csr_spmv`] residuals.
+/// Refines an `f64` sparse symmetric indefinite linear system `A x = b` using an
+/// already-factorized `f32` [`SparseLdlt`] solver and `f64` sparse matrix-vector residuals.
+///
+/// Computes an initial solution `x_0` by casting `b` to `f32` and solving with `solver_f32`,
+/// then iteratively evaluates `r_k = b - A x_k` in `f64` via [`csr_spmv`], solves for the
+/// correction `d_k` in `f32` using `solver_f32`, and accumulates `x_{k+1} = x_k + d_k` in
+/// `f64` until `||r_k||_2 <= max(atol, rtol * ||b||_2)` or `config.max_iters`.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to allocate buffers and launch kernels.
+/// - `a`: Square `n × n` symmetric sparse matrix in CSR format with `f64` values on device
+///   (full symmetric pattern required for [`csr_spmv`] residual evaluation; not modified).
+/// - `solver_f32`: Pre-factorized [`SparseLdlt`] solver in `f32` matching `a`'s dimension `n`.
+/// - `b`: Device right-hand-side vector of length `n` in `f64` (not modified).
+/// - `x`: Device solution vector of length `n` in `f64`; overwritten in place with the
+///   refined solution.
+/// - `config`: Stopping tolerances (`rtol`, `atol`) and maximum refinement iterations.
+///
+/// # Returns
+///
+/// A [`RefinementReport`] summarizing the number of correction iterations, final `f64`
+/// residual norm, relative residual norm, and convergence flag.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square, `solver_f32.dim() != n`,
+///   `b.len() != n`, or `x.len() != n`.
+/// - [`LibreSparseError::EmptyInput`] if `n == 0`.
+/// - Any error returned by `solver_f32.solve` (for example,
+///   [`LibreSparseError::NotFactorized`]) or [`LibreSparseError::DeviceError`] on norm
+///   readback failure.
+///
+/// # References
+///
+/// - Carson, E., & Higham, N. J. (2017). A new analysis of iterative refinement and its
+///   application to accurate solution of ill-conditioned sparse linear systems. *SIAM J.
+///   Sci. Comput.*, 39(6), A2834–A2856.
+/// - Carson, E., & Higham, N. J. (2018). Accelerating the solution of linear systems by
+///   iterative refinement in three precisions. *SIAM J. Sci. Comput.*, 40(2), A817–A847.
+/// - Higham, N. J. (2002). *Accuracy and Stability of Numerical Algorithms* (2nd ed.),
+///   Chapter 12. SIAM.
 pub fn mixed_precision_sparse_ldlt_refine<R: Runtime>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, f64>,
@@ -482,8 +751,49 @@ pub fn mixed_precision_sparse_ldlt_refine<R: Runtime>(
     )
 }
 
-/// Factor an `f64` sparse symmetric indefinite matrix in `f32` via a pre-analyzed
-/// [`SparseLdlt<R, f32>`] and solve `A x = b` to full `f64` precision via iterative refinement.
+/// Factorizes an `f64` sparse symmetric indefinite matrix in `f32` via a pre-analyzed
+/// [`SparseLdlt`] solver and solves `A x = b` to full `f64` precision via iterative
+/// refinement.
+///
+/// Casts the nonzero values of `a` from `f64` to `f32` on device (sharing `row_ptr` and
+/// `col_ind` buffers with zero index copy via [`csr_cast_values`]), calls
+/// `solver_f32.factorize`, and then delegates to [`mixed_precision_sparse_ldlt_refine`]
+/// using `f64` sparse residuals.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to allocate buffers and launch kernels.
+/// - `a`: Square `n × n` symmetric sparse matrix in CSR format with `f64` values on device
+///   (full symmetric pattern required for [`csr_spmv`] residual evaluation; not modified).
+/// - `solver_f32`: Pre-analyzed [`SparseLdlt`] solver in `f32` matching `a`'s sparsity
+///   pattern; its numerical factors are computed in place.
+/// - `b`: Device right-hand-side vector of length `n` in `f64` (not modified).
+/// - `x`: Device solution vector of length `n` in `f64`; overwritten in place with the
+///   refined solution.
+/// - `config`: Stopping tolerances (`rtol`, `atol`) and maximum refinement iterations.
+///
+/// # Returns
+///
+/// A [`RefinementReport`] summarizing the number of correction iterations, final `f64`
+/// residual norm, relative residual norm, and convergence flag.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::SingularMatrix`] or any factorization error returned by
+///   `solver_f32.factorize`.
+/// - [`LibreSparseError::DimensionMismatch`] or [`LibreSparseError::EmptyInput`] from
+///   [`mixed_precision_sparse_ldlt_refine`].
+/// - [`LibreSparseError::DeviceError`] on device readback failure.
+///
+/// # References
+///
+/// - Carson, E., & Higham, N. J. (2017). A new analysis of iterative refinement and its
+///   application to accurate solution of ill-conditioned sparse linear systems. *SIAM J.
+///   Sci. Comput.*, 39(6), A2834–A2856.
+/// - Carson, E., & Higham, N. J. (2018). Accelerating the solution of linear systems by
+///   iterative refinement in three precisions. *SIAM J. Sci. Comput.*, 40(2), A817–A847.
+/// - Higham, N. J. (2002). *Accuracy and Stability of Numerical Algorithms* (2nd ed.),
+///   Chapter 12. SIAM.
 pub fn mixed_precision_sparse_ldlt_solve<R: Runtime>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, f64>,
@@ -497,8 +807,48 @@ pub fn mixed_precision_sparse_ldlt_solve<R: Runtime>(
     mixed_precision_sparse_ldlt_refine(client, a, solver_f32, b, x, config)
 }
 
-/// Refine an `f64` sparse general unsymmetric solve `A x = b` using an already-factored `f32`
-/// [`SparseLu`] solver and `f64` [`csr_spmv`] residuals.
+/// Refines an `f64` sparse general unsymmetric linear system `A x = b` using an
+/// already-factorized `f32` [`SparseLu`] solver and `f64` sparse matrix-vector residuals.
+///
+/// Computes an initial solution `x_0` by casting `b` to `f32` and solving with `solver_f32`,
+/// then iteratively evaluates `r_k = b - A x_k` in `f64` via [`csr_spmv`], solves for the
+/// correction `d_k` in `f32` using `solver_f32`, and accumulates `x_{k+1} = x_k + d_k` in
+/// `f64` until `||r_k||_2 <= max(atol, rtol * ||b||_2)` or `config.max_iters`.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to allocate buffers and launch kernels.
+/// - `a`: Square `n × n` general sparse matrix in CSR format with `f64` values on device
+///   (not modified).
+/// - `solver_f32`: Pre-factorized [`SparseLu`] solver in `f32` matching `a`'s dimension `n`.
+/// - `b`: Device right-hand-side vector of length `n` in `f64` (not modified).
+/// - `x`: Device solution vector of length `n` in `f64`; overwritten in place with the
+///   refined solution.
+/// - `config`: Stopping tolerances (`rtol`, `atol`) and maximum refinement iterations.
+///
+/// # Returns
+///
+/// A [`RefinementReport`] summarizing the number of correction iterations, final `f64`
+/// residual norm, relative residual norm, and convergence flag.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square, `solver_f32.dim() != n`,
+///   `b.len() != n`, or `x.len() != n`.
+/// - [`LibreSparseError::EmptyInput`] if `n == 0`.
+/// - Any error returned by `solver_f32.solve` (for example,
+///   [`LibreSparseError::NotFactorized`]) or [`LibreSparseError::DeviceError`] on norm
+///   readback failure.
+///
+/// # References
+///
+/// - Buttari, A., Dongarra, J., Kurzak, J., Luszczek, P., & Tomov, S. (2008). Using mixed
+///   precision for sparse matrix computations to enhance the performance while achieving
+///   64-bit accuracy. *ACM Trans. Math. Softw.*, 34(4), Article 17.
+/// - Carson, E., & Higham, N. J. (2018). Accelerating the solution of linear systems by
+///   iterative refinement in three precisions. *SIAM J. Sci. Comput.*, 40(2), A817–A847.
+/// - Higham, N. J. (2002). *Accuracy and Stability of Numerical Algorithms* (2nd ed.),
+///   Chapter 12. SIAM.
 pub fn mixed_precision_sparse_lu_refine<R: Runtime>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, f64>,
@@ -518,8 +868,49 @@ pub fn mixed_precision_sparse_lu_refine<R: Runtime>(
     )
 }
 
-/// Factor an `f64` sparse general unsymmetric matrix in `f32` via a pre-analyzed
-/// [`SparseLu<R, f32>`] and solve `A x = b` to full `f64` precision via iterative refinement.
+/// Factorizes an `f64` sparse general unsymmetric matrix in `f32` via a pre-analyzed
+/// [`SparseLu`] solver and solves `A x = b` to full `f64` precision via iterative
+/// refinement.
+///
+/// Casts the nonzero values of `a` from `f64` to `f32` on device (sharing `row_ptr` and
+/// `col_ind` buffers with zero index copy via [`csr_cast_values`]), calls
+/// `solver_f32.factorize`, and then delegates to [`mixed_precision_sparse_lu_refine`] using
+/// `f64` sparse residuals.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to allocate buffers and launch kernels.
+/// - `a`: Square `n × n` general sparse matrix in CSR format with `f64` values on device
+///   (not modified).
+/// - `solver_f32`: Pre-analyzed [`SparseLu`] solver in `f32` matching `a`'s sparsity
+///   pattern; its numerical factors are computed in place.
+/// - `b`: Device right-hand-side vector of length `n` in `f64` (not modified).
+/// - `x`: Device solution vector of length `n` in `f64`; overwritten in place with the
+///   refined solution.
+/// - `config`: Stopping tolerances (`rtol`, `atol`) and maximum refinement iterations.
+///
+/// # Returns
+///
+/// A [`RefinementReport`] summarizing the number of correction iterations, final `f64`
+/// residual norm, relative residual norm, and convergence flag.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::SingularMatrix`] or any factorization error returned by
+///   `solver_f32.factorize`.
+/// - [`LibreSparseError::DimensionMismatch`] or [`LibreSparseError::EmptyInput`] from
+///   [`mixed_precision_sparse_lu_refine`].
+/// - [`LibreSparseError::DeviceError`] on device readback failure.
+///
+/// # References
+///
+/// - Buttari, A., Dongarra, J., Kurzak, J., Luszczek, P., & Tomov, S. (2008). Using mixed
+///   precision for sparse matrix computations to enhance the performance while achieving
+///   64-bit accuracy. *ACM Trans. Math. Softw.*, 34(4), Article 17.
+/// - Carson, E., & Higham, N. J. (2018). Accelerating the solution of linear systems by
+///   iterative refinement in three precisions. *SIAM J. Sci. Comput.*, 40(2), A817–A847.
+/// - Higham, N. J. (2002). *Accuracy and Stability of Numerical Algorithms* (2nd ed.),
+///   Chapter 12. SIAM.
 pub fn mixed_precision_sparse_lu_solve<R: Runtime>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, f64>,
@@ -558,13 +949,54 @@ impl<R: Runtime, S: DirectSolver<R, f32> + ?Sized> Preconditioner<R, f64>
     }
 }
 
-/// Carson–Higham **GMRES-IR** mixed-precision iterative refinement: uses any factorized `f32`
-/// [`DirectSolver`] (`DenseCholesky`, `DenseLu`, `SparseCholesky`, `SparseLdlt`, `SparseLu`,
-/// `SparseQr`) as a right preconditioner inside `f64` Flexible GMRES on `op_f64`.
+/// Refines an `f64` linear system `A x = b` using Carson–Higham **GMRES-IR**
+/// (GMRES-based mixed-precision iterative refinement).
 ///
-/// Unlike classical stationary iterative refinement (which requires $\kappa(A) \lesssim 10^7$ for
-/// `f32` factors), GMRES-IR reliably converges to full `f64` accuracy (`~1e-13`) on much worse-
-/// conditioned matrices ($\kappa(A)$ up to $\sim 10^{11}$).
+/// Seeds `x` with an initial `f32` direct solve via `solver_f32`, then runs `f64` Flexible
+/// GMRES ([`fgmres_solve`]) with reorthogonalization on `op_f64` using the factorized `f32`
+/// [`DirectSolver`] (`DenseCholesky`, `DenseLu`, `SparseCholesky`, `SparseLdlt`, `SparseLu`,
+/// `SparseQr`, etc.) as a right preconditioner.
+///
+/// Unlike classical stationary iterative refinement (which requires `κ(A) ≲ 10⁷` when using
+/// `f32` factors), GMRES-IR reliably converges to full `f64` accuracy (`~1e-13`) on much
+/// worse-conditioned matrices (`κ(A)` up to `~10¹¹`).
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to allocate buffers and launch kernels.
+/// - `op_f64`: Square `n × n` linear operator in `f64` implementing [`LinearOperator`]
+///   (e.g., `&DenseMatrix<R, f64>` or `&CsrMatrix<R, f64>`) used to evaluate exact `f64`
+///   matrix-vector products.
+/// - `solver_f32`: Pre-factorized `f32` solver implementing [`DirectSolver`] with matching
+///   dimension `n`.
+/// - `b`: Device right-hand-side vector of length `n` in `f64` (not modified).
+/// - `x`: Device solution vector of length `n` in `f64`; overwritten in place with the
+///   refined solution.
+/// - `config`: Stopping tolerances (`rtol`, `atol`) and maximum FGMRES iterations
+///   (`restart` is chosen as `config.max_iters.clamp(1, 30).min(n)`).
+///
+/// # Returns
+///
+/// A [`RefinementReport`] reporting the number of FGMRES iterations performed, final `f64`
+/// residual norm, relative residual norm, and convergence flag.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `solver_f32.dim() != n`, `b.len() != n`, or
+///   `x.len() != n`.
+/// - [`LibreSparseError::EmptyInput`] if `n == 0`.
+/// - Any error propagated from `solver_f32.solve` (such as
+///   [`LibreSparseError::NotFactorized`]), `op_f64.apply`, or [`fgmres_solve`].
+///
+/// # References
+///
+/// - Carson, E., & Higham, N. J. (2017). A new analysis of iterative refinement and its
+///   application to accurate solution of ill-conditioned sparse linear systems. *SIAM J.
+///   Sci. Comput.*, 39(6), A2834–A2856.
+/// - Carson, E., & Higham, N. J. (2018). Accelerating the solution of linear systems by
+///   iterative refinement in three precisions. *SIAM J. Sci. Comput.*, 40(2), A817–A847.
+/// - Saad, Y. (1993). A flexible inner-outer preconditioned GMRES algorithm. *SIAM J. Sci.
+///   Comput.*, 14(2), 461–469.
 pub fn mixed_precision_gmres_ir_refine<R, A, S>(
     client: &ComputeClient<R>,
     op_f64: &A,

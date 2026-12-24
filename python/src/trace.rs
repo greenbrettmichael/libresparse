@@ -1,6 +1,10 @@
-//! Python `PyO3` bindings for GPU stochastic trace & diagonal estimation:
+//! Python `PyO3` bindings for GPU stochastic trace and diagonal estimation:
 //! `Hutch++` (`hutchpp_trace`, `hutchpp_trace_fun`, `hutchpp_trace_expmv`),
-//! `XTrace` (`xtrace`), and `XDiag` (`xtrace_diag`).
+//! `XTrace` (`xtrace`), and `XDiag` (`xtrace_diag`), along with result containers
+//! `TraceResult` and `XTraceDiagResult`.
+//!
+//! Enables matrix-free estimation of `tr(A)`, `tr(f(A))` (e.g., log-determinant,
+//! von Neumann entropy, Schatten norms, Estrada index), and `diag(A)` on GPU.
 
 use libresparse::{
     Backend, ComputeClient, CsrTransposePair, DeviceVec, ExpmvConfig, HutchppConfig,
@@ -108,19 +112,50 @@ fn build_xtrace_config(
 // ============================================================================
 
 /// Result of a GPU stochastic trace estimate (`Hutch++`, `Hutch++ SLQ/expmv`, or `XTrace`).
+///
+/// Returned by `hutchpp_trace`, `hutchpp_trace_fun`, `hutchpp_trace_expmv`,
+/// and `xtrace`. Commonly used for matrix-free log-determinant computation
+/// (`log det(A) = tr(log(A))`), Gaussian process marginal likelihoods,
+/// partition functions (`tr(exp(-β H))`), Estrada indices, von Neumann
+/// entropy, and Hessian/Fisher trace diagnostics in scientific computing and
+/// machine learning.
+///
+/// Attributes
+/// ----------
+/// trace : float
+///     Total estimated trace ``tr(A)`` or ``tr(f(A))`` equal to
+///     ``low_rank_trace + residual_trace``.
+/// std_error : float
+///     Estimated standard error of the stochastic trace estimate.
+/// low_rank_trace : float
+///     Exact trace contribution from the deflated low-rank subspace.
+/// residual_trace : float
+///     Stochastic Hutchinson / leave-one-out trace estimate of the deflated
+///     residual operator.
+/// matvecs : int
+///     Total number of matrix-vector products with ``A`` (or ``f(A)``)
+///     consumed during estimation.
+/// sketch_rank : int
+///     Rank of the orthonormal sketch subspace used for variance reduction.
 #[pyclass(name = "TraceResult")]
 #[derive(Clone, Debug)]
 pub struct PyTraceResult {
+    /// Total estimated trace ``tr(A)`` or ``tr(f(A))``.
     #[pyo3(get)]
     pub trace: f64,
+    /// Estimated standard error of `trace`.
     #[pyo3(get)]
     pub std_error: f64,
+    /// Exact trace contribution from the deflated low-rank subspace.
     #[pyo3(get)]
     pub low_rank_trace: f64,
+    /// Stochastic residual trace estimate on the orthogonal complement.
     #[pyo3(get)]
     pub residual_trace: f64,
+    /// Total number of matrix-vector products consumed.
     #[pyo3(get)]
     pub matvecs: usize,
+    /// Rank of the orthonormal deflation subspace.
     #[pyo3(get)]
     pub sketch_rank: usize,
 }
@@ -148,15 +183,43 @@ impl PyTraceResult {
     }
 }
 
-/// Result of GPU `XTrace` + `XDiag` joint trace and diagonal estimation.
+/// Result of GPU joint `XTrace` + `XDiag` trace and diagonal estimation.
+///
+/// Returned by `xtrace_diag`. Simultaneously provides an unbiased,
+/// exchangeability-based variance-reduced estimate of both ``tr(A)`` and the
+/// full diagonal ``diag(A)`` from a single set of randomized matrix-vector
+/// products. Commonly used for inverse-diagonal / marginal-variance
+/// estimation, diagonal preconditioning of matrix-free operators, and graph
+/// centrality / subgraph-counting metrics.
+///
+/// Attributes
+/// ----------
+/// trace : float
+///     Estimated matrix trace ``tr(A)``.
+/// trace_std_error : float
+///     Estimated standard error of `trace`.
+/// matvecs : int
+///     Total number of matrix-vector products consumed.
+/// sketch_rank : int
+///     Rank of the leave-one-out orthonormal sketch basis.
+/// diag : DeviceVec
+///     GPU-resident vector of length ``n`` containing the estimated diagonal
+///     entries of ``A``.
+/// diag_std_error : DeviceVec
+///     GPU-resident vector of length ``n`` containing entrywise standard
+///     errors for `diag`.
 #[pyclass(name = "XTraceDiagResult")]
 pub struct PyXTraceDiagResult {
+    /// Estimated matrix trace ``tr(A)``.
     #[pyo3(get)]
     pub trace: f64,
+    /// Estimated standard error of `trace`.
     #[pyo3(get)]
     pub trace_std_error: f64,
+    /// Total number of matrix-vector products consumed.
     #[pyo3(get)]
     pub matvecs: usize,
+    /// Rank of the orthonormal sketch basis.
     #[pyo3(get)]
     pub sketch_rank: usize,
     diag_vec: Py<PyDeviceVec>,
@@ -165,13 +228,25 @@ pub struct PyXTraceDiagResult {
 
 #[pymethods]
 impl PyXTraceDiagResult {
-    /// Estimated diagonal vector on the GPU (`DeviceVec`).
+    /// Estimated diagonal vector ``diag(A)`` on the GPU.
+    ///
+    /// Returns
+    /// -------
+    /// DeviceVec
+    ///     1D GPU vector of length ``n`` with the same backend and dtype as
+    ///     the input operator.
     #[getter]
     fn diag(&self, py: Python<'_>) -> Py<PyDeviceVec> {
         self.diag_vec.clone_ref(py)
     }
 
-    /// Entrywise standard error vector on the GPU (`DeviceVec`).
+    /// Entrywise standard error vector for `diag` on the GPU.
+    ///
+    /// Returns
+    /// -------
+    /// DeviceVec
+    ///     1D GPU vector of length ``n`` holding the estimated standard error
+    ///     of each diagonal entry.
     #[getter]
     fn diag_std_error(&self, py: Python<'_>) -> Py<PyDeviceVec> {
         self.diag_se_vec.clone_ref(py)
@@ -400,8 +475,79 @@ impl<R: Backend, F: PyTraceScalar<R>> LinearOperator<R, F> for PyCallbackTraceOp
 // Python Functions
 // ============================================================================
 
-/// GPU `Hutch++` variance-reduced stochastic trace estimator for a `CsrMatrix`,
-/// `DenseMatrix`, or matrix-free Python callable `matvec(x: DeviceVec) -> DeviceVec | ndarray`.
+/// Estimate ``tr(A)`` on GPU using the variance-reduced `Hutch++` algorithm.
+///
+/// Combines a randomized range finder (computing an orthonormal basis ``Q``
+/// capturing the dominant eigenspace of ``A``) with an exact projected trace
+/// ``tr(Qᵀ A Q)`` and a classical Hutchinson estimate on the deflated residual
+/// ``(I - Q Qᵀ) A (I - Q Qᵀ)``. Achieves ``O(1/m)`` convergence in the number
+/// of matrix-vector products ``m``, improving quadratically over standard
+/// Hutchinson's ``O(1/√m)`` rate for matrices with decaying spectra.
+///
+/// Parameters
+/// ----------
+/// a : CsrMatrix or DenseMatrix or callable
+///     Square ``n × n`` linear operator. May be a GPU `CsrMatrix`, a GPU
+///     `DenseMatrix`, or a matrix-free Python callable ``matvec(x: DeviceVec) -> DeviceVec | ndarray``
+///     (in which case `ctx` and `n` must be provided).
+/// sketch_dim : int, optional
+///     Number of sketching vectors used to construct the deflation subspace
+///     ``Q``. Defaults to ``16`` when `total_matvecs` is ``None``, or
+///     automatically budgeted from `total_matvecs`.
+/// num_probes : int, optional
+///     Number of Hutchinson probe vectors used for the deflated residual.
+///     Defaults to ``16`` when `total_matvecs` is ``None``, or automatically
+///     budgeted from `total_matvecs`.
+/// total_matvecs : int, optional
+///     Optional total matvec budget ``m`` automatically partitioned between
+///     sketching and residual probing (roughly ``m/3`` each for ``A S``,
+///     ``A Q``, and residual probes). Explicit `sketch_dim` or `num_probes`
+///     override the corresponding split.
+/// power_iters : int, default=0
+///     Number of subspace power iterations applied to sharpen the deflation
+///     basis ``Q`` for matrices with slowly decaying singular values.
+/// distribution : str, default='rademacher'
+///     Random probe distribution: ``'rademacher'`` (alias ``'rad'``; entries
+///     ±1), ``'gaussian'`` (aliases ``'gauss'``, ``'normal'``), or
+///     ``'sphere'`` (alias ``'spherical'``; uniform on √n · S^(n-1)).
+/// seed : int, optional
+///     Optional 64-bit RNG seed for reproducible probe generation.
+/// ctx : Context, optional
+///     GPU execution context. Required when `a` is a matrix-free callable;
+///     ignored for `CsrMatrix` / `DenseMatrix`.
+/// n : int, optional
+///     Operator dimension ``n``. Required when `a` is a matrix-free callable;
+///     ignored for `CsrMatrix` / `DenseMatrix`.
+/// dtype : str, default='float64'
+///     Scalar dtype (``'float32'``/``'f32'`` or ``'float64'``/``'f64'``) used
+///     when `a` is a matrix-free callable.
+///
+/// Returns
+/// -------
+/// TraceResult
+///     Trace estimate, standard error, low-rank/residual breakdown, matvec
+///     count, and effective sketch rank.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If `distribution` or `dtype` is invalid, or if `a` is callable and
+///     `ctx` or `n` is omitted.
+/// TypeError
+///     If `a` is not a `CsrMatrix`, `DenseMatrix`, or callable.
+/// RuntimeError
+///     If `dtype='float64'` is requested on a backend without FP64 support,
+///     or if the GPU computation or callback fails.
+///
+/// References
+/// ----------
+/// Hutchinson, M. F. (1990). "A stochastic estimator of the trace of the
+/// influence matrix for Laplacian smoothing splines." *Communications in
+/// Statistics - Simulation and Computation*, 19(2), 433–450.
+///
+/// Meyer, R. A., Musco, C., Musco, C., & Woodruff, D. P. (2021). "Hutch++:
+/// Optimal stochastic trace estimation." *Symposium on Simplicity in
+/// Algorithms (SOSA)*, 142–155.
 #[pyfunction]
 #[pyo3(signature = (
     a,
@@ -535,11 +681,83 @@ fn hutchpp_trace(
     ))
 }
 
-/// GPU implicit matrix-function trace estimator `tr(f(A))` combining `Hutch++` deflation with
-/// batched GPU Lanczos quadrature (SLQ) for symmetric matrices.
+/// Estimate ``tr(f(A))`` for a symmetric matrix on GPU via `Hutch++` + SLQ.
 ///
-/// `func` may be a string (`'log'`, `'exp'`, `'inv'`, `'sqrt'`, `'pow'`, `'entropy'`) or a
-/// Python scalar callable `f(x: float) -> float`.
+/// Combines `Hutch++` low-rank subspace deflation with batched GPU Stochastic
+/// Lanczos Quadrature (SLQ, Ubaru–Chen–Saad 2017) to estimate the trace of an
+/// implicit matrix function ``f(A)`` without forming ``f(A)`` explicitly.
+/// Commonly used for log-determinants (``log det(A) = tr(log(A))``),
+/// matrix square-root/power traces (Schatten norms), von Neumann entropy
+/// (``-tr(A log A)``), matrix inverse traces, and partition functions
+/// (``tr(exp(t A))``).
+///
+/// Parameters
+/// ----------
+/// a : CsrMatrix or DenseMatrix
+///     Square symmetric ``n × n`` GPU matrix (must be SPD for ``'log'``,
+///     ``'sqrt'``, ``'entropy'``, or fractional ``'pow'``).
+/// func : str or callable
+///     Scalar function ``f`` applied to the spectrum of ``A``. May be a
+///     built-in name:
+///
+///     - ``'log'`` (alias ``'logdet'``): ``f(x) = ln(x)``
+///     - ``'exp'``: ``f(x) = exp(param * x)``
+///     - ``'inv'`` (alias ``'inverse'``): ``f(x) = 1 / x``
+///     - ``'sqrt'``: ``f(x) = √x``
+///     - ``'pow'`` (alias ``'power'``): ``f(x) = x^param``
+///     - ``'entropy'`` (alias ``'von_neumann'``): ``f(x) = -x ln(x)``
+///
+///     Or any Python scalar callable ``f(x: float) -> float``.
+/// param : float, default=0.0
+///     Scalar parameter used by ``'exp'`` (exponent scale ``t``) and
+///     ``'pow'`` (exponent ``p``). Ignored by other functions.
+/// sketch_dim : int, default=16
+///     Number of sketch vectors for the `Hutch++` deflation subspace ``Q``.
+/// num_probes : int, default=16
+///     Number of deflated SLQ random probe vectors.
+/// lanczos_steps : int, default=25
+///     Number of Lanczos tridiagonalization steps per quadrature probe
+///     (determines Gauss quadrature order).
+/// power_iters : int, default=0
+///     Number of subspace power iterations applied to the deflation basis.
+/// distribution : str, default='rademacher'
+///     Random probe distribution: ``'rademacher'`` (alias ``'rad'``),
+///     ``'gaussian'`` (aliases ``'gauss'``, ``'normal'``), or ``'sphere'``
+///     (alias ``'spherical'``).
+/// sketch_function : bool, optional
+///     If `True`, build the deflation sketch using ``f(A) S`` (via Lanczos)
+///     instead of ``A S``; if `False`, sketch ``A`` directly; if ``None``,
+///     choose automatically based on `func` (e.g., sketches ``f(A)`` when
+///     small eigenvalues dominate such as ``'inv'`` or ``'log'``).
+/// seed : int, optional
+///     Optional 64-bit RNG seed for reproducible probe generation.
+///
+/// Returns
+/// -------
+/// TraceResult
+///     Estimated ``tr(f(A))``, standard error, low-rank/residual breakdown,
+///     total matvecs, and sketch rank.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If `func` is an unknown string or `distribution` is invalid.
+/// TypeError
+///     If `a` is not a `CsrMatrix` or `DenseMatrix`, or `func` is neither a
+///     string nor a callable.
+/// RuntimeError
+///     If ``a`` is non-square, `f(x)` evaluates to NaN/infinity on the
+///     spectrum, or GPU execution fails.
+///
+/// References
+/// ----------
+/// Ubaru, S., Chen, J., & Saad, Y. (2017). "Fast estimation of tr(f(A)) via
+/// stochastic Lanczos quadrature." *SIAM Journal on Matrix Analysis and
+/// Applications*, 38(4), 1075–1099.
+///
+/// Meyer, R. A., Musco, C., Musco, C., & Woodruff, D. P. (2021). "Hutch++:
+/// Optimal stochastic trace estimation." *Symposium on Simplicity in
+/// Algorithms (SOSA)*, 142–155.
 #[pyfunction]
 #[pyo3(signature = (
     a,
@@ -709,8 +927,66 @@ fn hutchpp_trace_fun(
     ))
 }
 
-/// GPU `Hutch++` trace estimator for the matrix exponential `tr(exp(t * A))` using Expokit
-/// `expmv` (non-symmetric Arnoldi) or `expmv_symmetric` (symmetric Lanczos).
+/// Estimate ``tr(exp(t A))`` on GPU via `Hutch++` + Krylov `expmv`.
+///
+/// Evaluates the trace of the matrix exponential ``tr(exp(t A))`` (such as
+/// quantum/statistical partition functions ``Z(β) = tr(exp(-β H))``, heat
+/// kernels, and graph Estrada indices ``EE(G) = tr(exp(A))``) by applying
+/// `Hutch++` deflation around GPU Expokit `expmv` (non-symmetric Arnoldi) or
+/// `expmv_symmetric` (symmetric Lanczos) action evaluations.
+///
+/// Parameters
+/// ----------
+/// a : CsrMatrix or DenseMatrix
+///     Square ``n × n`` GPU matrix (symmetric or general non-symmetric).
+/// t : float
+///     Scalar time / inverse-temperature multiplier in ``exp(t A)``.
+/// symmetric : bool, default=True
+///     If `True`, use symmetric Lanczos `expmv_symmetric`; if `False`, use
+///     general Arnoldi `expmv` for non-symmetric matrices.
+/// krylov_dim : int, default=30
+///     Maximum Krylov subspace dimension per adaptive `expmv` substep.
+/// tol : float, default=1e-7
+///     Stopping tolerance for each Krylov `expmv` evaluation.
+/// sketch_dim : int, optional
+///     Number of `Hutch++` sketch vectors (defaults to ``16`` when
+///     `total_matvecs` is ``None``).
+/// num_probes : int, optional
+///     Number of deflated Hutchinson probe vectors (defaults to ``16`` when
+///     `total_matvecs` is ``None``).
+/// total_matvecs : int, optional
+///     Optional total budget of `expmv` evaluations automatically split across
+///     sketching and residual probing.
+/// power_iters : int, default=0
+///     Number of subspace power iterations applied to sharpen the deflation
+///     basis ``Q``.
+/// distribution : str, default='rademacher'
+///     Random probe distribution: ``'rademacher'`` (alias ``'rad'``),
+///     ``'gaussian'`` (aliases ``'gauss'``, ``'normal'``), or ``'sphere'``
+///     (alias ``'spherical'``).
+/// seed : int, optional
+///     Optional 64-bit RNG seed for reproducible probe generation.
+///
+/// Returns
+/// -------
+/// TraceResult
+///     Estimated ``tr(exp(t A))``, standard error, low-rank/residual
+///     breakdown, evaluation count, and sketch rank.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If `distribution` is invalid.
+/// TypeError
+///     If `a` is not a `CsrMatrix` or `DenseMatrix`.
+/// RuntimeError
+///     If `a` is non-square or GPU `expmv` execution fails.
+///
+/// References
+/// ----------
+/// Meyer, R. A., Musco, C., Musco, C., & Woodruff, D. P. (2021). "Hutch++:
+/// Optimal stochastic trace estimation." *Symposium on Simplicity in
+/// Algorithms (SOSA)*, 142–155.
 #[pyfunction]
 #[pyo3(signature = (
     a,
@@ -819,7 +1095,66 @@ fn hutchpp_trace_expmv(
     ))
 }
 
-/// GPU `XTrace` exchangeability-based variance-reduced trace estimator (Epperly–Tropp–Webber 2024).
+/// Estimate ``tr(A)`` on GPU via the exchangeability-based `XTrace` algorithm.
+///
+/// Implements the `XTrace` estimator of Epperly, Tropp & Webber (2024), which
+/// achieves near-optimal variance reduction by reusing every test vector via
+/// leave-one-out low-rank deflation (exploiting exchangeability of the test
+/// matrix columns) rather than splitting the matvec budget between separate
+/// sketching and probing phases as in `Hutch++`. Typically reduces estimation
+/// error by an order of magnitude relative to `Hutch++` at the same matvec
+/// budget and produces an accurate empirical standard error estimate.
+///
+/// Parameters
+/// ----------
+/// a : CsrMatrix or DenseMatrix or callable
+///     Square ``n × n`` linear operator. May be a GPU `CsrMatrix`, a GPU
+///     `DenseMatrix`, or a matrix-free Python callable
+///     ``matvec(x: DeviceVec) -> DeviceVec | ndarray`` (requires `ctx` and `n`).
+/// num_samples : int, optional
+///     Number of test vectors ``m`` (consuming ``2 m`` matvecs total: ``m``
+///     for ``Y = A Ω`` and ``m`` for ``A Q``). Defaults to ``24`` when
+///     `total_matvecs` is ``None``.
+/// total_matvecs : int, optional
+///     Total matvec budget (automatically sets ``num_samples ≈ total_matvecs // 2``).
+///     Overrides `num_samples` if specified.
+/// distribution : str, default='sphere'
+///     Test vector distribution: ``'sphere'`` (alias ``'spherical'``; uniform
+///     on √n · S^(n-1), recommended by Epperly–Tropp–Webber),
+///     ``'rademacher'`` (alias ``'rad'``), or ``'gaussian'`` (aliases
+///     ``'gauss'``, ``'normal'``).
+/// seed : int, optional
+///     Optional 64-bit RNG seed for reproducible probe generation.
+/// ctx : Context, optional
+///     GPU execution context. Required when `a` is a matrix-free callable.
+/// n : int, optional
+///     Operator dimension ``n``. Required when `a` is a matrix-free callable.
+/// dtype : str, default='float64'
+///     Scalar dtype (``'float32'``/``'f32'`` or ``'float64'``/``'f64'``) used
+///     when `a` is a matrix-free callable.
+///
+/// Returns
+/// -------
+/// TraceResult
+///     Unbiased trace estimate, empirical standard error, low-rank/residual
+///     components, matvec count, and sketch rank.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If `distribution` or `dtype` is invalid, or if `a` is callable without
+///     `ctx` or `n`.
+/// TypeError
+///     If `a` is not a `CsrMatrix`, `DenseMatrix`, or callable.
+/// RuntimeError
+///     If `dtype='float64'` is requested on a backend without FP64 support, or
+///     if GPU execution or callback fails.
+///
+/// References
+/// ----------
+/// Epperly, E. N., Tropp, J. A., & Webber, R. J. (2024). "XTrace: Making the
+/// most of every sample in stochastic trace estimation." *SIAM Journal on
+/// Matrix Analysis and Applications*, 45(1), 1–23.
 #[pyfunction]
 #[pyo3(signature = (
     a,
@@ -948,9 +1283,67 @@ fn xtrace(
     ))
 }
 
-/// GPU joint `XTrace` + `XDiag` trace and diagonal estimator (Epperly–Tropp–Webber 2024).
+/// Jointly estimate ``tr(A)`` and ``diag(A)`` on GPU via `XTrace` + `XDiag`.
 ///
-/// Set `symmetric=False` for general non-symmetric matrices (computes `A^T * Q` automatically).
+/// Implements the exchangeability-based `XDiag` and `XTrace` estimators of
+/// Epperly, Tropp & Webber (2024) on the GPU, reusing a single shared set of
+/// randomized matvecs to produce both a variance-reduced trace estimate and
+/// the full diagonal vector ``diag(A)`` with entrywise standard errors.
+///
+/// For non-symmetric matrices, set ``symmetric=False`` so the estimator
+/// automatically forms ``Aᵀ Q`` (for `CsrMatrix` or `DenseMatrix`).
+///
+/// Parameters
+/// ----------
+/// a : CsrMatrix or DenseMatrix or callable
+///     Square ``n × n`` linear operator. May be a GPU `CsrMatrix`, a GPU
+///     `DenseMatrix`, or a symmetric matrix-free Python callable
+///     ``matvec(x: DeviceVec) -> DeviceVec | ndarray`` (requires `ctx` and `n`).
+/// num_samples : int, optional
+///     Number of test vectors ``m`` (defaults to ``24`` when `total_matvecs`
+///     is ``None``).
+/// total_matvecs : int, optional
+///     Total matvec budget (overrides `num_samples` when provided).
+/// distribution : str, default='rademacher'
+///     Test vector distribution: ``'rademacher'`` (alias ``'rad'``; optimal
+///     zero-diagonal-variance choice for `XDiag`), ``'gaussian'`` (aliases
+///     ``'gauss'``, ``'normal'``), or ``'sphere'`` (alias ``'spherical'``).
+/// symmetric : bool, default=True
+///     If `True`, assumes ``A = Aᵀ``. If `False`, computes ``Aᵀ Q`` for
+///     general non-symmetric `CsrMatrix` or `DenseMatrix` inputs.
+/// seed : int, optional
+///     Optional 64-bit RNG seed for reproducible probe generation.
+/// ctx : Context, optional
+///     GPU execution context. Required when `a` is a matrix-free callable.
+/// n : int, optional
+///     Operator dimension ``n``. Required when `a` is a matrix-free callable.
+/// dtype : str, default='float64'
+///     Scalar dtype (``'float32'``/``'f32'`` or ``'float64'``/``'f64'``) used
+///     when `a` is a matrix-free callable.
+///
+/// Returns
+/// -------
+/// XTraceDiagResult
+///     Joint trace estimate (`trace`, `trace_std_error`) and GPU-resident
+///     diagonal vectors (`diag`, `diag_std_error`), plus `matvecs` and
+///     `sketch_rank`.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If `distribution` or `dtype` is invalid, if `a` is callable with
+///     ``symmetric=False``, or if `a` is callable without `ctx` or `n`.
+/// TypeError
+///     If `a` is not a `CsrMatrix`, `DenseMatrix`, or callable.
+/// RuntimeError
+///     If `dtype='float64'` is requested on a backend without FP64 support, or
+///     if GPU execution or callback fails.
+///
+/// References
+/// ----------
+/// Epperly, E. N., Tropp, J. A., & Webber, R. J. (2024). "XTrace: Making the
+/// most of every sample in stochastic trace estimation." *SIAM Journal on
+/// Matrix Analysis and Applications*, 45(1), 1–23.
 #[pyfunction]
 #[pyo3(signature = (
     a,

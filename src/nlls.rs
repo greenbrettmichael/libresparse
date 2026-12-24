@@ -2,21 +2,41 @@
 //! with built-in GPU IRLS robust loss kernels, Jacobi column scaling, and pluggable linear
 //! subproblem backends.
 //!
-//! Solves nonlinear least-squares problems
-//! $$\min_{x \in \mathbb{R}^n} \; \frac{1}{2} \sum_{b=0}^{B-1} \rho\!\left(\|r_b(x)\|_2^2\right)$$
-//! where $r(x) \in \mathbb{R}^m$ is partitioned into $B = m / k$ residual blocks of size $k \ge 1$
-//! and $\rho(\cdot)$ is a [`RobustLoss`] function (`Trivial`, `Huber`, `Cauchy`, `SoftL1`,
-//! `Arctan`, or `Tukey`).
+//! Solves nonlinear least-squares problems of the form:
+//!
+//! ```text
+//! min_{x ∈ ℝⁿ}  ½ ∑_{b=0}^{B-1} ρ(‖r_b(x)‖₂²)
+//! ```
+//!
+//! where `r(x) ∈ ℝᵐ` is partitioned into `B = m / k` residual blocks of size `k ≥ 1` and
+//! `ρ(·)` is a [`RobustLoss`] function (`Trivial`, `Huber`, `Cauchy`, `SoftL1`, `Arctan`,
+//! or `Tukey`) handled via GPU Iteratively Reweighted Least Squares (IRLS).
 //!
 //! ## Pluggable Linear Subproblem Backends
-//! - [`NllsLinearSolver::DenseCholesky`] — GPU `syrk`/`gemm` + `potrf`/`potrs_vec`
-//! - [`NllsLinearSolver::DenseQr`] — GPU augmented Householder QR (`qr_solve`)
-//! - [`NllsLinearSolver::SparseCholesky`] — Cached GPU [`CsrTransposePlan`] + [`CsrSpgemmPlan`] +
-//!   zero-reanalysis [`SparseCholesky::factorize_shifted_diag`]
-//! - [`NllsLinearSolver::SparseQr`] — Augmented GPU [`SparseQr`] least-squares
-//! - [`NllsLinearSolver::Lsqr`] / [`NllsLinearSolver::Lsmr`] — Matrix-free damped Krylov solvers
+//! - [`NllsLinearSolver::DenseCholesky`]: GPU `gemm` normal equations + `potrf`/`potrs_vec`.
+//! - [`NllsLinearSolver::DenseQr`]: GPU augmented Householder QR ([`qr_solve`]).
+//! - [`NllsLinearSolver::SparseCholesky`]: Cached GPU [`CsrTransposePlan`] +
+//!   [`CsrSpgemmPlan`] + zero-reanalysis [`SparseCholesky::factorize_shifted_diag`].
+//! - [`NllsLinearSolver::SparseQr`]: Augmented GPU [`SparseQr`] least squares.
+//! - [`NllsLinearSolver::Lsqr`] / [`NllsLinearSolver::Lsmr`]: Matrix-free damped Krylov
+//!   solvers ([`LsqrSolver`] / [`LsmrSolver`]).
 //! - [`BlockSchurMethod`] (`DenseSchur`, `SparseSchur`, `IterativeSchur`) via
-//!   [`BlockSchurEliminator`] for Ceres-style Bundle Adjustment / SLAM normal equations.
+//!   [`BlockSchurEliminator`] for Ceres-style Bundle Adjustment and SLAM normal equations.
+//!
+//! ## Typical Applications
+//! Bundle adjustment and visual/LiDAR SLAM, camera calibration, pose-graph optimization,
+//! nonlinear curve/model fitting with outlier rejection, inverse kinematics, and parameter
+//! estimation in scientific and engineering models.
+//!
+//! ## References
+//! - J. Nocedal & S. J. Wright (2006), *Numerical Optimization* (2nd ed.), Chapters 4 & 10,
+//!   Springer.
+//! - K. Madsen, H. B. Nielsen & O. Tingleff (2004), *Methods for Non-Linear Least Squares
+//!   Problems* (2nd ed.), Technical University of Denmark.
+//! - M. J. D. Powell (1970), *A New Algorithm for Unconstrained Optimization*, Nonlinear
+//!   Programming, Academic Press.
+//! - B. Triggs, P. F. McLauchlan, R. I. Hartley & A. W. Fitzgibbon (2000), *Bundle
+//!   Adjustment — A Modern Synthesis*, Vision Algorithms: Theory and Practice, LNCS 1883.
 
 use cubecl::prelude::*;
 use cubecl::server::Handle;
@@ -120,9 +140,9 @@ fn atan_nonneg<F: Float + CubeElement>(u: F, half_pi: F) -> F {
     if inverted { half_pi - ang } else { ang }
 }
 
-/// Compute per-block robust loss $\frac{1}{2}\rho(s_b)$ and per-element IRLS scale factors
-/// $w_i = \sqrt{\rho'(s_b)}$ where $s_b = \sum_{j=0}^{k-1} r_{b k + j}^2$, while fusing
-/// the workgroup tree reduction of $\sum_b \frac{1}{2}\rho(s_b)$ directly into shared memory.
+/// Compute per-block robust loss `(1/2) ρ(s_b)` and per-element IRLS scale factors
+/// `w_i = √(ρ'(s_b))` where `s_b = Σ_{j=0}^{k−1} r_{b·k + j}²`, while fusing
+/// the workgroup tree reduction of `Σ_b (1/2) ρ(s_b)` directly into shared memory.
 ///
 /// Uses `#[comptime]` specialization on `loss_kind` (zero runtime branching) and
 /// `use_native_transcendentals` (hardware `ln`/`atan` on `f32`, SPIR-V-safe 53-bit
@@ -528,22 +548,41 @@ fn concat_two_vecs_kernel<F: Float + CubeElement>(
 // Public Configuration & Result Types
 // ============================================================================
 
-/// Robust loss function $\rho(s)$ (where $s = \|r_b\|_2^2$ is the squared block residual norm)
-/// evaluated on GPU via Iteratively Reweighted Least Squares (IRLS).
+/// Robust M-estimator loss function `ρ(s)` applied to squared block residual norms
+/// `s = ‖r_b‖₂²` via GPU Iteratively Reweighted Least Squares (IRLS).
+///
+/// The robust nonlinear least-squares objective is
+/// `Φ(x) = (1/2) Σ_b ρ(‖r_b(x)‖₂²)`, where each residual block `r_b ∈ ℝ^k` (for example,
+/// `k = 1` for scalar residuals or `k = 2` for 2D image reprojection residuals) is weighted
+/// by `w_b = √(ρ'(s_b))` during each Gauss–Newton / Levenberg–Marquardt step.
+///
+/// # Common Use Cases
+///
+/// - Downweighting mismatched feature correspondences in visual SLAM and Bundle Adjustment.
+/// - Outlier-resistant sensor calibration, ICP registration, and robust nonlinear regression.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RobustLoss {
-    /// Standard unweighted least-squares: $\rho(s) = s$.
+    /// Standard unweighted least squares: `ρ(s) = s`, `ρ'(s) = 1`.
     Trivial,
-    /// Huber loss with threshold $\delta > 0$: quadratic for $\|r_b\| \le \delta$, linear beyond.
+    /// Huber loss with threshold `δ > 0`:
+    /// quadratic `ρ(s) = s` for `‖r_b‖₂ ≤ δ`, and linear `ρ(s) = 2 δ √s − δ²` for `‖r_b‖₂ > δ`.
+    /// Convex, continuously differentiable, and moderately outlier-resistant.
     Huber(f64),
-    /// Cauchy (Lorentzian) loss with scale $\delta > 0$: $\rho(s) = \delta^2 \ln(1 + s/\delta^2)$.
+    /// Cauchy (Lorentzian) loss with scale `δ > 0`:
+    /// `ρ(s) = δ² ln(1 + s / δ²)`, `ρ'(s) = 1 / (1 + s / δ²)`.
+    /// Strongly suppresses large outliers while remaining smooth everywhere.
     Cauchy(f64),
-    /// Soft-L1 (pseudo-Huber) smooth loss with scale $\delta > 0$:
-    /// $\rho(s) = 2\delta^2 (\sqrt{1 + s/\delta^2} - 1)$.
+    /// Soft-L1 (pseudo-Huber) smooth loss with scale `δ > 0`:
+    /// `ρ(s) = 2 δ² (√(1 + s / δ²) − 1)`, `ρ'(s) = 1 / √(1 + s / δ²)`.
+    /// Strictly convex `C^∞` approximation to the Huber loss.
     SoftL1(f64),
-    /// Arctan robust loss with scale $\delta > 0$: $\rho(s) = \delta^2 \arctan(s/\delta^2)$.
+    /// Arctan robust loss with scale `δ > 0`:
+    /// `ρ(s) = δ² arctan(s / δ²)`, `ρ'(s) = 1 / (1 + (s / δ²)²)`.
+    /// Bounded loss with strong outlier attenuation.
     Arctan(f64),
-    /// Redescending Tukey biweight loss with cutoff $\delta > 0$ (zero weight for $\|r_b\| > \delta$).
+    /// Redescending Tukey biweight loss with cutoff `δ > 0`:
+    /// `ρ(s) = (δ² / 3) (1 − (1 − s / δ²)³)` for `‖r_b‖₂ ≤ δ`, and constant `δ² / 3`
+    /// with zero weight `ρ'(s) = 0` for `‖r_b‖₂ > δ` (hard outlier rejection).
     Tukey(f64),
 }
 
@@ -569,8 +608,44 @@ fn validate_delta(name: &str, delta: f64) -> Result<f64> {
     Ok(delta)
 }
 
-/// Evaluate robust cost $\frac{1}{2}\sum_{b} \rho(\|r_b\|_2^2)$ and write per-residual IRLS scale
-/// factors $\sqrt{\rho'(\|r_b\|_2^2)}$ into `out_sqrt_weights` on GPU.
+/// Evaluate the robust IRLS objective cost and per-residual square-root weights on GPU.
+///
+/// Groups the `m`-element residual vector into `m / block_size` contiguous blocks
+/// `r_b ∈ ℝ^k` (`k = block_size`), computes `s_b = ‖r_b‖₂²`, accumulates the total robust
+/// objective `(1/2) Σ_b ρ(s_b)` via a fused shared-memory workgroup tree reduction, and
+/// writes the per-element IRLS scale factor `√(ρ'(s_b))` into `out_sqrt_weights`.
+///
+/// Uses hardware `ln`/`atan` on `f32` and SPIR-V-safe 53-bit polynomial approximations
+/// on `f64` for full portability across CUDA, Vulkan SPIR-V, and WebGPU/WGSL.
+///
+/// # Parameters
+///
+/// - `client`: CubeCL GPU compute client.
+/// - `residual`: Device residual vector `r ∈ ℝ^m`.
+/// - `block_size`: Number of scalar residuals `k ≥ 1` per robust loss block (must evenly
+///   divide `residual.len()` when `m > 0`).
+/// - `loss`: [`RobustLoss`] M-estimator kernel and scale parameter `δ`.
+/// - `out_sqrt_weights`: Pre-allocated output device vector of length `m` receiving
+///   `√(ρ'(‖r_b‖₂²))` for every element belonging to block `b`.
+///
+/// # Returns
+///
+/// The scalar robust objective value `(1/2) Σ_b ρ(‖r_b‖₂²)` as `f64` (or `0.0` when
+/// `residual` is empty).
+///
+/// # Errors
+///
+/// - [`LibreSparseError::InvalidConfig`] if `block_size == 0`, `residual.len()` is not a
+///   multiple of `block_size`, or `loss` has a non-finite or non-positive scale `δ`.
+/// - [`LibreSparseError::DimensionMismatch`] if `out_sqrt_weights.len() != residual.len()`.
+/// - GPU device-to-host transfer errors while summing partial workgroup reductions.
+///
+/// # References
+///
+/// - B. Triggs, P. F. McLauchlan, R. I. Hartley, and A. W. Fitzgibbon (2000),
+///   *Bundle Adjustment — A Modern Synthesis*, Vision Algorithms: Theory and Practice,
+///   LNCS 1883, 298–372.
+/// - S. Agarwal, K. Mierle, et al., *Ceres Solver* (IRLS robust loss formulation).
 pub fn eval_robust_loss_and_weights<R, F>(
     client: &ComputeClient<R>,
     residual: &DeviceVec<R, F>,
@@ -633,86 +708,144 @@ where
 }
 
 /// Pluggable linear subproblem backend for [`LevenbergMarquardtSolver`] and [`DoglegSolver`].
+///
+/// Controls how the damped Gauss–Newton / Levenberg–Marquardt step
+/// `min_{Δx} ‖J_w Δx + r_w‖₂² + λ ‖D^(1/2) Δx‖₂²` is solved at each inner trial step.
+///
+/// # Common Use Cases
+///
+/// - [`Self::Auto`]: sensible default matching the [`NllsJacobian`] representation returned
+///   by [`NllsProblem::eval_jacobian`].
+/// - [`Self::DenseQr`] / [`Self::SparseQr`]: preferred for severely ill-conditioned
+///   Jacobians where forming normal equations `J_wᵀ J_w` would square the condition number.
+/// - [`Self::Lsqr`] / [`Self::Lsmr`]: large-scale or matrix-free inverse problems where
+///   direct factorizations are memory-prohibitive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NllsLinearSolver {
-    /// Automatically choose `DenseCholesky` for dense, `SparseCholesky` for sparse, and `Lsmr` for
-    /// matrix-free operators.
+    /// Automatically choose [`Self::DenseCholesky`] for [`NllsJacobian::Dense`],
+    /// [`Self::SparseCholesky`] for [`NllsJacobian::Sparse`], and [`Self::Lsmr`] for
+    /// [`NllsJacobian::Operator`].
     Auto,
-    /// Dense normal equations $(J_w^T J_w + \lambda D)\Delta x = -J_w^T r_w$ via `potrf`/`potrs_vec`.
+    /// Dense normal equations `(J_wᵀ J_w + λ D) Δx = −J_wᵀ r_w` solved via GPU Cholesky
+    /// (`potrf` / `potrs_vec`). Compatible with [`NllsJacobian::Dense`].
     DenseCholesky,
-    /// Dense augmented QR on $\begin{bmatrix} J_w \\ \sqrt{\lambda} D^{1/2} \end{bmatrix}$ via `qr_solve`.
+    /// Dense augmented QR on the stacked `(m + n) × n` system `[J_w; √λ D^(1/2)]` via GPU
+    /// `qr_solve`. Avoids squaring the condition number; compatible with [`NllsJacobian::Dense`].
     DenseQr,
-    /// Sparse normal equations via cached [`CsrTransposePlan`] + [`CsrSpgemmPlan`] +
-    /// zero-reanalysis [`SparseCholesky::factorize_shifted_diag`].
+    /// Sparse normal equations via cached [`CsrTransposePlan`], [`CsrSpgemmPlan`], and
+    /// zero-reanalysis [`SparseCholesky::factorize_shifted_diag`]. Compatible with
+    /// [`NllsJacobian::Sparse`].
     SparseCholesky,
-    /// Augmented sparse QR via [`SparseQr`] (double the condition-number range of normal equations).
+    /// Augmented sparse QR via [`SparseQr`] on `[J_w; √λ D^(1/2)]`, doubling the effective
+    /// condition-number range compared to normal equations. Compatible with
+    /// [`NllsJacobian::Sparse`].
     SparseQr,
-    /// Matrix-free damped [`LsqrSolver`] with diagonal Jacobi preconditioning.
+    /// Matrix-free damped [`LsqrSolver`] with diagonal Jacobi preconditioning. Compatible
+    /// with any [`NllsJacobian`] variant (`Dense`, `Sparse`, or `Operator`).
     Lsqr,
-    /// Matrix-free damped [`LsmrSolver`] with diagonal Jacobi preconditioning.
+    /// Matrix-free damped [`LsmrSolver`] with diagonal Jacobi preconditioning. Compatible
+    /// with any [`NllsJacobian`] variant (`Dense`, `Sparse`, or `Operator`).
     Lsmr,
 }
 
-/// Reduced Schur-complement subproblem strategy for [`BlockSchurProblem`].
+/// Reduced Schur-complement subproblem strategy for [`LevenbergMarquardtSolver::solve_block_schur`].
+///
+/// Determines how the reduced primary (camera/pose) Schur complement system
+/// `S Δx_B = g_S`, where `S = B_λ − E C_λ⁻¹ Eᵀ`, is formed and solved after eliminating
+/// the block-diagonal secondary (landmark/point) variables via [`BlockSchurEliminator`].
+///
+/// # Common Use Cases
+///
+/// - [`Self::DenseSchur`]: small-to-medium camera counts (`n_b` up to a few thousand) with
+///   dense co-visibility graphs.
+/// - [`Self::SparseSchur`]: large-scale Bundle Adjustment and pose-graph SLAM with sparse
+///   camera co-visibility.
+/// - [`Self::IterativeSchur`]: very large BA problems where explicitly forming `S` is too
+///   expensive in memory or time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockSchurMethod {
-    /// `DENSE_SCHUR`: explicit dense $S = B - E C^{-1} E^T$ solved via GPU `potrf`/`potrs_vec`.
+    /// Explicit dense Schur complement `S = B − E C⁻¹ Eᵀ` solved via GPU Cholesky
+    /// (`potrf` / `potrs_vec`). Corresponds to Ceres `DENSE_SCHUR`.
     DenseSchur,
-    /// `SPARSE_SCHUR`: explicit sparse CSR $S$ solved via cached [`SparseCholesky`].
+    /// Explicit sparse CSR Schur complement `S` assembled with a cached `SchurCsrPlan` and
+    /// solved via cached [`SparseCholesky`]. Corresponds to Ceres `SPARSE_SCHUR`.
     SparseSchur,
-    /// `ITERATIVE_SCHUR`: matrix-free [`BlockSchurEliminator::as_linear_operator`] + GPU PCG.
+    /// Matrix-free Schur complement operator [`BlockSchurEliminator::as_linear_operator`]
+    /// solved with Jacobi-preconditioned GPU Conjugate Gradient (`pcg_solve`). Corresponds
+    /// to Ceres `ITERATIVE_SCHUR`.
     IterativeSchur,
 }
 
-/// Termination reason reported by [`LevenbergMarquardtSolver`] and [`DoglegSolver`].
+/// Termination reason reported in [`NllsReport::termination`] by
+/// [`LevenbergMarquardtSolver`] and [`DoglegSolver`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NllsTermination {
-    /// Converged: $\|g\|_\infty \le \text{grad\_tol}$.
+    /// Converged: Euclidean 2-norm of the robust gradient satisfies `‖g‖₂ ≤ grad_tol`
+    /// (where `g = Jᵀ W r`).
     GradientTol,
-    /// Converged: $\|\Delta x\|_2 \le \text{step\_tol} \cdot (\|x\|_2 + \text{step\_tol})$.
+    /// Converged: trial step length satisfies `‖Δx‖₂ ≤ step_tol · (‖x‖₂ + step_tol)`.
     StepTol,
-    /// Converged: $|\Delta \text{cost}| \le \text{cost\_tol} \cdot \max(1, \text{cost})$.
+    /// Converged: relative cost reduction satisfies
+    /// `|Δcost| / max(cost, 1) ≤ cost_tol`.
     CostTol,
-    /// Reached `max_iters` without triggering a convergence criterion.
+    /// Reached `max_iters` outer iterations without triggering a convergence criterion.
     MaxIters,
-    /// Damping parameter overflowed or trust radius collapsed below machine limit.
+    /// Inner retries failed to find an acceptable step (damping `λ` hit `max_lambda` in LM,
+    /// or trust-region radius `Δ` collapsed below `min_radius` in Dogleg).
     NumericalFailure,
 }
 
 /// Configuration for [`LevenbergMarquardtSolver`].
+///
+/// Controls stopping tolerances, Nielsen smooth damping schedule (`λ`), Jacobi column
+/// scaling (`D`), robust IRLS loss function, linear subproblem backend, sparse ordering,
+/// and iterative Krylov tolerances.
+///
+/// # Common Use Cases
+///
+/// - Curve fitting, parameter estimation, and inverse modeling with dense or sparse
+///   Jacobians.
+/// - Large-scale Bundle Adjustment and SLAM using [`LevenbergMarquardtSolver::solve_block_schur`]
+///   combined with robust losses such as [`RobustLoss::Huber`] or [`RobustLoss::Cauchy`].
 #[derive(Debug, Clone)]
 pub struct LmConfig {
-    /// Maximum nonlinear outer iterations (default: `100`).
+    /// Maximum number of nonlinear outer iterations (default: `100`).
     pub max_iters: usize,
-    /// Infinity-norm gradient tolerance $\|J^T W r\|_\infty$ (default: `1e-10`).
+    /// Euclidean 2-norm gradient tolerance `‖Jᵀ W r‖₂ ≤ grad_tol` (default: `1e-10`).
     pub grad_tol: f64,
-    /// Relative step-size tolerance $\|\Delta x\|_2 / (\|x\|_2 + \text{step\_tol})$ (default: `1e-10`).
+    /// Relative step-size tolerance `‖Δx‖₂ ≤ step_tol · (‖x‖₂ + step_tol)` (default: `1e-10`).
     pub step_tol: f64,
-    /// Relative cost decrease tolerance (default: `1e-10`).
+    /// Relative cost reduction tolerance `|Δcost| / max(cost, 1) ≤ cost_tol` (default: `1e-10`).
     pub cost_tol: f64,
-    /// Initial damping parameter $\lambda_0$ (default: `1e-3`).
+    /// Initial damping parameter `λ₀` (default: `1e-3`). Clamped into `[min_lambda, max_lambda]`.
     pub initial_lambda: f64,
-    /// Minimum damping parameter $\lambda_{\min}$ (default: `1e-12`).
+    /// Lower clamp `λ_min` on the damping parameter `λ` (default: `1e-12`).
     pub min_lambda: f64,
-    /// Maximum damping parameter $\lambda_{\max}$ before declaring failure (default: `1e12`).
+    /// Upper limit `λ_max` on the damping parameter before declaring
+    /// [`NllsTermination::NumericalFailure`] (default: `1e12`).
     pub max_lambda: f64,
-    /// Maximum inner rejected trial steps per outer iteration (default: `15`).
+    /// Maximum number of inner rejected trial steps (damping increases) per outer iteration
+    /// (default: `15`).
     pub max_inner_rejections: usize,
-    /// Enable GPU Jacobi column scaling $D_j = \max(\|J_{:,j}\|_2^2, d_{\min})$ (default: `true`).
+    /// Enable GPU Jacobi column scaling `D_j = clamp(‖(J_w)_{:,j}‖₂², min_diagonal, max_diagonal)`
+    /// (default: `true`). When `false`, identity damping `D = I` is used.
     pub jacobi_scaling: bool,
-    /// Lower clamp for Jacobi diagonal $D_j$ (default: `1e-6`).
+    /// Lower clamp for Jacobi diagonal entries `D_j` (default: `1e-6`).
     pub min_diagonal: f64,
-    /// Upper clamp for Jacobi diagonal $D_j$ (default: `1e16`).
+    /// Upper clamp for Jacobi diagonal entries `D_j` (default: `1e16`).
     pub max_diagonal: f64,
-    /// Robust IRLS loss function (default: [`RobustLoss::Trivial`]).
+    /// Robust IRLS loss function `ρ(s)` applied to residual blocks (default: [`RobustLoss::Trivial`]).
     pub loss: RobustLoss,
     /// Pluggable linear subproblem backend (default: [`NllsLinearSolver::Auto`]).
     pub linear_solver: NllsLinearSolver,
-    /// Fill-reducing ordering for sparse direct solvers (default: [`Ordering::Amd`]).
+    /// Fill-reducing ordering for sparse direct solvers (`SparseCholesky`, `SparseQr`,
+    /// `SparseSchur`; default: [`Ordering::Amd`]).
     pub ordering: Ordering,
-    /// Relative tolerance for iterative linear subproblem solvers (`Lsqr`/`Lsmr`/`IterativeSchur`).
+    /// Relative tolerance for iterative linear subproblem solvers (`Lsqr`, `Lsmr`,
+    /// `IterativeSchur`; default: `1e-6`).
     pub linear_rtol: f64,
-    /// Maximum Krylov iterations for iterative linear subproblem solvers.
+    /// Maximum Krylov iterations for iterative linear subproblem solvers (`Lsqr`, `Lsmr`,
+    /// `IterativeSchur`; default: `500`).
     pub linear_max_iters: usize,
 }
 
@@ -740,43 +873,64 @@ impl Default for LmConfig {
 }
 
 /// Configuration for [`DoglegSolver`] (Powell's Trust-Region Dogleg).
+///
+/// Controls stopping tolerances, trust-region radius bounds (`Δ`), step acceptance
+/// threshold (`η`), Gauss–Newton fallback regularization, Jacobi column scaling, robust
+/// IRLS loss function, linear subproblem backend, sparse ordering, and iterative Krylov
+/// tolerances.
+///
+/// # Common Use Cases
+///
+/// - Nonlinear least-squares problems where trial step rejections are frequent and
+///   reusing a single Gauss–Newton factorization per outer iteration saves substantial
+///   factorization time compared to Levenberg–Marquardt.
+/// - Robust curve fitting, calibration, and dense or sparse inverse problems.
 #[derive(Debug, Clone)]
 pub struct DoglegConfig {
-    /// Maximum nonlinear outer iterations (default: `100`).
+    /// Maximum number of nonlinear outer iterations (default: `100`).
     pub max_iters: usize,
-    /// Infinity-norm gradient tolerance (default: `1e-10`).
+    /// Euclidean 2-norm gradient tolerance `‖Jᵀ W r‖₂ ≤ grad_tol` (default: `1e-10`).
     pub grad_tol: f64,
-    /// Relative step-size tolerance (default: `1e-10`).
+    /// Relative step-size tolerance `‖Δx‖₂ ≤ step_tol · (‖x‖₂ + step_tol)` (default: `1e-10`).
     pub step_tol: f64,
-    /// Relative cost decrease tolerance (default: `1e-10`).
+    /// Relative cost reduction tolerance `|Δcost| / max(cost, 1) ≤ cost_tol` (default: `1e-10`).
     pub cost_tol: f64,
-    /// Initial trust-region radius $\Delta_0$ (default: `1e2`).
+    /// Initial trust-region radius `Δ₀` in the scaled `D`-norm (default: `1e2`).
     pub initial_radius: f64,
-    /// Minimum trust-region radius $\Delta_{\min}$ (default: `1e-12`).
+    /// Minimum trust-region radius `Δ_min` below which [`NllsTermination::NumericalFailure`]
+    /// is reported (default: `1e-12`).
     pub min_radius: f64,
-    /// Maximum trust-region radius $\Delta_{\max}$ (default: `1e12`).
+    /// Maximum trust-region radius `Δ_max` (default: `1e12`).
     pub max_radius: f64,
-    /// Step acceptance threshold $\eta$ ($\rho > \eta$ accepts step, default: `1e-4`).
+    /// Step acceptance threshold `η` (`ρ > η` accepts the trial step; default: `1e-4`).
     pub eta: f64,
-    /// Maximum inner trust-region shrink retries per outer iteration (default: `20`).
+    /// Maximum number of inner trust-region radius shrink retries per outer iteration
+    /// (default: `20`).
     pub max_inner_rejections: usize,
-    /// Small regularization added to $J^T W J$ if Gauss-Newton factorization is singular (default: `1e-10`).
+    /// Small regularization added to `Jᵀ W J` when computing the Gauss–Newton step
+    /// `p_gn` (retried with `100×` larger regularization up to 5 times if singular;
+    /// default: `1e-10`).
     pub gn_reg: f64,
-    /// Enable GPU Jacobi column scaling (default: `true`).
+    /// Enable GPU Jacobi column scaling `D_j = clamp(‖(J_w)_{:,j}‖₂², min_diagonal, max_diagonal)`
+    /// for the ellipsoidal trust-region metric `‖p‖_D = √(pᵀ D p)` (default: `true`).
     pub jacobi_scaling: bool,
-    /// Lower clamp for Jacobi diagonal $D_j$ (default: `1e-6`).
+    /// Lower clamp for Jacobi diagonal entries `D_j` (default: `1e-6`).
     pub min_diagonal: f64,
-    /// Upper clamp for Jacobi diagonal $D_j$ (default: `1e16`).
+    /// Upper clamp for Jacobi diagonal entries `D_j` (default: `1e16`).
     pub max_diagonal: f64,
-    /// Robust IRLS loss function (default: [`RobustLoss::Trivial`]).
+    /// Robust IRLS loss function `ρ(s)` applied to residual blocks (default: [`RobustLoss::Trivial`]).
     pub loss: RobustLoss,
-    /// Pluggable linear subproblem backend (default: [`NllsLinearSolver::Auto`]).
+    /// Pluggable linear subproblem backend for computing the Gauss–Newton step `p_gn`
+    /// (default: [`NllsLinearSolver::Auto`]).
     pub linear_solver: NllsLinearSolver,
-    /// Fill-reducing ordering for sparse direct solvers (default: [`Ordering::Amd`]).
+    /// Fill-reducing ordering for sparse direct solvers (`SparseCholesky`, `SparseQr`;
+    /// default: [`Ordering::Amd`]).
     pub ordering: Ordering,
-    /// Relative tolerance for iterative linear subproblem solvers.
+    /// Relative tolerance for iterative linear subproblem solvers (`Lsqr`, `Lsmr`;
+    /// default: `1e-6`).
     pub linear_rtol: f64,
-    /// Maximum Krylov iterations for iterative linear subproblem solvers.
+    /// Maximum Krylov iterations for iterative linear subproblem solvers (`Lsqr`, `Lsmr`;
+    /// default: `500`).
     pub linear_max_iters: usize,
 }
 
@@ -805,28 +959,31 @@ impl Default for DoglegConfig {
     }
 }
 
-/// Summary report returned by [`LevenbergMarquardtSolver`] and [`DoglegSolver`].
+/// Convergence and diagnostic report returned by [`LevenbergMarquardtSolver`] and
+/// [`DoglegSolver`].
 #[derive(Debug, Clone)]
 pub struct NllsReport {
-    /// Whether the solver met a convergence criterion (`GradientTol`, `StepTol`, or `CostTol`).
+    /// `true` if the solver stopped due to [`NllsTermination::GradientTol`],
+    /// [`NllsTermination::StepTol`], or [`NllsTermination::CostTol`].
     pub converged: bool,
-    /// Termination reason.
+    /// Specific stopping condition recorded upon exit.
     pub termination: NllsTermination,
-    /// Number of outer iterations completed.
+    /// Number of nonlinear outer iterations completed.
     pub iterations: usize,
-    /// Total residual evaluations performed (including rejected trial steps).
+    /// Total residual (or cost) evaluations performed, including rejected trial steps.
     pub residual_evals: usize,
-    /// Total Jacobian evaluations performed.
+    /// Total Jacobian (or normal-equation) evaluations performed.
     pub jacobian_evals: usize,
-    /// Total linear system solves performed (including rejected damping retries).
+    /// Total linear subproblem solves performed, including rejected damping retries.
     pub linear_solves: usize,
-    /// Initial robust cost $\frac{1}{2}\sum \rho(\|r_b(x_0)\|^2)$.
+    /// Initial robust objective cost `(1/2) Σ_b ρ(‖r_b(x₀)‖₂²)`.
     pub initial_cost: f64,
-    /// Final robust cost $\frac{1}{2}\sum \rho(\|r_b(x^*)\|^2)$.
+    /// Final robust objective cost `(1/2) Σ_b ρ(‖r_b(x*)‖₂²)`.
     pub final_cost: f64,
-    /// Final gradient 2-norm $\|J^T W r\|_2$.
+    /// Final Euclidean 2-norm of the weighted gradient `‖Jᵀ W r‖₂`.
     pub grad_norm: f64,
-    /// Final damping $\lambda$ (LM) or trust-region radius $\Delta$ (Dogleg).
+    /// Final trust parameter: damping `λ` for [`LevenbergMarquardtSolver`] or trust-region
+    /// radius `Δ` for [`DoglegSolver`].
     pub final_trust_param: f64,
 }
 
@@ -835,34 +992,81 @@ pub struct NllsReport {
 // ============================================================================
 
 /// Jacobian representation returned by [`NllsProblem::eval_jacobian`].
+///
+/// Allows a single [`LevenbergMarquardtSolver`] or [`DoglegSolver`] interface to operate
+/// seamlessly across dense, sparse CSR, and matrix-free operator Jacobians.
 pub enum NllsJacobian<R: Runtime, F: Float + CubeElement + num_traits::Float> {
-    /// Dense $m \times n$ column-major Jacobian.
+    /// Dense `m × n` column-major Jacobian matrix on GPU.
     Dense(DenseMatrix<R, F>),
-    /// Sparse $m \times n$ CSR Jacobian.
+    /// Sparse `m × n` CSR Jacobian matrix on GPU.
     Sparse(CsrMatrix<R, F>),
-    /// Matrix-free $m \times n$ rectangular operator (`J v` and `J^T u`).
+    /// Matrix-free `m × n` rectangular operator supporting `J v` and `Jᵀ u` on GPU.
     Operator(Box<dyn RectangularOperator<R, F>>),
 }
 
 /// User-supplied GPU nonlinear least-squares problem for [`LevenbergMarquardtSolver`] and
 /// [`DoglegSolver`].
+///
+/// Represents the objective `min_x (1/2) Σ_b ρ(‖r_b(x)‖₂²)` with residual vector
+/// `r(x) ∈ ℝ^m` and Jacobian `J(x) = ∂r/∂x ∈ ℝ^(m × n)`.
+///
+/// # Common Use Cases
+///
+/// - Nonlinear curve fitting, parameter identification, and model calibration.
+/// - Image registration, point-cloud alignment, and pose-graph optimization.
+/// - Large-scale PDE-constrained inverse problems using matrix-free operators.
 pub trait NllsProblem<R: Runtime, F: Float + CubeElement + num_traits::Float> {
-    /// Number of scalar residuals $m$.
+    /// Return the total number of scalar residuals `m`.
     fn num_residuals(&self) -> usize;
-    /// Number of optimization parameters $n$.
+
+    /// Return the number of optimization parameters `n`.
     fn num_params(&self) -> usize;
-    /// Residual block size $k \ge 1$ for grouped robust loss evaluation (default: `1`).
+
+    /// Return the residual block size `k ≥ 1` for grouped robust loss evaluation
+    /// (default: `1`).
+    ///
+    /// Must evenly divide [`Self::num_residuals`]. For example, use `2` for 2D pixel
+    /// reprojection errors `(u, v)` or `3` for 3D point residuals.
     fn residual_block_size(&self) -> usize {
         1
     }
-    /// Evaluate residual vector $r(x) \in \mathbb{R}^m$ on GPU.
+
+    /// Evaluate the residual vector `r(x) ∈ ℝ^m` on GPU at parameter vector `x ∈ ℝ^n`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL GPU compute client.
+    /// - `x`: Current parameter vector of length `n` on GPU.
+    /// - `r`: Output device vector of length `m` overwritten with `r(x)`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    ///
+    /// Returns any user-defined or GPU error encountered while evaluating `r(x)`.
     fn eval_residual(
         &mut self,
         client: &ComputeClient<R>,
         x: &DeviceVec<R, F>,
         r: &mut DeviceVec<R, F>,
     ) -> Result<()>;
-    /// Evaluate Jacobian $J(x) \in \mathbb{R}^{m \times n}$ on GPU.
+
+    /// Evaluate the Jacobian `J(x) = ∂r/∂x ∈ ℝ^(m × n)` on GPU at parameter vector `x`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL GPU compute client.
+    /// - `x`: Current parameter vector of length `n` on GPU.
+    ///
+    /// # Returns
+    ///
+    /// An [`NllsJacobian`] (`Dense`, `Sparse`, or `Operator`) representing `J(x)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns any user-defined or GPU error encountered while assembling `J(x)`.
     fn eval_jacobian(
         &mut self,
         client: &ComputeClient<R>,
@@ -870,37 +1074,102 @@ pub trait NllsProblem<R: Runtime, F: Float + CubeElement + num_traits::Float> {
     ) -> Result<NllsJacobian<R, F>>;
 }
 
-/// Normal-equations block structure for Ceres-style Bundle Adjustment / SLAM Schur complement
-/// nonlinear least-squares:
-/// $$\begin{pmatrix} B & E \\ E^T & C \end{pmatrix} \begin{pmatrix} \Delta x_B \\ \Delta x_C \end{pmatrix} = -\begin{pmatrix} g_B \\ g_C \end{pmatrix}$$
+/// Partitioned normal-equations block structure for Ceres-style Bundle Adjustment and
+/// SLAM Schur-complement nonlinear least squares.
+///
+/// Represents the 2×2 block normal system
+///
+/// ```text
+/// [ B   E ] [ Δx_B ] = −[ g_B ]
+/// [ Eᵀ  C ] [ Δx_C ]    [ g_C ]
+/// ```
+///
+/// where `B ∈ ℝ^(n_b × n_b)` is the primary (camera/pose) block, `C ∈ ℝ^(n_c × n_c)` is a
+/// block-diagonal secondary (landmark/point) block, and `E ∈ ℝ^(n_b × n_c)` is the sparse
+/// variable-block coupling matrix.
+///
+/// # Common Use Cases
+///
+/// - Visual Structure-from-Motion (SfM) and Bundle Adjustment (6- or 9-DOF cameras coupled
+///   to 3-DOF 3D landmarks).
+/// - Visual-inertial and LiDAR SLAM with landmark marginalization.
 pub struct BlockSchurNormalEquations<R: Runtime, F: Float + CubeElement + num_traits::Float> {
-    /// Upper-left camera/pose block $B \in \mathbb{R}^{n_b \times n_b}$ (CSR with explicit diagonal).
+    /// Upper-left primary (camera/pose) block `B ∈ ℝ^(n_b × n_b)` in CSR format with an
+    /// explicit diagonal entry in every row (required for LM damping `B + λ diag(d_B)`).
     pub b_csr: CsrMatrix<R, F>,
-    /// Off-diagonal coupling block $E \in \mathbb{R}^{n_b \times n_c}$ (`VbsrMatrix`).
+    /// Off-diagonal coupling block `E ∈ ℝ^(n_b × n_c)` in variable block sparse row
+    /// (`VbsrMatrix`) format.
     pub e: VbsrMatrix<R, F>,
-    /// Packed symmetric diagonal landmark blocks $C_k$ (matching [`BlockSchurEliminator::factorize_c`]).
+    /// Packed symmetric diagonal secondary (landmark) blocks `C_k` concatenated in
+    /// column-major order (matching [`BlockSchurEliminator::factorize_c`]).
     pub c_diag_blocks: DeviceVec<R, F>,
-    /// Gradient $g_B = J_B^T W r \in \mathbb{R}^{n_b}$ (note: solver negates to form RHS $-g_B$).
+    /// Primary block gradient `g_B = J_Bᵀ W r ∈ ℝ^(n_b)` (the solver negates this to form
+    /// the right-hand side `−g_B`).
     pub g_b: DeviceVec<R, F>,
-    /// Gradient $g_C = J_C^T W r \in \mathbb{R}^{n_c}$ (solver negates to form RHS $-g_C$).
+    /// Secondary block gradient `g_C = J_Cᵀ W r ∈ ℝ^(n_c)` (the solver negates this to form
+    /// the right-hand side `−g_C`).
     pub g_c: DeviceVec<R, F>,
-    /// Diagonal scaling $d_B \in \mathbb{R}^{n_b}$ for LM damping $B + \lambda \operatorname{diag}(d_B)$.
+    /// Diagonal scaling `d_B ∈ ℝ^(n_b)` for Levenberg–Marquardt damping
+    /// `B_λ = B + λ diag(d_B)`.
     pub diag_b: DeviceVec<R, F>,
-    /// Diagonal scaling $d_C \in \mathbb{R}^{n_c}$ for LM damping $C + \lambda \operatorname{diag}(d_C)$.
+    /// Diagonal scaling `d_C ∈ ℝ^(n_c)` for Levenberg–Marquardt damping
+    /// `C_λ = C + λ diag(d_C)`.
     pub diag_c: DeviceVec<R, F>,
-    /// Packed `c_meta` (`[val_off, vec_off, dim] * num_c_blocks`) for GPU diagonal damping of `C_k`.
+    /// Per-block dimensions `[d_0, d_1, ...]` of each diagonal block `C_k` (summing to
+    /// `n_c`), used to pack GPU metadata for diagonal damping of `C_k`.
     pub c_block_dims: Vec<usize>,
 }
 
-/// User-supplied GPU Bundle Adjustment / block-Schur nonlinear least-squares problem.
+/// User-supplied GPU Bundle Adjustment / block-Schur nonlinear least-squares problem for
+/// [`LevenbergMarquardtSolver::solve_block_schur`].
+///
+/// Partitions the optimization state as `x = [x_B; x_C] ∈ ℝ^(n_b + n_c)` so the solver
+/// can eliminate the block-diagonal `C` variables on GPU via [`BlockSchurEliminator`] and
+/// solve only the reduced `n_b × n_b` Schur complement system.
+///
+/// # Common Use Cases
+///
+/// - Large-scale Bundle Adjustment (BAL datasets, photogrammetry, SfM).
+/// - Landmark-based SLAM and sensor-network localization.
 pub trait BlockSchurProblem<R: Runtime, F: Float + CubeElement + num_traits::Float> {
-    /// Total primary (camera/pose) DOFs $n_b$.
+    /// Return the total number of primary (camera/pose) degrees of freedom `n_b`.
     fn n_b(&self) -> usize;
-    /// Total secondary (landmark/point) DOFs $n_c$.
+
+    /// Return the total number of secondary (landmark/point) degrees of freedom `n_c`.
     fn n_c(&self) -> usize;
-    /// Evaluate robust objective cost $\frac{1}{2}\sum \rho(\|r_b(x)\|^2)$ at $x = [x_B; x_C]$.
+
+    /// Evaluate the scalar robust objective cost `(1/2) Σ_b ρ(‖r_b(x)‖₂²)` at
+    /// `x = [x_B; x_C]`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL GPU compute client.
+    /// - `x`: Combined parameter vector `[x_B; x_C]` of length `n_b + n_c` on GPU.
+    ///
+    /// # Returns
+    ///
+    /// Scalar objective value as `f64`.
+    ///
+    /// # Errors
+    ///
+    /// Returns any user-defined or GPU error encountered during cost evaluation.
     fn eval_cost(&mut self, client: &ComputeClient<R>, x: &DeviceVec<R, F>) -> Result<f64>;
-    /// Assemble normal equations $(B, E, C, g_B, g_C)$ at $x = [x_B; x_C]$.
+
+    /// Assemble the partitioned normal equations `(B, E, C, g_B, g_C, d_B, d_C)` on GPU at
+    /// `x = [x_B; x_C]`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL GPU compute client.
+    /// - `x`: Combined parameter vector `[x_B; x_C]` of length `n_b + n_c` on GPU.
+    ///
+    /// # Returns
+    ///
+    /// A [`BlockSchurNormalEquations`] struct ready for GPU damping and Schur elimination.
+    ///
+    /// # Errors
+    ///
+    /// Returns any user-defined or GPU error encountered during normal-equation assembly.
     fn eval_normal_equations(
         &mut self,
         client: &ComputeClient<R>,
@@ -1013,7 +1282,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator
     }
 }
 
-/// Cached GPU symbolic plans for fixed-sparsity sparse normal equations $H = J_w^T J_w + \lambda D$.
+/// Cached GPU symbolic plans for fixed-sparsity sparse normal equations `H = J_wᵀ J_w + λ D`.
 struct CachedSparseNormalPlan<R: Runtime, F: Float + CubeElement + num_traits::Float> {
     j_nnz: usize,
     t_plan: CsrTransposePlan<R>,
@@ -1352,13 +1621,13 @@ fn resolve_linear_solver<R: Runtime, F: Float + CubeElement + num_traits::Float>
     }
 }
 
-/// Prepared weighted Jacobian state at the current accepted iterate $x_k$, allowing multiple
-/// damping trials ($\lambda_1, \lambda_2, \dots$) without recomputing $J_w$, $J_w^T J_w$, or $g$!
+/// Prepared weighted Jacobian state at the current accepted iterate `x_k`, allowing multiple
+/// damping trials (`λ₁, λ₂, …`) without recomputing `J_w`, `J_wᵀ J_w`, or `g`.
 #[allow(clippy::large_enum_variant)]
 enum PreparedIteration<R: Runtime, F: Float + CubeElement + num_traits::Float> {
     Dense {
         jw: DenseMatrix<R, F>,
-        /// Optional precomputed normal matrix $H = J_w^T J_w$ (formed once for `DenseCholesky`).
+        /// Optional precomputed normal matrix `H = J_wᵀ J_w` (formed once for `DenseCholesky`).
         h: Option<DenseMatrix<R, F>>,
         d2: DeviceVec<R, F>,
         g: DeviceVec<R, F>,
@@ -1368,7 +1637,7 @@ enum PreparedIteration<R: Runtime, F: Float + CubeElement + num_traits::Float> {
         jwt: Option<CsrMatrix<R, F>>,
         d2: DeviceVec<R, F>,
         g: DeviceVec<R, F>,
-        /// True when `cached_sparse` holds the current $H = J_w^T J_w$.
+        /// True when `cached_sparse` holds the current `H = J_wᵀ J_w`.
         uses_cached_h: bool,
     },
     Operator {
@@ -1499,7 +1768,7 @@ where
     }
 }
 
-/// Apply $y = J_w p$ using the prepared iteration data.
+/// Apply `y = J_w p` using the prepared iteration data.
 fn apply_jw<R, F>(
     client: &ComputeClient<R>,
     jac: &NllsJacobian<R, F>,
@@ -1530,7 +1799,7 @@ where
 }
 
 /// Solve the damped normal / augmented least-squares step:
-/// $$\min_{\Delta x} \; \|J_w \Delta x + r_w\|_2^2 + \lambda \|\operatorname{diag}(d_2)^{1/2} \Delta x\|_2^2$$
+/// `min_{Δx} ‖J_w Δx + r_w‖₂² + λ ‖diag(d_2)^(1/2) Δx‖₂²`.
 #[allow(clippy::too_many_arguments)]
 fn solve_damped_step<R, F>(
     client: &ComputeClient<R>,
@@ -1738,20 +2007,96 @@ where
 // 1. Levenberg-Marquardt Solver
 // ============================================================================
 
-/// Turnkey GPU **Levenberg–Marquardt** nonlinear least-squares solver supporting dense, sparse,
-/// matrix-free (`LSQR`/`LSMR`), and Ceres-style [`BlockSchurEliminator`] subproblems.
+/// Turnkey GPU **Levenberg–Marquardt** nonlinear least-squares solver.
+///
+/// Minimizes `(1/2) Σ_b ρ(‖r_b(x)‖₂²)` on GPU using Iteratively Reweighted Least Squares
+/// (IRLS) for robust losses, optional Jacobi column scaling `D`, Nielsen's smooth damping
+/// update (`factor = max(1/3, 1 − (2 ρ − 1)³)` on acceptance, `λ ← λ ν, ν ← 2 ν` on
+/// rejection), and pluggable dense, sparse, matrix-free (`LSQR` / `LSMR`), or Ceres-style
+/// [`BlockSchurEliminator`] linear subproblem solvers.
+///
+/// Reuses the weighted Jacobian `J_w`, gradient `g = J_wᵀ r_w`, and normal matrix
+/// `H = J_wᵀ J_w` (plus cached sparse symbolic plans for fixed sparsity patterns) across
+/// inner damping retries so rejected trial steps incur zero extra Jacobian evaluations or
+/// symbolic factorizations.
+///
+/// # Common Use Cases
+///
+/// - Nonlinear curve fitting, parameter estimation, and scientific inverse problems.
+/// - Robust outlier-resistant sensor calibration, ICP registration, and pose-graph SLAM.
+/// - Large-scale Bundle Adjustment via [`Self::solve_block_schur`].
+///
+/// # References
+///
+/// - K. Levenberg (1944), *A Method for the Solution of Certain Non-Linear Problems in
+///   Least Squares*, Quart. Appl. Math. 2(2), 164–168.
+/// - D. W. Marquardt (1963), *An Algorithm for Least-Squares Estimation of Nonlinear
+///   Parameters*, J. Soc. Indust. Appl. Math. 11(2), 431–441.
+/// - K. Madsen, H. B. Nielsen, and O. Tingleff (2004), *Methods for Non-Linear Least
+///   Squares Problems* (2nd ed.), DTU Informatics.
 pub struct LevenbergMarquardtSolver {
     config: LmConfig,
 }
 
 impl LevenbergMarquardtSolver {
-    /// Create a new Levenberg–Marquardt solver with the given [`LmConfig`].
+    /// Create a new GPU Levenberg–Marquardt solver with the given [`LmConfig`].
+    ///
+    /// # Parameters
+    ///
+    /// - `config`: [`LmConfig`] specifying stopping tolerances, damping schedule, robust
+    ///   loss, linear subproblem backend, and Jacobi scaling options.
+    ///
+    /// # Returns
+    ///
+    /// A configured [`LevenbergMarquardtSolver`] instance ready to call [`Self::solve`] or
+    /// [`Self::solve_block_schur`].
     pub fn new(config: LmConfig) -> Self {
         Self { config }
     }
 
-    /// Solve a general GPU nonlinear least-squares problem (`Dense`, `Sparse`, or `Operator`
-    /// Jacobian) starting from `x` (updated in place to the optimal parameters).
+    /// Solve a general GPU nonlinear least-squares problem (`Dense`, `Sparse`, or
+    /// `Operator` Jacobian) starting from `x`, updating `x` in place to the converged
+    /// parameter vector.
+    ///
+    /// At each outer iteration:
+    /// 1. Evaluates the robust cost and IRLS square-root weights via
+    ///    [`eval_robust_loss_and_weights`] and scales `r_w = √w ⊙ r`, `J_w = diag(√w) J`.
+    /// 2. Checks the Euclidean 2-norm gradient stopping criterion `‖J_wᵀ r_w‖₂ ≤ grad_tol`.
+    /// 3. Solves the damped subproblem `min_{Δx} ‖J_w Δx + r_w‖₂² + λ ‖D^(1/2) Δx‖₂²` using
+    ///    the configured [`NllsLinearSolver`], retrying up to `max_inner_rejections` times
+    ///    with increasing `λ` until a trial step achieves positive gain ratio `ρ > 0`.
+    /// 4. Updates `λ` via Nielsen's smooth schedule and checks step and cost tolerances.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL GPU compute client.
+    /// - `problem`: User problem implementing [`NllsProblem`].
+    /// - `x`: Initial parameter guess of length `problem.num_params()` on GPU, overwritten
+    ///   in place with the best accepted iterate.
+    ///
+    /// # Returns
+    ///
+    /// An [`NllsReport`] detailing convergence status, termination reason, outer iteration
+    /// and evaluation counts, initial and final robust costs, final gradient 2-norm, and
+    /// final damping parameter `λ`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::EmptyInput`] if `problem.num_residuals() == 0` or
+    ///   `problem.num_params() == 0`.
+    /// - [`LibreSparseError::DimensionMismatch`] if `x.len() != problem.num_params()`.
+    /// - [`LibreSparseError::InvalidConfig`] if `config.linear_solver` is incompatible with
+    ///   the [`NllsJacobian`] variant returned by [`NllsProblem::eval_jacobian`], or if
+    ///   robust loss / residual block parameters are invalid.
+    /// - Errors propagated from `problem.eval_residual`, `problem.eval_jacobian`, or
+    ///   underlying GPU BLAS/sparse operations.
+    ///
+    /// # References
+    ///
+    /// - K. Madsen, H. B. Nielsen, and O. Tingleff (2004), *Methods for Non-Linear Least
+    ///   Squares Problems* (2nd ed.), DTU Informatics.
+    /// - J. Nocedal and S. J. Wright (2006), *Numerical Optimization* (2nd ed.), Chapter 10,
+    ///   Springer.
     pub fn solve<R, F, P>(
         &self,
         client: &ComputeClient<R>,
@@ -1979,7 +2324,49 @@ impl LevenbergMarquardtSolver {
     }
 
     /// Solve a Ceres-style Bundle Adjustment / SLAM [`BlockSchurProblem`] using GPU
-    /// [`BlockSchurEliminator`] (`DENSE_SCHUR`, `SPARSE_SCHUR`, or `ITERATIVE_SCHUR`).
+    /// [`BlockSchurEliminator`] (`DenseSchur`, `SparseSchur`, or `IterativeSchur`).
+    ///
+    /// At each outer iteration, assembles the partitioned normal equations `(B, E, C, g_B, g_C)`
+    /// via [`BlockSchurProblem::eval_normal_equations`], checks the Euclidean 2-norm gradient
+    /// `√(‖g_B‖₂² + ‖g_C‖₂²) ≤ grad_tol`, and solves the damped Schur complement system
+    ///
+    /// `(B_λ − E C_λ⁻¹ Eᵀ) Δx_B = −g_B + E C_λ⁻¹ g_C`,
+    /// `Δx_C = C_λ⁻¹ (−g_C − Eᵀ Δx_B)`
+    ///
+    /// on GPU using the chosen [`BlockSchurMethod`] (caching the symbolic
+    /// [`BlockSchurEliminator`] and, for [`BlockSchurMethod::SparseSchur`], the CSR Schur
+    /// plan and [`SparseCholesky`] symbolic analysis across iterations). Updates damping `λ`
+    /// with Nielsen's smooth schedule.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL GPU compute client.
+    /// - `problem`: User problem implementing [`BlockSchurProblem`].
+    /// - `x`: Initial combined parameter vector `[x_B; x_C]` of length
+    ///   `problem.n_b() + problem.n_c()` on GPU, updated in place to the best accepted iterate.
+    /// - `method`: [`BlockSchurMethod`] selecting dense Cholesky (`DenseSchur`), sparse
+    ///   Cholesky (`SparseSchur`), or matrix-free Jacobi-PCG (`IterativeSchur`) on the
+    ///   reduced Schur complement.
+    ///
+    /// # Returns
+    ///
+    /// An [`NllsReport`] detailing convergence status, termination reason, outer iteration
+    /// and evaluation counts, initial and final robust costs, final gradient 2-norm, and
+    /// final damping parameter `λ`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::EmptyInput`] if `problem.n_b() == 0` or `problem.n_c() == 0`.
+    /// - [`LibreSparseError::DimensionMismatch`] if `x.len() != problem.n_b() + problem.n_c()`.
+    /// - Errors propagated from `problem.eval_cost`, `problem.eval_normal_equations`,
+    ///   [`BlockSchurEliminator`], or underlying GPU BLAS/sparse operations.
+    ///
+    /// # References
+    ///
+    /// - B. Triggs, P. F. McLauchlan, R. I. Hartley, and A. W. Fitzgibbon (2000),
+    ///   *Bundle Adjustment — A Modern Synthesis*, LNCS 1883, 298–372.
+    /// - S. Agarwal, N. Snavely, S. M. Seitz, and R. Szeliski (2010), *Bundle Adjustment
+    ///   in the Large*, ECCV 2010, LNCS 6312, 29–42.
     pub fn solve_block_schur<R, F, P>(
         &self,
         client: &ComputeClient<R>,
@@ -2296,22 +2683,85 @@ impl LevenbergMarquardtSolver {
 // 2. Trust-Region Dogleg Solver (Powell's Dogleg)
 // ============================================================================
 
-/// Turnkey GPU **Trust-Region Dogleg** nonlinear least-squares solver (Powell 1970 / Nocedal–Wright).
+/// Turnkey GPU **Trust-Region Dogleg** nonlinear least-squares solver (Powell's Dogleg).
 ///
-/// Computes the Cauchy steepest-descent step $p_u$ and Gauss-Newton step $p_{\text{gn}}$ once per
-/// outer iteration, then interpolates along the piecewise-linear dogleg path inside the trust
-/// region $\|p\|_D \le \Delta$ with **zero extra linear factorizations** during inner radius shrinks.
+/// Minimizes `(1/2) Σ_b ρ(‖r_b(x)‖₂²)` on GPU by computing the Cauchy steepest-descent
+/// step `p_u` and Gauss–Newton step `p_gn` once per outer iteration, then interpolating
+/// along the piecewise-linear dogleg path inside the ellipsoidal trust region
+/// `‖p‖_D = √(pᵀ D p) ≤ Δ` with **zero extra linear factorizations** during inner radius
+/// shrinks.
+///
+/// If the Gauss–Newton factorization is singular, the solver automatically retries with
+/// `100×` larger diagonal regularization `gn_reg` up to 5 times before falling back to the
+/// Cauchy step `p_u`. Trust-region radius updates follow Nocedal & Wright Algorithm 4.1
+/// (`ρ < 0.25` shrinks `Δ ← 0.25 ‖p‖_D`; `ρ > 0.75` on the boundary doubles `Δ`).
+///
+/// # Common Use Cases
+///
+/// - Nonlinear least-squares problems with expensive linear factorizations where avoiding
+///   refactorization on rejected trial steps improves wall-clock throughput.
+/// - Robust curve fitting, sensor calibration, and sparse or matrix-free inverse problems.
+///
+/// # References
+///
+/// - M. J. D. Powell (1970), *A Hybrid Method for Nonlinear Equations*, in Numerical Methods
+///   for Nonlinear Algebraic Equations, Gordon and Breach, 87–114.
+/// - J. Nocedal and S. J. Wright (2006), *Numerical Optimization* (2nd ed.), Algorithm 4.1
+///   and Section 4.1 (Dogleg Method), Springer.
 pub struct DoglegSolver {
     config: DoglegConfig,
 }
 
 impl DoglegSolver {
-    /// Create a new Trust-Region Dogleg solver with the given [`DoglegConfig`].
+    /// Create a new GPU Trust-Region Dogleg solver with the given [`DoglegConfig`].
+    ///
+    /// # Parameters
+    ///
+    /// - `config`: [`DoglegConfig`] specifying stopping tolerances, trust-region radius
+    ///   bounds, acceptance threshold `η`, robust loss, linear subproblem backend, and
+    ///   Jacobi scaling options.
+    ///
+    /// # Returns
+    ///
+    /// A configured [`DoglegSolver`] instance ready to call [`Self::solve`].
     pub fn new(config: DoglegConfig) -> Self {
         Self { config }
     }
 
-    /// Solve a GPU nonlinear least-squares problem starting from `x` (updated in place).
+    /// Solve a GPU nonlinear least-squares problem (`Dense`, `Sparse`, or `Operator`
+    /// Jacobian) using Powell's Trust-Region Dogleg method, updating `x` in place to the
+    /// converged parameter vector.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL GPU compute client.
+    /// - `problem`: User problem implementing [`NllsProblem`].
+    /// - `x`: Initial parameter guess of length `problem.num_params()` on GPU, overwritten
+    ///   in place with the best accepted iterate.
+    ///
+    /// # Returns
+    ///
+    /// An [`NllsReport`] detailing convergence status, termination reason, outer iteration
+    /// and evaluation counts, initial and final robust costs, final gradient 2-norm, and
+    /// final trust-region radius `Δ`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::EmptyInput`] if `problem.num_residuals() == 0` or
+    ///   `problem.num_params() == 0`.
+    /// - [`LibreSparseError::DimensionMismatch`] if `x.len() != problem.num_params()`.
+    /// - [`LibreSparseError::InvalidConfig`] if `config.linear_solver` is incompatible with
+    ///   the [`NllsJacobian`] variant returned by [`NllsProblem::eval_jacobian`], or if
+    ///   robust loss / residual block parameters are invalid.
+    /// - Errors propagated from `problem.eval_residual`, `problem.eval_jacobian`, or
+    ///   underlying GPU BLAS/sparse operations.
+    ///
+    /// # References
+    ///
+    /// - M. J. D. Powell (1970), *A Hybrid Method for Nonlinear Equations*, in Numerical
+    ///   Methods for Nonlinear Algebraic Equations, Gordon and Breach, 87–114.
+    /// - J. Nocedal and S. J. Wright (2006), *Numerical Optimization* (2nd ed.), Chapter 4
+    ///   and Chapter 10, Springer.
     pub fn solve<R, F, P>(
         &self,
         client: &ComputeClient<R>,

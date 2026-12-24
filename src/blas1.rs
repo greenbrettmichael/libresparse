@@ -1,4 +1,25 @@
 //! BLAS Level-1 vector operations, multi-stage GPU reductions, and fused PCG update kernels.
+//!
+//! This module implements GPU-accelerated vector primitives over [`DeviceVec`] and
+//! [`DeviceScalar`] buffers using 128-bit vectorized streaming loads/stores (`4 × f32` or
+//! `2 × f64`), 4x unrolled grid-stride loops, and two-stage parallel tree reductions
+//! (warp/plane shuffle accelerated on CUDA and Vulkan SPIR-V, with a portable shared-memory
+//! fallback for WebGPU/WGSL).
+//!
+//! # Operations
+//! - **Streaming elementwise**: [`scal`], [`scal_device`], [`axpy`], [`axpy_device`],
+//!   [`axpby`], [`hadamard_mul`], [`add_diag_sq_mul`], [`cast_vec`], [`cast_vec_into`].
+//! - **Multi-stage reductions**: [`dot`], [`dot_into`], [`dot_into_with_scratch`] (paired with
+//!   reusable [`DotScratch`]), [`nrm2`], [`nrm2_into`], [`inf_norm`], [`inf_norm_into`],
+//!   [`iamax`].
+//! - **Fused Krylov/PCG kernels**: [`compute_alpha`], [`compute_beta`], [`pcg_update_x_r`],
+//!   [`pcg_update_p`] for zero-host-sync Preconditioned Conjugate Gradient loops.
+//!
+//! # References
+//! - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
+//!   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
+//! - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.). Johns Hopkins
+//!   University Press.
 
 use core::mem::size_of;
 
@@ -992,8 +1013,15 @@ fn pcg_update_x_r_identity_dot_kernel<F: Float, N: Size>(
 // Reusable reduction workspace (avoids allocations inside iterative solvers)
 // ============================================================================
 
-/// Pre-allocated device scratch buffers for allocation-free repeated [`dot_into_with_scratch`]
-/// and fused solver reduction calls.
+/// Pre-allocated device scratch buffers for allocation-free multi-stage GPU reductions.
+///
+/// Used with [`dot_into_with_scratch`] and internal fused Krylov/PCG kernels to eliminate
+/// per-iteration GPU buffer allocations inside tight iterative solver loops (such as PCG,
+/// GMRES, BiCGSTAB, and LSMR).
+///
+/// Internally holds ping-pong partial-sum buffers sized to the maximum number of workgroups
+/// launched in stage 1 (up to 1024 blocks) and automatically grows if later passed a larger
+/// vector.
 pub struct DotScratch<R: Runtime, F: Float> {
     pub(crate) buf_a: DeviceVec<R, F>,
     pub(crate) buf_b: DeviceVec<R, F>,
@@ -1002,7 +1030,16 @@ pub struct DotScratch<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement> DotScratch<R, F> {
-    /// Allocate scratch buffers large enough to reduce vectors of length `n`.
+    /// Allocate reduction scratch buffers sized for vectors of length `n`.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used to allocate the device buffers.
+    /// - `n`: Expected vector length. The workspace automatically resizes if subsequently
+    ///   used with a longer vector.
+    ///
+    /// # Returns
+    /// A newly allocated [`DotScratch`] workspace ready for repeated calls to
+    /// [`dot_into_with_scratch`].
     pub fn new(client: &ComputeClient<R>, n: usize) -> Self {
         let blocks = reduce_blocks_scalar(n).max(1) as usize;
         let second = reduce_blocks_scalar(blocks).max(1) as usize;
@@ -1194,7 +1231,25 @@ pub(crate) fn finish_reduce_sum_dual<R: Runtime, F: Float + CubeElement>(
 // Public BLAS-1 API
 // ============================================================================
 
-/// Scale a device vector in place using a host scalar: `x <- alpha * x`.
+/// Scale a device vector in place by a host scalar: `x ← α x` (BLAS `SCAL`).
+///
+/// Launches a 128-bit vectorized grid-stride kernel (`4 × f32` or `2 × f64` per thread when
+/// `x.len()` is aligned) with zero host synchronization. An empty vector is a no-op.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the kernel is enqueued.
+/// - `alpha`: Host scalar multiplier `α`.
+/// - `x`: Device vector overwritten in place with `α x`.
+///
+/// # Returns
+/// `Ok(())` once the kernel is enqueued.
+///
+/// # Errors
+/// This function is currently infallible for valid inputs and always returns `Ok(())`.
+///
+/// # References
+/// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
+///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
 pub fn scal<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     alpha: F,
@@ -1220,7 +1275,25 @@ pub fn scal<R: Runtime, F: Float + CubeElement>(
     Ok(())
 }
 
-/// Scale a device vector in place using a device-resident scalar: `x <- alpha * x`.
+/// Scale a device vector in place by a device-resident scalar: `x ← α x`.
+///
+/// Equivalent to [`scal`], except `α` is read directly from GPU memory so callers in
+/// iterative solvers avoid a device-to-host synchronization stall.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the kernel is enqueued.
+/// - `alpha`: Device-resident scalar `α` (length-1 GPU buffer).
+/// - `x`: Device vector overwritten in place with `α x`.
+///
+/// # Returns
+/// `Ok(())` once the kernel is enqueued.
+///
+/// # Errors
+/// This function is currently infallible for valid inputs and always returns `Ok(())`.
+///
+/// # References
+/// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
+///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
 pub fn scal_device<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     alpha: &DeviceScalar<R, F>,
@@ -1246,7 +1319,26 @@ pub fn scal_device<R: Runtime, F: Float + CubeElement>(
     Ok(())
 }
 
-/// Scaled vector addition using a host scalar: `y <- alpha * x + y`.
+/// Scaled vector addition with a host scalar: `y ← α x + y` (BLAS `AXPY`).
+///
+/// Uses a 4x contiguous-chunk unrolled, 128-bit vectorized streaming kernel to saturate GPU
+/// memory bandwidth with zero host synchronization. Empty vectors are a no-op.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the kernel is enqueued.
+/// - `alpha`: Host scalar multiplier `α`.
+/// - `x`: Read-only input device vector of length `n`.
+/// - `y`: Input/output device vector of length `n`, updated in place to `α x + y`.
+///
+/// # Returns
+/// `Ok(())` once the kernel is enqueued.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `x.len() != y.len()`.
+///
+/// # References
+/// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
+///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
 pub fn axpy<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     alpha: F,
@@ -1281,7 +1373,26 @@ pub fn axpy<R: Runtime, F: Float + CubeElement>(
     Ok(())
 }
 
-/// Scaled vector addition using a device-resident scalar: `y <- alpha * x + y`.
+/// Scaled vector addition with a device-resident scalar: `y ← α x + y`.
+///
+/// Equivalent to [`axpy`], reading `α` directly from a GPU-resident [`DeviceScalar`] to avoid
+/// host synchronization inside Krylov and optimization loops.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the kernel is enqueued.
+/// - `alpha`: Device-resident scalar multiplier `α`.
+/// - `x`: Read-only input device vector of length `n`.
+/// - `y`: Input/output device vector of length `n`, updated in place to `α x + y`.
+///
+/// # Returns
+/// `Ok(())` once the kernel is enqueued.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `x.len() != y.len()`.
+///
+/// # References
+/// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
+///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
 pub fn axpy_device<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     alpha: &DeviceScalar<R, F>,
@@ -1316,7 +1427,26 @@ pub fn axpy_device<R: Runtime, F: Float + CubeElement>(
     Ok(())
 }
 
-/// Elementwise product: `out[i] <- a[i] * b[i]`.
+/// Elementwise (Hadamard) vector product: `out[i] ← a[i] · b[i]`.
+///
+/// Commonly used for applying diagonal (Jacobi) preconditioners and column/row scalings.
+/// Uses a 4x unrolled 128-bit vectorized streaming kernel. Empty vectors are a no-op.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the kernel is enqueued.
+/// - `a`: First input device vector of length `n`.
+/// - `b`: Second input device vector of length `n`.
+/// - `out`: Output device vector of length `n` overwritten with `a ⊙ b`.
+///
+/// # Returns
+/// `Ok(())` once the kernel is enqueued.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a.len() != b.len()` or `a.len() != out.len()`.
+///
+/// # References
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.). Johns Hopkins
+///   University Press.
 pub fn hadamard_mul<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     a: &DeviceVec<R, F>,
@@ -1358,8 +1488,31 @@ pub fn hadamard_mul<R: Runtime, F: Float + CubeElement>(
     Ok(())
 }
 
-/// Compute the inner product `x^T y` into a pre-allocated [`DeviceScalar`] using pre-allocated
-/// [`DotScratch`] workspace (zero allocations and zero host synchronization).
+/// Compute the inner product `out ← xᵀ y` into a pre-allocated [`DeviceScalar`] using
+/// reusable [`DotScratch`] buffers (BLAS `DOT`, zero allocations and zero host sync).
+///
+/// Executes a 4x unrolled 128-bit vectorized stage-1 reduction (using hardware warp/plane
+/// `plane_sum` where available or a shared-memory binary tree fallback), followed by a single
+/// stage-2 workgroup reduction when `x` spans multiple workgroups. For empty vectors, writes `0`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the reduction kernels are enqueued.
+/// - `x`: First input device vector of length `n`.
+/// - `y`: Second input device vector of length `n`.
+/// - `out`: Pre-allocated [`DeviceScalar`] overwritten with `xᵀ y`.
+/// - `scratch`: Reusable [`DotScratch`] workspace holding intermediate partial sums.
+///
+/// # Returns
+/// `Ok(())` once the reduction kernels are enqueued.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `x.len() != y.len()`.
+///
+/// # References
+/// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
+///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.). Johns Hopkins
+///   University Press.
 pub fn dot_into_with_scratch<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     x: &DeviceVec<R, F>,
@@ -1427,7 +1580,27 @@ pub fn dot_into_with_scratch<R: Runtime, F: Float + CubeElement>(
     Ok(())
 }
 
-/// Compute the inner product `x^T y` into an existing [`DeviceScalar`].
+/// Compute the inner product `out ← xᵀ y` into an existing [`DeviceScalar`] (BLAS `DOT`).
+///
+/// Allocates a temporary [`DotScratch`] workspace and delegates to [`dot_into_with_scratch`].
+/// For repeated calls inside iterative solver loops, prefer [`dot_into_with_scratch`] with a
+/// persistent [`DotScratch`].
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the reduction kernels are enqueued.
+/// - `x`: First input device vector of length `n`.
+/// - `y`: Second input device vector of length `n`.
+/// - `out`: Pre-allocated [`DeviceScalar`] overwritten with `xᵀ y`.
+///
+/// # Returns
+/// `Ok(())` once the reduction kernels are enqueued.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `x.len() != y.len()`.
+///
+/// # References
+/// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
+///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
 pub fn dot_into<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     x: &DeviceVec<R, F>,
@@ -1438,7 +1611,26 @@ pub fn dot_into<R: Runtime, F: Float + CubeElement>(
     dot_into_with_scratch(client, x, y, out, &mut scratch)
 }
 
-/// Compute the inner product `x^T y`, returning a GPU-resident [`DeviceScalar`].
+/// Compute the inner product `xᵀ y`, returning a newly allocated GPU-resident [`DeviceScalar`]
+/// (BLAS `DOT`).
+///
+/// Runs entirely on the device with zero host synchronization; call `DeviceScalar::to_host`
+/// on the returned handle if a host-side value is required.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the reduction kernels are enqueued.
+/// - `x`: First input device vector of length `n`.
+/// - `y`: Second input device vector of length `n`.
+///
+/// # Returns
+/// A GPU-resident [`DeviceScalar`] containing `xᵀ y` (`0` when `x` and `y` are empty).
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `x.len() != y.len()`.
+///
+/// # References
+/// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
+///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
 pub fn dot<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     x: &DeviceVec<R, F>,
@@ -1593,7 +1785,27 @@ fn iamax_reduce_device<R: Runtime, F: Float + CubeElement>(
     }
 }
 
-/// Compute `||x||_inf = max_i |x_i|` into an existing [`DeviceScalar`] without host sync.
+/// Compute the infinity norm `out ← ‖x‖∞ = max_i |x_i|` into an existing [`DeviceScalar`]
+/// without host synchronization.
+///
+/// Uses a 4x unrolled 128-bit vectorized stage-1 max-abs reduction followed by a multi-stage
+/// tree reduction (plane-accelerated on CUDA/Vulkan or shared-memory tree fallback on WGSL).
+/// Writes `0` when `x` is empty.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the reduction kernels are enqueued.
+/// - `x`: Input device vector of length `n`.
+/// - `out`: Pre-allocated [`DeviceScalar`] overwritten with `max_i |x_i|`.
+///
+/// # Returns
+/// `Ok(())` once the reduction kernels are enqueued.
+///
+/// # Errors
+/// This function is currently infallible for valid inputs and always returns `Ok(())`.
+///
+/// # References
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.). Johns Hopkins
+///   University Press.
 pub fn inf_norm_into<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     x: &DeviceVec<R, F>,
@@ -1714,7 +1926,24 @@ pub fn inf_norm_into<R: Runtime, F: Float + CubeElement>(
     Ok(())
 }
 
-/// Compute `||x||_inf = max_i |x_i|`, returning a GPU-resident [`DeviceScalar`].
+/// Compute the infinity norm `‖x‖∞ = max_i |x_i|`, returning a newly allocated GPU-resident
+/// [`DeviceScalar`].
+///
+/// Delegates to [`inf_norm_into`] with zero host synchronization. Returns `0` for empty vectors.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the reduction kernels are enqueued.
+/// - `x`: Input device vector of length `n`.
+///
+/// # Returns
+/// A GPU-resident [`DeviceScalar`] holding `max_i |x_i|`.
+///
+/// # Errors
+/// This function is currently infallible for valid inputs and always returns `Ok(_)`.
+///
+/// # References
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.). Johns Hopkins
+///   University Press.
 pub fn inf_norm<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     x: &DeviceVec<R, F>,
@@ -1724,9 +1953,28 @@ pub fn inf_norm<R: Runtime, F: Float + CubeElement>(
     Ok(out)
 }
 
-/// Find the 0-based index and magnitude `(argmax_i |x_i|, max_i |x_i|)` via multi-stage GPU reduction.
+/// Find the 0-based index and magnitude `(argmax_i |x_i|, max_i |x_i|)` via multi-stage GPU
+/// reduction (BLAS `IAMAX`).
 ///
-/// Ties are broken deterministically in favor of the smallest index (matching standard BLAS `iamax`).
+/// Ties are broken deterministically in favor of the smallest index, matching standard BLAS
+/// `IAMAX` semantics. Synchronizes with the GPU to return the winning index and value on the
+/// host.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used to launch the reduction and read back the result.
+/// - `x`: Non-empty input device vector of length `n`.
+///
+/// # Returns
+/// A tuple `(index, max_abs)` where `index` is the 0-based smallest index attaining
+/// `max_abs = |x[index]|`.
+///
+/// # Errors
+/// - [`LibreSparseError::EmptyInput`] if `x` is empty.
+/// - [`LibreSparseError::DeviceError`] if reading the winning index or value from the device fails.
+///
+/// # References
+/// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
+///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
 pub fn iamax<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     x: &DeviceVec<R, F>,
@@ -1753,9 +2001,21 @@ pub fn iamax<R: Runtime, F: Float + CubeElement>(
 // Public & internal fused PCG kernels
 // ============================================================================
 
-/// Compute `alpha <- rho / pap` on device (zero host sync).
+/// Compute the PCG step length `α ← ρ / (pᵀ A p)` on the device without host synchronization.
 ///
-/// If `pap == 0`, sets `alpha = 0` so already-converged iterates are preserved cleanly.
+/// Runs a single-thread device kernel so iterative Conjugate Gradient loops can keep scalar
+/// ratios entirely on GPU. If `pap == 0`, writes `α = 0` so already-converged iterates are
+/// preserved without producing `NaN`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the kernel is enqueued.
+/// - `rho`: Device-resident numerator `ρ = rᵀ z`.
+/// - `pap`: Device-resident denominator `pᵀ A p`.
+/// - `alpha`: Output [`DeviceScalar`] overwritten with `ρ / pap` (or `0` if `pap == 0`).
+///
+/// # References
+/// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.). SIAM.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §11.5.
 pub fn compute_alpha<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     rho: &DeviceScalar<R, F>,
@@ -1774,9 +2034,20 @@ pub fn compute_alpha<R: Runtime, F: Float + CubeElement>(
     }
 }
 
-/// Compute `beta <- rho_new / rho_old` on device (zero host sync).
+/// Compute the PCG direction momentum `β ← ρ_new / ρ_old` on the device without host
+/// synchronization.
 ///
-/// If `rho_old == 0`, sets `beta = 0`.
+/// If `rho_old == 0`, writes `β = 0` to avoid division by zero on exact convergence.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the kernel is enqueued.
+/// - `rho_new`: Device-resident new preconditioned residual inner product `r_{k+1}ᵀ z_{k+1}`.
+/// - `rho_old`: Device-resident previous inner product `r_kᵀ z_k`.
+/// - `beta`: Output [`DeviceScalar`] overwritten with `ρ_new / ρ_old` (or `0` if `ρ_old == 0`).
+///
+/// # References
+/// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.). SIAM.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §11.5.
 pub fn compute_beta<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     rho_new: &DeviceScalar<R, F>,
@@ -1795,8 +2066,29 @@ pub fn compute_beta<R: Runtime, F: Float + CubeElement>(
     }
 }
 
-/// Fused PCG iterate and residual update using a device-resident `alpha`:
-/// `x <- x + alpha * p` and `r <- r - alpha * ap`.
+/// Fused PCG iterate and residual update using a device-resident step length `α`:
+/// `x ← x + α p` and `r ← r - α A p`.
+///
+/// Combines both vector updates into a single 128-bit vectorized kernel launch, halving
+/// launch overhead and sharing the load of `α` across both streams. Empty vectors are a no-op.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the kernel is enqueued.
+/// - `alpha`: Device-resident step length `α`.
+/// - `p`: Search-direction vector of length `n`.
+/// - `ap`: Matrix-vector product `A p` of length `n`.
+/// - `x`: Solution iterate vector of length `n`, updated in place to `x + α p`.
+/// - `r`: Residual vector of length `n`, updated in place to `r - α (A p)`.
+///
+/// # Returns
+/// `Ok(())` once the fused kernel is enqueued.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `p`, `ap`, `x`, and `r` do not all have the
+///   same length.
+///
+/// # References
+/// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.). SIAM.
 pub fn pcg_update_x_r<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     alpha: &DeviceScalar<R, F>,
@@ -1880,8 +2172,25 @@ pub(crate) fn pcg_update_x_r_from_scalars<R: Runtime, F: Float + CubeElement>(
     Ok(())
 }
 
-/// Fused PCG search-direction update using a device-resident `beta`:
-/// `p <- z + beta * p`.
+/// Fused PCG search-direction update using a device-resident momentum `β`: `p ← z + β p`.
+///
+/// Executes in a single 128-bit vectorized pass without host synchronization. Empty vectors
+/// are a no-op.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the kernel is enqueued.
+/// - `beta`: Device-resident scalar momentum `β`.
+/// - `z`: Preconditioned residual vector of length `n`.
+/// - `p`: Search-direction vector of length `n`, overwritten in place with `z + β p`.
+///
+/// # Returns
+/// `Ok(())` once the kernel is enqueued.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `z.len() != p.len()`.
+///
+/// # References
+/// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.). SIAM.
 pub fn pcg_update_p<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     beta: &DeviceScalar<R, F>,
@@ -2188,7 +2497,29 @@ fn add_diag_sq_mul_kernel<F: Float, N: Size>(
     }
 }
 
-/// General linear combination: `y <- alpha * x + beta * y` with BLAS `beta == 0` overwrite semantics.
+/// General scaled vector combination: `y ← α x + β y` (BLAS-like `AXPBY`).
+///
+/// Follows BLAS `β == 0` overwrite semantics: when `beta == 0`, `y` is overwritten with `α x`
+/// without reading the existing contents of `y` (so uninitialized or `NaN` entries in `y` are
+/// safely discarded). Launches a 128-bit vectorized grid-stride kernel. Empty vectors are a
+/// no-op.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the kernel is enqueued.
+/// - `alpha`: Scalar multiplier `α` applied to `x`.
+/// - `x`: Read-only input device vector of length `n`.
+/// - `beta`: Scalar multiplier `β` applied to `y`. When `0`, `y` is not read.
+/// - `y`: Input/output device vector of length `n`, updated in place to `α x + β y`.
+///
+/// # Returns
+/// `Ok(())` once the kernel is enqueued.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `x.len() != y.len()`.
+///
+/// # References
+/// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
+///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
 pub fn axpby<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     alpha: F,
@@ -2227,7 +2558,26 @@ pub fn axpby<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// Euclidean 2-norm written into a device scalar: `out <- ||x||_2`.
+/// Compute the Euclidean 2-norm `out ← ‖x‖₂ = √(xᵀ x)` into a device-resident [`DeviceScalar`]
+/// (BLAS `NRM2`, zero host synchronization).
+///
+/// Computes `xᵀ x` via [`dot_into`] and applies an in-place single-thread device square root.
+/// Writes `0` when `x` is empty.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the reduction and square-root kernels are enqueued.
+/// - `x`: Input device vector of length `n`.
+/// - `out`: Pre-allocated [`DeviceScalar`] overwritten with `‖x‖₂`.
+///
+/// # Returns
+/// `Ok(())` once the kernels are enqueued.
+///
+/// # Errors
+/// This function is currently infallible for valid inputs and always returns `Ok(())`.
+///
+/// # References
+/// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
+///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
 pub fn nrm2_into<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     x: &DeviceVec<R, F>,
@@ -2245,7 +2595,24 @@ pub fn nrm2_into<R: Runtime, F: Float + CubeElement>(
     Ok(())
 }
 
-/// Euclidean 2-norm returned on host: `||x||_2`.
+/// Compute the Euclidean 2-norm `‖x‖₂ = √(xᵀ x)` and return it on the host (BLAS `NRM2`).
+///
+/// Evaluates `xᵀ x` on the GPU via [`dot`], reads the resulting scalar back to the host, and
+/// takes its square root. Returns `0` for an empty vector without launching a kernel.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used to run the reduction and read back the scalar.
+/// - `x`: Input device vector of length `n`.
+///
+/// # Returns
+/// The host scalar `‖x‖₂`.
+///
+/// # Errors
+/// - [`LibreSparseError::DeviceError`] if reading the reduced dot product from the device fails.
+///
+/// # References
+/// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
+///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
 pub fn nrm2<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     x: &DeviceVec<R, F>,
@@ -2257,7 +2624,26 @@ pub fn nrm2<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(<F as num_traits::Float>::sqrt(d))
 }
 
-/// Cast a device vector elementwise from `Src` to `Dst` (e.g., `f64 <-> f32`) into `dst`.
+/// Cast a device vector elementwise from precision `Src` to `Dst` (e.g., `f64 → f32` or
+/// `f32 → f64`) into a pre-allocated destination buffer `dst`.
+///
+/// Used extensively by mixed-precision iterative refinement (`crate::refinement`) to convert
+/// residuals and correction vectors on GPU without host round-trips. Empty vectors are a no-op.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the cast kernel is enqueued.
+/// - `src`: Source device vector of element type `Src` and length `n`.
+/// - `dst`: Destination device vector of element type `Dst` and length `n`, overwritten with
+///   cast elements of `src`.
+///
+/// # Returns
+/// `Ok(())` once the kernel is enqueued.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `src.len() != dst.len()`.
+///
+/// # References
+/// - Higham, N. J. (2002). *Accuracy and Stability of Numerical Algorithms* (2nd ed.). SIAM.
 pub fn cast_vec_into<R: Runtime, Src: Float + CubeElement, Dst: Float + CubeElement>(
     client: &ComputeClient<R>,
     src: &DeviceVec<R, Src>,
@@ -2287,7 +2673,21 @@ pub fn cast_vec_into<R: Runtime, Src: Float + CubeElement, Dst: Float + CubeElem
     Ok(())
 }
 
-/// Allocate and return a device vector cast elementwise from `Src` to `Dst` (e.g., `f64 <-> f32`).
+/// Allocate and return a device vector cast elementwise from precision `Src` to `Dst`
+/// (e.g., `f64 ↔ f32`).
+///
+/// Convenience wrapper around [`cast_vec_into`] that allocates a fresh `DeviceVec<R, Dst>` of
+/// length `src.len()`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used to allocate the output buffer and run the cast kernel.
+/// - `src`: Source device vector of element type `Src`.
+///
+/// # Returns
+/// A newly allocated `DeviceVec<R, Dst>` containing the elementwise-cast entries of `src`.
+///
+/// # References
+/// - Higham, N. J. (2002). *Accuracy and Stability of Numerical Algorithms* (2nd ed.). SIAM.
 pub fn cast_vec<R: Runtime, Src: Float + CubeElement, Dst: Float + CubeElement>(
     client: &ComputeClient<R>,
     src: &DeviceVec<R, Src>,
@@ -2297,7 +2697,28 @@ pub fn cast_vec<R: Runtime, Src: Float + CubeElement, Dst: Float + CubeElement>(
     dst
 }
 
-/// Add diagonal squared damping term: `y[i] <- y[i] + d[i]^2 * x[i]`.
+/// Add a squared diagonal damping contribution in place: `y[i] ← y[i] + d[i]² · x[i]`.
+///
+/// Computes `y ← y + diag(d)² x` in a single 128-bit vectorized pass without materializing a
+/// temporary squared vector. Commonly used in Levenberg-Marquardt and Tikhonov-damped normal
+/// equation operators `(Jᵀ J + Dᵀ D) x`. Empty vectors are a no-op.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the kernel is enqueued.
+/// - `d`: Diagonal damping vector of length `n` (whose entries are squared elementwise).
+/// - `x`: Input vector of length `n`.
+/// - `y`: Accumulator vector of length `n`, updated in place to `y + (d ⊙ d) ⊙ x`.
+///
+/// # Returns
+/// `Ok(())` once the kernel is enqueued.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `d`, `x`, and `y` do not all have the same
+///   length.
+///
+/// # References
+/// - Nocedal, J., & Wright, S. J. (2006). *Numerical Optimization* (2nd ed.), §10.3
+///   (Levenberg-Marquardt method). Springer.
 pub fn add_diag_sq_mul<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     d: &DeviceVec<R, F>,

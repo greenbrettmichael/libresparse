@@ -1,10 +1,17 @@
-//! Deterministic GPU sparse matrix-matrix addition (`csr_geam`, [`CsrGeamPlan`]), sparse
-//! matrix-matrix multiplication (`csr_spgemm`, [`CsrSpgemmPlan`]), and sparse Gram product
-//! (`csr_gram` for $A^T A$ / $J^T J$).
+//! Deterministic GPU sparse matrix-matrix addition ([`csr_geam`], [`CsrGeamPlan`]), sparse
+//! matrix-matrix multiplication ([`csr_spgemm`], [`CsrSpgemmPlan`]), and sparse Gram product
+//! ([`csr_gram`] for `Aᵀ A` / `Jᵀ J`).
 //!
-//! All kernels are strictly bit-for-bit deterministic, use **zero float atomics**, stay within
-//! WebGPU's `<= 8` storage-buffer and `<= 16 KB` shared-memory limits, and run portably across
-//! CUDA, Vulkan SPIR-V, and WebGPU/WGSL.
+//! All kernels are strictly bit-for-bit deterministic, use **zero floating-point atomics**, stay
+//! within WebGPU's `≤ 8` storage-buffer and `≤ 16 KB` shared-memory limits, and run portably
+//! across CUDA, Vulkan SPIR-V, and WebGPU/WGSL.
+//!
+//! # References
+//! - Gustavson (1978), *Two Fast Algorithms for Sparse Matrices: Multiplication and Permuted
+//!   Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
+//! - Dalton, Olson & Bell (2015), *Optimizing Sparse Matrix–Matrix Multiplication for the GPU*,
+//!   ACM Trans. Math. Softw. 41(4), Article 25.
+//! - Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
 
 use core::marker::PhantomData;
 use core::mem::size_of;
@@ -287,8 +294,27 @@ fn geam_direct_cols_kernel(
     }
 }
 
-/// Reusable symbolic plan for repeated sparse matrix additions $C = \alpha A + \beta B$ with fixed
+/// Reusable symbolic GPU plan for repeated sparse matrix additions `C = α A + β B` with fixed
 /// sparsity patterns.
+///
+/// Precomputes the sorted CSR union pattern (`c_row_ptr`, `c_col_ind`) together with an
+/// interleaved index map `ab_map` linking every output nonzero directly to its source indices in
+/// `A` and `B` (or `-1` if absent). Subsequent numeric updates via [`CsrGeamPlan::update_values`]
+/// execute as a single coalesced 4-buffer gather kernel with zero allocations and zero host
+/// synchronization.
+///
+/// # Common Use Cases
+/// - **Implicit time integration / BDF / Newton-Raphson**: repeatedly assembling `M + Δt J` or
+///   `α K + β M` on a fixed mesh.
+/// - **Shift-and-invert eigensolvers**: evaluating shifted pencils `A - σ M` across multiple
+///   shifts `σ` without rebuilding sparsity structures.
+/// - **Regularized normal equations**: forming `H + λ D` across Levenberg-Marquardt damping
+///   trials.
+///
+/// # References
+/// - Gustavson (1978), *Two Fast Algorithms for Sparse Matrices: Multiplication and Permuted
+///   Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
+/// - Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
 pub struct CsrGeamPlan<R: Runtime> {
     nrows: usize,
     ncols: usize,
@@ -317,7 +343,34 @@ fn read_u32_at<R: Runtime>(
 }
 
 impl<R: Runtime> CsrGeamPlan<R> {
-    /// Analyze the union sparsity pattern of `a` and `b` on GPU (requires sorted CSR columns).
+    /// Analyze the sorted union sparsity pattern of `a` and `b` on the GPU and build a reusable
+    /// GEAM plan.
+    ///
+    /// # Algorithm
+    /// 1. **Row union count**: runs a parallel 2-pointer sorted merge per row over `a` and `b` to
+    ///    count the exact union nonzero count per row.
+    /// 2. **Prefix scan**: computes `c_row_ptr` via an exclusive `u32` scan and reads back the
+    ///    total `nnz_c`.
+    /// 3. **Symbolic merge & gather map**: emits strictly ascending `c_col_ind` together with an
+    ///    interleaved `[a_idx, b_idx]` gather map (using `-1` when an operand lacks that entry).
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `a`: First 0-based `m × n` [`CsrMatrix`] with strictly sorted column indices per row.
+    /// - `b`: Second 0-based `m × n` [`CsrMatrix`] with strictly sorted column indices per row.
+    ///
+    /// # Returns
+    /// A [`CsrGeamPlan`] ready for [`Self::compute`] and [`Self::update_values`].
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` and `b` do not have identical `(nrows, ncols)`.
+    /// - [`LibreSparseError::InvalidCsr`] if either `a` or `b` does not have strictly sorted
+    ///   column indices within every row.
+    /// - [`LibreSparseError::DeviceError`] if device readback of the scanned output nonzero count
+    ///   fails.
+    ///
+    /// # References
+    /// - Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
     pub fn analyze<F: Float + CubeElement>(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
@@ -419,12 +472,36 @@ impl<R: Runtime> CsrGeamPlan<R> {
         })
     }
 
+    /// Number of stored nonzeros in the union output matrix `C`.
     #[inline]
     pub fn nnz(&self) -> usize {
         self.nnz_c
     }
 
-    /// Compute $C = \alpha A + \beta B$ using the precomputed plan (single coalesced gather kernel).
+    /// Compute `C = α A + β B` using this precomputed symbolic plan, allocating a new output
+    /// values buffer while sharing `c_row_ptr` and `c_col_ind`.
+    ///
+    /// # Algorithm
+    /// Launches a single coalesced 4-buffer gather kernel (`c_values[k] = α A[ia] + β B[ib]`)
+    /// using the precomputed `ab_map`, requiring zero sorting, zero atomics, and zero host
+    /// synchronization.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `alpha`: Scalar multiplier `α` applied to `A`.
+    /// - `a`: First [`CsrMatrix`] matching the sparsity pattern analyzed by [`Self::analyze`].
+    /// - `beta`: Scalar multiplier `β` applied to `B`.
+    /// - `b`: Second [`CsrMatrix`] matching the sparsity pattern analyzed by [`Self::analyze`].
+    ///
+    /// # Returns
+    /// A newly allocated sorted [`CsrMatrix`] representing `C = α A + β B`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` or `b` does not match this plan's
+    ///   dimensions or nonzero counts.
+    ///
+    /// # References
+    /// - Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
     pub fn compute<F: Float + CubeElement>(
         &self,
         client: &ComputeClient<R>,
@@ -474,8 +551,30 @@ impl<R: Runtime> CsrGeamPlan<R> {
         ))
     }
 
-    /// Update the values of an existing output matrix `c` created by [`Self::compute`] with zero
-    /// allocations and zero host synchronization.
+    /// Recompute `C = α A + β B` in place into an existing matrix `c` created by
+    /// [`Self::compute`], with zero GPU allocations and zero host synchronization.
+    ///
+    /// # Algorithm
+    /// Runs the single coalesced 4-buffer gather kernel directly into `c`'s device values buffer
+    /// using the precomputed `ab_map`.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `alpha`: Scalar multiplier `α` applied to `A`.
+    /// - `a`: First [`CsrMatrix`] with updated values and matching sparsity pattern.
+    /// - `beta`: Scalar multiplier `β` applied to `B`.
+    /// - `b`: Second [`CsrMatrix`] with updated values and matching sparsity pattern.
+    /// - `c`: Destination [`CsrMatrix`] created by [`Self::compute`], overwritten in place.
+    ///
+    /// # Returns
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a.nnz()`, `b.nnz()`, or `c.nnz()` does not
+    ///   match this plan.
+    ///
+    /// # References
+    /// - Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
     pub fn update_values<F: Float + CubeElement>(
         &self,
         client: &ComputeClient<R>,
@@ -513,7 +612,41 @@ impl<R: Runtime> CsrGeamPlan<R> {
     }
 }
 
-/// Deterministic GPU sparse matrix addition: $C = \alpha A + \beta B$ (sorted CSR output).
+/// Deterministic GPU sparse matrix-matrix addition: `C = α A + β B` (sorted CSR output).
+///
+/// Computes the linear combination of two conformable 0-based [`CsrMatrix`] operands directly on
+/// the GPU without allocating an intermediate `ab_map`. For repeated additions with fixed sparsity
+/// patterns, prefer [`CsrGeamPlan`].
+///
+/// # Algorithm
+/// Executes a 3-stage sorted 2-pointer row merge entirely on the GPU (staying within 8 storage
+/// buffers for WebGPU/WGSL compatibility):
+/// 1. Counts the exact union nonzero count per row.
+/// 2. Computes `c_row_ptr` via an exclusive `u32` prefix scan.
+/// 3. Emits sorted `c_col_ind` and directly merges `α A + β B` into `c_values` in parallel across
+///    rows with zero float atomics.
+///
+/// # Parameters
+/// - `client`: Active CubeCL GPU compute client.
+/// - `alpha`: Scalar multiplier `α` applied to `A`.
+/// - `a`: First 0-based `m × n` [`CsrMatrix`] with strictly sorted column indices per row.
+/// - `beta`: Scalar multiplier `β` applied to `B`.
+/// - `b`: Second 0-based `m × n` [`CsrMatrix`] with strictly sorted column indices per row.
+///
+/// # Returns
+/// A newly allocated `m × n` [`CsrMatrix`] containing `α A + β B` with strictly ascending column
+/// indices within every row.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a` and `b` have different `(nrows, ncols)`.
+/// - [`LibreSparseError::InvalidCsr`] if either `a` or `b` does not have strictly sorted column
+///   indices per row.
+/// - [`LibreSparseError::DeviceError`] if reading back the scanned output nonzero count fails.
+///
+/// # References
+/// - Gustavson (1978), *Two Fast Algorithms for Sparse Matrices: Multiplication and Permuted
+///   Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
+/// - Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
 pub fn csr_geam<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     alpha: F,
@@ -1358,11 +1491,26 @@ fn launch_numeric_values_smem<R: Runtime, F: Float>(
     }
 }
 
-/// Reusable symbolic GPU SpGEMM plan for $C = A B$ with fixed sparsity patterns.
+/// Reusable symbolic GPU SpGEMM plan for `C = A B` with fixed sparsity patterns.
 ///
-/// Precomputes `c_row_ptr`, `c_col_ind`, optimal SMEM hash-table tier, and any large-row fallback
-/// list so repeated numeric products (e.g., $J^T J$ normal equations across Levenberg-Marquardt
-/// iterations) execute only the numeric pass with zero host synchronization.
+/// Precomputes `c_row_ptr`, sorted `c_col_ind`, the minimal shared-memory hash-table capacity
+/// tier, and any large-row fallback schedule so repeated numeric products execute only the numeric
+/// hash-accumulation pass with zero host synchronization (and zero GPU allocations whenever no
+/// row overflows shared memory).
+///
+/// # Common Use Cases
+/// - **Algebraic multigrid (AMG)**: repeatedly updating Galerkin coarse-grid operators
+///   `A_c = Pᵀ A P` when fine-grid coefficients change on a fixed prolongation hierarchy.
+/// - **Nonlinear least squares & optimization** (Gauss-Newton / Levenberg-Marquardt): forming
+///   normal equations `Jᵀ J` across iterations with an invariant Jacobian sparsity pattern.
+/// - **Graph analytics & sparse GNNs**: evaluating sparse adjacency powers (`A²`) or
+///   two-hop neighborhood aggregations.
+///
+/// # References
+/// - Gustavson (1978), *Two Fast Algorithms for Sparse Matrices: Multiplication and Permuted
+///   Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
+/// - Dalton, Olson & Bell (2015), *Optimizing Sparse Matrix–Matrix Multiplication for the GPU*,
+///   ACM Trans. Math. Softw. 41(4), Article 25.
 pub struct CsrSpgemmPlan<R: Runtime> {
     nrows: usize,
     ncols: usize,
@@ -1377,7 +1525,43 @@ pub struct CsrSpgemmPlan<R: Runtime> {
 }
 
 impl<R: Runtime> CsrSpgemmPlan<R> {
-    /// Analyze the sparsity structure of $C = A B$ on GPU and build a reusable plan.
+    /// Analyze the symbolic sparsity structure of `C = A B` on the GPU and build a reusable
+    /// SpGEMM plan.
+    ///
+    /// # Algorithm
+    /// Implements a deterministic, zero-atomic row-wise Gustavson hash-table symbolic pipeline
+    /// designed to stay within `≤ 16 KB` workgroup shared memory and `≤ 8` storage buffers:
+    /// 1. **FLOP upper bound (Pass 0)**: computes `row_flops[i] = Σ_{k ∈ A[i,:]} nnz(B[k,:])` and
+    ///    selects the smallest power-of-two SMEM open-addressing hash-table capacity (`64..=512`
+    ///    for `f64`, `64..=1024` for `f32`).
+    /// 2. **Symbolic row count (Pass 1)**: each thread owns a private SMEM hash table using
+    ///    Knuth multiplicative hashing to count distinct output columns per row without shared
+    ///    atomics or barriers. Any row exceeding load factor `0.5` sets an overflow sentinel and
+    ///    is counted in a private global-memory hash table fallback.
+    /// 3. **Prefix scan**: exclusive `u32` scan over `row_nnz` produces `c_row_ptr` and exact
+    ///    `nnz_c`.
+    /// 4. **Sorted column emission (Pass 2)**: compacts occupied SMEM hash slots and sorts them
+    ///    in ascending order with in-place Shellsort to populate `c_col_ind` (large rows emit
+    ///    their sorted columns via in-place heapsort during numeric execution).
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `a`: Left 0-based `m × k` [`CsrMatrix`].
+    /// - `b`: Right 0-based `k × n` [`CsrMatrix`].
+    ///
+    /// # Returns
+    /// A [`CsrSpgemmPlan`] holding the output structure of `C = A B`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a.ncols() != b.nrows()`.
+    /// - [`LibreSparseError::DeviceError`] if reading back device metadata (max FLOPs, overflow
+    ///   flag, large-row counts, or total `nnz_c`) fails.
+    ///
+    /// # References
+    /// - Gustavson (1978), *Two Fast Algorithms for Sparse Matrices: Multiplication and Permuted
+    ///   Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
+    /// - Dalton, Olson & Bell (2015), *Optimizing Sparse Matrix–Matrix Multiplication for the GPU*,
+    ///   ACM Trans. Math. Softw. 41(4), Article 25.
     pub fn analyze<F: Float + CubeElement>(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
@@ -1540,22 +1724,50 @@ impl<R: Runtime> CsrSpgemmPlan<R> {
         })
     }
 
+    /// Number of rows `m` of the product matrix `C = A B`.
     #[inline]
     pub fn nrows(&self) -> usize {
         self.nrows
     }
 
+    /// Number of columns `n` of the product matrix `C = A B`.
     #[inline]
     pub fn ncols(&self) -> usize {
         self.ncols
     }
 
+    /// Number of stored structural nonzeros in the product matrix `C = A B`.
     #[inline]
     pub fn nnz(&self) -> usize {
         self.nnz_c
     }
 
-    /// Compute $C = A B$ using this symbolic plan, returning a newly allocated `CsrMatrix`.
+    /// Compute `C = A B` using this precomputed symbolic plan, allocating a new values buffer
+    /// while sharing `c_row_ptr` and `c_col_ind`.
+    ///
+    /// # Algorithm
+    /// Allocates `c_values` on the GPU and delegates numeric accumulation to
+    /// [`Self::update_values`], executing row-wise SMEM hash-table accumulation (plus global
+    /// hash-table heapsort fallback for any ultra-dense rows) with zero floating-point atomics.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `a`: Left `m × k` [`CsrMatrix`] matching the sparsity pattern analyzed by
+    ///   [`Self::analyze`].
+    /// - `b`: Right `k × n` [`CsrMatrix`] matching the sparsity pattern analyzed by
+    ///   [`Self::analyze`].
+    ///
+    /// # Returns
+    /// A newly allocated sorted `m × n` [`CsrMatrix`] equal to `C = A B`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` or `b` dimensions do not match this plan.
+    ///
+    /// # References
+    /// - Gustavson (1978), *Two Fast Algorithms for Sparse Matrices: Multiplication and Permuted
+    ///   Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
+    /// - Dalton, Olson & Bell (2015), *Optimizing Sparse Matrix–Matrix Multiplication for the GPU*,
+    ///   ACM Trans. Math. Softw. 41(4), Article 25.
     pub fn compute<F: Float + CubeElement>(
         &self,
         client: &ComputeClient<R>,
@@ -1582,8 +1794,40 @@ impl<R: Runtime> CsrSpgemmPlan<R> {
         Ok(c)
     }
 
-    /// Recompute numeric values of $C = A B$ in-place into an existing `c` created by
-    /// [`Self::compute`] (zero host synchronization; zero allocations when no large rows exist).
+    /// Recompute numeric values of `C = A B` in place into an existing `c` created by
+    /// [`Self::compute`].
+    ///
+    /// Executes with **zero host synchronization** and **zero GPU allocations** when all rows fit
+    /// in the SMEM hash-table tier (no overflow rows).
+    ///
+    /// # Algorithm
+    /// 1. For every SMEM-resident row (`row_nnz ≤ smem_table_cap / 2`), a single thread
+    ///    accumulates `Σ_{k ∈ A[i,:]} A[i, k] · B[k, :]` into its private shared-memory
+    ///    open-addressing hash table (`≤ 16 KB` SMEM, 8 storage buffers, zero atomics, zero
+    ///    barriers), compacts occupied slots, sorts `(col, val)` ascending via paired Shellsort,
+    ///    and writes `c_values`.
+    /// 2. For any large overflow rows recorded during [`Self::analyze`], runs a private
+    ///    global-memory hash accumulation kernel followed by an in-place paired heapsort compaction
+    ///    into `c_col_ind` and `c_values`.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `a`: Left `m × k` [`CsrMatrix`] with updated values and matching sparsity pattern.
+    /// - `b`: Right `k × n` [`CsrMatrix`] with updated values and matching sparsity pattern.
+    /// - `c`: Destination `m × n` [`CsrMatrix`] created by [`Self::compute`], updated in place.
+    ///
+    /// # Returns
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a`, `b`, or `c` dimensions or `c.nnz()` do
+    ///   not match this plan.
+    ///
+    /// # References
+    /// - Gustavson (1978), *Two Fast Algorithms for Sparse Matrices: Multiplication and Permuted
+    ///   Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
+    /// - Dalton, Olson & Bell (2015), *Optimizing Sparse Matrix–Matrix Multiplication for the GPU*,
+    ///   ACM Trans. Math. Softw. 41(4), Article 25.
     pub fn update_values<F: Float + CubeElement>(
         &self,
         client: &ComputeClient<R>,
@@ -1664,7 +1908,35 @@ impl<R: Runtime> CsrSpgemmPlan<R> {
     }
 }
 
-/// Deterministic GPU sparse matrix-matrix multiplication: $C = A B$ (sorted CSR output).
+/// Deterministic GPU sparse matrix-matrix multiplication: `C = A B` (sorted CSR output).
+///
+/// One-shot convenience wrapper that runs [`CsrSpgemmPlan::analyze`] followed by
+/// [`CsrSpgemmPlan::compute`]. When multiplying matrices with an invariant sparsity pattern
+/// repeatedly (e.g., AMG Galerkin coarsening or Levenberg-Marquardt normal equations), construct
+/// a [`CsrSpgemmPlan`] once and call [`CsrSpgemmPlan::update_values`].
+///
+/// # Algorithm
+/// Uses Gustavson's row-wise symbolic + numeric hash-table SpGEMM with private per-thread SMEM
+/// hash tables, Shellsort compaction, and global-memory heapsort fallback for wide rows,
+/// guaranteeing strictly sorted CSR columns and zero floating-point atomics.
+///
+/// # Parameters
+/// - `client`: Active CubeCL GPU compute client.
+/// - `a`: Left 0-based `m × k` [`CsrMatrix`].
+/// - `b`: Right 0-based `k × n` [`CsrMatrix`].
+///
+/// # Returns
+/// A newly allocated sorted `m × n` [`CsrMatrix`] equal to `C = A B`.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a.ncols() != b.nrows()`.
+/// - [`LibreSparseError::DeviceError`] if symbolic metadata readback fails during analysis.
+///
+/// # References
+/// - Gustavson (1978), *Two Fast Algorithms for Sparse Matrices: Multiplication and Permuted
+///   Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
+/// - Dalton, Olson & Bell (2015), *Optimizing Sparse Matrix–Matrix Multiplication for the GPU*,
+///   ACM Trans. Math. Softw. 41(4), Article 25.
 pub fn csr_spgemm<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, F>,
@@ -1674,8 +1946,30 @@ pub fn csr_spgemm<R: Runtime, F: Float + CubeElement>(
     plan.compute(client, a, b)
 }
 
-/// Deterministic GPU sparse Gram / normal-equations matrix: $G = A^T A$ (e.g., $J^T J$ for
+/// Deterministic GPU sparse Gram / normal-equations matrix: `G = Aᵀ A` (e.g., `Jᵀ J` for
 /// Gauss-Newton / Levenberg-Marquardt).
+///
+/// # Algorithm
+/// Computes the exact deterministic GPU transpose `Aᵀ` via [`CsrTransposePlan`] and multiplies
+/// `Aᵀ · A` via [`csr_spgemm`], producing a symmetric, strictly column-sorted `n × n`
+/// [`CsrMatrix`] with zero floating-point atomics.
+///
+/// # Parameters
+/// - `client`: Active CubeCL GPU compute client.
+/// - `a`: Input 0-based `m × n` [`CsrMatrix`] (such as a sparse Jacobian `J`).
+///
+/// # Returns
+/// A newly allocated sorted `n × n` [`CsrMatrix`] equal to `G = Aᵀ A`.
+///
+/// # Errors
+/// Propagates any [`LibreSparseError`] returned by [`CsrTransposePlan::analyze`],
+/// [`CsrTransposePlan::transpose`], or [`csr_spgemm`].
+///
+/// # References
+/// - Gustavson (1978), *Two Fast Algorithms for Sparse Matrices: Multiplication and Permuted
+///   Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
+/// - Dalton, Olson & Bell (2015), *Optimizing Sparse Matrix–Matrix Multiplication for the GPU*,
+///   ACM Trans. Math. Softw. 41(4), Article 25.
 pub fn csr_gram<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, F>,

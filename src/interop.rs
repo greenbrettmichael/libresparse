@@ -1,14 +1,22 @@
 //! Ecosystem interoperability: pure-Rust Matrix Market (`.mtx`) loader and optional
-//! feature-gated zero-friction adapters for `nalgebra`, `sprs`, and `faer`.
+//! feature-gated adapters for `nalgebra`, `sprs`, and `faer`.
 //!
 //! - **Matrix Market (`.mtx`)**: Always available with zero extra dependencies
 //!   ([`CsrMatrix::from_matrix_market_str`], [`CsrMatrix::from_matrix_market_reader`],
 //!   [`CsrMatrix::from_matrix_market_file`], and the matching [`DenseMatrix`] methods).
-//! - **`nalgebra-interop`**: `DenseMatrix::{from_nalgebra, to_nalgebra}`,
-//!   `DeviceVec::{from_nalgebra, to_nalgebra}`.
-//! - **`sprs-interop`**: `CsrMatrix::{from_sprs, to_sprs}`.
+//!   Supports both `coordinate` (sparse) and `array` (dense) formats, `real`, `integer`, and
+//!   `pattern` fields, and `general`, `symmetric`, and `skew-symmetric` symmetry qualifiers.
+//! - **`nalgebra-interop`**: `DenseMatrix::{from_nalgebra, to_nalgebra}` and
+//!   `DeviceVec::{from_nalgebra, to_nalgebra}` for host/GPU transfers with `nalgebra`.
+//! - **`sprs-interop`**: `CsrMatrix::{from_sprs, to_sprs}` for CSR/CSC host/GPU transfers
+//!   with `sprs`.
 //! - **`faer-interop`**: `DenseMatrix::{from_faer, to_faer}`, `DeviceVec::{from_faer, to_faer}`,
-//!   `CsrMatrix::{from_faer, to_faer}`.
+//!   and `CsrMatrix::{from_faer, to_faer}` for host/GPU transfers with `faer`.
+//!
+//! # References
+//! - Boisvert, R. F., Pozo, R., & Remington, K. A. (1997). *The Matrix Market Exchange Formats:
+//!   Initial Design*. NIST Internal Report NISTIR 5935, National Institute of Standards and
+//!   Technology.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Cursor};
@@ -27,15 +35,26 @@ use crate::types::DeviceVec;
 // Pure-Rust Matrix Market (.mtx) Loader (Always Available)
 // ============================================================================
 
-/// Symmetry class declared in a Matrix Market (`%%MatrixMarket`) header.
+/// Symmetry class declared in a Matrix Market (`%%MatrixMarket`) header banner.
+///
+/// Controls how stored triangular entries in a Matrix Market `.mtx` file are expanded when
+/// assembling a full [`CsrMatrix`] or [`DenseMatrix`].
+///
+/// # References
+/// - Boisvert, R. F., Pozo, R., & Remington, K. A. (1997). *The Matrix Market Exchange Formats:
+///   Initial Design*. NISTIR 5935.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatrixMarketSymmetry {
-    /// General (possibly non-symmetric or rectangular) matrix.
+    /// General (possibly non-symmetric or rectangular) matrix; all non-zero entries are stored
+    /// explicitly without mirroring.
     General,
-    /// Symmetric square matrix (`A[i, j] == A[j, i]`); file stores only the lower triangle.
+    /// Symmetric square matrix (`A[i, j] = A[j, i]`); the Matrix Market file stores only the
+    /// lower triangle (including the diagonal), and off-diagonal entries are mirrored across
+    /// the diagonal during loading.
     Symmetric,
-    /// Skew-symmetric square matrix (`A[i, j] == -A[j, i]`, zero diagonal); file stores strictly
-    /// lower triangle.
+    /// Skew-symmetric square matrix (`A[i, j] = −A[j, i]`, zero diagonal); the Matrix Market
+    /// file stores only the strictly lower triangle, and off-diagonal entries are mirrored with
+    /// negated sign during loading.
     SkewSymmetric,
 }
 
@@ -347,11 +366,36 @@ fn parse_mm_coordinate<Rd: BufRead, F: Float + num_traits::Float>(
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CsrMatrix<R, F> {
-    /// Load a sparse [`CsrMatrix`] from a Matrix Market (`.mtx`) buffered reader.
+    /// Loads a sparse [`CsrMatrix`] from a Matrix Market (`.mtx`) buffered reader.
     ///
-    /// Supports both `coordinate` and `array` formats, `real` / `integer` / `pattern` fields, and
-    /// `general` / `symmetric` / `skew-symmetric` symmetry (expanding stored triangles into full
-    /// symmetric/skew-symmetric CSR with sorted column indices and summed duplicate coordinates).
+    /// Parses the `%%MatrixMarket matrix <format> <field> <symmetry>` banner, skips blank and
+    /// `%`-comment lines, and handles both `coordinate` (1-based sparse triplets assembled on
+    /// GPU via [`coo_to_csr`]) and `array` (column-major dense entries filtered to explicit
+    /// non-zeros) formats. Supports `real`, `integer`, and `pattern` (implicit `1.0`) fields as
+    /// well as `general`, `symmetric`, and `skew-symmetric` symmetry declarations (expanding
+    /// stored triangles into full matrices with sorted column indices and summed duplicate
+    /// coordinates).
+    ///
+    /// # References
+    /// - Boisvert, R. F., Pozo, R., & Remington, K. A. (1997). *The Matrix Market Exchange
+    ///   Formats: Initial Design*. NISTIR 5935.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL [`ComputeClient`] used to upload and assemble the matrix on GPU.
+    /// - `reader`: Any [`BufRead`] source containing valid Matrix Market text.
+    ///
+    /// # Returns
+    /// A canonically sorted 0-based [`CsrMatrix`] residing in device memory.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::EmptyInput`] if `reader` contains zero bytes.
+    /// - [`LibreSparseError::InvalidConfig`] on I/O failure, malformed banner/dimensions,
+    ///   unsupported format/field/symmetry, truncated data, out-of-range 1-based coordinates,
+    ///   or dimension overflow.
+    /// - [`LibreSparseError::InvalidCsr`] if assembled indices exceed `i32::MAX` or fail CSR
+    ///   validation.
+    /// - [`LibreSparseError::DeviceError`] if GPU COO-to-CSR assembly fails to read back the
+    ///   unique entry count.
     pub fn from_matrix_market_reader<Rd: BufRead>(
         client: &ComputeClient<R>,
         mut reader: Rd,
@@ -431,12 +475,38 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CsrMatrix<R, F> {
         }
     }
 
-    /// Load a sparse [`CsrMatrix`] from an in-memory Matrix Market (`.mtx`) string.
+    /// Loads a sparse [`CsrMatrix`] from an in-memory Matrix Market (`.mtx`) string.
+    ///
+    /// Convenience wrapper around [`Self::from_matrix_market_reader`].
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL [`ComputeClient`] used to upload and assemble the matrix on GPU.
+    /// - `input`: UTF-8 string containing a complete Matrix Market document.
+    ///
+    /// # Returns
+    /// A canonically sorted 0-based [`CsrMatrix`] residing in device memory.
+    ///
+    /// # Errors
+    /// Same errors as [`Self::from_matrix_market_reader`].
     pub fn from_matrix_market_str(client: &ComputeClient<R>, input: &str) -> Result<Self> {
         Self::from_matrix_market_reader(client, Cursor::new(input.as_bytes()))
     }
 
-    /// Load a sparse [`CsrMatrix`] from a Matrix Market (`.mtx`) file on disk.
+    /// Loads a sparse [`CsrMatrix`] from a Matrix Market (`.mtx`) file on disk.
+    ///
+    /// Opens `path` with a [`BufReader`] and delegates parsing to
+    /// [`Self::from_matrix_market_reader`].
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL [`ComputeClient`] used to upload and assemble the matrix on GPU.
+    /// - `path`: Filesystem path to a Matrix Market `.mtx` file.
+    ///
+    /// # Returns
+    /// A canonically sorted 0-based [`CsrMatrix`] residing in device memory.
+    ///
+    /// # Errors
+    /// Returns [`LibreSparseError::InvalidConfig`] if `path` cannot be opened, or any error
+    /// returned by [`Self::from_matrix_market_reader`].
     pub fn from_matrix_market_file(
         client: &ComputeClient<R>,
         path: impl AsRef<Path>,
@@ -452,10 +522,31 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CsrMatrix<R, F> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseMatrix<R, F> {
-    /// Load a column-major [`DenseMatrix`] from a Matrix Market (`.mtx`) buffered reader.
+    /// Loads a tightly packed column-major [`DenseMatrix`] from a Matrix Market (`.mtx`)
+    /// buffered reader.
     ///
-    /// Supports both `array` and `coordinate` formats, `real` / `integer` / `pattern` fields, and
-    /// `general` / `symmetric` / `skew-symmetric` symmetry.
+    /// Supports both `array` (column-major dense) and `coordinate` (sparse triplets scattered
+    /// and summed into a dense column-major buffer) formats, `real` / `integer` / `pattern`
+    /// fields, and `general` / `symmetric` / `skew-symmetric` symmetry (expanding stored
+    /// lower triangles into full matrices).
+    ///
+    /// # References
+    /// - Boisvert, R. F., Pozo, R., & Remington, K. A. (1997). *The Matrix Market Exchange
+    ///   Formats: Initial Design*. NISTIR 5935.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL [`ComputeClient`] used to upload the dense matrix to GPU.
+    /// - `reader`: Any [`BufRead`] source containing valid Matrix Market text.
+    ///
+    /// # Returns
+    /// A tightly packed (`ld == nrows`) column-major [`DenseMatrix`] residing in device memory.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::EmptyInput`] if `reader` contains zero bytes.
+    /// - [`LibreSparseError::InvalidConfig`] on I/O failure, malformed banner/dimensions,
+    ///   unsupported format/field/symmetry, truncated data, out-of-range coordinates, or
+    ///   dimension overflow.
+    /// - [`LibreSparseError::InvalidMatrix`] if dense upload dimension multiplication overflows.
     pub fn from_matrix_market_reader<Rd: BufRead>(
         client: &ComputeClient<R>,
         mut reader: Rd,
@@ -527,12 +618,38 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseMatrix<R, F> {
         }
     }
 
-    /// Load a column-major [`DenseMatrix`] from an in-memory Matrix Market (`.mtx`) string.
+    /// Loads a column-major [`DenseMatrix`] from an in-memory Matrix Market (`.mtx`) string.
+    ///
+    /// Convenience wrapper around [`Self::from_matrix_market_reader`].
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL [`ComputeClient`] used to upload the dense matrix to GPU.
+    /// - `input`: UTF-8 string containing a complete Matrix Market document.
+    ///
+    /// # Returns
+    /// A tightly packed column-major [`DenseMatrix`] residing in device memory.
+    ///
+    /// # Errors
+    /// Same errors as [`Self::from_matrix_market_reader`].
     pub fn from_matrix_market_str(client: &ComputeClient<R>, input: &str) -> Result<Self> {
         Self::from_matrix_market_reader(client, Cursor::new(input.as_bytes()))
     }
 
-    /// Load a column-major [`DenseMatrix`] from a Matrix Market (`.mtx`) file on disk.
+    /// Loads a column-major [`DenseMatrix`] from a Matrix Market (`.mtx`) file on disk.
+    ///
+    /// Opens `path` with a [`BufReader`] and delegates parsing to
+    /// [`Self::from_matrix_market_reader`].
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL [`ComputeClient`] used to upload the dense matrix to GPU.
+    /// - `path`: Filesystem path to a Matrix Market `.mtx` file.
+    ///
+    /// # Returns
+    /// A tightly packed column-major [`DenseMatrix`] residing in device memory.
+    ///
+    /// # Errors
+    /// Returns [`LibreSparseError::InvalidConfig`] if `path` cannot be opened, or any error
+    /// returned by [`Self::from_matrix_market_reader`].
     pub fn from_matrix_market_file(
         client: &ComputeClient<R>,
         path: impl AsRef<Path>,
@@ -553,10 +670,19 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseMatrix<R, F> {
 
 #[cfg(feature = "nalgebra-interop")]
 impl<R: Runtime, F: Float + CubeElement + nalgebra::Scalar> DenseMatrix<R, F> {
-    /// Upload any column-major `nalgebra::Matrix` (`DMatrix`, `SMatrix`, `DMatrixView`, etc.)
-    /// to a GPU [`DenseMatrix`].
+    /// Uploads any `nalgebra::Matrix` (`DMatrix`, `SMatrix`, `DMatrixView`, etc.) into a
+    /// tightly packed column-major GPU [`DenseMatrix`].
     ///
-    /// Uses a direct slice upload when the `nalgebra` matrix has contiguous column-major strides.
+    /// When `mat` has contiguous column-major strides (`row_stride == 1` and
+    /// `col_stride == nrows`), uploads directly from the matrix's backing slice without an
+    /// intermediate host staging buffer; otherwise packs entries into column-major order first.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL [`ComputeClient`] used to upload data to the GPU.
+    /// - `mat`: Reference to any host `nalgebra::Matrix` of scalar type `F`.
+    ///
+    /// # Returns
+    /// A tightly packed (`ld == mat.nrows()`) column-major [`DenseMatrix`] on device.
     pub fn from_nalgebra<RDim, CDim, S>(
         client: &ComputeClient<R>,
         mat: &nalgebra::Matrix<F, RDim, CDim, S>,
@@ -586,7 +712,17 @@ impl<R: Runtime, F: Float + CubeElement + nalgebra::Scalar> DenseMatrix<R, F> {
         }
     }
 
-    /// Download this GPU [`DenseMatrix`] into a `nalgebra::DMatrix`.
+    /// Downloads this GPU [`DenseMatrix`] into a host `nalgebra::DMatrix<F>`.
+    ///
+    /// # Parameters
+    /// - `self`: Device-resident column-major [`DenseMatrix`] to download.
+    /// - `client`: CubeCL [`ComputeClient`] used to read device memory back to host.
+    ///
+    /// # Returns
+    /// A host `nalgebra::DMatrix<F>` with shape `(self.nrows(), self.ncols())`.
+    ///
+    /// # Errors
+    /// Returns [`LibreSparseError::DeviceError`] if reading back the GPU buffer fails.
     pub fn to_nalgebra(&self, client: &ComputeClient<R>) -> Result<nalgebra::DMatrix<F>> {
         let data = self.to_col_major_vec(client)?;
         Ok(nalgebra::DMatrix::from_vec(self.nrows(), self.ncols(), data))
@@ -595,8 +731,18 @@ impl<R: Runtime, F: Float + CubeElement + nalgebra::Scalar> DenseMatrix<R, F> {
 
 #[cfg(feature = "nalgebra-interop")]
 impl<R: Runtime, F: Float + CubeElement + nalgebra::Scalar> DeviceVec<R, F> {
-    /// Upload any `nalgebra::Vector` (`DVector`, `SVector`, `DVectorView`, etc.) to a GPU
+    /// Uploads any `nalgebra::Vector` (`DVector`, `SVector`, `DVectorView`, etc.) into a GPU
     /// [`DeviceVec`].
+    ///
+    /// Uploads directly from the backing slice when contiguous (`stride == 1`); otherwise packs
+    /// strided elements into a contiguous host buffer before uploading.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL [`ComputeClient`] used to upload data to the GPU.
+    /// - `vec`: Reference to any host `nalgebra::Vector` of scalar type `F`.
+    ///
+    /// # Returns
+    /// A [`DeviceVec`] of length `vec.len()` residing in device memory.
     pub fn from_nalgebra<D, S>(
         client: &ComputeClient<R>,
         vec: &nalgebra::Vector<F, D, S>,
@@ -615,7 +761,17 @@ impl<R: Runtime, F: Float + CubeElement + nalgebra::Scalar> DeviceVec<R, F> {
         }
     }
 
-    /// Download this GPU [`DeviceVec`] into a `nalgebra::DVector`.
+    /// Downloads this GPU [`DeviceVec`] into a host `nalgebra::DVector<F>`.
+    ///
+    /// # Parameters
+    /// - `self`: Device-resident [`DeviceVec`] to download.
+    /// - `client`: CubeCL [`ComputeClient`] used to read device memory back to host.
+    ///
+    /// # Returns
+    /// A host `nalgebra::DVector<F>` of length `self.len()`.
+    ///
+    /// # Errors
+    /// Returns [`LibreSparseError::DeviceError`] if reading back the GPU buffer fails.
     pub fn to_nalgebra(&self, client: &ComputeClient<R>) -> Result<nalgebra::DVector<F>> {
         Ok(nalgebra::DVector::from_vec(self.to_vec(client)?))
     }
@@ -627,10 +783,22 @@ impl<R: Runtime, F: Float + CubeElement + nalgebra::Scalar> DeviceVec<R, F> {
 
 #[cfg(feature = "sprs-interop")]
 impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
-    /// Upload a `sprs::CsMat` or `sprs::CsMatView` (CSR or CSC) to a GPU [`CsrMatrix`].
+    /// Uploads a host `sprs::CsMat` or `sprs::CsMatView` (stored in either CSR or CSC format)
+    /// into a GPU 0-based [`CsrMatrix`].
     ///
-    /// If the input `sprs` matrix is stored in CSC format, it is automatically converted to CSR
-    /// before upload.
+    /// If `mat` is stored in CSC format, it is automatically converted to CSR on the host
+    /// before validation and upload via [`CsrMatrix::from_host_usize`].
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL [`ComputeClient`] used to upload the sparse matrix to GPU.
+    /// - `mat`: Reference to any `sprs::CsMatBase` (owned `CsMat` or borrowed `CsMatView`).
+    ///
+    /// # Returns
+    /// A validated 0-based [`CsrMatrix`] residing in device memory.
+    ///
+    /// # Errors
+    /// Returns [`LibreSparseError::InvalidCsr`] if any row offset or column index exceeds
+    /// `i32::MAX` or fails CSR structural validation.
     pub fn from_sprs<I, Iptr, IptrS, IndS, DataS>(
         client: &ComputeClient<R>,
         mat: &sprs::CsMatBase<F, I, IptrS, IndS, DataS, Iptr>,
@@ -666,7 +834,19 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
         Self::from_host_usize(client, nrows, ncols, &row_ptr, &col_ind, &values)
     }
 
-    /// Download this GPU [`CsrMatrix`] into a host `sprs::CsMat`.
+    /// Downloads this GPU [`CsrMatrix`] into a host `sprs::CsMat<F>` in CSR storage order.
+    ///
+    /// # Parameters
+    /// - `self`: Device-resident [`CsrMatrix`] to download.
+    /// - `client`: CubeCL [`ComputeClient`] used to read device buffers back to host.
+    ///
+    /// # Returns
+    /// A host `sprs::CsMat<F>` with identical dimensions, sparsity pattern, and values.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`] if reading back the GPU buffers fails.
+    /// - [`LibreSparseError::InvalidConfig`] if `sprs::CsMat::try_new` rejects the downloaded
+    ///   arrays (for example, if `self` has unsorted rows not accepted by `sprs`).
     pub fn to_sprs(&self, client: &ComputeClient<R>) -> Result<sprs::CsMat<F>> {
         let (row_ptr, col_ind, values) = self.to_host(client)?;
         let indptr: Vec<usize> = row_ptr.into_iter().map(|v| v as usize).collect();
@@ -683,7 +863,15 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
 
 #[cfg(feature = "faer-interop")]
 impl<R: Runtime, F: Float + CubeElement> DenseMatrix<R, F> {
-    /// Upload a `faer::MatRef` (obtained via `mat.as_ref()`) to a GPU [`DenseMatrix`].
+    /// Uploads a host `faer::MatRef<'_, F>` (obtained via `mat.as_ref()`) into a tightly packed
+    /// column-major GPU [`DenseMatrix`].
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL [`ComputeClient`] used to upload the dense matrix to GPU.
+    /// - `mat`: Borrowed `faer::MatRef<'_, F>` view of a host matrix.
+    ///
+    /// # Returns
+    /// A tightly packed (`ld == mat.nrows()`) column-major [`DenseMatrix`] on device.
     pub fn from_faer(client: &ComputeClient<R>, mat: faer::MatRef<'_, F>) -> Self {
         let nrows = mat.nrows();
         let ncols = mat.ncols();
@@ -697,7 +885,17 @@ impl<R: Runtime, F: Float + CubeElement> DenseMatrix<R, F> {
             .expect("packed col_major buffer matches nrows * ncols")
     }
 
-    /// Download this GPU [`DenseMatrix`] into a `faer::Mat`.
+    /// Downloads this GPU [`DenseMatrix`] into a host `faer::Mat<F>`.
+    ///
+    /// # Parameters
+    /// - `self`: Device-resident column-major [`DenseMatrix`] to download.
+    /// - `client`: CubeCL [`ComputeClient`] used to read device memory back to host.
+    ///
+    /// # Returns
+    /// A host `faer::Mat<F>` of shape `(self.nrows(), self.ncols())`.
+    ///
+    /// # Errors
+    /// Returns [`LibreSparseError::DeviceError`] if reading back the GPU buffer fails.
     pub fn to_faer(&self, client: &ComputeClient<R>) -> Result<faer::Mat<F>> {
         let data = self.to_col_major_vec(client)?;
         let nrows = self.nrows();
@@ -708,7 +906,15 @@ impl<R: Runtime, F: Float + CubeElement> DenseMatrix<R, F> {
 
 #[cfg(feature = "faer-interop")]
 impl<R: Runtime, F: Float + CubeElement> DeviceVec<R, F> {
-    /// Upload a `faer::ColRef` (obtained via `col.as_ref()`) to a GPU [`DeviceVec`].
+    /// Uploads a host `faer::ColRef<'_, F>` (obtained via `col.as_ref()`) into a GPU
+    /// [`DeviceVec`].
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL [`ComputeClient`] used to upload the vector to GPU.
+    /// - `vec`: Borrowed `faer::ColRef<'_, F>` column-vector view.
+    ///
+    /// # Returns
+    /// A [`DeviceVec`] of length `vec.nrows()` residing in device memory.
     pub fn from_faer(client: &ComputeClient<R>, vec: faer::ColRef<'_, F>) -> Self {
         let n = vec.nrows();
         let mut data = Vec::with_capacity(n);
@@ -718,7 +924,17 @@ impl<R: Runtime, F: Float + CubeElement> DeviceVec<R, F> {
         Self::from_slice(client, &data)
     }
 
-    /// Download this GPU [`DeviceVec`] into a `faer::Col`.
+    /// Downloads this GPU [`DeviceVec`] into a host `faer::Col<F>`.
+    ///
+    /// # Parameters
+    /// - `self`: Device-resident [`DeviceVec`] to download.
+    /// - `client`: CubeCL [`ComputeClient`] used to read device memory back to host.
+    ///
+    /// # Returns
+    /// A host `faer::Col<F>` of length `self.len()`.
+    ///
+    /// # Errors
+    /// Returns [`LibreSparseError::DeviceError`] if reading back the GPU buffer fails.
     pub fn to_faer(&self, client: &ComputeClient<R>) -> Result<faer::Col<F>> {
         let data = self.to_vec(client)?;
         let n = data.len();
@@ -728,8 +944,19 @@ impl<R: Runtime, F: Float + CubeElement> DeviceVec<R, F> {
 
 #[cfg(feature = "faer-interop")]
 impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
-    /// Upload a `faer::sparse::SparseRowMatRef` (obtained via `mat.as_ref()`) to a GPU
-    /// [`CsrMatrix`].
+    /// Uploads a host `faer::sparse::SparseRowMatRef<'_, I, F>` (obtained via `mat.as_ref()`)
+    /// into a GPU 0-based [`CsrMatrix`].
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL [`ComputeClient`] used to upload the sparse matrix to GPU.
+    /// - `mat`: Borrowed `faer::sparse::SparseRowMatRef<'_, I, F>` CSR matrix view.
+    ///
+    /// # Returns
+    /// A validated 0-based [`CsrMatrix`] residing in device memory.
+    ///
+    /// # Errors
+    /// Returns [`LibreSparseError::InvalidCsr`] if any row offset or column index exceeds
+    /// `i32::MAX` or fails CSR structural validation.
     pub fn from_faer<I: faer::Index>(
         client: &ComputeClient<R>,
         mat: faer::sparse::SparseRowMatRef<'_, I, F>,
@@ -753,7 +980,17 @@ impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
         Self::from_host_usize(client, nrows, ncols, &row_ptr, &col_ind, &values)
     }
 
-    /// Download this GPU [`CsrMatrix`] into a `faer::sparse::SparseRowMat<usize, F>`.
+    /// Downloads this GPU [`CsrMatrix`] into a host `faer::sparse::SparseRowMat<usize, F>`.
+    ///
+    /// # Parameters
+    /// - `self`: Device-resident [`CsrMatrix`] to download.
+    /// - `client`: CubeCL [`ComputeClient`] used to read device buffers back to host.
+    ///
+    /// # Returns
+    /// A host `faer::sparse::SparseRowMat<usize, F>` with matching dimensions and entries.
+    ///
+    /// # Errors
+    /// Returns [`LibreSparseError::DeviceError`] if reading back the GPU buffers fails.
     pub fn to_faer(
         &self,
         client: &ComputeClient<R>,

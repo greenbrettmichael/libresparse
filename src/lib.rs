@@ -1,8 +1,12 @@
 //! `libresparse` — Portable GPU dense, sparse, spectral, complex, optimization, and distributed
 //! linear algebra library built on [CubeCL](https://github.com/tracel-ai/cubecl).
 //!
-//! Full user guide & interactive benchmark figures:
-//! <https://greenbrettmichael.github.io/libresparse/>
+//! Full user guide, interactive benchmark figures, and language-binding API references:
+//! - [Documentation Site & Benchmarks](../../)
+//! - [C / C++ ABI API Reference (`libresparse.h`)](../../api-c/)
+//! - [Python & Zero-Copy DLPack API Reference](../../api-python/)
+//!
+//! Hosted mirror: <https://greenbrettmichael.github.io/libresparse/>
 //!
 //! ## Getting Started
 //! Start with [`GpuContext`] (no direct `cubecl` dependency required) or import [`prelude`]:
@@ -294,7 +298,7 @@ pub use sparse_qr::{SparseQr, SymbolicQr};
 pub use symbolic::{SupernodeConfig, SymbolicCholesky};
 
 // ----------------------------------------------------------------------------
-// Sparse Iterative Eigensolvers & Randomized / Truncated SVD (Tier 9)
+// Sparse Iterative Eigensolvers & Randomized / Truncated SVD
 // ----------------------------------------------------------------------------
 pub use krylov_eigen::{
     ArnoldiConfig, LanczosConfig, arnoldi_eig, lanczos_eig, lanczos_eig_b_inner,
@@ -313,7 +317,7 @@ pub use shift_invert::{
 pub use spectral_common::{EigenTarget, NonSymEigenResult, NonSymEigenTarget, SparseEigenResult};
 
 // ----------------------------------------------------------------------------
-// Dense LAPACK, Rank Updates & Variable-Batched Completeness (Tier 11)
+// Dense LAPACK, Rank Updates & Variable-Batched Completeness
 // ----------------------------------------------------------------------------
 pub use geev::{GeevJob, GeevResult, GehrdResult, SchurJob, SchurResult, gees, geev, gehrd, orghr};
 pub use rank_updates::{
@@ -330,7 +334,7 @@ pub use vbatched::{
 };
 
 // ----------------------------------------------------------------------------
-// Complex Arithmetic (Complex<f32> / Complex<f64>) (Tier 12)
+// Complex Arithmetic (Complex<f32> / Complex<f64>)
 // ----------------------------------------------------------------------------
 pub use complex::{
     Complex, Complex32, Complex64, ComplexCsrMatrix, ComplexDenseMatrix, ComplexDeviceVec,
@@ -355,7 +359,7 @@ pub use complex_sparse::{
 pub use complex_spectral::{ComplexEigenResult, ComplexSvdResult, zgesvd, zheevd, zhegvd};
 
 // ----------------------------------------------------------------------------
-// Matrix Functions, 64-bit Sparse Pipeline & Zero-Copy GPU Interop (Tier 13)
+// Matrix Functions, 64-bit Sparse Pipeline & Zero-Copy GPU Interop
 // ----------------------------------------------------------------------------
 pub use csr64::{
     CsrTriangularAnalysis64, SparseCholesky64, SparseLdlt64, SparseLu64, SparseQr64,
@@ -387,7 +391,7 @@ pub use matfun::{
 };
 
 // ----------------------------------------------------------------------------
-// Control Theory, Matrix Equations & Sparse Low-Rank Solvers (Tier 14)
+// Control Theory, Matrix Equations & Sparse Low-Rank Solvers
 // ----------------------------------------------------------------------------
 pub use mat_eq::{dlyap, dsylvester, lyap, lyap_chol, sylvester};
 pub use riccati::{CareMethod, RiccatiConfig, RiccatiResult, care, dare};
@@ -397,7 +401,7 @@ pub use sparse_lyap::{
 };
 
 // ----------------------------------------------------------------------------
-// Complete cuSPARSE & cuDSS Drop-In Parity (Tier 15)
+// Complete cuSPARSE & cuDSS Drop-In Parity
 // ----------------------------------------------------------------------------
 pub use banded::{
     gpsv_strided_batch, gtsv2, gtsv2_nopivot, gtsv2_nopivot_strided_batch, gtsv2_strided_batch,
@@ -421,7 +425,7 @@ pub use sparse_ops::{
 };
 
 // ----------------------------------------------------------------------------
-// Specialized GPU Sparse Formats & Overlapping Domain Decomposition (Tier 16)
+// Specialized GPU Sparse Formats & Overlapping Domain Decomposition
 // ----------------------------------------------------------------------------
 pub use schwarz::{
     AdditiveSchwarzPreconditioner, CoarseSpaceKind, LocalSolverKind, SchwarzConfig, SchwarzVariant,
@@ -433,7 +437,7 @@ pub use sparse_formats::{
 };
 
 // ----------------------------------------------------------------------------
-// GPU Optimization & Nonlinear Solvers (Tier 17)
+// GPU Optimization & Nonlinear Solvers
 // ----------------------------------------------------------------------------
 pub use admm_qp::{
     AdmmQpConfig, AdmmQpReport, AdmmQpSolution, AdmmQpSolver, QP_INFTY, QpStatus,
@@ -505,7 +509,25 @@ pub use distributed::{
 // Curated Prelude & Low-Level Escape Hatch
 // ----------------------------------------------------------------------------
 
-/// Commonly used types, traits, and solvers for quick ergonomic imports (`use libresparse::prelude::*;`).
+/// Curated re-exports of the most commonly used `libresparse` types, traits, solvers, and
+/// functions for quick, ergonomic imports (`use libresparse::prelude::*;`).
+///
+/// Includes:
+/// - **Context & Backends**: [`GpuContext`], [`Backend`], [`Scalar`], [`sync_device`], and
+///   feature-gated CUDA/WGPU device and buffer-view types.
+/// - **Containers & Descriptors**: [`DeviceVec`], [`DeviceScalar`], [`DenseMatrix`],
+///   [`DenseView`], [`DenseViewMut`], [`CsrMatrix`], [`CsrMatrix64`], [`CscMatrix`],
+///   [`CooMatrix`], [`BsrMatrix`], [`VbsrMatrix`], [`SellCsMatrix`], [`BlockedEllMatrix`],
+///   [`SparseVec`], [`DenseTensor`], [`Complex`], [`Transpose`], [`Uplo`], [`Diag`], [`Side`],
+///   [`LibreSparseError`], and [`Result`].
+/// - **Traits & Solvers**: [`LinearOperator`], [`Preconditioner`], [`RectangularOperator`],
+///   [`DirectSolver`], dense & sparse direct factorizations, Krylov solvers, preconditioners,
+///   smoothers, spectral/randomized decompositions, matrix functions, control-theory solvers,
+///   nonlinear/QP optimization, Tensor Core mixed-precision kernels, and multi-GPU/distributed
+///   primitives.
+///
+/// For minimal namespace pollution in library crates, prefer importing specific items from the
+/// crate root (e.g., `use libresparse::{GpuContext, CsrMatrix, SparseCholesky};`).
 pub mod prelude {
     pub use crate::context::{Backend, GpuContext, Scalar, sync_device};
     #[cfg(feature = "cuda")]
@@ -631,8 +653,23 @@ pub mod prelude {
     };
 }
 
-/// Advanced building blocks, fused iterative kernel helpers, symbolic ordering algorithms,
-/// multi-stream scheduling utilities, and the re-exported [`cubecl`] crate.
+/// Advanced building blocks and low-level escape hatches for custom GPU algorithms.
+///
+/// Exposed separately from [`prelude`] for users writing custom iterative solvers,
+/// preconditioners, symbolic analyzers, or multi-stream CubeCL pipelines:
+/// - **Fused BLAS-1 & Krylov Helpers**: `DotScratch`, `dot_into_with_scratch`,
+///   `hadamard_mul`, `add_diag_sq_mul`, `compute_alpha`, `compute_beta`, `pcg_update_x_r`,
+///   and `pcg_update_p` for allocation-free, zero-host-sync GPU iteration loops.
+/// - **Graph Ordering & Partitioning**: `amd_order`, `colamd_order`,
+///   `nested_dissection_order`, `rcm_order`, `k_way_partition`, `multicolor_order`,
+///   `gpu_graph_coloring`, and `estimate_spectral_radius`.
+/// - **Multi-Stream Concurrency**: `StreamPool` and `multi_stream_supported` for
+///   device-side cross-stream synchronization without host stalls.
+/// - **Symbolic Cholesky Internals**: `SymbolicCholesky`, `SupernodeConfig`,
+///   `elimination_tree`, `postorder_etree`, and `column_counts`.
+/// - **Raw CubeCL Access**: Re-exports the underlying [`cubecl`] crate so callers can launch
+///   custom `#[cube]` kernels directly on [`DeviceVec::as_array_arg`] /
+///   [`DenseMatrix::as_array_arg`] handles without pinning a separate `cubecl` version.
 pub mod low_level {
     pub use crate::blas1::{
         DotScratch, add_diag_sq_mul, compute_alpha, compute_beta, dot_into_with_scratch,

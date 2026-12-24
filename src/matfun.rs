@@ -1,12 +1,49 @@
-//! Matrix functions (`expm`, `zexpm`, `sqrtm`, `zsqrtm`, `polar`) and sparse Krylov
-//! exponential actions (`expmv`, `expmv_symmetric`, `zexpmv`).
+//! GPU-accelerated matrix functions and sparse Krylov exponential actions.
 //!
-//! All dense matrix functions execute directly on GPU via `libresparse` BLAS-3 (`gemm`, `syrk`,
+//! This module provides dense GPU matrix functions (`expm`, `zexpm`, `expm_frechet`,
+//! `sqrtm`, `zsqrtm`, `logm`, `zlogm`, `powm`, `zpowm`, `polar`) alongside matrix-free
+//! sparse Krylov exponential actions (`expmv`, `expmv_symmetric`, `zexpmv`).
+//!
+//! # Provided Routines
+//!
+//! - **Matrix exponential**: [`expm`] (real) and [`zexpm`] (complex) via Higham's
+//!   (2005/2009) scaling-and-squaring algorithm with diagonal Padé approximants
+//!   (`[3/3]..=[13/13]` for `f64`, `[3/3]..=[7/7]` for `f32`).
+//! - **Exponential Fréchet derivative**: [`expm_frechet`] via Al-Mohy & Higham's (2009)
+//!   coupled scaling-and-squaring Padé differentiation, reusing a single LU factorization.
+//! - **Principal matrix square root**: [`sqrtm`] (real) and [`zsqrtm`] (complex) via
+//!   determinantal-scaled Denman–Beavers iteration, returning both `A^(1/2)` and `A^(−1/2)`.
+//! - **Principal matrix logarithm**: [`logm`] (real) and [`zlogm`] (complex) via
+//!   Higham–Al-Mohy inverse scaling-and-squaring and Gauss–Legendre partial-fraction
+//!   diagonal Padé quadrature.
+//! - **Arbitrary real matrix power**: [`powm`] (real) and [`zpowm`] (complex) via exact
+//!   binary exponentiation for integers, direct square roots for `±1/2`, and
+//!   `A^k exp(α log(A))` splitting (`|α| ≤ 0.5`) for general real exponents.
+//! - **Polar decomposition**: [`polar`] (`A = U H`, `m ≥ n`) via Nakatsukasa, Bai & Gygi's
+//!   (2010) QR-based Dynamically Weighted Halley (`QDWH`) iteration.
+//! - **Sparse / matrix-free exponential action**: [`expmv`], [`expmv_symmetric`], and
+//!   [`zexpmv`] computing `w = exp(t A) v` without forming `exp(t A)`, via GPU Arnoldi or
+//!   reorthogonalized Lanczos projection with Sidje's (1998) Expokit adaptive sub-stepping.
+//!
+//! # Execution Model
+//!
+//! Dense matrix functions execute directly on GPU via `libresparse` BLAS-3 (`gemm`, `syrk`,
 //! `zgemm`) and LAPACK (`getrf`/`getrs`, `zgetrf`/`zgetrs`, `potrf`/`potrs`, `geqrf`/`ormqr`)
-//! primitives, while `expmv` / `expmv_symmetric` / `zexpmv` perform GPU Arnoldi/Lanczos Krylov
-//! projections with Sidje's Expokit adaptive sub-stepping and augmented Padé error estimation.
+//! primitives. Every custom CubeCL kernel is portable across CUDA, Vulkan SPIR-V, and
+//! WebGPU/WGSL.
 //!
-//! Every kernel is 100% portable across CUDA, Vulkan SPIR-V, and WebGPU/WGSL.
+//! # References
+//!
+//! - N. J. Higham (2008), *Functions of Matrices: Theory and Computation*, SIAM.
+//! - N. J. Higham (2009), *The Scaling and Squaring Method for the Matrix Exponential
+//!   Revisited*, SIAM Review 51(4), 747–764.
+//! - A. H. Al-Mohy and N. J. Higham (2009), *Computing the Fréchet Derivative of the Matrix
+//!   Exponential, with an Application to Condition Number Estimation*, SIAM J. Matrix Anal.
+//!   Appl. 30(4), 1639–1657.
+//! - Y. Nakatsukasa, Z. Bai, and F. Gygi (2010), *Optimizing Halley's Iteration for
+//!   Computing the Matrix Polar Decomposition*, SIAM J. Sci. Comput. 32(5), 2700–2720.
+//! - R. B. Sidje (1998), *Expokit: A Software Package for Computing Matrix Exponentials*,
+//!   ACM Trans. Math. Softw. 24(1), 130–156.
 
 use core::mem::size_of;
 
@@ -1070,12 +1107,38 @@ fn f_from<F: Float + CubeElement + num_traits::Float>(v: f64) -> F {
 // 1. Dense Matrix Exponential: `expm` & `zexpm`
 // ============================================================================
 
-/// Compute the dense real matrix exponential $E = \exp(A)$ on GPU using Higham's (2005/2009)
-/// scaling-and-squaring algorithm with diagonal Padé approximants (`[3/3]..=[13/13]` for `f64`,
-/// `[3/3]..=[7/7]` for `f32`).
+/// Compute the dense real matrix exponential `exp(A)` on GPU.
 ///
-/// All matrix multiplications (`gemm`), Padé linear solves (`getrf` + `getrs`), and repeated
-/// squarings execute directly on the GPU.
+/// Uses Higham's (2005/2009) scaling-and-squaring algorithm with diagonal Padé
+/// approximants (`[3/3], [5/5], [7/7], [9/9], [13/13]` for `f64`; `[3/3], [5/5], [7/7]`
+/// for `f32`). Based on the 1-norm `‖A‖₁`, the algorithm selects the optimal Padé degree
+/// and scaling exponent `s ≥ 0`, evaluates `B = 2^(−s) A` via Paterson–Stockmeyer powers
+/// (`gemm`), solves `(V − U) R = V + U` with GPU LU factorization (`getrf` + `getrs`),
+/// and applies `s` repeated GPU squarings `R ← R²`.
+///
+/// # Parameters
+///
+/// - `client`: CubeCL GPU compute client.
+/// - `a`: Square `n × n` real dense matrix `A` on GPU.
+///
+/// # Returns
+///
+/// A dense `n × n` matrix on GPU containing `exp(A)` (returns an empty `0 × 0` matrix
+/// when `n == 0`, and the `n × n` identity matrix when `‖A‖₁ == 0`).
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+/// - [`LibreSparseError::SingularMatrix`] if the Padé denominator `V − U` is numerically
+///   singular during GPU LU factorization (`getrf`).
+/// - GPU BLAS/LAPACK or device-transfer errors propagated from underlying primitives.
+///
+/// # References
+///
+/// - N. J. Higham (2005), *The Scaling and Squaring Method for the Matrix Exponential
+///   Revisited*, SIAM J. Matrix Anal. Appl. 26(4), 1179–1193.
+/// - N. J. Higham (2009), *The Scaling and Squaring Method for the Matrix Exponential
+///   Revisited*, SIAM Review 51(4), 747–764.
 pub fn expm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,
@@ -1336,8 +1399,36 @@ pub fn expm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(r)
 }
 
-/// Compute the dense complex matrix exponential $E = \exp(A)$ on GPU using Higham's (2005/2009)
-/// scaling-and-squaring Padé algorithm built on GPU `zgemm`, `zgetrf`, and `zgetrs`.
+/// Compute the dense complex matrix exponential `exp(A)` on GPU.
+///
+/// Complex counterpart of [`expm`], using Higham's (2005/2009) scaling-and-squaring
+/// algorithm with diagonal Padé approximants (`[3/3]..=[13/13]` for `f64`,
+/// `[3/3]..=[7/7]` for `f32`) built on GPU complex BLAS-3 (`zgemm`) and LAPACK
+/// (`zgetrf` + `zgetrs`).
+///
+/// # Parameters
+///
+/// - `client`: CubeCL GPU compute client.
+/// - `a`: Square `n × n` complex dense matrix `A ∈ ℂ^(n × n)` on GPU.
+///
+/// # Returns
+///
+/// A complex dense `n × n` matrix on GPU containing `exp(A)` (returns an empty `0 × 0`
+/// matrix when `n == 0`, and the complex `n × n` identity matrix when `‖A‖₁ == 0`).
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+/// - [`LibreSparseError::SingularMatrix`] if the Padé denominator `V − U` is numerically
+///   singular during GPU complex LU factorization (`zgetrf`).
+/// - GPU complex BLAS/LAPACK or device-transfer errors propagated from underlying ops.
+///
+/// # References
+///
+/// - N. J. Higham (2005), *The Scaling and Squaring Method for the Matrix Exponential
+///   Revisited*, SIAM J. Matrix Anal. Appl. 26(4), 1179–1193.
+/// - N. J. Higham (2009), *The Scaling and Squaring Method for the Matrix Exponential
+///   Revisited*, SIAM Review 51(4), 747–764.
 pub fn zexpm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &ComplexDenseMatrix<R, F>,
@@ -1610,15 +1701,23 @@ pub fn zexpm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 // 2. Dense Matrix Square Root: `sqrtm` & `zsqrtm` (Scaled Denman–Beavers)
 // ============================================================================
 
-/// Configuration for the scaled Denman–Beavers dense matrix square root (`sqrtm` / `zsqrtm`).
+/// Configuration for the scaled Denman–Beavers dense matrix square root
+/// ([`sqrtm`] and [`zsqrtm`]).
+///
+/// # Common Use Cases
+///
+/// - Computing `A^(1/2)` and `A^(−1/2)` for covariance whitening, Fréchet means on the SPD
+///   manifold, and Riemannian geometry.
+/// - Repeated square-root argument reduction inside [`logm`] and [`zlogm`].
 #[derive(Debug, Clone, Copy)]
 pub struct SqrtmConfig {
-    /// Maximum number of Denman–Beavers iterations (default `50`).
+    /// Maximum number of Denman–Beavers iterations (default: `50`).
     pub max_iters: usize,
-    /// Relative step tolerance `||Y_{k+1} - Y_k||_F / ||Y_{k+1}||_F` (default `0.0` = auto
-    /// `1e-12` for `f64`, `1e-5` for `f32`).
+    /// Relative iterate change tolerance `‖Y_{k+1} − Y_k‖_F / max(‖Y_{k+1}‖_F, 1e-30)`
+    /// (default: `0.0`, which selects `1e-12` for `f64` and `1e-5` for `f32`).
     pub tol: f64,
-    /// Enable determinantal scaling $\gamma_k = |\det(Y_k) \det(Z_k)|^{-1/(2n)}$ (default `true`).
+    /// Enable determinantal scaling `γ_k = |det(Y_k) det(Z_k)|^(−1/(2n))` to accelerate
+    /// convergence for ill-conditioned matrices (default: `true`).
     pub determinantal_scaling: bool,
 }
 
@@ -1632,31 +1731,33 @@ impl Default for SqrtmConfig {
     }
 }
 
-/// Output of [`sqrtm`]: principal square root $A^{1/2}$ and inverse square root $A^{-1/2}$.
+/// Output of [`sqrtm`]: real principal square root `A^(1/2)` and inverse square root
+/// `A^(−1/2)`.
 pub struct SqrtmResult<R: Runtime, F: Float + CubeElement> {
-    /// Principal square root $S = A^{1/2}$ satisfying $S^2 \approx A$.
+    /// Principal square root `S = A^(1/2)` satisfying `S² ≈ A`.
     pub sqrt: DenseMatrix<R, F>,
-    /// Principal inverse square root $Z = A^{-1/2}$ satisfying $S Z \approx I$.
+    /// Principal inverse square root `Z = A^(−1/2)` satisfying `S Z ≈ I`.
     pub inv_sqrt: DenseMatrix<R, F>,
     /// Number of Denman–Beavers iterations executed.
     pub iterations: usize,
-    /// Relative residual $\|S^2 - A\|_F / \max(\|A\|_F, 1)$.
+    /// Relative residual `‖S² − A‖_F / max(‖A‖_F, 1)`.
     pub relative_residual: f64,
-    /// Whether the iteration converged within tolerance.
+    /// `true` if the iteration satisfied the relative step tolerance within `max_iters`.
     pub converged: bool,
 }
 
-/// Output of [`zsqrtm`]: complex principal square root $A^{1/2}$ and inverse square root $A^{-1/2}$.
+/// Output of [`zsqrtm`]: complex principal square root `A^(1/2)` and inverse square root
+/// `A^(−1/2)`.
 pub struct ComplexSqrtmResult<R: Runtime, F: Float + CubeElement + num_traits::Float> {
-    /// Principal square root $S = A^{1/2}$.
+    /// Complex principal square root `S = A^(1/2)` satisfying `S² ≈ A`.
     pub sqrt: ComplexDenseMatrix<R, F>,
-    /// Principal inverse square root $Z = A^{-1/2}$.
+    /// Complex principal inverse square root `Z = A^(−1/2)` satisfying `S Z ≈ I`.
     pub inv_sqrt: ComplexDenseMatrix<R, F>,
     /// Number of Denman–Beavers iterations executed.
     pub iterations: usize,
-    /// Relative residual $\|S^2 - A\|_F / \max(\|A\|_F, 1)$.
+    /// Relative residual `‖S² − A‖_F / max(‖A‖_F, 1)`.
     pub relative_residual: f64,
-    /// Whether the iteration converged within tolerance.
+    /// `true` if the iteration satisfied the relative step tolerance within `max_iters`.
     pub converged: bool,
 }
 
@@ -1730,11 +1831,44 @@ fn z_log_abs_det_from_lu<R: Runtime, F: Float + CubeElement + num_traits::Float>
     Ok(Some(sum))
 }
 
-/// Compute the principal real matrix square root $A^{1/2}$ (and $A^{-1/2}$) on GPU via
-/// determinantal-scaled Denman–Beavers iteration.
+/// Compute the real principal matrix square root `A^(1/2)` and inverse square root
+/// `A^(−1/2)` on GPU via determinantal-scaled Denman–Beavers iteration.
 ///
-/// Requires $A \in \mathbb{R}^{n \times n}$ to have no eigenvalues on $(-\infty, 0]$ (for example,
-/// any SPD matrix or any matrix whose eigenvalues lie in the open right half-plane).
+/// Starting from `Y₀ = A`, `Z₀ = I`, iterates
+///
+/// `Y_{k+1} = (1/2) (γ_k Y_k + γ_k⁻¹ Z_k⁻¹)`,
+/// `Z_{k+1} = (1/2) (γ_k Z_k + γ_k⁻¹ Y_k⁻¹)`,
+///
+/// where `γ_k = |det(Y_k) det(Z_k)|^(−1/(2n))` (when `config.determinantal_scaling` is
+/// enabled) is computed from the GPU LU factors (`getrf`), and inversions use `getrs`.
+/// Converges quadratically to `Y → A^(1/2)` and `Z → A^(−1/2)` whenever `A ∈ ℝ^(n × n)`
+/// has no eigenvalues on the closed negative real axis `(−∞, 0]`.
+///
+/// # Parameters
+///
+/// - `client`: CubeCL GPU compute client.
+/// - `a`: Square `n × n` real dense matrix `A` on GPU with no eigenvalues in `(−∞, 0]`.
+/// - `config`: [`SqrtmConfig`] controlling maximum iterations, relative step tolerance,
+///   and determinantal scaling.
+///
+/// # Returns
+///
+/// A [`SqrtmResult`] containing `sqrt = A^(1/2)`, `inv_sqrt = A^(−1/2)`, iteration count,
+/// relative residual `‖S² − A‖_F / max(‖A‖_F, 1)`, and convergence flag. Returns empty
+/// `0 × 0` matrices with `converged = true` when `n == 0`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+/// - [`LibreSparseError::SingularMatrix`] if an iterate `Y_k` or `Z_k` becomes singular
+///   during GPU LU factorization (`getrf`), e.g., when `A` has an eigenvalue on `(−∞, 0]`.
+/// - GPU BLAS/LAPACK or device-transfer errors propagated from underlying primitives.
+///
+/// # References
+///
+/// - E. D. Denman and A. N. Beavers Jr. (1976), *The Matrix Sign Function and Computations
+///   in Systems*, Applied Mathematics and Computation 2(1), 63–94.
+/// - N. J. Higham (2008), *Functions of Matrices: Theory and Computation*, Chapter 6, SIAM.
 pub fn sqrtm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,
@@ -1845,8 +1979,39 @@ pub fn sqrtm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     })
 }
 
-/// Compute the complex principal matrix square root $A^{1/2}$ (and $A^{-1/2}$) on GPU via
-/// determinantal-scaled Denman–Beavers iteration using `zgetrf`, `zgetrs`, and `zgemm`.
+/// Compute the complex principal matrix square root `A^(1/2)` and inverse square root
+/// `A^(−1/2)` on GPU via determinantal-scaled Denman–Beavers iteration.
+///
+/// Complex counterpart of [`sqrtm`], using GPU `zgetrf`, `zgetrs`, and `zgemm`.
+/// Converges quadratically to `Y → A^(1/2)` and `Z → A^(−1/2)` whenever `A ∈ ℂ^(n × n)`
+/// has no eigenvalues on the closed negative real axis `(−∞, 0]`.
+///
+/// # Parameters
+///
+/// - `client`: CubeCL GPU compute client.
+/// - `a`: Square `n × n` complex dense matrix `A ∈ ℂ^(n × n)` on GPU with no eigenvalues
+///   in `(−∞, 0]`.
+/// - `config`: [`SqrtmConfig`] controlling maximum iterations, relative step tolerance,
+///   and determinantal scaling.
+///
+/// # Returns
+///
+/// A [`ComplexSqrtmResult`] containing `sqrt = A^(1/2)`, `inv_sqrt = A^(−1/2)`, iteration
+/// count, relative residual `‖S² − A‖_F / max(‖A‖_F, 1)`, and convergence flag. Returns
+/// empty `0 × 0` matrices with `converged = true` when `n == 0`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+/// - [`LibreSparseError::SingularMatrix`] if an iterate becomes singular during GPU
+///   complex LU factorization (`zgetrf`).
+/// - GPU complex BLAS/LAPACK or device-transfer errors propagated from underlying ops.
+///
+/// # References
+///
+/// - E. D. Denman and A. N. Beavers Jr. (1976), *The Matrix Sign Function and Computations
+///   in Systems*, Applied Mathematics and Computation 2(1), 63–94.
+/// - N. J. Higham (2008), *Functions of Matrices: Theory and Computation*, Chapter 6, SIAM.
 pub fn zsqrtm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &ComplexDenseMatrix<R, F>,
@@ -1959,16 +2124,26 @@ pub fn zsqrtm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 // 3. Dense Polar Decomposition: `polar` (QDWH)
 // ============================================================================
 
-/// Configuration for the QDWH polar decomposition ($A = U H$).
+/// Configuration for the QDWH polar decomposition ([`polar`], `A = U H`).
+///
+/// # Common Use Cases
+///
+/// - Computing the nearest orthonormal matrix `U` (orthogonal Procrustes problem,
+///   stretching/rotation decomposition `F = R U` in continuum mechanics).
+/// - Matrix sign function and invariant-subspace / symmetric eigensolver building blocks.
 #[derive(Debug, Clone, Copy)]
 pub struct PolarConfig {
-    /// Maximum number of QDWH iterations (default `12`; QDWH converges in $\le 6$ for
-    /// $\kappa(A) \le 10^{16}$).
+    /// Maximum number of QDWH iterations (default: `12`).
+    ///
+    /// QDWH converges cubically and requires at most 6 iterations in `f64` for condition
+    /// numbers up to `κ(A) ≤ 10¹⁶`.
     pub max_iters: usize,
-    /// Step convergence tolerance `||X_{k+1} - X_k||_F` (default `0.0` = auto `1e-12` for `f64`,
-    /// `1e-5` for `f32`).
+    /// Step convergence tolerance on `‖X_{k+1} − X_k‖_F` (default: `0.0`, which selects
+    /// `≈ 1e-12` for `f64` and `1e-5` for `f32`).
     pub tol: f64,
-    /// Optional lower bound on `sigma_min(A) / alpha` (`0.0` = automatic safe lower bound).
+    /// Optional lower bound `L₀ ∈ (0, 1)` on `σ_min(A) / α` where `α ≥ ‖A‖₂` is the
+    /// initial norm upper bound (`0.0` uses a safe automatic lower bound: `1e-4` for `f64`,
+    /// `1e-3` for `f32`).
     pub initial_lower_bound: f64,
 }
 
@@ -1982,27 +2157,60 @@ impl Default for PolarConfig {
     }
 }
 
-/// Output of [`polar`]: $A = U H$ with $U^T U = I_n$ and $H = H^T \succeq 0$.
+/// Output of [`polar`]: polar decomposition `A = U H` with `Uᵀ U = I_n` and symmetric
+/// positive semidefinite `H = Hᵀ ⪰ 0`.
 pub struct PolarResult<R: Runtime, F: Float + CubeElement> {
-    /// Orthonormal polar factor $U \in \mathbb{R}^{m \times n}$ ($U^T U = I_n$).
+    /// Orthonormal polar factor `U ∈ ℝ^(m × n)` satisfying `Uᵀ U ≈ I_n`.
     pub u: DenseMatrix<R, F>,
-    /// Symmetric positive semidefinite Hermitian factor $H \in \mathbb{R}^{n \times n}$.
+    /// Symmetric positive semidefinite Hermitian factor `H ∈ ℝ^(n × n)` computed as
+    /// `(1/2) (Uᵀ A + (Uᵀ A)ᵀ)`.
     pub h: DenseMatrix<R, F>,
     /// Number of QDWH iterations executed.
     pub iterations: usize,
-    /// Orthogonality error $\|U^T U - I_n\|_F / \sqrt{n}$.
+    /// Normalized orthogonality error `‖Uᵀ U − I_n‖_F / √n`.
     pub orthogonality_error: f64,
-    /// Reconstruction error $\|U H - A\|_F / \max(\|A\|_F, 1)$.
+    /// Relative reconstruction error `‖U H − A‖_F / max(‖A‖_F, 1)`.
     pub reconstruction_error: f64,
-    /// Whether QDWH converged within tolerance.
+    /// `true` if QDWH converged within `tol` and `|1 − L_k| ≤ 1e-3` within `max_iters`.
     pub converged: bool,
 }
 
-/// Compute the polar decomposition $A = U H$ ($m \ge n$, $U^T U = I_n$, $H = H^T \succeq 0$) on
-/// GPU via **QDWH** (QR-based Dynamically Weighted Halley iteration; Nakatsukasa, Bai & Gygi 2010).
+/// Compute the polar decomposition `A = U H` (`m ≥ n`, `Uᵀ U = I_n`, `H = Hᵀ ⪰ 0`) on GPU
+/// via **QDWH** (QR-based Dynamically Weighted Halley iteration).
 ///
-/// Automatically selects the QR-stabilized branch when $c_k > 100$ (ill-conditioned early steps)
-/// and switches to the fast Cholesky (`syrk` + `potrf` + `potrs`) branch once $c_k \le 100$.
+/// Scales `X₀ = A / α` by the guaranteed upper bound `α = min(‖A‖_F, √(‖A‖₁ ‖A‖_∞)) ≥ ‖A‖₂`
+/// and runs dynamically weighted Halley iterations whose parameters `(a_k, b_k, c_k)` are
+/// chosen from the lower bound `L_k` on the smallest singular value of `X_k`. Automatically
+/// selects the QR-stabilized branch (`geqrf` + `ormqr` on `[√c_k X_k; I_n]`) when
+/// `c_k > 100` for ill-conditioned early steps, then switches to the fast Cholesky branch
+/// (`syrk` + `potrf` + `potrs`) once `c_k ≤ 100`. Finally forms `H = (1/2) (Uᵀ A + (Uᵀ A)ᵀ)`.
+///
+/// # Parameters
+///
+/// - `client`: CubeCL GPU compute client.
+/// - `a`: Real dense matrix `A ∈ ℝ^(m × n)` on GPU with `m ≥ n`.
+/// - `config`: [`PolarConfig`] controlling maximum iterations, tolerance, and optional
+///   initial singular-value lower bound.
+///
+/// # Returns
+///
+/// A [`PolarResult`] containing `u`, `h`, iteration count, orthogonality error,
+/// reconstruction error, and convergence flag. If `n == 0` or `‖A‖_F == 0`, returns
+/// immediately with `iterations = 0` and `converged = true` (`U = [I_n; 0]`, `H = 0`
+/// for the zero matrix).
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `a.nrows() < a.ncols()` (`m < n`).
+/// - [`LibreSparseError::NotPositiveDefinite`] if Cholesky factorization fails in the
+///   `c_k ≤ 100` branch (unexpected unless input contains `NaN`/`Inf`).
+/// - GPU BLAS/LAPACK or device-transfer errors propagated from underlying primitives.
+///
+/// # References
+///
+/// - Y. Nakatsukasa, Z. Bai, and F. Gygi (2010), *Optimizing Halley's Iteration for
+///   Computing the Matrix Polar Decomposition*, SIAM J. Sci. Comput. 32(5), 2700–2720.
+/// - N. J. Higham (2008), *Functions of Matrices: Theory and Computation*, Chapter 8, SIAM.
 pub fn polar<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,
@@ -2494,18 +2702,28 @@ fn c_scale(z: Complex<f64>, s: f64) -> Complex<f64> {
 // 5. Sparse Krylov Exponential Action: `expmv`, `expmv_symmetric`, `zexpmv`
 // ============================================================================
 
-/// Configuration for sparse Krylov matrix exponential action (`expmv`, `expmv_symmetric`, `zexpmv`).
+/// Configuration for sparse/matrix-free Krylov exponential actions ([`expmv`],
+/// [`expmv_symmetric`], and [`zexpmv`]).
+///
+/// # Common Use Cases
+///
+/// - Exponential time integration of stiff linear ODEs / PDEs `u'(t) = A u(t)`.
+/// - Continuous-time Markov chain (CTMC) transient probability propagation `exp(t Q) p₀`.
+/// - Quantum Schrödinger time evolution `exp(−i Δt H) ψ` with [`zexpmv`].
 #[derive(Debug, Clone, Copy)]
 pub struct ExpmvConfig {
-    /// Krylov subspace dimension $m$ per substep (default `30`).
+    /// Krylov subspace dimension `m` built per adaptive substep (default: `30`; clamped to
+    /// `1..=n`). Larger values allow larger time steps at the cost of storing `m + 1`
+    /// basis vectors on GPU and more orthogonalization work.
     pub krylov_dim: usize,
-    /// Relative local/global error tolerance (default `0.0` = auto `1e-10` for `f64`, `1e-5` for
-    /// `f32`).
+    /// Relative local/global Expokit error tolerance (default: `0.0`, which selects `1e-10`
+    /// for `f64` and `1e-5` for `f32`).
     pub tol: f64,
-    /// Maximum number of adaptive substeps (default `1000`).
+    /// Maximum number of accepted adaptive substeps before stopping (default: `1000`).
     pub max_substeps: usize,
-    /// Operator norm estimate `||A||` for initial step sizing (`0.0` = auto-estimate from first
-    /// Arnoldi/Lanczos step).
+    /// Optional operator norm estimate `‖A‖` for sizing the initial substep
+    /// `τ₀ = min(|t|, max(m / (e · ‖A‖), 1e-6))` (`0.0` starts with a full step `τ₀ = |t|`
+    /// and lets adaptive rejection shrink it as needed).
     pub norm_hint: f64,
 }
 
@@ -2520,31 +2738,31 @@ impl Default for ExpmvConfig {
     }
 }
 
-/// Output of [`expmv`] / [`expmv_symmetric`]: $w = \exp(t A) v$.
+/// Output of [`expmv`] and [`expmv_symmetric`]: matrix exponential action `w = exp(t A) v`.
 pub struct ExpmvResult<R: Runtime, F: Float + CubeElement> {
-    /// Resulting device vector $w \approx \exp(t A) v$.
+    /// Resulting GPU device vector `w ≈ exp(t A) v`.
     pub w: DeviceVec<R, F>,
-    /// Number of accepted adaptive Krylov substeps.
+    /// Number of accepted adaptive Krylov substeps taken from `0` to `|t|`.
     pub substeps: usize,
-    /// Total number of operator evaluations (`A * x`).
+    /// Total number of matrix–vector operator evaluations (`A x`).
     pub matvecs: usize,
-    /// Cumulative a-posteriori Expokit error estimate.
+    /// Cumulative a-posteriori Sidje (1998) Expokit error estimate summed over substeps.
     pub error_estimate: f64,
-    /// Whether the integration reached time $t$ within `max_substeps`.
+    /// `true` if the adaptive integration reached `t` within `max_substeps` (or `v == 0`).
     pub converged: bool,
 }
 
-/// Output of [`zexpmv`]: complex $w = \exp(t A) v$.
+/// Output of [`zexpmv`]: complex matrix exponential action `w = exp(t A) v`.
 pub struct ComplexExpmvResult<R: Runtime, F: Float + CubeElement + num_traits::Float> {
-    /// Resulting complex device vector $w \approx \exp(t A) v$.
+    /// Resulting complex GPU device vector `w ≈ exp(t A) v`.
     pub w: ComplexDeviceVec<R, F>,
-    /// Number of accepted adaptive Krylov substeps.
+    /// Number of accepted adaptive Krylov substeps taken from `0` to `|t|`.
     pub substeps: usize,
-    /// Total number of operator evaluations (`A * x`).
+    /// Total number of complex operator evaluations (`A x`).
     pub matvecs: usize,
-    /// Cumulative a-posteriori Expokit error estimate.
+    /// Cumulative a-posteriori Sidje (1998) Expokit error estimate summed over substeps.
     pub error_estimate: f64,
-    /// Whether the integration reached time $t$ within `max_substeps`.
+    /// `true` if the adaptive integration reached `t` within `max_substeps` (or `v == 0`).
     pub converged: bool,
 }
 
@@ -2908,12 +3126,49 @@ where
     })
 }
 
-/// Compute the sparse/matrix-free matrix exponential action $w = \exp(t A) v$ on GPU for any
-/// general (non-symmetric) [`LinearOperator<R, F>`] using Arnoldi Krylov projection with Sidje's
-/// Expokit adaptive sub-stepping.
+/// Compute the sparse/matrix-free matrix exponential action `w = exp(t A) v` on GPU for
+/// a general (non-symmetric) [`LinearOperator`].
+///
+/// Evaluates `exp(t A) v` without ever forming the dense matrix `exp(t A)`, using GPU
+/// Arnoldi Krylov projection (with two-pass `CGS2` reorthogonalization) and Sidje's (1998)
+/// Expokit adaptive sub-stepping. Each substep projects `A` onto an `m`-dimensional Krylov
+/// subspace, forms the augmented `(m + 2) × (m + 2)` Hessenberg matrix on host, computes
+/// its exponential via `[13/13]` Padé scaling-and-squaring in `f64` for two-term error
+/// estimation, and reuses the existing GPU Krylov basis whenever a substep is rejected
+/// (zero extra matvecs on rejection).
 ///
 /// Works directly with `CsrMatrix`, `CsrMatrix64`, `BsrMatrix`, `VbsrMatrix`, or custom
-/// matrix-free operators without ever forming $\exp(t A)$.
+/// matrix-free operators implementing [`LinearOperator`].
+///
+/// # Parameters
+///
+/// - `client`: CubeCL GPU compute client.
+/// - `op`: General `n × n` linear operator `A` implementing [`LinearOperator`].
+/// - `t`: Real scalar evolution time / scaling factor `t` (may be positive, negative, or
+///   zero).
+/// - `v`: Input GPU vector `v ∈ ℝ^n`.
+/// - `config`: [`ExpmvConfig`] controlling Krylov subspace dimension, tolerance, maximum
+///   substeps, and optional operator norm hint.
+///
+/// # Returns
+///
+/// An [`ExpmvResult`] containing `w ≈ exp(t A) v`, accepted substep count, total matvec
+/// count, cumulative error estimate, and convergence flag. Returns `v` cloned with `0`
+/// matvecs when `n == 0`, `t == 0.0`, or `‖v‖₂ == 0`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `v.len() != op.nrows()`.
+/// - [`LibreSparseError::SingularMatrix`] if the host Padé denominator is singular.
+/// - Operator evaluation or GPU BLAS/transfer errors propagated from `op.apply` and
+///   underlying CubeCL primitives.
+///
+/// # References
+///
+/// - R. B. Sidje (1998), *Expokit: A Software Package for Computing Matrix Exponentials*,
+///   ACM Trans. Math. Softw. 24(1), 130–156.
+/// - Y. Saad (1992), *Analysis of Some Krylov Subspace Approximations to the Matrix
+///   Exponential Operator*, SIAM J. Numer. Anal. 29(1), 209–228.
 pub fn expmv<R, F, Op>(
     client: &ComputeClient<R>,
     op: &Op,
@@ -2929,9 +3184,41 @@ where
     expmv_core(client, op, t, v, config, false)
 }
 
-/// Compute the sparse/matrix-free matrix exponential action $w = \exp(t A) v$ on GPU for a
-/// **symmetric** [`LinearOperator<R, F>`] using Lanczos Krylov projection with reorthogonalization
-/// and Sidje's Expokit adaptive sub-stepping.
+/// Compute the sparse/matrix-free matrix exponential action `w = exp(t A) v` on GPU for a
+/// **symmetric** [`LinearOperator`].
+///
+/// Exploits symmetry of `A = Aᵀ` by seeding the symmetric three-term Lanczos recurrence
+/// followed by full two-pass `CGS2` reorthogonalization for finite-precision stability,
+/// combined with Sidje's (1998) Expokit adaptive sub-stepping and augmented `(m + 2) × (m + 2)`
+/// Padé error estimation.
+///
+/// # Parameters
+///
+/// - `client`: CubeCL GPU compute client.
+/// - `op`: Symmetric `n × n` linear operator `A = Aᵀ` implementing [`LinearOperator`].
+/// - `t`: Real scalar evolution time / scaling factor `t`.
+/// - `v`: Input GPU vector `v ∈ ℝ^n`.
+/// - `config`: [`ExpmvConfig`] controlling Krylov subspace dimension, tolerance, maximum
+///   substeps, and optional operator norm hint.
+///
+/// # Returns
+///
+/// An [`ExpmvResult`] containing `w ≈ exp(t A) v`, accepted substep count, total matvec
+/// count, cumulative error estimate, and convergence flag.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `v.len() != op.nrows()`.
+/// - [`LibreSparseError::SingularMatrix`] if the host Padé denominator is singular.
+/// - Operator evaluation or GPU BLAS/transfer errors propagated from `op.apply` and
+///   underlying CubeCL primitives.
+///
+/// # References
+///
+/// - R. B. Sidje (1998), *Expokit: A Software Package for Computing Matrix Exponentials*,
+///   ACM Trans. Math. Softw. 24(1), 130–156.
+/// - E. Gallopoulos and Y. Saad (1992), *Efficient Solution of Parabolic Equations by
+///   Krylov Approximation Methods*, SIAM J. Sci. Stat. Comput. 13(5), 1236–1264.
 pub fn expmv_symmetric<R, F, Op>(
     client: &ComputeClient<R>,
     op: &Op,
@@ -2947,9 +3234,43 @@ where
     expmv_core(client, op, t, v, config, true)
 }
 
-/// Compute the complex sparse/matrix-free matrix exponential action $w = \exp(t A) v$ on GPU for
-/// any [`ComplexLinearOperator<R, F>`] and complex scalar $t \in \mathbb{C}$ (for example,
-/// Schrödinger time evolution $e^{-i \Delta t H} \psi$ with $t = \text{Complex}(0, -\Delta t)$).
+/// Compute the complex sparse/matrix-free matrix exponential action `w = exp(t A) v` on
+/// GPU for any [`ComplexLinearOperator`] and complex scalar `t ∈ ℂ`.
+///
+/// Complex counterpart of [`expmv`] using complex Arnoldi projection (two-pass `CGS2`
+/// with Hermitian inner products `zdotc`), host complex `[13/13]` Padé exponentiation on
+/// the augmented `(m + 2) × (m + 2)` Hessenberg matrix, and Sidje's (1998) Expokit
+/// adaptive sub-stepping along the ray `t / |t|`. Well suited for unitary Schrödinger
+/// time evolution `exp(−i Δt H) ψ` by setting `t = Complex::new(0.0, −dt)`.
+///
+/// # Parameters
+///
+/// - `client`: CubeCL GPU compute client.
+/// - `op`: Complex `n × n` linear operator `A` implementing [`ComplexLinearOperator`].
+/// - `t`: Complex scalar multiplier `t ∈ ℂ`.
+/// - `v`: Input complex GPU vector `v ∈ ℂ^n`.
+/// - `config`: [`ExpmvConfig`] controlling Krylov subspace dimension, tolerance, maximum
+///   substeps, and optional operator norm hint.
+///
+/// # Returns
+///
+/// A [`ComplexExpmvResult`] containing `w ≈ exp(t A) v`, accepted substep count, total
+/// matvec count, cumulative error estimate, and convergence flag. Returns `v` cloned with
+/// `0` matvecs when `n == 0`, `|t| == 0`, or `‖v‖₂ == 0`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `v.len() != op.nrows()`.
+/// - [`LibreSparseError::SingularMatrix`] if the complex host Padé denominator is singular.
+/// - Operator evaluation or GPU complex BLAS/transfer errors propagated from `op.apply`
+///   and underlying CubeCL primitives.
+///
+/// # References
+///
+/// - R. B. Sidje (1998), *Expokit: A Software Package for Computing Matrix Exponentials*,
+///   ACM Trans. Math. Softw. 24(1), 130–156.
+/// - Y. Saad (1992), *Analysis of Some Krylov Subspace Approximations to the Matrix
+///   Exponential Operator*, SIAM J. Numer. Anal. 29(1), 209–228.
 pub fn zexpmv<R, F, Op>(
     client: &ComputeClient<R>,
     op: &Op,
@@ -3184,17 +3505,26 @@ where
 // 5. Dense Matrix Logarithm: `logm` & `zlogm` (Inverse Scaling & Squaring + Gauss-Legendre Padé)
 // ============================================================================
 
-/// Configuration for [`logm`] and [`zlogm`].
+/// Configuration for dense principal matrix logarithm routines ([`logm`] and [`zlogm`]).
+///
+/// # Common Use Cases
+///
+/// - Lie-group / Lie-algebra mappings (`SE(3)`, `SO(3)`, `GL(n)`) in robotics and physics.
+/// - Extracting continuous-time generators from discrete-time Markov transition matrices.
+/// - Riemannian geometry on symmetric positive definite (SPD) manifolds and matrix powers
+///   ([`powm`], [`zpowm`]).
 #[derive(Debug, Clone)]
 pub struct LogmConfig {
-    /// Maximum number of square-root reduction steps before Padé evaluation. Default: `32`.
+    /// Maximum number of square-root argument reduction steps `s` performed before
+    /// Gauss–Legendre Padé evaluation (default: `32`).
     pub max_sqrt_steps: usize,
-    /// Threshold $\theta$ on $\|A^{2^{-s}} - I\|_1$ to stop taking square roots (`<= 0.0` uses
-    /// precision defaults: `0.25` for `f64`, `0.30` for `f32`).
+    /// Stopping threshold `θ` on `‖A^(2^(−s)) − I‖₁` for terminating square-root reduction
+    /// (`≤ 0.0` uses precision defaults: `0.25` for `f64`, `0.30` for `f32`).
     pub theta: f64,
-    /// Inner [`sqrtm`] / [`zsqrtm`] convergence tolerance (`<= 0.0` uses precision default).
+    /// Convergence tolerance forwarded to the inner [`sqrtm`] / [`zsqrtm`] Denman–Beavers
+    /// solver (`≤ 0.0` uses precision default).
     pub sqrt_tol: f64,
-    /// Maximum Denman–Beavers iterations per square root. Default: `50`.
+    /// Maximum Denman–Beavers iterations per inner square root (default: `50`).
     pub sqrt_max_iters: usize,
 }
 
@@ -3209,29 +3539,33 @@ impl Default for LogmConfig {
     }
 }
 
-/// Result of [`logm`].
+/// Output of [`logm`]: real principal matrix logarithm `L = log(A)`.
 pub struct LogmResult<R: Runtime, F: Float> {
-    /// Principal matrix logarithm $L = \log(A)$ such that $\exp(L) = A$.
+    /// Principal matrix logarithm `L = log(A)` satisfying `exp(L) ≈ A`, with eigenvalues
+    /// having imaginary parts in `(−π, π)`.
     pub log: DenseMatrix<R, F>,
-    /// Number of square-root reduction steps $s$ performed.
+    /// Number of square-root argument reduction steps `s` performed.
     pub sqrt_steps: usize,
-    /// Diagonal Padé degree $[m/m]$ (number of Gauss–Legendre quadrature nodes) used.
+    /// Diagonal Padé degree `[m/m]` (number of Gauss–Legendre quadrature nodes) evaluated
+    /// (`0` if `A` or `A^(2^(−s))` equaled `I`).
     pub pade_degree: usize,
 }
 
-/// Result of [`zlogm`].
+/// Output of [`zlogm`]: complex principal matrix logarithm `L = log(A)`.
 pub struct ComplexLogmResult<R: Runtime, F: Float> {
-    /// Complex principal matrix logarithm $L = \log(A)$ such that $\exp(L) = A$.
+    /// Complex principal matrix logarithm `L = log(A)` satisfying `exp(L) ≈ A`, with
+    /// eigenvalues having imaginary parts in `(−π, π)`.
     pub log: ComplexDenseMatrix<R, F>,
-    /// Number of square-root reduction steps $s$ performed.
+    /// Number of square-root argument reduction steps `s` performed.
     pub sqrt_steps: usize,
-    /// Diagonal Padé degree $[m/m]$ (number of Gauss–Legendre quadrature nodes) used.
+    /// Diagonal Padé degree `[m/m]` (number of Gauss–Legendre quadrature nodes) evaluated
+    /// (`0` if `A` or `A^(2^(−s))` equaled `I`).
     pub pade_degree: usize,
 }
 
 /// Gauss–Legendre quadrature nodes and weights `(t_j, w_j)` on `[0, 1]`.
-/// Evaluating $\sum_{j=1}^m w_j (I + t_j X)^{-1} X$ yields the exact diagonal $[m/m]$ Padé
-/// approximant to $\log(I + X)$.
+/// Evaluating `Σ_{j=1}^m w_j (I + t_j X)⁻¹ X` yields the exact diagonal `[m/m]` Padé
+/// approximant to `log(I + X)`.
 const GL_NODES_3: [(f64, f64); 3] = [
     (1.127_016_653_792_583e-1, 2.777_777_777_777_778e-1),
     (5e-1, 4.444_444_444_444_444e-1),
@@ -3353,12 +3687,46 @@ fn z_dense_shift_scale_eye<R: Runtime, F: Float + CubeElement + num_traits::Floa
     }
 }
 
-/// Compute the real principal matrix logarithm $L = \log(A)$ on GPU via Higham–Al-Mohy
-/// inverse scaling-and-squaring ([`sqrtm`]) and Gauss–Legendre partial-fraction diagonal Padé
-/// evaluation:
-/// $$\log(I + X) \approx \sum_{j=1}^m w_j (I + t_j X)^{-1} X, \qquad \log(A) = 2^s \log(A^{2^{-s}}).$$
+/// Compute the real principal matrix logarithm `L = log(A)` on GPU.
 ///
-/// Requires $A \in \mathbb{R}^{n \times n}$ to have no eigenvalues on $(-\infty, 0]$.
+/// Uses Higham & Al-Mohy's inverse scaling-and-squaring method: repeatedly computes the
+/// principal square root via [`sqrtm`] (`s` times) until `‖A^(2^(−s)) − I‖₁ ≤ θ` (or
+/// `s == config.max_sqrt_steps`), evaluates the diagonal `[m/m]` Padé approximant to
+/// `log(I + X)` (`X = A^(2^(−s)) − I`) in partial-fraction Gauss–Legendre quadrature form
+///
+/// `log(I + X) ≈ Σ_{j=1}^m w_j (I + t_j X)⁻¹ X`
+///
+/// via GPU LU solves (`getrf` + `getrs`) with `m ∈ {5, 7, 8}` (`f64`) or `m ∈ {3, 5}`
+/// (`f32`), and rescales `log(A) = 2^s log(A^(2^(−s)))`.
+///
+/// Requires `A ∈ ℝ^(n × n)` to have no eigenvalues on the closed negative real axis
+/// `(−∞, 0]`.
+///
+/// # Parameters
+///
+/// - `client`: CubeCL GPU compute client.
+/// - `a`: Square `n × n` real dense matrix `A` on GPU with no eigenvalues on `(−∞, 0]`.
+/// - `config`: [`LogmConfig`] controlling square-root reduction steps, threshold `θ`, and
+///   inner Denman–Beavers square-root settings.
+///
+/// # Returns
+///
+/// A [`LogmResult`] containing `log = log(A)`, the number of square-root steps `s`, and
+/// the diagonal Padé degree `m` used. Returns an empty `0 × 0` matrix when `n == 0`, and
+/// the zero matrix with `pade_degree = 0` when `A = I`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+/// - [`LibreSparseError::SingularMatrix`] if an inner [`sqrtm`] iterate or a quadrature
+///   factor `(I + t_j X)` is singular during GPU LU factorization (`getrf`).
+/// - GPU BLAS/LAPACK or device-transfer errors propagated from underlying primitives.
+///
+/// # References
+///
+/// - N. J. Higham (2008), *Functions of Matrices: Theory and Computation*, Chapter 11, SIAM.
+/// - A. H. Al-Mohy and N. J. Higham (2012), *Improved Inverse Scaling and Squaring
+///   Algorithms for the Matrix Logarithm*, SIAM J. Sci. Comput. 34(4), C153–C169.
 pub fn logm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,
@@ -3456,11 +3824,41 @@ pub fn logm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 }
 
-/// Compute the complex principal matrix logarithm $L = \log(A)$ on GPU via inverse
-/// scaling-and-squaring ([`zsqrtm`]) and Gauss–Legendre partial-fraction Padé solves
-/// (`zgetrf`/`zgetrs`).
+/// Compute the complex principal matrix logarithm `L = log(A)` on GPU.
 ///
-/// Requires $A \in \mathbb{C}^{n \times n}$ to have no eigenvalues on $(-\infty, 0]$.
+/// Complex counterpart of [`logm`], using inverse scaling-and-squaring via [`zsqrtm`]
+/// followed by Gauss–Legendre partial-fraction diagonal Padé solves (`zgetrf` + `zgetrs`)
+/// and rescaling `log(A) = 2^s log(A^(2^(−s)))`.
+///
+/// Requires `A ∈ ℂ^(n × n)` to have no eigenvalues on the closed negative real axis
+/// `(−∞, 0]`.
+///
+/// # Parameters
+///
+/// - `client`: CubeCL GPU compute client.
+/// - `a`: Square `n × n` complex dense matrix `A ∈ ℂ^(n × n)` on GPU with no eigenvalues
+///   on `(−∞, 0]`.
+/// - `config`: [`LogmConfig`] controlling square-root reduction steps, threshold `θ`, and
+///   inner complex Denman–Beavers square-root settings.
+///
+/// # Returns
+///
+/// A [`ComplexLogmResult`] containing `log = log(A)`, the number of square-root steps `s`,
+/// and the diagonal Padé degree `m` used. Returns an empty `0 × 0` matrix when `n == 0`,
+/// and the zero matrix with `pade_degree = 0` when `A = I`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+/// - [`LibreSparseError::SingularMatrix`] if an inner [`zsqrtm`] iterate or a quadrature
+///   factor `(I + t_j X)` is singular during GPU complex LU factorization (`zgetrf`).
+/// - GPU complex BLAS/LAPACK or device-transfer errors propagated from underlying ops.
+///
+/// # References
+///
+/// - N. J. Higham (2008), *Functions of Matrices: Theory and Computation*, Chapter 11, SIAM.
+/// - A. H. Al-Mohy and N. J. Higham (2012), *Improved Inverse Scaling and Squaring
+///   Algorithms for the Matrix Logarithm*, SIAM J. Sci. Comput. 34(4), C153–C169.
 pub fn zlogm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &ComplexDenseMatrix<R, F>,
@@ -3560,26 +3958,37 @@ pub fn zlogm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 // 6. Arbitrary Real Matrix Power: `powm` & `zpowm`
 // ============================================================================
 
-/// Configuration for [`powm`] and [`zpowm`].
+/// Configuration for arbitrary real matrix power routines ([`powm`] and [`zpowm`]).
+///
+/// # Common Use Cases
+///
+/// - Fractional matrix powers `A^p` for covariance interpolation, geodesic paths on the
+///   SPD manifold (`A^t`), and fractional diffusion operators.
+/// - Exact integer matrix powers `A^k` (including negative exponents `A^(−|k|)`) via GPU
+///   binary exponentiation.
 #[derive(Debug, Clone, Default)]
 pub struct PowmConfig {
-    /// Configuration forwarded to [`logm`] / [`zlogm`] (and [`sqrtm`] / [`zsqrtm`] for `p = ±0.5`).
+    /// Configuration forwarded to [`logm`] / [`zlogm`] for fractional exponents (and its
+    /// `sqrt_tol` / `sqrt_max_iters` settings forwarded to [`sqrtm`] / [`zsqrtm`] when
+    /// `p = ±0.5`).
     pub logm: LogmConfig,
 }
 
-/// Result of [`powm`].
+/// Output of [`powm`]: real matrix power `A^p`.
 pub struct PowmResult<R: Runtime, F: Float> {
-    /// Matrix power $A^p$.
+    /// Computed matrix power `A^p` on GPU.
     pub power: DenseMatrix<R, F>,
-    /// Number of matrix square roots performed (0 for integer powers).
+    /// Number of inner matrix square roots performed (`0` for integer powers, `1` for
+    /// `p = ±0.5`, or the `sqrt_steps` from [`logm`] for general fractional exponents).
     pub sqrt_steps: usize,
 }
 
-/// Result of [`zpowm`].
+/// Output of [`zpowm`]: complex matrix power `A^p`.
 pub struct ComplexPowmResult<R: Runtime, F: Float> {
-    /// Complex matrix power $A^p$.
+    /// Computed complex matrix power `A^p` on GPU.
     pub power: ComplexDenseMatrix<R, F>,
-    /// Number of matrix square roots performed (0 for integer powers).
+    /// Number of inner complex matrix square roots performed (`0` for integer powers, `1`
+    /// for `p = ±0.5`, or the `sqrt_steps` from [`zlogm`] for general fractional exponents).
     pub sqrt_steps: usize,
 }
 
@@ -3713,12 +4122,44 @@ fn z_dense_int_pow<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(res)
 }
 
-/// Compute an arbitrary real matrix power $A^p$ on GPU:
-/// - Exact binary exponentiation (`gemm` / `getrf`+`getrs`) for integer $p$.
-/// - Direct [`sqrtm`] for $p = \pm 0.5$.
-/// - Integer-plus-fractional split $p = k + \alpha$ ($|\alpha| \le 0.5$) computing
-///   $A^p = A^k \exp(\alpha \log(A))$ for general real $p$ (minimizing exponential error
-///   amplification).
+/// Compute an arbitrary real matrix power `A^p` on GPU for a real square matrix `A`.
+///
+/// Dispatches to the most accurate and efficient strategy for exponent `p`:
+/// - `p == 0`: returns the `n × n` identity matrix immediately.
+/// - Integer `p` with `|p| ≤ 10⁹`: exact binary exponentiation on GPU via `gemm` (plus a
+///   single LU inversion `getrf` + `getrs` when `p < 0`).
+/// - `p = ±0.5`: direct [`sqrtm`] returning `A^(1/2)` or `A^(−1/2)`.
+/// - General real `p`: splits `p = k + α` with `k = round(p)` (when `|p| ≤ 10⁹`, else
+///   `k = 0`) and `|α| ≤ 0.5`, computes `A^α = exp(α log(A))` via [`logm`] and [`expm`],
+///   and multiplies `A^k · A^α` to minimize exponential error amplification.
+///
+/// Non-integer exponents require `A ∈ ℝ^(n × n)` to have no eigenvalues on `(−∞, 0]`.
+///
+/// # Parameters
+///
+/// - `client`: CubeCL GPU compute client.
+/// - `a`: Square `n × n` real dense matrix `A` on GPU.
+/// - `p`: Finite real exponent `p`.
+/// - `config`: [`PowmConfig`] supplying inner [`LogmConfig`] / square-root parameters.
+///
+/// # Returns
+///
+/// A [`PowmResult`] containing `power = A^p` and the number of inner matrix square roots
+/// performed. Returns an empty `0 × 0` matrix when `n == 0`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+/// - [`LibreSparseError::InvalidConfig`] if `p` is `NaN` or infinite.
+/// - [`LibreSparseError::SingularMatrix`] if `A` is singular for `p < 0`, or if an inner
+///   [`sqrtm`]/[`logm`]/[`expm`] LU solve encounters a singular matrix.
+/// - GPU BLAS/LAPACK or device-transfer errors propagated from underlying primitives.
+///
+/// # References
+///
+/// - N. J. Higham and L. Lin (2011), *A Schur–Padé Algorithm for Fractional Powers of a
+///   Matrix*, SIAM J. Matrix Anal. Appl. 32(3), 1056–1078.
+/// - N. J. Higham (2008), *Functions of Matrices: Theory and Computation*, Chapter 7, SIAM.
 pub fn powm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,
@@ -3804,8 +4245,41 @@ pub fn powm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     })
 }
 
-/// Compute an arbitrary real matrix power $A^p$ for a complex matrix $A \in \mathbb{C}^{n \times n}$
-/// on GPU.
+/// Compute an arbitrary real matrix power `A^p` on GPU for a complex square matrix
+/// `A ∈ ℂ^(n × n)`.
+///
+/// Complex counterpart of [`powm`]: uses exact GPU binary exponentiation (`zgemm`, plus
+/// `zgetrf` + `zgetrs` for `p < 0`) for integer `p` (`|p| ≤ 10⁹`), direct [`zsqrtm`] for
+/// `p = ±0.5`, and the split `A^p = A^k exp(α log(A))` (`p = k + α`, `|α| ≤ 0.5`) via
+/// [`zlogm`] and [`zexpm`] for general real exponents.
+///
+/// Non-integer exponents require `A ∈ ℂ^(n × n)` to have no eigenvalues on `(−∞, 0]`.
+///
+/// # Parameters
+///
+/// - `client`: CubeCL GPU compute client.
+/// - `a`: Square `n × n` complex dense matrix `A ∈ ℂ^(n × n)` on GPU.
+/// - `p`: Finite real exponent `p`.
+/// - `config`: [`PowmConfig`] supplying inner [`LogmConfig`] / square-root parameters.
+///
+/// # Returns
+///
+/// A [`ComplexPowmResult`] containing `power = A^p` and the number of inner complex matrix
+/// square roots performed. Returns an empty `0 × 0` matrix when `n == 0`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+/// - [`LibreSparseError::InvalidConfig`] if `p` is `NaN` or infinite.
+/// - [`LibreSparseError::SingularMatrix`] if `A` is singular for `p < 0`, or if an inner
+///   [`zsqrtm`]/[`zlogm`]/[`zexpm`] complex LU solve encounters a singular matrix.
+/// - GPU complex BLAS/LAPACK or device-transfer errors propagated from underlying ops.
+///
+/// # References
+///
+/// - N. J. Higham and L. Lin (2011), *A Schur–Padé Algorithm for Fractional Powers of a
+///   Matrix*, SIAM J. Matrix Anal. Appl. 32(3), 1056–1078.
+/// - N. J. Higham (2008), *Functions of Matrices: Theory and Computation*, Chapter 7, SIAM.
 pub fn zpowm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &ComplexDenseMatrix<R, F>,
@@ -3895,23 +4369,55 @@ pub fn zpowm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 // 7. Fréchet Derivative of the Matrix Exponential: `expm_frechet`
 // ============================================================================
 
-/// Result of [`expm_frechet`].
+/// Output of [`expm_frechet`]: matrix exponential `exp(A)` and its directional Fréchet
+/// derivative `L_exp(A, E)`.
 pub struct ExpmFrechetResult<R: Runtime, F: Float> {
-    /// Matrix exponential $\exp(A)$.
+    /// Matrix exponential `exp(A)` on GPU.
     pub expm: DenseMatrix<R, F>,
-    /// Fréchet derivative $L_{\exp}(A, E) = \left.\frac{d}{dt}\exp(A + t E)\right|_{t=0}$.
+    /// Fréchet derivative `L_exp(A, E) = (d/dt) exp(A + t E)|_{t=0}` on GPU.
     pub frechet: DenseMatrix<R, F>,
-    /// Number of scaling-and-squaring steps $s$ used.
+    /// Number of scaling-and-squaring steps `s` performed.
     pub squarings: u32,
 }
 
-/// Compute both the matrix exponential $\exp(A)$ and its Fréchet derivative $L_{\exp}(A, E)$ in
-/// direction $E$ simultaneously on GPU via Al-Mohy & Higham's (2009) coupled scaling-and-squaring
-/// Padé differentiation algorithm.
+/// Compute the real matrix exponential `exp(A)` and its directional Fréchet derivative
+/// `L_exp(A, E) = (d/dt) exp(A + t E)|_{t=0}` simultaneously on GPU.
 ///
-/// Reuses a single GPU LU factorization (`getrf`) of $(V - U)$ to solve both the base Padé
-/// rational approximant and its differentiated right-hand side, followed by coupled squarings
-/// $L_{k+1} = R_k L_k + L_k R_k$, $R_{k+1} = R_k^2$.
+/// Implements Al-Mohy & Higham's (2009) coupled scaling-and-squaring Padé differentiation
+/// algorithm. Scales both `B = 2^(−s) A` and `E_s = 2^(−s) E` using the optimal Padé
+/// degree (`[3/3]..=[13/13]` for `f64`, `[3/3]..=[7/7]` for `f32`) determined from `‖A‖₁`,
+/// evaluates the Padé polynomials `(U, V)` together with their directional derivatives
+/// `(L_U, L_V)`, reuses a **single** GPU LU factorization (`getrf`) of `V − U` to solve
+/// both `(V − U) R₀ = V + U` and `(V − U) L₀ = (L_V + L_U) − (L_V − L_U) R₀`, and applies
+/// `s` coupled squarings `L_{k+1} = R_k L_k + L_k R_k`, `R_{k+1} = R_k²`.
+///
+/// # Parameters
+///
+/// - `client`: CubeCL GPU compute client.
+/// - `a`: Square `n × n` real dense matrix `A` on GPU.
+/// - `e`: Square `n × n` real dense direction matrix `E` on GPU (same shape as `a`).
+///
+/// # Returns
+///
+/// An [`ExpmFrechetResult`] containing `expm = exp(A)`, `frechet = L_exp(A, E)`, and the
+/// squaring count `s`. Returns empty `0 × 0` matrices when `n == 0`, and `(I, E, 0)` when
+/// `‖A‖₁ == 0`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square or `e` does not have the
+///   same `n × n` dimensions as `a`.
+/// - [`LibreSparseError::SingularMatrix`] if the Padé denominator `V − U` is numerically
+///   singular during GPU LU factorization (`getrf`).
+/// - GPU BLAS/LAPACK or device-transfer errors propagated from underlying primitives.
+///
+/// # References
+///
+/// - A. H. Al-Mohy and N. J. Higham (2009), *Computing the Fréchet Derivative of the Matrix
+///   Exponential, with an Application to Condition Number Estimation*, SIAM J. Matrix Anal.
+///   Appl. 30(4), 1639–1657.
+/// - N. J. Higham (2008), *Functions of Matrices: Theory and Computation*, Chapter 3 and
+///   Chapter 10, SIAM.
 pub fn expm_frechet<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,

@@ -18,7 +18,7 @@
 //!   streams onto a single `wgpu::Queue`, so this adapter degrades cleanly to a zero-overhead
 //!   single-stream passthrough of the caller's `ComputeClient`.
 //! - Set `LIBRESPARSE_SINGLE_STREAM=1` in the environment to force single-stream execution on all
-//!   backends (useful for A/B benchmarking).
+//!   backends (useful for A/B benchmarking or debugging stream ordering).
 
 use std::sync::OnceLock;
 
@@ -45,8 +45,16 @@ fn single_stream_forced() -> bool {
     })
 }
 
-/// Returns `true` if runtime `R` supports true hardware multi-stream concurrency under CubeCL 0.10
-/// (currently CUDA, unless disabled via `LIBRESPARSE_SINGLE_STREAM=1`).
+/// Checks whether CubeCL runtime `R` supports true hardware multi-stream concurrency.
+///
+/// Currently returns `true` for `CudaRuntime` (when compiled with `--features cuda`), unless
+/// the environment variable `LIBRESPARSE_SINGLE_STREAM` is set to `1` or `true` (cached on
+/// first query via `OnceLock`). Returns `false` on WebGPU/Vulkan/CPU runtimes where queues
+/// are serialized.
+///
+/// # Returns
+/// `true` if distinct hardware worker streams will be created by [`StreamPool::new`], or
+/// `false` if all work falls back to the caller's primary stream.
 pub fn multi_stream_supported<R: Runtime>() -> bool {
     if single_stream_forced() {
         return false;
@@ -60,11 +68,18 @@ pub fn multi_stream_supported<R: Runtime>() -> bool {
     false
 }
 
-/// Lightweight pool of a primary caller stream plus `k` auxiliary worker streams.
+/// Lightweight pool of a primary caller stream plus `k` auxiliary hardware worker streams.
 ///
-/// Reuses fixed relative stream slots (`StreamId::current().value + 1 + slot`) so repeated solver
-/// calls share the same small set of CUDA streams and pooled memory allocators without leaking
-/// streams or bloating VRAM.
+/// Commonly used by supernodal sparse direct factorizations (concurrently factoring
+/// independent elimination-tree branches), variable-batched dense kernels, overlapping
+/// domain-decomposition subdomains, and custom multi-stream GPU pipelines to overlap small
+/// independent kernels without host synchronization.
+///
+/// Reuses fixed relative stream slots (`StreamId::current().value + 1 + slot`, capped at 16
+/// workers) so repeated solver calls share the same small set of CUDA streams and pooled
+/// memory allocators without leaking streams or bloating VRAM. On backends without hardware
+/// multi-stream support (such as WGPU), every worker accessor transparently aliases the
+/// primary stream and all cross-stream waits become zero-cost no-ops.
 pub struct StreamPool<R: Runtime> {
     primary: ComputeClient<R>,
     workers: Vec<ComputeClient<R>>,
@@ -72,10 +87,20 @@ pub struct StreamPool<R: Runtime> {
 }
 
 impl<R: Runtime> StreamPool<R> {
-    /// Create a stream pool anchored on `primary` with `num_workers` auxiliary worker streams.
+    /// Creates a stream pool anchored on `primary` with up to `num_workers` auxiliary worker
+    /// streams.
     ///
-    /// On backends without hardware multi-stream support (or when `num_workers == 0`), all
-    /// worker accessors return `primary` and all cross-stream waits are zero-cost no-ops.
+    /// Worker count is clamped to `16` to avoid exhausting CubeCL's 128-stream CUDA pool.
+    /// On backends where [`multi_stream_supported`] returns `false` (or when
+    /// `num_workers == 0`), no auxiliary streams are created: all worker accessors return
+    /// `primary` and all cross-stream waits are zero-cost no-ops.
+    ///
+    /// # Parameters
+    /// - `primary`: Caller's CubeCL [`ComputeClient`] representing the primary stream.
+    /// - `num_workers`: Desired number of auxiliary hardware worker streams (clamped to `16`).
+    ///
+    /// # Returns
+    /// A configured [`StreamPool`] ready to dispatch concurrent work and device-side fences.
     pub fn new(primary: &ComputeClient<R>, num_workers: usize) -> Self {
         let enabled = num_workers > 0 && multi_stream_supported::<R>();
         if !enabled {
@@ -112,25 +137,56 @@ impl<R: Runtime> StreamPool<R> {
         }
     }
 
-    /// Returns `true` when distinct hardware worker streams are active.
+    /// Returns `true` when distinct hardware worker streams are active in this pool.
+    ///
+    /// # Parameters
+    /// - `self`: Reference to this [`StreamPool`].
+    ///
+    /// # Returns
+    /// `true` if multi-stream execution is active, or `false` when operating in single-stream
+    /// fallback mode.
     #[inline]
     pub fn is_multi_stream(&self) -> bool {
         self.enabled
     }
 
-    /// Number of active worker streams (`0` when single-stream).
+    /// Returns the number of active auxiliary worker streams (`0` in single-stream fallback mode).
+    ///
+    /// # Parameters
+    /// - `self`: Reference to this [`StreamPool`].
+    ///
+    /// # Returns
+    /// Number of auxiliary worker streams (`0..=16`).
     #[inline]
     pub fn num_workers(&self) -> usize {
         self.workers.len()
     }
 
-    /// Returns the primary (caller's) stream client.
+    /// Returns a reference to the primary (caller's) stream [`ComputeClient`].
+    ///
+    /// # Parameters
+    /// - `self`: Reference to this [`StreamPool`].
+    ///
+    /// # Returns
+    /// Borrowed [`ComputeClient`] bound to the primary stream.
     #[inline]
     pub fn primary(&self) -> &ComputeClient<R> {
         &self.primary
     }
 
-    /// Returns worker stream `idx` (or `primary` if single-stream).
+    /// Returns a reference to auxiliary worker stream `idx`, or [`Self::primary`] when running
+    /// in single-stream fallback mode.
+    ///
+    /// # Parameters
+    /// - `self`: Reference to this [`StreamPool`].
+    /// - `idx`: 0-based worker stream index (`idx < self.num_workers()` when
+    ///   [`Self::is_multi_stream`] is `true`).
+    ///
+    /// # Returns
+    /// Borrowed [`ComputeClient`] bound to worker stream `idx` (or `primary` if single-stream).
+    ///
+    /// # Panics
+    /// Panics if [`Self::is_multi_stream`] is `true` and `idx >= self.num_workers()`.
     #[inline]
     pub fn worker(&self, idx: usize) -> &ComputeClient<R> {
         if self.enabled {
@@ -161,7 +217,18 @@ impl<R: Runtime> StreamPool<R> {
         }
     }
 
-    /// Make `worker(worker_idx)` wait on all prior work submitted to `primary`.
+    /// Inserts a device-side barrier making `worker(worker_idx)` wait for all prior work
+    /// submitted to [`Self::primary`] without blocking the host thread.
+    ///
+    /// No-op in single-stream fallback mode.
+    ///
+    /// # Parameters
+    /// - `self`: Reference to this [`StreamPool`].
+    /// - `worker_idx`: 0-based index of the waiting worker stream (`< self.num_workers()` when
+    ///   multi-stream is enabled).
+    ///
+    /// # Panics
+    /// Panics if [`Self::is_multi_stream`] is `true` and `worker_idx >= self.num_workers()`.
     #[inline]
     pub fn wait_worker_on_primary(&self, worker_idx: usize) {
         if self.enabled {
@@ -169,7 +236,18 @@ impl<R: Runtime> StreamPool<R> {
         }
     }
 
-    /// Make `primary` wait on all prior work submitted to `worker(worker_idx)`.
+    /// Inserts a device-side barrier making [`Self::primary`] wait for all prior work
+    /// submitted to `worker(worker_idx)` without blocking the host thread.
+    ///
+    /// No-op in single-stream fallback mode.
+    ///
+    /// # Parameters
+    /// - `self`: Reference to this [`StreamPool`].
+    /// - `worker_idx`: 0-based index of the source worker stream (`< self.num_workers()` when
+    ///   multi-stream is enabled).
+    ///
+    /// # Panics
+    /// Panics if [`Self::is_multi_stream`] is `true` and `worker_idx >= self.num_workers()`.
     #[inline]
     pub fn wait_primary_on_worker(&self, worker_idx: usize) {
         if self.enabled {
@@ -177,7 +255,19 @@ impl<R: Runtime> StreamPool<R> {
         }
     }
 
-    /// Make `worker(dst_idx)` wait on all prior work submitted to `worker(src_idx)`.
+    /// Inserts a device-side barrier making `worker(dst_idx)` wait for all prior work
+    /// submitted to `worker(src_idx)` without blocking the host thread.
+    ///
+    /// No-op in single-stream fallback mode or when `dst_idx == src_idx`.
+    ///
+    /// # Parameters
+    /// - `self`: Reference to this [`StreamPool`].
+    /// - `dst_idx`: 0-based index of the waiting (destination) worker stream.
+    /// - `src_idx`: 0-based index of the producing (source) worker stream.
+    ///
+    /// # Panics
+    /// Panics if [`Self::is_multi_stream`] is `true`, `dst_idx != src_idx`, and either index is
+    /// `>= self.num_workers()`.
     #[inline]
     pub fn wait_worker_on_worker(&self, dst_idx: usize, src_idx: usize) {
         if self.enabled && dst_idx != src_idx {
@@ -185,8 +275,14 @@ impl<R: Runtime> StreamPool<R> {
         }
     }
 
-    /// Make `primary` wait on all worker streams so the caller's stream observes completed results
-    /// without blocking the host.
+    /// Inserts device-side barriers making [`Self::primary`] wait on every auxiliary worker
+    /// stream so subsequent work on the caller's stream observes all worker results without
+    /// blocking the host thread.
+    ///
+    /// No-op in single-stream fallback mode.
+    ///
+    /// # Parameters
+    /// - `self`: Reference to this [`StreamPool`].
     #[inline]
     pub fn join_all(&self) {
         if self.enabled {
@@ -196,12 +292,21 @@ impl<R: Runtime> StreamPool<R> {
         }
     }
 
-    /// Fan out `num_jobs` mutually independent jobs round-robin across `primary` and up to
-    /// `self.num_workers()` auxiliary worker streams, emitting device fences **only** for worker
-    /// streams that actually receive work.
+    /// Fans out `num_jobs` mutually independent GPU jobs round-robin across [`Self::primary`]
+    /// and up to `self.num_workers()` auxiliary worker streams, emitting device-side fork and
+    /// join fences **only** for worker streams that actually receive work.
     ///
-    /// When single-stream or `num_jobs <= 1`, executes directly on `primary` with zero fence
-    /// overhead.
+    /// Before launching jobs, each active worker stream waits on `primary` so it observes all
+    /// previously submitted setup work. After launching all jobs, `primary` waits on every
+    /// active worker stream. When single-stream or `num_jobs <= 1`, executes directly on
+    /// `primary` with zero fence overhead.
+    ///
+    /// # Parameters
+    /// - `self`: Reference to this [`StreamPool`].
+    /// - `num_jobs`: Total number of independent indexed jobs (`0..num_jobs`).
+    /// - `job`: Closure invoked once per index `idx in 0..num_jobs` with the assigned stream's
+    ///   [`ComputeClient`] and job index `idx`. Concurrent jobs must not race on shared
+    ///   mutable device buffers.
     pub fn fork_join_indexed<F>(&self, num_jobs: usize, mut job: F)
     where
         F: FnMut(&ComputeClient<R>, usize),

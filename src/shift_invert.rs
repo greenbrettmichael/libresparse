@@ -1,12 +1,28 @@
-//! Shift-and-Invert spectral transformation operators and interior sparse eigensolvers:
+//! Shift-and-Invert spectral transformation operators and interior sparse eigensolvers.
 //!
-//! - **Symmetric interior eigenvalues** ([`ShiftInvertSymOperator`] & [`shift_invert_sym_eig`]):
-//!   reuses [`SparseLdlt`] on the shifted indefinite matrix $(A - \sigma B)$ (exposing exact
-//!   Sylvester [`Inertia`] for eigenvalue counting around $\sigma$) coupled with $B$-inner-product
-//!   Thick-Restart Lanczos ([`lanczos_eig_b_inner`]).
-//! - **Non-symmetric interior eigenvalues** ([`ShiftInvertNonSymOperator`] &
-//!   [`shift_invert_nonsym_eig`]): reuses [`SparseLu`] on $(A - \sigma B)$ coupled with
-//!   Krylov–Schur Arnoldi ([`arnoldi_eig`]).
+//! Standard Krylov methods converge rapidly to extremal eigenvalues but slowly to interior or
+//! tightly clustered eigenvalues. Applying the shift-and-invert spectral transformation
+//! `M = (A - σ B)⁻¹ B` (or `(A - σ I)⁻¹` when `B = I`) maps eigenvalues `λ` of `A x = λ B x`
+//! closest to the target shift `σ` to the largest-magnitude, well-separated eigenvalues
+//! `μ = 1 / (λ - σ)` of `M` while preserving the exact eigenvectors `x`.
+//!
+//! # Solvers & Operators
+//! - **Symmetric interior / buckling / vibration modes** ([`ShiftInvertSymOperator`],
+//!   [`shift_invert_sym_eig`], [`shift_invert_sym_eig_with_operator`]):
+//!   Factorizes the shifted symmetric indefinite matrix `(A - σ B)` via GPU [`SparseLdlt`]
+//!   (exposing exact Sylvester [`Inertia`] for eigenvalue counting in intervals `[σ₁, σ₂]`),
+//!   coupled with `B`-inner-product Thick-Restart Lanczos ([`lanczos_eig_b_inner`]).
+//! - **Non-symmetric interior modes** ([`ShiftInvertNonSymOperator`],
+//!   [`shift_invert_nonsym_eig`], [`shift_invert_nonsym_eig_with_operator`]):
+//!   Factorizes `(A - σ B)` via GPU [`SparseLu`], coupled with Krylov–Schur Arnoldi
+//!   ([`arnoldi_eig`]), recovering both real and complex-conjugate interior eigenpairs near `σ`.
+//!
+//! # References
+//! - Ericsson, T., & Ruhe, A. (1980). The spectral transformation Lanczos method for the
+//!   numerical solution of large sparse generalized symmetric eigenvalue problems. *Mathematics
+//!   of Computation*, 35(152), 1251–1268.
+//! - Saad, Y. (2011). *Numerical Methods for Large Eigenvalue Problems* (2nd ed.), §8.3. SIAM.
+//! - Lehoucq, R. B., Sorensen, D. C., & Yang, C. (1998). *ARPACK Users' Guide*. SIAM.
 
 use std::sync::Mutex;
 
@@ -78,26 +94,30 @@ fn build_shifted_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 // Symmetric Shift-and-Invert Operator & Solver (SparseLdlt + Lanczos)
 // ============================================================================
 
-/// Configuration for [`shift_invert_sym_eig`].
+/// Configuration for [`shift_invert_sym_eig`] and [`shift_invert_sym_eig_with_operator`].
+///
+/// Configures the target shift `σ`, number of interior symmetric eigenpairs, inner Lanczos
+/// parameters, and the underlying sparse symmetric indefinite [`SparseLdlt`] factorization.
 #[derive(Debug, Clone)]
 pub struct ShiftInvertSymConfig {
-    /// Number of eigenvalues closest to [`Self::sigma`] to compute.
+    /// Number of eigenvalues closest to [`Self::sigma`] to compute (`1 <= k <= n`).
     pub num_eigenvalues: usize,
-    /// Real spectral shift $\sigma$. Eigenvalues closest to $\sigma$ are mapped to the largest
-    /// magnitude eigenvalues $\mu = 1 / (\lambda - \sigma)$ of $(A - \sigma B)^{-1} B$.
+    /// Real spectral shift `σ`. Eigenvalues `λ` closest to `σ` are mapped to the largest-magnitude
+    /// eigenvalues `μ = 1 / (λ - σ)` of `(A - σ B)⁻¹ B`. Avoid choosing `σ` identically equal to
+    /// an eigenvalue so `(A - σ B)` remains nonsingular.
     pub sigma: f64,
-    /// Optional Krylov subspace dimension `m` (passed to [`LanczosConfig::ncv`]).
+    /// Optional Krylov subspace dimension `m` passed to [`LanczosConfig::ncv`].
     pub ncv: Option<usize>,
-    /// Relative residual convergence tolerance on the original problem:
-    /// $\|A x_j - \lambda_j B x_j\|_2 \le \text{tol} \cdot (1 + |\lambda_j|)$.
+    /// Relative residual convergence tolerance on the original eigenproblem:
+    /// `‖A xⱼ - λⱼ B xⱼ‖₂ ≤ tol_eff · (1 + |λⱼ|)` (where `tol_eff = max(tol, 8 · ε)`).
     pub tol: f64,
     /// Maximum number of Thick-Restart Lanczos cycles.
     pub max_restarts: usize,
-    /// Fill-reducing ordering for the [`SparseLdlt`] factorization of $(A - \sigma B)$.
+    /// Fill-reducing permutation ordering for the [`SparseLdlt`] factorization of `(A - σ B)`.
     pub ordering: Ordering,
-    /// [`SparseLdlt`] pivoting and supernode configuration.
+    /// [`SparseLdlt`] Bunch–Kaufman pivoting and supernode configuration.
     pub ldlt_config: LdltConfig,
-    /// Deterministic PRNG seed for the Lanczos starting vector.
+    /// Deterministic PRNG seed for the inner Lanczos starting vector.
     pub seed: u64,
 }
 
@@ -116,12 +136,15 @@ impl Default for ShiftInvertSymConfig {
     }
 }
 
-/// Reusable symmetric shift-and-invert linear operator $M = (A - \sigma B)^{-1} B$ (or
-/// $(A - \sigma I)^{-1}$ when `B` is `None`), backed by a factored GPU [`SparseLdlt`].
+/// Reusable symmetric shift-and-invert linear operator `M = (A - σ B)⁻¹ B` (or `(A - σ I)⁻¹`
+/// when `B` is `None`), backed by a factored GPU [`SparseLdlt`].
 ///
-/// Implements [`LinearOperator`] (including BLAS-3 [`LinearOperator::apply_mat`] via
-/// [`SparseLdlt::solve_mat`]) and exposes Sylvester [`Inertia`] of $(A - \sigma B)$ for exact
-/// eigenvalue counting in intervals $[\sigma_1, \sigma_2]$.
+/// Designed for computing interior eigenvalues, structural vibration modes (`K φ = ω² M φ`),
+/// finite-element buckling loads, and quantum excited states near a target energy `σ`. Implements
+/// [`LinearOperator`] (including BLAS-3 [`LinearOperator::apply_mat`] via [`SparseLdlt::solve_mat`])
+/// so it can be passed directly to [`shift_invert_sym_eig_with_operator`], [`lanczos_eig_b_inner`],
+/// or custom iterative pipelines. Also exposes exact Sylvester [`Inertia`] of `(A - σ B)` for
+/// spectrum slicing (counting how many eigenvalues lie in any interval `[σ₁, σ₂]`).
 pub struct ShiftInvertSymOperator<'a, R: Runtime, F: Float + CubeElement> {
     n: usize,
     sigma: f64,
@@ -131,8 +154,33 @@ pub struct ShiftInvertSymOperator<'a, R: Runtime, F: Float + CubeElement> {
 }
 
 impl<'a, R: Runtime, F: Float + CubeElement + num_traits::Float> ShiftInvertSymOperator<'a, R, F> {
-    /// Form $(A - \sigma B)$ (or $(A - \sigma I)$ when `b` is `None`), perform symbolic analysis,
-    /// and compute its GPU symmetric indefinite $L D L^T$ factorization.
+    /// Form the shifted sparse matrix `(A - σ B)` (or `(A - σ I)` when `b` is `None`), perform
+    /// symbolic fill-reducing analysis, and compute its GPU symmetric indefinite `L D Lᵀ`
+    /// factorization.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used to form the shifted matrix and run [`SparseLdlt`].
+    /// - `a`: Symmetric square `n × n` sparse [`CsrMatrix`] on device.
+    /// - `b`: Optional symmetric positive-definite `n × n` mass matrix [`CsrMatrix`] (`None` for
+    ///   standard problem `A x = λ x`).
+    /// - `sigma`: Real spectral shift `σ`.
+    /// - `ordering`: Fill-reducing permutation ([`Ordering`]) for [`SparseLdlt`].
+    /// - `ldlt_config`: Pivoting and supernode configuration ([`LdltConfig`]).
+    ///
+    /// # Returns
+    /// A factored [`ShiftInvertSymOperator`] ready for repeated `apply` / `apply_mat` solves and
+    /// Sylvester inertia inspection.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square or `b` does not match `a`'s
+    ///   dimensions.
+    /// - Propagates [`SparseLdlt`] symbolic/numeric factorization errors (e.g.,
+    ///   [`LibreSparseError::SingularMatrix`] if `σ` hits an exact eigenvalue or `(A - σ B)` is
+    ///   numerically singular).
+    ///
+    /// # References
+    /// - Ericsson, T., & Ruhe, A. (1980). The spectral transformation Lanczos method.
+    ///   *Mathematics of Computation*, 35(152), 1251–1268.
     pub fn new(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
@@ -154,16 +202,18 @@ impl<'a, R: Runtime, F: Float + CubeElement + num_traits::Float> ShiftInvertSymO
         })
     }
 
-    /// Real shift $\sigma$ used to build this operator.
+    /// Return the real spectral shift `σ` used to construct this operator.
     #[inline]
     pub fn sigma(&self) -> f64 {
         self.sigma
     }
 
-    /// Exact Sylvester inertia `(n_pos, n_neg, n_zero)` of $(A - \sigma B)$.
+    /// Return the exact Sylvester [`Inertia`] `(n_pos, n_neg, n_zero)` of `(A - σ B)`.
     ///
-    /// When $B$ is SPD, `inertia().n_neg` equals the exact number of eigenvalues of $A x = \lambda B x$
-    /// strictly less than $\sigma$.
+    /// By Sylvester's Law of Inertia, when `B` is symmetric positive definite, `inertia().n_neg`
+    /// equals the exact number of eigenvalues of `A x = λ B x` strictly less than `σ`. Evaluating
+    /// inertia at two shifts `σ₁ < σ₂` yields the exact eigenvalue count in `[σ₁, σ₂)` as
+    /// `inertia(σ₂).n_neg - inertia(σ₁).n_neg`.
     #[inline]
     pub fn inertia(&self) -> Inertia {
         self.inertia
@@ -216,12 +266,48 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F
     }
 }
 
-/// Compute `k` interior eigenvalues of a symmetric standard ($A x = \lambda x$) or generalized
-/// ($A x = \lambda B x$, $B$ SPD) sparse matrix closest to shift `config.sigma` via
-/// **Shift-and-Invert Thick-Restart Lanczos** backed by [`SparseLdlt`].
+/// Compute `k` interior eigenvalues of a symmetric standard (`A x = λ x`) or generalized
+/// (`A x = λ B x`, `B` SPD) sparse matrix closest to real shift `config.sigma` via
+/// **Shift-and-Invert Thick-Restart Lanczos** backed by GPU [`SparseLdlt`].
 ///
-/// Eigenvalues are returned sorted in ascending order of $|\lambda_j - \sigma|$, with exact
-/// original-problem residuals $\|A x_j - \lambda_j B x_j\|_2$.
+/// Eigenvalues are returned sorted in ascending order of `|λⱼ - σ|`, with exact original-problem
+/// residuals `‖A xⱼ - λⱼ B xⱼ‖₂`.
+///
+/// # Algorithm
+/// 1. Constructs a [`ShiftInvertSymOperator`] by assembling `(A - σ B)` and computing its sparse
+///    symmetric indefinite `L D Lᵀ` factorization on GPU.
+/// 2. Delegates to [`shift_invert_sym_eig_with_operator`], which runs `B`-inner-product
+///    Thick-Restart Lanczos ([`lanczos_eig_b_inner`]) targeting [`EigenTarget::LargestMagnitude`]
+///    on `M = (A - σ B)⁻¹ B`, maps transformed eigenvalues back via exact Rayleigh quotients
+///    `(xᵀ A x) / (xᵀ B x)` (with `σ + 1 / μ` fallback), and sorts by `|λ - σ|`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used for sparse factorization, Lanczos iterations, and
+///   residual evaluation.
+/// - `a`: Symmetric square `n × n` sparse [`CsrMatrix`] on device.
+/// - `b`: Optional symmetric positive-definite `n × n` mass matrix [`CsrMatrix`] (`None` for
+///   standard problem `A x = λ x`).
+/// - `config`: Shift-and-invert configuration ([`ShiftInvertSymConfig`]) specifying
+///   `num_eigenvalues`, `sigma`, `ncv`, `tol`, `max_restarts`, `ordering`, `ldlt_config`, and
+///   `seed`.
+///
+/// # Returns
+/// A [`SparseEigenResult`] containing the `k` eigenvalues closest to `config.sigma` (sorted by
+/// ascending `|λⱼ - σ|`), `B`-orthonormal eigenvectors `X` (`Xᵀ B X = Iₖ`, or `Xᵀ X = Iₖ` when
+/// `b` is `None`), exact residuals `‖A xⱼ - λⱼ B xⱼ‖₂`, and convergence statistics.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square or `b` does not match `a`'s
+///   dimensions.
+/// - [`LibreSparseError::InvalidConfig`] if `num_eigenvalues == 0` or `num_eigenvalues > n`.
+/// - Propagates [`SparseLdlt`] factorization errors (e.g., [`LibreSparseError::SingularMatrix`]
+///   if `σ` coincides with an eigenvalue of `(A, B)`).
+///
+/// # References
+/// - Ericsson, T., & Ruhe, A. (1980). The spectral transformation Lanczos method for the
+///   numerical solution of large sparse generalized symmetric eigenvalue problems. *Mathematics
+///   of Computation*, 35(152), 1251–1268.
+/// - Saad, Y. (2011). *Numerical Methods for Large Eigenvalue Problems* (2nd ed.), §8.3. SIAM.
 pub fn shift_invert_sym_eig<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, F>,
@@ -239,8 +325,43 @@ pub fn shift_invert_sym_eig<R: Runtime, F: Float + CubeElement + num_traits::Flo
     shift_invert_sym_eig_with_operator(client, a, b, &op, config)
 }
 
-/// Same as [`shift_invert_sym_eig`] using an already-factored [`ShiftInvertSymOperator`]
-/// (allowing callers to inspect [`ShiftInvertSymOperator::inertia`] or reuse the factorization).
+/// Compute `k` interior symmetric eigenpairs near `op.sigma()` using an already-factored
+/// [`ShiftInvertSymOperator`].
+///
+/// Identical to [`shift_invert_sym_eig`] except it reuses an existing `L D Lᵀ` factorization of
+/// `(A - σ B)`, allowing callers to inspect [`ShiftInvertSymOperator::inertia`] beforehand (for
+/// spectrum slicing) or run multiple Lanczos solves against the same shift without re-factorizing.
+///
+/// # Algorithm
+/// Runs [`lanczos_eig_b_inner`] on `op` targeting [`EigenTarget::LargestMagnitude`] with tightened
+/// inner tolerance (`0.02 * eff_tol`, floored at `4 · ε`) to compensate for back-transformation
+/// residual amplification, recovers original eigenvalues via exact Rayleigh quotients
+/// `(xᵀ A x) / (xᵀ B x)`, evaluates exact residuals `‖A xⱼ - λⱼ B xⱼ‖₂`, and sorts eigenpairs in
+/// ascending order of `|λⱼ - σ|`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used for Lanczos iterations and residual evaluation.
+/// - `a`: Original symmetric `n × n` sparse [`CsrMatrix`] on device.
+/// - `b`: Optional symmetric positive-definite `n × n` mass matrix [`CsrMatrix`] matching the one
+///   used to construct `op` (`None` for standard problems).
+/// - `op`: Pre-factored [`ShiftInvertSymOperator`] representing `(A - σ B)⁻¹ B`.
+/// - `config`: Solver configuration ([`ShiftInvertSymConfig`]); `op.sigma()` takes precedence as
+///   the active shift, while `num_eigenvalues`, `ncv`, `tol`, `max_restarts`, and `seed` control
+///   the Lanczos run.
+///
+/// # Returns
+/// A [`SparseEigenResult`] with eigenvalues sorted by ascending `|λⱼ - op.sigma()|`,
+/// `B`-orthonormal eigenvectors, exact original-problem residual 2-norms, and telemetry.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidConfig`] if `num_eigenvalues == 0`, `num_eigenvalues > n`, or
+///   internal solver state is invalid.
+/// - [`LibreSparseError::DimensionMismatch`] if `b` or `op` dimensions do not match `a`.
+///
+/// # References
+/// - Ericsson, T., & Ruhe, A. (1980). The spectral transformation Lanczos method.
+///   *Mathematics of Computation*, 35(152), 1251–1268.
+/// - Saad, Y. (2011). *Numerical Methods for Large Eigenvalue Problems* (2nd ed.), §8.3. SIAM.
 pub fn shift_invert_sym_eig_with_operator<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, F>,
@@ -341,23 +462,32 @@ pub fn shift_invert_sym_eig_with_operator<R: Runtime, F: Float + CubeElement + n
 // Non-Symmetric Shift-and-Invert Operator & Solver (SparseLu + Krylov-Schur)
 // ============================================================================
 
-/// Configuration for [`shift_invert_nonsym_eig`].
+/// Configuration for [`shift_invert_nonsym_eig`] and
+/// [`shift_invert_nonsym_eig_with_operator`].
+///
+/// Configures the target shift `σ`, number of interior non-symmetric eigenpairs, inner
+/// Krylov–Schur Arnoldi parameters, and the underlying GPU [`SparseLu`] factorization.
 #[derive(Debug, Clone)]
 pub struct ShiftInvertNonSymConfig {
-    /// Number of eigenvalues closest to [`Self::sigma`] to compute.
+    /// Number of eigenvalues closest to [`Self::sigma`] to compute (`1 <= k <= n`).
+    ///
+    /// Note: if the `k`-th closest eigenvalue belongs to a complex conjugate pair, `k + 1`
+    /// eigenpairs are returned so conjugate pairs are never split.
     pub num_eigenvalues: usize,
-    /// Real spectral shift $\sigma$.
+    /// Real spectral shift `σ`. Eigenvalues `λ` closest to `σ` are mapped to the largest-magnitude
+    /// eigenvalues `μ = 1 / (λ - σ)` of `(A - σ B)⁻¹ B`.
     pub sigma: f64,
-    /// Optional Krylov subspace dimension `m` (passed to [`ArnoldiConfig::ncv`]).
+    /// Optional Krylov subspace dimension `m` passed to [`ArnoldiConfig::ncv`].
     pub ncv: Option<usize>,
-    /// Relative residual convergence tolerance on the original problem:
-    /// $\|A x_j - \lambda_j B x_j\|_2 \le \text{tol} \cdot (1 + |\lambda_j|)$.
+    /// Relative residual convergence tolerance on the original eigenproblem:
+    /// `‖A xⱼ - λⱼ B xⱼ‖₂ ≤ tol_eff · (1 + |λⱼ|)` (where `tol_eff = max(tol, 16 · ε)`).
     pub tol: f64,
     /// Maximum number of Krylov–Schur restart cycles.
     pub max_restarts: usize,
-    /// [`SparseLu`] symbolic/numeric factorization configuration.
+    /// [`SparseLu`] symbolic/numeric factorization configuration (fill-reducing ordering, pivot
+    /// threshold, and supernode tuning).
     pub lu_config: SparseLuConfig,
-    /// Deterministic PRNG seed for the Arnoldi starting vector.
+    /// Deterministic PRNG seed for the inner Arnoldi starting vector.
     pub seed: u64,
 }
 
@@ -375,11 +505,16 @@ impl Default for ShiftInvertNonSymConfig {
     }
 }
 
-/// Reusable non-symmetric shift-and-invert linear operator $M = (A - \sigma B)^{-1} B$ (or
-/// $(A - \sigma I)^{-1}$ when `B` is `None`), backed by a factored GPU [`SparseLu`].
+/// Reusable non-symmetric shift-and-invert linear operator `M = (A - σ B)⁻¹ B` (or `(A - σ I)⁻¹`
+/// when `B` is `None`), backed by a factored GPU [`SparseLu`].
 ///
-/// Implements [`LinearOperator`] (including BLAS-3 [`LinearOperator::apply_mat`] via
-/// [`SparseLu::solve_mat`]).
+/// Designed for computing interior eigenvalues and stability modes of general non-symmetric
+/// sparse operators — such as hydrodynamic / aeroelastic linear stability (Orr–Sommerfeld,
+/// linearized Navier–Stokes), damped structural dynamics, convection–diffusion operators, and
+/// power-system small-signal stability — near a real shift `σ`. Implements [`LinearOperator`]
+/// (including BLAS-3 [`LinearOperator::apply_mat`] via [`SparseLu::solve_mat`]) so the sparse LU
+/// factorization can be reused across [`shift_invert_nonsym_eig_with_operator`], [`arnoldi_eig`],
+/// or custom iterative solvers.
 pub struct ShiftInvertNonSymOperator<'a, R: Runtime, F: Float + CubeElement> {
     n: usize,
     sigma: f64,
@@ -390,8 +525,29 @@ pub struct ShiftInvertNonSymOperator<'a, R: Runtime, F: Float + CubeElement> {
 impl<'a, R: Runtime, F: Float + CubeElement + num_traits::Float>
     ShiftInvertNonSymOperator<'a, R, F>
 {
-    /// Form $(A - \sigma B)$ (or $(A - \sigma I)$ when `b` is `None`), perform symbolic analysis,
-    /// and compute its GPU sparse $L U$ factorization.
+    /// Form the shifted sparse matrix `(A - σ B)` (or `(A - σ I)` when `b` is `None`), perform
+    /// symbolic fill-reducing analysis, and compute its GPU sparse `L U` factorization.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used to form the shifted matrix and run [`SparseLu`].
+    /// - `a`: General square `n × n` sparse [`CsrMatrix`] on device.
+    /// - `b`: Optional square `n × n` mass/descriptor matrix [`CsrMatrix`] (`None` for standard
+    ///   problem `A x = λ x`).
+    /// - `sigma`: Real spectral shift `σ`.
+    /// - `lu_config`: Configuration ([`SparseLuConfig`]) for [`SparseLu`].
+    ///
+    /// # Returns
+    /// A factored [`ShiftInvertNonSymOperator`] ready for repeated `apply` / `apply_mat` solves.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square or `b` does not match `a`'s
+    ///   dimensions.
+    /// - Propagates [`SparseLu`] symbolic/numeric factorization errors (e.g.,
+    ///   [`LibreSparseError::SingularMatrix`] if `(A - σ B)` is singular).
+    ///
+    /// # References
+    /// - Saad, Y. (2011). *Numerical Methods for Large Eigenvalue Problems* (2nd ed.), §8.3. SIAM.
+    /// - Lehoucq, R. B., Sorensen, D. C., & Yang, C. (1998). *ARPACK Users' Guide*. SIAM.
     pub fn new(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
@@ -410,7 +566,7 @@ impl<'a, R: Runtime, F: Float + CubeElement + num_traits::Float>
         })
     }
 
-    /// Real shift $\sigma$ used to build this operator.
+    /// Return the real spectral shift `σ` used to construct this operator.
     #[inline]
     pub fn sigma(&self) -> f64 {
         self.sigma
@@ -463,13 +619,48 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F
     }
 }
 
-/// Compute `k` interior eigenvalues of a general non-symmetric standard ($A x = \lambda x$) or
-/// generalized ($A x = \lambda B x$) sparse matrix closest to real shift `config.sigma` via
-/// **Shift-and-Invert Krylov–Schur Arnoldi** backed by [`SparseLu`].
+/// Compute `k` interior eigenvalues of a general non-symmetric standard (`A x = λ x`) or
+/// generalized (`A x = λ B x`) sparse matrix closest to real shift `config.sigma` via
+/// **Shift-and-Invert Krylov–Schur Arnoldi** backed by GPU [`SparseLu`].
 ///
-/// Eigenvalues are returned sorted in ascending order of $|\lambda_j - \sigma|$ (keeping complex
-/// conjugate pairs intact in LAPACK `dgeev` packing), with exact original-problem residuals
-/// $\|A x_j - \lambda_j B x_j\|_2$.
+/// Eigenvalues are returned sorted in ascending order of `|λⱼ - σ|` (keeping complex conjugate
+/// pairs intact in LAPACK `dgeev` real/imaginary column packing), with exact original-problem
+/// residuals `‖A xⱼ - λⱼ B xⱼ‖₂`.
+///
+/// # Algorithm
+/// 1. Constructs a [`ShiftInvertNonSymOperator`] by assembling `(A - σ B)` and computing its GPU
+///    [`SparseLu`] factorization.
+/// 2. Delegates to [`shift_invert_nonsym_eig_with_operator`], which runs [`arnoldi_eig`] targeting
+///    [`NonSymEigenTarget::LargestMagnitude`] on `M = (A - σ B)⁻¹ B`, maps transformed eigenvalues
+///    back via `λ = σ + 1 / μ` (negating the imaginary eigenvector column for conjugate pairs to
+///    preserve `Im(λ) > 0` LAPACK packing), sorts by `|λ - σ|`, and evaluates exact residuals.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used for sparse LU factorization, Arnoldi iterations, and
+///   residual evaluation.
+/// - `a`: General square `n × n` sparse [`CsrMatrix`] on device.
+/// - `b`: Optional square `n × n` mass/descriptor matrix [`CsrMatrix`] (`None` for standard
+///   problem `A x = λ x`).
+/// - `config`: Shift-and-invert configuration ([`ShiftInvertNonSymConfig`]) specifying
+///   `num_eigenvalues`, `sigma`, `ncv`, `tol`, `max_restarts`, `lu_config`, and `seed`.
+///
+/// # Returns
+/// A [`NonSymEigenResult`] containing the `k` (or `k + 1` if a conjugate pair straddles index
+/// `k - 1`) interior eigenvalues closest to `config.sigma`, eigenvectors in LAPACK `dgeev` column
+/// packing, exact original-problem residual 2-norms, and convergence telemetry.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square or `b` does not match `a`'s
+///   dimensions.
+/// - [`LibreSparseError::InvalidConfig`] if `num_eigenvalues == 0` or `num_eigenvalues > n`.
+/// - Propagates [`SparseLu`] factorization errors (e.g., [`LibreSparseError::SingularMatrix`] if
+///   `(A - σ B)` is singular).
+///
+/// # References
+/// - Saad, Y. (2011). *Numerical Methods for Large Eigenvalue Problems* (2nd ed.), §8.3. SIAM.
+/// - Stewart, G. W. (2001). A Krylov–Schur algorithm for large eigenproblems. *SIAM Journal on
+///   Matrix Analysis and Applications*, 23(3), 601–614.
+/// - Lehoucq, R. B., Sorensen, D. C., & Yang, C. (1998). *ARPACK Users' Guide*. SIAM.
 pub fn shift_invert_nonsym_eig<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, F>,
@@ -480,7 +671,43 @@ pub fn shift_invert_nonsym_eig<R: Runtime, F: Float + CubeElement + num_traits::
     shift_invert_nonsym_eig_with_operator(client, a, b, &op, config)
 }
 
-/// Same as [`shift_invert_nonsym_eig`] using an already-factored [`ShiftInvertNonSymOperator`].
+/// Compute `k` interior non-symmetric eigenpairs near `op.sigma()` using an already-factored
+/// [`ShiftInvertNonSymOperator`].
+///
+/// Identical to [`shift_invert_nonsym_eig`] except it reuses an existing GPU [`SparseLu`]
+/// factorization of `(A - σ B)`, avoiding redundant symbolic analysis and numeric factorization
+/// across repeated solves at the same shift `σ`.
+///
+/// # Algorithm
+/// Runs [`arnoldi_eig`] on `op` targeting [`NonSymEigenTarget::LargestMagnitude`] with tightened
+/// inner tolerance (`0.02 * eff_tol`, floored at `8 · ε`), back-transforms `λ = σ + 1 / μ` (using
+/// `(μ_r - i μ_i) / (μ_r² + μ_i²)` and negating the imaginary eigenvector column for conjugate
+/// pairs so `Im(λ) > 0` comes first), sorts eigenpairs by ascending `|λ - σ|`, and evaluates
+/// exact residuals `‖A xⱼ - λⱼ B xⱼ‖₂` on the original pencil.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used for Arnoldi iterations and residual evaluation.
+/// - `a`: Original general `n × n` sparse [`CsrMatrix`] on device.
+/// - `b`: Optional `n × n` mass/descriptor matrix [`CsrMatrix`] matching the one used to build
+///   `op` (`None` for standard problems).
+/// - `op`: Pre-factored [`ShiftInvertNonSymOperator`] representing `(A - σ B)⁻¹ B`.
+/// - `config`: Solver configuration ([`ShiftInvertNonSymConfig`]); `op.sigma()` is used as the
+///   active shift, while `num_eigenvalues`, `ncv`, `tol`, `max_restarts`, and `seed` configure
+///   the inner Krylov–Schur run.
+///
+/// # Returns
+/// A [`NonSymEigenResult`] with eigenvalues sorted by ascending `|λ - op.sigma()|`, eigenvectors
+/// in LAPACK `dgeev` column packing, exact original-problem residuals, and telemetry.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidConfig`] if `num_eigenvalues == 0`, `num_eigenvalues > n`, or
+///   internal solver state is invalid.
+/// - [`LibreSparseError::DimensionMismatch`] if `b` or `op` dimensions do not match `a`.
+///
+/// # References
+/// - Saad, Y. (2011). *Numerical Methods for Large Eigenvalue Problems* (2nd ed.), §8.3. SIAM.
+/// - Stewart, G. W. (2001). A Krylov–Schur algorithm for large eigenproblems. *SIAM Journal on
+///   Matrix Analysis and Applications*, 23(3), 601–614.
 pub fn shift_invert_nonsym_eig_with_operator<
     R: Runtime,
     F: Float + CubeElement + num_traits::Float,

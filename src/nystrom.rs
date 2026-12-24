@@ -1,32 +1,43 @@
-//! Randomized Nyström Low-Rank Approximation and Frangella–Tropp–Udell Nyström-PCG Preconditioner
-//! for large symmetric positive-semidefinite (SPSD) and symmetric positive-definite (SPD) sparse,
-//! dense, and matrix-free [`LinearOperator`]s.
+//! Randomized Nyström Low-Rank Approximation and Frangella–Tropp–Udell Randomized Nyström
+//! Preconditioning (Nyström-PCG) for large symmetric positive-semidefinite (SPSD) and symmetric
+//! positive-definite (SPD) sparse, dense, and matrix-free [`LinearOperator`]s.
 //!
-//! # Algorithms
+//! # Algorithms & Components
 //! - **[`nystrom_approx`] / [`nystrom_approx_csr`] / [`nystrom_approx_dense`]**:
-//!   Shifted and truncated randomized Nyström approximation (Tropp, Yurtsever, Udell, Cevher 2017;
-//!   Frangella, Tropp, Udell 2023, Alg. 2.1):
-//!   $$A \approx \hat{A} = U \operatorname{diag}(\hat{\lambda}) U^T, \quad U^T U = I_k, \quad \hat{\lambda}_0 \ge \dots \ge \hat{\lambda}_{k-1} \ge 0.$$
-//!   Uses GPU-resident Gaussian or Subsampled Randomized Hadamard Transform (SRHT) sketching,
-//!   adaptive shift stabilization $Y_\nu = A \Omega + \nu \Omega$, Cholesky/pseudoinverse square-root
-//!   compression $Z = Y_\nu (\Omega^T Y_\nu)^{-1/2}$, and Cholesky-QR2/QR3 thin SVD (avoiding
-//!   expensive $n \times \ell$ bidiagonalization).
+//!   Shifted and truncated randomized Nyström SPSD approximation
+//!   `Â_nys = (A Ω)(Ωᵀ A Ω)†(A Ω)ᵀ = U diag(λ̂) Uᵀ` (`Uᵀ U = Iₖ`, `λ̂₀ ≥ … ≥ λ̂ₖ₋₁ ≥ 0`) following
+//!   Tropp, Yurtsever, Udell & Cevher (2017) and Frangella, Tropp & Udell (2023, Alg. 2.1). Uses
+//!   GPU-resident Gaussian or Subsampled Randomized Hadamard Transform (SRHT) sketching, adaptive
+//!   shift stabilization `Y_ν = A Ω + ν Ω`, Cholesky or pseudoinverse square-root compression
+//!   `Z = Y_ν (Ωᵀ Y_ν)⁻¹/²`, and tall-skinny Cholesky-QR2/QR3 thin SVD (avoiding expensive
+//!   `n × ℓ` bidiagonalization).
 //! - **[`NystromPreconditioner`]**:
-//!   GPU-resident Frangella–Tropp–Udell (2023, Alg. 2.2) Nyström preconditioner implementing
-//!   [`Preconditioner<R, F>`] for regularized SPD systems $(A + \mu I) x = b$ (kernel ridge
-//!   regression, Gaussian Processes, Tikhonov-regularized inverse problems) and unshifted SPD
-//!   systems ($\mu = 0$):
-//!   $$P^{-1} r = (\hat{\lambda}_{\text{tail}} + \mu)\, U (\hat{\Lambda} + \mu I)^{-1} U^T r + (I - U U^T) r
-//!   = r + U \operatorname{diag}(d) (U^T r), \quad d_i = \frac{\hat{\lambda}_{\text{tail}} + \mu}{\hat{\lambda}_i + \mu} - 1.$$
-//!   Each [`Preconditioner::apply`] executes on GPU in 2 kernel launches with zero allocations and
-//!   zero host synchronization. Supports instant $O(k)$ regularization updates via
-//!   [`NystromPreconditioner::update_regularization`] without re-sketching $A$.
+//!   GPU-resident Frangella–Tropp–Udell (2023, Alg. 2.2) randomized Nyström preconditioner
+//!   implementing [`Preconditioner`] for regularized SPD systems `(A + μ I) x = b` (kernel ridge
+//!   regression, Gaussian Processes, Tikhonov-regularized inverse problems, and ridge-regularized
+//!   normal equations) as well as unshifted SPD systems (`μ = 0`):
+//!   `P⁻¹ r = (λ̂_tail + μ) U (Λ̂ + μ I)⁻¹ Uᵀ r + (I - U Uᵀ) r = r + U diag(d) (Uᵀ r)`, where
+//!   `dᵢ = (λ̂_tail + μ) / (λ̂ᵢ + μ) - 1 ∈ (-1, 0]`.
+//!   Each [`Preconditioner::apply`] runs on GPU in 2 kernel launches with zero allocations and
+//!   zero host synchronization. Supports instant `O(k)` regularization updates via
+//!   [`NystromPreconditioner::update_regularization`] without re-sketching `A`.
 //! - **[`ShiftedOperator`] & [`nystrom_pcg_solve`]**:
-//!   Zero-copy matrix-free $(A + \mu I)$ wrapper and one-call Nyström-PCG solver.
+//!   Zero-copy matrix-free `(A + μ I)` wrapper and one-call Nyström-PCG solver.
 //!
+//! # Portability
 //! All GPU kernels are strictly portable across CUDA, Vulkan (`wgpu-spirv`), and WebGPU/WGSL
 //! (`wgpu`): pure-`u32` PRNG and bit-parity SRHT (no `u64`), zero float atomics, `<= 5` storage
 //! buffers, and `<= 512 B` shared memory.
+//!
+//! # References
+//! - Halko, N., Martinsson, P. G., & Tropp, J. A. (2011). Finding structure with randomness:
+//!   Probabilistic algorithms for constructing approximate matrix decompositions. *SIAM Review*,
+//!   53(2), 217–288.
+//! - Tropp, J. A., Yurtsever, A., Udell, M., & Cevher, V. (2017). Fixed-rank approximation of a
+//!   positive-semidefinite matrix from streaming data. *Advances in Neural Information Processing
+//!   Systems (NeurIPS)*, 30.
+//! - Frangella, Z., Tropp, J. A., & Udell, M. (2023). Randomized Nyström preconditioning.
+//!   *SIAM Journal on Matrix Analysis and Applications*, 44(2), 718–752.
 
 use core::mem::size_of;
 use std::collections::HashMap;
@@ -56,49 +67,70 @@ use crate::types::{CsrMatrix, DeviceVec, MAX_GRID_BLOCKS, WORKGROUP_SIZE, launch
 // ============================================================================
 
 /// Random test matrix distribution used by [`nystrom_approx`] and [`NystromPreconditioner`].
+///
+/// Determines how the `n × ℓ` orthonormalized sketch matrix `Ω` (`Ωᵀ Ω = Iₗ`) is generated on GPU
+/// before forming `Y = A Ω`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NystromSketch {
-    /// Orthonormalized standard-normal Gaussian sketch $\Omega = \operatorname{qr}(G)$ (default).
+    /// Orthonormalized standard-normal Gaussian sketch `Ω = orth(G)` (default). Offers the
+    /// sharpest theoretical spectral error bounds and works well for arbitrary matrix structures.
     Gaussian,
-    /// Subsampled Randomized Hadamard Transform (SRHT) sketch $\Omega = D H R^T$.
+    /// Subsampled Randomized Hadamard Transform (SRHT) sketch `Ω = D H Rᵀ`.
     ///
     /// Materialized directly on GPU via pure-`u32` Walsh–Hadamard bit-parity and Rademacher
-    /// diagonal hashing. Already exactly orthonormal when $n$ is a power of 2 (skipping QR), and
+    /// diagonal hashing. Already exactly orthonormal when `n` is a power of 2 (skipping QR), and
     /// Cholesky-QR2 orthonormalized otherwise.
     Srht,
 }
 
-/// Configuration for randomized Nyström low-rank approximation and [`NystromPreconditioner`].
+/// Configuration for randomized Nyström low-rank approximation ([`nystrom_approx`]) and
+/// [`NystromPreconditioner`].
+///
+/// Use [`NystromConfig::new`] and its builder methods (`with_oversampling`, `with_shift`,
+/// `with_power_iters`, `with_sketch`, `with_seed`) to tune the rank–accuracy–cost tradeoff.
 #[derive(Debug, Clone, Copy)]
 pub struct NystromConfig {
-    /// Target approximation rank $k$ (`1 <= rank <= n`).
+    /// Target approximation rank `k` (`1 <= rank <= n`).
     pub rank: usize,
-    /// Extra sketch columns $p$ beyond `rank` (`l = min(n, rank + oversampling)`).
+    /// Extra sketch columns `p` beyond `rank`, giving sketch width
+    /// `ℓ = min(n, rank + oversampling)`.
     ///
-    /// Default: `0` (exact Frangella–Tropp–Udell Alg. 2.1/2.2 rank-$\ell$ sketch where every
-    /// sketch column contributes to the preconditioner). Set `oversampling > 0` (e.g., `10`) for
-    /// tighter truncated rank-$k$ low-rank approximation.
+    /// Default: `0` (exact Frangella–Tropp–Udell Alg. 2.1/2.2 rank-`ℓ` sketch where every sketch
+    /// column contributes to the preconditioner). Set `oversampling > 0` (e.g., `10`) for tighter
+    /// truncated rank-`k` low-rank approximation.
     pub oversampling: usize,
-    /// Optional explicit non-negative shift $\nu \ge 0$ for $Y_\nu = A \Omega + \nu \Omega$.
+    /// Optional explicit non-negative stabilization shift `ν ≥ 0` for `Y_ν = A Ω + ν Ω`.
     ///
     /// When `None` (default), uses the adaptive machine-precision shift
-    /// $\nu = c \cdot \epsilon_F \|Y\|_F$ ($c = 1$ for `f64`, $c = 2$ for `f32`).
+    /// `ν = c · ε_F · ‖Y‖_F` (`c = 1` for `f64`, `c = 2` for `f32`) to keep `Ωᵀ Y_ν` safely
+    /// positive definite even when `A` is numerically rank-deficient.
     pub shift: Option<f64>,
-    /// Number of optional subspace power iterations $q$ before the final Nyström sketch
+    /// Number of optional subspace power iterations `q` before the final Nyström sketch
     /// (default: `0`, single-pass). Increasing `power_iters` sharpens spectral accuracy when
-    /// eigenvalues decay slowly, at the cost of $q$ extra block operator applications.
+    /// eigenvalues decay slowly, at the cost of `q` extra block operator applications `A Ω` and
+    /// orthonormalizations.
     pub power_iters: usize,
-    /// Sketching distribution (`Gaussian` or `Srht`; default: `Gaussian`).
+    /// Sketching distribution ([`NystromSketch::Gaussian`] or [`NystromSketch::Srht`]; default:
+    /// `Gaussian`).
     pub sketch: NystromSketch,
     /// Deterministic PRNG seed for GPU test matrix generation.
     pub seed: u64,
 }
 
 impl NystromConfig {
-    /// Default deterministic seed for Nyström sketching.
+    /// Default deterministic seed for Nyström sketching (`0x5EED_C0DE_4E59_5354`).
     pub const DEFAULT_SEED: u64 = 0x5EED_C0DE_4E59_5354;
 
     /// Create a single-pass Gaussian Nyström configuration for target rank `rank`.
+    ///
+    /// Defaults: `oversampling = 0`, `shift = None` (adaptive), `power_iters = 0`,
+    /// `sketch = NystromSketch::Gaussian`, `seed = Self::DEFAULT_SEED`.
+    ///
+    /// # Parameters
+    /// - `rank`: Target approximation rank `k` (`1 <= rank <= n`).
+    ///
+    /// # Returns
+    /// A [`NystromConfig`] ready for [`nystrom_approx`] or [`NystromPreconditioner`].
     pub fn new(rank: usize) -> Self {
         Self {
             rank,
@@ -110,31 +142,62 @@ impl NystromConfig {
         }
     }
 
-    /// Set extra oversampling columns $p$ beyond `rank`.
+    /// Set extra oversampling columns `p` beyond `rank`.
+    ///
+    /// # Parameters
+    /// - `oversampling`: Number of extra sketch columns `p` (`ℓ = min(n, rank + p)`).
+    ///
+    /// # Returns
+    /// Updated [`NystromConfig`].
     pub fn with_oversampling(mut self, oversampling: usize) -> Self {
         self.oversampling = oversampling;
         self
     }
 
-    /// Set an explicit numerical stabilization shift $\nu \ge 0$ (`None` = adaptive shift).
+    /// Set an explicit numerical stabilization shift `ν ≥ 0` (`None` selects the adaptive shift).
+    ///
+    /// # Parameters
+    /// - `shift`: `Some(nu)` with `nu ≥ 0.0` for an explicit shift, or `None` for adaptive
+    ///   `c · ε · ‖Y‖_F`.
+    ///
+    /// # Returns
+    /// Updated [`NystromConfig`].
     pub fn with_shift(mut self, shift: Option<f64>) -> Self {
         self.shift = shift;
         self
     }
 
-    /// Set the number of subspace power iterations $q$ (`0` = single-pass).
+    /// Set the number of subspace power iterations `q` (`0` = single-pass).
+    ///
+    /// # Parameters
+    /// - `power_iters`: Number of `Ω ← orth(A Ω)` subspace power iterations prior to sketching.
+    ///
+    /// # Returns
+    /// Updated [`NystromConfig`].
     pub fn with_power_iters(mut self, power_iters: usize) -> Self {
         self.power_iters = power_iters;
         self
     }
 
     /// Select the sketching distribution ([`NystromSketch::Gaussian`] or [`NystromSketch::Srht`]).
+    ///
+    /// # Parameters
+    /// - `sketch`: Test-matrix distribution.
+    ///
+    /// # Returns
+    /// Updated [`NystromConfig`].
     pub fn with_sketch(mut self, sketch: NystromSketch) -> Self {
         self.sketch = sketch;
         self
     }
 
-    /// Set the deterministic PRNG seed.
+    /// Set the deterministic PRNG seed used to generate the GPU test matrix `Ω`.
+    ///
+    /// # Parameters
+    /// - `seed`: 64-bit deterministic seed.
+    ///
+    /// # Returns
+    /// Updated [`NystromConfig`].
     pub fn with_seed(mut self, seed: u64) -> Self {
         self.seed = seed;
         self
@@ -161,40 +224,54 @@ impl NystromConfig {
     }
 }
 
-/// Output of randomized Nyström approximation: $A \approx \hat{A} = U \operatorname{diag}(\hat{\lambda}) U^T$.
+/// Output of a shifted and truncated randomized Nyström SPSD approximation:
+/// `A ≈ Â_nys = (A Ω)(Ωᵀ A Ω)†(A Ω)ᵀ = U diag(λ̂) Uᵀ`.
+///
+/// Stores the top-`k` approximate eigenpairs of a symmetric positive-semidefinite (SPSD) operator
+/// on GPU. Used for low-rank kernel/covariance surrogates, spectral decay and effective-dimension
+/// diagnostics (`d_eff(μ)`), fast matrix-vector surrogate evaluation ([`Self::apply`]), dense
+/// reconstruction ([`Self::reconstruct_dense`]), and zero-cost construction of a
+/// [`NystromPreconditioner`] via [`Self::into_preconditioner`].
 pub struct NystromApprox<R: Runtime, F: Float> {
-    /// Top $k$ approximate eigenvalues in descending non-negative order
-    /// ($\hat{\lambda}_0 \ge \dots \ge \hat{\lambda}_{k-1} \ge 0$), GPU-resident.
+    /// Top `k` approximate eigenvalues on device in descending non-negative order
+    /// (`λ̂₀ ≥ λ̂₁ ≥ … ≥ λ̂ₖ₋₁ ≥ 0`).
     pub eigenvalues: DeviceVec<R, F>,
-    /// Host copy of the top $k$ approximate eigenvalues in `f64`.
+    /// Host `f64` copy of the top `k` approximate eigenvalues (`λ̂₀ ≥ … ≥ λ̂ₖ₋₁ ≥ 0`).
     pub eigenvalues_host: Vec<f64>,
-    /// Orthonormal approximate eigenvectors `U` (`n x k`, column-major, $U^T U = I_k$), GPU-resident.
+    /// Orthonormal approximate eigenvectors `U` (`n × k`, column-major, `Uᵀ U = Iₖ`) on device.
     pub eigenvectors: DenseMatrix<R, F>,
-    /// Tail eigenvalue $\hat{\lambda}_{\text{tail}}$ used by [`NystromPreconditioner`]
-    /// ($\hat{\lambda}_k$ when oversampled, $\hat{\lambda}_{k-1}$ otherwise).
+    /// Tail eigenvalue `λ̂_tail` used by [`NystromPreconditioner`] to bound the uncaptured
+    /// spectrum (`λ̂ₖ` when oversampled with `k < ℓ`, or `λ̂ₖ₋₁` otherwise).
     pub tail_eigenvalue: f64,
-    /// Actual numerical stabilization shift $\nu$ applied during sketch factorization.
+    /// Actual numerical stabilization shift `ν ≥ 0` applied during sketch factorization.
     pub shift_used: f64,
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> NystromApprox<R, F> {
-    /// Ambient operator dimension $n$.
+    /// Return the ambient operator dimension `n`.
     #[inline]
     pub fn nrows(&self) -> usize {
         self.eigenvectors.nrows()
     }
 
-    /// Approximation rank $k$.
+    /// Return the Nyström approximation rank `k`.
     #[inline]
     pub fn rank(&self) -> usize {
         self.eigenvectors.ncols()
     }
 
-    /// Estimate the effective dimension $d_{\text{eff}}(\mu) \approx \sum_{i=0}^{k-1} \frac{\hat{\lambda}_i}{\hat{\lambda}_i + \mu}$
-    /// for regularization $\mu > 0$.
+    /// Estimate the effective dimension `d_eff(μ) ≈ Σᵢ λ̂ᵢ / (λ̂ᵢ + μ)` for regularization `μ > 0`.
     ///
-    /// When `rank >= d_eff(mu)`, [`NystromPreconditioner`] achieves $O(1)$ preconditioned
-    /// condition number for $(A + \mu I) x = b$ (Frangella–Tropp–Udell 2023).
+    /// When `rank >= d_eff(μ)` (up to small constant oversampling), [`NystromPreconditioner`]
+    /// achieves an `O(1)` preconditioned condition number for `(A + μ I) x = b`
+    /// (Frangella, Tropp & Udell 2023). For non-positive or non-finite `mu`, returns the count
+    /// of strictly positive approximate eigenvalues.
+    ///
+    /// # Parameters
+    /// - `mu`: Regularization parameter `μ` in `(A + μ I)`.
+    ///
+    /// # Returns
+    /// Estimated effective dimension `d_eff(μ) ∈ [0, k]`.
     pub fn effective_dimension(&self, mu: f64) -> f64 {
         if !mu.is_finite() || mu <= 0.0 {
             return self.eigenvalues_host.iter().filter(|&&l| l > 0.0).count() as f64;
@@ -208,7 +285,23 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> NystromApprox<R, F>
             .sum()
     }
 
-    /// Apply the low-rank Nyström surrogate on GPU: overwrite `y` with $\hat{A} x = U (\hat{\Lambda} (U^T x))$.
+    /// Apply the low-rank Nyström surrogate on GPU: overwrite `y` with
+    /// `Â x = U (diag(λ̂) (Uᵀ x))`.
+    ///
+    /// Executes in two GPU steps: `w = Uᵀ x` (`gemv`) followed by a fused tiled update
+    /// `y = U (λ̂ ⊙ w)`.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used to launch GPU kernels.
+    /// - `x`: Input vector on device of length `n = self.nrows()`.
+    /// - `y`: Output vector on device of length `n`, overwritten with `Â x`.
+    ///
+    /// # Returns
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `x.len() != self.nrows()` or
+    ///   `y.len() != self.nrows()`.
     pub fn apply(
         &self,
         client: &ComputeClient<R>,
@@ -260,8 +353,17 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> NystromApprox<R, F>
         Ok(())
     }
 
-    /// Materialize the dense $n \times n$ Nyström approximation $\hat{A} = U \operatorname{diag}(\hat{\lambda}) U^T$
-    /// on GPU via BLAS-3 `gemm`.
+    /// Materialize the dense `n × n` Nyström approximation `Â = U diag(λ̂) Uᵀ` on GPU via
+    /// column scaling and BLAS-3 `gemm`.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used to allocate the output matrix and launch GPU kernels.
+    ///
+    /// # Returns
+    /// Dense `n × n` column-major [`DenseMatrix`] holding `U diag(λ̂) Uᵀ`.
+    ///
+    /// # Errors
+    /// Propagates GPU BLAS errors if `gemm` dispatch fails.
     pub fn reconstruct_dense(&self, client: &ComputeClient<R>) -> Result<DenseMatrix<R, F>> {
         let n = self.nrows();
         let k = self.rank();
@@ -284,8 +386,21 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> NystromApprox<R, F>
         Ok(out)
     }
 
-    /// Consume this Nyström approximation to build a [`NystromPreconditioner`] for $(A + \mu I) x = b$
-    /// (or $A x = b$ when $\mu = 0$) with zero additional operator applications.
+    /// Consume this Nyström approximation to build a [`NystromPreconditioner`] for
+    /// `(A + μ I) x = b` (or unshifted `A x = b` when `mu == 0.0`) with zero additional operator
+    /// applications.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used to upload the `k`-element Woodbury scaling vector.
+    /// - `mu`: Non-negative regularization parameter `μ ≥ 0.0` (must satisfy
+    ///   `self.tail_eigenvalue + mu > 0.0`).
+    ///
+    /// # Returns
+    /// A GPU-resident [`NystromPreconditioner`] ready for [`pcg_solve`] or other Krylov solvers.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidConfig`] if `mu` is negative or non-finite, or if
+    ///   `self.tail_eigenvalue.max(0.0) + mu <= 0.0`.
     pub fn into_preconditioner(
         self,
         client: &ComputeClient<R>,
@@ -788,7 +903,7 @@ fn generate_sketch_matrix<R: Runtime, F: Float + CubeElement + num_traits::Float
     }
 }
 
-/// Small host `f64` lower Cholesky factorization $A = L L^T$, returning `(L, min_diag, max_diag)`
+/// Small host `f64` lower Cholesky factorization `A = L Lᵀ`, returning `(L, min_diag, max_diag)`
 /// or `None` if a non-positive pivot is encountered.
 fn cpu_cholesky_lower(n: usize, a: &[f64]) -> Option<(Vec<f64>, f64, f64)> {
     let mut l = vec![0.0f64; n * n];
@@ -832,11 +947,56 @@ fn cpu_cholesky_lower(n: usize, a: &[f64]) -> Option<(Vec<f64>, f64, f64)> {
 // Core Randomized Nyström Approximation
 // ============================================================================
 
-/// Compute a shifted and truncated randomized Nyström low-rank approximation
-/// $A \approx U \operatorname{diag}(\hat{\lambda}) U^T$ for any SPSD/SPD [`LinearOperator`].
+/// Compute a shifted and truncated randomized Nyström low-rank spectral approximation
+/// `A ≈ U diag(λ̂) Uᵀ` for any symmetric positive-semidefinite (SPSD) or symmetric
+/// positive-definite (SPD) [`LinearOperator`].
 ///
 /// Works seamlessly with [`CsrMatrix`], [`DenseMatrix`], [`BsrMatrix`](crate::BsrMatrix), or any
 /// custom matrix-free GPU [`LinearOperator`].
+///
+/// # Algorithm
+/// Implements the shift-stabilized randomized Nyström approximation of Tropp et al. (2017) and
+/// Frangella, Tropp & Udell (2023, Algorithm 2.1):
+/// 1. Generate an orthonormalized `n × ℓ` random test matrix `Ω` (`ℓ = min(n, rank + oversampling)`)
+///    using [`NystromConfig::sketch`] and [`NystromConfig::seed`].
+/// 2. Optionally run `config.power_iters` subspace power iterations `Ω ← orth(A Ω)` to sharpen
+///    spectral separation when eigenvalues decay slowly.
+/// 3. Form the sketch `Y = A Ω` in a single batched [`LinearOperator::apply_mat`] call.
+/// 4. Compute `‖Y‖_F` on device and apply stabilization shift `Y_ν = Y + ν Ω`, where `ν` is
+///    `config.shift` or an adaptive machine-precision multiple of `‖Y‖_F`.
+/// 5. Form the `ℓ × ℓ` symmetrized Gram matrix `B = Ωᵀ Y_ν` and compute `Z = Y_ν B⁻¹/²` via
+///    Cholesky factorization ([`potrf`] + [`trsm`], or host `f64` Cholesky for `ℓ <= 256`),
+///    automatically falling back to a truncated symmetric eigendecomposition pseudoinverse
+///    ([`syevd`] or host Jacobi) if `B` is nearly rank-deficient.
+/// 6. Compute the tall-skinny thin QR factorization `Z = Q R_Z`, take the thin SVD of the small
+///    `ℓ × ℓ` factor `R_Z = U_hat Σ V_hatᵀ` (host `f64` for `ℓ <= 128`, device [`gesvd`]
+///    otherwise), recover eigenvalues `λ̂ᵢ = max(σᵢ² - ν, 0)`, and lift the top `k = config.rank`
+///    eigenvectors `U = Q U_hat[:, 0..k]`.
+///
+/// # Parameters
+/// - `client`: Active CubeCL [`ComputeClient`] used to allocate buffers and dispatch GPU kernels.
+/// - `op`: Square SPSD/SPD [`LinearOperator`] `A` of dimension `n × n`.
+/// - `config`: Sketching, rank, oversampling, power iteration, and shift parameters
+///   ([`NystromConfig`]).
+///
+/// # Returns
+/// A [`NystromApprox`] containing the top `k` approximate eigenvalues (`λ̂₀ >= … >= λ̂ₖ₋₁ >= 0`),
+/// orthonormal eigenvector matrix `U` (`n × k`), tail eigenvalue `λ̂_tail` (`λ̂ₖ` when `k < ℓ`,
+/// else `λ̂ₖ₋₁`), and stabilization shift `ν` used.
+///
+/// # Errors
+/// - [`LibreSparseError::EmptyInput`] if `op.nrows() == 0`.
+/// - [`LibreSparseError::InvalidConfig`] if `config.rank == 0`, `config.rank > op.nrows()`, or
+///   `config.shift` is negative or non-finite.
+/// - [`LibreSparseError::DeviceError`] if `A Ω` contains non-finite entries.
+/// - Propagates any error returned by `op.apply_mat` or underlying BLAS/LAPACK routines.
+///
+/// # References
+/// - Tropp, J. A., Yurtsever, A., Udell, M., & Cevher, V. (2017). Fixed-rank approximation of a
+///   positive-semidefinite matrix from streaming data. *Advances in Neural Information Processing
+///   Systems (NeurIPS)*, 30.
+/// - Frangella, Z., Tropp, J. A., & Udell, M. (2023). Randomized Nyström preconditioning.
+///   *SIAM Journal on Matrix Analysis and Applications*, 44(2), 718–752.
 pub fn nystrom_approx<
     R: Runtime,
     F: Float + CubeElement + num_traits::Float,
@@ -1106,7 +1266,29 @@ pub fn nystrom_approx<
     })
 }
 
-/// Convenience wrapper for [`nystrom_approx`] on a sparse [`CsrMatrix`].
+/// Compute a shifted and truncated randomized Nyström approximation of a square SPSD/SPD sparse
+/// [`CsrMatrix`].
+///
+/// Convenience wrapper around [`nystrom_approx`] that validates `a` is square before sketching.
+///
+/// # Parameters
+/// - `client`: Active CubeCL [`ComputeClient`] used for GPU buffer allocation and kernel dispatch.
+/// - `a`: Square SPSD/SPD sparse matrix in CSR format (`n × n`).
+/// - `config`: Randomized Nyström approximation configuration ([`NystromConfig`]).
+///
+/// # Returns
+/// A [`NystromApprox`] representing the rank-`config.rank` approximation `A ≈ U diag(λ̂) Uᵀ`.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a.nrows() != a.ncols()`.
+/// - Propagates all errors from [`nystrom_approx`] ([`LibreSparseError::EmptyInput`],
+///   [`LibreSparseError::InvalidConfig`], [`LibreSparseError::DeviceError`], and SpMM/BLAS errors).
+///
+/// # References
+/// - Tropp, J. A., Yurtsever, A., Udell, M., & Cevher, V. (2017). Fixed-rank approximation of a
+///   positive-semidefinite matrix from streaming data. *NeurIPS*, 30.
+/// - Frangella, Z., Tropp, J. A., & Udell, M. (2023). Randomized Nyström preconditioning.
+///   *SIAM J. Matrix Anal. Appl.*, 44(2), 718–752.
 pub fn nystrom_approx_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, F>,
@@ -1122,7 +1304,29 @@ pub fn nystrom_approx_csr<R: Runtime, F: Float + CubeElement + num_traits::Float
     nystrom_approx(client, a, config)
 }
 
-/// Convenience wrapper for [`nystrom_approx`] on a [`DenseMatrix`].
+/// Compute a shifted and truncated randomized Nyström approximation of a square SPSD/SPD
+/// [`DenseMatrix`].
+///
+/// Convenience wrapper around [`nystrom_approx`] that validates `a` is square before sketching.
+///
+/// # Parameters
+/// - `client`: Active CubeCL [`ComputeClient`] used for GPU buffer allocation and kernel dispatch.
+/// - `a`: Square SPSD/SPD dense matrix (`n × n`), such as a kernel/Gram matrix.
+/// - `config`: Randomized Nyström approximation configuration ([`NystromConfig`]).
+///
+/// # Returns
+/// A [`NystromApprox`] representing the rank-`config.rank` approximation `A ≈ U diag(λ̂) Uᵀ`.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a.nrows() != a.ncols()`.
+/// - Propagates all errors from [`nystrom_approx`] ([`LibreSparseError::EmptyInput`],
+///   [`LibreSparseError::InvalidConfig`], [`LibreSparseError::DeviceError`], and GEMM/BLAS errors).
+///
+/// # References
+/// - Tropp, J. A., Yurtsever, A., Udell, M., & Cevher, V. (2017). Fixed-rank approximation of a
+///   positive-semidefinite matrix from streaming data. *NeurIPS*, 30.
+/// - Frangella, Z., Tropp, J. A., & Udell, M. (2023). Randomized Nyström preconditioning.
+///   *SIAM J. Matrix Anal. Appl.*, 44(2), 718–752.
 pub fn nystrom_approx_dense<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,
@@ -1142,7 +1346,7 @@ pub fn nystrom_approx_dense<R: Runtime, F: Float + CubeElement + num_traits::Flo
 // Frangella–Tropp–Udell Randomized Nyström Preconditioner
 // ============================================================================
 
-/// Compute the Woodbury update diagonal $d_i = \frac{\hat{\lambda}_{\text{tail}} + \mu}{\hat{\lambda}_i + \mu} - 1 \in (-1, 0]$.
+/// Compute the Woodbury update diagonal `dᵢ = (λ̂_tail + μ) / (λ̂ᵢ + μ) - 1 ∈ (-1, 0]`.
 fn compute_precond_diag(eigenvalues: &[f64], tail: f64, mu: f64) -> Result<Vec<f64>> {
     if !mu.is_finite() || mu < 0.0 {
         return Err(LibreSparseError::InvalidConfig(format!(
@@ -1168,16 +1372,30 @@ fn compute_precond_diag(eigenvalues: &[f64], tail: f64, mu: f64) -> Result<Vec<f
 }
 
 /// GPU-resident Frangella–Tropp–Udell (2023) Randomized Nyström Preconditioner implementing
-/// [`Preconditioner<R, F>`].
+/// [`Preconditioner`]`<R, F>`.
 ///
-/// For regularized SPD systems $(A + \mu I) x = b$ (with $A \succeq 0$, $\mu > 0$) or unshifted
-/// SPD systems $A x = b$ ($\mu = 0$ with $\hat{\lambda}_{\text{tail}} > 0$), applies:
-/// $$P^{-1} r = (\hat{\lambda}_{\text{tail}} + \mu)\, U (\hat{\Lambda} + \mu I)^{-1} U^T r + (I - U U^T) r
-///            = r + U \operatorname{diag}(d) (U^T r), \quad d_i = \frac{\hat{\lambda}_{\text{tail}} + \mu}{\hat{\lambda}_i + \mu} - 1.$$
+/// Designed for accelerating [`pcg_solve`] (and symmetric Krylov solvers such as MINRES) on
+/// regularized SPD systems `(A + μ I) x = b` (`A ⪰ 0`, `μ > 0`) — including kernel ridge
+/// regression, Gaussian process regression, Tikhonov-regularized inverse problems, and
+/// ridge-regularized normal equations — as well as unshifted SPD systems `A x = b` (`μ = 0` when
+/// `λ̂_tail > 0`).
 ///
-/// Every eigenvalue of $P^{-1}$ lies in $(0, 1]$, guaranteeing strict symmetry and positive
-/// definiteness for PCG/MINRES even when $\mu \ll 1$. Applications execute on GPU in 2 kernel
-/// launches with zero allocations and zero host synchronization.
+/// # Mathematical Form
+/// Given a rank-`k` Nyström approximation `A ≈ U diag(λ̂) Uᵀ` with tail eigenvalue `λ̂_tail`, the
+/// preconditioner applies:
+///
+/// `P⁻¹ r = (λ̂_tail + μ) U (Λ̂ + μ I)⁻¹ Uᵀ r + (I - U Uᵀ) r = r + U diag(d) (Uᵀ r)`,
+///
+/// where `dᵢ = (λ̂_tail + μ) / (λ̂ᵢ + μ) - 1 ∈ (-1, 0]`. Every eigenvalue of `P⁻¹` lies in `(0, 1]`,
+/// guaranteeing strict symmetry and positive definiteness even when `μ ≪ 1`.
+///
+/// Each [`Preconditioner::apply`] executes on GPU in two kernel launches (`Uᵀ r` GEMV into a
+/// preallocated scratch buffer followed by a fused Woodbury update) with zero allocations and zero
+/// host synchronization. Block applications via [`Preconditioner::apply_mat`] use BLAS-3 GEMM.
+///
+/// # References
+/// - Frangella, Z., Tropp, J. A., & Udell, M. (2023). Randomized Nyström preconditioning.
+///   *SIAM Journal on Matrix Analysis and Applications*, 44(2), 718–752.
 pub struct NystromPreconditioner<R: Runtime, F: Float> {
     n: usize,
     rank: usize,
@@ -1192,6 +1410,30 @@ pub struct NystromPreconditioner<R: Runtime, F: Float> {
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> NystromPreconditioner<R, F> {
     /// Construct a [`NystromPreconditioner`] directly from an existing [`NystromApprox`] with
     /// zero additional operator applications.
+    ///
+    /// # Algorithm
+    /// Computes the Woodbury diagonal `dᵢ = (λ̂_tail + μ) / (max(λ̂ᵢ, λ̂_tail) + μ) - 1` on host,
+    /// uploads `d` to a device vector, takes ownership of `approx.eigenvectors`, and allocates a
+    /// reusable length-`k` GPU scratch buffer for zero-allocation [`Preconditioner::apply`] calls.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL [`ComputeClient`] used to upload the diagonal weights and allocate
+    ///   scratch storage.
+    /// - `approx`: Precomputed [`NystromApprox`] of the operator `A`.
+    /// - `mu`: Non-negative regularization parameter `μ >= 0` for `(A + μ I) x = b`.
+    ///
+    /// # Returns
+    /// A GPU-resident [`NystromPreconditioner`] ready for [`Preconditioner::apply`] and
+    /// [`Preconditioner::apply_mat`].
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidConfig`] if `mu` is negative or non-finite, or if
+    ///   `approx.tail_eigenvalue.max(0.0) + mu <= 0.0` (e.g., `mu == 0.0` on a rank-deficient SPSD
+    ///   operator).
+    ///
+    /// # References
+    /// - Frangella, Z., Tropp, J. A., & Udell, M. (2023). Randomized Nyström preconditioning.
+    ///   *SIAM J. Matrix Anal. Appl.*, 44(2), 718–752, Algorithm 2.2.
     pub fn from_approx(
         client: &ComputeClient<R>,
         approx: NystromApprox<R, F>,
@@ -1215,8 +1457,32 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> NystromPrecondition
         })
     }
 
-    /// Sketch an arbitrary SPSD/SPD [`LinearOperator`] `op` and construct its Nyström
-    /// preconditioner for $(A + \mu I) x = b$ (or $A x = b$ when `mu == 0.0`).
+    /// Sketch an arbitrary SPSD/SPD [`LinearOperator`] `op` and construct its randomized Nyström
+    /// preconditioner for `(A + μ I) x = b` (or `A x = b` when `mu == 0.0`).
+    ///
+    /// # Algorithm
+    /// Validates `mu`, computes a rank-`config.rank` approximation via [`nystrom_approx`], and
+    /// builds the preconditioner via [`NystromPreconditioner::from_approx`].
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL [`ComputeClient`].
+    /// - `op`: Square SPSD/SPD [`LinearOperator`] `A`.
+    /// - `mu`: Non-negative regularization parameter `μ >= 0`.
+    /// - `config`: Sketching and rank parameters ([`NystromConfig`]).
+    ///
+    /// # Returns
+    /// A GPU-resident [`NystromPreconditioner`] tuned for `op + mu * I`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidConfig`] if `mu` is negative or non-finite, if `config` is
+    ///   invalid, or if `tail_eigenvalue + mu <= 0.0`.
+    /// - [`LibreSparseError::EmptyInput`] if `op.nrows() == 0`.
+    /// - [`LibreSparseError::DeviceError`] or propagated operator/BLAS errors from
+    ///   [`nystrom_approx`].
+    ///
+    /// # References
+    /// - Frangella, Z., Tropp, J. A., & Udell, M. (2023). Randomized Nyström preconditioning.
+    ///   *SIAM J. Matrix Anal. Appl.*, 44(2), 718–752.
     pub fn from_operator<O: LinearOperator<R, F> + ?Sized>(
         client: &ComputeClient<R>,
         op: &O,
@@ -1232,7 +1498,25 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> NystromPrecondition
         Self::from_approx(client, approx, mu)
     }
 
-    /// Sketch a sparse [`CsrMatrix`] and construct its Nyström preconditioner.
+    /// Sketch a square SPSD/SPD sparse [`CsrMatrix`] and construct its randomized Nyström
+    /// preconditioner for `(A + μ I) x = b`.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL [`ComputeClient`].
+    /// - `a`: Square SPSD/SPD sparse matrix in CSR format.
+    /// - `mu`: Non-negative regularization parameter `μ >= 0`.
+    /// - `config`: Sketching and rank parameters ([`NystromConfig`]).
+    ///
+    /// # Returns
+    /// A GPU-resident [`NystromPreconditioner`] for `a + mu * I`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a.nrows() != a.ncols()`.
+    /// - Propagates all errors from [`NystromPreconditioner::from_operator`].
+    ///
+    /// # References
+    /// - Frangella, Z., Tropp, J. A., & Udell, M. (2023). Randomized Nyström preconditioning.
+    ///   *SIAM J. Matrix Anal. Appl.*, 44(2), 718–752.
     pub fn from_csr(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
@@ -1249,7 +1533,25 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> NystromPrecondition
         Self::from_operator(client, a, mu, config)
     }
 
-    /// Sketch a [`DenseMatrix`] and construct its Nyström preconditioner.
+    /// Sketch a square SPSD/SPD [`DenseMatrix`] and construct its randomized Nyström
+    /// preconditioner for `(A + μ I) x = b`.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL [`ComputeClient`].
+    /// - `a`: Square SPSD/SPD dense matrix (e.g., a kernel or Gram matrix).
+    /// - `mu`: Non-negative regularization parameter `μ >= 0`.
+    /// - `config`: Sketching and rank parameters ([`NystromConfig`]).
+    ///
+    /// # Returns
+    /// A GPU-resident [`NystromPreconditioner`] for `a + mu * I`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a.nrows() != a.ncols()`.
+    /// - Propagates all errors from [`NystromPreconditioner::from_operator`].
+    ///
+    /// # References
+    /// - Frangella, Z., Tropp, J. A., & Udell, M. (2023). Randomized Nyström preconditioning.
+    ///   *SIAM J. Matrix Anal. Appl.*, 44(2), 718–752.
     pub fn from_dense(
         client: &ComputeClient<R>,
         a: &DenseMatrix<R, F>,
@@ -1266,8 +1568,30 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> NystromPrecondition
         Self::from_operator(client, a, mu, config)
     }
 
-    /// Instantaneously retarget this preconditioner to a new regularization parameter `new_mu`
-    /// in $O(k)$ time without re-sketching $A$ (ideal for hyperparameter/regularization sweeps).
+    /// Retarget this preconditioner to a new regularization parameter `new_mu` in `O(k)` time
+    /// without re-sketching `A`.
+    ///
+    /// # Algorithm
+    /// Recomputes only the length-`k` Woodbury diagonal
+    /// `dᵢ = (λ̂_tail + new_mu) / (max(λ̂ᵢ, λ̂_tail) + new_mu) - 1` from the stored host
+    /// eigenvalues and overwrites the device diagonal buffer in place, leaving the eigenvector
+    /// basis `U` untouched. Ideal for regularization or cross-validation sweeps over `μ`.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL [`ComputeClient`] used to update the device diagonal buffer.
+    /// - `new_mu`: New non-negative regularization parameter `μ >= 0`.
+    ///
+    /// # Returns
+    /// `Ok(())` once the device diagonal weights and stored `mu` have been updated.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidConfig`] if `new_mu` is negative or non-finite, or if
+    ///   `self.tail_eigenvalue().max(0.0) + new_mu <= 0.0`.
+    /// - Propagates any device write error when updating the diagonal buffer.
+    ///
+    /// # References
+    /// - Frangella, Z., Tropp, J. A., & Udell, M. (2023). Randomized Nyström preconditioning.
+    ///   *SIAM J. Matrix Anal. Appl.*, 44(2), 718–752.
     pub fn update_regularization(&mut self, client: &ComputeClient<R>, new_mu: f64) -> Result<()> {
         let d_host = compute_precond_diag(&self.eigenvalues_host, self.tail_eigenvalue, new_mu)?;
         let d_f: Vec<F> = d_host.iter().map(|&v| f64_to_scalar::<F>(v)).collect();
@@ -1276,37 +1600,68 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> NystromPrecondition
         Ok(())
     }
 
-    /// Ambient system dimension $n$.
+    /// Return the ambient system dimension `n`.
+    ///
+    /// # Returns
+    /// Number of rows/columns of the preconditioned linear operator.
     #[inline]
     pub fn nrows(&self) -> usize {
         self.n
     }
 
-    /// Nyström approximation rank $k$.
+    /// Return the Nyström approximation rank `k`.
+    ///
+    /// # Returns
+    /// Number of eigenvector columns stored in the preconditioner basis `U`.
     #[inline]
     pub fn rank(&self) -> usize {
         self.rank
     }
 
-    /// Active regularization parameter $\mu$.
+    /// Return the active regularization parameter `μ`.
+    ///
+    /// # Returns
+    /// Current shift `μ >= 0` configured on this preconditioner.
     #[inline]
     pub fn mu(&self) -> f64 {
         self.mu
     }
 
-    /// Tail eigenvalue $\hat{\lambda}_{\text{tail}}$ used in the preconditioner scaling.
+    /// Return the tail eigenvalue `λ̂_tail` used in the preconditioner scaling.
+    ///
+    /// # Returns
+    /// Tail spectral estimate `λ̂_tail >= 0` separating the sketched leading subspace from the
+    /// complement.
     #[inline]
     pub fn tail_eigenvalue(&self) -> f64 {
         self.tail_eigenvalue
     }
 
-    /// Host slice of the top $k$ Nyström approximate eigenvalues ($\hat{\lambda}_0 \ge \dots \ge \hat{\lambda}_{k-1} \ge 0$).
+    /// Return the host slice of the top `k` Nyström approximate eigenvalues
+    /// (`λ̂₀ >= … >= λ̂ₖ₋₁ >= 0`).
+    ///
+    /// # Returns
+    /// Slice of length [`NystromPreconditioner::rank`] in descending order.
     #[inline]
     pub fn eigenvalues_host(&self) -> &[f64] {
         &self.eigenvalues_host
     }
 
-    /// Estimated effective dimension $d_{\text{eff}}(\mu) \approx \sum_{i=0}^{k-1} \frac{\hat{\lambda}_i}{\hat{\lambda}_i + \mu}$.
+    /// Estimate the statistical effective dimension
+    /// `d_eff(μ) ≈ ∑ᵢ λ̂ᵢ / (λ̂ᵢ + μ)` at the preconditioner's active regularization [`Self::mu`].
+    ///
+    /// # Algorithm
+    /// Evaluates the truncated leverage-score sum `∑_{i=0}^{k-1} max(λ̂ᵢ, 0) / (max(λ̂ᵢ, 0) + μ)`
+    /// on host. When `μ <= 0` or non-finite, returns the count of strictly positive approximate
+    /// eigenvalues. According to Frangella, Tropp & Udell (2023), a sketch rank `k` modestly
+    /// larger than `d_eff(μ)` yields a near-constant preconditioned condition number.
+    ///
+    /// # Returns
+    /// Estimated effective dimension `d_eff(μ) >= 0.0`.
+    ///
+    /// # References
+    /// - Frangella, Z., Tropp, J. A., & Udell, M. (2023). Randomized Nyström preconditioning.
+    ///   *SIAM J. Matrix Anal. Appl.*, 44(2), 718–752.
     pub fn effective_dimension(&self) -> f64 {
         if !self.mu.is_finite() || self.mu <= 0.0 {
             return self.eigenvalues_host.iter().filter(|&&l| l > 0.0).count() as f64;
@@ -1427,29 +1782,45 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
 // ShiftedOperator Wrapper & One-Call Nyström-PCG Convenience Solver
 // ============================================================================
 
-/// Zero-copy [`LinearOperator`] wrapper representing $(A + \mu I)$ without mutating $A$.
+/// Zero-copy [`LinearOperator`] wrapper representing `A + μ I` without copying or mutating `A`.
 ///
-/// Useful for solving regularized SPD systems $(A + \mu I) x = b$ (kernel ridge regression,
-/// Gaussian Processes, Tikhonov regularization) with [`pcg_solve`] and [`NystromPreconditioner`].
+/// Designed for solving regularized SPD systems `(A + μ I) x = b` — such as kernel ridge
+/// regression, Gaussian process regression, and Tikhonov-regularized inverse problems — with
+/// [`pcg_solve`] and [`NystromPreconditioner`]. Both [`LinearOperator::apply`] and
+/// [`LinearOperator::apply_mat`] evaluate `inner` and add `μ x` in place (skipping the AXPY
+/// kernel when `mu == 0.0`).
 pub struct ShiftedOperator<'a, O: ?Sized> {
     inner: &'a O,
     mu: f64,
 }
 
 impl<'a, O: ?Sized> ShiftedOperator<'a, O> {
-    /// Wrap `inner` to represent `inner + mu * I`.
+    /// Wrap `inner` to represent the shifted operator `inner + mu * I`.
+    ///
+    /// # Parameters
+    /// - `inner`: Borrowed underlying [`LinearOperator`] `A`.
+    /// - `mu`: Scalar diagonal shift `μ`.
+    ///
+    /// # Returns
+    /// A zero-copy [`ShiftedOperator`] borrowing `inner`.
     #[inline]
     pub fn new(inner: &'a O, mu: f64) -> Self {
         Self { inner, mu }
     }
 
-    /// Borrow the underlying operator.
+    /// Borrow the underlying unshifted operator `A`.
+    ///
+    /// # Returns
+    /// Reference to the wrapped operator `inner`.
     #[inline]
     pub fn inner(&self) -> &'a O {
         self.inner
     }
 
-    /// Scalar diagonal shift $\mu$.
+    /// Return the scalar diagonal shift `μ`.
+    ///
+    /// # Returns
+    /// Diagonal regularization parameter `mu`.
     #[inline]
     pub fn mu(&self) -> f64 {
         self.mu
@@ -1490,13 +1861,45 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float, O: LinearOperator<R
     }
 }
 
-/// Solve a regularized SPD system $(A + \mu I) x = b$ (or $A x = b$ when $\mu = 0$) using
-/// Frangella–Tropp–Udell Nyström-PCG in a single call.
+/// Solve a regularized SPD linear system `(A + μ I) x = b` (or unshifted `A x = b` when `μ = 0`)
+/// using Frangella–Tropp–Udell Nyström-PCG in a single call.
 ///
-/// Builds a [`NystromPreconditioner`] from `op` using `nystrom_config`, wraps `op` in
-/// [`ShiftedOperator`] when `mu > 0`, and runs [`pcg_solve`]. For solving multiple right-hand
-/// sides or sweeping $\mu$, construct [`NystromPreconditioner`] directly and reuse it with
-/// [`NystromPreconditioner::update_regularization`].
+/// For solving multiple right-hand sides or sweeping across regularization values `μ`, construct
+/// [`NystromPreconditioner`] once and reuse it across solves with
+/// [`NystromPreconditioner::update_regularization`] instead of re-sketching `op`.
+///
+/// # Algorithm
+/// 1. Construct a [`NystromPreconditioner`] from `op` using `mu` and `nystrom_config` via
+///    [`NystromPreconditioner::from_operator`].
+/// 2. Wrap `op` in a zero-copy [`ShiftedOperator`] when `mu > 0.0` (or pass `op` directly when
+///    `mu == 0.0`).
+/// 3. Run preconditioned conjugate gradients ([`pcg_solve`]) with `pcg_config`, writing the
+///    approximate solution into `x`.
+///
+/// # Parameters
+/// - `client`: Active CubeCL [`ComputeClient`] used for GPU buffer allocation and kernel dispatch.
+/// - `op`: Square SPSD/SPD [`LinearOperator`] `A` of dimension `n × n`.
+/// - `mu`: Non-negative regularization parameter `μ >= 0`.
+/// - `b`: Right-hand-side vector of length `n` on device.
+/// - `x`: Initial guess on entry (length `n` on device), overwritten with the computed solution on
+///   return.
+/// - `nystrom_config`: Randomized Nyström sketch configuration ([`NystromConfig`]).
+/// - `pcg_config`: Stopping tolerance, iteration limit, and reporting options
+///   ([`IterativeConfig`]).
+///
+/// # Returns
+/// A [`SolveReport`] detailing convergence status, iteration count, and final residual norm.
+///
+/// # Errors
+/// - Propagates all errors from [`NystromPreconditioner::from_operator`]
+///   ([`LibreSparseError::EmptyInput`], [`LibreSparseError::InvalidConfig`],
+///   [`LibreSparseError::DeviceError`], and operator/BLAS errors).
+/// - Propagates all errors from [`pcg_solve`] (such as [`LibreSparseError::DimensionMismatch`] on
+///   mismatched `b`/`x` lengths or numerical breakdown errors).
+///
+/// # References
+/// - Frangella, Z., Tropp, J. A., & Udell, M. (2023). Randomized Nyström preconditioning.
+///   *SIAM Journal on Matrix Analysis and Applications*, 44(2), 718–752.
 pub fn nystrom_pcg_solve<
     R: Runtime,
     F: Float + CubeElement + num_traits::Float,

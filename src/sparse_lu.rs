@@ -1,22 +1,40 @@
-//! GPU supernodal / multifrontal sparse direct unsymmetric LU solver (`SparseLu`).
+//! GPU supernodal / multifrontal sparse direct unsymmetric LU solver ([`SparseLu`]).
 //!
 //! Computes a static-envelope multifrontal supernodal LU factorization
-//! $P Q_r A P^T = \tilde{L} \tilde{U}$ (with Hopcroft–Karp maximum-cardinality diagonal matching
-//! $Q_r$, fill-reducing ordering $P$, and full partial pivoting inside every supernode diagonal
-//! block) and solves $A x = b$, $A^T x = b$, $A X = B$, or $A^T X = B$ entirely on the GPU:
+//! `P Q_r D_r A D_c Pᵀ = L̃ Ũ` (with optional diagonal scaling `D_r, D_c`, Hopcroft–Karp or
+//! Duff–Koster MC64 maximum bipartite diagonal matching `Q_r`, fill-reducing ordering `P`, and
+//! partial pivoting inside every supernode diagonal block) and solves `A x = b`, `Aᵀ x = b`,
+//! `A X = B`, or `Aᵀ X = B` entirely on the GPU:
+//!
+//! - **Analyze-once, factorize-many workflow**: build [`SymbolicLu`] once for a sparsity pattern
+//!   and reuse pre-allocated GPU buffers across repeated numeric factorizations (e.g., Newton or
+//!   transient implicit time-stepping loops).
 //! - **Zero GPU workspace allocations** and **zero host synchronization** during
-//!   [`SparseLu::factorize_device_status`] and [`SparseLu::solve`] / [`SparseLu::solve_op`].
+//!   [`SparseLu::factorize_device_status`] (when `pivot_perturbation == 0.0` and equilibration is
+//!   disabled) and single-RHS [`SparseLu::solve`] / [`SparseLu::solve_op`].
 //! - **Zero float atomics** anywhere in factorization or solve (conflict-free child-rank
-//!   extend-add batches + deterministic CSR forward-solve gather tables).
+//!   extend-add batches and deterministic CSR forward-solve gather tables).
 //! - **Hybrid batched SMEM + Tier-2 BLAS-3 execution**:
-//!   - Small supernodes (`ncols <= 32`) factor $F_{11}$, solve $U_{12}$ and $L_{21}$, and compute
-//!     small Schur complements in parallel batched shared-memory kernels.
+//!   - Small supernodes (`ncols ≤ 32`) factor `F_11`, solve `U_12` and `L_21`, and compute small
+//!     Schur complements in parallel batched shared-memory kernels.
 //!   - Large supernodes (`ncols > 32` or large fronts) dispatch directly to blocked GPU submatrix
-//!     LU, [`trsm_submatrix`](crate::blas3::trsm_submatrix), and
-//!     [`gemm_submatrix`](crate::blas3::gemm_submatrix), using [`StreamPool`] across concurrent
-//!     sibling supernodes.
-//! - Implements [`DirectSolver`] for seamless polymorphic use alongside [`SparseCholesky`],
-//!   [`SparseLdlt`], [`DenseCholesky`], and [`DenseLu`].
+//!     LU, triangular solves (cf. [`crate::trsm`]), and matrix multiplication (cf. [`crate::gemm`]),
+//!     overlapping independent sibling supernodes via [`crate::low_level::StreamPool`].
+//! - Implements [`DirectSolver`] for seamless polymorphic use alongside [`crate::SparseCholesky`],
+//!   [`crate::SparseLdlt`], [`crate::DenseCholesky`], and [`crate::DenseLu`].
+//!
+//! # References
+//!
+//! - J. R. Gilbert and T. Peierls, *"Sparse Partial Pivoting in Time Proportional to Arithmetic
+//!   Operations"*, SIAM J. Sci. Stat. Comput. 9(5):862–874, 1988.
+//! - J. W. Demmel, S. C. Eisenstat, J. R. Gilbert, X. S. Li, and J. W. H. Liu, *"A Supernodal
+//!   Approach to Sparse Partial Pivoting"*, SIAM J. Matrix Anal. Appl. 20(3):720–755, 1999 (SuperLU).
+//! - I. S. Duff and J. Koster, *"On Algorithms for Permuting Large Entries to the Diagonal of a
+//!   Sparse Matrix"*, SIAM J. Matrix Anal. Appl. 22(4):973–996, 2001 (HSL MC64).
+//! - T. A. Davis, *"Algorithm 832: UMFPACK V4.3—An Unsymmetric-Pattern Multifrontal Method"*,
+//!   ACM TOMS 30(2):196–199, 2004.
+//! - T. A. Davis and E. Palamadai Natarajan, *"Algorithm 907: KLU, A Direct Sparse Solver for
+//!   Circuit Simulation Problems"*, ACM TOMS 37(3):36:1–36:17, 2010.
 
 use core::marker::PhantomData;
 use core::mem::size_of;
@@ -73,32 +91,48 @@ fn upload_u32_slice<R: Runtime>(client: &ComputeClient<R>, data: &[u32]) -> Hand
 // ============================================================================
 
 /// Configuration options for [`SparseLu`] symbolic analysis and numeric factorization.
+///
+/// Controls fill-reducing ordering, supernode amalgamation, bipartite diagonal matching,
+/// static pivot perturbation, and row/column equilibration for general nonsymmetric sparse
+/// linear systems.
 #[derive(Debug, Clone)]
 pub struct SparseLuConfig {
     /// Fill-reducing permutation strategy (default: [`Ordering::Amd`]).
     ///
     /// Supports [`Ordering::Amd`], [`Ordering::NestedDissection`], [`Ordering::Colamd`],
-    /// [`Ordering::Rcm`], [`Ordering::Natural`], and [`Ordering::Custom`].
+    /// [`Ordering::Rcm`], [`Ordering::Natural`], and [`Ordering::Custom`]. When
+    /// [`Ordering::Colamd`] is chosen, COLAMD operates directly on the row-matched nonsymmetric
+    /// matrix `M = Q_r A` without forming `Mᵀ M`.
     pub ordering: Ordering,
-    /// Relaxed supernode amalgamation settings.
+    /// Relaxed supernode amalgamation settings controlling how small elimination-tree nodes are
+    /// merged into dense BLAS-3 supernode panels.
     pub supernode_config: SupernodeConfig,
-    /// Apply diagonal-first Hopcroft–Karp maximum-cardinality bipartite matching $Q_r$ before
-    /// symbolic analysis to guarantee a structurally nonzero diagonal (default: `true`).
-    /// Overridden by weighted MC64 matching when `equilibration` is [`EquilibrationMethod::Mc64`]
-    /// or [`EquilibrationMethod::Mc64Ruiz`].
+    /// Whether to apply diagonal-first Hopcroft–Karp maximum-cardinality bipartite matching
+    /// `Q_r` before symbolic analysis to place structurally nonzero entries on the diagonal
+    /// (default: `true`).
+    ///
+    /// Automatically overridden by Duff–Koster maximum-product weighted matching when
+    /// [`Self::equilibration`] is [`EquilibrationMethod::Mc64`] or
+    /// [`EquilibrationMethod::Mc64Ruiz`] and analysis is run via
+    /// [`SparseLu::analyze_csr_with_config`] or [`SymbolicLu::analyze_mc64`].
     pub use_matching: bool,
-    /// Optional SuperLU_DIST / cuDSS-style static pivot perturbation relative to
-    /// $\max_{i,j} |A_{ij}|$. When `0.0` (default), exact zero pivots are flagged as
-    /// [`LibreSparseError::SingularMatrix`]. When `> 0.0` (e.g. `1e-12`), pivots with
-    /// $|u_{kk}| < \epsilon \max |A|$ are shifted to $\pm \epsilon \max |A|$.
+    /// Optional SuperLU_DIST / cuDSS-style static pivot perturbation threshold relative to
+    /// `max_{i,j} |A_{ij}|` (default: `0.0`).
+    ///
+    /// - When `0.0`: exact zero pivots are flagged as [`LibreSparseError::SingularMatrix`] and
+    ///   [`SparseLu::factorize_device_status`] performs zero host synchronization.
+    /// - When `> 0.0` (e.g., `1e-12`): pivots satisfying `|u_kk| < pivot_perturbation · max |A|`
+    ///   are shifted to `±pivot_perturbation · max |A|` to prevent breakdown on nearly singular
+    ///   or poorly scaled systems (pair with iterative refinement such as
+    ///   [`crate::mixed_precision_sparse_lu_refine`] to recover full accuracy).
     pub pivot_perturbation: f64,
-    /// Optional static equilibration & weighted MC64 matching strategy (default:
+    /// Optional static row/column equilibration and weighted MC64 matching strategy (default:
     /// [`EquilibrationMethod::None`]).
     ///
     /// When set to [`EquilibrationMethod::Mc64`] or [`EquilibrationMethod::Mc64Ruiz`],
     /// [`SparseLu::analyze_csr_with_config`] uses Duff–Koster maximum-product weighted bipartite
-    /// matching for $Q_r$ and automatically scales/unscales during [`SparseLu::factorize`] and
-    /// [`SparseLu::solve`].
+    /// matching for `Q_r` and automatically scales `A` and right-hand sides / unscales solutions
+    /// during [`SparseLu::factorize`] and [`SparseLu::solve`].
     pub equilibration: EquilibrationMethod,
 }
 
@@ -114,10 +148,15 @@ impl Default for SparseLuConfig {
     }
 }
 
-/// Complete CPU symbolic plan for unsymmetric supernodal multifrontal [`SparseLu`].
+/// Complete CPU symbolic factorization plan for unsymmetric supernodal multifrontal [`SparseLu`].
 ///
-/// Built once for a nonsymmetric sparsity pattern and reused across arbitrarily many numeric
-/// factorizations with zero GPU workspace allocations.
+/// Captures the bipartite diagonal-matching row permutation `Q_r`, the fill-reducing symmetric
+/// envelope permutation `P` on `S = (Q_r A) + (Q_r A)ᵀ`, the post-ordered supernodal elimination
+/// tree, `L` and `U` panel offsets, conflict-free extend-add schedules, and CSR scatter maps.
+///
+/// Built once for a nonsymmetric sparsity pattern and uploaded via [`SparseLu::from_symbolic`]
+/// (or implicitly through [`SparseLu::analyze`] / [`SparseLu::analyze_csr`]) so that repeated
+/// numeric factorizations sharing the same sparsity structure perform zero re-analysis.
 #[derive(Debug, Clone)]
 pub struct SymbolicLu {
     pub(crate) sym: SymbolicCholesky,
@@ -135,7 +174,38 @@ pub struct SymbolicLu {
 }
 
 impl SymbolicLu {
-    /// Run symbolic analysis on a square 0-based nonsymmetric CSR pattern `(n, row_ptr, col_ind)`.
+    /// Runs symbolic LU analysis on a square 0-based nonsymmetric CSR sparsity pattern using
+    /// default [`SparseLuConfig`] settings and the requested fill-reducing `ordering`.
+    ///
+    /// Applies Hopcroft–Karp maximum-cardinality diagonal matching `Q_r`, computes the
+    /// fill-reducing ordering `P` on the symmetric envelope `(Q_r A) + (Q_r A)ᵀ` (or COLAMD on
+    /// `Q_r A`), constructs the amalgamated supernodal elimination tree, and builds deterministic
+    /// scatter maps into the `L` and `U` factor panels.
+    ///
+    /// # References
+    ///
+    /// - J. W. Demmel, S. C. Eisenstat, J. R. Gilbert, X. S. Li, and J. W. H. Liu, *"A Supernodal
+    ///   Approach to Sparse Partial Pivoting"*, SIAM J. Matrix Anal. Appl. 20(3):720–755, 1999.
+    /// - J. E. Hopcroft and R. M. Karp, *"An n^(5/2) Algorithm for Maximum Matchings in Bipartite
+    ///   Graphs"*, SIAM J. Comput. 2(4):225–231, 1973.
+    ///
+    /// # Parameters
+    ///
+    /// - `n`: Matrix dimension (number of rows and columns of the square matrix `A`).
+    /// - `row_ptr`: 0-based CSR row pointer slice of length `n + 1`.
+    /// - `col_ind`: 0-based CSR column index slice of length `row_ptr[n]`.
+    /// - `ordering`: Fill-reducing [`Ordering`] strategy.
+    ///
+    /// # Returns
+    ///
+    /// A [`SymbolicLu`] plan ready to inspect or upload to a GPU via [`SparseLu::from_symbolic`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidCsr`] if `(n, row_ptr, col_ind)` is not a valid 0-based
+    ///   square CSR pattern.
+    /// - [`LibreSparseError::InvalidConfig`] if `ordering` is [`Ordering::Custom`] and does not
+    ///   contain a valid permutation of `0..n`.
     pub fn analyze(
         n: usize,
         row_ptr: &[i32],
@@ -153,7 +223,37 @@ impl SymbolicLu {
         )
     }
 
-    /// Run symbolic analysis with full [`SparseLuConfig`] control.
+    /// Runs symbolic LU analysis on a square 0-based nonsymmetric CSR pattern with full
+    /// [`SparseLuConfig`] control.
+    ///
+    /// When `config.use_matching` is `true`, computes a diagonal-first Hopcroft–Karp
+    /// maximum-cardinality bipartite matching `Q_r` before building the symmetric-envelope
+    /// supernodal elimination tree; otherwise uses the identity row permutation `Q_r = I`.
+    ///
+    /// # References
+    ///
+    /// - J. W. Demmel, S. C. Eisenstat, J. R. Gilbert, X. S. Li, and J. W. H. Liu, *"A Supernodal
+    ///   Approach to Sparse Partial Pivoting"*, SIAM J. Matrix Anal. Appl. 20(3):720–755, 1999.
+    /// - T. A. Davis, *"Algorithm 832: UMFPACK V4.3—An Unsymmetric-Pattern Multifrontal Method"*,
+    ///   ACM TOMS 30(2):196–199, 2004.
+    ///
+    /// # Parameters
+    ///
+    /// - `n`: Matrix dimension (number of rows and columns).
+    /// - `row_ptr`: 0-based CSR row pointer slice of length `n + 1`.
+    /// - `col_ind`: 0-based CSR column index slice of length `row_ptr[n]`.
+    /// - `config`: [`SparseLuConfig`] specifying ordering, supernode amalgamation, and matching.
+    ///
+    /// # Returns
+    ///
+    /// A [`SymbolicLu`] plan containing permutations, supernode metadata, and scatter tables.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidCsr`] if `(n, row_ptr, col_ind)` is not a valid 0-based
+    ///   square CSR pattern.
+    /// - [`LibreSparseError::InvalidConfig`] if `config.ordering` is [`Ordering::Custom`] with
+    ///   an invalid permutation of `0..n`.
     pub fn analyze_with_config(
         n: usize,
         row_ptr: &[i32],
@@ -171,8 +271,42 @@ impl SymbolicLu {
         Self::analyze_with_row_perm(n, row_ptr, col_ind, q_row, matched_count, config)
     }
 
-    /// Run symbolic analysis using HSL MC64 maximum-product weighted bipartite matching on the
-    /// numeric values `(n, row_ptr, col_ind, values)` to determine the row permutation $Q_r$.
+    /// Runs symbolic LU analysis using HSL MC64 maximum-product weighted bipartite matching on
+    /// host numeric values to determine the row permutation `Q_r`.
+    ///
+    /// Uses [`crate::mc64_matching`] to find a row permutation maximizing the product of
+    /// diagonal magnitudes (putting large entries on the diagonal and simultaneously yielding
+    /// dual row/column scaling factors), then builds the static-envelope supernodal plan on
+    /// `M = Q_r A`. Particularly effective for strongly unsymmetric, indefinite, or
+    /// circuit/saddle-point matrices (such as those targeted by KLU and SuperLU_DIST).
+    ///
+    /// # References
+    ///
+    /// - I. S. Duff and J. Koster, *"On Algorithms for Permuting Large Entries to the Diagonal of
+    ///   a Sparse Matrix"*, SIAM J. Matrix Anal. Appl. 22(4):973–996, 2001 (HSL MC64).
+    /// - T. A. Davis and E. Palamadai Natarajan, *"Algorithm 907: KLU, A Direct Sparse Solver for
+    ///   Circuit Simulation Problems"*, ACM TOMS 37(3):36:1–36:17, 2010.
+    ///
+    /// # Parameters
+    ///
+    /// - `n`: Matrix dimension (number of rows and columns).
+    /// - `row_ptr`: 0-based CSR row pointer slice of length `n + 1`.
+    /// - `col_ind`: 0-based CSR column index slice of length `row_ptr[n]`.
+    /// - `values`: Host numeric nonzero values slice of length `row_ptr[n]` in `f64` precision.
+    /// - `config`: [`SparseLuConfig`] controlling fill-reducing ordering and supernode
+    ///   amalgamation.
+    ///
+    /// # Returns
+    ///
+    /// A tuple `(symbolic, mc64_result)` containing the [`SymbolicLu`] plan and the
+    /// [`Mc64Result`] (including the weighted row permutation and dual scaling factors).
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidCsr`] if `(n, row_ptr, col_ind)` is invalid or `values.len()`
+    ///   does not match `row_ptr[n]`.
+    /// - [`LibreSparseError::InvalidConfig`] if `config.ordering` is [`Ordering::Custom`] with
+    ///   an invalid permutation of `0..n`.
     pub fn analyze_mc64(
         n: usize,
         row_ptr: &[i32],
@@ -343,62 +477,159 @@ impl SymbolicLu {
         })
     }
 
-    /// Matrix dimension `n`.
+    /// Returns the dimension `n` of the analyzed square matrix `A`.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Reference to this symbolic LU plan.
+    ///
+    /// # Returns
+    ///
+    /// The matrix order `n` (number of rows and columns).
     #[inline]
     pub fn dim(&self) -> usize {
         self.sym.dim()
     }
 
-    /// Number of nonzeros in the analyzed CSR pattern.
+    /// Returns the number of structural nonzeros in the analyzed CSR matrix `A`.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Reference to this symbolic LU plan.
+    ///
+    /// # Returns
+    ///
+    /// Total nonzero count `nnz(A)` recorded during analysis.
     #[inline]
     pub fn nnz_a(&self) -> usize {
         self.sym.nnz_a()
     }
 
-    /// Total stored elements across both supernodal `L` and `U` panels.
+    /// Returns the total number of stored elements across both supernodal `L` and `U` panels.
+    ///
+    /// Includes any explicit zero padding introduced by supernode amalgamation and static
+    /// symmetric-envelope storage (`L` lower panels plus `U_12` upper panels).
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Reference to this symbolic LU plan.
+    ///
+    /// # Returns
+    ///
+    /// Combined element count `l_total_elems + u_total_elems` allocated on the GPU for numeric
+    /// factors.
     #[inline]
     pub fn nnz_lu(&self) -> usize {
         self.sym.l_total_elems + self.u_total_elems
     }
 
-    /// Number of amalgamated supernodes.
+    /// Returns the number of amalgamated supernodes in the elimination tree.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Reference to this symbolic LU plan.
+    ///
+    /// # Returns
+    ///
+    /// Total count of supernodes.
     #[inline]
     pub fn num_supernodes(&self) -> usize {
         self.sym.num_supernodes()
     }
 
-    /// Largest frontal matrix dimension across the elimination tree.
+    /// Returns the largest frontal matrix dimension across the elimination tree.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Reference to this symbolic LU plan.
+    ///
+    /// # Returns
+    ///
+    /// Maximum frontal row/column count `max_s nrows(s)`.
     #[inline]
     pub fn max_front_size(&self) -> usize {
         self.sym.max_front_size()
     }
 
-    /// Row permutation (`ordered row i` maps to `original row row_perm[i]`).
+    /// Returns the combined global row permutation `P Q_r`.
+    ///
+    /// Ordered row `i` of the permuted matrix corresponds to original row `row_perm[i]` of `A`.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Reference to this symbolic LU plan.
+    ///
+    /// # Returns
+    ///
+    /// Slice of length [`Self::dim`] mapping ordered row indices to original row indices.
     #[inline]
     pub fn row_perm(&self) -> &[usize] {
         &self.row_perm
     }
 
-    /// Inverse row permutation (`original row r` maps to `ordered row inv_row_perm[r]`).
+    /// Returns the inverse global row permutation `(P Q_r)⁻¹`.
+    ///
+    /// Original row `r` of `A` maps to ordered row `inv_row_perm[r]`.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Reference to this symbolic LU plan.
+    ///
+    /// # Returns
+    ///
+    /// Slice of length [`Self::dim`] mapping original row indices to ordered row indices.
     #[inline]
     pub fn inv_row_perm(&self) -> &[usize] {
         &self.inv_row_perm
     }
 
-    /// Column permutation (`ordered col j` maps to `original col col_perm[j]`).
+    /// Returns the global fill-reducing column permutation `P`.
+    ///
+    /// Ordered column `j` of the permuted matrix corresponds to original column `col_perm[j]`
+    /// of `A`.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Reference to this symbolic LU plan.
+    ///
+    /// # Returns
+    ///
+    /// Slice of length [`Self::dim`] mapping ordered column indices to original column indices.
     #[inline]
     pub fn col_perm(&self) -> &[usize] {
         &self.col_perm
     }
 
-    /// Inverse column permutation (`original col c` maps to `ordered col inv_col_perm[c]`).
+    /// Returns the inverse global column permutation `P⁻¹`.
+    ///
+    /// Original column `c` of `A` maps to ordered column `inv_col_perm[c]`.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Reference to this symbolic LU plan.
+    ///
+    /// # Returns
+    ///
+    /// Slice of length [`Self::dim`] mapping original column indices to ordered column indices.
     #[inline]
     pub fn inv_col_perm(&self) -> &[usize] {
         &self.inv_col_perm
     }
 
-    /// Number of rows matched onto the structural diagonal by Hopcroft–Karp (`n` if structurally
-    /// nonsingular).
+    /// Returns the number of rows matched onto the structural diagonal by Hopcroft–Karp or
+    /// MC64 bipartite matching.
+    ///
+    /// Equals [`Self::dim`] whenever `A` is structurally nonsingular (or when matching was
+    /// disabled via `use_matching = false`). A value strictly less than [`Self::dim`] indicates
+    /// structural rank deficiency.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Reference to this symbolic LU plan.
+    ///
+    /// # Returns
+    ///
+    /// Cardinality of the bipartite diagonal matching (`≤ dim()`).
     #[inline]
     pub fn matched_count(&self) -> usize {
         self.matched_count
@@ -1342,9 +1573,21 @@ struct LuLevelDev {
 
 /// GPU supernodal / multifrontal sparse direct unsymmetric LU solver.
 ///
-/// Factorizes general nonsymmetric square sparse matrices $P Q_r A P^T = \tilde{L} \tilde{U}$
-/// and solves $A x = b$ or $A^T x = b$ (single or multiple right-hand sides) on GPU with zero
-/// allocations during refactorization and solve.
+/// Designed for general nonsymmetric square sparse linear systems `A x = b`, `Aᵀ x = b`,
+/// `A X = B`, and `Aᵀ X = B` (such as convection–diffusion PDEs, circuit simulation Jacobians,
+/// CFD linearizations, and nonsymmetric saddle-point problems).
+///
+/// Follows the classic **analyze-once, factorize-many, solve-many** workflow:
+/// 1. Construct a solver once for a sparsity pattern via [`Self::analyze`],
+///    [`Self::analyze_csr`], [`Self::analyze_with_config`], [`Self::analyze_csr_with_config`],
+///    or [`Self::from_symbolic`]. This computes bipartite diagonal matching `Q_r`, fill-reducing
+///    ordering `P`, the static symmetric-envelope supernode elimination tree, and allocates all
+///    GPU factor and workspace buffers.
+/// 2. Call [`Self::factorize`] (or non-blocking [`Self::factorize_device_status`]) for each
+///    numeric matrix sharing that sparsity pattern to compute `P Q_r D_r A D_c Pᵀ = L̃ Ũ` with
+///    intra-supernode partial pivoting and optional equilibration / static pivot perturbation.
+/// 3. Solve single or multiple right-hand sides (normal or transposed) via [`Self::solve`],
+///    [`Self::solve_op`], [`Self::solve_mat`], or [`Self::solve_mat_op`].
 pub struct SparseLu<R: Runtime, F: Float> {
     pub(crate) symbolic: SymbolicLu,
     pub(crate) pivot_perturbation: f64,
@@ -1388,7 +1631,39 @@ pub struct SparseLu<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
-    /// Perform symbolic analysis on a host CSR sparsity pattern and allocate GPU workspaces.
+    /// Performs symbolic LU analysis on a host CSR sparsity pattern and allocates GPU factor
+    /// and workspace buffers using default [`SparseLuConfig`] options.
+    ///
+    /// Applies Hopcroft–Karp maximum-cardinality diagonal matching `Q_r` and the requested
+    /// fill-reducing `ordering`, builds the supernodal elimination tree, and uploads all static
+    /// lookup tables to the GPU.
+    ///
+    /// # References
+    ///
+    /// - J. W. Demmel, S. C. Eisenstat, J. R. Gilbert, X. S. Li, and J. W. H. Liu, *"A Supernodal
+    ///   Approach to Sparse Partial Pivoting"*, SIAM J. Matrix Anal. Appl. 20(3):720–755, 1999.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client used to allocate GPU buffers and upload symbolic
+    ///   tables.
+    /// - `n`: Matrix dimension (number of rows and columns of the square matrix `A`).
+    /// - `row_ptr`: 0-based CSR row pointer slice of length `n + 1`.
+    /// - `col_ind`: 0-based CSR column index slice of length `row_ptr[n]`.
+    /// - `ordering`: Fill-reducing [`Ordering`] strategy (typically [`Ordering::Amd`],
+    ///   [`Ordering::Colamd`], or [`Ordering::NestedDissection`]).
+    ///
+    /// # Returns
+    ///
+    /// An unfactorized [`SparseLu`] instance ready for [`Self::factorize`] or
+    /// [`Self::factorize_device_status`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidCsr`] if `(n, row_ptr, col_ind)` is not a valid 0-based
+    ///   square CSR pattern.
+    /// - [`LibreSparseError::InvalidConfig`] if `ordering` is [`Ordering::Custom`] and contains
+    ///   an invalid permutation of `0..n`.
     pub fn analyze(
         client: &ComputeClient<R>,
         n: usize,
@@ -1403,8 +1678,34 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
         Self::analyze_with_config(client, n, row_ptr, col_ind, &cfg)
     }
 
-    /// Perform symbolic analysis on a device [`CsrMatrix`] (reads `row_ptr` and `col_ind` once)
-    /// and allocate GPU workspaces.
+    /// Performs symbolic LU analysis on a device [`CsrMatrix`] and allocates GPU workspaces
+    /// using default [`SparseLuConfig`] options.
+    ///
+    /// Downloads `row_ptr` and `col_ind` once to the host to run symbolic analysis and records
+    /// the matrix's `pattern_id` so subsequent [`Self::factorize`] calls verify structural
+    /// compatibility in `O(1)`.
+    ///
+    /// # References
+    ///
+    /// - J. W. Demmel, S. C. Eisenstat, J. R. Gilbert, X. S. Li, and J. W. H. Liu, *"A Supernodal
+    ///   Approach to Sparse Partial Pivoting"*, SIAM J. Matrix Anal. Appl. 20(3):720–755, 1999.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client.
+    /// - `a`: Square nonsymmetric sparse matrix in device CSR format.
+    /// - `ordering`: Fill-reducing [`Ordering`] strategy.
+    ///
+    /// # Returns
+    ///
+    /// An unfactorized [`SparseLu`] instance bound to `a`'s sparsity pattern.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidMatrix`] if `a` is not square (`a.nrows() != a.ncols()`).
+    /// - [`LibreSparseError::InvalidCsr`] if `a`'s CSR index arrays are malformed.
+    /// - [`LibreSparseError::InvalidConfig`] if `ordering` is an invalid [`Ordering::Custom`].
+    /// - [`LibreSparseError::DeviceError`] if downloading `a`'s CSR pattern from the GPU fails.
     pub fn analyze_csr(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
@@ -1417,11 +1718,41 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
         Self::analyze_csr_with_config(client, a, &cfg)
     }
 
-    /// Perform symbolic analysis on a device [`CsrMatrix`] with full [`SparseLuConfig`] control.
+    /// Performs symbolic LU analysis on a device [`CsrMatrix`] with full [`SparseLuConfig`]
+    /// control.
     ///
     /// When `config.equilibration` is [`EquilibrationMethod::Mc64`] or
-    /// [`EquilibrationMethod::Mc64Ruiz`], runs Duff–Koster MC64 maximum-product weighted bipartite
-    /// matching on `a` to select the row permutation $Q_r$ before fill-reducing ordering.
+    /// [`EquilibrationMethod::Mc64Ruiz`], runs Duff–Koster MC64 maximum-product weighted
+    /// bipartite matching ([`crate::mc64_matching_csr`]) on `a`'s numeric values to select the
+    /// row permutation `Q_r` before fill-reducing ordering, and automatically equilibrates `A`,
+    /// scales right-hand sides, and unscales solutions during subsequent [`Self::factorize`] and
+    /// [`Self::solve`] calls.
+    ///
+    /// # References
+    ///
+    /// - I. S. Duff and J. Koster, *"On Algorithms for Permuting Large Entries to the Diagonal of
+    ///   a Sparse Matrix"*, SIAM J. Matrix Anal. Appl. 22(4):973–996, 2001 (HSL MC64).
+    /// - J. W. Demmel, S. C. Eisenstat, J. R. Gilbert, X. S. Li, and J. W. H. Liu, *"A Supernodal
+    ///   Approach to Sparse Partial Pivoting"*, SIAM J. Matrix Anal. Appl. 20(3):720–755, 1999.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client.
+    /// - `a`: Square nonsymmetric sparse matrix in device CSR format.
+    /// - `config`: [`SparseLuConfig`] specifying ordering, supernode amalgamation, matching,
+    ///   static pivot perturbation, and equilibration method.
+    ///
+    /// # Returns
+    ///
+    /// An unfactorized [`SparseLu`] instance bound to `a`'s sparsity pattern and `config`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidMatrix`] if `a` is not square (`a.nrows() != a.ncols()`).
+    /// - [`LibreSparseError::InvalidCsr`] if `a`'s CSR structure is invalid.
+    /// - [`LibreSparseError::InvalidConfig`] if `config.ordering` is an invalid
+    ///   [`Ordering::Custom`].
+    /// - [`LibreSparseError::DeviceError`] if reading `a`'s pattern or values for MC64 fails.
     pub fn analyze_csr_with_config(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
@@ -1462,7 +1793,39 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
         Ok(solver)
     }
 
-    /// Perform symbolic analysis on a host CSR sparsity pattern with custom [`SparseLuConfig`].
+    /// Performs symbolic LU analysis on a host CSR sparsity pattern with full [`SparseLuConfig`]
+    /// control and allocates GPU workspaces.
+    ///
+    /// Note that because numeric values are not passed here, MC64 weighted matching cannot run
+    /// during this call; unweighted Hopcroft–Karp matching is used if `config.use_matching` is
+    /// `true`, while `config.equilibration` and `config.pivot_perturbation` are still applied
+    /// during [`Self::factorize`]. To also use MC64 matching for the row permutation `Q_r`, call
+    /// [`Self::analyze_csr_with_config`] or [`SymbolicLu::analyze_mc64`].
+    ///
+    /// # References
+    ///
+    /// - J. W. Demmel, S. C. Eisenstat, J. R. Gilbert, X. S. Li, and J. W. H. Liu, *"A Supernodal
+    ///   Approach to Sparse Partial Pivoting"*, SIAM J. Matrix Anal. Appl. 20(3):720–755, 1999.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client.
+    /// - `n`: Matrix dimension (number of rows and columns).
+    /// - `row_ptr`: 0-based CSR row pointer slice of length `n + 1`.
+    /// - `col_ind`: 0-based CSR column index slice of length `row_ptr[n]`.
+    /// - `config`: [`SparseLuConfig`] controlling ordering, amalgamation, matching, pivot
+    ///   perturbation, and equilibration.
+    ///
+    /// # Returns
+    ///
+    /// An unfactorized [`SparseLu`] instance ready for numeric factorization.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidCsr`] if `(n, row_ptr, col_ind)` is not a valid 0-based
+    ///   square CSR pattern.
+    /// - [`LibreSparseError::InvalidConfig`] if `config.ordering` is an invalid
+    ///   [`Ordering::Custom`].
     pub fn analyze_with_config(
         client: &ComputeClient<R>,
         n: usize,
@@ -1479,7 +1842,21 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
         ))
     }
 
-    /// Upload a precomputed [`SymbolicLu`] plan to the GPU and allocate numeric workspaces.
+    /// Uploads a precomputed [`SymbolicLu`] plan to the GPU and allocates numeric factor and
+    /// workspace buffers.
+    ///
+    /// Uses `pivot_perturbation = 0.0` and [`EquilibrationMethod::None`]. Useful when a single
+    /// CPU [`SymbolicLu`] analysis is shared across multiple solver instances (for example, `f32`
+    /// and `f64` solvers in mixed-precision refinement or multiple independent devices).
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client.
+    /// - `symbolic`: Precomputed [`SymbolicLu`] plan to take ownership of and upload.
+    ///
+    /// # Returns
+    ///
+    /// An unfactorized [`SparseLu`] instance with pre-allocated GPU factor and scratch buffers.
     pub fn from_symbolic(client: &ComputeClient<R>, symbolic: SymbolicLu) -> Self {
         Self::from_symbolic_with_options(client, symbolic, 0.0, EquilibrationMethod::None)
     }
@@ -1661,35 +2038,78 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
         }
     }
 
-    /// Enable or disable low-precision Tensor Core acceleration (`f16` / `bf16` / `tf32` inputs,
-    /// `f32` accumulation) for large supernode Schur updates during `f32` factorization.
+    /// Enables or disables low-precision Tensor Core acceleration (`f16` / `bf16` / `tf32`
+    /// inputs with `f32` accumulation) for large supernode Schur-complement GEMM updates during
+    /// `f32` factorization.
     ///
-    /// Has no effect when `F = f64`. Pair with [`mixed_precision_sparse_lu_lowp_solve`](crate::mixed_precision_sparse_lu_lowp_solve)
-    /// to refine the resulting approximate factor back to full `f32` or `f64` accuracy.
+    /// Has no effect when `F = f64`. Pair with
+    /// [`crate::mixed_precision_sparse_lu_lowp_solve`] to refine the resulting approximate
+    /// factor back to full `f32` or `f64` accuracy.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Mutable reference to this solver.
+    /// - `lowp`: Desired [`LowPrecision`] Tensor Core mode, or `None` to use full `F` precision.
     pub fn set_low_precision(&mut self, lowp: Option<LowPrecision>) {
         self.lowp = lowp;
     }
 
-    /// Currently configured low-precision Tensor Core mode for `f32` Schur updates, if any.
+    /// Returns the currently configured low-precision Tensor Core mode for `f32` Schur updates,
+    /// if any.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Reference to this solver.
+    ///
+    /// # Returns
+    ///
+    /// `Some(LowPrecision)` if Tensor Core acceleration is enabled, or `None` for standard
+    /// precision.
     #[inline]
     pub fn low_precision(&self) -> Option<LowPrecision> {
         self.lowp
     }
 
-    /// Borrow the underlying [`SymbolicLu`] analysis plan.
+    /// Borrows the underlying [`SymbolicLu`] analysis plan.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Reference to this solver.
+    ///
+    /// # Returns
+    ///
+    /// Immutable reference to the [`SymbolicLu`] plan (permutations, supernode counts, factor
+    /// storage sizes, and matching cardinality).
     #[inline]
     pub fn symbolic(&self) -> &SymbolicLu {
         &self.symbolic
     }
 
-    /// Matrix dimension `n`.
+    /// Returns the dimension `n` of the analyzed square matrix.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Reference to this solver.
+    ///
+    /// # Returns
+    ///
+    /// Matrix order `n`.
     #[inline]
     pub fn dim(&self) -> usize {
         self.symbolic.dim()
     }
 
-    /// Returns `true` if [`factorize`](Self::factorize) or
-    /// [`factorize_device_status`](Self::factorize_device_status) has populated numeric factors.
+    /// Returns `true` if [`Self::factorize`] or [`Self::factorize_device_status`] has
+    /// populated valid numeric `L` and `U` factors.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Reference to this solver.
+    ///
+    /// # Returns
+    ///
+    /// `true` when ready for [`Self::solve`], [`Self::solve_op`], [`Self::solve_mat`], and
+    /// [`Self::solve_mat_op`]; `false` before factorization or after a failed [`Self::factorize`].
     #[inline]
     pub fn is_factorized(&self) -> bool {
         self.factorized
@@ -1959,10 +2379,51 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
         }
     }
 
-    /// Perform GPU numeric LU factorization without host synchronization, returning a
-    /// device-resident [`LuStatus`] handle (`0` = nonsingular, `k >= 1` = first singular column).
+    /// Performs GPU numeric unsymmetric LU factorization without host synchronization, returning
+    /// a device-resident [`LuStatus`] handle.
     ///
-    /// Performs zero GPU workspace allocations when `pivot_perturbation == 0.0`.
+    /// Executes the complete multifrontal supernodal LU pipeline on the GPU:
+    /// 1. Optionally equilibrates `A` (`D_r A D_c`) if [`SparseLuConfig::equilibration`] is
+    ///    enabled.
+    /// 2. Scatters `A` (or equilibrated `D_r A D_c`) into pre-allocated `L` and `U` supernode
+    ///    panels without atomics.
+    /// 3. Traverses the elimination tree bottom-up level by level: runs conflict-free child-rank
+    ///    extend-add batches, factors small supernodes (`ncols ≤ 32`) in batched shared-memory
+    ///    partial-pivoting kernels, and factors large supernodes via blocked GPU LU + `TRSM` +
+    ///    `GEMM` (optionally with Tensor Core [`LowPrecision`] and multi-stream sibling overlap).
+    ///
+    /// Performs **zero GPU workspace allocations** and **zero host synchronization** when
+    /// `pivot_perturbation == 0.0` and `equilibration == EquilibrationMethod::None`. Call
+    /// [`LuStatus::check`] (or [`Self::factorize`]) to inspect whether a zero pivot occurred.
+    ///
+    /// # References
+    ///
+    /// - J. R. Gilbert and T. Peierls, *"Sparse Partial Pivoting in Time Proportional to
+    ///   Arithmetic Operations"*, SIAM J. Sci. Stat. Comput. 9(5):862–874, 1988.
+    /// - J. W. Demmel, S. C. Eisenstat, J. R. Gilbert, X. S. Li, and J. W. H. Liu, *"A Supernodal
+    ///   Approach to Sparse Partial Pivoting"*, SIAM J. Matrix Anal. Appl. 20(3):720–755, 1999.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Mutable reference to this solver; populates device `L`, `U`, and intra-front
+    ///   pivot arrays and marks [`Self::is_factorized`] as `true`.
+    /// - `client`: Active CubeCL compute client.
+    /// - `a`: Square nonsymmetric sparse matrix in device CSR format matching the analyzed
+    ///   dimension, nonzero count, and sparsity pattern.
+    ///
+    /// # Returns
+    ///
+    /// A device-resident [`LuStatus`] handle encoding `0` when nonsingular or the 1-based column
+    /// index `k ≥ 1` of the first zero pivot encountered.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not `n × n` (`n == self.dim()`) or
+    ///   `a.nnz()` differs from the analyzed pattern.
+    /// - [`LibreSparseError::InvalidCsr`] if `self` was created via [`Self::analyze_csr`] /
+    ///   [`Self::analyze_csr_with_config`] and `a.pattern_id()` does not match.
+    /// - [`LibreSparseError::DeviceError`] if equilibration or computing `max |A|` (when
+    ///   `pivot_perturbation > 0.0`) fails on the device.
     pub fn factorize_device_status(
         &mut self,
         client: &ComputeClient<R>,
@@ -2268,10 +2729,48 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
         Ok(LuStatus::from_handle(self.status_buf.clone()))
     }
 
-    /// Perform GPU numeric LU factorization and validate non-singularity on the host.
+    /// Performs GPU numeric unsymmetric LU factorization and validates non-singularity on the
+    /// host.
     ///
-    /// On failure, resets `is_factorized()` to `false` so stale factors cannot be accidentally
-    /// solved against.
+    /// Executes the full supernodal multifrontal LU factorization via
+    /// [`Self::factorize_device_status`] and synchronizes once to verify that no zero diagonal
+    /// pivot was encountered. On failure, resets [`Self::is_factorized`] to `false` so stale
+    /// factors cannot accidentally be used in subsequent solves.
+    ///
+    /// Can be called repeatedly on new numeric matrices sharing the analyzed sparsity pattern
+    /// without redoing symbolic analysis or reallocating GPU factor storage.
+    ///
+    /// # References
+    ///
+    /// - J. R. Gilbert and T. Peierls, *"Sparse Partial Pivoting in Time Proportional to
+    ///   Arithmetic Operations"*, SIAM J. Sci. Stat. Comput. 9(5):862–874, 1988.
+    /// - J. W. Demmel, S. C. Eisenstat, J. R. Gilbert, X. S. Li, and J. W. H. Liu, *"A Supernodal
+    ///   Approach to Sparse Partial Pivoting"*, SIAM J. Matrix Anal. Appl. 20(3):720–755, 1999.
+    /// - T. A. Davis, *"Algorithm 832: UMFPACK V4.3—An Unsymmetric-Pattern Multifrontal Method"*,
+    ///   ACM TOMS 30(2):196–199, 2004.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Mutable reference to this solver; populates the numeric `L`, `U`, and pivot
+    ///   factors and sets [`Self::is_factorized`] to `true` upon success.
+    /// - `client`: Active CubeCL compute client.
+    /// - `a`: Square nonsymmetric sparse matrix in device CSR format matching the analyzed
+    ///   dimension, nonzero count, and sparsity pattern.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` when factorization succeeds without encountering a zero pivot.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not `n × n` or `a.nnz()` mismatches
+    ///   the analyzed pattern.
+    /// - [`LibreSparseError::InvalidCsr`] if `a.pattern_id()` mismatches the pattern analyzed
+    ///   by [`Self::analyze_csr`] / [`Self::analyze_csr_with_config`].
+    /// - [`LibreSparseError::SingularMatrix`] if a zero pivot is encountered (and
+    ///   `pivot_perturbation == 0.0`).
+    /// - [`LibreSparseError::DeviceError`] if reading back the status flag or running device
+    ///   equilibration fails.
     pub fn factorize(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
         let status = self.factorize_device_status(client, a)?;
         if let Err(err) = status.check(client) {
@@ -2689,7 +3188,34 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
         Ok(())
     }
 
-    /// Solve `A * x = b` for a single right-hand side `b`, writing the solution into `x`.
+    /// Solves the nonsymmetric linear system `A x = b` for a single right-hand side vector `b`,
+    /// writing the solution into `x`.
+    ///
+    /// Shorthand for `self.solve_op(client, Transpose::NoTrans, b, x)`. Executes entirely on the
+    /// GPU with zero workspace allocations and zero host synchronization (automatically applying
+    /// row/column equilibration scaling when enabled).
+    ///
+    /// # References
+    ///
+    /// - J. W. Demmel, S. C. Eisenstat, J. R. Gilbert, X. S. Li, and J. W. H. Liu, *"A Supernodal
+    ///   Approach to Sparse Partial Pivoting"*, SIAM J. Matrix Anal. Appl. 20(3):720–755, 1999.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Mutable reference to this factorized solver.
+    /// - `client`: Active CubeCL compute client.
+    /// - `b`: Right-hand side device vector of length [`Self::dim`].
+    /// - `x`: Output device vector of length [`Self::dim`] overwritten with `A⁻¹ b`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` after enqueueing the GPU triangular solve sequence.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if the solver has not been factorized yet.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.len() != self.dim()` or
+    ///   `x.len() != self.dim()`.
     pub fn solve(
         &mut self,
         client: &ComputeClient<R>,
@@ -2699,7 +3225,42 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
         self.solve_op(client, Transpose::NoTrans, b, x)
     }
 
-    /// Solve `op(A) * x = b` (`Transpose::NoTrans` or `Transpose::Trans`) for a single RHS.
+    /// Solves `op(A) x = b` for a single right-hand side vector `b`, where `op(A)` is either `A`
+    /// (`Transpose::NoTrans`) or `Aᵀ` (`Transpose::Trans`).
+    ///
+    /// Executes the four-stage GPU solve with zero host synchronization:
+    /// 1. Optional equilibration scaling (`D_r b` for `NoTrans`, `D_c b` for `Trans`) and
+    ///    permutation into `y_work`.
+    /// 2. Bottom-up supernodal forward sweep (`L̃` with intra-front row swaps for `NoTrans`, or
+    ///    `Ũᵀ` for `Trans`).
+    /// 3. Top-down supernodal backward sweep (`Ũ` for `NoTrans`, or `L̃ᵀ` with inverse row swaps
+    ///    for `Trans`).
+    /// 4. Inverse permutation into `x` and optional equilibration unscaling (`D_c` for `NoTrans`,
+    ///    `D_r` for `Trans`).
+    ///
+    /// # References
+    ///
+    /// - J. W. Demmel, S. C. Eisenstat, J. R. Gilbert, X. S. Li, and J. W. H. Liu, *"A Supernodal
+    ///   Approach to Sparse Partial Pivoting"*, SIAM J. Matrix Anal. Appl. 20(3):720–755, 1999.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Mutable reference to this factorized solver.
+    /// - `client`: Active CubeCL compute client.
+    /// - `trans`: [`Transpose::NoTrans`] to solve `A x = b`, or [`Transpose::Trans`] to solve
+    ///   `Aᵀ x = b` (useful for adjoint sensitivities and dual systems).
+    /// - `b`: Right-hand side device vector of length [`Self::dim`].
+    /// - `x`: Output device vector of length [`Self::dim`] overwritten with `op(A)⁻¹ b`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` after enqueueing the GPU triangular solve kernels.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if the solver has not been factorized yet.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.len() != self.dim()` or
+    ///   `x.len() != self.dim()`.
     pub fn solve_op(
         &mut self,
         client: &ComputeClient<R>,
@@ -2718,7 +3279,36 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
         self.solve_raw_mat(client, trans, b.handle(), n, x.handle(), n, 1)
     }
 
-    /// Solve `A * X = B` for multiple column-major right-hand sides `B`, writing into `X`.
+    /// Solves the multi-right-hand-side nonsymmetric linear system `A X = B` for column-major
+    /// [`DenseMatrix`]es, writing the solution into `x`.
+    ///
+    /// Shorthand for `self.solve_mat_op(client, Transpose::NoTrans, b, x)`. Processes all
+    /// `nrhs = b.ncols()` columns simultaneously on the GPU, using BLAS-3 TRSM on large
+    /// supernodes.
+    ///
+    /// # References
+    ///
+    /// - J. W. Demmel, S. C. Eisenstat, J. R. Gilbert, X. S. Li, and J. W. H. Liu, *"A Supernodal
+    ///   Approach to Sparse Partial Pivoting"*, SIAM J. Matrix Anal. Appl. 20(3):720–755, 1999.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Mutable reference to this factorized solver (grows reusable multi-RHS solve
+    ///   workspace if `b.ncols()` exceeds the previous high-water mark).
+    /// - `client`: Active CubeCL compute client.
+    /// - `b`: Column-major right-hand side matrix `B` of dimensions `n × nrhs`
+    ///   (`n == self.dim()`).
+    /// - `x`: Column-major output matrix `X` of dimensions `n × nrhs` overwritten with `A⁻¹ B`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` after enqueueing the batched multi-RHS GPU solve.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if the solver has not been factorized yet.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.nrows() != self.dim()`,
+    ///   `x.nrows() != self.dim()`, or `b.ncols() != x.ncols()`.
     pub fn solve_mat(
         &mut self,
         client: &ComputeClient<R>,
@@ -2728,7 +3318,39 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
         self.solve_mat_op(client, Transpose::NoTrans, b, x)
     }
 
-    /// Solve `op(A) * X = B` (`Transpose::NoTrans` or `Transpose::Trans`) for multiple RHS.
+    /// Solves the multi-right-hand-side system `op(A) X = B` (`Transpose::NoTrans` or
+    /// `Transpose::Trans`) for column-major [`DenseMatrix`]es.
+    ///
+    /// Applies the full supernodal LU (or transposed LU) forward and backward sweeps
+    /// simultaneously across all `nrhs = b.ncols()` columns on the GPU, including any active
+    /// row/column equilibration scaling and unscaling.
+    ///
+    /// # References
+    ///
+    /// - J. W. Demmel, S. C. Eisenstat, J. R. Gilbert, X. S. Li, and J. W. H. Liu, *"A Supernodal
+    ///   Approach to Sparse Partial Pivoting"*, SIAM J. Matrix Anal. Appl. 20(3):720–755, 1999.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Mutable reference to this factorized solver (reuses and lazily grows internal
+    ///   multi-RHS device scratch buffers).
+    /// - `client`: Active CubeCL compute client.
+    /// - `trans`: [`Transpose::NoTrans`] to solve `A X = B`, or [`Transpose::Trans`] to solve
+    ///   `Aᵀ X = B`.
+    /// - `b`: Column-major right-hand side matrix `B` of dimensions `n × nrhs`
+    ///   (`n == self.dim()`).
+    /// - `x`: Column-major output matrix `X` of dimensions `n × nrhs` overwritten with
+    ///   `op(A)⁻¹ B`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` after enqueueing the batched multi-RHS GPU solve.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if the solver has not been factorized yet.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.nrows() != self.dim()`,
+    ///   `x.nrows() != self.dim()`, or `b.ncols() != x.ncols()`.
     pub fn solve_mat_op(
         &mut self,
         client: &ComputeClient<R>,

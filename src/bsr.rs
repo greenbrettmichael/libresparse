@@ -1,14 +1,28 @@
 //! Block-Sparse Row (`BSR`) matrix container and GPU kernels:
-//! - SpMV & transpose (`bsr_spmv`, `bsr_spmv_op`, `bsr_transpose`, `CsrMatrix <-> BsrMatrix`)
-//! - BSR × Dense SpMM (`bsr_spmm`)
-//! - Level-scheduled GPU BSR triangular solve (`BsrTriangularAnalysis`, `bsr_sptrsv`)
-//! - Wavefront GPU block preconditioners (`BsrIc0Preconditioner`, `BsrIlu0Preconditioner`)
-//! - Deterministic GPU BSR × BSR SpGEMM & Gram product (`BsrSpgemmPlan`, `bsr_spgemm`, `bsr_gram`)
+//! - SpMV & transpose ([`bsr_spmv`], [`bsr_spmv_op`], [`bsr_transpose`],
+//!   [`BsrMatrix::from_csr`], [`BsrMatrix::to_csr`])
+//! - BSR × Dense SpMM ([`bsr_spmm`])
+//! - Level-scheduled GPU BSR triangular solve ([`BsrTriangularAnalysis`], [`bsr_sptrsv`])
+//! - Wavefront GPU block incomplete-factorization preconditioners
+//!   ([`BsrIc0Preconditioner`], [`BsrIlu0Preconditioner`])
+//! - Deterministic GPU BSR × BSR SpGEMM & Gram product ([`BsrSpgemmPlan`], [`bsr_spgemm`],
+//!   [`bsr_gram`])
 //!
-//! Each nonzero block has fixed size `block_size x block_size` stored in **row-major** order
-//! (`values[(blk * b + r) * b + c]`), matching `CUSPARSE_DIRECTION_ROW`. This eliminates
-//! `b^2 - 1` index loads per block relative to scalar CSR and integrates directly with
-//! [`LinearOperator`](crate::LinearOperator) and [`Preconditioner`](crate::Preconditioner).
+//! Each nonzero block has fixed size `b × b` (`b = block_size`) stored in **row-major** order
+//! (`values[(blk * b + r) * b + c]`), matching `CUSPARSE_DIRECTION_ROW`. Grouping coupled
+//! degrees of freedom (such as 3D displacement fields, 6-DOF rigid-body poses, or multi-species
+//! CFD state vectors) into dense micro-blocks amortizes column-index fetches by a factor of
+//! `b²`, enables register-unrolled micro-kernels, and integrates directly with
+//! [`LinearOperator`] and [`Preconditioner`].
+//!
+//! # References
+//! - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM.
+//! - N. Bell and M. Garland (2009), *Implementing Sparse Matrix-Vector Multiplication on
+//!   Throughput-Oriented Processors*, SC '09.
+//! - F. G. Gustavson (1978), *Two Fast Algorithms for Sparse Matrices: Multiplication and
+//!   Permuted Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
+//! - M. Naumov (2011), *Parallel Solution of Sparse Triangular Linear Systems in the
+//!   Preconditioned Iterative Methods on the GPU*, NVIDIA Technical Report NVR-2011-001.
 
 use core::marker::PhantomData;
 use core::mem::size_of;
@@ -29,8 +43,18 @@ use crate::types::{
     max_fused_workgroup_size,
 };
 
-/// GPU-resident Block-Sparse Row (BSR) matrix with fixed `block_size x block_size` row-major
-/// dense micro-blocks.
+/// GPU-resident Block-Sparse Row (`BSR`) matrix with fixed `b × b` row-major dense
+/// micro-blocks.
+///
+/// Commonly used for multi-DOF finite-element mechanics (`b = 3` for 3D elasticity, `b = 4`
+/// for Stokes/Navier-Stokes, `b = 6` for structural shells/robotics poses), coupled
+/// multiphysics PDEs, and block-structured normal equations. Storing one block column index
+/// per `b × b` dense tile cuts index traffic by `b² ×` relative to scalar [`CsrMatrix`] and
+/// exposes register-unrolled `SpMV`, `SpMM`, `SpTRSV`, `SpGEMM`, and block-incomplete
+/// factorization preconditioners ([`BsrIc0Preconditioner`], [`BsrIlu0Preconditioner`]).
+///
+/// Implements [`LinearOperator`] so a `BsrMatrix` can be passed directly into Krylov solvers
+/// such as [`crate::pcg_solve`], [`crate::gmres_solve`], and [`crate::bicgstab_solve`].
 #[derive(Debug)]
 pub struct BsrMatrix<R: Runtime, F: Float + CubeElement> {
     num_block_rows: usize,
@@ -44,13 +68,28 @@ pub struct BsrMatrix<R: Runtime, F: Float + CubeElement> {
 }
 
 impl<R: Runtime, F: Float + CubeElement> BsrMatrix<R, F> {
-    /// Validate host 0-based BSR arrays and upload them to the GPU.
+    /// Validates host 0-based BSR arrays and uploads them to the GPU.
     ///
-    /// - `row_ptr`: length `num_block_rows + 1`, monotonic, `row_ptr[0] == 0`,
-    ///   `row_ptr[num_block_rows] == nnzb`.
-    /// - `col_ind`: length `nnzb`, each in `0..num_block_cols`.
-    /// - `values`: length `nnzb * block_size * block_size`, each `block_size x block_size` block
-    ///   stored in row-major order.
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `num_block_rows`: Number of block rows `m_b` (scalar rows = `m_b * block_size`).
+    /// - `num_block_cols`: Number of block columns `n_b` (scalar columns = `n_b * block_size`).
+    /// - `block_size`: Dense micro-block dimension `b >= 1`.
+    /// - `row_ptr`: Monotonic block-row pointer array of length `num_block_rows + 1` with
+    ///   `row_ptr[0] == 0` and `row_ptr[num_block_rows] == col_ind.len()`.
+    /// - `col_ind`: Block column index array of length `nnzb`, with every entry in
+    ///   `0..num_block_cols`.
+    /// - `values`: Flattened dense block values of length `nnzb * block_size * block_size`,
+    ///   where block `blk` is stored row-major at `values[(blk * b + r) * b + c]`.
+    ///
+    /// # Returns
+    /// A GPU-resident [`BsrMatrix`] owning device copies of `row_ptr`, `col_ind`, and `values`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidConfig`] if `block_size == 0`.
+    /// - [`LibreSparseError::InvalidCsr`] if `row_ptr` has the wrong length, does not start at
+    ///   `0`, is non-monotonic, disagrees with `col_ind.len()`, if any `col_ind` entry is out of
+    ///   bounds, or if `values.len() != nnzb * block_size²` (or overflows `usize`).
     #[allow(clippy::too_many_arguments)]
     pub fn from_host(
         client: &ComputeClient<R>,
@@ -157,36 +196,44 @@ impl<R: Runtime, F: Float + CubeElement> BsrMatrix<R, F> {
         }
     }
 
+    /// Returns the number of block rows `m_b` (`nrows() / block_size()`).
     #[inline]
     pub fn num_block_rows(&self) -> usize {
         self.num_block_rows
     }
 
+    /// Returns the number of block columns `n_b` (`ncols() / block_size()`).
     #[inline]
     pub fn num_block_cols(&self) -> usize {
         self.num_block_cols
     }
 
+    /// Returns the dense square block dimension `b`.
     #[inline]
     pub fn block_size(&self) -> usize {
         self.block_size
     }
 
+    /// Returns the logical scalar row count `m = num_block_rows * block_size`.
     #[inline]
     pub fn nrows(&self) -> usize {
         self.num_block_rows * self.block_size
     }
 
+    /// Returns the logical scalar column count `n = num_block_cols * block_size`.
     #[inline]
     pub fn ncols(&self) -> usize {
         self.num_block_cols * self.block_size
     }
 
+    /// Returns the number of stored nonzero `b × b` blocks (`nnzb`).
     #[inline]
     pub fn nnzb(&self) -> usize {
         self.nnzb
     }
 
+    /// Returns the total number of stored scalar values `nnzb * block_size²` (including explicit
+    /// zeros within stored blocks).
     #[inline]
     pub fn nnz_stored(&self) -> usize {
         self.nnzb * self.block_size * self.block_size
@@ -217,7 +264,17 @@ impl<R: Runtime, F: Float + CubeElement> BsrMatrix<R, F> {
         unsafe { ArrayArg::from_raw_parts(self.values.clone(), self.nnz_stored().max(1)) }
     }
 
-    /// Download `(row_ptr, col_ind, values)` back to the host.
+    /// Downloads the complete BSR representation `(row_ptr, col_ind, values)` back to the host.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    ///
+    /// # Returns
+    /// A tuple `(row_ptr, col_ind, values)` with lengths `num_block_rows + 1`, `nnzb`, and
+    /// `nnzb * block_size²`, respectively.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`] if any device-to-host read fails.
     pub fn to_host(&self, client: &ComputeClient<R>) -> Result<(Vec<i32>, Vec<i32>, Vec<F>)> {
         let rp_bytes = client
             .read_one(self.row_ptr.clone())
@@ -241,7 +298,17 @@ impl<R: Runtime, F: Float + CubeElement> BsrMatrix<R, F> {
         Ok((row_ptr, col_ind, values))
     }
 
-    /// Download only the block sparsity pattern `(row_ptr, col_ind)` to the host.
+    /// Downloads only the block sparsity pattern `(row_ptr, col_ind)` to the host without
+    /// transferring the numeric block values.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    ///
+    /// # Returns
+    /// A tuple `(row_ptr, col_ind)` of lengths `num_block_rows + 1` and `nnzb`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`] if reading `row_ptr` or `col_ind` fails.
     pub fn pattern_to_host(&self, client: &ComputeClient<R>) -> Result<(Vec<i32>, Vec<i32>)> {
         let rp_bytes = client
             .read_one(self.row_ptr.clone())
@@ -257,7 +324,23 @@ impl<R: Runtime, F: Float + CubeElement> BsrMatrix<R, F> {
         Ok((row_ptr, col_ind))
     }
 
-    /// Replace the numeric block values from a host slice without modifying the sparsity pattern.
+    /// Replaces the numeric block values from a host slice while preserving the existing block
+    /// sparsity structure (`row_ptr`, `col_ind`).
+    ///
+    /// Enables fast numeric updates between nonlinear iterations or time steps so previously
+    /// analyzed plans ([`BsrTriangularAnalysis`], [`BsrSpgemmPlan`]) and preconditioner
+    /// symbolic schedules ([`BsrIc0Preconditioner::refactorize`],
+    /// [`BsrIlu0Preconditioner::refactorize`]) can be reused without re-analysis.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `values`: Replacement row-major block values of length `nnzb * block_size²`.
+    ///
+    /// # Returns
+    /// `Ok(())` after uploading the replacement values to the device.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidCsr`] if `values.len() != self.nnz_stored()`.
     pub fn update_values(&mut self, client: &ComputeClient<R>, values: &[F]) -> Result<()> {
         let expected = self.nnz_stored();
         if values.len() != expected {
@@ -274,8 +357,28 @@ impl<R: Runtime, F: Float + CubeElement> BsrMatrix<R, F> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrMatrix<R, F> {
-    /// Convert a scalar [`CsrMatrix`] whose dimensions are divisible by `block_size` into a
-    /// [`BsrMatrix`] with sorted block column indices.
+    /// Converts a scalar [`CsrMatrix`] whose dimensions are divisible by `block_size` into a
+    /// [`BsrMatrix`] with sorted block column indices per block row.
+    ///
+    /// Any `b × b` tile containing at least one CSR entry becomes a stored dense row-major
+    /// block (missing entries inside the block are zero-filled; duplicate coordinates are
+    /// summed).
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `a`: Source scalar CSR matrix with `a.nrows() % block_size == 0` and
+    ///   `a.ncols() % block_size == 0`.
+    /// - `block_size`: Dense block dimension `b >= 1`.
+    ///
+    /// # Returns
+    /// A GPU-resident [`BsrMatrix`] representing `a`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidConfig`] if `block_size == 0` or if `a.nrows()` or
+    ///   `a.ncols()` is not divisible by `block_size`.
+    /// - [`LibreSparseError::DeviceError`] if downloading `a` to the host fails.
+    /// - [`LibreSparseError::InvalidCsr`] if constructing the resulting BSR matrix fails
+    ///   validation.
     pub fn from_csr(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
@@ -330,7 +433,19 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrMatrix<R, F> {
         Self::from_host(client, mb, nb, block_size, &b_rp, &b_ci, &b_vals)
     }
 
-    /// Convert this [`BsrMatrix`] back to a scalar [`CsrMatrix`] (omitting exact zero entries).
+    /// Converts this [`BsrMatrix`] back to a scalar [`CsrMatrix`], omitting exact numerical
+    /// zero entries inside blocks.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    ///
+    /// # Returns
+    /// A GPU-resident scalar [`CsrMatrix`] of shape `self.nrows() × self.ncols()`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`] if downloading the BSR arrays to the host fails.
+    /// - [`LibreSparseError::InvalidCsr`] if reconstructing the resulting CSR matrix fails
+    ///   validation.
     pub fn to_csr(&self, client: &ComputeClient<R>) -> Result<CsrMatrix<R, F>> {
         let b = self.block_size;
         let mb = self.num_block_rows;
@@ -509,7 +624,34 @@ fn bsr_spmv_b4_warp_kernel<F: Float + CubeElement>(
     }
 }
 
-/// Deterministic BSR matrix-vector multiplication: $y \leftarrow \alpha A x + \beta y$.
+/// Computes the deterministic GPU BSR sparse matrix-vector product `y ← α A x + β y`.
+///
+/// For `block_size == 4` on 32-lane plane-capable backends (CUDA and Vulkan SPIR-V), dispatches
+/// a coalesced half-warp kernel (16 threads per `4 × 4` block row) that reads all 16 contiguous
+/// block elements with unit stride and reduces each 4-lane row group via `plane_shuffle_xor`
+/// with zero shared memory. For all other block sizes and backends, dispatches a deterministic
+/// 1-thread-per-row kernel with compile-time inner-loop unrolling for common block sizes
+/// `b ∈ {1, 2, 3, 4, 6, 8, 9}`. Respects BLAS `β == 0` overwrite semantics.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client.
+/// - `alpha`: Scalar multiplier `α`.
+/// - `a`: `m × n` [`BsrMatrix`].
+/// - `x`: Input device vector of length `n`.
+/// - `beta`: Scalar multiplier `β` applied to prior entries of `y` (skipped when `0`).
+/// - `y`: Input/output device vector of length `m` (updated in place).
+///
+/// # Returns
+/// `Ok(())` after enqueuing the GPU SpMV kernel.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `x.len() != a.ncols()` or
+///   `y.len() != a.nrows()`.
+///
+/// # References
+/// - N. Bell and M. Garland (2009), *Implementing Sparse Matrix-Vector Multiplication on
+///   Throughput-Oriented Processors*, SC '09.
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM.
 pub fn bsr_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     alpha: F,
@@ -590,8 +732,28 @@ pub fn bsr_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// Deterministic GPU BSR transpose: computes $A^T$ in BSR format with sorted block columns and
-/// transposed `b x b` blocks.
+/// Computes the deterministic GPU BSR transpose `Aᵀ` with sorted block column indices and
+/// internally transposed `b × b` dense blocks.
+///
+/// Reuses [`CsrTransposePlan::analyze`] on the block sparsity structure to obtain the exact
+/// transposed `(row_ptr, col_ind)` and gather permutation, then launches a single GPU kernel
+/// that gathers and transposes each `b × b` row-major micro-block.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client.
+/// - `a`: Source `m_b × n_b` [`BsrMatrix`] with block size `b`.
+///
+/// # Returns
+/// A newly allocated `n_b × m_b` [`BsrMatrix`] representing `Aᵀ` with block size `b` and
+/// sorted block columns per row.
+///
+/// # Errors
+/// - [`LibreSparseError::DeviceError`] if analyzing the block-level transpose plan requires
+///   a device read that fails.
+///
+/// # References
+/// - F. G. Gustavson (1978), *Two Fast Algorithms for Sparse Matrices: Multiplication and
+///   Permuted Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
 pub fn bsr_transpose<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     a: &BsrMatrix<R, F>,
@@ -642,8 +804,34 @@ pub fn bsr_transpose<R: Runtime, F: Float + CubeElement>(
     ))
 }
 
-/// Deterministic BSR SpMV supporting both [`Transpose::NoTrans`] and [`Transpose::Trans`]:
-/// $y \leftarrow \alpha \operatorname{op}(A) x + \beta y$.
+/// Computes the deterministic GPU BSR sparse matrix-vector product with an optional transpose:
+/// `y ← α op(A) x + β y`.
+///
+/// For [`Transpose::NoTrans`], calls [`bsr_spmv`] directly. For [`Transpose::Trans`],
+/// forms `Aᵀ` via [`bsr_transpose`] and delegates to [`bsr_spmv`]. If `Aᵀ` is applied
+/// repeatedly (e.g., inside least-squares Krylov solvers), precompute `bsr_transpose(client, a)`
+/// once and invoke [`bsr_spmv`] on it directly to avoid repeated transpose overhead.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client.
+/// - `trans`: Transpose selector ([`Transpose::NoTrans`] for `A`, [`Transpose::Trans`] for `Aᵀ`).
+/// - `alpha`: Scalar multiplier `α`.
+/// - `a`: `m × n` [`BsrMatrix`].
+/// - `x`: Input device vector of length `n` (`NoTrans`) or `m` (`Trans`).
+/// - `beta`: Scalar multiplier `β`.
+/// - `y`: Input/output device vector of length `m` (`NoTrans`) or `n` (`Trans`).
+///
+/// # Returns
+/// `Ok(())` after enqueuing the GPU SpMV operation.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `x` or `y` does not match `op(A)`.
+/// - [`LibreSparseError::DeviceError`] if `trans` is [`Transpose::Trans`] and transposing `a`
+///   fails.
+///
+/// # References
+/// - N. Bell and M. Garland (2009), *Implementing Sparse Matrix-Vector Multiplication on
+///   Throughput-Oriented Processors*, SC '09.
 pub fn bsr_spmv_op<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     trans: Transpose,
@@ -1034,11 +1222,40 @@ fn bsr_spmm_col1_kernel<F: Float + CubeElement>(
     }
 }
 
-/// Deterministic GPU BSR × Dense matrix-matrix multiplication:
-/// $C \leftarrow \alpha \operatorname{op}(A) B + \beta C$.
+/// Computes the deterministic GPU BSR × Dense matrix-matrix multiplication:
+/// `C ← α op(A) B + β C`.
 ///
-/// Both `B` and `C` are column-major [`DenseMatrix`] operands. Strictly respects BLAS `beta == 0`
-/// overwrite semantics (never reads uninitialized/NaN entries of `C`).
+/// Both `B` and `C` are column-major [`DenseMatrix`] operands. Strictly respects BLAS `β == 0`
+/// overwrite semantics (never reads uninitialized or NaN entries of `C`).
+///
+/// Internally dispatches register-tiled column-batched kernels (`col16` for `n >= 16`, `col8`
+/// for `n >= 8`, `col4` for `n >= 4`, and `col1` fallback for narrow `n < 4` or oversized
+/// grids) with compile-time inner-loop unrolling for common block sizes
+/// `b ∈ {1, 2, 3, 4, 6, 8, 9}` and contiguous block-row preloads that vectorize `b = 2, 3, 4`
+/// loads. For [`Transpose::Trans`], forms `Aᵀ` via [`bsr_transpose`] before multiplying.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client.
+/// - `trans_a`: Transpose selector ([`Transpose::NoTrans`] for `A`, [`Transpose::Trans`] for `Aᵀ`).
+/// - `alpha`: Scalar multiplier `α`.
+/// - `a`: Sparse [`BsrMatrix`] such that `op(A)` has shape `m × k`.
+/// - `b`: Column-major dense input matrix of shape `k × n`.
+/// - `beta`: Scalar multiplier `β` applied to prior entries of `c` (skipped when `0`).
+/// - `c`: Column-major dense output matrix of shape `m × n` (updated in place).
+///
+/// # Returns
+/// `Ok(())` after enqueuing the GPU SpMM kernel.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `b.nrows() != k`, `c.nrows() != m`, or
+///   `c.ncols() != n`.
+/// - [`LibreSparseError::DeviceError`] if `trans_a` is [`Transpose::Trans`] and transposing
+///   `a` fails.
+///
+/// # References
+/// - N. Bell and M. Garland (2009), *Implementing Sparse Matrix-Vector Multiplication on
+///   Throughput-Oriented Processors*, SC '09.
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM.
 pub fn bsr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     trans_a: Transpose,
@@ -1635,8 +1852,21 @@ fn bsr_sptrsv_fused_kernel<F: Float>(
     }
 }
 
-/// Precomputed DAG wavefront schedule for level-scheduled GPU BSR sparse triangular solve
-/// ([`bsr_sptrsv`]).
+/// Precomputed block-row DAG wavefront schedule for level-scheduled GPU BSR sparse triangular
+/// solve ([`bsr_sptrsv`]).
+///
+/// Commonly built once from the block sparsity pattern of a triangular factor (`L` or `U`,
+/// including packed `LU` factors such as [`BsrIlu0Preconditioner`]) and reused across many
+/// Krylov iterations or nonlinear steps after numeric value updates via
+/// [`BsrMatrix::update_values`]. Narrow consecutive wavefront levels (`width ≤ 1024`) are
+/// fused into single-workgroup launches separated by `sync_storage()` barriers to amortize
+/// kernel-launch overhead, while wide levels execute across the full GPU grid.
+///
+/// # References
+/// - M. Naumov (2011), *Parallel Solution of Sparse Triangular Linear Systems in the
+///   Preconditioned Iterative Methods on the GPU*, NVIDIA Technical Report NVR-2011-001.
+/// - W. Liu, A. Li, J. Hogg, I. S. Duff, and B. Vinter (2016), *A Synchronization-Free
+///   Algorithm for Parallel Sparse Triangular Solves*, Euro-Par 2016.
 pub struct BsrTriangularAnalysis<R: Runtime> {
     pub(crate) mb: usize,
     pub(crate) block_size: usize,
@@ -1649,8 +1879,26 @@ pub struct BsrTriangularAnalysis<R: Runtime> {
 }
 
 impl<R: Runtime> BsrTriangularAnalysis<R> {
-    /// Analyze a square [`BsrMatrix`] for either a lower (`Uplo::Lower`) or upper (`Uplo::Upper`)
-    /// triangular solve.
+    /// Analyzes a square GPU [`BsrMatrix`] and constructs a level-scheduled wavefront plan for
+    /// either a lower (`Uplo::Lower`) or upper (`Uplo::Upper`) triangular solve.
+    ///
+    /// Downloads only the block sparsity pattern `(row_ptr, col_ind)` to compute block-row
+    /// DAG levels and upload the compact level schedule back to the device.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `a`: Square `m_b × m_b` [`BsrMatrix`] whose active block triangle defines the DAG.
+    /// - `uplo`: Active triangle ([`Uplo::Lower`] for forward substitution, [`Uplo::Upper`]
+    ///   for backward substitution).
+    ///
+    /// # Returns
+    /// A reusable [`BsrTriangularAnalysis`] ready for [`bsr_sptrsv`].
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a.num_block_rows() != a.num_block_cols()`.
+    /// - [`LibreSparseError::DeviceError`] if reading `a`'s block pattern to the host fails.
+    /// - [`LibreSparseError::InvalidConfig`] or [`LibreSparseError::InvalidCsr`] if internal
+    ///   pattern validation fails.
     pub fn analyze_bsr<F: Float + CubeElement>(
         client: &ComputeClient<R>,
         a: &BsrMatrix<R, F>,
@@ -1667,7 +1915,23 @@ impl<R: Runtime> BsrTriangularAnalysis<R> {
         Self::analyze(client, a.num_block_rows(), a.block_size(), &row_ptr, &col_ind, uplo)
     }
 
-    /// Analyze a square 0-based BSR block sparsity pattern `(mb, block_size, row_ptr, col_ind)`.
+    /// Analyzes a square 0-based host BSR block sparsity pattern `(mb, block_size, row_ptr,
+    /// col_ind)` and uploads the wavefront schedule to the GPU.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `mb`: Number of block rows (and block columns) of the square BSR matrix.
+    /// - `block_size`: Dense micro-block dimension `b >= 1`.
+    /// - `row_ptr`: Monotonic block-row pointer slice of length `mb + 1`.
+    /// - `col_ind`: Block column index slice of length `row_ptr[mb]`.
+    /// - `uplo`: Active triangle ([`Uplo::Lower`] or [`Uplo::Upper`]).
+    ///
+    /// # Returns
+    /// A reusable [`BsrTriangularAnalysis`] ready for [`bsr_sptrsv`].
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidConfig`] if `block_size == 0`.
+    /// - [`LibreSparseError::InvalidCsr`] if `row_ptr.len() != mb + 1`.
     pub fn analyze(
         client: &ComputeClient<R>,
         mb: usize,
@@ -1702,37 +1966,65 @@ impl<R: Runtime> BsrTriangularAnalysis<R> {
         })
     }
 
-    /// Number of block rows.
+    /// Returns the number of block rows `m_b` of the analyzed square BSR matrix.
     #[inline]
     pub fn num_block_rows(&self) -> usize {
         self.mb
     }
 
-    /// Dense micro-block dimension `b`.
+    /// Returns the dense square micro-block dimension `b`.
     #[inline]
     pub fn block_size(&self) -> usize {
         self.block_size
     }
 
-    /// Active triangle (`Uplo::Lower` or `Uplo::Upper`).
+    /// Returns the active triangular part ([`Uplo::Lower`] or [`Uplo::Upper`]).
     #[inline]
     pub fn uplo(&self) -> Uplo {
         self.uplo
     }
 
-    /// Number of DAG wavefront levels.
+    /// Returns the number of sequential block-row wavefront levels in the dependency DAG.
     #[inline]
     pub fn num_levels(&self) -> usize {
         self.num_levels
     }
 }
 
-/// Level-scheduled GPU BSR sparse triangular solve: $L x = b$ (`Uplo::Lower`) or $U x = b$
-/// (`Uplo::Upper`), supporting both [`Diag::NonUnit`] and [`Diag::Unit`] diagonal blocks.
+/// Solves a block-sparse triangular system `L x = b` ([`Uplo::Lower`]) or `U x = b`
+/// ([`Uplo::Upper`]) on the GPU using a precomputed [`BsrTriangularAnalysis`].
 ///
-/// Diagonal blocks are treated as scalar lower-triangular (`Uplo::Lower`) or scalar
-/// upper-triangular (`Uplo::Upper`), matching `cuSPARSE` `bsrsv2` / `bsric02` / `bsrilu02`.
-/// Performs **zero allocations** and **zero host synchronization**.
+/// Diagonal `b × b` blocks are interpreted as scalar lower-triangular (`Uplo::Lower`) or
+/// scalar upper-triangular (`Uplo::Upper`), supporting both [`Diag::NonUnit`] and
+/// [`Diag::Unit`] diagonal conventions — matching `cuSPARSE` `bsrsv2` / `bsric02` /
+/// `bsrilu02`. Entries outside the active block triangle are ignored so packed `L + U` BSR
+/// factors can be solved directly. Includes fully register-unrolled fast paths for `b = 3`
+/// and `b = 4` and performs **zero allocations** and **zero host synchronization**.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client.
+/// - `analysis`: Precomputed [`BsrTriangularAnalysis`] matching `a`'s block pattern and
+///   triangle.
+/// - `diag`: Diagonal convention ([`Diag::Unit`] assumes implicit `1.0` on the scalar
+///   diagonal of each diagonal block; [`Diag::NonUnit`] divides by stored diagonal pivots).
+/// - `a`: Square [`BsrMatrix`] with `num_block_rows() == analysis.num_block_rows()` and
+///   `block_size() == analysis.block_size()`.
+/// - `rhs`: Right-hand-side device vector of length `a.nrows()`.
+/// - `x`: Output solution device vector of length `a.nrows()` (overwritten in place).
+///
+/// # Returns
+/// `Ok(())` after all wavefront kernels have been enqueued into `client`.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a`'s block dimensions or block size disagree
+///   with `analysis`, or if `rhs.len() != a.nrows()` or `x.len() != a.nrows()`.
+///
+/// # References
+/// - M. Naumov (2011), *Parallel Solution of Sparse Triangular Linear Systems in the
+///   Preconditioned Iterative Methods on the GPU*, NVIDIA Technical Report NVR-2011-001.
+/// - W. Liu, A. Li, J. Hogg, I. S. Duff, and B. Vinter (2016), *A Synchronization-Free
+///   Algorithm for Parallel Sparse Triangular Solves*, Euro-Par 2016.
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM.
 pub fn bsr_sptrsv<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     analysis: &BsrTriangularAnalysis<R>,
@@ -2055,12 +2347,26 @@ fn bsr_ic0_fused_kernel<F: Float>(
     }
 }
 
-/// GPU wavefront block Incomplete Cholesky `BSR-IC(0)` preconditioner ($A \approx L L^T$)
-/// for SPD [`BsrMatrix`] systems (coupled multi-DOF FEM / elasticity / block normal equations).
+/// GPU wavefront block Incomplete Cholesky `BSR-IC(0)` preconditioner (`A ≈ L Lᵀ`)
+/// for symmetric positive-definite [`BsrMatrix`] systems.
 ///
-/// Matches `cuSPARSE` `bsric02` conventions: strictly lower blocks are full `b x b` blocks and
-/// diagonal blocks are lower-triangular Cholesky factors. Performs **zero allocations** during
-/// [`Preconditioner::apply`] and [`Self::refactorize`].
+/// Commonly used to precondition Conjugate Gradient ([`crate::pcg_solve`],
+/// [`crate::PcgSolver`]) on coupled multi-DOF SPD problems such as 3D finite-element
+/// elasticity (`b = 3`), structural mechanics (`b = 6`), and block-structured normal
+/// equations. Preserving `b × b` dense block coupling inside the incomplete Cholesky factor
+/// typically cuts PCG iteration counts substantially compared to scalar `IC(0)` while
+/// leveraging block-level wavefront parallelism.
+///
+/// Matches `cuSPARSE` `bsric02` conventions: strictly lower off-diagonal blocks are full
+/// `b × b` dense blocks, and diagonal blocks are lower-triangular Cholesky factors. Symbolic
+/// dependency analysis, block dot-pair schedules, and the `Lᵀ` transpose plan are built once
+/// in [`Self::from_bsr`] so [`Preconditioner::apply`] and [`Self::refactorize`] perform
+/// **zero GPU allocations**.
+///
+/// # References
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, Ch. 10.
+/// - M. Naumov (2011), *Parallel Solution of Sparse Triangular Linear Systems in the
+///   Preconditioned Iterative Methods on the GPU*, NVIDIA Technical Report NVR-2011-001.
 pub struct BsrIc0Preconditioner<R: Runtime, F: Float + CubeElement> {
     mb: usize,
     b: usize,
@@ -2080,8 +2386,33 @@ pub struct BsrIc0Preconditioner<R: Runtime, F: Float + CubeElement> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrIc0Preconditioner<R, F> {
-    /// Analyze the block sparsity pattern of SPD `a` and compute its initial GPU `BSR-IC(0)`
-    /// factorization.
+    /// Analyzes the block sparsity pattern of a symmetric positive-definite [`BsrMatrix`] `a`
+    /// and computes its initial GPU wavefront `BSR-IC(0)` factorization `A ≈ L Lᵀ`.
+    ///
+    /// Extracts the lower-triangular block pattern of `a`, builds a branch-free block
+    /// dot-product elimination schedule, precomputes the [`CsrTransposePlan`] for `Lᵀ` and
+    /// both [`BsrTriangularAnalysis`] schedules (`L` and `Lᵀ`), and runs [`Self::refactorize`].
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `a`: Square symmetric positive-definite [`BsrMatrix`] with a structural diagonal block
+    ///   in every block row.
+    ///
+    /// # Returns
+    /// An initialized [`BsrIc0Preconditioner`] implementing [`Preconditioner`].
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not block-square.
+    /// - [`LibreSparseError::InvalidCsr`] if any block row is missing its diagonal block.
+    /// - [`LibreSparseError::NotPositiveDefinite`] if a non-positive pivot is encountered
+    ///   during block Cholesky factorization.
+    /// - [`LibreSparseError::DeviceError`] if reading the sparsity pattern or status flag from
+    ///   the device fails.
+    ///
+    /// # References
+    /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM.
+    /// - M. Naumov (2011), *Parallel Solution of Sparse Triangular Linear Systems in the
+    ///   Preconditioned Iterative Methods on the GPU*, NVIDIA Technical Report NVR-2011-001.
     pub fn from_bsr(client: &ComputeClient<R>, a: &BsrMatrix<R, F>) -> Result<Self> {
         if a.num_block_rows() != a.num_block_cols() {
             return Err(LibreSparseError::DimensionMismatch {
@@ -2238,7 +2569,26 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrIc0Preconditione
         Ok(prec)
     }
 
-    /// Recompute the `BSR-IC(0)` factor on GPU asynchronously (zero allocations, zero host sync).
+    /// Recomputes the `BSR-IC(0)` factor `L` (and its cached transpose `Lᵀ`) on the GPU
+    /// asynchronously with **zero GPU allocations** and **zero host synchronization**.
+    ///
+    /// Suitable for hot inner loops where the matrix retains the same block sparsity pattern
+    /// and the caller either guarantees positive definiteness or accepts clamping non-positive
+    /// diagonal pivots to `1.0` without reading back the device status flag. Use
+    /// [`Self::refactorize`] when breakdown detection is required.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `a`: Updated [`BsrMatrix`] with the exact same block dimensions, block size, and
+    ///   block sparsity pattern as the matrix passed to [`Self::from_bsr`].
+    ///
+    /// # Returns
+    /// `Ok(())` after enqueuing the gather, wavefront `BSR-IC(0)` factorization, and `Lᵀ`
+    /// transpose kernels.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a`'s block dimensions, block size, or
+    ///   `nnzb` disagree with the analyzed matrix.
     pub fn refactorize_unchecked(
         &mut self,
         client: &ComputeClient<R>,
@@ -2351,7 +2701,22 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrIc0Preconditione
         Ok(())
     }
 
-    /// Recompute the `BSR-IC(0)` factor on GPU and verify that all Cholesky pivots are positive.
+    /// Recomputes the `BSR-IC(0)` factor `L` (and `Lᵀ`) on the GPU with zero GPU allocations
+    /// and checks that every scalar diagonal Cholesky pivot is strictly positive.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `a`: Updated [`BsrMatrix`] matching the analyzed block sparsity pattern.
+    ///
+    /// # Returns
+    /// `Ok(())` if all block Cholesky pivots succeeded.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a`'s block dimensions, block size, or
+    ///   `nnzb` disagree with the analyzed matrix.
+    /// - [`LibreSparseError::DeviceError`] if reading back the 4-byte device status flag fails.
+    /// - [`LibreSparseError::NotPositiveDefinite`] if any diagonal block encountered a
+    ///   non-positive pivot (reporting its 1-based scalar pivot index).
     pub fn refactorize(&mut self, client: &ComputeClient<R>, a: &BsrMatrix<R, F>) -> Result<()> {
         self.refactorize_unchecked(client, a)?;
         if self.mb == 0 {
@@ -2369,7 +2734,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrIc0Preconditione
         Ok(())
     }
 
-    /// Borrow the lower-triangular BSR factor `L`.
+    /// Borrows the lower-triangular `BSR-IC(0)` factor `L` (`A ≈ L Lᵀ`).
     #[inline]
     pub fn factor_l(&self) -> &BsrMatrix<R, F> {
         &self.l
@@ -2592,13 +2957,26 @@ fn bsr_ilu0_fused_kernel<F: Float>(
     }
 }
 
-/// GPU wavefront block Incomplete LU `BSR-ILU(0)` preconditioner ($A \approx L U$) for general
+/// GPU wavefront block Incomplete LU `BSR-ILU(0)` preconditioner (`A ≈ L U`) for general
 /// non-symmetric [`BsrMatrix`] systems.
 ///
-/// Matches `cuSPARSE` `bsrilu02` conventions: stores combined `L + U` in a single BSR matrix
-/// (unit lower-triangular `L_{ii}` and non-unit upper-triangular `U_{ii}` in-place on diagonal
-/// blocks). Performs **zero allocations** during [`Preconditioner::apply`] and
-/// [`Self::refactorize`].
+/// Commonly used to precondition GMRES ([`crate::gmres_solve`], [`crate::GmresSolver`]),
+/// FGMRES ([`crate::FgmresSolver`]), and BiCGSTAB ([`crate::bicgstab_solve`]) on coupled
+/// non-symmetric multi-DOF problems such as compressible/incompressible CFD, Navier-Stokes
+/// (`b = 4` or `5`), and coupled multiphysics Jacobians. Retaining exact `b × b` block
+/// pivots and dense block coupling avoids scalar zero-pivot breakdowns on saddle-point or
+/// strongly coupled blocks while accelerating convergence relative to scalar `ILU(0)`.
+///
+/// Matches `cuSPARSE` `bsrilu02` conventions: stores the combined `L + U` factors in a single
+/// [`BsrMatrix`] with unit lower-triangular `L_{ii}` and non-unit upper-triangular `U_{ii}`
+/// packed in place on diagonal blocks. Symbolic elimination pairs and both
+/// [`BsrTriangularAnalysis`] schedules are built once in [`Self::from_bsr`] so
+/// [`Preconditioner::apply`] and [`Self::refactorize`] perform **zero GPU allocations**.
+///
+/// # References
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, Ch. 10.
+/// - M. Naumov (2011), *Parallel Solution of Sparse Triangular Linear Systems in the
+///   Preconditioned Iterative Methods on the GPU*, NVIDIA Technical Report NVR-2011-001.
 pub struct BsrIlu0Preconditioner<R: Runtime, F: Float + CubeElement> {
     mb: usize,
     b: usize,
@@ -2617,8 +2995,32 @@ pub struct BsrIlu0Preconditioner<R: Runtime, F: Float + CubeElement> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrIlu0Preconditioner<R, F> {
-    /// Analyze the block sparsity pattern of general square `a` and compute its initial GPU
-    /// `BSR-ILU(0)` factorization.
+    /// Analyzes the block sparsity pattern of a general square [`BsrMatrix`] `a` and computes
+    /// its initial GPU wavefront `BSR-ILU(0)` factorization `A ≈ L U`.
+    ///
+    /// Sorts block columns per row, locates diagonal blocks, constructs the branch-free block
+    /// elimination pair schedule and both lower/upper [`BsrTriangularAnalysis`] schedules, and
+    /// invokes [`Self::refactorize`].
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `a`: Square [`BsrMatrix`] with a structural diagonal block in every block row.
+    ///
+    /// # Returns
+    /// An initialized [`BsrIlu0Preconditioner`] implementing [`Preconditioner`].
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not block-square.
+    /// - [`LibreSparseError::InvalidCsr`] if any block row is missing its diagonal block.
+    /// - [`LibreSparseError::NumericalBreakdown`] if a zero pivot is encountered during
+    ///   in-place Doolittle LU on a diagonal block.
+    /// - [`LibreSparseError::DeviceError`] if reading the sparsity pattern or status flag from
+    ///   the device fails.
+    ///
+    /// # References
+    /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM.
+    /// - M. Naumov (2011), *Parallel Solution of Sparse Triangular Linear Systems in the
+    ///   Preconditioned Iterative Methods on the GPU*, NVIDIA Technical Report NVR-2011-001.
     pub fn from_bsr(client: &ComputeClient<R>, a: &BsrMatrix<R, F>) -> Result<Self> {
         if a.num_block_rows() != a.num_block_cols() {
             return Err(LibreSparseError::DimensionMismatch {
@@ -2756,7 +3158,25 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrIlu0Precondition
         Ok(prec)
     }
 
-    /// Recompute the `BSR-ILU(0)` factors on GPU asynchronously (zero allocations, zero host sync).
+    /// Recomputes the `BSR-ILU(0)` factors `L` and `U` in place on the GPU asynchronously with
+    /// **zero GPU allocations** and **zero host synchronization**.
+    ///
+    /// Suitable for hot inner loops where the matrix retains the same block sparsity pattern
+    /// and the caller prefers avoiding host readback of the pivot status flag (any zero pivot
+    /// encountered is clamped to `1.0`). Use [`Self::refactorize`] to detect zero-pivot
+    /// breakdowns.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `a`: Updated [`BsrMatrix`] with the exact same block dimensions, block size, and
+    ///   block sparsity pattern as the matrix passed to [`Self::from_bsr`].
+    ///
+    /// # Returns
+    /// `Ok(())` after enqueuing the gather and wavefront `BSR-ILU(0)` factorization kernels.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a`'s block dimensions, block size, or
+    ///   `nnzb` disagree with the analyzed matrix.
     pub fn refactorize_unchecked(
         &mut self,
         client: &ComputeClient<R>,
@@ -2853,7 +3273,22 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrIlu0Precondition
         Ok(())
     }
 
-    /// Recompute the `BSR-ILU(0)` factors on GPU and verify that no zero pivot occurred.
+    /// Recomputes the `BSR-ILU(0)` factors `L` and `U` on the GPU with zero GPU allocations
+    /// and verifies that no zero diagonal pivot occurred.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `a`: Updated [`BsrMatrix`] matching the analyzed block sparsity pattern.
+    ///
+    /// # Returns
+    /// `Ok(())` if all diagonal-block LU pivots were nonzero.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a`'s block dimensions, block size, or
+    ///   `nnzb` disagree with the analyzed matrix.
+    /// - [`LibreSparseError::DeviceError`] if reading back the 4-byte device status flag fails.
+    /// - [`LibreSparseError::NumericalBreakdown`] if a zero pivot was encountered during
+    ///   diagonal-block factorization.
     pub fn refactorize(&mut self, client: &ComputeClient<R>, a: &BsrMatrix<R, F>) -> Result<()> {
         self.refactorize_unchecked(client, a)?;
         if self.mb == 0 {
@@ -2872,7 +3307,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrIlu0Precondition
         Ok(())
     }
 
-    /// Borrow the combined `L + U` BSR factor matrix.
+    /// Borrows the combined packed `L + U` [`BsrMatrix`] factor (`A ≈ L U`).
     #[inline]
     pub fn factor_lu(&self) -> &BsrMatrix<R, F> {
         &self.lu
@@ -3059,7 +3494,24 @@ fn bsr_spgemm_numeric_kernel<F: Float + CubeElement>(
     }
 }
 
-/// Reusable symbolic plan for deterministic GPU BSR × BSR matrix multiplication ($C = A B$).
+/// Reusable symbolic plan for deterministic GPU BSR × BSR matrix multiplication (`C = A B`).
+///
+/// Commonly used when multiplying fixed-block-size sparse matrices repeatedly with changing
+/// numerical entries but an unchanging block sparsity pattern — for example, forming block
+/// Galerkin coarse operators `R A P` in block algebraic multigrid (AMG), block normal
+/// equations `G = Aᵀ A` across nonlinear Gauss-Newton / Levenberg-Marquardt steps, or
+/// coupled finite-element Schur products.
+///
+/// [`Self::analyze`] computes the exact sorted block sparsity pattern of `C = A B` on the GPU
+/// (via block-level CSR SpGEMM) and packs `(brow, bcol)` coordinates for every output block
+/// so [`Self::update_values`] recomputes `C`'s numeric blocks in place with **zero GPU
+/// allocations**, **zero float atomics**, and **zero host synchronization**.
+///
+/// # References
+/// - F. G. Gustavson (1978), *Two Fast Algorithms for Sparse Matrices: Multiplication and
+///   Permuted Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
+/// - S. Dalton, L. Olson, and N. Bell (2015), *Optimizing Sparse Matrix-Matrix Multiplication
+///   for the GPU*, ACM Trans. Math. Softw. 41(4), Article 25.
 pub struct BsrSpgemmPlan<R: Runtime> {
     mb: usize,
     kb: usize,
@@ -3074,8 +3526,34 @@ pub struct BsrSpgemmPlan<R: Runtime> {
 }
 
 impl<R: Runtime> BsrSpgemmPlan<R> {
-    /// Analyze the block sparsity patterns of `a` (`mb x kb`, block size `b`) and `b`
-    /// (`kb x nb`, block size `b`) on GPU to construct the exact sorted output pattern of $C = A B$.
+    /// Analyzes the block sparsity patterns of `a` (`m_b × k_b`, block size `b`) and `b`
+    /// (`k_b × n_b`, block size `b`) on the GPU to construct the exact sorted output block
+    /// pattern of `C = A B`.
+    ///
+    /// Also checks whether `b`'s block column indices are strictly ascending per block row so
+    /// the numeric kernel can use binary search instead of linear scan during inner block
+    /// matching.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `a`: Left [`BsrMatrix`] operand of block shape `m_b × k_b` and block size `b`.
+    /// - `b`: Right [`BsrMatrix`] operand of block shape `k_b × n_b` and block size `b`.
+    ///
+    /// # Returns
+    /// A reusable [`BsrSpgemmPlan`] holding the output pattern `(c_row_ptr, c_col_ind)` and
+    /// packed output block coordinates.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a.block_size() != b.block_size()` or
+    ///   `a.num_block_cols() != b.num_block_rows()`.
+    /// - [`LibreSparseError::DeviceError`] if reading the sorted-check flag or running the
+    ///   symbolic block CSR SpGEMM fails.
+    ///
+    /// # References
+    /// - F. G. Gustavson (1978), *Two Fast Algorithms for Sparse Matrices: Multiplication and
+    ///   Permuted Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
+    /// - S. Dalton, L. Olson, and N. Bell (2015), *Optimizing Sparse Matrix-Matrix
+    ///   Multiplication for the GPU*, ACM Trans. Math. Softw. 41(4), Article 25.
     pub fn analyze<F: Float + CubeElement>(
         client: &ComputeClient<R>,
         a: &BsrMatrix<R, F>,
@@ -3177,27 +3655,44 @@ impl<R: Runtime> BsrSpgemmPlan<R> {
         })
     }
 
+    /// Returns the number of block rows `m_b` of the output matrix `C`.
     #[inline]
     pub fn num_block_rows(&self) -> usize {
         self.mb
     }
 
+    /// Returns the number of block columns `n_b` of the output matrix `C`.
     #[inline]
     pub fn num_block_cols(&self) -> usize {
         self.nb
     }
 
+    /// Returns the dense square block dimension `b` of `A`, `B`, and `C`.
     #[inline]
     pub fn block_size(&self) -> usize {
         self.block_size
     }
 
+    /// Returns the exact number of nonzero blocks (`nnzb`) in the symbolic product `C = A B`.
     #[inline]
     pub fn nnzb(&self) -> usize {
         self.nnzb_c
     }
 
-    /// Compute $C = A B$ using this symbolic plan, returning a newly allocated [`BsrMatrix`].
+    /// Computes `C = A B` using this precomputed symbolic plan, returning a newly allocated
+    /// [`BsrMatrix`] with sorted block column indices per block row.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `a`: Left [`BsrMatrix`] operand matching the analyzed sparsity pattern.
+    /// - `b`: Right [`BsrMatrix`] operand matching the analyzed sparsity pattern.
+    ///
+    /// # Returns
+    /// A newly allocated GPU [`BsrMatrix`] holding `C = A B`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` or `b` disagrees with the plan's block
+    ///   dimensions or block size.
     pub fn compute<F: Float + CubeElement>(
         &self,
         client: &ComputeClient<R>,
@@ -3219,8 +3714,26 @@ impl<R: Runtime> BsrSpgemmPlan<R> {
         Ok(c)
     }
 
-    /// Recompute numeric block values of $C = A B$ in-place with **zero allocations** and
-    /// **zero host synchronization**.
+    /// Recomputes the numeric block values of `C = A B` in place into a pre-allocated output
+    /// [`BsrMatrix`] with **zero GPU allocations**, **zero float atomics**, and **zero host
+    /// synchronization**.
+    ///
+    /// Dispatches one thread per output scalar `(c_blk, lr, lc)` with compile-time inner-loop
+    /// unrolling for common block sizes `b ∈ {1, 2, 3, 4, 6, 8, 9}`.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `a`: Left [`BsrMatrix`] operand matching the analyzed sparsity pattern.
+    /// - `b`: Right [`BsrMatrix`] operand matching the analyzed sparsity pattern.
+    /// - `c`: Pre-allocated output [`BsrMatrix`] (typically returned by a previous call to
+    ///   [`Self::compute`]) whose block values are overwritten in place.
+    ///
+    /// # Returns
+    /// `Ok(())` after enqueuing the deterministic numeric BSR SpGEMM kernel.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a`, `b`, or `c` disagrees with the plan's
+    ///   block dimensions, block size, or output `nnzb`.
     pub fn update_values<F: Float + CubeElement>(
         &self,
         client: &ComputeClient<R>,
@@ -3277,7 +3790,45 @@ impl<R: Runtime> BsrSpgemmPlan<R> {
     }
 }
 
-/// Deterministic GPU BSR × BSR matrix multiplication: $C = A B$ (sorted BSR output).
+/// Computes the deterministic GPU BSR × BSR matrix product `C = A B` with
+/// sorted block column indices per row.
+///
+/// Convenience wrapper that performs symbolic analysis via
+/// [`BsrSpgemmPlan::analyze`] followed by numeric block multiplication via
+/// [`BsrSpgemmPlan::compute`]. For repeated products with an unchanged block
+/// sparsity pattern (such as nonlinear optimization or time-stepping loops),
+/// construct and reuse a [`BsrSpgemmPlan`] directly to amortize the symbolic
+/// phase and optionally update `C` in place via
+/// [`BsrSpgemmPlan::update_values`].
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client.
+/// - `a`: Left BSR operand of scalar dimensions `m × k` with block size `b`.
+/// - `b`: Right BSR operand of scalar dimensions `k × n` with the same block
+///   size `b`.
+///
+/// # Returns
+///
+/// A newly allocated [`BsrMatrix`] of scalar dimensions `m × n` and block size
+/// `b` storing `C = A B` with strictly increasing block column indices in each
+/// block row.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `a` and `b` have incompatible
+///   block sizes or inner dimensions (`a.num_block_cols() != b.num_block_rows()`).
+/// - [`LibreSparseError::DeviceError`] if reading block sparsity metadata from
+///   the device fails during symbolic analysis.
+///
+/// # References
+///
+/// - F. G. Gustavson, *"Two Fast Algorithms for Sparse Matrices: Multiplication
+///   and Permuted Transposition"*, ACM Transactions on Mathematical Software,
+///   4(3):250–269, 1978.
+/// - S. Dalton, L. Olson, and N. Bell, *"Optimizing Sparse Matrix-Matrix
+///   Multiplication for the GPU"*, ACM Transactions on Mathematical Software,
+///   41(4), Article 25, 2015.
 pub fn bsr_spgemm<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     a: &BsrMatrix<R, F>,
@@ -3287,7 +3838,40 @@ pub fn bsr_spgemm<R: Runtime, F: Float + CubeElement>(
     plan.compute(client, a, b)
 }
 
-/// Deterministic GPU BSR Gram / block normal-equations matrix: $G = A^T A$.
+/// Computes the deterministic GPU BSR Gram (block normal-equations) matrix
+/// `G = Aᵀ A`.
+///
+/// Forms the explicit BSR transpose `Aᵀ` via [`bsr_transpose`] (transposing
+/// both the block graph and each `b × b` dense block) and then evaluates the
+/// sorted BSR product `G = Aᵀ A` via [`bsr_spgemm`]. Commonly used to assemble
+/// symmetric positive semi-definite block normal equations `Jᵀ J` in nonlinear
+/// least-squares solvers, robotics pose-graph optimization, and finite-element
+/// systems.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client.
+/// - `a`: Input BSR matrix of scalar dimensions `m × n` and block size `b`.
+///
+/// # Returns
+///
+/// A newly allocated symmetric [`BsrMatrix`] of scalar dimensions `n × n` and
+/// block size `b` storing `G = Aᵀ A` with sorted block column indices per row.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DeviceError`] if device metadata readback fails during
+///   transposition or symbolic SpGEMM analysis.
+/// - [`LibreSparseError::DimensionMismatch`] if an internal dimension check
+///   fails during multiplication.
+///
+/// # References
+///
+/// - F. G. Gustavson, *"Two Fast Algorithms for Sparse Matrices: Multiplication
+///   and Permuted Transposition"*, ACM Transactions on Mathematical Software,
+///   4(3):250–269, 1978.
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM,
+///   2003.
 pub fn bsr_gram<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     a: &BsrMatrix<R, F>,

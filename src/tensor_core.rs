@@ -1,29 +1,49 @@
 //! Hardware Tensor Core & low-precision mixed-precision acceleration (`f16`, `bf16`, `tf32`).
 //!
-//! Provides portable GPU acceleration across CUDA (WMMA Tensor Cores), Vulkan SPIR-V
+//! Provides portable GPU matrix-engine acceleration across CUDA (WMMA Tensor Cores), Vulkan SPIR-V
 //! (`VK_KHR_cooperative_matrix`), Metal (`simdgroup_matrix`), and WebGPU/WGSL (automatic
-//! quantized `f32` fallback with identical rounding semantics):
+//! bit-exact quantized `f32` fallback with identical IEEE rounding semantics):
 //!
-//! - **Capability detection**: [`tensor_core_capabilities`], [`supports_tensor_core`].
+//! - **Capability detection**: [`LowPrecision`], [`TensorCoreCapabilities`],
+//!   [`tensor_core_capabilities`], [`supports_tensor_core`].
 //! - **Dense GEMM**: [`gemm_mixed`], [`gemm_f16`], [`gemm_f16_out_f16`], [`gemm_bf16`],
-//!   [`gemm_bf16_out_bf16`].
+//!   [`gemm_bf16_out_bf16`] (on-the-fly tile casting or native 2-byte global reads with `f32`
+//!   Tensor Core accumulation).
 //! - **Sparse `SpMM`**: [`csr_spmm_mixed`], [`csr_spmm_f16`], [`csr_spmm_bf16`] (zero-preprocessing
-//!   16-row warp-min union-compressed Tensor Core `SpMM` + bandwidth-optimized low-precision fallback).
-//! - **Sparse `SDDMM`**: [`csr_sddmm_mixed`], [`csr_sddmm_f16`], [`csr_sddmm_bf16`] (16×64
-//!   union-compressed Tensor Core `SDDMM` along the inner dimension `k`).
-//! - **Low-precision mixed-precision iterative refinement**:
-//!   [`mixed_precision_dense_cholesky_lowp_solve`], [`mixed_precision_dense_lu_lowp_solve`],
-//!   [`mixed_precision_sparse_cholesky_lowp_solve`], [`mixed_precision_sparse_lu_lowp_solve`]
-//!   refining `f16`/`bf16`/`tf32` Tensor-Core factorizations to full `f32` or `f64` accuracy via
-//!   Carson–Higham GMRES-IR (or classical IR) with automatic equilibration and SPD diagonal-shift
-//!   safeguards.
+//!   16-row warp-min union-compressed TC-GNN Tensor Core `SpMM` + bandwidth-optimized 4-column
+//!   low-precision fallback).
+//! - **Sparse `SDDMM`**: [`csr_sddmm_mixed`], [`csr_sddmm_f16`], [`csr_sddmm_bf16`] (`16×64`
+//!   union-compressed Tensor Core `SDDMM` along the inner dimension `k` with 4× warp reuse of `A`).
+//! - **Low-precision mixed-precision iterative refinement**: [`RefinementStrategy`],
+//!   [`LowPrecisionRefinementConfig`], [`mixed_precision_dense_cholesky_lowp_solve`],
+//!   [`mixed_precision_dense_lu_lowp_solve`], [`mixed_precision_sparse_cholesky_lowp_solve`], and
+//!   [`mixed_precision_sparse_lu_lowp_solve`] refining `f16`/`bf16`/`tf32` Tensor-Core
+//!   factorizations to full `f32` or `f64` accuracy via Carson–Higham GMRES-IR (or classical IR)
+//!   with automatic two-sided equilibration and SPD diagonal-shift safeguards.
+//!
+//! # References
+//!
+//! - A. Haidar, S. Tomov, J. Dongarra, and N. J. Higham, "Harnessing GPU Tensor Cores for Fast
+//!   FP16 Arithmetic to Speed up Mixed-Precision Iterative Refinement Solvers," *SC18*, 2018.
+//! - E. Carson and N. J. Higham, "Accelerating the Solution of Linear Systems by Iterative
+//!   Refinement in Three Precisions," *SIAM Journal on Scientific Computing*, 40(2):A817–A847,
+//!   2018.
+//! - N. J. Higham, S. Pranesh, and M. Zounon, "Squeezing a Matrix into Half Precision, with an
+//!   Application to Solving Linear Systems," *SIAM Journal on Scientific Computing*,
+//!   41(4):A2536–A2551, 2019.
+//! - S. Markidis, S. W. Der Chien, E. Laure, I. B. Peng, and J. S. Vetter, "NVIDIA Tensor Core
+//!   Programmability, Performance & Precision," *IEEE IPDPSW*, 2018.
+//! - Y. Wang, B. Feng, Z. Wang, G. Huang, and Y. Ding, "TC-GNN: Bridging Sparse GNN Computation
+//!   and Tensor Cores on GPUs," *USENIX ATC*, 2023.
 
 use core::any::TypeId;
 use core::cell::RefCell;
 
 use cubecl::ir::{ElemType, FloatKind, features::MmaConfig};
 use cubecl::prelude::*;
+/// Re-exported NVIDIA TensorFloat-32 (`tf32`) scalar element type from `cubecl`.
 pub use cubecl::prelude::tf32;
+/// Re-exported IEEE binary16 (`f16`) and brain floating-point (`bf16`) scalar types from `half`.
 pub use half::{bf16, f16};
 
 use crate::blas1::{axpy, cast_vec_into, nrm2};
@@ -51,19 +71,50 @@ use crate::types::{
 // Public Precision Types & Hardware Capability Queries
 // ============================================================================
 
-/// Low-precision compute format for Tensor Core / mixed-precision acceleration.
+/// Low-precision compute format for Tensor Core and mixed-precision GPU acceleration.
+///
+/// Used across mixed-precision GEMM ([`gemm_mixed`]), sparse `SpMM` ([`csr_spmm_mixed`]),
+/// sparse `SDDMM` ([`csr_sddmm_mixed`]), and low-precision iterative refinement
+/// ([`LowPrecisionRefinementConfig`]) to select the reduced-precision operand format for hardware
+/// cooperative matrix MMA (or bit-exact quantized `f32` fallback).
+///
+/// # References
+///
+/// - S. Markidis, S. W. Der Chien, E. Laure, I. B. Peng, and J. S. Vetter, "NVIDIA Tensor Core
+///   Programmability, Performance & Precision," *IEEE IPDPSW*, 2018.
+/// - N. J. Higham, S. Pranesh, and M. Zounon, "Squeezing a Matrix into Half Precision, with an
+///   Application to Solving Linear Systems," *SIAM Journal on Scientific Computing*,
+///   41(4):A2536–A2551, 2019.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LowPrecision {
-    /// IEEE 754 binary16 (5-bit exponent, 10-bit mantissa; dynamic range `~6.55e4`, `eps ~ 9.77e-4`).
+    /// IEEE 754 binary16 (1 sign bit, 5-bit exponent, 10-bit significand; max finite value
+    /// `≈ 6.55 × 10⁴`, machine epsilon `2⁻¹⁰ ≈ 9.77 × 10⁻⁴`). Offers highest half-precision
+    /// mantissa accuracy and 2× memory compression, but typically benefits from equilibration to
+    /// avoid overflow or underflow.
     F16,
-    /// Brain floating-point bfloat16 (8-bit exponent, 7-bit mantissa; `f32` range, `eps ~ 7.81e-3`).
+    /// Brain floating-point `bfloat16` (1 sign bit, 8-bit exponent, 7-bit significand; full `f32`
+    /// dynamic range `≈ 3.40 × 10³⁸`, machine epsilon `2⁻⁷ ≈ 7.81 × 10⁻³`). Resistant to
+    /// overflow/underflow without aggressive scaling while retaining 2× memory compression.
     Bf16,
-    /// NVIDIA TensorFloat-32 (8-bit exponent, 10-bit mantissa; `f32` range, `eps ~ 9.77e-4`).
+    /// NVIDIA TensorFloat-32 (1 sign bit, 8-bit exponent, 10-bit significand; full `f32` dynamic
+    /// range `≈ 3.40 × 10³⁸`, machine epsilon `2⁻¹⁰ ≈ 9.77 × 10⁻⁴`). Combines `f32` exponent
+    /// range with `f16` mantissa precision for drop-in `f32` Tensor Core acceleration.
     Tf32,
 }
 
 impl LowPrecision {
-    /// Machine epsilon (difference between 1.0 and the next representable value) for this format.
+    /// Returns the machine epsilon (spacing between `1.0` and the next representable value) for
+    /// this low-precision format.
+    ///
+    /// # Returns
+    ///
+    /// - [`LowPrecision::F16`]: `2⁻¹⁰ = 9.765625e-4`
+    /// - [`LowPrecision::Bf16`]: `2⁻⁷ = 7.8125e-3`
+    /// - [`LowPrecision::Tf32`]: `2⁻¹⁰ = 9.765625e-4`
+    ///
+    /// # References
+    ///
+    /// - IEEE Std 754-2019, *IEEE Standard for Floating-Point Arithmetic*.
     #[inline]
     pub const fn eps(self) -> f64 {
         match self {
@@ -73,7 +124,13 @@ impl LowPrecision {
         }
     }
 
-    /// Short human-readable label (`"f16"`, `"bf16"`, `"tf32"`).
+    /// Returns the short canonical label for this format (`"f16"`, `"bf16"`, or `"tf32"`).
+    ///
+    /// Useful for diagnostics, benchmarking logs, and error messages.
+    ///
+    /// # Returns
+    ///
+    /// A static string slice identifying the low-precision format.
     #[inline]
     pub const fn name(self) -> &'static str {
         match self {
@@ -95,27 +152,61 @@ impl LowPrecision {
 }
 
 /// Hardware Tensor Core / cooperative matrix capabilities reported by the active CubeCL backend.
+///
+/// Returned by [`tensor_core_capabilities`] to allow callers, benchmarks, and mixed-precision
+/// solver drivers to inspect which `16×16×K` cooperative matrix multiply-accumulate (`cmma`)
+/// instructions are natively supported on the active GPU (CUDA WMMA, Vulkan
+/// `VK_KHR_cooperative_matrix`, Metal `simdgroup_matrix`, or WebGPU fallback).
+///
+/// # References
+///
+/// - S. Markidis, S. W. Der Chien, E. Laure, I. B. Peng, and J. S. Vetter, "NVIDIA Tensor Core
+///   Programmability, Performance & Precision," *IEEE IPDPSW*, 2018.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TensorCoreCapabilities {
-    /// Supports hardware `16×16×16` `f16 × f16 + f32 -> f32` cooperative MMA.
+    /// Whether the backend supports hardware `16×16×16` `f16 × f16 + f32 → f32` cooperative MMA.
     pub f16_f32: bool,
-    /// Supports hardware `16×16×16` `bf16 × bf16 + f32 -> f32` cooperative MMA.
+    /// Whether the backend supports hardware `16×16×16` `bf16 × bf16 + f32 → f32` cooperative MMA.
     pub bf16_f32: bool,
-    /// Supports hardware `16×16×8` `tf32 × tf32 + f32 -> f32` cooperative MMA.
+    /// Whether the backend supports hardware `16×16×8` `tf32 × tf32 + f32 → f32` cooperative MMA.
     pub tf32_f32: bool,
-    /// Supports hardware `16×16×16` `f16 × f16 + f16 -> f16` cooperative MMA.
+    /// Whether the backend supports hardware `16×16×16` `f16 × f16 + f16 → f16` cooperative MMA.
     pub f16_f16: bool,
 }
 
 impl TensorCoreCapabilities {
-    /// Returns `true` if any hardware Tensor Core / cooperative matrix format is available.
+    /// Returns `true` if any hardware Tensor Core / cooperative matrix format is available on the
+    /// active device.
+    ///
+    /// # Returns
+    ///
+    /// `true` when at least one of `f16_f32`, `bf16_f32`, `tf32_f32`, or `f16_f16` is `true`;
+    /// `false` otherwise (in which case mixed-precision kernels use portable quantized `f32`
+    /// fallbacks).
     #[inline]
     pub const fn any(&self) -> bool {
         self.f16_f32 || self.bf16_f32 || self.tf32_f32 || self.f16_f16
     }
 }
 
-/// Query hardware Tensor Core / cooperative matrix capabilities of the active CubeCL client.
+/// Queries hardware Tensor Core / cooperative matrix capabilities of the active CubeCL client.
+///
+/// Inspects `client.features().matmul.cmma` for standard `16×16×16` (`f16`, `bf16`) and
+/// `16×16×8` (`tf32`) cooperative matrix multiply-accumulate configurations.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client whose GPU feature table is queried.
+///
+/// # Returns
+///
+/// A [`TensorCoreCapabilities`] summary indicating hardware support for each supported
+/// cooperative MMA precision combination.
+///
+/// # References
+///
+/// - S. Markidis, S. W. Der Chien, E. Laure, I. B. Peng, and J. S. Vetter, "NVIDIA Tensor Core
+///   Programmability, Performance & Precision," *IEEE IPDPSW*, 2018.
 pub fn tensor_core_capabilities<R: Runtime>(client: &ComputeClient<R>) -> TensorCoreCapabilities {
     let cmma = &client.features().matmul.cmma;
     let has = |ab: FloatKind, cd: FloatKind, k: u32| {
@@ -136,7 +227,26 @@ pub fn tensor_core_capabilities<R: Runtime>(client: &ComputeClient<R>) -> Tensor
     }
 }
 
-/// Returns `true` if `client` has hardware Tensor Core (`f32`-accumulator) support for `precision`.
+/// Checks whether `client` has hardware Tensor Core (`f32`-accumulator) support for `precision`.
+///
+/// Convenience wrapper around [`tensor_core_capabilities`] that checks the corresponding
+/// `f32`-accumulation cooperative MMA flag (`f16_f32`, `bf16_f32`, or `tf32_f32`).
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client to query.
+/// - `precision`: Target low-precision format ([`LowPrecision::F16`], [`LowPrecision::Bf16`], or
+///   [`LowPrecision::Tf32`]).
+///
+/// # Returns
+///
+/// `true` if native hardware cooperative MMA with `f32` accumulation is available for `precision`;
+/// `false` if mixed-precision kernels will use the portable quantized `f32` fallback.
+///
+/// # References
+///
+/// - S. Markidis, S. W. Der Chien, E. Laure, I. B. Peng, and J. S. Vetter, "NVIDIA Tensor Core
+///   Programmability, Performance & Precision," *IEEE IPDPSW*, 2018.
 #[inline]
 pub fn supports_tensor_core<R: Runtime>(
     client: &ComputeClient<R>,
@@ -3006,13 +3116,45 @@ fn validate_gemm_dims(
 }
 
 /// Mixed-precision Tensor Core `GEMM` on `f32` matrices:
+/// `C ← α · op(A) · op(B) + β · C`.
 ///
-/// $$C \leftarrow \alpha \, \operatorname{op}(A) \operatorname{op}(B) + \beta \, C$$
+/// Casts `f32` tiles of `A` and `B` to `precision` ([`LowPrecision::F16`], [`LowPrecision::Bf16`],
+/// or [`LowPrecision::Tf32`]) on the fly during global-to-shared memory loads and executes
+/// hardware cooperative matrix MMA (`cmma`) Tensor Core products with `f32` accumulation,
+/// requiring zero extra device memory for pre-cast operands. Automatically falls back to
+/// quantized `f32` GEMM (with identical IEEE rounding semantics) on backends without cooperative
+/// matrix support (such as WebGPU/WGSL).
 ///
-/// Casts tiles of `A` and `B` to `precision` (`F16`, `Bf16`, or `Tf32`) on the fly during
-/// global-to-shared loads and executes hardware `cmma` Tensor Core products with `f32`
-/// accumulation (zero extra device memory). Automatically falls back to quantized `f32` GEMM on
-/// backends without cooperative matrix support (e.g., WebGPU/WGSL).
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to launch GPU kernels.
+/// - `precision`: Target low-precision format (`F16`, `Bf16`, or `Tf32`) for Tensor Core
+///   multiplication (or portable quantized fallback).
+/// - `trans_a`: Whether to transpose `a` (`op(A) = A` or `Aᵀ`).
+/// - `trans_b`: Whether to transpose `b` (`op(B) = B` or `Bᵀ`).
+/// - `alpha`: Scalar multiplier `α` applied to `op(A) · op(B)`.
+/// - `a`: Left dense matrix operand in `f32` with `op(A)` of shape `m × k`.
+/// - `b`: Right dense matrix operand in `f32` with `op(B)` of shape `k × n`.
+/// - `beta`: Scalar multiplier `β` applied to existing entries of `c`.
+/// - `c`: In-place dense output matrix in `f32` of shape `m × n`.
+///
+/// # Returns
+///
+/// `Ok(())` on success (scales `c` by `beta` if `k == 0 || alpha == 0.0`, and returns
+/// immediately if `m == 0 || n == 0`).
+///
+/// # Errors
+///
+/// Returns [`LibreSparseError::DimensionMismatch`] if the effective dimensions of `op(A)`,
+/// `op(B)`, and `c` are incompatible (`op(A)` must be `m × k`, `op(B)` must be `k × n`, and `c`
+/// must be `m × n`).
+///
+/// # References
+///
+/// - S. Markidis, S. W. Der Chien, E. Laure, I. B. Peng, and J. S. Vetter, "NVIDIA Tensor Core
+///   Programmability, Performance & Precision," *IEEE IPDPSW*, 2018.
+/// - A. Haidar, S. Tomov, J. Dongarra, and N. J. Higham, "Harnessing GPU Tensor Cores for Fast
+///   FP16 Arithmetic to Speed up Mixed-Precision Iterative Refinement Solvers," *SC18*, 2018.
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_mixed<R: Runtime>(
     client: &ComputeClient<R>,
@@ -3059,12 +3201,44 @@ pub fn gemm_mixed<R: Runtime>(
     Ok(())
 }
 
-/// Native `f16` input / `f32` accumulation & output Tensor Core `GEMM`:
-/// `C_f32 <- alpha * op(A_f16) * op(B_f16) + beta * C_f32`.
+/// Native `f16` input / `f32` accumulation and output Tensor Core `GEMM`:
+/// `C ← α · op(A) · op(B) + β · C`.
 ///
-/// Reads 2-byte `f16` operands directly from global memory into Tensor Core fragments (2× global
-/// bandwidth reduction vs `f32`). Falls back to `f16 -> f32` cast + `gemm` when `f16` CMMA is
-/// unavailable.
+/// Reads 2-byte IEEE binary16 (`f16`) operands `A` and `B` directly from global memory into
+/// hardware Tensor Core fragments (2× input global memory bandwidth reduction relative to `f32`),
+/// accumulates matrix products in `f32`, and writes `f32` outputs to `C`. Falls back cleanly to
+/// casting `A` and `B` to `f32` and calling [`crate::blas3::gemm`] when hardware `f16`
+/// cooperative matrix MMA is unavailable.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to launch GPU kernels.
+/// - `trans_a`: Whether to transpose `a` (`op(A) = A` or `Aᵀ`).
+/// - `trans_b`: Whether to transpose `b` (`op(B) = B` or `Bᵀ`).
+/// - `alpha`: Scalar multiplier `α` applied to `op(A) · op(B)`.
+/// - `a`: Left dense matrix operand in `f16` with `op(A)` of shape `m × k`.
+/// - `b`: Right dense matrix operand in `f16` with `op(B)` of shape `k × n`.
+/// - `beta`: Scalar multiplier `β` applied to existing entries of `c`.
+/// - `c`: In-place dense output matrix in `f32` of shape `m × n`.
+///
+/// # Returns
+///
+/// `Ok(())` on success (scales `c` by `beta` if `k == 0 || alpha == 0.0`, and returns
+/// immediately if `m == 0 || n == 0`).
+///
+/// # Errors
+///
+/// Returns [`LibreSparseError::DimensionMismatch`] if the effective dimensions of `op(A)`,
+/// `op(B)`, and `c` are incompatible (`op(A)` must be `m × k`, `op(B)` must be `k × n`, and `c`
+/// must be `m × n`).
+///
+/// # References
+///
+/// - S. Markidis, S. W. Der Chien, E. Laure, I. B. Peng, and J. S. Vetter, "NVIDIA Tensor Core
+///   Programmability, Performance & Precision," *IEEE IPDPSW*, 2018.
+/// - N. J. Higham, S. Pranesh, and M. Zounon, "Squeezing a Matrix into Half Precision, with an
+///   Application to Solving Linear Systems," *SIAM Journal on Scientific Computing*,
+///   41(4):A2536–A2551, 2019.
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_f16<R: Runtime>(
     client: &ComputeClient<R>,
@@ -3127,8 +3301,45 @@ pub fn gemm_f16<R: Runtime>(
     crate::blas3::gemm(client, trans_a, trans_b, alpha, &a32, &b32, beta, c)
 }
 
-/// Native `f16` input & `f16` output (`f32` accumulation) Tensor Core `GEMM`:
-/// `C_f16 <- alpha * op(A_f16) * op(B_f16) + beta * C_f16`.
+/// Native `f16` input and `f16` output (`f32` accumulation) Tensor Core `GEMM`:
+/// `C ← α · op(A) · op(B) + β · C`.
+///
+/// Reads 2-byte IEEE binary16 (`f16`) operands `A` and `B` directly from global memory into
+/// hardware Tensor Core fragments, accumulates matrix products internally in `f32` to avoid
+/// half-precision accumulator overflow and catastrophic cancellation, and converts the scaled
+/// result back to `f16` upon writing `C` (2× bandwidth reduction on both inputs and outputs
+/// relative to `f32`). When hardware `f16` cooperative matrix MMA is unavailable (or when
+/// `k == 0` or `alpha == 0.0`), falls back cleanly by evaluating in a temporary `f32` accumulator
+/// via [`gemm_f16`] and casting back to `f16`.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to launch GPU kernels.
+/// - `trans_a`: Whether to transpose `a` (`op(A) = A` or `Aᵀ`).
+/// - `trans_b`: Whether to transpose `b` (`op(B) = B` or `Bᵀ`).
+/// - `alpha`: Scalar multiplier `α` (in `f32`) applied to `op(A) · op(B)`.
+/// - `a`: Left dense matrix operand in `f16` with `op(A)` of shape `m × k`.
+/// - `b`: Right dense matrix operand in `f16` with `op(B)` of shape `k × n`.
+/// - `beta`: Scalar multiplier `β` (in `f32`) applied to existing entries of `c`.
+/// - `c`: In-place dense output matrix in `f16` of shape `m × n`.
+///
+/// # Returns
+///
+/// `Ok(())` on success (returns immediately without launching a kernel if `m == 0 || n == 0`).
+///
+/// # Errors
+///
+/// Returns [`LibreSparseError::DimensionMismatch`] if the effective dimensions of `op(A)`,
+/// `op(B)`, and `c` are incompatible (`op(A)` must be `m × k`, `op(B)` must be `k × n`, and `c`
+/// must be `m × n`).
+///
+/// # References
+///
+/// - S. Markidis, S. W. Der Chien, E. Laure, I. B. Peng, and J. S. Vetter, "NVIDIA Tensor Core
+///   Programmability, Performance & Precision," *IEEE IPDPSW*, 2018.
+/// - N. J. Higham, S. Pranesh, and M. Zounon, "Squeezing a Matrix into Half Precision, with an
+///   Application to Solving Linear Systems," *SIAM Journal on Scientific Computing*,
+///   41(4):A2536–A2551, 2019.
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_f16_out_f16<R: Runtime>(
     client: &ComputeClient<R>,
@@ -3194,8 +3405,44 @@ pub fn gemm_f16_out_f16<R: Runtime>(
     c.copy_from(client, &out)
 }
 
-/// Native `bf16` input / `f32` accumulation & output Tensor Core `GEMM`:
-/// `C_f32 <- alpha * op(A_bf16) * op(B_bf16) + beta * C_f32`.
+/// Native `bf16` input / `f32` accumulation and output Tensor Core `GEMM`:
+/// `C ← α · op(A) · op(B) + β · C`.
+///
+/// Reads 2-byte `bf16` operands `A` and `B` directly from global memory into hardware Tensor Core
+/// fragments (halving input global memory bandwidth relative to `f32` while maintaining the full
+/// `f32` exponent range), accumulates matrix products in `f32`, and writes `f32` outputs to `C`.
+/// Falls back cleanly to casting `A` and `B` to `f32` and calling [`crate::blas3::gemm`] when
+/// hardware `bf16` cooperative matrix MMA is unavailable.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to launch GPU kernels.
+/// - `trans_a`: Whether to transpose `a` (`op(A) = A` or `Aᵀ`).
+/// - `trans_b`: Whether to transpose `b` (`op(B) = B` or `Bᵀ`).
+/// - `alpha`: Scalar multiplier `α` applied to `op(A) · op(B)`.
+/// - `a`: Left dense matrix operand in `bf16` with `op(A)` of shape `m × k`.
+/// - `b`: Right dense matrix operand in `bf16` with `op(B)` of shape `k × n`.
+/// - `beta`: Scalar multiplier `β` applied to existing entries of `c`.
+/// - `c`: In-place dense output matrix in `f32` of shape `m × n`.
+///
+/// # Returns
+///
+/// `Ok(())` on success (scales `c` by `beta` if `k == 0 || alpha == 0.0`, and returns
+/// immediately if `m == 0 || n == 0`).
+///
+/// # Errors
+///
+/// Returns [`LibreSparseError::DimensionMismatch`] if the effective dimensions of `op(A)`,
+/// `op(B)`, and `c` are incompatible (`op(A)` must be `m × k`, `op(B)` must be `k × n`, and `c`
+/// must be `m × n`).
+///
+/// # References
+///
+/// - S. Markidis, S. W. Der Chien, E. Laure, I. B. Peng, and J. S. Vetter, "NVIDIA Tensor Core
+///   Programmability, Performance & Precision," *IEEE IPDPSW*, 2018.
+/// - N. J. Higham, S. Pranesh, and M. Zounon, "Squeezing a Matrix into Half Precision, with an
+///   Application to Solving Linear Systems," *SIAM Journal on Scientific Computing*,
+///   41(4):A2536–A2551, 2019.
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_bf16<R: Runtime>(
     client: &ComputeClient<R>,
@@ -3258,8 +3505,44 @@ pub fn gemm_bf16<R: Runtime>(
     crate::blas3::gemm(client, trans_a, trans_b, alpha, &a32, &b32, beta, c)
 }
 
-/// Native `bf16` input & `bf16` output (`f32` accumulation) Tensor Core `GEMM`:
-/// `C_bf16 <- alpha * op(A_bf16) * op(B_bf16) + beta * C_bf16`.
+/// Native `bf16` input and `bf16` output (`f32` accumulation) Tensor Core `GEMM`:
+/// `C ← α · op(A) · op(B) + β · C`.
+///
+/// Reads 2-byte `bf16` operands `A` and `B` directly from global memory into hardware Tensor Core
+/// fragments, accumulates matrix products internally in `f32` to preserve numerical accuracy, and
+/// converts the scaled result back to `bf16` upon writing `C` (2× bandwidth reduction on both
+/// inputs and outputs relative to `f32`). When hardware `bf16` cooperative matrix MMA is
+/// unavailable (or when `k == 0` or `alpha == 0.0`), falls back cleanly by evaluating in a
+/// temporary `f32` accumulator via [`gemm_bf16`] and casting back to `bf16`.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to launch GPU kernels.
+/// - `trans_a`: Whether to transpose `a` (`op(A) = A` or `Aᵀ`).
+/// - `trans_b`: Whether to transpose `b` (`op(B) = B` or `Bᵀ`).
+/// - `alpha`: Scalar multiplier `α` (in `f32`) applied to `op(A) · op(B)`.
+/// - `a`: Left dense matrix operand in `bf16` with `op(A)` of shape `m × k`.
+/// - `b`: Right dense matrix operand in `bf16` with `op(B)` of shape `k × n`.
+/// - `beta`: Scalar multiplier `β` (in `f32`) applied to existing entries of `c`.
+/// - `c`: In-place dense output matrix in `bf16` of shape `m × n`.
+///
+/// # Returns
+///
+/// `Ok(())` on success (returns immediately without launching a kernel if `m == 0 || n == 0`).
+///
+/// # Errors
+///
+/// Returns [`LibreSparseError::DimensionMismatch`] if the effective dimensions of `op(A)`,
+/// `op(B)`, and `c` are incompatible (`op(A)` must be `m × k`, `op(B)` must be `k × n`, and `c`
+/// must be `m × n`).
+///
+/// # References
+///
+/// - S. Markidis, S. W. Der Chien, E. Laure, I. B. Peng, and J. S. Vetter, "NVIDIA Tensor Core
+///   Programmability, Performance & Precision," *IEEE IPDPSW*, 2018.
+/// - N. J. Higham, S. Pranesh, and M. Zounon, "Squeezing a Matrix into Half Precision, with an
+///   Application to Solving Linear Systems," *SIAM Journal on Scientific Computing*,
+///   41(4):A2536–A2551, 2019.
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_bf16_out_bf16<R: Runtime>(
     client: &ComputeClient<R>,
@@ -3716,12 +3999,46 @@ fn launch_csr_spmm_wmma<
 }
 
 /// Mixed-precision Tensor Core CSR `SpMM` on `f32` matrices:
+/// `C ← α · op(A) · B + β · C`.
 ///
-/// $$C \leftarrow \alpha \, \operatorname{op}(A) B + \beta \, C$$
+/// Casts `f32` tiles of sparse matrix `A` and dense matrix `B` to `precision`
+/// ([`LowPrecision::F16`], [`LowPrecision::Bf16`], or [`LowPrecision::Tf32`]) on the fly during
+/// shared-memory staging and accumulates in `f32` inside hardware Tensor Core fragments. Unsorted
+/// `NoTrans` matrices are sorted internally, and `Trans` matrices are explicitly transposed prior
+/// to dispatch. When `n ≥ 16`, the backend exposes a 32-lane warp plane reduction, and cooperative
+/// matrix MMA is supported for `precision`, dispatches the zero-preprocessing 16-row warp-min
+/// union-compressed TC-GNN WMMA kernel; otherwise quantizes `A` and `B` to `precision` and runs
+/// standard [`csr_spmm`].
 ///
-/// Uses our zero-preprocessing 16-row union-compressed hardware Tensor Core `SpMM` kernel when
-/// `n >= 16` and the backend supports 32-lane cooperative matrix MMA for `precision`, falling back
-/// cleanly to quantized `f32` `csr_spmm` otherwise.
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to launch GPU kernels.
+/// - `precision`: Target low-precision format (`F16`, `Bf16`, or `Tf32`) for Tensor Core
+///   multiplication (or portable quantized fallback).
+/// - `trans_a`: Whether to transpose sparse matrix `a` (`op(A) = A` or `Aᵀ`).
+/// - `alpha`: Scalar multiplier `α` applied to `op(A) · B`.
+/// - `a`: Sparse CSR matrix in `f32` with `op(A)` of shape `m × k`.
+/// - `b`: Dense right-hand matrix in `f32` of shape `k × n`.
+/// - `beta`: Scalar multiplier `β` applied to existing entries of `c`.
+/// - `c`: In-place dense output matrix in `f32` of shape `m × n`.
+///
+/// # Returns
+///
+/// `Ok(())` on success (scales `c` by `beta` if `alpha == 0.0` or `a.nnz() == 0`, and returns
+/// immediately if `m == 0 || n == 0`).
+///
+/// # Errors
+///
+/// Returns [`LibreSparseError::DimensionMismatch`] if the effective dimensions of `op(A)`, `b`,
+/// and `c` are incompatible (`op(A)` must be `m × k`, `b` must be `k × n`, and `c` must be
+/// `m × n`). Also propagates any error from internal CSR index sorting or transposition.
+///
+/// # References
+///
+/// - Y. Wang, B. Feng, Z. Wang, G. Huang, and Y. Ding, "TC-GNN: Bridging Sparse GNN Computation
+///   and Tensor Cores on GPUs," *USENIX ATC*, 2023.
+/// - S. Markidis, S. W. Der Chien, E. Laure, I. B. Peng, and J. S. Vetter, "NVIDIA Tensor Core
+///   Programmability, Performance & Precision," *IEEE IPDPSW*, 2018.
 #[allow(clippy::too_many_arguments)]
 pub fn csr_spmm_mixed<R: Runtime>(
     client: &ComputeClient<R>,
@@ -3793,8 +4110,46 @@ pub fn csr_spmm_mixed<R: Runtime>(
     csr_spmm(client, Transpose::NoTrans, alpha, &aq, &bq, beta, c)
 }
 
-/// Native `f16` input / `f32` accumulation & output Tensor Core CSR `SpMM`:
-/// `C_f32 <- alpha * op(A_f16) * B_f16 + beta * C_f32`.
+/// Native `f16` input / `f32` accumulation and output Tensor Core CSR `SpMM`:
+/// `C ← α · op(A) · B + β · C`.
+///
+/// Reads 2-byte IEEE binary16 (`f16`) sparse nonzero values `A` and dense matrix `B` directly
+/// from global memory (2× memory bandwidth reduction relative to `f32`), accumulates products in
+/// `f32`, and writes `f32` outputs to `C`. When `trans_a` is [`Transpose::Trans`], explicitly
+/// transposes `A` (via `f32`) before dispatch. For sorted `A`, `n ≥ 16`, a 32-lane warp plane
+/// reduction, and hardware `f16` cooperative matrix MMA support, dispatches the zero-preprocessing
+/// 16-row warp-min union-compressed TC-GNN WMMA kernel. Otherwise falls back to a
+/// bandwidth-optimized 4-column register-blocked low-precision CSR `SpMM` kernel (or `f32` cast +
+/// [`csr_spmm`] if grid dimensions exceed hardware limits).
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to launch GPU kernels.
+/// - `trans_a`: Whether to transpose sparse matrix `a` (`op(A) = A` or `Aᵀ`).
+/// - `alpha`: Scalar multiplier `α` applied to `op(A) · B`.
+/// - `a`: Sparse CSR matrix in `f16` with `op(A)` of shape `m × k`.
+/// - `b`: Dense right-hand matrix in `f16` of shape `k × n`.
+/// - `beta`: Scalar multiplier `β` applied to existing entries of `c`.
+/// - `c`: In-place dense output matrix in `f32` of shape `m × n`.
+///
+/// # Returns
+///
+/// `Ok(())` on success (scales `c` by `beta` if `alpha == 0.0` or `a.nnz() == 0`, and returns
+/// immediately if `m == 0 || n == 0`).
+///
+/// # Errors
+///
+/// Returns [`LibreSparseError::DimensionMismatch`] if the effective dimensions of `op(A)`, `b`,
+/// and `c` are incompatible (`op(A)` must be `m × k`, `b` must be `k × n`, and `c` must be
+/// `m × n`). Also propagates any error from internal CSR transposition when `trans_a` is
+/// [`Transpose::Trans`].
+///
+/// # References
+///
+/// - Y. Wang, B. Feng, Z. Wang, G. Huang, and Y. Ding, "TC-GNN: Bridging Sparse GNN Computation
+///   and Tensor Cores on GPUs," *USENIX ATC*, 2023.
+/// - S. Markidis, S. W. Der Chien, E. Laure, I. B. Peng, and J. S. Vetter, "NVIDIA Tensor Core
+///   Programmability, Performance & Precision," *IEEE IPDPSW*, 2018.
 #[allow(clippy::too_many_arguments)]
 pub fn csr_spmm_f16<R: Runtime>(
     client: &ComputeClient<R>,
@@ -3869,8 +4224,46 @@ pub fn csr_spmm_f16<R: Runtime>(
     csr_spmm(client, Transpose::NoTrans, alpha, &a32, &b32, beta, c)
 }
 
-/// Native `bf16` input / `f32` accumulation & output Tensor Core CSR `SpMM`:
-/// `C_f32 <- alpha * op(A_bf16) * B_bf16 + beta * C_f32`.
+/// Native `bf16` input / `f32` accumulation and output Tensor Core CSR `SpMM`:
+/// `C ← α · op(A) · B + β · C`.
+///
+/// Reads 2-byte `bf16` sparse nonzero values `A` and dense matrix `B` directly from global memory
+/// (halving memory bandwidth compared to `f32` while preserving full `f32` dynamic range),
+/// accumulates products in `f32`, and writes `f32` outputs to `C`. When `trans_a` is
+/// [`Transpose::Trans`], explicitly transposes `A` (via `f32`) before dispatch. For sorted `A`,
+/// `n ≥ 16`, a 32-lane warp plane reduction, and hardware `bf16` cooperative matrix MMA support,
+/// dispatches the zero-preprocessing 16-row warp-min union-compressed TC-GNN WMMA kernel.
+/// Otherwise falls back to a bandwidth-optimized 4-column register-blocked low-precision CSR
+/// `SpMM` kernel (or `f32` cast + [`csr_spmm`] if grid dimensions exceed hardware limits).
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to launch GPU kernels.
+/// - `trans_a`: Whether to transpose sparse matrix `a` (`op(A) = A` or `Aᵀ`).
+/// - `alpha`: Scalar multiplier `α` applied to `op(A) · B`.
+/// - `a`: Sparse CSR matrix in `bf16` with `op(A)` of shape `m × k`.
+/// - `b`: Dense right-hand matrix in `bf16` of shape `k × n`.
+/// - `beta`: Scalar multiplier `β` applied to existing entries of `c`.
+/// - `c`: In-place dense output matrix in `f32` of shape `m × n`.
+///
+/// # Returns
+///
+/// `Ok(())` on success (scales `c` by `beta` if `alpha == 0.0` or `a.nnz() == 0`, and returns
+/// immediately if `m == 0 || n == 0`).
+///
+/// # Errors
+///
+/// Returns [`LibreSparseError::DimensionMismatch`] if the effective dimensions of `op(A)`, `b`,
+/// and `c` are incompatible (`op(A)` must be `m × k`, `b` must be `k × n`, and `c` must be
+/// `m × n`). Also propagates any error from internal CSR transposition when `trans_a` is
+/// [`Transpose::Trans`].
+///
+/// # References
+///
+/// - Y. Wang, B. Feng, Z. Wang, G. Huang, and Y. Ding, "TC-GNN: Bridging Sparse GNN Computation
+///   and Tensor Cores on GPUs," *USENIX ATC*, 2023.
+/// - S. Markidis, S. W. Der Chien, E. Laure, I. B. Peng, and J. S. Vetter, "NVIDIA Tensor Core
+///   Programmability, Performance & Precision," *IEEE IPDPSW*, 2018.
 #[allow(clippy::too_many_arguments)]
 pub fn csr_spmm_bf16<R: Runtime>(
     client: &ComputeClient<R>,
@@ -4332,12 +4725,46 @@ fn launch_csr_sddmm_wmma<
 }
 
 /// Mixed-precision Tensor Core CSR `SDDMM` on `f32` matrices:
+/// `C_sparse ← α · (op(A) · op(B)) ⊙ spy(C) + β · C_sparse`.
 ///
-/// $$C_{\text{sparse}} \leftarrow \alpha \, (\operatorname{op}(A) \operatorname{op}(B)) \odot \operatorname{spy}(C) + \beta \, C_{\text{sparse}}$$
+/// Casts `f32` tiles of `A` and `B` to `precision` ([`LowPrecision::F16`], [`LowPrecision::Bf16`],
+/// or [`LowPrecision::Tf32`]) on the fly during global-to-shared loads, accumulates in `f32`
+/// inside Tensor Core fragments, and writes back only the sampled nonzero entries of `C`. When
+/// `k ≥ 16`, `c.is_sorted()`, the backend exposes a 32-lane warp plane reduction, and cooperative
+/// matrix MMA is supported for `precision`, dispatches the zero-preprocessing `16×64`
+/// union-compressed WMMA kernel (4 warps = 128 threads, 4× reuse of `A`). Otherwise falls back
+/// cleanly by quantizing `A` and `B` to `precision` and running standard [`csr_sddmm`].
 ///
-/// Uses our `16×64` union-compressed hardware Tensor Core `SDDMM` kernel along `k` when `k >= 16`,
-/// `c` is sorted, and the backend supports 32-lane cooperative matrix MMA for `precision`, falling
-/// back cleanly to quantized `f32` `csr_sddmm` otherwise.
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to launch GPU kernels.
+/// - `precision`: Target low-precision format (`F16`, `Bf16`, or `Tf32`) for Tensor Core
+///   multiplication (or portable quantized fallback).
+/// - `trans_a`: Whether to transpose dense factor `a` (`op(A) = A` or `Aᵀ`).
+/// - `trans_b`: Whether to transpose dense factor `b` (`op(B) = B` or `Bᵀ`).
+/// - `alpha`: Scalar multiplier `α` applied to the sampled product `(op(A) · op(B)) ⊙ spy(C)`.
+/// - `a`: Left dense matrix operand in `f32` with `op(A)` of shape `m × k`.
+/// - `b`: Right dense matrix operand in `f32` with `op(B)` of shape `k × n`.
+/// - `beta`: Scalar multiplier `β` applied to existing nonzero values of `c`.
+/// - `c`: In-place sparse CSR matrix of shape `m × n` in `f32` defining the sampling pattern
+///   `spy(C)` and receiving the updated values.
+///
+/// # Returns
+///
+/// `Ok(())` on success (returns immediately without launching a kernel if `c.nnz() == 0`).
+///
+/// # Errors
+///
+/// Returns [`LibreSparseError::DimensionMismatch`] if the effective dimensions of `op(A)`,
+/// `op(B)`, and `c` are incompatible (`op(A)` must be `m × k`, `op(B)` must be `k × n`, and `c`
+/// must be `m × n`).
+///
+/// # References
+///
+/// - Y. Wang, B. Feng, Z. Wang, G. Huang, and Y. Ding, "TC-GNN: Bridging Sparse GNN Computation
+///   and Tensor Cores on GPUs," *USENIX ATC*, 2023.
+/// - S. Markidis, S. W. Der Chien, E. Laure, I. B. Peng, and J. S. Vetter, "NVIDIA Tensor Core
+///   Programmability, Performance & Precision," *IEEE IPDPSW*, 2018.
 #[allow(clippy::too_many_arguments)]
 pub fn csr_sddmm_mixed<R: Runtime>(
     client: &ComputeClient<R>,
@@ -4389,8 +4816,45 @@ pub fn csr_sddmm_mixed<R: Runtime>(
     csr_sddmm(client, trans_a, trans_b, alpha, &aq, &bq, beta, c)
 }
 
-/// Native `f16` dense inputs / `f32` accumulation & sparse output Tensor Core CSR `SDDMM`:
-/// `C_f32 <- alpha * (op(A_f16) * op(B_f16)) .* spy(C) + beta * C_f32`.
+/// Native `f16` dense inputs / `f32` accumulation and sparse output Tensor Core CSR `SDDMM`:
+/// `C_sparse ← α · (op(A) · op(B)) ⊙ spy(C) + β · C_sparse`.
+///
+/// Reads 2-byte IEEE binary16 (`f16`) dense operands `A` and `B` directly into hardware Tensor
+/// Core fragments (2× global memory bandwidth reduction relative to `f32`), accumulates inner
+/// products in `f32`, and updates only the nonzero entries present in the CSR sparsity pattern
+/// `spy(C)`. When `k ≥ 16`, `c.is_sorted()`, the device exposes a 32-lane warp plane reduction,
+/// and `f16` cooperative matrix MMA is supported, dispatches the zero-preprocessing `16×64`
+/// union-compressed WMMA kernel (4 warps = 128 threads, reusing `A` 4× across warps). Otherwise
+/// falls back to a native low-precision scalar CSR `SDDMM` kernel with `f32` accumulation.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to launch GPU kernels.
+/// - `trans_a`: Whether to transpose dense factor `a` (`op(A) = A` or `Aᵀ`).
+/// - `trans_b`: Whether to transpose dense factor `b` (`op(B) = B` or `Bᵀ`).
+/// - `alpha`: Scalar multiplier `α` applied to the sampled product `(op(A) · op(B)) ⊙ spy(C)`.
+/// - `a`: Left dense matrix operand in `f16` with `op(A)` of shape `m × k`.
+/// - `b`: Right dense matrix operand in `f16` with `op(B)` of shape `k × n`.
+/// - `beta`: Scalar multiplier `β` applied to existing nonzero values of `c`.
+/// - `c`: In-place sparse CSR matrix of shape `m × n` in `f32` defining the sampling pattern
+///   `spy(C)` and receiving the updated values.
+///
+/// # Returns
+///
+/// `Ok(())` on success (returns immediately without launching a kernel if `c.nnz() == 0`).
+///
+/// # Errors
+///
+/// Returns [`LibreSparseError::DimensionMismatch`] if the effective dimensions of `op(A)`,
+/// `op(B)`, and `c` are incompatible (`op(A)` must be `m × k`, `op(B)` must be `k × n`, and `c`
+/// must be `m × n`).
+///
+/// # References
+///
+/// - Y. Wang, B. Feng, Z. Wang, G. Huang, and Y. Ding, "TC-GNN: Bridging Sparse GNN Computation
+///   and Tensor Cores on GPUs," *USENIX ATC*, 2023.
+/// - S. Markidis, S. W. Der Chien, E. Laure, I. B. Peng, and J. S. Vetter, "NVIDIA Tensor Core
+///   Programmability, Performance & Precision," *IEEE IPDPSW*, 2018.
 #[allow(clippy::too_many_arguments)]
 pub fn csr_sddmm_f16<R: Runtime>(
     client: &ComputeClient<R>,
@@ -4453,8 +4917,46 @@ pub fn csr_sddmm_f16<R: Runtime>(
     Ok(())
 }
 
-/// Native `bf16` dense inputs / `f32` accumulation & sparse output Tensor Core CSR `SDDMM`:
-/// `C_f32 <- alpha * (op(A_bf16) * op(B_bf16)) .* spy(C) + beta * C_f32`.
+/// Native `bf16` dense inputs / `f32` accumulation and sparse output Tensor Core CSR `SDDMM`:
+/// `C_sparse ← α · (op(A) · op(B)) ⊙ spy(C) + β · C_sparse`.
+///
+/// Reads 2-byte `bf16` dense operands `A` and `B` directly into hardware Tensor Core fragments
+/// (halving global memory bandwidth relative to `f32` while preserving the full `f32` exponent
+/// range), accumulates inner products in `f32`, and updates only the nonzero entries present in
+/// the CSR sparsity pattern `spy(C)`. When `k ≥ 16`, `c.is_sorted()`, the device exposes a
+/// 32-lane warp plane reduction, and `bf16` cooperative matrix MMA is supported, dispatches the
+/// zero-preprocessing `16×64` union-compressed WMMA kernel (4 warps = 128 threads, reusing `A`
+/// 4× across warps). Otherwise falls back to a native low-precision scalar CSR `SDDMM` kernel
+/// with `f32` accumulation.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to launch GPU kernels.
+/// - `trans_a`: Whether to transpose dense factor `a` (`op(A) = A` or `Aᵀ`).
+/// - `trans_b`: Whether to transpose dense factor `b` (`op(B) = B` or `Bᵀ`).
+/// - `alpha`: Scalar multiplier `α` applied to the sampled product `(op(A) · op(B)) ⊙ spy(C)`.
+/// - `a`: Left dense matrix operand in `bf16` with `op(A)` of shape `m × k`.
+/// - `b`: Right dense matrix operand in `bf16` with `op(B)` of shape `k × n`.
+/// - `beta`: Scalar multiplier `β` applied to existing nonzero values of `c`.
+/// - `c`: In-place sparse CSR matrix of shape `m × n` in `f32` defining the sampling pattern
+///   `spy(C)` and receiving the updated values.
+///
+/// # Returns
+///
+/// `Ok(())` on success (returns immediately without launching a kernel if `c.nnz() == 0`).
+///
+/// # Errors
+///
+/// Returns [`LibreSparseError::DimensionMismatch`] if the effective dimensions of `op(A)`,
+/// `op(B)`, and `c` are incompatible (`op(A)` must be `m × k`, `op(B)` must be `k × n`, and `c`
+/// must be `m × n`).
+///
+/// # References
+///
+/// - Y. Wang, B. Feng, Z. Wang, G. Huang, and Y. Ding, "TC-GNN: Bridging Sparse GNN Computation
+///   and Tensor Cores on GPUs," *USENIX ATC*, 2023.
+/// - S. Markidis, S. W. Der Chien, E. Laure, I. B. Peng, and J. S. Vetter, "NVIDIA Tensor Core
+///   Programmability, Performance & Precision," *IEEE IPDPSW*, 2018.
 #[allow(clippy::too_many_arguments)]
 pub fn csr_sddmm_bf16<R: Runtime>(
     client: &ComputeClient<R>,
@@ -4521,42 +5023,101 @@ pub fn csr_sddmm_bf16<R: Runtime>(
 // Low-Precision Mixed-Precision Iterative Refinement (f16/bf16/tf32 -> f32/f64)
 // ============================================================================
 
-/// Outer refinement strategy for low-precision mixed-precision linear solves.
+/// Outer iterative refinement strategy for low-precision mixed-precision linear solves.
+///
+/// Used inside [`LowPrecisionRefinementConfig`] to control how the low-precision factorization
+/// (`f16`, `bf16`, or `tf32`) is refined back to working `f32` or `f64` accuracy in
+/// [`mixed_precision_dense_cholesky_lowp_solve`], [`mixed_precision_dense_lu_lowp_solve`],
+/// [`mixed_precision_sparse_cholesky_lowp_solve`], and [`mixed_precision_sparse_lu_lowp_solve`].
+///
+/// # References
+///
+/// - E. Carson and N. J. Higham, "Accelerating the Solution of Linear Systems by Iterative
+///   Refinement in Three Precisions," *SIAM Journal on Scientific Computing*, 40(2):A817–A847,
+///   2018.
+/// - A. Haidar, S. Tomov, J. Dongarra, and N. J. Higham, "Harnessing GPU Tensor Cores for Fast
+///   FP16 Arithmetic to Speed up Mixed-Precision Iterative Refinement Solvers," *SC18*, 2018.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RefinementStrategy {
-    /// Classical stationary iterative refinement (`x <- x + M^{-1} r`). Fast for very
-    /// well-conditioned systems (`kappa(A) * u_low < 1`).
+    /// Classical stationary iterative refinement (`x ← x + M⁻¹ r`).
+    ///
+    /// Applies a single low-precision triangular solve per outer step with minimal overhead, but
+    /// requires the system to be well-conditioned (`κ(A) · u_low < 1`, roughly `κ(A) < 10³` for
+    /// `f16`/`tf32` or `κ(A) < 10²` for `bf16`) to converge.
     Classical,
-    /// Carson–Higham **GMRES-IR** (low-precision factor used as right preconditioner inside
-    /// working-precision Flexible GMRES). Converges reliably up to `kappa(A) ~ u_low^{-2}`.
+    /// Carson–Higham **GMRES-IR** (low-precision factor used as a right preconditioner inside
+    /// working-precision Flexible GMRES).
+    ///
+    /// Substantially extends the solvable condition-number regime to `κ(A) ≲ u_low⁻²` (up to
+    /// roughly `10⁶` for `f16`/`tf32` and `10⁴` for `bf16`) while keeping factorization cost in
+    /// low precision. Recommended for general scientific and engineering problems.
     GmresIr,
 }
 
 /// Configuration for low-precision (`f16` / `bf16` / `tf32`) mixed-precision iterative refinement
 /// to full `f32` or `f64` accuracy.
+///
+/// This configuration struct is used by [`mixed_precision_dense_cholesky_lowp_solve`],
+/// [`mixed_precision_dense_lu_lowp_solve`], [`mixed_precision_sparse_cholesky_lowp_solve`], and
+/// [`mixed_precision_sparse_lu_lowp_solve`] to pair Tensor-Core-accelerated low-precision
+/// factorizations with working-precision residual evaluation, two-sided equilibration, and
+/// Carson–Higham GMRES-IR (or classical IR) refinement. Common workloads include finite-element
+/// stiffness solves, interior-point KKT systems, dense normal equations, and large-scale PDE
+/// discretizations where factorization dominates total runtime.
+///
+/// # References
+///
+/// - E. Carson and N. J. Higham, "Accelerating the Solution of Linear Systems by Iterative
+///   Refinement in Three Precisions," *SIAM Journal on Scientific Computing*, 40(2):A817–A847,
+///   2018.
+/// - A. Haidar, S. Tomov, J. Dongarra, and N. J. Higham, "Harnessing GPU Tensor Cores for Fast
+///   FP16 Arithmetic to Speed up Mixed-Precision Iterative Refinement Solvers," *SC18*, 2018.
+/// - N. J. Higham, S. Pranesh, and M. Zounon, "Squeezing a Matrix into Half Precision, with an
+///   Application to Solving Linear Systems," *SIAM Journal on Scientific Computing*,
+///   41(4):A2536–A2551, 2019.
 #[derive(Debug, Clone, Copy)]
 pub struct LowPrecisionRefinementConfig {
-    /// Low-precision format used for the factorization (`F16`, `Bf16`, or `Tf32`).
+    /// Low-precision format used for the trailing-update factorization ([`LowPrecision::F16`],
+    /// [`LowPrecision::Bf16`], or [`LowPrecision::Tf32`]).
     pub precision: LowPrecision,
-    /// Iterative refinement driver (`GmresIr` recommended for `f16`/`bf16`).
+    /// Outer iterative refinement driver ([`RefinementStrategy::GmresIr`] is recommended for
+    /// `f16`/`bf16` and moderately ill-conditioned systems).
     pub strategy: RefinementStrategy,
-    /// Apply two-sided equilibration (symmetric diagonal scaling for SPD Cholesky, row/col
-    /// infinity-norm scaling for general LU) before casting to `precision` to prevent `f16`
-    /// overflow/underflow.
+    /// Whether to apply two-sided equilibration before casting the matrix into `precision`.
+    ///
+    /// Uses symmetric diagonal scaling (`D A D`) for SPD Cholesky solves and row/column
+    /// infinity-norm scaling (`D_r A D_c`) for general LU solves to keep entries inside the
+    /// finite dynamic range of `f16` (`≈ 6.55e4`) and prevent overflow or underflow.
     pub equilibrate: bool,
-    /// Maximum number of refinement / GMRES-IR iterations.
+    /// Maximum number of outer refinement iterations (for [`RefinementStrategy::Classical`]) or
+    /// total Flexible GMRES iterations (for [`RefinementStrategy::GmresIr`]).
     pub max_iters: usize,
-    /// GMRES restart dimension (when `strategy == RefinementStrategy::GmresIr`).
+    /// Krylov subspace restart dimension `m` used when `strategy == RefinementStrategy::GmresIr`.
     pub gmres_restart: usize,
-    /// Target relative residual tolerance `||b - A x||_2 <= max(atol, rtol * ||b||_2)`.
+    /// Target relative residual tolerance `‖b - A x‖₂ ≤ max(atol, rtol · ‖b‖₂)`.
     pub rtol: f64,
-    /// Absolute residual tolerance floor.
+    /// Absolute residual norm tolerance floor `atol` in `‖b - A x‖₂ ≤ max(atol, rtol · ‖b‖₂)`.
     pub atol: f64,
 }
 
 impl LowPrecisionRefinementConfig {
-    /// Recommended configuration for refining a `precision` factorization to full `f64` accuracy
-    /// (`rtol = 1e-12`, Carson–Higham GMRES-IR, equilibration enabled).
+    /// Creates a recommended configuration for refining a `precision` factorization to full `f64`
+    /// working accuracy.
+    ///
+    /// Selects Carson–Higham [`RefinementStrategy::GmresIr`], enables two-sided equilibration,
+    /// sets `rtol = 1e-12`, `atol = 0.0`, `max_iters = 40`, and `gmres_restart = 20`.
+    ///
+    /// # Parameters
+    ///
+    /// - `precision`: Low-precision Tensor Core format used for the underlying factorization.
+    ///
+    /// # Returns
+    ///
+    /// A [`LowPrecisionRefinementConfig`] tuned for double-precision (`f64`) target accuracy.
+    ///
+    /// # References
+    ///
+    /// - E. Carson and N. J. Higham, *SIAM J. Sci. Comput.*, 40(2):A817–A847, 2018.
     pub const fn for_f64(precision: LowPrecision) -> Self {
         Self {
             precision,
@@ -4569,8 +5130,23 @@ impl LowPrecisionRefinementConfig {
         }
     }
 
-    /// Recommended configuration for refining a `precision` factorization to full `f32` accuracy
-    /// (`rtol = 1e-6`, Carson–Higham GMRES-IR, equilibration enabled).
+    /// Creates a recommended configuration for refining a `precision` factorization to full `f32`
+    /// working accuracy.
+    ///
+    /// Selects Carson–Higham [`RefinementStrategy::GmresIr`], enables two-sided equilibration,
+    /// sets `rtol = 1e-6`, `atol = 0.0`, `max_iters = 30`, and `gmres_restart = 20`.
+    ///
+    /// # Parameters
+    ///
+    /// - `precision`: Low-precision Tensor Core format used for the underlying factorization.
+    ///
+    /// # Returns
+    ///
+    /// A [`LowPrecisionRefinementConfig`] tuned for single-precision (`f32`) target accuracy.
+    ///
+    /// # References
+    ///
+    /// - E. Carson and N. J. Higham, *SIAM J. Sci. Comput.*, 40(2):A817–A847, 2018.
     pub const fn for_f32(precision: LowPrecision) -> Self {
         Self {
             precision,
@@ -5130,13 +5706,56 @@ where
     }
 }
 
-/// Solve a dense SPD system `A x = b` in `f32` or `f64` using a low-precision (`f16` / `bf16` /
-/// `tf32`) Tensor Core Cholesky factorization followed by Carson–Higham GMRES-IR (or classical IR)
-/// to full working precision.
+/// Solve a dense symmetric positive definite (SPD) linear system `A x = b` in `f32` or `f64`
+/// using a low-precision (`f16` / `bf16` / `tf32`) hardware Tensor Core Cholesky factorization
+/// followed by Carson–Higham GMRES-IR (or classical iterative refinement) to full working
+/// precision.
 ///
-/// Automatically applies symmetric diagonal equilibration (`D A D` with unit diagonal) when
-/// `config.equilibrate` is `true` and retries with a small diagonal shift `mu * I` if low-precision
-/// rounding perturbs tiny eigenvalues slightly negative.
+/// # Algorithm & Pipeline
+/// 1. **Symmetric diagonal equilibration** (when `config.equilibrate` is `true`): computes
+///    `D = diag(1 / sqrt(A_ii))` on device so `D A D` has unit diagonal and off-diagonal entries
+///    bounded in `[-1, 1]`, preventing `f16` overflow/underflow while preserving symmetry and
+///    positive definiteness.
+/// 2. **Low-precision Tensor Core Cholesky with shift safeguard**: quantizes `D A D` to
+///    `config.precision` and performs `O(n³ / 3)` blocked lower Cholesky factorization using
+///    Tensor Core trailing SYRK/GEMM updates. If low-precision rounding perturbs tiny eigenvalues
+///    non-positive, automatically retries with escalating Higham–Pranesh–Zounon diagonal shifts
+///    `μ ∈ {0, 2 u_low, 16 u_low, 128 u_low}`.
+/// 3. **Working-precision refinement**: uses the low-precision Cholesky factor as a preconditioner
+///    inside [`RefinementStrategy::GmresIr`] (Flexible GMRES in working precision `F`) or
+///    [`RefinementStrategy::Classical`] stationary IR, recovering full `f32` or `f64` accuracy
+///    even for ill-conditioned systems or shifted preconditioners.
+///
+/// # References
+/// - Haidar, A., Tomov, S., Dongarra, J., & Higham, N. J. (2018). *Harnessing GPU Tensor Cores for
+///   Fast FP16 Arithmetic to Speed up Mixed-Precision Iterative Refinement Solvers*. SC18, 603–613.
+/// - Carson, E., & Higham, N. J. (2018). *Accelerating the Solution of Linear Systems by Iterative
+///   Refinement in Three Precisions*. SIAM J. Sci. Comput., 40(2), A817–A847.
+/// - Higham, N. J., Pranesh, S., & Zounon, M. (2019). *Squeezing a Matrix into Half Precision,
+///   with an Application to Solving Linear Systems*. SIAM J. Sci. Comput., 41(4), A2536–A2551.
+/// - Markidis, S., Der Chien, S. W., Laure, E., Peng, I. B., & Vetter, J. S. (2018). *NVIDIA
+///   Tensor Core Programmability, Performance & Precision*. IPDPSW 2018, 522–531.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client executing equilibration, Tensor Core Cholesky, and
+///   refinement.
+/// - `a`: Square `n × n` dense SPD matrix in working precision `F` (`f32` or `f64`, unmodified).
+/// - `b`: Working-precision right-hand-side vector of length `n` (unmodified).
+/// - `x`: Working-precision solution vector of length `n`. **Overwritten in-place** with the
+///   refined solution.
+/// - `config`: [`LowPrecisionRefinementConfig`] specifying low precision (`F16`/`Bf16`/`Tf32`),
+///   refinement strategy, equilibration flag, tolerances, and iteration limits.
+///
+/// # Returns
+/// A [`RefinementReport`] reporting iterations performed, final residual norms, and convergence
+/// status.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`]: if `a` is not square (`a.nrows() != a.ncols()`), or
+///   if `b.len() != n` or `x.len() != n`.
+/// - [`LibreSparseError::EmptyInput`]: if `n == 0`.
+/// - [`LibreSparseError::NotPositiveDefinite`] / [`LibreSparseError::DeviceError`]: if Cholesky
+///   factorization still fails after all diagonal-shift retries or a device operation fails.
 pub fn mixed_precision_dense_cholesky_lowp_solve<R, F>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,
@@ -5263,9 +5882,53 @@ where
     )
 }
 
-/// Solve a general square dense system `A x = b` in `f32` or `f64` using a low-precision (`f16` /
-/// `bf16` / `tf32`) Tensor Core LU factorization (`getrf` with partial pivoting) followed by
-/// Carson–Higham GMRES-IR (or classical IR) to full working precision.
+/// Solve a general square dense linear system `A x = b` in `f32` or `f64` using a low-precision
+/// (`f16` / `bf16` / `tf32`) hardware Tensor Core LU factorization (`getrf` with partial pivoting)
+/// followed by Carson–Higham GMRES-IR (or classical iterative refinement) to full working
+/// precision.
+///
+/// # Algorithm & Pipeline
+/// 1. **Two-sided row/column equilibration** (when `config.equilibrate` is `true`): computes row
+///    infinity-norm scaling `D_r` followed by post-row-scaled column infinity-norm scaling `D_c`
+///    on device so `D_r A D_c` is well-scaled inside the narrow dynamic range of `f16` (avoiding
+///    overflow and underflow during panel elimination and Schur complement updates).
+/// 2. **Low-precision Tensor Core LU factorization**: quantizes `D_r A D_c` to `config.precision`
+///    and executes `O(2/3 n³)` blocked partial-pivoting LU factorization with Tensor Core trailing
+///    GEMM updates (`f16`, `bf16`, or `tf32` inputs with `f32` accumulation).
+/// 3. **Working-precision refinement**: refines `x` to full `f32` or `f64` accuracy using
+///    [`RefinementStrategy::GmresIr`] (right-preconditioned Flexible GMRES, converging up to
+///    `κ(A) ~ u_low⁻²`) or [`RefinementStrategy::Classical`] stationary IR, applying `D_r` and
+///    `D_c` transparently around each low-precision triangular solve.
+///
+/// # References
+/// - Haidar, A., Tomov, S., Dongarra, J., & Higham, N. J. (2018). *Harnessing GPU Tensor Cores for
+///   Fast FP16 Arithmetic to Speed up Mixed-Precision Iterative Refinement Solvers*. SC18, 603–613.
+/// - Carson, E., & Higham, N. J. (2018). *Accelerating the Solution of Linear Systems by Iterative
+///   Refinement in Three Precisions*. SIAM J. Sci. Comput., 40(2), A817–A847.
+/// - Markidis, S., Der Chien, S. W., Laure, E., Peng, I. B., & Vetter, J. S. (2018). *NVIDIA
+///   Tensor Core Programmability, Performance & Precision*. IPDPSW 2018, 522–531.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client executing equilibration, Tensor Core LU, and
+///   refinement.
+/// - `a`: Square `n × n` dense coefficient matrix in working precision `F` (`f32` or `f64`,
+///   unmodified).
+/// - `b`: Working-precision right-hand-side vector of length `n` (unmodified).
+/// - `x`: Working-precision solution vector of length `n`. **Overwritten in-place** with the
+///   refined solution.
+/// - `config`: [`LowPrecisionRefinementConfig`] specifying low precision (`F16`/`Bf16`/`Tf32`),
+///   refinement strategy, equilibration flag, tolerances, and iteration limits.
+///
+/// # Returns
+/// A [`RefinementReport`] summarizing iteration count, final residual norms, and convergence
+/// status.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`]: if `a` is not square (`a.nrows() != a.ncols()`), or
+///   if `b.len() != n` or `x.len() != n`.
+/// - [`LibreSparseError::EmptyInput`]: if `n == 0`.
+/// - [`LibreSparseError::SingularMatrix`] / [`LibreSparseError::DeviceError`]: if the
+///   low-precision LU factorization encounters a zero pivot or a device operation fails.
 pub fn mixed_precision_dense_lu_lowp_solve<R, F>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,
@@ -5370,10 +6033,59 @@ where
     )
 }
 
-/// Factor a sparse SPD matrix `A` (`f32` or `f64`) using a pre-analyzed [`SparseCholesky<R, f32>`]
-/// with low-precision (`f16` / `bf16` / `tf32`) quantized values and hardware Tensor Core frontal
-/// supernode updates, then refine `A x = b` to full `f32` or `f64` accuracy via GMRES-IR or
-/// classical IR.
+/// Solve a sparse symmetric positive definite (SPD) linear system `A x = b` in `f32` or `f64`
+/// by factoring `A` with a pre-analyzed [`SparseCholesky`] (`f32` factor storage) accelerated by
+/// low-precision (`f16` / `bf16` / `tf32`) hardware Tensor Core supernode updates, then refining
+/// `x` to full working precision via Carson–Higham GMRES-IR or classical iterative refinement.
+///
+/// # Algorithm & Pipeline
+/// 1. **Symmetric diagonal equilibration** (when `config.equilibrate` is `true`): computes
+///    `D = diag(1 / sqrt(A_ii))` on device so `D A D` has unit diagonal and entries bounded in
+///    `[-1, 1]`, eliminating `f16` overflow/underflow while preserving symmetry and positive
+///    definiteness.
+/// 2. **Low-precision quantization & diagonal-shift safeguard**: quantizes `D A D` to
+///    `config.precision` (reusing `a`'s CSR index buffers with zero copy), temporarily enables
+///    Tensor Core low-precision frontal updates on `solver_f32`, and factors via
+///    `solver_f32.factorize`. If low-precision rounding perturbs tiny eigenvalues non-positive,
+///    automatically retries with escalating Higham–Pranesh–Zounon diagonal shifts
+///    `μ ∈ {0, 2 u_low, 16 u_low, 128 u_low}` before restoring `solver_f32`'s previous
+///    `low_precision` mode.
+/// 3. **Working-precision refinement**: refines the solution in working precision `F` (`f32` or
+///    `f64`) via [`RefinementStrategy::GmresIr`] or [`RefinementStrategy::Classical`], recovering
+///    full working-precision residual accuracy even when a diagonal shift was applied to the
+///    preconditioner factor.
+///
+/// # References
+/// - Haidar, A., Tomov, S., Dongarra, J., & Higham, N. J. (2018). *Harnessing GPU Tensor Cores for
+///   Fast FP16 Arithmetic to Speed up Mixed-Precision Iterative Refinement Solvers*. SC18, 603–613.
+/// - Carson, E., & Higham, N. J. (2018). *Accelerating the Solution of Linear Systems by Iterative
+///   Refinement in Three Precisions*. SIAM J. Sci. Comput., 40(2), A817–A847.
+/// - Higham, N. J., Pranesh, S., & Zounon, M. (2019). *Squeezing a Matrix into Half Precision,
+///   with an Application to Solving Linear Systems*. SIAM J. Sci. Comput., 41(4), A2536–A2551.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client executing equilibration, factorization, and refinement.
+/// - `a`: Square `n × n` sparse SPD matrix in working precision `F` (`f32` or `f64`).
+/// - `solver_f32`: Pre-analyzed [`SparseCholesky`] solver (`SparseCholesky<R, f32>`) matching `a`'s
+///   sparsity pattern and dimension `n`. Its numeric factors are updated in-place; its previous
+///   `low_precision` mode is restored before returning.
+/// - `b`: Working-precision right-hand-side vector of length `n` (unmodified).
+/// - `x`: Working-precision solution vector of length `n`. **Overwritten in-place** with the
+///   refined solution.
+/// - `config`: [`LowPrecisionRefinementConfig`] specifying the low-precision format, refinement
+///   strategy, equilibration flag, tolerances, and iteration limits.
+///
+/// # Returns
+/// A [`RefinementReport`] reporting iterations performed, final residual norms, and convergence
+/// status.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`]: if `a` is not square, `solver_f32.dim() != n`, or
+///   `b.len() != n` / `x.len() != n`.
+/// - [`LibreSparseError::EmptyInput`]: if `n == 0`.
+/// - [`LibreSparseError::NotPositiveDefinite`] / [`LibreSparseError::DeviceError`]: propagated if
+///   Cholesky factorization still fails after all diagonal-shift retries or if a device operation
+///   fails.
 pub fn mixed_precision_sparse_cholesky_lowp_solve<R, F>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, F>,
@@ -5522,10 +6234,55 @@ where
     )
 }
 
-/// Factor a general unsymmetric sparse matrix `A` (`f32` or `f64`) using a pre-analyzed
-/// [`SparseLu<R, f32>`] with low-precision (`f16` / `bf16` / `tf32`) quantized values and hardware
-/// Tensor Core frontal supernode updates, then refine `A x = b` to full `f32` or `f64` accuracy
-/// via GMRES-IR or classical IR.
+/// Solve a general unsymmetric sparse linear system `A x = b` in `f32` or `f64` by factoring `A`
+/// with a pre-analyzed [`SparseLu`] (`f32` factor storage) accelerated by low-precision
+/// (`f16` / `bf16` / `tf32`) hardware Tensor Core supernode updates, then refining `x` to full
+/// working precision via Carson–Higham GMRES-IR or classical iterative refinement.
+///
+/// # Algorithm & Pipeline
+/// 1. **Row equilibration** (when `config.equilibrate` is `true`): computes row infinity-norm
+///    scaling factors `D_r` (`D_r[i] = 1 / max_j |A[i, j]|`) on device so every row of `D_r A` has
+///    unit infinity norm—preventing `f16` overflow and underflow during factorization.
+/// 2. **Low-precision quantization & Tensor Core sparse LU**: casts the scaled values to exact
+///    `config.precision` bits (reusing `a`'s CSR sparsity pattern with zero index copy), enables
+///    Tensor Core low-precision frontal GEMM updates on `solver_f32` temporarily, runs
+///    `solver_f32.factorize`, and restores `solver_f32`'s previous low-precision setting.
+/// 3. **Working-precision refinement**: runs [`RefinementStrategy::GmresIr`] (right-preconditioned
+///    Flexible GMRES in working precision `F`) or [`RefinementStrategy::Classical`] stationary IR
+///    using the low-precision sparse LU factors as the inner solve, recovering full `f32` or `f64`
+///    residual accuracy (`‖b - A x‖_2 <= max(atol, rtol * ‖b‖_2)`).
+///
+/// # References
+/// - Haidar, A., Tomov, S., Dongarra, J., & Higham, N. J. (2018). *Harnessing GPU Tensor Cores for
+///   Fast FP16 Arithmetic to Speed up Mixed-Precision Iterative Refinement Solvers*. SC18, 603–613.
+/// - Carson, E., & Higham, N. J. (2018). *Accelerating the Solution of Linear Systems by Iterative
+///   Refinement in Three Precisions*. SIAM J. Sci. Comput., 40(2), A817–A847.
+/// - Markidis, S., Der Chien, S. W., Laure, E., Peng, I. B., & Vetter, J. S. (2018). *NVIDIA
+///   Tensor Core Programmability, Performance & Precision*. IPDPSW 2018, 522–531.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client executing equilibration, factorization, and refinement.
+/// - `a`: Square `n × n` unsymmetric sparse coefficient matrix in working precision `F` (`f32` or
+///   `f64`).
+/// - `solver_f32`: Pre-analyzed [`SparseLu`] solver (`SparseLu<R, f32>`) matching `a`'s sparsity
+///   pattern and dimension `n`. Its numeric factors are updated in-place; its previous
+///   `low_precision` mode is restored before returning.
+/// - `b`: Working-precision right-hand-side vector of length `n` (unmodified).
+/// - `x`: Working-precision solution vector of length `n`. **Overwritten in-place** with the
+///   refined solution.
+/// - `config`: [`LowPrecisionRefinementConfig`] specifying the low-precision format, refinement
+///   strategy, equilibration flag, tolerances, and iteration limits.
+///
+/// # Returns
+/// A [`RefinementReport`] summarizing iteration count, final residual norms, and convergence
+/// status.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`]: if `a` is not square, `solver_f32.dim() != n`, or
+///   `b.len() != n` / `x.len() != n`.
+/// - [`LibreSparseError::EmptyInput`]: if `n == 0`.
+/// - [`LibreSparseError::SingularMatrix`] / [`LibreSparseError::DeviceError`]: propagated if the
+///   low-precision sparse LU factorization encounters a singular pivot or a device operation fails.
 pub fn mixed_precision_sparse_lu_lowp_solve<R, F>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, F>,

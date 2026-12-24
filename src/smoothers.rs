@@ -1,15 +1,31 @@
-//! GPU-native smoothers, parallel graph multi-coloring, and spectral radius estimation.
+//! GPU-native iterative smoothers, parallel graph multi-coloring, and spectral radius estimation.
 //!
-//! Designed for both standalone preconditioning (implementing [`Preconditioner`]) and
-//! multi-level Algebraic Multigrid ([`AmgPreconditioner`](crate::AmgPreconditioner)) smoothing
-//! with zero float atomics and full portability across CUDA, Vulkan SPIR-V, and WebGPU/WGSL:
+//! Designed for both standalone lightweight Krylov preconditioning (implementing [`Preconditioner`])
+//! and multi-level Algebraic Multigrid ([`AmgPreconditioner`](crate::AmgPreconditioner)) smoothing
+//! with zero floating-point atomics and full portability across CUDA, Vulkan SPIR-V, and
+//! WebGPU/WGSL:
 //!
-//! - [`L1JacobiSmoother`]: Unconditionally convergent $\ell_1$-Jacobi smoother / preconditioner
-//!   ($D_{\ell_1, i} = \sum_j |A_{ij}|$, SpMV-only, zero triangular solve bottlenecks).
+//! - [`L1JacobiSmoother`]: Unconditionally convergent ℓ₁-Jacobi smoother / preconditioner
+//!   (`D_{ℓ₁, i} = ∑_j |A[i, j]|`, Baker et al. 2011; pure SpMV-only, zero spectral estimation
+//!   or triangular solve bottlenecks).
 //! - [`ChebyshevSmoother`]: Symmetric 1st-kind polynomial Chebyshev smoother / preconditioner
-//!   (pure SpMV + fused 3-term recurrence, SPD on SPD matrices, ideal for CUDA and WebGPU).
-//! - [`MulticolorGsSmoother`]: Parallel multicolored Gauss-Seidel / SOR / symmetric SSOR smoother
-//!   built on deterministic GPU Jones–Plassmann + First-Fit graph coloring ([`gpu_graph_coloring`]).
+//!   (Adams et al. 2003; Saad 2003; pure SpMV + fused 3-term recurrence, strictly SPD on SPD
+//!   matrices when `upper_safety * λ̂_max ≥ λ_max(D⁻¹ A)`).
+//! - [`MulticolorGsSmoother`]: Parallel multicolored Gauss–Seidel / SOR / symmetric SSOR smoother
+//!   built on deterministic GPU Jones–Plassmann + First-Fit graph coloring ([`gpu_graph_coloring`],
+//!   Jones & Plassmann 1993).
+//! - [`estimate_spectral_radius`]: Deterministic GPU symmetric Lanczos + Gershgorin-bracketed
+//!   Sturm-sequence bisection estimating `λ_max(D⁻¹ A)` for Chebyshev polynomial bounds and SA-AMG
+//!   prolongator damping.
+//!
+//! # References
+//! - M. Adams, M. Brezina, J. Hu, and R. Tuminaro, *Parallel Multigrid Smoothing: Polynomial
+//!   versus Gauss–Seidel*, J. Comput. Phys., 188(2):593–610, 2003.
+//! - A. H. Baker, R. D. Falgout, T. V. Kolev, and U. M. Yang, *Multigrid Smoothers for Ultrascale
+//!   Computing*, SIAM J. Sci. Comput., 33(5):2864–2887, 2011.
+//! - M. T. Jones and P. E. Plassmann, *A Parallel Graph Coloring Heuristic*, SIAM J. Sci. Comput.,
+//!   14(3):654–669, 1993.
+//! - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003.
 
 use core::marker::PhantomData;
 use core::mem::size_of;
@@ -29,25 +45,54 @@ use crate::types::{CsrMatrix, DeviceVec, launch_config_1d};
 // Smoother Trait
 // ============================================================================
 
-/// Direction of a smoother sweep (relevant for non-symmetric smoothers such as Gauss-Seidel / SOR
-/// so that forward pre-smoothing paired with backward post-smoothing yields a symmetric AMG cycle).
+/// Sweep ordering direction for iterative smoothers implementing [`Smoother`].
+///
+/// Essential for non-symmetric smoothers such as [`MulticolorGsSmoother`] (Gauss–Seidel / SOR):
+/// pairing [`SweepDirection::Forward`] pre-smoothing with [`SweepDirection::Backward`]
+/// post-smoothing inside [`AmgPreconditioner`](crate::AmgPreconditioner) yields a symmetric
+/// V/W-cycle preconditioner suitable for [`pcg_solve`](crate::pcg_solve), while
+/// [`SweepDirection::Symmetric`] applies a full SSOR sweep. Symmetric polynomial/diagonal
+/// smoothers ([`ChebyshevSmoother`], [`L1JacobiSmoother`]) ignore the direction argument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SweepDirection {
-    /// Forward sweep (e.g., color classes `0..K`).
+    /// Forward sweep traversing independent color classes `0..K` in ascending order.
     Forward,
-    /// Backward sweep (e.g., color classes `K-1..=0`).
+    /// Backward sweep traversing independent color classes `(0..K).rev()` in descending order.
     Backward,
-    /// Symmetric sweep (forward followed by backward).
+    /// Symmetric sweep applying a forward sweep immediately followed by a backward sweep (SSOR).
     Symmetric,
 }
 
 /// Trait for GPU-native iterative smoothers usable standalone or inside
 /// [`AmgPreconditioner`](crate::AmgPreconditioner).
+///
+/// Unlike [`Preconditioner::apply`] (which always maps residual `r ↦ z ≈ A⁻¹ r` from a zero
+/// initial guess), [`Smoother::smooth`] updates an existing iterate `x` in place toward solving
+/// `A x = b`, supporting both zero-initial pre-smoothing and non-zero-initial post-smoothing.
 pub trait Smoother<R: Runtime, F: Float> {
-    /// Perform `sweeps` smoothing iterations on $A x = b$.
+    /// Perform `sweeps` smoothing iterations on the linear system `A x = b`, updating `x` in place.
     ///
-    /// When `zero_initial` is `true`, `x` is treated as identically zero on entry (allowing
-    /// smoothers to skip the initial SpMV and overwrite `x` directly without reading it).
+    /// When `zero_initial` is `true`, `x` is treated as identically zero on entry so smoothers can
+    /// skip the initial `A x` SpMV (or zero-initialize `x` directly) without reading prior values.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client used to launch GPU smoothing kernels.
+    /// - `a`: Square system matrix `A` in CSR format (matching the smoother's analyzed dimension).
+    /// - `b`: Right-hand-side vector of length `n`.
+    /// - `x`: Initial guess on entry (ignored when `zero_initial == true`), updated in place with
+    ///   the smoothed iterate on return.
+    /// - `sweeps`: Number of smoothing sweeps to execute (`0` is a no-op).
+    /// - `zero_initial`: If `true`, treat `x` as zero on entry to avoid an unnecessary initial SpMV.
+    /// - `direction`: Sweep direction ([`SweepDirection::Forward`], [`SweepDirection::Backward`],
+    ///   or [`SweepDirection::Symmetric`]); used by directional smoothers such as
+    ///   [`MulticolorGsSmoother`].
+    ///
+    /// # Returns
+    /// `Ok(())` once `sweeps` iterations have been applied to `x`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a`, `b`, or `x` dimensions do not match the
+    ///   smoother's dimension `n`.
     #[allow(clippy::too_many_arguments)]
     fn smooth(
         &self,
@@ -551,9 +596,41 @@ fn tridiag_max_eigenvalue(alpha: &[f64], beta: &[f64]) -> f64 {
     0.5 * (lo + hi)
 }
 
-/// Estimate the largest eigenvalue $\hat{\lambda}_{\max}(D^{-1} A)$ on GPU via `num_steps`
-/// iterations of deterministic symmetric Lanczos on the similar operator
-/// $M = D^{-1/2} A D^{-1/2}$ (where `inv_diag` holds $D^{-1}$).
+/// Estimate the largest eigenvalue `λ̂_max(D⁻¹ A)` on GPU via deterministic symmetric Lanczos
+/// and Gershgorin-bracketed Sturm-sequence bisection.
+///
+/// Forms the symmetric operator `M = D⁻¹/² A D⁻¹/²` (using `s_i = sqrt(|inv_diag[i]|)`), which
+/// shares the same eigenvalues as `D⁻¹ A`, and runs `steps = num_steps.clamp(1, min(n, 32))`
+/// iterations of the symmetric Lanczos process starting from a deterministic Murmur3-hashed
+/// unit vector. The largest Ritz value of the resulting small tridiagonal matrix `T_k` is
+/// computed deterministically via Gershgorin bounds + 64 steps of Sturm-sequence bisection.
+///
+/// Used internally by [`ChebyshevSmoother`] to determine polynomial spectral bounds and by
+/// [`AmgPreconditioner`](crate::AmgPreconditioner) to compute the optimal Jacobi prolongator
+/// damping weight `ω = 4 / (3 λ̂_max)`.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client used to run GPU SpMV and BLAS-1 kernels.
+/// - `a`: Square sparse matrix `A` in CSR format (expected symmetric positive definite for exact
+///   Lanczos spectral bounds).
+/// - `inv_diag`: Device vector of length `n` holding the inverse diagonal scaling `D⁻¹` (e.g.,
+///   `1 / diag(A)` or `1 / D_{ℓ₁}`).
+/// - `num_steps`: Number of Lanczos iterations to execute (clamped to `1..=min(n, 32)`; typically
+///   `10`–`15` suffices to approximate `λ_max` within a few percent).
+///
+/// # Returns
+/// Positive estimate `λ̂_max(D⁻¹ A)` (returns `0.0` if `n == 0`, or `1.0` as a safe fallback if
+/// the estimate is non-positive or non-finite).
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.ncols() != a.nrows()`) or
+///   if `inv_diag.len() != a.nrows()`.
+/// - [`LibreSparseError::DeviceError`] if GPU dot-product or norm reduction readout fails.
+///
+/// # References
+/// - M. Adams, M. Brezina, J. Hu, and R. Tuminaro, *Parallel Multigrid Smoothing: Polynomial
+///   versus Gauss–Seidel*, J. Comput. Phys., 188(2):593–610, 2003.
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003.
 pub fn estimate_spectral_radius<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, F>,
@@ -680,7 +757,13 @@ pub fn estimate_spectral_radius<R: Runtime, F: Float + CubeElement + num_traits:
 // GPU Parallel Graph Multi-Coloring
 // ============================================================================
 
-/// Result of deterministic GPU parallel graph multi-coloring ([`gpu_graph_coloring`]).
+/// Result of deterministic GPU parallel graph multi-coloring produced by [`gpu_graph_coloring`].
+///
+/// Partitions the vertices (rows) `0..n` of a sparse matrix adjacency graph into `num_colors`
+/// independent sets such that no two vertices sharing an edge (`A[i, j] != 0` or `A[j, i] != 0`)
+/// receive the same color. All rows belonging to a given color class can therefore be updated
+/// simultaneously on the GPU without write conflicts or atomic operations, as used by
+/// [`MulticolorGsSmoother`].
 pub struct GraphColoring<R: Runtime> {
     n: usize,
     num_colors: usize,
@@ -694,32 +777,55 @@ pub struct GraphColoring<R: Runtime> {
 }
 
 impl<R: Runtime> GraphColoring<R> {
-    /// Number of vertices colored.
+    /// Returns the number of vertices (rows) in the colored graph.
+    ///
+    /// # Returns
+    ///
+    /// Matrix dimension `n`.
     #[inline]
     pub fn len(&self) -> usize {
         self.n
     }
 
-    /// Returns `true` if the colored graph has zero vertices.
+    /// Returns `true` if the colored graph contains zero vertices (`self.len() == 0`).
+    ///
+    /// # Returns
+    ///
+    /// `true` when `n == 0`, otherwise `false`.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.n == 0
     }
 
-    /// Number of distinct independent color classes produced.
+    /// Returns the number of distinct independent color classes produced.
+    ///
+    /// # Returns
+    ///
+    /// Total color count `C` (`0` for an empty graph).
     #[inline]
     pub fn num_colors(&self) -> usize {
         self.num_colors
     }
 
-    /// Per-vertex 0-based color assignments (`0..num_colors`).
+    /// Returns the per-vertex 0-based color assignments in `0..self.num_colors()`.
+    ///
+    /// # Returns
+    ///
+    /// Slice of length `n` where `colors[i]` is the color class of row `i`.
     #[inline]
     pub fn colors(&self) -> &[u32] {
         &self.colors
     }
 
-    /// Return a permutation `perm` (`perm[new_idx] = orig_idx`) grouping vertices by independent
-    /// color class `0..num_colors` (ascending vertex index within each color).
+    /// Builds a color-grouped vertex permutation `perm` where `perm[new_idx] = orig_idx`.
+    ///
+    /// Vertices are ordered by ascending color class `0..self.num_colors()`, and by ascending
+    /// original vertex index within each color class. The slice of vertices belonging to color `c`
+    /// occupies `perm[color_offsets[c]..color_offsets[c + 1]]`.
+    ///
+    /// # Returns
+    ///
+    /// Permutation vector of length `n`.
     pub fn ordering(&self) -> Vec<usize> {
         let mut perm = vec![0usize; self.n];
         let mut cursor = self.color_offsets[..self.num_colors].to_vec();
@@ -732,7 +838,12 @@ impl<R: Runtime> GraphColoring<R> {
         perm
     }
 
-    /// Prefix offsets into the packed color row array (`len == num_colors + 1`).
+    /// Returns prefix offsets into the packed color-grouped vertex array.
+    ///
+    /// # Returns
+    ///
+    /// Slice of length `self.num_colors() + 1` where `offsets[c]..offsets[c + 1]` gives the
+    /// contiguous range of vertices assigned to color `c` in [`GraphColoring::ordering`].
     #[inline]
     pub fn color_offsets(&self) -> &[usize] {
         &self.color_offsets
@@ -744,12 +855,39 @@ impl<R: Runtime> GraphColoring<R> {
     }
 }
 
-/// Deterministic GPU parallel graph multi-coloring (Jones–Plassmann independent sets with
-/// greedy First-Fit color assignment).
+/// Computes a deterministic GPU parallel graph multi-coloring of a sparse matrix adjacency graph.
 ///
-/// Guarantees that no two rows `i != j` connected by an edge (`A[i,j] != 0` or `A[j,i] != 0`)
-/// share the same color. If `a` has a non-symmetric sparsity pattern, the adjacency graph
-/// $A + A^T$ is formed automatically on GPU before coloring.
+/// Uses a GPU Jones–Plassmann independent-set algorithm with deterministic vertex priority hashes
+/// and greedy First-Fit color assignment (tracking the lowest 64 colors in a bitmask and falling
+/// back to a per-pass color for vertices with more than 64 distinct neighbor colors). Because
+/// adjacent vertices are never assigned the same color (`A[i, j] != 0` or `A[j, i] != 0` implies
+/// `color[i] != color[j]`), each color class forms a conflict-free independent set for parallel
+/// sweeps such as [`MulticolorGsSmoother`].
+///
+/// If the sparsity pattern of `a` is nonsymmetric, the symmetric adjacency graph `A + Aᵀ` is
+/// constructed automatically on the GPU before coloring.
+///
+/// # Parameters
+///
+/// - `client`: CubeCL compute client used to launch GPU kernels and manage device buffers.
+/// - `a`: Square `n × n` sparse matrix in CSR format whose adjacency graph is to be colored.
+///
+/// # Returns
+///
+/// A [`GraphColoring`] containing the compact 0-based color assignments, color offsets, and a
+/// GPU-resident color-grouped row index array.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+/// - [`LibreSparseError::DeviceError`] if reading synchronization flags or color buffers back
+///   from the GPU fails.
+///
+/// # References
+///
+/// - M. T. Jones and P. E. Plassmann, "A Parallel Graph Coloring Heuristic," *SIAM Journal on
+///   Scientific Computing*, 14(3):654–669, 1993.
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003, §12.4.
 pub fn gpu_graph_coloring<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, F>,
@@ -896,14 +1034,22 @@ pub fn gpu_graph_coloring<R: Runtime, F: Float + CubeElement>(
 // L1-Jacobi Smoother & Preconditioner
 // ============================================================================
 
-/// GPU $\ell_1$-Jacobi smoother and preconditioner.
+/// GPU ℓ₁-Jacobi smoother and diagonal preconditioner.
 ///
-/// Uses row-wise $\ell_1$ diagonal $D_{\ell_1, i} = \sum_j |A_{ij}|$. For any SPD matrix $A$,
-/// $D_{\ell_1} \succeq A$, guaranteeing unconditional convergence $\rho(I - D_{\ell_1}^{-1} A) < 1$
-/// without spectral-radius estimation or tuning parameters.
+/// Uses the row-wise ℓ₁ diagonal `D_{ℓ₁, i} = ∑_j |A[i, j]|` to form the damped Jacobi iteration
+/// `x_{k+1} = x_k + ω D_{ℓ₁}⁻¹ (b - A x_k)`. By Gershgorin's circle theorem, `D_{ℓ₁} ⪰ A` for
+/// every symmetric positive-definite matrix `A`, guaranteeing unconditional convergence
+/// `ρ(I - D_{ℓ₁}⁻¹ A) < 1` at `ω = 1.0` without spectral-radius estimation or tuning parameters.
 ///
-/// Implements both [`Smoother`] (for multi-sweep AMG smoothing) and [`Preconditioner`] (for
-/// standalone use in Krylov solvers such as [`pcg_solve`](crate::pcg_solve)).
+/// Implements both [`Smoother`] (for multi-sweep smoothing inside
+/// [`AmgPreconditioner`](crate::AmgPreconditioner)) and [`Preconditioner`] (as a lightweight SPD
+/// diagonal preconditioner `z = ω D_{ℓ₁}⁻¹ r` compatible with [`pcg_solve`](crate::pcg_solve),
+/// [`gmres_solve`](crate::gmres_solve), and [`bicgstab_solve`](crate::bicgstab_solve)).
+///
+/// # References
+///
+/// - A. H. Baker, R. D. Falgout, T. V. Kolev, and U. M. Yang, "Multigrid Smoothers for
+///   Ultrascale Computing," *SIAM Journal on Scientific Computing*, 33(5):2864–2887, 2011.
 pub struct L1JacobiSmoother<R: Runtime, F: Float> {
     n: usize,
     damping: f64,
@@ -912,13 +1058,45 @@ pub struct L1JacobiSmoother<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> L1JacobiSmoother<R, F> {
-    /// Construct an $\ell_1$-Jacobi smoother/preconditioner from a square [`CsrMatrix`] with
-    /// default damping `1.0`.
+    /// Constructs an ℓ₁-Jacobi smoother and preconditioner from a square [`CsrMatrix`] with
+    /// default damping `ω = 1.0`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to allocate buffers and extract `D_{ℓ₁}⁻¹` on GPU.
+    /// - `a`: Square `n × n` sparse matrix in CSR format.
+    ///
+    /// # Returns
+    ///
+    /// An initialized [`L1JacobiSmoother`] with `damping == 1.0`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
     pub fn from_csr(client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Self> {
         Self::from_csr_with_damping(client, a, 1.0)
     }
 
-    /// Construct an $\ell_1$-Jacobi smoother/preconditioner with custom damping factor `damping > 0`.
+    /// Constructs an ℓ₁-Jacobi smoother and preconditioner with a custom positive damping factor.
+    ///
+    /// Extracts the reciprocal ℓ₁ row norms `D_{ℓ₁, i}⁻¹ = 1 / ∑_j |A[i, j]|` (using `1.0` for
+    /// empty/zero rows) and pre-allocates internal SpMV scratch storage so subsequent calls to
+    /// [`Smoother::smooth`] and [`Preconditioner::apply`] perform zero allocations.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to launch GPU kernels and manage device buffers.
+    /// - `a`: Square `n × n` sparse matrix in CSR format.
+    /// - `damping`: Relaxation / damping factor `ω > 0` (typically `1.0` for SPD matrices).
+    ///
+    /// # Returns
+    ///
+    /// An initialized [`L1JacobiSmoother`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+    /// - [`LibreSparseError::InvalidConfig`] if `damping` is not finite or `damping <= 0.0`.
     pub fn from_csr_with_damping(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
@@ -949,7 +1127,21 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> L1JacobiSmoother<R,
         Ok(s)
     }
 
-    /// Recompute $D_{\ell_1}^{-1}$ on GPU with zero allocations after `a`'s values change.
+    /// Recomputes `D_{ℓ₁}⁻¹` in place on the GPU with zero allocations after the numerical values
+    /// of `a` change.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to launch the extraction kernel.
+    /// - `a`: Updated `n × n` sparse matrix in CSR format matching the smoother's dimension.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a.nrows() != n` or `a.ncols() != n`.
     pub fn update_values(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
         if a.nrows() != self.n || a.ncols() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
@@ -976,13 +1168,21 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> L1JacobiSmoother<R,
         Ok(())
     }
 
-    /// Borrow the underlying device vector $D_{\ell_1}^{-1}$.
+    /// Borrows the GPU-resident inverse ℓ₁ diagonal vector `D_{ℓ₁}⁻¹`.
+    ///
+    /// # Returns
+    ///
+    /// Reference to the [`DeviceVec`] of length `n` storing `1 / ∑_j |A[i, j]|`.
     #[inline]
     pub fn inv_l1_diagonal(&self) -> &DeviceVec<R, F> {
         &self.inv_l1_diag
     }
 
-    /// Damping factor $\omega$.
+    /// Returns the configured damping factor `ω`.
+    ///
+    /// # Returns
+    ///
+    /// Positive scalar damping factor `ω`.
     #[inline]
     pub fn damping(&self) -> f64 {
         self.damping
@@ -992,6 +1192,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> L1JacobiSmoother<R,
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Smoother<R, F>
     for L1JacobiSmoother<R, F>
 {
+    /// Applies `sweeps` damped ℓ₁-Jacobi smoothing iterations `x <- x + ω D_{ℓ₁}⁻¹ (b - A x)`.
+    ///
+    /// When `zero_initial` is `true`, the first sweep skips the SpMV and sets `x = ω D_{ℓ₁}⁻¹ b`
+    /// directly. Because Jacobi updates are symmetric, `_direction` is ignored.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a`, `b`, or `x` do not match the smoother
+    ///   dimension `n`.
     fn smooth(
         &self,
         client: &ComputeClient<R>,
@@ -1054,6 +1263,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Smoother<R, F>
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F>
     for L1JacobiSmoother<R, F>
 {
+    /// Applies one zero-initial ℓ₁-Jacobi step `z = ω D_{ℓ₁}⁻¹ r` as a diagonal SPD preconditioner.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `r.len() != n` or `z.len() != n`.
     fn apply(
         &self,
         client: &ComputeClient<R>,
@@ -1091,18 +1305,28 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
 // Polynomial Chebyshev Smoother & Preconditioner
 // ============================================================================
 
-/// Configuration for [`ChebyshevSmoother`].
+/// Configuration parameters for [`ChebyshevSmoother`].
+///
+/// Controls the degree of the 1st-kind Chebyshev polynomial, the spectral interval
+/// `[lower_ratio × λ̂_max, upper_safety × λ̂_max]` on which high-frequency error is damped, the
+/// Lanczos iteration budget for estimating `λ_max(D⁻¹ A)`, and whether to use the point diagonal
+/// or row-wise ℓ₁ diagonal scaling `D`.
 #[derive(Debug, Clone, Copy)]
 pub struct ChebyshevConfig {
     /// Polynomial degree `m >= 1` (number of Chebyshev steps per sweep; typical: `2`–`4`).
     pub degree: usize,
-    /// Lower spectral interval ratio `lower_ratio * lambda_max` (typical: `0.06`–`0.30`).
+    /// Lower spectral interval ratio in `(0, 1)`, defining `λ_lo = lower_ratio × λ̂_max`
+    /// (typical: `0.06`–`0.30`; default `0.08`).
     pub lower_ratio: f64,
-    /// Upper spectral safety factor `upper_safety * lambda_max` (typical: `1.1`).
+    /// Upper spectral safety factor (`> lower_ratio`), defining `λ_hi = upper_safety × λ̂_max`
+    /// (typical: `1.1`). Keeping `λ_hi > λ_max(D⁻¹ A)` guarantees stability and SPD preservation.
     pub upper_safety: f64,
-    /// Number of GPU Lanczos iterations used to estimate $\lambda_{\max}(D^{-1} A)$.
+    /// Number of GPU Lanczos iterations (`>= 1`, default `12`) used by
+    /// [`estimate_spectral_radius`] to estimate `λ_max(D⁻¹ A)`.
     pub lanczos_steps: usize,
-    /// If `true`, use $\ell_1$-diagonal scaling instead of point diagonal $\operatorname{diag}(A)$.
+    /// If `true`, uses the row-wise ℓ₁ diagonal `D_{ℓ₁, i} = ∑_j |A[i, j]|` instead of the point
+    /// diagonal `diag(A)`. Even when `false`, [`ChebyshevSmoother`] automatically falls back to
+    /// the ℓ₁ diagonal if any zero diagonal entry is encountered.
     pub use_l1_diag: bool,
 }
 
@@ -1148,10 +1372,25 @@ impl ChebyshevConfig {
 
 /// GPU-native 1st-kind polynomial Chebyshev smoother and preconditioner.
 ///
-/// Executes purely via `csr_spmv` and fused 1D vector updates with **zero triangular solves**,
-/// **zero host synchronization**, and **zero allocations** during smoothing or preconditioning.
-/// When $A$ is SPD and the upper bound exceeds $\lambda_{\max}(D^{-1} A)$, the resulting
-/// operator is **strictly SPD** and safe to use inside [`pcg_solve`](crate::pcg_solve).
+/// Applies a degree-`m` 1st-kind Chebyshev polynomial recurrence over the high-frequency spectral
+/// interval `[λ_lo, λ_hi] = [lower_ratio × λ̂_max, upper_safety × λ̂_max]` of `D⁻¹ A`, executing
+/// purely via `csr_spmv` and fused 1D vector updates with **zero triangular solves**, **zero host
+/// synchronization**, and **zero GPU allocations** during smoothing or preconditioning.
+///
+/// # Solver Pairing
+///
+/// When `A` is SPD and `upper_safety × λ̂_max >= λ_max(D⁻¹ A)`, the resulting polynomial operator
+/// is **strictly symmetric positive-definite**, making [`ChebyshevSmoother`] safe to use both as
+/// a standalone preconditioner inside [`pcg_solve`](crate::pcg_solve) (and
+/// [`gmres_solve`](crate::gmres_solve)) and as an AMG level smoother inside
+/// [`AmgPreconditioner`](crate::AmgPreconditioner).
+///
+/// # References
+///
+/// - M. Adams, M. Brezina, J. Hu, and R. Tuminaro, "Parallel Multigrid Smoothing: Polynomial
+///   versus Gauss–Seidel," *Journal of Computational Physics*, 188(2):593–610, 2003.
+/// - A. H. Baker, R. D. Falgout, T. V. Kolev, and U. M. Yang, "Multigrid Smoothers for
+///   Ultrascale Computing," *SIAM Journal on Scientific Computing*, 33(5):2864–2887, 2011.
 pub struct ChebyshevSmoother<R: Runtime, F: Float> {
     n: usize,
     config: ChebyshevConfig,
@@ -1163,13 +1402,51 @@ pub struct ChebyshevSmoother<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ChebyshevSmoother<R, F> {
-    /// Build a Chebyshev smoother (for use with [`Smoother::smooth`] on a caller-owned `a`)
-    /// using default [`ChebyshevConfig`].
+    /// Constructs a Chebyshev smoother and preconditioner using the default [`ChebyshevConfig`].
+    ///
+    /// Retains a shallow device-buffer handle clone of `a` so the returned smoother can be used
+    /// both via [`Smoother::smooth`] and directly as a [`Preconditioner`].
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to extract `D⁻¹` and estimate `λ_max(D⁻¹ A)`.
+    /// - `a`: Square `n × n` sparse matrix in CSR format.
+    ///
+    /// # Returns
+    ///
+    /// An initialized [`ChebyshevSmoother`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+    /// - [`LibreSparseError::DeviceError`] if GPU readback during diagonal checking or Lanczos
+    ///   spectral-radius estimation fails.
     pub fn from_csr(client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Self> {
         Self::from_csr_with_config(client, a, ChebyshevConfig::default())
     }
 
-    /// Build a Chebyshev smoother with custom [`ChebyshevConfig`].
+    /// Constructs a Chebyshev smoother and preconditioner with a custom [`ChebyshevConfig`].
+    ///
+    /// Extracts `D⁻¹` on the GPU (falling back to the ℓ₁ diagonal if `use_l1_diag == false` and a
+    /// zero diagonal entry is found), estimates `λ_max(D⁻¹ A)` using [`estimate_spectral_radius`],
+    /// and pre-allocates scratch buffers for zero-allocation smoothing and preconditioning.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to launch GPU kernels and manage device buffers.
+    /// - `a`: Square `n × n` sparse matrix in CSR format.
+    /// - `config`: Polynomial degree, spectral interval ratios, Lanczos budget, and diagonal mode.
+    ///
+    /// # Returns
+    ///
+    /// An initialized [`ChebyshevSmoother`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if `config.degree == 0`, `config.lower_ratio` is not
+    ///   in `(0, 1)`, `config.upper_safety <= config.lower_ratio`, or `config.lanczos_steps == 0`.
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+    /// - [`LibreSparseError::DeviceError`] if GPU readback fails during setup.
     pub fn from_csr_with_config(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
@@ -1233,8 +1510,25 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ChebyshevSmoother<R
         Ok(s)
     }
 
-    /// Recompute $D^{-1}$ and re-estimate $\lambda_{\max}(D^{-1} A)$ on GPU when matrix values
-    /// change.
+    /// Recomputes `D⁻¹` and re-estimates `λ_max(D⁻¹ A)` on the GPU when the matrix values change.
+    ///
+    /// Updates the internal shallow handle clone of `a` (if retained) and reuses existing scratch
+    /// buffers without reallocating them.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to extract `D⁻¹` and run Lanczos estimation.
+    /// - `a`: Updated `n × n` sparse matrix in CSR format matching the smoother's dimension.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a.nrows() != n` or `a.ncols() != n`.
+    /// - [`LibreSparseError::DeviceError`] if GPU readback fails during diagonal verification or
+    ///   spectral-radius estimation.
     pub fn update_values(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
         if a.nrows() != self.n || a.ncols() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
@@ -1310,19 +1604,27 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ChebyshevSmoother<R
         Ok(())
     }
 
-    /// Estimated largest eigenvalue $\hat{\lambda}_{\max}(D^{-1} A)$.
+    /// Returns the estimated largest eigenvalue `λ̂_max(D⁻¹ A)`.
+    ///
+    /// # Returns
+    ///
+    /// Non-negative spectral-radius estimate produced by [`estimate_spectral_radius`].
     #[inline]
     pub fn lambda_max(&self) -> f64 {
         self.lambda_max
     }
 
-    /// Active Chebyshev configuration.
+    /// Returns the active [`ChebyshevConfig`].
+    ///
+    /// # Returns
+    ///
+    /// Copy of the configuration used to build this smoother.
     #[inline]
     pub fn config(&self) -> ChebyshevConfig {
         self.config
     }
 
-    /// Execute one degree-`m` Chebyshev polynomial application on $A x = b$.
+    /// Execute one degree-`m` Chebyshev polynomial application on `A x = b`.
     fn apply_chebyshev_cycle(
         &self,
         client: &ComputeClient<R>,
@@ -1408,6 +1710,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ChebyshevSmoother<R
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Smoother<R, F>
     for ChebyshevSmoother<R, F>
 {
+    /// Applies `sweeps` degree-`m` 1st-kind Chebyshev polynomial smoothing cycles on `A x = b`.
+    ///
+    /// When `zero_initial` is `true`, the first step of the first sweep skips the initial SpMV.
+    /// Because polynomial smoothers are symmetric, `_direction` is ignored.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a`, `b`, or `x` do not match the smoother
+    ///   dimension `n`.
     fn smooth(
         &self,
         client: &ComputeClient<R>,
@@ -1438,6 +1749,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Smoother<R, F>
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F>
     for ChebyshevSmoother<R, F>
 {
+    /// Applies one zero-initial degree-`m` Chebyshev polynomial cycle `z = p_m(D⁻¹ A) D⁻¹ r`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if the smoother was created internally without a
+    ///   retained handle to `A`.
+    /// - [`LibreSparseError::DimensionMismatch`] if `r.len() != n` or `z.len() != n`.
     fn apply(
         &self,
         client: &ComputeClient<R>,
@@ -1457,16 +1775,25 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
 // Parallel Multicolored Gauss-Seidel / SOR / SSOR Smoother & Preconditioner
 // ============================================================================
 
-/// Configuration for [`MulticolorGsSmoother`].
+/// Configuration parameters for [`MulticolorGsSmoother`].
+///
+/// Controls the relaxation factor `ω` in `(0, 2)` and the sweep count and symmetry mode used when
+/// invoking the smoother as a standalone [`Preconditioner`].
 #[derive(Debug, Clone, Copy)]
 pub struct MulticolorGsConfig {
-    /// Relaxation parameter $\omega \in (0, 2)$ (`1.0` = Gauss-Seidel, `> 1.0` = SOR).
+    /// Relaxation parameter `ω` in `(0, 2)` (`1.0` = Gauss-Seidel, `< 1.0` = under-relaxation,
+    /// `> 1.0` = SOR).
     pub omega: f64,
-    /// Number of sweeps performed by [`Preconditioner::apply`] (each sweep is symmetric SSOR
-    /// when `symmetric_apply` is `true`, guaranteeing an SPD preconditioner for PCG).
+    /// Number of sweeps (`>= 1`, default `1`) performed by [`Preconditioner::apply`].
+    ///
+    /// When `symmetric_apply` is `true`, each sweep consists of one forward pass over colors
+    /// `0..C` followed by one backward pass over colors `C-1..=0` (SSOR), guaranteeing an SPD
+    /// preconditioner for [`pcg_solve`](crate::pcg_solve).
     pub apply_sweeps: usize,
-    /// If `true`, [`Preconditioner::apply`] runs forward + backward (symmetric SSOR) so the
-    /// resulting operator is SPD for SPD matrices.
+    /// If `true` (default), [`Preconditioner::apply`] runs forward + backward color passes
+    /// (symmetric SSOR) so the resulting operator is SPD for SPD matrices. If `false`, runs
+    /// forward-only SOR sweeps (non-symmetric; pair with [`gmres_solve`](crate::gmres_solve) or
+    /// [`bicgstab_solve`](crate::bicgstab_solve)).
     pub symmetric_apply: bool,
 }
 
@@ -1499,8 +1826,26 @@ impl MulticolorGsConfig {
 
 /// GPU parallel multicolored Gauss-Seidel / SOR / SSOR smoother and preconditioner.
 ///
-/// Uses [`gpu_graph_coloring`] to partition rows into independent color classes so all rows
-/// within a color class update simultaneously on GPU with zero races and zero atomics.
+/// Uses [`gpu_graph_coloring`] to partition the rows of `A` into independent color classes so that
+/// all rows within a color class update simultaneously on the GPU with zero data races and zero
+/// atomic operations.
+///
+/// # Solver Pairing
+///
+/// - As a standalone [`Preconditioner`] with `symmetric_apply: true` (SSOR, the default), the
+///   operator is SPD whenever `A` is SPD and `0 < ω < 2` — directly compatible with
+///   [`pcg_solve`](crate::pcg_solve).
+/// - With `symmetric_apply: false`, the operator is non-symmetric — pair with
+///   [`gmres_solve`](crate::gmres_solve) or [`bicgstab_solve`](crate::bicgstab_solve).
+/// - As an AMG level [`Smoother`] inside [`AmgPreconditioner`](crate::AmgPreconditioner), pairs
+///   [`SweepDirection::Forward`] pre-smoothing with [`SweepDirection::Backward`] post-smoothing to
+///   preserve V/W-cycle symmetry for [`pcg_solve`](crate::pcg_solve).
+///
+/// # References
+///
+/// - M. T. Jones and P. E. Plassmann, "A Parallel Graph Coloring Heuristic," *SIAM Journal on
+///   Scientific Computing*, 14(3):654–669, 1993.
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003, §§4.1, 12.4.
 pub struct MulticolorGsSmoother<R: Runtime, F: Float> {
     n: usize,
     config: MulticolorGsConfig,
@@ -1510,14 +1855,51 @@ pub struct MulticolorGsSmoother<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MulticolorGsSmoother<R, F> {
-    /// Analyze the graph coloring of `a` on GPU and construct a Gauss-Seidel (`omega = 1.0`)
-    /// smoother / SSOR preconditioner.
+    /// Colors the adjacency graph of `a` on the GPU and constructs a Gauss-Seidel (`ω = 1.0`)
+    /// smoother and symmetric SSOR preconditioner.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to compute the graph coloring and extract `D⁻¹`.
+    /// - `a`: Square `n × n` sparse matrix in CSR format with nonzero diagonal entries.
+    ///
+    /// # Returns
+    ///
+    /// An initialized [`MulticolorGsSmoother`] using [`MulticolorGsConfig::default`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+    /// - [`LibreSparseError::NumericalBreakdown`] if `a` contains any zero or missing diagonal
+    ///   entry.
+    /// - [`LibreSparseError::DeviceError`] if GPU readback fails during graph coloring or diagonal
+    ///   extraction.
     pub fn from_csr(client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Self> {
         Self::from_csr_with_config(client, a, MulticolorGsConfig::default())
     }
 
-    /// Analyze the graph coloring of `a` on GPU and construct a SOR/SSOR smoother with custom
-    /// [`MulticolorGsConfig`].
+    /// Colors the adjacency graph of `a` on the GPU and constructs a multicolored SOR/SSOR
+    /// smoother and preconditioner with a custom [`MulticolorGsConfig`].
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to compute the graph coloring and extract `D⁻¹`.
+    /// - `a`: Square `n × n` sparse matrix in CSR format with nonzero diagonal entries.
+    /// - `config`: Relaxation factor `ω`, sweep count, and symmetry settings.
+    ///
+    /// # Returns
+    ///
+    /// An initialized [`MulticolorGsSmoother`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if `config.omega` is not in `(0, 2)` or
+    ///   `config.apply_sweeps == 0`.
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+    /// - [`LibreSparseError::NumericalBreakdown`] if `a` contains any zero or missing diagonal
+    ///   entry.
+    /// - [`LibreSparseError::DeviceError`] if GPU readback fails during graph coloring or diagonal
+    ///   extraction.
     pub fn from_csr_with_config(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
@@ -1574,8 +1956,26 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MulticolorGsSmoothe
         Ok(s)
     }
 
-    /// Recompute $D^{-1}$ on GPU with zero re-coloring when matrix values change with fixed
-    /// sparsity pattern.
+    /// Recomputes `D⁻¹` on the GPU without re-coloring when matrix values change while the
+    /// sparsity pattern stays fixed.
+    ///
+    /// Updates the internal shallow handle clone of `a` (if retained) and verifies that all
+    /// diagonal entries remain nonzero.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to launch the diagonal extraction kernel.
+    /// - `a`: Updated `n × n` sparse matrix in CSR format sharing the same sparsity pattern.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a.nrows() != n` or `a.ncols() != n`.
+    /// - [`LibreSparseError::NumericalBreakdown`] if any diagonal entry of `a` is zero or missing.
+    /// - [`LibreSparseError::DeviceError`] if reading back the zero-diagonal flag fails.
     pub fn update_values(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
         if a.nrows() != self.n || a.ncols() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
@@ -1624,13 +2024,21 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MulticolorGsSmoothe
         Ok(())
     }
 
-    /// Borrow the underlying [`GraphColoring`].
+    /// Borrows the underlying [`GraphColoring`] computed for `A`.
+    ///
+    /// # Returns
+    ///
+    /// Reference to the [`GraphColoring`] partitioning the rows into independent sets.
     #[inline]
     pub fn coloring(&self) -> &GraphColoring<R> {
         &self.coloring
     }
 
-    /// Number of independent color classes.
+    /// Returns the number of independent color classes in the graph coloring.
+    ///
+    /// # Returns
+    ///
+    /// Color count `C` (number of sequential kernel launches per forward or backward sweep).
     #[inline]
     pub fn num_colors(&self) -> usize {
         self.coloring.num_colors()
@@ -1679,6 +2087,16 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MulticolorGsSmoothe
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Smoother<R, F>
     for MulticolorGsSmoother<R, F>
 {
+    /// Applies `sweeps` multicolored Gauss-Seidel / SOR / SSOR sweeps on `A x = b`.
+    ///
+    /// Traverses color classes in forward order (`0..C`), reverse order (`C-1..=0`), or symmetric
+    /// forward-then-backward order according to `direction`. All rows within a single color class
+    /// update concurrently on the GPU.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a`, `b`, or `x` do not match the smoother
+    ///   dimension `n`.
     fn smooth(
         &self,
         client: &ComputeClient<R>,
@@ -1719,6 +2137,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Smoother<R, F>
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F>
     for MulticolorGsSmoother<R, F>
 {
+    /// Applies `config.apply_sweeps` zero-initial multicolored SSOR (when `symmetric_apply` is
+    /// `true`) or forward SOR (when `symmetric_apply` is `false`) sweeps to compute `z ≈ A⁻¹ r`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if the smoother was created internally without a
+    ///   retained handle to `A`.
+    /// - [`LibreSparseError::DimensionMismatch`] if `r.len() != n` or `z.len() != n`.
     fn apply(
         &self,
         client: &ComputeClient<R>,

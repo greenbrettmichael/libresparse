@@ -1,18 +1,39 @@
 //! DLPack v1.0 (`DLManagedTensorVersioned`) and legacy (`DLManagedTensor`) zero-copy GPU/CPU
-//! tensor exchange for `libresparse` Python bindings.
+//! tensor exchange for the `libresparse` Python bindings.
+//!
+//! This module implements the standard C ABI defined by `dlpack/dlpack.h` (v1.0) so that
+//! `libresparse` containers (`DeviceVec`, `DenseMatrix`) interoperate seamlessly with PyTorch,
+//! CuPy, JAX, NumPy, and any other array library implementing the Python Array API DLPack
+//! protocol.
+//!
+//! ## Protocol Overview
 //!
 //! - **Export (`__dlpack__`)**:
 //!   - On CUDA (`kDLCUDA = 2`), pins a [`libresparse::CudaBufferView`] inside the DLPack manager
 //!     context and exposes its live `CUdeviceptr` directly with **zero copies** and automatic RAII
-//!     unpinning when the consumer invokes the DLPack deleter.
-//!   - On CPU (or when `dl_device=(1, 0)` is explicitly requested by a CPU consumer such as NumPy),
-//!     exports a `kDLCPU = 1` tensor backed by an owned Rust `Vec<f32>` / `Vec<f64>`.
+//!     unpinning when the consumer invokes the DLPack deleter (or when an unconsumed PyCapsule is
+//!     garbage-collected).
+//!   - On WGPU, or when `dl_device=(1, 0)` (`kDLCPU`) is explicitly requested by a CPU consumer
+//!     such as NumPy, exports a `kDLCPU = 1` tensor backed by an owned Rust `Vec<f32>` or
+//!     `Vec<f64>`.
+//!   - Emits a DLPack v1.0 `"dltensor_versioned"` capsule when `max_version >= (1, 0)` and falls
+//!     back to a legacy `"dltensor"` capsule otherwise.
 //! - **Import (`from_dlpack`)**:
 //!   - Accepts any Python object implementing `__dlpack__` (PyTorch CUDA/CPU tensors, CuPy, JAX,
-//!     NumPy, or another `libresparse` `DeviceVec` / `DenseMatrix`).
-//!   - Supports both DLPack v1.0 (`"dltensor_versioned"`) and legacy (`"dltensor"`) PyCapsules.
-//!   - When importing a `kDLCUDA` tensor into a CUDA context, copies directly GPU-to-GPU via
-//!     `cuMemcpyDtoD_v2` (**zero host round-trip**).
+//!     NumPy, or another `libresparse` `DeviceVec` / `DenseMatrix`) as well as raw DLPack
+//!     `PyCapsule` objects.
+//!   - Supports both DLPack v1.0 (`"dltensor_versioned"`) and legacy (`"dltensor"`) capsules and
+//!     renames each capsule to `"used_dltensor_versioned"` / `"used_dltensor"` upon consumption per
+//!     specification to prevent double-free bugs.
+//!   - On CPU (`kDLCPU`), supports arbitrary 1D/2D strides and converts 2D tensors directly into
+//!     column-major order for `DenseMatrix`.
+//!   - On CUDA (`kDLCUDA`), validates C-contiguous or F-contiguous layout and copies GPU-to-GPU via
+//!     `cuMemcpyDtoD_v2` (**zero host round-trip**) for 1D vectors and F-contiguous 2D matrices.
+//!
+//! ## References
+//!
+//! - DLPack Specification v1.0: <https://dmlc.github.io/dlpack/latest/>
+//! - Python Array API Standard — Data Interchange Mechanisms (`__dlpack__`, `__dlpack_device__`).
 
 use core::ffi::{CStr, c_char, c_void};
 use pyo3::exceptions::{PyBufferError, PyTypeError, PyValueError};
@@ -26,65 +47,106 @@ use libresparse::CudaBufferView;
 // Standard DLPack v1.0 C ABI Structs (dlpack/dlpack.h)
 // ============================================================================
 
+/// DLPack `DLDeviceType` constant identifying host CPU memory (`kDLCPU = 1`).
 pub const KDL_CPU: i32 = 1;
+/// DLPack `DLDeviceType` constant identifying NVIDIA CUDA device memory (`kDLCUDA = 2`).
 pub const KDL_CUDA: i32 = 2;
 
+/// DLPack `DLDataTypeCode` constant for IEEE 754 binary floating-point scalars (`kDLFloat = 2`).
 pub const KDL_FLOAT: u8 = 2;
 
+/// Major version of the DLPack specification implemented by this module (`1`).
 pub const DLPACK_MAJOR_VERSION: u32 = 1;
+/// Minor version of the DLPack specification implemented by this module (`0`).
 pub const DLPACK_MINOR_VERSION: u32 = 0;
 
+/// PyCapsule name for an unconsumed legacy `DLManagedTensor` (`"dltensor"`).
 pub const DLPACK_CAPSULE_NAME: &CStr = c"dltensor";
+/// PyCapsule name assigned after a legacy `DLManagedTensor` has been consumed (`"used_dltensor"`).
 pub const DLPACK_USED_CAPSULE_NAME: &CStr = c"used_dltensor";
+/// PyCapsule name for an unconsumed DLPack v1.0 `DLManagedTensorVersioned` (`"dltensor_versioned"`).
 pub const DLPACK_VERSIONED_CAPSULE_NAME: &CStr = c"dltensor_versioned";
+/// PyCapsule name assigned after a DLPack v1.0 capsule has been consumed (`"used_dltensor_versioned"`).
 pub const DLPACK_USED_VERSIONED_CAPSULE_NAME: &CStr = c"used_dltensor_versioned";
 
+/// DLPack protocol semantic version header (`major.minor`), embedded in [`DLManagedTensorVersioned`].
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DLPackVersion {
+    /// Major protocol version (currently `1`).
     pub major: u32,
+    /// Minor protocol version (currently `0`).
     pub minor: u32,
 }
 
+/// Device descriptor identifying the memory space and ordinal of a [`DLTensor`].
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DLDevice {
+    /// DLPack device type tag (e.g., [`KDL_CPU`] = `1`, [`KDL_CUDA`] = `2`).
     pub device_type: i32,
+    /// Zero-based device ordinal (`0` for CPU, CUDA device index for `kDLCUDA`).
     pub device_id: i32,
 }
 
+/// Element scalar type descriptor for a [`DLTensor`].
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DLDataType {
+    /// Type category code (e.g., [`KDL_FLOAT`] = `2` for IEEE floating point).
     pub code: u8,
+    /// Bit width of each scalar lane (`32` for `float32`, `64` for `float64`).
     pub bits: u8,
+    /// Number of SIMD vector lanes (`1` for scalar tensors).
     pub lanes: u16,
 }
 
+/// Plain C ABI tensor metadata view describing an N-dimensional strided buffer.
+///
+/// The effective starting address of element `(0, ..., 0)` is `(data as usize) + byte_offset`.
+/// Strides are measured in **elements** (not bytes); a null `strides` pointer denotes compact
+/// C-contiguous (row-major) layout per the DLPack specification.
 #[repr(C)]
 pub struct DLTensor {
+    /// Base pointer to the underlying host or device allocation.
     pub data: *mut c_void,
+    /// Device where `data` resides.
     pub device: DLDevice,
+    /// Number of tensor dimensions (`1` for vectors, `2` for matrices).
     pub ndim: i32,
+    /// Element scalar data type.
     pub dtype: DLDataType,
+    /// Pointer to an array of `ndim` dimension extents.
     pub shape: *mut i64,
+    /// Optional pointer to an array of `ndim` element strides (`NULL` means C-contiguous).
     pub strides: *mut i64,
+    /// Byte offset added to `data` to locate the first tensor element.
     pub byte_offset: u64,
 }
 
+/// Legacy (pre-v1.0) self-owning DLPack tensor container exchanged in `"dltensor"` PyCapsules.
 #[repr(C)]
 pub struct DLManagedTensor {
+    /// Embedded tensor view.
     pub dl_tensor: DLTensor,
+    /// Opaque producer-owned context keeping backing memory, `shape`, and `strides` alive.
     pub manager_ctx: *mut c_void,
+    /// Optional C callback invoked by the consumer when it finishes using `dl_tensor`.
     pub deleter: Option<unsafe extern "C" fn(*mut DLManagedTensor)>,
 }
 
+/// DLPack v1.0 versioned self-owning tensor container exchanged in `"dltensor_versioned"` PyCapsules.
 #[repr(C)]
 pub struct DLManagedTensorVersioned {
+    /// DLPack ABI version header (`1.0`).
     pub version: DLPackVersion,
+    /// Opaque producer-owned context keeping backing memory, `shape`, and `strides` alive.
     pub manager_ctx: *mut c_void,
+    /// Optional C callback invoked by the consumer to release `manager_ctx` and this struct.
     pub deleter: Option<unsafe extern "C" fn(*mut DLManagedTensorVersioned)>,
+    /// Bitfield of DLPack v1.0 flags (e.g., read-only or copied-tensor indicators; `0` by default).
     pub flags: u64,
+    /// Embedded tensor view.
     pub dl_tensor: DLTensor,
 }
 
@@ -236,7 +298,23 @@ fn build_export_capsule<'py>(
     Ok(unsafe { Bound::from_owned_ptr(py, cap_ptr) })
 }
 
-/// Export a CPU `Vec<f32>` as a DLPack capsule (v1.0 when `versioned == true`).
+/// Export an owned CPU `Vec<f32>` buffer as a DLPack `PyCapsule`.
+///
+/// The returned capsule owns `data`, `shape`, and `strides` via an internal `ExportContext` and
+/// releases them automatically when the consumer invokes the DLPack deleter (or when an unconsumed
+/// capsule is garbage-collected).
+///
+/// # Parameters
+/// - `py`: Active Python GIL token.
+/// - `data`: Owned host `f32` buffer whose raw pointer backs `DLTensor::data`.
+/// - `shape`: Tensor extents along each dimension.
+/// - `strides`: Element strides along each dimension (e.g., `[1]` for 1D or `[1, nrows]` for
+///   column-major 2D).
+/// - `versioned`: When `true`, emits a DLPack v1.0 `"dltensor_versioned"` capsule; when `false`,
+///   emits a legacy `"dltensor"` capsule.
+///
+/// # Returns
+/// A Python `PyCapsule` wrapping `DLManagedTensorVersioned` or `DLManagedTensor` on `kDLCPU`.
 pub fn export_cpu_f32<'py>(
     py: Python<'py>,
     mut data: Vec<f32>,
@@ -260,7 +338,23 @@ pub fn export_cpu_f32<'py>(
     )
 }
 
-/// Export a CPU `Vec<f64>` as a DLPack capsule (v1.0 when `versioned == true`).
+/// Export an owned CPU `Vec<f64>` buffer as a DLPack `PyCapsule`.
+///
+/// The returned capsule owns `data`, `shape`, and `strides` via an internal `ExportContext` and
+/// releases them automatically when the consumer invokes the DLPack deleter (or when an unconsumed
+/// capsule is garbage-collected).
+///
+/// # Parameters
+/// - `py`: Active Python GIL token.
+/// - `data`: Owned host `f64` buffer whose raw pointer backs `DLTensor::data`.
+/// - `shape`: Tensor extents along each dimension.
+/// - `strides`: Element strides along each dimension (e.g., `[1]` for 1D or `[1, nrows]` for
+///   column-major 2D).
+/// - `versioned`: When `true`, emits a DLPack v1.0 `"dltensor_versioned"` capsule; when `false`,
+///   emits a legacy `"dltensor"` capsule.
+///
+/// # Returns
+/// A Python `PyCapsule` wrapping `DLManagedTensorVersioned` or `DLManagedTensor` on `kDLCPU`.
 pub fn export_cpu_f64<'py>(
     py: Python<'py>,
     mut data: Vec<f64>,
@@ -284,7 +378,24 @@ pub fn export_cpu_f64<'py>(
     )
 }
 
-/// Export a zero-copy pinned CUDA [`CudaBufferView`] as a DLPack capsule.
+/// Export a zero-copy pinned CUDA [`CudaBufferView`] as a `kDLCUDA` DLPack `PyCapsule`.
+///
+/// The live `CUdeviceptr` is exposed directly to the consumer with no device-to-host or
+/// device-to-device copy. The [`CudaBufferView`] remains pinned inside the capsule's manager
+/// context until the consumer calls the DLPack deleter (or the unconsumed capsule is collected).
+///
+/// # Parameters
+/// - `py`: Active Python GIL token.
+/// - `view`: Pinned CubeCL CUDA buffer view supplying the device pointer and CUDA device ordinal.
+/// - `bits`: Scalar bit width (`32` for `float32`, `64` for `float64`).
+/// - `shape`: Tensor extents along each dimension.
+/// - `strides`: Element strides along each dimension (`[1]` for 1D, `[1, nrows]` for column-major
+///   2D).
+/// - `versioned`: When `true`, emits a DLPack v1.0 `"dltensor_versioned"` capsule; otherwise
+///   emits a legacy `"dltensor"` capsule.
+///
+/// # Returns
+/// A Python `PyCapsule` on `kDLCUDA` referencing the pinned GPU memory.
 #[cfg(feature = "cuda")]
 pub fn export_cuda_view<'py>(
     py: Python<'py>,
@@ -315,44 +426,65 @@ pub fn export_cuda_view<'py>(
 // DLPack Consumer (Supports Both v1.0 Versioned & Legacy Capsules)
 // ============================================================================
 
-/// Precision extracted from a DLPack tensor.
+/// Floating-point scalar precision extracted from an imported DLPack tensor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DlFloatKind {
+    /// 32-bit IEEE 754 single-precision float (`float32`).
     F32,
+    /// 64-bit IEEE 754 double-precision float (`float64`).
     F64,
 }
 
-/// Layout of a 2D tensor imported via DLPack.
+/// Contiguous memory layout detected for a 2D CUDA tensor imported via DLPack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatrixOrder {
+    /// Column-major (Fortran-contiguous, `strides == (1, nrows)`), directly compatible with
+    /// `DenseMatrix` without transposition.
     ColMajor,
+    /// Row-major (C-contiguous, `strides == (ncols, 1)` or `NULL` strides).
     RowMajor,
 }
 
-/// Consumed DLPack tensor payload ready to ingest into `libresparse`.
+/// Consumed DLPack tensor payload ready to ingest into `libresparse` GPU containers.
 pub enum ImportedDlTensor {
-    /// CPU-resident elements converted into contiguous Vec (column-major for 2D).
+    /// CPU-resident `float32` elements copied into a contiguous `Vec<f32>` (column-major for 2D).
     CpuF32 {
+        /// Tensor extents (`[n]` for 1D, `[nrows, ncols]` for 2D).
         shape: Vec<usize>,
+        /// Contiguous element values (column-major if 2D).
         data: Vec<f32>,
     },
+    /// CPU-resident `float64` elements copied into a contiguous `Vec<f64>` (column-major for 2D).
     CpuF64 {
+        /// Tensor extents (`[n]` for 1D, `[nrows, ncols]` for 2D).
         shape: Vec<usize>,
+        /// Contiguous element values (column-major if 2D).
         data: Vec<f64>,
     },
-    /// CUDA-resident contiguous device pointer (`CUdeviceptr`, byte-offset already applied).
-    /// Must be copied into CubeCL before the accompanying guard drops.
+    /// CUDA-resident contiguous device pointer (`CUdeviceptr`, with `byte_offset` already applied).
+    ///
+    /// Callers must copy from `ptr` into CubeCL-managed device memory before dropping `_guard`,
+    /// which invokes the producer's DLPack deleter.
     CudaContiguous {
+        /// Effective CUDA device pointer (`data + byte_offset`).
         ptr: u64,
+        /// CUDA device ordinal where `ptr` resides.
         device_id: i32,
+        /// Element floating-point precision (`F32` or `F64`).
         dtype: DlFloatKind,
+        /// Tensor extents (`[n]` for 1D, `[nrows, ncols]` for 2D).
         shape: Vec<usize>,
+        /// Detected contiguous layout (`ColMajor` or `RowMajor`).
         order: MatrixOrder,
+        /// RAII ownership guard that calls the producer's DLPack deleter when dropped.
         _guard: ConsumedCapsuleGuard,
     },
 }
 
-/// RAII guard that invokes the DLPack managed tensor deleter when dropped.
+/// RAII ownership guard that invokes a consumed DLPack managed tensor's `deleter` on drop.
+///
+/// Guarantees that producer-owned memory (e.g., PyTorch, CuPy, JAX, or NumPy buffers) is
+/// released deterministically even if an error occurs while ingesting the tensor.
 pub struct ConsumedCapsuleGuard {
     kind: ConsumedKind,
 }
@@ -386,8 +518,28 @@ impl Drop for ConsumedCapsuleGuard {
     }
 }
 
-/// Call `obj.__dlpack__(max_version=(1, 0))` (falling back to `obj.__dlpack__()` for older
-/// producers) or accept a raw DLPack PyCapsule directly, then parse and consume it.
+/// Consume a DLPack producer object or raw DLPack `PyCapsule` into an [`ImportedDlTensor`].
+///
+/// Calls `obj.__dlpack__(max_version=(1, 0))` (falling back to zero-argument `obj.__dlpack__()`
+/// for legacy producers that raise `TypeError` on `max_version`) unless `obj` is already a raw
+/// `PyCapsule`. Marks the capsule as consumed (`"used_dltensor_versioned"` or `"used_dltensor"`)
+/// per the DLPack specification, validates dtype (`float32`/`float64`, `lanes == 1`), rank
+/// (`1D` or `2D`), device (`kDLCPU` or `kDLCUDA`), and contiguity for CUDA buffers.
+///
+/// # Parameters
+/// - `py`: Active Python GIL token.
+/// - `obj`: Any Python object implementing `__dlpack__`, or an unconsumed DLPack `PyCapsule`.
+///
+/// # Returns
+/// An [`ImportedDlTensor`] holding either materialized host data (for `kDLCPU`) or a live
+/// `CUdeviceptr` protected by a [`ConsumedCapsuleGuard`] (for `kDLCUDA`).
+///
+/// # Errors
+/// - `TypeError`: If `obj` is neither a `PyCapsule` nor implements `__dlpack__`.
+/// - `BufferError`: If the capsule contains a null managed tensor pointer.
+/// - `ValueError`: If the capsule name is invalid/already consumed, dtype is not single-lane
+///   `float32`/`float64`, `ndim` is not 1 or 2, pointer arithmetic overflows, a CUDA tensor is
+///   non-contiguous, or `device_type` is unsupported.
 pub fn consume_dlpack(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<ImportedDlTensor> {
     let capsule = if unsafe {
         pyffi::PyCapsule_CheckExact(obj.as_ptr()) != 0

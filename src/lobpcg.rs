@@ -1,16 +1,36 @@
-//! Preconditioned Block Eigensolver (**LOBPCG** — Locally Optimal Block Preconditioned Conjugate
-//! Gradient) for large symmetric standard ($A x = \lambda x$) and generalized ($A x = \lambda B x$,
-//! $B$ SPD) sparse or matrix-free eigenvalue problems.
+//! Preconditioned block eigensolver (**LOBPCG** — Locally Optimal Block Preconditioned Conjugate
+//! Gradient) for large symmetric standard (`A x = λ x`) and generalized (`A x = λ B x`, `B` SPD)
+//! sparse or matrix-free eigenvalue problems.
 //!
-//! Uses the stabilized Duersch–Shao–Yang–Gu (2018) basis-orthogonalization scheme:
-//! - Explicit CGS2 $B$-orthogonalization + adaptive SVQB $B$-orthonormalization with rank dropping
-//!   (eliminates singular-Gram Cholesky breakdowns even in `f32` near convergence, while running
-//!   only a single SVQB pass when well-conditioned).
-//! - Soft locking of converged eigenpairs (skips preconditioning & matvecs on converged columns
-//!   while keeping them in the Rayleigh–Ritz subspace).
-//! - Contiguous `[X, W, P]` subspace workspace so $P$-orthogonalization, Rayleigh–Ritz projection
-//!   $H_S = S^T A S$, and basis rotations execute as single BLAS-3 `gemm` calls, with zero
-//!   redundant $B$-matrix copies or multiplies for standard ($B = I$) eigenproblems.
+//! # Algorithm & Implementation
+//! Uses the stabilized Duersch–Shao–Yang–Gu (2018) basis-orthogonalization formulation of
+//! Knyazev's LOBPCG (2001):
+//! - **Rayleigh–Ritz over `[X, W, P]`**: At each iteration, forms preconditioned residuals
+//!   `W = M⁻¹ (A X - B X Λ)` and minimizes (or maximizes) the Rayleigh quotient over the
+//!   three-block search subspace `span(X, W, P)`, where `P` is the implicit conjugate search
+//!   direction from the previous iteration.
+//! - **Stabilized `B`-orthonormalization**: Combines explicit two-pass Classical Gram–Schmidt
+//!   (CGS2) `B`-orthogonalization with adaptive SVQB `B`-orthonormalization and rank dropping
+//!   (Stathopoulos & Wu 2002; Hetmaniuk & Lehoucq 2006; Duersch et al. 2018), preventing
+//!   singular-Gram Cholesky breakdowns near convergence even in `f32`.
+//! - **Soft locking & deflation constraints**: Converged columns are soft-locked (skipping
+//!   preconditioner and `A` matvecs while remaining in the Rayleigh–Ritz subspace), and optional
+//!   `B`-orthogonal deflation constraints `Y` allow computing eigenpairs orthogonal to known
+//!   nullspaces or previously computed modes.
+//! - **GPU-resident BLAS-3 workspace**: Stores `[X, W, P]` contiguously so projection
+//!   `H_S = Sᵀ A S` and basis rotations execute as single BLAS-3 `gemm` calls, with zero
+//!   redundant `B`-matrix copies or multiplies when `B = I`.
+//!
+//! # References
+//! - Knyazev, A. V. (2001). Toward the optimal preconditioned eigensolver: Locally optimal block
+//!   preconditioned conjugate gradient method. *SIAM Journal on Scientific Computing*, 23(2),
+//!   517–541.
+//! - Hetmaniuk, U., & Lehoucq, R. (2006). Basis selection in LOBPCG. *Journal of Computational
+//!   Physics*, 218(1), 324–332.
+//! - Duersch, J. A., Shao, M., Yang, C., & Gu, M. (2018). A robust and efficient implementation
+//!   of LOBPCG. *SIAM Journal on Scientific Computing*, 40(5), C655–C676.
+//! - Stathopoulos, A., & Wu, K. (2002). A block orthogonalization procedure with constant
+//!   synchronization requirements. *SIAM Journal on Scientific Computing*, 23(6), 2165–2182.
 
 use cubecl::prelude::*;
 
@@ -26,26 +46,36 @@ use crate::spectral_common::{
 use crate::traits::{LinearOperator, Preconditioner};
 
 /// Configuration for [`lobpcg_solve`] and [`lobpcg_solve_generalized`].
+///
+/// Controls how many extremal symmetric eigenpairs are sought, the working block size (including
+/// optional guard vectors for clustered spectra), convergence tolerance, soft locking, and
+/// deterministic random initialization.
 #[derive(Debug, Clone)]
 pub struct LobpcgConfig {
-    /// Number of eigenpairs `k` to compute.
+    /// Number of eigenpairs `k` to compute (`1 <= k <= n - n_constraints`).
     pub num_eigenvalues: usize,
     /// Optional working block size `b >= num_eigenvalues`.
     ///
-    /// Adding 2–4 extra guard vectors (`b = k + 4`) accelerates convergence on clustered spectra.
-    /// Defaults to `None` (uses `num_eigenvalues`).
+    /// Adding 2–4 extra guard vectors (`b = k + 4`) accelerates convergence on tightly clustered
+    /// or degenerate eigenvalues. Defaults to `None` (uses `num_eigenvalues`).
     pub block_size: Option<usize>,
-    /// Target end of the real spectrum (`SmallestAlgebraic` or `LargestAlgebraic`).
+    /// Extremal end of the real spectrum to target: must be [`EigenTarget::SmallestAlgebraic`]
+    /// or [`EigenTarget::LargestAlgebraic`].
+    ///
+    /// For magnitude-based or interior targets, use [`crate::lanczos_eig`] or
+    /// [`crate::shift_invert_sym_eig`].
     pub target: EigenTarget,
-    /// Relative residual convergence tolerance:
-    /// $\|A x_j - \lambda_j B x_j\|_2 \le \text{tol} \cdot (1 + |\lambda_j|)$.
+    /// Relative residual convergence tolerance: eigenpair `j` is considered converged when
+    /// `‖A xⱼ - λⱼ B xⱼ‖₂ ≤ tol_eff · (1 + |λⱼ|)` (where `tol_eff = max(tol, 4 · ε)`).
     pub tol: f64,
     /// Maximum number of LOBPCG outer iterations.
     pub max_iter: usize,
-    /// Deterministic PRNG seed used when no initial guess `x0` is provided.
+    /// Deterministic PRNG seed used to generate initial Gaussian search vectors when `x0` is
+    /// `None` (or has fewer than `block_size` columns).
     pub seed: u64,
-    /// Enable soft locking of converged columns to reduce per-iteration matvecs and
-    /// preconditioner applications.
+    /// Enable soft locking of converged columns to skip redundant preconditioner and operator
+    /// applications on already-converged eigenpairs while retaining them in the Rayleigh–Ritz
+    /// subspace.
     pub locking: bool,
 }
 
@@ -325,17 +355,54 @@ fn svqb_b_orthonormalize_opt<R: Runtime, F: Float + CubeElement + num_traits::Fl
     Ok((v_out, av_out, bv_out, well_conditioned))
 }
 
-/// Solve the standard symmetric sparse eigenvalue problem $A x = \lambda x$ via **LOBPCG**.
+/// Solve the standard symmetric sparse eigenvalue problem `A x = λ x` via **LOBPCG**
+/// (Locally Optimal Block Preconditioned Conjugate Gradient).
 ///
 /// Works directly with any [`LinearOperator`] (including [`crate::CsrMatrix`], [`crate::BsrMatrix`],
-/// [`DenseMatrix`], or matrix-free operators) and any [`Preconditioner`] (including
+/// [`DenseMatrix`], or custom matrix-free operators) and any [`Preconditioner`] (including
 /// [`crate::AmgPreconditioner`], [`crate::Ic0Preconditioner`], [`crate::JacobiPreconditioner`],
-/// and [`crate::IdentityPreconditioner`]).
+/// [`crate::NystromPreconditioner`], and [`crate::IdentityPreconditioner`]).
 ///
-/// - `x0`: optional `n x b0` initial guess matrix (padded with deterministic Gaussian columns if
-///   `b0 < block_size`).
-/// - `constraints`: optional `n x m_c` deflation subspace; returned eigenvectors are orthogonal to
-///   `span(constraints)`.
+/// Delegates to [`lobpcg_solve_generalized`] with `b_op = None`.
+///
+/// # Algorithm
+/// Performs Knyazev's LOBPCG block iteration over `[X, W, P]` with stabilized Duersch–Shao–Yang–Gu
+/// (2018) CGS2 + adaptive SVQB orthonormalization, soft locking of converged columns, and exact
+/// final Rayleigh-quotient and residual evaluation.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used to allocate buffers and launch GPU kernels.
+/// - `a`: Symmetric `n × n` linear operator (`LinearOperator`).
+/// - `precond`: Symmetric positive-definite preconditioner approximating `(A - λ I)⁻¹` or `A⁻¹`
+///   (use [`crate::IdentityPreconditioner`] for unpreconditioned LOBPCG).
+/// - `config`: Solver settings ([`LobpcgConfig`]); `config.target` must be
+///   [`EigenTarget::SmallestAlgebraic`] or [`EigenTarget::LargestAlgebraic`].
+/// - `x0`: Optional `n × b₀` initial eigenvector guesses on device. If `b₀ < block_size`,
+///   remaining columns are filled with deterministic Gaussian vectors; if `b₀ > block_size`, the
+///   first `block_size` columns are used.
+/// - `constraints`: Optional `n × m_c` deflation subspace on device; all iterates and returned
+///   eigenvectors are maintained orthogonal to `span(constraints)` (e.g., to deflate known
+///   rigid-body / constant nullspace modes).
+///
+/// # Returns
+/// A [`SparseEigenResult`] with the `k` extremal eigenvalues (ordered by `config.target`),
+/// Euclidean-orthonormal eigenvectors `V` (`n × k`, `Vᵀ V = Iₖ`), exact residual 2-norms
+/// `‖A xⱼ - λⱼ xⱼ‖₂`, and iteration/matvec counts.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidConfig`] if `n == 0`, `num_eigenvalues == 0`, `config.target` is
+///   not `SmallestAlgebraic` or `LargestAlgebraic`, `k` exceeds `n - n_constraints`, or `k`
+///   linearly independent initial vectors cannot be constructed.
+/// - [`LibreSparseError::DimensionMismatch`] if `x0` or `constraints` does not have `n` rows.
+///
+/// # References
+/// - Knyazev, A. V. (2001). Toward the optimal preconditioned eigensolver: Locally optimal block
+///   preconditioned conjugate gradient method. *SIAM Journal on Scientific Computing*, 23(2),
+///   517–541.
+/// - Hetmaniuk, U., & Lehoucq, R. (2006). Basis selection in LOBPCG. *Journal of Computational
+///   Physics*, 218(1), 324–332.
+/// - Duersch, J. A., Shao, M., Yang, C., & Gu, M. (2018). A robust and efficient implementation
+///   of LOBPCG. *SIAM Journal on Scientific Computing*, 40(5), C655–C676.
 pub fn lobpcg_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &dyn LinearOperator<R, F>,
@@ -347,12 +414,62 @@ pub fn lobpcg_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     lobpcg_solve_generalized(client, a, None, precond, config, x0, constraints)
 }
 
-/// Solve the generalized symmetric-definite sparse eigenvalue problem $A x = \lambda B x$
-/// ($A$ symmetric, $B$ symmetric positive-definite — or standard $A x = \lambda x$ when `b` is
-/// `None`) via **LOBPCG**.
+/// Solve the generalized symmetric-definite sparse eigenvalue problem `A x = λ B x`
+/// (`A` symmetric, `B` symmetric positive-definite — or standard `A x = λ x` when `b_op` is
+/// `None`) via **LOBPCG** (Locally Optimal Block Preconditioned Conjugate Gradient).
 ///
-/// Returned eigenvectors are $B$-orthonormal ($X^T B X = I_k$) and $B$-orthogonal to `constraints`
-/// ($Y^T B X = 0$) when `constraints` is provided.
+/// Returned eigenvectors are `B`-orthonormal (`Xᵀ B X = Iₖ`) and `B`-orthogonal to `constraints`
+/// (`Yᵀ B X = 0`) when `constraints` is provided.
+///
+/// # Algorithm
+/// 1. `B`-orthonormalizes any deflation constraints `Y` via two-pass SVQB, builds and
+///    `B`-orthonormalizes the initial block `X` (`n × block_size`) against `Y`, and rotates `X`
+///    by an initial Rayleigh–Ritz solve.
+/// 2. At each outer iteration:
+///    - Evaluates block residuals `R = A X - B X Λ` and identifies active (unlocked) columns.
+///    - Applies `precond` to active columns (`W = M⁻¹ R_active`), performs CGS2 `B`-orthogonalization
+///      against `[Y, X]`, and `B`-orthonormalizes `W` with adaptive SVQB (dropping near-dependent
+///      directions).
+///    - Computes `A W` (the single `A` block matvec per iteration) and `B`-orthogonalizes the
+///      previous conjugate direction block `P` against `[Y, X, W]` with zero extra matvecs.
+///    - Forms the small projected matrix `H_S = Sᵀ A S` over the contiguous workspace
+///      `S = [X, W, P]` in a single GPU `gemm`, solves the small symmetric eigenproblem in `f64`,
+///      and updates `X`, `A X`, `B X`, `P`, `A P`, `B P` via GPU `gemm`.
+///    - In `f32`, refreshes `A X` and `B X` every 25 iterations to eliminate recursive drift.
+/// 3. Computes exact final Rayleigh quotients `(xⱼᵀ A xⱼ) / (xⱼᵀ B xⱼ)` and true residual 2-norms
+///    `‖A xⱼ - λⱼ B xⱼ‖₂` on the returned `k` eigenpairs.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used to allocate buffers and launch GPU kernels.
+/// - `a`: Symmetric `n × n` operator `A`.
+/// - `b_op`: Optional symmetric positive-definite `n × n` mass/metric operator `B` (`None` for
+///   standard `A x = λ x`).
+/// - `precond`: Symmetric positive-definite preconditioner for `A` (or shifted `A - σ B`).
+/// - `config`: Solver configuration ([`LobpcgConfig`]).
+/// - `x0`: Optional `n × b₀` initial eigenvector guesses on device.
+/// - `constraints`: Optional `n × m_c` deflation subspace on device; returned eigenvectors satisfy
+///   `Yᵀ B X = 0`.
+///
+/// # Returns
+/// A [`SparseEigenResult`] containing the `k` extremal generalized eigenvalues, `B`-orthonormal
+/// eigenvectors `X` (`n × k`, `Xᵀ B X = Iₖ`), exact residual 2-norms `‖A xⱼ - λⱼ B xⱼ‖₂`, and
+/// convergence statistics.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidConfig`] if `n == 0`, `num_eigenvalues == 0`, `config.target` is
+///   not `SmallestAlgebraic` or `LargestAlgebraic`, `k` exceeds `n - n_constraints`, or `k`
+///   linearly independent initial vectors cannot be constructed.
+/// - [`LibreSparseError::DimensionMismatch`] if `b_op`, `x0`, or `constraints` does not have
+///   `n` rows.
+///
+/// # References
+/// - Knyazev, A. V. (2001). Toward the optimal preconditioned eigensolver: Locally optimal block
+///   preconditioned conjugate gradient method. *SIAM Journal on Scientific Computing*, 23(2),
+///   517–541.
+/// - Hetmaniuk, U., & Lehoucq, R. (2006). Basis selection in LOBPCG. *Journal of Computational
+///   Physics*, 218(1), 324–332.
+/// - Duersch, J. A., Shao, M., Yang, C., & Gu, M. (2018). A robust and efficient implementation
+///   of LOBPCG. *SIAM Journal on Scientific Computing*, 40(5), C655–C676.
 pub fn lobpcg_solve_generalized<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &dyn LinearOperator<R, F>,

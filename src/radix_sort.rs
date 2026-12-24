@@ -1,9 +1,23 @@
-//! Portable CubeCL GPU 4-bit LSD radix sort, exclusive prefix sum, and deterministic
+//! Portable CubeCL GPU 4-bit LSD radix sort, Blelloch exclusive prefix sum, and deterministic
 //! COO-to-CSR sparse matrix assembly.
 //!
-//! All kernels use pure 32-bit unsigned/signed integer arithmetic, strictly workgroup-uniform
-//! barriers, zero atomic operations, and <= 2 KB shared memory per workgroup — running identically
-//! across CUDA, Vulkan SPIR-V, and WebGPU/WGSL backends.
+//! Each radix pass processes 4 bits (16 buckets) across 256-element workgroups in three phases:
+//! 1. **Per-block 16-bucket histogram** (`16 buckets × 16 chunks = 256` active threads, zero
+//!    atomics, 2 KB shared memory).
+//! 2. **Global hierarchical Blelloch exclusive scan** over the bucket-major histogram table.
+//! 3. **Stable scatter** computing exact intra-block ranks in shared memory and scattering
+//!    `(key, value)` pairs to globally sorted positions.
+//!
+//! All kernels use pure 32-bit integer arithmetic, strictly workgroup-uniform barriers, zero
+//! atomic operations, and `≤ 2 KB` shared memory per workgroup — producing identical,
+//! bit-reproducible output across CUDA, Vulkan SPIR-V, and WebGPU/WGSL backends.
+//!
+//! # References
+//! - Blelloch, G. E. (1990). *Prefix Sums and Their Applications*. Technical Report
+//!   CMU-CS-90-190, School of Computer Science, Carnegie Mellon University.
+//! - Merrill, D., & Grimshaw, A. (2011). High Performance and Scalable Radix Sorting: A Case
+//!   Study of Implementing Dynamic Parallelism for GPU Computing. *Parallel Processing Letters*,
+//!   21(2), 245–272.
 
 use core::mem::size_of;
 
@@ -397,11 +411,33 @@ pub(crate) fn radix_sort_u32_pairs_handles<R: Runtime>(
     }
 }
 
-/// Stable GPU 4-bit LSD radix sort of `(u32 key, u32 value)` device vectors over the lowest
-/// `num_bits` bits (rounded up to a multiple of 4, capped at 32).
+/// Performs a stable GPU 4-bit LSD radix sort of `(u32 key, u32 value)` device vectors in
+/// ascending key order over the lowest `num_bits` bits.
 ///
-/// Returns `(sorted_keys, sorted_vals)` as newly allocated [`DeviceVec`]s (leaving inputs
-/// untouched).
+/// Executes `ceil(num_bits.clamp(4, 32) / 4)` radix passes (each processing 4 bits / 16 buckets)
+/// using a 3-phase histogram → Blelloch exclusive scan → stable scatter pipeline with zero
+/// atomics and `≤ 2 KB` shared memory per workgroup. Equal keys preserve their original
+/// relative ordering across all GPU backends.
+///
+/// # References
+/// - Merrill, D., & Grimshaw, A. (2011). High Performance and Scalable Radix Sorting: A Case
+///   Study of Implementing Dynamic Parallelism for GPU Computing. *Parallel Processing Letters*,
+///   21(2), 245–272.
+/// - Blelloch, G. E. (1990). *Prefix Sums and Their Applications*. CMU-CS-90-190.
+///
+/// # Parameters
+/// - `client`: CubeCL [`ComputeClient`] used to enqueue GPU kernels.
+/// - `keys_in`: Input device vector of `n` unsigned 32-bit sort keys (left unmodified).
+/// - `vals_in`: Input device vector of `n` associated `u32` payload values (left unmodified).
+/// - `num_bits`: Number of least-significant key bits to sort (clamped to `4..=32` and rounded
+///   up to a multiple of `4`; pass `32` for full `u32` keys).
+///
+/// # Returns
+/// A tuple `(sorted_keys, sorted_vals)` of newly allocated [`DeviceVec`]s of length `n` sorted
+/// stably in ascending key order.
+///
+/// # Errors
+/// Returns [`LibreSparseError::DimensionMismatch`] if `keys_in.len() != vals_in.len()`.
 pub fn radix_sort_u32_pairs_device<R: Runtime>(
     client: &ComputeClient<R>,
     keys_in: &DeviceVec<R, u32>,
@@ -420,8 +456,30 @@ pub fn radix_sort_u32_pairs_device<R: Runtime>(
     Ok((DeviceVec::from_handle(sk, n), DeviceVec::from_handle(sv, n)))
 }
 
-/// Public host-slice convenience wrapper for portable GPU radix sort of `(u32 key, u32 value)`
-/// pairs (stable, ascending by key).
+/// Host-slice convenience wrapper for the portable GPU 4-bit LSD radix sort of
+/// `(u32 key, u32 value)` pairs.
+///
+/// Uploads `keys` and `values` to the GPU, executes a full 32-bit stable ascending sort via
+/// [`radix_sort_u32_pairs_device`], and downloads the sorted results back to host memory.
+///
+/// # References
+/// - Merrill, D., & Grimshaw, A. (2011). High Performance and Scalable Radix Sorting: A Case
+///   Study of Implementing Dynamic Parallelism for GPU Computing. *Parallel Processing Letters*,
+///   21(2), 245–272.
+/// - Blelloch, G. E. (1990). *Prefix Sums and Their Applications*. CMU-CS-90-190.
+///
+/// # Parameters
+/// - `client`: CubeCL [`ComputeClient`] used to upload, sort on GPU, and read back results.
+/// - `keys`: Host slice of `n` unsigned 32-bit sort keys.
+/// - `values`: Host slice of `n` associated `u32` payload values.
+///
+/// # Returns
+/// A tuple `(sorted_keys, sorted_values)` of host `Vec<u32>` buffers stably sorted in
+/// ascending order of `keys`.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `keys.len() != values.len()`.
+/// - [`LibreSparseError::DeviceError`] if reading the sorted device buffers back to host fails.
 pub fn radix_sort_u32_pairs<R: Runtime>(
     client: &ComputeClient<R>,
     keys: &[u32],
@@ -625,12 +683,44 @@ pub(crate) fn bits_needed(max_exclusive: usize) -> u32 {
     }
 }
 
-/// Assemble a sorted, duplicate-merged 0-based [`CsrMatrix`] directly on device from device-resident
-/// COO vectors `(rows, cols, values)` of equal length.
+/// Assembles a canonically sorted, duplicate-merged 0-based [`CsrMatrix`] directly on the GPU
+/// from device-resident COO triplet vectors `(rows, cols, values)`.
 ///
-/// Entries are stably sorted lexicographically by `(row, col)` using two passes of our portable
-/// GPU 4-bit LSD radix sort (`col` then `row`), and duplicate `(row, col)` coordinates are summed
-/// in fixed ascending original order for bit-reproducible output across all backends.
+/// Entries are stably sorted lexicographically by `(row, col)` using two passes of the
+/// portable GPU 4-bit LSD radix sort (sorting first by `col` using `bits_needed(ncols)` bits,
+/// then stably by `row` using `bits_needed(nrows)` bits). Contiguous duplicate `(row, col)`
+/// runs are identified via a Blelloch exclusive prefix sum and summed in fixed ascending
+/// original input order for bit-reproducible output across CUDA, Vulkan, and WebGPU. Finally,
+/// `row_ptr[0..=nrows]` is constructed via lock-free parallel binary search.
+///
+/// Note that callers using `coo_to_csr_device` directly are responsible for ensuring all
+/// device-resident `rows` lie in `0..nrows` and all `cols` lie in `0..ncols`; use
+/// [`coo_to_csr`] when uploading unvalidated host arrays.
+///
+/// # References
+/// - Merrill, D., & Grimshaw, A. (2011). High Performance and Scalable Radix Sorting: A Case
+///   Study of Implementing Dynamic Parallelism for GPU Computing. *Parallel Processing Letters*,
+///   21(2), 245–272.
+/// - Blelloch, G. E. (1990). *Prefix Sums and Their Applications*. CMU-CS-90-190.
+/// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.). SIAM, §3.4.
+///
+/// # Parameters
+/// - `client`: CubeCL [`ComputeClient`] used to enqueue GPU assembly kernels.
+/// - `nrows`: Number of rows of the resulting sparse matrix.
+/// - `ncols`: Number of columns of the resulting sparse matrix.
+/// - `rows`: Device vector of `nnz_coo` 0-based row indices (`0 <= rows[k] < nrows`).
+/// - `cols`: Device vector of `nnz_coo` 0-based column indices (`0 <= cols[k] < ncols`).
+/// - `values`: Device vector of `nnz_coo` numeric values matching `rows` and `cols`.
+///
+/// # Returns
+/// A canonically sorted (`is_sorted() == true`), duplicate-free 0-based [`CsrMatrix`] of
+/// shape `nrows × ncols` residing in device memory.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidCsr`] if `rows`, `cols`, and `values` do not have identical
+///   lengths.
+/// - [`LibreSparseError::DeviceError`] if reading back the single `u32` unique-entry count
+///   from device memory fails.
 pub fn coo_to_csr_device<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     nrows: usize,
@@ -798,8 +888,34 @@ pub fn coo_to_csr_device<R: Runtime, F: Float + CubeElement>(
     ))
 }
 
-/// Validate host COO triplets `(rows, cols, values)` and assemble a sorted, duplicate-merged
-/// 0-based [`CsrMatrix`] on GPU via portable radix sort.
+/// Validates host COO triplets `(rows, cols, values)` and assembles a canonically sorted,
+/// duplicate-merged 0-based [`CsrMatrix`] on the GPU via portable radix sort.
+///
+/// Performs eager host-side bounds and length validation, uploads the triplet arrays, and
+/// delegates sorting, duplicate summation, and `row_ptr` construction to [`coo_to_csr_device`].
+///
+/// # References
+/// - Merrill, D., & Grimshaw, A. (2011). High Performance and Scalable Radix Sorting: A Case
+///   Study of Implementing Dynamic Parallelism for GPU Computing. *Parallel Processing Letters*,
+///   21(2), 245–272.
+/// - Blelloch, G. E. (1990). *Prefix Sums and Their Applications*. CMU-CS-90-190.
+///
+/// # Parameters
+/// - `client`: CubeCL [`ComputeClient`] used to upload triplets and enqueue GPU assembly kernels.
+/// - `nrows`: Number of rows of the resulting sparse matrix.
+/// - `ncols`: Number of columns of the resulting sparse matrix.
+/// - `rows`: Host slice of `nnz_coo` 0-based row indices (`0 <= rows[k] < nrows`).
+/// - `cols`: Host slice of `nnz_coo` 0-based column indices (`0 <= cols[k] < ncols`).
+/// - `values`: Host slice of `nnz_coo` numeric values matching `rows` and `cols`.
+///
+/// # Returns
+/// A canonically sorted (`is_sorted() == true`), duplicate-free 0-based [`CsrMatrix`] of
+/// shape `nrows × ncols` residing in device memory.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidCsr`] if `rows`, `cols`, and `values` differ in length or if
+///   any row or column index is negative or out of bounds.
+/// - [`LibreSparseError::DeviceError`] if reading back the unique-entry count from GPU fails.
 pub fn coo_to_csr<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     nrows: usize,
@@ -870,11 +986,34 @@ fn csr_expand_rows_kernel(
 }
 
 impl<R: Runtime, F: Float + CubeElement> CsrMatrix<R, F> {
-    /// Return a canonically sorted copy of this CSR matrix with strictly ascending column indices
-    /// per row and any duplicate `(row, col)` entries deterministically summed on GPU.
+    /// Returns a canonically sorted copy of this [`CsrMatrix`] with strictly ascending column
+    /// indices per row and any duplicate `(row, col)` entries deterministically summed on GPU.
+    ///
+    /// If `self.is_sorted()` is already `true` (or `self.nnz() == 0`), takes a fast path that
+    /// shares the immutable `row_ptr`/`col_ind` handles, clones `values` on device, and
+    /// preserves `pattern_id`. Otherwise, expands `row_ptr` into explicit row indices via
+    /// parallel upper-bound binary search and re-assembles the matrix through
+    /// [`coo_to_csr_device`].
     ///
     /// Useful after ingesting unsorted CSR data (e.g., from external formats) before calling
     /// routines that require sorted rows such as [`crate::csr_geam`] or [`crate::CsrGeamPlan`].
+    ///
+    /// # References
+    /// - Merrill, D., & Grimshaw, A. (2011). High Performance and Scalable Radix Sorting: A Case
+    ///   Study of Implementing Dynamic Parallelism for GPU Computing. *Parallel Processing Letters*,
+    ///   21(2), 245–272.
+    ///
+    /// # Parameters
+    /// - `self`: Input 0-based [`CsrMatrix`] residing in device memory (possibly unsorted or
+    ///   containing duplicate `(row, col)` entries).
+    /// - `client`: CubeCL [`ComputeClient`] used to enqueue GPU sorting and assembly kernels.
+    ///
+    /// # Returns
+    /// A canonically sorted (`is_sorted() == true`) [`CsrMatrix`] with duplicate entries summed.
+    ///
+    /// # Errors
+    /// Returns [`LibreSparseError::DeviceError`] if reading back the unique-entry count from GPU
+    /// fails during unsorted re-assembly.
     pub fn sort_indices(&self, client: &ComputeClient<R>) -> Result<Self> {
         let nrows = self.nrows();
         let ncols = self.ncols();

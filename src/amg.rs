@@ -1,19 +1,42 @@
-//! GPU Algebraic Multigrid (`AMG`) preconditioner supporting **Smoothed Aggregation**
-//! (Vaněk–Mandel–Brezina with Bell–Dalton–Olson GPU MIS-2 parallel aggregation) and **Classical
-//! Ruge–Stüben** (GPU PMIS coarsening with direct interpolation).
+//! GPU Algebraic Multigrid (`AMG`) preconditioner supporting **Smoothed Aggregation** and
+//! **Classical Ruge–Stüben** coarsening.
 //!
-//! Designed for mesh-independent $O(N)$ iterative convergence on large 2D/3D elliptic PDEs,
-//! structural mechanics, elasticity, and FEM discretizations:
-//! - GPU parallel strength-of-connection filtering (symmetric SA & Ruge–Stüben classical)
-//! - GPU parallel MIS-2 aggregation and PMIS C/F coarsening (zero float atomics, WGSL-safe)
-//! - GPU tentative & Jacobi-smoothed prolongators $P = (I - \omega D_f^{-1} A_f) P_0$ with exact
-//!   near-nullspace tracking across levels
-//! - GPU Galerkin triple-product coarse operators $A_c = P^T A P$ reusing `csr_spgemm` &
-//!   `csr_transpose` (with reusable plans for fast `refactorize`)
-//! - V-cycle, W-cycle (SPD for [`pcg_solve`](crate::pcg_solve)), and Notay's K-cycle (for
-//!   [`fcg_solve`](crate::fcg_solve) / [`fgmres_solve`](crate::fgmres_solve))
-//! - Exact GPU coarse-level solves via [`potrf`](crate::potrf)/[`potrs_vec`](crate::potrs_vec),
+//! Algebraic Multigrid achieves mesh-independent `O(N)` convergence on large 2D/3D elliptic PDEs,
+//! structural mechanics, elasticity, and finite-element discretizations by combining fine-grid
+//! high-frequency smoothing with recursive coarse-grid corrections:
+//!
+//! - **Coarsening & interpolation**:
+//!   - [`AmgMethod::SmoothedAggregation`]: symmetric strength-of-connection filtering, GPU parallel
+//!     MIS-2 aggregation (Bell–Dalton–Olson), exact near-nullspace tracking across levels without
+//!     floating-point atomics, and optional damped-Jacobi prolongator smoothing
+//!     `P = (I - ω D_f⁻¹ A_f) P_0`.
+//!   - [`AmgMethod::Classical`]: Ruge–Stüben strength-of-connection filtering, GPU PMIS C/F
+//!     splitting, and direct interpolation.
+//! - **Galerkin coarse operators**: `A_c = Pᵀ A P` assembled on GPU via [`crate::csr_transpose`]
+//!   and reusable [`CsrSpgemmPlan`]s so [`AmgPreconditioner::refactorize`] updates numerical values
+//!   across the entire hierarchy without rebuilding aggregates or sparsity patterns.
+//! - **Multigrid cycles**:
+//!   - [`AmgCycle::V`] and [`AmgCycle::W`]: linear, symmetric positive-definite cycles when paired
+//!     with SPD smoothers on an SPD matrix — directly compatible with [`pcg_solve`](crate::pcg_solve).
+//!   - [`AmgCycle::K`]: Notay's nonlinear 2-step Krylov-accelerated K-cycle — pair with flexible
+//!     solvers [`fcg_solve`](crate::fcg_solve) or [`fgmres_solve`](crate::fgmres_solve).
+//! - **GPU smoothers & coarse solvers**: Chebyshev polynomial, ℓ₁-Jacobi, or multicolored
+//!   Gauss-Seidel/SOR smoothers; exact GPU coarse solves via [`potrf`](crate::potrf)/[`potrs_vec`](crate::potrs_vec),
 //!   [`SparseCholesky`], or [`getrf`](crate::getrf)/[`getrs_vec`](crate::getrs_vec) fallback.
+//!
+//! # References
+//!
+//! - P. Vaněk, J. Mandel, and M. Brezina, "Algebraic Multigrid by Smoothed Aggregation for Second
+//!   and Fourth Order Elliptic Problems," *Computing*, 56(3):179–196, 1996.
+//! - N. Bell, S. Dalton, and L. N. Olson, "Exposing Fine-Grained Parallelism in Algebraic Multigrid
+//!   Methods," *SIAM Journal on Scientific Computing*, 34(4):C123–C152, 2012.
+//! - J. W. Ruge and K. Stüben, "Algebraic Multigrid," in *Multigrid Methods*, Frontiers in Applied
+//!   Mathematics, Vol. 3, SIAM, 1987, pp. 73–130.
+//! - H. De Sterck, U. M. Yang, and J. J. Heys, "Reducing Complexity in Parallel Algebraic
+//!   Multigrid Preconditioners," *SIAM Journal on Matrix Analysis and Applications*,
+//!   27(4):1019–1039, 2006.
+//! - Y. Notay and P. S. Vassilevski, "Recursive Krylov-Based Multigrid Cycles," *Numerical Linear
+//!   Algebra with Applications*, 15(5):473–487, 2008.
 
 use core::mem::size_of;
 use std::sync::Mutex;
@@ -44,86 +67,144 @@ use crate::types::{CsrMatrix, DeviceVec, launch_config_1d};
 // Configuration & Diagnostics Types
 // ============================================================================
 
-/// Algebraic multigrid coarsening and interpolation strategy.
+/// Algebraic multigrid coarsening and prolongation strategy for [`AmgPreconditioner`].
+///
+/// Both strategies construct symmetric Galerkin coarse operators `A_c = Pᵀ A P` on the GPU.
+/// When combined with [`AmgCycle::V`] or [`AmgCycle::W`] and an SPD smoother on an SPD matrix,
+/// either method produces an SPD preconditioner suitable for [`pcg_solve`](crate::pcg_solve).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AmgMethod {
-    /// Smoothed Aggregation AMG (Bell–Dalton–Olson GPU MIS-2 aggregation + Jacobi-smoothed
-    /// prolongator $P = (I - \omega D_f^{-1} A_f) P_0$). Recommended default for SPD elliptic PDEs
-    /// and FEM systems.
+    /// Smoothed Aggregation AMG (Vaněk–Mandel–Brezina with Bell–Dalton–Olson GPU MIS-2 parallel
+    /// aggregation).
+    ///
+    /// Groups strongly connected DOFs into distance-2 aggregates, builds a piecewise-constant
+    /// tentative prolongator `P_0` preserving the tracked near-nullspace vector, and (when
+    /// [`AmgConfig::smooth_prolongator`] is `true`) applies one damped-Jacobi smoothing step
+    /// `P = (I - ω D_f⁻¹ A_f) P_0`. Recommended default for SPD elliptic PDEs and FEM systems.
     SmoothedAggregation,
-    /// Classical Ruge–Stüben AMG (GPU PMIS C/F splitting + direct interpolation).
+    /// Classical Ruge–Stüben AMG with GPU PMIS (Parallel Modified Independent Set) C/F splitting
+    /// and direct interpolation.
+    ///
+    /// Selects coarse (C) and fine (F) points in parallel on the strength graph and interpolates
+    /// F-points from their strong C-point neighbors. Well suited to M-matrix discretizations and
+    /// anisotropic diffusion problems.
     Classical,
 }
 
-/// Multigrid cycle traversal type.
+/// Multigrid cycle traversal strategy for [`AmgPreconditioner`].
+///
+/// Controls how coarse-grid corrections are recursively invoked at each level and determines
+/// whether the resulting preconditioner is linear/SPD or nonlinear.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AmgCycle {
-    /// V-cycle (1 coarse recursion per level; symmetric SPD preconditioner for `pcg_solve`).
+    /// Standard V-cycle: 1 coarse-grid recursion per level.
+    ///
+    /// Lowest per-application cost. Produces a symmetric positive-definite preconditioner for SPD
+    /// matrices (with symmetric pre/post smoothing), ideal for [`pcg_solve`](crate::pcg_solve).
     V,
-    /// W-cycle (2 coarse recursions per level; symmetric SPD preconditioner for `pcg_solve`).
+    /// W-cycle: 2 coarse-grid recursions per intermediate level.
+    ///
+    /// Stronger coarse-grid correction than a V-cycle at moderate extra cost. Remains linear and
+    /// SPD for SPD matrices, directly compatible with [`pcg_solve`](crate::pcg_solve).
     W,
-    /// Notay's nonlinear K-cycle (2-step Krylov acceleration on each coarse level; pair with
-    /// [`fcg_solve`](crate::fcg_solve) or [`fgmres_solve`](crate::fgmres_solve)).
+    /// Notay's nonlinear K-cycle: 2-step flexible Krylov (FCG/GCR) acceleration on each
+    /// intermediate coarse level.
+    ///
+    /// Significantly improves robustness for unsmoothed aggregation, high-contrast coefficients,
+    /// or difficult PDEs, but makes the preconditioner nonlinear (variable between outer steps).
+    /// Must be paired with a flexible Krylov solver such as [`fcg_solve`](crate::fcg_solve) or
+    /// [`fgmres_solve`](crate::fgmres_solve).
     K,
 }
 
-/// Smoother choice for AMG pre- and post-smoothing.
+/// Smoother choice for pre- and post-smoothing on all non-coarsest levels of [`AmgPreconditioner`].
+///
+/// All three smoother options preserve symmetry of V- and W-cycles on SPD matrices:
+/// `Chebyshev` and `L1Jacobi` are inherently symmetric, while `MulticolorGs` runs forward sweeps
+/// during pre-smoothing and backward sweeps during post-smoothing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AmgSmootherKind {
-    /// 1st-kind polynomial Chebyshev smoother (pure SpMV-only, SPD, ideal for CUDA & WebGPU).
+    /// 1st-kind polynomial Chebyshev smoother ([`ChebyshevSmoother`]).
+    ///
+    /// Pure SpMV-only execution with zero triangular solves and zero host synchronization per
+    /// cycle; SPD on SPD matrices and well suited for both CUDA and WebGPU backends.
     Chebyshev {
-        /// Polynomial degree (`>= 1`; typical: `2` or `3`).
+        /// Chebyshev polynomial degree (`>= 1`; typical: `2` or `3`).
         degree: usize,
-        /// Lower spectral interval ratio (`0.05..0.30`; typical: `0.08`).
+        /// Lower spectral interval ratio `lower_ratio × λ̂_max` in `(0, 1)` (typical: `0.05..0.30`,
+        /// default `0.08`).
         lower_ratio: f64,
     },
-    /// Unconditionally convergent $\ell_1$-Jacobi smoother (pure SpMV-only, SPD).
+    /// Unconditionally convergent ℓ₁-Jacobi smoother ([`L1JacobiSmoother`]).
+    ///
+    /// Pure SpMV-only and strictly SPD on SPD matrices without spectral-radius estimation.
     L1Jacobi {
-        /// Damping factor (`> 0.0`; `1.0` is unconditionally convergent for SPD matrices).
+        /// Positive damping factor `ω > 0` (`1.0` is unconditionally convergent for SPD matrices).
         damping: f64,
     },
-    /// Parallel multicolored Gauss-Seidel / SOR (forward pre-smooth, backward post-smooth -> SPD).
+    /// Parallel multicolored Gauss-Seidel / SOR smoother ([`MulticolorGsSmoother`]).
+    ///
+    /// Runs forward color sweeps during pre-smoothing and backward color sweeps during
+    /// post-smoothing so the combined V/W-cycle remains symmetric positive-definite for SPD `A`.
     MulticolorGs {
-        /// Relaxation parameter $\omega \in (0, 2)$ (`1.0` = Gauss-Seidel).
+        /// Relaxation parameter `ω` in `(0, 2)` (`1.0` = Gauss-Seidel, `> 1.0` = SOR).
         omega: f64,
     },
 }
 
-/// Coarse-level direct solver backend selected for the coarsest AMG level.
+/// Direct solver backend selected automatically for the coarsest level of [`AmgPreconditioner`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoarseSolverKind {
-    /// Dense GPU Cholesky (`potrf` + `potrs_vec`).
+    /// Dense GPU Cholesky factorization via [`potrf`](crate::potrf) and [`potrs_vec`](crate::potrs_vec)
+    /// (used when the coarsest dimension is at most [`AmgConfig::dense_coarse_threshold`] and the
+    /// coarse operator is SPD).
     DenseCholesky,
-    /// Sparse multifrontal GPU Cholesky (`SparseCholesky` with AMD ordering).
+    /// Sparse multifrontal GPU Cholesky factorization via [`SparseCholesky`] with AMD ordering
+    /// (used when the coarsest dimension exceeds [`AmgConfig::dense_coarse_threshold`] and the
+    /// coarse operator is SPD).
     SparseCholesky,
-    /// Dense GPU LU with partial pivoting fallback (for non-SPD coarse operators).
+    /// Dense GPU LU factorization with partial pivoting via [`getrf`](crate::getrf) and
+    /// [`getrs_vec`](crate::getrs_vec), used automatically as a fallback if Cholesky fails on a
+    /// non-SPD or nearly singular coarse operator.
     DenseLu,
 }
 
-/// Configuration for [`AmgPreconditioner`].
+/// Configuration parameters for constructing an [`AmgPreconditioner`].
+///
+/// Use [`AmgConfig::smoothed_aggregation`] (also [`Default::default`]) or [`AmgConfig::classical`]
+/// as starting presets and override individual fields as needed.
 #[derive(Debug, Clone, Copy)]
 pub struct AmgConfig {
-    /// Coarsening / interpolation method (`SmoothedAggregation` or `Classical`).
+    /// Coarsening and prolongation strategy ([`AmgMethod::SmoothedAggregation`] or
+    /// [`AmgMethod::Classical`]).
     pub method: AmgMethod,
-    /// Cycle type (`V`, `W`, or `K`).
+    /// Multigrid cycle type ([`AmgCycle::V`], [`AmgCycle::W`], or [`AmgCycle::K`]).
     pub cycle: AmgCycle,
-    /// Smoother type used on all non-coarsest levels.
+    /// Smoother applied on every non-coarsest level.
     pub smoother: AmgSmootherKind,
-    /// Number of pre-smoothing sweeps per level.
+    /// Number of pre-smoothing sweeps per level (0 disables pre-smoothing).
     pub pre_sweeps: usize,
-    /// Number of post-smoothing sweeps per level.
+    /// Number of post-smoothing sweeps per level (0 disables post-smoothing). For SPD V/W-cycles
+    /// with [`pcg_solve`](crate::pcg_solve), set `pre_sweeps == post_sweeps`.
     pub post_sweeps: usize,
-    /// Strength-of-connection threshold $\theta \in [0, 1)$.
+    /// Strength-of-connection threshold `θ` in `[0, 1)`.
+    ///
+    /// In [`AmgMethod::SmoothedAggregation`], entry `(i, j)` is strong when
+    /// `A[i, j]² >= θ² |A[i, i]| |A[j, j]|` (typical: `0.0`–`0.08`). In [`AmgMethod::Classical`],
+    /// entry `(i, j)` is strong when `-A[i, j] >= θ max_{k != i}(-A[i, k])` (typical: `0.25`).
     pub strength_threshold: f64,
-    /// Whether to apply Jacobi prolongator smoothing $P = (I - \omega D_f^{-1} A_f) P_0$ in
-    /// `SmoothedAggregation` mode (setting `false` yields pure unsmoothed aggregation).
+    /// Whether to apply one damped-Jacobi prolongator smoothing step
+    /// `P = (I - ω D_f⁻¹ A_f) P_0` in [`AmgMethod::SmoothedAggregation`] mode.
+    ///
+    /// Setting this to `false` yields pure unsmoothed aggregation (often paired with
+    /// [`AmgCycle::K`]). Ignored in [`AmgMethod::Classical`] mode.
     pub smooth_prolongator: bool,
-    /// Maximum number of levels in the hierarchy (including finest and coarsest).
+    /// Maximum number of hierarchy levels, including finest and coarsest (`>= 1`).
     pub max_levels: usize,
-    /// Stop coarsening once the level dimension satisfies `n <= max_coarse_size`.
+    /// Coarsening stops once the current level dimension satisfies `n <= max_coarse_size` (`>= 1`).
     pub max_coarse_size: usize,
-    /// Coarse levels with `n <= dense_coarse_threshold` use GPU `DenseCholesky` (larger coarse
-    /// levels use `SparseCholesky`).
+    /// Dimension threshold below which the coarsest operator is solved with GPU
+    /// [`CoarseSolverKind::DenseCholesky`] rather than [`CoarseSolverKind::SparseCholesky`].
     pub dense_coarse_threshold: usize,
 }
 
@@ -134,7 +215,16 @@ impl Default for AmgConfig {
 }
 
 impl AmgConfig {
-    /// Recommended Smoothed Aggregation configuration (Chebyshev degree 2, V-cycle).
+    /// Returns the recommended Smoothed Aggregation preset for SPD elliptic PDEs and FEM systems.
+    ///
+    /// Uses [`AmgMethod::SmoothedAggregation`], [`AmgCycle::V`], degree-2 Chebyshev smoothing
+    /// (`lower_ratio = 0.08`), 1 pre/post sweep, `strength_threshold = 0.08`, smoothed
+    /// prolongators, `max_levels = 12`, `max_coarse_size = 128`, and
+    /// `dense_coarse_threshold = 256`.
+    ///
+    /// # Returns
+    ///
+    /// Default Smoothed Aggregation [`AmgConfig`].
     pub fn smoothed_aggregation() -> Self {
         Self {
             method: AmgMethod::SmoothedAggregation,
@@ -153,7 +243,15 @@ impl AmgConfig {
         }
     }
 
-    /// Recommended Classical Ruge–Stüben PMIS configuration (Chebyshev degree 2, V-cycle).
+    /// Returns the recommended Classical Ruge–Stüben PMIS preset.
+    ///
+    /// Uses [`AmgMethod::Classical`], [`AmgCycle::V`], degree-2 Chebyshev smoothing
+    /// (`lower_ratio = 0.08`), 1 pre/post sweep, `strength_threshold = 0.25`, `max_levels = 12`,
+    /// `max_coarse_size = 128`, and `dense_coarse_threshold = 256`.
+    ///
+    /// # Returns
+    ///
+    /// Default Classical Ruge–Stüben [`AmgConfig`].
     pub fn classical() -> Self {
         Self {
             method: AmgMethod::Classical,
@@ -227,20 +325,25 @@ impl AmgConfig {
     }
 }
 
-/// Diagnostic summary of an [`AmgPreconditioner`] hierarchy.
+/// Diagnostic summary of a constructed [`AmgPreconditioner`] hierarchy.
+///
+/// Useful for inspecting coarsening rates, memory overhead (grid and operator complexity), and
+/// the coarsest-level direct solver backend.
 #[derive(Debug, Clone)]
 pub struct AmgHierarchyStats {
-    /// Total number of levels (finest = level `0`, coarsest = level `num_levels - 1`).
+    /// Total number of levels in the hierarchy (finest = level `0`, coarsest = `num_levels - 1`).
     pub num_levels: usize,
-    /// Matrix dimension `n_l` at each level.
+    /// Matrix dimension `n_l` at each level `l = 0..num_levels`.
     pub level_dims: Vec<usize>,
-    /// Nonzero count `nnz(A_l)` at each level.
+    /// Nonzero count `nnz(A_l)` at each level `l = 0..num_levels`.
     pub level_nnz: Vec<usize>,
-    /// Grid complexity $\sum_\ell n_\ell / n_0$.
+    /// Grid complexity `(∑_l n_l) / n_0` measuring total unknowns across all levels relative to
+    /// the finest level (`1.0` for a single-level hierarchy).
     pub grid_complexity: f64,
-    /// Operator complexity $\sum_\ell \operatorname{nnz}(A_\ell) / \operatorname{nnz}(A_0)$.
+    /// Operator complexity `(∑_l nnz(A_l)) / nnz(A_0)` measuring total matrix storage and
+    /// approximate work per V-cycle relative to one fine-level SpMV.
     pub operator_complexity: f64,
-    /// Coarse-level direct solver backend used on level `num_levels - 1`.
+    /// Direct solver backend selected for the coarsest level `num_levels - 1`.
     pub coarse_solver: CoarseSolverKind,
 }
 
@@ -2154,13 +2257,37 @@ struct AmgLevel<R: Runtime, F: Float> {
 
 /// Portable GPU Algebraic Multigrid (`AMG`) preconditioner implementing [`Preconditioner`].
 ///
-/// Supports both **Smoothed Aggregation** (`AmgMethod::SmoothedAggregation`) and **Classical
-/// Ruge–Stüben PMIS** (`AmgMethod::Classical`), with V-cycle, W-cycle, and Notay K-cycle
-/// traversals, GPU-native smoothers (Chebyshev, $\ell_1$-Jacobi, Multicolor Gauss-Seidel/SOR),
-/// and exact GPU coarse solves (`DenseCholesky` / `SparseCholesky`).
+/// Builds a multilevel hierarchy `A_0, A_1, ..., A_{L-1}` directly on the GPU using either
+/// **Smoothed Aggregation** ([`AmgMethod::SmoothedAggregation`]) or **Classical Ruge–Stüben PMIS**
+/// ([`AmgMethod::Classical`]), with Galerkin coarse operators `A_{l+1} = P_lᵀ A_l P_l`,
+/// GPU-native smoothers (Chebyshev, ℓ₁-Jacobi, or multicolored Gauss-Seidel/SOR), and exact GPU
+/// coarse solves (`DenseCholesky`, `SparseCholesky`, or `DenseLu` fallback).
 ///
-/// All level vectors are pre-allocated during setup so [`Preconditioner::apply`] performs
-/// **zero GPU memory allocations**.
+/// # Solver Pairing
+///
+/// - With [`AmgCycle::V`] or [`AmgCycle::W`] and `pre_sweeps == post_sweeps` on an SPD matrix `A`,
+///   the preconditioner is linear and strictly SPD — pair with [`pcg_solve`](crate::pcg_solve).
+/// - With [`AmgCycle::K`] (Notay's nonlinear Krylov K-cycle), the operator varies across outer
+///   iterations — pair with flexible Krylov solvers [`fcg_solve`](crate::fcg_solve) or
+///   [`fgmres_solve`](crate::fgmres_solve).
+/// - Also usable as a right preconditioner in [`gmres_solve`](crate::gmres_solve) for symmetric or
+///   mildly nonsymmetric elliptic systems.
+///
+/// All level residual and coarse-grid work vectors are pre-allocated during setup so
+/// [`Preconditioner::apply`] performs **zero GPU memory allocations**.
+///
+/// # References
+///
+/// - P. Vaněk, J. Mandel, and M. Brezina, "Algebraic Multigrid by Smoothed Aggregation for Second
+///   and Fourth Order Elliptic Problems," *Computing*, 56(3):179–196, 1996.
+/// - N. Bell, S. Dalton, and L. N. Olson, "Exposing Fine-Grained Parallelism in Algebraic Multigrid
+///   Methods," *SIAM Journal on Scientific Computing*, 34(4):C123–C152, 2012.
+/// - J. W. Ruge and K. Stüben, "Algebraic Multigrid," in *Multigrid Methods*, SIAM, 1987.
+/// - H. De Sterck, U. M. Yang, and J. J. Heys, "Reducing Complexity in Parallel Algebraic
+///   Multigrid Preconditioners," *SIAM Journal on Matrix Analysis and Applications*,
+///   27(4):1019–1039, 2006.
+/// - Y. Notay and P. S. Vassilevski, "Recursive Krylov-Based Multigrid Cycles," *Numerical Linear
+///   Algebra with Applications*, 15(5):473–487, 2008.
 pub struct AmgPreconditioner<R: Runtime, F: Float + CubeElement> {
     n: usize,
     config: AmgConfig,
@@ -2171,13 +2298,56 @@ pub struct AmgPreconditioner<R: Runtime, F: Float + CubeElement> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AmgPreconditioner<R, F> {
-    /// Construct an AMG preconditioner using the default Smoothed Aggregation configuration
+    /// Constructs an AMG preconditioner using the default Smoothed Aggregation configuration
     /// ([`AmgConfig::smoothed_aggregation`]).
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to build the hierarchy on GPU.
+    /// - `a`: Square `n × n` sparse system matrix in CSR format (typically SPD).
+    ///
+    /// # Returns
+    ///
+    /// A fully constructed [`AmgPreconditioner`] ready for [`Preconditioner::apply`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+    /// - [`LibreSparseError::DeviceError`] or factorization errors from the coarsest-level direct
+    ///   solver if GPU setup or coarse factorization fails.
     pub fn from_csr(client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Self> {
         Self::from_csr_with_config(client, a, AmgConfig::default())
     }
 
-    /// Construct an AMG preconditioner with a custom [`AmgConfig`].
+    /// Constructs an AMG preconditioner with a custom [`AmgConfig`].
+    ///
+    /// Repeatedly computes the strength-of-connection graph, builds the prolongator `P_l` (via
+    /// GPU MIS-2 Smoothed Aggregation with near-nullspace tracking or GPU PMIS Classical
+    /// Ruge–Stüben), forms the Galerkin coarse matrix `A_{l+1} = P_lᵀ A_l P_l` with reusable
+    /// [`CsrSpgemmPlan`]s, and constructs the level smoother until `max_levels` is reached,
+    /// `n_l <= max_coarse_size`, or coarsening stalls (`n_{l+1} > 0.85 * n_l`). The coarsest
+    /// operator is then factored directly on the GPU.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to launch GPU setup kernels and allocate hierarchy
+    ///   storage.
+    /// - `a`: Square `n × n` sparse system matrix in CSR format.
+    /// - `config`: AMG hierarchy, cycle, smoother, and coarse-solver configuration.
+    ///
+    /// # Returns
+    ///
+    /// A constructed [`AmgPreconditioner`] with pre-allocated zero-allocation cycle workspaces.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if `config` has an invalid `strength_threshold`
+    ///   (outside `[0, 1)`), `max_levels == 0`, `max_coarse_size == 0`, or invalid smoother
+    ///   parameters.
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+    /// - [`LibreSparseError::DeviceError`] or coarse-level factorization errors (e.g.,
+    ///   [`LibreSparseError::NumericalBreakdown`]) if GPU kernels or coarse direct factorization
+    ///   fail.
     pub fn from_csr_with_config(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
@@ -2315,9 +2485,31 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AmgPreconditioner<R
         })
     }
 
-    /// Recompute Galerkin coarse operators $A_c = P^T A P$, level smoothers, and the coarse
-    /// direct factor when the fine matrix values change while keeping the same sparsity pattern
-    /// (reuses all prolongators $P$, restrictions $R$, and `CsrSpgemmPlan`s!).
+    /// Recomputes Galerkin coarse operators `A_{l+1} = P_lᵀ A_l P_l`, level smoothers, and the
+    /// coarsest direct factorization when fine-level matrix values change with a fixed sparsity
+    /// pattern.
+    ///
+    /// Reuses the existing prolongators `P_l`, restrictions `R_l = P_lᵀ`, and symbolic
+    /// [`CsrSpgemmPlan`]s across all levels, avoiding the cost of rebuilding aggregates or
+    /// sparsity patterns during nonlinear/time-stepping solves.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to run value-update kernels and coarse factorization.
+    /// - `a`: Updated `n × n` fine-level sparse matrix in CSR format with the same sparsity
+    ///   pattern (and `nnz`) as the matrix used during construction.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a.nrows() != n` or `a.ncols() != n`.
+    /// - [`LibreSparseError::InvalidCsr`] if `a.nnz()` differs from the original fine-level matrix
+    ///   (for hierarchies with at least 2 levels).
+    /// - [`LibreSparseError::DeviceError`] or coarse-level factorization / smoother update errors
+    ///   (such as [`LibreSparseError::NumericalBreakdown`]) if numerical updates fail.
     pub fn refactorize(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
         if a.nrows() != self.n || a.ncols() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
@@ -2379,25 +2571,38 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AmgPreconditioner<R
         Ok(())
     }
 
-    /// Return diagnostic statistics of the constructed AMG hierarchy.
+    /// Returns diagnostic statistics of the constructed AMG hierarchy.
+    ///
+    /// # Returns
+    ///
+    /// Reference to [`AmgHierarchyStats`] containing level dimensions, nonzero counts, grid and
+    /// operator complexities, and the active coarsest-level solver backend.
     #[inline]
     pub fn stats(&self) -> &AmgHierarchyStats {
         &self.stats
     }
 
-    /// Total number of levels in the hierarchy (finest + coarse levels).
+    /// Returns the total number of levels in the hierarchy (finest plus all coarse levels).
+    ///
+    /// # Returns
+    ///
+    /// Level count `L >= 1`.
     #[inline]
     pub fn num_levels(&self) -> usize {
         self.stats.num_levels
     }
 
-    /// Active [`AmgConfig`].
+    /// Returns the active [`AmgConfig`] used to build this preconditioner.
+    ///
+    /// # Returns
+    ///
+    /// Copy of the [`AmgConfig`].
     #[inline]
     pub fn config(&self) -> AmgConfig {
         self.config
     }
 
-    /// Recursive multigrid cycle on level `lvl_idx`, solving $A_\ell x_\ell \approx b_\ell$
+    /// Recursive multigrid cycle on level `lvl_idx`, solving `A_l x_l ≈ b_l`
     /// starting from zero initial guess.
     fn run_cycle(
         &self,
@@ -2532,6 +2737,23 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AmgPreconditioner<R
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F>
     for AmgPreconditioner<R, F>
 {
+    /// Applies one multigrid cycle (`V`, `W`, or Notay `K`) starting from a zero initial guess to
+    /// compute `z = M⁻¹ r` with zero GPU memory allocations.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to run smoothers, SpMVs, and coarse solves.
+    /// - `r`: Input residual vector of length `n`.
+    /// - `z`: Output preconditioned vector of length `n`, overwritten with the AMG cycle result.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `r.len() != n` or `z.len() != n`.
+    /// - Errors propagated from level smoothers, SpMV, or the coarsest-level direct solver.
     fn apply(
         &self,
         client: &ComputeClient<R>,

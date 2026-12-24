@@ -1,8 +1,35 @@
-//! Blocked lower-triangular dense Cholesky factorization (`potrf`) and solve (`potrs`, `potrs_vec`).
+//! Blocked dense Cholesky factorization ([`potrf`], [`potrf_uplo`], [`potrf_device_status`],
+//! [`potrf_uplo_device_status`]), triangular solves ([`potrs`], [`potrs_vec`], [`potrs_uplo`],
+//! [`potrs_vec_uplo`]), and the stateful [`DenseCholesky`] direct solver.
 //!
-//! Computes $A = L L^T$ in-place on the lower triangle of a column-major symmetric positive
-//! definite (SPD) matrix $A$ (leaving the strictly upper triangle untouched), with device-resident
-//! non-SPD status reporting matching LAPACK / cuSOLVER `info` semantics.
+//! Computes `A = L Lᵀ` ([`Uplo::Lower`]) or `A = Uᵀ U` ([`Uplo::Upper`]) in place on the
+//! active triangle of a column-major symmetric positive definite (SPD) [`DenseMatrix`] while
+//! leaving the opposite strict triangle untouched.
+//!
+//! # Algorithm
+//! Uses a blocked right-looking Cholesky factorization:
+//! - Small matrices (`n ≤ 64`) factor entirely inside shared memory in a single CTA using
+//!   register-resident 32×32 warp-shuffle kernels (or a portable 8-warp shared-memory kernel on
+//!   WebGPU/WGSL).
+//! - Larger matrices iterate over macro-panels, factoring each diagonal block in a single CTA,
+//!   updating the sub-diagonal/super-diagonal panel via blocked `TRSM`, and updating the
+//!   trailing Schur complement via compact triangular `SYRK` (`A₂₂ ← A₂₂ - L₂₁ L₂₁ᵀ`).
+//! - Positive-definiteness failures are recorded directly on the device in a LAPACK/cuSOLVER
+//!   `info`-compatible [`CholeskyStatus`] buffer, enabling asynchronous pipelines without
+//!   mid-factorization host synchronization.
+//!
+//! # High-Level vs Low-Level API
+//! - Use [`DenseCholesky`] for reusable factorization handles that own/reuse GPU buffers and
+//!   implement [`DirectSolver`](crate::DirectSolver).
+//! - Use [`potrf`]/[`potrf_uplo`] and [`potrs`]/[`potrs_vec`] for in-place LAPACK-style
+//!   control, or [`potrf_device_status`]/[`potrf_uplo_device_status`] when deferring status
+//!   checks to avoid GPU-host stalls.
+//!
+//! # References
+//! - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §4.2. Johns
+//!   Hopkins University Press.
+//! - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+//!   `xPOTRF` / `xPOTRS`. SIAM.
 
 use core::marker::PhantomData;
 
@@ -29,18 +56,32 @@ const POTRF_SINGLE_CTA_MAX_F32: usize = 64;
 const POTRF_MACRO_F64: usize = 64;
 const POTRF_SINGLE_CTA_MAX_F64: usize = 64;
 
-/// Device-resident LAPACK/cuSOLVER-style status buffer returned by [`potrf_device_status`].
+/// Device-resident LAPACK/cuSOLVER-style status buffer returned by [`potrf_device_status`] and
+/// [`potrf_uplo_device_status`].
 ///
-/// Contains a single `i32`:
-/// - `0`: factorization succeeded ($A$ is symmetric positive definite).
-/// - `k > 0`: the leading minor of order `k` (1-based) is not positive definite.
+/// Used for zero-sync GPU failure reporting in batched, asynchronous, or mixed-precision
+/// pipelines: the factorization kernels write the status directly to GPU memory without
+/// stalling the host, and callers inspect it later via [`CholeskyStatus::read_info`] or
+/// [`CholeskyStatus::check`].
+///
+/// Contains a single `i32` (`info`):
+/// - `0`: factorization succeeded (`A` is symmetric positive definite).
+/// - `k > 0`: the leading principal minor of order `k` (1-based) is not positive definite
+///   (a non-positive or `NaN` diagonal pivot was encountered at 0-based index `k - 1`).
 pub struct CholeskyStatus<R: Runtime> {
     handle: Handle,
     _marker: PhantomData<R>,
 }
 
 impl<R: Runtime> CholeskyStatus<R> {
-    /// Allocate a zero-initialized status buffer on device.
+    /// Allocate a zero-initialized (`info = 0`) device status buffer.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used to allocate and initialize the `1 × i32` GPU
+    ///   buffer.
+    ///
+    /// # Returns
+    /// A [`CholeskyStatus`] handle initialized to `0` (success).
     pub fn zero(client: &ComputeClient<R>) -> Self {
         let handle = client.create_from_slice(i32::as_bytes(&[0i32]));
         Self {
@@ -64,7 +105,18 @@ impl<R: Runtime> CholeskyStatus<R> {
         &self.handle
     }
 
-    /// Read the raw `i32` status value back to the host.
+    /// Synchronize and read the raw LAPACK-style `i32` status code back to the host.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used to transfer the status word from device to host.
+    ///
+    /// # Returns
+    /// `0` if the matrix was symmetric positive definite, or a 1-based pivot index `k > 0`
+    /// indicating the first non-positive leading minor.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`] if the device read fails or returns fewer than 4
+    ///   bytes.
     pub fn read_info(&self, client: &ComputeClient<R>) -> Result<i32> {
         let bytes = client
             .read_one(self.handle.clone())
@@ -76,8 +128,19 @@ impl<R: Runtime> CholeskyStatus<R> {
             .ok_or_else(|| LibreSparseError::DeviceError("short CholeskyStatus read".to_string()))
     }
 
-    /// Read the status from device and map any non-zero `info` to
+    /// Synchronize, read the device status, and map any non-zero `info` to
     /// [`LibreSparseError::NotPositiveDefinite`].
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used to read the status word from the device.
+    ///
+    /// # Returns
+    /// `Ok(())` when `info == 0`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::NotPositiveDefinite`] with `pivot = info as usize` (1-based) if
+    ///   the matrix failed positive definiteness.
+    /// - [`LibreSparseError::DeviceError`] if reading from the device fails.
     pub fn check(&self, client: &ComputeClient<R>) -> Result<()> {
         let info = self.read_info(client)?;
         if info == 0 {
@@ -2980,11 +3043,36 @@ pub(crate) fn potrf_submatrix_with_lowp<R: Runtime, F: Float + CubeElement + num
     }
 }
 
-/// Blocked lower-triangular Cholesky factorization ($A = L L^T$) with **zero host synchronization**.
+/// Blocked lower-triangular dense Cholesky factorization (`A = L Lᵀ`, LAPACK `POTRF`) with
+/// **zero host synchronization**.
 ///
-/// Overwrites the lower triangle of `a` with $L$ (leaving the strictly upper triangle untouched)
-/// and returns a device-resident [`CholeskyStatus`] handle. Call [`CholeskyStatus::check`] (or
-/// [`potrf`]) when you want to read the status back to the host.
+/// Overwrites the lower triangle of the column-major `n × n` matrix `a` with the lower
+/// triangular factor `L` (leaving the strictly upper triangle untouched) and returns a
+/// device-resident [`CholeskyStatus`] handle. Call [`CholeskyStatus::check`] (or use [`potrf`])
+/// when you want to synchronize and validate positive definiteness on the host.
+///
+/// # Algorithm
+/// Uses a blocked right-looking Cholesky decomposition: small matrices (`n ≤ 64`) factor
+/// entirely inside shared memory in a single CTA; larger matrices sweep macro-panels of width
+/// 64 via single-CTA diagonal factorization, blocked `TRSM` (`L₂₁ ← A₂₁ L₁₁⁻ᵀ`), and compact
+/// triangular `SYRK` (`A₂₂ ← A₂₂ - L₂₁ L₂₁ᵀ`).
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the factorization kernels are enqueued.
+/// - `a`: Square `n × n` column-major [`DenseMatrix`] whose lower triangle stores the symmetric
+///   input matrix `A` on entry and is overwritten in place with `L` on exit.
+///
+/// # Returns
+/// A GPU-resident [`CholeskyStatus`] handle (`0` if SPD, or 1-based failing pivot index `k`).
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+///
+/// # References
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §4.2. Johns
+///   Hopkins University Press.
+/// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+///   `xPOTRF`. SIAM.
 pub fn potrf_device_status<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &mut DenseMatrix<R, F>,
@@ -3050,11 +3138,32 @@ pub(crate) fn potrf_f32_with_lowp<R: Runtime>(
     Ok(status)
 }
 
-/// Blocked lower-triangular dense Cholesky factorization ($A = L L^T$).
+/// Blocked lower-triangular dense Cholesky factorization (`A = L Lᵀ`, LAPACK `POTRF`).
 ///
-/// Overwrites the lower triangle of `a` with $L$ (leaving the strictly upper triangle untouched)
-/// and verifies positive definiteness, returning [`LibreSparseError::NotPositiveDefinite`] with
-/// the 1-based pivot index if $A$ is not SPD.
+/// Overwrites the lower triangle of the column-major `n × n` matrix `a` with `L` (leaving the
+/// strictly upper triangle untouched) and synchronizes to verify positive definiteness.
+/// For asynchronous pipelines that defer status checks, use [`potrf_device_status`]; for upper
+/// triangular storage (`A = Uᵀ U`), use [`potrf_uplo`].
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used to run the factorization and read back the status.
+/// - `a`: Square `n × n` column-major [`DenseMatrix`] whose lower triangle stores `A` on entry
+///   and is overwritten in place with `L` on exit.
+///
+/// # Returns
+/// `Ok(())` when `A` is symmetric positive definite and `L` has been computed.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square.
+/// - [`LibreSparseError::NotPositiveDefinite`] with the 1-based failing pivot index if `A` is
+///   not symmetric positive definite.
+/// - [`LibreSparseError::DeviceError`] if reading the device status fails.
+///
+/// # References
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §4.2. Johns
+///   Hopkins University Press.
+/// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+///   `xPOTRF`. SIAM.
 pub fn potrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &mut DenseMatrix<R, F>,
@@ -4983,11 +5092,35 @@ pub(crate) fn potrf_upper_submatrix<R: Runtime, F: Float + CubeElement + num_tra
     }
 }
 
-/// Blocked dense Cholesky factorization supporting both [`Uplo::Lower`] ($A = L L^T$) and
-/// [`Uplo::Upper`] ($A = U^T U$) with **zero host synchronization**.
+/// Blocked dense Cholesky factorization supporting both [`Uplo::Lower`] (`A = L Lᵀ`) and
+/// [`Uplo::Upper`] (`A = Uᵀ U`) with **zero host synchronization** (LAPACK `POTRF`).
 ///
-/// Overwrites the selected triangle of `a` with the Cholesky factor (leaving the opposite strict
-/// triangle untouched) and returns a device-resident [`CholeskyStatus`] handle.
+/// Overwrites the triangle of `a` selected by `uplo` with the Cholesky factor (leaving the
+/// opposite strict triangle untouched) and returns a device-resident [`CholeskyStatus`] handle.
+///
+/// # Algorithm
+/// Dispatches to blocked right-looking lower (`L Lᵀ`) or upper (`Uᵀ U`) Cholesky kernels:
+/// single-CTA in-SMEM kernels for small blocks (`n ≤ 64`), and macro-panel diagonal
+/// factorization + `TRSM` + compact triangular `SYRK` for larger matrices.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the factorization kernels are enqueued.
+/// - `uplo`: Which triangle of `a` stores the input matrix and receives the factor
+///   ([`Uplo::Lower`] for `A = L Lᵀ`, [`Uplo::Upper`] for `A = Uᵀ U`).
+/// - `a`: Square `n × n` column-major [`DenseMatrix`] overwritten in place on the `uplo`
+///   triangle.
+///
+/// # Returns
+/// A GPU-resident [`CholeskyStatus`] handle (`0` if SPD, or 1-based failing pivot index `k`).
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+///
+/// # References
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §4.2. Johns
+///   Hopkins University Press.
+/// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+///   `xPOTRF`. SIAM.
 pub fn potrf_uplo_device_status<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     uplo: Uplo,
@@ -5031,8 +5164,32 @@ pub fn potrf_uplo_device_status<R: Runtime, F: Float + CubeElement + num_traits:
     Ok(status)
 }
 
-/// Blocked dense Cholesky factorization supporting both [`Uplo::Lower`] ($A = L L^T$) and
-/// [`Uplo::Upper`] ($A = U^T U$), checking positive definiteness on the host.
+/// Blocked dense Cholesky factorization supporting both [`Uplo::Lower`] (`A = L Lᵀ`) and
+/// [`Uplo::Upper`] (`A = Uᵀ U`), synchronizing to verify positive definiteness (LAPACK `POTRF`).
+///
+/// Overwrites the `uplo` triangle of `a` with the triangular factor and checks the resulting
+/// [`CholeskyStatus`] on the host.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used to run the factorization and read back status.
+/// - `uplo`: Which triangle of `a` to factorize ([`Uplo::Lower`] or [`Uplo::Upper`]).
+/// - `a`: Square `n × n` column-major [`DenseMatrix`] overwritten in place on the `uplo`
+///   triangle.
+///
+/// # Returns
+/// `Ok(())` when `A` is symmetric positive definite.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square.
+/// - [`LibreSparseError::NotPositiveDefinite`] with the 1-based failing pivot index if `A` is
+///   not SPD.
+/// - [`LibreSparseError::DeviceError`] if reading the device status fails.
+///
+/// # References
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §4.2. Johns
+///   Hopkins University Press.
+/// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+///   `xPOTRF`. SIAM.
 pub fn potrf_uplo<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     uplo: Uplo,
@@ -5042,8 +5199,33 @@ pub fn potrf_uplo<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     status.check(client)
 }
 
-/// Solve $A X = B$ for a matrix of right-hand sides `b` given the Cholesky factor `factor`
-/// produced by [`potrf_uplo`] for either [`Uplo::Lower`] ($L L^T$) or [`Uplo::Upper`] ($U^T U$).
+/// Solve `A X = B` in place for multiple column-major right-hand sides `b` given a Cholesky
+/// factor produced by [`potrf_uplo`] (LAPACK `POTRS`).
+///
+/// Executes two blocked BLAS-3 triangular solves (`TRSM`) on the GPU:
+/// - For [`Uplo::Lower`] (`A = L Lᵀ`): solves `L Y = B` followed by `Lᵀ X = Y`.
+/// - For [`Uplo::Upper`] (`A = Uᵀ U`): solves `Uᵀ Y = B` followed by `U X = Y`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the triangular solve kernels are enqueued.
+/// - `uplo`: Triangle of `factor` storing the Cholesky factor ([`Uplo::Lower`] or
+///   [`Uplo::Upper`]).
+/// - `factor`: Square `n × n` column-major [`DenseMatrix`] holding `L` or `U` from
+///   [`potrf_uplo`].
+/// - `b`: Column-major `n × nrhs` [`DenseMatrix`] holding `B` on entry and overwritten in
+///   place with the solution `X` on exit.
+///
+/// # Returns
+/// `Ok(())` once both triangular solve phases are enqueued.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `factor` is not square or
+///   `b.nrows() != factor.nrows()`.
+///
+/// # References
+/// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+///   `xPOTRS`. SIAM.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §4.2.
 pub fn potrs_uplo<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     uplo: Uplo,
@@ -5106,8 +5288,30 @@ pub fn potrs_uplo<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// Solve $A x = b$ for a single vector right-hand side `x` given the Cholesky factor `factor`
-/// produced by [`potrf_uplo`] for either [`Uplo::Lower`] ($L L^T$) or [`Uplo::Upper`] ($U^T U$).
+/// Solve `A x = b` in place for a single right-hand side vector `x` given a Cholesky factor
+/// produced by [`potrf_uplo`].
+///
+/// Executes two blocked BLAS-2 triangular solves ([`trsv`]):
+/// - For [`Uplo::Lower`] (`A = L Lᵀ`): solves `L y = b` followed by `Lᵀ x = y`.
+/// - For [`Uplo::Upper`] (`A = Uᵀ U`): solves `Uᵀ y = b` followed by `U x = y`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the triangular solve kernels are enqueued.
+/// - `uplo`: Triangle of `factor` holding `L` ([`Uplo::Lower`]) or `U` ([`Uplo::Upper`]).
+/// - `factor`: Square `n × n` column-major [`DenseMatrix`] containing the Cholesky factor.
+/// - `x`: Length-`n` [`DeviceVec`] containing `b` on entry and overwritten in place with `x`.
+///
+/// # Returns
+/// `Ok(())` once both triangular solves are enqueued.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `factor` is not square or
+///   `x.len() != factor.nrows()`.
+///
+/// # References
+/// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+///   `xPOTRS`. SIAM.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §4.2.
 pub fn potrs_vec_uplo<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     uplo: Uplo,
@@ -5138,8 +5342,26 @@ pub fn potrs_vec_uplo<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// Solve $A X = B$ for a matrix of right-hand sides `b` given the lower Cholesky factor `l`
-/// produced by [`potrf`] ($A = L L^T$), overwriting `b` with $X$.
+/// Solve `A X = B` in place for multiple column-major right-hand sides `b` given the lower
+/// Cholesky factor `l` produced by [`potrf`] (`A = L Lᵀ`, LAPACK `POTRS`).
+///
+/// Shorthand for `potrs_uplo(client, Uplo::Lower, l, b)`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the triangular solve kernels are enqueued.
+/// - `l`: Square `n × n` column-major [`DenseMatrix`] whose lower triangle stores `L`.
+/// - `b`: Column-major `n × nrhs` [`DenseMatrix`] storing `B` on entry and overwritten in
+///   place with `X` on exit.
+///
+/// # Returns
+/// `Ok(())` once the forward and backward triangular solves are enqueued.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `l` is not square or `b.nrows() != l.nrows()`.
+///
+/// # References
+/// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+///   `xPOTRS`. SIAM.
 pub fn potrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     l: &DenseMatrix<R, F>,
@@ -5148,8 +5370,25 @@ pub fn potrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     potrs_uplo(client, Uplo::Lower, l, b)
 }
 
-/// Solve $A x = b$ for a single vector right-hand side `x` given the lower Cholesky factor `l`
-/// produced by [`potrf`] ($A = L L^T$), overwriting `x` with the solution.
+/// Solve `A x = b` in place for a single right-hand side vector `x` given the lower Cholesky
+/// factor `l` produced by [`potrf`] (`A = L Lᵀ`).
+///
+/// Shorthand for `potrs_vec_uplo(client, Uplo::Lower, l, x)`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the triangular solve kernels are enqueued.
+/// - `l`: Square `n × n` column-major [`DenseMatrix`] whose lower triangle stores `L`.
+/// - `x`: Length-`n` [`DeviceVec`] storing `b` on entry and overwritten in place with `x`.
+///
+/// # Returns
+/// `Ok(())` once the forward and backward triangular solves are enqueued.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `l` is not square or `x.len() != l.nrows()`.
+///
+/// # References
+/// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+///   `xPOTRS`. SIAM.
 pub fn potrs_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     l: &DenseMatrix<R, F>,
@@ -5158,13 +5397,16 @@ pub fn potrs_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     potrs_vec_uplo(client, Uplo::Lower, l, x)
 }
 
-/// Stateful dense Cholesky direct solver ($A = L L^T$ or $A = U^T U$) implementing
+/// Reusable stateful dense Cholesky direct solver (`A = L Lᵀ` or `A = Uᵀ U`) implementing
 /// [`DirectSolver`](crate::DirectSolver).
 ///
-/// Wraps [`potrf_uplo`], [`potrs_uplo`], and [`potrs_vec_uplo`] with out-of-place solve semantics,
-/// buffer reuse across repeated `factorize` calls of the same dimension, and
-/// [`NotFactorized`](LibreSparseError::NotFactorized) protection before or after a failed
-/// factorization.
+/// Designed for repeated solves against a factorized SPD matrix and repeated refactorizations
+/// of same-sized SPD systems (e.g., Newton/interior-point steps, Gaussian process inference,
+/// and Kalman filter updates). Unlike the low-level in-place [`potrf`]/[`potrs`] routines,
+/// `DenseCholesky` manages an owned device factor buffer (reusing its GPU allocation across
+/// same-dimension [`factorize`](DenseCholesky::factorize) calls), provides out-of-place
+/// [`solve`](DenseCholesky::solve) / [`solve_mat`](DenseCholesky::solve_mat), and guards
+/// against uninitialized or failed factorizations via [`LibreSparseError::NotFactorized`].
 pub struct DenseCholesky<R: Runtime, F: Float> {
     uplo: Uplo,
     dim: usize,
@@ -5173,7 +5415,14 @@ pub struct DenseCholesky<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float> DenseCholesky<R, F> {
-    /// Create an empty, unfactorized dense Cholesky solver for triangle `uplo`.
+    /// Create an empty, unfactorized dense Cholesky solver targeting triangle `uplo`.
+    ///
+    /// # Parameters
+    /// - `uplo`: Whether to factorize the lower triangle (`A = L Lᵀ`, [`Uplo::Lower`]) or
+    ///   upper triangle (`A = Uᵀ U`, [`Uplo::Upper`]).
+    ///
+    /// # Returns
+    /// An unfactorized [`DenseCholesky`] handle with `dim() == 0`.
     pub fn new(uplo: Uplo) -> Self {
         Self {
             uplo,
@@ -5183,25 +5432,41 @@ impl<R: Runtime, F: Float> DenseCholesky<R, F> {
         }
     }
 
-    /// Which triangle (`Uplo::Lower` or `Uplo::Upper`) is factorized.
+    /// Return which triangle ([`Uplo::Lower`] or [`Uplo::Upper`]) this solver factorizes.
+    ///
+    /// # Returns
+    /// The configured [`Uplo`] triangle selector.
     #[inline]
     pub fn uplo(&self) -> Uplo {
         self.uplo
     }
 
-    /// Dimension `n` of the most recently factorized `n x n` matrix (`0` if never factorized).
+    /// Return the dimension `n` of the most recently factorized `n × n` matrix (`0` if never
+    /// factorized).
+    ///
+    /// # Returns
+    /// Matrix order `n`.
     #[inline]
     pub fn dim(&self) -> usize {
         self.dim
     }
 
-    /// Returns `true` if a valid Cholesky factor is currently stored.
+    /// Return `true` if a valid Cholesky factor is currently stored and ready for solves.
+    ///
+    /// # Returns
+    /// `true` after a successful factorization, `false` initially or after a failed
+    /// factorization.
     #[inline]
     pub fn is_factorized(&self) -> bool {
         self.factorized
     }
 
-    /// Borrow the underlying Cholesky factor matrix if a valid factorization is stored.
+    /// Borrow the underlying column-major Cholesky factor matrix (`L` or `U`) if a valid
+    /// factorization is currently stored.
+    ///
+    /// # Returns
+    /// `Some(&DenseMatrix)` when [`is_factorized`](DenseCholesky::is_factorized) is `true`,
+    /// or `None` otherwise.
     #[inline]
     pub fn factor(&self) -> Option<&DenseMatrix<R, F>> {
         if self.factorized {
@@ -5213,7 +5478,25 @@ impl<R: Runtime, F: Float> DenseCholesky<R, F> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseCholesky<R, F> {
-    /// Convenience constructor that clones `a` on device and immediately factorizes it.
+    /// Convenience constructor that clones `a` on the device and immediately computes its
+    /// Cholesky factorization (`A = L Lᵀ` or `A = Uᵀ U`).
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used for cloning and factorization.
+    /// - `uplo`: Which triangle of `a` to factorize ([`Uplo::Lower`] or [`Uplo::Upper`]).
+    /// - `a`: Square `n × n` column-major SPD [`DenseMatrix`] (left unmodified).
+    ///
+    /// # Returns
+    /// A factorized [`DenseCholesky`] ready for [`solve`](DenseCholesky::solve) and
+    /// [`solve_mat`](DenseCholesky::solve_mat).
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square.
+    /// - [`LibreSparseError::NotPositiveDefinite`] if `a` is not symmetric positive definite.
+    /// - [`LibreSparseError::DeviceError`] if reading the device status fails.
+    ///
+    /// # References
+    /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §4.2.
     pub fn factorize_new(
         client: &ComputeClient<R>,
         uplo: Uplo,
@@ -5224,11 +5507,26 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseCholesky<R, F>
         Ok(solver)
     }
 
-    /// Copy `a` into internal device storage (reusing existing GPU allocation when the dimension
-    /// matches) and compute its Cholesky factorization.
+    /// Copy `a` into internal device storage (reusing the existing GPU allocation when the
+    /// dimension matches) and compute its Cholesky factorization via [`potrf_uplo`].
     ///
-    /// If `a` is not symmetric positive definite, `self.is_factorized()` becomes `false` and
-    /// [`LibreSparseError::NotPositiveDefinite`] is returned.
+    /// If `a` is not symmetric positive definite, `self.is_factorized()` is reset to `false`
+    /// and [`LibreSparseError::NotPositiveDefinite`] is returned.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used for device copies and factorization.
+    /// - `a`: Square `n × n` column-major SPD [`DenseMatrix`] (left unmodified).
+    ///
+    /// # Returns
+    /// `Ok(())` once the factor is computed and verified SPD.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square.
+    /// - [`LibreSparseError::NotPositiveDefinite`] if `a` is not SPD.
+    /// - [`LibreSparseError::DeviceError`] if reading the device status fails.
+    ///
+    /// # References
+    /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §4.2.
     pub fn factorize(&mut self, client: &ComputeClient<R>, a: &DenseMatrix<R, F>) -> Result<()> {
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
@@ -5258,7 +5556,26 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseCholesky<R, F>
         Ok(())
     }
 
-    /// Factorize `a` in-place without an extra device copy, taking ownership of its buffer.
+    /// Factorize `a` in place without an extra device copy, taking ownership of its GPU buffer.
+    ///
+    /// Overwrites the `self.uplo()` triangle of `a` via [`potrf_uplo`] and stores it as the
+    /// solver's internal factor buffer.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used for factorization.
+    /// - `a`: Owned square `n × n` column-major SPD [`DenseMatrix`] consumed and factored in
+    ///   place.
+    ///
+    /// # Returns
+    /// `Ok(())` once the factorization succeeds.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square.
+    /// - [`LibreSparseError::NotPositiveDefinite`] if `a` is not SPD.
+    /// - [`LibreSparseError::DeviceError`] if reading the device status fails.
+    ///
+    /// # References
+    /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §4.2.
     pub fn factorize_in_place(
         &mut self,
         client: &ComputeClient<R>,
@@ -5279,7 +5596,27 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseCholesky<R, F>
         Ok(())
     }
 
-    /// Solve $A x = b$ out-of-place, writing the solution into `x`.
+    /// Solve `A x = b` out of place for a single right-hand side vector, writing the solution
+    /// into `x` (leaving `b` unmodified).
+    ///
+    /// Copies `b` to `x` on the device and delegates to [`potrs_vec_uplo`].
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client on which the copy and triangular solves are enqueued.
+    /// - `b`: Right-hand side [`DeviceVec`] of length `self.dim()`.
+    /// - `x`: Output [`DeviceVec`] of length `self.dim()`, overwritten with `A⁻¹ b`.
+    ///
+    /// # Returns
+    /// `Ok(())` once the solve kernels are enqueued.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::NotFactorized`] if no valid factorization is currently stored.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.len() != self.dim()` or
+    ///   `x.len() != self.dim()`.
+    ///
+    /// # References
+    /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+    ///   `xPOTRS`. SIAM.
     pub fn solve(
         &mut self,
         client: &ComputeClient<R>,
@@ -5315,8 +5652,27 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseCholesky<R, F>
         potrs_vec_uplo(client, self.uplo, factor, x)
     }
 
-    /// Solve $A X = B$ out-of-place for multiple column-major right-hand sides `b`, writing $X$
-    /// into `x`.
+    /// Solve `A X = B` out of place for multiple column-major right-hand sides `b`, writing `X`
+    /// into `x` (leaving `b` unmodified).
+    ///
+    /// Copies `b` to `x` on the device and delegates to [`potrs_uplo`].
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client on which the copy and triangular solves are enqueued.
+    /// - `b`: Column-major `n × nrhs` right-hand side [`DenseMatrix`].
+    /// - `x`: Column-major `n × nrhs` output [`DenseMatrix`], overwritten with `A⁻¹ B`.
+    ///
+    /// # Returns
+    /// `Ok(())` once the solve kernels are enqueued.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::NotFactorized`] if no valid factorization is currently stored.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.nrows() != self.dim()`,
+    ///   `x.nrows() != self.dim()`, or `b.ncols() != x.ncols()`.
+    ///
+    /// # References
+    /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+    ///   `xPOTRS`. SIAM.
     pub fn solve_mat(
         &mut self,
         client: &ComputeClient<R>,

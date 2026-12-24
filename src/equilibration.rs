@@ -1,20 +1,24 @@
 //! Sparse matrix equilibration and HSL MC64 maximum-product weighted bipartite matching.
 //!
-//! Hardens sparse direct solvers ([`SparseLu`](crate::SparseLu), [`SparseLdlt`](crate::SparseLdlt))
-//! and incomplete-factorization preconditioners on severely ill-scaled, zero-diagonal, and
-//! saddle-point / KKT / circuit-simulation systems:
+//! Diagonal scaling and row permutation preprocessing for hardening sparse direct solvers
+//! ([`crate::SparseLu`], [`crate::SparseLdlt`]) and incomplete-factorization preconditioners on
+//! severely ill-scaled, zero-diagonal, saddle-point / KKT, interior-point, and circuit-simulation
+//! linear systems.
 //!
-//! - [`mc64_matching`] / [`mc64_matching_csr`]: Duff–Koster (2001) maximum-product weighted
-//!   bipartite matching in log-space (shortest augmenting paths via Dijkstra with sparse reset),
-//!   producing row permutation $Q_r$ and scaling $D_r, D_c$ such that $|(Q_r D_r A D_c)_{ii}| = 1$
-//!   on all matched diagonals and $|(Q_r D_r A D_c)_{ij}| \le 1$ everywhere, plus Duff–Pralet
-//!   (2005) symmetric scaling $D_s = \sqrt{D_r D_c}$ preserving symmetry and Sylvester inertia.
-//! - [`equilibrate_csr`]: GPU-native iterative equilibration with zero float atomics across CUDA,
-//!   Vulkan SPIR-V, and WebGPU/WGSL:
-//!   - [`EquilibrationMethod::RuizInf`]: Ruiz $\ell_\infty$ equilibration (quadratic convergence).
-//!   - [`EquilibrationMethod::RuizL2`]: Ruiz $\ell_2$ equilibration.
-//!   - [`EquilibrationMethod::SinkhornL1`]: Sinkhorn–Knopp $\ell_1$ doubly-stochastic scaling.
-//!   - [`EquilibrationMethod::Mc64`] and [`EquilibrationMethod::Mc64Ruiz`].
+//! # Provided Algorithms
+//! - **[`mc64_matching`] / [`mc64_matching_csr`]**: Duff–Koster (1999, 2001) maximum-product
+//!   weighted bipartite matching (HSL MC64 `job = 5`) solved in log-space via Dijkstra shortest
+//!   augmenting paths with `O(|visited|)` sparse resets. Produces a row permutation `Q_r` and
+//!   positive diagonal scalings `D_r`, `D_c` such that `|(Q_r D_r A D_c)_ii| = 1` on every matched
+//!   diagonal and `|(Q_r D_r A D_c)_ij| ≤ 1` everywhere, plus Duff–Pralet symmetric scaling
+//!   `D_s = sqrt(D_r D_c)` preserving matrix symmetry and Sylvester inertia.
+//! - **[`equilibrate_csr`]**: GPU-native iterative equilibration with zero floating-point atomics
+//!   across CUDA, Vulkan SPIR-V, and WebGPU/WGSL backends:
+//!   - [`EquilibrationMethod::RuizInf`]: Ruiz l∞ equilibration (quadratically convergent).
+//!   - [`EquilibrationMethod::RuizL2`]: Ruiz l₂ equilibration.
+//!   - [`EquilibrationMethod::SinkhornL1`]: Sinkhorn–Knopp l₁ doubly-stochastic scaling.
+//!   - [`EquilibrationMethod::Mc64`] and [`EquilibrationMethod::Mc64Ruiz`]: MC64 bipartite
+//!     matching and dual scaling, optionally polished with GPU Ruiz l∞ sweeps.
 
 use core::cmp::Ordering as CmpOrdering;
 use core::mem::size_of;
@@ -31,39 +35,66 @@ use crate::types::{CsrMatrix, DeviceVec, launch_config_1d};
 
 const NONE: usize = usize::MAX;
 
-/// Sparse matrix equilibration / diagonal-scaling strategy.
+/// Sparse matrix equilibration and diagonal-scaling strategy for [`equilibrate_csr`],
+/// [`crate::SparseLu`], and [`crate::SparseLdlt`].
+///
+/// Equilibration computes positive diagonal matrices `D_r` and `D_c` (and optionally a row
+/// permutation `Q_r` for MC64 variants) to transform `A` into a better-conditioned matrix
+/// `Ã = D_r A D_c` or `Ã = Q_r D_r A D_c` before factorization or preconditioning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EquilibrationMethod {
-    /// No equilibration ($D_r = D_c = I$).
+    /// No equilibration (`D_r = I`, `D_c = I`, `Q_r = I`).
     #[default]
     None,
-    /// Ruiz $\ell_\infty$ iterative equilibration on GPU (drives all row/col $\infty$-norms to 1).
+    /// Ruiz l∞ iterative equilibration on GPU (Ruiz 2001).
+    ///
+    /// Iteratively divides rows and columns by the square roots of their current ∞-norms until
+    /// `max_j |Ã_ij| ≈ 1` and `max_i |Ã_ij| ≈ 1` with quadratic convergence. Fast, robust default
+    /// for poorly scaled PDE, optimization, and multiphysics matrices.
     RuizInf,
-    /// Ruiz $\ell_2$ iterative equilibration on GPU (drives all row/col 2-norms to 1).
+    /// Ruiz l₂ iterative equilibration on GPU (Ruiz 2001).
+    ///
+    /// Iteratively equilibrates Euclidean row and column 2-norms toward `1`, reducing the
+    /// condition number in the 2-norm for least-squares and normal-equation problems.
     RuizL2,
-    /// Sinkhorn–Knopp $\ell_1$ iterative equilibration on GPU (drives all row/col 1-norms to 1).
+    /// Sinkhorn–Knopp l₁ iterative equilibration on GPU.
+    ///
+    /// Iteratively scales rows and columns by their 1-norms toward doubly-stochastic row/column
+    /// sums of `1` (uses square-root damping when `symmetric = true` to preserve symmetry).
     SinkhornL1,
-    /// HSL MC64 maximum-product weighted bipartite matching + dual scaling (Duff–Koster 2001).
-    /// When `symmetric = true`, applies Duff–Pralet symmetric scaling $D_s = \sqrt{D_r D_c}$
-    /// without breaking symmetry.
+    /// HSL MC64 maximum-product weighted bipartite matching and optimal dual scaling
+    /// (Duff & Koster 1999, 2001; Olschowka & Neumaier 1996).
+    ///
+    /// Moves large entries onto the diagonal via row permutation `Q_r` and enforces `|Ã_ii| = 1`,
+    /// `|Ã_ij| ≤ 1`. Essential for nonsymmetric systems with zeros on the diagonal (e.g., circuit
+    /// simulation, Navier–Stokes). When `symmetric = true`, omits `Q_r` and applies Duff–Pralet
+    /// symmetric scaling `D_s = sqrt(D_r D_c)` to preserve symmetry and Sylvester inertia.
     Mc64,
-    /// MC64 weighted bipartite matching followed by GPU Ruiz $\ell_\infty$ polishing.
+    /// MC64 maximum-product matching and dual scaling followed by GPU Ruiz l∞ polishing sweeps.
+    ///
+    /// Combines MC64's structural zero-free diagonal placement with Ruiz's norm balancing on any
+    /// unmatched or weakly coupled subblocks.
     Mc64Ruiz,
 }
 
 /// Configuration for [`equilibrate_csr`].
+///
+/// Controls the equilibration algorithm, iterative stopping criteria, and whether symmetric
+/// congruence scaling (`D_r = D_c = D_s`) must be preserved.
 #[derive(Debug, Clone, Copy)]
 pub struct EquilibrationConfig {
-    /// Equilibration algorithm (default: [`EquilibrationMethod::RuizInf`]).
+    /// Equilibration algorithm to apply (default: [`EquilibrationMethod::RuizInf`]).
     pub method: EquilibrationMethod,
     /// Maximum number of iterative GPU equilibration sweeps (default: `20`).
+    ///
+    /// Ignored for [`EquilibrationMethod::None`] and standalone [`EquilibrationMethod::Mc64`].
     pub max_iters: usize,
-    /// Convergence tolerance on $\max_i |1 - \|A_{i,:}\|_p|$ and $\max_j |1 - \|A_{:,j}\|_p|$
-    /// (default: `1e-3`).
+    /// Convergence tolerance on `max_i |1 - ||Ã_{i,:}||_p|` and `max_j |1 - ||Ã_{:,j}||_p|`
+    /// across non-empty rows and columns (default: `1e-3`).
     pub tol: f64,
-    /// If `true`, enforce symmetric scaling $D_r = D_c$ so $D_s A D_s$ remains symmetric
-    /// (preserving SPD / symmetric-indefinite structure and exact Sylvester inertia).
-    /// Default: `false`.
+    /// If `true`, enforce symmetric congruence scaling `D_r = D_c = D_s` so `D_s A D_s` remains
+    /// symmetric, preserving SPD / symmetric-indefinite structure and exact Sylvester inertia.
+    /// Requires a square matrix (`nrows == ncols`). Default: `false`.
     pub symmetric: bool,
 }
 
@@ -78,29 +109,36 @@ impl Default for EquilibrationConfig {
     }
 }
 
-/// Result of HSL MC64 maximum-product weighted bipartite matching on a square $n \times n$ matrix.
+/// Result of HSL MC64 maximum-product weighted bipartite matching on a square `n × n` matrix.
 ///
-/// The scaled and row-permuted matrix $\tilde{A} = Q_r (D_r A D_c)$ — where row `j` of $Q_r M$
-/// comes from original row `row_perm[j]` — satisfies:
-/// - $|\tilde{A}_{jj}| = 1$ for every matched index $j$, and
-/// - $|\tilde{A}_{ij}| \le 1$ for every entry $(i, j)$.
+/// Returned by [`mc64_matching`] and [`mc64_matching_csr`]. The scaled and row-permuted matrix
+/// `Ã = Q_r (D_r A D_c)` — where row `j` of `Q_r M` comes from original row `row_perm[j]` —
+/// satisfies:
+/// - `|Ã_jj| = 1` for every matched index `j`, and
+/// - `|Ã_ij| ≤ 1` for every entry `(i, j)`.
 ///
-/// For symmetric indefinite matrices, [`Self::sym_scale`] provides Duff–Pralet scaling
-/// $d_{s,i} = \sqrt{d_{r,i} \, d_{c,i}}$ so $D_s A D_s$ preserves symmetry and inertia.
+/// For symmetric indefinite systems (such as KKT / saddle-point matrices in [`crate::SparseLdlt`]),
+/// [`Self::sym_scale`] provides Duff–Pralet symmetric scaling `d_s[i] = sqrt(d_r[i] * d_c[i])` so
+/// that `D_s A D_s` preserves symmetry and exact Sylvester inertia.
 #[derive(Debug, Clone)]
 pub struct Mc64Result {
-    /// Row permutation `row_perm[j] = orig_row` putting the maximum-product matching on the main
-    /// diagonal of $Q_r A$.
+    /// Row permutation `row_perm[j] = orig_row` placing the maximum-product matching on the main
+    /// diagonal of `Q_r A` (length `n`). Unmatched columns receive remaining unmatched rows in
+    /// ascending order.
     pub row_perm: Vec<usize>,
-    /// Number of matched entries (`== n` when $A$ is structurally nonsingular).
+    /// Number of matched entries (`matched_count == n` whenever `A` is structurally nonsingular).
     pub matched_count: usize,
-    /// Left (row) scaling factors indexed by **original** row index (`len == n`, strictly positive).
+    /// Left (row) scaling factors `D_r` indexed by **original** row index (`len == n`, strictly
+    /// positive and clamped away from overflow/underflow).
     pub row_scale: Vec<f64>,
-    /// Right (column) scaling factors indexed by **original** column index (`len == n`, strictly positive).
+    /// Right (column) scaling factors `D_c` indexed by **original** column index (`len == n`,
+    /// strictly positive and clamped away from overflow/underflow).
     pub col_scale: Vec<f64>,
-    /// Duff–Pralet symmetric scaling factors $d_{s,i} = \sqrt{d_{r,i} \, d_{c,i}}$ (`len == n`).
+    /// Duff–Pralet symmetric scaling factors `d_s[i] = sqrt(d_r[i] * d_c[i])` (`len == n`,
+    /// strictly positive), preserving symmetry and Sylvester inertia under `D_s A D_s`.
     pub sym_scale: Vec<f64>,
-    /// Sum of $\ln |A_{\pi(j), j}|$ over all matched entries where $\pi(j)$ is `row_perm[j]`.
+    /// Sum of `ln |A_{row_perm[j], j}|` over all matched columns `j`, measuring the log-product of
+    /// matched diagonal magnitudes.
     pub log_diag_product: f64,
 }
 
@@ -134,11 +172,48 @@ impl Ord for MinHeapEntry {
     }
 }
 
-/// Compute HSL MC64 (job = 5) maximum-product weighted bipartite matching and optimal dual scaling
-/// on a square 0-based host CSR matrix `(n, row_ptr, col_ind, values)`.
+/// Compute HSL MC64 (`job = 5`) maximum-product weighted bipartite matching and optimal dual
+/// diagonal scaling on a square 0-based host CSR matrix.
 ///
-/// Uses the Duff–Koster (2001) shortest-augmenting-path Dijkstra algorithm in `f64` log-space with
-/// greedy dual-tight warm start and $O(\text{visited})$ sparse resets.
+/// Solves the linear assignment problem maximizing `∏_j |A_{row_perm[j], j}|` in `f64` log-space
+/// using non-negative transformed edge costs `w_{rc} = ln(max_i |A_{ic}|) - ln |A_{rc}| ≥ 0`:
+/// 1. Initializes feasible dual potentials `u[r]` and `v[c]` such that `u[r] + v[c] ≤ w_{rc}`.
+/// 2. Greedily locks tight diagonal entries first (so diagonally dominant matrices preserve the
+///    identity permutation whenever optimal), followed by tight off-diagonal edges.
+/// 3. Runs Duff–Koster shortest-augmenting-path Dijkstra phases with `O(|visited|)` sparse resets
+///    for all remaining unmatched columns, updating dual potentials to maintain complementary
+///    slackness.
+/// 4. Exponentiates well-centered dual variables to produce positive scaling vectors `D_r`, `D_c`,
+///    and the Duff–Pralet symmetric scaling `D_s = sqrt(D_r D_c)`.
+///
+/// The resulting matrix `Ã = Q_r D_r A D_c` satisfies `|Ã_jj| = 1` on every matched diagonal and
+/// `|Ã_ij| ≤ 1` everywhere.
+///
+/// # References
+/// - I. S. Duff & J. Koster (1999), *The Design and Use of Algorithms for Permuting Large Entries
+///   to the Diagonal of Sparse Matrices*, SIAM J. Matrix Anal. Appl. 20(4), pp. 889–901.
+/// - I. S. Duff & J. Koster (2001), *On Algorithms for Permuting Large Entries to the Diagonal of
+///   a Sparse Matrix*, SIAM J. Matrix Anal. Appl. 22(4), pp. 973–996 (HSL MC64).
+/// - M. Olschowka & A. Neumaier (1996), *A New Pivoting Strategy for Gaussian Elimination*,
+///   Linear Algebra Appl. 240, pp. 131–151.
+/// - I. S. Duff & S. Pralet (2005), *Strategies for Scaling and Pivoting for Sparse Symmetric
+///   Indefinite Problems*, SIAM J. Matrix Anal. Appl. 27(2), pp. 313–340.
+///
+/// # Parameters
+/// - `n`: Matrix dimension (`A` is `n × n`).
+/// - `row_ptr`: 0-based CSR row pointer slice of length `n + 1` (non-decreasing, starting at `0`).
+/// - `col_ind`: 0-based CSR column index slice of length `row_ptr[n]`, with entries in `0..n`.
+/// - `values`: Numeric matrix entries of length `row_ptr[n]` in `f64`. Entries that are zero or
+///   non-finite are ignored during matching.
+///
+/// # Returns
+/// An [`Mc64Result`] containing the row permutation `row_perm`, `matched_count`, row/column
+/// scalings `row_scale` and `col_scale`, Duff–Pralet symmetric scaling `sym_scale`, and
+/// `log_diag_product`.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidCsr`] if `row_ptr` or `col_ind` violates 0-based CSR structure,
+///   contains out-of-bounds indices, or `values.len() != row_ptr[n]`.
 pub fn mc64_matching(
     n: usize,
     row_ptr: &[i32],
@@ -485,7 +560,34 @@ pub fn mc64_matching(
     })
 }
 
-/// Run [`mc64_matching`] directly on a device-resident square [`CsrMatrix`].
+/// Run HSL MC64 (`job = 5`) maximum-product weighted bipartite matching and optimal dual scaling
+/// directly on a device-resident square [`CsrMatrix`].
+///
+/// Downloads the CSR pattern and numeric values (cast to `f64`) to the host and delegates to
+/// [`mc64_matching`]. The resulting row permutation `Q_r` and diagonal scalings `D_r`, `D_c` (or
+/// Duff–Pralet symmetric scaling `D_s = sqrt(D_r D_c)`) can be used directly or via
+/// [`equilibrate_csr`] with [`EquilibrationMethod::Mc64`] / [`EquilibrationMethod::Mc64Ruiz`].
+///
+/// # References
+/// - I. S. Duff & J. Koster (1999), *The Design and Use of Algorithms for Permuting Large Entries
+///   to the Diagonal of Sparse Matrices*, SIAM J. Matrix Anal. Appl. 20(4), pp. 889–901.
+/// - I. S. Duff & J. Koster (2001), *On Algorithms for Permuting Large Entries to the Diagonal of
+///   a Sparse Matrix*, SIAM J. Matrix Anal. Appl. 22(4), pp. 973–996 (HSL MC64).
+/// - M. Olschowka & A. Neumaier (1996), *A New Pivoting Strategy for Gaussian Elimination*,
+///   Linear Algebra Appl. 240, pp. 131–151.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client associated with the device owning `a`.
+/// - `a`: Square (`n × n`) device-resident [`CsrMatrix`] to match and scale.
+///
+/// # Returns
+/// An [`Mc64Result`] containing `row_perm`, `matched_count`, `row_scale`, `col_scale`,
+/// `sym_scale`, and `log_diag_product`.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+/// - [`LibreSparseError::InvalidCsr`] if the downloaded CSR structure fails validation.
+/// - [`LibreSparseError::DeviceError`] if reading `a` back from the device fails.
 pub fn mc64_matching_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, F>,
@@ -773,37 +875,58 @@ fn mat_scale_rows_kernel<F: Float>(
     }
 }
 
-/// Device-resident result of [`equilibrate_csr`].
+/// Device-resident scaling vectors, optional MC64 row permutation, and convergence diagnostics
+/// produced by [`equilibrate_csr`].
 ///
-/// Represents the scaled operator $\tilde{A} = D_r A D_c$ (or $\tilde{A} = Q_r D_r A D_c$ when
-/// `row_perm` is populated by MC64). To solve $A x = b$ via $\tilde{A} \tilde{x} = \tilde{b}$:
-/// 1. $\tilde{b} = D_r b$ (or $Q_r D_r b$),
-/// 2. Solve $\tilde{A} \tilde{x} = \tilde{b}$,
-/// 3. Recover $x = D_c \tilde{x}$.
+/// Represents the equilibrated operator `Ã = D_r A D_c` (or `Ã = Q_r D_r A D_c` when `row_perm`
+/// is populated by [`EquilibrationMethod::Mc64`] or [`EquilibrationMethod::Mc64Ruiz`] with
+/// `symmetric == false`). To solve `A x = b` via the better-conditioned system `Ã x̃ = b̃`:
+/// 1. Scale the right-hand side via [`Self::scale_rhs`] (`b̃ = Q_r D_r b` or `D_r b`).
+/// 2. Solve `Ã x̃ = b̃` with a direct or iterative solver on the scaled matrix from
+///    [`Self::scale_csr`].
+/// 3. Recover the original solution via [`Self::unscale_solution`] (`x = D_c x̃`).
 pub struct EquilibrationResult<R: Runtime, F: Float> {
-    /// Device row scaling vector $D_r$ (indexed by original row `0..nrows`).
+    /// Device row scaling vector `D_r` indexed by original row `0..nrows`.
     pub row_scale: DeviceVec<R, F>,
-    /// Device column scaling vector $D_c$ (indexed by original column `0..ncols`).
+    /// Device column scaling vector `D_c` indexed by original column `0..ncols`.
     pub col_scale: DeviceVec<R, F>,
-    /// Optional MC64 row permutation `row_perm[j] = orig_row` (present for `Mc64` / `Mc64Ruiz`
-    /// when `symmetric == false`).
+    /// Optional MC64 row permutation `row_perm[j] = orig_row` (present for
+    /// [`EquilibrationMethod::Mc64`] and [`EquilibrationMethod::Mc64Ruiz`] when
+    /// `symmetric == false`; `None` otherwise).
     pub row_perm: Option<Vec<usize>>,
-    /// Number of matched diagonals from MC64 (`nrows` for pure iterative equilibration).
+    /// Number of matched diagonals reported by MC64 (`nrows.min(ncols)` for pure iterative
+    /// equilibration methods).
     pub matched_count: usize,
-    /// Whether symmetric scaling ($D_r = D_c$) was enforced.
+    /// Whether symmetric congruence scaling (`D_r = D_c = D_s`) was enforced.
     pub symmetric: bool,
-    /// Number of iterative equilibration sweeps executed.
+    /// Number of iterative GPU equilibration sweeps executed.
     pub iterations: usize,
-    /// Final $\max_i |1 - \|\tilde{A}_{i,:}\|_p|$ across non-empty rows.
+    /// Final maximum row-norm imbalance `max_i |1 - ||Ã_{i,:}||_p|` across non-empty rows.
     pub max_row_imbalance: f64,
-    /// Final $\max_j |1 - \|\tilde{A}_{:,j}\|_p|$ across non-empty columns.
+    /// Final maximum column-norm imbalance `max_j |1 - ||Ã_{:,j}||_p|` across non-empty columns.
     pub max_col_imbalance: f64,
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> EquilibrationResult<R, F> {
-    /// Scale a device [`CsrMatrix`] into $D_r A D_c$ on the GPU without permuting rows.
+    /// Scale a device [`CsrMatrix`] into `D_r A D_c` on the GPU without permuting rows.
     ///
-    /// Preserves the exact CSR pattern of `a` (zero host transfers!).
+    /// Preserves the exact CSR sparsity pattern, sort flag, and pattern identity of `a` with zero
+    /// host transfers. Useful when a downstream solver applies `row_perm` internally or when no
+    /// row permutation was computed.
+    ///
+    /// # Parameters
+    /// - `&self`: Precomputed [`EquilibrationResult`] holding device scaling vectors `D_r`, `D_c`.
+    /// - `client`: CubeCL compute client associated with the device owning `a` and `self`.
+    /// - `a`: Device-resident [`CsrMatrix`] of shape `nrows × ncols` matching `self.row_scale` and
+    ///   `self.col_scale`.
+    ///
+    /// # Returns
+    /// A newly allocated device [`CsrMatrix`] storing `D_r A D_c` with the same sparsity pattern
+    /// as `a`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a.nrows() != self.row_scale.len()` or
+    ///   `a.ncols() != self.col_scale.len()`.
     pub fn scale_csr_in_pattern(
         &self,
         client: &ComputeClient<R>,
@@ -862,8 +985,26 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> EquilibrationResult
         ))
     }
 
-    /// Scale `a` into $\tilde{A} = Q_r D_r A D_c$ (if `row_perm` is `Some`) or $D_r A D_c$
-    /// (if `row_perm` is `None`).
+    /// Transform a device [`CsrMatrix`] into the fully equilibrated operator `Ã = Q_r D_r A D_c`
+    /// (when `row_perm` is `Some`) or `Ã = D_r A D_c` (when `row_perm` is `None`).
+    ///
+    /// First applies diagonal scaling on the GPU via [`Self::scale_csr_in_pattern`]. If an MC64
+    /// row permutation `Q_r` is present, reorders rows with sorted column indices per row and
+    /// gathers scaled numeric values on the GPU in a single kernel launch.
+    ///
+    /// # Parameters
+    /// - `&self`: Precomputed [`EquilibrationResult`].
+    /// - `client`: CubeCL compute client associated with the device owning `a` and `self`.
+    /// - `a`: Device-resident [`CsrMatrix`] of shape `nrows × ncols`.
+    ///
+    /// # Returns
+    /// A newly allocated device [`CsrMatrix`] representing `Ã`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a`'s dimensions do not match `self`.
+    /// - [`LibreSparseError::InvalidConfig`] if `row_perm` is not a valid permutation.
+    /// - [`LibreSparseError::DeviceError`] if reading the CSR pattern to host for row permutation
+    ///   fails.
     pub fn scale_csr(
         &self,
         client: &ComputeClient<R>,
@@ -911,8 +1052,24 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> EquilibrationResult
         }
     }
 
-    /// Compute scaled right-hand side $\tilde{b} = Q_r D_r b$ (or $D_r b$ if `row_perm` is `None`)
-    /// on the GPU.
+    /// Compute the equilibrated right-hand side `b̃ = Q_r D_r b` (when `row_perm` is `Some`) or
+    /// `b̃ = D_r b` (when `row_perm` is `None`) on the GPU.
+    ///
+    /// Pairs with [`Self::scale_csr`] and [`Self::unscale_solution`] to solve `A x = b` via
+    /// `Ã x̃ = b̃`.
+    ///
+    /// # Parameters
+    /// - `&self`: Precomputed [`EquilibrationResult`].
+    /// - `client`: CubeCL compute client associated with the device.
+    /// - `b`: Input right-hand-side [`DeviceVec`] of length `self.row_scale.len()`.
+    /// - `b_scaled`: Output [`DeviceVec`] of length `self.row_scale.len()` receiving `b̃`.
+    ///
+    /// # Returns
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.len()` or `b_scaled.len()` does not match
+    ///   `self.row_scale.len()`.
     pub fn scale_rhs(
         &self,
         client: &ComputeClient<R>,
@@ -962,8 +1119,23 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> EquilibrationResult
         Ok(())
     }
 
-    /// Compute unscaled right-hand side scaling $D_r b$ without applying `row_perm` (used when
-    /// the downstream solver already incorporates `row_perm` inside its symbolic plan).
+    /// Compute the row-scaled right-hand side `b̃ = D_r b` on the GPU without applying `row_perm`.
+    ///
+    /// Used when the downstream solver already folds `row_perm` into its own symbolic permutation
+    /// tables and only needs left diagonal scaling.
+    ///
+    /// # Parameters
+    /// - `&self`: Precomputed [`EquilibrationResult`].
+    /// - `client`: CubeCL compute client associated with the device.
+    /// - `b`: Input right-hand-side [`DeviceVec`] of length `self.row_scale.len()`.
+    /// - `b_scaled`: Output [`DeviceVec`] of length `self.row_scale.len()` receiving `D_r b`.
+    ///
+    /// # Returns
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.len()` or `b_scaled.len()` does not match
+    ///   `self.row_scale.len()`.
     pub fn scale_rhs_no_perm(
         &self,
         client: &ComputeClient<R>,
@@ -973,7 +1145,21 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> EquilibrationResult
         scale_vec_with_device_factors(client, &self.row_scale, b, b_scaled)
     }
 
-    /// Recover original solution $x = D_c \tilde{x}$ on the GPU.
+    /// Recover the original solution vector `x = D_c x̃` from the equilibrated solution `x̃` on the
+    /// GPU.
+    ///
+    /// # Parameters
+    /// - `&self`: Precomputed [`EquilibrationResult`].
+    /// - `client`: CubeCL compute client associated with the device.
+    /// - `x_scaled`: Equilibrated solution [`DeviceVec`] of length `self.col_scale.len()`.
+    /// - `x`: Output [`DeviceVec`] of length `self.col_scale.len()` receiving `D_c x̃`.
+    ///
+    /// # Returns
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `x_scaled.len()` or `x.len()` does not match
+    ///   `self.col_scale.len()`.
     pub fn unscale_solution(
         &self,
         client: &ComputeClient<R>,
@@ -1098,11 +1284,51 @@ pub(crate) fn scale_csr_values_into_handle<R: Runtime, F: Float + CubeElement>(
     }
 }
 
-/// Compute row/column equilibration scaling factors (and optional MC64 permutation) for a
+/// Compute row and column equilibration scaling factors (and optional MC64 row permutation) for a
 /// device-resident [`CsrMatrix`].
 ///
-/// Iterative methods (`RuizInf`, `RuizL2`, `SinkhornL1`) execute entirely on the GPU with zero
-/// float atomics. `Mc64` and `Mc64Ruiz` require a square matrix.
+/// Transforms `A` into a better-conditioned operator `Ã = D_r A D_c` (or `Ã = Q_r D_r A D_c` for
+/// nonsymmetric MC64 variants):
+/// - **Iterative GPU methods** ([`EquilibrationMethod::RuizInf`], [`EquilibrationMethod::RuizL2`],
+///   [`EquilibrationMethod::SinkhornL1`]): execute entirely on the GPU with zero floating-point
+///   atomics (portable across CUDA, Vulkan SPIR-V, and WebGPU/WGSL). Nonsymmetric runs alternate
+///   row sweeps on `A` and column sweeps on `Aᵀ`; symmetric runs (`config.symmetric == true`) use
+///   double-buffered symmetric sweeps `d_out[i] = d_in[i] / sqrt(||Ã_{i,:}||_p)` to preserve
+///   symmetry and Sylvester inertia.
+/// - **MC64 methods** ([`EquilibrationMethod::Mc64`], [`EquilibrationMethod::Mc64Ruiz`]): run
+///   Duff–Koster maximum-product weighted bipartite matching ([`mc64_matching_csr`]) to warm-start
+///   `D_r`, `D_c`, and `Q_r` (or Duff–Pralet symmetric scaling `D_s = sqrt(D_r D_c)` when
+///   `config.symmetric == true`), optionally polishing with GPU Ruiz l∞ sweeps.
+///
+/// # References
+/// - D. Ruiz (2001), *A Scaling Algorithm to Equilibrate Both Rows and Columns Norms in Matrices*,
+///   Tech. Report RAL-TR-2001-034, Rutherford Appleton Laboratory.
+/// - R. Sinkhorn & P. Knopp (1967), *Concerning Nonnegative Matrices and Doubly Stochastic
+///   Matrices*, Pacific J. Math. 21(2), pp. 343–348.
+/// - I. S. Duff & J. Koster (2001), *On Algorithms for Permuting Large Entries to the Diagonal of
+///   a Sparse Matrix*, SIAM J. Matrix Anal. Appl. 22(4), pp. 973–996 (HSL MC64).
+/// - I. S. Duff & S. Pralet (2005), *Strategies for Scaling and Pivoting for Sparse Symmetric
+///   Indefinite Problems*, SIAM J. Matrix Anal. Appl. 27(2), pp. 313–340.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client associated with the device owning `a`.
+/// - `a`: Device-resident [`CsrMatrix`] of shape `nrows × ncols` to equilibrate. Must be square
+///   when `config.symmetric == true` or when using [`EquilibrationMethod::Mc64`] /
+///   [`EquilibrationMethod::Mc64Ruiz`].
+/// - `config`: Equilibration strategy, iteration budget, convergence tolerance, and symmetry
+///   constraint ([`EquilibrationConfig`]).
+///
+/// # Returns
+/// An [`EquilibrationResult`] holding device scaling vectors `row_scale` and `col_scale`,
+/// optional MC64 `row_perm`, `matched_count`, executed `iterations`, and final row/column norm
+/// imbalances.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is non-square when `config.symmetric == true`
+///   or when `config.method` is [`EquilibrationMethod::Mc64`] or
+///   [`EquilibrationMethod::Mc64Ruiz`].
+/// - [`LibreSparseError::InvalidCsr`] if MC64 CSR pattern validation fails.
+/// - [`LibreSparseError::DeviceError`] if a device-to-host norm or pattern read fails.
 pub fn equilibrate_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, F>,

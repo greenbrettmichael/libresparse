@@ -1,13 +1,34 @@
-//! Dense symmetric eigensolver (`syevd`) via GPU blocked Householder tridiagonalization
-//! (`sytrd`), Cuppen Divide-and-Conquer (`stedc`) with Gu–Eisenstat secular equation solver and
-//! GPU GEMM eigenvector merging, and GPU blocked compact-WY back-transformation (`ormtr`).
+//! Dense symmetric eigensolvers (`syevd` and `sygvd`) for standard and generalized
+//! symmetric-definite eigenproblems on GPU.
 //!
-//! Conventions match LAPACK (`dsyevd`/`ssyevd`) and cuSOLVER (`cusolverDn*syevd`):
+//! # Solvers
+//! - [`syevd`]: Standard real symmetric eigendecomposition `A V = V Λ` (equivalently
+//!   `A = V Λ Vᵀ` with `Vᵀ V = I`) via GPU blocked Householder tridiagonalization (`sytrd`),
+//!   Cuppen Divide-and-Conquer (`stedc`) with Gu–Eisenstat secular equation solver and GPU GEMM
+//!   eigenvector merging (or implicit QL for eigenvalues-only / small sizes), and GPU blocked
+//!   compact-WY back-transformation (`ormtr`).
+//! - [`sygvd`]: Generalized symmetric-definite eigendecomposition (`A X = B X Λ`, `A B X = X Λ`,
+//!   or `B A X = X Λ`, with symmetric positive-definite `B`) via GPU Cholesky factorization of
+//!   `B`, two-sided triangular reduction to standard symmetric form, [`syevd`], and triangular
+//!   back-transformation.
+//!
+//! # Conventions
+//! Conventions match LAPACK (`dsyevd`/`ssyevd`, `dsygvd`/`ssygvd`) and NVIDIA cuSOLVER
+//! (`cusolverDn*syevd`, `cusolverDn*sygvd`):
 //! - Reads only the triangle specified by `uplo` (`Uplo::Lower` or `Uplo::Upper`).
-//! - Returns eigenvalues in ascending order ($\lambda_0 \le \lambda_1 \le \dots \le \lambda_{n-1}$).
-//! - When [`EigJob::ValuesAndVectors`] is requested, column `j` of `eigenvectors` ($Q$) is the
-//!   unit-norm eigenvector for `eigenvalues[j]` such that $A = Q \operatorname{diag}(\lambda) Q^T$
-//!   and $Q^T Q = I$.
+//! - Returns eigenvalues in ascending algebraic order (`λ₀ ≤ λ₁ ≤ … ≤ λₙ₋₁`).
+//! - When [`EigJob::ValuesAndVectors`] is requested for [`syevd`], column `j` of
+//!   `eigenvectors` (`V`) is the unit-norm eigenvector for `eigenvalues[j]` satisfying
+//!   `A = V diag(λ) Vᵀ` and `Vᵀ V = I`.
+//!
+//! # References
+//! - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.). Johns Hopkins
+//!   University Press.
+//! - Cuppen, J. J. M. (1981). A divide and conquer method for the symmetric tridiagonal
+//!   eigenproblem. *Numerische Mathematik*, 36(2), 177–195.
+//! - Gu, M., & Eisenstat, S. C. (1995). A divide-and-conquer algorithm for the symmetric
+//!   tridiagonal eigenproblem. *SIAM Journal on Matrix Analysis and Applications*, 16(1), 172–191.
+//! - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.). SIAM.
 
 use cubecl::prelude::*;
 use cubecl::server::Handle;
@@ -30,21 +51,36 @@ const STEDC_GPU_GEMM_THRESHOLD: usize = 256;
 /// Leaf threshold below which `stedc` switches to implicit QL (`tql2`).
 const STEDC_LEAF_SIZE: usize = 32;
 
-/// Eigenvector computation mode for [`syevd`] (matching LAPACK `JOBZ` / `CUSOLVER_EIG_MODE_*`).
+/// Eigenvector computation mode for [`syevd`] and [`sygvd`] (matching LAPACK `JOBZ` and
+/// cuSOLVER `CUSOLVER_EIG_MODE_*`).
+///
+/// Selecting [`EigJob::ValuesOnly`] avoids eigenvector accumulation inside the tridiagonal solver
+/// and skips the Householder back-transformation (`ormtr`), substantially reducing runtime and
+/// device memory traffic when only the spectrum is needed (e.g., spectral norm bounds, condition
+/// number estimation, or inertia/definiteness checks).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EigJob {
     /// Compute eigenvalues only (`JOBZ = 'N'`).
     ValuesOnly,
-    /// Compute both eigenvalues and orthonormal eigenvectors (`JOBZ = 'V'`).
+    /// Compute both eigenvalues and eigenvectors (`JOBZ = 'V'`).
     ValuesAndVectors,
 }
 
-/// Output of [`syevd`]: ascending eigenvalues and optional column-major eigenvectors.
+/// Result of dense symmetric eigensolvers [`syevd`] and [`sygvd`].
+///
+/// Stores the full real spectrum in ascending order on device together with the optional
+/// column-major eigenvector matrix. Used for spectral decomposition, principal component
+/// analysis (PCA), covariance/correlation eigendecomposition, modal vibration analysis,
+/// matrix functions of symmetric matrices (`f(A) = V f(Λ) Vᵀ`), and generalized SPD pencils.
 pub struct EigenResult<R: Runtime, F: Float> {
-    /// Eigenvalues in ascending order ($\lambda_0 \le \lambda_1 \le \dots \le \lambda_{n-1}$).
+    /// Eigenvalues on device in ascending algebraic order (`λ₀ ≤ λ₁ ≤ … ≤ λₙ₋₁`), length `n`.
     pub eigenvalues: DeviceVec<R, F>,
-    /// Orthonormal eigenvectors (`n x n`, column `j` corresponds to `eigenvalues[j]`) when
+    /// Column-major eigenvector matrix (`n × n`, column `j` corresponds to `eigenvalues[j]`) when
     /// [`EigJob::ValuesAndVectors`] is requested, or `None` for [`EigJob::ValuesOnly`].
+    ///
+    /// For [`syevd`], the columns are Euclidean-orthonormal (`Vᵀ V = I`). For [`sygvd`], the
+    /// normalization follows [`GenEigType`] (`Xᵀ B X = I` for `AxEqLambdaBx` and `AbxEqLambdaX`,
+    /// or `Xᵀ B⁻¹ X = I` for `BaxEqLambdaX`).
     pub eigenvectors: Option<DenseMatrix<R, F>>,
 }
 
@@ -3342,7 +3378,7 @@ pub(crate) fn tridiag_stedc<R: Runtime, F: Float + CubeElement + num_traits::Flo
 }
 
 /// GPU-resident variant of [`tridiag_stedc`] that leaves the root eigenvector matrix `Q` directly
-/// on device as a [`DenseMatrix<R, F>`], eliminating all intermediate and root PCIe downloads.
+/// on device as a [`DenseMatrix`]`<R, F>`, eliminating all intermediate and root PCIe downloads.
 pub(crate) fn tridiag_stedc_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     d: &[f64],
@@ -3364,19 +3400,49 @@ pub(crate) fn tridiag_stedc_gpu<R: Runtime, F: Float + CubeElement + num_traits:
     }
 }
 
-/// Compute all eigenvalues (and optionally orthonormal eigenvectors) of a real symmetric `n x n`
-/// dense matrix `a` (`syevd`).
+/// Compute all eigenvalues (and optionally orthonormal eigenvectors) of a real symmetric `n × n`
+/// dense matrix `a` (`syevd`), solving `A V = V Λ` (equivalently `A = V diag(λ) Vᵀ` with
+/// `Vᵀ V = I`).
 ///
-/// Only the triangle selected by `uplo` (`Uplo::Lower` or `Uplo::Upper`) is read.
+/// Only the triangle selected by `uplo` (`Uplo::Lower` or `Uplo::Upper`) is read; the opposite
+/// triangle is never referenced.
 ///
 /// # Algorithm
-/// 1. GPU blocked Householder tridiagonalization (`sytrd`, panel width 32) reducing $A = Q_T T Q_T^T$
-///    using fused multi-column `symv` + panel dot products and symmetric lower-triangle rank-2k
-///    updates (`syr2k`).
-/// 2. Tridiagonal eigensolver in `f64`: implicit QL (`tql1`) for [`EigJob::ValuesOnly`] or small
-///    `n <= 32`, and bottom-up level-parallel Cuppen Divide-and-Conquer (`stedc`) with Gu–Eisenstat
-///    secular solver and GPU-resident upper-tree merging for [`EigJob::ValuesAndVectors`].
-/// 3. GPU two-level wide (`NB = 64`) blocked compact-WY back-transformation (`ormtr`) $Q \leftarrow Q_T Z$.
+/// 1. **Tridiagonal reduction (`sytrd`)**: GPU blocked Householder tridiagonalization (panel width
+///    32) reduces `A = Q_T T Q_Tᵀ` using fused multi-column `symv` + panel dot products and
+///    symmetric lower-triangle rank-2k updates (`syr2k`).
+/// 2. **Tridiagonal eigensolve**: The `2n` tridiagonal scalars `(d, e)` are solved in `f64` via
+///    implicit QL (`tql1`) when [`EigJob::ValuesOnly`] is requested or `n ≤ 32`, and via
+///    bottom-up level-parallel Cuppen Divide-and-Conquer (`stedc`) with Gu–Eisenstat secular
+///    equation solver and GPU-resident GEMM merging for large [`EigJob::ValuesAndVectors`]
+///    problems.
+/// 3. **Back-transformation (`ormtr`)**: When eigenvectors are requested, GPU two-level blocked
+///    compact-WY Householder multiplication forms `V ← Q_T Z`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used to allocate buffers and launch GPU kernels.
+/// - `job`: Whether to compute eigenvalues only ([`EigJob::ValuesOnly`]) or both eigenvalues and
+///   orthonormal eigenvectors ([`EigJob::ValuesAndVectors`]).
+/// - `uplo`: Which triangle of `a` stores the symmetric matrix (`Uplo::Lower` or `Uplo::Upper`).
+/// - `a`: Real symmetric `n × n` column-major [`DenseMatrix`] on device (not modified).
+///
+/// # Returns
+/// An [`EigenResult`] containing ascending eigenvalues (`λ₀ ≤ λ₁ ≤ … ≤ λₙ₋₁`) in `eigenvalues`
+/// and, when `job == EigJob::ValuesAndVectors`, the `n × n` orthonormal eigenvector matrix `V`
+/// in `eigenvectors` (`Vᵀ V = I`). Empty (`0 × 0`) and `1 × 1` matrices are handled directly.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidMatrix`] if `a` is not square (`a.nrows() != a.ncols()`).
+///
+/// # References
+/// - Cuppen, J. J. M. (1981). A divide and conquer method for the symmetric tridiagonal
+///   eigenproblem. *Numerische Mathematik*, 36(2), 177–195.
+/// - Gu, M., & Eisenstat, S. C. (1995). A divide-and-conquer algorithm for the symmetric
+///   tridiagonal eigenproblem. *SIAM Journal on Matrix Analysis and Applications*, 16(1), 172–191.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §8.3–§8.5. Johns
+///   Hopkins University Press.
+/// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+///   `dsyevd`/`ssyevd`. SIAM.
 pub fn syevd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     job: EigJob,
@@ -3472,17 +3538,21 @@ pub fn syevd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 }
 
 /// Problem form for the generalized symmetric-definite eigensolver [`sygvd`]
-/// (matching LAPACK `ITYPE` / `CUSOLVER_EIG_TYPE_*`).
+/// (matching LAPACK `ITYPE` and cuSOLVER `CUSOLVER_EIG_TYPE_*`).
+///
+/// Specifies how symmetric `A` and symmetric positive-definite `B` enter the generalized
+/// eigenproblem and determines the resulting eigenvector orthonormality relation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GenEigType {
-    /// Standard generalized pencil $A X = B X \Lambda$ with $B$-orthonormal eigenvectors
-    /// ($X^T B X = I$), matching `ITYPE = 1`.
+    /// Standard generalized pencil `A X = B X Λ` with `B`-orthonormal eigenvectors
+    /// (`Xᵀ B X = I`), matching `ITYPE = 1`. Standard form for structural vibration / modal
+    /// analysis (`K φ = ω² M φ`), finite-element buckling, and generalized Rayleigh quotients.
     AxEqLambdaBx,
-    /// Product pencil $A B X = X \Lambda$ with $B$-orthonormal eigenvectors ($X^T B X = I$),
+    /// Product pencil `A B X = X Λ` with `B`-orthonormal eigenvectors (`Xᵀ B X = I`),
     /// matching `ITYPE = 2`.
     AbxEqLambdaX,
-    /// Reverse product pencil $B A X = X \Lambda$ with $B^{-1}$-orthonormal eigenvectors
-    /// ($X^T B^{-1} X = I$), matching `ITYPE = 3`.
+    /// Reverse product pencil `B A X = X Λ` with `B⁻¹`-orthonormal eigenvectors
+    /// (`Xᵀ B⁻¹ X = I`), matching `ITYPE = 3`.
     BaxEqLambdaX,
 }
 
@@ -3532,23 +3602,56 @@ fn symmetrize_average_kernel<F: Float>(src: &Array<F>, dst: &mut Array<F>, n_u32
 }
 
 /// Generalized symmetric-definite eigensolver (`sygvd`): computes all eigenvalues and optionally
-/// eigenvectors of a real symmetric-definite generalized eigenproblem involving symmetric $A$ and
-/// symmetric positive-definite $B$:
+/// eigenvectors of a real symmetric-definite generalized eigenproblem involving symmetric `A` and
+/// symmetric positive-definite `B`:
 ///
-/// - [`GenEigType::AxEqLambdaBx`]: $A X = B X \Lambda$, normalized so $X^T B X = I$.
-/// - [`GenEigType::AbxEqLambdaX`]: $A B X = X \Lambda$, normalized so $X^T B X = I$.
-/// - [`GenEigType::BaxEqLambdaX`]: $B A X = X \Lambda$, normalized so $X^T B^{-1} X = I$.
+/// - [`GenEigType::AxEqLambdaBx`]: `A X = B X Λ`, normalized so `Xᵀ B X = I` (`ITYPE = 1`).
+/// - [`GenEigType::AbxEqLambdaX`]: `A B X = X Λ`, normalized so `Xᵀ B X = I` (`ITYPE = 2`).
+/// - [`GenEigType::BaxEqLambdaX`]: `B A X = X Λ`, normalized so `Xᵀ B⁻¹ X = I` (`ITYPE = 3`).
 ///
 /// Reads only the triangle specified by `uplo` (`Uplo::Lower` or `Uplo::Upper`) of both `a` and
-/// `b`. Returns [`LibreSparseError::NotPositiveDefinite`] if $B$ is not positive definite.
+/// `b`.
 ///
 /// # Algorithm
-/// 1. GPU Cholesky factorization `potrf_uplo` of $B$ ($B = L L^T$ or $B = U^T U$).
-/// 2. GPU BLAS-3 two-sided triangular reduction to standard symmetric form $C Y = Y \Lambda$
-///    (`trsm` for `ITYPE = 1`; masked triangular `gemm` for `ITYPE = 2, 3`) followed by exact
-///    symmetrization $C \leftarrow \frac{1}{2}(C + C^T)$.
-/// 3. Standard symmetric eigendecomposition via [`syevd`].
-/// 4. GPU eigenvector back-transformation (`trsm` for `ITYPE = 1, 2`; `gemm` for `ITYPE = 3`).
+/// 1. **Cholesky factorization (`potrf_uplo`)**: Factorizes `B = L Lᵀ` (`Uplo::Lower`) or
+///    `B = Uᵀ U` (`Uplo::Upper`) on GPU.
+/// 2. **Reduction to standard symmetric form (`sygst`)**: Transforms the pencil to an equivalent
+///    standard symmetric problem `C Y = Y Λ` via GPU BLAS-3 triangular solves (`trsm`:
+///    `C = L⁻¹ A L⁻ᵀ` or `C = U⁻ᵀ A U⁻¹` for `ITYPE = 1`) or masked triangular `gemm`
+///    (`C = Lᵀ A L` or `C = U A Uᵀ` for `ITYPE = 2, 3`), followed by explicit symmetrization
+///    `C ← 0.5 (C + Cᵀ)` to eliminate floating-point asymmetry.
+/// 3. **Standard eigensolve**: Solves `C Y = Y Λ` via [`syevd`].
+/// 4. **Back-transformation**: Recovers `X` on GPU (`X = L⁻ᵀ Y` or `X = U⁻¹ Y` via `trsm` for
+///    `ITYPE = 1, 2`; `X = L Y` or `X = Uᵀ Y` via `gemm` for `ITYPE = 3`).
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used to allocate buffers and launch GPU kernels.
+/// - `itype`: Generalized eigenproblem formulation ([`GenEigType`]).
+/// - `job`: Whether to compute eigenvalues only ([`EigJob::ValuesOnly`]) or both eigenvalues and
+///   eigenvectors ([`EigJob::ValuesAndVectors`]).
+/// - `uplo`: Which triangle of `a` and `b` holds the symmetric data (`Uplo::Lower` or
+///   `Uplo::Upper`).
+/// - `a`: Real symmetric `n × n` column-major [`DenseMatrix`] on device (not modified).
+/// - `b`: Real symmetric positive-definite `n × n` column-major [`DenseMatrix`] on device (not
+///   modified).
+///
+/// # Returns
+/// An [`EigenResult`] with eigenvalues in ascending algebraic order (`λ₀ ≤ λ₁ ≤ … ≤ λₙ₋₁`) and,
+/// when `job == EigJob::ValuesAndVectors`, the `n × n` generalized eigenvector matrix `X`
+/// normalized according to `itype`.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidMatrix`] if `a` is not square.
+/// - [`LibreSparseError::DimensionMismatch`] if `b` does not have the same `n × n` dimensions as
+///   `a`.
+/// - [`LibreSparseError::NotPositiveDefinite`] if `b` is not symmetric positive definite during
+///   Cholesky factorization (or if `b[0, 0] ≤ 0` or `NaN` for `n = 1`).
+///
+/// # References
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §8.7.1. Johns
+///   Hopkins University Press.
+/// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+///   `dsygvd`/`ssygvd`. SIAM.
 pub fn sygvd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     itype: GenEigType,

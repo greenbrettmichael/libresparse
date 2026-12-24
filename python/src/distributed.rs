@@ -1,5 +1,11 @@
-//! PyO3 Python bindings for Multi-GPU & Distributed Linear Algebra
+//! Python `PyO3` bindings for Multi-GPU & Distributed Sparse Linear Algebra
 //! (`cuDSS MG` & `cuSPARSE Mg` parity).
+//!
+//! Provides single-node multi-GPU execution contexts (`MultiGpuContext`), Nested Dissection
+//! domain-decomposition direct solvers (`MultiGpuSparseCholesky`, `MultiGpuSparseLdlt`,
+//! `MultiGpuSparseLu`), distributed SpMV/SpMM (`mg_csr_spmv`, `mg_csr_spmm`), and distributed
+//! preconditioned Krylov solvers (`mg_pcg_solve`, `mg_gmres_solve`, `mg_bicgstab_solve`),
+//! plus CUDA topology and MPI runtime discovery helpers.
 
 use std::sync::Arc;
 
@@ -233,7 +239,22 @@ fn parse_dist_precond(s: &str) -> PyResult<PrecondChoice> {
 // Topology & MPI Discovery
 // ============================================================================
 
-/// Return the number of visible CUDA GPUs on this host (or 0 if CUDA is unavailable).
+/// Return the number of visible CUDA GPUs on this host.
+///
+/// Useful for discovering available NVIDIA GPUs before constructing a
+/// `MultiGpuContext` via `MultiGpuContext.from_cuda_ordinals` or
+/// `MultiGpuContext.all_cuda_gpus`.
+///
+/// Returns
+/// -------
+/// int
+///     Number of CUDA devices visible to the process, or ``0`` if `libresparse`
+///     was compiled without CUDA support.
+///
+/// Raises
+/// ------
+/// RuntimeError
+///     If the CUDA driver query fails at runtime.
 #[pyfunction]
 #[pyo3(name = "cuda_device_count")]
 fn py_cuda_device_count() -> PyResult<usize> {
@@ -247,7 +268,23 @@ fn py_cuda_device_count() -> PyResult<usize> {
     }
 }
 
-/// Return the `n x n` CUDA peer-to-peer (NVLink / PCIe P2P) accessibility matrix.
+/// Return the ``n × n`` CUDA peer-to-peer (NVLink / PCIe P2P) accessibility matrix.
+///
+/// Entry ``matrix[i][j]`` is ``True`` if CUDA device ``i`` can directly access
+/// memory on CUDA device ``j`` over NVLink or PCIe peer-to-peer transfers,
+/// which enables the zero-host-staging P2P communication fast path inside
+/// `MultiGpuContext`.
+///
+/// Returns
+/// -------
+/// list[list[bool]]
+///     Boolean ``n × n`` peer accessibility matrix where ``n = cuda_device_count()``,
+///     or an empty list if `libresparse` was compiled without CUDA support.
+///
+/// Raises
+/// ------
+/// RuntimeError
+///     If querying CUDA peer capabilities fails at runtime.
 #[pyfunction]
 #[pyo3(name = "cuda_peer_matrix")]
 fn py_cuda_peer_matrix() -> PyResult<Vec<Vec<bool>>> {
@@ -261,7 +298,13 @@ fn py_cuda_peer_matrix() -> PyResult<Vec<Vec<bool>>> {
     }
 }
 
-/// Return `True` if a system `libmpi.so` library can be dynamically loaded at runtime.
+/// Check whether a system MPI runtime (`libmpi.so`) can be dynamically loaded.
+///
+/// Returns
+/// -------
+/// bool
+///     `True` if `libmpi.so` is discoverable and loadable at runtime; `False`
+///     otherwise.
 #[pyfunction]
 #[pyo3(name = "mpi_is_available")]
 fn py_mpi_is_available() -> bool {
@@ -282,8 +325,29 @@ enum MgCtxInner {
     },
 }
 
-/// Multi-GPU execution context managing `P >= 1` devices and an in-process communicator
-/// (with automatic CUDA NVLink/PCIe P2P fast path when multiple distinct CUDA GPUs are present).
+/// Single-node multi-GPU execution context for distributed sparse linear algebra.
+///
+/// Manages ``P >= 1`` GPU devices and an in-process SPMD communicator with an
+/// automatic CUDA NVLink / PCIe peer-to-peer (P2P) fast path whenever multiple
+/// distinct CUDA GPUs support direct peer memory access.
+///
+/// Commonly used to construct and run Nested Dissection multi-GPU direct
+/// solvers (`MultiGpuSparseCholesky`, `MultiGpuSparseLdlt`, `MultiGpuSparseLu`),
+/// 1D row-partitioned sparse matrix operations (`mg_csr_spmv`, `mg_csr_spmm`),
+/// and distributed preconditioned Krylov solvers (`mg_pcg_solve`,
+/// `mg_gmres_solve`, `mg_bicgstab_solve`).
+///
+/// Attributes
+/// ----------
+/// num_devices : int
+///     Number of logical GPU ranks ``P`` in this context.
+/// backend : str
+///     Active GPU backend: ``'cuda'``, ``'wgpu-spirv'``, or ``'wgpu'``.
+/// supports_f64 : bool
+///     `True` if native double-precision (``float64``) kernels are supported.
+/// cuda_p2p_enabled : bool
+///     `True` if direct CUDA NVLink / PCIe peer-to-peer transfers are enabled
+///     between participating GPUs.
 #[pyclass(name = "MultiGpuContext")]
 #[derive(Clone)]
 pub struct PyMultiGpuContext {
@@ -292,7 +356,28 @@ pub struct PyMultiGpuContext {
 
 #[pymethods]
 impl PyMultiGpuContext {
-    /// Create a CUDA multi-GPU context over the given device ordinals (e.g. `[0, 1]`).
+    /// Create a CUDA multi-GPU context over explicit CUDA device ordinals.
+    ///
+    /// Enables NVLink / PCIe peer-to-peer access automatically between pairs
+    /// of distinct GPUs that support P2P. Repeating an ordinal (e.g.,
+    /// ``[0, 0]``) creates multiple logical ranks on the same physical GPU for
+    /// testing or oversubscription.
+    ///
+    /// Parameters
+    /// ----------
+    /// ordinals : Sequence[int]
+    ///     Non-empty list of 0-based CUDA device ordinals (e.g., ``[0, 1]``).
+    ///
+    /// Returns
+    /// -------
+    /// MultiGpuContext
+    ///     Initialized CUDA multi-GPU context.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If `libresparse` was compiled without CUDA support, if `ordinals`
+    ///     is empty or out of range, or if CUDA initialization fails.
     #[staticmethod]
     fn from_cuda_ordinals(ordinals: Vec<usize>) -> PyResult<Self> {
         #[cfg(feature = "cuda")]
@@ -311,7 +396,20 @@ impl PyMultiGpuContext {
         }
     }
 
-    /// Create a CUDA multi-GPU context using all visible NVIDIA GPUs on this host.
+    /// Create a CUDA multi-GPU context spanning all visible NVIDIA GPUs.
+    ///
+    /// Equivalent to ``MultiGpuContext.from_cuda_ordinals(list(range(cuda_device_count())))``.
+    ///
+    /// Returns
+    /// -------
+    /// MultiGpuContext
+    ///     Initialized CUDA context covering all visible GPUs.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If `libresparse` was compiled without CUDA support or no CUDA
+    ///     devices are available.
     #[staticmethod]
     fn all_cuda_gpus() -> PyResult<Self> {
         #[cfg(feature = "cuda")]
@@ -330,6 +428,25 @@ impl PyMultiGpuContext {
     }
 
     /// Create a WGPU multi-rank context with `num_devices` ranks on `DiscreteGpu(0)`.
+    ///
+    /// Useful for portable Vulkan / Metal / DX12 multi-rank domain
+    /// decomposition or testing multi-GPU algorithms on single-GPU hosts.
+    ///
+    /// Parameters
+    /// ----------
+    /// num_devices : int
+    ///     Number of logical WGPU ranks ``P >= 1``.
+    ///
+    /// Returns
+    /// -------
+    /// MultiGpuContext
+    ///     Initialized WGPU multi-rank context.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If `libresparse` was compiled without WGPU support or device
+    ///     initialization fails.
     #[staticmethod]
     fn from_wgpu(num_devices: usize) -> PyResult<Self> {
         #[cfg(feature = "wgpu")]
@@ -353,7 +470,27 @@ impl PyMultiGpuContext {
         }
     }
 
-    /// Automatically pick the best available backend (CUDA preferred, else WGPU) with `num_devices` ranks.
+    /// Automatically create a multi-GPU context using the best available backend.
+    ///
+    /// Prefers CUDA (round-robin assigning `num_devices` ranks across all
+    /// visible NVIDIA GPUs), falling back to WGPU if CUDA is unavailable.
+    ///
+    /// Parameters
+    /// ----------
+    /// num_devices : int, default=2
+    ///     Number of logical GPU ranks ``P >= 1``.
+    ///
+    /// Returns
+    /// -------
+    /// MultiGpuContext
+    ///     Initialized multi-GPU context.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If ``num_devices == 0``.
+    /// RuntimeError
+    ///     If no supported GPU backend is available or initialization fails.
     #[staticmethod]
     #[pyo3(signature = (num_devices = 2))]
     fn auto(num_devices: usize) -> PyResult<Self> {
@@ -382,6 +519,12 @@ impl PyMultiGpuContext {
         }
     }
 
+    /// Number of logical GPU ranks ``P`` managed by this context.
+    ///
+    /// Returns
+    /// -------
+    /// int
+    ///     Active rank count (``>= 1``).
     #[getter]
     fn num_devices(&self) -> usize {
         match self.inner.as_ref() {
@@ -392,6 +535,12 @@ impl PyMultiGpuContext {
         }
     }
 
+    /// Name of the active GPU backend.
+    ///
+    /// Returns
+    /// -------
+    /// str
+    ///     One of ``'cuda'``, ``'wgpu-spirv'``, or ``'wgpu'``.
     #[getter]
     fn backend(&self) -> &'static str {
         match self.inner.as_ref() {
@@ -404,6 +553,12 @@ impl PyMultiGpuContext {
         }
     }
 
+    /// Whether double-precision (``float64``) operations are supported on this context.
+    ///
+    /// Returns
+    /// -------
+    /// bool
+    ///     `True` for CUDA and `wgpu-spirv`; `False` for plain `wgpu`.
     #[getter]
     fn supports_f64(&self) -> bool {
         match self.inner.as_ref() {
@@ -414,6 +569,13 @@ impl PyMultiGpuContext {
         }
     }
 
+    /// Whether direct CUDA NVLink / PCIe peer-to-peer memory transfers are active.
+    ///
+    /// Returns
+    /// -------
+    /// bool
+    ///     `True` if P2P access is enabled across participating CUDA GPUs;
+    ///     `False` for single-GPU or WGPU contexts.
     #[getter]
     fn cuda_p2p_enabled(&self) -> bool {
         match self.inner.as_ref() {
@@ -450,6 +612,36 @@ enum MgCholInner {
 }
 
 /// Multi-GPU multifrontal sparse Cholesky direct solver (`cuDSS MG` parity).
+///
+/// Solves large symmetric positive definite (SPD) sparse linear systems
+/// ``A X = B`` across all GPUs in a `MultiGpuContext` using non-overlapping
+/// Nested Dissection / Schur-complement domain decomposition: interior
+/// subdomain blocks are factored concurrently on independent GPUs while the
+/// global separator Schur complement is assembled and factored across devices.
+///
+/// Commonly used for 3D finite-element elasticity, structural mechanics,
+/// thermal/diffusion PDEs, and SPD Hessian systems that exceed single-GPU
+/// memory or benefit from multi-GPU factorization throughput. The symbolic
+/// analysis (`analyze`) can be reused across many numerical `factorize` calls
+/// with the same sparsity pattern.
+///
+/// Attributes
+/// ----------
+/// dim : int
+///     Matrix dimension ``n`` (for an ``n × n`` system).
+/// dtype : str
+///     Factorization scalar dtype: ``'float32'`` or ``'float64'``.
+/// separator_size : int
+///     Number of global Nested Dissection interface (separator) DOFs.
+///
+/// References
+/// ----------
+/// Smith, B., Bjørstad, P., & Gropp, W. (1996). *Domain Decomposition:
+/// Parallel Multilevel Methods for Elliptic Partial Differential Equations*.
+/// Cambridge University Press.
+///
+/// Toselli, A., & Widlund, O. (2005). *Domain Decomposition Methods —
+/// Algorithms and Theory*. Springer.
 #[pyclass(name = "MultiGpuSparseCholesky")]
 pub struct PyMultiGpuSparseCholesky {
     inner: MgCholInner,
@@ -459,7 +651,41 @@ pub struct PyMultiGpuSparseCholesky {
 
 #[pymethods]
 impl PyMultiGpuSparseCholesky {
-    /// Perform Nested Dissection symbolic analysis across all GPUs in `ctx`.
+    /// Perform multi-GPU Nested Dissection symbolic analysis for an SPD matrix.
+    ///
+    /// Partitions the adjacency graph of `a` across the ranks of `ctx` into
+    /// interior subdomains and a global separator, computes local fill-reducing
+    /// orderings, and allocates distributed factor structures. Only the sparsity
+    /// pattern of `a` is inspected during `analyze`.
+    ///
+    /// Parameters
+    /// ----------
+    /// ctx : MultiGpuContext
+    ///     Multi-GPU execution context defining the participating devices.
+    /// a : scipy.sparse.spmatrix or sparray
+    ///     Square ``n × n`` symmetric positive definite SciPy sparse matrix
+    ///     (converted via ``a.tocsr()`` with sorted indices).
+    /// ordering : str, default='amd'
+    ///     Subdomain fill-reducing ordering: ``'amd'``, ``'colamd'``,
+    ///     ``'nd'`` (aliases ``'nested_dissection'``, ``'nesteddissection'``),
+    ///     or ``'natural'`` (alias ``'none'``).
+    /// dtype : str, optional
+    ///     Target scalar precision (``'float32'``/``'f32'`` or
+    ///     ``'float64'``/``'f64'``). If ``None``, inferred from ``a.data``
+    ///     (using ``float64`` when supported by `ctx`, else ``float32``).
+    ///
+    /// Returns
+    /// -------
+    /// MultiGpuSparseCholesky
+    ///     Symbolically analyzed solver ready for `factorize`.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If `a` is not square, `ordering` is unknown, or `dtype` is invalid.
+    /// RuntimeError
+    ///     If ``float64`` is requested on a backend without FP64 support, or
+    ///     if symbolic analysis fails.
     #[staticmethod]
     #[pyo3(signature = (ctx, a, ordering = "amd", dtype = None))]
     fn analyze(
@@ -561,7 +787,33 @@ impl PyMultiGpuSparseCholesky {
         }
     }
 
-    /// Numerically factorize (or refactorize) the SPD matrix from a SciPy sparse matrix or 1D `values` array.
+    /// Numerically factorize (or refactorize) the SPD matrix across all GPUs.
+    ///
+    /// Reuses the symbolic Nested Dissection tree from `analyze`, performing
+    /// parallel local Cholesky factorizations on each subdomain GPU followed by
+    /// distributed Schur-complement assembly and factorization on the separator.
+    ///
+    /// Parameters
+    /// ----------
+    /// ctx : MultiGpuContext
+    ///     Multi-GPU execution context matching the backend used in `analyze`.
+    /// a_or_values : scipy.sparse.spmatrix or sparray or numpy.ndarray
+    ///     Either a SciPy sparse matrix with the same sparsity pattern as passed
+    ///     to `analyze` (converted via ``tocsr()`` with sorted indices), or a 1D
+    ///     NumPy array of CSR nonzero values matching the sorted CSR pattern.
+    ///
+    /// Returns
+    /// -------
+    /// None
+    ///     Stores the distributed Cholesky factors internally for `solve`.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If `ctx` has a different GPU backend than the solver.
+    /// RuntimeError
+    ///     If the matrix is not symmetric positive definite (non-positive pivot)
+    ///     or if GPU factorization fails.
     fn factorize(&mut self, ctx: &PyMultiGpuContext, a_or_values: &Bound<'_, PyAny>) -> PyResult<()> {
         match (&mut self.inner, ctx.inner.as_ref()) {
             #[cfg(feature = "cuda")]
@@ -591,7 +843,34 @@ impl PyMultiGpuSparseCholesky {
         }
     }
 
-    /// Solve `A X = B` for a 1D vector `(n,)` or 2D matrix `(n, nrhs)`.
+    /// Solve ``A X = B`` across all GPUs using the distributed Cholesky factors.
+    ///
+    /// Performs parallel local forward solves on each subdomain GPU, gathers
+    /// and solves the separator Schur-complement system, and scatters back to
+    /// execute parallel local backward solves. Supports both single right-hand
+    /// side vectors ``(n,)`` and multi-RHS dense matrices ``(n, nrhs)``.
+    ///
+    /// Parameters
+    /// ----------
+    /// ctx : MultiGpuContext
+    ///     Multi-GPU execution context matching this solver's backend.
+    /// b : numpy.ndarray
+    ///     Right-hand side 1D array of shape ``(n,)`` or 2D array of shape
+    ///     ``(n, nrhs)`` (automatically cast to the solver's `dtype`).
+    ///
+    /// Returns
+    /// -------
+    /// numpy.ndarray
+    ///     Solution vector of shape ``(n,)`` or matrix of shape ``(n, nrhs)``
+    ///     matching `b`'s dimensionality and the solver's `dtype`.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If `b` is not 1D or 2D, or `ctx` does not match the solver backend.
+    /// RuntimeError
+    ///     If `factorize` has not been called, `b` has wrong row dimension, or
+    ///     GPU execution fails.
     fn solve<'py>(
         &mut self,
         py: Python<'py>,
@@ -654,16 +933,34 @@ impl PyMultiGpuSparseCholesky {
         }
     }
 
+    /// Matrix dimension ``n`` of the ``n × n`` SPD system.
+    ///
+    /// Returns
+    /// -------
+    /// int
+    ///     Number of rows/columns.
     #[getter]
     fn dim(&self) -> usize {
         self.n
     }
 
+    /// Scalar data type of the factorization.
+    ///
+    /// Returns
+    /// -------
+    /// str
+    ///     Either ``'float32'`` or ``'float64'``.
     #[getter]
     fn dtype(&self) -> &'static str {
         self.dtype.as_str()
     }
 
+    /// Number of global Nested Dissection separator (interface) DOFs.
+    ///
+    /// Returns
+    /// -------
+    /// int
+    ///     Dimension of the global Schur complement.
     #[getter]
     fn separator_size(&self) -> usize {
         match &self.inner {
@@ -694,7 +991,38 @@ enum MgLdltInner {
     WgpuF64(MultiGpuSparseLdlt<WgpuRuntime, f64>),
 }
 
-/// Multi-GPU symmetric indefinite sparse LDL^T solver with exact global Sylvester inertia.
+/// Multi-GPU symmetric indefinite sparse ``L D Lᵀ`` direct solver with exact inertia.
+///
+/// Factorizes large symmetric indefinite sparse matrices ``P A Pᵀ = L D Lᵀ``
+/// (with 1×1 and 2×2 Bunch–Kaufman pivots in ``D``) across all GPUs in a
+/// `MultiGpuContext` using Nested Dissection domain decomposition, and reports
+/// the exact global Sylvester inertia ``(positive, negative, zero)`` summed
+/// across subdomains and the separator Schur complement.
+///
+/// Commonly used for KKT / saddle-point systems in interior-point optimization,
+/// incompressible Stokes/Navier–Stokes mixed finite elements, shifted
+/// Helmholtz/eigenvalue problems, and structural buckling analysis.
+///
+/// Attributes
+/// ----------
+/// inertia : tuple[int, int, int]
+///     Global Sylvester inertia ``(n_pos, n_neg, n_zero)`` from the last
+///     `factorize` call.
+/// dim : int
+///     Matrix dimension ``n``.
+/// dtype : str
+///     Factorization scalar dtype: ``'float32'`` or ``'float64'``.
+/// separator_size : int
+///     Number of global Nested Dissection separator (interface) DOFs.
+///
+/// References
+/// ----------
+/// Smith, B., Bjørstad, P., & Gropp, W. (1996). *Domain Decomposition:
+/// Parallel Multilevel Methods for Elliptic Partial Differential Equations*.
+/// Cambridge University Press.
+///
+/// Toselli, A., & Widlund, O. (2005). *Domain Decomposition Methods —
+/// Algorithms and Theory*. Springer.
 #[pyclass(name = "MultiGpuSparseLdlt")]
 pub struct PyMultiGpuSparseLdlt {
     inner: MgLdltInner,
@@ -704,6 +1032,48 @@ pub struct PyMultiGpuSparseLdlt {
 
 #[pymethods]
 impl PyMultiGpuSparseLdlt {
+    /// Perform multi-GPU Nested Dissection symbolic analysis for a symmetric indefinite matrix.
+    ///
+    /// Computes the distributed elimination hierarchy and local fill-reducing
+    /// orderings from the sparsity pattern of `a`. The resulting symbolic
+    /// structure can be reused across repeated `factorize` calls with updated
+    /// numeric values (e.g., interior-point KKT iterations).
+    ///
+    /// Parameters
+    /// ----------
+    /// ctx : MultiGpuContext
+    ///     Multi-GPU execution context defining participating devices.
+    /// a : scipy.sparse.spmatrix or sparray
+    ///     Square ``n × n`` symmetric SciPy sparse matrix (converted via
+    ///     ``a.tocsr()`` with sorted indices).
+    /// ordering : str, default='amd'
+    ///     Subdomain fill-reducing ordering: ``'amd'``, ``'colamd'``,
+    ///     ``'nd'`` (alias ``'nested_dissection'``), or ``'natural'`` (alias
+    ///     ``'none'``).
+    /// pivot_threshold : float, default=0.01
+    ///     Bunch–Kaufman threshold pivoting parameter ``u ∈ (0, 0.5]`` trading
+    ///     numerical stability against fill-in.
+    /// static_reg : float, default=0.0
+    ///     Optional static diagonal regularization added to near-zero pivots
+    ///     (useful for rank-deficient KKT systems).
+    /// dtype : str, optional
+    ///     Target scalar precision (``'float32'``/``'f32'`` or
+    ///     ``'float64'``/``'f64'``). If ``None``, inferred from ``a.data`` and
+    ///     `ctx.supports_f64`.
+    ///
+    /// Returns
+    /// -------
+    /// MultiGpuSparseLdlt
+    ///     Symbolically analyzed symmetric indefinite solver ready for
+    ///     `factorize`.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If `a` is not square, `ordering` is unknown, or `dtype` is invalid.
+    /// RuntimeError
+    ///     If ``float64`` is requested on a backend without FP64 support, or
+    ///     if symbolic analysis fails.
     #[staticmethod]
     #[pyo3(signature = (ctx, a, ordering = "amd", pivot_threshold = 0.01, static_reg = 0.0, dtype = None))]
     fn analyze(
@@ -812,7 +1182,35 @@ impl PyMultiGpuSparseLdlt {
         }
     }
 
-    /// Factorize the symmetric indefinite matrix and return exact global Sylvester inertia `(pos, neg, zero)`.
+    /// Numerically factorize (or refactorize) the symmetric indefinite matrix across GPUs.
+    ///
+    /// Computes the distributed ``P A Pᵀ = L D Lᵀ`` factorization with
+    /// Bunch–Kaufman 1×1 / 2×2 pivoting on subdomain interiors and the Schur
+    /// complement separator, and returns the exact global Sylvester inertia.
+    /// May be called repeatedly with updated numeric values that share the
+    /// analyzed sparsity pattern.
+    ///
+    /// Parameters
+    /// ----------
+    /// ctx : MultiGpuContext
+    ///     Multi-GPU context matching the backend used in `analyze`.
+    /// a_or_values : scipy.sparse.spmatrix, sparray, or numpy.ndarray
+    ///     Either a SciPy sparse matrix with the same sorted CSR pattern as
+    ///     passed to `analyze`, or a 1D NumPy array of CSR nonzero values.
+    ///
+    /// Returns
+    /// -------
+    /// tuple of (int, int, int)
+    ///     Exact global Sylvester inertia ``(positive, negative, zero)``
+    ///     eigenvalue counts of ``A``.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If `ctx` backend does not match the solver backend or value array
+    ///     extraction fails.
+    /// RuntimeError
+    ///     If numeric factorization fails on GPU.
     fn factorize(
         &mut self,
         ctx: &PyMultiGpuContext,
@@ -853,7 +1251,34 @@ impl PyMultiGpuSparseLdlt {
         Ok((inertia.positive, inertia.negative, inertia.zero))
     }
 
-    /// Solve `A X = B` for a 1D vector `(n,)` or 2D matrix `(n, nrhs)`.
+    /// Solve ``A X = B`` for a single RHS vector or multiple RHS columns across GPUs.
+    ///
+    /// Applies the distributed forward/diagonal/backward substitutions using
+    /// the cached ``L D Lᵀ`` factorization from the most recent `factorize`
+    /// call.
+    ///
+    /// Parameters
+    /// ----------
+    /// ctx : MultiGpuContext
+    ///     Multi-GPU context matching the solver backend.
+    /// b : numpy.ndarray
+    ///     Right-hand side as a 1D array of shape ``(n,)`` or 2D array of
+    ///     shape ``(n, nrhs)`` (cast to the solver's working dtype).
+    ///
+    /// Returns
+    /// -------
+    /// numpy.ndarray
+    ///     Solution vector of shape ``(n,)`` or matrix of shape ``(n, nrhs)``
+    ///     in the solver's working dtype.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If `b` is not 1D or 2D, or if `ctx` backend does not match the
+    ///     solver backend.
+    /// RuntimeError
+    ///     If `factorize` has not been called, dimensions do not match `dim`,
+    ///     or GPU solve fails.
     fn solve<'py>(
         &mut self,
         py: Python<'py>,
@@ -916,6 +1341,7 @@ impl PyMultiGpuSparseLdlt {
         }
     }
 
+    /// Global Sylvester inertia ``(positive, negative, zero)`` from the last `factorize` call.
     #[getter]
     fn inertia(&self) -> (usize, usize, usize) {
         let i = match &self.inner {
@@ -931,16 +1357,19 @@ impl PyMultiGpuSparseLdlt {
         (i.positive, i.negative, i.zero)
     }
 
+    /// Matrix order ``n`` (number of rows and columns).
     #[getter]
     fn dim(&self) -> usize {
         self.n
     }
 
+    /// Working scalar precision (``'float32'`` or ``'float64'``).
     #[getter]
     fn dtype(&self) -> &'static str {
         self.dtype.as_str()
     }
 
+    /// Number of degrees of freedom in the top-level Nested Dissection Schur separator.
     #[getter]
     fn separator_size(&self) -> usize {
         match &self.inner {
@@ -971,7 +1400,37 @@ enum MgLuInner {
     WgpuF64(MultiGpuSparseLu<WgpuRuntime, f64>),
 }
 
-/// Multi-GPU general non-symmetric sparse LU direct solver with global Hopcroft–Karp matching.
+/// Multi-GPU direct sparse LU solver for general non-symmetric linear systems.
+///
+/// Solves ``A X = B`` and ``Aᵀ X = B`` for general non-symmetric sparse
+/// matrices ``A`` distributed across multiple GPUs using Nested Dissection
+/// domain decomposition on the symmetrized graph ``|A| + |Aᵀ|``, global
+/// Hopcroft–Karp maximum-cardinality matching (to place large nonzeros onto
+/// the diagonal), parallel subdomain sparse LU factorizations, and a
+/// dense/batched Schur complement solve on the top-level separator.
+///
+/// Workflow: call `MultiGpuSparseLu.analyze` once for a sparsity pattern,
+/// then `factorize` for each numeric matrix sharing that pattern, and `solve`
+/// for one or more right-hand sides (with ``trans='N'`` or ``trans='T'``).
+///
+/// Attributes
+/// ----------
+/// dim : int
+///     Matrix order ``n`` (number of rows and columns).
+/// dtype : str
+///     Working scalar precision (``'float32'`` or ``'float64'``).
+/// separator_size : int
+///     Number of degrees of freedom in the top-level Nested Dissection Schur
+///     separator.
+///
+/// References
+/// ----------
+/// Smith, B., Bjørstad, P., & Gropp, W. (1996). *Domain Decomposition:
+/// Parallel Multilevel Methods for Elliptic Partial Differential Equations*.
+/// Cambridge University Press.
+///
+/// Toselli, A., & Widlund, O. (2005). *Domain Decomposition Methods —
+/// Algorithms and Theory*. Springer.
 #[pyclass(name = "MultiGpuSparseLu")]
 pub struct PyMultiGpuSparseLu {
     inner: MgLuInner,
@@ -981,6 +1440,47 @@ pub struct PyMultiGpuSparseLu {
 
 #[pymethods]
 impl PyMultiGpuSparseLu {
+    /// Perform multi-GPU Nested Dissection symbolic analysis for a general sparse matrix.
+    ///
+    /// Computes the optional global Hopcroft–Karp structural matching, builds
+    /// the multi-GPU Nested Dissection separator tree, and analyzes each
+    /// subdomain's local LU sparsity structure. Reusable across repeated
+    /// `factorize` calls sharing the same sparsity pattern.
+    ///
+    /// Parameters
+    /// ----------
+    /// ctx : MultiGpuContext
+    ///     Multi-GPU execution context defining participating devices.
+    /// a : scipy.sparse.spmatrix or sparray
+    ///     Square ``n × n`` general SciPy sparse matrix (converted via
+    ///     ``a.tocsr()`` with sorted indices).
+    /// ordering : str, default='amd'
+    ///     Subdomain fill-reducing ordering: ``'amd'``, ``'colamd'``,
+    ///     ``'nd'`` (aliases ``'nested_dissection'``, ``'nesteddissection'``),
+    ///     or ``'natural'`` (alias ``'none'``).
+    /// use_matching : bool, default=True
+    ///     Whether to apply global Hopcroft–Karp bipartite matching to permute
+    ///     nonzeros onto the diagonal before factorization.
+    /// pivot_perturbation : float, default=0.0
+    ///     Optional diagonal pivot perturbation threshold for guarding against
+    ///     tiny or zero pivots during static pivoting.
+    /// dtype : str, optional
+    ///     Target scalar precision (``'float32'``/``'f32'`` or
+    ///     ``'float64'``/``'f64'``). If ``None``, inferred from ``a.data`` and
+    ///     `ctx.supports_f64`.
+    ///
+    /// Returns
+    /// -------
+    /// MultiGpuSparseLu
+    ///     Symbolically analyzed non-symmetric solver ready for `factorize`.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If `a` is not square, `ordering` is unknown, or `dtype` is invalid.
+    /// RuntimeError
+    ///     If ``float64`` is requested on a backend without FP64 support, or
+    ///     if symbolic analysis fails.
     #[staticmethod]
     #[pyo3(signature = (ctx, a, ordering = "amd", use_matching = true, pivot_perturbation = 0.0, dtype = None))]
     fn analyze(
@@ -1089,7 +1589,29 @@ impl PyMultiGpuSparseLu {
         }
     }
 
-    /// Numerically factorize (or refactorize) the non-symmetric sparse matrix.
+    /// Numerically factorize (or refactorize) the general sparse matrix across GPUs.
+    ///
+    /// Computes subdomain LU factorizations in parallel across the GPUs in
+    /// `ctx`, assembles and factorizes the Schur complement on the top-level
+    /// Nested Dissection separator, and caches the distributed factors for
+    /// repeated `solve` calls.
+    ///
+    /// Parameters
+    /// ----------
+    /// ctx : MultiGpuContext
+    ///     Multi-GPU context matching the backend used in `analyze`.
+    /// a_or_values : scipy.sparse.spmatrix, sparray, or numpy.ndarray
+    ///     Either a SciPy sparse matrix with the same sorted CSR pattern as
+    ///     passed to `analyze`, or a 1D NumPy array of CSR nonzero values.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If `ctx` backend does not match the solver backend or value array
+    ///     extraction fails.
+    /// RuntimeError
+    ///     If the matrix is structurally or numerically singular or GPU
+    ///     factorization fails.
     fn factorize(&mut self, ctx: &PyMultiGpuContext, a_or_values: &Bound<'_, PyAny>) -> PyResult<()> {
         match (&mut self.inner, ctx.inner.as_ref()) {
             #[cfg(feature = "cuda")]
@@ -1119,7 +1641,40 @@ impl PyMultiGpuSparseLu {
         }
     }
 
-    /// Solve `A X = B` (`trans='N'`) or `A^T X = B` (`trans='T'`) for 1D or 2D `b`.
+    /// Solve ``A X = B`` or ``Aᵀ X = B`` for 1D or 2D right-hand sides across GPUs.
+    ///
+    /// Uses the distributed LU factorization cached by the most recent
+    /// `factorize` call. Supports both forward (``trans='N'``) and adjoint /
+    /// transpose (``trans='T'``) solves for sensitivity analysis and adjoint
+    /// PDE problems.
+    ///
+    /// Parameters
+    /// ----------
+    /// ctx : MultiGpuContext
+    ///     Multi-GPU context matching the solver backend.
+    /// b : numpy.ndarray
+    ///     Right-hand side as a 1D array of shape ``(n,)`` or 2D array of
+    ///     shape ``(n, nrhs)`` (cast to the solver's working dtype).
+    /// trans : str, default='N'
+    ///     Linear operator transpose mode: ``'N'`` (aliases ``'no'``,
+    ///     ``'notrans'``, ``'no_trans'``) to solve ``A X = B``, or ``'T'``
+    ///     (aliases ``'trans'``, ``'transpose'``) to solve ``Aᵀ X = B``
+    ///     (case-insensitive).
+    ///
+    /// Returns
+    /// -------
+    /// numpy.ndarray
+    ///     Solution vector of shape ``(n,)`` or matrix of shape ``(n, nrhs)``
+    ///     in the solver's working dtype.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If `trans` is invalid, `b` is not 1D or 2D, or `ctx` backend does
+    ///     not match the solver backend.
+    /// RuntimeError
+    ///     If `factorize` has not been called, dimensions do not match `dim`,
+    ///     or GPU solve fails.
     #[pyo3(signature = (ctx, b, trans = "N"))]
     fn solve<'py>(
         &mut self,
@@ -1185,16 +1740,19 @@ impl PyMultiGpuSparseLu {
         }
     }
 
+    /// Matrix order ``n`` (number of rows and columns).
     #[getter]
     fn dim(&self) -> usize {
         self.n
     }
 
+    /// Working scalar precision (``'float32'`` or ``'float64'``).
     #[getter]
     fn dtype(&self) -> &'static str {
         self.dtype.as_str()
     }
 
+    /// Number of degrees of freedom in the top-level Nested Dissection Schur separator.
     #[getter]
     fn separator_size(&self) -> usize {
         match &self.inner {
@@ -1342,7 +1900,52 @@ fn run_krylov_typed<R: Backend, F: Scalar>(
     Ok((xg, PySolveReport::from(rep)))
 }
 
-/// Multi-GPU 1D row-partitioned sparse matrix-vector multiply: `y = alpha * A * x + beta * y`.
+/// Multi-GPU 1D row-partitioned sparse matrix-vector multiply: ``y = α A x + β y``.
+///
+/// Uniformly partitions the rows of sparse matrix ``A`` and vectors ``x, y``
+/// across all GPUs in `ctx`, performs halo exchange of off-rank entries of
+/// ``x``, executes local CSR SpMV concurrently on each GPU, and gathers the
+/// global result vector back to host memory.
+///
+/// Parameters
+/// ----------
+/// ctx : MultiGpuContext
+///     Multi-GPU execution context defining participating devices.
+/// a : scipy.sparse.spmatrix or sparray
+///     Square ``n × n`` SciPy sparse matrix (converted via ``a.tocsr()`` with
+///     sorted indices).
+/// x : numpy.ndarray
+///     1D input vector of length ``n``.
+/// alpha : float, default=1.0
+///     Scalar multiplier ``α`` applied to ``A x``.
+/// beta : float, default=0.0
+///     Scalar multiplier ``β`` applied to initial vector `y`.
+/// y : numpy.ndarray, optional
+///     Optional 1D initial vector of length ``n`` (defaults to zeros when
+///     ``None``).
+/// dtype : str, optional
+///     Target scalar precision (``'float32'``/``'f32'`` or
+///     ``'float64'``/``'f64'``). If ``None``, inferred from ``a.data`` and
+///     `ctx.supports_f64`.
+///
+/// Returns
+/// -------
+/// numpy.ndarray
+///     1D NumPy array of shape ``(n,)`` containing ``α A x + β y`` in the
+///     chosen working precision.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If `a` is not square, `dtype` is invalid, or vector extraction fails.
+/// RuntimeError
+///     If ``float64`` is requested on a backend without FP64 support, vector
+///     lengths do not match ``n``, or distributed GPU execution fails.
+///
+/// References
+/// ----------
+/// Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.).
+/// SIAM.
 #[pyfunction]
 #[pyo3(signature = (ctx, a, x, alpha = 1.0, beta = 0.0, y = None, dtype = None))]
 #[allow(clippy::too_many_arguments)]
@@ -1460,7 +2063,54 @@ fn mg_csr_spmv<'py>(
     }
 }
 
-/// Multi-GPU 1D row-partitioned sparse matrix-dense matrix multiply: `C = alpha * A * B + beta * C`.
+/// Multi-GPU 1D row-partitioned sparse matrix–dense matrix multiply: ``C = α A B + β C``.
+///
+/// Uniformly partitions the rows of sparse matrix ``A`` and dense matrices
+/// ``B, C`` across all GPUs in `ctx`, performs halo exchange of off-rank rows
+/// of ``B``, runs local CSR SpMM concurrently on each GPU, and gathers the
+/// global dense matrix result back to host memory. Useful for block Krylov
+/// solvers, subspace iteration, and graph neural network message passing.
+///
+/// Parameters
+/// ----------
+/// ctx : MultiGpuContext
+///     Multi-GPU execution context defining participating devices.
+/// a : scipy.sparse.spmatrix or sparray
+///     Square ``n × n`` SciPy sparse matrix (converted via ``a.tocsr()`` with
+///     sorted indices).
+/// b : numpy.ndarray
+///     2D input dense matrix of shape ``(n, nrhs)``.
+/// alpha : float, default=1.0
+///     Scalar multiplier ``α`` applied to ``A B``.
+/// beta : float, default=0.0
+///     Scalar multiplier ``β`` applied to initial matrix `c`.
+/// c : numpy.ndarray, optional
+///     Optional 2D initial matrix of shape ``(n, nrhs)`` (defaults to zeros
+///     when ``None``).
+/// dtype : str, optional
+///     Target scalar precision (``'float32'``/``'f32'`` or
+///     ``'float64'``/``'f64'``). If ``None``, inferred from ``a.data`` and
+///     `ctx.supports_f64`.
+///
+/// Returns
+/// -------
+/// numpy.ndarray
+///     2D NumPy array of shape ``(n, nrhs)`` containing ``α A B + β C`` in the
+///     chosen working precision.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If `a` is not square, `dtype` is invalid, or dense matrix extraction
+///     fails.
+/// RuntimeError
+///     If ``float64`` is requested on a backend without FP64 support, matrix
+///     dimensions mismatch, or distributed GPU execution fails.
+///
+/// References
+/// ----------
+/// Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.).
+/// SIAM.
 #[pyfunction]
 #[pyo3(signature = (ctx, a, b, alpha = 1.0, beta = 0.0, c = None, dtype = None))]
 #[allow(clippy::too_many_arguments)]
@@ -1688,7 +2338,74 @@ fn dispatch_krylov<'py>(
     }
 }
 
-/// Multi-GPU distributed Preconditioned Conjugate Gradient (`PCG`).
+/// Solve a sparse SPD linear system ``A x = b`` via multi-GPU distributed PCG.
+///
+/// Runs Preconditioned Conjugate Gradient across all GPUs in `ctx` using a 1D
+/// uniform row partition of ``A``, halo-exchanged distributed SpMV, all-reduce
+/// inner products, and a distributed domain-decomposition preconditioner.
+///
+/// Parameters
+/// ----------
+/// ctx : MultiGpuContext
+///     Multi-GPU execution context defining participating devices.
+/// a : scipy.sparse.spmatrix or sparray
+///     Square ``n × n`` symmetric positive definite SciPy sparse matrix
+///     (converted via ``a.tocsr()`` with sorted indices).
+/// b : numpy.ndarray
+///     1D right-hand-side vector of length ``n``.
+/// precond : str, default='block_jacobi_cholesky'
+///     Distributed preconditioner (case-insensitive):
+///     - ``'none'`` (alias ``'identity'``): unpreconditioned CG.
+///     - ``'jacobi'`` (alias ``'diag'``): diagonal Jacobi scaling.
+///     - ``'block_jacobi_ic0'`` (aliases ``'bj_ic0'``, ``'ic0'``): subdomain
+///       incomplete Cholesky IC(0).
+///     - ``'block_jacobi_ilu0'`` (aliases ``'bj_ilu0'``, ``'ilu0'``):
+///       subdomain ILU(0).
+///     - ``'block_jacobi_cholesky'`` (aliases ``'bj_cholesky'``,
+///       ``'cholesky'``): exact subdomain sparse Cholesky (recommended SPD
+///       default).
+///     - ``'block_jacobi_lu'`` (aliases ``'bj_lu'``, ``'lu'``): exact
+///       subdomain sparse LU.
+///     - ``'ras'`` (alias ``'schwarz'``): 1-layer Restricted Additive Schwarz
+///       (note: RAS is non-symmetric; prefer symmetric preconditioners for
+///       PCG).
+/// x0 : numpy.ndarray, optional
+///     Optional 1D initial guess of length ``n`` (defaults to zeros).
+/// max_iters : int, default=1000
+///     Maximum number of PCG iterations.
+/// rtol : float, default=1e-8
+///     Relative residual convergence tolerance ``‖b - A x‖₂ / ‖b‖₂``.
+/// atol : float, default=0.0
+///     Absolute residual convergence tolerance ``‖b - A x‖₂``.
+/// dtype : str, optional
+///     Target scalar precision (``'float32'``/``'f32'`` or
+///     ``'float64'``/``'f64'``). If ``None``, inferred from ``a.data`` and
+///     `ctx.supports_f64`.
+///
+/// Returns
+/// -------
+/// tuple of (numpy.ndarray, SolveReport)
+///     ``(x, report)`` where `x` is the 1D NumPy solution array of shape
+///     ``(n,)`` and `report` contains convergence status, iteration count, and
+///     final residual norms.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If `precond` or `dtype` is invalid, `a` is not square, or vector
+///     extraction fails.
+/// RuntimeError
+///     If ``float64`` is requested on a backend without FP64 support,
+///     preconditioner setup fails, or distributed GPU execution fails.
+///
+/// References
+/// ----------
+/// Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.).
+/// SIAM.
+///
+/// Smith, B., Bjørstad, P., & Gropp, W. (1996). *Domain Decomposition:
+/// Parallel Multilevel Methods for Elliptic Partial Differential Equations*.
+/// Cambridge University Press.
 #[pyfunction]
 #[pyo3(signature = (ctx, a, b, precond = "block_jacobi_cholesky", x0 = None, max_iters = 1000, rtol = 1e-8, atol = 0.0, dtype = None))]
 #[allow(clippy::too_many_arguments)]
@@ -1713,7 +2430,74 @@ fn mg_pcg_solve<'py>(
     dispatch_krylov(py, 0, ctx, a, b, precond, x0, icfg, GmresConfig::default(), dtype)
 }
 
-/// Multi-GPU distributed Restarted GMRES(m) with single-collective CGS2 orthogonalization.
+/// Solve a general non-symmetric sparse linear system ``A x = b`` via
+/// multi-GPU distributed Restarted GMRES(m).
+///
+/// Uses a 1D row-partitioned sparse matrix across all GPUs in `ctx`,
+/// communication-avoiding single-collective CGS2 Arnoldi orthogonalization,
+/// and a distributed domain-decomposition preconditioner (defaulting to
+/// 1-layer Restricted Additive Schwarz, Cai & Sarkis 1999).
+///
+/// Parameters
+/// ----------
+/// ctx : MultiGpuContext
+///     Multi-GPU execution context defining participating devices.
+/// a : scipy.sparse.spmatrix or sparray
+///     Square ``n × n`` general SciPy sparse matrix (converted via
+///     ``a.tocsr()`` with sorted indices).
+/// b : numpy.ndarray
+///     1D right-hand-side vector of length ``n``.
+/// precond : str, default='ras'
+///     Distributed preconditioner (case-insensitive): ``'ras'`` (alias
+///     ``'schwarz'``), ``'none'`` (alias ``'identity'``), ``'jacobi'`` (alias
+///     ``'diag'``), ``'block_jacobi_ic0'`` (``'bj_ic0'``, ``'ic0'``),
+///     ``'block_jacobi_ilu0'`` (``'bj_ilu0'``, ``'ilu0'``),
+///     ``'block_jacobi_cholesky'`` (``'bj_cholesky'``, ``'cholesky'``), or
+///     ``'block_jacobi_lu'`` (``'bj_lu'``, ``'lu'``).
+/// x0 : numpy.ndarray, optional
+///     Optional 1D initial guess of length ``n`` (defaults to zeros).
+/// max_iters : int, default=1000
+///     Maximum total Arnoldi iterations across all restarts.
+/// restart : int, default=30
+///     Krylov subspace restart dimension ``m >= 1``.
+/// rtol : float, default=1e-8
+///     Relative residual convergence tolerance ``‖b - A x‖₂ / ‖b‖₂``.
+/// atol : float, default=0.0
+///     Absolute residual convergence tolerance ``‖b - A x‖₂``.
+/// reorthogonalize : bool, default=True
+///     Whether to perform a second Classical Gram–Schmidt pass (CGS2) for
+///     near-machine-precision orthogonality of the Arnoldi basis.
+/// dtype : str, optional
+///     Target scalar precision (``'float32'``/``'f32'`` or
+///     ``'float64'``/``'f64'``). If ``None``, inferred from ``a.data`` and
+///     `ctx.supports_f64`.
+///
+/// Returns
+/// -------
+/// tuple of (numpy.ndarray, SolveReport)
+///     ``(x, report)`` where `x` is the 1D NumPy solution array of shape
+///     ``(n,)`` and `report` contains convergence diagnostics.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If `precond` or `dtype` is invalid, `a` is not square, or vector
+///     extraction fails.
+/// RuntimeError
+///     If ``float64`` is requested on a backend without FP64 support,
+///     preconditioner setup fails, or distributed GPU execution fails.
+///
+/// References
+/// ----------
+/// Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.).
+/// SIAM.
+///
+/// Cai, X.-C., & Sarkis, M. (1999). "A restricted additive Schwarz
+/// preconditioner for general sparse linear systems." *SIAM Journal on
+/// Scientific Computing*, 21(2), 792–797.
+///
+/// Toselli, A., & Widlund, O. (2005). *Domain Decomposition Methods —
+/// Algorithms and Theory*. Springer.
 #[pyfunction]
 #[pyo3(signature = (ctx, a, b, precond = "ras", x0 = None, max_iters = 1000, restart = 30, rtol = 1e-8, atol = 0.0, reorthogonalize = true, dtype = None))]
 #[allow(clippy::too_many_arguments)]
@@ -1741,7 +2525,66 @@ fn mg_gmres_solve<'py>(
     dispatch_krylov(py, 1, ctx, a, b, precond, x0, IterativeConfig::default(), gcfg, dtype)
 }
 
-/// Multi-GPU distributed Preconditioned BiCGSTAB.
+/// Solve a general non-symmetric sparse linear system ``A x = b`` via
+/// multi-GPU distributed Preconditioned BiCGSTAB.
+///
+/// Runs short-recurrence Bi-Conjugate Gradient Stabilized iterations across
+/// all GPUs in `ctx` with constant memory overhead per iteration (unlike
+/// restarted GMRES), using halo-exchanged distributed SpMV and a distributed
+/// domain-decomposition preconditioner.
+///
+/// Parameters
+/// ----------
+/// ctx : MultiGpuContext
+///     Multi-GPU execution context defining participating devices.
+/// a : scipy.sparse.spmatrix or sparray
+///     Square ``n × n`` general SciPy sparse matrix (converted via
+///     ``a.tocsr()`` with sorted indices).
+/// b : numpy.ndarray
+///     1D right-hand-side vector of length ``n``.
+/// precond : str, default='block_jacobi_ilu0'
+///     Distributed preconditioner (case-insensitive):
+///     ``'block_jacobi_ilu0'`` (aliases ``'bj_ilu0'``, ``'ilu0'``),
+///     ``'block_jacobi_lu'`` (``'bj_lu'``, ``'lu'``), ``'ras'``
+///     (``'schwarz'``), ``'block_jacobi_ic0'`` (``'bj_ic0'``, ``'ic0'``),
+///     ``'block_jacobi_cholesky'`` (``'bj_cholesky'``, ``'cholesky'``),
+///     ``'jacobi'`` (``'diag'``), or ``'none'`` (``'identity'``).
+/// x0 : numpy.ndarray, optional
+///     Optional 1D initial guess of length ``n`` (defaults to zeros).
+/// max_iters : int, default=1000
+///     Maximum number of BiCGSTAB iterations.
+/// rtol : float, default=1e-8
+///     Relative residual convergence tolerance ``‖b - A x‖₂ / ‖b‖₂``.
+/// atol : float, default=0.0
+///     Absolute residual convergence tolerance ``‖b - A x‖₂``.
+/// dtype : str, optional
+///     Target scalar precision (``'float32'``/``'f32'`` or
+///     ``'float64'``/``'f64'``). If ``None``, inferred from ``a.data`` and
+///     `ctx.supports_f64`.
+///
+/// Returns
+/// -------
+/// tuple of (numpy.ndarray, SolveReport)
+///     ``(x, report)`` where `x` is the 1D NumPy solution array of shape
+///     ``(n,)`` and `report` contains convergence diagnostics.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If `precond` or `dtype` is invalid, `a` is not square, or vector
+///     extraction fails.
+/// RuntimeError
+///     If ``float64`` is requested on a backend without FP64 support,
+///     preconditioner setup fails, or distributed GPU execution fails.
+///
+/// References
+/// ----------
+/// Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.).
+/// SIAM.
+///
+/// Cai, X.-C., & Sarkis, M. (1999). "A restricted additive Schwarz
+/// preconditioner for general sparse linear systems." *SIAM Journal on
+/// Scientific Computing*, 21(2), 792–797.
 #[pyfunction]
 #[pyo3(signature = (ctx, a, b, precond = "block_jacobi_ilu0", x0 = None, max_iters = 1000, rtol = 1e-8, atol = 0.0, dtype = None))]
 #[allow(clippy::too_many_arguments)]

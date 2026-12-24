@@ -1,15 +1,27 @@
-//! Blocked BLAS-3 Column-Pivoted Householder QR factorization (`geqp3`, Quintana-Ortí, Sun &
-//! Bischof / LAPACK `dgeqp3` & `sgeqp3`) and rank-revealing QR least-squares solvers
-//! ([`qr_pivoted_solve`], [`qr_pivoted_solve_mat`]).
+//! Blocked BLAS-3 column-pivoted Householder QR factorization ([`geqp3`]) and
+//! rank-revealing QR least-squares solvers ([`qr_pivoted_solve`], [`qr_pivoted_solve_mat`]).
 //!
-//! Computes $A P = Q R$ in-place on a column-major `m x n` [`DenseMatrix`] where:
-//! - Upper triangle (`row <= col`) holds $R$ with monotonically non-increasing diagonal magnitudes
-//!   $|R_{0,0}| \ge |R_{1,1}| \ge \dots \ge |R_{k-1,k-1}|$.
-//! - Strictly lower triangle (`row > col`, `col < min(m, n)`) holds essential Householder vectors
-//!   (implicit unit diagonal), 100% compatible with [`ormqr`](crate::ormqr) and
-//!   [`ormqr_vec`](crate::ormqr_vec).
-//! - `jpvt` (`Vec<usize>`, length `n`) stores the 0-based column permutation such that
-//!   $(A P)_{:, j} = A_{:, \text{jpvt}[j]}$.
+//! # Mathematical Formulation & Storage Conventions
+//!
+//! Computes the column-pivoted QR factorization `A P = Q R` in place on a column-major
+//! `m × n` [`DenseMatrix`], matching LAPACK `xGEQP3` (Quintana-Ortí, Sun & Bischof, 1998):
+//! - The upper triangle (`row <= col`) holds `R` with monotonically non-increasing diagonal
+//!   magnitudes `|R[0, 0]| >= |R[1, 1]| >= ⋯ >= |R[k-1, k-1]|`, where `k = min(m, n)`.
+//! - The strictly lower triangle (`row > col`, `col < k`) holds the essential Householder
+//!   reflector vectors (with implicit unit diagonal), fully compatible with [`ormqr`] and
+//!   [`ormqr_vec`].
+//! - `jpvt` (`Vec<usize>`, length `n`) stores the 0-based column permutation satisfying
+//!   `(A P)[:, j] = A[:, jpvt[j]]`.
+//!
+//! # References
+//!
+//! - Quintana-Ortí, G., Sun, X., & Bischof, C. H. (1998). A BLAS-3 version of the QR
+//!   factorization with column pivoting. *SIAM J. Sci. Comput.*, 19(5), 1486–1494.
+//! - Drmač, Z., & Bujanović, Z. (2008). On the failure of rank-revealing QR factorization
+//!   software — a case study. *ACM Trans. Math. Softw.*, 35(2), Article 12.
+//! - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), Section 5.4.2.
+//!   Johns Hopkins University Press.
+//! - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), routine `xGEQP3`. SIAM.
 
 use core::mem::size_of;
 
@@ -27,32 +39,53 @@ use crate::types::{DeviceVec, launch_config_1d};
 /// Outer panel width for blocked BLAS-3 `geqp3` (`dlaqps` + `gemm_submatrix`).
 const GEQP3_NB: usize = 64;
 
-/// Output of [`geqp3`]: Householder scalars `tau` and 0-based column permutation `jpvt`
-/// satisfying `(A P)[:, j] = A[:, jpvt[j]] = (Q R)[:, j]`.
+/// Output of [`geqp3`]: Householder scalars and column permutation for `A P = Q R`.
+///
+/// Returned alongside the in-place factored matrix `A` (which holds `R` in its upper
+/// triangle and the essential Householder reflectors in its strictly lower triangle).
+/// Commonly passed to [`ormqr`] or [`ormqr_vec`] to apply `Q` or `Qᵀ`, and used to
+/// permute/unpermute columns or diagnose numerical rank from the diagonal of `R`.
 pub struct Geqp3Result<R: Runtime, F: Float> {
-    /// Householder scalar factors $\tau_0, \dots, \tau_{k-1}$ (`k = min(m, n)`).
+    /// Device vector of Householder scalar factors `τ_0, …, τ_{k-1}` where `k = min(m, n)`,
+    /// matching LAPACK `xGEQP3` / [`crate::geqrf`] conventions (`H_j = I - τ_j v_j v_jᵀ`).
     pub tau: DeviceVec<R, F>,
-    /// 0-based column permutation of length `n` (`(A P)[:, j] = A[:, jpvt[j]]`).
+    /// Host-side 0-based column permutation of length `n` defining the permutation matrix `P`
+    /// such that `(A P)[:, j] = A[:, jpvt[j]] = (Q R)[:, j]`.
     pub jpvt: Vec<usize>,
 }
 
-/// Result of single-RHS rank-revealing pivoted QR least-squares solve ([`qr_pivoted_solve`]).
+/// Result of a single-right-hand-side rank-revealing pivoted QR least-squares solve
+/// ([`qr_pivoted_solve`]).
+///
+/// Bundles the basic least-squares solution vector `x`, the detected effective numerical
+/// rank `r`, and the column permutation `jpvt` used to separate the `r` independent pivot
+/// columns from the `n - r` free variables.
 pub struct QrPivotedSolveResult<R: Runtime, F: Float> {
-    /// Basic least-squares solution vector `x` (length `n`, with `n - rank` free variables zeroed).
+    /// Device vector of length `n` containing the basic least-squares solution `x = P y`,
+    /// with the `n - rank` free variables in the permuted coordinates set to zero.
     pub x: DeviceVec<R, F>,
-    /// Effective numerical rank determined from `|R[i, i]| > rcond * |R[0, 0]|`.
+    /// Effective numerical rank `r <= min(m, n)` determined by the threshold
+    /// `|R[i, i]| > rcond * |R[0, 0]|`.
     pub rank: usize,
-    /// 0-based column permutation produced by [`geqp3`].
+    /// Host-side 0-based column permutation of length `n` produced by [`geqp3`], where the
+    /// first `rank` entries identify the selected linearly independent columns of `A`.
     pub jpvt: Vec<usize>,
 }
 
-/// Result of multi-RHS rank-revealing pivoted QR least-squares solve ([`qr_pivoted_solve_mat`]).
+/// Result of a multi-right-hand-side rank-revealing pivoted QR least-squares solve
+/// ([`qr_pivoted_solve_mat`]).
+///
+/// Bundles the basic least-squares solution matrix `X`, the detected effective numerical
+/// rank `r`, and the column permutation `jpvt` produced by [`geqp3`].
 pub struct QrPivotedSolveMatResult<R: Runtime, F: Float> {
-    /// Basic least-squares solution matrix `X` (`n x nrhs`).
+    /// Device matrix of shape `n × nrhs` containing the basic least-squares solution
+    /// `X = P Y`, with the `n - rank` free rows in the permuted coordinates set to zero.
     pub x: DenseMatrix<R, F>,
-    /// Effective numerical rank determined from `|R[i, i]| > rcond * |R[0, 0]|`.
+    /// Effective numerical rank `r <= min(m, n)` determined by the threshold
+    /// `|R[i, i]| > rcond * |R[0, 0]|`.
     pub rank: usize,
-    /// 0-based column permutation produced by [`geqp3`].
+    /// Host-side 0-based column permutation of length `n` produced by [`geqp3`], where the
+    /// first `rank` entries identify the selected linearly independent columns of `A`.
     pub jpvt: Vec<usize>,
 }
 
@@ -701,11 +734,46 @@ fn f_from_f64<F: Float>(v: f64) -> F {
 // Blocked BLAS-3 Column-Pivoted QR (`geqp3`)
 // ============================================================================
 
-/// In-place blocked BLAS-3 Column-Pivoted Householder QR factorization $A P = Q R$
-/// (matching LAPACK `dgeqp3` / `sgeqp3`).
+/// Computes an in-place blocked BLAS-3 column-pivoted Householder QR factorization
+/// `A P = Q R` matching LAPACK `xGEQP3`.
 ///
-/// Overwrites `a` (`m x n`) with upper-triangular $R$ and essential Householder reflectors
-/// compatible with [`ormqr`] and [`ormqr_vec`], returning [`Geqp3Result`] (`tau`, `jpvt`).
+/// Implements the Quintana-Ortí, Sun & Bischof (1998) delayed-update algorithm (`xLAQPS`
+/// panel steps paired with BLAS-3 trailing `GEMM` updates) with Drmač–Bujanović (2008)
+/// column-norm downdating and automatic exact norm recomputation on cancellation. At each
+/// step, the remaining column with maximum Euclidean norm is pivoted to the active position,
+/// yielding an upper-trapezoidal factor `R` with non-increasing diagonal magnitudes
+/// `|R[0, 0]| >= |R[1, 1]| >= ⋯ >= |R[k-1, k-1]|` (`k = min(m, n)`).
+///
+/// On return, `a` (`m × n`) is overwritten in place with `R` in the upper triangle
+/// (`row <= col`) and the essential Householder reflector vectors in the strictly lower
+/// triangle (`row > col`, `col < k`), compatible with [`ormqr`] and [`ormqr_vec`].
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to allocate workspace and launch kernels.
+/// - `a`: Dense `m × n` column-major matrix on device; overwritten in place with `R` and the
+///   essential Householder reflectors of `Q`.
+///
+/// # Returns
+///
+/// A [`Geqp3Result`] containing the device vector `tau` (length `min(m, n)`) of Householder
+/// scalars and the host-side 0-based column permutation `jpvt` (length `n`) such that
+/// `(A P)[:, j] = A[:, jpvt[j]] = (Q R)[:, j]`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DeviceError`] if reading the final column permutation `jpvt` back
+///   from device memory fails.
+///
+/// # References
+///
+/// - Quintana-Ortí, G., Sun, X., & Bischof, C. H. (1998). A BLAS-3 version of the QR
+///   factorization with column pivoting. *SIAM J. Sci. Comput.*, 19(5), 1486–1494.
+/// - Drmač, Z., & Bujanović, Z. (2008). On the failure of rank-revealing QR factorization
+///   software — a case study. *ACM Trans. Math. Softw.*, 35(2), Article 12.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), Section 5.4.2.
+///   Johns Hopkins University Press.
+/// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), routine `xGEQP3`. SIAM.
 pub fn geqp3<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &mut DenseMatrix<R, F>,
@@ -932,12 +1000,47 @@ fn determine_r_rank<F: Float + num_traits::Float>(
     rank
 }
 
-/// Rank-revealing column-pivoted QR least-squares solver for $\min_x \|A x - b\|_2$
-/// (handles full-rank, rank-deficient, square, overdetermined, and underdetermined matrices).
+/// Solves the single-right-hand-side linear least-squares problem `min_x ||A x - b||_2`
+/// via rank-revealing column-pivoted QR factorization, without mutating `a` or `b`.
 ///
-/// Computes $A P = Q R$ via [`geqp3`], determines effective numerical `rank` using
-/// `|R[i, i]| > rcond * |R[0, 0]|`, solves $R_{11} y_1 = (Q^T b)_{1..r}$, sets free variables
-/// $y_{r+1..n} = 0$ (basic least-squares solution), and unpermutes $x = P y$.
+/// Handles full-rank, rank-deficient, square, overdetermined (`m > n`), and underdetermined
+/// (`m < n`) systems. The solver computes `A P = Q R` via [`geqp3`], determines the effective
+/// numerical rank `r` as the number of leading diagonal entries of `R` satisfying
+/// `|R[i, i]| > rcond * |R[0, 0]|`, applies `Qᵀ` to `b` via [`ormqr_vec`], solves the
+/// leading `r × r` upper-triangular system `R[0..r, 0..r] y_1 = (Qᵀ b)[0..r]`, sets the
+/// remaining `n - r` free variables `y[r..n] = 0` (yielding a basic least-squares solution
+/// with at most `r` nonzeros), and unpermutes `x = P y`.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to allocate workspace and launch kernels.
+/// - `a`: Dense `m × n` column-major coefficient matrix on device (not modified).
+/// - `b`: Device right-hand-side vector of length `m` (not modified).
+/// - `rcond`: Optional relative condition tolerance for rank determination; a diagonal entry
+///   `R[i, i]` is treated as nonzero if `|R[i, i]| > rcond * |R[0, 0]|`. If `None` (or
+///   negative/non-finite), defaults to `max(m, n) * ε`, where `ε` is the machine epsilon of
+///   `F`.
+///
+/// # Returns
+///
+/// A [`QrPivotedSolveResult`] containing the length-`n` basic least-squares solution `x`,
+/// the effective numerical `rank`, and the 0-based column permutation `jpvt`. If
+/// `min(m, n) == 0` or `rank == 0`, returns a zero vector of length `n` with `rank = 0`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `b.len() != a.nrows()`.
+/// - [`LibreSparseError::DeviceError`] if reading back the column permutation or diagonal
+///   of `R` from device memory fails.
+///
+/// # References
+///
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), Section 5.5.6
+///   (Basic Solutions via QR with Column Pivoting). Johns Hopkins University Press.
+/// - Quintana-Ortí, G., Sun, X., & Bischof, C. H. (1998). A BLAS-3 version of the QR
+///   factorization with column pivoting. *SIAM J. Sci. Comput.*, 19(5), 1486–1494.
+/// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), routines `xGEQP3` and
+///   `xGELSY`. SIAM.
 pub fn qr_pivoted_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,
@@ -1032,7 +1135,48 @@ pub fn qr_pivoted_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     })
 }
 
-/// Multi-RHS rank-revealing column-pivoted QR least-squares solver for $\min_X \|A X - B\|_F$.
+/// Solves the multi-right-hand-side linear least-squares problem `min_X ||A X - B||_F`
+/// via rank-revealing column-pivoted QR factorization, without mutating `a` or `b`.
+///
+/// Handles full-rank, rank-deficient, square, overdetermined (`m > n`), and underdetermined
+/// (`m < n`) systems across multiple right-hand sides simultaneously. The solver computes
+/// `A P = Q R` via [`geqp3`], determines the effective numerical rank `r` from
+/// `|R[i, i]| > rcond * |R[0, 0]|`, applies `Qᵀ` to `B` via [`ormqr`], solves the leading
+/// `r × r` upper-triangular system `R[0..r, 0..r] Y_1 = (Qᵀ B)[0..r, :]` via BLAS-3 `TRSM`,
+/// zeroes the remaining `n - r` free rows `Y[r..n, :] = 0` (yielding basic least-squares
+/// solutions), and unpermutes rows `X = P Y`.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to allocate workspace and launch kernels.
+/// - `a`: Dense `m × n` column-major coefficient matrix on device (not modified).
+/// - `b`: Dense `m × nrhs` column-major right-hand-side matrix on device (not modified).
+/// - `rcond`: Optional relative condition tolerance for rank determination; a diagonal entry
+///   `R[i, i]` is treated as nonzero if `|R[i, i]| > rcond * |R[0, 0]|`. If `None` (or
+///   negative/non-finite), defaults to `max(m, n) * ε`, where `ε` is the machine epsilon of
+///   `F`.
+///
+/// # Returns
+///
+/// A [`QrPivotedSolveMatResult`] containing the `n × nrhs` basic least-squares solution
+/// matrix `x`, the effective numerical `rank`, and the 0-based column permutation `jpvt`.
+/// If `min(m, n) == 0`, `nrhs == 0`, or `rank == 0`, returns an `n × nrhs` zero matrix with
+/// `rank = 0`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `b.nrows() != a.nrows()`.
+/// - [`LibreSparseError::DeviceError`] if reading back the column permutation or diagonal
+///   of `R` from device memory fails.
+///
+/// # References
+///
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), Section 5.5.6
+///   (Basic Solutions via QR with Column Pivoting). Johns Hopkins University Press.
+/// - Quintana-Ortí, G., Sun, X., & Bischof, C. H. (1998). A BLAS-3 version of the QR
+///   factorization with column pivoting. *SIAM J. Sci. Comput.*, 19(5), 1486–1494.
+/// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), routines `xGEQP3` and
+///   `xGELSY`. SIAM.
 pub fn qr_pivoted_solve_mat<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,

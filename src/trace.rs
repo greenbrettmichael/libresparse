@@ -3,37 +3,55 @@
 //! Works across CUDA, Vulkan (`wgpu-spirv`), and WebGPU/WGSL (`wgpu`) for any sparse, dense, or
 //! matrix-free [`LinearOperator`] (and non-symmetric [`RectangularOperator`] for `XDiag`).
 //!
+//! Stochastic trace and diagonal estimators compute matrix-free quantities when forming or
+//! factoring `A` explicitly is infeasible—including `logdet(A) = tr(ln A)` for Gaussian-process
+//! marginal likelihoods, Bayesian evidence, and lattice QCD; partition functions and Estrada
+//! indices `tr(exp(t A))`; Schatten `p`-norms `tr(A^p)`; von Neumann entropy `-tr(A ln A)`; and
+//! diagonal/variance extraction `diag(A)` for uncertainty quantification and preconditioning.
+//!
 //! # Algorithms
-//! - **[`hutchpp_trace`]**: Variance-reduced `Hutch++` estimator (Meyer, Musco, Musco, Woodruff
-//!   2021) for $\operatorname{tr}(A)$ of any square symmetric or non-symmetric operator $A$.
-//!   Splits a matvec budget into a randomized range-finder sketch $Q = \operatorname{orth}(A S)$
-//!   (exact trace $\operatorname{tr}(Q^T A Q)$) plus deflated Rademacher/Gaussian/Spherical
-//!   Hutchinson probes on $(I - Q Q^T) A (I - Q Q^T)$, achieving $O(1/\varepsilon)$ matvec
-//!   complexity instead of $O(1/\varepsilon^2)$ for plain Hutchinson.
+//! - **[`hutchpp_trace`]**: Variance-reduced `Hutch++` estimator (Meyer, Musco, Musco & Woodruff
+//!   2021) for `tr(A)` of any square symmetric or non-symmetric operator `A`. Splits a matvec
+//!   budget into a randomized range-finder sketch `Q = orth(A S)` (exact trace `tr(Qᵀ A Q)`)
+//!   plus deflated Rademacher/Gaussian/Spherical Hutchinson probes on `(I - Q Qᵀ) A (I - Q Qᵀ)`,
+//!   achieving `O(1 / ε)` matvec complexity instead of `O(1 / ε²)` for plain Hutchinson.
 //! - **[`hutchpp_trace_fun`] / [`hutchpp_trace_fun_with`]**: Variance-reduced `Hutch++` +
-//!   GPU-batched Stochastic Lanczos Quadrature (SLQ) for implicit symmetric matrix-function
-//!   traces $\operatorname{tr}(f(A))$ — including $\log\det(A) = \operatorname{tr}(\ln A)$,
-//!   $\operatorname{tr}(\exp(t A))$, $\operatorname{tr}(A^{-1})$, $\operatorname{tr}(A^{1/2})$,
-//!   Schatten $p$-norms $\operatorname{tr}(A^p)$, von Neumann entropy $-\operatorname{tr}(A \ln A)$,
-//!   and arbitrary scalar functions $f : \mathbb{R} \to \mathbb{R}$. Runs zero-host-sync batched
-//!   3-term Lanczos over all $(k + g)$ basis and probe vectors simultaneously via BLAS-3
+//!   GPU-batched Stochastic Lanczos Quadrature (SLQ; Ubaru, Chen & Saad 2017) for implicit
+//!   symmetric matrix-function traces `tr(f(A))`—including `logdet(A) = tr(ln A)`,
+//!   `tr(exp(t A))`, `tr(A⁻¹)`, `tr(A^(1/2))`, Schatten `p`-norms `tr(A^p)`, von Neumann entropy
+//!   `-tr(A ln A)`, and arbitrary scalar functions `f : ℝ → ℝ`. Runs zero-host-sync batched
+//!   3-term Lanczos over all `(k + g)` basis and probe vectors simultaneously via BLAS-3
 //!   `apply_mat`.
 //! - **[`hutchpp_trace_expmv`]**: Variance-reduced `Hutch++` for general (possibly non-symmetric)
-//!   matrix exponential traces $\operatorname{tr}(\exp(t A))$ using Expokit adaptive Krylov
-//!   [`expmv`] / [`expmv_symmetric`].
-//! - **[`xtrace`]**: Exchangeable leave-one-out `XTrace` estimator (Epperly, Tropp, Webber 2024,
-//!   Alg. 2.1) using rank-1 QR downdating $S = \operatorname{cnorm}(R^{-T})$ to reuse all $s$
-//!   sketch vectors simultaneously for both subspace deflation and probe estimation ($2s$ matvecs
-//!   total). Works for symmetric and non-symmetric square operators, with exact zero variance on
-//!   $c I$ (under `Sphere` / `Gaussian` probes) and exact recovery whenever $\operatorname{rank}(A) < s$.
+//!   matrix exponential traces `tr(exp(t A))` using Expokit adaptive Krylov [`expmv`] /
+//!   [`expmv_symmetric`].
+//! - **[`xtrace`]**: Exchangeable leave-one-out `XTrace` estimator (Epperly, Tropp & Webber
+//!   2024, Alg. 2.1) using rank-1 QR downdating `S = cnorm(R⁻ᵀ)` to reuse all `s` sketch vectors
+//!   simultaneously for both subspace deflation and probe estimation (`<= 2s` matvecs total).
+//!   Works for symmetric and non-symmetric square operators, with exact zero variance on `c I`
+//!   (under [`ProbeDistribution::Sphere`] / [`ProbeDistribution::Gaussian`] probes) and exact
+//!   recovery whenever `rank(A) < s`.
 //! - **[`xtrace_diag`] / [`xtrace_diag_nonsym`]**: Joint exchangeable `XTrace` + `XDiag`
-//!   (Epperly, Tropp, Webber 2024, Alg. 3.1) computing both $\widehat{\operatorname{tr}}(A)$ and
-//!   $\widehat{\operatorname{diag}}(A)$ (with per-entry empirical standard errors on GPU) from a
-//!   single $2s$-matvec pass.
+//!   (Epperly, Tropp & Webber 2024, Alg. 3.1) computing both `tr̂(A)` and `diaĝ(A)` (with
+//!   per-entry empirical standard errors on GPU) from a single `<= 2s`-matvec pass.
 //!
 //! All GPU kernels are strictly portable across CUDA, Vulkan (`wgpu-spirv`), and WebGPU/WGSL
 //! (`wgpu`): pure-`u32` PRNG and indexing (no `u64`), zero float atomics, `<= 6` storage buffers
-//! per kernel, and workgroup reductions via [`crate::blas1::block_reduce_sum`].
+//! per kernel, and workgroup reductions via `block_reduce_sum`.
+//!
+//! # References
+//! - Hutchinson, M. F. (1990). "A Stochastic Estimator of the Trace of the Influence Matrix for
+//!   Laplacian Smoothing Splines." *Communications in Statistics – Simulation and Computation*,
+//!   19(2), 433–450.
+//! - Meyer, R. A., Musco, C., Musco, C., & Woodruff, D. P. (2021). "Hutch++: Optimal Stochastic
+//!   Trace Estimation." *SIAM Symposium on Simplicity in Algorithms (SOSA)*, 142–155.
+//! - Ubaru, S., Chen, J., & Saad, Y. (2017). "Fast Estimation of tr(f(A)) via Stochastic
+//!   Lanczos Quadrature." *SIAM Journal on Matrix Analysis and Applications*, 38(4), 1075–1099.
+//! - Baston, R. A., & Nakatsukasa, Y. (2022). "Stochastic Diagonal Estimation: Probabilistic
+//!   Bounds and an Improved Algorithm." *arXiv:2201.10684*.
+//! - Epperly, E. N., Tropp, J. A., & Webber, R. J. (2024). "XTrace: Making the Most of Every
+//!   Sample in Stochastic Trace Estimation." *SIAM Journal on Matrix Analysis and Applications*,
+//!   45(1), 1–23.
 
 use core::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -59,41 +77,70 @@ const REDUCE_BLOCK_SIZE: u32 = 256;
 // Public Configuration & Result Types
 // ============================================================================
 
-/// Isotropic random probe distribution for stochastic trace and diagonal estimation.
+/// Isotropic random probe distribution (`E[ω ωᵀ] = I`) used for stochastic trace and diagonal
+/// estimation.
+///
+/// Controls how test vectors `ω ∈ ℝⁿ` are sampled on GPU in [`hutchpp_trace`],
+/// [`hutchpp_trace_fun`], [`xtrace`], [`xtrace_diag`], and [`xtrace_diag_nonsym`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProbeDistribution {
-    /// i.i.d. Rademacher `{-1, +1}` entries. Optimal variance on diagonal matrices and
-    /// recommended for `Hutch++` and `XDiag`.
+    /// Independent Rademacher entries in `{-1, +1}` with equal probability.
+    ///
+    /// Minimizes variance among i.i.d. entry distributions (zero variance on diagonal matrices)
+    /// and is recommended for `Hutch++` and `XDiag`.
     Rademacher,
-    /// i.i.d. standard normal `N(0, 1)` entries. Orthogonally invariant.
+    /// Independent standard normal `N(0, 1)` entries.
+    ///
+    /// Orthogonally invariant, making estimator variance independent of the eigenbasis of `A`.
     Gaussian,
-    /// Uniformly random vectors on the sphere of radius $\sqrt{n}$:
-    /// $\omega = \sqrt{n}\, g / \|g\|_2$. Orthogonally invariant with exact $\|\omega\|_2^2 = n$;
-    /// recommended for `XTrace` (gives exact zero variance on $c I$).
+    /// Uniformly random vectors on the sphere of radius `√n`: `ω = √n · g / ‖g‖₂`.
+    ///
+    /// Orthogonally invariant with exact norm `‖ω‖₂² = n`; recommended for [`xtrace`], where it
+    /// achieves exact zero variance on scalar multiples of the identity `c I`.
     Sphere,
 }
 
-/// Built-in scalar matrix functions $f(\lambda)$ for symmetric implicit trace estimation
-/// $\operatorname{tr}(f(A))$ via [`hutchpp_trace_fun`].
+/// Built-in scalar matrix functions `f(λ)` for symmetric implicit trace estimation `tr(f(A))`
+/// via [`hutchpp_trace_fun`].
+///
+/// For a symmetric matrix `A = V Λ Vᵀ`, the matrix function is `f(A) = V f(Λ) Vᵀ` and its trace
+/// equals `∑_i f(λ_i)`. Commonly used for matrix-free log-determinants (Gaussian processes,
+/// Bayesian marginal likelihoods, lattice QCD), partition functions and network communicability
+/// (Estrada index), Schatten norms, and quantum/information-theoretic von Neumann entropy.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MatrixFunction {
-    /// Natural logarithm $\ln(\lambda)$ (for SPD $A$: $\operatorname{tr}(\ln A) = \log\det(A)$).
+    /// Natural logarithm `ln(λ)`.
+    ///
+    /// For symmetric positive definite (SPD) `A`, computes `tr(ln A) = logdet(A)`.
     Log,
-    /// Scaled matrix exponential $\exp(t \lambda)$ (e.g., Estrada index at $t = 1$, heat kernel
-    /// trace at $t < 0$).
+    /// Scaled matrix exponential `exp(t · λ)` with scalar parameter `t`.
+    ///
+    /// Commonly used for the Estrada index (`t = 1`), statistical-mechanics partition functions,
+    /// and heat-kernel traces (`t < 0`).
     Exp(f64),
-    /// Matrix inverse $\lambda^{-1}$ ($\operatorname{tr}(A^{-1})$).
+    /// Matrix inverse `λ⁻¹`, estimating `tr(A⁻¹)` (e.g., total variance of a precision matrix).
     Inv,
-    /// Matrix square root $\sqrt{\lambda}$ (for SPSD $A$).
+    /// Matrix square root `√λ` for symmetric positive semidefinite (SPSD) `A`, estimating
+    /// `tr(A^(1/2))` (the nuclear norm of `A^(1/2)`).
     Sqrt,
-    /// Real power $\lambda^p$ (e.g., Schatten $p$-norm $\operatorname{tr}(A^p)$).
+    /// Real power `λ^p` with exponent `p`, estimating `tr(A^p)` (e.g., Schatten `p`-norms
+    /// `‖A‖_p^p = tr(A^p)` for SPSD `A`).
     Pow(f64),
-    /// Von Neumann entropy density $-\lambda \ln(\lambda)$ for $\lambda > 0$ (`0` for $\lambda \le 0$).
+    /// Von Neumann entropy density `-λ · ln(λ)` for `λ > 0` (`0` for `λ ≤ 0`).
+    ///
+    /// For a density matrix `A` (SPSD with `tr(A) = 1`), computes `S(A) = -tr(A ln A)`.
     Entropy,
 }
 
 impl MatrixFunction {
-    /// Evaluate $f(x)$ at a real eigenvalue $x$.
+    /// Evaluates the scalar function `f(x)` at a real eigenvalue `x`.
+    ///
+    /// # Parameters
+    /// - `x`: Real scalar argument (typically a Lanczos Ritz value `θ`).
+    ///
+    /// # Returns
+    /// The evaluated scalar `f(x)` as `f64` (may be non-finite if `x` lies outside the
+    /// real domain of `f`, e.g., `x ≤ 0` for `Log` or `x == 0` for `Inv`).
     #[inline]
     pub fn eval(self, x: f64) -> f64 {
         match self {
@@ -112,10 +159,15 @@ impl MatrixFunction {
         }
     }
 
-    /// Whether sketching $f(A) S$ is preferred over cheaper $A S$ range finding.
+    /// Returns whether sketching `f(A) S` is preferred over cheaper `A S` range finding when
+    /// building the `Hutch++` deflation subspace.
     ///
-    /// Returns `true` when small eigenvalues of $A$ dominate $|f(\lambda)|$ (e.g. `Log`, `Inv`,
-    /// `Exp(t < 0)`, `Pow(p < 0)`).
+    /// Returns `true` when small eigenvalues of `A` dominate `|f(λ)|` (`Log`, `Inv`,
+    /// `Exp(t)` with `t < 0`, and `Pow(p)` with `p < 0`), where sketching `A S` would miss the
+    /// dominant eigenspace of `f(A)`.
+    ///
+    /// # Returns
+    /// `true` if `f(A) S` sketching is recommended, `false` if `A S` suffices.
     #[inline]
     pub fn prefers_function_sketch(self) -> bool {
         match self {
@@ -127,29 +179,49 @@ impl MatrixFunction {
     }
 }
 
-/// Configuration for [`hutchpp_trace`] and [`hutchpp_trace_expmv`].
+/// Configuration for `Hutch++` stochastic trace estimation ([`hutchpp_trace`] and
+/// [`hutchpp_trace_expmv`]).
+///
+/// Controls how a matvec budget is partitioned between randomized range-finder deflation
+/// (`sketch_dim`) and deflated Hutchinson residual probes (`num_probes`), trading off
+/// deterministic low-rank trace capture against Monte Carlo sampling.
+///
+/// # References
+/// - Meyer, R. A., Musco, C., Musco, C., & Woodruff, D. P. (2021). "Hutch++: Optimal Stochastic
+///   Trace Estimation." *SIAM Symposium on Simplicity in Algorithms (SOSA)*, 142–155.
 #[derive(Debug, Clone, Copy)]
 pub struct HutchppConfig {
-    /// Randomized range-finder subspace dimension $k$.
+    /// Randomized range-finder subspace dimension `k`.
     ///
-    /// Uses `(2 + power_iters) * sketch_dim` operator matvecs for the exact low-rank trace
-    /// $\operatorname{tr}(Q^T A Q)$. Setting `sketch_dim = 0` reduces to plain Hutchinson.
+    /// Uses `(2 + power_iters) * sketch_dim` operator matvecs to build `Q = orth(A S)` and
+    /// evaluate the exact low-rank trace `tr(Qᵀ A Q)`. Setting `sketch_dim = 0` reduces to
+    /// plain Hutchinson estimation.
     pub sketch_dim: usize,
-    /// Number of deflated Hutchinson probe vectors $g$ (uses `num_probes` matvecs).
+    /// Number of deflated Hutchinson probe vectors `g` (uses `num_probes` matvecs).
     pub num_probes: usize,
-    /// Optional subspace power iterations $q$ applied during range finding (default `0`).
+    /// Optional number of subspace power iterations `q` applied during range finding
+    /// (default: `0`). Increases spectral gap separation at the cost of `q * sketch_dim` extra
+    /// matvecs.
     pub power_iters: usize,
-    /// Random probe distribution (default [`ProbeDistribution::Rademacher`]).
+    /// Random probe distribution (default: [`ProbeDistribution::Rademacher`]).
     pub distribution: ProbeDistribution,
-    /// Deterministic PRNG seed for GPU probe generation.
+    /// Deterministic PRNG seed for GPU probe generation (default: [`HutchppConfig::DEFAULT_SEED`]).
     pub seed: u64,
 }
 
 impl HutchppConfig {
-    /// Default deterministic PRNG seed for `Hutch++`.
+    /// Default deterministic PRNG seed for `Hutch++` (`0x4855_5443_4850_5031`).
     pub const DEFAULT_SEED: u64 = 0x4855_5443_4850_5031;
 
-    /// Create a `Hutch++` configuration with explicit `sketch_dim` ($k$) and `num_probes` ($g$).
+    /// Creates a `Hutch++` configuration with explicit `sketch_dim` (`k`) and `num_probes` (`g`).
+    ///
+    /// # Parameters
+    /// - `sketch_dim`: Deflation subspace dimension `k` (`0` for plain Hutchinson).
+    /// - `num_probes`: Number of deflated Hutchinson probe vectors `g`.
+    ///
+    /// # Returns
+    /// A [`HutchppConfig`] with `power_iters = 0`, [`ProbeDistribution::Rademacher`], and
+    /// [`HutchppConfig::DEFAULT_SEED`].
     pub fn new(sketch_dim: usize, num_probes: usize) -> Self {
         Self {
             sketch_dim,
@@ -160,8 +232,17 @@ impl HutchppConfig {
         }
     }
 
-    /// Create a textbook Meyer–Musco–Musco–Woodruff (2021) 1/3 split `Hutch++` configuration
-    /// from a total matvec budget $m$: $k = \lfloor m / 3 \rfloor$, $g = m - 2k$.
+    /// Creates a textbook Meyer–Musco–Musco–Woodruff (2021) 1/3-split `Hutch++` configuration
+    /// from a total matvec budget `m`: `k = floor(m / 3)` and `g = m - 2k`.
+    ///
+    /// For `total_matvecs < 3`, falls back to plain Hutchinson with `sketch_dim = 0` and
+    /// `num_probes = total_matvecs.max(1)`.
+    ///
+    /// # Parameters
+    /// - `total_matvecs`: Desired total operator matvec budget `m`.
+    ///
+    /// # Returns
+    /// A [`HutchppConfig`] matching the optimal `Hutch++` 1/3 budget split.
     pub fn from_budget(total_matvecs: usize) -> Self {
         let (k, g) = if total_matvecs < 3 {
             (0, total_matvecs.max(1))
@@ -173,19 +254,37 @@ impl HutchppConfig {
         Self::new(k, g)
     }
 
-    /// Set the number of range-finder power iterations $q$ (`0` = single sketch pass).
+    /// Sets the number of range-finder power iterations `q` (`0` = single sketch pass).
+    ///
+    /// # Parameters
+    /// - `power_iters`: Number of additional `A * Q` orthonormalization passes.
+    ///
+    /// # Returns
+    /// The updated [`HutchppConfig`].
     pub fn with_power_iters(mut self, power_iters: usize) -> Self {
         self.power_iters = power_iters;
         self
     }
 
-    /// Set the probe distribution (`Rademacher`, `Gaussian`, or `Sphere`).
+    /// Sets the random probe distribution (`Rademacher`, `Gaussian`, or `Sphere`).
+    ///
+    /// # Parameters
+    /// - `distribution`: [`ProbeDistribution`] to use for sketch and probe matrices.
+    ///
+    /// # Returns
+    /// The updated [`HutchppConfig`].
     pub fn with_distribution(mut self, distribution: ProbeDistribution) -> Self {
         self.distribution = distribution;
         self
     }
 
-    /// Set the deterministic PRNG seed.
+    /// Sets the deterministic PRNG seed for GPU probe generation.
+    ///
+    /// # Parameters
+    /// - `seed`: 64-bit PRNG seed.
+    ///
+    /// # Returns
+    /// The updated [`HutchppConfig`].
     pub fn with_seed(mut self, seed: u64) -> Self {
         self.seed = seed;
         self
@@ -212,21 +311,44 @@ impl Default for HutchppConfig {
 
 /// Configuration for symmetric implicit matrix-function trace estimation via
 /// [`hutchpp_trace_fun`] and [`hutchpp_trace_fun_with`].
+///
+/// Combines `Hutch++` variance reduction ([`HutchppConfig`]) with Stochastic Lanczos Quadrature
+/// (SLQ) parameters controlling Krylov polynomial accuracy and subspace sketching strategy.
+/// Commonly used for matrix-free `logdet(A)`, heat-kernel traces, Schatten norms, and von
+/// Neumann entropy.
+///
+/// # References
+/// - Ubaru, S., Chen, J., & Saad, Y. (2017). "Fast Estimation of tr(f(A)) via Stochastic
+///   Lanczos Quadrature." *SIAM Journal on Matrix Analysis and Applications*, 38(4), 1075–1099.
+/// - Meyer, R. A., Musco, C., Musco, C., & Woodruff, D. P. (2021). "Hutch++: Optimal Stochastic
+///   Trace Estimation." *SIAM Symposium on Simplicity in Algorithms (SOSA)*, 142–155.
 #[derive(Debug, Clone, Copy)]
 pub struct MatrixFunTraceConfig {
-    /// Underlying `Hutch++` configuration (`sketch_dim`, `num_probes`, `distribution`, `seed`).
+    /// Underlying `Hutch++` configuration (`sketch_dim`, `num_probes`, `power_iters`,
+    /// `distribution`, `seed`).
     pub hutchpp: HutchppConfig,
-    /// Number of Lanczos Gauss quadrature steps $m$ per vector (default `30`; exact for
-    /// polynomials of degree $\le 2m - 1$).
+    /// Number of Lanczos Gauss quadrature steps `m` per vector (default: `30`; must be `>= 1`).
+    ///
+    /// An `m`-step Lanczos quadrature rule integrates polynomials of degree `<= 2m - 1` exactly.
     pub lanczos_steps: usize,
-    /// Whether to build the deflation subspace $Q$ by sketching $f(A) S$ via 2-pass batched
-    /// Lanczos (`Some(true)`) or cheaper $A S$ (`Some(false)`). `None` (default) auto-selects
-    /// based on [`MatrixFunction::prefers_function_sketch`] (and `true` for arbitrary closures).
+    /// Controls whether the deflation subspace `Q` is built by sketching `f(A) S` via 2-pass
+    /// batched Lanczos (`Some(true)`) or cheaper `A S` (`Some(false)`).
+    ///
+    /// When `None` (default), [`hutchpp_trace_fun`] auto-selects via
+    /// [`MatrixFunction::prefers_function_sketch`], while [`hutchpp_trace_fun_with`] defaults to
+    /// `true`.
     pub sketch_function: Option<bool>,
 }
 
 impl MatrixFunTraceConfig {
-    /// Create a matrix-function trace configuration from an existing [`HutchppConfig`].
+    /// Creates a [`MatrixFunTraceConfig`] from an existing [`HutchppConfig`] with `30` Lanczos
+    /// steps and automatic sketch mode (`sketch_function = None`).
+    ///
+    /// # Parameters
+    /// - `hutchpp`: Underlying [`HutchppConfig`] controlling sketch and probe counts.
+    ///
+    /// # Returns
+    /// A [`MatrixFunTraceConfig`] wrapping `hutchpp`.
     pub fn new(hutchpp: HutchppConfig) -> Self {
         Self {
             hutchpp,
@@ -235,7 +357,15 @@ impl MatrixFunTraceConfig {
         }
     }
 
-    /// Create a configuration with `sketch_dim`, `num_probes`, and `lanczos_steps`.
+    /// Creates a configuration with explicit `sketch_dim`, `num_probes`, and `lanczos_steps`.
+    ///
+    /// # Parameters
+    /// - `sketch_dim`: Deflation subspace dimension `k`.
+    /// - `num_probes`: Number of deflated SLQ probe vectors `g`.
+    /// - `lanczos_steps`: Number of Lanczos quadrature steps `m` per vector (`>= 1`).
+    ///
+    /// # Returns
+    /// A [`MatrixFunTraceConfig`] with automatic `sketch_function = None`.
     pub fn with_dims(sketch_dim: usize, num_probes: usize, lanczos_steps: usize) -> Self {
         Self {
             hutchpp: HutchppConfig::new(sketch_dim, num_probes),
@@ -244,25 +374,50 @@ impl MatrixFunTraceConfig {
         }
     }
 
-    /// Set the number of Lanczos quadrature steps $m$.
+    /// Sets the number of Lanczos Gauss quadrature steps `m` per vector.
+    ///
+    /// # Parameters
+    /// - `lanczos_steps`: Lanczos iteration count (`>= 1`).
+    ///
+    /// # Returns
+    /// The updated [`MatrixFunTraceConfig`].
     pub fn with_lanczos_steps(mut self, lanczos_steps: usize) -> Self {
         self.lanczos_steps = lanczos_steps;
         self
     }
 
-    /// Override whether the range-finder sketches $f(A) S$ (`Some(true)`) or $A S$ (`Some(false)`).
+    /// Overrides whether the range-finder sketches `f(A) S` (`Some(true)`) or `A S`
+    /// (`Some(false)`), or restores automatic selection (`None`).
+    ///
+    /// # Parameters
+    /// - `sketch_function`: Optional boolean override for function-aware sketching.
+    ///
+    /// # Returns
+    /// The updated [`MatrixFunTraceConfig`].
     pub fn with_sketch_function(mut self, sketch_function: Option<bool>) -> Self {
         self.sketch_function = sketch_function;
         self
     }
 
-    /// Set the underlying probe distribution.
+    /// Sets the underlying probe distribution on `self.hutchpp`.
+    ///
+    /// # Parameters
+    /// - `distribution`: [`ProbeDistribution`] for sketch and probe matrices.
+    ///
+    /// # Returns
+    /// The updated [`MatrixFunTraceConfig`].
     pub fn with_distribution(mut self, distribution: ProbeDistribution) -> Self {
         self.hutchpp.distribution = distribution;
         self
     }
 
-    /// Set the deterministic PRNG seed.
+    /// Sets the deterministic PRNG seed on `self.hutchpp`.
+    ///
+    /// # Parameters
+    /// - `seed`: 64-bit PRNG seed.
+    ///
+    /// # Returns
+    /// The updated [`MatrixFunTraceConfig`].
     pub fn with_seed(mut self, seed: u64) -> Self {
         self.hutchpp.seed = seed;
         self
@@ -285,28 +440,48 @@ impl Default for MatrixFunTraceConfig {
     }
 }
 
-/// Configuration for [`xtrace`], [`xtrace_diag`], and [`xtrace_diag_nonsym`].
+/// Configuration for exchangeable leave-one-out `XTrace` and `XDiag` estimators ([`xtrace`],
+/// [`xtrace_diag`], and [`xtrace_diag_nonsym`]).
+///
+/// Unlike `Hutch++`, `XTrace`/`XDiag` require only a single sample count `num_samples` (`s`)
+/// rather than a manual sketch/probe split: all `s` test vectors are reused simultaneously for
+/// both leave-one-out subspace deflation and residual estimation in at most `2s` matvecs.
+///
+/// # References
+/// - Epperly, E. N., Tropp, J. A., & Webber, R. J. (2024). "XTrace: Making the Most of Every
+///   Sample in Stochastic Trace Estimation." *SIAM Journal on Matrix Analysis and Applications*,
+///   45(1), 1–23.
 #[derive(Debug, Clone, Copy)]
 pub struct XTraceConfig {
-    /// Number of exchangeable test vectors $s$ (uses at most $2 s$ matvecs: $s$ for $A \Omega$
-    /// and $r \le s$ for $A Q$ / $A^T Q$).
+    /// Number of exchangeable test vectors `s` (`>= 1`).
+    ///
+    /// Uses at most `2s` operator matvecs: `s` matvecs for `Y = A Ω` and `r ≤ s` matvecs for
+    /// `A Q_r` (or `Aᵀ Q_r` in [`xtrace_diag_nonsym`]).
     pub num_samples: usize,
-    /// Random test vector distribution.
+    /// Random test-vector distribution.
     ///
     /// [`XTraceConfig::new`] defaults to [`ProbeDistribution::Sphere`] (orthogonally invariant,
-    /// exact zero variance on $c I$ for `XTrace`). [`XTraceConfig::for_diag`] defaults to
-    /// [`ProbeDistribution::Rademacher`].
+    /// exact zero variance on `c I` for `XTrace`). [`XTraceConfig::for_diag`] defaults to
+    /// [`ProbeDistribution::Rademacher`] (optimal entrywise variance for `XDiag`).
     pub distribution: ProbeDistribution,
-    /// Deterministic PRNG seed.
+    /// Deterministic PRNG seed for GPU test-vector generation
+    /// (default: [`XTraceConfig::DEFAULT_SEED`]).
     pub seed: u64,
 }
 
 impl XTraceConfig {
-    /// Default deterministic PRNG seed for `XTrace` / `XDiag`.
+    /// Default deterministic PRNG seed for `XTrace` / `XDiag` (`0x5854_5241_4345_3234`).
     pub const DEFAULT_SEED: u64 = 0x5854_5241_4345_3234;
 
-    /// Create an `XTrace` configuration with `num_samples` ($s$) spherical test vectors
-    /// (total budget $\le 2 s$ matvecs).
+    /// Creates an `XTrace` configuration with `num_samples` (`s`) spherical test vectors
+    /// (total budget `<= 2s` matvecs).
+    ///
+    /// # Parameters
+    /// - `num_samples`: Number of exchangeable test vectors `s` (`>= 1`).
+    ///
+    /// # Returns
+    /// An [`XTraceConfig`] using [`ProbeDistribution::Sphere`] and
+    /// [`XTraceConfig::DEFAULT_SEED`].
     pub fn new(num_samples: usize) -> Self {
         Self {
             num_samples,
@@ -315,8 +490,15 @@ impl XTraceConfig {
         }
     }
 
-    /// Create an `XDiag` / `XTrace+XDiag` configuration with `num_samples` ($s$) Rademacher test
-    /// vectors (total budget $\le 2 s$ matvecs).
+    /// Creates an `XDiag` / `XTrace+XDiag` configuration with `num_samples` (`s`) Rademacher
+    /// test vectors (total budget `<= 2s` matvecs).
+    ///
+    /// # Parameters
+    /// - `num_samples`: Number of exchangeable test vectors `s` (`>= 1`).
+    ///
+    /// # Returns
+    /// An [`XTraceConfig`] using [`ProbeDistribution::Rademacher`] and
+    /// [`XTraceConfig::DEFAULT_SEED`].
     pub fn for_diag(num_samples: usize) -> Self {
         Self {
             num_samples,
@@ -325,18 +507,37 @@ impl XTraceConfig {
         }
     }
 
-    /// Create an `XTrace` configuration from a total matvec budget $m$ ($s = \max(1, \lfloor m/2 \rfloor)$).
+    /// Creates an `XTrace` configuration from a total matvec budget `m`, setting
+    /// `num_samples = max(1, floor(m / 2))`.
+    ///
+    /// # Parameters
+    /// - `total_matvecs`: Desired total operator matvec budget `m`.
+    ///
+    /// # Returns
+    /// An [`XTraceConfig`] with [`ProbeDistribution::Sphere`].
     pub fn from_budget(total_matvecs: usize) -> Self {
         Self::new((total_matvecs / 2).max(1))
     }
 
-    /// Set the test vector distribution (`Rademacher`, `Gaussian`, or `Sphere`).
+    /// Sets the test-vector distribution (`Rademacher`, `Gaussian`, or `Sphere`).
+    ///
+    /// # Parameters
+    /// - `distribution`: [`ProbeDistribution`] to use for `Ω`.
+    ///
+    /// # Returns
+    /// The updated [`XTraceConfig`].
     pub fn with_distribution(mut self, distribution: ProbeDistribution) -> Self {
         self.distribution = distribution;
         self
     }
 
-    /// Set the deterministic PRNG seed.
+    /// Sets the deterministic PRNG seed.
+    ///
+    /// # Parameters
+    /// - `seed`: 64-bit PRNG seed.
+    ///
+    /// # Returns
+    /// The updated [`XTraceConfig`].
     pub fn with_seed(mut self, seed: u64) -> Self {
         self.seed = seed;
         self
@@ -362,38 +563,48 @@ impl Default for XTraceConfig {
 }
 
 /// Output of stochastic trace estimators ([`hutchpp_trace`], [`hutchpp_trace_fun`],
-/// [`hutchpp_trace_expmv`], [`xtrace`]).
+/// [`hutchpp_trace_fun_with`], [`hutchpp_trace_expmv`], and [`xtrace`]).
+///
+/// Reports the total trace estimate along with its empirical standard error, its decomposition
+/// into exact low-rank and stochastic residual components, and matvec accounting.
 #[derive(Debug, Clone)]
 pub struct TraceResult {
-    /// Estimated trace $\widehat{\operatorname{tr}}(A)$ (or $\widehat{\operatorname{tr}}(f(A))$).
+    /// Total estimated trace `tr̂(A)` (or `tr̂(f(A))`), equal to
+    /// `low_rank_trace + residual_trace`.
     pub trace: f64,
-    /// Empirical standard error of the estimate.
+    /// Empirical standard error of `trace` across the probe samples (`0.0` when computed
+    /// exactly or with `<= 1` sample).
     pub std_error: f64,
-    /// Exact low-rank trace component (mean $\operatorname{tr}(P_{-i} A)$ for `XTrace`,
-    /// $\operatorname{tr}(Q^T A Q)$ for `Hutch++`).
+    /// Exact low-rank trace component: `tr(Qᵀ A Q)` (or `tr(Qᵀ f(A) Q)`) for `Hutch++`, or the
+    /// mean leave-one-out projection trace `(1/s) ∑_i tr(P_{-i} A)` for `XTrace`.
     pub low_rank_trace: f64,
-    /// Stochastic residual trace component.
+    /// Stochastic deflated residual trace component.
     pub residual_trace: f64,
-    /// Total number of operator matvecs (`A * v`) performed.
+    /// Total number of underlying operator matvecs (`A * v`) performed.
     pub matvecs: usize,
-    /// Effective subspace rank used for variance reduction.
+    /// Effective deflation subspace rank `r` used for variance reduction.
     pub sketch_rank: usize,
 }
 
-/// Output of joint exchangeable trace and diagonal estimation ([`xtrace_diag`],
+/// Output of joint exchangeable trace and diagonal estimation ([`xtrace_diag`] and
 /// [`xtrace_diag_nonsym`]).
+///
+/// Commonly used to extract matrix-free diagonal entries—such as posterior marginal variances
+/// `diag(H⁻¹)` in Bayesian inverse problems, Jacobi diagonal preconditioners for implicit
+/// operators, or node self-return probabilities—simultaneously with the global trace and
+/// per-entry uncertainty estimates.
 pub struct XTraceDiagResult<R: Runtime, F: Float> {
-    /// Exchangeable `XTrace` estimate of $\operatorname{tr}(A)$.
+    /// Exchangeable `XTrace` estimate of `tr(A)`.
     pub trace: f64,
     /// Empirical standard error of `trace`.
     pub trace_std_error: f64,
-    /// GPU-resident `XDiag` estimate of $\operatorname{diag}(A)$ (length $n$).
+    /// GPU-resident `XDiag` estimate of `diag(A)` of length `n`.
     pub diag: DeviceVec<R, F>,
-    /// GPU-resident per-entry empirical standard error of `diag` (length $n$).
+    /// GPU-resident per-entry empirical standard error of `diag` of length `n`.
     pub diag_std_error: DeviceVec<R, F>,
-    /// Total number of operator matvecs performed ($\le 2 s$).
+    /// Total number of operator matvecs performed (`<= 2s`).
     pub matvecs: usize,
-    /// Effective numerical rank of the sketch $Y = A \Omega$.
+    /// Effective numerical rank `r` of the sketch `Y = A Ω`.
     pub sketch_rank: usize,
 }
 
@@ -1364,8 +1575,8 @@ where
     })
 }
 
-/// Evaluate the Lanczos tridiagonal Gauss quadrature $u_c^T f(A) u_c$ and optionally the Krylov
-/// coefficients $c^{(c)} = \|u_c\|_2 \, f(T_{m_c}^{(c)}) e_1$ for each column $c \in [0, b)$.
+/// Evaluate the Lanczos tridiagonal Gauss quadrature `u_cᵀ f(A) u_c` and optionally the Krylov
+/// coefficients `c^(c) = ‖u_c‖₂ · f(T_{m_c}^(c)) e_1` for each column `c ∈ [0, b)`.
 fn eval_lanczos_quadrature<FnF>(
     tri: &BatchedLanczosHost,
     func: &FnF,
@@ -1449,8 +1660,8 @@ where
     Ok((quad, coeffs))
 }
 
-/// 2-pass batched GPU Lanczos action `Y = f(A) * S` using only $O(n k)$ device memory
-/// (replays the deterministic 3-term recurrence while accumulating $Y[:, c] += c_{j, c} V_j[:, c]$).
+/// 2-pass batched GPU Lanczos action `Y = f(A) * S` using only `O(n k)` device memory
+/// (replays the deterministic 3-term recurrence while accumulating `Y[:, c] += c_{j, c} V_j[:, c]`).
 fn apply_func_sketch_lanczos<R, F, Op, FnF>(
     client: &ComputeClient<R>,
     op: &Op,
@@ -1593,18 +1804,43 @@ where
 // Hutch++ Public Entry Points
 // ============================================================================
 
-/// Estimate $\operatorname{tr}(A)$ for any square (symmetric or non-symmetric) [`LinearOperator`]
-/// using the variance-reduced `Hutch++` algorithm (Meyer, Musco, Musco, Woodruff 2021).
+/// Estimates `tr(A)` for any square (symmetric or non-symmetric) [`LinearOperator`] using the
+/// variance-reduced `Hutch++` algorithm.
 ///
-/// Splits the computation into:
-/// 1. Randomized range finding $Q = \operatorname{orth}(A S) \in \mathbb{R}^{n \times k}$
-///    (optionally refined with `config.power_iters` subspace iterations).
-/// 2. Exact low-rank trace $t_{\text{low}} = \operatorname{tr}(Q^T A Q) = \langle Q, A Q \rangle_F$.
-/// 3. Deflated Hutchinson probes $\Delta = (I - Q Q^T) G \in \mathbb{R}^{n \times g}$ yielding
-///    $t_{\text{rem}} = \frac{1}{g} \sum_{j=0}^{g-1} \delta_j^T A \delta_j$.
+/// Splits the matvec budget into three stages:
+/// 1. Randomized range finding `Q = orth(A S) ∈ ℝ^(n × k)` (optionally refined with
+///    `config.power_iters` subspace power iterations).
+/// 2. Exact low-rank trace `t_low = tr(Qᵀ A Q) = ⟨Q, A Q⟩_F`.
+/// 3. Deflated Hutchinson residual probes `Δ = (I - Q Qᵀ) G ∈ ℝ^(n × g)`, yielding
+///    `t_rem = (1 / g) ∑_{j=0}^{g-1} δ_jᵀ A δ_j`.
 ///
-/// When `config.sketch_dim >= n`, evaluates the exact trace in $n$ matvecs with `std_error = 0.0`.
-/// When `config.sketch_dim == 0`, reduces to plain Hutchinson with `config.num_probes` probes.
+/// Achieves `O(1 / ε)` matvec complexity for relative error `ε` (on PSD operators), improving
+/// quadratically over plain Hutchinson's `O(1 / ε²)`. When `config.sketch_dim >= n`, evaluates
+/// the exact trace in `n` matvecs with `std_error = 0.0`. When `config.sketch_dim == 0`,
+/// reduces to plain Hutchinson with `config.num_probes` probes.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used for GPU probe generation, QR, GEMM, and reductions.
+/// - `op`: Square [`LinearOperator`] of dimension `n × n` (symmetric or non-symmetric).
+/// - `config`: [`HutchppConfig`] specifying `sketch_dim`, `num_probes`, `power_iters`,
+///   `distribution`, and PRNG `seed`.
+///
+/// # Returns
+/// A [`TraceResult`] containing the total trace estimate, empirical standard error,
+/// `low_rank_trace` / `residual_trace` breakdown, total matvec count, and effective sketch rank.
+///
+/// # Errors
+/// - [`LibreSparseError::EmptyInput`] if `op.nrows() == 0`.
+/// - [`LibreSparseError::InvalidConfig`] if both `config.sketch_dim == 0` and
+///   `config.num_probes == 0`.
+/// - Propagates any operator application (`apply_mat`), QR, or BLAS-3 GEMM errors.
+///
+/// # References
+/// - Meyer, R. A., Musco, C., Musco, C., & Woodruff, D. P. (2021). "Hutch++: Optimal Stochastic
+///   Trace Estimation." *SIAM Symposium on Simplicity in Algorithms (SOSA)*, 142–155.
+/// - Hutchinson, M. F. (1990). "A Stochastic Estimator of the Trace of the Influence Matrix for
+///   Laplacian Smoothing Splines." *Communications in Statistics – Simulation and Computation*,
+///   19(2), 433–450.
 pub fn hutchpp_trace<R, F, Op>(
     client: &ComputeClient<R>,
     op: &Op,
@@ -1711,12 +1947,43 @@ where
     })
 }
 
-/// Estimate the implicit matrix-function trace $\operatorname{tr}(f(A))$ for a **symmetric**
+/// Estimates the implicit matrix-function trace `tr(f(A))` for a **symmetric**
 /// [`LinearOperator`] using variance-reduced `Hutch++` combined with GPU-batched Stochastic
 /// Lanczos Quadrature (SLQ).
 ///
-/// Works for any built-in [`MatrixFunction`] (`Log` for $\log\det(A)$, `Exp(t)`, `Inv`, `Sqrt`,
-/// `Pow(p)`, `Entropy`). For arbitrary scalar functions, see [`hutchpp_trace_fun_with`].
+/// Works for any built-in [`MatrixFunction`]: [`MatrixFunction::Log`] for `logdet(A)`,
+/// [`MatrixFunction::Exp`] for `tr(exp(t A))`, [`MatrixFunction::Inv`] for `tr(A⁻¹)`,
+/// [`MatrixFunction::Sqrt`] for `tr(A^(1/2))`, [`MatrixFunction::Pow`] for Schatten `p`-norms
+/// `tr(A^p)`, and [`MatrixFunction::Entropy`] for von Neumann entropy `-tr(A ln A)`. When
+/// `config.sketch_function` is `None`, automatically selects `f(A) S` or `A S` sketching via
+/// [`MatrixFunction::prefers_function_sketch`]. For arbitrary user-supplied scalar functions,
+/// see [`hutchpp_trace_fun_with`].
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used for GPU batched Lanczos, QR, and GEMM kernels.
+/// - `op`: Symmetric [`LinearOperator`] of dimension `n × n`.
+/// - `func`: Built-in [`MatrixFunction`] to evaluate on the spectrum of `op`.
+/// - `config`: [`MatrixFunTraceConfig`] specifying `Hutch++` dimensions, `lanczos_steps`, and
+///   optional `sketch_function` override.
+///
+/// # Returns
+/// A [`TraceResult`] containing the estimated `tr(f(A))`, empirical standard error,
+/// `low_rank_trace` / `residual_trace` decomposition, total `A`-matvec count, and deflation
+/// subspace rank.
+///
+/// # Errors
+/// - [`LibreSparseError::EmptyInput`] if `op.nrows() == 0`.
+/// - [`LibreSparseError::InvalidConfig`] if `sketch_dim` and `num_probes` are both `0`,
+///   `lanczos_steps == 0`, or the batched column count exceeds the GPU grid limit.
+/// - [`LibreSparseError::NumericalBreakdown`] if `func.eval(θ)` returns a non-finite value at
+///   any Lanczos Ritz value `θ` (e.g., non-positive Ritz value for [`MatrixFunction::Log`]).
+/// - Propagates any operator application (`apply_mat`), QR, or GEMM errors.
+///
+/// # References
+/// - Ubaru, S., Chen, J., & Saad, Y. (2017). "Fast Estimation of tr(f(A)) via Stochastic
+///   Lanczos Quadrature." *SIAM Journal on Matrix Analysis and Applications*, 38(4), 1075–1099.
+/// - Meyer, R. A., Musco, C., Musco, C., & Woodruff, D. P. (2021). "Hutch++: Optimal Stochastic
+///   Trace Estimation." *SIAM Symposium on Simplicity in Algorithms (SOSA)*, 142–155.
 pub fn hutchpp_trace_fun<R, F, Op>(
     client: &ComputeClient<R>,
     op: &Op,
@@ -1735,13 +2002,42 @@ where
     hutchpp_trace_fun_with(client, op, |x| func.eval(x), &cfg)
 }
 
-/// Estimate the implicit matrix-function trace $\operatorname{tr}(f(A))$ for a **symmetric**
-/// [`LinearOperator`] and an arbitrary scalar function $f : \mathbb{R} \to \mathbb{R}$ using
-/// variance-reduced `Hutch++` + GPU-batched Stochastic Lanczos Quadrature (SLQ).
+/// Estimates the implicit matrix-function trace `tr(f(A))` for a **symmetric**
+/// [`LinearOperator`] and an arbitrary scalar function `f : ℝ → ℝ` using variance-reduced
+/// `Hutch++` combined with GPU-batched Stochastic Lanczos Quadrature (SLQ).
 ///
-/// Runs all $(k + g)$ Lanczos quadratic forms ($q_j^T f(A) q_j$ for the low-rank subspace and
-/// $\delta_j^T f(A) \delta_j$ for the deflated probes) simultaneously in a single zero-host-sync
-/// batched GPU Lanczos pass via BLAS-3 `op.apply_mat`.
+/// Builds an orthonormal deflation subspace `Q ∈ ℝ^(n × k)` (sketching `f(A) S` via 2-pass
+/// `O(n k)`-memory batched Lanczos when `config.sketch_function` is `None` or `Some(true)`, or
+/// cheaper `A S` when `Some(false)`), deflates `g` random probes `Δ = (I - Q Qᵀ) G`, and then
+/// evaluates all `(k + g)` Lanczos Gauss quadrature forms (`q_jᵀ f(A) q_j` and `δ_jᵀ f(A) δ_j`)
+/// simultaneously in a single zero-host-sync batched GPU Lanczos pass via BLAS-3 `op.apply_mat`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used for GPU batched Lanczos, QR, and GEMM kernels.
+/// - `op`: Symmetric [`LinearOperator`] of dimension `n × n`.
+/// - `func`: Scalar function `f(λ)` evaluated on real Lanczos Ritz values `λ`; must return
+///   finite `f64` values across the spectral interval of `op`.
+/// - `config`: [`MatrixFunTraceConfig`] specifying `Hutch++` dimensions, `lanczos_steps`, and
+///   optional `sketch_function` override.
+///
+/// # Returns
+/// A [`TraceResult`] containing the estimated `tr(f(A))`, empirical standard error,
+/// `low_rank_trace` / `residual_trace` decomposition, total `A`-matvec count, and deflation
+/// subspace rank.
+///
+/// # Errors
+/// - [`LibreSparseError::EmptyInput`] if `op.nrows() == 0`.
+/// - [`LibreSparseError::InvalidConfig`] if `sketch_dim` and `num_probes` are both `0`,
+///   `lanczos_steps == 0`, or the batched column count exceeds the GPU grid limit.
+/// - [`LibreSparseError::NumericalBreakdown`] if `func(θ)` returns a non-finite value at any
+///   Lanczos Ritz value `θ`.
+/// - Propagates any operator application (`apply_mat`), QR, or GEMM errors.
+///
+/// # References
+/// - Ubaru, S., Chen, J., & Saad, Y. (2017). "Fast Estimation of tr(f(A)) via Stochastic
+///   Lanczos Quadrature." *SIAM Journal on Matrix Analysis and Applications*, 38(4), 1075–1099.
+/// - Meyer, R. A., Musco, C., Musco, C., & Woodruff, D. P. (2021). "Hutch++: Optimal Stochastic
+///   Trace Estimation." *SIAM Symposium on Simplicity in Algorithms (SOSA)*, 142–155.
 pub fn hutchpp_trace_fun_with<R, F, Op, FnF>(
     client: &ComputeClient<R>,
     op: &Op,
@@ -1924,13 +2220,42 @@ where
     }
 }
 
-/// Estimate the matrix exponential trace $\operatorname{tr}(\exp(t A))$ for any **general**
-/// (symmetric or non-symmetric) [`LinearOperator`] using `Hutch++` over Expokit adaptive Krylov
-/// [`expmv`] (or [`expmv_symmetric`] when `symmetric = true`).
+/// Estimates the matrix exponential trace `tr(exp(t A))` for any **general** (symmetric or
+/// non-symmetric) [`LinearOperator`] using `Hutch++` over Expokit adaptive Krylov [`expmv`]
+/// (or [`expmv_symmetric`] when `symmetric = true`).
 ///
-/// Unlike [`hutchpp_trace_fun`], this entry point does not require $A$ to be symmetric.
-/// [`TraceResult::matvecs`] reports the total underlying matvecs of $A$ performed across all
-/// Expokit calls.
+/// Unlike [`hutchpp_trace_fun`], this entry point does not require `A` to be symmetric—making
+/// it suitable for directed-graph Estrada indices, non-reversible Markov/Fokker–Planck
+/// semigroups, and general matrix exponentials. Wraps `v ↦ exp(t A) v` as an implicit
+/// [`LinearOperator`] passed to [`hutchpp_trace`], and reports the cumulative underlying
+/// matvecs of `A` performed across all Expokit evaluations in [`TraceResult::matvecs`].
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used for Expokit Krylov and `Hutch++` GPU kernels.
+/// - `op`: Square [`LinearOperator`] `A` of dimension `n × n`.
+/// - `t`: Finite scalar time/scaling parameter in `exp(t A)`.
+/// - `symmetric`: If `true`, invokes [`expmv_symmetric`] (Lanczos); if `false`, invokes
+///   [`expmv`] (Arnoldi) for general non-symmetric operators.
+/// - `expmv_config`: [`ExpmvConfig`] controlling Krylov subspace size, adaptive step tolerance,
+///   and step limits for each `exp(t A) v` action.
+/// - `hutchpp_config`: [`HutchppConfig`] controlling `Hutch++` deflation subspace dimension,
+///   probe count, distribution, and PRNG seed.
+///
+/// # Returns
+/// A [`TraceResult`] containing the estimated `tr(exp(t A))`, empirical standard error,
+/// low-rank / residual breakdown, total underlying `A`-matvec count, and sketch rank.
+///
+/// # Errors
+/// - [`LibreSparseError::EmptyInput`] if `op.nrows() == 0`.
+/// - [`LibreSparseError::InvalidConfig`] if `t` is non-finite, or if `hutchpp_config` /
+///   `expmv_config` fails validation (e.g., both `sketch_dim == 0` and `num_probes == 0`).
+/// - Propagates any Expokit (`expmv` / `expmv_symmetric`), QR, or GEMM errors.
+///
+/// # References
+/// - Meyer, R. A., Musco, C., Musco, C., & Woodruff, D. P. (2021). "Hutch++: Optimal Stochastic
+///   Trace Estimation." *SIAM Symposium on Simplicity in Algorithms (SOSA)*, 142–155.
+/// - Sidje, R. B. (1998). "Expokit: A Software Package for Computing Matrix Exponentials."
+///   *ACM Transactions on Mathematical Software*, 24(1), 130–156.
 pub fn hutchpp_trace_expmv<R, F, Op>(
     client: &ComputeClient<R>,
     op: &Op,
@@ -2321,15 +2646,41 @@ fn compute_xdiag_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 // XTrace & XDiag Public Entry Points
 // ============================================================================
 
-/// Estimate $\operatorname{tr}(A)$ for any square (symmetric or non-symmetric) [`LinearOperator`]
-/// using the exchangeable leave-one-out `XTrace` estimator (Epperly, Tropp, Webber 2024, Alg. 2.1).
+/// Estimates `tr(A)` for any square (symmetric or non-symmetric) [`LinearOperator`] using the
+/// exchangeable leave-one-out `XTrace` estimator.
 ///
-/// Uses at most $2 s$ matvecs ($s = \text{config.num\_samples}$): $s$ matvecs for $Y = A \Omega$
-/// and $r \le s$ matvecs for $Z = A Q_r$. Achieves strictly unbiased two-sided deflation with
-/// exact zero variance on $c I$ (under `Sphere` or `Gaussian` test vectors) and exact recovery
-/// whenever $\operatorname{rank}(A) < s$.
+/// Draws `s = config.num_samples` test vectors `Ω ∈ ℝ^(n × s)`, computes `Y = A Ω` (`s`
+/// matvecs), orthonormalizes `Y = Q_r R` with numerical rank `r ≤ s`, computes `Z = A Q_r`
+/// (`r` matvecs), and uses rank-1 QR downdating `S = cnorm(R⁻ᵀ)` to evaluate `s` strictly
+/// unbiased leave-one-out deflated trace samples in at most `2s` matvecs total.
 ///
-/// When `config.num_samples >= n`, computes the exact trace in $n$ matvecs with `std_error = 0.0`.
+/// Compared to `Hutch++`, `XTrace` reuses every test vector for both range finding and residual
+/// estimation, eliminating the manual sketch/probe split and achieving strictly lower variance
+/// at the same matvec budget—with exact zero variance on scalar multiples of the identity `c I`
+/// (under [`ProbeDistribution::Sphere`] or [`ProbeDistribution::Gaussian`]) and exact recovery
+/// whenever `rank(A) < s`. When `config.num_samples >= n`, computes the exact trace in `n`
+/// matvecs with `std_error = 0.0`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used for GPU probe generation, QR, GEMM, and reductions.
+/// - `op`: Square [`LinearOperator`] of dimension `n × n` (symmetric or non-symmetric).
+/// - `config`: [`XTraceConfig`] specifying `num_samples`, `distribution` (recommended:
+///   [`ProbeDistribution::Sphere`]), and PRNG `seed`.
+///
+/// # Returns
+/// A [`TraceResult`] containing the exchangeable trace estimate, empirical standard error,
+/// mean leave-one-out low-rank trace, residual trace, total matvec count (`<= 2s`), and
+/// effective numerical sketch rank `r`.
+///
+/// # Errors
+/// - [`LibreSparseError::EmptyInput`] if `op.nrows() == 0`.
+/// - [`LibreSparseError::InvalidConfig`] if `config.num_samples == 0`.
+/// - Propagates any operator application (`apply_mat`), QR, or BLAS-3 GEMM errors.
+///
+/// # References
+/// - Epperly, E. N., Tropp, J. A., & Webber, R. J. (2024). "XTrace: Making the Most of Every
+///   Sample in Stochastic Trace Estimation." *SIAM Journal on Matrix Analysis and Applications*,
+///   45(1), 1–23 (Algorithm 2.1).
 pub fn xtrace<R, F, Op>(
     client: &ComputeClient<R>,
     op: &Op,
@@ -2444,13 +2795,44 @@ where
     })
 }
 
-/// Jointly estimate $\operatorname{tr}(A)$ and $\operatorname{diag}(A)$ (plus per-entry empirical
-/// standard errors) for a **symmetric** [`LinearOperator`] using Epperly–Tropp–Webber (2024)
-/// `XTrace` + `XDiag` from a single $2 s$-matvec pass ($Y = A \Omega$, $Z = A Q_r$).
+/// Jointly estimates `tr(A)` and `diag(A)` (along with per-entry empirical standard errors)
+/// for a **symmetric** [`LinearOperator`] using exchangeable `XTrace` + `XDiag` from a single
+/// `<= 2s`-matvec pass.
 ///
-/// For non-symmetric square operators where $A^T \ne A$, use [`xtrace_diag_nonsym`].
-/// When `config.num_samples >= n`, computes the exact trace and exact diagonal in $n$ matvecs
-/// with zero standard error.
+/// Computes `Y = A Ω` (`s` matvecs), orthonormalizes `Y = Q_r R`, computes `Z = A Q_r` (`r ≤ s`
+/// matvecs), and reuses `(Q_r, Z, Ω, S, c)` on GPU to produce both a two-sided `XTrace`
+/// estimate of `tr(A)` and an unbiased `XDiag` estimate of `diag(A)` (plus per-entry standard
+/// errors) with zero additional operator applications. Commonly used for matrix-free posterior
+/// variance extraction in uncertainty quantification, diagonal preconditioning, and leverage
+/// score estimation.
+///
+/// For non-symmetric square operators where `Aᵀ ≠ A`, use [`xtrace_diag_nonsym`]. When
+/// `config.num_samples >= n`, computes the exact trace and exact diagonal in `n` matvecs with
+/// zero standard error.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used for GPU probe generation, QR, GEMM, and `XDiag`
+///   accumulation kernels.
+/// - `op`: Symmetric [`LinearOperator`] of dimension `n × n`.
+/// - `config`: [`XTraceConfig`] specifying `num_samples`, `distribution` (recommended:
+///   [`XTraceConfig::for_diag`] with [`ProbeDistribution::Rademacher`]), and PRNG `seed`.
+///
+/// # Returns
+/// An [`XTraceDiagResult`] containing the global trace estimate and its standard error, the
+/// GPU-resident diagonal vector `diag` and per-entry `diag_std_error` (length `n`), total
+/// matvec count (`<= 2s`), and effective sketch rank `r`.
+///
+/// # Errors
+/// - [`LibreSparseError::EmptyInput`] if `op.nrows() == 0`.
+/// - [`LibreSparseError::InvalidConfig`] if `config.num_samples == 0`.
+/// - Propagates any operator application (`apply_mat`), QR, or BLAS-3 GEMM errors.
+///
+/// # References
+/// - Epperly, E. N., Tropp, J. A., & Webber, R. J. (2024). "XTrace: Making the Most of Every
+///   Sample in Stochastic Trace Estimation." *SIAM Journal on Matrix Analysis and Applications*,
+///   45(1), 1–23 (Algorithm 3.1).
+/// - Baston, R. A., & Nakatsukasa, Y. (2022). "Stochastic Diagonal Estimation: Probabilistic
+///   Bounds and an Improved Algorithm." *arXiv:2201.10684*.
 pub fn xtrace_diag<R, F, Op>(
     client: &ComputeClient<R>,
     op: &Op,
@@ -2558,13 +2940,45 @@ where
     })
 }
 
-/// Jointly estimate $\operatorname{tr}(A)$ and $\operatorname{diag}(A)$ for a **general
-/// (possibly non-symmetric)** square [`RectangularOperator`] ($m = n$) using Epperly–Tropp–Webber
-/// (2024) Alg. 3.1 (`XDiag`).
+/// Jointly estimates `tr(A)` and `diag(A)` (along with per-entry empirical standard errors)
+/// for a **general (possibly non-symmetric)** square [`RectangularOperator`] (`m == n`) using
+/// exchangeable `XDiag`.
 ///
-/// Computes $Y = A \Omega$ via `apply_mat` and $Z = A^T Q_r$ via `apply_transpose_mat`
-/// ($\le 2 s$ matvecs total), yielding an exact-unbiased diagonal estimate and consistent
-/// trace estimate $\operatorname{tr}(P_{-i} A) + \omega_i^T (I - P_{-i}) A \omega_i$.
+/// Computes `Y = A Ω` via `apply_mat` (`s` matvecs), orthonormalizes `Y = Q_r R`, and computes
+/// `Z = Aᵀ Q_r` via `apply_transpose_mat` (`r ≤ s` matvecs; `<= 2s` matvecs total), yielding an
+/// unbiased diagonal estimate `diaĝ(A)` and a consistent one-sided exchangeable trace estimate
+/// `t_i = tr(P_{-i} A) + ω_iᵀ (I - P_{-i}) A ω_i = ∑_k (d_i)_k`.
+///
+/// When `config.num_samples >= n`, computes the exact trace and exact diagonal in `n` matvecs
+/// with zero standard error. For symmetric operators, prefer [`xtrace_diag`], which avoids
+/// requiring [`RectangularOperator`] transpose products.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used for GPU probe generation, QR, GEMM, and `XDiag`
+///   accumulation kernels.
+/// - `op`: Square [`RectangularOperator`] (`op.nrows() == op.ncols()`) supporting both
+///   `apply_mat` (`A * X`) and `apply_transpose_mat` (`Aᵀ * X`).
+/// - `config`: [`XTraceConfig`] specifying `num_samples`, `distribution` (recommended:
+///   [`XTraceConfig::for_diag`] with [`ProbeDistribution::Rademacher`]), and PRNG `seed`.
+///
+/// # Returns
+/// An [`XTraceDiagResult`] containing the consistent global trace estimate and its standard
+/// error, the GPU-resident diagonal vector `diag` and per-entry `diag_std_error` (length `n`),
+/// total matvec count (`<= 2s`), and effective sketch rank `r`.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `op` is not square (`op.ncols() != op.nrows()`).
+/// - [`LibreSparseError::EmptyInput`] if `op.nrows() == 0`.
+/// - [`LibreSparseError::InvalidConfig`] if `config.num_samples == 0`.
+/// - Propagates any operator application (`apply_mat` / `apply_transpose_mat`), QR, or BLAS-3
+///   GEMM errors.
+///
+/// # References
+/// - Epperly, E. N., Tropp, J. A., & Webber, R. J. (2024). "XTrace: Making the Most of Every
+///   Sample in Stochastic Trace Estimation." *SIAM Journal on Matrix Analysis and Applications*,
+///   45(1), 1–23 (Algorithm 3.1).
+/// - Baston, R. A., & Nakatsukasa, Y. (2022). "Stochastic Diagonal Estimation: Probabilistic
+///   Bounds and an Improved Algorithm." *arXiv:2201.10684*.
 pub fn xtrace_diag_nonsym<R, F, Op>(
     client: &ComputeClient<R>,
     op: &Op,

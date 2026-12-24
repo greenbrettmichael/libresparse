@@ -1,6 +1,8 @@
-//! Python bindings for GPU Optimization & Nonlinear Solvers: Nonlinear Least-Squares (`nlls_lm_solve`, `nlls_dogleg_solve`,
-//! `eval_robust_loss_and_weights`), Jacobian-Free Newton–Krylov (`jfnk_solve`), GPU Anderson
-//! Acceleration (`AndersonAccelerator`), and GPU ADMM QP (`AdmmQpSolver`).
+//! Python `PyO3` bindings for GPU Optimization & Nonlinear Solvers:
+//! Nonlinear Least-Squares (`nlls_lm_solve`, `nlls_dogleg_solve`, `eval_robust_loss_and_weights`),
+//! Jacobian-Free Newton–Krylov (`jfnk_solve`), GPU Type-II Anderson Acceleration
+//! (`AndersonAccelerator`), GPU ADMM Quadratic Programming (`AdmmQpSolver`), and their
+//! diagnostic reports (`NllsReport`, `JfnkReport`, `AndersonReport`, `AdmmQpReport`).
 
 use libresparse::{
     AdmmQpConfig, AdmmQpReport, AdmmQpSolver, AndersonAccelerator, AndersonConfig, AndersonReport,
@@ -231,28 +233,68 @@ impl_py_scalar_conv!(WgpuRuntime, f64, WgpuF64, WgpuF64, WgpuF64);
 // Reports
 // ============================================================================
 
-/// Convergence report for GPU nonlinear least-squares solvers (`nlls_lm_solve`, `nlls_dogleg_solve`).
+/// Convergence report for GPU nonlinear least-squares solvers.
+///
+/// Returned alongside the optimized parameter vector ``x`` by `nlls_lm_solve`
+/// (Levenberg–Marquardt) and `nlls_dogleg_solve` (Powell's trust-region
+/// dogleg). Commonly used to monitor bundle adjustment, SLAM, curve fitting,
+/// and inverse-problem optimization convergence.
+///
+/// Attributes
+/// ----------
+/// converged : bool
+///     `True` if a gradient, step, or cost stopping criterion was reached.
+/// termination : str
+///     Stopping reason: one of ``'gradient_tol'``, ``'step_tol'``,
+///     ``'cost_tol'``, ``'max_iters'``, or ``'numerical_failure'``.
+/// iterations : int
+///     Number of outer trust-region / LM iterations executed.
+/// residual_evals : int
+///     Total calls to the residual callback ``eval_residual``.
+/// jacobian_evals : int
+///     Total calls to the Jacobian callback ``eval_jacobian``.
+/// linear_solves : int
+///     Total damped normal-equation or QR/Krylov linear subproblem solves.
+/// initial_cost : float
+///     Objective value ``½ ∑ ρ(‖r_b(x₀)‖²)`` at the initial guess ``x₀``.
+/// final_cost : float
+///     Objective value at the returned iterate ``x``.
+/// grad_norm : float
+///     Final infinity- or Euclidean-norm of the gradient ``Jᵀ W r``.
+/// final_trust_param : float
+///     Final damping parameter ``λ`` (for Levenberg–Marquardt) or trust-region
+///     radius ``Δ`` (for Powell's dogleg).
 #[pyclass(name = "NllsReport")]
 #[derive(Clone)]
 pub struct PyNllsReport {
+    /// `True` if convergence tolerance was met before `max_iters`.
     #[pyo3(get)]
     pub converged: bool,
+    /// Termination reason (`'gradient_tol'`, `'step_tol'`, `'cost_tol'`, `'max_iters'`, or `'numerical_failure'`).
     #[pyo3(get)]
     pub termination: String,
+    /// Number of outer iterations completed.
     #[pyo3(get)]
     pub iterations: usize,
+    /// Total residual callback evaluations.
     #[pyo3(get)]
     pub residual_evals: usize,
+    /// Total Jacobian callback evaluations.
     #[pyo3(get)]
     pub jacobian_evals: usize,
+    /// Total linear subproblem solves executed.
     #[pyo3(get)]
     pub linear_solves: usize,
+    /// Initial robust least-squares objective value.
     #[pyo3(get)]
     pub initial_cost: f64,
+    /// Final robust least-squares objective value.
     #[pyo3(get)]
     pub final_cost: f64,
+    /// Final gradient norm ``‖Jᵀ W r‖``.
     #[pyo3(get)]
     pub grad_norm: f64,
+    /// Final damping ``λ`` (LM) or trust-region radius ``Δ`` (Dogleg).
     #[pyo3(get)]
     pub final_trust_param: f64,
 }
@@ -297,24 +339,57 @@ impl PyNllsReport {
     }
 }
 
-/// Convergence report for GPU JFNK nonlinear root-finding (`jfnk_solve`).
+/// Convergence report for GPU Jacobian-Free Newton–Krylov (`jfnk_solve`).
+///
+/// Summarizes outer Newton iterations, inner Krylov iterations, residual and
+/// Jacobian-vector product evaluations, and residual reduction when solving
+/// nonlinear systems ``F(x) = 0`` (e.g., steady-state or implicit time-stepped
+/// nonlinear PDEs).
+///
+/// Attributes
+/// ----------
+/// converged : bool
+///     `True` if ``‖F(x)‖₂ <= atol + rtol * ‖F(x₀)‖₂`` within `max_iters`.
+/// iterations : int
+///     Number of outer inexact Newton iterations performed.
+/// function_evals : int
+///     Total evaluations of ``F(x)`` (including finite-difference JVPs and
+///     line-search trials).
+/// jvp_evals : int
+///     Total Jacobian-vector product evaluations ``J(x) v``.
+/// linear_iters : int
+///     Cumulative inner Krylov iterations across all Newton steps.
+/// initial_residual : float
+///     Initial residual Euclidean norm ``‖F(x₀)‖₂``.
+/// final_residual : float
+///     Final residual Euclidean norm ``‖F(x)‖₂``.
+/// final_step_norm : float
+///     Euclidean norm ``‖Δx‖₂`` of the last accepted Newton update.
 #[pyclass(name = "JfnkReport")]
 #[derive(Clone)]
 pub struct PyJfnkReport {
+    /// `True` if residual tolerance was satisfied within `max_iters`.
     #[pyo3(get)]
     pub converged: bool,
+    /// Number of outer Newton iterations executed.
     #[pyo3(get)]
     pub iterations: usize,
+    /// Total evaluations of the nonlinear residual ``F(x)``.
     #[pyo3(get)]
     pub function_evals: usize,
+    /// Total Jacobian-vector product evaluations ``J(x) v``.
     #[pyo3(get)]
     pub jvp_evals: usize,
+    /// Cumulative inner Krylov solver iterations.
     #[pyo3(get)]
     pub linear_iters: usize,
+    /// Initial residual norm ``‖F(x₀)‖₂``.
     #[pyo3(get)]
     pub initial_residual: f64,
+    /// Final residual norm ``‖F(x)‖₂``.
     #[pyo3(get)]
     pub final_residual: f64,
+    /// Norm of the final accepted Newton step ``‖Δx‖₂``.
     #[pyo3(get)]
     pub final_step_norm: f64,
 }
@@ -348,20 +423,48 @@ impl PyJfnkReport {
     }
 }
 
-/// Convergence report for GPU Anderson Acceleration (`AndersonAccelerator.solve`).
+/// Convergence report for GPU Type-II Anderson Acceleration (`AndersonAccelerator.solve`).
+///
+/// Tracks fixed-point residual norms ``‖g(x) - x‖₂``, restart counts, and
+/// safeguard fallbacks to damped Picard steps during accelerated fixed-point
+/// iteration (e.g., SCF/DFT mixing, equilibrium solvers, proximal splitting).
+///
+/// Attributes
+/// ----------
+/// converged : bool
+///     `True` if ``‖g(x) - x‖₂ <= atol + rtol * ‖g(x₀) - x₀‖₂`` within
+///     `max_iters`.
+/// iterations : int
+///     Number of fixed-point iterations completed.
+/// initial_residual : float
+///     Initial fixed-point residual norm ``‖g(x₀) - x₀‖₂``.
+/// final_residual : float
+///     Final fixed-point residual norm ``‖g(x) - x‖₂``.
+/// restarts : int
+///     Number of history resets triggered by periodic `restart_interval` or
+///     ill-conditioning (`max_cond`).
+/// safeguard_fallbacks : int
+///     Number of steps where the safeguard rejected an aggressive Anderson
+///     extrapolation and fell back to a damped Picard update.
 #[pyclass(name = "AndersonReport")]
 #[derive(Clone)]
 pub struct PyAndersonReport {
+    /// `True` if fixed-point convergence tolerance was achieved.
     #[pyo3(get)]
     pub converged: bool,
+    /// Number of fixed-point iterations executed.
     #[pyo3(get)]
     pub iterations: usize,
+    /// Initial fixed-point residual norm ``‖g(x₀) - x₀‖₂``.
     #[pyo3(get)]
     pub initial_residual: f64,
+    /// Final fixed-point residual norm ``‖g(x) - x‖₂``.
     #[pyo3(get)]
     pub final_residual: f64,
+    /// Number of Anderson history restarts triggered.
     #[pyo3(get)]
     pub restarts: usize,
+    /// Number of safeguard fallbacks to damped Picard steps.
     #[pyo3(get)]
     pub safeguard_fallbacks: usize,
 }
@@ -393,22 +496,57 @@ impl PyAndersonReport {
     }
 }
 
-/// Diagnostic report for GPU ADMM QP solver (`AdmmQpSolver.solve`).
+/// Diagnostic report for GPU ADMM Quadratic Programming (`AdmmQpSolver.solve`).
+///
+/// Reports termination status (including Farkas primal/dual infeasibility
+/// certificates), ADMM iteration count, adaptive penalty ``ρ`` updates,
+/// primal/dual KKT residuals, objective value, and solution polishing status
+/// for convex QPs ``min ½ xᵀ P x + qᵀ x`` subject to ``l <= A x <= u`` (e.g.,
+/// Model Predictive Control, portfolio optimization, robotics trajectory
+/// optimization, and contact mechanics).
+///
+/// Attributes
+/// ----------
+/// status : str
+///     Termination status: one of ``'solved'``, ``'solved_inaccurate'``,
+///     ``'primal_infeasible'``, ``'dual_infeasible'``, or
+///     ``'max_iters_reached'``.
+/// iterations : int
+///     Total ADMM iterations performed.
+/// rho_updates : int
+///     Number of adaptive step-size ``ρ`` updates (and KKT refactorizations)
+///     performed.
+/// obj_val : float
+///     Primal objective value ``½ xᵀ P x + qᵀ x`` at the returned solution.
+/// prim_res : float
+///     Final primal feasibility residual ``‖A x - z‖_∞``.
+/// dual_res : float
+///     Final dual stationarity residual ``‖P x + q + Aᵀ y‖_∞``.
+/// polished : bool
+///     `True` if active-set KKT solution polishing succeeded and improved
+///     accuracy.
 #[pyclass(name = "AdmmQpReport")]
 #[derive(Clone)]
 pub struct PyAdmmQpReport {
+    /// Termination status (`'solved'`, `'solved_inaccurate'`, `'primal_infeasible'`, `'dual_infeasible'`, or `'max_iters_reached'`).
     #[pyo3(get)]
     pub status: String,
+    /// Total ADMM iterations executed.
     #[pyo3(get)]
     pub iterations: usize,
+    /// Number of adaptive penalty ``ρ`` updates performed.
     #[pyo3(get)]
     pub rho_updates: usize,
+    /// Primal objective value ``½ xᵀ P x + qᵀ x`` at the solution.
     #[pyo3(get)]
     pub obj_val: f64,
+    /// Final primal residual norm ``‖A x - z‖_∞``.
     #[pyo3(get)]
     pub prim_res: f64,
+    /// Final dual residual norm ``‖P x + q + Aᵀ y‖_∞``.
     #[pyo3(get)]
     pub dual_res: f64,
+    /// `True` if active-set KKT polishing succeeded.
     #[pyo3(get)]
     pub polished: bool,
 }
@@ -454,7 +592,53 @@ impl PyAdmmQpReport {
 // Pillar 1: Robust Loss + NLLS (Levenberg–Marquardt & Dogleg)
 // ============================================================================
 
-/// Evaluate per-block robust IRLS loss cost and per-element $\sqrt{\rho'(s_b)}$ weights on GPU.
+/// Evaluate per-block robust IRLS loss cost and √(ρ'(s_b)) weights on GPU.
+///
+/// Groups the residual vector ``r`` into contiguous blocks ``r_b`` of size
+/// `block_size`, computes squared block norms ``s_b = ‖r_b‖₂²``, evaluates the
+/// robust M-estimator objective ``½ ∑_b ρ(s_b)``, and writes per-element IRLS
+/// square-root weights ``w_i = √(ρ'(s_b))`` for use in iteratively reweighted
+/// least squares (Huber 1964).
+///
+/// Parameters
+/// ----------
+/// residual : DeviceVec
+///     1D GPU residual vector of length ``m`` (must be divisible by
+///     `block_size`).
+/// block_size : int, default=1
+///     Number of consecutive residual components per measurement block (e.g.,
+///     ``2`` for 2D pixel reprojection errors, ``3`` for 3D point residuals).
+/// loss : str, default='trivial'
+///     Robust loss kernel (case-insensitive):
+///
+///     - ``'trivial'`` (aliases ``'none'``, ``'l2'``): ``ρ(s) = s``
+///     - ``'huber'``: linear growth beyond threshold ``δ``
+///     - ``'cauchy'``: Lorentzian ``δ² ln(1 + s / δ²)``
+///     - ``'soft_l1'`` (alias ``'softl1'``): smooth L1 ``2 δ² (√(1 + s/δ²) - 1)``
+///     - ``'arctan'``: bounded ``δ² arctan(s / δ²)``
+///     - ``'tukey'``: redescending Tukey biweight with cutoff ``δ``
+/// delta : float, default=1.0
+///     Scale / outlier threshold parameter ``δ > 0`` for non-trivial losses.
+///
+/// Returns
+/// -------
+/// tuple[float, DeviceVec]
+///     Tuple ``(cost, weights)`` where ``cost`` is the scalar robust objective
+///     ``½ ∑_b ρ(s_b)`` and ``weights`` is a GPU `DeviceVec` of length ``m``
+///     with the same backend and dtype as `residual`.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If `loss` is not a recognized robust loss name.
+/// RuntimeError
+///     If `block_size == 0`, ``len(residual)`` is not a multiple of
+///     `block_size`, `delta <= 0` for non-trivial losses, or GPU execution fails.
+///
+/// References
+/// ----------
+/// Huber, P. J. (1964). "Robust estimation of a location parameter." *Annals
+/// of Mathematical Statistics*, 35(1), 73–101.
 #[pyfunction]
 #[pyo3(name = "eval_robust_loss_and_weights", signature = (residual, block_size=1, loss="trivial", delta=1.0))]
 pub fn py_eval_robust_loss_and_weights(
@@ -580,6 +764,86 @@ fn infer_num_residuals<'py>(
 }
 
 /// Solve a nonlinear least-squares problem on GPU using Levenberg–Marquardt.
+///
+/// Minimizes the (optionally robust M-estimated) nonlinear least-squares
+/// objective ``min_x ½ ∑_b ρ(‖r_b(x)‖₂²)`` where ``r(x) ∈ ℝ^m`` is partitioned
+/// into contiguous residual blocks of size `residual_block_size`. At each step
+/// solves the damped Gauss–Newton system
+/// ``(Jᵀ W J + λ Dᵀ D) Δx = -Jᵀ W r`` on the GPU with adaptive Nielsen/Moré
+/// damping updates, optional Jacobi column scaling, and dense/sparse direct or
+/// iterative linear subproblem solvers.
+///
+/// Commonly used for bundle adjustment, pose-graph SLAM, camera calibration,
+/// nonlinear regression, and PDE parameter estimation.
+///
+/// Parameters
+/// ----------
+/// x0 : DeviceVec
+///     Initial parameter guess of length ``n`` on GPU (``float32`` or
+///     ``float64``). Not modified in place.
+/// eval_residual : callable
+///     Callback ``eval_residual(x: DeviceVec) -> DeviceVec | numpy.ndarray``
+///     returning the length-``m`` residual vector ``r(x)``.
+/// eval_jacobian : callable
+///     Callback ``eval_jacobian(x: DeviceVec) -> DenseMatrix | CsrMatrix | numpy.ndarray``
+///     returning the ``m × n`` Jacobian ``J(x) = ∂r/∂x``.
+/// num_residuals : int, optional
+///     Residual dimension ``m``. If ``None``, inferred automatically via one
+///     evaluation of ``eval_residual(x0)``.
+/// residual_block_size : int, default=1
+///     Size of each residual block for robust loss evaluation (clamped to
+///     ``>= 1``).
+/// max_iters : int, default=100
+///     Maximum number of outer Levenberg–Marquardt iterations.
+/// grad_tol : float, default=1e-10
+///     Convergence threshold on the gradient norm ``‖Jᵀ W r‖``.
+/// step_tol : float, default=1e-10
+///     Convergence threshold on the relative parameter step norm.
+/// cost_tol : float, default=1e-10
+///     Convergence threshold on the relative objective decrease.
+/// initial_lambda : float, default=1e-3
+///     Initial Levenberg–Marquardt damping factor ``λ₀ > 0``.
+/// jacobi_scaling : bool, default=True
+///     If `True`, apply diagonal column equilibration ``D = diag(‖J[:, j]‖₂)``
+///     to improve conditioning on poorly scaled parameters.
+/// loss : str, default='trivial'
+///     Robust M-estimator kernel: ``'trivial'`` (aliases ``'none'``, ``'l2'``),
+///     ``'huber'``, ``'cauchy'``, ``'soft_l1'`` (alias ``'softl1'``),
+///     ``'arctan'``, or ``'tukey'``.
+/// loss_delta : float, default=1.0
+///     Robust loss scale parameter ``δ > 0``.
+/// linear_solver : str, default='auto'
+///     Linear solver for the damped normal equations / augmented system:
+///     ``'auto'``, ``'dense_cholesky'`` (alias ``'dense_chol'``),
+///     ``'dense_qr'``, ``'sparse_cholesky'`` (alias ``'sparse_chol'``),
+///     ``'sparse_qr'``, ``'lsqr'``, or ``'lsmr'``.
+/// ordering : str, default='amd'
+///     Fill-reducing ordering for sparse direct subproblem solvers:
+///     ``'amd'``, ``'colamd'``, ``'nd'`` (alias ``'nested_dissection'``), or
+///     ``'natural'`` (alias ``'none'``).
+///
+/// Returns
+/// -------
+/// tuple[DeviceVec, NllsReport]
+///     Optimized parameter vector ``x`` on GPU and convergence diagnostics
+///     `NllsReport`.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If `loss`, `linear_solver`, or `ordering` is unrecognized.
+/// RuntimeError
+///     If a callback raises an error, returns an unsupported/mismatched type,
+///     or the GPU solver fails.
+///
+/// References
+/// ----------
+/// Moré, J. J. (1978). "The Levenberg–Marquardt algorithm: Implementation and
+/// theory." *Numerical Analysis*, Lecture Notes in Mathematics 630, Springer,
+/// 105–116.
+///
+/// Huber, P. J. (1964). "Robust estimation of a location parameter." *Annals
+/// of Mathematical Statistics*, 35(1), 73–101.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
 #[pyo3(signature = (
@@ -674,6 +938,81 @@ pub fn nlls_lm_solve(
 }
 
 /// Solve a nonlinear least-squares problem on GPU using Powell's Trust-Region Dogleg.
+///
+/// Minimizes ``min_x ½ ∑_b ρ(‖r_b(x)‖₂²)`` using a piecewise-linear dogleg
+/// path combining the Cauchy steepest-descent step and the full Gauss–Newton
+/// step inside a dynamically adapted trust-region ball of radius ``Δ``
+/// (Powell 1970). Frequently requires fewer linear solves than
+/// Levenberg–Marquardt when a rejected trust-region step only shrinks ``Δ``
+/// along the cached dogleg path without re-factorizing ``Jᵀ W J``.
+///
+/// Parameters
+/// ----------
+/// x0 : DeviceVec
+///     Initial parameter guess of length ``n`` on GPU (``float32`` or
+///     ``float64``). Not modified in place.
+/// eval_residual : callable
+///     Callback ``eval_residual(x: DeviceVec) -> DeviceVec | numpy.ndarray``
+///     returning the length-``m`` residual vector ``r(x)``.
+/// eval_jacobian : callable
+///     Callback ``eval_jacobian(x: DeviceVec) -> DenseMatrix | CsrMatrix | numpy.ndarray``
+///     returning the ``m × n`` Jacobian ``J(x) = ∂r/∂x``.
+/// num_residuals : int, optional
+///     Residual dimension ``m``. If ``None``, inferred automatically via one
+///     evaluation of ``eval_residual(x0)``.
+/// residual_block_size : int, default=1
+///     Size of each residual block for robust loss evaluation (clamped to
+///     ``>= 1``).
+/// max_iters : int, default=100
+///     Maximum number of outer trust-region iterations.
+/// grad_tol : float, default=1e-10
+///     Convergence threshold on the gradient norm ``‖Jᵀ W r‖``.
+/// step_tol : float, default=1e-10
+///     Convergence threshold on the relative parameter step norm.
+/// cost_tol : float, default=1e-10
+///     Convergence threshold on the relative objective decrease.
+/// initial_radius : float, default=100.0
+///     Initial trust-region radius ``Δ₀ > 0``.
+/// jacobi_scaling : bool, default=True
+///     If `True`, apply diagonal column equilibration ``D = diag(‖J[:, j]‖₂)``.
+/// loss : str, default='trivial'
+///     Robust M-estimator kernel: ``'trivial'`` (aliases ``'none'``, ``'l2'``),
+///     ``'huber'``, ``'cauchy'``, ``'soft_l1'`` (alias ``'softl1'``),
+///     ``'arctan'``, or ``'tukey'``.
+/// loss_delta : float, default=1.0
+///     Robust loss scale parameter ``δ > 0``.
+/// linear_solver : str, default='auto'
+///     Linear solver for the Gauss–Newton step: ``'auto'``,
+///     ``'dense_cholesky'`` (alias ``'dense_chol'``), ``'dense_qr'``,
+///     ``'sparse_cholesky'`` (alias ``'sparse_chol'``), ``'sparse_qr'``,
+///     ``'lsqr'``, or ``'lsmr'``.
+/// ordering : str, default='amd'
+///     Fill-reducing ordering for sparse direct subproblem solvers:
+///     ``'amd'``, ``'colamd'``, ``'nd'`` (alias ``'nested_dissection'``), or
+///     ``'natural'`` (alias ``'none'``).
+///
+/// Returns
+/// -------
+/// tuple[DeviceVec, NllsReport]
+///     Optimized parameter vector ``x`` on GPU and convergence diagnostics
+///     `NllsReport`.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If `loss`, `linear_solver`, or `ordering` is unrecognized.
+/// RuntimeError
+///     If a callback raises an error, returns an unsupported/mismatched type,
+///     or the GPU solver fails.
+///
+/// References
+/// ----------
+/// Powell, M. J. D. (1970). "A hybrid method for nonlinear equations." In
+/// *Numerical Methods for Nonlinear Algebraic Equations*, Gordon and Breach,
+/// 87–114.
+///
+/// Huber, P. J. (1964). "Robust estimation of a location parameter." *Annals
+/// of Mathematical Statistics*, 35(1), 73–101.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
 #[pyo3(signature = (
@@ -820,7 +1159,85 @@ where
     }
 }
 
-/// Solve a nonlinear system $F(x) = 0$ on GPU using Jacobian-Free Newton–Krylov (JFNK).
+/// Solve a nonlinear system ``F(x) = 0`` on GPU via Jacobian-Free Newton–Krylov (JFNK).
+///
+/// Uses an inexact Newton–Raphson outer loop with Eisenstat–Walker adaptive
+/// forcing terms and backtracking line search, paired with a matrix-free GPU
+/// Krylov solver (`GMRES`, `FGMRES`, or `BiCGSTAB`) that requires only
+/// Jacobian-vector products ``J(x) v``. By default, ``J(x) v`` is approximated
+/// by finite differences of ``F`` (Knoll & Keyes 2004), or an exact analytic
+/// `eval_jvp` callback may be supplied.
+///
+/// Commonly used for steady-state and implicit time-stepped nonlinear PDEs
+/// (CFD, radiation-hydrodynamics, nonlinear elasticity, phase-field models)
+/// where forming the full Jacobian matrix is expensive or impractical.
+///
+/// Parameters
+/// ----------
+/// x0 : DeviceVec
+///     Initial iterate of length ``n`` on GPU (``float32`` or ``float64``).
+///     Not modified in place.
+/// eval_residual : callable
+///     Callback ``eval_residual(x: DeviceVec) -> DeviceVec | numpy.ndarray``
+///     evaluating the length-``n`` nonlinear residual ``F(x)``.
+/// eval_jvp : callable, optional
+///     Optional analytic Jacobian-vector product callback
+///     ``eval_jvp(x: DeviceVec, v: DeviceVec) -> DeviceVec | numpy.ndarray``
+///     returning ``J(x) v``. If ``None``, finite differences (`fd_scheme`) are
+///     used automatically.
+/// precond : Preconditioner, optional
+///     Optional GPU right preconditioner matching `x0`'s backend and dtype.
+/// max_iters : int, default=50
+///     Maximum number of outer Newton iterations.
+/// atol : float, default=1e-10
+///     Absolute residual norm convergence tolerance.
+/// rtol : float, default=1e-8
+///     Relative residual norm convergence tolerance
+///     (``‖F(x)‖₂ <= atol + rtol * ‖F(x₀)‖₂``).
+/// krylov : str, default='gmres'
+///     Inner Krylov solver: ``'gmres'``, ``'fgmres'`` (recommended for
+///     variable/nonlinear preconditioners), or ``'bicgstab'``.
+/// krylov_restart : int, default=30
+///     Restart subspace size ``m`` for GMRES / FGMRES (clamped to ``>= 1``).
+/// max_krylov_iters : int, default=200
+///     Maximum inner Krylov iterations per Newton step.
+/// fd_scheme : str, default='forward'
+///     Finite-difference JVP approximation when ``eval_jvp=None``:
+///     ``'forward'`` (1 extra residual evaluation per JVP) or ``'central'``
+///     (2 evaluations per JVP, second-order accurate).
+/// forcing : str, default='choice2'
+///     Eisenstat–Walker (1996) inexact Newton forcing-term schedule:
+///     ``'fixed'`` (constant ``η = forcing_eta_0``), ``'choice1'``, or
+///     ``'choice2'`` (quadratic convergence near root, ``γ=0.9, α=2.0``).
+/// forcing_eta_0 : float, default=0.5
+///     Initial (or fixed) inner Krylov relative forcing tolerance ``η₀``.
+/// forcing_eta_max : float, default=0.9
+///     Upper cap ``η_max`` on adaptive Eisenstat–Walker forcing terms.
+///
+/// Returns
+/// -------
+/// tuple[DeviceVec, JfnkReport]
+///     Converged solution vector ``x`` on GPU and diagnostic `JfnkReport`.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If `krylov`, `fd_scheme`, or `forcing` is unrecognized.
+/// TypeError
+///     If `precond` has a different GPU backend or dtype than `x0`.
+/// RuntimeError
+///     If a callback raises an error, returns a mismatched/unsupported type,
+///     or the GPU solver fails.
+///
+/// References
+/// ----------
+/// Knoll, D. A., & Keyes, D. E. (2004). "Jacobian-free Newton–Krylov methods:
+/// a survey of approaches and applications." *Journal of Computational
+/// Physics*, 193(2), 357–397.
+///
+/// Eisenstat, S. C., & Walker, H. F. (1996). "Choosing the forcing terms in an
+/// inexact Newton method." *SIAM Journal on Scientific Computing*, 17(1),
+/// 16–32.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
 #[pyo3(signature = (
@@ -941,7 +1358,34 @@ enum AndersonInner {
     WgpuF64(AndersonAccelerator<WgpuRuntime, f64>),
 }
 
-/// GPU-resident Type-II Anderson Accelerator (`AA(m)`) for fixed-point iteration `x = g(x)`.
+/// GPU-resident Type-II Anderson Accelerator (`AA(m)`) for fixed-point problems.
+///
+/// Accelerates fixed-point iterations ``x_{k+1} = g(x_k)`` (equivalently
+/// root-finding ``f(x) = g(x) - x = 0``) by maintaining a sliding window of up
+/// to `history` past iterates and residuals on the GPU and solving a small
+/// regularized least-squares problem ``min_γ ‖ΔF γ - f_k‖₂² + reg · ‖γ‖₂²``
+/// to form an extrapolated next iterate (Walker & Ni 2011).
+///
+/// Includes conditioning monitoring (`max_cond`), residual-growth safeguarding
+/// (`safeguard_factor`), and optional periodic restarts (`restart_interval`).
+/// Commonly used for self-consistent field (SCF / DFT) mixing, Picard PDE
+/// iterations, proximal splitting / ADMM acceleration, and nonlinear
+/// equilibrium solvers.
+///
+/// Supports both single-step manual control (`step`) and a managed fixed-point
+/// loop (`solve`).
+///
+/// Attributes
+/// ----------
+/// dim : int
+///     Vector dimension ``n``.
+/// depth : int
+///     Current number of stored history pairs ``<= history``.
+///
+/// References
+/// ----------
+/// Walker, H. F., & Ni, P. (2011). "Anderson acceleration for fixed-point
+/// iterations." *SIAM Journal on Numerical Analysis*, 49(4), 1715–1735.
 #[pyclass(name = "AndersonAccelerator")]
 pub struct PyAndersonAccelerator {
     ctx: PyContext,
@@ -950,6 +1394,54 @@ pub struct PyAndersonAccelerator {
 
 #[pymethods]
 impl PyAndersonAccelerator {
+    /// Allocate a GPU-resident Type-II Anderson Accelerator (`AA(m)`).
+    ///
+    /// Parameters
+    /// ----------
+    /// ctx : Context
+    ///     GPU execution context on which history buffers are allocated.
+    /// dim : int
+    ///     Problem vector dimension ``n``.
+    /// dtype : str, default='float64'
+    ///     Working scalar precision: ``'float64'`` (alias ``'f64'``) or
+    ///     ``'float32'`` (alias ``'f32'``).
+    /// history : int, default=10
+    ///     Maximum Anderson window depth ``m`` (number of previous difference
+    ///     vectors retained; ``0`` reduces to damped Picard iteration).
+    /// beta : float, default=1.0
+    ///     Relaxation / mixing parameter ``β ∈ (0, 1]`` applied to the
+    ///     extrapolated residual.
+    /// reg : float, default=1e-10
+    ///     Tikhonov regularization added to the normal equations of the small
+    ///     ``m × m`` least-squares problem.
+    /// max_cond : float, default=1e12
+    ///     Maximum allowed condition number of the history matrix before
+    ///     dropping oldest columns / restarting.
+    /// safeguard_factor : float, optional, default=10.0
+    ///     If set, reject an Anderson step and fall back to damped Picard
+    ///     whenever the residual grows by more than this factor. Set to
+    ///     ``None`` to disable safeguarding.
+    /// restart_interval : int, optional
+    ///     Optional fixed number of iterations between periodic history resets.
+    /// max_iters : int, default=200
+    ///     Maximum iterations used by `solve`.
+    /// atol : float, default=1e-10
+    ///     Absolute fixed-point residual tolerance used by `solve`.
+    /// rtol : float, default=1e-8
+    ///     Relative fixed-point residual tolerance used by `solve`.
+    ///
+    /// Returns
+    /// -------
+    /// AndersonAccelerator
+    ///     Initialized GPU Anderson accelerator with empty history.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If `dtype` is invalid.
+    /// RuntimeError
+    ///     If ``dtype='float64'`` is requested on a backend without FP64
+    ///     support, or if configuration parameters / GPU allocation fail.
     #[allow(clippy::too_many_arguments)]
     #[new]
     #[pyo3(signature = (
@@ -1023,6 +1515,11 @@ impl PyAndersonAccelerator {
         })
     }
 
+    /// Clear the stored Anderson acceleration history without reallocating buffers.
+    ///
+    /// Resets `depth` to ``0`` so the next `step` begins a fresh acceleration
+    /// window. Useful when restarting a fixed-point iteration or changing the
+    /// underlying problem while reusing GPU workspace.
     fn reset(&mut self) {
         match &mut self.inner {
             #[cfg(feature = "cuda")]
@@ -1036,6 +1533,7 @@ impl PyAndersonAccelerator {
         }
     }
 
+    /// Current number of stored history pairs ``0 <= depth <= history``.
     #[getter]
     fn depth(&self) -> usize {
         match &self.inner {
@@ -1050,6 +1548,7 @@ impl PyAndersonAccelerator {
         }
     }
 
+    /// Vector dimension ``n`` configured for this accelerator.
     #[getter]
     fn dim(&self) -> usize {
         match &self.inner {
@@ -1064,7 +1563,35 @@ impl PyAndersonAccelerator {
         }
     }
 
-    /// Perform one Anderson step given `(x, g_x)` and return `(x_next, residual_norm)`.
+    /// Perform one Type-II Anderson acceleration step on GPU.
+    ///
+    /// Given the current iterate `x` and fixed-point evaluation ``g_x = g(x)``,
+    /// computes the residual ``f(x) = g(x) - x``, updates the sliding history
+    /// window, solves the small regularized least-squares subproblem, and
+    /// produces the extrapolated next iterate ``x_next`` (falling back to a
+    /// damped Picard step when safeguarding triggers).
+    ///
+    /// Parameters
+    /// ----------
+    /// x : DeviceVec
+    ///     Current iterate of length `dim` matching this accelerator's backend
+    ///     and dtype.
+    /// g_x : DeviceVec
+    ///     Fixed-point map evaluation ``g(x)`` of length `dim` matching this
+    ///     accelerator's backend and dtype.
+    ///
+    /// Returns
+    /// -------
+    /// tuple of (DeviceVec, float)
+    ///     ``(x_next, residual_norm)`` where `x_next` is the next GPU iterate
+    ///     and ``residual_norm = ‖g(x) - x‖₂``.
+    ///
+    /// Raises
+    /// ------
+    /// TypeError
+    ///     If `x` or `g_x` does not match this accelerator's backend or dtype.
+    /// RuntimeError
+    ///     If vector lengths do not equal `dim` or GPU execution fails.
     fn step(&mut self, x: &PyDeviceVec, g_x: &PyDeviceVec) -> PyResult<(PyDeviceVec, f64)> {
         match (&mut self.inner, &x.inner, &g_x.inner, self.ctx.handle.as_ref()) {
             #[cfg(feature = "cuda")]
@@ -1115,7 +1642,36 @@ impl PyAndersonAccelerator {
         }
     }
 
-    /// Solve `x = eval_g(x)` from initial guess `x0` and return `(x_star, AndersonReport)`.
+    /// Solve a fixed-point problem ``x = eval_g(x)`` on GPU using Anderson acceleration.
+    ///
+    /// Repeatedly invokes `eval_g` and applies Type-II Anderson acceleration
+    /// updates from initial iterate `x0` until ``‖g(x) - x‖₂ <= atol + rtol · ‖g(x₀) - x₀‖₂``
+    /// or `max_iters` is reached.
+    ///
+    /// Parameters
+    /// ----------
+    /// x0 : DeviceVec
+    ///     Initial iterate of length `dim` matching this accelerator's backend
+    ///     and dtype.
+    /// eval_g : callable
+    ///     Python callable ``eval_g(x) -> DeviceVec`` (or 1D NumPy array)
+    ///     evaluating the fixed-point map ``g(x)`` of length `dim`.
+    ///
+    /// Returns
+    /// -------
+    /// tuple of (DeviceVec, AndersonReport)
+    ///     ``(x_star, report)`` where `x_star` is the final GPU iterate and
+    ///     `report` contains iteration count, residuals, safeguarding fallbacks,
+    ///     and restart statistics.
+    ///
+    /// Raises
+    /// ------
+    /// TypeError
+    ///     If `x0` does not match this accelerator's backend or dtype, or if
+    ///     `eval_g` returns an incompatible type.
+    /// RuntimeError
+    ///     If `eval_g` raises an exception, vector dimensions mismatch, or GPU
+    ///     execution fails.
     fn solve(
         &mut self,
         py: Python<'_>,
@@ -1193,8 +1749,42 @@ enum AdmmQpInner {
     WgpuF64(AdmmQpSolver<WgpuRuntime, f64>),
 }
 
-/// Reusable GPU ADMM QP solver (`min 0.5 x^T P x + q^T x  s.t.  l <= A x <= u`) with Ruiz
-/// equilibration, adaptive rho, Farkas infeasibility detection, polishing, and warm-start.
+/// Reusable GPU ADMM convex Quadratic Programming (QP) solver (OSQP-style).
+///
+/// Solves sparse convex quadratic programs of the form:
+///
+///     min_x  ½ xᵀ P x + qᵀ x
+///     s.t.   l <= A x <= u
+///
+/// where ``P`` is symmetric positive semidefinite (``n × n`` CSR), ``A`` is
+/// ``m × n`` CSR, ``q ∈ ℝ^n``, and ``l, u ∈ (ℝ ∪ {±∞})^m``. Equality
+/// constraints are represented by ``l_i == u_i``, and one-sided bounds by
+/// setting ``l_i = -inf`` or ``u_i = +inf``.
+///
+/// Uses Ruiz equilibration, a cached sparse LDLᵀ KKT factorization (reused
+/// across ADMM iterations and parametric updates), adaptive penalty parameter
+/// ``ρ``, over-relaxation ``α``, Farkas primal/dual infeasibility detection,
+/// optional active-set solution polishing, and warm-starting. Ideal for model
+/// predictive control (MPC), portfolio optimization, and constrained optimal
+/// control where ``q``, ``l``, and ``u`` vary across solves.
+///
+/// Attributes
+/// ----------
+/// num_vars : int
+///     Number of decision variables ``n``.
+/// num_constraints : int
+///     Number of linear constraints ``m``.
+///
+/// References
+/// ----------
+/// Stellato, B., Banjac, G., Goulart, P., Bemporad, A., & Boyd, S. (2020).
+/// "OSQP: an operator splitting solver for quadratic programs." *Mathematical
+/// Programming Computation*, 12(4), 637–672.
+///
+/// Boyd, S., Parikh, N., Chu, E., Peleato, B., & Eckstein, J. (2011).
+/// "Distributed optimization and statistical learning via the alternating
+/// direction method of multipliers." *Foundations and Trends in Machine
+/// Learning*, 3(1), 1–122.
 #[pyclass(name = "AdmmQpSolver")]
 pub struct PyAdmmQpSolver {
     ctx: PyContext,
@@ -1203,6 +1793,71 @@ pub struct PyAdmmQpSolver {
 
 #[pymethods]
 impl PyAdmmQpSolver {
+    /// Set up and factorize a reusable GPU ADMM QP solver instance.
+    ///
+    /// Performs Ruiz equilibration, constructs the quasi-definite KKT matrix,
+    /// and computes its initial sparse LDLᵀ factorization on GPU. Subsequent
+    /// calls to `solve`, `warm_start`, `update_q`, and `update_bounds` reuse
+    /// this factorization.
+    ///
+    /// Parameters
+    /// ----------
+    /// p : CsrMatrix
+    ///     Symmetric positive semidefinite quadratic cost matrix ``P`` of
+    ///     shape ``(n, n)`` on GPU (``float32`` or ``float64``).
+    /// q : DeviceVec
+    ///     Linear cost vector ``q`` of length ``n`` matching the backend and
+    ///     dtype of `p`.
+    /// a : CsrMatrix
+    ///     Constraint matrix ``A`` of shape ``(m, n)`` matching the backend
+    ///     and dtype of `p`.
+    /// l : DeviceVec
+    ///     Lower constraint bounds ``l`` of length ``m`` (use ``-inf`` for
+    ///     unbounded below).
+    /// u : DeviceVec
+    ///     Upper constraint bounds ``u`` of length ``m`` (use ``+inf`` for
+    ///     unbounded above).
+    /// max_iters : int, default=4000
+    ///     Maximum number of ADMM iterations per `solve` call.
+    /// eps_abs : float, default=1e-5
+    ///     Absolute primal and dual residual termination tolerance.
+    /// eps_rel : float, default=1e-5
+    ///     Relative primal and dual residual termination tolerance.
+    /// alpha : float, default=1.6
+    ///     ADMM over-relaxation parameter ``α ∈ (0, 2)``.
+    /// rho : float, default=0.1
+    ///     Initial augmented-Lagrangian penalty parameter ``ρ > 0``.
+    /// adaptive_rho : bool, default=True
+    ///     Whether to adaptively update ``ρ`` and refactorize the KKT matrix
+    ///     when primal and dual residuals become imbalanced.
+    /// check_interval : int, default=25
+    ///     Frequency (in ADMM iterations) of termination, infeasibility, and
+    ///     adaptive-``ρ`` checks.
+    /// scaling_iters : int, default=10
+    ///     Number of Ruiz equilibration sweeps (``0`` disables scaling).
+    /// polish : bool, default=False
+    ///     Whether to attempt active-set KKT polishing after ADMM converges to
+    ///     obtain a high-accuracy solution.
+    /// ordering : str, default='amd'
+    ///     Fill-reducing permutation for the sparse KKT LDLᵀ factorization:
+    ///     ``'amd'``, ``'colamd'``, ``'nd'`` (aliases ``'nested_dissection'``,
+    ///     ``'nesteddissection'``), or ``'natural'`` (alias ``'none'``).
+    ///
+    /// Returns
+    /// -------
+    /// AdmmQpSolver
+    ///     Initialized GPU ADMM QP solver ready for `solve`.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If `ordering` is unrecognized.
+    /// TypeError
+    ///     If `p`, `q`, `a`, `l`, and `u` do not share the same GPU backend
+    ///     and dtype.
+    /// RuntimeError
+    ///     If matrix/vector dimensions are incompatible, ``l_i > u_i``, or
+    ///     initial KKT factorization fails.
     #[allow(clippy::too_many_arguments)]
     #[staticmethod]
     #[pyo3(signature = (
@@ -1312,6 +1967,7 @@ impl PyAdmmQpSolver {
         })
     }
 
+    /// Number of decision variables ``n``.
     #[getter]
     fn num_vars(&self) -> usize {
         match &self.inner {
@@ -1326,6 +1982,7 @@ impl PyAdmmQpSolver {
         }
     }
 
+    /// Number of linear constraints ``m``.
     #[getter]
     fn num_constraints(&self) -> usize {
         match &self.inner {
@@ -1340,7 +1997,28 @@ impl PyAdmmQpSolver {
         }
     }
 
-    /// Solve the QP on GPU and return `(x, z, y, AdmmQpReport)`.
+    /// Solve the configured convex QP on GPU using ADMM.
+    ///
+    /// Runs ADMM iterations (with optional adaptive-``ρ`` refactorizations,
+    /// Farkas infeasibility checks, and active-set polishing) starting from
+    /// the current solver state (zero initially, or warm-started via
+    /// `warm_start` or a previous `solve`).
+    ///
+    /// Returns
+    /// -------
+    /// tuple of (DeviceVec, DeviceVec, DeviceVec, AdmmQpReport)
+    ///     ``(x, z, y, report)`` where:
+    ///     - `x` is the primal decision vector of length `num_vars`,
+    ///     - `z` is the constraint slack vector ``z ≈ A x`` of length
+    ///       `num_constraints`,
+    ///     - `y` is the dual multiplier vector of length `num_constraints`, and
+    ///     - `report` is an `AdmmQpReport` with termination status, objective
+    ///       value, residuals, and iteration/polishing diagnostics.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If GPU execution or KKT refactorization fails.
     fn solve(&mut self) -> PyResult<(PyDeviceVec, PyDeviceVec, PyDeviceVec, PyAdmmQpReport)> {
         match (&mut self.inner, self.ctx.handle.as_ref()) {
             #[cfg(feature = "cuda")]
@@ -1387,7 +2065,27 @@ impl PyAdmmQpSolver {
         }
     }
 
-    /// Warm-start primal `x0` and/or dual `y0` iterates on GPU.
+    /// Warm-start primal ``x`` and/or dual ``y`` iterates on GPU before calling `solve`.
+    ///
+    /// Accelerates convergence when solving sequences of closely related QPs
+    /// (e.g., receding-horizon MPC or homotopy continuation). Pass ``None`` to
+    /// leave either iterate unchanged.
+    ///
+    /// Parameters
+    /// ----------
+    /// x0 : DeviceVec, optional
+    ///     Initial primal iterate of length `num_vars` matching the solver's
+    ///     backend and dtype.
+    /// y0 : DeviceVec, optional
+    ///     Initial dual iterate of length `num_constraints` matching the
+    ///     solver's backend and dtype.
+    ///
+    /// Raises
+    /// ------
+    /// TypeError
+    ///     If `x0` or `y0` does not match the solver's GPU backend or dtype.
+    /// RuntimeError
+    ///     If vector lengths are incompatible or GPU copy fails.
     #[pyo3(signature = (x0=None, y0=None))]
     fn warm_start(&mut self, x0: Option<&PyDeviceVec>, y0: Option<&PyDeviceVec>) -> PyResult<()> {
         macro_rules! do_ws {
@@ -1430,7 +2128,10 @@ impl PyAdmmQpSolver {
         }
     }
 
-    /// Reset primal/dual iterates to zero without touching the cached KKT factorization.
+    /// Reset primal ``x``, slack ``z``, and dual ``y`` iterates to zero on GPU.
+    ///
+    /// Preserves the Ruiz equilibration scaling and cached sparse KKT LDLᵀ
+    /// factorization so subsequent solves start cold without refactorizing.
     fn reset_state(&mut self) {
         match (&mut self.inner, self.ctx.handle.as_ref()) {
             #[cfg(feature = "cuda")]
@@ -1445,7 +2146,24 @@ impl PyAdmmQpSolver {
         }
     }
 
-    /// Update the linear objective vector `q` on GPU with zero KKT refactorization.
+    /// Update the linear objective vector ``q`` on GPU with zero KKT refactorization.
+    ///
+    /// Applies the existing Ruiz equilibration scaling to `new_q` in place so
+    /// parametric QP families sharing ``(P, A)`` can be re-solved in
+    /// microseconds.
+    ///
+    /// Parameters
+    /// ----------
+    /// new_q : DeviceVec
+    ///     Replacement linear cost vector of length `num_vars` matching the
+    ///     solver's GPU backend and dtype.
+    ///
+    /// Raises
+    /// ------
+    /// TypeError
+    ///     If `new_q` does not match the solver's GPU backend or dtype.
+    /// RuntimeError
+    ///     If ``len(new_q) != num_vars`` or GPU update fails.
     fn update_q(&mut self, new_q: &PyDeviceVec) -> PyResult<()> {
         match (&mut self.inner, &new_q.inner, self.ctx.handle.as_ref()) {
             #[cfg(feature = "cuda")]
@@ -1468,7 +2186,29 @@ impl PyAdmmQpSolver {
         }
     }
 
-    /// Update the constraint bounds `(l, u)` on GPU.
+    /// Update the constraint bounds ``(l, u)`` on GPU.
+    ///
+    /// Replaces both lower and upper constraint bounds without touching ``P``
+    /// or ``A``; triggers KKT refactorization only if constraint types switch
+    /// between equality (``l_i == u_i``) and inequality (``l_i < u_i``).
+    ///
+    /// Parameters
+    /// ----------
+    /// new_l : DeviceVec
+    ///     Replacement lower bounds of length `num_constraints` matching the
+    ///     solver's GPU backend and dtype.
+    /// new_u : DeviceVec
+    ///     Replacement upper bounds of length `num_constraints` matching the
+    ///     solver's GPU backend and dtype.
+    ///
+    /// Raises
+    /// ------
+    /// TypeError
+    ///     If `new_l` or `new_u` does not match the solver's GPU backend or
+    ///     dtype.
+    /// RuntimeError
+    ///     If vector lengths do not equal `num_constraints`, ``l_i > u_i``, or
+    ///     GPU update fails.
     fn update_bounds(&mut self, new_l: &PyDeviceVec, new_u: &PyDeviceVec) -> PyResult<()> {
         match (
             &mut self.inner,

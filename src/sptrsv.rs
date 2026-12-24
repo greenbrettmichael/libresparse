@@ -1,10 +1,18 @@
 //! Level-scheduled (DAG wavefront) GPU sparse triangular solve (`SpTRSV`) for CSR matrices.
 //!
-//! Solves $L x = b$ (`Uplo::Lower`) or $U x = b$ (`Uplo::Upper`) with either unit or non-unit
-//! diagonal directly on GPU. Consecutive narrow/medium wavefront levels are fused into a single
-//! workgroup kernel launch synchronized via `sync_storage()` (eliminating per-level launch
-//! latency), while wide wavefront levels dispatch across all SMs — with zero atomic operations
-//! and deterministic execution across CUDA, Vulkan SPIR-V, and WebGPU/WGSL.
+//! Solves `L x = b` ([`Uplo::Lower`]) or `U x = b` ([`Uplo::Upper`]) with either unit
+//! ([`Diag::Unit`]) or non-unit ([`Diag::NonUnit`]) diagonal directly on the GPU. Consecutive
+//! narrow and medium wavefront levels (`width ≤ 1024`) are fused into a single workgroup kernel
+//! launch synchronized via `sync_storage()` (eliminating per-level launch latency), while wide
+//! wavefront levels dispatch across all SMs—with zero atomic operations and bit-deterministic
+//! execution across CUDA, Vulkan SPIR-V, and WebGPU/WGSL.
+//!
+//! # References
+//! - Naumov (2011), *Parallel Solution of Sparse Triangular Linear Systems in the Preconditioned
+//!   Iterative Methods on the GPU*, NVIDIA Technical Report NVR-2011-001.
+//! - Liu, Li, Lu & Vinter (2016), *A Synchronization-Free Algorithm for Parallel Sparse Triangular
+//!   Solves*, Euro-Par 2016, LNCS 9833, pp. 617–630.
+//! - Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
 
 use core::marker::PhantomData;
 
@@ -35,7 +43,29 @@ pub(crate) enum WavefrontGroup {
     },
 }
 
-/// Precomputed DAG wavefront schedule for GPU CSR sparse triangular solve.
+/// Precomputed DAG level-set wavefront schedule for GPU CSR sparse triangular solve
+/// ([`csr_sptrsv`]).
+///
+/// Partitions the rows of a triangular CSR sparsity pattern into topological dependency levels
+/// (wavefronts) whose rows can be solved concurrently without race conditions, and groups
+/// consecutive narrow/medium levels into fused single-CTA launches to eliminate host launch
+/// overhead.
+///
+/// # Common Use Cases
+/// - **Preconditioned Krylov solvers** (`PCG`, `GMRES`, `BiCGSTAB`, `FGMRES`): amortizing DAG
+///   analysis once so every `IC(0)`, `ILU(0)`, `ILU(k)`, or `ILUT` triangular solve sweep runs
+///   with zero allocations and zero host synchronization.
+/// - **Symmetric Gauss-Seidel / SSOR smoothers**: executing repeated forward/backward triangular
+///   sweeps on a fixed mesh or algebraic multigrid level.
+/// - **Multiple right-hand sides & nonlinear iterations**: reusing the same schedule whenever
+///   matrix values change on an invariant sparsity pattern.
+///
+/// # References
+/// - Naumov (2011), *Parallel Solution of Sparse Triangular Linear Systems in the Preconditioned
+///   Iterative Methods on the GPU*, NVIDIA Technical Report NVR-2011-001.
+/// - Liu, Li, Lu & Vinter (2016), *A Synchronization-Free Algorithm for Parallel Sparse Triangular
+///   Solves*, Euro-Par 2016.
+/// - Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
 pub struct CsrTriangularAnalysis<R: Runtime> {
     pub(crate) n: usize,
     pub(crate) uplo: Uplo,
@@ -49,9 +79,38 @@ pub struct CsrTriangularAnalysis<R: Runtime> {
 }
 
 impl<R: Runtime> CsrTriangularAnalysis<R> {
-    /// Analyze a device-resident square [`CsrMatrix`] for either a lower (`Uplo::Lower`) or upper
-    /// (`Uplo::Upper`) triangular solve, downloading only its index structure (`row_ptr`,
-    /// `col_ind`) and binding the schedule to `a`'s sparsity pattern identity.
+    /// Analyze a device-resident square [`CsrMatrix`] for a lower (`L x = b`) or upper
+    /// (`U x = b`) sparse triangular solve.
+    ///
+    /// Downloads only the index structure (`row_ptr`, `col_ind`) to build the topological
+    /// wavefront schedule and binds this analysis to `a`'s sparsity pattern identity so
+    /// [`csr_sptrsv`] can detect mismatched patterns.
+    ///
+    /// # Algorithm
+    /// Calls `a.pattern_to_host(client)` and delegates DAG level-set construction and super-level
+    /// fusion to [`Self::analyze`], recording `a.pattern_id()`.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `a`: Square `n × n` 0-based [`CsrMatrix`]. Entries outside the selected triangle
+    ///   (`col > row` for [`Uplo::Lower`], `col < row` for [`Uplo::Upper`]) are ignored, so
+    ///   combined `L + U` or full symmetric matrices can be analyzed directly.
+    /// - `uplo`: Active triangle selector ([`Uplo::Lower`] or [`Uplo::Upper`]).
+    ///
+    /// # Returns
+    /// A [`CsrTriangularAnalysis`] ready for repeated calls to [`csr_sptrsv`].
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a.nrows() != a.ncols()`.
+    /// - [`LibreSparseError::DeviceError`] if reading `a`'s sparsity pattern from device fails.
+    /// - [`LibreSparseError::InvalidCsr`] if the downloaded CSR pattern fails structural
+    ///   validation.
+    ///
+    /// # References
+    /// - Naumov (2011), *Parallel Solution of Sparse Triangular Linear Systems in the Preconditioned
+    ///   Iterative Methods on the GPU*, NVIDIA Technical Report NVR-2011-001.
+    /// - Liu, Li, Lu & Vinter (2016), *A Synchronization-Free Algorithm for Parallel Sparse
+    ///   Triangular Solves*, Euro-Par 2016.
     pub fn analyze_csr<F: Float + CubeElement>(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
@@ -70,12 +129,45 @@ impl<R: Runtime> CsrTriangularAnalysis<R> {
         Ok(analysis)
     }
 
-    /// Analyze a square 0-based CSR sparsity pattern `(n, row_ptr, col_ind)` for either a lower
-    /// (`Uplo::Lower`) or upper (`Uplo::Upper`) triangular solve and upload the wavefront row
-    /// schedule to device.
+    /// Analyze a host 0-based square CSR sparsity pattern `(n, row_ptr, col_ind)` for either a
+    /// lower (`L x = b`) or upper (`U x = b`) triangular solve and upload the wavefront schedule
+    /// to the GPU.
     ///
-    /// Entries outside the active triangle (`col > row` for `Lower`, `col < row` for `Upper`) are
-    /// ignored so full symmetric CSR matrices can be analyzed directly.
+    /// Entries outside the active triangle (`col > row` for [`Uplo::Lower`], `col < row` for
+    /// [`Uplo::Upper`]) are ignored so full symmetric or combined `L + U` CSR patterns can be
+    /// analyzed directly.
+    ///
+    /// # Algorithm
+    /// 1. Validates 0-based CSR invariants and checks whether every row has strictly ascending
+    ///    column indices (enabling early loop termination during [`csr_sptrsv`]).
+    /// 2. Computes each row's topological DAG depth: `level[i] = max_{j ∈ dep(i)} (level[j] + 1)`
+    ///    (forward sweep `0..n` for [`Uplo::Lower`], backward sweep `(0..n).rev()` for
+    ///    [`Uplo::Upper`]).
+    /// 3. Packs row indices contiguously by level into `level_rows` and `level_offsets` on device.
+    /// 4. Groups consecutive narrow/medium levels (`width ≤ 1024`) into fused single-CTA runs
+    ///    synchronized via `sync_storage()`, while dispatching wide levels across multiple CTAs.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `n`: Matrix dimension (number of rows and columns).
+    /// - `row_ptr`: 0-based CSR row-offset slice of length `n + 1`, monotonic with
+    ///   `row_ptr[0] == 0` and `row_ptr[n] == col_ind.len()`.
+    /// - `col_ind`: 0-based CSR column-index slice with entries in `0..n`.
+    /// - `uplo`: Active triangle selector ([`Uplo::Lower`] or [`Uplo::Upper`]).
+    ///
+    /// # Returns
+    /// A [`CsrTriangularAnalysis`] containing the device-resident wavefront schedule.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidCsr`] if `row_ptr.len() != n + 1`, `row_ptr[0] != 0`,
+    ///   `row_ptr` is non-monotonic, `col_ind.len() != row_ptr[n]`, or any column index is out of
+    ///   bounds `0..n`.
+    ///
+    /// # References
+    /// - Naumov (2011), *Parallel Solution of Sparse Triangular Linear Systems in the Preconditioned
+    ///   Iterative Methods on the GPU*, NVIDIA Technical Report NVR-2011-001.
+    /// - Liu, Li, Lu & Vinter (2016), *A Synchronization-Free Algorithm for Parallel Sparse
+    ///   Triangular Solves*, Euro-Par 2016.
     pub fn analyze(
         client: &ComputeClient<R>,
         n: usize,
@@ -259,19 +351,23 @@ impl<R: Runtime> CsrTriangularAnalysis<R> {
         })
     }
 
-    /// Matrix dimension `n`.
+    /// Returns the order `n` of the analyzed square sparse triangular matrix.
     #[inline]
     pub fn dim(&self) -> usize {
         self.n
     }
 
-    /// Active triangle (`Uplo::Lower` or `Uplo::Upper`).
+    /// Returns the active triangular part ([`Uplo::Lower`] or [`Uplo::Upper`]) for which the
+    /// dependency DAG was constructed.
     #[inline]
     pub fn uplo(&self) -> Uplo {
         self.uplo
     }
 
-    /// Number of sequential wavefront levels in the dependency DAG.
+    /// Returns the number of sequential wavefront levels in the triangular dependency DAG.
+    ///
+    /// Equal to the length of the longest dependency chain in the active triangle (or `0` for
+    /// an empty matrix). Smaller values expose more parallel work per wavefront.
     #[inline]
     pub fn num_levels(&self) -> usize {
         self.num_levels
@@ -417,8 +513,49 @@ fn csr_sptrsv_level_kernel<F: Float>(
     }
 }
 
-/// Level-scheduled GPU CSR sparse triangular solve: computes `x = T^{-1} b` where `T` is the
-/// lower (`Uplo::Lower`) or upper (`Uplo::Upper`) triangle of `a` matching `analysis`.
+/// Solves a sparse triangular linear system `T x = b` on the GPU using level-scheduled
+/// wavefront execution.
+///
+/// Here `T` is the lower (`Uplo::Lower`, forward substitution `L x = b`) or upper
+/// (`Uplo::Upper`, backward substitution `U x = b`) triangular part of `a`, matching the
+/// triangle analyzed in `analysis`. Entries outside the active triangle are ignored, allowing
+/// packed `LU` factors (such as ILU(0) or ILU(k)) stored in a single CSR matrix to be solved
+/// directly without splitting.
+///
+/// For each wavefront group in `analysis`, narrow consecutive levels are executed inside a
+/// single workgroup using `sync_storage()` barriers (`WavefrontGroup::Fused`) to amortize
+/// kernel-launch overhead, while wide levels are dispatched across the full GPU grid
+/// (`WavefrontGroup::Wide`). When `analysis` determined that CSR column indices are sorted per
+/// row, the solver short-circuits each row scan upon reaching the diagonal.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client used to enqueue the triangular solve kernels.
+/// - `a`: Square `n × n` CSR matrix whose active triangle defines `T`.
+/// - `analysis`: Precomputed [`CsrTriangularAnalysis`] matching `a`'s sparsity pattern and
+///   desired triangle (`Uplo::Lower` or `Uplo::Upper`).
+/// - `diag`: Diagonal convention — [`Diag::Unit`] assumes an implicit unit diagonal (`1.0`)
+///   and skips division by `a[i, i]`; [`Diag::NonUnit`] divides each row's residual by the
+///   stored diagonal entry `a[i, i]`.
+/// - `b`: Right-hand-side device vector of length `n`.
+/// - `x`: Output solution device vector of length `n` (overwritten in place; must not alias
+///   `b` if `b` is still read by later rows, though each row only reads `b[row]` once).
+///
+/// # Returns
+/// `Ok(())` after all wavefront solve kernels have been enqueued into `client`.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidCsr`] if `analysis` was built via
+///   [`CsrTriangularAnalysis::analyze_csr`] and `a`'s structural pattern ID does not match the
+///   analyzed matrix.
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not `n × n`, or if `b.len() != n` or
+///   `x.len() != n`, where `n = analysis.dim()`.
+///
+/// # References
+/// - M. Naumov (2011), *Parallel Solution of Sparse Triangular Linear Systems in the
+///   Preconditioned Iterative Methods on the GPU*, NVIDIA Technical Report NVR-2011-001.
+/// - W. Liu, A. Li, J. Hogg, I. S. Duff, and B. Vinter (2016), *A Synchronization-Free
+///   Algorithm for Parallel Sparse Triangular Solves*, Euro-Par 2016.
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM.
 pub fn csr_sptrsv<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, F>,

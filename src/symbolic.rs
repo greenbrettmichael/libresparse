@@ -1,15 +1,27 @@
-//! CPU symbolic analysis for sparse direct SPD Cholesky factorization.
+//! CPU symbolic analysis for supernodal/multifrontal sparse symmetric factorization.
 //!
-//! Computes:
-//! - Fill-reducing orderings: [`Ordering::Amd`] (Approximate Minimum Degree, Amestoy–Davis–Duff),
-//!   [`Ordering::Natural`], and [`Ordering::Custom`].
-//! - Elimination tree (`etree`) via Liu's path-compressed algorithm and iterative DFS post-ordering.
-//! - Exact column counts (Gilbert–Ng–Peyton) and supernodal row structures.
-//! - Relaxed supernode amalgamation preserving the multifrontal subset property
-//!   ($U_c \subseteq R_{\text{parent}(c)}$).
-//! - Elimination-tree level schedules, static contribution-block liveness workspace packing,
-//!   conflict-free child-rank extend-add batches, CSR-to-`L` scatter maps, and deterministic
-//!   forward-solve gather tables.
+//! Performs the sparsity-pattern-only analysis phase shared by [`crate::SparseCholesky`],
+//! [`crate::SparseLdlt`], and related solvers, enabling an **analyze-once, refactorize-many**
+//! workflow for nonlinear PDEs, Levenberg–Marquardt optimization, interior-point methods, and
+//! implicit time-stepping where the sparsity pattern remains fixed while numeric values change:
+//!
+//! 1. **Fill-reducing ordering**: computes `P` via [`Ordering::Amd`],
+//!    [`Ordering::NestedDissection`], [`Ordering::Rcm`], [`Ordering::Natural`], or
+//!    [`Ordering::Custom`] (with [`Ordering::Colamd`] falling back to AMD for symmetric patterns).
+//! 2. **Elimination tree & post-ordering**: builds the elimination tree (`etree`) via Liu's
+//!    path-compressed algorithm ([`elimination_tree`]) and computes an iterative DFS post-ordering
+//!    ([`postorder_etree`]) so that every subtree occupies a contiguous column range.
+//! 3. **Exact column counts**: computes the exact structural non-zero count per column of the
+//!    Cholesky factor `L` in near-linear time using the Gilbert–Ng–Peyton algorithm
+//!    ([`column_counts`]).
+//! 4. **Fundamental supernodes & relaxed amalgamation**: groups consecutive columns with identical
+//!    sparsity structure into fundamental supernodes and merges adjacent child-parent supernodes
+//!    according to [`SupernodeConfig`] (Ashcraft & Grimes 1989) while preserving the multifrontal
+//!    subset invariant `U_c ⊆ R_{parent(c)}`.
+//! 5. **GPU execution schedule**: precomputes elimination-tree level schedules, static
+//!    liveness-packed contribution-block offsets (zero GPU allocations during numeric
+//!    factorization), conflict-free child-rank extend-add batches, CSR-to-`L` scatter maps, and
+//!    atomic-free forward-solve gather tables.
 
 use std::collections::{HashMap, HashSet};
 
@@ -18,18 +30,28 @@ use crate::ordering::{Ordering, amd_order};
 
 const NONE: usize = usize::MAX;
 
-/// Tuning knobs for relaxed supernode amalgamation.
+/// Tuning parameters for relaxed supernode amalgamation during [`SymbolicCholesky`] analysis.
+///
+/// Fundamental supernodes capture columns with strictly identical lower-triangular sparsity
+/// patterns, but near the leaves of an elimination tree these supernodes are often only 1–4
+/// columns wide. Relaxed amalgamation (Ashcraft & Grimes 1989) merges a contiguous child
+/// supernode `s` into its parent `p` when doing so introduces only a small number of explicit
+/// zeros, increasing panel width for GPU BLAS-3 (`TRSM`/`SYRK`/`GEMM`) utilization at the cost of
+/// modest extra floating-point work.
 #[derive(Debug, Clone, Copy)]
 pub struct SupernodeConfig {
-    /// Always merge adjacent supernode `s` into its parent `s + 1` if extra explicit zeros are
-    /// at most this threshold.
+    /// Unconditionally merge contiguous child supernode `s` into its parent `p` if the merge
+    /// introduces at most this many new explicit zeros (default: `32`).
     pub max_amalg_zeros: usize,
-    /// Target minimum supernode column width (encourages GPU BLAS-3 panel utilization).
+    /// Target minimum supernode column width (default: `16`). Contiguous child-parent pairs whose
+    /// combined column count is at most `relax_cols` are merged to improve GPU BLAS-3 panel
+    /// efficiency.
     pub relax_cols: usize,
-    /// Maximum columns in a single amalgamated supernode (keeps panels cache-resident and
-    /// preserves inter-supernode level parallelism).
+    /// Hard upper bound on the number of pivot columns in any amalgamated supernode (default:
+    /// `256`). Keeps frontal panels cache-resident and preserves inter-supernode parallelism.
     pub max_snode_cols: usize,
-    /// Maximum allowed ratio of newly introduced explicit zeros to total merged panel entries.
+    /// Maximum allowed cumulative ratio of explicit zeros to total lower-triangular panel entries
+    /// after merging (default: `0.25`). Bounds cumulative zero bloat across chained merges.
     pub max_fill_ratio: f64,
 }
 
@@ -89,10 +111,15 @@ pub(crate) struct LevelForwardGather {
     pub src_indices: Vec<u32>,
 }
 
-/// Complete CPU symbolic factorization plan for a sparse symmetric positive definite (SPD) matrix.
+/// Precomputed CPU symbolic factorization plan for sparse symmetric direct solvers
+/// (`P A Pᵀ = L Lᵀ` or `P A Pᵀ = L D Lᵀ`).
 ///
-/// Built once for a sparsity pattern and reused across arbitrarily many numeric factorizations
-/// (e.g., every iteration of Levenberg-Marquardt or an interior-point solver).
+/// Encapsulates the fill-reducing + post-ordered permutation, supernodal row structure,
+/// elimination-tree level schedule, static contribution-block workspace layout, extend-add
+/// batches, and CSR-to-factor scatter tables. Built once per sparsity pattern and reused across
+/// arbitrarily many numeric factorizations in [`crate::SparseCholesky`] or [`crate::SparseLdlt`]
+/// (e.g., across Newton/Levenberg–Marquardt steps, interior-point iterations, or implicit time
+/// steps).
 #[derive(Debug, Clone)]
 pub struct SymbolicCholesky {
     pub(crate) n: usize,
@@ -109,7 +136,7 @@ pub struct SymbolicCholesky {
     /// for entries ignored because their symmetric mirror was already mapped).
     pub(crate) a_to_l_src: Vec<u32>,
     pub(crate) a_to_l_dst: Vec<u32>,
-    /// `1` if the mapped CSR entry came from the strict upper triangle of $P A P^T$ and was
+    /// `1` if the mapped CSR entry came from the strict upper triangle of `P A Pᵀ` and was
     /// reflected across the diagonal into the lower triangle (requiring complex conjugation for
     /// Hermitian matrices); `0` otherwise.
     pub(crate) a_to_l_conj: Vec<u32>,
@@ -121,11 +148,46 @@ pub struct SymbolicCholesky {
 }
 
 impl SymbolicCholesky {
-    /// Run symbolic analysis on a square 0-based CSR sparsity pattern `(n, row_ptr, col_ind)`.
+    /// Run symbolic analysis on a square 0-based CSR sparsity pattern with default
+    /// [`SupernodeConfig`] amalgamation settings.
     ///
-    /// Accepts full symmetric CSR, lower-triangular CSR, or upper-triangular CSR; the symmetric
-    /// adjacency graph is constructed automatically and every entry of the lower triangle of
-    /// $P A P^T$ is mapped exactly once.
+    /// Computes the fill-reducing permutation `P`, elimination tree, DFS post-ordering, exact
+    /// Gilbert–Ng–Peyton column counts, fundamental supernodes, relaxed supernode amalgamation,
+    /// static contribution-block workspace packing, and GPU level schedules.
+    ///
+    /// Accepts full symmetric CSR, lower-triangular CSR, or upper-triangular CSR; the undirected
+    /// adjacency graph of `A + Aᵀ` is constructed automatically and every unordered entry of the
+    /// lower triangle of `P A Pᵀ` is mapped exactly once without double-counting.
+    ///
+    /// # References
+    /// - J. W. H. Liu (1990), *The Role of Elimination Trees in Sparse Factorization*, SIAM J.
+    ///   Matrix Anal. Appl. 11(1), pp. 134–172.
+    /// - J. R. Gilbert, E. G. Ng & B. W. Peyton (1994), *An Efficient Algorithm to Compute Row
+    ///   and Column Counts for Sparse Cholesky Factorization*, SIAM J. Matrix Anal. Appl. 15(4),
+    ///   pp. 1075–1091.
+    /// - C. Ashcraft & R. Grimes (1989), *The Influence of Relaxed Supernode Partitions on the
+    ///   Multifrontal Method*, ACM Trans. Math. Softw. 15(4), pp. 291–309.
+    ///
+    /// # Parameters
+    /// - `n`: Matrix dimension (`A` is `n × n`).
+    /// - `row_ptr`: 0-based CSR row pointer slice of length `n + 1` (non-decreasing, starting at
+    ///   `0`).
+    /// - `col_ind`: 0-based CSR column index slice of length `row_ptr[n]`, with entries in `0..n`.
+    ///   May store full symmetric, lower-triangular, or upper-triangular structure.
+    /// - `ordering`: Fill-reducing permutation strategy ([`Ordering`]). [`Ordering::Colamd`]
+    ///   falls back to [`Ordering::Amd`] for symmetric patterns.
+    ///
+    /// # Returns
+    /// A [`SymbolicCholesky`] factorization plan ready to instantiate [`crate::SparseCholesky`] or
+    /// [`crate::SparseLdlt`].
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidCsr`] if `row_ptr` or `col_ind` violates 0-based CSR structure
+    ///   or contains out-of-bounds indices.
+    /// - [`LibreSparseError::DimensionMismatch`] if `ordering` is [`Ordering::Custom`] with length
+    ///   `!= n`.
+    /// - [`LibreSparseError::InvalidConfig`] if `ordering` is [`Ordering::Custom`] and is not a
+    ///   valid bijection of `0..n`.
     pub fn analyze(
         n: usize,
         row_ptr: &[i32],
@@ -135,7 +197,43 @@ impl SymbolicCholesky {
         Self::analyze_with_config(n, row_ptr, col_ind, ordering, SupernodeConfig::default())
     }
 
-    /// Run symbolic analysis with custom [`SupernodeConfig`] amalgamation parameters.
+    /// Run symbolic analysis on a square 0-based CSR sparsity pattern with custom
+    /// [`SupernodeConfig`] supernode amalgamation parameters.
+    ///
+    /// Identical to [`Self::analyze`], except callers can tune relaxed amalgamation thresholds
+    /// (`max_amalg_zeros`, `relax_cols`, `max_snode_cols`, `max_fill_ratio`) to trade off explicit
+    /// zero storage against wider BLAS-3 supernodal panels on the target GPU.
+    ///
+    /// # References
+    /// - J. W. H. Liu (1990), *The Role of Elimination Trees in Sparse Factorization*, SIAM J.
+    ///   Matrix Anal. Appl. 11(1), pp. 134–172.
+    /// - J. R. Gilbert, E. G. Ng & B. W. Peyton (1994), *An Efficient Algorithm to Compute Row
+    ///   and Column Counts for Sparse Cholesky Factorization*, SIAM J. Matrix Anal. Appl. 15(4),
+    ///   pp. 1075–1091.
+    /// - C. Ashcraft & R. Grimes (1989), *The Influence of Relaxed Supernode Partitions on the
+    ///   Multifrontal Method*, ACM Trans. Math. Softw. 15(4), pp. 291–309.
+    ///
+    /// # Parameters
+    /// - `n`: Matrix dimension (`A` is `n × n`).
+    /// - `row_ptr`: 0-based CSR row pointer slice of length `n + 1` (non-decreasing, starting at
+    ///   `0`).
+    /// - `col_ind`: 0-based CSR column index slice of length `row_ptr[n]`, with entries in `0..n`.
+    ///   May store full symmetric, lower-triangular, or upper-triangular structure.
+    /// - `ordering`: Fill-reducing permutation strategy ([`Ordering`]). [`Ordering::Colamd`]
+    ///   falls back to [`Ordering::Amd`] for symmetric patterns.
+    /// - `config`: Relaxed supernode amalgamation tuning parameters ([`SupernodeConfig`]).
+    ///
+    /// # Returns
+    /// A [`SymbolicCholesky`] factorization plan ready to instantiate [`crate::SparseCholesky`] or
+    /// [`crate::SparseLdlt`].
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidCsr`] if `row_ptr` or `col_ind` violates 0-based CSR structure
+    ///   or contains out-of-bounds indices.
+    /// - [`LibreSparseError::DimensionMismatch`] if `ordering` is [`Ordering::Custom`] with length
+    ///   `!= n`.
+    /// - [`LibreSparseError::InvalidConfig`] if `ordering` is [`Ordering::Custom`] and is not a
+    ///   valid bijection of `0..n`.
     pub fn analyze_with_config(
         n: usize,
         row_ptr: &[i32],
@@ -463,61 +561,143 @@ impl SymbolicCholesky {
         })
     }
 
-    /// Matrix dimension `n`.
+    /// Return the matrix dimension `n` of the analyzed `n × n` symmetric matrix `A`.
+    ///
+    /// # Parameters
+    /// - `&self`: The precomputed [`SymbolicCholesky`] plan.
+    ///
+    /// # Returns
+    /// The number of rows/columns `n`.
     #[inline]
     pub fn dim(&self) -> usize {
         self.n
     }
 
-    /// Number of stored non-zeros in the analyzed CSR matrix `A`.
+    /// Return the number of stored non-zeros in the analyzed CSR matrix `A`.
+    ///
+    /// # Parameters
+    /// - `&self`: The precomputed [`SymbolicCholesky`] plan.
+    ///
+    /// # Returns
+    /// The input CSR entry count `nnz(A)` (`row_ptr[n]`).
     #[inline]
     pub fn nnz_a(&self) -> usize {
         self.nnz_a
     }
 
-    /// Exact number of structural non-zeros in the Cholesky factor $L$ (prior to amalgamation).
+    /// Return the exact structural non-zero count in the lower-triangular Cholesky factor `L`
+    /// prior to relaxed supernode amalgamation.
+    ///
+    /// Computed via the Gilbert–Ng–Peyton [`column_counts`] algorithm as the sum of exact column
+    /// counts across all `n` columns.
+    ///
+    /// # Parameters
+    /// - `&self`: The precomputed [`SymbolicCholesky`] plan.
+    ///
+    /// # Returns
+    /// Exact number of structural non-zeros in `L` (including the diagonal).
     #[inline]
     pub fn nnz_l(&self) -> usize {
         self.nnz_l_true
     }
 
-    /// Total dense elements stored across all amalgamated supernode panels of $L$.
+    /// Return the total number of dense scalar elements stored across all amalgamated supernode
+    /// panels of `L` on the GPU.
+    ///
+    /// Always satisfies `supernodal_l_elems() >= nnz_l()` because amalgamated panels store dense
+    /// rectangles (including upper-triangle padding within diagonal blocks and any explicit zeros
+    /// introduced by relaxed supernode amalgamation).
+    ///
+    /// # Parameters
+    /// - `&self`: The precomputed [`SymbolicCholesky`] plan.
+    ///
+    /// # Returns
+    /// Total element count of the flat GPU supernodal factor buffer `l_values`.
     #[inline]
     pub fn supernodal_l_elems(&self) -> usize {
         self.l_total_elems
     }
 
-    /// Number of amalgamated supernodes.
+    /// Return the number of amalgamated supernodes in the elimination tree.
+    ///
+    /// # Parameters
+    /// - `&self`: The precomputed [`SymbolicCholesky`] plan.
+    ///
+    /// # Returns
+    /// Count of supernodes after relaxed amalgamation (`<= dim()`).
     #[inline]
     pub fn num_supernodes(&self) -> usize {
         self.snodes.len()
     }
 
-    /// Number of parallel elimination-tree levels.
+    /// Return the number of parallel elimination-tree levels.
+    ///
+    /// Supernodes within the same level are mutually independent and can be factored concurrently
+    /// on the GPU. Shallower trees (e.g., from [`Ordering::NestedDissection`]) expose higher
+    /// inter-supernode parallelism.
+    ///
+    /// # Parameters
+    /// - `&self`: The precomputed [`SymbolicCholesky`] plan.
+    ///
+    /// # Returns
+    /// Depth (level count) of the supernodal elimination tree.
     #[inline]
     pub fn num_levels(&self) -> usize {
         self.level_snodes.len()
     }
 
-    /// Maximum frontal matrix dimension across all supernodes.
+    /// Return the maximum frontal matrix dimension across all supernodes.
+    ///
+    /// # Parameters
+    /// - `&self`: The precomputed [`SymbolicCholesky`] plan.
+    ///
+    /// # Returns
+    /// Maximum `nrows` of any supernode panel in the elimination tree.
     #[inline]
     pub fn max_front_size(&self) -> usize {
         self.max_front_size
     }
 
-    /// Peak contribution-block workspace size (in elements of `F`).
+    /// Return the peak static contribution-block workspace size in scalar elements.
+    ///
+    /// Computed by liveness-based interval packing across elimination-tree levels so numeric
+    /// factorization performs zero dynamic GPU allocations.
+    ///
+    /// # Parameters
+    /// - `&self`: The precomputed [`SymbolicCholesky`] plan.
+    ///
+    /// # Returns
+    /// Required element capacity of the reusable GPU contribution-block workspace buffer.
     #[inline]
     pub fn workspace_elems(&self) -> usize {
         self.cb_workspace_elems
     }
 
-    /// Fill-reducing + post-ordered permutation `perm` (`ordered_idx -> original_idx`).
+    /// Return the composed fill-reducing and post-ordered permutation `perm`.
+    ///
+    /// Maps each ordered (post-ordered elimination) index `i` to its original matrix index
+    /// `perm[i]`, defining `P` in `P A Pᵀ = L Lᵀ` or `P A Pᵀ = L D Lᵀ`.
+    ///
+    /// # Parameters
+    /// - `&self`: The precomputed [`SymbolicCholesky`] plan.
+    ///
+    /// # Returns
+    /// Slice of length `dim()` containing a permutation of `0..dim()`.
     #[inline]
     pub fn perm(&self) -> &[usize] {
         &self.perm
     }
 
-    /// Inverse permutation `inv_perm` (`original_idx -> ordered_idx`).
+    /// Return the inverse of [`Self::perm`].
+    ///
+    /// Maps each original matrix index `orig` to its ordered elimination index `inv_perm[orig]`,
+    /// satisfying `inv_perm[perm[i]] == i`.
+    ///
+    /// # Parameters
+    /// - `&self`: The precomputed [`SymbolicCholesky`] plan.
+    ///
+    /// # Returns
+    /// Slice of length `dim()` containing the inverse permutation of `0..dim()`.
     #[inline]
     pub fn inv_perm(&self) -> &[usize] {
         &self.inv_perm
@@ -649,7 +829,28 @@ fn build_ordered_lower_adjacency(
 // Elimination Tree, Post-Ordering, Column Counts & Supernode Amalgamation
 // ============================================================================
 
-/// Liu's path-compressed elimination tree algorithm ($O(\text{nnz} \cdot \alpha(n))$).
+/// Compute the elimination tree (`etree`) of a permuted symmetric matrix `P A Pᵀ` using Liu's
+/// path-compressed algorithm in `O(nnz · α(n))` time.
+///
+/// The elimination tree encodes column dependencies during Cholesky and `L D Lᵀ` factorization:
+/// `parent[j]` is the smallest row index `i > j` with a structural non-zero in column `j` of the
+/// factor `L` (or `usize::MAX` if column `j` is a root of a tree in the elimination forest).
+///
+/// # References
+/// - J. W. H. Liu (1990), *The Role of Elimination Trees in Sparse Factorization*, SIAM J. Matrix
+///   Anal. Appl. 11(1), pp. 134–172.
+/// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM, Chapter 4.
+///
+/// # Parameters
+/// - `n`: Matrix dimension (`A` is `n × n`).
+/// - `adj`: Symmetric, self-loop-free undirected adjacency list of `A` in original coordinates
+///   (length `n`).
+/// - `perm`: Fill-reducing permutation slice of length `n` (`ordered_idx -> original_idx`).
+/// - `inv_perm`: Inverse permutation slice of length `n` (`original_idx -> ordered_idx`).
+///
+/// # Returns
+/// A vector `parent` of length `n` in ordered coordinates, where `parent[j]` is the elimination
+/// tree parent of column `j` (`parent[j] > j`), or `usize::MAX` when `j` is a root.
 pub fn elimination_tree(
     n: usize,
     adj: &[Vec<usize>],
@@ -679,7 +880,26 @@ pub fn elimination_tree(
     parent
 }
 
-/// Iterative DFS post-ordering of an elimination tree `parent[0..n]` (`NONE` = root).
+/// Compute an iterative depth-first post-ordering of an elimination tree (or forest).
+///
+/// Reorders the nodes of the elimination tree without changing fill-in so that the descendants of
+/// every node `j` form a contiguous index interval ending at `j`. This contiguity is required for
+/// fundamental supernode detection, relaxed supernode amalgamation, and compact multifrontal
+/// contribution-block stacks.
+///
+/// # References
+/// - J. W. H. Liu (1990), *The Role of Elimination Trees in Sparse Factorization*, SIAM J. Matrix
+///   Anal. Appl. 11(1), pp. 134–172.
+/// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM, Section 4.4.
+///
+/// # Parameters
+/// - `n`: Number of nodes in the elimination forest.
+/// - `parent`: Elimination tree parent array of length `n` (as returned by [`elimination_tree`]),
+///   with `usize::MAX` denoting tree roots.
+///
+/// # Returns
+/// A permutation `post` of `0..n` where post-ordered position `k` corresponds to previous tree
+/// node `post[k]`.
 pub fn postorder_etree(n: usize, parent: &[usize]) -> Vec<usize> {
     let mut first_child = vec![NONE; n];
     let mut next_sibling = vec![NONE; n];
@@ -713,8 +933,29 @@ pub fn postorder_etree(n: usize, parent: &[usize]) -> Vec<usize> {
     post
 }
 
-/// Exact column counts of the Cholesky factor $L$ using Gilbert–Ng–Peyton ($O(\text{nnz} \cdot \alpha(n))$).
-/// `parent` and `lower_adj` must be in post-ordered coordinates.
+/// Compute exact structural column non-zero counts of the Cholesky factor `L` in `O(nnz · α(n))`
+/// time using the Gilbert–Ng–Peyton skeleton-graph algorithm.
+///
+/// Evaluates the number of structural non-zeros in every column `j` of `L` (including the
+/// diagonal) without forming the factor's nonzero pattern. Uses path-compressed disjoint-set
+/// least-common-ancestor (LCA) queries to identify skeleton-graph leaves and propagates column
+/// weights bottom-up in post-order.
+///
+/// # References
+/// - J. R. Gilbert, E. G. Ng & B. W. Peyton (1994), *An Efficient Algorithm to Compute Row and
+///   Column Counts for Sparse Cholesky Factorization*, SIAM J. Matrix Anal. Appl. 15(4),
+///   pp. 1075–1091.
+/// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM, Algorithm 4.10.
+///
+/// # Parameters
+/// - `n`: Matrix dimension (`A` is `n × n`).
+/// - `parent`: Post-ordered elimination tree parent array of length `n` (`usize::MAX` = root).
+/// - `lower_adj`: Strictly lower-triangular adjacency lists of `P A Pᵀ` in **post-ordered**
+///   coordinates (`lower_adj[j]` holds row indices `i > j` in column `j`).
+///
+/// # Returns
+/// A vector `col_cnt` of length `n` where `col_cnt[j] >= 1` is the exact number of structural
+/// non-zeros in column `j` of `L` (including the diagonal entry `(j, j)`).
 pub fn column_counts(n: usize, parent: &[usize], lower_adj: &[Vec<usize>]) -> Vec<usize> {
     // First descendant of each column in post-order.
     let mut first = vec![NONE; n];
@@ -792,7 +1033,7 @@ pub fn column_counts(n: usize, parent: &[usize], lower_adj: &[Vec<usize>]) -> Ve
 }
 
 /// Relaxed supernode amalgamation preserving contiguous post-ordered columns and the
-/// multifrontal subset invariant $U_c \subseteq R_{\text{parent}(c)}$.
+/// multifrontal subset invariant `U_c ⊆ R_{parent(c)}`.
 #[allow(clippy::type_complexity)]
 fn amalgamate_supernodes(
     raw_starts: Vec<usize>,

@@ -1,8 +1,26 @@
-//! Complex dense spectral solvers:
-//! - Hermitian eigensolver `zheevd` ($A = Q \Lambda Q^H$, real $\Lambda$, unitary $Q$)
-//! - Generalized Hermitian-definite eigensolver `zhegvd` ($A x = \lambda B x$, $A B x = \lambda x$,
-//!   $B A x = \lambda x$)
-//! - Complex thin SVD `zgesvd` ($A = U \Sigma V^H$, real $\Sigma$, unitary $U, V$)
+//! Complex dense spectral decompositions on GPU.
+//!
+//! This module implements LAPACK-style dense eigensolvers and singular value decompositions
+//! for complex-valued matrices stored in [`ComplexDenseMatrix`]:
+//!
+//! - **Hermitian eigensolver** ([`zheevd`]): computes `A = Q Λ Qᴴ` for a Hermitian matrix
+//!   `A = Aᴴ`, producing strictly real eigenvalues `Λ` in ascending order and an optional
+//!   unitary eigenvector matrix `Q`. Typical applications include quantum mechanics,
+//!   density-functional theory (DFT), tight-binding Hamiltonians, Hermitian covariance
+//!   matrices, and array signal processing.
+//! - **Generalized Hermitian-definite eigensolver** ([`zhegvd`]): solves `A x = λ B x`,
+//!   `A B x = λ x`, or `B A x = λ x` where `A = Aᴴ` is Hermitian and `B = Bᴴ ≻ 0` is
+//!   Hermitian positive definite (e.g., non-orthogonal basis overlap matrices in DFT/quantum
+//!   chemistry and mass-stiffness pencils in Hermitian finite-element eigenproblems).
+//! - **Complex thin singular value decomposition** ([`zgesvd`]): computes `A = U Σ Vᴴ` for
+//!   an arbitrary general `m × n` complex matrix `A`, with strictly real, non-negative
+//!   singular values `Σ` in descending order and optional unitary thin singular factors
+//!   `U` and `Vᴴ` (used in MIMO communications, radar/sonar beamforming, low-rank
+//!   compression, and complex least-squares/pseudoinverse computation).
+//!
+//! All routines use GPU-blocked Householder reductions (tridiagonalization `ZHETRD` or
+//! bidiagonalization `ZGEBRD`) combined with real tridiagonal divide-and-conquer / QL or
+//! bidiagonal SVD solvers and blocked GPU unitary back-transformations (`ZUNMQR`).
 
 use cubecl::prelude::*;
 
@@ -23,22 +41,52 @@ use crate::types::{DeviceVec, WORKGROUP_SIZE, launch_config_1d};
 // Result Containers
 // ============================================================================
 
-/// Result of a Hermitian eigendecomposition (`zheevd` / `zhegvd`): $A = Q \Lambda Q^H$.
+/// Result of a standard or generalized Hermitian eigendecomposition ([`zheevd`] or [`zhegvd`]).
+///
+/// For a standard Hermitian problem `A = Aᴴ` ([`zheevd`]), this represents the unitary
+/// spectral factorization `A = Q Λ Qᴴ` (`A Q = Q Λ`), where `Λ = diag(eigenvalues)` is
+/// strictly real and `Q` is unitary (`Qᴴ Q = I`).
+///
+/// For a generalized Hermitian-definite problem ([`zhegvd`]) with Hermitian `A = Aᴴ` and
+/// Hermitian positive-definite `B = Bᴴ ≻ 0`, `eigenvalues` are strictly real and
+/// `eigenvectors` holds the generalized eigenvector matrix `X` satisfying the selected
+/// [`GenEigType`] normalization (`Xᴴ B X = I` for `A x = λ B x` and `A B x = λ x`, or
+/// `Xᴴ B⁻¹ X = I` for `B A x = λ x`).
 pub struct ComplexEigenResult<R: Runtime, F: Float> {
-    /// Real eigenvalues in ascending order (length `n`).
+    /// Strictly real eigenvalues sorted in ascending order (`λ₀ ≤ λ₁ ≤ … ≤ λₙ₋₁`),
+    /// stored on the device as a vector of length `n`.
     pub eigenvalues: DeviceVec<R, F>,
-    /// Unitary eigenvector matrix $Q$ (`n x n`), present when [`EigJob::ValuesAndVectors`].
+    /// Complex eigenvector matrix (`n × n`) whose `j`-th column corresponds to
+    /// `eigenvalues[j]`.
+    ///
+    /// Populated (`Some`) when [`EigJob::ValuesAndVectors`] is requested and `None` when
+    /// [`EigJob::ValuesOnly`] is requested. Unitary (`Qᴴ Q = I`) for [`zheevd`], or
+    /// `B`-/`B⁻¹`-orthonormal for [`zhegvd`].
     pub eigenvectors: Option<ComplexDenseMatrix<R, F>>,
 }
 
-/// Result of a complex thin SVD (`zgesvd`): $A = U \Sigma V^H$.
+/// Result of a complex thin Singular Value Decomposition ([`zgesvd`]): `A = U Σ Vᴴ`.
+///
+/// For an arbitrary general complex `m × n` matrix `A` with `k = min(m, n)`, this container
+/// holds the real non-negative singular values `σ₀ ≥ σ₁ ≥ … ≥ σₖ₋₁ ≥ 0` and, when
+/// [`SvdJob::Thin`] is selected, the thin left singular vectors `U` (`m × k`, `Uᴴ U = Iₖ`)
+/// and conjugate-transposed right singular vectors `Vᴴ` (`k × n`, `Vᴴ V = Iₖ`).
 pub struct ComplexSvdResult<R: Runtime, F: Float> {
-    /// Real non-negative singular values in descending order (length `min(m, n)`).
+    /// Strictly real, non-negative singular values sorted in descending order
+    /// (`σ₀ ≥ σ₁ ≥ … ≥ σₖ₋₁ ≥ 0`), stored on the device as a vector of length `min(m, n)`.
     pub s: DeviceVec<R, F>,
-    /// Left unitary singular vectors $U$ (`m x min(m, n)`), present when [`SvdJob::Thin`].
+    /// Thin left unitary singular vector matrix `U` of shape `m × min(m, n)` satisfying
+    /// `Uᴴ U = I`.
+    ///
+    /// Populated (`Some`) when [`SvdJob::Thin`] is requested and `None` when
+    /// [`SvdJob::ValuesOnly`] is requested.
     pub u: Option<ComplexDenseMatrix<R, F>>,
-    /// Conjugate-transposed right unitary singular vectors $V^H$ (`min(m, n) x n`), present when
-    /// [`SvdJob::Thin`].
+    /// Conjugate-transposed thin right unitary singular vector matrix `Vᴴ` of shape
+    /// `min(m, n) × n` satisfying `Vᴴ V = I`.
+    ///
+    /// Populated (`Some`) when [`SvdJob::Thin`] is requested and `None` when
+    /// [`SvdJob::ValuesOnly`] is requested. Note that rows of `vt` are the conjugate
+    /// transposes of the right singular vectors `vⱼ`.
     pub vt: Option<ComplexDenseMatrix<R, F>>,
 }
 
@@ -685,11 +733,65 @@ fn copy_single_elem_kernel<F: Float>(src: &Array<F>, dst: &mut Array<F>, src_idx
     }
 }
 
-/// Compute all eigenvalues (and optionally unitary eigenvectors) of an `n x n` Hermitian dense
-/// matrix `a` (`zheevd`/`cheevd`): $A = Q \Lambda Q^H$.
+/// Compute all eigenvalues (and optionally unitary eigenvectors) of an `n × n` Hermitian dense
+/// matrix `A` (`ZHEEVD` / `CHEEVD`): `A = Q Λ Qᴴ` (`A Q = Q Λ`).
 ///
-/// Only the triangle selected by `uplo` is read. Eigenvalues are strictly real and returned in
-/// ascending order.
+/// Designed for **Hermitian** matrices (`A = Aᴴ`, such as quantum-mechanical Hamiltonians,
+/// density-functional Kohn–Sham operators, Hermitian covariance matrices, and acoustic/elastic
+/// Hermitian pencils). Because `A` is Hermitian, all eigenvalues are guaranteed to be strictly
+/// real and the eigenvectors can be chosen unitary (`Qᴴ Q = I`).
+///
+/// # Algorithm
+///
+/// Follows the three-stage LAPACK `ZHEEVD` divide-and-conquer pipeline on GPU:
+/// 1. **Hermitization**: copies the triangle selected by `uplo` into a full Hermitian workspace
+///    `H` (mirroring off-diagonal entries with complex conjugation and zeroing diagonal
+///    imaginary parts).
+/// 2. **Blocked Hermitian tridiagonalization (`ZHETRD` / `ZLATRD`)**: reduces `H = Q₁ T Q₁ᴴ`
+///    into a real symmetric tridiagonal matrix `T = tridiag(e, d, e)` using panel width 32,
+///    fused GPU panel orthogonalization kernels, and BLAS-3 trailing rank-`2k` Hermitian
+///    updates (`A_trail -= V Wᴴ + W Vᴴ`).
+/// 3. **Tridiagonal eigensolve and back-transformation**:
+///    - For [`EigJob::ValuesOnly`], computes the eigenvalues of `T` via implicit-shift QL
+///      iteration (`DSTERF`-style).
+///    - For [`EigJob::ValuesAndVectors`], computes `T = Z Λ Zᵀ` using Cuppen's tridiagonal
+///      divide-and-conquer algorithm (`DSTEDC` / Gu–Eisenstat secular solver on GPU) and
+///      back-transforms the real eigenvectors `Z` into complex unitary eigenvectors
+///      `Q = Q₁ Z` via blocked Householder application (`ZUNMQR`).
+///
+/// # Parameters
+///
+/// - `client`: CubeCL compute client used to launch GPU kernels and transfer scalar results.
+/// - `uplo`: selects which triangle of `a` is read ([`Uplo::Lower`] or [`Uplo::Upper`]); the
+///   opposite triangle is ignored and reconstructed by conjugate symmetry, and the imaginary
+///   part of the diagonal is treated as zero.
+/// - `job`: [`EigJob::ValuesOnly`] to compute only the real eigenvalues, or
+///   [`EigJob::ValuesAndVectors`] to also compute the `n × n` unitary eigenvector matrix `Q`.
+/// - `a`: input `n × n` complex Hermitian [`ComplexDenseMatrix`]; left unmodified.
+///
+/// # Returns
+///
+/// A [`ComplexEigenResult`] containing the `n` real eigenvalues sorted in ascending order and,
+/// when `job == EigJob::ValuesAndVectors`, the unitary eigenvector matrix `Q` satisfying
+/// `A Q = Q Λ` and `Qᴴ Q = I`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+/// - [`LibreSparseError::DeviceError`] if host-device readback of the tridiagonal diagonal or
+///   off-diagonal entries fails.
+///
+/// # References
+///
+/// - J. J. M. Cuppen (1981), *A divide and conquer method for the symmetric tridiagonal
+///   eigenproblem*, Numerische Mathematik 36(2), 177–195.
+/// - M. Gu & S. C. Eisenstat (1995), *A divide-and-conquer algorithm for the symmetric
+///   tridiagonal eigenproblem*, SIAM J. Matrix Anal. Appl. 16(1), 172–191.
+/// - G. H. Golub & C. F. Van Loan (2013), *Matrix Computations* (4th ed.), Johns Hopkins
+///   University Press, Chapter 8.
+/// - E. Anderson, Z. Bai, C. Bischof, S. Blackford, J. Demmel, J. Dongarra, J. Du Croz,
+///   A. Greenbaum, S. Hammarling, A. McKenney, & D. Sorensen (1999), *LAPACK Users' Guide*
+///   (3rd ed.), SIAM (`ZHEEVD` / `ZHETRD` / `ZUNMQR`).
 pub fn zheevd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     uplo: Uplo,
@@ -800,12 +902,76 @@ pub fn zheevd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 // 2. Generalized Hermitian-Definite Eigensolver: zhegvd
 // ============================================================================
 
-/// Generalized Hermitian-definite eigensolver (`zhegvd`/`chegvd`):
-/// - [`GenEigType::AxEqLambdaBx`]: $A x = \lambda B x$
-/// - [`GenEigType::AbxEqLambdaX`]: $A B x = \lambda x$
-/// - [`GenEigType::BaxEqLambdaX`]: $B A x = \lambda x$
+/// Compute all eigenvalues (and optionally generalized eigenvectors) of an `n × n` Hermitian-definite
+/// generalized eigenproblem (`ZHEGVD` / `CHEGVD`).
 ///
-/// where $A = A^H$ is Hermitian and $B = B^H \succ 0$ is Hermitian Positive Definite.
+/// Solves one of three generalized eigenproblems selected by `itype`, where `A = Aᴴ` is
+/// Hermitian and `B = Bᴴ ≻ 0` is Hermitian positive definite:
+///
+/// - [`GenEigType::AxEqLambdaBx`]: `A x = λ B x` (standard generalized pencil, e.g.,
+///   non-orthogonal basis Kohn–Sham / DFT eigenproblems `H ψ = ε S ψ` or Hermitian
+///   finite-element eigenproblems `K u = λ M u`), with eigenvectors normalized so `Xᴴ B X = I`.
+/// - [`GenEigType::AbxEqLambdaX`]: `A B x = λ x`, with eigenvectors normalized so `Xᴴ B X = I`.
+/// - [`GenEigType::BaxEqLambdaX`]: `B A x = λ x`, with eigenvectors normalized so `Xᴴ B⁻¹ X = I`.
+///
+/// Because `A` is Hermitian and `B` is Hermitian positive definite, all eigenvalues `λ` are
+/// strictly real.
+///
+/// # Algorithm
+///
+/// Follows the LAPACK `ZHEGVD` reduction-to-standard-form pipeline on GPU:
+/// 1. **Hermitization & Cholesky factorization (`ZPOTRF`)**: mirrors the active triangle
+///    (`uplo`) of `A` and `B` into full Hermitian workspaces and computes the lower Cholesky
+///    factorization `B = L Lᴴ`.
+/// 2. **Reduction to standard Hermitian form**:
+///    - For [`GenEigType::AxEqLambdaBx`], forms `C = L⁻¹ A L⁻ᴴ` via two triangular solves
+///      (`ZTRSM`).
+///    - For [`GenEigType::AbxEqLambdaX`] and [`GenEigType::BaxEqLambdaX`], forms `C = Lᴴ A L`
+///      via complex matrix multiplications (`ZGEMM`) after zeroing the strict upper triangle of
+///      the Cholesky factor `L`.
+/// 3. **Standard Hermitian eigensolve**: calls [`zheevd`] on `C` to obtain `C Z = Z Λ`.
+/// 4. **Eigenvector back-transformation** (when `job == EigJob::ValuesAndVectors`):
+///    - For [`GenEigType::AxEqLambdaBx`] and [`GenEigType::AbxEqLambdaX`], solves `Lᴴ X = Z`
+///      (`X = L⁻ᴴ Z`) via `ZTRSM`.
+///    - For [`GenEigType::BaxEqLambdaX`], computes `X = L Z` via `ZGEMM`.
+///
+/// # Parameters
+///
+/// - `client`: CubeCL compute client used to launch GPU kernels and transfer scalar results.
+/// - `itype`: generalized eigenproblem formulation ([`GenEigType::AxEqLambdaBx`],
+///   [`GenEigType::AbxEqLambdaX`], or [`GenEigType::BaxEqLambdaX`]).
+/// - `uplo`: selects which triangle ([`Uplo::Lower`] or [`Uplo::Upper`]) of `a` and `b` is
+///   read; the opposite triangle is ignored and reconstructed by conjugate symmetry.
+/// - `job`: [`EigJob::ValuesOnly`] to compute only eigenvalues, or
+///   [`EigJob::ValuesAndVectors`] to also back-transform the `n × n` generalized eigenvector
+///   matrix `X`.
+/// - `a`: input `n × n` Hermitian [`ComplexDenseMatrix`]; left unmodified.
+/// - `b`: input `n × n` Hermitian positive-definite [`ComplexDenseMatrix`]; left unmodified.
+///
+/// # Returns
+///
+/// A [`ComplexEigenResult`] containing the `n` strictly real eigenvalues in ascending order
+/// and, when `job == EigJob::ValuesAndVectors`, the `n × n` generalized eigenvector matrix `X`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `a` or `b` is not square or their dimensions
+///   do not match (`a.ncols() != n || b.nrows() != n || b.ncols() != n`).
+/// - [`LibreSparseError::NotPositiveDefinite`] if `b` is not Hermitian positive definite
+///   during the Cholesky factorization `B = L Lᴴ` (`zpotrf`).
+/// - [`LibreSparseError::DeviceError`] if underlying GPU kernel or readback operations fail.
+///
+/// # References
+///
+/// - J. J. M. Cuppen (1981), *A divide and conquer method for the symmetric tridiagonal
+///   eigenproblem*, Numerische Mathematik 36(2), 177–195.
+/// - M. Gu & S. C. Eisenstat (1995), *A divide-and-conquer algorithm for the symmetric
+///   tridiagonal eigenproblem*, SIAM J. Matrix Anal. Appl. 16(1), 172–191.
+/// - G. H. Golub & C. F. Van Loan (2013), *Matrix Computations* (4th ed.), Johns Hopkins
+///   University Press, Section 8.7.1.
+/// - E. Anderson, Z. Bai, C. Bischof, S. Blackford, J. Demmel, J. Dongarra, J. Du Croz,
+///   A. Greenbaum, S. Hammarling, A. McKenney, & D. Sorensen (1999), *LAPACK Users' Guide*
+///   (3rd ed.), SIAM (`ZHEGVD` / `ZHEGST` / `ZPOTRF` / `ZHEEVD`).
 pub fn zhegvd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     itype: GenEigType,
@@ -1857,10 +2023,60 @@ fn zgesvd_tall_or_square<R: Runtime, F: Float + CubeElement + num_traits::Float>
     })
 }
 
-/// Compute the thin Singular Value Decomposition of a complex `m x n` dense matrix `a`
-/// (`zgesvd`/`cgesvd`): $A = U \Sigma V^H$.
+/// Compute the thin Singular Value Decomposition of a general complex `m × n` dense matrix `A`
+/// (`ZGESVD` / `CGESVD`): `A = U Σ Vᴴ`.
 ///
-/// Singular values `s` are strictly real, non-negative, and sorted in descending order.
+/// Works for arbitrary rectangular (`m ≥ n` or `m < n`) complex matrices with no symmetry or
+/// Hermitian structure required. Typical applications include MIMO channel decomposition,
+/// beamforming and array signal processing, low-rank matrix approximation, principal component
+/// analysis on complex data, and complex Moore–Penrose pseudoinverses.
+///
+/// # Algorithm
+///
+/// Follows the LAPACK `ZGESVD` bidiagonal reduction pipeline on GPU:
+/// 1. **Wide-matrix handling (`m < n`)**: computes the conjugate transpose `Aᴴ` (`n × m`),
+///    runs the tall/square SVD `Aᴴ = Uₕ Σ Vₕᴴ`, and transposes back (`U = (Vₕᴴ)ᴴ`,
+///    `Vᴴ = Uₕᴴ`).
+/// 2. **Tall-skinny QR pre-reduction (`m > 1.6 n` and `n ≥ 16`)**: factors `A = Q R` via
+///    blocked complex Householder QR (`ZGEQRF`), computes the SVD of the square `n × n` upper
+///    triangular factor `R = Uᵣ Σ Vᴴ`, and forms `U = Q [Uᵣ; 0]` via `ZUNMQR`.
+/// 3. **Blocked upper bidiagonalization (`ZGEBRD` / `ZLABRD`)**: reduces `A = Q_L B Q_Rᴴ` into
+///    a real upper bidiagonal matrix `B` with diagonal `d` and superdiagonal `e` using panel
+///    width 32, fused single-CTA GPU orthogonalization/scaling kernels, and BLAS-3 trailing
+///    updates (`A_trail -= U Yᴴ + X Vᴴ`).
+/// 4. **Bidiagonal SVD & unitary back-transformation**: computes `B = U_B Σ V_Bᵀ` using the
+///    real bidiagonal SVD solver, and when [`SvdJob::Thin`] is requested, forms
+///    `U = Q_L [U_B; 0]` and `Vᴴ = V_Bᵀ Q_Rᴴ` via blocked complex Householder multiplication
+///    (`ZUNMQR`).
+///
+/// # Parameters
+///
+/// - `client`: CubeCL compute client used to launch GPU kernels and transfer scalar results.
+/// - `job`: [`SvdJob::ValuesOnly`] to compute only the `min(m, n)` singular values, or
+///   [`SvdJob::Thin`] to also compute the thin unitary factors `U` (`m × min(m, n)`) and
+///   `Vᴴ` (`min(m, n) × n`).
+/// - `a`: input `m × n` general complex [`ComplexDenseMatrix`]; left unmodified.
+///
+/// # Returns
+///
+/// A [`ComplexSvdResult`] containing the strictly real, non-negative singular values `s`
+/// sorted in descending order (`σ₀ ≥ σ₁ ≥ … ≥ σₖ₋₁ ≥ 0`, where `k = min(m, n)`) and, when
+/// `job == SvdJob::Thin`, the unitary singular vector matrices `u` and `vt` (`Vᴴ`).
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DeviceError`] if underlying GPU allocations, kernels, or host-device
+///   readbacks fail.
+/// - [`LibreSparseError::DimensionMismatch`] or [`LibreSparseError::InvalidMatrix`] if an
+///   internal matrix validation fails.
+///
+/// # References
+///
+/// - G. H. Golub & C. F. Van Loan (2013), *Matrix Computations* (4th ed.), Johns Hopkins
+///   University Press, Section 8.6.
+/// - E. Anderson, Z. Bai, C. Bischof, S. Blackford, J. Demmel, J. Dongarra, J. Du Croz,
+///   A. Greenbaum, S. Hammarling, A. McKenney, & D. Sorensen (1999), *LAPACK Users' Guide*
+///   (3rd ed.), SIAM (`ZGESVD` / `ZGEBRD` / `ZLABRD` / `ZGEQRF` / `ZUNMQR`).
 pub fn zgesvd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     job: SvdJob,

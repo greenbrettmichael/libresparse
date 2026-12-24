@@ -1,27 +1,44 @@
 //! GPU-accelerated Interpolative Decomposition (ID) and CUR Matrix Factorizations.
 //!
-//! Produces structure-preserving low-rank factorizations whose factors are actual columns and/or
-//! rows of the input matrix $A \in \mathbb{R}^{m \times n}$, preserving sparsity, non-negativity,
-//! and physical interpretability:
+//! Produces structure-preserving low-rank factorizations whose factors consist of actual
+//! columns and/or rows of the input matrix `A ∈ ℝ^(m × n)`, preserving sparsity,
+//! non-negativity, and physical interpretability (e.g., representative genes in genomics,
+//! anchor items in recommender systems, and skeleton points in kernel/BEM hierarchical
+//! H-matrices):
 //!
 //! - **Column Interpolative Decomposition** ([`interpolative_decomp`] with [`IdSide::Column`]):
-//!   $$A \approx C Z = A_{:, J} Z, \qquad C \in \mathbb{R}^{m \times k},\; Z \in \mathbb{R}^{k \times n},\; Z_{:, J} = I_k.$$
+//!   `A ≈ C Z = A[:, J] Z`, where `C ∈ ℝ^(m × k)`, `Z ∈ ℝ^(k × n)`, and `Z[:, J] = I_k`.
 //! - **Row Interpolative Decomposition** ([`interpolative_decomp`] with [`IdSide::Row`]):
-//!   $$A \approx X R = X A_{I, :}, \qquad X \in \mathbb{R}^{m \times k},\; R \in \mathbb{R}^{k \times n},\; X_{I, :} = I_k.$$
+//!   `A ≈ X R = X A[I, :]`, where `X ∈ ℝ^(m × k)`, `R ∈ ℝ^(k × n)`, and `X[I, :] = I_k`.
 //! - **Two-Sided CUR Decomposition** ([`cur_decomp`]):
-//!   $$A \approx C U R = A_{:, J} U A_{I, :}, \qquad C \in \mathbb{R}^{m \times k_c},\; U \in \mathbb{R}^{k_c \times k_r},\; R \in \mathbb{R}^{k_r \times n}.$$
+//!   `A ≈ C U R = A[:, J] U A[I, :]`, where `C ∈ ℝ^(m × k_c)`, `U ∈ ℝ^(k_c × k_r)`,
+//!   and `R ∈ ℝ^(k_r × n)`.
 //!
 //! # Algorithms
-//! - **Index & interpolation selection**: Built on GPU blocked BLAS-3 column-pivoted Householder
-//!   QR ([`crate::geqp3`]), either directly on $A$ / $A^T$ ([`IdMethod::Direct`]) or on a
-//!   GPU-sketched randomized range-finder projection ([`IdMethod::Randomized`], Martinsson–Rokhlin–
-//!   Tygert / Halko–Martinsson–Tropp) with optional oversampling and subspace power iterations.
+//! - **Index & interpolation selection**: Built on GPU blocked BLAS-3 column-pivoted
+//!   Householder QR ([`crate::geqp3()`]), either directly on `A` / `Aᵀ` ([`IdMethod::Direct`])
+//!   or on a GPU-sketched randomized range-finder projection ([`IdMethod::Randomized`]) with
+//!   optional oversampling and subspace power iterations.
 //! - **CUR core construction**:
 //!   - [`CurCoreMethod::LeastSquares`] (default): Computes the global Frobenius-norm minimizer
-//!     $U = C^+ A R^+ = R_C^+ (Q_C^T A Q_R) (R_R^+)^T$ via GPU thin-QR orthonormalization and
-//!     BLAS-3 projections without materializing any $m \times n$ intermediate.
-//!   - [`CurCoreMethod::Intersection`]: Computes the fast cross/skeleton core $U = A_{I, J}^+$
-//!     from the $k_r \times k_c$ intersection submatrix via truncated SVD pseudoinverse.
+//!     `U = C⁺ A R⁺ = R_C⁺ (Q_Cᵀ A Q_R) (R_R⁺)ᵀ` via GPU thin-QR orthonormalization and
+//!     BLAS-3 projections without materializing any `m × n` intermediate.
+//!   - [`CurCoreMethod::Intersection`]: Computes the fast cross/skeleton core `U = A[I, J]⁺`
+//!     from the `k_r × k_c` intersection submatrix via truncated SVD pseudoinverse.
+//!
+//! # References
+//! - Cheng, H., Gimbutas, Z., Martinsson, P.-G., & Rokhlin, V. (2005).
+//!   *On the Compression of Low Rank Matrices*. SIAM J. Sci. Comput., 26(4), 1389–1404.
+//! - Martinsson, P.-G., Rokhlin, V., & Tygert, M. (2011).
+//!   *A Randomized Algorithm for the Decomposition of Matrices*. Appl. Comput. Harmon. Anal.,
+//!   30(1), 47–68.
+//! - Voronin, S., & Martinsson, P.-G. (2017).
+//!   *Efficient Algorithms for CUR and Interpolative Matrix Decompositions*. Adv. Comput. Math.,
+//!   43(3), 495–516.
+//! - Mahoney, M. W., & Drineas, P. (2009).
+//!   *CUR Matrix Decompositions for Improved Data Analysis*. PNAS, 106(3), 697–702.
+//! - Sorensen, D. C., & Embree, M. (2016).
+//!   *A DEIM Induced CUR Factorization*. SIAM J. Sci. Comput., 38(3), A1454–A1482.
 //!
 //! All GPU kernels are strictly portable across CUDA, Vulkan (`wgpu-spirv`), and WebGPU/WGSL
 //! (`wgpu`): pure-`u32` indexing (no `u64`), zero float atomics, `<= 3` storage buffers, and
@@ -42,7 +59,7 @@ use crate::spectral_common::{
 use crate::svd::{SvdJob, gesvd};
 use crate::types::{DeviceVec, launch_config_1d};
 
-/// Threshold below which small $k \times k$ SVDs and pseudoinverses run on CPU in `f64`
+/// Threshold below which small `k × k` SVDs and pseudoinverses run on CPU in `f64`
 /// (sub-millisecond) rather than launching GPU `gesvd`.
 const CPU_SMALL_PINV_MAX_K: usize = 128;
 
@@ -51,51 +68,82 @@ const CPU_SMALL_PINV_MAX_K: usize = 128;
 // ============================================================================
 
 /// Side of the Interpolative Decomposition computed by [`interpolative_decomp`].
+///
+/// Determines whether the skeleton basis consists of actual columns of `A` (column ID,
+/// best for selecting representative features/variables) or actual rows of `A` (row ID,
+/// best for selecting representative samples/observations).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IdSide {
-    /// Column ID: $A \approx C Z$ where $C = A_{:, J}$ (`m x k`) and $Z$ (`k x n`) has $Z_{:, J} = I_k$.
+    /// Column ID: `A ≈ C Z`, where `C = A[:, J]` (`m × k`) holds `k` selected columns of `A`
+    /// and the interpolation matrix `Z` (`k × n`) satisfies `Z[:, J] = I_k`.
     Column,
-    /// Row ID: $A \approx X R$ where $R = A_{I, :}$ (`k x n`) and $X$ (`m x k`) has $X_{I, :} = I_k$.
+    /// Row ID: `A ≈ X R`, where `R = A[I, :]` (`k × n`) holds `k` selected rows of `A`
+    /// and the interpolation matrix `X` (`m × k`) satisfies `X[I, :] = I_k`.
     Row,
 }
 
-/// Sketching / factorization strategy used for column/row skeleton selection.
+/// Sketching or factorization strategy used for column/row skeleton selection in
+/// [`interpolative_decomp`] and [`cur_decomp`].
+///
+/// Choose [`IdMethod::Direct`] when exact deterministic column-pivoted QR is affordable
+/// (small-to-medium matrices or near-full-rank targets), and [`IdMethod::Randomized`]
+/// when `k ≪ min(m, n)` to reduce complexity from `O(m n k)` to `O(m n log k)` / `O(m n (k + p))`
+/// BLAS-3 GEMM operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IdMethod {
-    /// Deterministic GPU blocked column-pivoted QR ([`crate::geqp3`]) directly on $A$ (or $A^T$).
+    /// Deterministic GPU blocked column-pivoted QR ([`crate::geqp3()`]) run directly on `A`
+    /// (for column selection) or `Aᵀ` (for row selection).
     Direct,
-    /// Randomized Gaussian range-finder sketching (with optional oversampling and subspace power
-    /// iterations) followed by GPU [`crate::geqp3`] on the compressed $\ell \times n$ (or
-    /// $\ell \times m$) sketch. Automatically falls back to [`IdMethod::Direct`] when the sketch
-    /// dimension $\ell$ does not shrink the matrix.
+    /// Randomized Gaussian range-finder sketching (Martinsson–Rokhlin–Tygert /
+    /// Halko–Martinsson–Tropp) with optional oversampling and subspace power iterations,
+    /// followed by GPU [`crate::geqp3()`] on the compressed `ℓ × n` (or `ℓ × m`) sketch.
+    /// Automatically falls back to [`IdMethod::Direct`] when the sketch dimension `ℓ` does
+    /// not shrink the matrix.
     Randomized,
 }
 
-/// Core matrix construction method for [`cur_decomp`].
+/// Core linking matrix construction method for two-sided CUR decompositions ([`cur_decomp`]).
+///
+/// Given selected column skeleton `C = A[:, J]` (`m × k_c`) and row skeleton `R = A[I, :]`
+/// (`k_r × n`), controls how the `k_c × k_r` core matrix `U` in `A ≈ C U R` is formed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CurCoreMethod {
-    /// Minimum-Frobenius-norm core $U = C^+ A R^+$ computed via thin-QR projections
-    /// $U = R_C^+ (Q_C^T A Q_R) (R_R^+)^T$ (default; globally optimal for given $C, R$).
+    /// Globally optimal Frobenius-norm minimizer `U = C⁺ A R⁺`, computed via GPU thin-QR
+    /// orthonormalization `U = R_C⁺ (Q_Cᵀ A Q_R) (R_R⁺)ᵀ` without forming any `m × n`
+    /// intermediate (default). Best accuracy for a given `(C, R)` skeleton pair.
     LeastSquares,
-    /// Fast cross/skeleton core $U = A_{I, J}^+$ computed as the truncated pseudoinverse of the
-    /// $k_r \times k_c$ intersection submatrix $A_{I, J}$.
+    /// Fast cross/skeleton approximation `U = A[I, J]⁺`, computed as the truncated
+    /// Moore–Penrose pseudoinverse of the `k_r × k_c` intersection submatrix `W = A[I, J]`.
+    /// Requires no full pass over `A` once `C` and `R` are selected, making it ideal for
+    /// kernel/BEM skeletonization and streaming low-rank updates.
     Intersection,
 }
 
-/// Configuration for Interpolative Decomposition ([`interpolative_decomp`]).
+/// Configuration for one-sided Interpolative Decomposition ([`interpolative_decomp`]).
+///
+/// Controls target rank (or adaptive truncation tolerance), whether columns or rows are
+/// selected as the skeleton basis, and whether skeleton selection uses deterministic
+/// column-pivoted QR or randomized Gaussian sketching.
+///
+/// Common use cases include feature/column subset selection (CSSP), interpretable matrix
+/// compression that preserves sparsity and non-negativity, and off-diagonal block
+/// skeletonization in hierarchical matrices (H-matrices / HSS / BEM).
 #[derive(Debug, Clone, Copy)]
 pub struct IdConfig {
-    /// Target rank $k$ (or maximum rank when `tol` is `Some`), satisfying `1 <= rank <= min(m, n)`.
+    /// Target rank `k` (or maximum rank when `tol` is `Some`), satisfying
+    /// `1 <= rank <= min(m, n)`.
     pub rank: usize,
-    /// Column ID ($A \approx C Z$) or Row ID ($A \approx X R$). Default: [`IdSide::Column`].
+    /// Column ID (`A ≈ C Z`) or Row ID (`A ≈ X R`). Default: [`IdSide::Column`].
     pub side: IdSide,
-    /// Direct deterministic [`crate::geqp3`] or randomized sketching + `geqp3`.
+    /// Direct deterministic [`crate::geqp3()`] or randomized sketching followed by `geqp3`.
     /// Default: [`IdMethod::Randomized`].
     pub method: IdMethod,
-    /// Extra sketch rows/columns $p$ beyond `rank` for [`IdMethod::Randomized`] (default: `10`).
+    /// Extra sketch rows/columns `p` beyond `rank` for [`IdMethod::Randomized`] (default: `10`).
+    /// Larger `p` improves the probability of capturing the dominant subspace.
     pub oversampling: usize,
-    /// Subspace power iterations $q$ for [`IdMethod::Randomized`] (default: `2`).
-    /// Set `0` for single-pass sketching ($B = \Omega^T A$ or $Y = A \Omega$).
+    /// Subspace power iterations `q` for [`IdMethod::Randomized`] (default: `2`).
+    /// Set to `0` for single-pass sketching (`B = Ωᵀ A` or `Y = A Ω`); increase `q` for
+    /// matrices with slowly decaying singular values.
     pub power_iters: usize,
     /// Optional relative pivoting tolerance for adaptive rank truncation
     /// (`|R[i, i]| > tol * |R[0, 0]|`). When `None` (default), uses fixed rank `self.rank`.
@@ -109,6 +157,15 @@ impl IdConfig {
     pub const DEFAULT_SEED: u64 = 0x5EED_1D00_CAFE_BABE;
 
     /// Create a randomized Column ID configuration for target rank `rank`.
+    ///
+    /// Uses [`IdSide::Column`], [`IdMethod::Randomized`], `oversampling = 10`,
+    /// `power_iters = 2`, `tol = None`, and [`IdConfig::DEFAULT_SEED`].
+    ///
+    /// # Parameters
+    /// - `rank`: Target skeleton rank `k` (`1 <= rank <= min(m, n)`).
+    ///
+    /// # Returns
+    /// A new [`IdConfig`] configured for randomized Column ID.
     pub fn new(rank: usize) -> Self {
         Self {
             rank,
@@ -122,6 +179,14 @@ impl IdConfig {
     }
 
     /// Create a deterministic direct Column ID configuration for target rank `rank`.
+    ///
+    /// Uses [`IdMethod::Direct`] (GPU blocked [`crate::geqp3()`] directly on `A`).
+    ///
+    /// # Parameters
+    /// - `rank`: Target skeleton rank `k` (`1 <= rank <= min(m, n)`).
+    ///
+    /// # Returns
+    /// A new [`IdConfig`] configured for direct deterministic Column ID.
     pub fn direct(rank: usize) -> Self {
         Self {
             method: IdMethod::Direct,
@@ -130,36 +195,73 @@ impl IdConfig {
     }
 
     /// Select [`IdSide::Column`] or [`IdSide::Row`].
+    ///
+    /// # Parameters
+    /// - `side`: Decomposition side (`Column` for `A ≈ C Z`, `Row` for `A ≈ X R`).
+    ///
+    /// # Returns
+    /// Updated [`IdConfig`].
     pub fn with_side(mut self, side: IdSide) -> Self {
         self.side = side;
         self
     }
 
     /// Select [`IdMethod::Direct`] or [`IdMethod::Randomized`].
+    ///
+    /// # Parameters
+    /// - `method`: Pivoting / sketching strategy.
+    ///
+    /// # Returns
+    /// Updated [`IdConfig`].
     pub fn with_method(mut self, method: IdMethod) -> Self {
         self.method = method;
         self
     }
 
-    /// Set oversampling $p$ for randomized sketching.
+    /// Set oversampling `p` for randomized sketching.
+    ///
+    /// # Parameters
+    /// - `oversampling`: Extra sketch dimension `p` added to `rank` (`ℓ = min(rank + p, min(m, n))`).
+    ///
+    /// # Returns
+    /// Updated [`IdConfig`].
     pub fn with_oversampling(mut self, oversampling: usize) -> Self {
         self.oversampling = oversampling;
         self
     }
 
-    /// Set subspace power iterations $q$ for randomized sketching (`0` = single-pass).
+    /// Set subspace power iterations `q` for randomized sketching (`0` = single-pass).
+    ///
+    /// # Parameters
+    /// - `power_iters`: Number of subspace power iterations `q`.
+    ///
+    /// # Returns
+    /// Updated [`IdConfig`].
     pub fn with_power_iters(mut self, power_iters: usize) -> Self {
         self.power_iters = power_iters;
         self
     }
 
     /// Enable or disable relative pivoting tolerance for adaptive rank truncation.
+    ///
+    /// # Parameters
+    /// - `tol`: Optional relative cutoff (`|R[i, i]| > tol * |R[0, 0]|`); `None` disables
+    ///   adaptive truncation and keeps all `rank` skeleton indices.
+    ///
+    /// # Returns
+    /// Updated [`IdConfig`].
     pub fn with_tol(mut self, tol: Option<f64>) -> Self {
         self.tol = tol;
         self
     }
 
     /// Set deterministic PRNG seed for randomized sketching.
+    ///
+    /// # Parameters
+    /// - `seed`: 64-bit seed controlling GPU Gaussian sketch generation.
+    ///
+    /// # Returns
+    /// Updated [`IdConfig`].
     pub fn with_seed(mut self, seed: u64) -> Self {
         self.seed = seed;
         self
@@ -187,27 +289,39 @@ impl IdConfig {
     }
 }
 
-/// Output of [`interpolative_decomp`].
+/// GPU-resident result of a one-sided Interpolative Decomposition ([`interpolative_decomp`]).
 ///
-/// - For [`IdSide::Column`]: $A \approx C Z$ where `skeleton` is $C = A_{:, J}$ (`m x k`),
-///   `interp` is $Z$ (`k x n`) with $Z_{:, J} = I_k$, and `indices` is $J$ (length $k$).
-/// - For [`IdSide::Row`]: $A \approx X R$ where `skeleton` is $R = A_{I, :}$ (`k x n`),
-///   `interp` is $X$ (`m x k`) with $X_{I, :} = I_k$, and `indices` is $I$ (length $k$).
+/// Unlike an SVD whose singular vectors are dense linear combinations of all columns/rows,
+/// an Interpolative Decomposition expresses `A` in terms of a subset of its own actual
+/// columns or rows, preserving sparsity, non-negativity, and physical meaning:
+///
+/// - For [`IdSide::Column`]: `A ≈ C Z`, where `skeleton` is `C = A[:, J]` (`m × k`),
+///   `interp` is `Z` (`k × n`) satisfying `Z[:, J] = I_k`, and `indices` is `J` (length `k`).
+/// - For [`IdSide::Row`]: `A ≈ X R`, where `skeleton` is `R = A[I, :]` (`k × n`),
+///   `interp` is `X` (`m × k`) satisfying `X[I, :] = I_k`, and `indices` is `I` (length `k`).
+///
+/// Widely used for column/row subset selection in genomics and recommender systems,
+/// skeletonization of kernel/integral-equation off-diagonal blocks (H-matrices / BEM / FMM),
+/// and fast `O((m + n) k)` low-rank matrix-vector application via [`Self::apply`].
 pub struct InterpolativeDecomp<R: Runtime, F: Float> {
-    /// Column ID or Row ID.
+    /// Whether this factorization is a Column ID (`A ≈ C Z`) or Row ID (`A ≈ X R`).
     pub side: IdSide,
-    /// Selected 0-based skeleton indices (`col_indices` for Column ID, `row_indices` for Row ID).
+    /// Selected 0-based skeleton indices (`J` for Column ID, `I` for Row ID), length `k`.
     pub indices: Vec<usize>,
-    /// Skeleton submatrix copied directly from $A$ (`m x k` for Column ID, `k x n` for Row ID).
+    /// Skeleton submatrix copied verbatim from `A` (`m × k` for Column ID, `k × n` for Row ID).
     pub skeleton: DenseMatrix<R, F>,
-    /// Interpolation matrix (`k x n` for Column ID, `m x k` for Row ID).
+    /// Interpolation matrix (`k × n` for Column ID, `m × k` for Row ID) containing an
+    /// embedded `k × k` identity block at `indices`.
     pub interp: DenseMatrix<R, F>,
-    /// Effective numerical rank used when solving $R_{11} T = R_{12}$ (`<= indices.len()`).
+    /// Effective numerical rank used when solving `R₁₁ T = R₁₂` (`<= indices.len()`).
     pub numerical_rank: usize,
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> InterpolativeDecomp<R, F> {
-    /// Number of rows $m$ of the approximated matrix $A$.
+    /// Number of rows `m` of the approximated matrix `A`.
+    ///
+    /// # Returns
+    /// Row dimension `m`.
     #[inline]
     pub fn nrows(&self) -> usize {
         match self.side {
@@ -216,7 +330,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> InterpolativeDecomp
         }
     }
 
-    /// Number of columns $n$ of the approximated matrix $A$.
+    /// Number of columns `n` of the approximated matrix `A`.
+    ///
+    /// # Returns
+    /// Column dimension `n`.
     #[inline]
     pub fn ncols(&self) -> usize {
         match self.side {
@@ -225,14 +342,26 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> InterpolativeDecomp
         }
     }
 
-    /// Factorization rank $k$ (`self.indices.len()`).
+    /// Factorization rank `k` (equal to `self.indices.len()`).
+    ///
+    /// # Returns
+    /// Number of selected skeleton columns or rows.
     #[inline]
     pub fn rank(&self) -> usize {
         self.indices.len()
     }
 
-    /// Materialize the dense rank-$k$ approximation $\hat{A}$ (`m x n`) on GPU:
-    /// $C Z$ for [`IdSide::Column`] or $X R$ for [`IdSide::Row`].
+    /// Materialize the dense rank-`k` approximation `Â` (`m × n`) on GPU via BLAS-3 GEMM:
+    /// `C Z` for [`IdSide::Column`] or `X R` for [`IdSide::Row`].
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    ///
+    /// # Returns
+    /// A newly allocated `m × n` [`DenseMatrix`] containing `Â`.
+    ///
+    /// # Errors
+    /// Propagates any GPU BLAS-3 [`gemm`] error (such as [`LibreSparseError::DimensionMismatch`]).
     pub fn reconstruct(&self, client: &ComputeClient<R>) -> Result<DenseMatrix<R, F>> {
         let m = self.nrows();
         let n = self.ncols();
@@ -254,8 +383,20 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> InterpolativeDecomp
         Ok(out)
     }
 
-    /// Apply the low-rank ID approximation on GPU without forming $m \times n$:
-    /// overwrites `y` (length $m$) with $\hat{A} x$ (`x` length $n$).
+    /// Apply the low-rank ID approximation on GPU without forming the `m × n` matrix:
+    /// overwrites `y` (length `m`) with `Â x` (`C (Z x)` or `X (R x)`) in `O((m + n) k)` time.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `x`: Input device vector of length `n`.
+    /// - `y`: Output device vector of length `m`, overwritten with `Â x`.
+    ///
+    /// # Returns
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `x.len() != self.ncols()` or
+    ///   `y.len() != self.nrows()`.
     pub fn apply(
         &self,
         client: &ComputeClient<R>,
@@ -308,8 +449,20 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> InterpolativeDecomp
         )
     }
 
-    /// Apply the transposed low-rank ID approximation on GPU without forming $m \times n$:
-    /// overwrites `y` (length $n$) with $\hat{A}^T x$ (`x` length $m$).
+    /// Apply the transposed low-rank ID approximation on GPU without forming `m × n`:
+    /// overwrites `y` (length `n`) with `Âᵀ x` (`Zᵀ (Cᵀ x)` or `Rᵀ (Xᵀ x)`) in `O((m + n) k)` time.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `x`: Input device vector of length `m`.
+    /// - `y`: Output device vector of length `n`, overwritten with `Âᵀ x`.
+    ///
+    /// # Returns
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `x.len() != self.nrows()` or
+    ///   `y.len() != self.ncols()`.
     pub fn apply_transpose(
         &self,
         client: &ComputeClient<R>,
@@ -364,27 +517,38 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> InterpolativeDecomp
 }
 
 /// Configuration for two-sided CUR matrix decomposition ([`cur_decomp`]).
+///
+/// Controls column and row skeleton counts (`k_c`, `k_r`), skeleton selection strategy
+/// ([`IdMethod::Direct`] vs [`IdMethod::Randomized`]), core matrix construction
+/// ([`CurCoreMethod::LeastSquares`] vs [`CurCoreMethod::Intersection`]), adaptive pivoting
+/// tolerance, and pseudoinverse singular-value conditioning (`rcond`).
+///
+/// Typical applications include interpretable dimensionality reduction in genomics and
+/// bioinformatics (selecting actual genes and patient samples), recommender systems,
+/// hyperspectral imaging, and low-rank kernel/BEM approximation.
 #[derive(Debug, Clone, Copy)]
 pub struct CurConfig {
-    /// Target number of selected skeleton columns $k_c$ (`1 <= col_rank <= min(m, n)`).
+    /// Target number of selected skeleton columns `k_c` (`1 <= col_rank <= min(m, n)`).
     pub col_rank: usize,
-    /// Target number of selected skeleton rows $k_r$ (`1 <= row_rank <= min(m, n)`).
-    /// Defaults to `col_rank`.
+    /// Target number of selected skeleton rows `k_r` (`1 <= row_rank <= min(m, n)`).
+    /// Defaults to `col_rank`. Oversampling rows (`k_r > k_c`) can improve stability and
+    /// reconstruction accuracy when computing `U`.
     pub row_rank: usize,
-    /// Direct [`crate::geqp3`] or randomized range-finder sketching for index selection.
+    /// Direct [`crate::geqp3()`] or randomized range-finder sketching for index selection.
     /// Default: [`IdMethod::Randomized`].
     pub method: IdMethod,
     /// Core matrix construction method ([`CurCoreMethod::LeastSquares`] or
     /// [`CurCoreMethod::Intersection`]). Default: [`CurCoreMethod::LeastSquares`].
     pub core_method: CurCoreMethod,
-    /// Extra sketch dimension $p$ for [`IdMethod::Randomized`] (default: `10`).
+    /// Extra sketch dimension `p` for [`IdMethod::Randomized`] (default: `10`).
     pub oversampling: usize,
-    /// Subspace power iterations $q$ for [`IdMethod::Randomized`] (default: `2`).
+    /// Subspace power iterations `q` for [`IdMethod::Randomized`] (default: `2`).
     pub power_iters: usize,
-    /// Optional relative pivoting tolerance for adaptive rank selection.
+    /// Optional relative pivoting tolerance for adaptive rank selection
+    /// (`|R[i, i]| > tol * |R[0, 0]|`).
     pub tol: Option<f64>,
-    /// Optional relative singular-value cutoff `rcond` for pseudoinverse solves in $U$.
-    /// When `None` (default), uses `max(k_c, k_r) * eps`.
+    /// Optional relative singular-value cutoff `rcond` for truncated SVD pseudoinverse solves
+    /// when constructing `U`. When `None` (default), uses `max(k_c, k_r) * eps`.
     pub rcond: Option<f64>,
     /// Deterministic PRNG seed for GPU Gaussian sketch generation.
     pub seed: u64,
@@ -394,7 +558,16 @@ impl CurConfig {
     /// Default deterministic seed for randomized CUR sketching.
     pub const DEFAULT_SEED: u64 = 0x5EED_C002_CAFE_BABE;
 
-    /// Create a randomized least-squares CUR configuration with $k_c = k_r = \text{rank}$.
+    /// Create a randomized least-squares CUR configuration with `k_c = k_r = rank`.
+    ///
+    /// Uses [`IdMethod::Randomized`], [`CurCoreMethod::LeastSquares`], `oversampling = 10`,
+    /// `power_iters = 2`, `tol = None`, `rcond = None`, and [`CurConfig::DEFAULT_SEED`].
+    ///
+    /// # Parameters
+    /// - `rank`: Target column and row skeleton rank (`1 <= rank <= min(m, n)`).
+    ///
+    /// # Returns
+    /// A new [`CurConfig`].
     pub fn new(rank: usize) -> Self {
         Self {
             col_rank: rank,
@@ -409,7 +582,15 @@ impl CurConfig {
         }
     }
 
-    /// Create a deterministic direct least-squares CUR configuration with $k_c = k_r = \text{rank}$.
+    /// Create a deterministic direct least-squares CUR configuration with `k_c = k_r = rank`.
+    ///
+    /// Uses [`IdMethod::Direct`] (GPU blocked [`crate::geqp3()`] directly on `A` and `Cᵀ`).
+    ///
+    /// # Parameters
+    /// - `rank`: Target column and row skeleton rank (`1 <= rank <= min(m, n)`).
+    ///
+    /// # Returns
+    /// A new [`CurConfig`] configured for direct deterministic CUR.
     pub fn direct(rank: usize) -> Self {
         Self {
             method: IdMethod::Direct,
@@ -417,50 +598,101 @@ impl CurConfig {
         }
     }
 
-    /// Set a distinct target row rank $k_r$ (e.g., oversampled rows $k_r > k_c$ or $k_r < k_c$).
+    /// Set a distinct target row rank `k_r` (e.g., oversampled rows `k_r > k_c` or `k_r < k_c`).
+    ///
+    /// # Parameters
+    /// - `row_rank`: Target number of skeleton rows `k_r` (`1 <= row_rank <= min(m, n)`).
+    ///
+    /// # Returns
+    /// Updated [`CurConfig`].
     pub fn with_row_rank(mut self, row_rank: usize) -> Self {
         self.row_rank = row_rank;
         self
     }
 
     /// Select [`IdMethod::Direct`] or [`IdMethod::Randomized`].
+    ///
+    /// # Parameters
+    /// - `method`: Pivoting / sketching strategy.
+    ///
+    /// # Returns
+    /// Updated [`CurConfig`].
     pub fn with_method(mut self, method: IdMethod) -> Self {
         self.method = method;
         self
     }
 
-    /// Select [`CurCoreMethod::LeastSquares`] ($U = C^+ A R^+$) or
-    /// [`CurCoreMethod::Intersection`] ($U = A_{I, J}^+$).
+    /// Select [`CurCoreMethod::LeastSquares`] (`U = C⁺ A R⁺`) or
+    /// [`CurCoreMethod::Intersection`] (`U = A[I, J]⁺`).
+    ///
+    /// # Parameters
+    /// - `core_method`: Strategy used to construct the `k_c × k_r` linking core `U`.
+    ///
+    /// # Returns
+    /// Updated [`CurConfig`].
     pub fn with_core_method(mut self, core_method: CurCoreMethod) -> Self {
         self.core_method = core_method;
         self
     }
 
-    /// Set oversampling $p$ for randomized sketching.
+    /// Set oversampling `p` for randomized sketching.
+    ///
+    /// # Parameters
+    /// - `oversampling`: Extra sketch dimension `p` added to target rank.
+    ///
+    /// # Returns
+    /// Updated [`CurConfig`].
     pub fn with_oversampling(mut self, oversampling: usize) -> Self {
         self.oversampling = oversampling;
         self
     }
 
-    /// Set subspace power iterations $q$ for randomized sketching.
+    /// Set subspace power iterations `q` for randomized sketching.
+    ///
+    /// # Parameters
+    /// - `power_iters`: Number of subspace power iterations `q` (`0` = single-pass).
+    ///
+    /// # Returns
+    /// Updated [`CurConfig`].
     pub fn with_power_iters(mut self, power_iters: usize) -> Self {
         self.power_iters = power_iters;
         self
     }
 
     /// Enable or disable relative pivoting tolerance for adaptive rank selection.
+    ///
+    /// # Parameters
+    /// - `tol`: Optional relative cutoff (`|R[i, i]| > tol * |R[0, 0]|`).
+    ///
+    /// # Returns
+    /// Updated [`CurConfig`].
     pub fn with_tol(mut self, tol: Option<f64>) -> Self {
         self.tol = tol;
         self
     }
 
     /// Set explicit relative singular-value cutoff `rcond` for core pseudoinverse solves.
+    ///
+    /// Singular values `σ_i <= rcond * σ_0` are treated as zero when computing `U`.
+    ///
+    /// # Parameters
+    /// - `rcond`: Optional relative singular-value threshold (`>= 0.0`); `None` uses
+    ///   `max(k_c, k_r) * eps`.
+    ///
+    /// # Returns
+    /// Updated [`CurConfig`].
     pub fn with_rcond(mut self, rcond: Option<f64>) -> Self {
         self.rcond = rcond;
         self
     }
 
     /// Set deterministic PRNG seed for randomized sketching.
+    ///
+    /// # Parameters
+    /// - `seed`: 64-bit seed controlling GPU Gaussian sketch generation.
+    ///
+    /// # Returns
+    /// Updated [`CurConfig`].
     pub fn with_seed(mut self, seed: u64) -> Self {
         self.seed = seed;
         self
@@ -501,47 +733,74 @@ impl CurConfig {
     }
 }
 
-/// Output of two-sided CUR matrix decomposition: $A \approx C U R = A_{:, J} U A_{I, :}$.
+/// GPU-resident output of a two-sided CUR matrix decomposition: `A ≈ C U R = A[:, J] U A[I, :]`.
+///
+/// Unlike an SVD whose singular vectors mix all rows and columns, a CUR factorization builds
+/// its left factor `C` from actual columns of `A` and its right factor `R` from actual rows
+/// of `A`, linked by a compact `k_c × k_r` core matrix `U`. This preserves sparsity,
+/// non-negativity, and domain interpretability across applications such as genomics,
+/// recommender systems, data summarization, and kernel/BEM H-matrix compression.
 pub struct CurDecomposition<R: Runtime, F: Float> {
-    /// Selected 0-based skeleton column indices $J$ (length $k_c$).
+    /// Selected 0-based skeleton column indices `J` (length `k_c`).
     pub col_indices: Vec<usize>,
-    /// Selected 0-based skeleton row indices $I$ (length $k_r$).
+    /// Selected 0-based skeleton row indices `I` (length `k_r`).
     pub row_indices: Vec<usize>,
-    /// Skeleton column matrix $C = A_{:, J}$ (`m x k_c`, GPU-resident).
+    /// Skeleton column matrix `C = A[:, J]` (`m × k_c`, GPU-resident).
     pub c: DenseMatrix<R, F>,
-    /// Core linking matrix $U$ (`k_c x k_r`, GPU-resident).
+    /// Core linking matrix `U` (`k_c × k_r`, GPU-resident).
     pub u: DenseMatrix<R, F>,
-    /// Skeleton row matrix $R = A_{I, :}$ (`k_r x n`, GPU-resident).
+    /// Skeleton row matrix `R = A[I, :]` (`k_r × n`, GPU-resident).
     pub r: DenseMatrix<R, F>,
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CurDecomposition<R, F> {
-    /// Number of rows $m$ of $A$.
+    /// Number of rows `m` of the approximated matrix `A`.
+    ///
+    /// # Returns
+    /// Row dimension `m`.
     #[inline]
     pub fn nrows(&self) -> usize {
         self.c.nrows()
     }
 
-    /// Number of columns $n$ of $A$.
+    /// Number of columns `n` of the approximated matrix `A`.
+    ///
+    /// # Returns
+    /// Column dimension `n`.
     #[inline]
     pub fn ncols(&self) -> usize {
         self.r.ncols()
     }
 
-    /// Number of selected skeleton columns $k_c$.
+    /// Number of selected skeleton columns `k_c`.
+    ///
+    /// # Returns
+    /// Column skeleton rank `k_c`.
     #[inline]
     pub fn col_rank(&self) -> usize {
         self.col_indices.len()
     }
 
-    /// Number of selected skeleton rows $k_r$.
+    /// Number of selected skeleton rows `k_r`.
+    ///
+    /// # Returns
+    /// Row skeleton rank `k_r`.
     #[inline]
     pub fn row_rank(&self) -> usize {
         self.row_indices.len()
     }
 
-    /// Materialize the dense CUR approximation $\hat{A} = C U R$ (`m x n`) on GPU,
-    /// automatically choosing the lower-FLOP contraction order $(C U) R$ vs $C (U R)$.
+    /// Materialize the dense CUR approximation `Â = C U R` (`m × n`) on GPU, automatically
+    /// choosing the lower-FLOP contraction order `(C U) R` vs `C (U R)`.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    ///
+    /// # Returns
+    /// A newly allocated `m × n` [`DenseMatrix`] containing `C U R`.
+    ///
+    /// # Errors
+    /// Propagates any GPU BLAS-3 [`gemm`] error.
     pub fn reconstruct(&self, client: &ComputeClient<R>) -> Result<DenseMatrix<R, F>> {
         let m = self.nrows();
         let n = self.ncols();
@@ -608,8 +867,20 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CurDecomposition<R,
         Ok(out)
     }
 
-    /// Apply the low-rank CUR approximation on GPU without forming $m \times n$:
-    /// overwrites `y` (length $m$) with $C (U (R x))$ (`x` length $n$).
+    /// Apply the low-rank CUR approximation on GPU without forming `m × n`:
+    /// overwrites `y` (length `m`) with `C (U (R x))` in `O(n k_r + k_c k_r + m k_c)` time.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `x`: Input device vector of length `n`.
+    /// - `y`: Output device vector of length `m`, overwritten with `C U R x`.
+    ///
+    /// # Returns
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `x.len() != self.ncols()` or
+    ///   `y.len() != self.nrows()`.
     pub fn apply(
         &self,
         client: &ComputeClient<R>,
@@ -669,8 +940,20 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CurDecomposition<R,
         )
     }
 
-    /// Apply the transposed CUR approximation on GPU without forming $m \times n$:
-    /// overwrites `y` (length $n$) with $R^T (U^T (C^T x))$ (`x` length $m$).
+    /// Apply the transposed CUR approximation on GPU without forming `m × n`:
+    /// overwrites `y` (length `n`) with `Rᵀ (Uᵀ (Cᵀ x))` in `O(m k_c + k_c k_r + n k_r)` time.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `x`: Input device vector of length `m`.
+    /// - `y`: Output device vector of length `n`, overwritten with `(C U R)ᵀ x`.
+    ///
+    /// # Returns
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `x.len() != self.nrows()` or
+    ///   `y.len() != self.ncols()`.
     pub fn apply_transpose(
         &self,
         client: &ComputeClient<R>,
@@ -1140,8 +1423,8 @@ fn build_column_sketch<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(b)
 }
 
-/// Build the `l x m` compressed row sketch `B` for Row ID (representing columns of $A^T$).
-/// Avoids transposing the full $m \times n$ matrix $A$ when randomized sketching shrinks $n$.
+/// Build the `ℓ × m` compressed row sketch `B` for Row ID (representing columns of `Aᵀ`).
+/// Avoids transposing the full `m × n` matrix `A` when randomized sketching shrinks `n`.
 fn build_row_sketch<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,
@@ -1403,16 +1686,57 @@ fn factor_sketch_pivots<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 // Public Entry Points
 // ============================================================================
 
-/// Compute a GPU-accelerated Column or Row Interpolative Decomposition of a dense matrix $A$.
+/// Compute a GPU-accelerated Column or Row Interpolative Decomposition of a dense matrix `A`.
 ///
-/// - When `config.side == IdSide::Column`: computes $A \approx C Z$ with $C = A_{:, J}$
-///   (`m x k`) and $Z$ (`k x n`, $Z_{:, J} = I_k$).
-/// - When `config.side == IdSide::Row`: computes $A \approx X R$ with $R = A_{I, :}$
-///   (`k x n`) and $X$ (`m x k`, $X_{I, :} = I_k$).
+/// Expresses `A ∈ ℝ^(m × n)` as a low-rank product of a subset of its own actual columns or
+/// rows (preserving sparsity, non-negativity, and interpretability) and a well-conditioned
+/// interpolation matrix containing an embedded `k × k` identity block:
 ///
-/// Supports both deterministic direct [`crate::geqp3`] ([`IdMethod::Direct`]) and randomized
-/// range-finder sketching ([`IdMethod::Randomized`]), as well as fixed-rank and relative-tolerance
-/// (`config.tol`) adaptive rank selection.
+/// - **Column ID** (`config.side == IdSide::Column`):
+///   `A ≈ C Z`, where `C = A[:, J]` (`m × k`) and `Z` (`k × n`) satisfies `Z[:, J] = I_k`.
+/// - **Row ID** (`config.side == IdSide::Row`):
+///   `A ≈ X R`, where `R = A[I, :]` (`k × n`) and `X` (`m × k`) satisfies `X[I, :] = I_k`.
+///
+/// # Algorithm
+/// 1. **Sketch construction**:
+///    - [`IdMethod::Direct`]: Factors `A` (Column ID) or `Aᵀ` (Row ID) directly.
+///    - [`IdMethod::Randomized`]: Builds a compressed `ℓ × n` (or `ℓ × m`) Gaussian range-finder
+///      sketch with `ℓ = min(rank + oversampling, min(m, n))` and `config.power_iters`
+///      subspace iterations (automatically falling back to direct when `ℓ` does not shrink the
+///      matrix).
+/// 2. **Pivoted QR skeleton selection**: Runs partial GPU blocked column-pivoted QR
+///    ([`crate::geqp3()`]) up to `config.rank` steps, yielding column/row pivot indices `J`/`I`
+///    and upper-triangular blocks `R₁₁` (`k × k`) and `R₁₂`. When `config.tol` is `Some(t)`,
+///    truncates `k` adaptively where `|R[i, i]| > max(t, max(m, n) * eps) * |R[0, 0]|`.
+/// 3. **Interpolation solve**: Solves the upper-triangular system `R₁₁ T = R₁₂` on GPU via
+///    BLAS-3 `trsm`, scatters `[I_k, T]` back to original column/row order using the inverse
+///    pivot permutation, and gathers the skeleton submatrix verbatim from `A`.
+///
+/// # Parameters
+/// - `client`: Active CubeCL GPU compute client.
+/// - `a`: Input `m × n` GPU-resident [`DenseMatrix`].
+/// - `config`: [`IdConfig`] specifying target rank `k`, decomposition side, direct vs
+///   randomized sketching, oversampling, power iterations, adaptive tolerance, and PRNG seed.
+///
+/// # Returns
+/// An [`InterpolativeDecomp`] containing the selected 0-based `indices`, GPU-resident
+/// `skeleton` and `interp` matrices, and effective `numerical_rank`.
+///
+/// # Errors
+/// - [`LibreSparseError::EmptyInput`] if `a` has zero rows or zero columns.
+/// - [`LibreSparseError::InvalidConfig`] if `config.rank == 0`, `config.rank > min(m, n)`,
+///   or `config.tol` is negative or non-finite.
+/// - Propagates any GPU factorization or BLAS error from internal `geqp3`, `gemm`, or QR steps.
+///
+/// # References
+/// - Cheng, H., Gimbutas, Z., Martinsson, P.-G., & Rokhlin, V. (2005).
+///   *On the Compression of Low Rank Matrices*. SIAM J. Sci. Comput., 26(4), 1389–1404.
+/// - Martinsson, P.-G., Rokhlin, V., & Tygert, M. (2011).
+///   *A Randomized Algorithm for the Decomposition of Matrices*. Appl. Comput. Harmon. Anal.,
+///   30(1), 47–68.
+/// - Voronin, S., & Martinsson, P.-G. (2017).
+///   *Efficient Algorithms for CUR and Interpolative Matrix Decompositions*. Adv. Comput. Math.,
+///   43(3), 495–516.
 pub fn interpolative_decomp<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,
@@ -1537,17 +1861,60 @@ pub fn interpolative_decomp<R: Runtime, F: Float + CubeElement + num_traits::Flo
     })
 }
 
-/// Compute a GPU-accelerated two-sided CUR decomposition $A \approx C U R = A_{:, J} U A_{I, :}$
-/// of a dense matrix $A \in \mathbb{R}^{m \times n}$.
+/// Compute a GPU-accelerated two-sided CUR decomposition `A ≈ C U R = A[:, J] U A[I, :]`
+/// of a dense matrix `A ∈ ℝ^(m × n)`.
 ///
-/// 1. Selects skeleton columns $J$ via direct or randomized column-pivoted QR (`geqp3`) and
-///    gathers $C = A_{:, J} \in \mathbb{R}^{m \times k_c}$ on GPU.
-/// 2. Selects skeleton rows $I$ via `geqp3` on $C^T$ when $k_r \le k_c$ (maximizing conditioning
-///    of the intersection $A_{I, J}$ in $O(m k_c^2)$ time), or via Row-ID sketching of $A$ when
-///    oversampled rows $k_r > k_c$ are requested, and gathers $R = A_{I, :} \in \mathbb{R}^{k_r \times n}$.
-/// 3. Computes the linking core $U \in \mathbb{R}^{k_c \times k_r}$ using either
-///    [`CurCoreMethod::LeastSquares`] ($U = C^+ A R^+$, minimum Frobenius error) or
-///    [`CurCoreMethod::Intersection`] ($U = A_{I, J}^+$).
+/// Produces an interpretable low-rank factorization whose left and right factors are actual
+/// columns `C = A[:, J]` (`m × k_c`) and actual rows `R = A[I, :]` (`k_r × n`) of `A`,
+/// preserving sparsity and non-negativity, connected by a compact `k_c × k_r` core matrix `U`.
+///
+/// # Algorithm
+/// 1. **Column selection**: Selects `k_c` skeleton column indices `J` via direct or randomized
+///    column-pivoted QR ([`crate::geqp3()`]) and gathers `C = A[:, J]` on GPU.
+/// 2. **Row selection**:
+///    - When `config.row_rank <= k_c` (or adaptive `tol` already truncated `k_c < config.col_rank`),
+///      pivots directly on `Cᵀ` (`k_c × m`) via `geqp3`, maximizing the conditioning of the
+///      intersection submatrix `A[I, J]` in `O(m k_c²)` time (Voronin & Martinsson, 2017).
+///    - When oversampled rows (`config.row_rank > k_c`) are requested, builds an independent
+///      Row-ID sketch of `A` so up to `row_rank` linearly independent rows can be selected.
+///    - Gathers `R = A[I, :]` on GPU.
+/// 3. **Core matrix construction (`U ∈ ℝ^(k_c × k_r)`)**:
+///    - [`CurCoreMethod::LeastSquares`] (default): Computes thin QR factorizations `C = Q_C R_C`
+///      and `Rᵀ = Q_R R_R`, projects `M = Q_Cᵀ A Q_R` using the lower-FLOP contraction order
+///      without forming any `m × n` temporary, and forms the globally Frobenius-optimal core
+///      `U = C⁺ A R⁺ = R_C⁺ M (R_R⁺)ᵀ` via truncated SVD pseudoinverses with cutoff `rcond`.
+///    - [`CurCoreMethod::Intersection`]: Extracts the `k_r × k_c` intersection submatrix
+///      `W = A[I, J] = C[I, :]` and computes the cross/skeleton core `U = W⁺` via truncated
+///      SVD pseudoinverse.
+///
+/// # Parameters
+/// - `client`: Active CubeCL GPU compute client.
+/// - `a`: Input `m × n` GPU-resident [`DenseMatrix`].
+/// - `config`: [`CurConfig`] specifying target column/row ranks (`col_rank`, `row_rank`),
+///   selection method, core construction method, randomized sketching parameters, adaptive
+///   pivoting tolerance `tol`, pseudoinverse `rcond`, and PRNG seed.
+///
+/// # Returns
+/// A [`CurDecomposition`] containing 0-based `col_indices`, `row_indices`, and GPU-resident
+/// factors `c`, `u`, and `r`.
+///
+/// # Errors
+/// - [`LibreSparseError::EmptyInput`] if `a` has zero rows or zero columns.
+/// - [`LibreSparseError::InvalidConfig`] if `col_rank` or `row_rank` is outside
+///   `1..=min(m, n)`, or if `tol` or `rcond` is negative or non-finite.
+/// - Propagates any GPU factorization or BLAS error from internal `geqp3`, QR, SVD, or `gemm`
+///   calls.
+///
+/// # References
+/// - Mahoney, M. W., & Drineas, P. (2009).
+///   *CUR Matrix Decompositions for Improved Data Analysis*. PNAS, 106(3), 697–702.
+/// - Voronin, S., & Martinsson, P.-G. (2017).
+///   *Efficient Algorithms for CUR and Interpolative Matrix Decompositions*. Adv. Comput. Math.,
+///   43(3), 495–516.
+/// - Sorensen, D. C., & Embree, M. (2016).
+///   *A DEIM Induced CUR Factorization*. SIAM J. Sci. Comput., 38(3), A1454–A1482.
+/// - Cheng, H., Gimbutas, Z., Martinsson, P.-G., & Rokhlin, V. (2005).
+///   *On the Compression of Low Rank Matrices*. SIAM J. Sci. Comput., 26(4), 1389–1404.
 pub fn cur_decomp<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,

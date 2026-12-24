@@ -1,20 +1,37 @@
-//! Fill-level and dual-threshold incomplete factorization preconditioners:
+//! Level-of-fill and dual-threshold incomplete factorization preconditioners for systems where
+//! zero-fill `IC(0)` / `ILU(0)` stagnates.
 //!
-//! - [`IlukPreconditioner`]: Level-of-fill Incomplete LU `ILU(k)` ($A \approx P^T L U P$) with
+//! # Preconditioners
+//! - [`IlukPreconditioner`]: Level-of-fill Incomplete LU `ILU(k)` (`A ≈ Pᵀ L U P`) combining
 //!   exact Saad symbolic level-of-fill analysis, GPU numeric factorization (exact level-scheduled
-//!   wavefront OR Chow–Patel asynchronous `ParILU(k)`), zero-allocation GPU [`refactorize`](IlukPreconditioner::refactorize),
-//!   and coalesced `LevelPackedTriangular` GPU apply with fused symmetric reordering.
-//! - [`IckPreconditioner`]: Symmetric level-of-fill Incomplete Cholesky `IC(k)` ($A \approx P^T L L^T P$),
-//!   guaranteed SPD for [`pcg_solve`](crate::pcg_solve) and [`lobpcg_solve`](crate::lobpcg_solve),
-//!   supporting exact wavefront or Chow–Patel `ParIC(k)` GPU numeric factorization and zero-allocation
-//!   GPU [`refactorize`](IckPreconditioner::refactorize).
+//!   wavefronts or Chow–Patel asynchronous `ParILU(k)` sweeps), zero-allocation GPU
+//!   [`refactorize`](IlukPreconditioner::refactorize), and coalesced `LevelPackedTriangular` GPU
+//!   apply with fused symmetric reordering. Pairs with [`GmresSolver`](crate::GmresSolver),
+//!   [`FgmresSolver`](crate::FgmresSolver), [`BiCgStabSolver`](crate::BiCgStabSolver), and
+//!   [`IdrsSolver`](crate::IdrsSolver).
+//! - [`IckPreconditioner`]: Symmetric level-of-fill Incomplete Cholesky `IC(k)`
+//!   (`A ≈ Pᵀ L Lᵀ P`), producing an SPD preconditioner suitable for
+//!   [`PcgSolver`](crate::PcgSolver), [`MinresSolver`](crate::MinresSolver), and
+//!   [`lobpcg_solve`](crate::lobpcg_solve), supporting exact wavefront or Chow–Patel `ParIC(k)`
+//!   GPU numeric factorization and zero-allocation GPU
+//!   [`refactorize`](IckPreconditioner::refactorize).
 //! - [`IlutPreconditioner`]: Saad dual-threshold `ILUT(p, τ)` combining relative drop tolerance
-//!   $\tau$ and per-row fill cap $p$, with optional symmetric reordering ([`Ordering::Rcm`],
+//!   `τ` and per-row fill cap `p`, with optional symmetric reordering ([`Ordering::Rcm`],
 //!   [`Ordering::Amd`], multicolor) and [`EquilibrationMethod`] (Ruiz / Sinkhorn / MC64), uploaded
-//!   to GPU `LevelPackedTriangular` for zero-allocation GPU apply.
+//!   to GPU `LevelPackedTriangular` storage for zero-allocation GPU apply.
 //!
-//! All GPU kernels use $\le 8$ storage buffers, zero `u64`, and zero float atomics for full
-//! portability across CUDA, Vulkan SPIR-V, and WebGPU/WGSL.
+//! All GPU kernels use at most 8 storage buffers, zero `u64`, and zero floating-point atomics for
+//! full portability across CUDA, Vulkan SPIR-V, and WebGPU/WGSL.
+//!
+//! # References
+//! - J. A. Meijerink and H. A. van der Vorst (1977), *An Iterative Solution Method for Linear
+//!   Systems of Which the Coefficient Matrix is a Symmetric M-Matrix*, Mathematics of Computation,
+//!   31(137):148–162.
+//! - Y. Saad (1994), *ILUT: A Dual Threshold Incomplete LU Factorization*, Numerical Linear
+//!   Algebra with Applications, 1(4):387–402.
+//! - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, Chapter 10.
+//! - M. Naumov (2011), *Incomplete-LU and Cholesky Preconditioned Iterative Methods Using
+//!   CUSPARSE and CUBLAS*, NVIDIA Whitepaper.
 
 use core::cmp::Reverse;
 use core::marker::PhantomData;
@@ -43,20 +60,30 @@ const FUSED_LEVEL_MAX_WIDTH: usize = 1024;
 // ============================================================================
 
 /// Configuration for [`IlukPreconditioner`] (`ILU(k)`).
+///
+/// Controls the symbolic fill level `k`, symmetric fill-reducing ordering, GPU numeric
+/// factorization backend (exact wavefront vs. Chow–Patel asynchronous `ParILU(k)`), and optional
+/// diagonal shift stabilization.
 #[derive(Debug, Clone)]
 pub struct IlukConfig {
-    /// Symbolic fill level $k \ge 0$ (`0` = `ILU(0)`, `1` = `ILU(1)`, `2` = `ILU(2)`, etc.;
-    /// default: `1`).
+    /// Symbolic fill level `k ≥ 0` (`0` = `ILU(0)`, `1` = `ILU(1)`, `2` = `ILU(2)`, etc.;
+    /// default: `1`). Higher values improve preconditioning quality on stiff/convection-dominated
+    /// systems at the cost of increased factor nonzeros and triangular solve work.
     pub fill_level: usize,
-    /// Symmetric reordering applied to $P A P^T$ before symbolic fill analysis (default:
-    /// [`Ordering::Natural`]; [`Ordering::Rcm`] or [`Ordering::Amd`] typically reduce fill-in).
+    /// Symmetric reordering applied to `P A Pᵀ` before symbolic fill analysis (default:
+    /// [`Ordering::Natural`]). [`Ordering::Rcm`] or [`Ordering::Amd`] typically reduce fill-in and
+    /// improve factorization stability.
     pub ordering: Ordering,
     /// If `true`, perform numeric factorization via Chow–Patel asynchronous fixed-point GPU
-    /// `ParILU(k)` sweeps instead of exact DAG wavefronts (default: `false`).
+    /// `ParILU(k)` sweeps instead of exact DAG wavefronts (default: `false`). Useful when deep
+    /// wavefront dependency chains limit GPU concurrency.
     pub use_par_factor: bool,
-    /// Number of Chow–Patel sweeps when `use_par_factor == true` (default: `6`).
+    /// Number of Chow–Patel fixed-point sweeps when `use_par_factor` is `true` (default: `6`;
+    /// clamped to at least `1`).
     pub par_sweeps: usize,
-    /// Optional diagonal shift added to $A_{ii}$ prior to numeric factorization (default: `0.0`).
+    /// Optional diagonal shift added to `A_{ii}` prior to numeric factorization (default: `0.0`).
+    /// Setting a nonzero shift also permits structurally missing diagonals by inserting them into
+    /// the factor pattern.
     pub diag_shift: f64,
 }
 
@@ -73,21 +100,29 @@ impl Default for IlukConfig {
 }
 
 /// Configuration for [`IckPreconditioner`] (`IC(k)`).
+///
+/// Controls the symbolic fill level `k`, symmetric ordering, GPU numeric factorization backend
+/// (exact wavefront vs. Chow–Patel asynchronous `ParIC(k)`), and optional positive diagonal shift
+/// to prevent non-positive pivots on poorly conditioned SPD matrices.
 #[derive(Debug, Clone)]
 pub struct IckConfig {
-    /// Symbolic fill level $k \ge 0$ (`0` = `IC(0)`, `1` = `IC(1)`, `2` = `IC(2)`, etc.;
-    /// default: `1`).
+    /// Symbolic fill level `k ≥ 0` (`0` = `IC(0)`, `1` = `IC(1)`, `2` = `IC(2)`, etc.;
+    /// default: `1`). Higher values reduce PCG/MINRES iterations on stiff SPD matrices at the cost
+    /// of extra nonzeros in `L`.
     pub fill_level: usize,
-    /// Symmetric reordering applied to $P A P^T$ before symbolic fill analysis (default:
-    /// [`Ordering::Natural`]; [`Ordering::Rcm`] or [`Ordering::Amd`] reduce fill-in).
+    /// Symmetric reordering applied to `P A Pᵀ` before symbolic fill analysis (default:
+    /// [`Ordering::Natural`]). [`Ordering::Rcm`] or [`Ordering::Amd`] typically reduce fill-in and
+    /// improve preconditioner quality.
     pub ordering: Ordering,
     /// If `true`, perform numeric factorization via Chow–Patel asynchronous fixed-point GPU
     /// `ParIC(k)` sweeps instead of exact DAG wavefronts (default: `false`).
     pub use_par_factor: bool,
-    /// Number of Chow–Patel sweeps when `use_par_factor == true` (default: `6`).
+    /// Number of Chow–Patel fixed-point sweeps when `use_par_factor` is `true` (default: `6`;
+    /// clamped to at least `1`).
     pub par_sweeps: usize,
-    /// Optional positive diagonal shift added to $A_{ii}$ prior to numeric factorization
-    /// (default: `0.0`).
+    /// Optional positive diagonal shift added to `A_{ii}` prior to numeric factorization
+    /// (default: `0.0`). A positive shift stabilizes `IC(k)` when incomplete elimination produces
+    /// a non-positive pivot and allows missing structural diagonals.
     pub diag_shift: f64,
 }
 
@@ -104,21 +139,29 @@ impl Default for IckConfig {
 }
 
 /// Configuration for [`IlutPreconditioner`] (Saad dual-threshold `ILUT(p, τ)`).
+///
+/// Balances preconditioner accuracy against memory and triangular-solve cost via both a relative
+/// magnitude drop tolerance `τ` and a strict per-row fill cap `p`, with optional symmetric
+/// reordering and row/column equilibration (including MC64 maximum-weight matching).
 #[derive(Debug, Clone)]
 pub struct IlutConfig {
-    /// Relative drop tolerance $\tau \ge 0$: entries smaller than $\tau \|A_{i,:}\|_2$ are
-    /// dropped during row elimination (default: `1e-3`).
+    /// Relative drop tolerance `τ ≥ 0`: candidate entries smaller in magnitude than
+    /// `τ · ‖A_{i,:}‖₂` are dropped during row elimination (default: `1e-3`). Smaller values retain
+    /// more entries and yield a stronger preconditioner.
     pub drop_tol: f64,
-    /// Maximum number of off-diagonal entries retained per row in $L$ and per row in $U$
-    /// (default: `20`).
+    /// Maximum number of off-diagonal entries retained per row in `L` and per row in `U`
+    /// (default: `20`). Bounds factor memory to at most `(2 * max_fill_per_row + 1) * n` entries.
     pub max_fill_per_row: usize,
-    /// Minimum relative pivot threshold; near-zero diagonals $|u_{ii}| < \text{pivot\_tol} \cdot
-    /// \max(\|A_{i,:}\|_2, 1)$ are clamped to prevent breakdown (default: `1e-12`).
+    /// Minimum relative pivot threshold; near-zero diagonals satisfying
+    /// `|u_{ii}| < pivot_tol · max(‖A_{i,:}‖₂, 1)` are clamped (preserving sign) to prevent
+    /// division by zero during elimination (default: `1e-12`).
     pub pivot_tol: f64,
-    /// Symmetric reordering applied before `ILUT` factorization (default: [`Ordering::Natural`]).
+    /// Symmetric reordering applied to `P A Pᵀ` before `ILUT` factorization (default:
+    /// [`Ordering::Natural`]).
     pub ordering: Ordering,
-    /// Optional matrix equilibration / MC64 matching applied before `ILUT` factorization
-    /// (default: [`EquilibrationMethod::None`]).
+    /// Optional matrix equilibration or MC64 matching applied before `ILUT` factorization
+    /// (default: [`EquilibrationMethod::None`]). Use MC64 matching for matrices with zero or small
+    /// diagonals (e.g., saddle-point or circuit matrices).
     pub equilibration: EquilibrationMethod,
 }
 
@@ -1138,13 +1181,31 @@ enum IckBackend<R: Runtime, F: Float> {
     ParIc(Box<ParIc0Preconditioner<R, F>>),
 }
 
-/// Level-of-fill Incomplete Cholesky preconditioner `IC(k)` ($A \approx P^T L L^T P$) for
-/// symmetric positive definite sparse matrices.
+/// Level-of-fill Incomplete Cholesky preconditioner `IC(k)` (`A ≈ Pᵀ L Lᵀ P`) for symmetric
+/// positive-definite (SPD) sparse matrices.
 ///
-/// Combines exact Saad symbolic level-of-fill analysis with GPU numeric factorization (exact
-/// level-scheduled wavefronts by default, or Chow–Patel asynchronous `ParIC(k)` sweeps when
-/// [`IckConfig::use_par_factor`] is enabled), zero-allocation GPU [`refactorize`](Self::refactorize),
-/// and coalesced `LevelPackedTriangular` apply with fused symmetric reordering.
+/// # Usage and Pairing
+/// Use `IckPreconditioner` when zero-fill [`Ic0Preconditioner`](crate::Ic0Preconditioner) yields
+/// slow Krylov convergence or encounters breakdown on stiff SPD systems (e.g., high-contrast
+/// elliptic PDEs, 3-D elasticity, structural FEM). Allowing controlled symbolic fill (`k = 1, 2,
+/// ...`), optional fill-reducing symmetric ordering ([`Ordering::Rcm`], [`Ordering::Amd`]), and
+/// optional positive diagonal shift produces a stronger SPD preconditioner `M = Pᵀ L Lᵀ P` that
+/// pairs directly with [`PcgSolver`](crate::PcgSolver), [`MinresSolver`](crate::MinresSolver), and
+/// [`lobpcg_solve`](crate::lobpcg_solve).
+///
+/// # Implementation
+/// Combines exact Saad Algorithm 10.5 symbolic level-of-fill analysis (on the symmetrized pattern
+/// of `P A Pᵀ`) with GPU numeric factorization—either exact level-scheduled wavefronts (default)
+/// or Chow–Patel asynchronous `ParIC(k)` sweeps when [`IckConfig::use_par_factor`] is enabled—and
+/// coalesced `LevelPackedTriangular` apply fusing symmetric permutation `P` with zero per-apply
+/// allocations.
+///
+/// # References
+/// - J. A. Meijerink and H. A. van der Vorst (1977), *An Iterative Solution Method for Linear
+///   Systems of Which the Coefficient Matrix is a Symmetric M-Matrix*, Math. Comp., 31(137).
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, Section 10.3.
+/// - M. Naumov (2011), *Incomplete-LU and Cholesky Preconditioned Iterative Methods Using
+///   CUSPARSE and CUBLAS*, NVIDIA Whitepaper.
 pub struct IckPreconditioner<R: Runtime, F: Float> {
     fill_level: usize,
     src_nnz: usize,
@@ -1152,12 +1213,54 @@ pub struct IckPreconditioner<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IckPreconditioner<R, F> {
-    /// Analyze and factorize a symmetric SPD [`CsrMatrix`] with default [`IckConfig`] (`IC(1)`).
+    /// Analyze and factorize a symmetric SPD [`CsrMatrix`] with the default [`IckConfig`]
+    /// (`IC(1)`, natural ordering, exact GPU wavefront factorization).
+    ///
+    /// # Parameters
+    /// - `client`: Compute client used for pattern readback, buffer upload, and GPU factorization.
+    /// - `a`: Square symmetric positive-definite [`CsrMatrix`].
+    ///
+    /// # Returns
+    /// A ready-to-apply [`IckPreconditioner`].
+    ///
+    /// # Errors
+    /// Propagates all errors from [`Self::from_csr_with_config`].
     pub fn from_csr(client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Self> {
         Self::from_csr_with_config(client, a, &IckConfig::default())
     }
 
-    /// Analyze and factorize a symmetric SPD [`CsrMatrix`] with explicit [`IckConfig`].
+    /// Analyze and factorize a symmetric SPD [`CsrMatrix`] with an explicit [`IckConfig`].
+    ///
+    /// # Algorithm
+    /// 1. Computes the symmetric permutation `P` specified by `config.ordering` and permutes the
+    ///    sparsity pattern to `P A Pᵀ`.
+    /// 2. Symmetrizes the pattern and runs exact Saad symbolic level-of-fill analysis up to
+    ///    `config.fill_level` (`k`).
+    /// 3. Dispatches GPU numeric factorization to either the exact DAG wavefront backend or
+    ///    Chow–Patel asynchronous `ParIC(k)` sweeps (`config.use_par_factor`), applying
+    ///    `config.diag_shift` to diagonal entries if nonzero.
+    ///
+    /// # References
+    /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, Algorithm
+    ///   10.5 & Section 10.3.
+    /// - M. Naumov (2011), *Incomplete-LU and Cholesky Preconditioned Iterative Methods Using
+    ///   CUSPARSE and CUBLAS*, NVIDIA Whitepaper.
+    ///
+    /// # Parameters
+    /// - `client`: Compute client used for symbolic upload and GPU numeric factorization.
+    /// - `a`: Square symmetric positive-definite [`CsrMatrix`].
+    /// - `config`: Fill level `k`, ordering, backend selection, and optional diagonal shift.
+    ///
+    /// # Returns
+    /// A ready-to-apply [`IckPreconditioner`] supporting zero-allocation [`Self::refactorize`].
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square.
+    /// - [`LibreSparseError::NumericalBreakdown`] if a structural diagonal is missing when
+    ///   `config.diag_shift <= 0.0`.
+    /// - [`LibreSparseError::NotPositiveDefinite`] if numeric factorization encounters a
+    ///   non-positive pivot `d ≤ 0`.
+    /// - [`LibreSparseError::DeviceError`] or ordering errors propagated during setup.
     pub fn from_csr_with_config(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
@@ -1214,8 +1317,25 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IckPreconditioner<R
         })
     }
 
-    /// Recompute numeric `IC(k)` factors on GPU for an updated matrix `a` sharing the same
+    /// Recompute numeric `IC(k)` factors on the GPU for an updated matrix `a` sharing the same
     /// sparsity pattern (**zero GPU allocations**).
+    ///
+    /// Reuses the precomputed symbolic fill pattern, ordering, and wavefront/ParIC schedules
+    /// built during [`Self::from_csr_with_config`].
+    ///
+    /// # Parameters
+    /// - `client`: Compute client used to run GPU refactorization kernels.
+    /// - `a`: Updated square [`CsrMatrix`] with the exact same `pattern_id`, dimensions, and `nnz`
+    ///   as the matrix analyzed in [`Self::from_csr_with_config`].
+    ///
+    /// # Returns
+    /// `Ok(())` once `L`, `Lᵀ`, and level-packed triangular solve buffers are updated.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidCsr`] if `a`'s dimensions, `nnz`, or `pattern_id` do not match
+    ///   analysis.
+    /// - [`LibreSparseError::NotPositiveDefinite`] if a non-positive pivot `d ≤ 0` is encountered.
+    /// - [`LibreSparseError::DeviceError`] on GPU status readback failure.
     pub fn refactorize(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
         match &mut self.backend {
             IckBackend::Wavefront(inner) => inner.refactorize(client, a),
@@ -1223,13 +1343,19 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IckPreconditioner<R
         }
     }
 
-    /// Symbolic fill level $k$.
+    /// Symbolic fill level `k` configured for this `IC(k)` preconditioner.
+    ///
+    /// # Returns
+    /// The fill level `k ≥ 0`.
     #[inline]
     pub fn fill_level(&self) -> usize {
         self.fill_level
     }
 
-    /// Number of stored nonzeros in the lower Cholesky factor $L$.
+    /// Number of stored nonzeros in the lower Cholesky factor `L` (including diagonal).
+    ///
+    /// # Returns
+    /// Nonzero count `nnz(L)`.
     #[inline]
     pub fn factor_nnz(&self) -> usize {
         match &self.backend {
@@ -1238,8 +1364,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IckPreconditioner<R
         }
     }
 
-    /// Fill ratio $\text{nnz}(L + L^T) / \text{nnz}(A)$ (counted approximately as
-    /// `2 * nnz(L) / nnz(A)`).
+    /// Approximate fill ratio `2 · nnz(L) / nnz(A)` relative to the input matrix `A`.
+    ///
+    /// # Returns
+    /// Ratio of factor storage to original matrix storage (`1.0` if `nnz(A) == 0`).
     #[inline]
     pub fn fill_ratio(&self) -> f64 {
         let l_nnz = self.factor_nnz();
@@ -1250,7 +1378,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IckPreconditioner<R
         }
     }
 
-    /// Number of DAG wavefront levels in `L`.
+    /// Number of DAG wavefront levels in the lower factor `L` for triangular solves.
+    ///
+    /// # Returns
+    /// Count of triangular-solve dependency levels in `L`.
     #[inline]
     pub fn num_levels(&self) -> usize {
         match &self.backend {
@@ -1652,13 +1783,34 @@ enum IlukBackend<R: Runtime, F: Float> {
     ParIlu(Box<ParIlu0Preconditioner<R, F>>),
 }
 
-/// Level-of-fill Incomplete LU preconditioner `ILU(k)` ($A \approx P^T L U P$) for general
+/// Level-of-fill Incomplete LU preconditioner `ILU(k)` (`A ≈ Pᵀ L U P`) for general
 /// non-symmetric sparse matrices.
 ///
-/// Combines exact Saad symbolic level-of-fill analysis with GPU numeric factorization (exact
-/// level-scheduled wavefronts by default, or Chow–Patel asynchronous `ParILU(k)` sweeps when
-/// [`IlukConfig::use_par_factor`] is enabled), zero-allocation GPU [`refactorize`](Self::refactorize),
-/// and coalesced `LevelPackedTriangular` apply with fused symmetric reordering.
+/// # Usage and Pairing
+/// Use `IlukPreconditioner` when zero-fill [`Ilu0Preconditioner`](crate::Ilu0Preconditioner)
+/// causes Krylov solvers to stagnate on stiff, indefinite, or strongly non-symmetric systems
+/// (e.g., convection-diffusion, Navier–Stokes, semiconductor / circuit Jacobians). Allowing
+/// controlled symbolic fill (`k = 1, 2, ...`), optional fill-reducing symmetric ordering
+/// ([`Ordering::Rcm`], [`Ordering::Amd`]), and optional diagonal shift yields a much stronger
+/// preconditioner `M = Pᵀ L U P` that pairs naturally with [`GmresSolver`](crate::GmresSolver),
+/// [`FgmresSolver`](crate::FgmresSolver), [`BiCgStabSolver`](crate::BiCgStabSolver), and
+/// [`IdrsSolver`](crate::IdrsSolver). When numerical magnitude-based dropping or equilibration /
+/// MC64 matching is required (e.g., zero diagonals or widely varying entry scales), prefer
+/// [`IlutPreconditioner`].
+///
+/// # Implementation
+/// Combines exact Saad Algorithm 10.5 symbolic level-of-fill analysis on `P A Pᵀ` with GPU numeric
+/// factorization—either exact level-scheduled wavefronts (default) or Chow–Patel asynchronous
+/// `ParILU(k)` sweeps when [`IlukConfig::use_par_factor`] is enabled—and coalesced
+/// `LevelPackedTriangular` apply fusing symmetric permutation `P` with zero per-apply allocations.
+///
+/// # References
+/// - J. A. Meijerink and H. A. van der Vorst (1977), *An Iterative Solution Method for Linear
+///   Systems of Which the Coefficient Matrix is a Symmetric M-Matrix*, Math. Comp., 31(137).
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, Algorithm 10.5
+///   & Section 10.3.3.
+/// - M. Naumov (2011), *Incomplete-LU and Cholesky Preconditioned Iterative Methods Using
+///   CUSPARSE and CUBLAS*, NVIDIA Whitepaper.
 pub struct IlukPreconditioner<R: Runtime, F: Float> {
     fill_level: usize,
     src_nnz: usize,
@@ -1666,12 +1818,53 @@ pub struct IlukPreconditioner<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IlukPreconditioner<R, F> {
-    /// Analyze and factorize a square [`CsrMatrix`] with default [`IlukConfig`] (`ILU(1)`).
+    /// Analyze and factorize a square [`CsrMatrix`] with the default [`IlukConfig`] (`ILU(1)`,
+    /// natural ordering, exact GPU wavefront factorization).
+    ///
+    /// # Parameters
+    /// - `client`: Compute client used for pattern readback, buffer upload, and GPU factorization.
+    /// - `a`: Square [`CsrMatrix`] to factorize.
+    ///
+    /// # Returns
+    /// A ready-to-apply [`IlukPreconditioner`].
+    ///
+    /// # Errors
+    /// Propagates all errors from [`Self::from_csr_with_config`].
     pub fn from_csr(client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Self> {
         Self::from_csr_with_config(client, a, &IlukConfig::default())
     }
 
-    /// Analyze and factorize a square [`CsrMatrix`] with explicit [`IlukConfig`].
+    /// Analyze and factorize a square [`CsrMatrix`] with an explicit [`IlukConfig`].
+    ///
+    /// # Algorithm
+    /// 1. Computes the symmetric ordering `P` requested by `config.ordering` and permutes the
+    ///    sparsity pattern to `P A Pᵀ`.
+    /// 2. Runs exact Saad Algorithm 10.5 symbolic level-of-fill analysis up to
+    ///    `config.fill_level` (`k`).
+    /// 3. Dispatches GPU numeric factorization to either the exact DAG wavefront backend or
+    ///    Chow–Patel asynchronous `ParILU(k)` sweeps (`config.use_par_factor`), adding
+    ///    `config.diag_shift` to diagonal entries if nonzero.
+    ///
+    /// # References
+    /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, Algorithm
+    ///   10.5.
+    /// - M. Naumov (2011), *Incomplete-LU and Cholesky Preconditioned Iterative Methods Using
+    ///   CUSPARSE and CUBLAS*, NVIDIA Whitepaper.
+    ///
+    /// # Parameters
+    /// - `client`: Compute client used for symbolic upload and GPU numeric factorization.
+    /// - `a`: Square [`CsrMatrix`] to factorize.
+    /// - `config`: Fill level `k`, ordering, backend selection, and optional diagonal shift.
+    ///
+    /// # Returns
+    /// A ready-to-apply [`IlukPreconditioner`] supporting zero-allocation [`Self::refactorize`].
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square.
+    /// - [`LibreSparseError::NumericalBreakdown`] if a structural diagonal is missing (when
+    ///   `config.diag_shift == 0.0`) or if numeric factorization encounters a zero pivot
+    ///   `u_{ii} == 0`.
+    /// - [`LibreSparseError::DeviceError`] or ordering errors propagated during setup.
     pub fn from_csr_with_config(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
@@ -1727,8 +1920,25 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IlukPreconditioner<
         })
     }
 
-    /// Recompute numeric `ILU(k)` factors on GPU for an updated matrix `a` sharing the same
+    /// Recompute numeric `ILU(k)` factors on the GPU for an updated matrix `a` sharing the same
     /// sparsity pattern (**zero GPU allocations**).
+    ///
+    /// Reuses the precomputed symbolic fill pattern, ordering, and wavefront/ParILU schedules
+    /// built during [`Self::from_csr_with_config`].
+    ///
+    /// # Parameters
+    /// - `client`: Compute client used to run GPU refactorization kernels.
+    /// - `a`: Updated square [`CsrMatrix`] with the exact same `pattern_id`, dimensions, and `nnz`
+    ///   as the matrix analyzed in [`Self::from_csr_with_config`].
+    ///
+    /// # Returns
+    /// `Ok(())` once `L`, `U`, and level-packed triangular solve buffers are updated.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidCsr`] if `a`'s dimensions, `nnz`, or `pattern_id` do not match
+    ///   analysis.
+    /// - [`LibreSparseError::NumericalBreakdown`] if a zero pivot `u_{ii} == 0` is encountered.
+    /// - [`LibreSparseError::DeviceError`] on GPU status readback failure.
     pub fn refactorize(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
         match &mut self.backend {
             IlukBackend::Wavefront(inner) => inner.refactorize(client, a),
@@ -1736,13 +1946,19 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IlukPreconditioner<
         }
     }
 
-    /// Symbolic fill level $k$.
+    /// Symbolic fill level `k` configured for this `ILU(k)` preconditioner.
+    ///
+    /// # Returns
+    /// The fill level `k ≥ 0`.
     #[inline]
     pub fn fill_level(&self) -> usize {
         self.fill_level
     }
 
-    /// Total stored nonzeros across $L$ (strict lower) and $U$ (diagonal + strict upper).
+    /// Total stored nonzeros across `L` (strict lower) and `U` (diagonal + strict upper).
+    ///
+    /// # Returns
+    /// Combined factor nonzero count `nnz(L + U - I)`.
     #[inline]
     pub fn factor_nnz(&self) -> usize {
         match &self.backend {
@@ -1751,7 +1967,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IlukPreconditioner<
         }
     }
 
-    /// Fill ratio $\text{nnz}(L + U) / \text{nnz}(A)$.
+    /// Fill ratio `nnz(L + U - I) / nnz(A)` relative to the input matrix `A`.
+    ///
+    /// # Returns
+    /// Ratio of stored factor entries to original matrix nonzeros (`1.0` if `nnz(A) == 0`).
     #[inline]
     pub fn fill_ratio(&self) -> f64 {
         if self.src_nnz == 0 {
@@ -1761,7 +1980,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IlukPreconditioner<
         }
     }
 
-    /// Number of DAG wavefront levels in `L`.
+    /// Number of DAG wavefront levels in the lower factor `L` for triangular solves.
+    ///
+    /// # Returns
+    /// Count of triangular-solve dependency levels in `L`.
     #[inline]
     pub fn num_levels(&self) -> usize {
         match &self.backend {
@@ -1791,12 +2013,35 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
 // IlutPreconditioner: Saad Dual-Threshold ILUT(p, tau)
 // ============================================================================
 
-/// Saad dual-threshold Incomplete LU preconditioner `ILUT(p, τ)` ($A \approx D_r^{-1} Q_r^T P^T L U P D_c^{-1}$).
+/// Saad dual-threshold Incomplete LU preconditioner `ILUT(p, τ)`
+/// (`A ≈ D_r⁻¹ Q_rᵀ Pᵀ L U P D_c⁻¹`) for challenging general non-symmetric and indefinite sparse
+/// matrices.
 ///
-/// Computes dual-threshold dropped $L$ and $U$ factors in `f64` using an $O(\text{nnz})$ sparse
-/// accumulator (with optional [`Ordering`] and [`EquilibrationMethod`] including MC64 matching),
-/// and uploads the packed triangular factors to GPU level-scheduled triangular storage for fast,
-/// zero-allocation GPU [`Preconditioner::apply`].
+/// # Usage and Pairing
+/// Use `IlutPreconditioner` when structural level-of-fill methods
+/// ([`Ilu0Preconditioner`](crate::Ilu0Preconditioner), [`IlukPreconditioner`]) fail due to large
+/// fill-in, poor numerical scaling, strong convection/indefiniteness, or structurally zero
+/// diagonals (e.g., saddle-point, KKT, circuit, or chemical kinetics Jacobians). Because dropping
+/// is driven by actual entry magnitudes (`τ · ‖A_{i,:}‖₂`) capped by `p` entries per row, `ILUT`
+/// often achieves higher accuracy per nonzero than `ILU(k)`, and optional [`EquilibrationMethod`]
+/// (including MC64 maximum-weight matching) eliminates zero diagonals before elimination.
+///
+/// Pairs naturally with [`GmresSolver`](crate::GmresSolver),
+/// [`FgmresSolver`](crate::FgmresSolver), [`BiCgStabSolver`](crate::BiCgStabSolver), and
+/// [`IdrsSolver`](crate::IdrsSolver). Note that because the sparsity pattern depends on numeric
+/// values, `IlutPreconditioner` is rebuilt via [`Self::from_csr_with_config`] when matrix entries
+/// change significantly.
+///
+/// # Implementation
+/// Computes dual-threshold dropped `L` and `U` factors in `f64` using an `O(nnz)` sparse
+/// accumulator with pivot stabilization, uploads the factors to GPU `LevelPackedTriangular`
+/// storage, and fuses both MC64 row permutation `Q_r` and symmetric ordering `P` into GPU gather
+/// permutations for zero-allocation [`Preconditioner::apply`].
+///
+/// # References
+/// - Y. Saad (1994), *ILUT: A Dual Threshold Incomplete LU Factorization*, Numerical Linear
+///   Algebra with Applications, 1(4):387–402.
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, Section 10.4.
 pub struct IlutPreconditioner<R: Runtime, F: Float> {
     n: usize,
     src_nnz: usize,
@@ -1814,13 +2059,56 @@ pub struct IlutPreconditioner<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IlutPreconditioner<R, F> {
-    /// Factorize a square [`CsrMatrix`] using default [`IlutConfig`] (`drop_tol = 1e-3`,
-    /// `max_fill_per_row = 20`).
+    /// Factorize a square [`CsrMatrix`] using the default [`IlutConfig`] (`drop_tol = 1e-3`,
+    /// `max_fill_per_row = 20`, `pivot_tol = 1e-12`, natural ordering, no equilibration).
+    ///
+    /// # Parameters
+    /// - `client`: Compute client used to read the matrix and upload packed GPU factors.
+    /// - `a`: Square [`CsrMatrix`] to factorize.
+    ///
+    /// # Returns
+    /// A ready-to-apply [`IlutPreconditioner`].
+    ///
+    /// # Errors
+    /// Propagates all errors from [`Self::from_csr_with_config`].
     pub fn from_csr(client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Self> {
         Self::from_csr_with_config(client, a, &IlutConfig::default())
     }
 
-    /// Factorize a square [`CsrMatrix`] using explicit [`IlutConfig`].
+    /// Factorize a square [`CsrMatrix`] using Saad's dual-threshold `ILUT(p, τ)` with an explicit
+    /// [`IlutConfig`].
+    ///
+    /// # Algorithm
+    /// 1. If `config.equilibration` is not [`EquilibrationMethod::None`], equilibrates `A` on the
+    ///    GPU into `Ã = Q_r D_r A D_c`.
+    /// 2. Applies symmetric ordering `P` (`config.ordering`) to `Ã`.
+    /// 3. Performs row-by-row IKJ Gaussian elimination in `f64` using an `O(nnz_row)` sparse
+    ///    accumulator: multipliers `w_k = w_k / u_{kk}` smaller than `τ · ‖A_{i,:}‖₂` are dropped,
+    ///    at most `p = config.max_fill_per_row` largest-magnitude entries are retained in each row
+    ///    of `L` and `U`, and near-zero diagonals are stabilized via `config.pivot_tol`.
+    /// 4. Uploads `L` and `U` to GPU `LevelPackedTriangular` structures with fused `(Q_r, P)`
+    ///    gather permutations for zero-allocation GPU [`Preconditioner::apply`].
+    ///
+    /// # References
+    /// - Y. Saad (1994), *ILUT: A Dual Threshold Incomplete LU Factorization*, Numer. Linear
+    ///   Algebra Appl., 1(4):387–402.
+    /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, Section
+    ///   10.4.
+    ///
+    /// # Parameters
+    /// - `client`: Compute client used for optional equilibration, host transfer, and uploading
+    ///   GPU triangular-solve factors.
+    /// - `a`: Square [`CsrMatrix`] to factorize.
+    /// - `config`: Drop tolerance `τ`, per-row fill cap `p`, pivot stabilization threshold,
+    ///   symmetric ordering, and equilibration method.
+    ///
+    /// # Returns
+    /// A ready-to-apply [`IlutPreconditioner`].
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square.
+    /// - [`LibreSparseError::DeviceError`] or errors propagated from equilibration, host transfer,
+    ///   or ordering resolution.
     pub fn from_csr_with_config(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
@@ -2132,13 +2420,28 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IlutPreconditioner<
         })
     }
 
-    /// Total stored nonzeros across $L$ (strict lower) and $U$ (diagonal + strict upper).
+    /// Returns the total number of stored nonzeros across both triangular factors.
+    ///
+    /// Counts all strictly lower-triangular entries in `L` (whose unit diagonal is implicit)
+    /// plus all diagonal and strictly upper-triangular entries in `U`.
+    ///
+    /// # Returns
+    ///
+    /// `nnz(L_strict) + nnz(U)` after threshold dropping and row-wise `p`-cap truncation.
     #[inline]
     pub fn factor_nnz(&self) -> usize {
         self.factor_nnz
     }
 
-    /// Fill ratio $\text{nnz}(L + U) / \text{nnz}(A)$.
+    /// Returns the storage fill ratio `nnz(L + U) / nnz(A)` relative to the input matrix.
+    ///
+    /// Values near `1.0` indicate memory usage comparable to `A` (similar to ILU(0)), whereas
+    /// larger values reflect additional numerical fill retained under [`IlutConfig::drop_tol`]
+    /// and [`IlutConfig::max_fill_per_row`].
+    ///
+    /// # Returns
+    ///
+    /// `self.factor_nnz() as f64 / nnz(A) as f64`, or `1.0` when `A` has zero stored nonzeros.
     #[inline]
     pub fn fill_ratio(&self) -> f64 {
         if self.src_nnz == 0 {
@@ -2148,7 +2451,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IlutPreconditioner<
         }
     }
 
-    /// Number of DAG wavefront levels in `L`.
+    /// Returns the number of DAG wavefront levels in the lower factor `L`.
+    ///
+    /// Each level corresponds to one GPU synchronization wave during the forward triangular
+    /// solve `L y = r`; fewer levels expose greater intra-wave parallelism.
+    ///
+    /// # Returns
+    ///
+    /// Number of level-scheduled wavefronts in `L` (`0` for an empty matrix).
     #[inline]
     pub fn num_levels(&self) -> usize {
         self.l_packed.num_levels()

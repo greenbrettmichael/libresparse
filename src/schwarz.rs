@@ -1,21 +1,49 @@
-//! GPU Overlapping Domain Decomposition Preconditioners (`AdditiveSchwarzPreconditioner`).
+//! GPU Overlapping Domain Decomposition Preconditioners ([`AdditiveSchwarzPreconditioner`]).
 //!
-//! Implements 1-level and 2-level **Overlapping Restricted Additive Schwarz (`RAS`)**, symmetric
-//! **Additive Schwarz (`AS`)**, and **Scaled Additive Schwarz (`ScaledAdditive`, partition-of-unity)**
-//! preconditioners built on:
-//! - Multilevel graph partitioning ([`crate::ordering::k_way_partition_csr`]) with configurable
-//!   algebraic overlap depth $\delta \ge 0$.
-//! - Parallel GPU local subdomain solves via either strided-batched GPU dense Cholesky/LU
-//!   (`potrf_strided_batched` / `getrf_strided_batched`, when `max_sub_size <= 64`) or a single
-//!   block-diagonal supernodal `SparseCholesky` / `SparseLu` solve across all subdomains
-//!   simultaneously on GPU.
-//! - Zero-atomic GPU restriction and gathered prolongation kernels (100% WebGPU/WGSL-safe).
-//! - Optional 2-level coarse-space correction:
-//!   - [`CoarseSpaceKind::Nicolaides`]: piecewise-constant partition-of-unity Galerkin coarse grid.
-//!   - [`CoarseSpaceKind::Spectral`]: local subdomain spectral (GenEO-style) coarse space targeting
-//!     high-contrast coefficient jumps ($10^6\times$) and strong anisotropy where AMG degrades.
+//! Implements 1-level and 2-level **Restricted Additive Schwarz (`RAS`)**, classical symmetric
+//! **Additive Schwarz (`AS`)**, and partition-of-unity **Scaled Additive Schwarz (`ScaledAdditive`)**
+//! domain decomposition preconditioners on the GPU:
+//!
+//! - **Partitioning & algebraic overlap**: partitions the symmetric adjacency graph of `A` using
+//!   multilevel k-way graph partitioning ([`k_way_partition_csr`](crate::k_way_partition_csr)) into
+//!   non-overlapping cores `Ω_i⁰`, then expands each subdomain by `δ >= 0` BFS hops into
+//!   overlapping regions `Ω_i^δ`.
+//! - **Parallel GPU local subdomain solves**: solves all subdomain subproblems `A_i⁻¹` in parallel
+//!   on the GPU using either strided-batched dense Cholesky/LU (when `use_gpu_batched` is enabled
+//!   and the maximum extended subdomain size is `<= 64`) or a single block-diagonal
+//!   [`SparseCholesky`] / [`SparseLu`] factorization across all subdomains simultaneously.
+//! - **Zero-atomic GPU transfers**: restriction and gathered prolongation execute via read-only
+//!   gather kernels with zero floating-point atomics (portable across CUDA and WebGPU/WGSL).
+//! - **Optional 2-level coarse-space correction**:
+//!   - [`CoarseSpaceKind::Nicolaides`]: piecewise-constant Galerkin coarse grid (1 DOF per
+//!     subdomain).
+//!   - [`CoarseSpaceKind::Spectral`]: local subdomain spectral (GenEO-style) coarse space
+//!     targeting high-contrast coefficient jumps (e.g., `10⁶×`) and strong anisotropy where AMG
+//!     can degrade.
 //!   - [`CoarseSpaceKind::SchurInterface`]: subdomain-interface Schur complement condensation
-//!     powered by [`crate::SparseSchurSolver`].
+//!     powered by [`SparseSchurSolver`].
+//!
+//! # Solver Pairing
+//!
+//! - [`SchwarzVariant::Restricted`] (`RAS`): non-symmetric but typically converges fastest; pair
+//!   with [`gmres_solve`](crate::gmres_solve), [`fgmres_solve`](crate::fgmres_solve),
+//!   [`bicgstab_solve`](crate::bicgstab_solve), or [`idrs_solve`](crate::idrs_solve).
+//! - [`SchwarzVariant::Additive`] (`AS`) and [`SchwarzVariant::ScaledAdditive`]: symmetric
+//!   positive-definite when `A` is SPD (including with additive or symmetrized multiplicative
+//!   2-level coarse correction); pair with [`pcg_solve`](crate::pcg_solve).
+//!
+//! # References
+//!
+//! - X.-C. Cai and M. Sarkis, "A Restricted Additive Schwarz Preconditioner for General Sparse
+//!   Linear Systems," *SIAM Journal on Scientific Computing*, 21(2):792–797, 1999.
+//! - A. Toselli and O. Widlund, *Domain Decomposition Methods — Algorithms and Theory*, Springer
+//!   Series in Computational Mathematics, Vol. 34, 2005.
+//! - M. Dryja and O. B. Widlund, "An Additive Variant of the Schwarz Alternating Method for the
+//!   Case of Many Subregions," Technical Report 339, Courant Institute, NYU, 1987.
+//! - R. A. Nicolaides, "Deflation of Conjugate Gradients with Applications to Boundary Value
+//!   Problems," *SIAM Journal on Numerical Analysis*, 24(2):355–365, 1987.
+//! - E. Efstathiou and M. J. Gander, "Why Restricted Additive Schwarz Converges Faster than
+//!   Additive Schwarz," *BIT Numerical Mathematics*, 43(5):945–959, 2003.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
@@ -55,68 +83,107 @@ fn grid_2d_for_threads(total_threads: usize, block_size: u32) -> (CubeCount, Cub
     )
 }
 
-/// Overlapping Schwarz restriction/prolongation variant.
+/// Overlapping Schwarz restriction and prolongation variant for [`AdditiveSchwarzPreconditioner`].
+///
+/// Controls how overlapping subdomain solutions are combined back onto the global vector and
+/// whether the preconditioner preserves symmetry for [`pcg_solve`](crate::pcg_solve).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchwarzVariant {
-    /// **Restricted Additive Schwarz (`RAS`)** (Cai & Sarkis 1999): restricts over the full
-    /// overlapping subdomain $\Omega_i^\delta$ and prolongates strictly onto the non-overlapping
-    /// core $\Omega_i^0$. Non-symmetric, faster convergence (ideal for GMRES/FGMRES/BiCGSTAB).
+    /// **Restricted Additive Schwarz (`RAS`)** (Cai & Sarkis, 1999).
+    ///
+    /// Applies `M⁻¹ = ∑_i R_{i,0}ᵀ A_i⁻¹ R_{i,δ}`: restricts over the full overlapping subdomain
+    /// `Ω_i^δ` and prolongates strictly onto the non-overlapping core `Ω_i⁰`. Non-symmetric, but
+    /// eliminates overlap double-counting and typically converges faster than classical AS; pair
+    /// with [`gmres_solve`](crate::gmres_solve), [`fgmres_solve`](crate::fgmres_solve),
+    /// [`bicgstab_solve`](crate::bicgstab_solve), or [`idrs_solve`](crate::idrs_solve).
     Restricted,
-    /// Classical symmetric **Additive Schwarz (`AS`)**: $M^{-1} = \sum_i R_{i,\delta}^T A_i^{-1} R_{i,\delta}$.
-    /// SPD when $A$ is SPD (compatible with PCG).
+    /// Classical symmetric **Additive Schwarz (`AS`)** (Dryja & Widlund, 1987).
+    ///
+    /// Applies `M⁻¹ = ∑_i R_{i,δ}ᵀ A_i⁻¹ R_{i,δ}`: sums contributions across all overlapping
+    /// subdomains containing each vertex. Strictly SPD when `A` is SPD, making it directly
+    /// compatible with [`pcg_solve`](crate::pcg_solve).
     Additive,
-    /// Symmetric **Partition-of-Unity Scaled Additive Schwarz**:
-    /// $M^{-1} = \sum_i D_i R_{i,\delta}^T A_i^{-1} R_{i,\delta} D_i$ with
-    /// $D_i = \operatorname{diag}(1/\sqrt{\text{mult}(v)})$. Preserves SPD symmetry for PCG while
-    /// avoiding overlap overshooting.
+    /// Symmetric **Partition-of-Unity Scaled Additive Schwarz**.
+    ///
+    /// Applies `M⁻¹ = ∑_i D_i R_{i,δ}ᵀ A_i⁻¹ R_{i,δ} D_i` where
+    /// `D_i = diag(1 / sqrt(mult(v)))` and `mult(v)` is the number of overlapping subdomains
+    /// containing vertex `v`. Preserves SPD symmetry for [`pcg_solve`](crate::pcg_solve) while
+    /// preventing overlap overshooting.
     ScaledAdditive,
 }
 
-/// Local direct solver choice for subdomain solves $A_i^{-1}$.
+/// Local direct solver backend for inverting subdomain matrices `A_i` in
+/// [`AdditiveSchwarzPreconditioner`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalSolverKind {
-    /// Automatically choose Cholesky for symmetric positive-definite matrices, falling back to LU
-    /// for indefinite or non-symmetric matrices.
+    /// Automatically attempts Cholesky factorization first (exploiting symmetry and positive
+    /// definiteness when possible) and transparently falls back to partial-pivoted LU if `A` is
+    /// nonsymmetric or indefinite.
     Auto,
-    /// Sparse / batched-dense Cholesky ($L L^T$) for SPD systems.
+    /// Forces Cholesky factorization (`L Lᵀ`) via batched dense or block-diagonal
+    /// [`SparseCholesky`]; requires every subdomain block `A_i` to be SPD.
     Cholesky,
-    /// Sparse / batched-dense partial-pivoted LU ($P A = L U$) for general or indefinite systems.
+    /// Forces partial-pivoted LU factorization (`P A_i = L U`) via batched dense or block-diagonal
+    /// [`SparseLu`]; works for general nonsymmetric or indefinite systems.
     Lu,
 }
 
-/// Optional 2-level coarse-space correction strategy.
+/// Optional 2-level coarse-space correction strategy for [`AdditiveSchwarzPreconditioner`].
+///
+/// A 1-level overlapping Schwarz preconditioner propagates information only across neighboring
+/// subdomains per iteration, so iteration counts grow with the number of subdomains. Adding a
+/// 2-level coarse space couples all subdomains globally for scalable convergence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoarseSpaceKind {
-    /// 1-level overlapping Schwarz (no coarse grid).
+    /// 1-level overlapping Schwarz with no coarse-grid correction.
     None,
-    /// 2-level **Nicolaides** piecewise-constant Galerkin coarse space (1 coarse DOF per subdomain).
+    /// 2-level **Nicolaides** piecewise-constant Galerkin coarse space (1 coarse DOF per subdomain
+    /// core `Ω_i⁰`). Cheap to build and effective for scalar elliptic PDEs.
     Nicolaides,
     /// 2-level **Spectral (GenEO-style)** coarse space capturing the smoothest local subdomain
-    /// eigenmodes for high-contrast jumps and strong anisotropy.
+    /// Neumann modes via shifted power iteration. Targets high-contrast coefficient jumps and
+    /// strong anisotropy where piecewise-constant coarse spaces or standard AMG lose scalability.
     Spectral,
-    /// 2-level **Schur Interface** condensation using [`SparseSchurSolver`] on subdomain boundaries.
+    /// 2-level **Schur Interface** condensation built from subdomain boundary vertices.
+    ///
+    /// Uses an exact [`SparseSchurSolver`] interface Schur complement when the interface size is
+    /// small (`<= 384`), and otherwise constructs an interface-face plus interior-aggregate
+    /// Galerkin coarse space.
     SchurInterface,
 }
 
-/// Configuration for [`AdditiveSchwarzPreconditioner`].
+/// Configuration parameters for constructing an [`AdditiveSchwarzPreconditioner`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchwarzConfig {
-    /// Target number of subdomains (`0` = automatic heuristic based on matrix size).
+    /// Target number of subdomains (`0` selects an automatic heuristic `(n / 64).clamp(2, 64).min(n)`).
     pub num_subdomains: usize,
-    /// Algebraic graph overlap depth $\delta \ge 0$ (`0` = block Jacobi, `1` = 1-hop overlap, `2` = 2-hop).
+    /// Algebraic graph overlap depth `δ >= 0` (`0` = non-overlapping block Jacobi, `1` = 1-hop
+    /// overlap, `2` = 2-hop overlap). Larger overlap improves convergence at the cost of larger
+    /// local subdomain solves.
     pub overlap: usize,
-    /// Schwarz restriction/prolongation variant (`Restricted`, `Additive`, or `ScaledAdditive`).
+    /// Overlapping Schwarz restriction/prolongation variant ([`SchwarzVariant::Restricted`],
+    /// [`SchwarzVariant::Additive`], or [`SchwarzVariant::ScaledAdditive`]).
     pub variant: SchwarzVariant,
-    /// Local subdomain direct solver (`Auto`, `Cholesky`, or `Lu`).
+    /// Local subdomain direct solver backend ([`LocalSolverKind::Auto`],
+    /// [`LocalSolverKind::Cholesky`], or [`LocalSolverKind::Lu`]).
     pub local_solver: LocalSolverKind,
-    /// 2-level coarse-space correction (`None`, `Nicolaides`, `Spectral`, or `SchurInterface`).
+    /// Optional 2-level coarse-space correction ([`CoarseSpaceKind::None`],
+    /// [`CoarseSpaceKind::Nicolaides`], [`CoarseSpaceKind::Spectral`], or
+    /// [`CoarseSpaceKind::SchurInterface`]).
     pub coarse_space: CoarseSpaceKind,
-    /// Number of local spectral modes per subdomain when `coarse_space == Spectral` (default `2`).
+    /// Number of smooth local spectral modes extracted per subdomain when
+    /// `coarse_space == CoarseSpaceKind::Spectral` (default `2`).
     pub coarse_modes_per_subdomain: usize,
-    /// If `true`, applies coarse-grid correction multiplicatively (hybrid 2-level) instead of
-    /// additively. Automatically symmetrized when `variant != Restricted` to preserve SPD for PCG.
+    /// If `true`, applies the 2-level Galerkin coarse-grid correction multiplicatively (hybrid
+    /// 2-level) instead of additively.
+    ///
+    /// When `variant != SchwarzVariant::Restricted`, a symmetrized coarse-fine-coarse
+    /// multiplicative correction is applied automatically to preserve SPD symmetry for
+    /// [`pcg_solve`](crate::pcg_solve).
     pub multiplicative_coarse: bool,
-    /// Prefer GPU strided-batched dense Cholesky/LU when `max_subdomain_size <= 64` (default `true`).
+    /// If `true` (default), prefers GPU strided-batched dense Cholesky/LU whenever the largest
+    /// extended subdomain size satisfies `max |Ω_i^δ| <= 64`; otherwise uses a single
+    /// block-diagonal [`SparseCholesky`] or [`SparseLu`] solve.
     pub use_gpu_batched: bool,
 }
 
@@ -282,7 +349,36 @@ enum CoarseCorrection<R: Runtime, F: Float + CubeElement + num_traits::Float> {
 // AdditiveSchwarzPreconditioner
 // ============================================================================
 
-/// GPU 1-level / 2-level Overlapping Domain Decomposition Preconditioner (`RAS` / `AS` / `ScaledAS`).
+/// GPU 1-level / 2-level Overlapping Domain Decomposition Preconditioner (`RAS` / `AS` /
+/// `ScaledAdditive`) implementing [`Preconditioner`].
+///
+/// Decomposes the graph of `A` into overlapping subdomains `Ω_i^δ`, solves all local subdomain
+/// problems `A_i⁻¹` concurrently on the GPU (via strided-batched dense Cholesky/LU for small
+/// subdomains or a single block-diagonal sparse direct solve for larger subdomains), transfers
+/// residuals and updates using zero-atomic gather kernels, and optionally adds a 2-level global
+/// coarse-space correction ([`CoarseSpaceKind`]).
+///
+/// # Solver Pairing
+///
+/// - [`SchwarzVariant::Restricted`] (`RAS`): non-symmetric; pair with
+///   [`gmres_solve`](crate::gmres_solve), [`fgmres_solve`](crate::fgmres_solve),
+///   [`bicgstab_solve`](crate::bicgstab_solve), or [`idrs_solve`](crate::idrs_solve).
+/// - [`SchwarzVariant::Additive`] (`AS`) and [`SchwarzVariant::ScaledAdditive`]: SPD when `A` is
+///   SPD (including with additive or symmetrized multiplicative 2-level coarse correction); pair
+///   with [`pcg_solve`](crate::pcg_solve).
+///
+/// # References
+///
+/// - X.-C. Cai and M. Sarkis, "A Restricted Additive Schwarz Preconditioner for General Sparse
+///   Linear Systems," *SIAM Journal on Scientific Computing*, 21(2):792–797, 1999.
+/// - A. Toselli and O. Widlund, *Domain Decomposition Methods — Algorithms and Theory*, Springer,
+///   2005.
+/// - M. Dryja and O. B. Widlund, "An Additive Variant of the Schwarz Alternating Method for the
+///   Case of Many Subregions," Technical Report 339, Courant Institute, NYU, 1987.
+/// - R. A. Nicolaides, "Deflation of Conjugate Gradients with Applications to Boundary Value
+///   Problems," *SIAM Journal on Numerical Analysis*, 24(2):355–365, 1987.
+/// - E. Efstathiou and M. J. Gander, "Why Restricted Additive Schwarz Converges Faster than
+///   Additive Schwarz," *BIT Numerical Mathematics*, 43(5):945–959, 2003.
 pub struct AdditiveSchwarzPreconditioner<R: Runtime, F: Float + CubeElement + num_traits::Float> {
     n: usize,
     config: SchwarzConfig,
@@ -306,7 +402,39 @@ pub struct AdditiveSchwarzPreconditioner<R: Runtime, F: Float + CubeElement + nu
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdditiveSchwarzPreconditioner<R, F> {
-    /// Build a 1-level or 2-level overlapping Schwarz preconditioner for square matrix `a`.
+    /// Builds a 1-level or 2-level overlapping Schwarz preconditioner for a square sparse matrix.
+    ///
+    /// Performs the following setup stages:
+    /// 1. Partitions the symmetric adjacency graph of `a` into non-overlapping subdomain cores
+    ///    `Ω_i⁰` via [`k_way_partition_csr`](crate::k_way_partition_csr).
+    /// 2. Expands each core by `config.overlap` BFS hops into overlapping sets `Ω_i^δ`.
+    /// 3. Extracts and factors all local subdomain blocks `A_i` in parallel on the GPU using
+    ///    strided-batched dense Cholesky/LU when `config.use_gpu_batched && max |Ω_i^δ| <= 64`,
+    ///    or a single block-diagonal [`SparseCholesky`] / [`SparseLu`] solver otherwise.
+    /// 4. Builds zero-atomic GPU restriction and gathered prolongation index/weight maps matching
+    ///    `config.variant`.
+    /// 5. Optionally constructs and factors the 2-level coarse correction specified by
+    ///    `config.coarse_space`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to allocate buffers and factor subdomain/coarse
+    ///   operators on the GPU.
+    /// - `a`: Non-empty square `n × n` sparse matrix in CSR format.
+    /// - `config`: Subdomain partitioning, overlap, variant, local solver, and coarse-space
+    ///   configuration.
+    ///
+    /// # Returns
+    ///
+    /// A constructed [`AdditiveSchwarzPreconditioner`] ready for [`Preconditioner::apply`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+    /// - [`LibreSparseError::InvalidConfig`] if `a` is empty (`a.nrows() == 0`).
+    /// - [`LibreSparseError::NumericalBreakdown`] or other factorization/device errors if
+    ///   explicit [`LocalSolverKind::Cholesky`] fails on a non-SPD subdomain block, or if LU /
+    ///   coarse-space factorization or GPU memory transfer fails.
     pub fn build(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
@@ -670,42 +798,70 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdditiveSchwarzPrec
         })
     }
 
-    /// Matrix dimension `n`.
+    /// Returns the dimension `n` of the preconditioned `n × n` matrix.
+    ///
+    /// # Returns
+    ///
+    /// Number of rows/columns `n`.
     pub fn nrows(&self) -> usize {
         self.n
     }
 
-    /// Number of subdomains constructed by multilevel graph partitioning.
+    /// Returns the number of subdomains constructed by multilevel graph partitioning.
+    ///
+    /// # Returns
+    ///
+    /// Actual subdomain count (may be smaller than requested if the graph has fewer vertices).
     pub fn num_subdomains(&self) -> usize {
         self.num_subdomains
     }
 
-    /// Overlap depth $\delta$.
+    /// Returns the algebraic graph overlap depth `δ`.
+    ///
+    /// # Returns
+    ///
+    /// Non-negative BFS hop depth (`0` = block Jacobi, `1` = 1-hop overlap, etc.).
     pub fn overlap(&self) -> usize {
         self.config.overlap
     }
 
-    /// Dimension of the 2-level coarse space (`0` for 1-level Schwarz).
+    /// Returns the dimension of the 2-level coarse space (`0` for 1-level Schwarz).
+    ///
+    /// # Returns
+    ///
+    /// Number of coarse degrees of freedom `n_c` (or `0` when [`CoarseSpaceKind::None`] is used).
     pub fn coarse_dim(&self) -> usize {
         self.coarse_dim
     }
 
-    /// Non-overlapping core size $|\Omega_i^0|$ of each subdomain.
+    /// Returns the non-overlapping core size `|Ω_i⁰|` of each subdomain.
+    ///
+    /// # Returns
+    ///
+    /// Slice of length `self.num_subdomains()` whose entries sum to `self.nrows()`.
     pub fn subdomain_core_sizes(&self) -> &[usize] {
         &self.subdomain_core_sizes
     }
 
-    /// Extended overlapping size $|\Omega_i^\delta|$ of each subdomain.
+    /// Returns the extended overlapping size `|Ω_i^δ|` of each subdomain.
+    ///
+    /// # Returns
+    ///
+    /// Slice of length `self.num_subdomains()` with `ext_size >= core_size` for every subdomain.
     pub fn subdomain_ext_sizes(&self) -> &[usize] {
         &self.subdomain_ext_sizes
     }
 
-    /// Whether SPD Cholesky was selected for local subdomain solves (`false` = LU).
+    /// Returns whether SPD Cholesky factorization was selected for local subdomain solves.
+    ///
+    /// # Returns
+    ///
+    /// `true` if local blocks were factored with Cholesky (`L Lᵀ`), or `false` if LU was used.
     pub fn uses_cholesky(&self) -> bool {
         self.used_cholesky
     }
 
-    /// Apply only the 1-level fine overlapping Schwarz operator $M_{\text{fine}}^{-1} r \to z$.
+    /// Apply only the 1-level fine overlapping Schwarz operator `M_fine⁻¹ r -> z`.
     fn apply_fine(
         &self,
         client: &ComputeClient<R>,
@@ -779,6 +935,28 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdditiveSchwarzPrec
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F>
     for AdditiveSchwarzPreconditioner<R, F>
 {
+    /// Applies the 1-level or 2-level overlapping Schwarz preconditioner `z = M⁻¹ r` on the GPU.
+    ///
+    /// Executes the fine-level overlapping subdomain solves via zero-atomic restriction and
+    /// gathered prolongation kernels, and (when configured) combines them with the 2-level
+    /// Galerkin coarse-space or Schur-interface correction (additively or multiplicatively;
+    /// symmetrized coarse-fine-coarse when `multiplicative_coarse` is `true` and
+    /// `variant != SchwarzVariant::Restricted`).
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to run GPU kernels and local/coarse solves.
+    /// - `r`: Input residual vector of length `n`.
+    /// - `z`: Output preconditioned vector of length `n`, overwritten with `M⁻¹ r`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `r.len() != n` or `z.len() != n`.
+    /// - Errors propagated from the underlying local or coarse-level direct solvers.
     fn apply(
         &self,
         client: &ComputeClient<R>,

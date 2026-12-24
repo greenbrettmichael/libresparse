@@ -1,15 +1,40 @@
-//! Large-scale sparse low-rank Lyapunov and Sylvester equation solvers:
-//! - [`lyap_low_rank_eksm`]: Simoncini's (2007) Extended Krylov Subspace Method for
-//!   $A X + X A^T + B B^T = 0$ ($X \approx Z Z^T$), alternating GPU `csr_spmm` and a single
-//!   GPU `SparseCholesky` (for SPD $-A$) or `SparseLu` factorization.
-//! - [`lyap_low_rank_adi`]: Residual-based Low-Rank Cholesky-Factor ADI (LRCF-ADI,
-//!   Li–White 2002 / Benner–Kürschner–Saak 2014) for $A X + X A^T + B B^T = 0$ with automatic
-//!   Wachspress elliptic shift generation, symbolic-analysis reuse across shifts, exact
-//!   $O(p^2 n)$ GPU residual monitoring, and QR+SVD column compression.
-//! - [`sylvester_low_rank_eksm`]: Coupled Extended Krylov Subspace Method for large-scale sparse
-//!   Sylvester equations $A X + X B + E F^T = 0$ ($X \approx Z_A Y Z_B^T$).
+//! Large-scale sparse low-rank Lyapunov and Sylvester equation solvers.
+//!
+//! For large sparse dynamical systems (discretized PDEs, circuit/thermal networks, structural
+//! mechanics, and large-scale control systems where `n ≫ 1`), the dense `n × n` solution `X`
+//! of a Lyapunov or Sylvester equation cannot be stored explicitly, yet its singular values
+//! typically decay exponentially whenever the right-hand side has low rank `p ≪ n`. This
+//! module computes compressed low-rank factors directly on GPU:
+//! - [`lyap_low_rank_eksm`]: Simoncini's (2007) Extended Krylov Subspace Method (EKSM) for
+//!   `A X + X Aᵀ + B Bᵀ = 0` (`X ≈ Z Zᵀ`), alternating GPU [`csr_spmm`] and a single GPU
+//!   [`SparseCholesky`] (for SPD `-A`) or [`SparseLu`] factorization.
+//! - [`lyap_low_rank_adi`]: Residual-based Low-Rank Cholesky-Factor ADI (LRCF-ADI) for
+//!   `A X + X Aᵀ + B Bᵀ = 0` with automatic Wachspress elliptic shift generation, symbolic
+//!   analysis reuse across shifts, exact `O(p² n)` GPU residual monitoring, and QR+SVD
+//!   column compression.
+//! - [`sylvester_low_rank_eksm`]: Coupled Extended Krylov Subspace Method for large-scale
+//!   sparse Sylvester equations `A X + X B + E Fᵀ = 0` (`X ≈ Z_A Y Z_Bᵀ`).
+//!
+//! ## Typical Applications
+//! Balanced truncation and Hankel-norm model order reduction (computing low-rank
+//! controllability and observability Gramians), large-scale LQR / Newton–Kleinman Riccati
+//! iterations, stochastic PDE covariance estimation, and discretized multi-dimensional
+//! separable PDEs (via sparse Sylvester equations).
 //!
 //! All GPU kernels are 100% portable across CUDA, Vulkan SPIR-V, and WebGPU/WGSL.
+//!
+//! ## References
+//! - V. Simoncini (2007), *A New Iterative Method for Solving Large-Scale Lyapunov Matrix
+//!   Equations*, SIAM Journal on Scientific Computing 29(3), 1268–1288.
+//! - T. Penzl (2000), *A Cyclic Low-Rank Smith Method for Large Sparse Lyapunov Equations*,
+//!   SIAM Journal on Scientific Computing 21(4), 1401–1418.
+//! - J.-R. Li & J. White (2002), *Low Rank Solution of Lyapunov Equations*, SIAM Journal on
+//!   Matrix Analysis and Applications 24(1), 260–280.
+//! - P. Benner, P. Kürschner & J. Saak (2014), *Self-Generating and Efficient Shift
+//!   Parameters in ADI Methods for Large Lyapunov and Sylvester Equations*, Electronic
+//!   Transactions on Numerical Analysis 43, 142–162.
+//! - V. Simoncini (2016), *Computational Methods for Linear Matrix Equations*, SIAM Review
+//!   58(3), 377–441.
 
 use core::mem::size_of;
 
@@ -35,23 +60,30 @@ use crate::types::{CsrMatrix, DeviceVec, WORKGROUP_SIZE, launch_config_1d};
 // Public Configuration & Result Types
 // ============================================================================
 
-/// Configuration for Extended Krylov Subspace Method ([`lyap_low_rank_eksm`] and
+/// Configuration for the Extended Krylov Subspace Method ([`lyap_low_rank_eksm`] and
 /// [`sylvester_low_rank_eksm`]).
+///
+/// Controls stopping tolerance, Krylov subspace expansion budget, low-rank compression,
+/// and sparse direct solver selection (Cholesky for symmetric negative-definite PDE/control
+/// operators vs. general sparse LU). Commonly tuned for balanced truncation model order
+/// reduction and large-scale Gramian computation.
 #[derive(Debug, Clone)]
 pub struct EksmConfig {
-    /// Relative Frobenius residual tolerance $\|R(X)\|_F / \|B B^T\|_F$.
-    /// When `<= 0.0`, defaults to `1e-10` (`f64`) or `1e-4` (`f32`).
+    /// Relative Frobenius residual tolerance `‖R(X)‖_F / ‖B Bᵀ‖_F` (or `‖E Fᵀ‖_F` for
+    /// Sylvester). When `<= 0.0`, defaults to `1e-10` (`f64`) or `1e-4` (`f32`).
     pub tol: f64,
     /// Maximum number of extended Krylov expansion iterations. Default: `40`.
     pub max_iters: usize,
-    /// Relative truncation tolerance for compressing the low-rank factor ($<= 0.0$ uses `tol`).
+    /// Relative truncation tolerance for compressing the low-rank solution factor via
+    /// eigendecomposition (Lyapunov) or SVD (Sylvester). When `<= 0.0`, uses `tol`.
     pub trunc_tol: f64,
-    /// Optional cap on the returned low-rank factor column count (`0` = unlimited).
+    /// Optional hard cap on the returned low-rank factor column count (`0` = unlimited).
     pub max_rank: usize,
-    /// Set `true` when $-A$ is symmetric positive definite (uses GPU [`SparseCholesky`] instead
-    /// of [`SparseLu`] for faster factorization and triangular solves). Default: `false`.
+    /// Set `true` when `-A` (and `-B` for [`sylvester_low_rank_eksm`]) is symmetric positive
+    /// definite, enabling GPU [`SparseCholesky`] instead of [`SparseLu`] for faster
+    /// factorization and triangular solves. Default: `false`.
     pub symmetric_negative_definite: bool,
-    /// Fill-reducing ordering for sparse factorization. Default: [`Ordering::Amd`].
+    /// Fill-reducing ordering for the sparse direct factorization. Default: [`Ordering::Amd`].
     pub ordering: Ordering,
 }
 
@@ -69,26 +101,34 @@ impl Default for EksmConfig {
 }
 
 /// Configuration for Low-Rank Cholesky-Factor ADI ([`lyap_low_rank_adi`]).
+///
+/// Controls convergence tolerance, shift selection (automatic Wachspress elliptic shifts or
+/// user-provided real negative shifts), low-rank QR+SVD compression, and sparse direct
+/// factorization options. Well suited to large-scale control Gramians and discretized
+/// parabolic/elliptic PDE Lyapunov equations.
 #[derive(Debug, Clone)]
 pub struct LowRankAdiConfig {
-    /// Relative Frobenius residual tolerance $\|W_k^T W_k\|_F / \|B^T B\|_F$.
+    /// Relative Frobenius residual tolerance `‖W_kᵀ W_k‖_F / ‖Bᵀ B‖_F`.
     /// When `<= 0.0`, defaults to `1e-10` (`f64`) or `1e-4` (`f32`).
     pub tol: f64,
-    /// Maximum ADI iterations. Default: `60`.
+    /// Maximum number of ADI iterations. Default: `60`.
     pub max_iters: usize,
-    /// Optional user-supplied real negative ADI shifts ($p_j < 0$). When empty, optimal
-    /// Wachspress elliptic shifts are generated automatically from estimated spectral bounds.
+    /// Optional user-supplied real strictly negative ADI shifts (`p_j < 0`). When empty,
+    /// optimal Wachspress elliptic shifts are generated automatically from estimated spectral
+    /// bounds of `-A`.
     pub shifts: Vec<f64>,
-    /// Number of automatic Wachspress shifts to generate when `shifts` is empty. Default: `12`.
+    /// Number of automatic Wachspress shifts to generate when `shifts` is empty (clamped to
+    /// at least `4` internally). Default: `12`.
     pub num_auto_shifts: usize,
-    /// Relative singular-value truncation tolerance for QR+SVD compression (`<= 0.0` uses `tol`).
+    /// Relative singular-value truncation tolerance for final QR+SVD column compression.
+    /// When `<= 0.0`, uses `tol`.
     pub trunc_tol: f64,
-    /// Optional cap on the returned low-rank factor column count (`0` = unlimited).
+    /// Optional hard cap on the returned low-rank factor column count (`0` = unlimited).
     pub max_rank: usize,
-    /// Set `true` when $-A$ is symmetric positive definite (uses GPU [`SparseCholesky`] on
-    /// $(-A) + (-p_j) I$ with symbolic analysis reuse). Default: `false`.
+    /// Set `true` when `-A` is symmetric positive definite, enabling GPU [`SparseCholesky`]
+    /// on `(-A) + (-p_j) I` with symbolic analysis reuse across all shifts. Default: `false`.
     pub symmetric_negative_definite: bool,
-    /// Fill-reducing ordering for sparse factorization. Default: [`Ordering::Amd`].
+    /// Fill-reducing ordering for the sparse direct factorization. Default: [`Ordering::Amd`].
     pub ordering: Ordering,
 }
 
@@ -107,33 +147,40 @@ impl Default for LowRankAdiConfig {
     }
 }
 
-/// Result of [`lyap_low_rank_eksm`] and [`lyap_low_rank_adi`].
+/// Low-rank solution returned by [`lyap_low_rank_eksm`] and [`lyap_low_rank_adi`].
+///
+/// Stores the compressed Cholesky-like factor `Z` approximating `X ≈ Z Zᵀ` for use in
+/// balanced truncation, Hankel singular-value analysis, and low-rank Riccati/Kalman updates.
 pub struct LowRankLyapResult<R: Runtime, F: Float> {
-    /// Low-rank Cholesky factor $Z \in \mathbb{R}^{n \times r}$ such that $X \approx Z Z^T$.
+    /// Low-rank Cholesky factor `Z ∈ ℝ^(n × r)` such that `X ≈ Z Zᵀ`.
     pub z: DenseMatrix<R, F>,
-    /// Final relative Lyapunov residual norm $\|A Z Z^T + Z Z^T A^T + B B^T\|_F / \|B B^T\|_F$.
+    /// Final relative Lyapunov residual norm `‖A Z Zᵀ + Z Zᵀ Aᵀ + B Bᵀ‖_F / ‖B Bᵀ‖_F`.
     pub residual_norm: f64,
     /// Number of outer EKSM or ADI iterations performed.
     pub iterations: usize,
-    /// Numerical rank $r$ (number of columns of `z`).
+    /// Numerical rank `r` (number of columns of `z`).
     pub rank: usize,
     /// `true` if the solver reached `tol`.
     pub converged: bool,
 }
 
-/// Result of [`sylvester_low_rank_eksm`].
+/// Low-rank solution returned by [`sylvester_low_rank_eksm`].
+///
+/// Stores the SVD-compressed factored representation `X ≈ Z_A Y Z_Bᵀ` for large-scale sparse
+/// Sylvester equations arising in separable PDEs and multi-physics model order reduction.
 pub struct LowRankSylvesterResult<R: Runtime, F: Float> {
-    /// Left low-rank factor $Z_A \in \mathbb{R}^{n_A \times r}$.
+    /// Left low-rank factor `Z_A ∈ ℝ^(n_A × r)` with orthonormal columns.
     pub z_a: DenseMatrix<R, F>,
-    /// Core coupling matrix $Y \in \mathbb{R}^{r \times r}$ (diagonal singular values).
+    /// Diagonal core coupling matrix `Y ∈ ℝ^(r × r)` holding the retained singular values.
     pub y: DenseMatrix<R, F>,
-    /// Right low-rank factor $Z_B \in \mathbb{R}^{n_B \times r}$ such that $X \approx Z_A Y Z_B^T$.
+    /// Right low-rank factor `Z_B ∈ ℝ^(n_B × r)` with orthonormal columns, such that
+    /// `X ≈ Z_A Y Z_Bᵀ`.
     pub z_b: DenseMatrix<R, F>,
-    /// Final relative Sylvester residual norm $\|A X + X B + E F^T\|_F / \|E F^T\|_F$.
+    /// Final relative Sylvester residual norm `‖A X + X B + E Fᵀ‖_F / ‖E Fᵀ‖_F`.
     pub residual_norm: f64,
     /// Number of outer EKSM iterations performed.
     pub iterations: usize,
-    /// Numerical rank $r$.
+    /// Numerical rank `r` (shared dimension of `z_a`, `y`, and `z_b`).
     pub rank: usize,
     /// `true` if the solver reached `tol`.
     pub converged: bool,
@@ -878,7 +925,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLinearSolver<
 // Wachspress Optimal Real ADI Shift Generator
 // ============================================================================
 
-/// Complete elliptic integral of the first kind $K(k)$ via Arithmetic–Geometric Mean (AGM).
+/// Complete elliptic integral of the first kind `K(k)` via Arithmetic–Geometric Mean (AGM).
 fn elliptic_k(k_prime: f64) -> f64 {
     let mut a = 1.0_f64;
     let mut b = k_prime.clamp(1e-15, 1.0);
@@ -894,7 +941,7 @@ fn elliptic_k(k_prime: f64) -> f64 {
     core::f64::consts::FRAC_PI_2 / a
 }
 
-/// Jacobi elliptic function $\operatorname{dn}(u, k)$ via descending Landen / AGM transformation.
+/// Jacobi elliptic function `dn(u, k)` via descending Landen / AGM transformation.
 fn jacobi_dn(u: f64, k_prime: f64) -> f64 {
     let kp = k_prime.clamp(1e-15, 1.0);
     if kp >= 1.0 - 1e-15 {
@@ -930,7 +977,7 @@ fn jacobi_dn(u: f64, k_prime: f64) -> f64 {
     (1.0 - k2 * phi.sin().powi(2)).max(0.0).sqrt()
 }
 
-/// Generate `num_shifts` optimal real Wachspress ADI shifts in `[-b, -a]` for a Hurwitz matrix $A$
+/// Generate `num_shifts` optimal real Wachspress ADI shifts in `[-b, -a]` for a Hurwitz matrix `A`
 /// whose spectrum lies in `[-b, -a]` (`0 < a <= b`).
 fn generate_wachspress_shifts(a_min: f64, b_max: f64, num_shifts: usize) -> Vec<f64> {
     let j_count = num_shifts.max(1);
@@ -1010,15 +1057,51 @@ fn estimate_spectral_bounds<R: Runtime, F: Float + CubeElement + num_traits::Flo
 // ============================================================================
 
 /// Solve the large-scale sparse continuous-time Lyapunov equation
-/// $$A X + X A^T + B B^T = 0$$
-/// for a low-rank Cholesky factor $Z \in \mathbb{R}^{n \times r}$ ($X \approx Z Z^T$) via
-/// Simoncini's (2007) Extended Krylov Subspace Method (EKSM).
+/// `A X + X Aᵀ + B Bᵀ = 0` for a low-rank Cholesky factor `Z ∈ ℝ^(n × r)` (`X ≈ Z Zᵀ`) via
+/// Simoncini's Extended Krylov Subspace Method (EKSM).
 ///
-/// Factorizes $A$ **once** on GPU (using [`SparseCholesky`] on $-A$ when
-/// `config.symmetric_negative_definite` is `true`, or [`SparseLu`] otherwise), alternates GPU
-/// `csr_spmm` ($A V$) and GPU sparse triangular solves ($A^{-1} V$), monitors the exact
-/// Frobenius residual norm $\|A Z Z^T + Z Z^T A^T + B B^T\|_F / \|B B^T\|_F$ without forming
-/// any $n \times n$ matrix, and compresses the final factor via eigendecomposition truncation.
+/// ## Algorithm
+/// Builds an orthonormal basis `V` of the extended Krylov subspace
+/// `K_k(A, B) + K_k(A⁻¹, B)` on GPU:
+/// 1. Factorizes `A` **once** on GPU using [`SparseCholesky`] on `-A` (when
+///    `config.symmetric_negative_definite` is `true`) or [`SparseLu`] otherwise.
+/// 2. At each outer iteration, projects the Lyapunov equation onto `V` (`T = Vᵀ A V`,
+///    `Q_proj = (Vᵀ B)(Vᵀ B)ᵀ`), solves the small `d × d` dense projected Lyapunov equation
+///    `T Y + Y Tᵀ + Q_proj = 0` via Bartels–Stewart in `f64`, and evaluates the exact
+///    Frobenius residual norm `‖R‖_F = √2 ‖(A V) Y - V (T Y)‖_F` on GPU without ever
+///    forming an `n × n` matrix.
+/// 3. Expands `V` with both `A V_pos` (via [`csr_spmm`]) and `A⁻¹ V_neg` (via cached sparse
+///    triangular solves), orthonormalized with double Classical Gram–Schmidt (CGS2) and
+///    rank-revealing thin QR+SVD.
+/// 4. Compresses the final symmetric positive-semidefinite projected solution
+///    `Y = Q Λ Qᵀ` by dropping eigenvalues below `trunc_tol² · λ_max` (and enforcing
+///    `config.max_rank`), forming `Z = V Q_r Λ_r^(1/2)` on GPU.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client.
+/// - `a`: Square `n × n` sparse CSR Hurwitz-stable matrix `A` (`Re(λ(A)) < 0`).
+/// - `b`: Dense `n × p` low-rank right-hand-side factor `B` (`p ≪ n`).
+/// - `config`: Solver options ([`EksmConfig`]) controlling tolerance, iteration limit,
+///   truncation tolerance, maximum rank, SPD `-A` fast path, and fill-reducing ordering.
+///
+/// # Returns
+/// A [`LowRankLyapResult`] holding the compressed factor `z` (`n × r`), final relative
+/// residual norm, iteration count, numerical rank `r`, and convergence status. Returns a
+/// zero-column factor immediately if `n == 0`, `p == 0`, or `B == 0`.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square or `b.nrows() != a.nrows()`.
+/// - [`LibreSparseError::NotPositiveDefinite`] if `config.symmetric_negative_definite` is
+///   `true` and `-A` fails [`SparseCholesky`] factorization.
+/// - [`LibreSparseError::SingularMatrix`] if `A` is singular during [`SparseLu`]
+///   factorization or if the projected Lyapunov system is singular.
+/// - Propagates any GPU SpMM, GEMM, or sparse triangular-solve error.
+///
+/// # References
+/// - V. Simoncini (2007), *A New Iterative Method for Solving Large-Scale Lyapunov Matrix
+///   Equations*, SIAM Journal on Scientific Computing 29(3), 1268–1288.
+/// - V. Simoncini (2016), *Computational Methods for Linear Matrix Equations*, SIAM Review
+///   58(3), 377–441.
 pub fn lyap_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, F>,
@@ -1348,14 +1431,55 @@ pub fn lyap_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::Float
 // ============================================================================
 
 /// Solve the large-scale sparse continuous-time Lyapunov equation
-/// $$A X + X A^T + B B^T = 0$$
-/// for a low-rank Cholesky factor $Z \in \mathbb{R}^{n \times r}$ ($X \approx Z Z^T$) via
+/// `A X + X Aᵀ + B Bᵀ = 0` for a low-rank Cholesky factor `Z ∈ ℝ^(n × r)` (`X ≈ Z Zᵀ`) via
 /// residual-based Low-Rank Cholesky-Factor ADI (LRCF-ADI).
 ///
-/// Automatically generates optimal Wachspress elliptic shifts when `config.shifts` is empty,
-/// reuses a single symbolic sparse analysis ([`SparseCholesky`] for SPD $-A$ or [`SparseLu`]
-/// otherwise) across all shifts, monitors the exact $O(p^2 n)$ GPU residual norm
-/// $\|W_k^T W_k\|_F / \|B^T B\|_F$, and compresses the final factor via GPU thin QR + SVD.
+/// ## Algorithm
+/// Performs the residual-based Cholesky-factor ADI iteration on GPU:
+/// 1. Ensures explicit diagonal entries in `A` so all shifted systems `A + p_j I` share an
+///    identical sparsity pattern (`pattern_id`) and reuse a single symbolic sparse analysis
+///    ([`SparseCholesky`] on `-A` when `config.symmetric_negative_definite` is `true`, or
+///    [`SparseLu`] on `A` otherwise).
+/// 2. If `config.shifts` is empty, estimates spectral bounds `[a_min, b_max]` of `-A` via
+///    short GPU power and inverse-power iterations and generates `config.num_auto_shifts`
+///    optimal real Wachspress elliptic shifts in `[-b_max, -a_min]`.
+/// 3. At each iteration `j`, solves `(A + p_j I) V_j = W_{j-1}` (cyclic over the shift
+///    list), appends `√(-2 p_j) V_j` to the factor blocks, updates the low-rank residual
+///    `W_j = W_{j-1} - 2 p_j V_j`, and evaluates the exact relative Frobenius residual norm
+///    `‖W_jᵀ W_j‖_F / ‖Bᵀ B‖_F` in `O(p² n)` work on GPU.
+/// 4. Compresses the accumulated factor via GPU thin QR and host SVD truncation using
+///    `config.trunc_tol` and `config.max_rank`.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client.
+/// - `a`: Square `n × n` sparse CSR Hurwitz-stable matrix `A` (`Re(λ(A)) < 0`).
+/// - `b`: Dense `n × p` low-rank right-hand-side factor `B` (`p ≪ n`).
+/// - `config`: Solver options ([`LowRankAdiConfig`]) controlling tolerance, iteration limit,
+///   explicit or automatic Wachspress shifts, truncation tolerance, maximum rank, SPD `-A`
+///   fast path, and fill-reducing ordering.
+///
+/// # Returns
+/// A [`LowRankLyapResult`] holding the compressed factor `z` (`n × r`), final relative
+/// residual norm, iteration count, numerical rank `r`, and convergence status. Returns a
+/// zero-column factor immediately if `n == 0`, `p == 0`, or `B == 0`.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square or `b.nrows() != a.nrows()`.
+/// - [`LibreSparseError::InvalidConfig`] if any user-supplied shift in `config.shifts` is
+///   non-finite or non-negative (`p_j >= 0`).
+/// - [`LibreSparseError::NotPositiveDefinite`] if `config.symmetric_negative_definite` is
+///   `true` and `-A` or `-(A + p_j I)` fails [`SparseCholesky`] factorization.
+/// - [`LibreSparseError::SingularMatrix`] if `A` or `A + p_j I` is singular during
+///   [`SparseLu`] factorization.
+/// - Propagates any GPU SpMM, GEMM, QR, or sparse triangular-solve error.
+///
+/// # References
+/// - J.-R. Li & J. White (2002), *Low Rank Solution of Lyapunov Equations*, SIAM Journal on
+///   Matrix Analysis and Applications 24(1), 260–280.
+/// - P. Benner, P. Kürschner & J. Saak (2013), *An Improved Numerical Method for Balanced
+///   Truncation for Symmetric Second-Order Systems*, Mathematical and Computer Modelling of
+///   Dynamical Systems 19(6), 597–615.
+/// - E. L. Wachspress (2013), *The ADI Model Problem*, Springer.
 pub fn lyap_low_rank_adi<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, F>,
@@ -1528,16 +1652,57 @@ pub fn lyap_low_rank_adi<R: Runtime, F: Float + CubeElement + num_traits::Float>
 // 3. Coupled Extended Krylov Subspace Method for Sparse Sylvester: `sylvester_low_rank_eksm`
 // ============================================================================
 
-/// Solve the large-scale sparse Sylvester equation
-/// $$A X + X B + E F^T = 0$$
-/// for low-rank factors $Z_A \in \mathbb{R}^{n_A \times r}$, $Y \in \mathbb{R}^{r \times r}$, and
-/// $Z_B \in \mathbb{R}^{n_B \times r}$ such that $X \approx Z_A Y Z_B^T$, via coupled Extended
-/// Krylov Subspace Methods on $(A, E)$ and $(B^T, F)$.
+/// Solve the large-scale sparse Sylvester equation `A X + X B + E Fᵀ = 0` for a compressed
+/// factored low-rank solution `X ≈ Z_A Y Z_Bᵀ` via coupled Extended Krylov Subspace Methods
+/// (EKSM).
 ///
-/// Factorizes $A$ and $B$ **once** each on GPU (using [`SparseLu`], or [`SparseCholesky`] when
-/// `config.symmetric_negative_definite` is `true` for both $-A$ and $-B$), monitors the exact
-/// Frobenius residual norm $\|A X + X B + E F^T\|_F / \|E F^T\|_F$ on GPU, and compresses the
-/// solution core via SVD truncation.
+/// ## Algorithm
+/// Builds two orthonormal extended Krylov bases `V` (for `(A, E)`) and `W` (for `(Bᵀ, F)`)
+/// simultaneously on GPU:
+/// 1. Factorizes `A` and `B` **once** each on GPU using [`SparseCholesky`] on `-A` and `-B`
+///    (when `config.symmetric_negative_definite` is `true`) or [`SparseLu`] otherwise.
+/// 2. At each outer iteration, projects onto `V` and `W` (`T_A = Vᵀ A V`, `H_B = Wᵀ Bᵀ W`,
+///    `E_proj = Vᵀ E`, `F_proj = Wᵀ F`), solves the small `d_A × d_B` projected Sylvester
+///    equation `T_A Y + Y H_Bᵀ = -E_proj F_projᵀ` in `f64`, and evaluates the exact
+///    relative Frobenius residual norm
+///    `√(‖(A V) Y - V (T_A Y)‖_F² + ‖(Bᵀ W) Yᵀ - W (H_B Yᵀ)‖_F²) / ‖E Fᵀ‖_F` on GPU.
+/// 3. Expands `V` with `A V_pos` and `A⁻¹ V_neg`, and `W` with `Bᵀ W_pos` and `B⁻ᵀ W_neg`,
+///    each orthonormalized via CGS2 and rank-revealing thin QR+SVD.
+/// 4. Compresses the core matrix `Y = U Σ Ṽᵀ` via SVD truncation (`σ_j > trunc_tol · σ_max`,
+///    capped by `config.max_rank`), returning orthonormal factors `Z_A = V U_r`,
+///    `Z_B = W Ṽ_r`, and diagonal core `Y = diag(σ₁, …, σ_r)`.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client.
+/// - `a`: Square `n_A × n_A` sparse CSR coefficient matrix `A`.
+/// - `b`: Square `n_B × n_B` sparse CSR coefficient matrix `B`.
+/// - `e`: Dense `n_A × p` left low-rank right-hand-side factor `E`.
+/// - `f`: Dense `n_B × p` right low-rank right-hand-side factor `F`.
+/// - `config`: Solver options ([`EksmConfig`]) controlling tolerance, iteration limit,
+///   truncation tolerance, maximum rank, SPD `-A`/`-B` fast path, and fill-reducing ordering.
+///
+/// # Returns
+/// A [`LowRankSylvesterResult`] containing `z_a` (`n_A × r`), diagonal `y` (`r × r`), `z_b`
+/// (`n_B × r`), final relative residual norm, iteration count, numerical rank `r`, and
+/// convergence flag. Returns empty zero-column factors if `n_A == 0`, `n_B == 0`, `p == 0`,
+/// or `E Fᵀ == 0`.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a` or `b` is not square, `e.nrows() != n_A`,
+///   `f.nrows() != n_B`, or `e.ncols() != f.ncols()`.
+/// - [`LibreSparseError::NotPositiveDefinite`] if `config.symmetric_negative_definite` is
+///   `true` and `-A` or `-B` fails [`SparseCholesky`] factorization.
+/// - [`LibreSparseError::SingularMatrix`] if `A` or `B` is singular during [`SparseLu`]
+///   factorization, or if the projected Sylvester operator is singular.
+/// - Propagates any GPU SpMM, GEMM, or sparse triangular-solve error.
+///
+/// # References
+/// - V. Simoncini (2007), *A New Iterative Method for Solving Large-Scale Lyapunov Matrix
+///   Equations*, SIAM Journal on Scientific Computing 29(3), 1268–1288.
+/// - V. Simoncini (2016), *Computational Methods for Linear Matrix Equations*, SIAM Review
+///   58(3), 377–441.
+/// - S. Breitenbach, C. Heinkenschloss & P. Benner (2014), *Extended Krylov Subspace
+///   Methods for Sylvester Equations*.
 pub fn sylvester_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, F>,

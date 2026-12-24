@@ -1,23 +1,37 @@
-//! Chow–Patel Asynchronous / Fixed-Point Parallel GPU Incomplete Factorizations (`ParILU` / `ParIC`).
+//! Chow–Patel fine-grained parallel GPU incomplete factorizations (`ParIC` / `ParILU`).
 //!
-//! Eliminates the serial DAG wavefront bottleneck during numeric setup and refactorization by
-//! computing incomplete factors via fine-grained 1-thread-per-nonzero fixed-point sweeps on GPU
-//! (Chow & Patel, *SIAM J. Sci. Comput.* 2015):
+//! Traditional level-scheduled `IC(0)` and `ILU(0)` factorizations suffer from serial DAG
+//! wavefront dependencies during numeric setup, making frequent refactorization expensive in
+//! time-stepping, nonlinear Newton–Krylov, or continuation loops. This module implements the
+//! fine-grained fixed-point parallel factorization of Chow & Patel (2015), assigning one GPU
+//! thread per nonzero entry with zero wavefront barriers and zero floating-point atomics:
 //!
-//! - [`ParIlu0Preconditioner`]: Fixed-point GPU `ILU(0)` ($A \approx L U$) with 2 kernel launches
-//!   per sweep across all `nnz(A)` entries (zero wavefront barriers, zero float atomics).
-//! - [`ParIc0Preconditioner`]: Fixed-point GPU `IC(0)` ($A \approx L L^T$) with 1 kernel launch
-//!   per sweep across all lower-triangle nonzeros (guaranteed positive diagonal, SPD for `PCG` /
-//!   `LOBPCG`).
-//! - Supports optional symmetric reordering ([`Ordering::Natural`], [`Ordering::Rcm`],
-//!   [`Ordering::Amd`], or [`Ordering::Custom`] from [`multicolor_order`](crate::multicolor_order))
-//!   fused directly into the triangular gather/scatter maps with zero extra apply launches.
-//! - Supports both exact coalesced level-packed `SpTRSV` apply ([`ParIluApplyMode::ExactSpTrsv`])
-//!   and 100% wavefront-free iterative Jacobi triangular apply ([`ParIluApplyMode::JacobiIter`]).
+//! - [`ParIc0Preconditioner`]: Fixed-point GPU `IC(0)` (`A ≈ Pᵀ L Lᵀ P`) running 1 kernel launch
+//!   per sweep across all lower-triangle nonzeros. Guarantees positive diagonals and symmetric
+//!   positive-definite (SPD) application, making it ideal for [`pcg_solve`](crate::pcg_solve) and
+//!   [`lobpcg_solve`](crate::lobpcg_solve).
+//! - [`ParIlu0Preconditioner`]: Fixed-point GPU `ILU(0)` (`A ≈ Pᵀ L U P`) running 2 kernel
+//!   launches per sweep (`U` then unit-lower `L` using freshly updated `U` for Gauss–Seidel-like
+//!   convergence). Designed for general nonsymmetric Krylov solvers such as
+//!   [`gmres_solve`](crate::gmres_solve), [`fgmres_solve`](crate::fgmres_solve),
+//!   [`bicgstab_solve`](crate::bicgstab_solve), and [`idrs_solve`](crate::idrs_solve).
+//! - Optional symmetric reordering ([`Ordering::Natural`], [`Ordering::Rcm`], [`Ordering::Amd`],
+//!   or [`Ordering::Custom`] from [`multicolor_order`](crate::multicolor_order)) fused directly
+//!   into the triangular gather/scatter maps at zero extra apply launch cost.
+//! - Two triangular-solve application modes via [`ParIluApplyMode`]: exact coalesced level-packed
+//!   `SpTRSV` ([`ParIluApplyMode::ExactSpTrsv`]) or 100% wavefront-free iterative Jacobi/Neumann
+//!   triangular sweeps ([`ParIluApplyMode::JacobiIter`], Anzt, Chow & Dongarra 2015).
 //!
-//! Portable across CUDA, Vulkan SPIR-V, and WebGPU/WGSL ($\le 7$ storage buffers per kernel,
-//! zero `u64`, zero float atomics, zero allocations during [`refactorize`](ParIlu0Preconditioner::refactorize)
-//! and [`Preconditioner::apply`]).
+//! All GPU kernels use `≤ 7` storage buffers, zero `u64`, zero floating-point atomics, and
+//! perform zero allocations during [`ParIlu0Preconditioner::refactorize`],
+//! [`ParIc0Preconditioner::refactorize`], and [`Preconditioner::apply`] for portability across
+//! CUDA, Vulkan SPIR-V, and WebGPU/WGSL.
+//!
+//! # References
+//! - E. Chow and A. Patel, *Fine-Grained Parallel Incomplete LU Factorization*,
+//!   SIAM J. Sci. Comput., 37(2):C169–C193, 2015.
+//! - H. Anzt, E. Chow, and J. Dongarra, *Iterative Sparse Triangular Solves for Preconditioning*,
+//!   Euro-Par 2015: Parallel Processing, LNCS 9233, pp. 650–661, 2015.
 
 use core::marker::PhantomData;
 use core::mem::size_of;
@@ -34,37 +48,67 @@ use crate::symbolic::invert_permutation;
 use crate::traits::Preconditioner;
 use crate::types::{CsrMatrix, DeviceVec, launch_config_1d};
 
-/// Triangular-solve application mode for [`ParIlu0Preconditioner`] and [`ParIc0Preconditioner`].
+/// Triangular-solve application mode for [`ParIc0Preconditioner`] and [`ParIlu0Preconditioner`].
+///
+/// Controls the trade-off during [`Preconditioner::apply`] between exact triangular solves
+/// (strongest preconditioning quality per Krylov iteration, subject to DAG wavefront depth) and
+/// purely SpMV-parallel iterative triangular solves (zero wavefront barriers, ideal when the
+/// triangular DAG has many narrow levels).
+///
+/// # References
+/// - H. Anzt, E. Chow, and J. Dongarra, *Iterative Sparse Triangular Solves for Preconditioning*,
+///   Euro-Par 2015, LNCS 9233, pp. 650–661, 2015.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ParIluApplyMode {
     /// Exact coalesced level-packed GPU `SpTRSV` on the computed Chow–Patel factors (default).
+    ///
+    /// Delivers the highest preconditioning accuracy and matches exact triangular solves on the
+    /// fixed-point factors. Pair with [`Ordering::Custom`] from
+    /// [`multicolor_order`](crate::multicolor_order) to reduce wavefront DAG depth to the graph
+    /// chromatic number.
     #[default]
     ExactSpTrsv,
-    /// Wavefront-free iterative Jacobi triangular solve ($x^{(t+1)} = D^{-1}(b - \tilde{T} x^{(t)})$)
-    /// performing `sweeps` iterations per triangular factor (pure SpMV-style parallelism, zero
-    /// wavefront barriers; recommended with `sweeps = 3..=6`).
+    /// Wavefront-free iterative Jacobi / truncated Neumann triangular solve:
+    /// `x^(t+1) = D⁻¹ (b - T_strict x^(t))`, starting from `x^(0) = D⁻¹ b`, performing `sweeps`
+    /// SpMV-style sweeps per triangular factor (`L` and `Lᵀ` or `U`).
+    ///
+    /// Eliminates all DAG level barriers so every row executes in parallel on GPU. Recommended
+    /// with `sweeps = 3..=6` on matrices with deep, low-parallelism triangular DAGs. Because
+    /// `JacobiIter` only approximates `L⁻¹` and `U⁻¹`, verify convergence when pairing with
+    /// [`pcg_solve`](crate::pcg_solve) (for non-exact SPD solves, [`fgmres_solve`](crate::fgmres_solve)
+    /// or [`fcg_solve`](crate::fcg_solve) is unconditionally safe).
     JacobiIter {
-        /// Number of Jacobi sweeps per triangular solve.
+        /// Number of Jacobi sweeps executed per triangular factor (`>= 1`; clamped to at least `1`).
         sweeps: usize,
     },
 }
 
-/// Configuration for [`ParIlu0Preconditioner`] and [`ParIc0Preconditioner`].
+/// Configuration for [`ParIc0Preconditioner`] and [`ParIlu0Preconditioner`].
+///
+/// Controls the number of Chow–Patel fixed-point factorization sweeps, the triangular solve
+/// application strategy, optional diagonal stabilization, and symmetric fill/parallelism
+/// reordering.
 #[derive(Debug, Clone)]
 pub struct ParIluConfig {
-    /// Number of Chow–Patel fixed-point factorization sweeps (default: `5`; typically 3–8 sweeps
-    /// match exact `ILU(0)`/`IC(0)` Krylov convergence).
+    /// Number of Chow–Patel fixed-point factorization sweeps (default: `5`; clamped to `>= 1`).
+    ///
+    /// Typically `3`–`8` sweeps closely match exact serial `IC(0)` / `ILU(0)` Krylov iteration
+    /// counts while running completely in parallel across all nonzeros on GPU.
     pub sweeps: usize,
-    /// Triangular solve strategy during [`Preconditioner::apply`] (default:
+    /// Triangular solve strategy used during [`Preconditioner::apply`] (default:
     /// [`ParIluApplyMode::ExactSpTrsv`]).
     pub apply_mode: ParIluApplyMode,
-    /// Optional positive diagonal shift added to $A_{ii}$ before factorization to stabilize
-    /// indefinite or poorly conditioned systems (default: `0.0`).
+    /// Optional positive diagonal shift added to `A[i, i]` before factorization to stabilize
+    /// indefinite, nearly singular, or weakly diagonally dominant matrices (default: `0.0`).
     pub diag_shift: f64,
-    /// Symmetric reordering applied to $P A P^T$ before factorization (default:
-    /// [`Ordering::Natural`]). Supply [`Ordering::Rcm`] for bandwidth locality or
-    /// [`Ordering::Custom`] with [`multicolor_order`](crate::multicolor_order) to collapse
-    /// `SpTRSV` DAG depth to `num_colors`.
+    /// Symmetric reordering applied to `P A Pᵀ` before factorization (default:
+    /// [`Ordering::Natural`]).
+    ///
+    /// Use [`Ordering::Rcm`] for cache/bandwidth locality, [`Ordering::Amd`] for reduced fill in
+    /// higher-level factorizations, or [`Ordering::Custom`] with
+    /// [`multicolor_order`](crate::multicolor_order) to collapse `ExactSpTrsv` DAG depth to
+    /// `num_colors`. The permutation is fused into the apply gather/scatter maps at zero extra
+    /// kernel launch cost.
     pub ordering: Ordering,
 }
 
@@ -122,8 +166,8 @@ fn par_ic_gather_a_kernel<F: Float + CubeElement>(
     }
 }
 
-/// Chow–Patel diagonal-scaled initialization of $L$: `L[i, i] = d_sqrt[i]`,
-/// `L[i, j] = a_l_vals[p] / d_sqrt[j]` for $i > j$.
+/// Chow–Patel diagonal-scaled initialization of `L`: `L[i, i] = d_sqrt[i]`,
+/// `L[i, j] = a_l_vals[p] / d_sqrt[j]` for `i > j`.
 #[cube(launch_unchecked)]
 fn par_ic_init_l_kernel<F: Float>(
     l_rc: &Array<i32>,
@@ -340,7 +384,7 @@ fn par_ilu_init_l_kernel<F: Float>(
     }
 }
 
-/// Chow–Patel `ParILU` upper-factor sweep (1 thread per nonzero `q` of CSC $U$; 7 storage buffers):
+/// Chow–Patel `ParILU` upper-factor sweep (1 thread per nonzero `q` of CSC `U`; 7 storage buffers):
 /// `u_out[q] = a_u_vals[q] - sum_{k < i} L[i, k] * U[k, j]`.
 ///
 /// `meta_ptrs` packs `l_row_ptr[0..n+1] || u_col_ptr[0..n+1] || u_diag_ptr[0..n]`.
@@ -407,7 +451,7 @@ fn par_ilu_sweep_u_kernel<F: Float>(
     }
 }
 
-/// Chow–Patel `ParILU` strict-lower-factor sweep (1 thread per nonzero `p` of CSR $L$;
+/// Chow–Patel `ParILU` strict-lower-factor sweep (1 thread per nonzero `p` of CSR `L`;
 /// 7 storage buffers, reading freshly updated `u_cur` for faster Gauss-Seidel-like convergence):
 /// `l_out[p] = (a_l_vals[p] - sum_{k < j} L[i, k] * U[k, j]) / U[j, j]`.
 #[cube(launch_unchecked)]
@@ -459,7 +503,7 @@ fn par_ilu_sweep_l_kernel<F: Float>(
     }
 }
 
-/// Evaluate nonlinear Chow–Patel `ParILU` residual on $U$ (`res_u[q] = A_U[q] - (LU)[i,j]`).
+/// Evaluate nonlinear Chow–Patel `ParILU` residual on `U` (`res_u[q] = A_U[q] - (LU)[i,j]`).
 #[cube(launch_unchecked)]
 fn par_ilu_res_u_kernel<F: Float>(
     meta_ptrs: &Array<i32>,
@@ -505,7 +549,7 @@ fn par_ilu_res_u_kernel<F: Float>(
     }
 }
 
-/// Evaluate nonlinear Chow–Patel `ParILU` residual on $L$ (`res_l[p] = A_L[p] - (LU)[i,j]`).
+/// Evaluate nonlinear Chow–Patel `ParILU` residual on `L` (`res_l[p] = A_L[p] - (LU)[i,j]`).
 #[cube(launch_unchecked)]
 fn par_ilu_res_l_kernel<F: Float>(
     meta_ptrs: &Array<i32>,
@@ -553,8 +597,8 @@ fn par_ilu_res_l_kernel<F: Float>(
     }
 }
 
-/// Scatter CSC $U$ values into row-major CSR $U$ values (`u_csr[k] = u_csc[csc_to_csr[k]]`) so
-/// `LevelPackedTriangular` and iterative Jacobi `SpTRSV` can read $U$ directly by row.
+/// Scatter CSC `U` values into row-major CSR `U` values (`u_csr[k] = u_csc[csc_to_csr[k]]`) so
+/// `LevelPackedTriangular` and iterative Jacobi `SpTRSV` can read `U` directly by row.
 #[cube(launch_unchecked)]
 fn gather_u32_map_kernel<F: Float>(
     src: &Array<F>,
@@ -790,12 +834,29 @@ impl JacobiStrictTriFactor {
 // ParIc0Preconditioner (Chow–Patel Fixed-Point GPU Incomplete Cholesky)
 // ============================================================================
 
-/// Chow–Patel fixed-point GPU Incomplete Cholesky preconditioner ($A \approx P^T L L^T P$).
+/// Chow–Patel fine-grained parallel GPU Incomplete Cholesky preconditioner (`A ≈ Pᵀ L Lᵀ P`).
 ///
-/// Computes $L$ on GPU in `config.sweeps` fine-grained parallel sweeps (1 kernel launch per sweep
-/// across all lower-triangle nonzeros, zero wavefront barriers, zero float atomics) and preserves
-/// symmetry and positive definiteness for [`pcg_solve`](crate::pcg_solve) and
-/// [`lobpcg_solve`](crate::lobpcg_solve).
+/// Computes an approximate `IC(0)` lower-triangular factor `L` on GPU by solving the nonlinear
+/// fixed-point equations `(L Lᵀ)[i, j] = (P A Pᵀ)[i, j]` on the lower-triangle sparsity pattern
+/// `S(L)` via `config.sweeps` parallel sweeps (1 kernel launch per sweep, 1 GPU thread per
+/// nonzero, zero wavefront barriers, zero floating-point atomics). Diagonal entries are clamped
+/// to a positive floor during each sweep so `L Lᵀ` remains strictly symmetric positive definite
+/// (SPD).
+///
+/// # Use Cases & Krylov Pairing
+/// - Preferred over serial/level-scheduled [`Ic0Preconditioner`](crate::Ic0Preconditioner) when
+///   matrices must be **refactorized frequently** (nonlinear Newton–Krylov, implicit time
+///   stepping, interior-point optimization) or when the lower-triangular DAG has deep wavefronts.
+/// - Pairs with [`pcg_solve`](crate::pcg_solve) and [`lobpcg_solve`](crate::lobpcg_solve) for
+///   SPD linear systems and generalized symmetric eigenvalue problems (with
+///   [`ParIluApplyMode::ExactSpTrsv`], the preconditioner operator `M⁻¹ = Pᵀ L⁻ᵀ L⁻¹ P` is
+///   strictly SPD).
+///
+/// # References
+/// - E. Chow and A. Patel, *Fine-Grained Parallel Incomplete LU Factorization*,
+///   SIAM J. Sci. Comput., 37(2):C169–C193, 2015.
+/// - H. Anzt, E. Chow, and J. Dongarra, *Iterative Sparse Triangular Solves for Preconditioning*,
+///   Euro-Par 2015, LNCS 9233, pp. 650–661, 2015.
 pub struct ParIc0Preconditioner<R: Runtime, F: Float> {
     n: usize,
     src_nnz: usize,
@@ -835,13 +896,63 @@ pub struct ParIc0Preconditioner<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIc0Preconditioner<R, F> {
-    /// Analyze and factorize a symmetric SPD [`CsrMatrix`] with default [`ParIluConfig`]
-    /// (`5` Chow–Patel sweeps, exact level-packed `SpTRSV` apply).
+    /// Analyze and factorize a symmetric positive-definite [`CsrMatrix`] using the default
+    /// [`ParIluConfig`] (`5` Chow–Patel sweeps, [`ParIluApplyMode::ExactSpTrsv`],
+    /// [`Ordering::Natural`], `diag_shift = 0.0`).
+    ///
+    /// Convenience wrapper around [`Self::from_csr_with_config`].
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client used to allocate buffers and launch GPU kernels.
+    /// - `a`: Square symmetric positive-definite sparse matrix in CSR format (only the lower
+    ///   triangle of `P A Pᵀ` is accessed during factorization).
+    ///
+    /// # Returns
+    /// A ready-to-apply [`ParIc0Preconditioner`] whose symbolic structures can be reused across
+    /// repeated calls to [`Self::refactorize`].
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square.
+    /// - [`LibreSparseError::NumericalBreakdown`] if any row is missing a structural diagonal.
+    /// - [`LibreSparseError::DeviceError`] if device-to-host pattern readout fails.
+    ///
+    /// # References
+    /// - E. Chow and A. Patel, *Fine-Grained Parallel Incomplete LU Factorization*,
+    ///   SIAM J. Sci. Comput., 37(2):C169–C193, 2015.
     pub fn from_csr(client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Self> {
         Self::from_csr_with_config(client, a, &ParIluConfig::default())
     }
 
-    /// Analyze and factorize a symmetric SPD [`CsrMatrix`] with explicit [`ParIluConfig`].
+    /// Analyze the sparsity pattern of a symmetric positive-definite [`CsrMatrix`] and compute
+    /// its Chow–Patel parallel `IC(0)` factorization on GPU with explicit [`ParIluConfig`].
+    ///
+    /// Performs symbolic analysis once (resolving `config.ordering`, extracting the sorted lower
+    /// triangle `L` and its transpose map `Lᵀ`, fusing `P` into level-packed `SpTRSV` or Jacobi
+    /// apply structures, and pre-allocating all GPU scratch buffers) and then executes
+    /// [`Self::refactorize`] to compute the numeric factor `L`.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client used for device allocations and kernel launches.
+    /// - `a`: Square symmetric positive-definite sparse matrix in CSR format.
+    /// - `config`: Configuration specifying sweep count, apply mode, diagonal shift, and
+    ///   symmetric ordering.
+    ///
+    /// # Returns
+    /// A ready-to-apply [`ParIc0Preconditioner`] implementing [`Preconditioner`].
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+    /// - [`LibreSparseError::InvalidConfig`] if `config.ordering` specifies an invalid custom
+    ///   permutation.
+    /// - [`LibreSparseError::NumericalBreakdown`] if any ordered row is missing a structural
+    ///   diagonal entry.
+    /// - [`LibreSparseError::DeviceError`] if device-to-host pattern readout fails.
+    ///
+    /// # References
+    /// - E. Chow and A. Patel, *Fine-Grained Parallel Incomplete LU Factorization*,
+    ///   SIAM J. Sci. Comput., 37(2):C169–C193, 2015.
+    /// - H. Anzt, E. Chow, and J. Dongarra, *Iterative Sparse Triangular Solves for Preconditioning*,
+    ///   Euro-Par 2015, LNCS 9233, pp. 650–661, 2015.
     pub fn from_csr_with_config(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
@@ -1081,8 +1192,34 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIc0Preconditione
         Ok(precond)
     }
 
-    /// Recompute the numeric `ParIC` factor on GPU from an updated matrix `a` sharing the same
-    /// sparsity pattern (**zero GPU allocations, zero host synchronization, zero wavefront barriers**).
+    /// Recompute the numeric `ParIC` factor `L` on GPU from an updated matrix `a` sharing the
+    /// same sparsity pattern (**zero GPU allocations, zero host synchronization, zero wavefront
+    /// barriers**).
+    ///
+    /// Executes the Chow–Patel fixed-point iteration on the lower-triangle pattern `S(L)`:
+    /// 1. Gathers `A_L` (adding `diag_shift` on the diagonal) and initializes
+    ///    `L^(0)[i, i] = sqrt(max(A[i, i], ε))`, `L^(0)[i, j] = A[i, j] / L^(0)[j, j]` (`i > j`).
+    /// 2. Runs `sweeps` double-buffered parallel sweeps (`1` thread per lower-triangle nonzero)
+    ///    updating `L[i, i] = sqrt(max(A[i, i] - ∑_{k < i} L[i, k]², floor))` and
+    ///    `L[i, j] = (A[i, j] - ∑_{k < j} L[i, k] L[j, k]) / L[j, j]` (`i > j`).
+    /// 3. Gathers `Lᵀ` values on GPU and refreshes the level-packed `SpTRSV` or Jacobi apply
+    ///    buffers in place.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client used to launch the GPU factorization kernels.
+    /// - `a`: Updated square CSR matrix with identical dimensions, `nnz`, and sparsity
+    ///   `pattern_id` as the matrix passed to [`Self::from_csr`] / [`Self::from_csr_with_config`].
+    ///
+    /// # Returns
+    /// `Ok(())` once the GPU factorization and apply buffers have been updated in place.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidCsr`] if `a`'s dimensions, `nnz`, or `pattern_id` do not
+    ///   match the analyzed sparsity pattern.
+    ///
+    /// # References
+    /// - E. Chow and A. Patel, *Fine-Grained Parallel Incomplete LU Factorization*,
+    ///   SIAM J. Sci. Comput., 37(2):C169–C193, 2015.
     pub fn refactorize(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
         if a.nrows() != self.n || a.ncols() != self.n || a.nnz() != self.src_nnz {
             return Err(LibreSparseError::InvalidCsr(
@@ -1187,8 +1324,26 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIc0Preconditione
         Ok(())
     }
 
-    /// Compute the relative nonlinear Chow–Patel factorization residual on the sparsity pattern:
-    /// $\|(A - L L^T)|_{S(L)}\|_F / \|A|_{S(L)}\|_F$.
+    /// Compute the relative nonlinear Chow–Patel factorization residual restricted to the lower
+    /// sparsity pattern `S(L)`: `‖(A - L Lᵀ)|_{S(L)}‖_F / ‖A|_{S(L)}‖_F`.
+    ///
+    /// Measures how closely the fixed-point factor `L` satisfies the exact `IC(0)` equations on
+    /// `S(L)`. Useful as a diagnostic when tuning [`ParIluConfig::sweeps`].
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client used to evaluate the residual kernel and Frobenius
+    ///   norms on GPU.
+    ///
+    /// # Returns
+    /// The relative Frobenius norm of the nonlinear residual in `[0, ∞)` (returns `0.0` for an
+    /// empty matrix).
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`] if the GPU norm reduction readout fails.
+    ///
+    /// # References
+    /// - E. Chow and A. Patel, *Fine-Grained Parallel Incomplete LU Factorization*,
+    ///   SIAM J. Sci. Comput., 37(2):C169–C193, 2015.
     pub fn nonlinear_residual(&self, client: &ComputeClient<R>) -> Result<f64> {
         if self.l_nnz == 0 {
             return Ok(0.0);
@@ -1215,14 +1370,23 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIc0Preconditione
         Ok(r_nrm / a_nrm.max(1.0e-30))
     }
 
-    /// Number of nonzeros stored in the lower factor $L$.
+    /// Return the number of stored nonzeros in the lower-triangular factor `L` (including the
+    /// diagonal).
+    ///
+    /// # Returns
+    /// Total nonzero count `nnz(L)`.
     #[inline]
     pub fn factor_nnz(&self) -> usize {
         self.l_nnz
     }
 
-    /// Number of DAG wavefront levels in the packed `L` triangular factor (relevant when using
-    /// [`ParIluApplyMode::ExactSpTrsv`]).
+    /// Return the number of DAG wavefront levels in the level-packed `L` triangular factor.
+    ///
+    /// Relevant when using [`ParIluApplyMode::ExactSpTrsv`] to gauge triangular-solve parallelism;
+    /// smaller level counts indicate higher GPU occupancy per wavefront.
+    ///
+    /// # Returns
+    /// Number of sequential level launches required to solve `L y = b` in `ExactSpTrsv` mode.
     #[inline]
     pub fn num_levels(&self) -> usize {
         self.l_packed.num_levels()
@@ -1232,6 +1396,23 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIc0Preconditione
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F>
     for ParIc0Preconditioner<R, F>
 {
+    /// Apply the incomplete Cholesky preconditioner `z = Pᵀ L⁻ᵀ L⁻¹ P r` on GPU with zero memory
+    /// allocations.
+    ///
+    /// Executes either exact coalesced level-packed `SpTRSV` ([`ParIluApplyMode::ExactSpTrsv`])
+    /// or wavefront-free iterative Jacobi sweeps ([`ParIluApplyMode::JacobiIter`]) for both `L`
+    /// and `Lᵀ`, with the symmetric permutation `P` fused into the gather/scatter maps.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `r`: Input residual vector of length `n`.
+    /// - `z`: Output preconditioned vector of length `n` (overwritten in place).
+    ///
+    /// # Returns
+    /// `Ok(())` once `z` contains the preconditioned vector.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `r.len() != n` or `z.len() != n`.
     fn apply(
         &self,
         client: &ComputeClient<R>,
@@ -1340,12 +1521,29 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
 // ParIlu0Preconditioner (Chow–Patel Fixed-Point GPU Incomplete LU)
 // ============================================================================
 
-/// Chow–Patel fixed-point GPU Incomplete LU preconditioner ($A \approx P^T L U P$).
+/// Chow–Patel fine-grained parallel GPU Incomplete LU preconditioner (`A ≈ Pᵀ L U P`).
 ///
-/// Computes unit-lower $L$ (CSR) and upper $U$ (CSC) on GPU in `config.sweeps` parallel
-/// fixed-point sweeps (2 kernel launches per sweep across all nonzeros, zero wavefront barriers,
-/// zero float atomics) for general nonsymmetric Krylov solvers (`GMRES`, `FGMRES`, `BiCGSTAB`,
-/// `IDR(s)`).
+/// Computes a unit-lower-triangular factor `L` (CSR) and upper-triangular factor `U` (CSC during
+/// factorization, scattered to CSR for apply) on GPU by solving the nonlinear fixed-point
+/// equations `(L U)[i, j] = (P A Pᵀ)[i, j]` on the sparsity pattern `S(L + U)` in `config.sweeps`
+/// parallel sweeps (2 kernel launches per sweep: `U` first, then `L` reading the freshly updated
+/// `U` for faster Gauss–Seidel-like convergence; 1 GPU thread per nonzero, zero wavefront
+/// barriers, zero floating-point atomics).
+///
+/// # Use Cases & Krylov Pairing
+/// - Preferred over level-scheduled [`Ilu0Preconditioner`](crate::Ilu0Preconditioner) when
+///   general nonsymmetric matrices must be **refactorized frequently** (transient CFD, Jacobian
+///   updates in Newton–Krylov solvers, coupled multiphysics) or when DAG depth limits setup
+///   throughput.
+/// - Pairs with general nonsymmetric Krylov solvers: [`gmres_solve`](crate::gmres_solve),
+///   [`fgmres_solve`](crate::fgmres_solve), [`bicgstab_solve`](crate::bicgstab_solve), and
+///   [`idrs_solve`](crate::idrs_solve). For SPD systems, prefer [`ParIc0Preconditioner`].
+///
+/// # References
+/// - E. Chow and A. Patel, *Fine-Grained Parallel Incomplete LU Factorization*,
+///   SIAM J. Sci. Comput., 37(2):C169–C193, 2015.
+/// - H. Anzt, E. Chow, and J. Dongarra, *Iterative Sparse Triangular Solves for Preconditioning*,
+///   Euro-Par 2015, LNCS 9233, pp. 650–661, 2015.
 pub struct ParIlu0Preconditioner<R: Runtime, F: Float> {
     n: usize,
     src_nnz: usize,
@@ -1390,13 +1588,62 @@ pub struct ParIlu0Preconditioner<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIlu0Preconditioner<R, F> {
-    /// Analyze and factorize a square [`CsrMatrix`] with default [`ParIluConfig`]
-    /// (`5` Chow–Patel sweeps, exact level-packed `SpTRSV` apply).
+    /// Analyze and factorize a square [`CsrMatrix`] using the default [`ParIluConfig`]
+    /// (`5` Chow–Patel sweeps, [`ParIluApplyMode::ExactSpTrsv`], [`Ordering::Natural`],
+    /// `diag_shift = 0.0`).
+    ///
+    /// Convenience wrapper around [`Self::from_csr_with_config`].
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client used to allocate buffers and launch GPU kernels.
+    /// - `a`: Square sparse matrix in CSR format.
+    ///
+    /// # Returns
+    /// A ready-to-apply [`ParIlu0Preconditioner`] whose symbolic structures can be reused across
+    /// repeated calls to [`Self::refactorize`].
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square.
+    /// - [`LibreSparseError::NumericalBreakdown`] if any row is missing a structural diagonal.
+    /// - [`LibreSparseError::DeviceError`] if device-to-host pattern readout fails.
+    ///
+    /// # References
+    /// - E. Chow and A. Patel, *Fine-Grained Parallel Incomplete LU Factorization*,
+    ///   SIAM J. Sci. Comput., 37(2):C169–C193, 2015.
     pub fn from_csr(client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Self> {
         Self::from_csr_with_config(client, a, &ParIluConfig::default())
     }
 
-    /// Analyze and factorize a square [`CsrMatrix`] with explicit [`ParIluConfig`].
+    /// Analyze the sparsity pattern of a square [`CsrMatrix`] and compute its Chow–Patel
+    /// parallel `ILU(0)` factorization on GPU with explicit [`ParIluConfig`].
+    ///
+    /// Performs symbolic analysis once (resolving `config.ordering`, splitting `P A Pᵀ` into
+    /// strict-lower CSR `L` and upper CSC/CSR `U`, fusing `P` into level-packed `SpTRSV` or
+    /// Jacobi apply structures, and pre-allocating all GPU scratch buffers) and then runs
+    /// [`Self::refactorize`] to compute the numeric factors `L` and `U`.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client used for device allocations and kernel launches.
+    /// - `a`: Square sparse matrix in CSR format.
+    /// - `config`: Configuration specifying sweep count, apply mode, diagonal shift, and
+    ///   symmetric ordering.
+    ///
+    /// # Returns
+    /// A ready-to-apply [`ParIlu0Preconditioner`] implementing [`Preconditioner`].
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+    /// - [`LibreSparseError::InvalidConfig`] if `config.ordering` specifies an invalid custom
+    ///   permutation.
+    /// - [`LibreSparseError::NumericalBreakdown`] if any ordered row is missing a structural
+    ///   diagonal entry.
+    /// - [`LibreSparseError::DeviceError`] if device-to-host pattern readout fails.
+    ///
+    /// # References
+    /// - E. Chow and A. Patel, *Fine-Grained Parallel Incomplete LU Factorization*,
+    ///   SIAM J. Sci. Comput., 37(2):C169–C193, 2015.
+    /// - H. Anzt, E. Chow, and J. Dongarra, *Iterative Sparse Triangular Solves for Preconditioning*,
+    ///   Euro-Par 2015, LNCS 9233, pp. 650–661, 2015.
     pub fn from_csr_with_config(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
@@ -1667,8 +1914,35 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIlu0Precondition
         Ok(precond)
     }
 
-    /// Recompute the numeric `ParILU` factor on GPU from an updated matrix `a` sharing the same
-    /// sparsity pattern (**zero GPU allocations, zero host synchronization, zero wavefront barriers**).
+    /// Recompute the numeric `ParILU` factors `L` and `U` on GPU from an updated matrix `a`
+    /// sharing the same sparsity pattern (**zero GPU allocations, zero host synchronization, zero
+    /// wavefront barriers**).
+    ///
+    /// Executes the Chow–Patel fixed-point iteration on `S(L + U)`:
+    /// 1. Gathers `A_U` (adding `diag_shift` on the diagonal) and initializes `U^(0) = A_U` (with
+    ///    near-zero pivots clamped) and `L^(0)[i, j] = A_L[i, j] / U^(0)[j, j]` (`i > j`).
+    /// 2. Runs `sweeps` parallel sweeps (`1` GPU thread per nonzero), alternating:
+    ///    - `U[i, j] = A[i, j] - ∑_{k < i} L[i, k] U[k, j]` (`i ≤ j`), and
+    ///    - `L[i, j] = (A[i, j] - ∑_{k < j} L[i, k] U[k, j]) / U[j, j]` (`i > j`), reading the
+    ///      freshly updated `U` for accelerated Gauss–Seidel-like convergence.
+    /// 3. Scatters CSC `U` into CSR `U` and updates the level-packed `SpTRSV` or Jacobi apply
+    ///    structures in place.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client used to launch the GPU factorization kernels.
+    /// - `a`: Updated square CSR matrix with identical dimensions, `nnz`, and sparsity
+    ///   `pattern_id` as the matrix passed to [`Self::from_csr`] / [`Self::from_csr_with_config`].
+    ///
+    /// # Returns
+    /// `Ok(())` once the GPU factors and apply buffers have been updated in place.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidCsr`] if `a`'s dimensions, `nnz`, or `pattern_id` do not
+    ///   match the analyzed sparsity pattern.
+    ///
+    /// # References
+    /// - E. Chow and A. Patel, *Fine-Grained Parallel Incomplete LU Factorization*,
+    ///   SIAM J. Sci. Comput., 37(2):C169–C193, 2015.
     pub fn refactorize(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
         if a.nrows() != self.n || a.ncols() != self.n || a.nnz() != self.src_nnz {
             return Err(LibreSparseError::InvalidCsr(
@@ -1805,8 +2079,26 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIlu0Precondition
         Ok(())
     }
 
-    /// Compute the relative nonlinear Chow–Patel factorization residual on the sparsity pattern:
-    /// $\|(A - L U)|_{S(L+U)}\|_F / \|A|_{S(L+U)}\|_F$.
+    /// Compute the relative nonlinear Chow–Patel factorization residual restricted to the
+    /// combined sparsity pattern `S(L + U)`: `‖(A - L U)|_{S(L + U)}‖_F / ‖A|_{S(L + U)}‖_F`.
+    ///
+    /// Measures how closely the fixed-point factors `L` and `U` satisfy the exact `ILU(0)`
+    /// equations on `S(L + U)`. Useful as a diagnostic when tuning [`ParIluConfig::sweeps`].
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client used to evaluate the residual kernels and
+    ///   Frobenius norms on GPU.
+    ///
+    /// # Returns
+    /// The relative Frobenius norm of the nonlinear residual in `[0, ∞)` (returns `0.0` for an
+    /// empty matrix).
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`] if the GPU norm reduction readout fails.
+    ///
+    /// # References
+    /// - E. Chow and A. Patel, *Fine-Grained Parallel Incomplete LU Factorization*,
+    ///   SIAM J. Sci. Comput., 37(2):C169–C193, 2015.
     pub fn nonlinear_residual(&self, client: &ComputeClient<R>) -> Result<f64> {
         if self.u_nnz == 0 {
             return Ok(0.0);
@@ -1864,13 +2156,23 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIlu0Precondition
         Ok(ru.hypot(rl) / au.hypot(al).max(1.0e-30))
     }
 
-    /// Total number of nonzeros stored across $L$ (strict lower) and $U$ (diagonal + upper).
+    /// Return the total number of stored nonzeros across `L` (strictly lower triangle) and `U`
+    /// (diagonal plus strictly upper triangle).
+    ///
+    /// # Returns
+    /// Combined nonzero count `nnz(L_strict) + nnz(U)`.
     #[inline]
     pub fn factor_nnz(&self) -> usize {
         self.l_nnz + self.u_nnz
     }
 
-    /// Number of DAG wavefront levels in the packed `L` triangular factor.
+    /// Return the number of DAG wavefront levels in the level-packed `L` triangular factor.
+    ///
+    /// Relevant when using [`ParIluApplyMode::ExactSpTrsv`] to gauge triangular-solve parallelism;
+    /// smaller level counts indicate higher GPU occupancy per wavefront.
+    ///
+    /// # Returns
+    /// Number of sequential level launches required to solve `L y = b` in `ExactSpTrsv` mode.
     #[inline]
     pub fn num_levels(&self) -> usize {
         self.l_packed.num_levels()
@@ -1880,6 +2182,24 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIlu0Precondition
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F>
     for ParIlu0Preconditioner<R, F>
 {
+    /// Apply the incomplete LU preconditioner `z = Pᵀ U⁻¹ L⁻¹ P r` on GPU with zero memory
+    /// allocations.
+    ///
+    /// Executes either exact coalesced level-packed `SpTRSV` ([`ParIluApplyMode::ExactSpTrsv`])
+    /// or wavefront-free iterative Jacobi sweeps ([`ParIluApplyMode::JacobiIter`]) for unit-lower
+    /// `L` followed by upper `U`, with the symmetric permutation `P` fused into the gather/scatter
+    /// maps.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `r`: Input residual vector of length `n`.
+    /// - `z`: Output preconditioned vector of length `n` (overwritten in place).
+    ///
+    /// # Returns
+    /// `Ok(())` once `z` contains the preconditioned vector.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `r.len() != n` or `z.len() != n`.
     fn apply(
         &self,
         client: &ComputeClient<R>,

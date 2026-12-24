@@ -1,23 +1,42 @@
-//! Generic GPU sparse operations (`cuSPARSE` 12.x parity), format conversions,
-//! pruning, and complex sparse parity.
+//! Extended GPU sparse linear algebra (`cuSPARSE` 12.x parity), sparse container formats,
+//! format conversions, pruning/sorting, and complex sparse pipelines.
 //!
 //! Provides portable GPU implementations across CUDA, Vulkan (`wgpu-spirv`), and WebGPU/WGSL
-//! (`wgpu`) for:
-//! - **Multi-RHS Sparse Triangular Solve (`SpSM`)**: [`csr_spsm`], [`csr_spsm_op`],
-//!   [`csr_spsm_i64`], [`zcsr_spsm`], and [`bsr_spsm`].
-//! - **Sampled Dense-Dense Matrix Multiplication (`SDDMM`)**: [`csr_sddmm`] and [`zcsr_sddmm`].
-//! - **Sparse Vector Level-1 (`SpVec`)**: [`SparseVec`], [`spvv`], [`gather_vec`],
-//!   [`scatter_vec`], [`spvec_axpby`], and [`spvec_rot`].
-//! - **Format Ecosystem & Conversions**: [`CscMatrix`], [`ComplexCscMatrix`], [`CooMatrix`],
-//!   [`csr_to_csc`], [`csc_to_csr`], [`csc_spmv`], [`csc_spmv_op`], [`csc_spmm`], [`zcsc_spmv`],
-//!   [`zcsc_spmm`], [`csr_to_coo`], [`coo_spmv`], [`coo_to_csr_i64`], [`zcoo_to_csr`],
-//!   [`csr_to_dense`], [`zcsr_to_dense`], [`dense_to_csr`], [`zdense_to_csr`], [`csr_prune`],
-//!   and [`csr_sort_indices`].
-//! - **Complex Sparse Completeness**: [`zcsr_transpose`], [`zcsr_geam`], [`zcsr_spgemm`],
-//!   [`ComplexCsrMatrix64`], [`zcsr_spmv_i64`], [`zcsr_spmm_i64`], [`zcsr_sptrsv_i64`],
-//!   [`zcsr_spsm_i64`], [`ComplexBsrMatrix`], [`zbsr_spmv`], [`zbsr_spmm`], and 64-bit complex
-//!   direct solver wrappers ([`ComplexSparseCholesky64`], [`ComplexSparseLdlt64`],
-//!   [`ComplexSparseLu64`], [`ComplexSparseQr64`]).
+//! (`wgpu`) for five major functional groups:
+//!
+//! 1. **Sparse Vector Level-1 (`SpVec`)**: [`SparseVec`], [`gather_vec`], [`scatter_vec`],
+//!    [`spvv`], [`spvec_axpby`], and [`spvec_rot`] for sparse right-hand sides, sparse gradients,
+//!    and Krylov / optimization updates.
+//! 2. **Multi-RHS Sparse Triangular Solve (`SpSM`)**: [`csr_spsm`], [`csr_spsm_op`],
+//!    [`csr_spsm_i64`], [`zcsr_spsm`], and [`bsr_spsm`] using DAG wavefront level scheduling and
+//!    register column tiling across dense right-hand sides.
+//! 3. **Sampled Dense-Dense Matrix Multiplication (`SDDMM`)**: [`csr_sddmm`] and [`zcsr_sddmm`]
+//!    computing `C ← α (op(A) op(B)) ⊙ S + β C` for Graph Neural Networks (GNNs), sparse
+//!    attention, and matrix-factorization models.
+//! 4. **Format Ecosystem, Conversions & Maintenance**: [`CscMatrix`], [`ComplexCscMatrix`],
+//!    [`CooMatrix`], [`csr_to_csc`], [`csc_to_csr`], [`csc_spmv`], [`csc_spmv_op`], [`csc_spmm`],
+//!    [`zcsc_spmv`], [`zcsc_spmm`], [`csr_to_coo`], [`coo_spmv`], [`coo_to_csr_i64`],
+//!    [`zcoo_to_csr`], [`csr_to_dense`], [`zcsr_to_dense`], [`dense_to_csr`], [`zdense_to_csr`],
+//!    [`csr_prune`], and [`csr_sort_indices`].
+//! 5. **Complex Sparse & 64-bit Completeness**: [`zcsr_transpose`], [`zcsr_geam`],
+//!    [`zcsr_spgemm`], [`ComplexCsrMatrix64`], [`zcsr_spmv_i64`], [`zcsr_spmm_i64`],
+//!    [`zcsr_sptrsv_i64`], [`zcsr_spsm_i64`], [`ComplexBsrMatrix`], [`zbsr_spmv`], [`zbsr_spmm`],
+//!    and 64-bit complex direct solver wrappers ([`ComplexSparseCholesky64`],
+//!    [`ComplexSparseLdlt64`], [`ComplexSparseLu64`], [`ComplexSparseQr64`]).
+//!
+//! # References
+//!
+//! - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003.
+//! - T. A. Davis, *Direct Methods for Sparse Linear Systems*, SIAM, 2006.
+//! - I. Nisa, A. Sukumaran-Rajam, S. E. Kurt, C. Hong, and P. Sadayappan, "Sampled Dense Matrix
+//!   Multiplication for High-Performance Machine Learning," *HiPC 2018*, pp. 32–41, 2018.
+//! - T. Gale, M. Zaharia, C. Young, and E. Elsen, "Sparse GPU Kernels for Deep Learning," *SC20*,
+//!   2020.
+//! - W. Liu, A. Li, J. Hogg, I. S. Duff, and B. Vinter, "A Synchronization-Free Algorithm for
+//!   Parallel Sparse Triangular Solves," *Euro-Par 2016*, LNCS 9833, pp. 617–630, 2016.
+//! - M. Naumov, "Parallel Solution of Sparse Triangular Linear Systems in the Preconditioned
+//!   Iterative Methods on the GPU," NVIDIA Technical Report NVR-2011-001, 2011.
+
 
 use core::marker::PhantomData;
 
@@ -70,9 +89,17 @@ fn grid_2d_for_threads(total: usize, wg: u32) -> (CubeCount, CubeDim) {
 // ============================================================================
 
 /// Device-resident 0-based sparse vector storing `nnz` index/value pairs for a logical
-/// vector of length `len`.
+/// dense vector of length `len`.
 ///
 /// Mirrors `cusparseSpVecDescr_t` in NVIDIA `cuSPARSE`.
+///
+/// # Common Use Cases
+///
+/// Commonly used to represent sparse right-hand sides (e.g., localized point sources or boundary
+/// loads in PDE/circuit solves), sparse gradients and embedding updates in machine learning,
+/// sparse basis vectors in linear programming / simplex updates, and sparse search directions
+/// paired with dense state vectors via Level-1 sparse BLAS primitives ([`spvv`], [`spvec_axpby`],
+/// [`spvec_rot`], [`gather_vec`], and [`scatter_vec`]).
 pub struct SparseVec<R: Runtime, F: Float + CubeElement> {
     indices: Handle,
     values: DeviceVec<R, F>,
@@ -80,7 +107,24 @@ pub struct SparseVec<R: Runtime, F: Float + CubeElement> {
 }
 
 impl<R: Runtime, F: Float + CubeElement> SparseVec<R, F> {
-    /// Upload a validated 0-based sparse vector `(len, indices, values)` to device.
+    /// Validate and upload a 0-based sparse vector `(len, indices, values)` to GPU device memory.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `len`: Logical length of the ambient vector space.
+    /// - `indices`: 0-based index slice of length `nnz`; every index must satisfy
+    ///   `0 ≤ indices[k] < len`.
+    /// - `values`: Nonzero value slice of length `nnz` aligned one-to-one with `indices`.
+    ///
+    /// # Returns
+    ///
+    /// A device-resident [`SparseVec`] containing the uploaded indices and values.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `indices.len() != values.len()`.
+    /// - [`LibreSparseError::InvalidCsr`] if any index is negative or `≥ len`.
     pub fn from_host(
         client: &ComputeClient<R>,
         len: usize,
@@ -119,31 +163,31 @@ impl<R: Runtime, F: Float + CubeElement> SparseVec<R, F> {
         })
     }
 
-    /// Logical vector length.
+    /// Return the logical length of the sparse vector.
     #[inline]
     pub fn len(&self) -> usize {
         self.len
     }
 
-    /// True if logical length is zero.
+    /// Return `true` if the logical length of the sparse vector is zero (`self.len() == 0`).
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    /// Number of stored nonzero entries.
+    /// Return the number of stored nonzero entries (`nnz`).
     #[inline]
     pub fn nnz(&self) -> usize {
         self.values.len()
     }
 
-    /// Borrow the underlying device values vector (length `nnz`).
+    /// Borrow the underlying device values vector of length `self.nnz()`.
     #[inline]
     pub fn values(&self) -> &DeviceVec<R, F> {
         &self.values
     }
 
-    /// Mutably borrow the underlying device values vector (length `nnz`).
+    /// Mutably borrow the underlying device values vector of length `self.nnz()`.
     #[inline]
     pub fn values_mut(&mut self) -> &mut DeviceVec<R, F> {
         &mut self.values
@@ -154,7 +198,19 @@ impl<R: Runtime, F: Float + CubeElement> SparseVec<R, F> {
         unsafe { ArrayArg::from_raw_parts(self.indices.clone(), self.nnz().max(1)) }
     }
 
-    /// Download `(indices, values)` to host.
+    /// Download the stored `(indices, values)` pair back to host memory.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL GPU compute client.
+    ///
+    /// # Returns
+    ///
+    /// A tuple `(indices, values)` of host vectors of length `self.nnz()`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DeviceError`] if reading the device index or value buffer fails.
     pub fn to_host(&self, client: &ComputeClient<R>) -> Result<(Vec<i32>, Vec<F>)> {
         if self.nnz() == 0 {
             return Ok((Vec::new(), Vec::new()));
@@ -230,7 +286,35 @@ fn spvec_rot_kernel<F: Float + CubeElement>(
     }
 }
 
-/// GPU sparse-vector gather (`cusparseGather`): `x.values[k] = y[x.indices[k]]`.
+/// Gather elements from a dense vector into a sparse vector on GPU (`cusparseGather`):
+/// `x_sparse.values[k] ← y_dense[x_sparse.indices[k]]` for every `k ∈ [0, nnz)`.
+///
+/// # Algorithm
+///
+/// Dispatches one GPU thread per stored sparse entry `k`, performing an indirect load from
+/// `y_dense` at `x_sparse.indices[k]` and writing the gathered scalar to `x_sparse.values[k]`
+/// in `O(nnz)` work.
+///
+/// # References
+///
+/// - I. S. Duff, M. A. Heroux, and R. Pozo, "An Overview of the Sparse Basic Linear Algebra
+///   Subprograms: The New Standard from the BLAS Technical Forum," *ACM Trans. Math. Softw.*
+///   28(2):239–267, 2002.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL GPU compute client.
+/// - `y_dense`: Source dense device vector of length `x_sparse.len()`.
+/// - `x_sparse`: Destination [`SparseVec`] whose index pattern selects which elements of
+///   `y_dense` are copied into `x_sparse.values`.
+///
+/// # Returns
+///
+/// `Ok(())` after enqueueing the GPU gather kernel.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `y_dense.len() != x_sparse.len()`.
 pub fn gather_vec<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     y_dense: &DeviceVec<R, F>,
@@ -262,9 +346,35 @@ pub fn gather_vec<R: Runtime, F: Float + CubeElement>(
     Ok(())
 }
 
-/// GPU sparse-vector scatter (`cusparseScatter`): `y[x.indices[k]] = x.values[k]`.
+/// Scatter elements of a sparse vector into a dense vector on GPU (`cusparseScatter`):
+/// `y_dense[x_sparse.indices[k]] ← x_sparse.values[k]` for every `k ∈ [0, nnz)`.
 ///
-/// Assumes unique indices in `x_sparse`.
+/// Assumes unique indices in `x_sparse`; duplicate indices produce an unspecified race between
+/// threads writing to the same element of `y_dense`. Entries of `y_dense` not referenced by
+/// `x_sparse.indices` are left unchanged.
+///
+/// # Algorithm
+///
+/// Launches one GPU thread per stored nonzero `k` in `O(nnz)` work, scattering
+/// `x_sparse.values[k]` directly into `y_dense[x_sparse.indices[k]]`.
+///
+/// # References
+///
+/// - I. S. Duff, M. A. Heroux, and R. Pozo, *ACM Trans. Math. Softw.* 28(2):239–267, 2002.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL GPU compute client.
+/// - `x_sparse`: Source [`SparseVec`] with unique 0-based indices.
+/// - `y_dense`: Destination dense device vector of length `x_sparse.len()`.
+///
+/// # Returns
+///
+/// `Ok(())` after enqueueing the GPU scatter kernel.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `y_dense.len() != x_sparse.len()`.
 pub fn scatter_vec<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     x_sparse: &SparseVec<R, F>,
@@ -365,7 +475,38 @@ fn spvv_reduce_pass2_kernel<F: Float + CubeElement>(
     }
 }
 
-/// GPU sparse-vector dot product (`cusparseSpVV`): returns $x_{\text{sparse}}^T y_{\text{dense}}$.
+/// Compute the GPU sparse-dense vector inner product (`cusparseSpVV`):
+/// returns `x_sparseᵀ y_dense = Σ_k x_sparse.values[k] · y_dense[x_sparse.indices[k]]`.
+///
+/// # Algorithm
+///
+/// Uses a two-pass fused GPU reduction without materializing an intermediate gathered vector:
+/// 1. **Pass 1**: Up to 256 workgroups of 256 threads execute a grid-stride fused gather-multiply
+///    loop over `0..nnz`, accumulating per-thread products and performing a shared-memory binary
+///    tree reduction into per-workgroup partial sums.
+/// 2. **Pass 2**: A single workgroup reduces the partial sums into a scalar on device and reads
+///    the single element back to the host.
+///
+/// # References
+///
+/// - I. S. Duff, M. A. Heroux, and R. Pozo, "An Overview of the Sparse Basic Linear Algebra
+///   Subprograms: The New Standard from the BLAS Technical Forum," *ACM Trans. Math. Softw.*
+///   28(2):239–267, 2002.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL GPU compute client.
+/// - `x_sparse`: Input [`SparseVec`] of logical length `n`.
+/// - `y_dense`: Input dense device vector ([`DeviceVec`]) of length `n`.
+///
+/// # Returns
+///
+/// The scalar inner product `x_sparseᵀ y_dense` (`0` when `x_sparse.nnz() == 0`).
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `y_dense.len() != x_sparse.len()`.
+/// - [`LibreSparseError::DeviceError`] if reading back the reduced scalar from device fails.
 pub fn spvv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     x_sparse: &SparseVec<R, F>,
@@ -409,9 +550,38 @@ pub fn spvv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(host[0])
 }
 
-/// GPU sparse-dense `axpby` (`cusparseAxpby`): $y \leftarrow \alpha x_{\text{sparse}} + \beta y$.
+/// Compute a GPU sparse-dense scaled vector update (`cusparseAxpby`):
+/// `y_dense ← α x_sparse + β y_dense`.
 ///
-/// Assumes unique indices in `x_sparse`.
+/// Assumes unique indices in `x_sparse`; duplicate indices produce an unspecified race on
+/// `y_dense`.
+///
+/// # Algorithm
+///
+/// 1. Scales `y_dense` according to `beta`: zero-fills on device when `beta == 0` (BLAS-compliant
+///    `NaN`-safe overwrite), skips scaling when `beta == 1`, and launches BLAS-1 `scal` otherwise.
+/// 2. When `nnz > 0` and `alpha != 0`, dispatches one thread per sparse nonzero to accumulate
+///    `y_dense[indices[k]] += alpha * values[k]`.
+///
+/// # References
+///
+/// - I. S. Duff, M. A. Heroux, and R. Pozo, *ACM Trans. Math. Softw.* 28(2):239–267, 2002.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL GPU compute client.
+/// - `alpha`: Scalar multiplier applied to `x_sparse`.
+/// - `x_sparse`: Input [`SparseVec`] of logical length `n` with unique indices.
+/// - `beta`: Scalar multiplier applied to the existing contents of `y_dense`.
+/// - `y_dense`: In-place dense device vector ([`DeviceVec`]) of length `n`.
+///
+/// # Returns
+///
+/// `Ok(())` after enqueueing the scaling and sparse scatter-add kernels.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `y_dense.len() != x_sparse.len()`.
 pub fn spvec_axpby<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     alpha: F,
@@ -451,10 +621,43 @@ pub fn spvec_axpby<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// GPU sparse-dense Givens rotation (`cusparseRot`).
+/// Apply an in-place GPU Givens plane rotation to a sparse-dense vector pair (`cusparseRot`).
 ///
-/// For each stored entry `k` at index `i = x.indices[k]`:
-/// `x[k]' = c * x[k] + s * y[i]`, `y[i]' = c * y[i] - s * x[k]`.
+/// For each stored entry `k ∈ [0, nnz)` at index `i = x_sparse.indices[k]`, updates both vectors
+/// simultaneously:
+/// - `x_sparse.values[k] ← c · x_sparse.values[k] + s · y_dense[i]`
+/// - `y_dense[i]         ← c · y_dense[i] - s · x_sparse.values[k]`
+///
+/// Entries of `y_dense` not indexed by `x_sparse` are untouched. Assumes unique indices in
+/// `x_sparse`.
+///
+/// # Algorithm
+///
+/// Launches one GPU thread per stored sparse entry `k`, performing the `2 × 2` orthogonal plane
+/// rotation in registers and writing back both `x_sparse.values[k]` and `y_dense[i]` in `O(nnz)`
+/// work.
+///
+/// # References
+///
+/// - G. H. Golub and C. F. Van Loan, *Matrix Computations*, 4th ed., Johns Hopkins University
+///   Press, 2013 (Section 5.1, Givens Rotations).
+/// - I. S. Duff, M. A. Heroux, and R. Pozo, *ACM Trans. Math. Softw.* 28(2):239–267, 2002.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL GPU compute client.
+/// - `x_sparse`: In-place [`SparseVec`] of logical length `n` with unique indices.
+/// - `y_dense`: In-place dense device vector ([`DeviceVec`]) of length `n`.
+/// - `c`: Cosine parameter of the Givens rotation.
+/// - `s`: Sine parameter of the Givens rotation.
+///
+/// # Returns
+///
+/// `Ok(())` after enqueueing the GPU Givens rotation kernel.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `y_dense.len() != x_sparse.len()`.
 pub fn spvec_rot<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     x_sparse: &mut SparseVec<R, F>,
@@ -699,10 +902,48 @@ fn csr_spsm_fused_kernel<F: Float + CubeElement>(
 }
 
 /// Level-scheduled GPU CSR sparse triangular solve with multiple dense right-hand sides
-/// (`cusparseSpSM`): solves $L X = \alpha B$ (`Uplo::Lower`) or $U X = \alpha B$ (`Uplo::Upper`).
+/// (`cusparseSpSM`): solves `L X = α B` ([`Uplo::Lower`]) or `U X = α B` ([`Uplo::Upper`]).
 ///
-/// Reuses [`CsrTriangularAnalysis`] and processes 4 RHS columns per thread in registers to cut
-/// CSR index/value memory traffic by 4x.
+/// # Algorithm
+///
+/// 1. Initializes `X ← α B` on the GPU.
+/// 2. Replays the precomputed DAG wavefront schedule stored in [`CsrTriangularAnalysis`],
+///    dispatching consecutive narrow levels through a fused single-CTA-per-column-tile kernel
+///    synchronized via `sync_storage()` and wide levels through a 2D multi-block kernel.
+/// 3. Each thread processes a tile of 4 dense right-hand-side columns in registers, amortizing
+///    CSR `row_ptr`, `col_ind`, and `values` global-memory traffic by up to 4× compared to
+///    repeated single-vector `SpTRSV` calls. Entries outside the triangle selected by `analysis`
+///    are ignored.
+///
+/// # References
+///
+/// - M. Naumov, "Parallel Solution of Sparse Triangular Linear Systems in the Preconditioned
+///   Iterative Methods on the GPU," NVIDIA Technical Report NVR-2011-001, 2011.
+/// - W. Liu, A. Li, J. Hogg, I. S. Duff, and B. Vinter, "A Synchronization-Free Algorithm for
+///   Parallel Sparse Triangular Solves," *Euro-Par 2016*, LNCS 9833, pp. 617–630, 2016.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL GPU compute client.
+/// - `analysis`: Precomputed [`CsrTriangularAnalysis`] matching `a`'s sparsity pattern and
+///   triangle (`Uplo::Lower` or `Uplo::Upper`).
+/// - `a`: Square device-resident 0-based 32-bit CSR matrix of shape `n × n`.
+/// - `diag`: Diagonal convention — [`Diag::Unit`] assumes implicit unit diagonal `1`;
+///   [`Diag::NonUnit`] divides by the explicit diagonal entry `A[i, i]`.
+/// - `alpha`: Scalar multiplier applied to the right-hand-side matrix `B`.
+/// - `b`: Column-major dense right-hand-side matrix ([`DenseMatrix`]) of shape `n × nrhs`.
+/// - `x`: Column-major dense output solution matrix ([`DenseMatrix`]) of shape `n × nrhs`.
+///
+/// # Returns
+///
+/// `Ok(())` after enqueueing the initialization and all wavefront solve kernels on `client`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not `n × n` or if `b` / `x` dimensions
+///   are incompatible with `n` or have differing column counts.
+/// - [`LibreSparseError::InvalidCsr`] if `analysis` was built for a different `pattern_id` than
+///   `a.pattern_id()`.
 pub fn csr_spsm<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     analysis: &CsrTriangularAnalysis<R>,
@@ -815,8 +1056,45 @@ pub fn csr_spsm<R: Runtime, F: Float + CubeElement>(
     Ok(())
 }
 
-/// Convenience multi-RHS CSR triangular solve supporting both `Transpose::NoTrans` and
-/// `Transpose::Trans`: solves $\operatorname{op}(A) X = \alpha B$.
+/// Convenience one-shot multi-RHS GPU CSR sparse triangular solve supporting both
+/// [`Transpose::NoTrans`] and [`Transpose::Trans`]: solves `op(A) X = α B`.
+///
+/// For repeated solves with the same sparsity pattern, precompute [`CsrTriangularAnalysis`] once
+/// and call [`csr_spsm`] directly to avoid per-call DAG analysis and transpose overhead.
+///
+/// # Algorithm
+///
+/// - For [`Transpose::NoTrans`], builds a [`CsrTriangularAnalysis`] on `a` for `uplo` and calls
+///   [`csr_spsm`].
+/// - For [`Transpose::Trans`], explicitly transposes `a` on GPU via [`csr_transpose`], flips
+///   `uplo` (`Lower ↔ Upper`), builds the wavefront schedule on `Aᵀ`, and calls [`csr_spsm`].
+///
+/// # References
+///
+/// - M. Naumov, NVIDIA Technical Report NVR-2011-001, 2011.
+/// - W. Liu, A. Li, J. Hogg, I. S. Duff, and B. Vinter, *Euro-Par 2016*, pp. 617–630, 2016.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL GPU compute client.
+/// - `a`: Square device-resident 0-based 32-bit CSR matrix of shape `n × n`.
+/// - `uplo`: Triangle of `a` to use ([`Uplo::Lower`] or [`Uplo::Upper`]) prior to transposition.
+/// - `diag`: Diagonal convention ([`Diag::Unit`] or [`Diag::NonUnit`]).
+/// - `trans`: Operation selector ([`Transpose::NoTrans`] or [`Transpose::Trans`]).
+/// - `alpha`: Scalar multiplier applied to `B`.
+/// - `b`: Column-major dense right-hand-side matrix ([`DenseMatrix`]) of shape `n × nrhs`.
+/// - `x`: Column-major dense output matrix ([`DenseMatrix`]) of shape `n × nrhs`.
+///
+/// # Returns
+///
+/// `Ok(())` after solving `op(A) X = α B` on device.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square or `b`/`x` shapes are
+///   incompatible.
+/// - [`LibreSparseError::InvalidCsr`] or [`LibreSparseError::DeviceError`] if analysis or GPU
+///   transposition fails.
 #[allow(clippy::too_many_arguments)]
 pub fn csr_spsm_op<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
@@ -1021,7 +1299,47 @@ fn csr_spsm_i64_fused_kernel<F: Float + CubeElement>(
     }
 }
 
-/// 64-bit index GPU CSR multi-RHS sparse triangular solve (`cusparseSpSM` 64I).
+/// Level-scheduled 64-bit index GPU CSR multi-RHS sparse triangular solve (`cusparseSpSM` 64I):
+/// solves `L X = α B` ([`Uplo::Lower`]) or `U X = α B` ([`Uplo::Upper`]) for a [`CsrMatrix64`].
+///
+/// # Algorithm
+///
+/// 1. Scales `X ← α B` on the GPU.
+/// 2. Replays the precomputed DAG wavefront schedule in [`CsrTriangularAnalysis64`], executing
+///    consecutive narrow levels via a fused single-CTA-per-column-tile kernel synchronized with
+///    `sync_storage()` and wide levels via a 2D multi-block kernel.
+/// 3. Processes 4 dense right-hand-side columns per thread in registers while reading raw `i64`
+///    `row_ptr`/`col_ind` buffers via split `u32` pairs for portable WebGPU/WGSL, Vulkan, and
+///    CUDA execution. Entries outside the selected triangle are ignored.
+///
+/// # References
+///
+/// - M. Naumov, "Parallel Solution of Sparse Triangular Linear Systems in the Preconditioned
+///   Iterative Methods on the GPU," NVIDIA Technical Report NVR-2011-001, 2011.
+/// - W. Liu, A. Li, J. Hogg, I. S. Duff, and B. Vinter, "A Synchronization-Free Algorithm for
+///   Parallel Sparse Triangular Solves," *Euro-Par 2016*, LNCS 9833, pp. 617–630, 2016.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL GPU compute client.
+/// - `analysis`: Precomputed [`CsrTriangularAnalysis64`] for `a`'s sparsity pattern and triangle.
+/// - `a`: Square device-resident 0-based 64-bit CSR matrix of shape `n × n`.
+/// - `diag`: Diagonal convention — [`Diag::Unit`] assumes implicit unit diagonal `1`;
+///   [`Diag::NonUnit`] divides by `A[i, i]`.
+/// - `alpha`: Scalar multiplier applied to `B`.
+/// - `b`: Column-major dense right-hand-side matrix ([`DenseMatrix`]) of shape `n × nrhs`.
+/// - `x`: Column-major dense output solution matrix ([`DenseMatrix`]) of shape `n × nrhs`.
+///
+/// # Returns
+///
+/// `Ok(())` after enqueueing the 64-bit SpSM wavefront kernels on `client`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not `n × n` or if `b` / `x` dimensions
+///   are incompatible with `n` or each other.
+/// - [`LibreSparseError::InvalidCsr`] if `analysis` was built for a different `pattern_id` than
+///   `a.pattern_id()`.
 pub fn csr_spsm_i64<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     analysis: &CsrTriangularAnalysis64<R>,
@@ -1254,7 +1572,48 @@ fn zcsr_spsm_wide_kernel<F: Float + CubeElement>(
     }
 }
 
-/// Complex GPU CSR multi-RHS sparse triangular solve (`cusparseSpSM` complex).
+/// Level-scheduled complex GPU CSR multi-RHS sparse triangular solve (`cusparseSpSM` complex):
+/// solves `L X = α B` ([`Uplo::Lower`]) or `U X = α B` ([`Uplo::Upper`]) in split `(re, im)`
+/// arithmetic.
+///
+/// # Algorithm
+///
+/// 1. Scales `X ← α B` in complex arithmetic (`(α_re + i α_im)(B_re + i B_im)`).
+/// 2. Reads `level_offsets` once on the host so each wavefront dispatch uses at most 7 storage
+///    buffers (`row_ptr`, `col_ind`, `val_re`, `val_im`, `level_rows`, `x_re`, `x_im`), staying
+///    within WebGPU/WGSL binding limits.
+/// 3. Dispatches each wavefront level with 2-column register tiling across right-hand sides,
+///    performing complex off-diagonal subtractions and complex diagonal division
+///    `(r + i q) / (d_re + i d_im)` when [`Diag::NonUnit`].
+///
+/// # References
+///
+/// - M. Naumov, NVIDIA Technical Report NVR-2011-001, 2011.
+/// - W. Liu, A. Li, J. Hogg, I. S. Duff, and B. Vinter, *Euro-Par 2016*, pp. 617–630, 2016.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL GPU compute client.
+/// - `analysis`: Precomputed [`CsrTriangularAnalysis`] built for `a`'s sparsity pattern and
+///   triangle (`Uplo::Lower` or `Uplo::Upper`).
+/// - `a`: Square device-resident 0-based 32-bit complex CSR matrix ([`ComplexCsrMatrix`]) of shape
+///   `n × n`.
+/// - `diag`: Diagonal convention ([`Diag::Unit`] or [`Diag::NonUnit`]).
+/// - `alpha`: Complex scalar multiplier applied to `B`.
+/// - `b`: Column-major complex dense right-hand-side matrix ([`ComplexDenseMatrix`]) of shape
+///   `n × nrhs`.
+/// - `x`: Column-major complex dense output solution matrix ([`ComplexDenseMatrix`]) of shape
+///   `n × nrhs`.
+///
+/// # Returns
+///
+/// `Ok(())` after enqueueing all complex wavefront solve kernels on `client`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not `n × n` or if `b` / `x` dimensions
+///   are incompatible with `n` or each other.
+/// - [`LibreSparseError::DeviceError`] if reading `analysis.level_offsets_dev` fails.
 pub fn zcsr_spsm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     analysis: &CsrTriangularAnalysis<R>,
@@ -1438,7 +1797,50 @@ fn bsr_spsm_wide_kernel<F: Float + CubeElement>(
     }
 }
 
-/// Level-scheduled GPU BSR multi-RHS sparse triangular solve (`bsr_spsm`).
+/// Level-scheduled GPU Block-Sparse Row (BSR) multi-RHS sparse triangular solve:
+/// solves `L X = α B` ([`Uplo::Lower`]) or `U X = α B` ([`Uplo::Upper`]) where `L` or `U` is
+/// stored as a square [`BsrMatrix`] with `mb × mb` dense `block_size × block_size` row-major
+/// blocks.
+///
+/// # Algorithm
+///
+/// 1. Initializes `X ← α B` on the GPU.
+/// 2. Iterates through the block-level DAG wavefront schedule in [`BsrTriangularAnalysis`],
+///    dispatching one thread per `(block_row, rhs_col)` pair across each wavefront level.
+/// 3. For each block row `br`, subtracts all off-diagonal block contributions
+///    `A[br, bc] · X[bc, col]` (`bc < br` for lower, `bc > br` for upper) and then solves the
+///    dense `block_size × block_size` triangular diagonal block `A[br, br]` in place via
+///    forward or backward substitution (dividing by diagonal entries when [`Diag::NonUnit`]).
+///
+/// # References
+///
+/// - M. Naumov, "Parallel Solution of Sparse Triangular Linear Systems in the Preconditioned
+///   Iterative Methods on the GPU," NVIDIA Technical Report NVR-2011-001, 2011.
+/// - W. Liu, A. Li, J. Hogg, I. S. Duff, and B. Vinter, "A Synchronization-Free Algorithm for
+///   Parallel Sparse Triangular Solves," *Euro-Par 2016*, LNCS 9833, pp. 617–630, 2016.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL GPU compute client.
+/// - `analysis`: Precomputed [`BsrTriangularAnalysis`] matching `a`'s block-row count, block size,
+///   and triangle (`Uplo::Lower` or `Uplo::Upper`).
+/// - `a`: Square device-resident 0-based [`BsrMatrix`] of block dimension `mb × mb` and block
+///   size `bs` (logical dimension `n = mb · bs`).
+/// - `diag`: Diagonal convention within each diagonal block — [`Diag::Unit`] assumes implicit unit
+///   diagonal `1`; [`Diag::NonUnit`] divides by each diagonal element of `A[br, br]`.
+/// - `alpha`: Scalar multiplier applied to `B`.
+/// - `b`: Column-major dense right-hand-side matrix ([`DenseMatrix`]) of shape `n × nrhs`.
+/// - `x`: Column-major dense output solution matrix ([`DenseMatrix`]) of shape `n × nrhs`.
+///
+/// # Returns
+///
+/// `Ok(())` after enqueueing all block-wavefront solve kernels on `client`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `a`'s block dimensions or block size do not match
+///   `analysis`, or if `b` / `x` dimensions are incompatible with `n = mb · bs` or each other.
+/// - [`LibreSparseError::DeviceError`] if reading `analysis.level_offsets_dev` fails.
 pub fn bsr_spsm<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     analysis: &BsrTriangularAnalysis<R>,
@@ -1892,12 +2294,64 @@ fn csr_sddmm_row_tiled_kernel<F: Float + CubeElement>(
     }
 }
 
-/// GPU Sampled Dense-Dense Matrix Multiplication (`cusparseSDDMM`):
+/// Compute GPU Sampled Dense-Dense Matrix Multiplication (`cusparseSDDMM`):
 ///
-/// $$C_{\text{sparse}} \leftarrow \alpha \, (\operatorname{op}(A) \operatorname{op}(B)) \odot \operatorname{spy}(C) + \beta \, C_{\text{sparse}}$$
+/// `C ← α (op(A) op(B)) ⊙ S + β C`
 ///
-/// Updates the nonzero values of `c` in place on the GPU with BLAS-compliant $\beta = 0$
-/// overwrite semantics.
+/// where `S = spy(C)` is the binary sparsity mask of `C` and `⊙` denotes the Hadamard
+/// (elementwise) product. Only entries present in `C`'s CSR pattern are evaluated and updated in
+/// place on the GPU, with BLAS-compliant `β = 0` overwrite semantics (`NaN`-safe without reading
+/// prior values of `C`).
+///
+/// Widely used as the core attention/edge-scoring kernel in Graph Neural Networks (GNNs / GAT),
+/// sparse Transformer attention (`Q Kᵀ ⊙ M`), alternating least-squares / topic factor models
+/// (NMF, LDA, collaborative filtering), and sparse Jacobian sampling.
+///
+/// # Algorithm
+///
+/// Dispatches dynamically across three portable GPU kernels depending on inner dimension `k` and
+/// average row degree:
+/// 1. **Coalesced Row-Tiled Shared-Memory Kernel** (`k ≥ 16` and `nnz ≤ 256 · m`): each 256-thread
+///    workgroup cooperatively loads a `16 × 64` tile of `op(A)` into bank-conflict-free padded
+///    shared memory once per `K`-slab, locates each nonzero's local row via binary search on
+///    cached `row_ptr` entries (zero `row_ind` expansion), and evaluates 16 nonzeros concurrently
+///    in 16-lane cooperative reduction sub-groups.
+/// 2. **Cooperative 16-Lane Sub-Group Kernel** (`k ≥ 32`, dense/skewed rows): expands `row_ptr`
+///    into `row_ind` via lock-free GPU binary search, then reduces each nonzero's length-`k` dot
+///    product across 16 cooperative threads with coalesced `K`-strides.
+/// 3. **1-Thread-Per-Nonzero Scalar Kernel** (`k < 32`): expands `row_ptr` into `row_ind` and
+///    assigns one thread per nonzero for low-overhead small-`k` inner products.
+///
+/// # References
+///
+/// - I. Nisa, A. Sukumaran-Rajam, S. E. Kurt, C. Hong, and P. Sadayappan, "Sampled Dense Matrix
+///   Multiplication for High-Performance Machine Learning," *HiPC 2018*, pp. 32–41, 2018.
+/// - T. Gale, M. Zaharia, C. Young, and E. Elsen, "Sparse GPU Kernels for Deep Learning," *SC20*,
+///   2020.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL GPU compute client.
+/// - `trans_a`: Transpose selector for `a` (`NoTrans` gives `m × k`; `Trans` gives `k × m` stored
+///   so `op(A)` is `m × k`).
+/// - `trans_b`: Transpose selector for `b` (`NoTrans` gives `k × n`; `Trans` gives `n × k` stored
+///   so `op(B)` is `k × n`).
+/// - `alpha`: Scalar multiplier applied to `(op(A) op(B)) ⊙ S`.
+/// - `a`: Column-major dense input matrix ([`DenseMatrix`]).
+/// - `b`: Column-major dense input matrix ([`DenseMatrix`]).
+/// - `beta`: Scalar multiplier applied to the existing nonzero values of `c` (`beta == 0`
+///   overwrites without reading prior values).
+/// - `c`: In-place 0-based 32-bit [`CsrMatrix`] of shape `m × n` whose sparsity pattern defines
+///   the sampling mask `S = spy(C)` and whose value array receives the result.
+///
+/// # Returns
+///
+/// `Ok(())` after enqueueing the SDDMM kernels on `client`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if the inner dimension `k` of `op(A)` and `op(B)`
+///   disagrees, or if `c.nrows() != m` or `c.ncols() != n`.
 #[allow(clippy::too_many_arguments)]
 pub fn csr_sddmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
@@ -2033,9 +2487,55 @@ pub fn csr_sddmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// Complex GPU SDDMM kernel computing real and imaginary channels via 4 real `csr_sddmm`
-/// accumulations (reusing the coalesced real SDDMM kernels while staying <= 5 storage buffers
-/// on WebGPU/WGSL!).
+/// Compute complex GPU Sampled Dense-Dense Matrix Multiplication (`cusparseSDDMM` complex):
+///
+/// `C ← α (op(A) op(B)) ⊙ S + β C`
+///
+/// where `S = spy(C)` is the binary sparsity mask of `C`, `op(·)` supports [`ComplexOp::NoTrans`],
+/// [`ComplexOp::Trans`], and [`ComplexOp::ConjTrans`], and `C` is updated in place in split
+/// `(re, im)` storage with BLAS-compliant `β = 0` overwrite semantics.
+///
+/// # Algorithm
+///
+/// Decomposes the complex product `P = (op(A) op(B)) ⊙ S` into four real [`csr_sddmm`]
+/// accumulations over split real and imaginary channels (with sign factors `s_a, s_b ∈ {+1, -1}`
+/// for conjugation):
+/// - `P_re = op(A_re) op(B_re) - (s_a · s_b) op(A_im) op(B_im)`
+/// - `P_im = s_b · op(A_re) op(B_im) + s_a · op(A_im) op(B_re)`
+///
+/// Then combines `C ← α P + β C` on the GPU via a single elementwise complex AXPY pass. This
+/// inherits the coalesced shared-memory tiling of [`csr_sddmm`] while staying at `≤ 5` storage
+/// buffers per kernel for full WebGPU/WGSL compatibility.
+///
+/// # References
+///
+/// - I. Nisa, A. Sukumaran-Rajam, S. E. Kurt, C. Hong, and P. Sadayappan, *HiPC 2018*,
+///   pp. 32–41, 2018.
+/// - T. Gale, M. Zaharia, C. Young, and E. Elsen, "Sparse GPU Kernels for Deep Learning," *SC20*,
+///   2020.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL GPU compute client.
+/// - `op_a`: Complex operation applied to `a` ([`ComplexOp::NoTrans`], [`ComplexOp::Trans`], or
+///   [`ComplexOp::ConjTrans`]).
+/// - `op_b`: Complex operation applied to `b`.
+/// - `alpha`: Complex scalar multiplier applied to `(op(A) op(B)) ⊙ S`.
+/// - `a`: Column-major complex dense matrix ([`ComplexDenseMatrix`]).
+/// - `b`: Column-major complex dense matrix ([`ComplexDenseMatrix`]).
+/// - `beta`: Complex scalar multiplier applied to the existing nonzero values of `c`
+///   (`beta == 0 + 0i` overwrites without reading prior values).
+/// - `c`: In-place 0-based 32-bit [`ComplexCsrMatrix`] of shape `m × n` providing the sampling
+///   mask `S = spy(C)` and receiving the updated complex values.
+///
+/// # Returns
+///
+/// `Ok(())` after enqueueing all complex SDDMM passes on `client`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if the inner dimension `k` of `op(A)` and `op(B)`
+///   disagrees or if `c.nrows() != m` or `c.ncols() != n`.
 #[allow(clippy::too_many_arguments)]
 pub fn zcsr_sddmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
@@ -2202,16 +2702,51 @@ fn zaxpby_raw_kernel<F: Float + CubeElement>(
 
 /// Device-resident 0-based Compressed Sparse Column (`CSC`) matrix.
 ///
+/// # Common Use Cases
+///
+/// Commonly used for column-oriented sparse algorithms (column-major direct solvers, column
+/// scaling/norm queries, sparse QR / simplex column pivoting) and zero-friction interoperability
+/// with `SuiteSparse` (CHOLMOD, UMFPACK, KLU, SPQR), MATLAB `sparse`, Julia `SparseMatrixCSC`,
+/// and `SciPy` `scipy.sparse.csc_matrix`.
+///
+/// # Representation
+///
 /// Internally stores its `(col_ptr, row_ind, values)` arrays as the zero-copy transposed
-/// `ncols × nrows` [`CsrMatrix`] representation of $A^T$, giving zero-overhead `SpMV`/`SpMM`
-/// duality and 1-call GPU [`csr_to_csc`] / [`csc_to_csr`] conversion.
+/// `ncols × nrows` [`CsrMatrix`] representation of `Aᵀ`. This provides zero-overhead `SpMV` /
+/// `SpMM` transpose duality (`Aᵀ` in CSR equals `A` in CSC) and single-call GPU [`csr_to_csc`] /
+/// [`csc_to_csr`] conversion.
+///
+/// # References
+///
+/// - T. A. Davis, *Direct Methods for Sparse Linear Systems*, SIAM, 2006 (Chapter 2).
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003.
 pub struct CscMatrix<R: Runtime, F: Float + CubeElement> {
-    /// Stored as `(ncols × nrows)` CSR representing `A^T`.
+    /// Stored as `(ncols × nrows)` CSR representing `Aᵀ`.
     as_csr_t: CsrMatrix<R, F>,
 }
 
 impl<R: Runtime, F: Float + CubeElement> CscMatrix<R, F> {
-    /// Upload a validated 0-based CSC matrix `(nrows, ncols, col_ptr, row_ind, values)`.
+    /// Validate and upload a 0-based CSC matrix `(nrows, ncols, col_ptr, row_ind, values)` to GPU
+    /// device memory.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `nrows`: Number of logical rows `m`.
+    /// - `ncols`: Number of logical columns `n`.
+    /// - `col_ptr`: 0-based column pointer slice of length `ncols + 1` (monotonically
+    ///   non-decreasing with `col_ptr[0] == 0` and `col_ptr[ncols] == nnz`).
+    /// - `row_ind`: 0-based row index slice of length `nnz`; every index must lie in `[0, nrows)`.
+    /// - `values`: Nonzero value slice of length `nnz`.
+    ///
+    /// # Returns
+    ///
+    /// A device-resident [`CscMatrix`] of shape `nrows × ncols`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidCsr`] if `col_ptr`, `row_ind`, or `values` fail structural
+    ///   CSC/CSR validation (length mismatch, non-monotonic pointers, or out-of-range row indices).
     pub fn from_host(
         client: &ComputeClient<R>,
         nrows: usize,
@@ -2224,47 +2759,117 @@ impl<R: Runtime, F: Float + CubeElement> CscMatrix<R, F> {
         Ok(Self { as_csr_t })
     }
 
-    /// Number of logical rows.
+    /// Return the number of logical rows `m`.
     #[inline]
     pub fn nrows(&self) -> usize {
         self.as_csr_t.ncols()
     }
 
-    /// Number of logical columns.
+    /// Return the number of logical columns `n`.
     #[inline]
     pub fn ncols(&self) -> usize {
         self.as_csr_t.nrows()
     }
 
-    /// Number of stored nonzeros.
+    /// Return the number of stored nonzeros (`nnz`).
     #[inline]
     pub fn nnz(&self) -> usize {
         self.as_csr_t.nnz()
     }
 
-    /// Zero-copy view of this `m × n` CSC matrix as an `n × m` CSR matrix representing $A^T$.
+    /// Borrow a zero-copy view of this `m × n` CSC matrix as an `n × m` [`CsrMatrix`]
+    /// representing `Aᵀ`.
     #[inline]
     pub fn as_csr_transpose(&self) -> &CsrMatrix<R, F> {
         &self.as_csr_t
     }
 
-    /// Download `(col_ptr, row_ind, values)` back to the host.
+    /// Download `(col_ptr, row_ind, values)` back to host memory.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL GPU compute client.
+    ///
+    /// # Returns
+    ///
+    /// A tuple `(col_ptr, row_ind, values)` representing the 0-based CSC matrix on the host.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DeviceError`] if reading any GPU buffer fails.
     pub fn to_host(&self, client: &ComputeClient<R>) -> Result<(Vec<i32>, Vec<i32>, Vec<F>)> {
         self.as_csr_t.to_host(client)
     }
 
-    /// Convert a device [`CsrMatrix`] into a [`CscMatrix`] on GPU.
+    /// Convert a device-resident [`CsrMatrix`] into a [`CscMatrix`] directly on the GPU.
+    ///
+    /// Delegates to [`csr_to_csc`].
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `a`: Source 0-based [`CsrMatrix`] of shape `m × n`.
+    ///
+    /// # Returns
+    ///
+    /// A new [`CscMatrix`] of shape `m × n` with sorted row indices in every column.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if GPU
+    ///   transposition fails.
     pub fn from_csr(client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Self> {
         csr_to_csc(client, a)
     }
 
-    /// Convert this [`CscMatrix`] into a [`CsrMatrix`] on GPU.
+    /// Convert this [`CscMatrix`] into a device-resident [`CsrMatrix`] directly on the GPU.
+    ///
+    /// Delegates to [`csc_to_csr`].
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL GPU compute client.
+    ///
+    /// # Returns
+    ///
+    /// A new row-sorted [`CsrMatrix`] of shape `m × n`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if GPU
+    ///   transposition fails.
     pub fn to_csr(&self, client: &ComputeClient<R>) -> Result<CsrMatrix<R, F>> {
         csc_to_csr(client, self)
     }
 }
 
-/// Convert a GPU [`CsrMatrix`] to [`CscMatrix`] (`cusparseCsr2cscEx2`) directly on device.
+/// Convert a device-resident [`CsrMatrix`] to a [`CscMatrix`] (`cusparseCsr2cscEx2`) directly
+/// on the GPU.
+///
+/// # Algorithm
+///
+/// Exploits CSR/CSC transpose duality: computes the sorted CSR transpose `Aᵀ` via
+/// [`csr_transpose`] and wraps the resulting `(row_ptr, col_ind, values)` buffers zero-copy as
+/// the `(col_ptr, row_ind, values)` buffers of [`CscMatrix`].
+///
+/// # References
+///
+/// - T. A. Davis, *Direct Methods for Sparse Linear Systems*, SIAM, 2006 (Chapter 2).
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL GPU compute client.
+/// - `a`: Source device-resident 0-based [`CsrMatrix`] of shape `m × n`.
+///
+/// # Returns
+///
+/// A new column-sorted [`CscMatrix`] of shape `m × n`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if GPU transposition
+///   fails.
 pub fn csr_to_csc<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, F>,
@@ -2273,7 +2878,30 @@ pub fn csr_to_csc<R: Runtime, F: Float + CubeElement>(
     Ok(CscMatrix { as_csr_t: at })
 }
 
-/// Convert a GPU [`CscMatrix`] to [`CsrMatrix`] directly on device.
+/// Convert a device-resident [`CscMatrix`] to a [`CsrMatrix`] directly on the GPU.
+///
+/// # Algorithm
+///
+/// Applies [`csr_transpose`] to the underlying `Aᵀ` CSR view stored inside `a`, yielding the
+/// row-sorted CSR representation of `A`.
+///
+/// # References
+///
+/// - T. A. Davis, *Direct Methods for Sparse Linear Systems*, SIAM, 2006 (Chapter 2).
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL GPU compute client.
+/// - `a`: Source device-resident 0-based [`CscMatrix`] of shape `m × n`.
+///
+/// # Returns
+///
+/// A new row-sorted [`CsrMatrix`] of shape `m × n`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if GPU transposition
+///   fails.
 pub fn csc_to_csr<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     a: &CscMatrix<R, F>,
@@ -2281,7 +2909,35 @@ pub fn csc_to_csr<R: Runtime, F: Float + CubeElement>(
     csr_transpose(client, &a.as_csr_t)
 }
 
-/// GPU CSC sparse matrix-vector multiply: $y \leftarrow \alpha A x + \beta y$.
+/// Compute a GPU CSC sparse matrix-vector product: `y ← α A x + β y`.
+///
+/// # Algorithm
+///
+/// Exploits CSC/CSR duality by invoking [`csr_spmv_op`] with [`Transpose::Trans`] on the
+/// internal `Aᵀ` CSR view (`(Aᵀ)ᵀ x = A x`).
+///
+/// # References
+///
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL GPU compute client.
+/// - `alpha`: Scalar multiplier applied to `A x`.
+/// - `a`: Device-resident 0-based [`CscMatrix`] of shape `m × n`.
+/// - `x`: Input dense device vector of length `n`.
+/// - `beta`: Scalar multiplier applied to `y` (`beta == 0` overwrites `y`).
+/// - `y`: In-place output dense device vector of length `m`.
+///
+/// # Returns
+///
+/// `Ok(())` after enqueueing the GPU SpMV computation.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `x.len() != a.ncols()` or `y.len() != a.nrows()`.
+/// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if internal transpose
+///   execution fails.
 pub fn csc_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     alpha: F,
@@ -2293,8 +2949,39 @@ pub fn csc_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     csr_spmv_op(client, Transpose::Trans, alpha, &a.as_csr_t, x, beta, y)
 }
 
-/// GPU CSC sparse matrix-vector multiply with transpose control:
-/// $y \leftarrow \alpha \operatorname{op}(A) x + \beta y$.
+/// Compute a GPU CSC sparse matrix-vector product with transpose control:
+/// `y ← α op(A) x + β y`.
+///
+/// # Algorithm
+///
+/// Flips the transpose flag (`NoTrans ↔ Trans`) and delegates directly to [`csr_spmv_op`] on the
+/// stored `Aᵀ` CSR representation. Notably, `Transpose::Trans` (`Aᵀ x`) executes as a native
+/// zero-transpose CSR `NoTrans` SpMV.
+///
+/// # References
+///
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL GPU compute client.
+/// - `trans`: Operation selector — [`Transpose::NoTrans`] computes `A x`; [`Transpose::Trans`]
+///   computes `Aᵀ x`.
+/// - `alpha`: Scalar multiplier applied to `op(A) x`.
+/// - `a`: Device-resident 0-based [`CscMatrix`] of shape `m × n`.
+/// - `x`: Input dense device vector of length `n` (`NoTrans`) or `m` (`Trans`).
+/// - `beta`: Scalar multiplier applied to `y` (`beta == 0` overwrites `y`).
+/// - `y`: In-place output dense device vector of length `m` (`NoTrans`) or `n` (`Trans`).
+///
+/// # Returns
+///
+/// `Ok(())` after enqueueing the GPU SpMV computation.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `x.len()` or `y.len()` does not match `op(A)`.
+/// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if internal transpose
+///   execution fails under [`Transpose::NoTrans`].
 pub fn csc_spmv_op<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     trans: Transpose,
@@ -2311,7 +2998,38 @@ pub fn csc_spmv_op<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     csr_spmv_op(client, csr_op, alpha, &a.as_csr_t, x, beta, y)
 }
 
-/// GPU CSC sparse-dense matrix multiply: $C \leftarrow \alpha \operatorname{op}(A) B + \beta C$.
+/// Compute a GPU CSC sparse-dense matrix multiplication: `C ← α op(A) B + β C`.
+///
+/// # Algorithm
+///
+/// Flips the transpose flag (`NoTrans ↔ Trans`) and delegates to [`csr_spmm`] on the internal
+/// `Aᵀ` CSR view, so `Transpose::Trans` (`Aᵀ B`) runs without any explicit transposition.
+///
+/// # References
+///
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL GPU compute client.
+/// - `trans`: Operation selector ([`Transpose::NoTrans`] or [`Transpose::Trans`]).
+/// - `alpha`: Scalar multiplier applied to `op(A) B`.
+/// - `a`: Device-resident 0-based [`CscMatrix`] of shape `m × k`.
+/// - `b`: Column-major dense input matrix ([`DenseMatrix`]) of shape `k × n` (`NoTrans`) or
+///   `m × n` (`Trans`).
+/// - `beta`: Scalar multiplier applied to `C` (`beta == 0` overwrites `C`).
+/// - `c`: In-place column-major dense output matrix ([`DenseMatrix`]) of shape `m × n`
+///   (`NoTrans`) or `k × n` (`Trans`).
+///
+/// # Returns
+///
+/// `Ok(())` after enqueueing the GPU SpMM computation.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `a`, `b`, and `c` dimensions are incompatible.
+/// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if internal transpose
+///   execution fails.
 pub fn csc_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     trans: Transpose,
@@ -2328,13 +3046,51 @@ pub fn csc_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     csr_spmm(client, csr_op, alpha, &a.as_csr_t, b, beta, c)
 }
 
-/// Device-resident 0-based complex Compressed Sparse Column (`ComplexCscMatrix`).
+/// Device-resident 0-based complex Compressed Sparse Column (`CSC`) matrix storing split
+/// `(re, im)` nonzero values.
+///
+/// # Common Use Cases
+///
+/// Used for frequency-domain electromagnetics (Maxwell/Helmholtz), RF/microwave circuit
+/// simulation, acoustic wave propagation, and quantum mechanics where complex matrices originate
+/// from or interoperate with `SuiteSparse`, MATLAB, Julia, or `SciPy` `csc_matrix` column-major
+/// pipelines.
+///
+/// # Representation
+///
+/// Internally stores `(col_ptr, row_ind, val_re, val_im)` as a zero-copy `ncols × nrows`
+/// [`ComplexCsrMatrix`] representing `Aᵀ`, giving zero-overhead `Trans` / `ConjTrans` duality
+/// and single-pass GPU conversion via [`Self::from_complex_csr`] and [`Self::to_complex_csr`].
+///
+/// # References
+///
+/// - T. A. Davis, *Direct Methods for Sparse Linear Systems*, SIAM, 2006 (Chapter 2).
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003.
 pub struct ComplexCscMatrix<R: Runtime, F: Float + CubeElement> {
     as_csr_t: ComplexCsrMatrix<R, F>,
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCscMatrix<R, F> {
-    /// Upload a validated 0-based complex CSC matrix.
+    /// Validate and upload a 0-based complex CSC matrix `(nrows, ncols, col_ptr, row_ind, values)`
+    /// to GPU device memory.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `nrows`: Number of logical rows `m`.
+    /// - `ncols`: Number of logical columns `n`.
+    /// - `col_ptr`: 0-based column pointer slice of length `ncols + 1`.
+    /// - `row_ind`: 0-based row index slice of length `nnz`; every index must lie in `[0, nrows)`.
+    /// - `values`: Complex nonzero value slice ([`Complex`]) of length `nnz`.
+    ///
+    /// # Returns
+    ///
+    /// A device-resident [`ComplexCscMatrix`] of shape `nrows × ncols`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidCsr`] if `col_ptr`, `row_ind`, or `values` fail structural
+    ///   validation.
     pub fn from_host(
         client: &ComputeClient<R>,
         nrows: usize,
@@ -2348,22 +3104,37 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCscMatrix<R,
         Ok(Self { as_csr_t })
     }
 
+    /// Return the number of logical rows `m`.
     #[inline]
     pub fn nrows(&self) -> usize {
         self.as_csr_t.ncols()
     }
 
+    /// Return the number of logical columns `n`.
     #[inline]
     pub fn ncols(&self) -> usize {
         self.as_csr_t.nrows()
     }
 
+    /// Return the number of stored nonzeros (`nnz`).
     #[inline]
     pub fn nnz(&self) -> usize {
         self.as_csr_t.nnz()
     }
 
-    /// Download `(col_ptr, row_ind, values)` back to the host.
+    /// Download `(col_ptr, row_ind, values)` back to host memory.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL GPU compute client.
+    ///
+    /// # Returns
+    ///
+    /// A tuple `(col_ptr, row_ind, values)` representing the 0-based complex CSC matrix.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DeviceError`] if reading any GPU buffer fails.
     #[allow(clippy::type_complexity)]
     pub fn to_host(
         &self,
@@ -2372,7 +3143,26 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCscMatrix<R,
         self.as_csr_t.to_host(client)
     }
 
-    /// Convert a [`ComplexCsrMatrix`] to [`ComplexCscMatrix`] on GPU.
+    /// Convert a device-resident [`ComplexCsrMatrix`] into a [`ComplexCscMatrix`] on the GPU.
+    ///
+    /// # Algorithm
+    ///
+    /// Computes the unconjugated transpose `Aᵀ` via [`zcsr_transpose`] and wraps it zero-copy as
+    /// the column-compressed view of `A`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `a`: Source 0-based [`ComplexCsrMatrix`] of shape `m × n`.
+    ///
+    /// # Returns
+    ///
+    /// A new column-sorted [`ComplexCscMatrix`] of shape `m × n`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if GPU
+    ///   transposition fails.
     pub fn from_complex_csr(
         client: &ComputeClient<R>,
         a: &ComplexCsrMatrix<R, F>,
@@ -2381,13 +3171,64 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCscMatrix<R,
         Ok(Self { as_csr_t: at })
     }
 
-    /// Convert this [`ComplexCscMatrix`] to [`ComplexCsrMatrix`] on GPU.
+    /// Convert this [`ComplexCscMatrix`] into a device-resident [`ComplexCsrMatrix`] on the GPU.
+    ///
+    /// # Algorithm
+    ///
+    /// Transposes the internal `Aᵀ` CSR view via [`zcsr_transpose`] without conjugation.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL GPU compute client.
+    ///
+    /// # Returns
+    ///
+    /// A new row-sorted [`ComplexCsrMatrix`] of shape `m × n`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if GPU
+    ///   transposition fails.
     pub fn to_complex_csr(&self, client: &ComputeClient<R>) -> Result<ComplexCsrMatrix<R, F>> {
         zcsr_transpose(client, &self.as_csr_t, false)
     }
 }
 
-/// Complex GPU CSC SpMV: $y \leftarrow \alpha \operatorname{op}(A) x + \beta y$.
+/// Compute a complex GPU CSC sparse matrix-vector product: `y ← α op(A) x + β y`.
+///
+/// # Algorithm
+///
+/// Uses CSC/CSR duality on the internal `Aᵀ` [`ComplexCsrMatrix`]:
+/// - [`ComplexOp::NoTrans`] (`A x`) delegates to [`zcsr_spmv_op`] with [`ComplexOp::Trans`].
+/// - [`ComplexOp::Trans`] (`Aᵀ x`) delegates directly to [`zcsr_spmv_op`] with
+///   [`ComplexOp::NoTrans`] (zero transpose).
+/// - [`ComplexOp::ConjTrans`] (`Aᴴ x = conj(Aᵀ) x`) negates the imaginary buffer on GPU and
+///   invokes [`zcsr_spmv_op`] with [`ComplexOp::NoTrans`].
+///
+/// # References
+///
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL GPU compute client.
+/// - `op`: Complex operation selector ([`ComplexOp::NoTrans`], [`ComplexOp::Trans`], or
+///   [`ComplexOp::ConjTrans`]).
+/// - `alpha`: Complex scalar multiplier applied to `op(A) x`.
+/// - `a`: Device-resident 0-based [`ComplexCscMatrix`] of shape `m × n`.
+/// - `x`: Input complex dense device vector ([`ComplexDeviceVec`]).
+/// - `beta`: Complex scalar multiplier applied to `y`.
+/// - `y`: In-place output complex dense device vector ([`ComplexDeviceVec`]).
+///
+/// # Returns
+///
+/// `Ok(())` after enqueueing the complex GPU SpMV kernels.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `x` or `y` lengths do not match `op(A)`.
+/// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if internal transpose
+///   fails.
 pub fn zcsc_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     op: ComplexOp,
@@ -2409,7 +3250,41 @@ pub fn zcsc_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     zcsr_spmv_op(client, csr_op, alpha, &a.as_csr_t, x, beta, y)
 }
 
-/// Complex GPU CSC SpMM: $C \leftarrow \alpha \operatorname{op}(A) B + \beta C$.
+/// Compute a complex GPU CSC sparse-dense matrix multiplication: `C ← α op(A) B + β C`.
+///
+/// # Algorithm
+///
+/// - For [`ComplexOp::NoTrans`], forms the CSR representation of `A` via [`zcsr_transpose`] and
+///   calls [`zcsr_spmm`].
+/// - For [`ComplexOp::Trans`], passes the internal `Aᵀ` CSR view directly to [`zcsr_spmm`]
+///   without transposing.
+/// - For [`ComplexOp::ConjTrans`], negates the imaginary values of `Aᵀ` on GPU to form `Aᴴ` and
+///   calls [`zcsr_spmm`].
+///
+/// # References
+///
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL GPU compute client.
+/// - `op`: Complex operation selector ([`ComplexOp::NoTrans`], [`ComplexOp::Trans`], or
+///   [`ComplexOp::ConjTrans`]).
+/// - `alpha`: Complex scalar multiplier applied to `op(A) B`.
+/// - `a`: Device-resident 0-based [`ComplexCscMatrix`] of shape `m × k`.
+/// - `b`: Column-major complex dense input matrix ([`ComplexDenseMatrix`]).
+/// - `beta`: Complex scalar multiplier applied to `C`.
+/// - `c`: In-place column-major complex dense output matrix ([`ComplexDenseMatrix`]).
+///
+/// # Returns
+///
+/// `Ok(())` after enqueueing the complex GPU SpMM computation.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `a`, `b`, and `c` dimensions are incompatible.
+/// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if internal GPU
+///   transposition fails.
 pub fn zcsc_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     op: ComplexOp,
@@ -2432,7 +3307,21 @@ pub fn zcsc_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 }
 
-/// Device-resident 0-based Coordinate (`COO`) sparse matrix.
+/// Device-resident 0-based Coordinate (`COO`) triplet sparse matrix storing `(row_ind, col_ind,
+/// values)` arrays of length `nnz`.
+///
+/// # Common Use Cases
+///
+/// Ideal for sparse matrix assembly and triplet construction—such as finite-element stiffness
+/// matrix stamping (where overlapping element contributions naturally produce duplicate
+/// `(row, col)` triplets that are summed upon conversion via [`Self::to_csr`]), graph edge-list
+/// ingestion, Matrix Market (`.mtx`) I/O, and `SciPy` `coo_matrix` / PyTorch sparse COO
+/// interoperability.
+///
+/// # References
+///
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003.
+/// - T. A. Davis, *Direct Methods for Sparse Linear Systems*, SIAM, 2006 (Chapter 2, triplet form).
 pub struct CooMatrix<R: Runtime, F: Float + CubeElement> {
     row_ind: Handle,
     col_ind: Handle,
@@ -2444,7 +3333,31 @@ pub struct CooMatrix<R: Runtime, F: Float + CubeElement> {
 }
 
 impl<R: Runtime, F: Float + CubeElement> CooMatrix<R, F> {
-    /// Upload a validated 0-based COO triplet matrix to GPU.
+    /// Validate and upload a 0-based COO triplet matrix `(nrows, ncols, row_ind, col_ind, values)`
+    /// to GPU device memory.
+    ///
+    /// Unsorted triplets and duplicate `(row, col)` entries are permitted and are deterministically
+    /// sorted and summed when converted to CSR via [`Self::to_csr`].
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `nrows`: Number of logical rows `m`.
+    /// - `ncols`: Number of logical columns `n`.
+    /// - `row_ind`: 0-based row index slice of length `nnz`; every index must lie in `[0, nrows)`.
+    /// - `col_ind`: 0-based column index slice of length `nnz`; every index must lie in
+    ///   `[0, ncols)`.
+    /// - `values`: Nonzero value slice of length `nnz` aligned with `row_ind` and `col_ind`.
+    ///
+    /// # Returns
+    ///
+    /// A device-resident [`CooMatrix`] owning independent GPU buffers for its triplets.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `row_ind`, `col_ind`, and `values` do not have
+    ///   identical lengths.
+    /// - [`LibreSparseError::InvalidCsr`] if any row or column index is negative or out of bounds.
     pub fn from_host(
         client: &ComputeClient<R>,
         nrows: usize,
@@ -2501,22 +3414,37 @@ impl<R: Runtime, F: Float + CubeElement> CooMatrix<R, F> {
         })
     }
 
+    /// Return the number of logical rows `m`.
     #[inline]
     pub fn nrows(&self) -> usize {
         self.nrows
     }
 
+    /// Return the number of logical columns `n`.
     #[inline]
     pub fn ncols(&self) -> usize {
         self.ncols
     }
 
+    /// Return the number of stored triplets (`nnz`, including any unmerged duplicates).
     #[inline]
     pub fn nnz(&self) -> usize {
         self.nnz
     }
 
-    /// Download `(row_ind, col_ind, values)` back to host.
+    /// Download the `(row_ind, col_ind, values)` triplet arrays back to host memory.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL GPU compute client.
+    ///
+    /// # Returns
+    ///
+    /// A tuple `(row_ind, col_ind, values)` of host vectors of length `self.nnz()`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DeviceError`] if reading any device triplet buffer fails.
     pub fn to_host(&self, client: &ComputeClient<R>) -> Result<(Vec<i32>, Vec<i32>, Vec<F>)> {
         if self.nnz == 0 {
             return Ok((Vec::new(), Vec::new(), Vec::new()));
@@ -2537,14 +3465,60 @@ impl<R: Runtime, F: Float + CubeElement> CooMatrix<R, F> {
         ))
     }
 
-    /// Convert this COO matrix into a deterministic sorted [`CsrMatrix`] on GPU (summing duplicates).
+    /// Convert this COO matrix into a deterministic, row-sorted [`CsrMatrix`] (summing duplicate
+    /// `(row, col)` entries).
+    ///
+    /// # Algorithm
+    ///
+    /// Reads the triplet arrays and invokes `coo_to_csr` to lexicographically sort `(row, col)`
+    /// keys, merge duplicate coordinates by addition, and build the compressed `row_ptr` array.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL GPU compute client.
+    ///
+    /// # Returns
+    ///
+    /// A new device-resident, row-sorted [`CsrMatrix`] of shape `nrows × ncols`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DeviceError`] if reading the device triplet buffers fails.
+    /// - [`LibreSparseError::InvalidCsr`] if CSR assembly fails validation.
     pub fn to_csr(&self, client: &ComputeClient<R>) -> Result<CsrMatrix<R, F>> {
         let (rows, cols, vals) = self.to_host(client)?;
         coo_to_csr(client, self.nrows, self.ncols, &rows, &cols, &vals)
     }
 }
 
-/// Convert a GPU [`CsrMatrix`] to a [`CooMatrix`] directly on device via GPU row expansion.
+/// Convert a device-resident [`CsrMatrix`] into a [`CooMatrix`] directly on the GPU via
+/// lock-free row expansion.
+///
+/// # Algorithm
+///
+/// 1. Launches one GPU thread per nonzero `k ∈ [0, nnz)` performing an upper-bound binary search
+///    over `a.row_ptr[0..=nrows]` (`O(log nrows)` per nonzero) to materialize `row_ind[k]`.
+/// 2. Copies `col_ind` and `values` on device so the returned [`CooMatrix`] owns independent GPU
+///    buffers unaffected by subsequent in-place updates to `a`.
+///
+/// # References
+///
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL GPU compute client.
+/// - `a`: Source device-resident 0-based [`CsrMatrix`] of shape `m × n`.
+///
+/// # Returns
+///
+/// A new device-resident [`CooMatrix`] containing the expanded `(row_ind, col_ind, values)`
+/// triplets of `a`.
+///
+/// # Errors
+///
+/// Currently infallible for a valid [`CsrMatrix`]; returns `Result` for API consistency across
+/// format conversions.
 pub fn csr_to_coo<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, F>,
@@ -2623,7 +3597,37 @@ fn copy_f_kernel<F: Float + CubeElement>(src: &Array<F>, dst: &mut Array<F>, len
     }
 }
 
-/// Deterministic GPU COO SpMV: $y \leftarrow \alpha A x + \beta y$.
+/// Compute a deterministic GPU COO sparse matrix-vector product: `y ← α A x + β y`.
+///
+/// # Algorithm
+///
+/// Converts `a` into a canonical row-sorted [`CsrMatrix`] (merging any duplicate triplets via
+/// [`CooMatrix::to_csr`]) and executes [`csr_spmv_op`] with [`Transpose::NoTrans`], ensuring
+/// deterministic floating-point accumulation without atomic-add nondeterminism. For repeated
+/// products with the same matrix, convert to [`CsrMatrix`] once and call `csr_spmv_op` directly.
+///
+/// # References
+///
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL GPU compute client.
+/// - `alpha`: Scalar multiplier applied to `A x`.
+/// - `a`: Device-resident 0-based [`CooMatrix`] of shape `m × n`.
+/// - `x`: Input dense device vector of length `n`.
+/// - `beta`: Scalar multiplier applied to `y` (`beta == 0` overwrites `y`).
+/// - `y`: In-place output dense device vector of length `m`.
+///
+/// # Returns
+///
+/// `Ok(())` after enqueueing the deterministic SpMV computation.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `x.len() != a.ncols()` or `y.len() != a.nrows()`.
+/// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if COO-to-CSR
+///   conversion fails.
 pub fn coo_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     alpha: F,
@@ -2636,7 +3640,38 @@ pub fn coo_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     csr_spmv_op(client, Transpose::NoTrans, alpha, &csr, x, beta, y)
 }
 
-/// Assemble a 64-bit [`CsrMatrix64`] from host `i64` COO triplets (summing duplicates).
+/// Assemble a sorted 64-bit [`CsrMatrix64`] from host 0-based `i64` COO triplets, summing any
+/// duplicate `(row, col)` entries.
+///
+/// # Algorithm
+///
+/// Delegates to [`CsrMatrix64::from_coo_i64`], which validates 64-bit coordinate bounds, sorts
+/// triplets lexicographically by `(row, col)`, merges duplicate coordinates by summation, and
+/// uploads the resulting 64-bit CSR buffers to the GPU.
+///
+/// # References
+///
+/// - T. A. Davis, *Direct Methods for Sparse Linear Systems*, SIAM, 2006 (Chapter 2, `cs_compress`).
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL GPU compute client.
+/// - `nrows`: Number of logical rows `m`.
+/// - `ncols`: Number of logical columns `n`.
+/// - `row_ind`: 0-based `i64` row index slice of length `nnz`; every index must lie in
+///   `[0, nrows)`.
+/// - `col_ind`: 0-based `i64` column index slice of length `nnz`; every index must lie in
+///   `[0, ncols)`.
+/// - `values`: Nonzero value slice of length `nnz`.
+///
+/// # Returns
+///
+/// A new device-resident, row-sorted [`CsrMatrix64`] of shape `nrows × ncols`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `row_ind`, `col_ind`, and `values` lengths differ.
+/// - [`LibreSparseError::InvalidCsr`] if any index is negative or out of bounds.
 pub fn coo_to_csr_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     nrows: usize,
@@ -2648,7 +3683,40 @@ pub fn coo_to_csr_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     CsrMatrix64::from_coo_i64(client, nrows, ncols, row_ind, col_ind, values)
 }
 
-/// Assemble a deterministic sorted [`ComplexCsrMatrix`] from COO triplets (summing duplicates).
+/// Assemble a deterministic, row-sorted [`ComplexCsrMatrix`] from host 0-based COO triplets,
+/// summing duplicate `(row, col)` entries in both real and imaginary parts.
+///
+/// # Algorithm
+///
+/// Validates coordinate bounds, splits the complex values into separate `(re, im)` arrays, runs
+/// deterministic `coo_to_csr` on each channel with identical `(row_ind, col_ind)` keys so both
+/// channels share the exact same compressed sparsity pattern, and uploads the resulting split-SoA
+/// [`ComplexCsrMatrix`].
+///
+/// # References
+///
+/// - T. A. Davis, *Direct Methods for Sparse Linear Systems*, SIAM, 2006 (Chapter 2).
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL GPU compute client.
+/// - `nrows`: Number of logical rows `m`.
+/// - `ncols`: Number of logical columns `n`.
+/// - `row_ind`: 0-based `i32` row index slice of length `nnz`; every index must lie in
+///   `[0, nrows)`.
+/// - `col_ind`: 0-based `i32` column index slice of length `nnz`; every index must lie in
+///   `[0, ncols)`.
+/// - `values`: Complex value slice ([`Complex`]) of length `nnz`.
+///
+/// # Returns
+///
+/// A new device-resident, row-sorted [`ComplexCsrMatrix`] of shape `nrows × ncols`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `row_ind`, `col_ind`, and `values` lengths differ.
+/// - [`LibreSparseError::InvalidCsr`] if any row or column index is negative or out of bounds.
+/// - [`LibreSparseError::DeviceError`] if intermediate GPU readback fails.
 pub fn zcoo_to_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     nrows: usize,
@@ -2705,8 +3773,34 @@ fn csr_to_dense_scatter_kernel<F: Float + CubeElement>(
     }
 }
 
-/// GPU Sparse-to-Dense conversion (`cusparseSparseToDense`): converts a [`CsrMatrix`] into a
-/// column-major [`DenseMatrix`] directly on device.
+/// Convert a device-resident [`CsrMatrix`] into a column-major [`DenseMatrix`] directly on the
+/// GPU (`cusparseSparseToDense`).
+///
+/// # Algorithm
+///
+/// 1. Allocates a zero-initialized `m × n` column-major [`DenseMatrix`] on device.
+/// 2. Expands `a.row_ptr` into explicit `row_ind[0..nnz]` via lock-free GPU binary search.
+/// 3. Dispatches one GPU thread per nonzero `k` to scatter `values[k]` into `out[r, c]`.
+///
+/// Assumes unique `(row, col)` entries in `a` (standard canonical CSR).
+///
+/// # References
+///
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL GPU compute client.
+/// - `a`: Source device-resident 0-based [`CsrMatrix`] of shape `m × n`.
+///
+/// # Returns
+///
+/// A new column-major [`DenseMatrix`] of shape `m × n` containing all entries of `a`.
+///
+/// # Errors
+///
+/// Currently infallible for a valid [`CsrMatrix`]; returns `Result` for API consistency across
+/// format conversions.
 pub fn csr_to_dense<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, F>,
@@ -2745,7 +3839,32 @@ pub fn csr_to_dense<R: Runtime, F: Float + CubeElement>(
     Ok(out)
 }
 
-/// GPU complex Sparse-to-Dense conversion (`cusparseSparseToDense` complex).
+/// Convert a device-resident [`ComplexCsrMatrix`] into a column-major [`ComplexDenseMatrix`]
+/// directly on the GPU (`cusparseSparseToDense` complex).
+///
+/// # Algorithm
+///
+/// Zero-initializes separate real and imaginary `m × n` dense buffers, expands `a.row_ptr` once
+/// into `row_ind[0..nnz]` via GPU binary search, and scatters `val_re` and `val_im` into the
+/// real and imaginary dense planes before wrapping them via [`ComplexDenseMatrix::from_parts`].
+///
+/// # References
+///
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL GPU compute client.
+/// - `a`: Source device-resident 0-based [`ComplexCsrMatrix`] of shape `m × n`.
+///
+/// # Returns
+///
+/// A new column-major [`ComplexDenseMatrix`] of shape `m × n`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if constructing [`ComplexDenseMatrix`] from the
+///   real/imaginary parts fails (unreachable for valid inputs).
 pub fn zcsr_to_dense<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &ComplexCsrMatrix<R, F>,
@@ -2852,8 +3971,39 @@ fn dense_compact_csr_kernel<F: Float + CubeElement>(
     }
 }
 
-/// GPU Dense-to-Sparse conversion (`cusparseDenseToSparse`): extracts all entries with
-/// `|A[i, j]| > tol` into a sorted 0-based [`CsrMatrix`] directly on device.
+/// Convert a column-major [`DenseMatrix`] into a sorted 0-based [`CsrMatrix`] directly on the
+/// GPU (`cusparseDenseToSparse`), retaining all entries with `|A[i, j]| > tol`.
+///
+/// # Algorithm
+///
+/// Two-pass count-and-compact GPU conversion:
+/// 1. **Count Pass**: one GPU thread per row scans `c = 0..n` and counts entries satisfying
+///    `|A[r, c]| > tol`.
+/// 2. **Prefix Sum**: reads the length-`m` row counts, builds `row_ptr[0..=m]`, and allocates
+///    exact-sized `col_ind` and `values` device buffers of length `nnz`.
+/// 3. **Compact Pass**: one GPU thread per row re-scans `c = 0..n` in ascending order, writing
+///    surviving `(c, A[r, c])` pairs into `[row_ptr[r], row_ptr[r + 1])`. The resulting CSR
+///    matrix is guaranteed to be strictly column-sorted (`is_sorted == true`).
+///
+/// # References
+///
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL GPU compute client.
+/// - `a`: Column-major dense input matrix ([`DenseMatrix`]) of shape `m × n`.
+/// - `tol`: Non-negative drop threshold; entries with `|A[i, j]| ≤ tol` are dropped (pass `0.0`
+///   to retain all structurally nonzero entries).
+///
+/// # Returns
+///
+/// A new device-resident, row-sorted [`CsrMatrix`] of shape `m × n`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DeviceError`] if reading back the per-row nonzero counts fails.
+/// - [`LibreSparseError::InvalidCsr`] if constructing an empty CSR matrix fails validation.
 pub fn dense_to_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,
@@ -2999,7 +4149,36 @@ fn zdense_compact_csr_kernel<F: Float + CubeElement>(
     }
 }
 
-/// GPU complex Dense-to-Sparse conversion: extracts entries with `|A[i, j]| > tol`.
+/// Convert a column-major [`ComplexDenseMatrix`] into a sorted 0-based [`ComplexCsrMatrix`]
+/// directly on the GPU, retaining all entries with complex modulus `|A[i, j]| > tol`.
+///
+/// # Algorithm
+///
+/// Uses a two-pass GPU count-and-compact pipeline testing squared modulus
+/// `Re(A[r, c])² + Im(A[r, c])² > tol²` (avoiding per-element square roots):
+/// 1. Counts surviving entries per row on GPU and computes the `row_ptr` prefix sum.
+/// 2. Compacts surviving `(col_ind, val_re, val_im)` triples into strictly ascending column order
+///    on GPU.
+///
+/// # References
+///
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL GPU compute client.
+/// - `a`: Column-major complex dense matrix ([`ComplexDenseMatrix`]) of shape `m × n`.
+/// - `tol`: Non-negative modulus drop threshold; entries satisfying `|A[i, j]| ≤ tol` are
+///   discarded.
+///
+/// # Returns
+///
+/// A new device-resident, row-sorted [`ComplexCsrMatrix`] of shape `m × n`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DeviceError`] if reading back the per-row counts fails.
+/// - [`LibreSparseError::InvalidCsr`] if constructing an empty [`ComplexCsrMatrix`] fails.
 pub fn zdense_to_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &ComplexDenseMatrix<R, F>,
@@ -3123,8 +4302,43 @@ fn csr_prune_compact_kernel<F: Float + CubeElement>(
     }
 }
 
-/// GPU CSR threshold pruning (`cusparseDpruneCsr2csr`): drops all entries with `|a_ij| <= tol`
-/// directly on device and preserves sorted column order.
+/// Prune small-magnitude entries from a [`CsrMatrix`] directly on the GPU
+/// (`cusparseDpruneCsr2csr`), dropping all entries satisfying `|a_ij| ≤ tol` while preserving
+/// existing intra-row column order.
+///
+/// Useful for dropping numerical cancellation zeros after `csr_geam` / `csr_spgemm`, sparsifying
+/// approximate inverse or AMG Galerkin operators, and enforcing drop-tolerance sparsity in
+/// iterative preconditioners.
+///
+/// # Algorithm
+///
+/// Two-pass count-and-compact GPU filter:
+/// 1. **Count Pass**: one GPU thread per row counts entries with `|values[k]| > tol`.
+/// 2. **Prefix Sum**: computes the pruned `row_ptr` offsets and allocates exact-sized output
+///    `col_ind` and `values` buffers.
+/// 3. **Compact Pass**: one GPU thread per row copies surviving `(col_ind, values)` entries in
+///    their original relative order, preserving `a.is_sorted()`.
+///
+/// # References
+///
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL GPU compute client.
+/// - `a`: Input device-resident 0-based [`CsrMatrix`] of shape `m × n`.
+/// - `tol`: Non-negative pruning threshold; entries with `|a_ij| ≤ tol` are removed (`tol = 0.0`
+///   removes exact zeros).
+///
+/// # Returns
+///
+/// A new device-resident [`CsrMatrix`] of shape `m × n` containing only entries with
+/// `|a_ij| > tol` and a fresh `pattern_id`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DeviceError`] if reading back the per-row surviving counts fails.
+/// - [`LibreSparseError::InvalidCsr`] if constructing an empty [`CsrMatrix`] fails.
 pub fn csr_prune<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, F>,
@@ -3203,10 +4417,34 @@ pub fn csr_prune<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     ))
 }
 
-/// GPU CSR column-index sort & duplicate merge (`cusparseXcsrsort`).
+/// Canonicalize a [`CsrMatrix`] by sorting column indices in strictly ascending order within
+/// every row and summing duplicate `(row, col)` entries (`cusparseXcsrsort`).
 ///
-/// Sorts column indices in strictly ascending order within every row and sums any duplicate
-/// `(row, col)` entries deterministically on GPU via radix sort.
+/// # Algorithm
+///
+/// Expands `a` into a [`CooMatrix`] on GPU via [`csr_to_coo`] and re-assembles it via
+/// [`CooMatrix::to_csr`], which performs a deterministic lexicographic radix sort on `(row, col)`
+/// keys and merges duplicate coordinates by addition.
+///
+/// # References
+///
+/// - T. A. Davis, *Direct Methods for Sparse Linear Systems*, SIAM, 2006 (Chapter 2, `cs_dupl`).
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL GPU compute client.
+/// - `a`: Input device-resident 0-based [`CsrMatrix`] (possibly unsorted or containing duplicate
+///   column indices within rows).
+///
+/// # Returns
+///
+/// A canonical, strictly row-sorted [`CsrMatrix`] with no duplicate `(row, col)` entries.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if COO expansion or
+///   radix-sorted CSR re-assembly fails.
 pub fn csr_sort_indices<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, F>,
@@ -3261,10 +4499,34 @@ fn zcsr_conjugate<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     ))
 }
 
-/// GPU complex CSR transpose ($A^T$ when `conj == false`, $A^H$ when `conj == true`).
+/// Computes the transpose (`Aᵀ`) or conjugate transpose (`Aᴴ`) of a complex CSR matrix on the GPU.
 ///
-/// Reuses [`CsrTransposePlan`] to perform a single-pass GPU value scatter on both split `(re, im)`
-/// buffers with zero host value round-trips.
+/// Builds a [`CsrTransposePlan`] once for the shared sparsity pattern of `a`, scatters both the
+/// real and imaginary value arrays on the device with zero host value round-trips, and—when
+/// `conj` is `true`—launches a GPU negation kernel on the transposed imaginary channel to form
+/// the Hermitian conjugate transpose `Aᴴ`. The resulting matrix has dimensions `ncols × nrows`
+/// with columns sorted in ascending order within every row.
+///
+/// # References
+///
+/// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.), §3.4. SIAM.
+/// - Davis, T. A. (2006). *Direct Methods for Sparse Linear Systems*, Ch. 2. SIAM.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to analyze the transpose plan and launch GPU kernels.
+/// - `a`: Input `m × n` device-resident [`ComplexCsrMatrix`].
+/// - `conj`: If `false`, computes the unconjugated transpose `Aᵀ`; if `true`, computes the
+///   conjugate (Hermitian) transpose `Aᴴ`.
+///
+/// # Returns
+///
+/// A new `n × m` [`ComplexCsrMatrix`] holding `Aᵀ` or `Aᴴ` on the device.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::InvalidCsr`] if the sparsity pattern of `a` fails transpose-plan analysis.
+/// - [`LibreSparseError::DeviceError`] if device memory readback or kernel submission fails.
 pub fn zcsr_transpose<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &ComplexCsrMatrix<R, F>,
@@ -3320,7 +4582,41 @@ pub fn zcsr_transpose<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     ))
 }
 
-/// GPU complex CSR linear combination (`cusparseZcsrgeam2`): $C = \alpha A + \beta B$.
+/// Computes a complex CSR sparse matrix linear combination `C = α A + β B` on the GPU.
+///
+/// Mirrors cuSPARSE `cusparseZcsrgeam2` for split-SoA [`ComplexCsrMatrix`] operands. Zero-copy
+/// real [`CsrMatrix`] views over the real and imaginary value buffers of `a` and `b` are combined
+/// via six GPU [`csr_geam`] passes:
+///
+/// - `C_re = (α_re A_re − α_im A_im) + (β_re B_re − β_im B_im)`
+/// - `C_im = (α_re A_im + α_im A_re) + (β_re B_im + β_im B_re)`
+///
+/// Because `A_re` and `A_im` share an identical sparsity pattern (and likewise `B_re` and `B_im`),
+/// both output channels share the exact same union sparsity structure.
+///
+/// # References
+///
+/// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.), §3.4. SIAM.
+/// - Davis, T. A. (2006). *Direct Methods for Sparse Linear Systems*, Ch. 2. SIAM.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to execute GPU merge-addition kernels.
+/// - `alpha`: Complex scalar multiplier `α` applied to `a`.
+/// - `a`: First `m × n` device-resident [`ComplexCsrMatrix`].
+/// - `beta`: Complex scalar multiplier `β` applied to `b`.
+/// - `b`: Second `m × n` device-resident [`ComplexCsrMatrix`].
+///
+/// # Returns
+///
+/// A new `m × n` [`ComplexCsrMatrix`] containing `α A + β B` with sorted column indices per row.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `a` and `b` do not have the same row and column
+///   dimensions.
+/// - [`LibreSparseError::InvalidCsr`] if either input matrix fails CSR validation during merge.
+/// - [`LibreSparseError::DeviceError`] if device memory allocation or readback fails.
 pub fn zcsr_geam<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     alpha: Complex<F>,
@@ -3394,11 +4690,46 @@ pub fn zcsr_geam<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     ))
 }
 
-/// GPU complex CSR×CSR sparse matrix multiplication (`cusparseSpGEMM` complex): $C = A B$.
+/// Computes the sparse matrix-matrix product `C = A B` for complex CSR matrices on the GPU.
 ///
-/// Uses GPU real [`csr_spgemm`] + [`csr_geam`] via Gauss's 3M / 4-product split-SoA formulation,
-/// keeping every shader well within WebGPU's storage-buffer limits while inheriting full
-/// two-phase GPU hash SpGEMM speed.
+/// Mirrors cuSPARSE complex `cusparseSpGEMM` using Gauss's 3M complex multiplication identity
+/// over zero-copy real [`CsrMatrix`] views of the split `(re, im)` buffers:
+///
+/// 1. `M₁ = A_re B_re`, `M₂ = A_im B_im`, and `M₃ = (A_re + A_im)(B_re + B_im)` via three GPU
+///    [`csr_spgemm`] calls (reducing four sparse products to three).
+/// 2. `C_re = M₁ − M₂` and `C_im = M₃ − (M₁ + M₂)` via five GPU [`csr_geam`] calls.
+///
+/// Keeping each kernel on real-valued buffers stays well within WebGPU's per-shader storage-buffer
+/// binding limits while inheriting the full two-phase GPU hash SpGEMM throughput. Because the
+/// real and imaginary channels of `a` (and `b`) share identical sparsity patterns, `C_re` and
+/// `C_im` automatically share the exact same output CSR structure.
+///
+/// # References
+///
+/// - Gustavson, F. G. (1978). Two fast algorithms for sparse matrices: multiplication and permuted
+///   transposition. *ACM Transactions on Mathematical Software*, 4(3), 250–269.
+/// - Nagasaka, Y., Matsuoka, S., Azad, A., & Buluç, A. (2018). High-performance sparse
+///   matrix-matrix products on Intel KNL and multicore architectures / GPU hash SpGEMM.
+/// - Higham, N. J. (1992). Stability of a method for multiplying complex matrices with three real
+///   matrix multiplications. *SIAM Journal on Matrix Analysis and Applications*, 13(3), 681–687.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to run the GPU SpGEMM and GeAM passes.
+/// - `a`: Left-hand `m × k` device-resident [`ComplexCsrMatrix`].
+/// - `b`: Right-hand `k × n` device-resident [`ComplexCsrMatrix`].
+///
+/// # Returns
+///
+/// A new `m × n` [`ComplexCsrMatrix`] storing `A B` on the device with sorted column indices per
+/// row.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `a.ncols() != b.nrows()`.
+/// - [`LibreSparseError::InvalidCsr`] if an intermediate sparse product or addition fails CSR
+///   validation.
+/// - [`LibreSparseError::DeviceError`] if GPU allocation or buffer readback fails.
 pub fn zcsr_spgemm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &ComplexCsrMatrix<R, F>,
@@ -3477,15 +4808,64 @@ pub fn zcsr_spgemm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     ))
 }
 
-/// 64-bit index complex CSR matrix (`ComplexCsrMatrix64`) storing split `(re, im)` values
-/// paired with portable `(lo, hi)` `u32`-limb `i64` index arrays.
+/// Device-resident 64-bit-index complex Compressed Sparse Row (CSR) matrix.
+///
+/// Stores the sparsity pattern and real values in a [`CsrMatrix64`] (using portable `(lo, hi)`
+/// `u32`-limb `i64` index arrays that work identically on CUDA, ROCm/HIP, Vulkan, Metal, and
+/// WebGPU/WGSL) paired with a separate device buffer for the imaginary values (split-SoA layout).
+/// Each complex entry `A[i, j] = re + i im` shares the exact same row-pointer and column-index
+/// arrays across both channels.
+///
+/// # Common Use Cases
+///
+/// - Large-scale frequency-domain electromagnetics (Maxwell / Helmholtz), acoustics, and
+///   quantum-mechanical Hamiltonians whose dimensions or non-zero counts exceed 32-bit `i32`
+///   indexing (`nnz > 2³¹ − 1`).
+/// - Interoperability with `CUSPARSE_INDEX_64I`, PETSc 64-bit complex indices, and SciPy
+///   `int64` CSR arrays without premature index narrowing.
+/// - Feeding 64-bit complex SpMV ([`zcsr_spmv_i64`]), SpMM ([`zcsr_spmm_i64`]), triangular solves
+///   ([`zcsr_sptrsv_i64`], [`zcsr_spsm_i64`]), and 64-bit complex direct solvers
+///   ([`ComplexSparseCholesky64`], [`ComplexSparseLdlt64`], [`ComplexSparseLu64`],
+///   [`ComplexSparseQr64`]).
+///
+/// # References
+///
+/// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.), §3.4. SIAM.
+/// - Duff, I. S., Grimes, R. G., & Lewis, J. G. (1989). Sparse matrix test problems. *ACM
+///   Transactions on Mathematical Software*, 15(1), 1–14.
+/// - Davis, T. A. (2006). *Direct Methods for Sparse Linear Systems*, Ch. 2. SIAM.
 pub struct ComplexCsrMatrix64<R: Runtime, F: Float + CubeElement> {
     re_csr: CsrMatrix64<R, F>,
     val_im: Handle,
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix64<R, F> {
-    /// Upload a validated 0-based 64-bit complex CSR matrix.
+    /// Validates and uploads a 0-based 64-bit complex CSR matrix from host slices to the GPU.
+    ///
+    /// Deinterleaves `values` into contiguous real and imaginary arrays, validates the CSR
+    /// structure (`row_ptr` length `nrows + 1`, non-decreasing offsets starting at `0`, ending at
+    /// `nnz`, and all column indices in `0..ncols`) via [`CsrMatrix64::from_host`], and uploads
+    /// both index limbs and split `(re, im)` buffers to device memory.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client used to allocate and populate device buffers.
+    /// - `nrows`: Number of rows `m`.
+    /// - `ncols`: Number of columns `n`.
+    /// - `row_ptr`: Row-pointer slice of length `nrows + 1` with 64-bit offsets (`row_ptr[0] == 0`,
+    ///   `row_ptr[nrows] == nnz`).
+    /// - `col_ind`: Column-index slice of length `nnz` with 0-based `i64` column indices in
+    ///   `0..ncols`.
+    /// - `values`: Complex non-zero values of length `nnz` aligned with `col_ind`.
+    ///
+    /// # Returns
+    ///
+    /// A newly uploaded device-resident [`ComplexCsrMatrix64`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidCsr`] if `row_ptr`, `col_ind`, or `values` have inconsistent
+    ///   lengths, non-monotonic row pointers, or out-of-range column indices.
     pub fn from_host(
         client: &ComputeClient<R>,
         nrows: usize,
@@ -3505,7 +4885,24 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix64<
         Ok(Self { re_csr, val_im })
     }
 
-    /// Promote a 32-bit [`ComplexCsrMatrix`] into a [`ComplexCsrMatrix64`].
+    /// Promotes a 32-bit [`ComplexCsrMatrix`] into a 64-bit [`ComplexCsrMatrix64`].
+    ///
+    /// Reads the 32-bit CSR structure and complex values from the device, widens `row_ptr` and
+    /// `col_ind` from `i32` to `i64`, and uploads the resulting 64-bit complex CSR matrix.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client used for device transfer.
+    /// - `a`: Source 32-bit device-resident [`ComplexCsrMatrix`].
+    ///
+    /// # Returns
+    ///
+    /// A [`ComplexCsrMatrix64`] representing the exact same matrix with 64-bit indices.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidCsr`] if validation of the promoted CSR arrays fails.
+    /// - [`LibreSparseError::DeviceError`] if reading back `a` from the device fails.
     pub fn from_complex_csr32(
         client: &ComputeClient<R>,
         a: &ComplexCsrMatrix<R, F>,
@@ -3516,7 +4913,25 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix64<
         Self::from_host(client, a.nrows(), a.ncols(), &rp64, &ci64, &vals)
     }
 
-    /// Narrow a [`ComplexCsrMatrix64`] into a 32-bit [`ComplexCsrMatrix`] if indices fit in `i32`.
+    /// Narrows this [`ComplexCsrMatrix64`] into a 32-bit [`ComplexCsrMatrix`] when all indices
+    /// fit in `i32`.
+    ///
+    /// Narrows the `row_ptr` and `col_ind` buffers via [`CsrMatrix64::to_csr32`] and shares the
+    /// existing device-resident imaginary value handle zero-copy.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client used to narrow the index buffers.
+    ///
+    /// # Returns
+    ///
+    /// A 32-bit [`ComplexCsrMatrix`] with identical dimensions, pattern, and complex entries.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidCsr`] if `nrows`, `ncols`, `nnz`, or any stored row pointer
+    ///   or column index exceeds `i32::MAX`.
+    /// - [`LibreSparseError::DeviceError`] if device readback during index narrowing fails.
     pub fn to_complex_csr32(&self, client: &ComputeClient<R>) -> Result<ComplexCsrMatrix<R, F>> {
         let re32 = self.re_csr.to_csr32(client)?;
         Ok(ComplexCsrMatrix::from_raw_parts_unchecked(
@@ -3530,26 +4945,59 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix64<
         ))
     }
 
+    /// Returns the number of rows `m` in the matrix.
+    ///
+    /// # Returns
+    ///
+    /// Row count `nrows`.
     #[inline]
     pub fn nrows(&self) -> usize {
         self.re_csr.nrows()
     }
 
+    /// Returns the number of columns `n` in the matrix.
+    ///
+    /// # Returns
+    ///
+    /// Column count `ncols`.
     #[inline]
     pub fn ncols(&self) -> usize {
         self.re_csr.ncols()
     }
 
+    /// Returns the number of stored non-zero entries `nnz`.
+    ///
+    /// # Returns
+    ///
+    /// Total stored non-zero count `nnz`.
     #[inline]
     pub fn nnz(&self) -> usize {
         self.re_csr.nnz()
     }
 
+    /// Returns the unique sparsity-pattern identifier associated with this matrix.
+    ///
+    /// Used by 64-bit complex direct solvers ([`ComplexSparseCholesky64`],
+    /// [`ComplexSparseLdlt64`], [`ComplexSparseLu64`], [`ComplexSparseQr64`]) to verify that
+    /// repeated numerical factorizations share the analyzed sparsity pattern without re-narrowing
+    /// index buffers.
+    ///
+    /// # Returns
+    ///
+    /// The `u64` pattern identifier inherited from the underlying [`CsrMatrix64`].
     #[inline]
     pub fn pattern_id(&self) -> u64 {
         self.re_csr.pattern_id()
     }
 
+    /// Returns a borrow of the underlying real-channel [`CsrMatrix64`].
+    ///
+    /// Provides zero-copy access to the 64-bit CSR structure and real-part values, for instance
+    /// when calling real 64-bit analysis or inspection utilities.
+    ///
+    /// # Returns
+    ///
+    /// A shared reference `&CsrMatrix64<R, F>` to the real channel.
     #[inline]
     pub fn re_csr64(&self) -> &CsrMatrix64<R, F> {
         &self.re_csr
@@ -3569,7 +5017,25 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix64<
         )
     }
 
-    /// Download `(row_ptr, col_ind, values)` back to host.
+    /// Downloads `(row_ptr, col_ind, values)` from device memory back to the host.
+    ///
+    /// Reads the 64-bit row pointers, column indices, and real values from the underlying
+    /// [`CsrMatrix64`], reads the imaginary value buffer, and re-interleaves them into a
+    /// `Vec<Complex<F>>`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client used to read back the device buffers.
+    ///
+    /// # Returns
+    ///
+    /// A tuple `(row_ptr, col_ind, values)` of host vectors with lengths `nrows + 1`, `nnz`, and
+    /// `nnz` respectively.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DeviceError`] if reading back the real or imaginary buffers from the
+    ///   device fails.
     #[allow(clippy::type_complexity)]
     pub fn to_host(
         &self,
@@ -3593,7 +5059,43 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix64<
     }
 }
 
-/// 64-bit complex CSR SpMV: $y \leftarrow \alpha \operatorname{op}(A) x + \beta y$.
+/// Computes 64-bit-index complex CSR sparse matrix-vector multiplication on the GPU:
+/// `y ← α op(A) x + β y`.
+///
+/// Evaluates the complex product via four 64-bit real [`crate::csr64::csr_spmv_op_i64`] passes
+/// over the split `(re, im)` channels of `a` and `x` (applying complex conjugation to `A_im` when
+/// `op` is [`ComplexOp::ConjTrans`]), followed by a single fused GPU
+/// complex `zaxpby` combine pass into `y`. When `β == 0`, existing contents of `y` (including
+/// `NaN` / `Inf`) are overwritten without being read.
+///
+/// # References
+///
+/// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.), §3.4. SIAM.
+/// - Bell, N., & Garland, M. (2009). Implementing sparse matrix-vector multiplication on
+///   throughput-oriented processors. *SC '09*. ACM.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to launch the 64-bit SpMV and combine kernels.
+/// - `op`: Complex operator modifier ([`ComplexOp::NoTrans`], [`ComplexOp::Trans`], or
+///   [`ComplexOp::ConjTrans`]).
+/// - `alpha`: Complex scalar multiplier `α`.
+/// - `a`: Device-resident 64-bit [`ComplexCsrMatrix64`].
+/// - `x`: Input complex device vector of length `a.ncols()` (non-transposed) or `a.nrows()`
+///   (transposed / conjugate-transposed).
+/// - `beta`: Complex scalar multiplier `β` applied to the prior contents of `y`.
+/// - `y`: In/out complex device vector of length `a.nrows()` (non-transposed) or `a.ncols()`
+///   (transposed / conjugate-transposed).
+///
+/// # Returns
+///
+/// `Ok(())` on successful GPU execution; the result is written in-place into `y`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `x` or `y` does not match the dimensions of
+///   `op(A)`.
+/// - [`LibreSparseError::DeviceError`] if a 64-bit SpMV pass fails on the device.
 pub fn zcsr_spmv_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     op: ComplexOp,
@@ -3641,7 +5143,43 @@ pub fn zcsr_spmv_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// 64-bit complex CSR SpMM: $C \leftarrow \alpha \operatorname{op}(A) B + \beta C$.
+/// Computes 64-bit-index complex CSR sparse-dense matrix multiplication on the GPU:
+/// `C ← α op(A) B + β C`.
+///
+/// Evaluates the complex product via four 64-bit real [`crate::csr64::csr_spmm_i64`] passes over
+/// the split `(re, im)` channels of `a` and column-major dense `b` (conjugating `A_im` when `op`
+/// is [`ComplexOp::ConjTrans`]), followed by a fused GPU complex
+/// `zaxpby` combine pass into `c`. When `β == 0`, prior entries of `c` are overwritten without
+/// being read, avoiding `0 · NaN` contamination.
+///
+/// # References
+///
+/// - Gale, T., Zaharia, M., Young, C., & Elsen, E. (2020). Sparse GPU kernels for deep learning.
+///   *SC '20*. IEEE.
+/// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.), §3.4. SIAM.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to launch the 64-bit SpMM and combine kernels.
+/// - `op`: Complex operator modifier ([`ComplexOp::NoTrans`], [`ComplexOp::Trans`], or
+///   [`ComplexOp::ConjTrans`]).
+/// - `alpha`: Complex scalar multiplier `α`.
+/// - `a`: Device-resident 64-bit [`ComplexCsrMatrix64`].
+/// - `b`: Input column-major [`ComplexDenseMatrix`] with row count matching the column count of
+///   `op(A)` and `k` right-hand-side columns.
+/// - `beta`: Complex scalar multiplier `β` applied to the prior contents of `c`.
+/// - `c`: In/out column-major [`ComplexDenseMatrix`] with row count matching the row count of
+///   `op(A)` and `k` columns.
+///
+/// # Returns
+///
+/// `Ok(())` on successful GPU execution; the result is written in-place into `c`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `b` or `c` has incompatible dimensions with
+///   `op(A)` or with each other.
+/// - [`LibreSparseError::DeviceError`] if a 64-bit SpMM pass fails on the device.
 pub fn zcsr_spmm_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     op: ComplexOp,
@@ -3732,7 +5270,42 @@ fn zaxpby_dense_kernel<F: Float + CubeElement>(
     }
 }
 
-/// 64-bit complex CSR SpTRSV (`zcsr_sptrsv_i64`).
+/// Solves a 64-bit-index complex sparse triangular linear system `T x = b` on the GPU.
+///
+/// Narrows `a` into a 32-bit [`ComplexCsrMatrix`] (sharing its device-resident imaginary value
+/// buffer zero-copy), constructs a level-scheduled [`CsrTriangularAnalysis`] with the triangle
+/// orientation `analysis.uplo`, and dispatches [`crate::complex::zcsr_sptrsv`].
+///
+/// # References
+///
+/// - Naumov, M. (2011). Parallel solution of sparse triangular linear systems in the
+///   preconditioned iterative methods on the GPU. NVIDIA Technical Report NVR-2011-001.
+/// - Liu, W., Li, A., Hogg, J. D., Duff, I. S., & Vinter, B. (2016). A synchronization-free
+///   algorithm for parallel sparse triangular solves. *Euro-Par 2016*, LNCS 9833, 617–630.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used for narrowing, level scheduling, and solving.
+/// - `analysis`: Precomputed [`CsrTriangularAnalysis64`] providing the triangle orientation
+///   ([`Uplo::Lower`] or [`Uplo::Upper`]).
+/// - `a`: Square `n × n` device-resident 64-bit [`ComplexCsrMatrix64`] containing the triangular
+///   factor `T`.
+/// - `diag`: Diagonal treatment ([`Diag::NonUnit`] uses the stored diagonal; [`Diag::Unit`]
+///   treats the diagonal as `1 + 0i`).
+/// - `b`: Right-hand-side [`ComplexDeviceVec`] of length `n`.
+/// - `x`: Output [`ComplexDeviceVec`] of length `n` receiving the solution `T⁻¹ b`.
+///
+/// # Returns
+///
+/// `Ok(())` on success; the solution vector is written into `x`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::InvalidCsr`] if `a` is not square or any index in `a` exceeds `i32::MAX`.
+/// - [`LibreSparseError::DimensionMismatch`] if `b` or `x` does not have length `n`.
+/// - [`LibreSparseError::SingularMatrix`] if `diag` is [`Diag::NonUnit`] and a zero diagonal
+///   entry is encountered.
+/// - [`LibreSparseError::DeviceError`] if device readback or kernel submission fails.
 pub fn zcsr_sptrsv_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     analysis: &CsrTriangularAnalysis64<R>,
@@ -3746,7 +5319,44 @@ pub fn zcsr_sptrsv_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     crate::complex::zcsr_sptrsv(client, &a32_ana, diag, &a32, b, x)
 }
 
-/// 64-bit complex CSR SpSM (`zcsr_spsm_i64`).
+/// Solves a 64-bit-index complex sparse triangular system with multiple dense right-hand sides
+/// on the GPU: `T X = α B`.
+///
+/// Narrows `a` into a 32-bit [`ComplexCsrMatrix`] (sharing its imaginary value buffer zero-copy),
+/// builds the level-scheduled [`CsrTriangularAnalysis`] using `analysis.uplo`, and delegates to
+/// [`zcsr_spsm`] to solve all `k` right-hand sides in parallel across each dependency level.
+///
+/// # References
+///
+/// - Naumov, M. (2011). Parallel solution of sparse triangular linear systems in the
+///   preconditioned iterative methods on the GPU. NVIDIA Technical Report NVR-2011-001.
+/// - Liu, W., Li, A., Hogg, J. D., Duff, I. S., & Vinter, B. (2016). A synchronization-free
+///   algorithm for parallel sparse triangular solves. *Euro-Par 2016*, LNCS 9833, 617–630.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used for narrowing, level scheduling, and solving.
+/// - `analysis`: Precomputed [`CsrTriangularAnalysis64`] providing the triangle orientation
+///   ([`Uplo::Lower`] or [`Uplo::Upper`]).
+/// - `a`: Square `n × n` device-resident 64-bit [`ComplexCsrMatrix64`] containing the triangular
+///   factor `T`.
+/// - `diag`: Diagonal treatment ([`Diag::NonUnit`] or [`Diag::Unit`]).
+/// - `alpha`: Complex scalar multiplier `α` applied to `b` prior to triangular substitution.
+/// - `b`: Input `n × k` column-major [`ComplexDenseMatrix`] of right-hand sides.
+/// - `x`: Output `n × k` column-major [`ComplexDenseMatrix`] receiving `α T⁻¹ B`.
+///
+/// # Returns
+///
+/// `Ok(())` on success; the solution columns are written into `x`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::InvalidCsr`] if `a` is not square or any index in `a` exceeds `i32::MAX`.
+/// - [`LibreSparseError::DimensionMismatch`] if `b` or `x` has dimensions incompatible with `a`
+///   or with each other.
+/// - [`LibreSparseError::SingularMatrix`] if `diag` is [`Diag::NonUnit`] and a zero diagonal
+///   entry is encountered.
+/// - [`LibreSparseError::DeviceError`] if device readback or kernel submission fails.
 pub fn zcsr_spsm_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     analysis: &CsrTriangularAnalysis64<R>,
@@ -3761,15 +5371,60 @@ pub fn zcsr_spsm_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     zcsr_spsm(client, &a32_ana, &a32, diag, alpha, b, x)
 }
 
-/// Device-resident complex Block-Sparse Row (`ComplexBsrMatrix`) storing split `(re, im)`
-/// `block_size × block_size` row-major blocks.
+/// Device-resident complex Block-Sparse Row (BSR) matrix with dense `block_size × block_size`
+/// row-major blocks.
+///
+/// Stores the real and imaginary components in paired [`BsrMatrix`] instances (split-SoA layout),
+/// where each stored non-zero block `b ∈ 0..nnzb` represents a dense `block_size × block_size`
+/// complex submatrix indexed in row-major order. Sharing block-level sparsity reduces index
+/// storage by a factor of `block_size²` relative to scalar CSR and improves cache / register
+/// reuse in GPU block kernels.
+///
+/// # Common Use Cases
+///
+/// - Frequency-domain vector-field finite-element discretizations (time-harmonic Maxwell and
+///   elastic-wave Helmholtz equations) with multiple coupled complex degrees of freedom per node.
+/// - Multi-orbital quantum tight-binding, Green's-function, and Bethe–Salpeter Hamiltonians.
+/// - Multi-port RF / photonic circuit and coupled-waveguide simulations.
+///
+/// # References
+///
+/// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.), §3.4. SIAM.
+/// - Vuduc, R., Demmel, J. W., & Yelick, K. A. (2005). OSKI: A library of automatically tuned
+///   sparse matrix kernels. *Journal of Physics: Conference Series*, 16, 521–530.
 pub struct ComplexBsrMatrix<R: Runtime, F: Float + CubeElement> {
     re_bsr: BsrMatrix<R, F>,
     im_bsr: BsrMatrix<R, F>,
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexBsrMatrix<R, F> {
-    /// Upload a validated 0-based complex BSR matrix.
+    /// Validates and uploads a 0-based complex BSR matrix from host slices to the GPU.
+    ///
+    /// Deinterleaves `values` into separate real and imaginary block arrays and validates the
+    /// block-row pointers, block-column indices, and block-value length (`nnzb * block_size²`)
+    /// via [`BsrMatrix::from_host`].
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client used to allocate and populate device buffers.
+    /// - `mb`: Number of block rows (`nrows = mb * block_size`).
+    /// - `nb`: Number of block columns (`ncols = nb * block_size`).
+    /// - `block_size`: Dimension `d ≥ 1` of each square `d × d` dense block.
+    /// - `row_ptr`: Block-row pointer slice of length `mb + 1` (`row_ptr[0] == 0`,
+    ///   `row_ptr[mb] == nnzb`).
+    /// - `col_ind`: Block-column index slice of length `nnzb` with 0-based indices in `0..nb`.
+    /// - `values`: Complex block entries of length `nnzb * block_size * block_size` stored in
+    ///   row-major order within each block.
+    ///
+    /// # Returns
+    ///
+    /// A newly uploaded device-resident [`ComplexBsrMatrix`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidCsr`] if `block_size == 0`, `row_ptr` is non-monotonic or has
+    ///   invalid length, any block-column index is out of `0..nb`, or `values.len()` does not
+    ///   equal `nnzb * block_size * block_size`.
     pub fn from_host(
         client: &ComputeClient<R>,
         mb: usize,
@@ -3786,27 +5441,64 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexBsrMatrix<R,
         Ok(Self { re_bsr, im_bsr })
     }
 
+    /// Returns the total scalar row count `mb * block_size`.
+    ///
+    /// # Returns
+    ///
+    /// Number of scalar rows `nrows`.
     #[inline]
     pub fn nrows(&self) -> usize {
         self.re_bsr.nrows()
     }
 
+    /// Returns the total scalar column count `nb * block_size`.
+    ///
+    /// # Returns
+    ///
+    /// Number of scalar columns `ncols`.
     #[inline]
     pub fn ncols(&self) -> usize {
         self.re_bsr.ncols()
     }
 
+    /// Returns the square dense block dimension `block_size`.
+    ///
+    /// # Returns
+    ///
+    /// Block size `d` (each stored block has `d × d` complex entries).
     #[inline]
     pub fn block_size(&self) -> usize {
         self.re_bsr.block_size()
     }
 
+    /// Returns the number of stored non-zero blocks `nnzb`.
+    ///
+    /// # Returns
+    ///
+    /// Total non-zero block count `nnzb`.
     #[inline]
     pub fn nnzb(&self) -> usize {
         self.re_bsr.nnzb()
     }
 
-    /// Download `(row_ptr, col_ind, values)` back to host.
+    /// Downloads `(row_ptr, col_ind, values)` from device memory back to the host.
+    ///
+    /// Reads the block-row pointers, block-column indices, and split real/imaginary block arrays
+    /// from the device and re-interleaves them into `Vec<Complex<F>>`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client used to read back the device buffers.
+    ///
+    /// # Returns
+    ///
+    /// A tuple `(row_ptr, col_ind, values)` with lengths `mb + 1`, `nnzb`, and
+    /// `nnzb * block_size * block_size` respectively.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DeviceError`] if reading back either the real or imaginary BSR
+    ///   channel from the device fails.
     #[allow(clippy::type_complexity)]
     pub fn to_host(
         &self,
@@ -3823,7 +5515,41 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexBsrMatrix<R,
     }
 }
 
-/// GPU complex BSR SpMV: $y \leftarrow \alpha \operatorname{op}(A) x + \beta y$.
+/// Computes complex Block-Sparse Row (BSR) sparse matrix-vector multiplication on the GPU:
+/// `y ← α op(A) x + β y`.
+///
+/// Evaluates the complex block product via four real [`crate::bsr::bsr_spmv_op`] passes over
+/// the split `(re, im)` [`BsrMatrix`] channels (conjugating `A_im` when `op` is
+/// [`ComplexOp::ConjTrans`]), followed by a fused GPU complex `zaxpby`
+/// combine pass into `y`. When `β == 0`, prior entries of `y` are overwritten without being read.
+///
+/// # References
+///
+/// - Saad, Y. (2003). *Iterative Methods for Sparse Linear Systems* (2nd ed.), §3.4. SIAM.
+/// - Vuduc, R., Demmel, J. W., & Yelick, K. A. (2005). OSKI: A library of automatically tuned
+///   sparse matrix kernels. *Journal of Physics: Conference Series*, 16, 521–530.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to launch the GPU BSR SpMV and combine kernels.
+/// - `op`: Complex operator modifier ([`ComplexOp::NoTrans`], [`ComplexOp::Trans`], or
+///   [`ComplexOp::ConjTrans`]).
+/// - `alpha`: Complex scalar multiplier `α`.
+/// - `a`: Device-resident [`ComplexBsrMatrix`].
+/// - `x`: Input [`ComplexDeviceVec`] of length `a.ncols()` (non-transposed) or `a.nrows()`
+///   (transposed / conjugate-transposed).
+/// - `beta`: Complex scalar multiplier `β` applied to the prior contents of `y`.
+/// - `y`: In/out [`ComplexDeviceVec`] of length `a.nrows()` (non-transposed) or `a.ncols()`
+///   (transposed / conjugate-transposed).
+///
+/// # Returns
+///
+/// `Ok(())` on successful GPU execution; the result is written in-place into `y`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `x` or `y` has incompatible length with `op(A)`.
+/// - [`LibreSparseError::DeviceError`] if a real BSR SpMV pass fails on the device.
 pub fn zbsr_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     op: ComplexOp,
@@ -3869,7 +5595,44 @@ pub fn zbsr_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// GPU complex BSR SpMM: $C \leftarrow \alpha \operatorname{op}(A) B + \beta C$.
+/// Computes complex Block-Sparse Row (BSR) sparse-dense matrix multiplication on the GPU:
+/// `C ← α op(A) B + β C`.
+///
+/// Evaluates the complex block product via four real [`crate::bsr::bsr_spmm`] passes over the
+/// split `(re, im)` [`BsrMatrix`] channels and column-major dense `b` (conjugating `A_im` when
+/// `op` is [`ComplexOp::ConjTrans`]), followed by a fused GPU complex
+/// `zaxpby` combine pass into `c`. When `β == 0`, prior entries of `c` are overwritten without
+/// being read.
+///
+/// # References
+///
+/// - Gale, T., Zaharia, M., Young, C., & Elsen, E. (2020). Sparse GPU kernels for deep learning.
+///   *SC '20*. IEEE.
+/// - Vuduc, R., Demmel, J. W., & Yelick, K. A. (2005). OSKI: A library of automatically tuned
+///   sparse matrix kernels. *Journal of Physics: Conference Series*, 16, 521–530.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to launch the GPU BSR SpMM and combine kernels.
+/// - `op`: Complex operator modifier ([`ComplexOp::NoTrans`], [`ComplexOp::Trans`], or
+///   [`ComplexOp::ConjTrans`]).
+/// - `alpha`: Complex scalar multiplier `α`.
+/// - `a`: Device-resident [`ComplexBsrMatrix`].
+/// - `b`: Input column-major [`ComplexDenseMatrix`] with row count matching the column count of
+///   `op(A)` and `k` right-hand-side columns.
+/// - `beta`: Complex scalar multiplier `β` applied to the prior contents of `c`.
+/// - `c`: In/out column-major [`ComplexDenseMatrix`] with row count matching the row count of
+///   `op(A)` and `k` columns.
+///
+/// # Returns
+///
+/// `Ok(())` on successful GPU execution; the result is written in-place into `c`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `b` or `c` has dimensions incompatible with
+///   `op(A)` or with each other.
+/// - [`LibreSparseError::DeviceError`] if a real BSR SpMM pass fails on the device.
 pub fn zbsr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     op: ComplexOp,
@@ -3923,7 +5686,29 @@ pub fn zbsr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 // 64-bit Complex Sparse Direct Solver Wrappers
 // ----------------------------------------------------------------------------
 
-/// 64-bit index complex Hermitian SPD sparse Cholesky solver ([`ComplexCsrMatrix64`]).
+/// 64-bit-index complex Hermitian positive-definite (HPD) sparse Cholesky solver (`P A Pᵀ = L Lᴴ`).
+///
+/// Wraps [`ComplexSparseCholesky`] for [`ComplexCsrMatrix64`] inputs. During
+/// [`analyze_csr64`](Self::analyze_csr64), the 64-bit sparsity pattern is narrowed once to 32-bit
+/// CSR indices, cached alongside the matrix's `pattern_id`, and symbolically analyzed (fill-reducing
+/// ordering, elimination tree, and supernodal / multifrontal structure). Subsequent calls to
+/// [`factorize`](Self::factorize) verify `a.pattern_id()` and share `a`'s real and imaginary
+/// device value handles zero-copy on the GPU without re-narrowing index arrays.
+///
+/// # Common Use Cases
+///
+/// - Solving large Hermitian positive-definite linear systems arising in frequency-domain
+///   electromagnetics, damped wave propagation, regularized complex inverse problems, and
+///   shifted Hermitian eigenvalue problems.
+/// - Repeated numerical factorizations over a fixed mesh topology (e.g., parameter or frequency
+///   sweeps) while amortizing symbolic analysis and index narrowing.
+/// - Direct interoperability with 64-bit (`int64`) complex CSR pipelines.
+///
+/// # References
+///
+/// - Liu, J. W. H. (1992). The multifrontal method for sparse matrix solution: Theory and
+///   practice. *SIAM Review*, 34(1), 82–109.
+/// - Davis, T. A. (2006). *Direct Methods for Sparse Linear Systems*, Ch. 4–5. SIAM.
 pub struct ComplexSparseCholesky64<R: Runtime, F: Float + CubeElement + num_traits::Float> {
     inner: ComplexSparseCholesky<R, F>,
     cached_row_ptr32: Handle,
@@ -3934,6 +5719,27 @@ pub struct ComplexSparseCholesky64<R: Runtime, F: Float + CubeElement + num_trai
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholesky64<R, F> {
+    /// Performs symbolic analysis for a square 64-bit complex Hermitian positive-definite matrix.
+    ///
+    /// Narrows the 64-bit sparsity pattern of `a` to 32-bit CSR indices once, caches those device
+    /// handles together with `a.pattern_id()`, and runs fill-reducing ordering and symbolic
+    /// Cholesky analysis via [`ComplexSparseCholesky::analyze_csr`].
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client used for index narrowing and symbolic setup.
+    /// - `a`: Square `n × n` Hermitian positive-definite [`ComplexCsrMatrix64`].
+    /// - `ordering`: Fill-reducing symmetric permutation strategy ([`Ordering`]).
+    ///
+    /// # Returns
+    ///
+    /// A symbolically analyzed [`ComplexSparseCholesky64`] ready for [`factorize`](Self::factorize).
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidCsr`] if `a` is not square or any index exceeds `i32::MAX`.
+    /// - [`LibreSparseError::EmptyInput`] if `a` has zero dimension.
+    /// - [`LibreSparseError::DeviceError`] if device transfer during narrowing or analysis fails.
     pub fn analyze_csr64(
         client: &ComputeClient<R>,
         a: &ComplexCsrMatrix64<R, F>,
@@ -3951,6 +5757,29 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
         })
     }
 
+    /// Numerically factorizes `a` (`P A Pᵀ = L Lᴴ`) reusing the cached symbolic analysis.
+    ///
+    /// Verifies that `a.pattern_id()` matches the pattern analyzed in
+    /// [`analyze_csr64`](Self::analyze_csr64), then attaches `a`'s real and imaginary device value
+    /// buffers zero-copy to the cached 32-bit index handles and invokes
+    /// [`ComplexSparseCholesky::factorize`].
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client used to run the numerical factorization.
+    /// - `a`: Square `n × n` Hermitian positive-definite [`ComplexCsrMatrix64`] sharing the
+    ///   analyzed sparsity pattern.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once the complex Cholesky factor `L` has been computed and stored on the device.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidCsr`] if `a.pattern_id()` differs from the analyzed pattern.
+    /// - [`LibreSparseError::NotPositiveDefinite`] if a non-positive pivot is encountered during
+    ///   factorization.
+    /// - [`LibreSparseError::DeviceError`] if GPU execution or memory transfer fails.
     pub fn factorize(
         &mut self,
         client: &ComputeClient<R>,
@@ -3973,6 +5802,28 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
         self.inner.factorize(client, &view)
     }
 
+    /// Solves the factorized Hermitian positive-definite system `A x = b` for a single complex
+    /// right-hand side.
+    ///
+    /// Applies the fill-reducing permutation `P`, forward substitution with `L`, conjugate-transpose
+    /// backward substitution with `Lᴴ`, and inverse permutation `Pᵀ` via
+    /// [`ComplexSparseCholesky::solve`].
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client used to execute the triangular solves.
+    /// - `b`: Right-hand-side [`ComplexDeviceVec`] of length `n`.
+    /// - `x`: Output [`ComplexDeviceVec`] of length `n` receiving the solution `A⁻¹ b`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` on success; the solution vector is written into `x`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`factorize`](Self::factorize) has not succeeded.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b` or `x` does not have length `n`.
+    /// - [`LibreSparseError::DeviceError`] if device execution fails.
     pub fn solve(
         &mut self,
         client: &ComputeClient<R>,
@@ -3982,6 +5833,28 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
         self.inner.solve(client, b, x)
     }
 
+    /// Solves the factorized Hermitian positive-definite system `A X = B` for multiple dense
+    /// complex right-hand sides.
+    ///
+    /// Delegates to [`ComplexSparseCholesky::solve_mat`] to solve all `k` columns of `b`
+    /// simultaneously against the cached `L Lᴴ` factorization.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client used to execute the batched triangular solves.
+    /// - `b`: Input `n × k` column-major [`ComplexDenseMatrix`] of right-hand sides.
+    /// - `x`: Output `n × k` column-major [`ComplexDenseMatrix`] receiving `A⁻¹ B`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` on success; the solution columns are written into `x`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`factorize`](Self::factorize) has not succeeded.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b` or `x` does not have `n` rows or matching
+    ///   column counts.
+    /// - [`LibreSparseError::DeviceError`] if device execution fails.
     pub fn solve_mat(
         &mut self,
         client: &ComputeClient<R>,
@@ -3992,7 +5865,31 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
     }
 }
 
-/// 64-bit index complex Hermitian / complex-symmetric sparse $LDL^H$ / $LDL^T$ solver.
+/// 64-bit-index complex Hermitian (`P A Pᵀ = L D Lᴴ`) and complex-symmetric (`P A Pᵀ = L D Lᵀ`)
+/// sparse indefinite LDLT solver.
+///
+/// Wraps [`ComplexSparseLdlt`] for [`ComplexCsrMatrix64`] inputs using multifrontal Bunch–Kaufman
+/// 1×1 / 2×2 diagonal pivoting. During [`analyze_csr64`](Self::analyze_csr64), the 64-bit sparsity
+/// pattern is narrowed once to 32-bit CSR indices and cached with `a.pattern_id()`; subsequent
+/// calls to [`factorize`](Self::factorize) share `a`'s real and imaginary value buffers zero-copy
+/// on the GPU.
+///
+/// # Common Use Cases
+///
+/// - Indefinite complex-symmetric (`A = Aᵀ`) Helmholtz, time-harmonic Maxwell, and acoustic FEM
+///   systems with absorbing boundary conditions / PMLs.
+/// - Indefinite Hermitian (`A = Aᴴ`) saddle-point, shift-invert eigensolver, and complex
+///   interior-point KKT systems where Sylvester inertia counting is required.
+/// - Repeated factorizations on a fixed 64-bit-indexed mesh across frequency sweeps or nonlinear
+///   iterations.
+///
+/// # References
+///
+/// - Duff, I. S., & Reid, J. K. (1983). The multifrontal solution of indefinite sparse symmetric
+///   linear equations. *ACM Transactions on Mathematical Software*, 9(3), 302–325.
+/// - Liu, J. W. H. (1992). The multifrontal method for sparse matrix solution: Theory and
+///   practice. *SIAM Review*, 34(1), 82–109.
+/// - Davis, T. A. (2006). *Direct Methods for Sparse Linear Systems*. SIAM.
 pub struct ComplexSparseLdlt64<R: Runtime, F: Float + CubeElement + num_traits::Float> {
     inner: ComplexSparseLdlt<R, F>,
     cached_row_ptr32: Handle,
@@ -4003,6 +5900,29 @@ pub struct ComplexSparseLdlt64<R: Runtime, F: Float + CubeElement + num_traits::
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt64<R, F> {
+    /// Performs symbolic analysis for a square 64-bit complex Hermitian or complex-symmetric matrix.
+    ///
+    /// Narrows the 64-bit pattern of `a` to 32-bit CSR indices once, caches the narrowed index
+    /// handles alongside `a.pattern_id()`, and invokes [`ComplexSparseLdlt::analyze_csr`] with the
+    /// default [`LdltConfig`] (`LdltConfig::default()`).
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client used for index narrowing and symbolic analysis.
+    /// - `a`: Square `n × n` Hermitian or complex-symmetric [`ComplexCsrMatrix64`].
+    /// - `ordering`: Fill-reducing symmetric permutation strategy ([`Ordering`]).
+    /// - `symmetry`: Symmetry class ([`ComplexSymmetry::Hermitian`] for `L D Lᴴ` or
+    ///   [`ComplexSymmetry::Symmetric`] for `L D Lᵀ`).
+    ///
+    /// # Returns
+    ///
+    /// A symbolically analyzed [`ComplexSparseLdlt64`] ready for [`factorize`](Self::factorize).
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidCsr`] if `a` is not square or any index exceeds `i32::MAX`.
+    /// - [`LibreSparseError::EmptyInput`] if `a` has zero dimension.
+    /// - [`LibreSparseError::DeviceError`] if device transfer during narrowing or analysis fails.
     pub fn analyze_csr64(
         client: &ComputeClient<R>,
         a: &ComplexCsrMatrix64<R, F>,
@@ -4027,6 +5947,28 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt64
         })
     }
 
+    /// Numerically factorizes `a` into `L D Lᴴ` (Hermitian) or `L D Lᵀ` (complex-symmetric)
+    /// reusing the cached symbolic analysis.
+    ///
+    /// Verifies `a.pattern_id()` matches the analyzed pattern, attaches `a`'s real and imaginary
+    /// device value handles zero-copy to the cached 32-bit index handles, and runs
+    /// [`ComplexSparseLdlt::factorize`].
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client used to run the numerical factorization.
+    /// - `a`: Square `n × n` [`ComplexCsrMatrix64`] sharing the analyzed sparsity pattern.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once `L` and block-diagonal `D` have been computed.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidCsr`] if `a.pattern_id()` differs from the analyzed pattern.
+    /// - [`LibreSparseError::SingularMatrix`] if a numerically singular pivot is encountered and
+    ///   cannot be stably pivoted.
+    /// - [`LibreSparseError::DeviceError`] if GPU execution or memory transfer fails.
     pub fn factorize(
         &mut self,
         client: &ComputeClient<R>,
@@ -4049,11 +5991,43 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt64
         self.inner.factorize(client, &view)
     }
 
+    /// Returns the eigenvalue inertia `(n_pos, n_neg, n_zero)` of the most recently factorized
+    /// Hermitian matrix, if available.
+    ///
+    /// For [`ComplexSymmetry::Hermitian`] matrices, Sylvester's law of inertia guarantees that the
+    /// eigenvalue signs of `A` match those of the 1×1 / 2×2 block-diagonal factor `D`. Returns
+    /// `None` prior to factorization or for non-Hermitian complex-symmetric (`L D Lᵀ`) matrices
+    /// whose eigenvalues are in general complex.
+    ///
+    /// # Returns
+    ///
+    /// `Some(Inertia)` after a Hermitian factorization, or `None` otherwise.
     #[inline]
     pub fn inertia(&self) -> Option<Inertia> {
         self.inner.inertia()
     }
 
+    /// Solves the factorized complex system `A x = b` for a single right-hand side.
+    ///
+    /// Applies permutation `P`, forward substitution with `L`, block-diagonal solve with `D`,
+    /// backward substitution with `Lᴴ` (Hermitian) or `Lᵀ` (complex-symmetric), and inverse
+    /// permutation `Pᵀ` via [`ComplexSparseLdlt::solve`].
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client used to execute the solve.
+    /// - `b`: Right-hand-side [`ComplexDeviceVec`] of length `n`.
+    /// - `x`: Output [`ComplexDeviceVec`] of length `n` receiving `A⁻¹ b`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` on success; the solution vector is written into `x`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`factorize`](Self::factorize) has not succeeded.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b` or `x` does not have length `n`.
+    /// - [`LibreSparseError::DeviceError`] if device execution fails.
     pub fn solve(
         &mut self,
         client: &ComputeClient<R>,
@@ -4064,7 +6038,31 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt64
     }
 }
 
-/// 64-bit index complex unsymmetric sparse LU solver.
+/// 64-bit-index complex general unsymmetric sparse LU solver (`P A Q = L U`).
+///
+/// Wraps [`ComplexSparseLu`] for [`ComplexCsrMatrix64`] inputs using left-looking Gilbert–Peierls
+/// / KLU-style sparse LU with partial pivoting and fill-reducing column ordering. During
+/// [`analyze_csr64`](Self::analyze_csr64), the 64-bit sparsity pattern is narrowed once to 32-bit
+/// CSR indices and cached alongside `a.pattern_id()`; subsequent calls to
+/// [`factorize`](Self::factorize) validate `pattern_id` and share `a`'s real and imaginary device
+/// value buffers zero-copy on the GPU.
+///
+/// # Common Use Cases
+///
+/// - General non-Hermitian, non-symmetric complex systems from AC circuit simulation (SPICE
+///   frequency-domain MNA), non-reciprocal microwave/photonic devices, and advection-diffusion or
+///   gyrotropic media.
+/// - Adjoint sensitivity analysis requiring solves with `A`, `Aᵀ`, and `Aᴴ` from a single
+///   factorization via [`solve_op`](Self::solve_op).
+/// - Repeated factorizations over fixed 64-bit-indexed circuit or mesh topologies.
+///
+/// # References
+///
+/// - Davis, T. A., & Palamadai Natarajan, E. (2010). Algorithm 907: KLU, a direct sparse solver
+///   for circuit simulation problems. *ACM Transactions on Mathematical Software*, 37(3), 1–17.
+/// - Gilbert, J. R., & Peierls, T. (1988). Sparse partial pivoting in time proportional to
+///   arithmetic operations. *SIAM Journal on Scientific and Statistical Computing*, 9(5), 862–874.
+/// - Davis, T. A. (2006). *Direct Methods for Sparse Linear Systems*, Ch. 6. SIAM.
 pub struct ComplexSparseLu64<R: Runtime, F: Float + CubeElement + num_traits::Float> {
     inner: ComplexSparseLu<R, F>,
     cached_row_ptr32: Handle,
@@ -4075,6 +6073,27 @@ pub struct ComplexSparseLu64<R: Runtime, F: Float + CubeElement + num_traits::Fl
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu64<R, F> {
+    /// Performs symbolic analysis for a square 64-bit complex unsymmetric matrix.
+    ///
+    /// Narrows the 64-bit sparsity pattern of `a` to 32-bit CSR indices once, caches the narrowed
+    /// index handles with `a.pattern_id()`, and computes the fill-reducing column permutation and
+    /// symbolic structure via [`ComplexSparseLu::analyze_csr`].
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client used for index narrowing and symbolic setup.
+    /// - `a`: Square `n × n` unsymmetric [`ComplexCsrMatrix64`].
+    /// - `ordering`: Fill-reducing column permutation strategy ([`Ordering`]).
+    ///
+    /// # Returns
+    ///
+    /// A symbolically analyzed [`ComplexSparseLu64`] ready for [`factorize`](Self::factorize).
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidCsr`] if `a` is not square or any index exceeds `i32::MAX`.
+    /// - [`LibreSparseError::EmptyInput`] if `a` has zero dimension.
+    /// - [`LibreSparseError::DeviceError`] if device transfer during narrowing or analysis fails.
     pub fn analyze_csr64(
         client: &ComputeClient<R>,
         a: &ComplexCsrMatrix64<R, F>,
@@ -4092,6 +6111,27 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu64<R
         })
     }
 
+    /// Numerically factorizes `a` (`P A Q = L U`) with partial pivoting, reusing the cached
+    /// symbolic analysis.
+    ///
+    /// Verifies `a.pattern_id()` matches the analyzed pattern, attaches `a`'s real and imaginary
+    /// device value handles zero-copy to the cached 32-bit index buffers, and invokes
+    /// [`ComplexSparseLu::factorize`].
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client used to run the numerical factorization.
+    /// - `a`: Square `n × n` [`ComplexCsrMatrix64`] sharing the analyzed sparsity pattern.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once `L`, `U`, and the row pivot permutation `P` have been computed.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidCsr`] if `a.pattern_id()` differs from the analyzed pattern.
+    /// - [`LibreSparseError::SingularMatrix`] if a zero pivot is encountered during elimination.
+    /// - [`LibreSparseError::DeviceError`] if GPU execution or memory transfer fails.
     pub fn factorize(
         &mut self,
         client: &ComputeClient<R>,
@@ -4114,6 +6154,26 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu64<R
         self.inner.factorize(client, &view)
     }
 
+    /// Solves the factorized complex linear system `A x = b` for a single right-hand side.
+    ///
+    /// Applies row permutation `P`, forward substitution with unit-lower `L`, backward
+    /// substitution with upper `U`, and column permutation `Q` via [`ComplexSparseLu::solve`].
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client used to execute the solve.
+    /// - `b`: Right-hand-side [`ComplexDeviceVec`] of length `n`.
+    /// - `x`: Output [`ComplexDeviceVec`] of length `n` receiving `A⁻¹ b`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` on success; the solution vector is written into `x`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`factorize`](Self::factorize) has not succeeded.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b` or `x` does not have length `n`.
+    /// - [`LibreSparseError::DeviceError`] if device execution fails.
     pub fn solve(
         &mut self,
         client: &ComputeClient<R>,
@@ -4123,6 +6183,29 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu64<R
         self.inner.solve(client, b, x)
     }
 
+    /// Solves the factorized complex system `op(A) x = b` for `op(A) ∈ {A, Aᵀ, Aᴴ}`.
+    ///
+    /// Reuses the existing `P A Q = L U` factorization without refactorizing by applying the
+    /// appropriate transposed / conjugated triangular substitutions via
+    /// [`ComplexSparseLu::solve_op`].
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client used to execute the solve.
+    /// - `op`: Operator modifier ([`ComplexOp::NoTrans`], [`ComplexOp::Trans`], or
+    ///   [`ComplexOp::ConjTrans`]).
+    /// - `b`: Right-hand-side [`ComplexDeviceVec`] of length `n`.
+    /// - `x`: Output [`ComplexDeviceVec`] of length `n` receiving `op(A)⁻¹ b`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` on success; the solution vector is written into `x`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`factorize`](Self::factorize) has not succeeded.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b` or `x` does not have length `n`.
+    /// - [`LibreSparseError::DeviceError`] if device execution fails.
     pub fn solve_op(
         &mut self,
         client: &ComputeClient<R>,
@@ -4134,7 +6217,30 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu64<R
     }
 }
 
-/// 64-bit index complex multifrontal sparse QR solver.
+/// 64-bit-index complex multifrontal sparse QR solver (`A P = Q R`) for square and rectangular
+/// overdetermined (`m ≥ n`) least-squares systems.
+///
+/// Wraps [`ComplexSparseQr`] for [`ComplexCsrMatrix64`] inputs using Householder multifrontal
+/// QR factorization with fill-reducing column ordering on `Aᴴ A`. During
+/// [`analyze_csr64`](Self::analyze_csr64), the 64-bit sparsity pattern is narrowed once to 32-bit
+/// CSR indices and cached alongside `a.pattern_id()`; subsequent calls to
+/// [`factorize`](Self::factorize) validate `pattern_id` and share `a`'s real and imaginary device
+/// value buffers zero-copy on the GPU.
+///
+/// # Common Use Cases
+///
+/// - Solving large complex linear least-squares problems `min_x ‖A x − b‖₂` arising in array
+///   signal processing, radar/SAR imaging, phasor state estimation, and complex system
+///   identification.
+/// - Numerically stable direct solution of ill-conditioned square complex systems where forming
+///   normal equations `Aᴴ A` would square the condition number.
+/// - Direct interoperability with 64-bit (`int64`) complex CSR pipelines.
+///
+/// # References
+///
+/// - Davis, T. A. (2011). Algorithm 915, SuiteSparseQR: Multifrontal multithreaded rank-revealing
+///   sparse QR factorization. *ACM Transactions on Mathematical Software*, 38(1), 1–22.
+/// - Davis, T. A. (2006). *Direct Methods for Sparse Linear Systems*, Ch. 5. SIAM.
 pub struct ComplexSparseQr64<R: Runtime, F: Float + CubeElement + num_traits::Float> {
     inner: ComplexSparseQr<R, F>,
     cached_row_ptr32: Handle,
@@ -4146,6 +6252,28 @@ pub struct ComplexSparseQr64<R: Runtime, F: Float + CubeElement + num_traits::Fl
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr64<R, F> {
+    /// Performs symbolic analysis for an `m × n` (`m ≥ n`) 64-bit complex sparse matrix.
+    ///
+    /// Narrows the 64-bit sparsity pattern of `a` to 32-bit CSR indices once, caches those device
+    /// handles together with `a.pattern_id()`, and builds the column-ordering and multifrontal
+    /// symbolic QR elimination tree via [`ComplexSparseQr::analyze_csr`].
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client used for index narrowing and symbolic setup.
+    /// - `a`: Input `m × n` (`m ≥ n`) device-resident [`ComplexCsrMatrix64`].
+    /// - `ordering`: Fill-reducing column permutation strategy ([`Ordering`]).
+    ///
+    /// # Returns
+    ///
+    /// A symbolically analyzed [`ComplexSparseQr64`] ready for [`factorize`](Self::factorize).
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidCsr`] if `a.nrows() < a.ncols()` or any index exceeds
+    ///   `i32::MAX`.
+    /// - [`LibreSparseError::EmptyInput`] if `a` has zero rows or zero columns.
+    /// - [`LibreSparseError::DeviceError`] if device transfer during narrowing or analysis fails.
     pub fn analyze_csr64(
         client: &ComputeClient<R>,
         a: &ComplexCsrMatrix64<R, F>,
@@ -4164,6 +6292,29 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr64<R
         })
     }
 
+    /// Numerically computes the complex Householder QR factorization `A P = Q R` reusing the cached
+    /// symbolic analysis.
+    ///
+    /// Verifies `a.pattern_id()` matches the analyzed pattern, attaches `a`'s real and imaginary
+    /// device value buffers zero-copy to the cached 32-bit index handles, and delegates to
+    /// [`ComplexSparseQr::factorize`].
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client used to run the numerical QR factorization.
+    /// - `a`: Input `m × n` [`ComplexCsrMatrix64`] sharing the analyzed sparsity pattern.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once the Householder reflectors `Q` and upper-triangular factor `R` have been
+    /// computed.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidCsr`] if `a.pattern_id()` differs from the analyzed pattern.
+    /// - [`LibreSparseError::SingularMatrix`] if `a` is numerically rank-deficient (`R` has a zero
+    ///   diagonal entry).
+    /// - [`LibreSparseError::DeviceError`] if GPU execution or memory transfer fails.
     pub fn factorize(
         &mut self,
         client: &ComputeClient<R>,
@@ -4186,6 +6337,30 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr64<R
         self.inner.factorize(client, &view)
     }
 
+    /// Solves the complex linear least-squares problem `min_x ‖A x − b‖₂` (or exact `A x = b` when
+    /// `m == n`) using the cached QR factorization.
+    ///
+    /// Applies the implicit unitary reflection product `Qᴴ b`, solves `R y = (Qᴴ b)[0..n]` by
+    /// backward substitution, and applies the column permutation `x = P y` via
+    /// [`ComplexSparseQr::solve`].
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client used to execute the reflection and triangular
+    ///   solve steps.
+    /// - `b`: Right-hand-side [`ComplexDeviceVec`] of length `m`.
+    /// - `x`: Output [`ComplexDeviceVec`] of length `n` receiving the least-squares solution.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` on success; the solution vector is written into `x`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`factorize`](Self::factorize) has not succeeded.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.len() != m` or `x.len() != n`.
+    /// - [`LibreSparseError::SingularMatrix`] if `R` is numerically singular during back-substitution.
+    /// - [`LibreSparseError::DeviceError`] if device execution fails.
     pub fn solve(
         &mut self,
         client: &ComputeClient<R>,

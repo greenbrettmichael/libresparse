@@ -1,9 +1,33 @@
-//! Complex dense direct factorizations and linear solvers:
-//! - Hermitian Positive Definite Cholesky (`zpotrf`, `zpotrs`, `zpotrs_vec`, [`ComplexDenseCholesky`])
-//! - General Complex LU with partial pivoting (`zgetrf`, `zgetrs`, `zgetrs_vec`, `zlu_solve`,
-//!   `zlu_solve_mat`, [`ComplexDenseLu`])
-//! - Complex Householder QR (`zgeqrf`, `zunmqr` / `zormqr`, `zqr_solve`, `zqr_solve_mat`,
-//!   [`ComplexDenseQr`])
+//! Complex dense direct factorizations and linear solvers operating on GPU-resident
+//! split-buffer SoA [`ComplexDenseMatrix`] and [`ComplexDeviceVec`] containers:
+//!
+//! - **Hermitian Positive Definite Cholesky** ([`zpotrf`], [`zpotrs`], [`zpotrs_vec`],
+//!   [`ComplexDenseCholesky`]): two-level blocked GPU factorization `A = L Lᴴ` (`Uplo::Lower`) or
+//!   `A = Uᴴ U` (`Uplo::Upper`) using shared-memory diagonal panel kernels, `ztrsm`, and `zherk`.
+//! - **General Complex LU with Partial Pivoting** ([`zgetrf`], [`zgetrs`], [`zgetrs_vec`],
+//!   [`zlu_solve`], [`zlu_solve_mat`], [`ComplexDenseLu`]): two-level blocked GPU factorization
+//!   `P A = L U` with BLAS `izamax` (`|Re| + |Im|`) pivoting, multi-CTA communication-avoiding
+//!   tournament pivoting (`CALU`) for tall panels, deferred left row swaps, `ztrsm`, and 3M/4M
+//!   `zgemm` Schur complements.
+//! - **Complex Householder QR & Least Squares** ([`zgeqrf`], [`zunmqr`], [`zormqr`],
+//!   [`zqr_solve`], [`zqr_solve_mat`], [`ComplexDenseQr`]): blocked compact-WY complex
+//!   Householder QR factorization `A = Q R` (`H_k = I - τ_k v_k v_kᴴ`, `Q = I - Y T Yᴴ`) with
+//!   multi-CTA complex TSQR for tall-skinny panels, supporting square and overdetermined (`m ≥ n`)
+//!   complex least-squares solves.
+//!
+//! # References
+//!
+//! - Anderson, E., Bai, Z., Bischof, C., Blackford, S., Demmel, J., Dongarra, J., Du Croz, J.,
+//!   Greenbaum, A., Hammarling, S., McKenney, A., & Sorensen, D. (1999). *LAPACK Users' Guide*
+//!   (3rd ed.). SIAM. (`ZPOTRF`, `ZPOTRS`, `ZGETRF`, `ZGETRS`, `ZGEQRF`, `ZUNMQR`).
+//! - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.). Johns Hopkins
+//!   University Press.
+//! - Schreiber, R., & Van Loan, C. (1989). *A Storage-Efficient WY Representation for Products
+//!   of Householder Transformations*. SIAM J. Sci. Stat. Comput. 10(1), 53–57.
+//! - Grigori, L., Demmel, J. W., & Xiang, H. (2011). *CALU: A Communication Optimal LU
+//!   Factorization Algorithm*. SIAM J. Matrix Anal. Appl. 32(4), 1317–1350.
+//! - Demmel, J., Grigori, L., Hoemmen, M., & Langou, J. (2012). *Communication-Optimal Parallel
+//!   and Sequential QR and LU Factorizations*. SIAM J. Sci. Comput. 34(1), A206–A239.
 
 use cubecl::prelude::*;
 
@@ -23,9 +47,9 @@ use crate::types::{DeviceVec, WORKGROUP_SIZE, launch_config_1d};
 
 const ZPOTRF_SMEM_NB: usize = 32;
 
-/// Single-CTA GPU SMEM-resident Hermitian Cholesky factorization of a `kb x kb`
-/// (`kb <= smem_nb`, `smem_nb <= 32`) diagonal block in-place (`Lower`: $A = L L^H$,
-/// `Upper`: $A = U^H U$).
+/// Single-CTA GPU SMEM-resident Hermitian Cholesky factorization of a `kb × kb`
+/// (`kb <= smem_nb`, `smem_nb <= 32`) diagonal block in-place (`Lower`: `A = L Lᴴ`,
+/// `Upper`: `A = Uᴴ U`).
 ///
 /// Uses padded `smem_stride = smem_nb + 1` shared memory to eliminate 32-way bank conflicts and
 /// assigns 1 warp of 32 lanes per trailing column for coalesced zero-division Hermitian rank-1
@@ -485,9 +509,46 @@ pub(crate) fn zpotrf_submatrix<R: Runtime, F: Float + CubeElement + num_traits::
     Ok(())
 }
 
-/// Blocked GPU Hermitian Positive Definite Cholesky factorization in-place (`zpotrf`/`cpotrf`):
-/// - `Uplo::Lower`: $A = L L^H$ stored in the lower triangle of `a`
-/// - `Uplo::Upper`: $A = U^H U$ stored in the upper triangle of `a`
+/// Blocked GPU Hermitian Positive Definite (HPD) Cholesky factorization in place
+/// (`zpotrf` / `cpotrf`):
+/// - [`Uplo::Lower`]: `A = L Lᴴ`, overwriting the lower triangle of `a` with `L` (strictly
+///   positive real diagonal)
+/// - [`Uplo::Upper`]: `A = Uᴴ U`, overwriting the upper triangle of `a` with `U` (strictly
+///   positive real diagonal)
+///
+/// Uses a two-level blocked right-looking GPU algorithm with zero intermediate host
+/// synchronization:
+/// 1. Factors diagonal blocks (`kb ≤ 32`) inside padded shared memory (`zpotf2_panel_kernel`)
+///    using one warp per trailing column and recording the first non-positive 1-based pivot index
+///    into a device status flag.
+/// 2. Solves the off-diagonal panel via complex `ztrsm` (`L₂₁ L₁₁ᴴ = A₂₁` or `U₁₁ᴴ U₁₂ = A₁₂`).
+/// 3. Updates the trailing Hermitian Schur complement via complex `zherk`
+///    (`A₂₂ ← A₂₂ - L₂₁ L₂₁ᴴ` or `A₂₂ ← A₂₂ - U₁₂ᴴ U₁₂`), enforcing a real diagonal.
+///
+/// Only the triangle selected by `uplo` is read and modified; the opposite triangle is left
+/// untouched. A single host readback of the device status scalar at the end verifies positive
+/// definiteness.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `uplo`: [`Uplo::Lower`] (`A = L Lᴴ`) or [`Uplo::Upper`] (`A = Uᴴ U`) selecting the active
+///   triangle of `a`.
+/// - `a`: Square `n × n` column-major [`ComplexDenseMatrix`] storing the active triangle of an
+///   HPD matrix on entry; overwritten in place with `L` or `U`.
+///
+/// # Returns
+/// `Ok(())` if `a` is Hermitian positive definite and successfully factored.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+/// - [`LibreSparseError::NotPositiveDefinite`] (with 1-based failing `pivot`) if a leading
+///   principal minor is not strictly positive (diagonal `≤ 0` or `NaN`).
+/// - [`LibreSparseError::DeviceError`] if reading the device status flag back to host fails.
+///
+/// # References
+/// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), `ZPOTRF`. SIAM.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §4.2. Johns Hopkins
+///   University Press.
 pub fn zpotrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     uplo: Uplo,
@@ -504,7 +565,30 @@ pub fn zpotrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     zpotrf_submatrix::<R, F>(client, uplo, a.nrows(), a_re, a_im, 0, a.ld())
 }
 
-/// Solve $A X = B$ using a Hermitian Cholesky factor computed by [`zpotrf`] (`zpotrs`/`cpotrs`).
+/// Solve a Hermitian Positive Definite linear system `A X = B` for multiple right-hand sides using
+/// a Cholesky factor previously computed by [`zpotrf`] (`zpotrs` / `cpotrs`).
+///
+/// Executes two GPU complex triangular solves (`ztrsm`) in place on `b`:
+/// - [`Uplo::Lower`] (`A = L Lᴴ`): solves `L Y = B` followed by `Lᴴ X = Y`.
+/// - [`Uplo::Upper`] (`A = Uᴴ U`): solves `Uᴴ Y = B` followed by `U X = Y`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `uplo`: [`Uplo`] matching the triangle passed to [`zpotrf`].
+/// - `factor`: Square `n × n` column-major [`ComplexDenseMatrix`] containing the Cholesky factor
+///   `L` or `U` from [`zpotrf`].
+/// - `b`: Column-major `n × nrhs` [`ComplexDenseMatrix`] holding `B` on entry and overwritten in
+///   place with the solution `X`.
+///
+/// # Returns
+/// `Ok(())` on success.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `factor` is not square or
+///   `b.nrows() != factor.nrows()`.
+///
+/// # References
+/// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), `ZPOTRS`. SIAM.
 pub fn zpotrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     uplo: Uplo,
@@ -609,7 +693,29 @@ pub fn zpotrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// Solve $A x = b$ for a single complex vector using a Hermitian Cholesky factor from [`zpotrf`].
+/// Solve a Hermitian Positive Definite linear system `A x = b` for a single complex vector using
+/// a Cholesky factor previously computed by [`zpotrf`].
+///
+/// Overwrites `b` in place via two triangular solves (`L y = b`, `Lᴴ x = y` for `Uplo::Lower`, or
+/// `Uᴴ y = b`, `U x = y` for `Uplo::Upper`).
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `uplo`: [`Uplo`] matching the triangle passed to [`zpotrf`].
+/// - `factor`: Square `n × n` column-major [`ComplexDenseMatrix`] containing the Cholesky factor
+///   from [`zpotrf`].
+/// - `b`: Complex device vector of length `n` holding the right-hand side on entry and
+///   overwritten in place with the solution `x`.
+///
+/// # Returns
+/// `Ok(())` on success.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `factor` is not square or
+///   `b.len() != factor.nrows()`.
+///
+/// # References
+/// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), `ZPOTRS`. SIAM.
 pub fn zpotrs_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     uplo: Uplo,
@@ -715,14 +821,38 @@ pub fn zpotrs_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// Reusable Hermitian Positive Definite dense Cholesky solver ($A = L L^H$ or $U^H U$).
+/// Reusable GPU handle storing a dense Hermitian Positive Definite (HPD) Cholesky factorization
+/// (`A = L Lᴴ` or `A = Uᴴ U`) for amortized single- and multi-RHS solves.
+///
+/// Factorizes an `n × n` HPD complex matrix once via [`zpotrf`] (`O(n³/3)` complex FLOPs) and
+/// retains the factor on the GPU so subsequent [`Self::solve`] (`O(n²)`) and [`Self::solve_mat`]
+/// (`O(n² · nrhs)`) calls reuse the factorization without host transfers or re-factorization.
+/// Ideal for complex covariance inversion, quantum overlap/mass matrices, and HPD dense coarse
+/// solvers / Schur complements.
+///
+/// # References
+/// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), `ZPOTRF` / `ZPOTRS`. SIAM.
 pub struct ComplexDenseCholesky<R: Runtime, F: Float> {
     uplo: Uplo,
     factor: ComplexDenseMatrix<R, F>,
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseCholesky<R, F> {
-    /// Clone `a` on device and compute its Hermitian Cholesky factorization.
+    /// Clone `a` on the device and compute its Hermitian Cholesky factorization (`zpotrf`),
+    /// leaving `a` unmodified.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `uplo`: [`Uplo::Lower`] (`A = L Lᴴ`) or [`Uplo::Upper`] (`A = Uᴴ U`).
+    /// - `a`: Square `n × n` column-major HPD [`ComplexDenseMatrix`].
+    ///
+    /// # Returns
+    /// A factorized [`ComplexDenseCholesky`] handle ready for repeated solves.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square.
+    /// - [`LibreSparseError::NotPositiveDefinite`] if `a` is not Hermitian positive definite.
+    /// - [`LibreSparseError::DeviceError`] if reading the device status flag fails.
     pub fn factorize(
         client: &ComputeClient<R>,
         uplo: Uplo,
@@ -733,7 +863,20 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseCholesk
         Ok(Self { uplo, factor })
     }
 
-    /// Factor `a` in-place, taking ownership.
+    /// Factor `a` in place via [`zpotrf`], taking ownership of its device buffers without cloning.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `uplo`: [`Uplo::Lower`] (`A = L Lᴴ`) or [`Uplo::Upper`] (`A = Uᴴ U`).
+    /// - `a`: Square `n × n` column-major HPD [`ComplexDenseMatrix`], overwritten with its factor.
+    ///
+    /// # Returns
+    /// A factorized [`ComplexDenseCholesky`] handle owning the overwritten matrix.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square.
+    /// - [`LibreSparseError::NotPositiveDefinite`] if `a` is not Hermitian positive definite.
+    /// - [`LibreSparseError::DeviceError`] if reading the device status flag fails.
     pub fn factorize_in_place(
         client: &ComputeClient<R>,
         uplo: Uplo,
@@ -743,12 +886,28 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseCholesk
         Ok(Self { uplo, factor: a })
     }
 
-    /// Underlying Cholesky factor matrix.
+    /// Borrow the underlying device-resident Cholesky factor matrix (`L` in the lower triangle or
+    /// `U` in the upper triangle, matching `uplo`).
+    ///
+    /// # Returns
+    /// Reference to the factorized `n × n` [`ComplexDenseMatrix`].
     pub fn factor(&self) -> &ComplexDenseMatrix<R, F> {
         &self.factor
     }
 
-    /// Solve $A x = b$ for a single vector, writing into `x`.
+    /// Solve `A x = b` for a single complex right-hand side vector, writing the solution into `x`
+    /// while leaving `b` unmodified.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `b`: Right-hand side [`ComplexDeviceVec`] of length `n`.
+    /// - `x`: Output [`ComplexDeviceVec`] of length `n`, overwritten with `A⁻¹ b`.
+    ///
+    /// # Returns
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.len() != n` or `x.len() != n`.
     pub fn solve(
         &self,
         client: &ComputeClient<R>,
@@ -759,7 +918,20 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseCholesk
         zpotrs_vec(client, self.uplo, &self.factor, x)
     }
 
-    /// Solve $A X = B$ for a matrix of right-hand sides, overwriting `x`.
+    /// Solve `A X = B` for a matrix of `nrhs` right-hand side columns, writing the solution into
+    /// `x` while leaving `b` unmodified.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `b`: Right-hand side `n × nrhs` column-major [`ComplexDenseMatrix`].
+    /// - `x`: Output `n × nrhs` column-major [`ComplexDenseMatrix`], overwritten with `A⁻¹ B`.
+    ///
+    /// # Returns
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `b` and `x` shapes do not match or
+    ///   `b.nrows() != n`.
     pub fn solve_mat(
         &self,
         client: &ComputeClient<R>,
@@ -783,8 +955,8 @@ const ZCALU_LOCAL_THREADS: usize = 256;
 const ZCALU_MIN_M: usize = 512;
 const ZPTRS_COLS_PER_CTA: usize = 8;
 
-/// Single-CTA GPU unblocked complex LU panel factorization (`m_rem x jb`, `jb <= 32`) with
-/// partial pivoting by $|r| + |i|$ (LAPACK `izamax` norm).
+/// Single-CTA GPU unblocked complex LU panel factorization (`m_rem × jb`, `jb <= 32`) with
+/// partial pivoting by `|r| + |i|` (LAPACK `izamax` norm).
 ///
 /// Uses warp-level `plane_max`/`plane_min` on CUDA/SPIR-V (1 barrier per pivot reduction vs 8)
 /// with shared-memory fallback on WGSL, and precomputes `1 / pivot` once per column.
@@ -2236,9 +2408,43 @@ pub(crate) fn zgetrf_submatrix<R: Runtime, F: Float + CubeElement + num_traits::
     ipiv_dev.to_vec(client)
 }
 
-/// Blocked GPU complex LU factorization with partial pivoting in-place: $P A = L U$ (`zgetrf`/`cgetrf`).
+/// Blocked GPU complex LU factorization with partial pivoting in place: `P A = L U`
+/// (`zgetrf` / `cgetrf`).
 ///
-/// Returns 0-based pivot row indices `ipiv` of length `min(nrows, ncols)`.
+/// Factorizes an `m × n` column-major complex dense matrix `A` on the GPU into a row permutation
+/// `P`, a unit lower-triangular factor `L` (`m × k`, `k = min(m, n)`), and an upper-triangular
+/// factor `U` (`k × n`):
+///
+/// - **Layout on exit**: `U` occupies the upper triangle and diagonal of `a`; the strict lower
+///   triangle of `a` stores the sub-diagonal multipliers of `L` (unit diagonal of `L` is
+///   implicit).
+/// - **Two-level blocked algorithm**: Uses right-looking panel factorizations with partial
+///   pivoting under the BLAS `izamax` 1-norm (`|Re(z)| + |Im(z)|`), switching to multi-CTA
+///   communication-avoiding tournament pivoting (`CALU`) for tall panels (`m ≥ 512`), followed by
+///   batched row swaps (`zlaswp` with deferred left swaps), complex triangular panel updates
+///   (`ztrsm`), and 3M/4M `zgemm` Schur complement updates.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `a`: Column-major `m × n` [`ComplexDenseMatrix`], overwritten in place with packed `L` and
+///   `U`.
+///
+/// # Returns
+/// Host vector `ipiv` of length `min(m, n)` containing **0-based** pivot row indices: at step `k`,
+/// row `k` was interchanged with row `ipiv[k]`.
+///
+/// # Errors
+/// - [`LibreSparseError::SingularMatrix`] with the 1-based failing `pivot` index if an exact zero
+///   (or non-finite) pivot is encountered during panel factorization.
+/// - [`LibreSparseError::DeviceError`] if reading the pivot array or status flag back to host
+///   fails.
+///
+/// # References
+/// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), `ZGETRF`. SIAM.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §3.4. Johns Hopkins
+///   University Press.
+/// - Grigori, L., Demmel, J. W., & Xiang, H. (2011). *CALU: A communication optimal LU
+///   factorization algorithm*. SIAM Journal on Matrix Analysis and Applications, 32(4), 1317–1350.
 pub fn zgetrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &mut ComplexDenseMatrix<R, F>,
@@ -2247,7 +2453,35 @@ pub fn zgetrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     zgetrf_submatrix::<R, F>(client, a.nrows(), a.ncols(), a_re, a_im, 0, a.ld())
 }
 
-/// Solve $\operatorname{op}(A) X = B$ using a complex LU factorization `(factor, pivots)` from [`zgetrf`].
+/// Solve `op(A) X = B` for multiple right-hand sides using a square complex LU factorization
+/// `(factor, pivots)` previously computed by [`zgetrf`] (`zgetrs` / `cgetrs`).
+///
+/// Supports all three [`ComplexOp`] modes in place on `b`:
+/// - [`ComplexOp::NoTrans`] (`P A = L U`): applies row permutations `B ← P B`, solves unit-lower
+///   `L Y = P B`, then solves upper-triangular `U X = Y`.
+/// - [`ComplexOp::Trans`] (`Aᵀ = Uᵀ Lᵀ P`): solves `Uᵀ Y = B`, solves unit-upper `Lᵀ Z = Y`,
+///   then applies the inverse row permutation `X = Pᵀ Z`.
+/// - [`ComplexOp::ConjTrans`] (`Aᴴ = Uᴴ Lᴴ P`): solves `Uᴴ Y = B`, solves unit-upper `Lᴴ Z = Y`,
+///   then applies the inverse row permutation `X = Pᵀ Z`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `op`: [`ComplexOp`] specifying whether to solve with `A`, `Aᵀ`, or `Aᴴ`.
+/// - `factor`: Square `n × n` column-major [`ComplexDenseMatrix`] containing packed `L` and `U`
+///   from [`zgetrf`].
+/// - `pivots`: Slice of `n` 0-based row pivot indices returned by [`zgetrf`].
+/// - `b`: Column-major `n × nrhs` [`ComplexDenseMatrix`] holding `B` on entry and overwritten in
+///   place with the solution `X`.
+///
+/// # Returns
+/// `Ok(())` on success.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `factor` is not square, `pivots.len() != n`, or
+///   `b.nrows() != n`.
+///
+/// # References
+/// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), `ZGETRS`. SIAM.
 pub fn zgetrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     op: ComplexOp,
@@ -2368,7 +2602,31 @@ pub fn zgetrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// Solve $\operatorname{op}(A) x = b$ for a single complex vector using `(factor, pivots)` from [`zgetrf`].
+/// Solve `op(A) x = b` for a single complex right-hand side vector using `(factor, pivots)` from
+/// [`zgetrf`] (`zgetrs` / `cgetrs` with `nrhs = 1`).
+///
+/// Applies forward/backward row pivoting (`P` or `Pᵀ`) and two GPU triangular solves in place on
+/// `b` according to `op` ([`ComplexOp::NoTrans`], [`ComplexOp::Trans`], or
+/// [`ComplexOp::ConjTrans`]).
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `op`: [`ComplexOp`] specifying whether to solve with `A`, `Aᵀ`, or `Aᴴ`.
+/// - `factor`: Square `n × n` column-major [`ComplexDenseMatrix`] containing packed `L` and `U`
+///   from [`zgetrf`].
+/// - `pivots`: Slice of `n` 0-based row pivot indices returned by [`zgetrf`].
+/// - `b`: Complex device vector ([`ComplexDeviceVec`]) of length `n`, holding `b` on entry and
+///   overwritten in place with `x`.
+///
+/// # Returns
+/// `Ok(())` on success.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `factor` is not square, `pivots.len() != n`, or
+///   `b.len() != n`.
+///
+/// # References
+/// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), `ZGETRS`. SIAM.
 pub fn zgetrs_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     op: ComplexOp,
@@ -2488,7 +2746,28 @@ pub fn zgetrs_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// One-shot complex dense linear solve $A x = b$ via LU with partial pivoting.
+/// One-shot complex dense linear solve `A x = b` via blocked LU factorization with partial
+/// pivoting (`zgesv` / `cgesv` for a single right-hand side).
+///
+/// Clones `a` and `b` on the GPU, computes `P A = L U` via [`ComplexDenseLu::factorize`], and
+/// solves `A x = b` via [`zgetrs_vec`], leaving `a` and `b` unmodified. For multiple solves with
+/// the same matrix `A`, factorize once with [`ComplexDenseLu`] and reuse the factor.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `a`: Square `n × n` column-major [`ComplexDenseMatrix`].
+/// - `b`: Right-hand side [`ComplexDeviceVec`] of length `n`.
+///
+/// # Returns
+/// Newly allocated [`ComplexDeviceVec`] of length `n` containing `x = A⁻¹ b`.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square or `b.len() != n`.
+/// - [`LibreSparseError::SingularMatrix`] if `a` is singular during LU factorization.
+/// - [`LibreSparseError::DeviceError`] if device-to-host status readback fails.
+///
+/// # References
+/// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), `ZGESV`. SIAM.
 pub fn zlu_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &ComplexDenseMatrix<R, F>,
@@ -2500,7 +2779,27 @@ pub fn zlu_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(x)
 }
 
-/// One-shot complex dense linear solve $A X = B$ for multiple right-hand sides.
+/// One-shot complex dense linear solve `A X = B` for multiple right-hand sides via blocked LU
+/// factorization with partial pivoting (`zgesv` / `cgesv`).
+///
+/// Clones `a` and `b` on the GPU, computes `P A = L U` via [`ComplexDenseLu::factorize`], and
+/// solves `A X = B` via [`zgetrs`], leaving `a` and `b` unmodified.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `a`: Square `n × n` column-major [`ComplexDenseMatrix`].
+/// - `b`: Right-hand side `n × nrhs` column-major [`ComplexDenseMatrix`].
+///
+/// # Returns
+/// Newly allocated `n × nrhs` [`ComplexDenseMatrix`] containing `X = A⁻¹ B`.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square or `b.nrows() != n`.
+/// - [`LibreSparseError::SingularMatrix`] if `a` is singular during LU factorization.
+/// - [`LibreSparseError::DeviceError`] if device-to-host status readback fails.
+///
+/// # References
+/// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), `ZGESV`. SIAM.
 pub fn zlu_solve_mat<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &ComplexDenseMatrix<R, F>,
@@ -2512,21 +2811,57 @@ pub fn zlu_solve_mat<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(x)
 }
 
-/// Reusable complex dense LU solver ($P A = L U$).
+/// Reusable GPU complex dense LU solver (`P A = L U`).
+///
+/// Encapsulates the packed device-resident LU factor matrix from [`zgetrf`] together with the
+/// 0-based row pivot vector `pivots`, allowing repeated solves with `A`, `Aᵀ`, or `Aᴴ` for single
+/// vectors ([`Self::solve`], [`Self::solve_op`]) or multiple right-hand sides
+/// ([`Self::solve_mat`], [`Self::solve_mat_op`]) without re-factorizing.
+///
+/// Suitable for general non-Hermitian complex dense systems, frequency-domain Schur complements,
+/// and dense coarse-grid solvers.
+///
+/// # References
+/// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), `ZGETRF` / `ZGETRS`. SIAM.
+/// - Grigori, L., Demmel, J. W., & Xiang, H. (2011). *CALU: A communication optimal LU
+///   factorization algorithm*. SIAM Journal on Matrix Analysis and Applications, 32(4), 1317–1350.
 pub struct ComplexDenseLu<R: Runtime, F: Float> {
     factor: ComplexDenseMatrix<R, F>,
     pivots: Vec<i32>,
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseLu<R, F> {
-    /// Clone `a` on device and compute its LU factorization.
+    /// Clone `a` on the device and compute its LU factorization with partial pivoting (`zgetrf`),
+    /// leaving `a` unmodified.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `a`: Column-major `m × n` [`ComplexDenseMatrix`] (must be square for subsequent solves).
+    ///
+    /// # Returns
+    /// A factorized [`ComplexDenseLu`] handle ready for repeated solves.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::SingularMatrix`] if a zero or non-finite pivot is encountered.
+    /// - [`LibreSparseError::DeviceError`] if reading pivots or status from the device fails.
     pub fn factorize(client: &ComputeClient<R>, a: &ComplexDenseMatrix<R, F>) -> Result<Self> {
         let mut factor = a.clone_device(client)?;
         let pivots = zgetrf(client, &mut factor)?;
         Ok(Self { factor, pivots })
     }
 
-    /// Factor `a` in-place, taking ownership.
+    /// Factor `a` in place via [`zgetrf`], taking ownership of its device buffers without cloning.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `a`: Column-major `m × n` [`ComplexDenseMatrix`], overwritten with packed `L` and `U`.
+    ///
+    /// # Returns
+    /// A factorized [`ComplexDenseLu`] handle owning the overwritten matrix.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::SingularMatrix`] if a zero or non-finite pivot is encountered.
+    /// - [`LibreSparseError::DeviceError`] if reading pivots or status from the device fails.
     pub fn factorize_in_place(
         client: &ComputeClient<R>,
         mut a: ComplexDenseMatrix<R, F>,
@@ -2535,17 +2870,38 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseLu<R, F
         Ok(Self { factor: a, pivots })
     }
 
-    /// Underlying packed LU matrix.
+    /// Borrow the underlying device-resident packed LU factor matrix (`U` in the upper triangle
+    /// and diagonal, unit-diagonal `L` multipliers in the strict lower triangle).
+    ///
+    /// # Returns
+    /// Reference to the packed [`ComplexDenseMatrix`].
     pub fn factor(&self) -> &ComplexDenseMatrix<R, F> {
         &self.factor
     }
 
-    /// 0-based row pivot vector.
+    /// Borrow the 0-based row pivot index vector produced by [`zgetrf`].
+    ///
+    /// # Returns
+    /// Slice of length `min(nrows, ncols)` where entry `k` gives the row swapped with row `k`.
     pub fn pivots(&self) -> &[i32] {
         &self.pivots
     }
 
-    /// Solve $\operatorname{op}(A) x = b$ into `x`.
+    /// Solve `op(A) x = b` for a single complex right-hand side vector, writing the solution into
+    /// `x` while leaving `b` unmodified.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `op`: [`ComplexOp`] selecting `A`, `Aᵀ`, or `Aᴴ`.
+    /// - `b`: Right-hand side [`ComplexDeviceVec`] of length `n`.
+    /// - `x`: Output [`ComplexDeviceVec`] of length `n`, overwritten with `op(A)⁻¹ b`.
+    ///
+    /// # Returns
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if the factor is not square or `b`/`x` lengths
+    ///   do not match `n`.
     pub fn solve_op(
         &self,
         client: &ComputeClient<R>,
@@ -2557,7 +2913,22 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseLu<R, F
         zgetrs_vec(client, op, &self.factor, &self.pivots, x)
     }
 
-    /// Solve $A x = b$ into `x`.
+    /// Solve `A x = b` for a single complex right-hand side vector, writing the solution into `x`
+    /// while leaving `b` unmodified.
+    ///
+    /// Shorthand for [`Self::solve_op`] with [`ComplexOp::NoTrans`].
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `b`: Right-hand side [`ComplexDeviceVec`] of length `n`.
+    /// - `x`: Output [`ComplexDeviceVec`] of length `n`, overwritten with `A⁻¹ b`.
+    ///
+    /// # Returns
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if the factor is not square or `b`/`x` lengths
+    ///   do not match `n`.
     pub fn solve(
         &self,
         client: &ComputeClient<R>,
@@ -2567,7 +2938,21 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseLu<R, F
         self.solve_op(client, ComplexOp::NoTrans, b, x)
     }
 
-    /// Solve $\operatorname{op}(A) X = B$ into `x`.
+    /// Solve `op(A) X = B` for multiple right-hand side columns, writing the solution into `x`
+    /// while leaving `b` unmodified.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `op`: [`ComplexOp`] selecting `A`, `Aᵀ`, or `Aᴴ`.
+    /// - `b`: Right-hand side `n × nrhs` column-major [`ComplexDenseMatrix`].
+    /// - `x`: Output `n × nrhs` column-major [`ComplexDenseMatrix`], overwritten with `op(A)⁻¹ B`.
+    ///
+    /// # Returns
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if the factor is not square, `b` and `x` shapes
+    ///   differ, or `b.nrows() != n`.
     pub fn solve_mat_op(
         &self,
         client: &ComputeClient<R>,
@@ -2579,7 +2964,22 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseLu<R, F
         zgetrs(client, op, &self.factor, &self.pivots, x)
     }
 
-    /// Solve $A X = B$ into `x`.
+    /// Solve `A X = B` for multiple right-hand side columns, writing the solution into `x` while
+    /// leaving `b` unmodified.
+    ///
+    /// Shorthand for [`Self::solve_mat_op`] with [`ComplexOp::NoTrans`].
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `b`: Right-hand side `n × nrhs` column-major [`ComplexDenseMatrix`].
+    /// - `x`: Output `n × nrhs` column-major [`ComplexDenseMatrix`], overwritten with `A⁻¹ B`.
+    ///
+    /// # Returns
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if the factor is not square, `b` and `x` shapes
+    ///   differ, or `b.nrows() != n`.
     pub fn solve_mat(
         &self,
         client: &ComputeClient<R>,
@@ -2605,7 +3005,7 @@ const ZTSQR_MIN_M_F64: usize = 1024;
 const ZTSQR_MIN_M_F32: usize = 1024;
 
 /// Single-CTA GPU unblocked complex Householder QR panel factorization (`m_rem x jb`, `jb <= 32`)
-/// using LAPACK `zlarfg` convention: $H_k = I - \tau_k v_k v_k^H$, $H_k^H x = \beta e_0$ ($\beta \in \mathbb{R}$).
+/// using LAPACK `zlarfg` convention: `H_k = I - τ_k v_k v_kᴴ`, `H_kᴴ x = β e_0` (`β ∈ ℝ`).
 ///
 /// Uses warp-level `plane_sum` on CUDA/SPIR-V (4 barriers/column vs ~35, zero barriers inside the
 /// warp-per-column trailing loop) with SMEM fallback on WGSL.
@@ -4097,7 +4497,7 @@ fn extract_unit_lower_y_kernel<F: Float>(
 /// Single-CTA GPU compact-WY triangular factor builder (`zlarft`):
 /// Given the upper triangle of `Y^H Y` in `t_re, t_im` (`jb x jb`, `ld = ldt`, `jb <= 32`)
 /// and `tau[tau_off..tau_off+jb]`, builds upper-triangular `T` (`jb x jb`) in-place
-/// such that $H_0 H_1 \cdots H_{jb-1} = I - Y T Y^H$.
+/// such that `H_0 H_1 ··· H_{jb-1} = I - Y T Yᴴ`.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn zlarft_from_gram_kernel<F: Float>(
@@ -4400,10 +4800,10 @@ fn build_panel_y_and_t_into<R: Runtime, F: Float + CubeElement + num_traits::Flo
 
 /// Apply compact-WY block reflector `(Y, T)` with explicit `(y_off, y_ld)` using preallocated
 /// scratch `(w1, w2)`:
-/// - `Side::Left, NoTrans`:  $C \leftarrow C - Y (T (Y^H C))$
-/// - `Side::Left, ConjTrans`: $C \leftarrow C - Y (T^H (Y^H C))$
-/// - `Side::Right, NoTrans`: $C \leftarrow C - ((C Y) T) Y^H$
-/// - `Side::Right, ConjTrans`: $C \leftarrow C - ((C Y) T^H) Y^H$
+/// - `Side::Left, NoTrans`: `C ← C - Y (T (Yᴴ C))`
+/// - `Side::Left, ConjTrans`: `C ← C - Y (Tᴴ (Yᴴ C))`
+/// - `Side::Right, NoTrans`: `C ← C - ((C Y) T) Yᴴ`
+/// - `Side::Right, ConjTrans`: `C ← C - ((C Y) Tᴴ) Yᴴ`
 #[allow(clippy::too_many_arguments)]
 fn apply_block_reflector_strided_with_ws<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
@@ -5305,11 +5705,42 @@ pub(crate) fn zunmqr_submatrix<R: Runtime, F: Float + CubeElement + num_traits::
     }
 }
 
-/// Blocked GPU complex Householder QR factorization in-place: $A = Q R$ (`zgeqrf`/`cgeqrf`).
+/// Blocked GPU complex Householder QR factorization in place: `A = Q R` (`zgeqrf` / `cgeqrf`).
 ///
-/// On exit, the upper triangle of `a` holds $R$ (with real diagonal entries), the strict lower
-/// triangle stores the Householder reflector vectors $v_k$, and the returned vector holds complex
-/// scalar factors $\tau$ of length `min(nrows, ncols)`.
+/// Factorizes an `m × n` column-major complex dense matrix `A` into a unitary matrix `Q`
+/// (`m × m`, represented implicitly as a product of `k = min(m, n)` elementary Householder
+/// reflectors `Q = H_0 H_1 ··· H_{k-1}`) and an upper-triangular (or upper-trapezoidal) factor `R`
+/// (`k × n`):
+///
+/// - **Householder convention (`zlarfg`)**: Each reflector has the form
+///   `H_k = I - τ_k v_k v_kᴴ` with `v_k[0] = 1` (implicit) and `H_kᴴ x = β e_0` where `β ∈ ℝ`, so
+///   the diagonal entries of `R` are real.
+/// - **Layout on exit**: The upper triangle and diagonal of `a` hold `R`; the strict lower
+///   triangle of columns `0..k` stores the sub-diagonal entries of the reflector vectors `v_k`;
+///   and the returned [`ComplexDeviceVec`] holds the complex scalar factors `τ` of length `k`.
+/// - **Blocked & communication-avoiding algorithm**: Panels of width `32` are factored on the GPU
+///   (switching to multi-CTA complex TSQR for tall panels with `m ≥ 1024`), aggregated into
+///   compact-WY block reflectors `I - Y T Yᴴ` (Schreiber & Van Loan, 1989), and applied to the
+///   trailing submatrix via 3M/4M `zgemm`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `a`: Column-major `m × n` [`ComplexDenseMatrix`], overwritten in place with `R` and the
+///   packed Householder reflectors `v_k`.
+///
+/// # Returns
+/// A [`ComplexDeviceVec`] of length `min(m, n)` containing the complex Householder scalar factors
+/// `τ`. Pass `(a, tau)` to [`zunmqr`] or [`ComplexDenseQr`] to apply `Q` / `Qᴴ` or solve
+/// least-squares systems.
+///
+/// # References
+/// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), `ZGEQRF` / `ZLARFG`. SIAM.
+/// - Schreiber, R., & Van Loan, C. (1989). *A storage-efficient WY representation for products of
+///   Householder transformations*. SIAM Journal on Scientific and Statistical Computing, 10(1),
+///   53–57.
+/// - Demmel, J., Grigori, L., Hoemmen, M., & Langou, J. (2012). *Communication-optimal parallel
+///   and sequential QR and LU factorizations*. SIAM Journal on Scientific Computing, 34(1),
+///   A206–A239.
 pub fn zgeqrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &mut ComplexDenseMatrix<R, F>,
@@ -5336,12 +5767,41 @@ pub fn zgeqrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(tau)
 }
 
-/// Apply the unitary factor $Q$ (or $Q^H$) from [`zgeqrf`] to matrix `c` (`zunmqr`/`cunmqr`).
+/// Apply the unitary factor `Q` or its conjugate transpose `Qᴴ` from [`zgeqrf`] to a complex
+/// dense matrix `C` in place (`zunmqr` / `cunmqr`).
 ///
-/// - `Side::Left, ComplexOp::NoTrans`: $C \leftarrow Q C$
-/// - `Side::Left, ComplexOp::ConjTrans`: $C \leftarrow Q^H C$
-/// - `Side::Right, ComplexOp::NoTrans`: $C \leftarrow C Q$
-/// - `Side::Right, ComplexOp::ConjTrans`: $C \leftarrow C Q^H$
+/// Reconstructs compact-WY block reflectors `(Y, T)` on the GPU and updates `c` using blocked
+/// 3M/4M `zgemm` without forming `Q` explicitly:
+/// - `Side::Left`, [`ComplexOp::NoTrans`]: `C ← Q C` (`a_qr.nrows() == c.nrows()`)
+/// - `Side::Left`, [`ComplexOp::ConjTrans`]: `C ← Qᴴ C` (`a_qr.nrows() == c.nrows()`)
+/// - `Side::Right`, [`ComplexOp::NoTrans`]: `C ← C Q` (`a_qr.nrows() == c.ncols()`)
+/// - `Side::Right`, [`ComplexOp::ConjTrans`]: `C ← C Qᴴ` (`a_qr.nrows() == c.ncols()`)
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `side`: [`Side::Left`] to multiply on the left or [`Side::Right`] to multiply on the right.
+/// - `op`: [`ComplexOp::NoTrans`] (`Q`) or [`ComplexOp::ConjTrans`] (`Qᴴ`). Note that
+///   [`ComplexOp::Trans`] (unconjugated transpose) is invalid for a unitary factor and returns an
+///   error.
+/// - `a_qr`: Packed QR factor matrix from [`zgeqrf`] whose strict lower triangle holds the
+///   Householder reflectors.
+/// - `tau`: Householder scalar vector `τ` of length `k ≤ min(a_qr.ncols(), q_dim)` from
+///   [`zgeqrf`].
+/// - `c`: Column-major [`ComplexDenseMatrix`] updated in place.
+///
+/// # Returns
+/// `Ok(())` on success.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidConfig`] if `op == ComplexOp::Trans`.
+/// - [`LibreSparseError::DimensionMismatch`] if `a_qr.nrows()` does not match the applied
+///   dimension of `c`, or if `tau.len() > min(a_qr.ncols(), q_dim)`.
+///
+/// # References
+/// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), `ZUNMQR`. SIAM.
+/// - Schreiber, R., & Van Loan, C. (1989). *A storage-efficient WY representation for products of
+///   Householder transformations*. SIAM Journal on Scientific and Statistical Computing, 10(1),
+///   53–57.
 #[allow(clippy::too_many_arguments)]
 pub fn zunmqr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
@@ -5400,7 +5860,25 @@ pub fn zunmqr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// Alias for [`zunmqr`] matching the real `ormqr` naming convention.
+/// Alias for [`zunmqr`] matching the real-precision `ormqr` naming convention.
+///
+/// Applies the unitary factor `Q` or `Qᴴ` from [`zgeqrf`] to `c` in place. See [`zunmqr`] for full
+/// parameter, return, and error documentation.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `side`: [`Side::Left`] or [`Side::Right`].
+/// - `op`: [`ComplexOp::NoTrans`] (`Q`) or [`ComplexOp::ConjTrans`] (`Qᴴ`).
+/// - `a_qr`: Packed QR factor matrix from [`zgeqrf`].
+/// - `tau`: Householder scalar vector `τ` from [`zgeqrf`].
+/// - `c`: Column-major [`ComplexDenseMatrix`] updated in place.
+///
+/// # Returns
+/// `Ok(())` on success.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidConfig`] if `op == ComplexOp::Trans`.
+/// - [`LibreSparseError::DimensionMismatch`] if matrix or `tau` dimensions are incompatible.
 #[allow(clippy::too_many_arguments)]
 pub fn zormqr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
@@ -5413,8 +5891,28 @@ pub fn zormqr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     zunmqr(client, side, op, a_qr, tau, c)
 }
 
-/// Solve a complex square or overdetermined least-squares system $\min_x \|A x - b\|_2$
-/// (`m >= n`) using Householder QR (`zgeqrf` + `zunmqr` + `ztrsm`).
+/// One-shot complex square or overdetermined linear least-squares solve `min_x ‖A x - b‖₂`
+/// (`m ≥ n`) via Householder QR (`zgeqrf` + `zunmqr` + `ztrsm`).
+///
+/// Clones `a` on the GPU, computes `A = Q R` via [`ComplexDenseQr::factorize`], transforms
+/// `y = Qᴴ b`, and solves `R[0..n, 0..n] x = y[0..n]`. Leaves `a` and `b` unmodified.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `a`: Column-major `m × n` [`ComplexDenseMatrix`] with `m ≥ n` and full column rank.
+/// - `b`: Right-hand side [`ComplexDeviceVec`] of length `m`.
+///
+/// # Returns
+/// Newly allocated [`ComplexDeviceVec`] of length `n` containing the least-squares solution `x`.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidMatrix`] if `a.nrows() < a.ncols()` (`m < n`).
+/// - [`LibreSparseError::DimensionMismatch`] if `b.len() != a.nrows()`.
+///
+/// # References
+/// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), `ZGELS`. SIAM.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §5.3. Johns Hopkins
+///   University Press.
 pub fn zqr_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &ComplexDenseMatrix<R, F>,
@@ -5424,8 +5922,28 @@ pub fn zqr_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     qr.solve(client, b)
 }
 
-/// Solve a complex square or overdetermined least-squares system $\min_X \|A X - B\|_F$
-/// (`m >= n`) for multiple right-hand sides.
+/// One-shot complex square or overdetermined linear least-squares solve `min_X ‖A X - B‖_F`
+/// (`m ≥ n`) for multiple right-hand sides via Householder QR.
+///
+/// Clones `a` on the GPU, computes `A = Q R` via [`ComplexDenseQr::factorize`], applies
+/// `Y = Qᴴ B`, and solves `R[0..n, 0..n] X = Y[0..n, :]`. Leaves `a` and `b` unmodified.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+/// - `a`: Column-major `m × n` [`ComplexDenseMatrix`] with `m ≥ n` and full column rank.
+/// - `b`: Right-hand side `m × nrhs` column-major [`ComplexDenseMatrix`].
+///
+/// # Returns
+/// Newly allocated `n × nrhs` [`ComplexDenseMatrix`] containing the least-squares solution `X`.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidMatrix`] if `a.nrows() < a.ncols()` (`m < n`).
+/// - [`LibreSparseError::DimensionMismatch`] if `b.nrows() != a.nrows()`.
+///
+/// # References
+/// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), `ZGELS`. SIAM.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §5.3. Johns Hopkins
+///   University Press.
 pub fn zqr_solve_mat<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &ComplexDenseMatrix<R, F>,
@@ -5435,21 +5953,55 @@ pub fn zqr_solve_mat<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     qr.solve_mat(client, b)
 }
 
-/// Reusable complex dense Householder QR solver ($A = Q R$).
+/// Reusable GPU complex dense Householder QR solver (`A = Q R`).
+///
+/// Stores the device-resident packed QR factor matrix and Householder scalar vector `τ` from
+/// [`zgeqrf`], supporting explicit formation of the thin unitary factor `Q` ([`Self::form_q`])
+/// and repeated square or overdetermined least-squares solves ([`Self::solve`],
+/// [`Self::solve_mat`]) without re-factorizing.
+///
+/// Ideal for complex linear least-squares estimation (radar/array beamforming, channel
+/// equalization, frequency-domain system identification), orthogonalization of complex Krylov
+/// bases, and rank-revealing / projection workflows.
+///
+/// # References
+/// - Anderson, E., et al. (1999). *LAPACK Users' Guide* (3rd ed.), `ZGEQRF` / `ZUNMQR`. SIAM.
+/// - Schreiber, R., & Van Loan, C. (1989). *A storage-efficient WY representation for products of
+///   Householder transformations*. SIAM Journal on Scientific and Statistical Computing, 10(1),
+///   53–57.
+/// - Demmel, J., Grigori, L., Hoemmen, M., & Langou, J. (2012). *Communication-optimal parallel
+///   and sequential QR and LU factorizations*. SIAM Journal on Scientific Computing, 34(1),
+///   A206–A239.
 pub struct ComplexDenseQr<R: Runtime, F: Float> {
     a_qr: ComplexDenseMatrix<R, F>,
     tau: ComplexDeviceVec<R, F>,
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseQr<R, F> {
-    /// Clone `a` on device and compute its complex Householder QR factorization.
+    /// Clone `a` on the device and compute its complex Householder QR factorization (`zgeqrf`),
+    /// leaving `a` unmodified.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `a`: Column-major `m × n` [`ComplexDenseMatrix`].
+    ///
+    /// # Returns
+    /// A factorized [`ComplexDenseQr`] handle holding packed `(R, V)` and `τ`.
     pub fn factorize(client: &ComputeClient<R>, a: &ComplexDenseMatrix<R, F>) -> Result<Self> {
         let mut a_qr = a.clone_device(client)?;
         let tau = zgeqrf(client, &mut a_qr)?;
         Ok(Self { a_qr, tau })
     }
 
-    /// Factor `a` in-place, taking ownership.
+    /// Factor `a` in place via [`zgeqrf`], taking ownership of its device buffers without cloning.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `a`: Column-major `m × n` [`ComplexDenseMatrix`], overwritten with packed `R` and
+    ///   Householder reflectors.
+    ///
+    /// # Returns
+    /// A factorized [`ComplexDenseQr`] handle owning the overwritten matrix.
     pub fn factorize_in_place(
         client: &ComputeClient<R>,
         mut a: ComplexDenseMatrix<R, F>,
@@ -5458,17 +6010,36 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseQr<R, F
         Ok(Self { a_qr: a, tau })
     }
 
-    /// Packed QR matrix (upper triangle = $R$, strict lower triangle = reflectors).
+    /// Borrow the device-resident packed QR factor matrix (`R` with real diagonal in the upper
+    /// triangle, Householder reflector vectors `v_k` in the strict lower triangle).
+    ///
+    /// # Returns
+    /// Reference to the packed `m × n` [`ComplexDenseMatrix`].
     pub fn factor(&self) -> &ComplexDenseMatrix<R, F> {
         &self.a_qr
     }
 
-    /// Householder scalar vector $\tau$.
+    /// Borrow the complex Householder scalar factor vector `τ` of length `min(m, n)`.
+    ///
+    /// # Returns
+    /// Reference to the device-resident [`ComplexDeviceVec`] holding `τ`.
     pub fn tau(&self) -> &ComplexDeviceVec<R, F> {
         &self.tau
     }
 
-    /// Explicitly form the thin unitary factor $Q$ (`m x min(m, n)`).
+    /// Explicitly form the thin unitary factor `Q` of shape `m × min(m, n)` (`zungqr` / `cungqr`
+    /// equivalent).
+    ///
+    /// Allocates an `m × k` (`k = min(m, n)`) matrix initialized to the leading `k` columns of the
+    /// identity `I_m` and applies `Q` from the left via [`zunmqr`], yielding orthonormal columns
+    /// satisfying `Qᴴ Q = I_k`.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    ///
+    /// # Returns
+    /// Newly allocated `m × min(m, n)` column-major [`ComplexDenseMatrix`] containing the thin
+    /// unitary factor `Q`.
     pub fn form_q(&self, client: &ComputeClient<R>) -> Result<ComplexDenseMatrix<R, F>> {
         let m = self.a_qr.nrows();
         let k = m.min(self.a_qr.ncols());
@@ -5498,7 +6069,23 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseQr<R, F
         Ok(q)
     }
 
-    /// Solve $\min_x \|A x - b\|_2$ (`nrows >= ncols`) returning a length-`ncols` solution vector.
+    /// Solve the complex square or overdetermined least-squares problem `min_x ‖A x - b‖₂`
+    /// (`m ≥ n`), returning a newly allocated solution vector of length `n`.
+    ///
+    /// Clones `b` on the GPU, computes `y = Qᴴ b` via compact-WY block reflectors, solves the
+    /// upper-triangular system `R[0..n, 0..n] x = y[0..n]`, and truncates to length `n` when
+    /// `m > n`. Leaves `b` unmodified.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `b`: Right-hand side [`ComplexDeviceVec`] of length `m`.
+    ///
+    /// # Returns
+    /// Newly allocated [`ComplexDeviceVec`] of length `n` holding the least-squares minimizer `x`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidMatrix`] if `m < n` (underdetermined system).
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.len() != m`.
     pub fn solve(
         &self,
         client: &ComputeClient<R>,
@@ -5580,7 +6167,25 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexDenseQr<R, F
         }
     }
 
-    /// Solve $\min_X \|A X - B\|_F$ (`nrows >= ncols`) for multiple right-hand sides.
+    /// Solve the complex square or overdetermined least-squares problem `min_X ‖A X - B‖_F`
+    /// (`m ≥ n`) for multiple right-hand sides, returning a newly allocated `n × nrhs` solution
+    /// matrix.
+    ///
+    /// Clones `b` on the GPU, computes `Y = Qᴴ B` via [`zunmqr`], solves the upper-triangular
+    /// system `R[0..n, 0..n] X = Y[0..n, :]` via `ztrsm`, and extracts the leading `n` rows when
+    /// `m > n`. Leaves `b` unmodified.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client targeting the active GPU runtime `R`.
+    /// - `b`: Right-hand side `m × nrhs` column-major [`ComplexDenseMatrix`].
+    ///
+    /// # Returns
+    /// Newly allocated `n × nrhs` column-major [`ComplexDenseMatrix`] holding the least-squares
+    /// minimizer `X`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidMatrix`] if `m < n` (underdetermined system).
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.nrows() != m`.
     pub fn solve_mat(
         &self,
         client: &ComputeClient<R>,

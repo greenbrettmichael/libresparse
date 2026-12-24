@@ -1,24 +1,47 @@
-//! Continuous-time and discrete-time Algebraic Riccati Equation solvers (`care`, `dare`).
+//! Continuous-time and discrete-time Algebraic Riccati Equation solvers ([`care`], [`dare`]).
 //!
-//! Conventions follow SLICOT / MATLAB / optimal LQR control standards:
+//! Conventions follow SLICOT, MATLAB (`care`/`icare`, `dare`/`idare`), and optimal LQR /
+//! Kalman-filtering control standards:
 //! - [`care`]: solves the continuous-time Algebraic Riccati Equation (CARE)
-//!   $$A^T X + X A - X B R^{-1} B^T X + Q = 0$$
-//!   for the unique stabilizing symmetric positive-semidefinite solution $X$ and optimal feedback
-//!   gain $K = R^{-1} B^T X$, supporting both:
-//!   - **Laub's Hamiltonian Schur method** ([`CareMethod::Schur`]): real Schur decomposition of
-//!     the $2n \times 2n$ Hamiltonian matrix $H$ via [`gees`], invariant subspace reordering
-//!     ($\operatorname{Re}(\lambda) < 0$), and GPU LU extraction $U_{11}^T X = U_{21}^T$.
+//!   `Aᵀ X + X A - X B R⁻¹ Bᵀ X + Q = 0`
+//!   for the unique stabilizing symmetric positive-semidefinite solution `X` and optimal
+//!   state-feedback gain `K = R⁻¹ Bᵀ X`, supporting:
+//!   - **Laub's Hamiltonian Schur method** ([`CareMethod::Schur`]): real Schur decomposition
+//!     of the `2n × 2n` Hamiltonian matrix `H` via [`gees`], invariant subspace reordering
+//!     (`Re(λ) < 0`), and GPU LU extraction `U₁₁ᵀ X = U₂₁ᵀ`.
 //!   - **Matrix Sign Function iteration** ([`CareMethod::SignFunction`]): 100% GPU-resident
-//!     Roberts/Byers determinantal-scaled Newton sign iteration on $H$ via `getrf`/`getrs` and
-//!     GPU overdetermined QR solve (`qr_solve_mat`).
-//!   - Optional **Kleinman–Newton defect-correction polish** via [`lyap`].
+//!     Roberts/Byers determinantal-scaled Newton sign iteration on `H` via [`getrf`]/[`getrs`]
+//!     and GPU overdetermined QR solve ([`qr_solve_mat`]).
+//!   - Optional **Newton–Kleinman defect-correction polish** via [`lyap`].
 //! - [`dare`]: solves the discrete-time Algebraic Riccati Equation (DARE)
-//!   $$A^T X A - X - (A^T X B)(R + B^T X B)^{-1}(B^T X A) + Q = 0$$
-//!   and optimal feedback gain $K = (R + B^T X B)^{-1} B^T X A$ via the 100% GPU-resident
-//!   **Structure-Preserving Doubling Algorithm (SDA)** (Chu–Fan–Lin–Wang 2004), achieving
-//!   quadratic convergence in $O(n^3)$ GPU BLAS-3/LAPACK work per doubling step.
+//!   `Aᵀ X A - X - (Aᵀ X B)(R + Bᵀ X B)⁻¹(Bᵀ X A) + Q = 0`
+//!   and optimal state-feedback gain `K = (R + Bᵀ X B)⁻¹ Bᵀ X A` via the 100% GPU-resident
+//!   **Structure-Preserving Doubling Algorithm (SDA)**, achieving quadratic convergence in
+//!   `O(n³)` GPU BLAS-3/LAPACK work per doubling step.
+//!
+//! ## Typical Applications
+//! Infinite-horizon Linear Quadratic Regulator (LQR) synthesis, steady-state continuous and
+//! discrete Kalman–Bucy filter design (dual Riccati equation with `(Aᵀ, Cᵀ)`), LQG control,
+//! H₂/H∞ robust control, and terminal cost-to-go computation for Model Predictive Control (MPC).
 //!
 //! All GPU kernels are 100% portable across CUDA, Vulkan SPIR-V, and WebGPU/WGSL.
+//!
+//! ## References
+//! - A. J. Laub (1979), *A Schur Method for Solving Algebraic Riccati Equations*, IEEE
+//!   Transactions on Automatic Control 24(6), 913–921.
+//! - J. D. Roberts (1980), *Linear Model Reduction and Solution of the Algebraic Riccati
+//!   Equation by Use of the Sign Function*, International Journal of Control 32(4), 677–687.
+//! - D. L. Kleinman (1968), *On an Iterative Technique for Riccati Equation Computations*,
+//!   IEEE Transactions on Automatic Control 13(1), 114–115.
+//! - E. K.-W. Chu, H.-Y. Fan, W.-W. Lin & C.-S. Wang (2004), *Structure-Preserving
+//!   Algorithms for Periodic Discrete-Time Algebraic Riccati Equations*, International
+//!   Journal of Control 77(8), 767–788.
+//! - C.-H. Guo (2001), *Nonsymmetric Algebraic Riccati Equations and Wiener–Hopf
+//!   Factorization for M-Matrices*, SIAM Journal on Matrix Analysis and Applications 23(1).
+//! - W.-W. Lin & S.-F. Xu (2006), *Convergence Analysis of Structure-Preserving Doubling
+//!   Algorithms for Riccati-Type Matrix Equations*, SIAM J. Matrix Anal. Appl. 28(1), 26–39.
+//! - B. N. Datta (2004), *Numerical Methods for Linear Control Systems*, Elsevier Academic
+//!   Press.
 
 use core::mem::size_of;
 
@@ -44,32 +67,51 @@ use crate::types::{DeviceVec, WORKGROUP_SIZE, launch_config_1d};
 // Public Configuration & Result Types
 // ============================================================================
 
-/// Algorithm choice for solving the continuous-time Algebraic Riccati Equation ([`care`]).
+/// Algorithm selection for solving the continuous-time Algebraic Riccati Equation ([`care`]).
+///
+/// Used to trade off high-accuracy Schur invariant-subspace extraction (ideal for small to
+/// medium LQR/Kalman-filter state dimensions) against 100% GPU-resident BLAS-3/LAPACK
+/// sign-function iteration (better suited to larger dense state-space models).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CareMethod {
     /// Automatically choose [`CareMethod::Schur`] for small problems (`n <= 128`) and
     /// [`CareMethod::SignFunction`] for larger problems (`n > 128`).
     #[default]
     Auto,
-    /// Laub's (1979) $2n \times 2n$ Hamiltonian real Schur invariant-subspace method.
+    /// Laub's (1979) `2n × 2n` Hamiltonian real Schur invariant-subspace method.
+    ///
+    /// Computes the real Schur form of `H` via [`gees`], reorders all open left-half-plane
+    /// eigenvalues (`Re(λ) < 0`) to the top-left `n × n` block, and extracts `X` from
+    /// `U₁₁ᵀ X = U₂₁ᵀ`.
     Schur,
     /// Roberts (1980) / Byers (1987) 100% GPU-resident Matrix Sign Function iteration.
+    ///
+    /// Applies determinantal-scaled Newton iteration `W_{k+1} = ½ (γ_k W_k + γ_k⁻¹ W_k⁻¹)`
+    /// to the `2n × 2n` Hamiltonian `H`, then solves the resulting overdetermined `2n × n`
+    /// linear least-squares system via GPU QR ([`qr_solve_mat`]).
     SignFunction,
 }
 
-/// Configuration for [`care`] and [`dare`].
+/// Configuration options for continuous- and discrete-time Algebraic Riccati Equation solvers
+/// ([`care`] and [`dare`]).
+///
+/// Controls algorithm selection (for CARE), convergence tolerance, iteration budget, and
+/// optional Newton–Kleinman defect-correction polishing for high-precision LQR, Kalman
+/// filtering, and MPC terminal-cost synthesis.
 #[derive(Debug, Clone)]
 pub struct RiccatiConfig {
     /// Solver method for [`care`] (ignored by [`dare`], which always uses GPU SDA).
+    /// Default: [`CareMethod::Auto`].
     pub care_method: CareMethod,
-    /// Relative convergence tolerance. When `<= 0.0`, defaults to `1e-12` (`f64`) or `1e-5` (`f32`).
+    /// Relative convergence tolerance on iterates and Riccati residual. When `<= 0.0`,
+    /// defaults to `1e-12` (`f64`) or `1e-5` (`f32`).
     pub tol: f64,
     /// Maximum iterations for iterative solvers (Matrix Sign Function in [`care`] or SDA in
     /// [`dare`]). Default: `100`.
     pub max_iters: usize,
-    /// Maximum Kleinman–Newton defect-correction polish iterations after the initial CARE solve
-    /// (`0` disables polishing; skipped automatically when the residual already satisfies `tol`).
-    /// Default: `2`.
+    /// Maximum Newton–Kleinman defect-correction polish iterations after the initial CARE
+    /// solve (`0` disables polishing; skipped automatically when the residual already
+    /// satisfies `tol`). Ignored by [`dare`]. Default: `2`.
     pub newton_polish_steps: usize,
 }
 
@@ -84,15 +126,21 @@ impl Default for RiccatiConfig {
     }
 }
 
-/// Solution returned by [`care`] and [`dare`].
+/// Solution bundle returned by [`care`] and [`dare`].
+///
+/// Contains the stabilizing symmetric cost-to-go (or error-covariance) matrix `X`, the
+/// corresponding optimal state-feedback gain `K` for LQR/Kalman-filtering controllers, and
+/// convergence diagnostics.
 pub struct RiccatiResult<R: Runtime, F: Float> {
-    /// Stabilizing symmetric solution matrix $X \in \mathbb{R}^{n \times n}$.
+    /// Stabilizing symmetric positive-semidefinite solution matrix `X ∈ ℝ^(n × n)`.
     pub x: DenseMatrix<R, F>,
-    /// Optimal state-feedback gain matrix $K \in \mathbb{R}^{m \times n}$.
+    /// Optimal state-feedback gain matrix `K ∈ ℝ^(m × n)` (`K = R⁻¹ Bᵀ X` for [`care`],
+    /// `K = (R + Bᵀ X B)⁻¹ Bᵀ X A` for [`dare`], or `0 × n` when `m == 0`).
     pub gain: DenseMatrix<R, F>,
-    /// Relative Riccati equation residual norm $\|R(X)\|_F / \max(\|Q\|_F, \|X\|_F, 1)$.
+    /// Relative Riccati equation residual norm `‖R(X)‖_F / max(‖Q‖_F, ‖X‖_F, 1)`.
     pub residual_norm: f64,
-    /// Number of solver iterations performed (Sign Function / SDA iterations, or `1` for Schur).
+    /// Number of solver iterations performed (Sign Function / SDA iterations, `1` for Schur,
+    /// or `0` when `n == 0`).
     pub iterations: usize,
     /// `true` if the solver converged within tolerance.
     pub converged: bool,
@@ -102,9 +150,8 @@ pub struct RiccatiResult<R: Runtime, F: Float> {
 // Portable GPU Helper Kernels
 // ============================================================================
 
-/// Assemble the $2n \times 2n$ Hamiltonian matrix
-/// $$H = \begin{bmatrix} A & -G \\ -Q & -A^T \end{bmatrix}$$
-/// in column-major layout on GPU.
+/// Assemble the `2n × 2n` Hamiltonian matrix `H = [[A, -G], [-Q, -Aᵀ]]` in column-major
+/// layout on GPU.
 #[cube(launch_unchecked)]
 fn assemble_hamiltonian_kernel<F: Float + CubeElement>(
     a: &Array<F>,
@@ -136,8 +183,8 @@ fn assemble_hamiltonian_kernel<F: Float + CubeElement>(
     }
 }
 
-/// Extract the $2n \times n$ least-squares system from $W = \operatorname{sign}(H)$:
-/// $$L = \begin{bmatrix} W_{12} \\ W_{22} + I \end{bmatrix}, \quad R = -\begin{bmatrix} W_{11} + I \\ W_{21} \end{bmatrix}.$$
+/// Extract the `2n × n` least-squares system from `W = sign(H)`:
+/// `L = [W₁₂; W₂₂ + I]`, `R = -[W₁₁ + I; W₂₁]`.
 #[cube(launch_unchecked)]
 fn extract_sign_ls_kernel<F: Float + CubeElement>(
     w: &Array<F>,
@@ -175,7 +222,7 @@ fn extract_sign_ls_kernel<F: Float + CubeElement>(
     }
 }
 
-/// Set an $n \times n$ column-major matrix to the identity matrix $I_n$.
+/// Set an `n × n` column-major matrix to the identity matrix `I_n`.
 #[cube(launch_unchecked)]
 fn riccati_set_eye_kernel<F: Float + CubeElement>(a: &mut Array<F>, n_u32: u32) {
     let mut idx = ABSOLUTE_POS;
@@ -224,7 +271,7 @@ fn riccati_extract_diag_kernel<F: Float + CubeElement>(
     }
 }
 
-/// Add scalar `shift` to the diagonal of an $n \times n$ column-major matrix in place.
+/// Add scalar `shift` to the diagonal of an `n × n` column-major matrix in place.
 #[cube(launch_unchecked)]
 fn riccati_add_diag_kernel<F: Float + CubeElement>(a: &mut Array<F>, shift: F, n_u32: u32) {
     let mut i = ABSOLUTE_POS;
@@ -437,7 +484,7 @@ fn log_abs_det_from_lu_gpu<R: Runtime, F: Float + CubeElement + num_traits::Floa
     Ok(Some(sum))
 }
 
-/// Compute CARE residual matrix $R(X) = A^T X + X A - X G X + Q$ on GPU and its relative norm.
+/// Compute CARE residual matrix `R(X) = Aᵀ X + X A - X G X + Q` on GPU and its relative norm.
 fn care_residual_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,
@@ -500,8 +547,8 @@ fn care_residual_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok((res_sym, r_norm / scale))
 }
 
-/// Compute DARE residual norm $\|A^T X A - X - (A^T X B)(R + B^T X B)^{-1}(B^T X A) + Q\|_F / \text{scale}$
-/// and optimal gain $K = (R + B^T X B)^{-1} B^T X A$ on GPU.
+/// Compute DARE residual norm `‖Aᵀ X A - X - (Aᵀ X B)(R + Bᵀ X B)⁻¹(Bᵀ X A) + Q‖_F / scale`
+/// and optimal gain `K = (R + Bᵀ X B)⁻¹ Bᵀ X A` on GPU.
 fn dare_gain_and_residual_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,
@@ -730,14 +777,71 @@ fn care_sign_function_solve<R: Runtime, F: Float + CubeElement + num_traits::Flo
 // Public API: `care` and `dare`
 // ============================================================================
 
-/// Solve the continuous-time Algebraic Riccati Equation (CARE):
-/// $$A^T X + X A - X B R^{-1} B^T X + Q = 0$$
-/// for the unique stabilizing symmetric solution $X \in \mathbb{R}^{n \times n}$ and optimal LQR
-/// feedback gain $K = R^{-1} B^T X \in \mathbb{R}^{m \times n}$.
+/// Solve the continuous-time Algebraic Riccati Equation (CARE) for the unique stabilizing
+/// symmetric positive-semidefinite solution `X` and optimal LQR state-feedback gain `K`.
 ///
-/// Requires $A, Q \in \mathbb{R}^{n \times n}$ ($Q = Q^T \succeq 0$),
-/// $B \in \mathbb{R}^{n \times m}$, and $R \in \mathbb{R}^{m \times m}$ ($R = R^T \succ 0$),
-/// with $(A, B)$ stabilizable and $(A, Q^{1/2})$ detectable.
+/// Solves:
+///
+/// ```text
+/// Aᵀ X + X A - X B R⁻¹ Bᵀ X + Q = 0,     K = R⁻¹ Bᵀ X
+/// ```
+///
+/// where `A, Q ∈ ℝ^(n × n)` (`Q = Qᵀ ≽ 0`), `B ∈ ℝ^(n × m)`, and `R ∈ ℝ^(m × m)`
+/// (`R = Rᵀ ≻ 0`), with `(A, B)` stabilizable and `(A, Q^(1/2))` detectable.
+///
+/// ## Algorithm
+/// 1. Symmetrizes `Q` and `R` on GPU, computes `R⁻¹ Bᵀ` via Cholesky ([`potrf_uplo`] /
+///    [`potrs_uplo`]), and forms the symmetric control Gramian `G = B R⁻¹ Bᵀ` (or `G = 0`
+///    when `m == 0`).
+/// 2. Assembles the `2n × 2n` Hamiltonian matrix `H = [[A, -G], [-Q, -Aᵀ]]` on GPU.
+/// 3. Dispatches to either:
+///    - **Laub's Hamiltonian Schur method** ([`CareMethod::Schur`], default for `n <= 128`):
+///      real Schur decomposition of `H` via [`gees`], invariant-subspace reordering of the
+///      `n` open left-half-plane eigenvalues (`Re(λ) < 0`), and GPU LU solve `U₁₁ᵀ X = U₂₁ᵀ`.
+///    - **Matrix Sign Function iteration** ([`CareMethod::SignFunction`], default for
+///      `n > 128`): determinantal-scaled Newton iteration `W_{k+1} = ½(γ_k W_k + γ_k⁻¹ W_k⁻¹)`
+///      on GPU until convergence to `sign(H)`, followed by a `2n × n` GPU QR least-squares
+///      solve ([`qr_solve_mat`]).
+/// 4. If the relative residual exceeds `tol` and `config.newton_polish_steps > 0`, applies
+///    **Newton–Kleinman defect-correction polishing** by solving the closed-loop Lyapunov
+///    equation `A_clᵀ ΔX + ΔX A_cl + R(X) = 0` (`A_cl = A - G X`) via [`lyap`].
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client.
+/// - `a`: Square `n × n` continuous-time state matrix `A`.
+/// - `b`: Dense `n × m` input/control matrix `B` (`m == 0` reduces to a continuous Lyapunov
+///   problem).
+/// - `q`: Square `n × n` symmetric positive-semidefinite state-cost matrix `Q` (symmetrized
+///   on GPU as `½(Q + Qᵀ)`).
+/// - `r_mat`: Square `m × m` symmetric positive-definite input-cost matrix `R` (symmetrized
+///   on GPU as `½(R + Rᵀ)`).
+/// - `config`: Solver options ([`RiccatiConfig`]) controlling method selection, tolerance,
+///   iteration budget, and Newton–Kleinman polishing steps.
+///
+/// # Returns
+/// A [`RiccatiResult`] containing the stabilizing symmetric matrix `x` (`n × n`), optimal
+/// gain `gain` (`m × n`), relative Frobenius residual norm, iteration count, and convergence
+/// flag.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not `n × n`, `b` does not have `n`
+///   rows, `q` is not `n × n`, or `r_mat` is not `m × m`.
+/// - [`LibreSparseError::NotPositiveDefinite`] if `r_mat` fails Cholesky factorization.
+/// - [`LibreSparseError::InvalidConfig`] in [`CareMethod::Schur`] if the Hamiltonian `H`
+///   does not have exactly `n` eigenvalues in the open left half-plane (e.g., unstabilizable
+///   or undetectable system, or eigenvalues on the imaginary axis).
+/// - [`LibreSparseError::SingularMatrix`] if LU factorization fails during Schur extraction
+///   or Matrix Sign Function iteration.
+/// - Propagates any GPU BLAS/LAPACK or host-transfer error.
+///
+/// # References
+/// - A. J. Laub (1979), *A Schur Method for Solving Algebraic Riccati Equations*, IEEE
+///   Transactions on Automatic Control 24(6), 913–921.
+/// - J. D. Roberts (1980), *Linear Model Reduction and Solution of the Algebraic Riccati
+///   Equation by Use of the Sign Function*, International Journal of Control 32(4), 677–687.
+/// - D. L. Kleinman (1968), *On an Iterative Technique for Riccati Equation Computations*,
+///   IEEE Transactions on Automatic Control 13(1), 114–115.
+/// - B. N. Datta (2004), *Numerical Methods for Linear Control Systems*, Elsevier.
 pub fn care<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,
@@ -929,13 +1033,66 @@ pub fn care<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     })
 }
 
-/// Solve the discrete-time Algebraic Riccati Equation (DARE):
-/// $$A^T X A - X - (A^T X B)(R + B^T X B)^{-1}(B^T X A) + Q = 0$$
-/// for the unique stabilizing symmetric solution $X \in \mathbb{R}^{n \times n}$ and optimal
-/// discrete-time LQR feedback gain $K = (R + B^T X B)^{-1} B^T X A \in \mathbb{R}^{m \times n}$.
+/// Solve the discrete-time Algebraic Riccati Equation (DARE) for the unique stabilizing
+/// symmetric positive-semidefinite solution `X` and optimal discrete-time LQR gain `K`.
 ///
-/// Uses the 100% GPU-resident Structure-Preserving Doubling Algorithm (SDA, Chu–Fan–Lin–Wang 2004),
-/// which achieves quadratic convergence using only GPU `gemm` and `getrf`/`getrs` calls.
+/// Solves:
+///
+/// ```text
+/// Aᵀ X A - X - (Aᵀ X B)(R + Bᵀ X B)⁻¹(Bᵀ X A) + Q = 0,
+/// K = (R + Bᵀ X B)⁻¹ Bᵀ X A
+/// ```
+///
+/// where `A, Q ∈ ℝ^(n × n)` (`Q = Qᵀ ≽ 0`), `B ∈ ℝ^(n × m)`, and `R ∈ ℝ^(m × m)`
+/// (`R = Rᵀ ≻ 0`), with `(A, B)` d-stabilizable and `(A, Q^(1/2))` d-detectable.
+///
+/// ## Algorithm
+/// Uses the 100% GPU-resident **Structure-Preserving Doubling Algorithm (SDA)**:
+/// 1. Symmetrizes `Q` and `R` on GPU and forms `G₀ = B R⁻¹ Bᵀ` via Cholesky
+///    ([`potrf_uplo`] / [`potrs_uplo`]), initializing `A₀ = A` and `H₀ = Q`. (When `m == 0`,
+///    `G₀ = 0` and SDA reduces to a discrete-time Lyapunov iteration.)
+/// 2. At each iteration `k`, forms `M_k = I + G_k H_k`, factorizes `M_k` via GPU LU
+///    ([`getrf`]), solves `P_k = M_k⁻¹ A_k` and `W_G = M_k⁻¹ G_k` ([`getrs`]), and applies
+///    the quadratically convergent doubling updates:
+///    - `A_{k+1} = A_k P_k`
+///    - `H_{k+1} = H_k + A_kᵀ H_k P_k` (symmetrized)
+///    - `G_{k+1} = G_k + A_k W_G A_kᵀ` (symmetrized)
+/// 3. Terminates when `‖H_{k+1} - H_k‖_F / max(‖H_{k+1}‖_F, 1) ≤ tol` and
+///    `‖A_{k+1}‖_F ≤ √tol` (or `H` is stationary), then computes `K` by solving
+///    `(R + Bᵀ X B) K = Bᵀ X A` via GPU Cholesky (with LU fallback) and evaluates the
+///    exact relative Frobenius DARE residual on GPU.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client.
+/// - `a`: Square `n × n` discrete-time state transition matrix `A`.
+/// - `b`: Dense `n × m` input/control matrix `B` (`m == 0` reduces to a discrete Lyapunov
+///   problem).
+/// - `q`: Square `n × n` symmetric positive-semidefinite state-cost matrix `Q` (symmetrized
+///   on GPU as `½(Q + Qᵀ)`).
+/// - `r_mat`: Square `m × m` symmetric positive-definite input-cost matrix `R` (symmetrized
+///   on GPU as `½(R + Rᵀ)`).
+/// - `config`: Solver options ([`RiccatiConfig`]) controlling convergence tolerance and
+///   maximum SDA iterations (`care_method` and `newton_polish_steps` are unused by `dare`).
+///
+/// # Returns
+/// A [`RiccatiResult`] containing the stabilizing symmetric matrix `x` (`n × n`), optimal
+/// gain `gain` (`m × n`), relative Frobenius residual norm, SDA iteration count, and
+/// convergence flag.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not `n × n`, `b` does not have `n`
+///   rows, `q` is not `n × n`, or `r_mat` is not `m × m`.
+/// - [`LibreSparseError::NotPositiveDefinite`] if `r_mat` fails Cholesky factorization.
+/// - [`LibreSparseError::SingularMatrix`] if `I + G_k H_k` or `R + Bᵀ X B` is singular
+///   during LU factorization.
+/// - Propagates any GPU BLAS/LAPACK or host-transfer error.
+///
+/// # References
+/// - E. K.-W. Chu, H.-Y. Fan, W.-W. Lin & C.-S. Wang (2004), *Structure-Preserving
+///   Algorithms for Periodic Discrete-Time Algebraic Riccati Equations*, International
+///   Journal of Control 77(8), 767–788.
+/// - T.-M. Huang, R.-C. Li & W.-W. Lin (2018), *Structure-Preserving Doubling Algorithms
+///   for Nonlinear Matrix Equations*, SIAM.
 pub fn dare<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,

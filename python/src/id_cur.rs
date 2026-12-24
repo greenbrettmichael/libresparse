@@ -1,5 +1,8 @@
-//! Python `PyO3` bindings for GPU Interpolative Decomposition (`IdResult`, `interpolative_decomp`)
-//! and two-sided CUR Decomposition (`CurResult`, `cur_decomp`).
+//! Python `PyO3` bindings for GPU Interpolative Decomposition (`IdResult`,
+//! `interpolative_decomp`) and two-sided CUR Decomposition (`CurResult`, `cur_decomp`).
+//!
+//! Provides interpretable, structure-preserving low-rank matrix approximations
+//! (`A ≈ C Z`, `A ≈ X R`, and `A ≈ C U R`) using actual columns and rows of the input matrix.
 
 use libresparse::{
     CurConfig, CurCoreMethod, CurDecomposition, DeviceVec, IdConfig, IdMethod, IdSide,
@@ -61,7 +64,42 @@ enum IdInner {
     WgpuF64(InterpolativeDecomp<WgpuRuntime, f64>),
 }
 
-/// Output of GPU Interpolative Decomposition (`A ~= C * Z` for column ID or `A ~= X * R` for row ID).
+/// Result of a GPU Interpolative Decomposition (ID).
+///
+/// Represents an interpretable, structure-preserving low-rank approximation of
+/// an ``m × n`` matrix ``A`` using a subset of its actual columns or rows:
+///
+/// - **Column ID** (``side='column'``): ``A ≈ C @ Z`` where ``C = A[:, J]``
+///   has shape ``(m, k)`` and ``Z`` has shape ``(k, n)`` with ``Z[:, J] = I_k``.
+/// - **Row ID** (``side='row'``): ``A ≈ X @ R`` where ``R = A[I, :]`` has
+///   shape ``(k, n)`` and ``X`` has shape ``(m, k)`` with ``X[I, :] = I_k``.
+///
+/// Commonly used for interpretable feature/column subset selection, fast
+/// matrix-vector products on compressed operators, hierarchical (H/HSS) matrix
+/// compression, and building two-sided CUR factorizations.
+///
+/// Attributes
+/// ----------
+/// side : str
+///     Decomposition side: ``'column'`` or ``'row'``.
+/// nrows : int
+///     Number of rows ``m`` of the approximated matrix.
+/// ncols : int
+///     Number of columns ``n`` of the approximated matrix.
+/// shape : tuple[int, int]
+///     Matrix dimensions ``(nrows, ncols)``.
+/// rank : int
+///     Selected skeleton rank ``k``.
+/// numerical_rank : int
+///     Effective numerical rank used in the triangular interpolation solve
+///     (``<= rank``).
+/// indices : list[int]
+///     Selected 0-based skeleton column indices ``J`` (column ID) or row
+///     indices ``I`` (row ID).
+/// skeleton : DenseMatrix
+///     GPU-resident skeleton submatrix ``C = A[:, J]`` or ``R = A[I, :]``.
+/// interp : DenseMatrix
+///     GPU-resident interpolation matrix ``Z`` or ``X``.
 #[pyclass(name = "IdResult")]
 pub struct PyIdResult {
     ctx: PyContext,
@@ -226,7 +264,21 @@ impl PyIdResult {
         }
     }
 
-    /// Materialize the dense ID approximation on GPU (`C * Z` or `X * R`).
+    /// Materialize the dense low-rank ID approximation on GPU.
+    ///
+    /// Computes ``C @ Z`` (for ``side='column'``) or ``X @ R`` (for
+    /// ``side='row'``) using GPU GEMM.
+    ///
+    /// Returns
+    /// -------
+    /// DenseMatrix
+    ///     GPU-resident dense matrix of shape ``(nrows, ncols)`` with the same
+    ///     dtype and backend as the input matrix.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If the GPU GEMM fails or memory allocation fails.
     fn reconstruct(&self) -> PyResult<PyDenseMatrix> {
         let inner = match (&self.inner, self.ctx.handle.as_ref()) {
             #[cfg(feature = "cuda")]
@@ -253,7 +305,29 @@ impl PyIdResult {
         })
     }
 
-    /// Apply the low-rank ID operator on GPU: `y = A_hat @ x`.
+    /// Apply the low-rank ID approximation to a GPU vector: ``y = Â x``.
+    ///
+    /// Evaluates ``C @ (Z @ x)`` (column ID) or ``X @ (R @ x)`` (row ID) in
+    /// ``O((m + n) k)`` operations without materializing the dense ``m × n``
+    /// matrix.
+    ///
+    /// Parameters
+    /// ----------
+    /// x : DeviceVec
+    ///     Input GPU vector of length ``ncols`` matching this result's backend
+    ///     and dtype.
+    ///
+    /// Returns
+    /// -------
+    /// DeviceVec
+    ///     Output GPU vector of length ``nrows``.
+    ///
+    /// Raises
+    /// ------
+    /// TypeError
+    ///     If `x` does not match this result's GPU backend or dtype.
+    /// RuntimeError
+    ///     If ``len(x) != ncols`` or GPU execution fails.
     fn apply(&self, x: &PyDeviceVec) -> PyResult<PyDeviceVec> {
         let m = self.nrows();
         let inner = match (&self.inner, &x.inner, self.ctx.handle.as_ref()) {
@@ -293,7 +367,28 @@ impl PyIdResult {
         })
     }
 
-    /// Apply the transposed low-rank ID operator on GPU: `y = A_hat.T @ x`.
+    /// Apply the transposed low-rank ID approximation to a GPU vector: ``y = Âᵀ x``.
+    ///
+    /// Evaluates ``Zᵀ @ (Cᵀ @ x)`` (column ID) or ``Rᵀ @ (Xᵀ @ x)`` (row ID)
+    /// in ``O((m + n) k)`` operations on the GPU.
+    ///
+    /// Parameters
+    /// ----------
+    /// x : DeviceVec
+    ///     Input GPU vector of length ``nrows`` matching this result's backend
+    ///     and dtype.
+    ///
+    /// Returns
+    /// -------
+    /// DeviceVec
+    ///     Output GPU vector of length ``ncols``.
+    ///
+    /// Raises
+    /// ------
+    /// TypeError
+    ///     If `x` does not match this result's GPU backend or dtype.
+    /// RuntimeError
+    ///     If ``len(x) != nrows`` or GPU execution fails.
     fn apply_transpose(&self, x: &PyDeviceVec) -> PyResult<PyDeviceVec> {
         let n = self.ncols();
         let inner = match (&self.inner, &x.inner, self.ctx.handle.as_ref()) {
@@ -360,7 +455,42 @@ enum CurInner {
     WgpuF64(CurDecomposition<WgpuRuntime, f64>),
 }
 
-/// Output of GPU two-sided CUR decomposition: `A ~= C @ U @ R`.
+/// Result of a GPU two-sided CUR matrix decomposition (``A ≈ C @ U @ R``).
+///
+/// Factorizes an ``m × n`` matrix ``A`` into three GPU-resident dense factors:
+///
+/// - ``C = A[:, J]`` (``m × k_c``): actual columns of ``A``.
+/// - ``U`` (``k_c × k_r``): small core linking matrix computed via
+///   pseudoinverse least squares ``U = C⁺ A R⁺`` or intersection inversion
+///   ``U = A[I, J]⁺``.
+/// - ``R = A[I, :]`` (``k_r × n``): actual rows of ``A``.
+///
+/// Commonly used for interpretable data analysis (genomics, recommender
+/// systems, document-term matrices), preserving sparsity and non-negativity
+/// of the original rows and columns, and fast low-rank matrix-vector products.
+///
+/// Attributes
+/// ----------
+/// nrows : int
+///     Number of rows ``m`` of ``A``.
+/// ncols : int
+///     Number of columns ``n`` of ``A``.
+/// shape : tuple[int, int]
+///     Matrix dimensions ``(nrows, ncols)``.
+/// col_rank : int
+///     Number of selected skeleton columns ``k_c``.
+/// row_rank : int
+///     Number of selected skeleton rows ``k_r``.
+/// col_indices : list[int]
+///     Selected 0-based column indices ``J`` of length ``col_rank``.
+/// row_indices : list[int]
+///     Selected 0-based row indices ``I`` of length ``row_rank``.
+/// c : DenseMatrix
+///     GPU-resident skeleton column matrix ``C = A[:, J]`` of shape ``(m, k_c)``.
+/// u : DenseMatrix
+///     GPU-resident core linking matrix ``U`` of shape ``(k_c, k_r)``.
+/// r : DenseMatrix
+///     GPU-resident skeleton row matrix ``R = A[I, :]`` of shape ``(k_r, n)``.
 #[pyclass(name = "CurResult")]
 pub struct PyCurResult {
     ctx: PyContext,
@@ -549,7 +679,20 @@ impl PyCurResult {
         }
     }
 
-    /// Materialize the dense CUR approximation `C @ U @ R` on GPU.
+    /// Materialize the dense CUR approximation ``C @ U @ R`` on GPU.
+    ///
+    /// Computes ``(C @ U) @ R`` on the GPU using two GEMM calls.
+    ///
+    /// Returns
+    /// -------
+    /// DenseMatrix
+    ///     GPU-resident dense matrix of shape ``(nrows, ncols)`` with the same
+    ///     dtype and backend as the input matrix.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If GPU memory allocation or GEMM fails.
     fn reconstruct(&self) -> PyResult<PyDenseMatrix> {
         let inner = match (&self.inner, self.ctx.handle.as_ref()) {
             #[cfg(feature = "cuda")]
@@ -576,7 +719,28 @@ impl PyCurResult {
         })
     }
 
-    /// Apply the low-rank CUR operator on GPU: `y = C @ (U @ (R @ x))`.
+    /// Apply the low-rank CUR operator to a GPU vector: ``y = C @ (U @ (R @ x))``.
+    ///
+    /// Evaluates the matrix-vector product in ``O((m + k_r) k_c + n k_r)``
+    /// operations without materializing the dense ``m × n`` matrix.
+    ///
+    /// Parameters
+    /// ----------
+    /// x : DeviceVec
+    ///     Input GPU vector of length ``ncols`` matching this result's backend
+    ///     and dtype.
+    ///
+    /// Returns
+    /// -------
+    /// DeviceVec
+    ///     Output GPU vector of length ``nrows``.
+    ///
+    /// Raises
+    /// ------
+    /// TypeError
+    ///     If `x` does not match this result's GPU backend or dtype.
+    /// RuntimeError
+    ///     If ``len(x) != ncols`` or GPU execution fails.
     fn apply(&self, x: &PyDeviceVec) -> PyResult<PyDeviceVec> {
         let m = self.nrows();
         let inner = match (&self.inner, &x.inner, self.ctx.handle.as_ref()) {
@@ -616,7 +780,29 @@ impl PyCurResult {
         })
     }
 
-    /// Apply the transposed low-rank CUR operator on GPU: `y = R.T @ (U.T @ (C.T @ x))`.
+    /// Apply the transposed low-rank CUR operator to a GPU vector: ``y = Rᵀ (Uᵀ (Cᵀ x))``.
+    ///
+    /// Evaluates the transposed matrix-vector product in
+    /// ``O((m + k_r) k_c + n k_r)`` operations without materializing the dense
+    /// ``m × n`` matrix.
+    ///
+    /// Parameters
+    /// ----------
+    /// x : DeviceVec
+    ///     Input GPU vector of length ``nrows`` matching this result's backend
+    ///     and dtype.
+    ///
+    /// Returns
+    /// -------
+    /// DeviceVec
+    ///     Output GPU vector of length ``ncols``.
+    ///
+    /// Raises
+    /// ------
+    /// TypeError
+    ///     If `x` does not match this result's GPU backend or dtype.
+    /// RuntimeError
+    ///     If ``len(x) != nrows`` or GPU execution fails.
     fn apply_transpose(&self, x: &PyDeviceVec) -> PyResult<PyDeviceVec> {
         let n = self.ncols();
         let inner = match (&self.inner, &x.inner, self.ctx.handle.as_ref()) {
@@ -671,7 +857,69 @@ impl PyCurResult {
 // Top-Level Python Functions
 // ============================================================================
 
-/// Compute a GPU Column or Row Interpolative Decomposition of a dense matrix `a`.
+/// Compute a GPU Column or Row Interpolative Decomposition (ID) of a dense matrix.
+///
+/// Approximates a dense ``m × n`` matrix ``A`` by a rank-``k`` factorization
+/// built directly from actual columns or rows of ``A``:
+///
+/// - Column ID (``side='column'``): ``A ≈ A[:, J] P`` where ``J`` indexes
+///   ``k`` skeleton columns and ``P`` is a ``k × n`` interpolation matrix with
+///   entries bounded in magnitude.
+/// - Row ID (``side='row'``): ``A ≈ Q A[I, :]`` where ``I`` indexes ``k``
+///   skeleton rows and ``Q`` is an ``m × k`` interpolation matrix.
+///
+/// Because the basis vectors are genuine columns or rows of ``A``, ID
+/// preserves structural properties such as sparsity and non-negativity, making
+/// it ideal for data compression, kernel matrix approximation, and building
+/// hierarchical / H-matrix representations.
+///
+/// Parameters
+/// ----------
+/// a : DenseMatrix
+///     Input ``m × n`` dense GPU matrix (``float32`` or ``float64``).
+/// rank : int
+///     Target decomposition rank ``k`` (``1 <= k <= min(m, n)``).
+/// side : str, default='column'
+///     Decomposition orientation: ``'column'`` (alias ``'col'``) for Column ID
+///     or ``'row'`` for Row ID.
+/// method : str, default='randomized'
+///     Pivoting algorithm: ``'randomized'`` (alias ``'rand'``) for randomized
+///     range-finder + pivoted QR (Voronin & Martinsson 2017) or ``'direct'``
+///     (aliases ``'qr'``, ``'geqp3'``) for direct column-pivoted QR on ``A``.
+/// oversampling : int, default=10
+///     Gaussian sketch oversampling parameter ``p`` used when
+///     ``method='randomized'``.
+/// power_iters : int, default=2
+///     Number of subspace power iterations ``q`` applied during randomized
+///     range finding to improve accuracy for slowly decaying singular values.
+/// tol : float, optional
+///     Optional relative truncation tolerance allowing early rank termination
+///     below `rank`.
+/// seed : int, optional
+///     Optional PRNG seed for deterministic randomized sketching.
+///
+/// Returns
+/// -------
+/// IdResult
+///     GPU-resident Interpolative Decomposition containing skeleton indices,
+///     skeleton matrix, and interpolation matrix.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If `side` or `method` is unrecognized.
+/// RuntimeError
+///     If `rank` is invalid or GPU decomposition fails.
+///
+/// References
+/// ----------
+/// Cheng, H., Gimbutas, Z., Martinsson, P.-G., & Rokhlin, V. (2005). "On the
+/// compression of low rank matrices." *SIAM Journal on Scientific Computing*,
+/// 26(4), 1389–1404.
+///
+/// Voronin, S., & Martinsson, P.-G. (2017). "Efficient algorithms for CUR and
+/// interpolative matrix decompositions." *Advances in Computational
+/// Mathematics*, 43(3), 495–516.
 #[pyfunction]
 #[pyo3(signature = (a, rank, side="column", method="randomized", oversampling=10, power_iters=2, tol=None, seed=None))]
 #[allow(clippy::too_many_arguments)]
@@ -720,7 +968,75 @@ fn interpolative_decomp(
     })
 }
 
-/// Compute a GPU two-sided CUR matrix decomposition `A ~= C @ U @ R` of a dense matrix `a`.
+/// Compute a GPU two-sided CUR matrix decomposition ``A ≈ C U R`` of a dense matrix.
+///
+/// Approximates a dense ``m × n`` matrix ``A`` using actual columns and rows
+/// selected from ``A``:
+///
+/// - ``C = A[:, J]`` is an ``m × k_c`` matrix of selected skeleton columns,
+/// - ``R = A[I, :]`` is a ``k_r × n`` matrix of selected skeleton rows, and
+/// - ``U`` is a small ``k_c × k_r`` core coupling matrix.
+///
+/// CUR decompositions are directly interpretable in terms of original data
+/// columns and rows and preserve structural properties such as sparsity and
+/// non-negativity, making them well suited for scientific data analysis,
+/// feature selection, and kernel / integral-operator compression.
+///
+/// Parameters
+/// ----------
+/// a : DenseMatrix
+///     Input ``m × n`` dense GPU matrix (``float32`` or ``float64``).
+/// col_rank : int
+///     Target number of skeleton columns ``k_c`` (``1 <= k_c <= min(m, n)``).
+/// row_rank : int, optional
+///     Target number of skeleton rows ``k_r`` (defaults to `col_rank` when
+///     ``None``).
+/// method : str, default='randomized'
+///     Skeleton-selection algorithm: ``'randomized'`` (alias ``'rand'``) for
+///     randomized range-finder + pivoted QR (Voronin & Martinsson 2017) or
+///     ``'direct'`` (aliases ``'qr'``, ``'geqp3'``) for direct column-pivoted
+///     QR.
+/// core_method : str, default='least_squares'
+///     Strategy for computing the core matrix ``U``:
+///     - ``'least_squares'`` (aliases ``'ls'``, ``'pinv'``): optimal
+///       Frobenius-norm fit ``U = C⁺ A R⁺``.
+///     - ``'intersection'`` (alias ``'cross'``): cross-approximation core
+///       ``U = A[I, J]⁺`` using only the intersection submatrix.
+/// oversampling : int, default=10
+///     Gaussian sketch oversampling parameter ``p`` when
+///     ``method='randomized'``.
+/// power_iters : int, default=2
+///     Number of subspace power iterations ``q`` during randomized sketching.
+/// tol : float, optional
+///     Optional relative truncation tolerance for adaptive rank reduction.
+/// rcond : float, optional
+///     Optional relative singular-value cutoff for the truncated
+///     pseudoinverse used when computing ``U``.
+/// seed : int, optional
+///     Optional PRNG seed for deterministic randomized sketching.
+///
+/// Returns
+/// -------
+/// CurResult
+///     GPU-resident CUR factorization containing `c`, `u`, `r`, and skeleton
+///     index arrays `col_indices` and `row_indices`.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If `method` or `core_method` is unrecognized.
+/// RuntimeError
+///     If ranks are invalid or GPU decomposition fails.
+///
+/// References
+/// ----------
+/// Mahoney, M. W., & Drineas, P. (2009). "CUR matrix decompositions for
+/// improved data analysis." *Proceedings of the National Academy of Sciences*,
+/// 106(3), 697–702.
+///
+/// Voronin, S., & Martinsson, P.-G. (2017). "Efficient algorithms for CUR and
+/// interpolative matrix decompositions." *Advances in Computational
+/// Mathematics*, 43(3), 495–516.
 #[pyfunction]
 #[pyo3(signature = (a, col_rank, row_rank=None, method="randomized", core_method="least_squares", oversampling=10, power_iters=2, tol=None, rcond=None, seed=None))]
 #[allow(clippy::too_many_arguments)]

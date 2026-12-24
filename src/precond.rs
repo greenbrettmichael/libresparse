@@ -1,11 +1,30 @@
-//! Portable GPU sparse and block-diagonal preconditioners implementing [`Preconditioner`]:
-//! - [`Ic0Preconditioner`]: Level-scheduled wavefront GPU Incomplete Cholesky `IC(0)` ($A \approx L L^T$)
-//! - [`Ilu0Preconditioner`]: Level-scheduled wavefront GPU Incomplete LU `ILU(0)` ($A \approx L U$)
-//! - [`BlockJacobiPreconditioner`]: Fixed-size GPU block-diagonal Cholesky preconditioner ($3{\times}3$,
-//!   $6{\times}6$, $9{\times}9$, etc., matching structured Bundle Adjustment & multi-DOF FEM blocks)
+//! Portable GPU zero-fill incomplete factorization and block-diagonal preconditioners
+//! implementing [`Preconditioner`].
 //!
-//! All factorizations and applications execute on GPU with zero float atomics, zero per-apply
-//! allocations, and reusable zero-allocation numeric `refactorize()`.
+//! # Preconditioners
+//! - [`Ic0Preconditioner`]: Level-scheduled wavefront GPU Incomplete Cholesky `IC(0)`
+//!   (`A ≈ L Lᵀ`) for symmetric positive-definite (SPD) sparse matrices, pairing naturally with
+//!   [`PcgSolver`](crate::PcgSolver) and [`MinresSolver`](crate::MinresSolver).
+//! - [`Ilu0Preconditioner`]: Level-scheduled wavefront GPU Incomplete LU `ILU(0)` (`A ≈ L U`)
+//!   for general non-symmetric sparse matrices, pairing naturally with
+//!   [`GmresSolver`](crate::GmresSolver), [`BiCgStabSolver`](crate::BiCgStabSolver), and
+//!   [`IdrsSolver`](crate::IdrsSolver).
+//! - [`BlockJacobiPreconditioner`]: Fixed-size GPU block-diagonal Cholesky preconditioner
+//!   (`3 × 3`, `6 × 6`, `9 × 9`, etc.) matching multi-DOF finite-element and bundle-adjustment
+//!   block structures, pairing with [`PcgSolver`](crate::PcgSolver),
+//!   [`MinresSolver`](crate::MinresSolver), [`CgnrSolver`](crate::CgnrSolver),
+//!   [`LsqrSolver`](crate::LsqrSolver), and [`LsmrSolver`](crate::LsmrSolver).
+//!
+//! All factorizations and triangular solves execute on GPU with zero floating-point atomics,
+//! zero per-apply allocations, and reusable zero-allocation numeric `refactorize` paths.
+//!
+//! # References
+//! - J. A. Meijerink and H. A. van der Vorst (1977), *An Iterative Solution Method for Linear
+//!   Systems of Which the Coefficient Matrix is a Symmetric M-Matrix*, Mathematics of Computation,
+//!   31(137):148–162.
+//! - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, Chapter 10.
+//! - M. Naumov (2011), *Incomplete-LU and Cholesky Preconditioned Iterative Methods Using
+//!   CUSPARSE and CUBLAS*, NVIDIA Whitepaper.
 
 use core::mem::size_of;
 
@@ -270,11 +289,31 @@ fn ic0_fused_levels_kernel<F: Float>(
     }
 }
 
-/// GPU Incomplete Cholesky preconditioner with zero fill-in (`IC(0)`: $A \approx L L^T$).
+/// GPU Incomplete Cholesky preconditioner with zero fill-in (`IC(0)`: `A ≈ L Lᵀ`).
 ///
-/// Factorizes the lower triangle on GPU via super-level fused DAG wavefronts with precomputed
-/// zero-branch inner-product schedules (zero atomics, zero inner divisions) and applies
-/// $M^{-1} r = L^{-T} (L^{-1} r)$ via division-free SpTRSV with zero allocations.
+/// # Usage and Pairing
+/// `Ic0Preconditioner` preserves the lower-triangular sparsity pattern of `A` and produces a
+/// symmetric positive-definite (SPD) preconditioner `M = L Lᵀ`, applying `M⁻¹ r = L⁻ᵀ (L⁻¹ r)`.
+/// It is designed for **SPD sparse linear systems** (e.g., discretized elliptic PDEs, structural
+/// mechanics, graph Laplacians) and pairs naturally with [`PcgSolver`](crate::PcgSolver) and
+/// [`MinresSolver`](crate::MinresSolver) (when preconditioning symmetric indefinite systems using
+/// an SPD auxiliary matrix). If `IC(0)` breaks down with a non-positive pivot or converges too
+/// slowly, consider [`IckPreconditioner`](crate::IckPreconditioner) (higher level-of-fill or
+/// diagonal shift) or [`AmgPreconditioner`](crate::AmgPreconditioner).
+///
+/// # Implementation
+/// Symbolic analysis precomputes a DAG wavefront level schedule and a zero-branch inner-product
+/// index table. Numeric factorization runs entirely on the GPU via super-level fused wavefronts
+/// (zero floating-point atomics, zero inner divisions), and triangular solves execute via
+/// division-free `LevelPackedTriangular` SpTRSV with zero per-apply allocations.
+///
+/// # References
+/// - J. A. Meijerink and H. A. van der Vorst (1977), *An Iterative Solution Method for Linear
+///   Systems of Which the Coefficient Matrix is a Symmetric M-Matrix*, Mathematics of Computation,
+///   31(137):148–162.
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, Section 10.3.
+/// - M. Naumov (2011), *Incomplete-LU and Cholesky Preconditioned Iterative Methods Using
+///   CUSPARSE and CUBLAS*, NVIDIA Whitepaper.
 pub struct Ic0Preconditioner<R: Runtime, F: Float> {
     n: usize,
     src_nnz: usize,
@@ -301,7 +340,37 @@ pub struct Ic0Preconditioner<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<R, F> {
-    /// Analyze the CSR pattern of SPD matrix `a` and compute its initial GPU `IC(0)` factorization.
+    /// Analyze the CSR sparsity pattern of an SPD matrix `a` and compute its initial GPU `IC(0)`
+    /// factorization `A ≈ L Lᵀ`.
+    ///
+    /// # Algorithm
+    /// Extracts the lower-triangular + diagonal CSR pattern of `a`, precomputes matched
+    /// inner-product pairs and a lower-triangular DAG wavefront schedule, builds level-packed
+    /// triangular solve structures for `L` and `Lᵀ`, and invokes [`Self::refactorize`] to compute
+    /// the initial numeric factor on the GPU.
+    ///
+    /// # References
+    /// - J. A. Meijerink and H. A. van der Vorst (1977), *An Iterative Solution Method for Linear
+    ///   Systems of Which the Coefficient Matrix is a Symmetric M-Matrix*, Math. Comp., 31(137).
+    /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, Ch. 10.
+    /// - M. Naumov (2011), *Incomplete-LU and Cholesky Preconditioned Iterative Methods Using
+    ///   CUSPARSE and CUBLAS*, NVIDIA Whitepaper.
+    ///
+    /// # Parameters
+    /// - `client`: Compute client used to read the pattern, upload schedules, and factorize on GPU.
+    /// - `a`: Square symmetric positive-definite [`CsrMatrix`] with an explicit diagonal entry in
+    ///   every row. Only the lower triangle (including diagonal) is read.
+    ///
+    /// # Returns
+    /// A ready-to-apply [`Ic0Preconditioner`] whose numeric factors can later be refreshed in place
+    /// via [`Self::refactorize`] or [`Self::refactorize_unchecked`].
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square.
+    /// - [`LibreSparseError::InvalidCsr`] if any row is missing a structural diagonal entry.
+    /// - [`LibreSparseError::NotPositiveDefinite`] if a non-positive pivot `d ≤ 0` is encountered
+    ///   during numeric factorization.
+    /// - [`LibreSparseError::DeviceError`] on GPU readback or transfer failure.
     pub fn from_csr(client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Self> {
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
@@ -480,12 +549,30 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<R
         Ok(precond)
     }
 
-    /// Recompute the numeric `IC(0)` factor asynchronously on GPU without synchronizing with the
-    /// host to check the breakdown flag (matches `cusparseCsric02` async device-only semantics;
-    /// zero GPU allocations).
+    /// Recompute the numeric `IC(0)` factor `L` asynchronously on the GPU without synchronizing
+    /// with the host to inspect the positive-definiteness breakdown flag (zero GPU allocations).
     ///
-    /// Call [`Self::check_status`] or [`Self::refactorize`] when host-side SPD verification is
-    /// required.
+    /// Mirrors `cusparseCsric02` device-only asynchronous semantics: gathers updated entries of
+    /// `a`, runs the precomputed DAG wavefront kernels, updates `Lᵀ` and the level-packed
+    /// triangular solve buffers, and returns immediately without a host readback. Call
+    /// [`Self::check_status`] or [`Self::refactorize`] when host-side SPD verification is desired.
+    ///
+    /// # References
+    /// - M. Naumov (2011), *Incomplete-LU and Cholesky Preconditioned Iterative Methods Using
+    ///   CUSPARSE and CUBLAS*, NVIDIA Whitepaper.
+    ///
+    /// # Parameters
+    /// - `client`: Compute client used to enqueue GPU kernels.
+    /// - `a`: Square [`CsrMatrix`] sharing the exact sparsity pattern (same `pattern_id`) as the
+    ///   matrix originally passed to [`Self::from_csr`].
+    ///
+    /// # Returns
+    /// `Ok(())` once the numeric factorization and triangular-solve update kernels are enqueued.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidCsr`] if `a`'s dimensions, `nnz`, or `pattern_id` do not match
+    ///   the symbolic analysis from [`Self::from_csr`].
+    /// - Propagates errors from updating the transposed factor `Lᵀ`.
     pub fn refactorize_unchecked(
         &mut self,
         client: &ComputeClient<R>,
@@ -588,7 +675,19 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<R
         Ok(())
     }
 
-    /// Read back the device breakdown flag from the most recent factorization.
+    /// Synchronize and read back the device positive-definiteness status flag from the most recent
+    /// `IC(0)` factorization.
+    ///
+    /// # Parameters
+    /// - `client`: Compute client used to read the 4-byte status flag from device memory.
+    ///
+    /// # Returns
+    /// `Ok(())` if all computed Cholesky pivots were strictly positive.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::NotPositiveDefinite`] with the 1-based failing `pivot` row index if
+    ///   any diagonal pivot satisfied `d ≤ 0`.
+    /// - [`LibreSparseError::DeviceError`] if reading the device flag fails.
     pub fn check_status(&self, client: &ComputeClient<R>) -> Result<()> {
         if self.n == 0 {
             return Ok(());
@@ -605,20 +704,47 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<R
         Ok(())
     }
 
-    /// Recompute the numeric `IC(0)` factor on GPU from an updated matrix `a` sharing the same
+    /// Recompute the numeric `IC(0)` factor on the GPU from an updated matrix `a` sharing the same
     /// sparsity pattern (zero GPU allocations) and verify positive-definiteness on the host.
+    ///
+    /// Equivalent to calling [`Self::refactorize_unchecked`] followed by [`Self::check_status`].
+    ///
+    /// # References
+    /// - J. A. Meijerink and H. A. van der Vorst (1977), *An Iterative Solution Method for Linear
+    ///   Systems of Which the Coefficient Matrix is a Symmetric M-Matrix*, Math. Comp., 31(137).
+    /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, Ch. 10.
+    ///
+    /// # Parameters
+    /// - `client`: Compute client used to run factorization kernels and read the status flag.
+    /// - `a`: Square [`CsrMatrix`] with the same sparsity pattern as the matrix passed to
+    ///   [`Self::from_csr`].
+    ///
+    /// # Returns
+    /// `Ok(())` if numeric refactorization succeeded with all strictly positive pivots.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidCsr`] if `a`'s dimensions, `nnz`, or `pattern_id` do not match
+    ///   analysis.
+    /// - [`LibreSparseError::NotPositiveDefinite`] if a non-positive pivot `d ≤ 0` is encountered.
+    /// - [`LibreSparseError::DeviceError`] on GPU readback failure.
     pub fn refactorize(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
         self.refactorize_unchecked(client, a)?;
         self.check_status(client)
     }
 
-    /// Number of DAG wavefront levels in the `IC(0)` factor.
+    /// Number of DAG wavefront levels in the `IC(0)` factorization schedule.
+    ///
+    /// # Returns
+    /// Count of dependency levels `num_levels` (fewer levels imply greater GPU parallelism).
     #[inline]
     pub fn num_levels(&self) -> usize {
         self.num_levels
     }
 
-    /// Access the computed lower triangular `IC(0)` factor `L`.
+    /// Borrow the computed lower-triangular `IC(0)` factor `L` in CSR format.
+    ///
+    /// # Returns
+    /// Shared reference to the device-resident lower-triangular [`CsrMatrix`] `L`.
     #[inline]
     pub fn factor_l(&self) -> &CsrMatrix<R, F> {
         &self.l
@@ -780,13 +906,35 @@ fn ilu0_fused_levels_kernel<F: Float>(
     }
 }
 
-/// GPU Incomplete LU preconditioner with zero fill-in (`ILU(0)`: $A \approx L U$) for general
+/// GPU Incomplete LU preconditioner with zero fill-in (`ILU(0)`: `A ≈ L U`) for general
 /// non-symmetric sparse matrices.
 ///
-/// Stores unit lower `L` and non-unit upper `U` in a single combined CSR matrix (zero splitting,
-/// zero transpose), factorizes on GPU via super-level fused wavefronts with precomputed
-/// zero-branch update schedules, and applies $M^{-1} r = U^{-1} (L^{-1} r)$ with zero inner
-/// divisions and zero allocations.
+/// # Usage and Pairing
+/// `Ilu0Preconditioner` preserves the sparsity pattern of `A`, computing a unit lower-triangular
+/// factor `L` and non-unit upper-triangular factor `U` such that `M = L U ≈ A`, and applies
+/// `M⁻¹ r = U⁻¹ (L⁻¹ r)`. It is the standard general-purpose sparse preconditioner for
+/// **non-symmetric** (or indefinite) linear systems—such as convection-diffusion, CFD, circuit
+/// simulation, and Jacobian solves—pairing naturally with [`GmresSolver`](crate::GmresSolver),
+/// [`FgmresSolver`](crate::FgmresSolver), [`BiCgStabSolver`](crate::BiCgStabSolver), and
+/// [`IdrsSolver`](crate::IdrsSolver). Do **not** pair `Ilu0Preconditioner` with
+/// [`PcgSolver`](crate::PcgSolver) or [`MinresSolver`](crate::MinresSolver), which require an SPD
+/// preconditioner. When `ILU(0)` stagnates or suffers small pivots, upgrade to
+/// [`IlukPreconditioner`](crate::IlukPreconditioner) or
+/// [`IlutPreconditioner`](crate::IlutPreconditioner).
+///
+/// # Implementation
+/// Stores unit lower `L` and non-unit upper `U` in a single combined CSR buffer (zero matrix
+/// splitting, zero transpose), factorizes on the GPU via super-level fused DAG wavefronts with
+/// precomputed zero-branch elimination schedules, and applies `U⁻¹ (L⁻¹ r)` via division-free
+/// `LevelPackedTriangular` SpTRSV with zero per-apply allocations.
+///
+/// # References
+/// - J. A. Meijerink and H. A. van der Vorst (1977), *An Iterative Solution Method for Linear
+///   Systems of Which the Coefficient Matrix is a Symmetric M-Matrix*, Mathematics of Computation,
+///   31(137):148–162.
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, Section 10.3.2.
+/// - M. Naumov (2011), *Incomplete-LU and Cholesky Preconditioned Iterative Methods Using
+///   CUSPARSE and CUBLAS*, NVIDIA Whitepaper.
 pub struct Ilu0Preconditioner<R: Runtime, F: Float> {
     n: usize,
     src_nnz: usize,
@@ -813,7 +961,35 @@ pub struct Ilu0Preconditioner<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<R, F> {
-    /// Analyze the CSR pattern of `a` and compute its initial GPU `ILU(0)` factorization.
+    /// Analyze the CSR sparsity pattern of a square matrix `a` and compute its initial GPU
+    /// `ILU(0)` factorization `A ≈ L U`.
+    ///
+    /// # Algorithm
+    /// Sorts column indices per row, verifies explicit diagonal presence, precomputes the
+    /// zero-branch IKJ elimination update-pair schedule and lower-triangular DAG wavefronts,
+    /// builds level-packed triangular solve structures for unit `L` and non-unit `U`, and invokes
+    /// [`Self::refactorize`] to compute the initial numeric factors on the GPU.
+    ///
+    /// # References
+    /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, Algorithm
+    ///   10.4.
+    /// - M. Naumov (2011), *Incomplete-LU and Cholesky Preconditioned Iterative Methods Using
+    ///   CUSPARSE and CUBLAS*, NVIDIA Whitepaper.
+    ///
+    /// # Parameters
+    /// - `client`: Compute client used to read the pattern, upload schedules, and factorize on GPU.
+    /// - `a`: Square [`CsrMatrix`] with a structural diagonal entry in every row.
+    ///
+    /// # Returns
+    /// A ready-to-apply [`Ilu0Preconditioner`] whose numeric factors can later be refreshed in
+    /// place via [`Self::refactorize`] or [`Self::refactorize_unchecked`].
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square.
+    /// - [`LibreSparseError::InvalidCsr`] if any row is missing a structural diagonal entry.
+    /// - [`LibreSparseError::NumericalBreakdown`] if a zero pivot `u_{ii} == 0` is encountered
+    ///   during numeric factorization.
+    /// - [`LibreSparseError::DeviceError`] on GPU readback or transfer failure.
     pub fn from_csr(client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Self> {
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
@@ -998,12 +1174,31 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<
         Ok(precond)
     }
 
-    /// Recompute the numeric `ILU(0)` factor asynchronously on GPU without synchronizing with the
-    /// host to check the zero-pivot flag (matches `cusparseCsrilu02` async device-only semantics;
-    /// zero GPU allocations).
+    /// Recompute the numeric `ILU(0)` factors `L` and `U` asynchronously on the GPU without
+    /// synchronizing with the host to inspect the zero-pivot breakdown flag (zero GPU
+    /// allocations).
     ///
-    /// Call [`Self::check_status`] or [`Self::refactorize`] when host-side zero-pivot verification
-    /// is required.
+    /// Mirrors `cusparseCsrilu02` device-only asynchronous semantics: gathers updated values of
+    /// `a`, runs the precomputed DAG wavefront kernels, updates the level-packed `L` and `U`
+    /// triangular solve buffers, and returns immediately without a host readback. Call
+    /// [`Self::check_status`] or [`Self::refactorize`] when host-side zero-pivot verification is
+    /// required.
+    ///
+    /// # References
+    /// - M. Naumov (2011), *Incomplete-LU and Cholesky Preconditioned Iterative Methods Using
+    ///   CUSPARSE and CUBLAS*, NVIDIA Whitepaper.
+    ///
+    /// # Parameters
+    /// - `client`: Compute client used to enqueue GPU kernels.
+    /// - `a`: Square [`CsrMatrix`] sharing the exact sparsity pattern (same `pattern_id`) as the
+    ///   matrix originally passed to [`Self::from_csr`].
+    ///
+    /// # Returns
+    /// `Ok(())` once numeric factorization and triangular-solve update kernels are enqueued.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidCsr`] if `a`'s dimensions, `nnz`, or `pattern_id` do not match
+    ///   the symbolic analysis from [`Self::from_csr`].
     pub fn refactorize_unchecked(
         &mut self,
         client: &ComputeClient<R>,
@@ -1099,7 +1294,18 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<
         Ok(())
     }
 
-    /// Read back the device zero-pivot status from the most recent factorization.
+    /// Synchronize and read back the device zero-pivot status flag from the most recent `ILU(0)`
+    /// factorization.
+    ///
+    /// # Parameters
+    /// - `client`: Compute client used to read the 4-byte status flag from device memory.
+    ///
+    /// # Returns
+    /// `Ok(())` if all computed pivots `u_{ii}` were nonzero.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::NumericalBreakdown`] if a zero pivot `u_{ii} == 0` occurred.
+    /// - [`LibreSparseError::DeviceError`] if reading the device flag fails.
     pub fn check_status(&self, client: &ComputeClient<R>) -> Result<()> {
         if self.n == 0 {
             return Ok(());
@@ -1117,20 +1323,48 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<
         Ok(())
     }
 
-    /// Recompute the numeric `ILU(0)` factor on GPU from an updated matrix `a` sharing the same
-    /// sparsity pattern (zero GPU allocations) and verify non-zero pivots on the host.
+    /// Recompute the numeric `ILU(0)` factors on the GPU from an updated matrix `a` sharing the
+    /// same sparsity pattern (zero GPU allocations) and verify non-zero pivots on the host.
+    ///
+    /// Equivalent to calling [`Self::refactorize_unchecked`] followed by [`Self::check_status`].
+    ///
+    /// # References
+    /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, Ch. 10.
+    /// - M. Naumov (2011), *Incomplete-LU and Cholesky Preconditioned Iterative Methods Using
+    ///   CUSPARSE and CUBLAS*, NVIDIA Whitepaper.
+    ///
+    /// # Parameters
+    /// - `client`: Compute client used to run factorization kernels and read the status flag.
+    /// - `a`: Square [`CsrMatrix`] with the same sparsity pattern as the matrix passed to
+    ///   [`Self::from_csr`].
+    ///
+    /// # Returns
+    /// `Ok(())` if numeric refactorization succeeded with all nonzero pivots.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidCsr`] if `a`'s dimensions, `nnz`, or `pattern_id` do not match
+    ///   analysis.
+    /// - [`LibreSparseError::NumericalBreakdown`] if a zero pivot `u_{ii} == 0` is encountered.
+    /// - [`LibreSparseError::DeviceError`] on GPU readback failure.
     pub fn refactorize(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
         self.refactorize_unchecked(client, a)?;
         self.check_status(client)
     }
 
-    /// Number of DAG wavefront levels in the `ILU(0)` factor.
+    /// Number of DAG wavefront levels in the `ILU(0)` factorization schedule.
+    ///
+    /// # Returns
+    /// Count of dependency levels `num_levels` (fewer levels imply greater GPU parallelism).
     #[inline]
     pub fn num_levels(&self) -> usize {
         self.num_levels
     }
 
-    /// Access the combined `L + U` CSR matrix.
+    /// Borrow the combined `L + U - I` CSR matrix storing strictly lower `L` and upper `U`
+    /// (including diagonal).
+    ///
+    /// # Returns
+    /// Shared reference to the device-resident combined [`CsrMatrix`].
     #[inline]
     pub fn factor_lu(&self) -> &CsrMatrix<R, F> {
         &self.lu
@@ -1305,8 +1539,32 @@ fn block_jacobi_apply_kernel<F: Float>(
 
 /// GPU fixed-size SPD Block-Jacobi preconditioner (`M = block_diag(A)`).
 ///
-/// Extracts `block_size × block_size` diagonal blocks on GPU, factors them concurrently via
-/// [`potrf_strided_batched`], and applies $M^{-1} r$ in a single fused forward+backward solve launch.
+/// Approximates a symmetric positive-definite (SPD) matrix `A` by its disjoint
+/// `block_size × block_size` diagonal blocks `A_b`, factoring every block into its dense
+/// Cholesky factor `A_b = L_b L_bᵀ` concurrently on the GPU.
+///
+/// # When to Use
+///
+/// - **Matrix class**: Symmetric positive-definite matrices whose strong couplings cluster
+///   into fixed-size contiguous blocks along the diagonal — for example vector-valued PDEs
+///   (linear elasticity with 3 DoFs/node, Stokes/CFD velocity blocks), coupled multiphysics
+///   nodal systems, or bundle-adjustment / pose-graph Hessians (3×3, 6×6, or 9×9 blocks).
+/// - **Paired solvers**: SPD-preserving, so it pairs directly with [`crate::PcgSolver`] /
+///   [`crate::pcg_solve`], [`crate::MinresSolver`] / [`crate::minres_solve`],
+///   [`crate::FcgSolver`], and [`crate::lobpcg_solve`], as well as general Krylov methods.
+/// - **Performance trade-off**: Because diagonal blocks are completely independent, both
+///   factorization ([`potrf_strided_batched`]) and application (`M⁻¹ r` via a single fused
+///   forward+backward triangular solve launch) achieve `O(n / block_size)`-way embarrassingly
+///   parallel GPU throughput with zero level-scheduling synchronization overhead. Compared to
+///   scalar [`crate::JacobiPreconditioner`], it captures intra-block coupling; compared to
+///   [`Ic0Preconditioner`], it trades off-block coupling for much faster GPU setup and apply.
+///
+/// # References
+///
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM, 2003,
+///   Section 10.2 (Block Preconditioners / Block Jacobi).
+/// - R. Barrett et al., *Templates for the Solution of Linear Systems: Building Blocks for
+///   Iterative Methods*, SIAM, 1994, Chapter 3 (Preconditioners).
 pub struct BlockJacobiPreconditioner<R: Runtime, F: Float> {
     n: usize,
     block_size: usize,
@@ -1314,7 +1572,40 @@ pub struct BlockJacobiPreconditioner<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement> BlockJacobiPreconditioner<R, F> {
-    /// Extract `block_size × block_size` SPD diagonal blocks from CSR matrix `a` and factor them on GPU.
+    /// Extracts `block_size × block_size` SPD diagonal blocks from CSR matrix `a` and computes
+    /// their batched Cholesky factors on the GPU.
+    ///
+    /// # Algorithm
+    ///
+    /// 1. Allocates `num_blocks = ceil(n / block_size)` contiguous column-major dense blocks of
+    ///    shape `block_size × block_size` in a [`BatchedDenseMatrix`].
+    /// 2. Launches a GPU extraction kernel that reads the diagonal sub-blocks of `a`; if `n`
+    ///    is not a multiple of `block_size`, the trailing out-of-range diagonal entries of the
+    ///    final block are padded with `1` (identity) so Cholesky remains well-defined.
+    /// 3. Factors all blocks concurrently in place via [`potrf_strided_batched`].
+    ///
+    /// For repeated factorizations with the same matrix dimension `n` and `block_size`, reuse
+    /// the returned preconditioner with [`BlockJacobiPreconditioner::refactorize`] to avoid
+    /// reallocating the batched factor buffer.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used for allocation and kernel dispatch.
+    /// - `a`: Square `n × n` sparse [`CsrMatrix`] whose `block_size × block_size` diagonal
+    ///   blocks are symmetric positive definite.
+    /// - `block_size`: Side length of each square diagonal block (must be `>= 1`).
+    ///
+    /// # Returns
+    ///
+    /// A factored [`BlockJacobiPreconditioner`] ready for [`Preconditioner::apply`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+    /// - [`LibreSparseError::InvalidConfig`] if `block_size == 0`.
+    /// - [`LibreSparseError::NotPositiveDefinite`] if any diagonal block is not SPD during
+    ///   batched Cholesky factorization.
+    /// - [`LibreSparseError::DeviceError`] if a device operation or status readback fails.
     pub fn from_csr(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
@@ -1344,7 +1635,26 @@ impl<R: Runtime, F: Float + CubeElement> BlockJacobiPreconditioner<R, F> {
         Ok(precond)
     }
 
-    /// Re-extract and re-factor diagonal blocks from an updated `a` on GPU (zero allocations).
+    /// Re-extracts and re-factors the `block_size × block_size` diagonal blocks from an updated
+    /// CSR matrix `a` on the GPU with **zero GPU allocations**.
+    ///
+    /// Unlike [`Ic0Preconditioner::refactorize`], this method does not require `a` to keep the
+    /// exact same sparsity pattern — only the matrix dimension `n × n` must match.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to launch extraction and factorization kernels.
+    /// - `a`: Updated `n × n` [`CsrMatrix`] with SPD diagonal blocks.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once all diagonal blocks have been re-extracted and factored in place.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a.nrows() != n` or `a.ncols() != n`.
+    /// - [`LibreSparseError::NotPositiveDefinite`] if any updated diagonal block is not SPD.
+    /// - [`LibreSparseError::DeviceError`] if a device operation fails.
     pub fn refactorize(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
         if a.nrows() != self.n || a.ncols() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
@@ -1375,7 +1685,34 @@ impl<R: Runtime, F: Float + CubeElement> BlockJacobiPreconditioner<R, F> {
         potrf_strided_batched(client, &mut self.factors)
     }
 
-    /// Construct directly from pre-built SPD diagonal blocks (factored in-place on GPU).
+    /// Constructs a Block-Jacobi preconditioner directly from pre-assembled SPD diagonal blocks,
+    /// factoring them in place on the GPU via [`potrf_strided_batched`].
+    ///
+    /// Useful for matrix-free operators, BSR assemblies, or Levenberg–Marquardt normal equations
+    /// where the diagonal blocks `Jᵀ J + λ I` are already available in batched dense form without
+    /// forming a full [`CsrMatrix`].
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to launch batched Cholesky factorization.
+    /// - `n`: Total vector dimension covered by the preconditioner. If `n` is not divisible by
+    ///   `block_size`, the trailing unused entries of the last block should be padded with an
+    ///   identity diagonal so the block remains SPD.
+    /// - `blocks`: [`BatchedDenseMatrix`] of shape `(ceil(n / block_size), block_size, block_size)`
+    ///   containing column-major SPD diagonal blocks; overwritten in place with their lower
+    ///   Cholesky factors `L_b`.
+    ///
+    /// # Returns
+    ///
+    /// A factored [`BlockJacobiPreconditioner`] taking ownership of `blocks`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if `blocks` are non-square (`nrows != ncols`) or
+    ///   empty (`nrows == 0`).
+    /// - [`LibreSparseError::DimensionMismatch`] if `blocks.batch_count() != n.div_ceil(block_size)`.
+    /// - [`LibreSparseError::NotPositiveDefinite`] if any block fails Cholesky factorization.
+    /// - [`LibreSparseError::DeviceError`] if a device operation fails.
     pub fn from_blocks(
         client: &ComputeClient<R>,
         n: usize,
@@ -1403,11 +1740,13 @@ impl<R: Runtime, F: Float + CubeElement> BlockJacobiPreconditioner<R, F> {
         })
     }
 
+    /// Returns the fixed diagonal block size `block_size` (`b × b`).
     #[inline]
     pub fn block_size(&self) -> usize {
         self.block_size
     }
 
+    /// Returns the number of factored diagonal blocks (`ceil(n / block_size)`).
     #[inline]
     pub fn num_blocks(&self) -> usize {
         self.factors.batch_count()

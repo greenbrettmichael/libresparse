@@ -1,27 +1,53 @@
-//! Production GPU sparse direct-solver capabilities (`cuDSS` 0.7.x parity).
+//! Production GPU sparse direct-solver extensions (`cuDSS` 0.7.x parity).
 //!
-//! Extends [`SparseCholesky`], [`SparseLdlt`], and [`SparseLu`] with:
+//! This module extends [`SparseCholesky`], [`SparseLdlt`], and [`SparseLu`] with advanced
+//! production capabilities and introduces specialized batched, Schur-complement, and
+//! hybrid host-device (out-of-core) sparse direct solvers:
+//!
 //! - **Memory & Factor Diagnostics (`CUDSS_DATA_*`)**: [`MemoryEstimate`], [`LogDetResult`],
-//!   `memory_estimates()`, `factor_nnz()`, `perm()`, `inv_perm()`, `extract_diag()`, and exact
-//!   `logdet()` (with permutation parity, $2\times 2$ Bunch–Kaufman determinants, and
-//!   equilibration scaling adjustments).
+//!   `memory_estimates()`, `factor_nnz()`, `perm()`, `inv_perm()`, `row_perm()`, `col_perm()`,
+//!   `extract_diag()`, and overflow-safe `logdet()` (accounting for permutation parity,
+//!   `2 × 2` Bunch–Kaufman diagonal blocks, and equilibration scaling).
 //! - **Built-In Same-Precision Iterative Refinement (`CUDSS_CONFIG_IR_N_STEPS`)**:
-//!   [`IrConfig`], [`IrReport`], `solve_refined()`, and `solve_mat_refined()`.
+//!   [`IrConfig`], [`IrReport`], `solve_refined()`, and `solve_mat_refined()` for recovering
+//!   full working-precision backward stability on ill-conditioned systems.
 //! - **Shifted Refactorization (`factorize_shifted` / `factorize_shifted_diag`)**:
-//!   Zero-reanalysis $A + \sigma I$ and $A + \operatorname{diag}(d)$ refactorization on GPU
-//!   without mutating `A`.
-//! - **Takahashi Selected Inversion (`selected_diag_inv`)**: Exact $O(\operatorname{nnz}(L))$
-//!   computation of $\operatorname{diag}(A^{-1})$ directly from supernodal $L L^T$ or $L D L^T$
-//!   factors.
+//!   Zero-reanalysis GPU refactorization of `A + σ I` and `A + diag(d)` without mutating the
+//!   input matrix `A` or touching the host.
+//! - **Takahashi Selected Inversion (`selected_diag_inv`)**: Exact `O(nnz(L))` extraction of
+//!   `diag(A⁻¹)` directly from supernodal `L Lᵀ` or `L D Lᵀ` factors without performing `n`
+//!   full triangular solves.
 //! - **General Sparse Schur Complement Mode (`CUDSS_CONFIG_SCHUR_MODE`)**:
-//!   [`SparseSchurSolver`] extracting $S = A_{22} - A_{21} A_{11}^{-1} A_{12}$ (dense or CSR)
-//!   with split `forward_eliminate` and `back_substitute` across `Cholesky`, `Ldlt`, and `Lu`.
+//!   [`SparseSchurSolver`] and [`SchurFactorKind`] for exact extraction of the boundary Schur
+//!   complement `S = A₂₂ - A₂₁ A₁₁⁻¹ A₁₂` (dense or CSR) with split `forward_eliminate` and
+//!   `back_substitute` operations across `Cholesky`, `Ldlt`, and `Lu`.
 //! - **Batched Sparse Direct Solvers (`CUDSS_BATCH`)**: [`BatchedSparseCholesky`],
-//!   [`BatchedSparseLdlt`], and [`BatchedSparseLu`] supporting both uniform-pattern GPU-batched
-//!   factorize/solve and heterogeneous non-uniform batches.
+//!   [`BatchedSparseLdlt`], and [`BatchedSparseLu`] for solving ensembles of sparse linear
+//!   systems with either a single shared symbolic analysis (uniform pattern, GPU-batched
+//!   supernodal kernels for Cholesky) or heterogeneous sparsity patterns.
 //! - **Hybrid Host-Device / Out-of-Core Supernode Mode (`CUDSS_CONFIG_HYBRID_MODE`)**:
-//!   [`HybridMemoryConfig`], [`HybridStats`], and [`HybridSparseCholesky`] streaming supernode
-//!   factor slabs between host RAM and GPU VRAM under explicit memory budgets.
+//!   [`HybridMemoryConfig`], [`HybridStats`], and [`HybridSparseCholesky`] for factorizing
+//!   large 3D PDE systems whose supernodal factor `L` exceeds GPU VRAM by partitioning factors
+//!   into slabs staged in host RAM while dispatching large frontal panels to the GPU.
+//!
+//! # References
+//!
+//! - J. W. H. Liu (1992), *The Multifrontal Method for Sparse Matrix Solution: Theory and
+//!   Practice*, SIAM Review 34(1), 82–109.
+//! - I. S. Duff & J. K. Reid (1983), *The Multifrontal Solution of Indefinite Sparse Symmetric
+//!   Linear Equations*, ACM Trans. Math. Softw. 9(3), 302–325.
+//! - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
+//! - P. R. Amestoy, I. S. Duff, J.-Y. L'Excellent & J. Koster (2001), *A Fully Asynchronous
+//!   Multifrontal Solver Using Distributed Dynamic Scheduling*, SIAM J. Matrix Anal. Appl.
+//!   23(1), 15–41; and P. R. Amestoy et al. (2006), *Hybrid Scheduling for the Parallel Solution
+//!   of Linear Systems*, Parallel Computing 32(2), 136–156 (MUMPS Schur complement &
+//!   out-of-core multifrontal design).
+//! - N. J. Higham (2002), *Accuracy and Stability of Numerical Algorithms* (2nd ed.), SIAM,
+//!   Ch. 12 (Iterative Refinement).
+//! - K. Takahashi, J. Fagan & M.-S. Chin (1973), *Formation of a Sparse Bus Impedance Matrix
+//!   and Its Application to Short Circuit Study*, Proc. 8th PICA Conf., 63–69.
+//! - NVIDIA `cuDSS` Library Documentation (v0.7.x), *Direct Sparse Solver API & Design
+//!   Patterns*.
 
 use core::marker::PhantomData;
 use core::mem::size_of;
@@ -104,35 +130,64 @@ fn permutation_sign(perm: &[usize]) -> f64 {
 // 1. Diagnostics, Memory Estimates, LogDet & Iterative Refinement Structs
 // ============================================================================
 
-/// Predicted host and device memory usage for a sparse direct factorization
+/// Predicted host and GPU memory footprint for a sparse direct factorization
 /// (matching `CUDSS_DATA_MEMORY_ESTIMATES`).
+///
+/// Used for **pre-allocation VRAM budgeting and capacity planning** immediately after symbolic
+/// analysis and before committing large GPU factor allocations—for example, deciding whether a
+/// 3D PDE system fits entirely inside GPU VRAM via [`SparseCholesky`] or should activate
+/// out-of-core slab streaming via [`HybridSparseCholesky`].
+///
+/// # References
+///
+/// - J. W. H. Liu (1992), *The Multifrontal Method for Sparse Matrix Solution: Theory and
+///   Practice*, SIAM Review 34(1), 82–109.
+/// - NVIDIA `cuDSS` Documentation, `CUDSS_DATA_MEMORY_ESTIMATES`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MemoryEstimate {
-    /// Approximate CPU host bytes used by the symbolic plan.
+    /// Approximate CPU host RAM in bytes occupied by the symbolic analysis plan (permutations,
+    /// supernode descriptors, row indices, relative maps, and scatter tables).
     pub host_bytes: usize,
-    /// Total GPU device bytes required (factors + workspaces + symbolic tables).
+    /// Total GPU device VRAM in bytes required for factorization and solve (persistent numeric
+    /// factors plus temporary workspaces plus uploaded symbolic metadata tables).
     pub device_bytes: usize,
-    /// GPU device bytes dedicated to the persistent numeric factors ($L$, $D$, $U$).
+    /// GPU device VRAM in bytes dedicated to the persistent numeric factors (`L`, `D`, and/or `U`).
     pub factor_bytes: usize,
-    /// GPU device bytes dedicated to temporary frontal/contribution/solve workspaces.
+    /// GPU device VRAM in bytes dedicated to temporary multifrontal contribution blocks,
+    /// Bunch–Kaufman / pivot buffers, and triangular solve scratch arrays.
     pub workspace_bytes: usize,
 }
 
-/// Exact determinant decomposition $\det(A) = \text{sign} \cdot \exp(\text{log\_abs\_det})$.
+/// Overflow-safe sign and log-magnitude representation of a matrix determinant:
+/// `det(A) = sign · exp(log_abs_det)`.
 ///
-/// Mirrors `numpy.linalg.slogdet` and `cuDSS` factor diagonal inspection without overflowing
-/// floating-point exponents on large matrices.
+/// Mirrors `numpy.linalg.slogdet` and `cuDSS` factor diagonal inspection. Essential for
+/// **Gaussian process and Bayesian marginal likelihood evaluation**, variational inference,
+/// normalizing flows, and spectral stability checks on large sparse matrices where computing
+/// `det(A)` directly would overflow or underflow IEEE-754 exponents.
+///
+/// # References
+///
+/// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LogDetResult {
-    /// `+1.0`, `-1.0`, or `0.0` (when singular).
+    /// Sign of the determinant: `+1.0` for positive determinant, `-1.0` for negative
+    /// determinant, or `0.0` when `A` is singular or encounters a non-finite pivot.
     pub sign: f64,
-    /// Natural logarithm of $|\det(A)|$ (`f64::NEG_INFINITY` when singular).
+    /// Natural logarithm `ln |det(A)|` (`f64::NEG_INFINITY` when singular).
     pub log_abs_det: f64,
 }
 
 impl LogDetResult {
-    /// Reconstruct $\det(A) = \text{sign} \cdot \exp(\text{log\_abs\_det})$ (may overflow for
-    /// large matrices; prefer `sign` and `log_abs_det` directly).
+    /// Reconstructs the raw determinant `det(A) = sign · exp(log_abs_det)`.
+    ///
+    /// For large matrices `exp(log_abs_det)` can easily overflow to `±inf` or underflow to
+    /// `0.0`; prefer consuming [`Self::sign`] and [`Self::log_abs_det`] directly whenever
+    /// possible (e.g., in log-likelihood objectives).
+    ///
+    /// # Returns
+    ///
+    /// Returns `0.0` if `self.sign == 0.0`, otherwise `self.sign * self.log_abs_det.exp()`.
     #[inline]
     pub fn det(&self) -> f64 {
         if self.sign == 0.0 {
@@ -143,13 +198,28 @@ impl LogDetResult {
     }
 }
 
-/// Configuration for built-in same-precision GPU iterative refinement (`CUDSS_CONFIG_IR_N_STEPS`).
+/// Configuration for built-in same-precision GPU iterative refinement
+/// (`CUDSS_CONFIG_IR_N_STEPS`).
+///
+/// Used to request **accuracy-guaranteed sparse direct solves** via `solve_refined` and
+/// `solve_mat_refined` on [`SparseCholesky`], [`SparseLdlt`], and [`SparseLu`]. Even a single
+/// step of fixed-precision iterative refinement (`r = b - A x`, solve `A δx = r`, update
+/// `x ← x + δx`) dramatically reduces componentwise backward error on ill-conditioned or
+/// statically pivoted systems at a small fraction of factorization cost.
+///
+/// # References
+///
+/// - N. J. Higham (2002), *Accuracy and Stability of Numerical Algorithms* (2nd ed.), SIAM,
+///   Ch. 12 (Iterative Refinement).
+/// - NVIDIA `cuDSS` Documentation, `CUDSS_CONFIG_IR_N_STEPS`.
 #[derive(Debug, Clone, Copy)]
 pub struct IrConfig {
-    /// Maximum number of refinement iterations (default `2`, matching `cuDSS` typical usage).
+    /// Maximum number of iterative refinement correction steps to apply (default `2`,
+    /// matching typical `cuDSS` usage). Setting `0` computes the initial residual report
+    /// without applying any refinement updates.
     pub max_steps: usize,
-    /// Stop early when $\|b - A x\|_\infty / \max(\|b\|_\infty, 1) \le \text{rtol}$
-    /// (default `1e-13`).
+    /// Relative infinity-norm residual stopping tolerance: iteration terminates early once
+    /// `‖b - A x‖∞ / max(‖b‖∞, 1e-30) ≤ rtol` (default `1e-13`).
     pub rtol: f64,
 }
 
@@ -162,16 +232,28 @@ impl Default for IrConfig {
     }
 }
 
-/// Convergence report returned by `solve_refined` / `solve_mat_refined`.
+/// Convergence diagnostics returned by `solve_refined` and `solve_mat_refined`.
+///
+/// Used to verify accuracy guarantees after an iteratively refined direct solve and detect
+/// severe ill-conditioning where additional refinement steps, equilibration, or higher
+/// precision may be warranted.
+///
+/// # References
+///
+/// - N. J. Higham (2002), *Accuracy and Stability of Numerical Algorithms* (2nd ed.), SIAM,
+///   Ch. 12.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IrReport {
-    /// Number of iterative refinement corrections actually applied.
+    /// Number of iterative refinement correction steps (`x ← x + δx`) actually applied.
     pub steps: usize,
-    /// Relative residual $\|b - A x_0\|_\infty / \|b\|_\infty$ before refinement.
+    /// Relative infinity-norm residual `‖b - A x₀‖∞ / max(‖b‖∞, 1e-30)` of the initial
+    /// unrefined triangular solve `x₀`.
     pub initial_rel_residual: f64,
-    /// Relative residual $\|b - A x\|_\infty / \|b\|_\infty$ after refinement.
+    /// Final relative infinity-norm residual `‖b - A x‖∞ / max(‖b‖∞, 1e-30)` after the last
+    /// refinement step.
     pub final_rel_residual: f64,
-    /// True if `final_rel_residual <= config.rtol`.
+    /// `true` if `final_rel_residual <= config.rtol`, `false` if `max_steps` was exhausted
+    /// before reaching the target tolerance.
     pub converged: bool,
 }
 
@@ -180,8 +262,23 @@ pub struct IrReport {
 // ============================================================================
 
 impl SymbolicCholesky {
-    /// Predict host and GPU memory requirements for factorizing this symbolic pattern with scalar
-    /// type `F` (matching `CUDSS_DATA_MEMORY_ESTIMATES`).
+    /// Predicts host RAM and GPU VRAM requirements for factorizing this symmetric supernodal
+    /// symbolic pattern with scalar element type `F` (matching `CUDSS_DATA_MEMORY_ESTIMATES`).
+    ///
+    /// Computes exact byte counts from the supernodal factor panel size (`l_total_elems`),
+    /// multifrontal contribution-block and forward-solve workspace sizes, and uploaded GPU
+    /// metadata tables without allocating any device memory.
+    ///
+    /// # Returns
+    ///
+    /// A [`MemoryEstimate`] breaking down host symbolic tables, persistent factor storage,
+    /// temporary workspace buffers, and total required GPU device bytes.
+    ///
+    /// # References
+    ///
+    /// - J. W. H. Liu (1992), *The Multifrontal Method for Sparse Matrix Solution: Theory and
+    ///   Practice*, SIAM Review 34(1), 82–109.
+    /// - NVIDIA `cuDSS` Documentation, `CUDSS_DATA_MEMORY_ESTIMATES`.
     pub fn memory_estimates<F>(&self) -> MemoryEstimate {
         let f_sz = size_of::<F>();
         let host_bytes = self.perm.len() * size_of::<usize>() * 2
@@ -206,7 +303,16 @@ impl SymbolicCholesky {
         }
     }
 
-    /// Number of stored numeric entries in the supernodal lower-triangular factor $L$.
+    /// Returns the number of structural nonzeros in the lower-triangular factor `L`.
+    ///
+    /// # Returns
+    ///
+    /// Exact count of structural nonzero entries in `L` (excluding supernode amalgamation
+    /// zero-padding).
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     #[inline]
     pub fn factor_nnz(&self) -> usize {
         self.nnz_l_true
@@ -214,8 +320,21 @@ impl SymbolicCholesky {
 }
 
 impl SymbolicLu {
-    /// Predict host and GPU memory requirements for factorizing this unsymmetric symbolic pattern
-    /// with scalar type `F`.
+    /// Predicts host RAM and GPU VRAM requirements for factorizing this unsymmetric supernodal
+    /// LU symbolic pattern with scalar element type `F` (matching `CUDSS_DATA_MEMORY_ESTIMATES`).
+    ///
+    /// Extends the underlying symmetric supernode estimate with storage for the upper factor
+    /// `U` (`u_total_elems`) and per-column pivot arrays.
+    ///
+    /// # Returns
+    ///
+    /// A [`MemoryEstimate`] breaking down host bytes, persistent `L` + `U` factor bytes,
+    /// temporary workspace bytes, and total GPU device bytes.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
+    /// - NVIDIA `cuDSS` Documentation, `CUDSS_DATA_MEMORY_ESTIMATES`.
     pub fn memory_estimates<F>(&self) -> MemoryEstimate {
         let f_sz = size_of::<F>();
         let base = self.sym.memory_estimates::<F>();
@@ -230,7 +349,15 @@ impl SymbolicLu {
         }
     }
 
-    /// Total number of stored numeric entries in $L$ and $U$.
+    /// Returns the total number of stored numeric entries across both `L` and `U` factors.
+    ///
+    /// # Returns
+    ///
+    /// Combined count of structural nonzeros in `L` and `U`.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     #[inline]
     pub fn factor_nnz(&self) -> usize {
         self.nnz_lu()
@@ -285,32 +412,98 @@ fn csr_shifted_device_copy<R: Runtime, F: Float + CubeElement>(
 // --- SparseCholesky Tier 15 extensions ---
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F> {
-    /// Predicted host and GPU memory usage for this solver (`CUDSS_DATA_MEMORY_ESTIMATES`).
+    /// Predicts host RAM and GPU VRAM usage for this Cholesky solver
+    /// (`CUDSS_DATA_MEMORY_ESTIMATES`).
+    ///
+    /// Delegates to [`SymbolicCholesky::memory_estimates`] specialized for scalar type `F`.
+    ///
+    /// # Returns
+    ///
+    /// A [`MemoryEstimate`] reporting host symbolic memory, persistent factor bytes for `L`,
+    /// temporary multifrontal workspace bytes, and total GPU device bytes.
+    ///
+    /// # References
+    ///
+    /// - J. W. H. Liu (1992), *The Multifrontal Method for Sparse Matrix Solution: Theory and
+    ///   Practice*, SIAM Review 34(1), 82–109.
+    /// - NVIDIA `cuDSS` Documentation, `CUDSS_DATA_MEMORY_ESTIMATES`.
     #[inline]
     pub fn memory_estimates(&self) -> MemoryEstimate {
         self.symbolic.memory_estimates::<F>()
     }
 
-    /// Number of structural nonzeros in the Cholesky factor $L$ (`CUDSS_DATA_LU_NNZ`).
+    /// Returns the number of structural nonzeros in the Cholesky factor `L`
+    /// (`CUDSS_DATA_LU_NNZ`).
+    ///
+    /// # Returns
+    ///
+    /// Count of structural nonzero entries in the lower-triangular factor `L`.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     #[inline]
     pub fn factor_nnz(&self) -> usize {
         self.symbolic.nnz_l_true
     }
 
-    /// Fill-reducing permutation $P$ (`perm[new_idx] = orig_idx`, `CUDSS_DATA_PERM_ROW`).
+    /// Returns the fill-reducing permutation `P` (`CUDSS_DATA_PERM_ROW`), satisfying
+    /// `P A Pᵀ = L Lᵀ`.
+    ///
+    /// Entry `perm[new_idx] = orig_idx` maps a permuted elimination index to the original
+    /// row/column index of `A`.
+    ///
+    /// # Returns
+    ///
+    /// Borrowed slice of length `n` containing the fill-reducing permutation.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM, Ch. 7.
     #[inline]
     pub fn perm(&self) -> &[usize] {
         &self.symbolic.perm
     }
 
-    /// Inverse fill-reducing permutation $P^{-1}$ (`inv_perm[orig_idx] = new_idx`).
+    /// Returns the inverse fill-reducing permutation `P⁻¹`.
+    ///
+    /// Entry `inv_perm[orig_idx] = new_idx` maps an original row/column index of `A` to its
+    /// position in the permuted elimination ordering.
+    ///
+    /// # Returns
+    ///
+    /// Borrowed slice of length `n` containing the inverse fill-reducing permutation.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM, Ch. 7.
     #[inline]
     pub fn inv_perm(&self) -> &[usize] {
         &self.symbolic.inv_perm
     }
 
-    /// Extract the diagonal entries of the Cholesky factor $L$ in original row ordering
-    /// (`diag[orig_i] = L[inv_perm[orig_i], inv_perm[orig_i]]`, matching `CUDSS_DATA_DIAG`).
+    /// Extracts the diagonal entries of the Cholesky factor `L` in original matrix ordering
+    /// (`CUDSS_DATA_DIAG`).
+    ///
+    /// Reads the supernodal factor diagonal `L[j, j]` and scatters it back to original row
+    /// coordinates so that `diag[orig_i] = L[inv_perm[orig_i], inv_perm[orig_i]]`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used to read the device factor buffer and upload the result.
+    ///
+    /// # Returns
+    ///
+    /// A length-`n` [`DeviceVec`] containing the diagonal entries of `L` in original ordering.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`SparseCholesky::factorize`] has not succeeded.
+    /// - [`LibreSparseError::DeviceError`] if reading the factor buffer from the device fails.
+    ///
+    /// # References
+    ///
+    /// - NVIDIA `cuDSS` Documentation, `CUDSS_DATA_DIAG`.
     pub fn extract_diag(&self, client: &ComputeClient<R>) -> Result<DeviceVec<R, F>> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized(
@@ -336,8 +529,31 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
         Ok(DeviceVec::from_slice(client, &diag_orig))
     }
 
-    /// Compute exact $(\operatorname{sign}(\det A), \ln|\det A|)$ directly from $L$:
-    /// $\ln|\det A| = 2 \sum_i \ln L_{ii}$.
+    /// Computes the exact sign and log-determinant `(sign(det(A)), ln |det(A)|)` directly from
+    /// the Cholesky factor `L`.
+    ///
+    /// Because `P A Pᵀ = L Lᵀ` and `det(P) · det(Pᵀ) = 1`, the determinant satisfies
+    /// `det(A) = (∏ᵢ Lᵢᵢ)² > 0`, so `ln |det(A)| = 2 ∑ᵢ ln(Lᵢᵢ)` accumulated in `f64` to avoid
+    /// floating-point overflow or underflow on large matrices. If any diagonal entry is
+    /// non-positive or non-finite, returns `sign = 0.0` and `log_abs_det = f64::NEG_INFINITY`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used to read the supernodal factor `L` from the device.
+    ///
+    /// # Returns
+    ///
+    /// A [`LogDetResult`] with `sign = +1.0` and `log_abs_det = 2 ∑ᵢ ln(Lᵢᵢ)` (or
+    /// `(0.0, -inf)` if a non-positive or non-finite pivot is found).
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`SparseCholesky::factorize`] has not succeeded.
+    /// - [`LibreSparseError::DeviceError`] if reading the factor buffer from the device fails.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn logdet(&self, client: &ComputeClient<R>) -> Result<LogDetResult> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("SparseCholesky::logdet"));
@@ -372,7 +588,36 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
         })
     }
 
-    /// Factorize $A + \sigma I$ on GPU without mutating `a` or re-running symbolic analysis.
+    /// Numerically factorizes the diagonally shifted matrix `A + σ I` on GPU without mutating
+    /// `a` or re-running symbolic analysis.
+    ///
+    /// Clones only the device values buffer of `a` (sharing its `row_ptr`, `col_ind`, and
+    /// `pattern_id`), adds `sigma` to every structural diagonal entry on GPU, and invokes
+    /// [`SparseCholesky::factorize`]. Useful for Levenberg–Marquardt damping, Tikhonov
+    /// regularization, and shift-invert spectral transformations.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used for GPU buffer copy, diagonal shift, and factorization.
+    /// - `a`: Symmetric sparse matrix in CSR format matching the analyzed sparsity pattern
+    ///   (must contain explicit structural diagonal entries); left unmodified.
+    /// - `sigma`: Uniform scalar shift `σ` added to every diagonal entry of `a`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once the shifted factor `L` is computed and stored in this solver.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from diagonal shifting or [`SparseCholesky::factorize`], including
+    /// [`LibreSparseError::InvalidCsr`], [`LibreSparseError::DimensionMismatch`],
+    /// [`LibreSparseError::NotPositiveDefinite`], and [`LibreSparseError::DeviceError`].
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
+    /// - J. W. H. Liu (1992), *The Multifrontal Method for Sparse Matrix Solution: Theory and
+    ///   Practice*, SIAM Review 34(1), 82–109.
     pub fn factorize_shifted(
         &mut self,
         client: &ComputeClient<R>,
@@ -383,8 +628,35 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
         self.factorize(client, &shifted)
     }
 
-    /// Factorize $A + \operatorname{diag}(d)$ on GPU without mutating `a` or re-running symbolic
+    /// Numerically factorizes `A + diag(d)` on GPU without mutating `a` or re-running symbolic
     /// analysis.
+    ///
+    /// Clones `a`'s values array on device, adds `diag_shift[i]` to each diagonal entry
+    /// `A[i, i]`, and delegates to [`SparseCholesky::factorize`]. Commonly used in interior-point
+    /// Newton steps and trust-region / diagonally damped optimization.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used for GPU kernels.
+    /// - `a`: Symmetric sparse matrix in CSR format matching the analyzed sparsity pattern
+    ///   (must contain explicit structural diagonal entries); left unmodified.
+    /// - `diag_shift`: Length-`n` device vector `d` added elementwise to the main diagonal of `a`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once the shifted factor `L` is computed and stored in this solver.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from diagonal shifting or [`SparseCholesky::factorize`], including
+    /// [`LibreSparseError::DimensionMismatch`], [`LibreSparseError::InvalidCsr`],
+    /// [`LibreSparseError::NotPositiveDefinite`], and [`LibreSparseError::DeviceError`].
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
+    /// - J. W. H. Liu (1992), *The Multifrontal Method for Sparse Matrix Solution: Theory and
+    ///   Practice*, SIAM Review 34(1), 82–109.
     pub fn factorize_shifted_diag(
         &mut self,
         client: &ComputeClient<R>,
@@ -395,8 +667,40 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
         self.factorize(client, &shifted)
     }
 
-    /// Solve $A x = b$ with built-in same-precision GPU iterative refinement
-    /// (`CUDSS_CONFIG_IR_N_STEPS`).
+    /// Solves `A x = b` using the cached Cholesky factor followed by built-in same-precision
+    /// GPU iterative refinement (`CUDSS_CONFIG_IR_N_STEPS`).
+    ///
+    /// Computes an initial direct solve `x₀` via [`SparseCholesky::solve`], evaluates the
+    /// residual `r = b - A x` using GPU SpMV, and repeats up to `config.max_steps` correction
+    /// sweeps (`A δx = r`, `x ← x + δx`) until
+    /// `‖r‖∞ / max(‖b‖∞, 1e-30) ≤ config.rtol`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used for triangular solves, SpMV residuals, and vector norms.
+    /// - `a`: Original unpermuted SPD matrix `A` in CSR format used to compute exact residuals
+    ///   `b - A x`.
+    /// - `b`: Right-hand side device vector of length `n`.
+    /// - `x`: Pre-allocated output device vector of length `n` overwritten with the refined
+    ///   solution.
+    /// - `config`: Iterative refinement step limit and relative residual tolerance ([`IrConfig`]).
+    ///
+    /// # Returns
+    ///
+    /// An [`IrReport`] detailing the number of refinement steps taken, initial and final
+    /// relative infinity-norm residuals, and convergence status.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`SparseCholesky::solve`], SpMV, or vector operations, including
+    /// [`LibreSparseError::NotFactorized`], [`LibreSparseError::DimensionMismatch`], and
+    /// [`LibreSparseError::DeviceError`].
+    ///
+    /// # References
+    ///
+    /// - N. J. Higham (2002), *Accuracy and Stability of Numerical Algorithms* (2nd ed.), SIAM,
+    ///   Ch. 12 (Iterative Refinement).
+    /// - NVIDIA `cuDSS` Documentation, `CUDSS_CONFIG_IR_N_STEPS`.
     pub fn solve_refined(
         &mut self,
         client: &ComputeClient<R>,
@@ -442,7 +746,39 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
         })
     }
 
-    /// Solve $A X = B$ with built-in same-precision GPU iterative refinement across all RHS columns.
+    /// Solves the multiple-RHS system `A X = B` with built-in same-precision GPU iterative
+    /// refinement across all right-hand-side columns simultaneously.
+    ///
+    /// Performs an initial block triangular solve via [`SparseCholesky::solve_mat`], computes the
+    /// residual matrix `R = B - A X` via GPU SpMM, and iterates up to `config.max_steps`
+    /// refinement sweeps (`A ΔX = R`, `X ← X + ΔX`) until the max-entry relative residual
+    /// `max|Rᵢⱼ| / max(max|Bᵢⱼ|, 1e-30) ≤ config.rtol`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used for block solves, SpMM residuals, and updates.
+    /// - `a`: Original unpermuted SPD matrix `A` in CSR format.
+    /// - `b`: Dense `n × nrhs` right-hand-side matrix `B`.
+    /// - `x`: Pre-allocated dense `n × nrhs` output matrix overwritten with the refined solution
+    ///   `X`.
+    /// - `config`: Iterative refinement step limit and stopping tolerance ([`IrConfig`]).
+    ///
+    /// # Returns
+    ///
+    /// An [`IrReport`] summarizing applied steps, initial/final relative max-entry residuals,
+    /// and convergence status.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`SparseCholesky::solve_mat`], SpMM, or dense matrix operations,
+    /// including [`LibreSparseError::NotFactorized`], [`LibreSparseError::DimensionMismatch`],
+    /// and [`LibreSparseError::DeviceError`].
+    ///
+    /// # References
+    ///
+    /// - N. J. Higham (2002), *Accuracy and Stability of Numerical Algorithms* (2nd ed.), SIAM,
+    ///   Ch. 12 (Iterative Refinement).
+    /// - NVIDIA `cuDSS` Documentation, `CUDSS_CONFIG_IR_N_STEPS`.
     pub fn solve_mat_refined(
         &mut self,
         client: &ComputeClient<R>,
@@ -487,11 +823,38 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
         })
     }
 
-    /// Compute the exact diagonal $\operatorname{diag}(A^{-1})$ in $O(\operatorname{nnz}(L))$ via
-    /// supernodal **Takahashi Selected Inversion** directly from the factorized $L L^T = P A P^T$.
+    /// Computes the exact inverse diagonal `diag(A⁻¹)` in `O(nnz(L))` work via supernodal
+    /// **Takahashi Selected Inversion** directly from the factorized `L Lᵀ = P A Pᵀ`.
     ///
-    /// Returns a length-$n$ [`DeviceVec`] ordered in original matrix coordinates (`diag_inv[i] =
-    /// (A^{-1})_{i,i}`), avoiding the $O(n)$ full solves required by naïve inverse extraction.
+    /// Traverses the elimination tree top-down (root supernode to leaves), solving the block
+    /// Takahashi recurrences `Z₂₁ L₁₁ = -Z₂₂ L₂₁` and `L₁₁ᵀ Z₁₁ = L₁₁⁻¹ - L₂₁ᵀ Z₂₁` in `f64`
+    /// precision only for entries within the sparsity pattern of `L`. This recovers the exact
+    /// diagonal of `A⁻¹` (e.g., marginal variances in Gaussian Markov random fields, Bayesian
+    /// inverse problems, and electronic structure Green's functions) while avoiding the `n` full
+    /// triangular solves required by naïve inverse extraction.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used to download `L` and upload the resulting diagonal vector.
+    ///
+    /// # Returns
+    ///
+    /// A length-`n` [`DeviceVec`] ordered in original matrix coordinates, where entry `i` equals
+    /// `(A⁻¹)ᵢᵢ`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`SparseCholesky::factorize`] has not succeeded.
+    /// - [`LibreSparseError::DeviceError`] if reading the device factor buffer fails.
+    ///
+    /// # References
+    ///
+    /// - K. Takahashi, J. Fagan & M.-S. Chin (1973), *Formation of a Sparse Bus Impedance Matrix
+    ///   and Its Application to Short Circuit Study*, Proc. 8th PICA Conf., 63–69.
+    /// - A. M. Erisman & W. F. Tinney (1975), *On Computing Certain Elements of the Inverse of a
+    ///   Sparse Matrix*, Comm. ACM 18(3), 177–179.
+    /// - L. Lin, C. Yang, J. C. Meza, J. Lu, L. Ying & W. E (2011), *SelInv — An Algorithm for
+    ///   Selected Inversion of a Sparse Symmetric Matrix*, ACM Trans. Math. Softw. 37(4), 40.
     pub fn selected_diag_inv(&self, client: &ComputeClient<R>) -> Result<DeviceVec<R, F>> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized(
@@ -671,7 +1034,22 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
 // --- SparseLdlt Tier 15 extensions ---
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
-    /// Predicted host and GPU memory usage for this solver (`CUDSS_DATA_MEMORY_ESTIMATES`).
+    /// Predicts host RAM and GPU VRAM usage for this symmetric indefinite LDLᵀ solver
+    /// (`CUDSS_DATA_MEMORY_ESTIMATES`).
+    ///
+    /// Augments [`SymbolicCholesky::memory_estimates`] with the Bunch–Kaufman diagonal/pivot
+    /// arrays and temporary `W = L D` workspace buffers allocated by [`SparseLdlt`].
+    ///
+    /// # Returns
+    ///
+    /// A [`MemoryEstimate`] reporting host symbolic memory, persistent factor bytes, temporary
+    /// workspace bytes (including Bunch–Kaufman pivot scratch), and total GPU device bytes.
+    ///
+    /// # References
+    ///
+    /// - I. S. Duff & J. K. Reid (1983), *The Multifrontal Solution of Indefinite Sparse
+    ///   Symmetric Linear Equations*, ACM Trans. Math. Softw. 9(3), 302–325.
+    /// - NVIDIA `cuDSS` Documentation, `CUDSS_DATA_MEMORY_ESTIMATES`.
     #[inline]
     pub fn memory_estimates(&self) -> MemoryEstimate {
         let mut est = self.symbolic.memory_estimates::<F>();
@@ -682,25 +1060,78 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
         est
     }
 
-    /// Number of structural nonzeros in the factor $L$.
+    /// Returns the number of structural nonzeros in the unit lower-triangular factor `L`
+    /// (`CUDSS_DATA_LU_NNZ`).
+    ///
+    /// # Returns
+    ///
+    /// Count of structural nonzero entries in `L`.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     #[inline]
     pub fn factor_nnz(&self) -> usize {
         self.symbolic.nnz_l_true
     }
 
-    /// Fill-reducing permutation $P$.
+    /// Returns the fill-reducing outer permutation `P` (`perm[new_idx] = orig_idx`,
+    /// `CUDSS_DATA_PERM_ROW`).
+    ///
+    /// # Returns
+    ///
+    /// Borrowed slice of length `n` mapping permuted elimination indices to original row/column
+    /// indices of `A`.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM, Ch. 7.
     #[inline]
     pub fn perm(&self) -> &[usize] {
         &self.symbolic.perm
     }
 
-    /// Inverse fill-reducing permutation $P^{-1}$.
+    /// Returns the inverse fill-reducing outer permutation `P⁻¹`
+    /// (`inv_perm[orig_idx] = new_idx`).
+    ///
+    /// # Returns
+    ///
+    /// Borrowed slice of length `n` mapping original row/column indices to permuted elimination
+    /// indices.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM, Ch. 7.
     #[inline]
     pub fn inv_perm(&self) -> &[usize] {
         &self.symbolic.inv_perm
     }
 
-    /// Extract the diagonal entries of $D$ in permuted (elimination) order (`CUDSS_DATA_DIAG`).
+    /// Extracts the main diagonal entries of the block-diagonal factor `D` in permuted
+    /// (elimination) order (`CUDSS_DATA_DIAG`).
+    ///
+    /// For `2 × 2` Bunch–Kaufman pivot blocks, only the two diagonal entries `D[i, i]` and
+    /// `D[i + 1, i + 1]` are extracted (the off-diagonal entry is omitted).
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used to read the device `D` buffer and upload the output
+    ///   vector.
+    ///
+    /// # Returns
+    ///
+    /// A length-`n` [`DeviceVec`] containing the diagonal entries of `D` in elimination order.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`SparseLdlt::factorize`] has not succeeded.
+    /// - [`LibreSparseError::DeviceError`] if reading the device `D` buffer fails.
+    ///
+    /// # References
+    ///
+    /// - I. S. Duff & J. K. Reid (1983), *The Multifrontal Solution of Indefinite Sparse
+    ///   Symmetric Linear Equations*, ACM Trans. Math. Softw. 9(3), 302–325.
+    /// - NVIDIA `cuDSS` Documentation, `CUDSS_DATA_DIAG`.
     pub fn extract_diag(&self, client: &ComputeClient<R>) -> Result<DeviceVec<R, F>> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("SparseLdlt::extract_diag"));
@@ -720,9 +1151,35 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
         Ok(DeviceVec::from_slice(client, &diag))
     }
 
-    /// Compute exact $(\operatorname{sign}(\det A), \ln|\det A|)$ directly from the $1\times 1$
-    /// and $2\times 2$ Bunch–Kaufman diagonal blocks $D$ (adjusting automatically for symmetric
-    /// equilibration $D_s A D_s$ when enabled).
+    /// Computes the exact sign and log-determinant `(sign(det(A)), ln |det(A)|)` directly from
+    /// the `1 × 1` and `2 × 2` Bunch–Kaufman diagonal blocks of `D`.
+    ///
+    /// Because `P (Dₛ A Dₛ) Pᵀ = L D Lᵀ` with unit lower-triangular `L` and congruent
+    /// permutations (`det(P) · det(Pᵀ) = 1`), the determinant satisfies
+    /// `det(A) = det(D) / det(Dₛ)²`, where each `1 × 1` block contributes `dᵢ` and each
+    /// `2 × 2` block `[[a, b], [b, c]]` contributes `a c - b²`. When symmetric equilibration
+    /// `Dₛ` is enabled, `-2 ∑ᵢ ln |sᵢ|` is automatically subtracted from `log_abs_det`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used to read the `D`, pivot metadata, and optional
+    ///   equilibration scaling buffers from the device.
+    ///
+    /// # Returns
+    ///
+    /// A [`LogDetResult`] containing the exact sign (`+1.0`, `-1.0`, or `0.0`) and natural
+    /// logarithm `ln |det(A)|` (or `f64::NEG_INFINITY` if singular).
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`SparseLdlt::factorize`] has not succeeded.
+    /// - [`LibreSparseError::DeviceError`] if reading device buffers fails.
+    ///
+    /// # References
+    ///
+    /// - I. S. Duff & J. K. Reid (1983), *The Multifrontal Solution of Indefinite Sparse
+    ///   Symmetric Linear Equations*, ACM Trans. Math. Softw. 9(3), 302–325.
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn logdet(&self, client: &ComputeClient<R>) -> Result<LogDetResult> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("SparseLdlt::logdet"));
@@ -801,7 +1258,34 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
         })
     }
 
-    /// Factorize $A + \sigma I$ on GPU without mutating `a` or re-running symbolic analysis.
+    /// Numerically factorizes the diagonally shifted symmetric matrix `A + σ I` on GPU without
+    /// mutating `a` or re-running symbolic analysis.
+    ///
+    /// Ideal for shift-and-invert symmetric eigensolvers (computing eigenvalue counts via
+    /// Sylvester's law of inertia) and KKT primal-dual regularization.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used for GPU copy, diagonal shift, and LDLᵀ factorization.
+    /// - `a`: Symmetric sparse matrix in CSR format matching the analyzed sparsity pattern
+    ///   (must contain explicit structural diagonal entries); left unmodified.
+    /// - `sigma`: Uniform scalar shift `σ` added to every diagonal entry of `a`.
+    ///
+    /// # Returns
+    ///
+    /// The matrix [`Inertia`] (counts of positive, negative, and zero eigenvalues) of `A + σ I`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from diagonal shifting or [`SparseLdlt::factorize`], including
+    /// [`LibreSparseError::InvalidCsr`], [`LibreSparseError::DimensionMismatch`],
+    /// [`LibreSparseError::SingularMatrix`], and [`LibreSparseError::DeviceError`].
+    ///
+    /// # References
+    ///
+    /// - I. S. Duff & J. K. Reid (1983), *The Multifrontal Solution of Indefinite Sparse
+    ///   Symmetric Linear Equations*, ACM Trans. Math. Softw. 9(3), 302–325.
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn factorize_shifted(
         &mut self,
         client: &ComputeClient<R>,
@@ -812,8 +1296,33 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
         self.factorize(client, &shifted)
     }
 
-    /// Factorize $A + \operatorname{diag}(d)$ on GPU without mutating `a` or re-running symbolic
+    /// Numerically factorizes `A + diag(d)` on GPU without mutating `a` or re-running symbolic
     /// analysis.
+    ///
+    /// Frequently used in interior-point KKT solvers where primal/dual barrier terms update only
+    /// the diagonal of a fixed-pattern saddle-point matrix at every Newton iteration.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used for GPU kernels.
+    /// - `a`: Symmetric sparse matrix in CSR format matching the analyzed sparsity pattern
+    ///   (must contain explicit structural diagonal entries); left unmodified.
+    /// - `diag_shift`: Length-`n` device vector `d` added elementwise to the main diagonal of `a`.
+    ///
+    /// # Returns
+    ///
+    /// The matrix [`Inertia`] of `A + diag(d)`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from diagonal shifting or [`SparseLdlt::factorize`], including
+    /// [`LibreSparseError::DimensionMismatch`], [`LibreSparseError::InvalidCsr`],
+    /// [`LibreSparseError::SingularMatrix`], and [`LibreSparseError::DeviceError`].
+    ///
+    /// # References
+    ///
+    /// - I. S. Duff & J. K. Reid (1983), *The Multifrontal Solution of Indefinite Sparse
+    ///   Symmetric Linear Equations*, ACM Trans. Math. Softw. 9(3), 302–325.
     pub fn factorize_shifted_diag(
         &mut self,
         client: &ComputeClient<R>,
@@ -824,7 +1333,40 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
         self.factorize(client, &shifted)
     }
 
-    /// Solve $A x = b$ with built-in same-precision GPU iterative refinement.
+    /// Solves `A x = b` using the cached LDLᵀ factor followed by built-in same-precision GPU
+    /// iterative refinement (`CUDSS_CONFIG_IR_N_STEPS`).
+    ///
+    /// Computes an initial direct solve via [`SparseLdlt::solve`], evaluates the residual
+    /// `r = b - A x` via GPU SpMV, and applies up to `config.max_steps` correction sweeps
+    /// (`A δx = r`, `x ← x + δx`) until `‖r‖∞ / max(‖b‖∞, 1e-30) ≤ config.rtol`. Particularly
+    /// effective for recovering full precision after static/threshold pivoting on indefinite KKT
+    /// systems.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used for triangular solves, SpMV residuals, and norms.
+    /// - `a`: Original unpermuted symmetric matrix `A` in CSR format.
+    /// - `b`: Right-hand side device vector of length `n`.
+    /// - `x`: Pre-allocated output device vector of length `n` overwritten with the refined
+    ///   solution.
+    /// - `config`: Iterative refinement step limit and stopping tolerance ([`IrConfig`]).
+    ///
+    /// # Returns
+    ///
+    /// An [`IrReport`] detailing applied refinement steps, initial/final relative residuals, and
+    /// convergence status.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`SparseLdlt::solve`], SpMV, or vector operations, including
+    /// [`LibreSparseError::NotFactorized`], [`LibreSparseError::DimensionMismatch`], and
+    /// [`LibreSparseError::DeviceError`].
+    ///
+    /// # References
+    ///
+    /// - N. J. Higham (2002), *Accuracy and Stability of Numerical Algorithms* (2nd ed.), SIAM,
+    ///   Ch. 12 (Iterative Refinement).
+    /// - NVIDIA `cuDSS` Documentation, `CUDSS_CONFIG_IR_N_STEPS`.
     pub fn solve_refined(
         &mut self,
         client: &ComputeClient<R>,
@@ -868,7 +1410,38 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
         })
     }
 
-    /// Solve $A X = B$ with built-in same-precision GPU iterative refinement.
+    /// Solves the multiple-RHS system `A X = B` with built-in same-precision GPU iterative
+    /// refinement across all right-hand-side columns simultaneously.
+    ///
+    /// Performs an initial block solve via [`SparseLdlt::solve_mat`], evaluates `R = B - A X`
+    /// via GPU SpMM, and iterates up to `config.max_steps` correction sweeps (`A ΔX = R`,
+    /// `X ← X + ΔX`) until `max|Rᵢⱼ| / max(max|Bᵢⱼ|, 1e-30) ≤ config.rtol`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used for block solves, SpMM residuals, and updates.
+    /// - `a`: Original unpermuted symmetric matrix `A` in CSR format.
+    /// - `b`: Dense `n × nrhs` right-hand-side matrix `B`.
+    /// - `x`: Pre-allocated dense `n × nrhs` output matrix overwritten with the refined solution
+    ///   `X`.
+    /// - `config`: Iterative refinement step limit and stopping tolerance ([`IrConfig`]).
+    ///
+    /// # Returns
+    ///
+    /// An [`IrReport`] summarizing applied refinement steps, initial/final relative max-entry
+    /// residuals, and convergence status.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`SparseLdlt::solve_mat`], SpMM, or dense matrix operations,
+    /// including [`LibreSparseError::NotFactorized`], [`LibreSparseError::DimensionMismatch`],
+    /// and [`LibreSparseError::DeviceError`].
+    ///
+    /// # References
+    ///
+    /// - N. J. Higham (2002), *Accuracy and Stability of Numerical Algorithms* (2nd ed.), SIAM,
+    ///   Ch. 12 (Iterative Refinement).
+    /// - NVIDIA `cuDSS` Documentation, `CUDSS_CONFIG_IR_N_STEPS`.
     pub fn solve_mat_refined(
         &mut self,
         client: &ComputeClient<R>,
@@ -913,10 +1486,38 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
         })
     }
 
-    /// Compute the exact diagonal $\operatorname{diag}(A^{-1})$ in $O(\operatorname{nnz}(L))$ via
-    /// supernodal **Takahashi Selected Inversion** on the Bunch–Kaufman $L D L^T$ factors
-    /// (handling $1\times 1$ and $2\times 2$ pivot blocks, intra-supernode permutations, and
-    /// symmetric equilibration scaling).
+    /// Computes the exact inverse diagonal `diag(A⁻¹)` in `O(nnz(L))` work via supernodal
+    /// **Takahashi Selected Inversion** on the Bunch–Kaufman `L D Lᵀ` factors.
+    ///
+    /// Traverses the elimination tree top-down in `f64` precision, solving the unit-triangular
+    /// block recurrences `Z'₂₁ L₁₁ = -Z₂₂ L₂₁` and `L₁₁ᵀ Z'₁₁ = D₁₁⁻¹ L₁₁⁻¹ - L₂₁ᵀ Z'₂₁`
+    /// while handling `1 × 1` and `2 × 2` Bunch–Kaufman pivot blocks, reversing intra-supernode
+    /// pivot permutations, and unscaling by `sᵢ²` when symmetric equilibration `Dₛ A Dₛ` is
+    /// enabled.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used to download `L`, `D`, pivot metadata, and optional
+    ///   equilibration scales, and upload the output vector.
+    ///
+    /// # Returns
+    ///
+    /// A length-`n` [`DeviceVec`] ordered in original matrix coordinates, where entry `i` equals
+    /// `(A⁻¹)ᵢᵢ`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`SparseLdlt::factorize`] has not succeeded.
+    /// - [`LibreSparseError::DeviceError`] if reading device factor/metadata buffers fails.
+    ///
+    /// # References
+    ///
+    /// - K. Takahashi, J. Fagan & M.-S. Chin (1973), *Formation of a Sparse Bus Impedance Matrix
+    ///   and Its Application to Short Circuit Study*, Proc. 8th PICA Conf., 63–69.
+    /// - I. S. Duff & J. K. Reid (1983), *The Multifrontal Solution of Indefinite Sparse
+    ///   Symmetric Linear Equations*, ACM Trans. Math. Softw. 9(3), 302–325.
+    /// - L. Lin, C. Yang, J. C. Meza, J. Lu, L. Ying & W. E (2011), *SelInv — An Algorithm for
+    ///   Selected Inversion of a Sparse Symmetric Matrix*, ACM Trans. Math. Softw. 37(4), 40.
     pub fn selected_diag_inv(&self, client: &ComputeClient<R>) -> Result<DeviceVec<R, F>> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized(
@@ -1141,31 +1742,92 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
 // --- SparseLu Tier 15 extensions ---
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
-    /// Predicted host and GPU memory usage for this solver (`CUDSS_DATA_MEMORY_ESTIMATES`).
+    /// Predicts host RAM and GPU VRAM usage for this unsymmetric sparse LU solver
+    /// (`CUDSS_DATA_MEMORY_ESTIMATES`).
+    ///
+    /// Delegates to [`SymbolicLu::memory_estimates`] specialized for scalar type `F`.
+    ///
+    /// # Returns
+    ///
+    /// A [`MemoryEstimate`] reporting host symbolic memory, persistent `L` + `U` factor bytes,
+    /// temporary multifrontal/pivot workspace bytes, and total GPU device bytes.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
+    /// - NVIDIA `cuDSS` Documentation, `CUDSS_DATA_MEMORY_ESTIMATES`.
     #[inline]
     pub fn memory_estimates(&self) -> MemoryEstimate {
         self.symbolic.memory_estimates::<F>()
     }
 
-    /// Total structural nonzeros in $L$ and $U$ (`CUDSS_DATA_LU_NNZ`).
+    /// Returns the total number of structural nonzeros across both `L` and `U`
+    /// (`CUDSS_DATA_LU_NNZ`).
+    ///
+    /// # Returns
+    ///
+    /// Combined count of structural nonzeros in `L` and `U`.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     #[inline]
     pub fn factor_nnz(&self) -> usize {
         self.symbolic.nnz_lu()
     }
 
-    /// Row permutation (`CUDSS_DATA_PERM_ROW`).
+    /// Returns the outer row permutation (`CUDSS_DATA_PERM_ROW`) from the symbolic analysis
+    /// (combining MC64/maximum-transversal matching with symmetric fill-reducing ordering).
+    ///
+    /// # Returns
+    ///
+    /// Borrowed slice of length `n` containing the row permutation.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM, Ch. 6–7.
     #[inline]
     pub fn row_perm(&self) -> &[usize] {
         self.symbolic.row_perm()
     }
 
-    /// Column permutation (`CUDSS_DATA_PERM_COL`).
+    /// Returns the outer column permutation (`CUDSS_DATA_PERM_COL`) from the symbolic analysis.
+    ///
+    /// # Returns
+    ///
+    /// Borrowed slice of length `n` containing the column permutation.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM, Ch. 6–7.
     #[inline]
     pub fn col_perm(&self) -> &[usize] {
         self.symbolic.col_perm()
     }
 
-    /// Extract the diagonal entries of $U$ in permuted (elimination) order (`CUDSS_DATA_DIAG`).
+    /// Extracts the diagonal entries of the upper-triangular factor `U` in permuted
+    /// (elimination) order (`CUDSS_DATA_DIAG`).
+    ///
+    /// Useful for inspecting pivot magnitudes, estimating numerical conditioning, or diagnosing
+    /// near-singular fronts after factorization.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used to read the supernodal factor buffer and upload the
+    ///   extracted diagonal.
+    ///
+    /// # Returns
+    ///
+    /// A length-`n` [`DeviceVec`] containing the diagonal pivots `U[j, j]` in elimination order.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`SparseLu::factorize`] has not succeeded.
+    /// - [`LibreSparseError::DeviceError`] if reading the device factor buffer fails.
+    ///
+    /// # References
+    ///
+    /// - NVIDIA `cuDSS` Documentation, `CUDSS_DATA_DIAG`.
     pub fn extract_diag(&self, client: &ComputeClient<R>) -> Result<DeviceVec<R, F>> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("SparseLu::extract_diag"));
@@ -1187,9 +1849,32 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
         Ok(DeviceVec::from_slice(client, &diag))
     }
 
-    /// Compute exact $(\operatorname{sign}(\det A), \ln|\det A|)$ directly from $U$, outer
-    /// permutations (`row_perm`, `col_perm`), intra-supernode partial pivots, and equilibration
-    /// factors.
+    /// Computes the exact sign and log-determinant `(sign(det(A)), ln |det(A)|)` from the LU
+    /// factorization.
+    ///
+    /// Using `P_row (D_r A D_c) P_colᵀ = P_pivᵀ L U` where `L` is unit lower-triangular,
+    /// combines the permutation parities `sgn(P_row) · sgn(P_col) · sgn(P_piv)`, the product
+    /// of diagonal pivots `∏ᵢ Uᵢᵢ` accumulated in log-space, and the row/column equilibration
+    /// scaling factors `D_r` and `D_c` (when enabled).
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used to download the factor, pivot, and optional equilibration
+    ///   buffers from the device.
+    ///
+    /// # Returns
+    ///
+    /// A [`LogDetResult`] containing the exact sign (`+1.0`, `-1.0`, or `0.0`) and natural
+    /// logarithm `ln |det(A)|` (or `f64::NEG_INFINITY` if a zero or non-finite pivot is present).
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`SparseLu::factorize`] has not succeeded.
+    /// - [`LibreSparseError::DeviceError`] if reading device buffers fails.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn logdet(&self, client: &ComputeClient<R>) -> Result<LogDetResult> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("SparseLu::logdet"));
@@ -1259,7 +1944,32 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
         })
     }
 
-    /// Factorize $A + \sigma I$ on GPU without mutating `a` or re-running symbolic analysis.
+    /// Numerically factorizes the diagonally shifted unsymmetric matrix `A + σ I` on GPU
+    /// without mutating `a` or re-running symbolic analysis.
+    ///
+    /// Useful for implicit time-stepping (`I/Δt - J`), shift-invert Arnoldi eigensolvers, and
+    /// pseudo-transient continuation in CFD and circuit simulation.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used for GPU copy, diagonal shift, and LU factorization.
+    /// - `a`: Square sparse matrix in CSR format matching the analyzed sparsity pattern (must
+    ///   contain explicit structural diagonal entries); left unmodified.
+    /// - `sigma`: Uniform scalar shift `σ` added to every diagonal entry of `a`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once the shifted `L` and `U` factors are computed and cached.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from diagonal shifting or [`SparseLu::factorize`], including
+    /// [`LibreSparseError::InvalidCsr`], [`LibreSparseError::DimensionMismatch`],
+    /// [`LibreSparseError::SingularMatrix`], and [`LibreSparseError::DeviceError`].
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn factorize_shifted(
         &mut self,
         client: &ComputeClient<R>,
@@ -1270,8 +1980,29 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
         self.factorize(client, &shifted)
     }
 
-    /// Factorize $A + \operatorname{diag}(d)$ on GPU without mutating `a` or re-running symbolic
+    /// Numerically factorizes `A + diag(d)` on GPU without mutating `a` or re-running symbolic
     /// analysis.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used for GPU copy, diagonal shift, and LU factorization.
+    /// - `a`: Square sparse matrix in CSR format matching the analyzed sparsity pattern (must
+    ///   contain explicit structural diagonal entries); left unmodified.
+    /// - `diag_shift`: Length-`n` device vector `d` added elementwise to the main diagonal of `a`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once the shifted `L` and `U` factors are computed and cached.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from diagonal shifting or [`SparseLu::factorize`], including
+    /// [`LibreSparseError::DimensionMismatch`], [`LibreSparseError::InvalidCsr`],
+    /// [`LibreSparseError::SingularMatrix`], and [`LibreSparseError::DeviceError`].
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn factorize_shifted_diag(
         &mut self,
         client: &ComputeClient<R>,
@@ -1282,7 +2013,40 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
         self.factorize(client, &shifted)
     }
 
-    /// Solve $A x = b$ with built-in same-precision GPU iterative refinement.
+    /// Solves `A x = b` using the cached LU factors followed by built-in same-precision GPU
+    /// iterative refinement (`CUDSS_CONFIG_IR_N_STEPS`).
+    ///
+    /// Computes an initial direct solve via [`SparseLu::solve`], evaluates the residual
+    /// `r = b - A x` via GPU SpMV, and applies up to `config.max_steps` correction sweeps
+    /// (`A δx = r`, `x ← x + δx`) until `‖r‖∞ / max(‖b‖∞, 1e-30) ≤ config.rtol`. Recommended
+    /// whenever supernodal intra-front pivoting or static pivoting is used on ill-conditioned
+    /// unsymmetric systems.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used for triangular solves, SpMV residuals, and vector norms.
+    /// - `a`: Original unpermuted matrix `A` in CSR format.
+    /// - `b`: Right-hand side device vector of length `n`.
+    /// - `x`: Pre-allocated output device vector of length `n` overwritten with the refined
+    ///   solution.
+    /// - `config`: Iterative refinement step limit and stopping tolerance ([`IrConfig`]).
+    ///
+    /// # Returns
+    ///
+    /// An [`IrReport`] detailing applied refinement steps, initial/final relative residuals, and
+    /// convergence status.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`SparseLu::solve`], SpMV, or vector operations, including
+    /// [`LibreSparseError::NotFactorized`], [`LibreSparseError::DimensionMismatch`], and
+    /// [`LibreSparseError::DeviceError`].
+    ///
+    /// # References
+    ///
+    /// - N. J. Higham (2002), *Accuracy and Stability of Numerical Algorithms* (2nd ed.), SIAM,
+    ///   Ch. 12 (Iterative Refinement).
+    /// - NVIDIA `cuDSS` Documentation, `CUDSS_CONFIG_IR_N_STEPS`.
     pub fn solve_refined(
         &mut self,
         client: &ComputeClient<R>,
@@ -1326,7 +2090,38 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
         })
     }
 
-    /// Solve $A X = B$ with built-in same-precision GPU iterative refinement.
+    /// Solves the multiple-RHS system `A X = B` with built-in same-precision GPU iterative
+    /// refinement across all right-hand-side columns simultaneously.
+    ///
+    /// Performs an initial block solve via [`SparseLu::solve_mat`], computes the residual matrix
+    /// `R = B - A X` via GPU SpMM, and iterates up to `config.max_steps` correction sweeps
+    /// (`A ΔX = R`, `X ← X + ΔX`) until `max|Rᵢⱼ| / max(max|Bᵢⱼ|, 1e-30) ≤ config.rtol`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used for block solves, SpMM residuals, and updates.
+    /// - `a`: Original unpermuted matrix `A` in CSR format.
+    /// - `b`: Dense `n × nrhs` right-hand-side matrix `B`.
+    /// - `x`: Pre-allocated dense `n × nrhs` output matrix overwritten with the refined solution
+    ///   `X`.
+    /// - `config`: Iterative refinement step limit and stopping tolerance ([`IrConfig`]).
+    ///
+    /// # Returns
+    ///
+    /// An [`IrReport`] summarizing applied refinement steps, initial/final relative max-entry
+    /// residuals, and convergence status.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`SparseLu::solve_mat`], SpMM, or dense matrix operations,
+    /// including [`LibreSparseError::NotFactorized`], [`LibreSparseError::DimensionMismatch`],
+    /// and [`LibreSparseError::DeviceError`].
+    ///
+    /// # References
+    ///
+    /// - N. J. Higham (2002), *Accuracy and Stability of Numerical Algorithms* (2nd ed.), SIAM,
+    ///   Ch. 12 (Iterative Refinement).
+    /// - NVIDIA `cuDSS` Documentation, `CUDSS_CONFIG_IR_N_STEPS`.
     pub fn solve_mat_refined(
         &mut self,
         client: &ComputeClient<R>,
@@ -1433,14 +2228,27 @@ fn dense_inf_norm_host<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 // 3. General Sparse Schur Complement Mode (CUDSS_CONFIG_SCHUR_MODE)
 // ============================================================================
 
-/// Factorization engine used for the interior block $A_{11}$ inside [`SparseSchurSolver`].
+/// Direct factorization backend used for the interior block `A₁₁` inside [`SparseSchurSolver`].
+///
+/// Select the narrowest algebraic class satisfied by the subdomain interior matrix `A₁₁` to
+/// minimize factor memory and factorization time during static condensation or domain
+/// decomposition substructuring.
+///
+/// # References
+///
+/// - P. R. Amestoy et al. (2001, 2006), *MUMPS* Schur complement interface.
+/// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchurFactorKind {
-    /// Symmetric positive-definite Cholesky ($A_{11} = L L^T$).
+    /// Symmetric positive-definite Cholesky factorization (`A₁₁ = L Lᵀ`, via [`SparseCholesky`]).
+    /// Fastest and lowest memory for elliptic SPD stiffness blocks in structural FEM and Poisson
+    /// subdomains.
     Cholesky,
-    /// Symmetric indefinite Bunch–Kaufman $L D L^T$.
+    /// Symmetric indefinite Bunch–Kaufman factorization (`A₁₁ = L D Lᵀ`, via [`SparseLdlt`]).
+    /// Suitable for saddle-point, mixed-formulation, and acoustic/Helmholtz interior blocks.
     Ldlt,
-    /// General unsymmetric partial-pivoted $L U$.
+    /// General unsymmetric partial-pivoted LU factorization (`A₁₁ = L U`, via [`SparseLu`]).
+    /// Required for advection-diffusion, Navier–Stokes, or coupled multiphysics interior blocks.
     Lu,
 }
 
@@ -1526,13 +2334,35 @@ fn scatter_vec_u32_kernel<F: Float + CubeElement>(
     }
 }
 
-/// General sparse Schur complement extractor & substructuring solver (`CUDSS_CONFIG_SCHUR_MODE`).
+/// General sparse Schur complement extractor and substructuring solver
+/// (`CUDSS_CONFIG_SCHUR_MODE`).
 ///
-/// Given any square sparse matrix $A$ partitioned into interior indices $I_1$ and boundary /
-/// Schur indices $I_2$, factorizes $A_{11}$ once per numeric update, computes the exact Schur
-/// complement $S = A_{22} - A_{21} A_{11}^{-1} A_{12}$ directly on GPU, and provides split
-/// [`Self::forward_eliminate`] and [`Self::back_substitute`] hooks for FEM substructuring,
-/// domain decomposition (FETI/BDDC), and KKT condensation.
+/// Built for **domain decomposition substructuring**, **FETI / BDDC interface condensation**,
+/// **static condensation in structural FEM**, and **KKT / saddle-point elimination**: given any
+/// square sparse matrix `A` partitioned into interior DOFs `I₁` and boundary / interface DOFs
+/// `I₂`,
+///
+/// ```text
+///     [ A₁₁  A₁₂ ] [ x₁ ]   [ b₁ ]
+///     [ A₂₁  A₂₂ ] [ x₂ ] = [ b₂ ]
+/// ```
+///
+/// the solver analyzes and factorizes the sparse interior block `A₁₁` once per numeric update,
+/// eliminates the interior DOFs directly on GPU to assemble the exact Schur complement
+/// `S = A₂₂ - A₂₁ A₁₁⁻¹ A₁₂` (available either as a dense [`DenseMatrix`] or thresholded sparse
+/// [`CsrMatrix`]), and exposes split [`SparseSchurSolver::forward_eliminate`] and
+/// [`SparseSchurSolver::back_substitute`] hooks so external interface/coarse solvers can solve
+/// `S x₂ = g_S` before recovering `x₁`.
+///
+/// # References
+///
+/// - P. R. Amestoy, I. S. Duff, J.-Y. L'Excellent & J. Koster (2001), *A Fully Asynchronous
+///   Multifrontal Solver Using Distributed Dynamic Scheduling*, SIAM J. Matrix Anal. Appl.
+///   23(1), 15–41 (MUMPS Schur complement mode).
+/// - J. W. H. Liu (1992), *The Multifrontal Method for Sparse Matrix Solution: Theory and
+///   Practice*, SIAM Review 34(1), 82–109.
+/// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
+/// - NVIDIA `cuDSS` Documentation, `CUDSS_CONFIG_SCHUR_MODE`.
 pub struct SparseSchurSolver<R: Runtime, F: Float + CubeElement + num_traits::Float> {
     n: usize,
     n1: usize,
@@ -1556,7 +2386,39 @@ pub struct SparseSchurSolver<R: Runtime, F: Float + CubeElement + num_traits::Fl
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseSchurSolver<R, F> {
-    /// Analyze `a` for a user-specified boundary index set `schur_indices` ($I_2 \subseteq [0, n)$).
+    /// Performs symbolic partitioning and interior symbolic analysis of `a` for a user-specified
+    /// Schur / boundary index set `schur_indices` (`I₂ ⊂ [0, n)`).
+    ///
+    /// Splits the CSR sparsity pattern of `a` into four sub-blocks (`A₁₁`, `A₁₂`, `A₂₁`, `A₂₂`),
+    /// builds GPU gather maps so subsequent numeric updates extract values from `a` without
+    /// touching the host, runs symbolic analysis on `A₁₁` using the selected [`SchurFactorKind`],
+    /// and pre-allocates GPU dense workspaces for `S` (`n₂ × n₂`) and `W = A₁₁⁻¹ A₁₂` (`n₁ × n₂`).
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used to read `a`'s sparsity pattern and allocate GPU buffers.
+    /// - `a`: Square `n × n` sparse matrix in CSR format defining the fixed sparsity pattern.
+    /// - `schur_indices`: Distinct 0-based indices in `[0, n)` forming the Schur/boundary set
+    ///   `I₂` (in the desired row/column order of `S`). Both `I₂` and its complement `I₁` must be
+    ///   non-empty.
+    /// - `kind`: Direct factorization engine ([`SchurFactorKind`]) for the interior block `A₁₁`.
+    /// - `ordering`: Fill-reducing [`Ordering`] applied to `A₁₁`.
+    ///
+    /// # Returns
+    ///
+    /// An analyzed [`SparseSchurSolver`] ready for one or more calls to [`Self::factorize`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square.
+    /// - [`LibreSparseError::InvalidConfig`] if any index in `schur_indices` is out of bounds
+    ///   (`>= n`), duplicated, or if either the interior set `I₁` or Schur set `I₂` is empty.
+    /// - Propagates CSR/symbolic/device errors from reading `a`'s pattern or analyzing `A₁₁`.
+    ///
+    /// # References
+    ///
+    /// - P. R. Amestoy et al. (2001), *MUMPS* Schur complement interface.
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn analyze(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
@@ -1699,20 +2561,57 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseSchurSolver<R
         })
     }
 
-    /// Size of the interior block $n_1 = |I_1|$.
+    /// Returns the dimension `n₁ = |I₁|` of the eliminated interior block `A₁₁`.
+    ///
+    /// # Returns
+    ///
+    /// Number of interior rows/columns.
     #[inline]
     pub fn interior_dim(&self) -> usize {
         self.n1
     }
 
-    /// Size of the Schur complement $n_2 = |I_2|$.
+    /// Returns the dimension `n₂ = |I₂|` of the Schur complement `S`.
+    ///
+    /// # Returns
+    ///
+    /// Number of boundary / Schur rows/columns.
     #[inline]
     pub fn schur_dim(&self) -> usize {
         self.n2
     }
 
-    /// Factorize $A_{11}$ and assemble the exact Schur complement
-    /// $S = A_{22} - A_{21} A_{11}^{-1} A_{12}$ on GPU (zero symbolic reanalysis).
+    /// Numerically factorizes `A₁₁` and assembles the exact Schur complement
+    /// `S = A₂₂ - A₂₁ A₁₁⁻¹ A₁₂` directly on GPU with zero symbolic reanalysis.
+    ///
+    /// Executes four GPU stages:
+    /// 1. Gathers numeric values from `a` into the four pre-indexed CSR sub-blocks (`A₁₁`, `A₁₂`,
+    ///    `A₂₁`, `A₂₂`).
+    /// 2. Factorizes `A₁₁` via the chosen [`SchurFactorKind`] solver.
+    /// 3. Solves the multi-RHS system `A₁₁ W = A₁₂` on GPU (`n₁ × n₂`).
+    /// 4. Computes `S = A₂₂ - A₂₁ W` via GPU SpMM.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used for GPU gather, factorization, multi-RHS solve, and SpMM.
+    /// - `a`: Square sparse matrix in CSR format sharing the exact `pattern_id` analyzed by
+    ///   [`Self::analyze`].
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once `A₁₁` is factorized and the dense Schur complement `S` is populated on GPU.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidCsr`] if `a.pattern_id()` differs from the analyzed pattern.
+    /// - Propagates factorization errors from `A₁₁` (e.g., [`LibreSparseError::NotPositiveDefinite`]
+    ///   or [`LibreSparseError::SingularMatrix`]) and GPU execution errors.
+    ///
+    /// # References
+    ///
+    /// - P. R. Amestoy et al. (2001), *MUMPS* Schur complement mode.
+    /// - J. W. H. Liu (1992), *The Multifrontal Method for Sparse Matrix Solution: Theory and
+    ///   Practice*, SIAM Review 34(1), 82–109.
     pub fn factorize(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
         if a.pattern_id() != self.expected_pattern_id {
             return Err(LibreSparseError::InvalidCsr(
@@ -1768,7 +2667,21 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseSchurSolver<R
         Ok(())
     }
 
-    /// Borrow the computed dense Schur complement $S \in \mathbb{R}^{n_2 \times n_2}$ on GPU.
+    /// Borrows the computed dense `n₂ × n₂` Schur complement `S = A₂₂ - A₂₁ A₁₁⁻¹ A₁₂` resident
+    /// on the GPU.
+    ///
+    /// # Returns
+    ///
+    /// Reference to the cached GPU [`DenseMatrix`] holding `S`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not been called
+    ///   successfully.
+    ///
+    /// # References
+    ///
+    /// - P. R. Amestoy et al. (2001), *MUMPS* Schur complement mode.
     pub fn schur_complement_dense(&self) -> Result<&DenseMatrix<R, F>> {
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized(
@@ -1778,8 +2691,30 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseSchurSolver<R
         Ok(&self.schur_dense)
     }
 
-    /// Extract the computed Schur complement as a sparse [`CsrMatrix`] dropping entries
-    /// with `|S[i, j]| <= tol` directly on GPU.
+    /// Extracts the computed Schur complement `S` as a sparse [`CsrMatrix`] on GPU, dropping
+    /// entries with `|S[i, j]| <= tol`.
+    ///
+    /// Useful when coupling the condensed interface operator `S` into a global sparse coarse
+    /// solver or sparse assembly pipeline.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used for GPU dense-to-CSR compaction.
+    /// - `tol`: Absolute drop tolerance; entries with magnitude `<= tol` are omitted from the
+    ///   resulting CSR matrix.
+    ///
+    /// # Returns
+    ///
+    /// An `n₂ × n₂` [`CsrMatrix`] containing all retained entries of `S`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not succeeded.
+    /// - Propagates conversion or device errors from `dense_to_csr`.
+    ///
+    /// # References
+    ///
+    /// - P. R. Amestoy et al. (2001), *MUMPS* Schur complement mode.
     pub fn schur_complement_csr(
         &self,
         client: &ComputeClient<R>,
@@ -1789,8 +2724,34 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseSchurSolver<R
         dense_to_csr(client, s, tol)
     }
 
-    /// Forward Schur elimination: given full RHS `b` (length `n`), computes the condensed
-    /// Schur-complement right-hand side $g_S = b_2 - A_{21} A_{11}^{-1} b_1$ (length `n2`).
+    /// Performs forward Schur elimination on a full right-hand side `b` (length `n`), computing
+    /// the condensed Schur-complement right-hand side `g_S = b₂ - A₂₁ A₁₁⁻¹ b₁` (length `n₂`).
+    ///
+    /// Gathers `b₁` (`I₁`) and `b₂` (`I₂`) on GPU, solves `A₁₁ y₁ = b₁` using the cached
+    /// interior factorization, and forms `g_S = b₂ - A₂₁ y₁` via GPU SpMV. The caller can then
+    /// solve `S x₂ = g_S` (using a dense solver, iterative interface solver, or global FETI/BDDC
+    /// assembly) and pass `x₂` to [`Self::back_substitute`].
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used for gather, interior solve, and SpMV kernels.
+    /// - `b`: Full right-hand-side device vector of length `n` in original matrix ordering.
+    ///
+    /// # Returns
+    ///
+    /// A length-`n₂` [`DeviceVec`] containing the condensed Schur RHS `g_S` ordered according to
+    /// `schur_indices`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not succeeded.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.len() != n`.
+    /// - Propagates interior solve or SpMV device errors.
+    ///
+    /// # References
+    ///
+    /// - P. R. Amestoy et al. (2001), *MUMPS* Schur complement mode.
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn forward_eliminate(
         &mut self,
         client: &ComputeClient<R>,
@@ -1847,8 +2808,36 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseSchurSolver<R
         Ok(b2)
     }
 
-    /// Back-substitute the Schur solution $x_2$ (length `n2`, solving $S x_2 = g_S$) to recover
-    /// the full solution vector $x$ (length `n`) via $x_1 = A_{11}^{-1}(b_1 - A_{12} x_2)$.
+    /// Back-substitutes a solved Schur/interface vector `x₂` (length `n₂`, solving `S x₂ = g_S`)
+    /// to recover the complete solution vector `x` (length `n`) in original matrix ordering.
+    ///
+    /// Computes the interior solution `x₁ = A₁₁⁻¹ (b₁ - A₁₂ x₂)` on GPU using the cached
+    /// interior factorization, then scatters both `x₁` and `x₂` into `x_full`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used for gather, SpMV, interior solve, and scatter kernels.
+    /// - `b`: Full right-hand-side device vector of length `n` in original matrix ordering.
+    /// - `x2`: Solved Schur/boundary device vector of length `n₂` ordered according to
+    ///   `schur_indices`.
+    /// - `x_full`: Pre-allocated output device vector of length `n` overwritten with the full
+    ///   solution `x` in original matrix ordering.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once `x_full` contains the complete reconstructed solution.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not succeeded.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.len() != n`, `x2.len() != n₂`, or
+    ///   `x_full.len() != n`.
+    /// - Propagates interior solve or SpMV device errors.
+    ///
+    /// # References
+    ///
+    /// - P. R. Amestoy et al. (2001), *MUMPS* Schur complement mode.
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn back_substitute(
         &mut self,
         client: &ComputeClient<R>,
@@ -2521,20 +3510,66 @@ enum BatchedCholeskyInner<R: Runtime, F: Float + CubeElement + num_traits::Float
 
 /// Batched GPU sparse direct Cholesky solver (`CUDSS_BATCH` parity).
 ///
-/// Supports both:
-/// - **Uniform-pattern batches** ([`Self::analyze_uniform`]): single shared symbolic analysis
-///   with GPU-parallel batched supernodal factorization & solve across all $B$ systems
-///   simultaneously (automatically choosing SMEM-resident kernels for fronts with `ncols <= 32`
-///   and global/L1 kernels for wider top-of-tree separators).
-/// - **Non-uniform batches** ([`Self::analyze_non_uniform`]): heterogeneous sparsity patterns
-///   and dimensions.
+/// Designed for solving **ensembles of SPD sparse linear systems**—such as stochastic /
+/// Monte-Carlo finite elements, multi-parameter uncertainty quantification, multi-scenario
+/// DC power flow, multi-horizon optimal control, and multi-frequency SPD preconditioning—while
+/// amortizing symbolic analysis and saturating GPU streaming multiprocessors across all `B`
+/// systems simultaneously.
+///
+/// Supports two execution modes:
+/// - **Uniform-pattern batches** ([`BatchedSparseCholesky::analyze_uniform`]): performs a single shared
+///   [`SymbolicCholesky`] analysis (with supernode width capped at 32 so leaf/interior fronts
+///   stay resident in GPU shared memory) and executes level-synchronous GPU-batched supernodal
+///   Cholesky factorization (`1` CTA per `(batch, snode)` pair) and fused CTA triangular solves
+///   across all `B` systems in parallel.
+/// - **Non-uniform batches** ([`BatchedSparseCholesky::analyze_non_uniform`]): supports heterogeneous sparsity
+///   patterns and matrix dimensions via independent per-system [`SparseCholesky`] instances.
+///
+/// # References
+///
+/// - J. W. H. Liu (1992), *The Multifrontal Method for Sparse Matrix Solution: Theory and
+///   Practice*, SIAM Review 34(1), 82–109.
+/// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
+/// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH` Batched Matrix API.
 pub struct BatchedSparseCholesky<R: Runtime, F: Float + CubeElement + num_traits::Float> {
     inner: BatchedCholeskyInner<R, F>,
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseCholesky<R, F> {
-    /// Analyze a uniform-pattern batch of `batch_size` SPD sparse matrices sharing `template`'s
-    /// sparsity pattern.
+    /// Performs a single shared symbolic Cholesky analysis for a uniform-pattern batch of
+    /// `batch_size` SPD sparse matrices sharing `template`'s sparsity graph.
+    ///
+    /// Caps amalgamated supernode width at 32 columns so leaf and mid-tree fronts execute in
+    /// fast shared-memory GPU kernels (`batched_level_cholesky_kernel`), automatically switching
+    /// to an unlimited-width global/L1 kernel for wider top-of-tree separator fronts. Uploads
+    /// shared supernode metadata, elimination-tree levels, and conflict-free extend-add pair
+    /// schedules once, and allocates packed device buffers for all `batch_size` factors.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used to read `template`'s sparsity pattern and allocate GPU
+    ///   metadata and packed factor buffers.
+    /// - `template`: Representative SPD [`CsrMatrix`] defining the common sparsity pattern and
+    ///   `nnz` shared by all matrices in the batch.
+    /// - `batch_size`: Number of systems `B` in the batch (must be `>= 1`).
+    /// - `ordering`: Fill-reducing [`Ordering`] computed once and shared across the batch.
+    ///
+    /// # Returns
+    ///
+    /// An analyzed [`BatchedSparseCholesky`] ready for [`Self::factorize_batch`] or
+    /// [`Self::factorize_packed_values`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if `batch_size == 0`.
+    /// - Propagates CSR pattern read or symbolic Cholesky analysis errors (e.g.,
+    ///   [`LibreSparseError::InvalidCsr`], [`LibreSparseError::DeviceError`]).
+    ///
+    /// # References
+    ///
+    /// - J. W. H. Liu (1992), *The Multifrontal Method for Sparse Matrix Solution: Theory and
+    ///   Practice*, SIAM Review 34(1), 82–109.
+    /// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH`.
     pub fn analyze_uniform(
         client: &ComputeClient<R>,
         template: &CsrMatrix<R, F>,
@@ -2645,7 +3680,31 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseCholes
         }
     }
 
-    /// Analyze a heterogeneous (non-uniform) batch of SPD sparse matrices.
+    /// Analyzes a heterogeneous (non-uniform) batch of SPD sparse matrices whose sparsity
+    /// patterns or dimensions may differ.
+    ///
+    /// Performs an independent [`SparseCholesky::analyze_csr`] on each matrix in `matrices`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used for symbolic pattern extraction and GPU allocations.
+    /// - `matrices`: Slice of device [`CsrMatrix`] references defining each system in the batch.
+    /// - `ordering`: Fill-reducing [`Ordering`] applied independently to each matrix.
+    ///
+    /// # Returns
+    ///
+    /// An analyzed [`BatchedSparseCholesky`] operating in multi-solver mode ready for
+    /// [`Self::factorize_batch`] and [`Self::solve_batch`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates any CSR validation, symbolic analysis, or device errors from
+    /// [`SparseCholesky::analyze_csr`].
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
+    /// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH`.
     pub fn analyze_non_uniform(
         client: &ComputeClient<R>,
         matrices: &[&CsrMatrix<R, F>],
@@ -2660,7 +3719,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseCholes
         })
     }
 
-    /// Number of systems in the batch.
+    /// Returns the number of sparse linear systems `B` managed by this batched solver.
+    ///
+    /// # Returns
+    ///
+    /// Batch size `B`.
     pub fn batch_size(&self) -> usize {
         match &self.inner {
             BatchedCholeskyInner::GpuUniform(g) => g.batch_size,
@@ -2668,12 +3731,50 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseCholes
         }
     }
 
-    /// True if using the single-launch-per-level GPU uniform batched kernel path.
+    /// Returns `true` if this solver uses the GPU-parallel uniform-pattern supernodal kernel
+    /// path (single launch per elimination-tree level across all `B` systems).
+    ///
+    /// When `true`, callers can also invoke the zero-packing fast paths
+    /// [`Self::factorize_packed_values`] and [`Self::solve_packed`].
+    ///
+    /// # Returns
+    ///
+    /// `true` for the GPU uniform batched path; `false` for the per-system multi-solver path.
     pub fn is_gpu_uniform_batched(&self) -> bool {
         matches!(self.inner, BatchedCholeskyInner::GpuUniform(_))
     }
 
-    /// Factorize all `batch_size` matrices from a slice of device [`CsrMatrix`] references.
+    /// Numerically factorizes all `batch_size` SPD matrices from a slice of device
+    /// [`CsrMatrix`] references.
+    ///
+    /// In uniform-pattern GPU mode, copies the `B` value arrays into a single contiguous device
+    /// buffer and launches the level-synchronous batched supernodal Cholesky pipeline across all
+    /// `B` matrices simultaneously (scatter `A → L`, per-level contribution-block zeroing,
+    /// conflict-free extend-add, and supernode Cholesky + TRSM + SYRK). In non-uniform mode,
+    /// factorizes each matrix with its own [`SparseCholesky`] instance.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used to execute GPU copy and factorization kernels.
+    /// - `matrices`: Slice of `batch_size` device [`CsrMatrix`] references (in uniform mode,
+    ///   each must have the same `nnz` and sparsity layout as the analyzed `template`).
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once all `B` Cholesky factors are computed and cached on the GPU.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `matrices.len() != self.batch_size()` or, in
+    ///   uniform mode, if any matrix's `nnz` differs from the template.
+    /// - Propagates [`LibreSparseError::NotPositiveDefinite`], [`LibreSparseError::InvalidCsr`],
+    ///   or [`LibreSparseError::DeviceError`] from underlying factorization.
+    ///
+    /// # References
+    ///
+    /// - J. W. H. Liu (1992), *The Multifrontal Method for Sparse Matrix Solution: Theory and
+    ///   Practice*, SIAM Review 34(1), 82–109.
+    /// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH`.
     pub fn factorize_batch(
         &mut self,
         client: &ComputeClient<R>,
@@ -2726,8 +3827,34 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseCholes
         }
     }
 
-    /// Fast path for uniform batches whose CSR values are already stored contiguously in a single
-    /// device vector of length `batch_size * nnz`.
+    /// Zero-copy fast path for uniform batches whose CSR nonzero values are already packed
+    /// contiguously into a single device vector of length `batch_size * nnz`.
+    ///
+    /// Eliminates the per-matrix packing launches performed by [`Self::factorize_batch`],
+    /// scattering directly from `packed_values[b * nnz .. (b + 1) * nnz]` into the packed
+    /// supernodal factor array `L` and running the batched GPU supernodal Cholesky kernels.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used to launch the batched scatter and supernodal Cholesky
+    ///   kernels.
+    /// - `packed_values`: Contiguous [`DeviceVec`] of length `batch_size * nnz` storing the CSR
+    ///   value arrays of matrices `0..batch_size` back-to-back.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once all `batch_size` Cholesky factors are computed on GPU.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if this solver is not using the GPU-uniform batched
+    ///   path (check [`Self::is_gpu_uniform_batched`]).
+    ///
+    /// # References
+    ///
+    /// - J. W. H. Liu (1992), *The Multifrontal Method for Sparse Matrix Solution: Theory and
+    ///   Practice*, SIAM Review 34(1), 82–109.
+    /// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH`.
     pub fn factorize_packed_values(
         &mut self,
         client: &ComputeClient<R>,
@@ -2741,7 +3868,36 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseCholes
         }
     }
 
-    /// Solve all `batch_size` systems for a slice of RHS/solution vectors.
+    /// Solves all `batch_size` systems `A⁽ᵇ⁾ x⁽ᵇ⁾ = b⁽ᵇ⁾` from slices of per-system RHS and
+    /// output solution device vectors.
+    ///
+    /// In uniform-pattern GPU mode, packs the RHS vectors contiguously on GPU, executes the
+    /// fused 1-CTA-per-system supernodal forward/backward solve kernel across all `B` systems in
+    /// a single launch, and unpacks the solutions into `x`. In non-uniform mode, solves each
+    /// system via its corresponding [`SparseCholesky`] instance.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used to execute GPU pack/solve/unpack kernels.
+    /// - `rhs`: Slice of `batch_size` right-hand-side [`DeviceVec`] references.
+    /// - `x`: Mutable slice of `batch_size` pre-allocated output [`DeviceVec`] buffers
+    ///   overwritten with the solutions.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once all `batch_size` solution vectors have been written.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `rhs.len() != batch_size`,
+    ///   `x.len() != batch_size`, or any individual vector length mismatches its matrix.
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize_batch`] /
+    ///   [`Self::factorize_packed_values`] has not been called successfully.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
+    /// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH`.
     pub fn solve_batch(
         &mut self,
         client: &ComputeClient<R>,
@@ -2800,8 +3956,38 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseCholes
         }
     }
 
-    /// Fast path for uniform batches solving packed RHS (`batch_size * n`) into packed `x` in 2
-    /// GPU launches total.
+    /// Zero-copy fast path for uniform batches solving packed right-hand sides `b_packed`
+    /// (length `batch_size * n`) into packed solution vectors `x_packed` (length `batch_size * n`)
+    /// in a single fused GPU kernel launch.
+    ///
+    /// Assigns one 32-thread CTA per batch system to fuse RHS permutation `P b`, supernodal
+    /// forward substitution `L y = P b`, backward substitution `Lᵀ z = y`, and inverse
+    /// permutation `x = Pᵀ z` without intermediate host syncs.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used to launch the fused batched solve kernel.
+    /// - `b_packed`: Contiguous [`DeviceVec`] of length `batch_size * n` storing right-hand
+    ///   sides `b⁽⁰⁾, …, b⁽ᴮ⁻¹⁾` back-to-back.
+    /// - `x_packed`: Pre-allocated contiguous [`DeviceVec`] of length `batch_size * n`
+    ///   overwritten with the solutions `x⁽⁰⁾, …, x⁽ᴮ⁻¹⁾`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once all `batch_size` packed solutions have been computed.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if this solver is not using the GPU-uniform batched
+    ///   path.
+    /// - [`LibreSparseError::NotFactorized`] if the batch has not been factorized yet.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b_packed.len() != batch_size * n` or
+    ///   `x_packed.len() != batch_size * n`.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
+    /// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH`.
     pub fn solve_packed(
         &mut self,
         client: &ComputeClient<R>,
@@ -3007,13 +4193,60 @@ impl<R: Runtime, F: Float + CubeElement> GpuUniformBatchedCholesky<R, F> {
     }
 }
 
-/// Batched GPU sparse symmetric indefinite $L D L^T$ solver (`CUDSS_BATCH` parity).
+/// Batched GPU sparse symmetric indefinite `L D Lᵀ` solver (`CUDSS_BATCH` parity).
+///
+/// Designed for solving **ensembles of symmetric indefinite sparse linear systems**—including
+/// multi-frequency acoustic/electromagnetic Helmholtz sweeps, interior-point KKT optimal control
+/// batches, mixed-formulation saddle-point FEM, and shift-invert eigenvalue spectra—sharing a
+/// single [`SymbolicCholesky`] elimination-tree analysis for uniform-pattern batches or
+/// handling heterogeneous sparsity patterns via [`BatchedSparseLdlt::analyze_non_uniform`].
+///
+/// Each system in the batch retains independent Bunch–Kaufman `1 × 1` / `2 × 2` dynamic
+/// pivoting decisions and returns its own [`Inertia`] on factorization.
+///
+/// # References
+///
+/// - I. S. Duff & J. K. Reid (1983), *The Multifrontal Solution of Indefinite Sparse Symmetric
+///   Linear Equations*, ACM Trans. Math. Softw. 9(3), 302–325.
+/// - J. W. H. Liu (1992), *The Multifrontal Method for Sparse Matrix Solution: Theory and
+///   Practice*, SIAM Review 34(1), 82–109.
+/// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH`.
 pub struct BatchedSparseLdlt<R: Runtime, F: Float + CubeElement + num_traits::Float> {
     solvers: Vec<SparseLdlt<R, F>>,
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseLdlt<R, F> {
-    /// Analyze a uniform-pattern batch sharing a single [`SymbolicCholesky`] plan.
+    /// Analyzes a uniform-pattern batch of `batch_size` symmetric indefinite matrices sharing a
+    /// single [`SymbolicCholesky`] plan derived from `template`.
+    ///
+    /// Amortizes the fill-reducing ordering, elimination tree, and supernode amalgamation across
+    /// all `batch_size` systems while allocating independent numeric `L`, `D`, and Bunch–Kaufman
+    /// pivot buffers per system.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used to read `template`'s sparsity pattern and allocate GPU
+    ///   solver buffers.
+    /// - `template`: Representative symmetric [`CsrMatrix`] defining the shared sparsity pattern.
+    /// - `batch_size`: Number of systems `B` in the batch.
+    /// - `ordering`: Fill-reducing [`Ordering`] computed once and shared across all `B` systems.
+    /// - `config`: Bunch–Kaufman pivoting, supernode, and equilibration settings ([`LdltConfig`]).
+    ///
+    /// # Returns
+    ///
+    /// An analyzed [`BatchedSparseLdlt`] ready for [`Self::factorize_batch`] and
+    /// [`Self::solve_batch`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates CSR pattern read or symbolic analysis errors (e.g.,
+    /// [`LibreSparseError::InvalidCsr`], [`LibreSparseError::DeviceError`]).
+    ///
+    /// # References
+    ///
+    /// - I. S. Duff & J. K. Reid (1983), *The Multifrontal Solution of Indefinite Sparse
+    ///   Symmetric Linear Equations*, ACM Trans. Math. Softw. 9(3), 302–325.
+    /// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH`.
     pub fn analyze_uniform(
         client: &ComputeClient<R>,
         template: &CsrMatrix<R, F>,
@@ -3035,7 +4268,33 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseLdlt<R
         Ok(Self { solvers })
     }
 
-    /// Analyze a non-uniform (heterogeneous) batch of symmetric indefinite sparse matrices.
+    /// Analyzes a heterogeneous (non-uniform) batch of symmetric indefinite sparse matrices
+    /// whose sparsity patterns or dimensions may differ.
+    ///
+    /// Runs [`SparseLdlt::analyze_csr_with_config`] independently for each matrix in `matrices`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used for symbolic extraction and GPU allocations.
+    /// - `matrices`: Slice of device [`CsrMatrix`] references defining each system in the batch.
+    /// - `ordering`: Fill-reducing [`Ordering`] applied independently to each matrix.
+    /// - `config`: Bunch–Kaufman pivoting, supernode, and equilibration settings ([`LdltConfig`]).
+    ///
+    /// # Returns
+    ///
+    /// An analyzed [`BatchedSparseLdlt`] ready for [`Self::factorize_batch`] and
+    /// [`Self::solve_batch`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates any CSR validation, symbolic analysis, or device errors from
+    /// [`SparseLdlt::analyze_csr_with_config`].
+    ///
+    /// # References
+    ///
+    /// - I. S. Duff & J. K. Reid (1983), *The Multifrontal Solution of Indefinite Sparse
+    ///   Symmetric Linear Equations*, ACM Trans. Math. Softw. 9(3), 302–325.
+    /// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH`.
     pub fn analyze_non_uniform(
         client: &ComputeClient<R>,
         matrices: &[&CsrMatrix<R, F>],
@@ -3054,11 +4313,41 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseLdlt<R
         Ok(Self { solvers })
     }
 
+    /// Returns the number of symmetric indefinite systems `B` in the batch.
+    ///
+    /// # Returns
+    ///
+    /// Batch size `B`.
     #[inline]
     pub fn batch_size(&self) -> usize {
         self.solvers.len()
     }
 
+    /// Numerically factorizes all `batch_size` symmetric indefinite matrices via supernodal
+    /// Bunch–Kaufman `L D Lᵀ` factorization.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used to execute GPU factorization kernels.
+    /// - `matrices`: Slice of `batch_size` device [`CsrMatrix`] references matching the analyzed
+    ///   sparsity patterns.
+    ///
+    /// # Returns
+    ///
+    /// A `Vec<Inertia>` of length `batch_size` reporting the eigenvalue inertia (positive,
+    /// negative, and zero counts) of each factorized matrix.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `matrices.len() != self.batch_size()`.
+    /// - Propagates per-system factorization errors (e.g., [`LibreSparseError::SingularMatrix`],
+    ///   [`LibreSparseError::InvalidCsr`], [`LibreSparseError::DeviceError`]).
+    ///
+    /// # References
+    ///
+    /// - I. S. Duff & J. K. Reid (1983), *The Multifrontal Solution of Indefinite Sparse
+    ///   Symmetric Linear Equations*, ACM Trans. Math. Softw. 9(3), 302–325.
+    /// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH`.
     pub fn factorize_batch(
         &mut self,
         client: &ComputeClient<R>,
@@ -3078,6 +4367,30 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseLdlt<R
         Ok(out)
     }
 
+    /// Solves all `batch_size` symmetric indefinite systems `A⁽ᵇ⁾ x⁽ᵇ⁾ = b⁽ᵇ⁾` using the cached
+    /// `L D Lᵀ` factors.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used to execute GPU triangular and block-diagonal solves.
+    /// - `rhs`: Slice of `batch_size` right-hand-side [`DeviceVec`] references.
+    /// - `x`: Mutable slice of `batch_size` pre-allocated output [`DeviceVec`] buffers
+    ///   overwritten with the solutions.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once all `batch_size` solution vectors have been computed.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `rhs.len() != batch_size`,
+    ///   `x.len() != batch_size`, or any individual vector length mismatches its matrix.
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize_batch`] has not succeeded.
+    ///
+    /// # References
+    ///
+    /// - I. S. Duff & J. K. Reid (1983), *The Multifrontal Solution of Indefinite Sparse
+    ///   Symmetric Linear Equations*, ACM Trans. Math. Softw. 9(3), 302–325.
     pub fn solve_batch(
         &mut self,
         client: &ComputeClient<R>,
@@ -3098,13 +4411,56 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseLdlt<R
     }
 }
 
-/// Batched GPU sparse unsymmetric $L U$ solver (`CUDSS_BATCH` parity).
+/// Batched GPU sparse general unsymmetric `L U` solver (`CUDSS_BATCH` parity).
+///
+/// Designed for solving **ensembles of general unsymmetric sparse linear systems**—including
+/// multi-scenario AC power flow, SPICE / transient circuit sweeps, parameterized
+/// advection–diffusion or Navier–Stokes CFD runs, and multi-horizon nonlinear optimal
+/// control—amortizing symbolic analysis (MC64 matching + fill-reducing ordering + supernode
+/// construction) across uniform-pattern batches via [`BatchedSparseLu::analyze_uniform`], or
+/// supporting heterogeneous sparsity patterns via [`BatchedSparseLu::analyze_non_uniform`].
+///
+/// # References
+///
+/// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
+/// - J. W. H. Liu (1992), *The Multifrontal Method for Sparse Matrix Solution: Theory and
+///   Practice*, SIAM Review 34(1), 82–109.
+/// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH`.
 pub struct BatchedSparseLu<R: Runtime, F: Float + CubeElement + num_traits::Float> {
     solvers: Vec<SparseLu<R, F>>,
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseLu<R, F> {
-    /// Analyze a uniform-pattern batch sharing a single [`SymbolicLu`] plan.
+    /// Analyzes a uniform-pattern batch of `batch_size` general unsymmetric sparse matrices
+    /// sharing a single [`SymbolicLu`] plan derived from `template`.
+    ///
+    /// Computes the unsymmetric symbolic ordering and supernode structure once and instantiates
+    /// `batch_size` [`SparseLu`] solvers with independent numeric `L`, `U`, and partial-pivot
+    /// buffers.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used to read `template`'s sparsity pattern and allocate GPU
+    ///   solver buffers.
+    /// - `template`: Representative square [`CsrMatrix`] defining the shared sparsity pattern.
+    /// - `batch_size`: Number of systems `B` in the batch.
+    /// - `config`: Unsymmetric symbolic ordering, pivoting, and equilibration configuration
+    ///   ([`SparseLuConfig`]).
+    ///
+    /// # Returns
+    ///
+    /// An analyzed [`BatchedSparseLu`] ready for [`Self::factorize_batch`] and
+    /// [`Self::solve_batch`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates CSR pattern read or [`SymbolicLu::analyze_with_config`] errors (e.g.,
+    /// [`LibreSparseError::InvalidCsr`], [`LibreSparseError::DeviceError`]).
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
+    /// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH`.
     pub fn analyze_uniform(
         client: &ComputeClient<R>,
         template: &CsrMatrix<R, F>,
@@ -3120,7 +4476,32 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseLu<R, 
         Ok(Self { solvers })
     }
 
-    /// Analyze a non-uniform (heterogeneous) batch of general unsymmetric sparse matrices.
+    /// Analyzes a heterogeneous (non-uniform) batch of general unsymmetric sparse matrices whose
+    /// sparsity patterns or dimensions may differ.
+    ///
+    /// Runs [`SparseLu::analyze_csr_with_config`] independently for each matrix in `matrices`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used for symbolic extraction and GPU allocations.
+    /// - `matrices`: Slice of device [`CsrMatrix`] references defining each system in the batch.
+    /// - `config`: Unsymmetric symbolic ordering, pivoting, and equilibration configuration
+    ///   ([`SparseLuConfig`]).
+    ///
+    /// # Returns
+    ///
+    /// An analyzed [`BatchedSparseLu`] ready for [`Self::factorize_batch`] and
+    /// [`Self::solve_batch`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates any CSR validation, symbolic analysis, or device errors from
+    /// [`SparseLu::analyze_csr_with_config`].
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
+    /// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH`.
     pub fn analyze_non_uniform(
         client: &ComputeClient<R>,
         matrices: &[&CsrMatrix<R, F>],
@@ -3133,11 +4514,39 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseLu<R, 
         Ok(Self { solvers })
     }
 
+    /// Returns the number of general unsymmetric systems `B` in the batch.
+    ///
+    /// # Returns
+    ///
+    /// Batch size `B`.
     #[inline]
     pub fn batch_size(&self) -> usize {
         self.solvers.len()
     }
 
+    /// Numerically factorizes all `batch_size` general unsymmetric sparse matrices via supernodal
+    /// partial-pivoted `L U` factorization.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used to execute GPU factorization kernels.
+    /// - `matrices`: Slice of `batch_size` device [`CsrMatrix`] references matching the analyzed
+    ///   sparsity patterns.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once all `batch_size` LU factorizations succeed.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `matrices.len() != self.batch_size()`.
+    /// - Propagates per-system factorization errors (e.g., [`LibreSparseError::SingularMatrix`],
+    ///   [`LibreSparseError::InvalidCsr`], [`LibreSparseError::DeviceError`]).
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
+    /// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH`.
     pub fn factorize_batch(
         &mut self,
         client: &ComputeClient<R>,
@@ -3156,6 +4565,29 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseLu<R, 
         Ok(())
     }
 
+    /// Solves all `batch_size` unsymmetric systems `A⁽ᵇ⁾ x⁽ᵇ⁾ = b⁽ᵇ⁾` using the cached `L U`
+    /// factors.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used to execute GPU triangular solves.
+    /// - `rhs`: Slice of `batch_size` right-hand-side [`DeviceVec`] references.
+    /// - `x`: Mutable slice of `batch_size` pre-allocated output [`DeviceVec`] buffers
+    ///   overwritten with the solutions.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once all `batch_size` solution vectors have been computed.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `rhs.len() != batch_size`,
+    ///   `x.len() != batch_size`, or any individual vector length mismatches its matrix.
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize_batch`] has not succeeded.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn solve_batch(
         &mut self,
         client: &ComputeClient<R>,
@@ -3180,17 +4612,29 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseLu<R, 
 // 5. Hybrid Host-Device / Out-of-Core Supernode Mode (CUDSS_CONFIG_HYBRID_MODE)
 // ============================================================================
 
-/// Configuration for [`HybridSparseCholesky`] (`CUDSS_CONFIG_HYBRID_MODE` /
+/// Memory-budgeting configuration for [`HybridSparseCholesky`] (`CUDSS_CONFIG_HYBRID_MODE` /
 /// `CUDSS_CONFIG_HYBRID_MEMORY_MODE`).
+///
+/// Controls when a supernodal sparse Cholesky factorization stays 100% resident in GPU VRAM
+/// versus automatically spilling inactive supernode panels to host RAM via slab streaming—e.g.,
+/// when solving large 3D PDE or finite-element systems whose factor `L` exceeds device memory.
+///
+/// The [`Default`] configuration sets `device_memory_limit_bytes` to `2 GiB`
+/// (`2 * 1024 * 1024 * 1024`) and `enable_hybrid_mode` to `true`.
 #[derive(Debug, Clone, Copy)]
 pub struct HybridMemoryConfig {
-    /// Maximum GPU device VRAM budget (in bytes) for persistent numeric factor storage.
-    /// When the symbolic `factor_bytes` estimate exceeds this limit and `enable_hybrid_mode` is
-    /// `true`, supernode factor panels are automatically partitioned into slabs and streamed
-    /// between host RAM and GPU VRAM.
+    /// Maximum GPU device VRAM budget, in bytes, reserved for persistent numeric factor storage.
+    ///
+    /// When [`SymbolicCholesky::memory_estimates`] reports `factor_bytes` exceeding this limit
+    /// and `enable_hybrid_mode` is `true`, supernode panels are partitioned into contiguous slabs
+    /// capped at `max(device_memory_limit_bytes / size_of::<F>(), 1)` elements per slab and
+    /// staged in host RAM.
     pub device_memory_limit_bytes: usize,
-    /// Enable automatic host-device slab streaming when factors exceed `device_memory_limit_bytes`
-    /// (default `true`).
+    /// Enables automatic host-device out-of-core slab streaming when estimated factor storage
+    /// exceeds `device_memory_limit_bytes` (default: `true`).
+    ///
+    /// When set to `false`, [`HybridSparseCholesky::analyze_csr`] always selects the in-VRAM
+    /// [`SparseCholesky`] path regardless of `device_memory_limit_bytes`.
     pub enable_hybrid_mode: bool,
 }
 
@@ -3203,17 +4647,24 @@ impl Default for HybridMemoryConfig {
     }
 }
 
-/// Execution telemetry reported by [`HybridSparseCholesky`].
+/// Memory-scheduling and slab-partitioning telemetry reported by [`HybridSparseCholesky::stats`].
+///
+/// Allows callers to inspect whether [`HybridSparseCholesky::analyze_csr`] selected the fully
+/// VRAM-resident [`SparseCholesky`] path or activated out-of-core host-staged slab streaming, and
+/// to audit peak GPU device memory versus host RAM staging footprints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HybridStats {
-    /// `true` if out-of-core host-staged slab streaming was activated; `false` if factors fit
-    /// completely inside GPU VRAM.
+    /// `true` if out-of-core host-staged slab streaming was activated; `false` if the factor `L`
+    /// fit within [`HybridMemoryConfig::device_memory_limit_bytes`] (or hybrid mode was disabled)
+    /// and executes completely inside GPU VRAM.
     pub used_hybrid_mode: bool,
-    /// Number of supernode factor slabs (1 when fully resident in VRAM).
+    /// Number of contiguous supernode factor slabs (`1` when fully resident in VRAM).
     pub num_slabs: usize,
-    /// Peak GPU device memory used for factor slabs (in bytes).
+    /// Peak GPU device memory required for an active factor slab (or the full factor when
+    /// VRAM-resident), in bytes.
     pub peak_device_bytes: usize,
-    /// Total host RAM staged for factor slabs (in bytes; 0 when fully VRAM-resident).
+    /// Total host RAM allocated to stage supernode factor panels, in bytes (`0` when fully
+    /// VRAM-resident).
     pub host_staged_bytes: usize,
 }
 
@@ -3239,21 +4690,71 @@ enum HybridCholeskyMode<R: Runtime, F: Float + CubeElement + num_traits::Float> 
     },
 }
 
-/// Hybrid host-device / out-of-core GPU sparse Cholesky solver (`CUDSS_CONFIG_HYBRID_MODE`).
+/// Hybrid host-device / out-of-core GPU supernodal sparse Cholesky solver
+/// (`CUDSS_CONFIG_HYBRID_MODE`).
 ///
-/// Automatically inspects [`SymbolicCholesky::memory_estimates`] after analysis:
-/// - If factor storage fits within [`HybridMemoryConfig::device_memory_limit_bytes`], executes
-///   100% in VRAM via [`SparseCholesky`].
-/// - Otherwise, partitions supernodes into VRAM-bounded slabs, offloads inactive supernode
-///   factors to host RAM, and executes large frontal Cholesky panels on GPU while streaming
-///   active slabs cleanly without VRAM exhaustion.
+/// Designed for large symmetric positive-definite (SPD) linear systems `A x = b`—such as 3D
+/// finite-element or finite-difference PDE discretizations—whose Cholesky factor `L` may exceed
+/// available GPU VRAM.
+///
+/// After symbolic analysis ([`SymbolicCholesky::analyze`]), [`HybridSparseCholesky::analyze_csr`]
+/// compares [`SymbolicCholesky::memory_estimates`]'s `factor_bytes` against
+/// [`HybridMemoryConfig::device_memory_limit_bytes`]:
+/// - **In-VRAM mode**: if `factor_bytes <= device_memory_limit_bytes` or
+///   [`HybridMemoryConfig::enable_hybrid_mode`] is `false`, delegates directly to
+///   [`SparseCholesky`] with zero host staging (`stats().used_hybrid_mode == false`).
+/// - **Out-of-core hybrid mode**: partitions post-ordered supernodes into contiguous slabs capped
+///   at `device_memory_limit_bytes`, stages inactive panels in host RAM, factors large frontal
+///   diagonal panels (`ks >= 32`) on GPU via dense Cholesky (`potrf`), immediately drops child
+///   contribution blocks after parent extend-add, and streams slabs in forward/reverse order
+///   during [`HybridSparseCholesky::solve`].
+///
+/// # References
+///
+/// - J. W. H. Liu (1992), *The Multifrontal Method for Sparse Matrix Solution: Theory and
+///   Practice*, SIAM Review 34(1), 82–109.
+/// - P. R. Amestoy, I. S. Duff, J.-Y. L'Excellent & J. Koster (2001), *A Fully Asynchronous
+///   Multifrontal Solver Using Distributed Dynamic Scheduling*, SIAM J. Matrix Anal. Appl.
+///   23(1), 15–41 (MUMPS out-of-core / memory-bounded multifrontal scheduling).
+/// - NVIDIA `cuDSS` Documentation, `CUDSS_CONFIG_HYBRID_MODE` / `CUDSS_CONFIG_HYBRID_MEMORY_MODE`.
 pub struct HybridSparseCholesky<R: Runtime, F: Float + CubeElement + num_traits::Float> {
     mode: HybridCholeskyMode<R, F>,
     stats: HybridStats,
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> HybridSparseCholesky<R, F> {
-    /// Analyze a device [`CsrMatrix`] under the given [`HybridMemoryConfig`].
+    /// Performs symbolic Cholesky analysis on a device [`CsrMatrix`] and configures in-VRAM or
+    /// host-device out-of-core slab scheduling according to `config`.
+    ///
+    /// Computes the fill-reducing permutation, elimination tree, and supernodal structure via
+    /// [`SymbolicCholesky::analyze`], then evaluates [`SymbolicCholesky::memory_estimates`] to
+    /// decide whether the factor `L` fits in GPU VRAM or must be partitioned into contiguous
+    /// post-order slabs bounded by `config.device_memory_limit_bytes`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used to read the sparsity pattern of `a` and, when in-VRAM mode
+    ///   is selected, allocate GPU factor buffers.
+    /// - `a`: Square symmetric positive-definite [`CsrMatrix`] whose sparsity pattern defines the
+    ///   factor structure.
+    /// - `ordering`: Fill-reducing [`Ordering`] applied before elimination-tree construction.
+    /// - `config`: VRAM budget and hybrid-mode toggle ([`HybridMemoryConfig`]).
+    ///
+    /// # Returns
+    ///
+    /// An analyzed [`HybridSparseCholesky`] instance ready for [`Self::factorize`] and
+    /// [`Self::solve`]; call [`Self::stats`] to inspect the chosen execution mode and slab layout.
+    ///
+    /// # Errors
+    ///
+    /// Propagates CSR read or symbolic analysis errors (e.g., [`LibreSparseError::InvalidCsr`],
+    /// [`LibreSparseError::DimensionMismatch`], [`LibreSparseError::DeviceError`]).
+    ///
+    /// # References
+    ///
+    /// - J. W. H. Liu (1992), *The Multifrontal Method for Sparse Matrix Solution: Theory and
+    ///   Practice*, SIAM Review 34(1), 82–109.
+    /// - NVIDIA `cuDSS` Documentation, `CUDSS_CONFIG_HYBRID_MODE`.
     pub fn analyze_csr(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
@@ -3336,13 +4837,57 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> HybridSparseCholesk
         })
     }
 
-    /// Return hybrid memory scheduling statistics.
+    /// Returns the memory-scheduling and slab-partitioning telemetry selected during
+    /// [`Self::analyze_csr`].
+    ///
+    /// # Returns
+    ///
+    /// A [`HybridStats`] snapshot reporting whether out-of-core slab streaming is active, the
+    /// number of slabs, peak GPU device memory per slab, and total host-staged factor bytes.
     #[inline]
     pub fn stats(&self) -> HybridStats {
         self.stats
     }
 
-    /// Factorize `a` (streaming supernode slabs between host RAM and GPU VRAM when in hybrid mode).
+    /// Computes the numeric Cholesky factorization `P A Pᵀ = L Lᵀ`, using either the in-VRAM
+    /// GPU path or host-device out-of-core supernode slab streaming.
+    ///
+    /// In out-of-core mode, scatters the numeric entries of `a` into host-staged supernode panels
+    /// and sweeps slabs in post-order (children always precede parents):
+    /// 1. Factors each supernode's diagonal panel `L₁₁` on GPU via dense Cholesky (`potrf`) when
+    ///    its column count satisfies `ks >= 32`, or in host `f64` for smaller panels.
+    /// 2. Solves the off-diagonal triangular block `L₂₁ L₁₁ᵀ = A₂₁` (TRSM) and accumulates the
+    ///    Schur update `CB += L₂₁ L₂₁ᵀ` (SYRK).
+    /// 3. Performs multifrontal extend-add of `CB` into the parent supernode and immediately drops
+    ///    the child's contribution block to keep working memory bounded.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used to read `a` and dispatch GPU `potrf` / in-VRAM Cholesky
+    ///   kernels.
+    /// - `a`: Symmetric positive-definite [`CsrMatrix`] sharing the sparsity pattern analyzed in
+    ///   [`Self::analyze_csr`].
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once `L` has been factorized and stored in VRAM or host slabs.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotPositiveDefinite`] if a non-positive or non-finite pivot is
+    ///   encountered (with 1-based permuted column index `pivot`).
+    /// - Propagates matrix transfer, dimension, or GPU kernel errors from `potrf` or
+    ///   [`SparseCholesky::factorize`] (e.g., [`LibreSparseError::DimensionMismatch`],
+    ///   [`LibreSparseError::DeviceError`]).
+    ///
+    /// # References
+    ///
+    /// - J. W. H. Liu (1992), *The Multifrontal Method for Sparse Matrix Solution: Theory and
+    ///   Practice*, SIAM Review 34(1), 82–109.
+    /// - P. R. Amestoy, I. S. Duff, J.-Y. L'Excellent & J. Koster (2001), *A Fully Asynchronous
+    ///   Multifrontal Solver Using Distributed Dynamic Scheduling*, SIAM J. Matrix Anal. Appl.
+    ///   23(1), 15–41.
+    /// - NVIDIA `cuDSS` Documentation, `CUDSS_CONFIG_HYBRID_MODE`.
     pub fn factorize(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
         match &mut self.mode {
             HybridCholeskyMode::InVram(solver) => solver.factorize(client, a),
@@ -3499,7 +5044,37 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> HybridSparseCholesk
         }
     }
 
-    /// Solve $A x = b$ (streaming factor slabs in forward and reverse order when in hybrid mode).
+    /// Solves the linear system `A x = b` using the factorized Cholesky factor `P A Pᵀ = L Lᵀ`.
+    ///
+    /// In in-VRAM mode, delegates directly to [`SparseCholesky::solve`]. In out-of-core hybrid
+    /// mode, permutes `b` by `P`, streams host-staged supernode slabs in forward post-order to
+    /// solve `L y = P b` in `f64`, streams slabs in reverse order to solve `Lᵀ z = y`, and writes
+    /// the unpermuted solution `x = Pᵀ z` back to the device vector `x`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Compute client used to read `b`, dispatch in-VRAM triangular solves (if
+    ///   applicable), and upload the solution to `x`.
+    /// - `b`: Right-hand side [`DeviceVec`] of length `n`.
+    /// - `x`: Pre-allocated output [`DeviceVec`] of length `n` overwritten with the solution.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once the solution has been written into `x`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not yet been called
+    ///   successfully.
+    /// - Propagates vector length or device transfer errors from [`DeviceVec`] /
+    ///   [`SparseCholesky::solve`] (e.g., [`LibreSparseError::DimensionMismatch`],
+    ///   [`LibreSparseError::DeviceError`]).
+    ///
+    /// # References
+    ///
+    /// - J. W. H. Liu (1992), *The Multifrontal Method for Sparse Matrix Solution: Theory and
+    ///   Practice*, SIAM Review 34(1), 82–109.
+    /// - NVIDIA `cuDSS` Documentation, `CUDSS_CONFIG_HYBRID_MODE`.
     pub fn solve(
         &mut self,
         client: &ComputeClient<R>,

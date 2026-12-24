@@ -1,17 +1,23 @@
-//! Zero-copy external GPU buffer export and zero-host-roundtrip D2D interop for CUDA
-//! (`CUdeviceptr`), WebGPU (`wgpu::Buffer` + shared `WgpuSetup`), and Vulkan (`VkBuffer`).
+//! Zero-copy external GPU buffer export and zero-host-roundtrip device-to-device (D2D)
+//! interoperability for CUDA (`CUdeviceptr`), WebGPU (`wgpu::Buffer` + shared `WgpuSetup`),
+//! and Vulkan (`VkBuffer`).
 //!
 //! ## Zero-Copy Export (`CudaBufferView` / `WgpuBufferView`)
 //! `libresparse` device containers (`DeviceVec`, `DenseMatrix`, `CsrMatrix`, `CsrMatrix64`,
 //! `ComplexDeviceVec`, `ComplexDenseMatrix`) can expose their live GPU allocations directly to
-//! external libraries (Ceres GPU, PyTorch/JAX via DLPack, custom CUDA/Vulkan/WGPU shaders)
-//! with **zero copies and zero host round-trips** via pinned RAII resource views. While a view
-//! guard is held, CubeCL's memory pool cannot reuse or reclaim the underlying GPU allocation.
+//! external libraries — such as PyTorch, JAX, CuPy (via DLPack or `__cuda_array_interface__`),
+//! Ceres GPU, custom CUDA kernels, or external Vulkan/WGPU compute and render pipelines — with
+//! **zero copies and zero host round-trips** via pinned RAII resource views.
+//!
+//! Exporting a view synchronizes pending CubeCL kernels on the container's stream so external
+//! consumers immediately see up-to-date bytes, and holds an internal CubeCL resource guard so
+//! CubeCL's memory pool cannot reclaim or reuse the GPU allocation until the view is dropped.
 //!
 //! ## Zero-Host-Roundtrip D2D Import & Write-Back
-//! Caller-owned external buffers (`CUdeviceptr`, `wgpu::Buffer`, `VkBuffer`) can be imported into
-//! `libresparse` containers or written back directly on the GPU via `cuMemcpyDtoD_v2` (CUDA) or
-//! `wgpu::CommandEncoder::copy_buffer_to_buffer` (WGPU/Vulkan), avoiding PCIe/host staging.
+//! Caller-owned external GPU buffers (`CUdeviceptr`, `wgpu::Buffer`, `VkBuffer`) can be
+//! imported into `libresparse` containers or written back directly on the GPU via
+//! `cuMemcpyDtoD_v2` (CUDA) or `wgpu::CommandEncoder::copy_buffer_to_buffer` (WGPU/Vulkan),
+//! completely avoiding PCIe/host staging transfers.
 
 #[cfg(any(feature = "cuda", feature = "wgpu"))]
 use core::any::Any;
@@ -37,30 +43,43 @@ use crate::types::{CsrMatrix, CsrMatrix64, DeviceVec};
 // ============================================================================
 
 /// Kind of external GPU memory handle carried by [`GpuBufferDesc`].
+///
+/// Uses `#[repr(i32)]` so descriptors can cross C/FFI boundaries (e.g., Python/C++ DLPack
+/// bridges) without wrapper translation.
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuMemoryKind {
-    /// Raw NVIDIA CUDA device pointer (`CUdeviceptr`, stored as `u64`).
+    /// Raw NVIDIA CUDA device pointer (`CUdeviceptr`, stored in `handle` as `u64`, with
+    /// `offset_bytes == 0` because the pointer is already offset-adjusted).
     CudaDevicePtr = 0,
-    /// `wgpu::Buffer` pointer/handle (`offset_bytes` relative to the `wgpu::Buffer` base).
+    /// Pointer to a pinned `wgpu::Buffer` handle (`offset_bytes` gives the byte offset inside
+    /// the underlying `wgpu::Buffer` slab).
     WgpuBuffer = 1,
-    /// Raw Vulkan `VkBuffer` handle (`u64`).
+    /// Raw Vulkan `VkBuffer` handle (`ash::vk::Buffer` encoded as `u64`).
     VulkanBuffer = 2,
 }
 
 /// C-ABI / DLPack-compatible descriptor for an exported GPU memory slice.
+///
+/// Commonly constructed via `CudaBufferView::as_desc` or `WgpuBufferView::as_desc` and passed
+/// across FFI to PyTorch, JAX, CuPy, Ceres GPU, or custom C++/Vulkan/CUDA kernels. The
+/// descriptor remains valid only while the originating RAII view guard (`CudaBufferView` or
+/// `WgpuBufferView`) is kept alive.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GpuBufferDesc {
-    /// External memory handle kind (`CudaDevicePtr`, `WgpuBuffer`, or `VulkanBuffer`).
+    /// External memory handle kind ([`GpuMemoryKind::CudaDevicePtr`],
+    /// [`GpuMemoryKind::WgpuBuffer`], or [`GpuMemoryKind::VulkanBuffer`]).
     pub kind: GpuMemoryKind,
     /// Device ordinal (CUDA GPU index, or `0` for WGPU/Vulkan).
     pub device_id: i32,
-    /// Raw handle value (`CUdeviceptr` on CUDA, `VkBuffer` on Vulkan, or pointer cast on WGPU).
+    /// Raw handle value (`CUdeviceptr` on CUDA, `VkBuffer` on Vulkan, or `*const wgpu::Buffer`
+    /// cast to `u64` on WGPU).
     pub handle: u64,
-    /// Byte offset from the start of the underlying allocation (`0` for offset-adjusted CUDA ptrs).
+    /// Byte offset from the start of the underlying allocation (`0` for offset-adjusted CUDA
+    /// device pointers; sub-allocation offset on WGPU/Vulkan).
     pub offset_bytes: u64,
-    /// Valid accessible byte length of this slice.
+    /// Valid accessible byte length of this exported slice.
     pub size_bytes: u64,
 }
 
@@ -230,11 +249,16 @@ mod cuda_driver {
     }
 }
 
-/// Pinned zero-copy view of a CUDA GPU allocation owned by `libresparse`.
+/// Pinned zero-copy RAII view of a CUDA GPU allocation owned by `libresparse`.
 ///
-/// While this guard is alive, CubeCL's memory allocator will not reclaim or reuse the underlying
-/// device memory, allowing external CUDA libraries (Ceres GPU, PyTorch/JAX, custom CUDA kernels)
-/// to read or write [`Self::cu_device_ptr()`] directly with **zero copies**.
+/// Commonly used to hand live `libresparse` buffers directly to PyTorch, JAX, CuPy (via
+/// DLPack or `__cuda_array_interface__`), Ceres GPU, cuSPARSE/cuSOLVER, or custom CUDA C++
+/// kernels without copying data through host memory.
+///
+/// While this guard is alive, CubeCL's memory allocator will not reclaim or reuse the
+/// underlying device memory. External callers must finish all GPU work referencing
+/// [`Self::cu_device_ptr`] (and synchronize their CUDA stream if different from CubeCL's)
+/// before dropping this view or launching further `libresparse` kernels on the container.
 #[cfg(feature = "cuda")]
 pub struct CudaBufferView {
     ptr: u64,
@@ -256,25 +280,52 @@ impl core::fmt::Debug for CudaBufferView {
 
 #[cfg(feature = "cuda")]
 impl CudaBufferView {
-    /// Raw CUDA device pointer (`CUdeviceptr`), already offset-adjusted.
+    /// Returns the raw CUDA device pointer (`CUdeviceptr`), already adjusted for any CubeCL
+    /// sub-allocation offset.
+    ///
+    /// # Parameters
+    /// - `self`: Reference to this pinned [`CudaBufferView`].
+    ///
+    /// # Returns
+    /// Offset-adjusted `CUdeviceptr` as `u64`.
     #[inline]
     pub fn cu_device_ptr(&self) -> u64 {
         self.ptr
     }
 
-    /// Valid byte length of the exported GPU slice.
+    /// Returns the valid accessible byte length of the exported GPU slice.
+    ///
+    /// # Parameters
+    /// - `self`: Reference to this pinned [`CudaBufferView`].
+    ///
+    /// # Returns
+    /// Accessible length in bytes.
     #[inline]
     pub fn byte_len(&self) -> u64 {
         self.size_bytes
     }
 
-    /// Device ordinal.
+    /// Returns the CUDA device ordinal on which this buffer resides.
+    ///
+    /// # Parameters
+    /// - `self`: Reference to this pinned [`CudaBufferView`].
+    ///
+    /// # Returns
+    /// 0-based CUDA device ordinal.
     #[inline]
     pub fn device_id(&self) -> i32 {
         self.device_id
     }
 
-    /// DLPack-compatible buffer descriptor.
+    /// Builds a C-ABI / DLPack-compatible [`GpuBufferDesc`] describing this pinned CUDA slice.
+    ///
+    /// The returned descriptor is valid only for the lifetime of `self`.
+    ///
+    /// # Parameters
+    /// - `self`: Reference to this pinned [`CudaBufferView`].
+    ///
+    /// # Returns
+    /// A [`GpuBufferDesc`] with `kind = GpuMemoryKind::CudaDevicePtr` and `offset_bytes = 0`.
     #[inline]
     pub fn as_desc(&self) -> GpuBufferDesc {
         GpuBufferDesc {
@@ -317,7 +368,21 @@ fn export_cuda_handle(
     export_cuda_handle_unsynced(client, handle, logical_bytes)
 }
 
-/// Export a [`DeviceVec`] as a zero-copy pinned [`CudaBufferView`] (`CUdeviceptr`).
+/// Exports a [`DeviceVec`] as a zero-copy pinned [`CudaBufferView`] (`CUdeviceptr`).
+///
+/// Synchronizes `client` before returning so any pending CubeCL kernels writing to `v` are
+/// visible to external CUDA consumers.
+///
+/// # Parameters
+/// - `client`: CUDA [`ComputeClient`] owning `v`.
+/// - `v`: Device vector to expose without copying.
+///
+/// # Returns
+/// A pinned [`CudaBufferView`] covering `v.len() * size_of::<T>()` bytes.
+///
+/// # Errors
+/// Returns [`LibreSparseError::DeviceError`] if synchronizing `client` or pinning the CubeCL
+/// resource fails.
 #[cfg(feature = "cuda")]
 pub fn vec_as_cuda_view<T: CubePrimitive + CubeElement>(
     client: &ComputeClient<cubecl::cuda::CudaRuntime>,
@@ -335,7 +400,24 @@ pub(crate) fn vec_as_cuda_view_unsynced<T: CubePrimitive + CubeElement>(
     export_cuda_handle_unsynced(client, v.handle(), (v.len() * size_of::<T>()) as u64)
 }
 
-/// Export a column-major [`DenseMatrix`] as a zero-copy pinned [`CudaBufferView`] (`CUdeviceptr`).
+/// Exports a column-major [`DenseMatrix`] as a zero-copy pinned [`CudaBufferView`]
+/// (`CUdeviceptr`).
+///
+/// Synchronizes `client` before returning. The exported buffer uses column-major layout with
+/// leading dimension `m.ld()` and exposes `m.nrows() * m.ncols() * size_of::<F>()` bytes
+/// (clamped to the underlying allocation size; intended for tightly packed `ld == nrows`
+/// matrices).
+///
+/// # Parameters
+/// - `client`: CUDA [`ComputeClient`] owning `m`.
+/// - `m`: Column-major [`DenseMatrix`] to expose without copying.
+///
+/// # Returns
+/// A pinned [`CudaBufferView`] referencing `m`'s backing CUDA memory.
+///
+/// # Errors
+/// Returns [`LibreSparseError::DeviceError`] if synchronizing `client` or pinning the CubeCL
+/// resource fails.
 #[cfg(feature = "cuda")]
 pub fn dense_as_cuda_view<F: Float + CubeElement>(
     client: &ComputeClient<cubecl::cuda::CudaRuntime>,
@@ -348,7 +430,22 @@ pub fn dense_as_cuda_view<F: Float + CubeElement>(
     )
 }
 
-/// Export a [`CsrMatrix`] values array as a zero-copy pinned [`CudaBufferView`] (`CUdeviceptr`).
+/// Exports a 32-bit [`CsrMatrix`]'s non-zero `values` buffer as a zero-copy pinned
+/// [`CudaBufferView`] (`CUdeviceptr`).
+///
+/// Synchronizes `client` before returning. Useful for updating or reading sparse numerical
+/// entries directly from external CUDA code while preserving the CSR sparsity pattern.
+///
+/// # Parameters
+/// - `client`: CUDA [`ComputeClient`] owning `a`.
+/// - `a`: Sparse [`CsrMatrix`] whose `values` buffer is exported.
+///
+/// # Returns
+/// A pinned [`CudaBufferView`] covering `a.nnz() * size_of::<F>()` bytes.
+///
+/// # Errors
+/// Returns [`LibreSparseError::DeviceError`] if synchronizing `client` or pinning the CubeCL
+/// resource fails.
 #[cfg(feature = "cuda")]
 pub fn csr_values_as_cuda_view<F: Float + CubeElement>(
     client: &ComputeClient<cubecl::cuda::CudaRuntime>,
@@ -357,7 +454,21 @@ pub fn csr_values_as_cuda_view<F: Float + CubeElement>(
     export_cuda_handle(client, a.values_handle(), (a.nnz() * size_of::<F>()) as u64)
 }
 
-/// Export a [`CsrMatrix64`] values array as a zero-copy pinned [`CudaBufferView`] (`CUdeviceptr`).
+/// Exports a 64-bit [`CsrMatrix64`]'s non-zero `values` buffer as a zero-copy pinned
+/// [`CudaBufferView`] (`CUdeviceptr`).
+///
+/// Synchronizes `client` before returning.
+///
+/// # Parameters
+/// - `client`: CUDA [`ComputeClient`] owning `a`.
+/// - `a`: 64-bit sparse [`CsrMatrix64`] whose `values` buffer is exported.
+///
+/// # Returns
+/// A pinned [`CudaBufferView`] covering `a.nnz() * size_of::<F>()` bytes.
+///
+/// # Errors
+/// Returns [`LibreSparseError::DeviceError`] if synchronizing `client` or pinning the CubeCL
+/// resource fails.
 #[cfg(feature = "cuda")]
 pub fn csr64_values_as_cuda_view<F: Float + CubeElement>(
     client: &ComputeClient<cubecl::cuda::CudaRuntime>,
@@ -366,7 +477,20 @@ pub fn csr64_values_as_cuda_view<F: Float + CubeElement>(
     export_cuda_handle(client, a.values_handle(), (a.nnz() * size_of::<F>()) as u64)
 }
 
-/// Export a [`ComplexDeviceVec`] split `(re, im)` buffers as zero-copy pinned [`CudaBufferView`]s.
+/// Exports a [`ComplexDeviceVec`]'s split `(re, im)` device buffers as a pair of zero-copy
+/// pinned [`CudaBufferView`]s.
+///
+/// # Parameters
+/// - `client`: CUDA [`ComputeClient`] owning `v`.
+/// - `v`: Complex device vector whose real and imaginary arrays are exported.
+///
+/// # Returns
+/// A tuple `(re_view, im_view)` of pinned [`CudaBufferView`]s, each covering
+/// `v.len() * size_of::<F>()` bytes.
+///
+/// # Errors
+/// Returns [`LibreSparseError::DeviceError`] if synchronizing `client` or pinning either
+/// buffer fails.
 #[cfg(feature = "cuda")]
 pub fn complex_vec_as_cuda_views<F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<cubecl::cuda::CudaRuntime>,
@@ -378,7 +502,20 @@ pub fn complex_vec_as_cuda_views<F: Float + CubeElement + num_traits::Float>(
     ))
 }
 
-/// Export a [`ComplexDenseMatrix`] split `(re, im)` buffers as zero-copy pinned [`CudaBufferView`]s.
+/// Exports a [`ComplexDenseMatrix`]'s split `(re, im)` column-major device buffers as a pair
+/// of zero-copy pinned [`CudaBufferView`]s.
+///
+/// # Parameters
+/// - `client`: CUDA [`ComputeClient`] owning `m`.
+/// - `m`: Complex dense matrix whose real and imaginary arrays are exported.
+///
+/// # Returns
+/// A tuple `(re_view, im_view)` of pinned [`CudaBufferView`]s, each covering
+/// `m.nrows() * m.ncols() * size_of::<F>()` bytes.
+///
+/// # Errors
+/// Returns [`LibreSparseError::DeviceError`] if synchronizing `client` or pinning either
+/// buffer fails.
 #[cfg(feature = "cuda")]
 pub fn complex_dense_as_cuda_views<F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<cubecl::cuda::CudaRuntime>,
@@ -390,7 +527,21 @@ pub fn complex_dense_as_cuda_views<F: Float + CubeElement + num_traits::Float>(
     ))
 }
 
-/// Allocate raw CUDA device memory (`cuMemAlloc_v2`) for external interop workflows and tests.
+/// Allocates raw CUDA device memory via `cuMemAlloc_v2` for external interop workflows and
+/// tests.
+///
+/// Allocates at least `4` bytes when `bytes == 0`. Caller is responsible for freeing the
+/// returned pointer with [`cuda_device_free`].
+///
+/// # Parameters
+/// - `bytes`: Minimum number of bytes to allocate on the active CUDA context.
+///
+/// # Returns
+/// A non-null raw CUDA device pointer (`CUdeviceptr` as `u64`).
+///
+/// # Errors
+/// Returns [`LibreSparseError::DeviceError`] if loading `libcuda`, binding the CUDA context,
+/// or calling `cuMemAlloc_v2` fails.
 #[cfg(feature = "cuda")]
 pub fn cuda_device_alloc(bytes: usize) -> Result<u64> {
     let drv = cuda_driver::api()?;
@@ -400,11 +551,25 @@ pub fn cuda_device_alloc(bytes: usize) -> Result<u64> {
     Ok(ptr)
 }
 
-/// Free raw CUDA device memory previously allocated with [`cuda_device_alloc`] (`cuMemFree_v2`).
+/// Frees raw CUDA device memory previously allocated on the active CUDA context via
+/// `cuMemFree_v2`.
+///
+/// Passing `dev_ptr == 0` is a safe no-op.
+///
+/// # Parameters
+/// - `dev_ptr`: Raw `CUdeviceptr` returned by [`cuda_device_alloc`] (or `0`).
+///
+/// # Returns
+/// `Ok(())` after freeing the allocation.
+///
+/// # Errors
+/// Returns [`LibreSparseError::DeviceError`] if loading the CUDA driver API or calling
+/// `cuMemFree_v2` fails.
 ///
 /// # Safety
-/// `dev_ptr` must be a valid CUDA device pointer allocated on the active CUDA context and not
-/// already freed.
+/// - `dev_ptr` must be either `0` or a valid CUDA device pointer allocated on the active CUDA
+///   context that has not already been freed.
+/// - No live kernels or views may access `dev_ptr` concurrently or after this call.
 #[cfg(feature = "cuda")]
 pub unsafe fn cuda_device_free(dev_ptr: u64) -> Result<()> {
     if dev_ptr == 0 {
@@ -415,10 +580,29 @@ pub unsafe fn cuda_device_free(dev_ptr: u64) -> Result<()> {
     cuda_driver::check(rc, "cuMemFree_v2")
 }
 
-/// Perform a zero-host-roundtrip GPU-to-GPU copy (`cuMemcpyDtoD_v2`).
+/// Performs a zero-host-roundtrip GPU-to-GPU memory copy via `cuMemcpyDtoD_v2`.
+///
+/// Passing `bytes == 0` is a no-op.
+///
+/// # Parameters
+/// - `dst_ptr`: Destination `CUdeviceptr` in CUDA device memory.
+/// - `src_ptr`: Source `CUdeviceptr` in CUDA device memory.
+/// - `bytes`: Number of bytes to copy from `src_ptr` to `dst_ptr`.
+///
+/// # Returns
+/// `Ok(())` after `cuMemcpyDtoD_v2` succeeds.
+///
+/// # Errors
+/// Returns [`LibreSparseError::DeviceError`] if `bytes > 0` and either pointer is `0`, or if
+/// loading the CUDA driver API or calling `cuMemcpyDtoD_v2` fails.
 ///
 /// # Safety
-/// `dst_ptr` and `src_ptr` must be valid CUDA device pointers with at least `bytes` accessible.
+/// - `dst_ptr` must be a valid writable CUDA device pointer with at least `bytes` accessible
+///   on the active CUDA context.
+/// - `src_ptr` must be a valid readable CUDA device pointer with at least `bytes` accessible
+///   on the active CUDA context.
+/// - The source and destination byte ranges must not overlap, and no concurrent GPU kernels
+///   may race on either range.
 #[cfg(feature = "cuda")]
 pub unsafe fn cuda_memcpy_dtod(dst_ptr: u64, src_ptr: u64, bytes: usize) -> Result<()> {
     if bytes == 0 {
@@ -434,10 +618,23 @@ pub unsafe fn cuda_memcpy_dtod(dst_ptr: u64, src_ptr: u64, bytes: usize) -> Resu
     cuda_driver::check(rc, "cuMemcpyDtoD_v2")
 }
 
-/// Copy raw host bytes directly into a caller-owned `CUdeviceptr` (`cuMemcpyHtoD_v2`).
+/// Copies raw host bytes directly into a caller-owned `CUdeviceptr` via `cuMemcpyHtoD_v2`.
+///
+/// # Parameters
+/// - `dst_ptr`: Destination `CUdeviceptr` in CUDA device memory.
+/// - `src`: Source byte slice in host memory (no-op if empty).
+///
+/// # Returns
+/// `Ok(())` after `cuMemcpyHtoD_v2` succeeds.
+///
+/// # Errors
+/// Returns [`LibreSparseError::DeviceError`] if loading the CUDA driver API or calling
+/// `cuMemcpyHtoD_v2` fails.
 ///
 /// # Safety
-/// `dst_ptr` must be a valid CUDA device pointer with at least `src.len()` bytes accessible.
+/// - `dst_ptr` must be a valid writable CUDA device pointer with at least `src.len()` bytes
+///   accessible on the active CUDA context.
+/// - No concurrent GPU kernel may race on `[dst_ptr, dst_ptr + src.len())`.
 #[cfg(feature = "cuda")]
 pub unsafe fn cuda_memcpy_htod(dst_ptr: u64, src: &[u8]) -> Result<()> {
     if src.is_empty() {
@@ -448,10 +645,24 @@ pub unsafe fn cuda_memcpy_htod(dst_ptr: u64, src: &[u8]) -> Result<()> {
     cuda_driver::check(rc, "cuMemcpyHtoD_v2")
 }
 
-/// Copy raw bytes from a caller-owned `CUdeviceptr` to host (`cuMemcpyDtoH_v2`).
+/// Copies raw bytes from a caller-owned `CUdeviceptr` into host memory via `cuMemcpyDtoH_v2`.
+///
+/// # Parameters
+/// - `dst`: Destination mutable byte slice in host memory (no-op if empty).
+/// - `src_ptr`: Source `CUdeviceptr` in CUDA device memory.
+///
+/// # Returns
+/// `Ok(())` after `cuMemcpyDtoH_v2` succeeds.
+///
+/// # Errors
+/// Returns [`LibreSparseError::DeviceError`] if loading the CUDA driver API or calling
+/// `cuMemcpyDtoH_v2` fails.
 ///
 /// # Safety
-/// `src_ptr` must be a valid CUDA device pointer with at least `dst.len()` bytes accessible.
+/// - `src_ptr` must be a valid readable CUDA device pointer with at least `dst.len()` bytes
+///   accessible on the active CUDA context.
+/// - Any prior GPU kernels writing to `[src_ptr, src_ptr + dst.len())` must have completed
+///   or be synchronized on the default stream.
 #[cfg(feature = "cuda")]
 pub unsafe fn cuda_memcpy_dtoh(dst: &mut [u8], src_ptr: u64) -> Result<()> {
     if dst.is_empty() {
@@ -462,7 +673,15 @@ pub unsafe fn cuda_memcpy_dtoh(dst: &mut [u8], src_ptr: u64) -> Result<()> {
     cuda_driver::check(rc, "cuMemcpyDtoH_v2")
 }
 
-/// Synchronize the active CUDA context (`cuCtxSynchronize`).
+/// Synchronizes the active CUDA context via `cuCtxSynchronize`, blocking the calling host
+/// thread until all previously submitted CUDA work across all streams in the context finishes.
+///
+/// # Returns
+/// `Ok(())` once the CUDA context is idle.
+///
+/// # Errors
+/// Returns [`LibreSparseError::DeviceError`] if loading the CUDA driver API or calling
+/// `cuCtxSynchronize` fails.
 #[cfg(feature = "cuda")]
 pub fn cuda_ctx_synchronize() -> Result<()> {
     let drv = cuda_driver::api()?;
@@ -470,12 +689,26 @@ pub fn cuda_ctx_synchronize() -> Result<()> {
     cuda_driver::check(rc, "cuCtxSynchronize")
 }
 
-/// Import a caller-owned CUDA device buffer (`CUdeviceptr`) into a [`DeviceVec`] via GPU-to-GPU
-/// `cuMemcpyDtoD_v2` with **zero host round-trips**.
+/// Imports a caller-owned CUDA device buffer (`CUdeviceptr`) into a newly allocated
+/// [`DeviceVec`] via GPU-to-GPU `cuMemcpyDtoD_v2` with **zero host round-trips**.
+///
+/// # Parameters
+/// - `client`: CUDA [`ComputeClient`] on the same GPU device as `src_dev_ptr`.
+/// - `src_dev_ptr`: Source `CUdeviceptr` pointing to `len` contiguous elements of `T`.
+/// - `len`: Number of elements of type `T` to copy.
+///
+/// # Returns
+/// A newly allocated [`DeviceVec`] of length `len` populated from `src_dev_ptr`.
+///
+/// # Errors
+/// Returns [`LibreSparseError::DeviceError`] if `len > 0` and `src_dev_ptr == 0`, or if
+/// CubeCL synchronization, resource pinning, or `cuMemcpyDtoD_v2` fails.
 ///
 /// # Safety
-/// `src_dev_ptr` must point to at least `len * size_of::<T>()` readable bytes in device memory
-/// on the same CUDA device as `client`.
+/// - `src_dev_ptr` must point to at least `len * size_of::<T>()` readable bytes in CUDA device
+///   memory on the same CUDA device/context as `client`, initialized as valid bit patterns of
+///   type `T`.
+/// - External producers writing to `src_dev_ptr` must have finished before this call.
 #[cfg(feature = "cuda")]
 pub unsafe fn vec_from_cuda_ptr<T: Numeric + CubeElement>(
     client: &ComputeClient<cubecl::cuda::CudaRuntime>,
@@ -487,11 +720,25 @@ pub unsafe fn vec_from_cuda_ptr<T: Numeric + CubeElement>(
     Ok(dst)
 }
 
-/// Copy directly from a caller-owned `CUdeviceptr` into an existing [`DeviceVec`] on GPU with
-/// **zero host round-trips**.
+/// Copies directly on the GPU from a caller-owned `CUdeviceptr` into an existing [`DeviceVec`]
+/// via `cuMemcpyDtoD_v2` with **zero host round-trips**.
+///
+/// # Parameters
+/// - `client`: CUDA [`ComputeClient`] owning `dst`.
+/// - `src_dev_ptr`: Source `CUdeviceptr` holding `dst.len()` elements of type `T`.
+/// - `dst`: Destination [`DeviceVec`] overwritten in-place.
+///
+/// # Returns
+/// `Ok(())` after the D2D copy completes (no-op if `dst.is_empty()`).
+///
+/// # Errors
+/// Returns [`LibreSparseError::DeviceError`] if `dst` is non-empty and `src_dev_ptr == 0`, or
+/// if synchronization, resource pinning, or `cuMemcpyDtoD_v2` fails.
 ///
 /// # Safety
-/// `src_dev_ptr` must point to at least `dst.len() * size_of::<T>()` readable bytes on device.
+/// - `src_dev_ptr` must point to at least `dst.len() * size_of::<T>()` readable bytes on the
+///   same CUDA device as `client`, with valid `T` representations.
+/// - `src_dev_ptr` must not alias `dst`'s backing buffer.
 #[cfg(feature = "cuda")]
 pub unsafe fn vec_copy_from_cuda_ptr<T: CubePrimitive + CubeElement>(
     client: &ComputeClient<cubecl::cuda::CudaRuntime>,
@@ -506,11 +753,25 @@ pub unsafe fn vec_copy_from_cuda_ptr<T: CubePrimitive + CubeElement>(
     unsafe { cuda_memcpy_dtod(view.cu_device_ptr(), src_dev_ptr, bytes) }
 }
 
-/// Copy directly from a [`DeviceVec`] into a caller-owned `CUdeviceptr` on GPU with **zero host
-/// round-trips**.
+/// Copies directly on the GPU from a [`DeviceVec`] into a caller-owned `CUdeviceptr` via
+/// `cuMemcpyDtoD_v2` with **zero host round-trips**.
+///
+/// # Parameters
+/// - `client`: CUDA [`ComputeClient`] owning `src`.
+/// - `src`: Source [`DeviceVec`] residing in device memory.
+/// - `dst_dev_ptr`: Destination `CUdeviceptr` with room for `src.len()` elements of type `T`.
+///
+/// # Returns
+/// `Ok(())` after the D2D copy completes (no-op if `src.is_empty()`).
+///
+/// # Errors
+/// Returns [`LibreSparseError::DeviceError`] if `src` is non-empty and `dst_dev_ptr == 0`, or
+/// if synchronization, resource pinning, or `cuMemcpyDtoD_v2` fails.
 ///
 /// # Safety
-/// `dst_dev_ptr` must point to at least `src.len() * size_of::<T>()` writable bytes on device.
+/// - `dst_dev_ptr` must point to at least `src.len() * size_of::<T>()` writable bytes on the
+///   same CUDA device as `client`.
+/// - `dst_dev_ptr` must not alias `src`'s backing buffer.
 #[cfg(feature = "cuda")]
 pub unsafe fn vec_copy_to_cuda_ptr<T: CubePrimitive + CubeElement>(
     client: &ComputeClient<cubecl::cuda::CudaRuntime>,
@@ -525,11 +786,27 @@ pub unsafe fn vec_copy_to_cuda_ptr<T: CubePrimitive + CubeElement>(
     unsafe { cuda_memcpy_dtod(dst_dev_ptr, view.cu_device_ptr(), bytes) }
 }
 
-/// Import a caller-owned column-major CUDA device buffer (`CUdeviceptr`) into a [`DenseMatrix`]
-/// via GPU-to-GPU `cuMemcpyDtoD_v2` with **zero host round-trips**.
+/// Imports a caller-owned tightly packed column-major CUDA device buffer (`CUdeviceptr`) into
+/// a newly allocated [`DenseMatrix`] via GPU-to-GPU `cuMemcpyDtoD_v2` with **zero host
+/// round-trips**.
+///
+/// # Parameters
+/// - `client`: CUDA [`ComputeClient`] on the same GPU device as `src_dev_ptr`.
+/// - `nrows`: Number of matrix rows.
+/// - `ncols`: Number of matrix columns.
+/// - `src_dev_ptr`: Source `CUdeviceptr` storing `nrows * ncols` elements in tightly packed
+///   column-major order (`ld == nrows`).
+///
+/// # Returns
+/// A tightly packed column-major [`DenseMatrix`] of shape `nrows × ncols` in device memory.
+///
+/// # Errors
+/// Returns [`LibreSparseError::DeviceError`] if `nrows * ncols > 0` and `src_dev_ptr == 0`,
+/// or if synchronization, resource pinning, or `cuMemcpyDtoD_v2` fails.
 ///
 /// # Safety
-/// `src_dev_ptr` must point to at least `nrows * ncols * size_of::<F>()` readable bytes on device.
+/// - `src_dev_ptr` must point to at least `nrows * ncols * size_of::<F>()` readable bytes on
+///   the same CUDA device as `client`, storing valid `F` values in column-major order.
 #[cfg(feature = "cuda")]
 pub unsafe fn dense_from_cuda_ptr<F: Float + CubeElement>(
     client: &ComputeClient<cubecl::cuda::CudaRuntime>,
@@ -542,10 +819,26 @@ pub unsafe fn dense_from_cuda_ptr<F: Float + CubeElement>(
     Ok(dst)
 }
 
-/// Copy directly from a caller-owned `CUdeviceptr` into an existing [`DenseMatrix`] on GPU.
+/// Copies directly on the GPU from a caller-owned tightly packed column-major `CUdeviceptr`
+/// into an existing [`DenseMatrix`] (`ld == nrows`) via `cuMemcpyDtoD_v2`.
+///
+/// # Parameters
+/// - `client`: CUDA [`ComputeClient`] owning `dst`.
+/// - `src_dev_ptr`: Source `CUdeviceptr` storing `dst.nrows() * dst.ncols()` column-major
+///   elements of type `F`.
+/// - `dst`: Destination tightly packed [`DenseMatrix`] overwritten in-place.
+///
+/// # Returns
+/// `Ok(())` after the D2D copy completes (no-op if `dst.is_empty()`).
+///
+/// # Errors
+/// Returns [`LibreSparseError::DeviceError`] if `dst` is non-empty and `src_dev_ptr == 0`, or
+/// if synchronization, resource pinning, or `cuMemcpyDtoD_v2` fails.
 ///
 /// # Safety
-/// `src_dev_ptr` must point to at least `dst.nrows() * dst.ncols() * size_of::<F>()` readable bytes.
+/// - `src_dev_ptr` must point to at least `dst.nrows() * dst.ncols() * size_of::<F>()`
+///   readable bytes on the same CUDA device as `client`, and must not alias `dst`.
+/// - `dst` should be tightly packed (`dst.ld() == dst.nrows()`).
 #[cfg(feature = "cuda")]
 pub unsafe fn dense_copy_from_cuda_ptr<F: Float + CubeElement>(
     client: &ComputeClient<cubecl::cuda::CudaRuntime>,
@@ -560,10 +853,26 @@ pub unsafe fn dense_copy_from_cuda_ptr<F: Float + CubeElement>(
     unsafe { cuda_memcpy_dtod(view.cu_device_ptr(), src_dev_ptr, bytes) }
 }
 
-/// Copy directly from a [`DenseMatrix`] into a caller-owned `CUdeviceptr` on GPU.
+/// Copies directly on the GPU from a tightly packed column-major [`DenseMatrix`]
+/// (`ld == nrows`) into a caller-owned `CUdeviceptr` via `cuMemcpyDtoD_v2`.
+///
+/// # Parameters
+/// - `client`: CUDA [`ComputeClient`] owning `src`.
+/// - `src`: Source tightly packed column-major [`DenseMatrix`].
+/// - `dst_dev_ptr`: Destination `CUdeviceptr` with room for `src.nrows() * src.ncols()`
+///   elements of type `F`.
+///
+/// # Returns
+/// `Ok(())` after the D2D copy completes (no-op if `src.is_empty()`).
+///
+/// # Errors
+/// Returns [`LibreSparseError::DeviceError`] if `src` is non-empty and `dst_dev_ptr == 0`, or
+/// if synchronization, resource pinning, or `cuMemcpyDtoD_v2` fails.
 ///
 /// # Safety
-/// `dst_dev_ptr` must point to at least `src.nrows() * src.ncols() * size_of::<F>()` writable bytes.
+/// - `dst_dev_ptr` must point to at least `src.nrows() * src.ncols() * size_of::<F>()`
+///   writable bytes on the same CUDA device as `client`, and must not alias `src`.
+/// - `src` should be tightly packed (`src.ld() == src.nrows()`).
 #[cfg(feature = "cuda")]
 pub unsafe fn dense_copy_to_cuda_ptr<F: Float + CubeElement>(
     client: &ComputeClient<cubecl::cuda::CudaRuntime>,
@@ -578,11 +887,28 @@ pub unsafe fn dense_copy_to_cuda_ptr<F: Float + CubeElement>(
     unsafe { cuda_memcpy_dtod(dst_dev_ptr, view.cu_device_ptr(), bytes) }
 }
 
-/// Update a [`CsrMatrix`]'s nonzero values directly from a caller-owned `CUdeviceptr` on GPU
-/// (zero host round-trips, preserving `pattern_id` for immediate refactorization).
+/// Updates a 32-bit [`CsrMatrix`]'s non-zero values directly from a caller-owned `CUdeviceptr`
+/// on the GPU with **zero host round-trips**.
+///
+/// Preserves `a.pattern_id()` and sparsity structure so previously analyzed sparse direct
+/// solvers (`SparseCholesky`, `SparseLdlt`, `SparseLu`, `SparseQr`) can immediately call
+/// `factorize` without repeating symbolic analysis.
+///
+/// # Parameters
+/// - `client`: CUDA [`ComputeClient`] owning `a`.
+/// - `a`: Target [`CsrMatrix`] whose `values` array is overwritten in-place.
+/// - `src_values_dev_ptr`: Source `CUdeviceptr` holding `a.nnz()` elements of type `F`.
+///
+/// # Returns
+/// `Ok(())` after the D2D copy completes (no-op if `a.nnz() == 0`).
+///
+/// # Errors
+/// Returns [`LibreSparseError::DeviceError`] if `a.nnz() > 0` and `src_values_dev_ptr == 0`,
+/// or if synchronization, resource pinning, or `cuMemcpyDtoD_v2` fails.
 ///
 /// # Safety
-/// `src_values_dev_ptr` must point to at least `a.nnz() * size_of::<F>()` readable bytes on device.
+/// - `src_values_dev_ptr` must point to at least `a.nnz() * size_of::<F>()` readable bytes on
+///   the same CUDA device as `client` and must not alias `a`'s values buffer.
 #[cfg(feature = "cuda")]
 pub unsafe fn csr_update_values_from_cuda_ptr<F: Float + CubeElement>(
     client: &ComputeClient<cubecl::cuda::CudaRuntime>,
@@ -597,10 +923,24 @@ pub unsafe fn csr_update_values_from_cuda_ptr<F: Float + CubeElement>(
     unsafe { cuda_memcpy_dtod(view.cu_device_ptr(), src_values_dev_ptr, bytes) }
 }
 
-/// Update a [`CsrMatrix64`]'s nonzero values directly from a caller-owned `CUdeviceptr` on GPU.
+/// Updates a 64-bit [`CsrMatrix64`]'s non-zero values directly from a caller-owned
+/// `CUdeviceptr` on the GPU with **zero host round-trips**, preserving `pattern_id`.
+///
+/// # Parameters
+/// - `client`: CUDA [`ComputeClient`] owning `a`.
+/// - `a`: Target 64-bit [`CsrMatrix64`] whose `values` array is overwritten in-place.
+/// - `src_values_dev_ptr`: Source `CUdeviceptr` holding `a.nnz()` elements of type `F`.
+///
+/// # Returns
+/// `Ok(())` after the D2D copy completes (no-op if `a.nnz() == 0`).
+///
+/// # Errors
+/// Returns [`LibreSparseError::DeviceError`] if `a.nnz() > 0` and `src_values_dev_ptr == 0`,
+/// or if synchronization, resource pinning, or `cuMemcpyDtoD_v2` fails.
 ///
 /// # Safety
-/// `src_values_dev_ptr` must point to at least `a.nnz() * size_of::<F>()` readable bytes on device.
+/// - `src_values_dev_ptr` must point to at least `a.nnz() * size_of::<F>()` readable bytes on
+///   the same CUDA device as `client` and must not alias `a`'s values buffer.
 #[cfg(feature = "cuda")]
 pub unsafe fn csr64_update_values_from_cuda_ptr<F: Float + CubeElement>(
     client: &ComputeClient<cubecl::cuda::CudaRuntime>,
@@ -621,9 +961,13 @@ pub unsafe fn csr64_update_values_from_cuda_ptr<F: Float + CubeElement>(
 
 /// Pinned zero-copy view of a WebGPU / Vulkan (`wgpu::Buffer`) allocation owned by `libresparse`.
 ///
-/// While this guard is alive, CubeCL's memory pool keeps the buffer slice pinned so external
-/// `wgpu` compute/render pipelines can bind [`Self::wgpu_buffer()`] / [`Self::as_binding()`]
+/// Represents an RAII guard holding CubeCL's managed resource handle pinned in memory so external
+/// `wgpu` compute or render pipelines (e.g., Bevy, custom WGSL shaders, or Vulkan pipelines
+/// sharing the same `wgpu::Device`) can bind [`Self::wgpu_buffer`] or [`Self::as_binding`]
 /// directly with **zero copies and zero host round-trips**.
+///
+/// Dropping this guard releases CubeCL's memory-pool pin; callers must ensure all external GPU
+/// commands referencing the buffer have finished executing before dropping the view.
 #[cfg(feature = "wgpu")]
 pub struct WgpuBufferView {
     buffer: wgpu::Buffer,
@@ -644,25 +988,56 @@ impl core::fmt::Debug for WgpuBufferView {
 
 #[cfg(feature = "wgpu")]
 impl WgpuBufferView {
-    /// Underlying `wgpu::Buffer`.
+    /// Returns a shared reference to the underlying `wgpu::Buffer`.
+    ///
+    /// Note that CubeCL may sub-allocate multiple logical tensors from a single slab buffer;
+    /// always combine this buffer with [`Self::offset`] and [`Self::byte_len`] (or use
+    /// [`Self::as_binding`]).
+    ///
+    /// # Parameters
+    /// - `self`: Pinned [`WgpuBufferView`].
+    ///
+    /// # Returns
+    /// A reference `&wgpu::Buffer` valid for the lifetime of `self`.
     #[inline]
     pub fn wgpu_buffer(&self) -> &wgpu::Buffer {
         &self.buffer
     }
 
-    /// Byte offset inside [`Self::wgpu_buffer()`].
+    /// Returns the starting byte offset of this slice inside [`Self::wgpu_buffer`].
+    ///
+    /// # Parameters
+    /// - `self`: Pinned [`WgpuBufferView`].
+    ///
+    /// # Returns
+    /// Starting byte offset (`u64`) within the backing `wgpu::Buffer`.
     #[inline]
     pub fn offset(&self) -> u64 {
         self.offset
     }
 
-    /// Accessible byte length of this slice.
+    /// Returns the accessible byte length of this pinned buffer slice.
+    ///
+    /// # Parameters
+    /// - `self`: Pinned [`WgpuBufferView`].
+    ///
+    /// # Returns
+    /// Accessible slice length in bytes (`u64`).
     #[inline]
     pub fn byte_len(&self) -> u64 {
         self.size_bytes
     }
 
-    /// Ready-to-bind [`wgpu::BufferBinding`] covering `[offset, offset + size_bytes)`.
+    /// Constructs a ready-to-bind [`wgpu::BufferBinding`] covering `[offset, offset + size)`.
+    ///
+    /// The binding size is rounded up to a multiple of 4 bytes to satisfy WebGPU's storage-buffer
+    /// alignment requirement.
+    ///
+    /// # Parameters
+    /// - `self`: Pinned [`WgpuBufferView`].
+    ///
+    /// # Returns
+    /// A [`wgpu::BufferBinding`] referencing this view's sub-range inside [`Self::wgpu_buffer`].
     #[inline]
     pub fn as_binding(&self) -> wgpu::BufferBinding<'_> {
         wgpu::BufferBinding {
@@ -672,8 +1047,17 @@ impl WgpuBufferView {
         }
     }
 
-    /// DLPack-compatible buffer descriptor (`handle` stores the `&wgpu::Buffer` address valid for
-    /// the lifetime of `&self`).
+    /// Returns a backend-agnostic [`GpuBufferDesc`] describing this pinned `wgpu` buffer slice.
+    ///
+    /// The [`GpuBufferDesc::handle`] field stores the pointer address of `&self.buffer` cast to
+    /// `u64`, which remains valid only while `self` is alive and unmoved.
+    ///
+    /// # Parameters
+    /// - `self`: Pinned [`WgpuBufferView`].
+    ///
+    /// # Returns
+    /// A [`GpuBufferDesc`] with `kind == GpuMemoryKind::WgpuBuffer`, `device_id == 0`,
+    /// `offset_bytes == self.offset()`, and `size_bytes == self.byte_len()`.
     #[inline]
     pub fn as_desc(&self) -> GpuBufferDesc {
         GpuBufferDesc {
@@ -707,7 +1091,21 @@ fn export_wgpu_handle(
     })
 }
 
-/// Export a [`DeviceVec`] as a zero-copy pinned [`WgpuBufferView`].
+/// Exports a [`DeviceVec`] as a zero-copy pinned [`WgpuBufferView`].
+///
+/// Synchronizes pending CubeCL commands on `client` and pins `v`'s underlying `wgpu::Buffer`
+/// slice so external `wgpu` pipelines can bind it directly with zero copies.
+///
+/// # Parameters
+/// - `client`: WGPU [`ComputeClient`] owning `v`.
+/// - `v`: Device-resident [`DeviceVec`] of length `v.len()` and element type `T`.
+///
+/// # Returns
+/// A pinned [`WgpuBufferView`] covering `v.len() * size_of::<T>()` bytes.
+///
+/// # Errors
+/// Returns [`LibreSparseError::DeviceError`] if device synchronization or CubeCL resource
+/// extraction fails.
 #[cfg(feature = "wgpu")]
 pub fn vec_as_wgpu_view<T: CubePrimitive + CubeElement>(
     client: &ComputeClient<cubecl::wgpu::WgpuRuntime>,
@@ -716,7 +1114,21 @@ pub fn vec_as_wgpu_view<T: CubePrimitive + CubeElement>(
     export_wgpu_handle(client, v.handle(), (v.len() * size_of::<T>()) as u64)
 }
 
-/// Export a [`DenseMatrix`] as a zero-copy pinned [`WgpuBufferView`].
+/// Exports a tightly packed column-major [`DenseMatrix`] as a zero-copy pinned [`WgpuBufferView`].
+///
+/// Synchronizes pending CubeCL commands on `client` and pins `m`'s underlying `wgpu::Buffer`
+/// slice covering `m.nrows() * m.ncols() * size_of::<F>()` bytes.
+///
+/// # Parameters
+/// - `client`: WGPU [`ComputeClient`] owning `m`.
+/// - `m`: Device-resident column-major [`DenseMatrix`].
+///
+/// # Returns
+/// A pinned [`WgpuBufferView`] referencing `m`'s contiguous storage slice.
+///
+/// # Errors
+/// Returns [`LibreSparseError::DeviceError`] if device synchronization or CubeCL resource
+/// extraction fails.
 #[cfg(feature = "wgpu")]
 pub fn dense_as_wgpu_view<F: Float + CubeElement>(
     client: &ComputeClient<cubecl::wgpu::WgpuRuntime>,
@@ -729,7 +1141,23 @@ pub fn dense_as_wgpu_view<F: Float + CubeElement>(
     )
 }
 
-/// Export a [`CsrMatrix`] values array as a zero-copy pinned [`WgpuBufferView`].
+/// Exports a 32-bit [`CsrMatrix`]'s non-zero `values` buffer as a zero-copy pinned
+/// [`WgpuBufferView`].
+///
+/// Synchronizes pending CubeCL commands on `client` and pins the `values` slice (`a.nnz()`
+/// elements of type `F`), allowing external `wgpu` shaders to read or update numeric matrix values
+/// in-place while preserving sparsity structure.
+///
+/// # Parameters
+/// - `client`: WGPU [`ComputeClient`] owning `a`.
+/// - `a`: Device-resident 32-bit [`CsrMatrix`].
+///
+/// # Returns
+/// A pinned [`WgpuBufferView`] covering `a.nnz() * size_of::<F>()` bytes.
+///
+/// # Errors
+/// Returns [`LibreSparseError::DeviceError`] if device synchronization or CubeCL resource
+/// extraction fails.
 #[cfg(feature = "wgpu")]
 pub fn csr_values_as_wgpu_view<F: Float + CubeElement>(
     client: &ComputeClient<cubecl::wgpu::WgpuRuntime>,
@@ -738,7 +1166,22 @@ pub fn csr_values_as_wgpu_view<F: Float + CubeElement>(
     export_wgpu_handle(client, a.values_handle(), (a.nnz() * size_of::<F>()) as u64)
 }
 
-/// Export a [`CsrMatrix64`] values array as a zero-copy pinned [`WgpuBufferView`].
+/// Exports a 64-bit [`CsrMatrix64`]'s non-zero `values` buffer as a zero-copy pinned
+/// [`WgpuBufferView`].
+///
+/// Synchronizes pending CubeCL commands on `client` and pins the `values` slice (`a.nnz()`
+/// elements of type `F`).
+///
+/// # Parameters
+/// - `client`: WGPU [`ComputeClient`] owning `a`.
+/// - `a`: Device-resident 64-bit [`CsrMatrix64`].
+///
+/// # Returns
+/// A pinned [`WgpuBufferView`] covering `a.nnz() * size_of::<F>()` bytes.
+///
+/// # Errors
+/// Returns [`LibreSparseError::DeviceError`] if device synchronization or CubeCL resource
+/// extraction fails.
 #[cfg(feature = "wgpu")]
 pub fn csr64_values_as_wgpu_view<F: Float + CubeElement>(
     client: &ComputeClient<cubecl::wgpu::WgpuRuntime>,
@@ -788,8 +1231,30 @@ fn wgpu_copy_d2d(
     });
 }
 
-/// Copy directly on GPU from an external `wgpu::Buffer` (sharing the same `wgpu::Device` /
-/// `wgpu::Queue`) into a new [`DeviceVec`] with **zero host round-trips**.
+/// Copies directly on the GPU from an external `wgpu::Buffer` (sharing the same `wgpu::Device`
+/// and `wgpu::Queue`) into a newly allocated [`DeviceVec`] with **zero host round-trips**.
+///
+/// Submits a `copy_buffer_to_buffer` command on `queue` and waits for completion. If CubeCL's
+/// slab allocator places the new vector in the same underlying `wgpu::Buffer` as `src`, the copy
+/// transparently stages through a temporary GPU-only scratch buffer so WebGPU validation rules
+/// are satisfied without touching host memory.
+///
+/// # Parameters
+/// - `client`: WGPU [`ComputeClient`] sharing `device`/`queue`.
+/// - `device`: Shared `wgpu::Device` used to create command encoders (and scratch buffer if
+///   needed).
+/// - `queue`: Shared `wgpu::Queue` used to submit the GPU copy command.
+/// - `src`: Source external `wgpu::Buffer` (must include `wgpu::BufferUsages::COPY_SRC` and hold
+///   at least `src_offset + len * size_of::<T>()` bytes).
+/// - `src_offset`: Byte offset inside `src` (must be 4-byte aligned per WebGPU rules).
+/// - `len`: Number of elements of type `T` to copy.
+///
+/// # Returns
+/// A newly allocated [`DeviceVec`] of length `len` populated from `src`.
+///
+/// # Errors
+/// Returns [`LibreSparseError::DeviceError`] if CubeCL device synchronization or pinning the
+/// destination allocation fails.
 #[cfg(feature = "wgpu")]
 pub fn vec_from_wgpu_buffer<T: Numeric + CubeElement>(
     client: &ComputeClient<cubecl::wgpu::WgpuRuntime>,
@@ -818,8 +1283,26 @@ pub fn vec_from_wgpu_buffer<T: Numeric + CubeElement>(
     Ok(dst)
 }
 
-/// Copy directly on GPU from a [`DeviceVec`] into an external `wgpu::Buffer` (`COPY_DST`) with
-/// **zero host round-trips**.
+/// Copies directly on the GPU from a [`DeviceVec`] into an external `wgpu::Buffer` with **zero
+/// host round-trips**.
+///
+/// Submits a device-to-device copy on `queue` and waits for completion, automatically staging
+/// through a GPU-only scratch buffer if `src` and `dst` share the same underlying `wgpu::Buffer`.
+///
+/// # Parameters
+/// - `client`: WGPU [`ComputeClient`] owning `src`.
+/// - `device`: Shared `wgpu::Device`.
+/// - `queue`: Shared `wgpu::Queue`.
+/// - `src`: Source device-resident [`DeviceVec`].
+/// - `dst`: Destination external `wgpu::Buffer` (must include `wgpu::BufferUsages::COPY_DST` and
+///   have capacity for `dst_offset + src.len() * size_of::<T>()` bytes).
+/// - `dst_offset`: 4-byte-aligned byte offset inside `dst`.
+///
+/// # Returns
+/// `Ok(())` once the GPU copy finishes (no-op if `src.is_empty()`).
+///
+/// # Errors
+/// Returns [`LibreSparseError::DeviceError`] if CubeCL synchronization or pinning `src` fails.
 #[cfg(feature = "wgpu")]
 pub fn vec_copy_to_wgpu_buffer<T: CubePrimitive + CubeElement>(
     client: &ComputeClient<cubecl::wgpu::WgpuRuntime>,
@@ -847,8 +1330,25 @@ pub fn vec_copy_to_wgpu_buffer<T: CubePrimitive + CubeElement>(
     Ok(())
 }
 
-/// Copy directly on GPU from an external `wgpu::Buffer` into a column-major [`DenseMatrix`] with
-/// **zero host round-trips**.
+/// Copies directly on the GPU from an external `wgpu::Buffer` into a newly allocated tightly
+/// packed column-major [`DenseMatrix`] with **zero host round-trips**.
+///
+/// # Parameters
+/// - `client`: WGPU [`ComputeClient`] sharing `device`/`queue`.
+/// - `device`: Shared `wgpu::Device`.
+/// - `queue`: Shared `wgpu::Queue`.
+/// - `nrows`: Number of matrix rows.
+/// - `ncols`: Number of matrix columns.
+/// - `src`: Source external `wgpu::Buffer` (`COPY_SRC`) storing `nrows * ncols` elements of type
+///   `F` in tightly packed column-major order (`ld == nrows`).
+/// - `src_offset`: 4-byte-aligned byte offset inside `src`.
+///
+/// # Returns
+/// A newly allocated tightly packed column-major [`DenseMatrix`] of shape `nrows × ncols`.
+///
+/// # Errors
+/// Returns [`LibreSparseError::DeviceError`] if CubeCL synchronization or pinning the newly
+/// allocated matrix fails.
 #[cfg(feature = "wgpu")]
 pub fn dense_from_wgpu_buffer<F: Float + CubeElement>(
     client: &ComputeClient<cubecl::wgpu::WgpuRuntime>,
@@ -878,8 +1378,23 @@ pub fn dense_from_wgpu_buffer<F: Float + CubeElement>(
     Ok(dst)
 }
 
-/// Copy directly on GPU from a [`DenseMatrix`] into an external `wgpu::Buffer` with **zero host
-/// round-trips**.
+/// Copies directly on the GPU from a tightly packed column-major [`DenseMatrix`] (`ld == nrows`)
+/// into an external `wgpu::Buffer` with **zero host round-trips**.
+///
+/// # Parameters
+/// - `client`: WGPU [`ComputeClient`] owning `src`.
+/// - `device`: Shared `wgpu::Device`.
+/// - `queue`: Shared `wgpu::Queue`.
+/// - `src`: Source tightly packed column-major [`DenseMatrix`].
+/// - `dst`: Destination external `wgpu::Buffer` (`COPY_DST`) with capacity for
+///   `dst_offset + src.nrows() * src.ncols() * size_of::<F>()` bytes.
+/// - `dst_offset`: 4-byte-aligned byte offset inside `dst`.
+///
+/// # Returns
+/// `Ok(())` once the GPU copy finishes (no-op if `src.is_empty()`).
+///
+/// # Errors
+/// Returns [`LibreSparseError::DeviceError`] if CubeCL synchronization or pinning `src` fails.
 #[cfg(feature = "wgpu")]
 pub fn dense_copy_to_wgpu_buffer<F: Float + CubeElement>(
     client: &ComputeClient<cubecl::wgpu::WgpuRuntime>,
@@ -907,17 +1422,33 @@ pub fn dense_copy_to_wgpu_buffer<F: Float + CubeElement>(
     Ok(())
 }
 
-/// Wrap an external Vulkan `VkBuffer` handle (`ash::vk::Buffer` raw `u64`) backed by
+/// Wraps an external Vulkan `VkBuffer` handle (`ash::vk::Buffer` raw `u64`) backed by
 /// caller-managed `VkDeviceMemory` into a `wgpu::Buffer` on the shared Vulkan `wgpu::Device`.
 ///
+/// Enables zero-copy Vulkan interop with custom `ash` / C++ Vulkan pipelines running on the same
+/// logical `VkDevice`.
+///
+/// # Parameters
+/// - `device`: `wgpu::Device` running on the Vulkan HAL backend that shares the `VkDevice` which
+///   created `vk_buffer_raw`.
+/// - `vk_buffer_raw`: Raw `u64` handle of a valid non-null `ash::vk::Buffer`.
+/// - `size_bytes`: Accessible byte length of the Vulkan buffer.
+/// - `usage`: `wgpu::BufferUsages` flags matching the `VkBufferUsageFlags` with which
+///   `vk_buffer_raw` was created.
+///
+/// # Returns
+/// A `wgpu::Buffer` wrapping `vk_buffer_raw`.
+///
 /// # Safety
-/// - `device` must be running on the Vulkan backend and match the `VkDevice` that created
+/// - `device` must be backed by the Vulkan HAL and match the `VkDevice` that created
 ///   `vk_buffer_raw`.
-/// - `vk_buffer_raw` must be a valid non-null `VkBuffer` whose backing `VkDeviceMemory` remains
-///   alive for the lifetime of the returned `wgpu::Buffer`.
+/// - `vk_buffer_raw` must be a valid non-null `VkBuffer` bound to live `VkDeviceMemory` of at
+///   least `size_bytes` bytes that remains allocated for the entire lifetime of the returned
+///   `wgpu::Buffer`.
 /// - Per `wgpu_hal::vulkan::Buffer::from_raw`, `wgpu` takes ownership of the `VkBuffer` handle
-///   itself (calling `vkDestroyBuffer` when dropped), while the caller retains ownership of the
-///   underlying `VkDeviceMemory`.
+///   itself (invoking `vkDestroyBuffer` when the returned `wgpu::Buffer` is dropped), while the
+///   caller retains ownership of the underlying `VkDeviceMemory` and must not double-destroy the
+///   `VkBuffer`.
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 pub unsafe fn adopt_vk_buffer_as_wgpu(
     device: &wgpu::Device,
@@ -941,12 +1472,35 @@ pub unsafe fn adopt_vk_buffer_as_wgpu(
     }
 }
 
-/// Import a Vulkan `VkBuffer` (with `VK_BUFFER_USAGE_TRANSFER_SRC_BIT`) into a [`DeviceVec`] via
-/// GPU-to-GPU Vulkan command submission with **zero host round-trips**.
+/// Imports an external Vulkan `VkBuffer` (created with `VK_BUFFER_USAGE_TRANSFER_SRC_BIT`) into a
+/// newly allocated [`DeviceVec`] via GPU-to-GPU Vulkan command submission with **zero host
+/// round-trips**.
+///
+/// Temporarily adopts `vk_buffer_raw` via [`adopt_vk_buffer_as_wgpu`] and executes
+/// [`vec_from_wgpu_buffer`] to copy `len` elements of type `T` on the GPU.
+///
+/// # Parameters
+/// - `client`: WGPU [`ComputeClient`] sharing `device`/`queue`.
+/// - `device`: Shared Vulkan-backed `wgpu::Device`.
+/// - `queue`: Shared `wgpu::Queue`.
+/// - `vk_buffer_raw`: Raw `u64` handle of a valid `ash::vk::Buffer` created with
+///   `VK_BUFFER_USAGE_TRANSFER_SRC_BIT`.
+/// - `offset`: 4-byte-aligned byte offset inside the Vulkan buffer.
+/// - `len`: Number of elements of type `T` to copy.
+///
+/// # Returns
+/// A newly allocated [`DeviceVec`] of length `len` populated from the Vulkan buffer.
+///
+/// # Errors
+/// Returns [`LibreSparseError::DeviceError`] if CubeCL synchronization or pinning the destination
+/// vector fails.
 ///
 /// # Safety
-/// Same safety preconditions as [`adopt_vk_buffer_as_wgpu`]: `wgpu` adopts the `VkBuffer` handle
-/// while the caller retains `VkDeviceMemory` ownership.
+/// - All safety preconditions of [`adopt_vk_buffer_as_wgpu`] apply: `device` must match the
+///   originating Vulkan `VkDevice`, the backing `VkDeviceMemory` must cover at least
+///   `offset + max(len * size_of::<T>(), 4)` readable bytes with valid `T` bit patterns, and
+///   `wgpu` takes ownership of (and destroys on drop) the `VkBuffer` handle itself while the
+///   caller retains `VkDeviceMemory` ownership.
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 pub unsafe fn vec_from_vk_buffer<T: Numeric + CubeElement>(
     client: &ComputeClient<cubecl::wgpu::WgpuRuntime>,

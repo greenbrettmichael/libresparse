@@ -1,4 +1,10 @@
-//! Deterministic CSR sparse matrix-vector multiplication (SpMV) and fused SpMV-dot.
+//! Deterministic CSR sparse matrix-vector multiplication (`SpMV`) and fused `SpMV`-dot kernels.
+//!
+//! Provides bit-reproducible GPU `SpMV` for both 32-bit-index ([`CsrMatrix`]) and 64-bit-index
+//! ([`CsrMatrix64`]) Compressed Sparse Row matrices across CUDA, Vulkan SPIR-V, and WebGPU/WGSL.
+//! Depending on row degree and hardware subgroup width, [`csr_spmv`] selects either a
+//! 1-thread-per-row CSR-Scalar kernel or a coalesced sub-warp CSR-Vector kernel with fixed-order
+//! butterfly reductions, avoiding floating-point atomics altogether.
 
 use cubecl::prelude::*;
 
@@ -188,13 +194,46 @@ fn choose_spmv_subwarp_lanes<R: Runtime>(
     Some(lanes)
 }
 
-/// Deterministic CSR sparse matrix-vector product: `y <- alpha * A * x + beta * y`.
+/// Deterministic CSR sparse matrix-vector multiplication: `y ← α A x + β y`.
 ///
-/// Uses fixed-order per-row accumulation (1-thread-per-row for L2-resident/short-row matrices
-/// and coalesced sub-warp CSR-Vector with deterministic butterfly reduction for wider or
-/// DRAM-bound matrices), ensuring bit-reproducible results across runs. When `beta == 0`, `y`
-/// is overwritten without reading its prior values (matching BLAS/cuSPARSE semantics for
-/// uninitialized or NaN outputs).
+/// Computes the sparse matrix-vector product for a 0-based 32-bit-index [`CsrMatrix`] on the GPU
+/// with strictly deterministic, bit-reproducible floating-point accumulation and zero float atomic
+/// operations.
+///
+/// # Algorithm
+/// The kernel dispatcher inspects the mean nonzeros per row (`avg_nnz = nnz / nrows`) and the
+/// device's subgroup (warp/wavefront) shuffle width:
+/// - **CSR-Scalar** (`avg_nnz < 8` or backends without wide subgroup shuffles): assigns 1 thread
+///   per row with strict left-to-right sequential accumulation, minimizing synchronization
+///   overhead on short-row or L2-resident matrices.
+/// - **Sub-warp CSR-Vector** (`avg_nnz ≥ 8` with subgroup width ≥ 8): assigns `lanes ∈ {8, 16, 32}`
+///   consecutive threads per row to stream `col_ind` and `values` with unit-stride coalesced loads
+///   and combines partial sums using a fixed-order butterfly `plane_shuffle_xor` reduction.
+///
+/// When `beta == 0`, `y` is overwritten without reading its prior contents, matching standard
+/// BLAS/cuSPARSE semantics for uninitialized or `NaN`-containing output buffers.
+///
+/// # Parameters
+/// - `client`: Active CubeCL GPU compute client.
+/// - `alpha`: Scalar multiplier `α` applied to `A x`.
+/// - `a`: Device-resident 0-based `m × n` sparse matrix in CSR format ([`CsrMatrix`]).
+/// - `x`: Input device vector of length `n = a.ncols()`.
+/// - `beta`: Scalar multiplier `β` applied to the prior values of `y` (skipped when `0`).
+/// - `y`: Output device vector of length `m = a.nrows()`, updated in place.
+///
+/// # Returns
+/// `Ok(())` on success, leaving `y ← α A x + β y` on device. Returns immediately if
+/// `a.nrows() == 0`.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `x.len() != a.ncols()` or `y.len() != a.nrows()`.
+///
+/// # References
+/// - Bell & Garland (2009), *Implementing Sparse Matrix-Vector Multiplication on
+///   Throughput-Oriented Processors*, SC09.
+/// - Greathouse & Daga (2014), *Efficient Sparse Matrix-Vector Multiplication on GPUs Using the
+///   CSR Storage Format*, SC14.
+/// - Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
 pub fn csr_spmv<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     alpha: F,
@@ -420,7 +459,44 @@ fn csr_spmv_i64_kernel<F: Float + CubeElement>(
     }
 }
 
-/// Deterministic SpMV for 64-bit-index CSR matrices: $y \leftarrow \alpha A x + \beta y$.
+/// Deterministic 64-bit-index CSR sparse matrix-vector multiplication: `y ← α A x + β y`.
+///
+/// Evaluates the sparse matrix-vector product for a 0-based 64-bit-index [`CsrMatrix64`]
+/// (`i64` row pointers and column indices), supporting very large matrices whose nonzero count or
+/// column dimension exceeds `u32::MAX` while remaining portable to WebGPU/WGSL.
+///
+/// # Algorithm
+/// Launches a 1-thread-per-row CSR-Scalar kernel with strict left-to-right sequential accumulation
+/// for bit-reproducible results. Device index buffers (`i64`) are read as little-endian `(lo, hi)`
+/// `u32` pairs:
+/// - When `a.nnz() <= u32::MAX` and `a.ncols() <= u32::MAX`, the kernel uses only the low 32-bit
+///   word (`wide_index = false`), avoiding 64-bit integer instructions not supported in WGSL.
+/// - When either dimension or `nnz` exceeds `u32::MAX`, the kernel reconstructs full 64-bit
+///   offsets `(hi << 32) | lo` (`wide_index = true`) on CUDA/Vulkan backends.
+///
+/// When `beta == 0`, prior values of `y` are not read (matching BLAS/cuSPARSE overwrite semantics).
+///
+/// # Parameters
+/// - `client`: Active CubeCL GPU compute client.
+/// - `alpha`: Scalar multiplier `α` applied to `A x`.
+/// - `a`: Device-resident 0-based `m × n` sparse matrix with 64-bit indices ([`CsrMatrix64`]).
+/// - `x`: Input device vector of length `n = a.ncols()`.
+/// - `beta`: Scalar multiplier `β` applied to the prior values of `y` (skipped when `0`).
+/// - `y`: Output device vector of length `m = a.nrows()`, updated in place.
+///
+/// # Returns
+/// `Ok(())` on success, updating `y ← α A x + β y` on device. Returns immediately if
+/// `a.nrows() == 0`.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `x.len() != a.ncols()` or `y.len() != a.nrows()`.
+///
+/// # References
+/// - Bell & Garland (2009), *Implementing Sparse Matrix-Vector Multiplication on
+///   Throughput-Oriented Processors*, SC09.
+/// - Greathouse & Daga (2014), *Efficient Sparse Matrix-Vector Multiplication on GPUs Using the
+///   CSR Storage Format*, SC14.
+/// - Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
 pub fn csr_spmv_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     alpha: F,

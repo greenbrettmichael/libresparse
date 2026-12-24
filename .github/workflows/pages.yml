@@ -34,8 +34,10 @@ jobs:
       - name: Cache Cargo registry & build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Generate benchmark SVG figures
-        run: python3 scripts/generate_bench_charts.py
+      - name: Generate benchmark SVG figures & binding API docs
+        run: |
+          python3 scripts/generate_bench_charts.py
+          python3 scripts/generate_binding_api_docs.py
 
       - name: Install VitePress dependencies
         working-directory: docs

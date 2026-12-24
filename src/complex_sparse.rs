@@ -1,10 +1,34 @@
-//! Complex sparse direct solvers reusing `libresparse`'s fill-reducing orderings (`Ordering::Amd`,
-//! `Ordering::NestedDissection`, `Ordering::Natural`) and symbolic analyzers:
-//! - [`ComplexSparseCholesky`]: Hermitian SPD supernodal multifrontal $P A P^T = L L^H$
-//! - [`ComplexSparseLdlt`]: Hermitian indefinite ($P A P^T = L D L^H$, exact [`Inertia`]) and
-//!   complex-symmetric ($P A P^T = L D L^T$, Helmholtz / EM / RF) multifrontal Bunch–Kaufman solver
-//! - [`ComplexSparseLu`]: General unsymmetric complex supernodal multifrontal $P_r A P_c = L U$
-//! - [`ComplexSparseQr`]: General square / rectangular complex multifrontal $A P_c = Q R$
+//! GPU-accelerated complex sparse direct solvers.
+//!
+//! All four solvers reuse `libresparse`'s fill-reducing orderings ([`Ordering::Amd`],
+//! [`Ordering::NestedDissection`], [`Ordering::Natural`], etc.) and symbolic analyzers
+//! ([`SymbolicCholesky`], [`SymbolicLu`], [`SymbolicQr`]), enabling an **analyze-once,
+//! factorize-many** workflow ideal for frequency sweeps, shift-and-invert eigensolvers, and
+//! nonlinear Newton iterations with a fixed sparsity pattern.
+//!
+//! Choosing the right complex sparse direct solver depends on the algebraic structure of `A`:
+//!
+//! - **[`ComplexSparseCholesky`]** — **Hermitian Positive Definite (`A = Aᴴ ≻ 0`)**:
+//!   supernodal multifrontal `P A Pᵀ = L Lᴴ` with real positive diagonal pivots. Fastest and
+//!   most compact solver when `A` is Hermitian positive definite (e.g., regularized quantum
+//!   Hamiltonians, Hermitian SPD finite-element operators, complex covariance matrices).
+//! - **[`ComplexSparseLdlt`]** — **Hermitian Indefinite (`A = Aᴴ`) AND Complex-Symmetric
+//!   (`A = Aᵀ ≠ Aᴴ`)**: GPU-resident supernodal multifrontal Bunch–Kaufman solver with `1 × 1`
+//!   and `2 × 2` pivots supporting two distinct symmetry modes via [`ComplexSymmetry`]:
+//!   - [`ComplexSymmetry::Hermitian`]: `P A Pᵀ = L D Lᴴ` with exact [`Inertia`] (`positive`,
+//!     `negative`, `zero` eigenvalue counts) for shifted Hermitian Hamiltonians `(H − σ I)`,
+//!     quantum/DFT shift-and-invert, and Hermitian saddle-point systems.
+//!   - [`ComplexSymmetry::Symmetric`]: `P A Pᵀ = L D Lᵀ` (unconjugated transpose) for
+//!     non-Hermitian complex-symmetric systems in frequency-domain Maxwell equations,
+//!     Helmholtz/PML acoustics and photonics, RF/microwave finite elements, and damped harmonic
+//!     structural dynamics.
+//! - **[`ComplexSparseLu`]** — **General Unsymmetric / Non-Hermitian (`A ≠ Aᴴ`, `A ≠ Aᵀ`)**:
+//!   supernodal multifrontal `P_r A P_c = L U` with static-envelope bipartite diagonal
+//!   matching (Hopcroft–Karp or MC64 via [`SymbolicLu`]) and intra-supernode partial pivoting.
+//!   Supports `NoTrans`, `Trans`, and `ConjTrans` solves via [`ComplexOp`].
+//! - **[`ComplexSparseQr`]** — **General Square or Overdetermined Rectangular (`m ≥ n`)**:
+//!   multifrontal Householder QR `A P_c = Q R` solving complex linear least-squares problems
+//!   `min_x ‖A x − b‖₂` and rank-robust square systems with unconditional backward stability.
 
 use core::marker::PhantomData;
 
@@ -710,11 +734,38 @@ fn batched_zchol_bwd_snode_kernel<F: Float>(
 // 1. ComplexSparseCholesky (Hermitian SPD: P A P^T = L L^H)
 // ============================================================================
 
-/// GPU supernodal multifrontal Hermitian Positive Definite Cholesky solver ($P A P^T = L L^H$).
+/// GPU supernodal multifrontal **Hermitian positive-definite** sparse Cholesky solver
+/// (`P A Pᵀ = L Lᴴ`).
+///
+/// Use `ComplexSparseCholesky` when `A` is Hermitian positive definite (`A = Aᴴ ≻ 0`), such as
+/// regularized quantum-mechanical Hamiltonians, Hermitian SPD finite-element stiffness/mass
+/// operators, or complex covariance/normal-equation matrices. Because `A = Aᴴ ≻ 0` requires no
+/// numerical pivoting, Cholesky achieves roughly half the arithmetic and storage of LU and
+/// guarantees strictly positive real diagonal pivots.
+///
+/// For Hermitian **indefinite** (`A = Aᴴ`) or **complex-symmetric** (`A = Aᵀ ≠ Aᴴ`) systems
+/// (e.g., Helmholtz/Maxwell/RF finite elements), use [`ComplexSparseLdlt`]. For general
+/// nonsymmetric systems use [`ComplexSparseLu`] or [`ComplexSparseQr`].
+///
+/// # Algorithm & GPU Execution
 ///
 /// Reuses [`SymbolicCholesky`] across arbitrarily many numeric factorizations with the same
-/// sparsity pattern (e.g. frequency sweeps or nonlinear iterations). Accepts full Hermitian CSR,
-/// lower-triangular CSR, or upper-triangular CSR.
+/// sparsity pattern (such as frequency sweeps or nonlinear iterations). Accepts full Hermitian
+/// CSR, lower-triangular CSR, or upper-triangular CSR (reflected upper entries are
+/// automatically conjugated during scatter into the lower factor `L`). Small supernodes
+/// (`k_s ≤ 24`, `m_off ≤ 48`) are factored in a single batched shared-memory kernel per
+/// elimination-tree level, while large supernodes dispatch to GPU BLAS-3 (`zpotrf`, `ztrsm`,
+/// `zherk`) with conflict-free extend-add batches and only a single host synchronization at
+/// the end to check positive definiteness.
+///
+/// # References
+///
+/// - J. W. H. Liu (1992), *The multifrontal method for sparse matrix solution: Theory and
+///   practice*, SIAM Review 34(1), 82–109.
+/// - Y. Chen, T. A. Davis, W. W. Hager, & S. Rajamanickam (2008), *Algorithm 887: CHOLMOD,
+///   supernodal sparse Cholesky factorization and update/downdate*, ACM Trans. Math. Softw.
+///   35(3), Article 22.
+/// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
 pub struct ComplexSparseCholesky<R: Runtime, F: Float> {
     symbolic: SymbolicCholesky,
     pattern_id: Option<u64>,
@@ -754,7 +805,40 @@ type GatherTriple<R> = (DeviceVec<R, u32>, DeviceVec<R, u32>, DeviceVec<R, u32>)
 type LevelExtendBatches<R> = Vec<Vec<(DeviceVec<R, u32>, DeviceVec<R, u32>, usize)>>;
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholesky<R, F> {
-    /// Run symbolic analysis on a square 0-based CSR pattern `(n, row_ptr, col_ind)`.
+    /// Run symbolic Cholesky analysis on a square 0-based CSR sparsity pattern
+    /// `(n, row_ptr, col_ind)` and preallocate all GPU workspaces.
+    ///
+    /// Computes the fill-reducing permutation `P` via `ordering`, builds the elimination tree
+    /// and supernodal amalgamation plan ([`SymbolicCholesky`]), and uploads level-scheduled
+    /// gather/extend-add tables to the GPU. Call [`factorize`](Self::factorize) next to
+    /// compute numeric factors.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to allocate and upload device tables.
+    /// - `n`: matrix dimension (number of rows and columns).
+    /// - `row_ptr`: 0-based CSR row pointer array of length `n + 1`.
+    /// - `col_ind`: 0-based CSR column index array of length `row_ptr[n]`.
+    /// - `ordering`: fill-reducing ordering strategy (e.g., [`Ordering::Amd`],
+    ///   [`Ordering::NestedDissection`], or [`Ordering::Natural`]).
+    ///
+    /// # Returns
+    ///
+    /// An unfactorized [`ComplexSparseCholesky`] solver with preallocated GPU workspaces.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidCsr`] if `(n, row_ptr, col_ind)` is not a valid CSR pattern.
+    /// - [`LibreSparseError::InvalidConfig`] if `ordering` specifies an invalid custom
+    ///   permutation.
+    ///
+    /// # References
+    ///
+    /// - J. W. H. Liu (1992), *The multifrontal method for sparse matrix solution: Theory and
+    ///   practice*, SIAM Review 34(1), 82–109.
+    /// - Y. Chen, T. A. Davis, W. W. Hager, & S. Rajamanickam (2008), *Algorithm 887: CHOLMOD*,
+    ///   ACM Trans. Math. Softw. 35(3), Article 22.
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn analyze(
         client: &ComputeClient<R>,
         n: usize,
@@ -766,7 +850,34 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
         Ok(Self::from_symbolic(client, sym))
     }
 
-    /// Run symbolic analysis on a device [`ComplexCsrMatrix`].
+    /// Run symbolic Cholesky analysis directly on a device-resident [`ComplexCsrMatrix`] and
+    /// preallocate GPU workspaces.
+    ///
+    /// Reads the sparsity pattern of `a` to the host, delegates to [`analyze`](Self::analyze),
+    /// and records `a.pattern_id()`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to read the pattern and allocate device buffers.
+    /// - `a`: square `n × n` Hermitian [`ComplexCsrMatrix`] (full, lower, or upper triangle).
+    /// - `ordering`: fill-reducing ordering strategy (e.g., [`Ordering::Amd`]).
+    ///
+    /// # Returns
+    ///
+    /// An unfactorized [`ComplexSparseCholesky`] solver ready for [`factorize`](Self::factorize).
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+    /// - [`LibreSparseError::InvalidCsr`] or [`LibreSparseError::InvalidConfig`] if symbolic
+    ///   analysis fails.
+    /// - [`LibreSparseError::DeviceError`] if reading the sparsity pattern from the device fails.
+    ///
+    /// # References
+    ///
+    /// - Y. Chen, T. A. Davis, W. W. Hager, & S. Rajamanickam (2008), *Algorithm 887: CHOLMOD*,
+    ///   ACM Trans. Math. Softw. 35(3), Article 22.
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn analyze_csr(
         client: &ComputeClient<R>,
         a: &ComplexCsrMatrix<R, F>,
@@ -785,7 +896,21 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
         Ok(solver)
     }
 
-    /// Build from a precomputed [`SymbolicCholesky`] plan.
+    /// Construct a [`ComplexSparseCholesky`] solver from a precomputed [`SymbolicCholesky`]
+    /// plan, allocating all numeric factor, contribution-block, and single-RHS solve workspaces
+    /// on the GPU.
+    ///
+    /// Useful when sharing a precomputed symbolic analysis (or custom [`SupernodeConfig`]) across
+    /// multiple numeric precisions or solver instances.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to allocate and upload device buffers.
+    /// - `symbolic`: precomputed [`SymbolicCholesky`] elimination-tree and supernode plan.
+    ///
+    /// # Returns
+    ///
+    /// An unfactorized [`ComplexSparseCholesky`] solver ready for [`factorize`](Self::factorize).
     pub fn from_symbolic(client: &ComputeClient<R>, symbolic: SymbolicCholesky) -> Self {
         let l_len = symbolic.l_total_elems.max(1);
         let cb_len = symbolic.cb_workspace_elems.max(1);
@@ -932,7 +1057,38 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
         }
     }
 
-    /// One-shot analyze + factorize a Hermitian SPD [`ComplexCsrMatrix`].
+    /// One-shot symbolic analysis and numeric Hermitian Cholesky factorization
+    /// (`P A Pᵀ = L Lᴴ`) of a Hermitian positive-definite [`ComplexCsrMatrix`].
+    ///
+    /// Equivalent to calling [`analyze_csr`](Self::analyze_csr) followed by
+    /// [`factorize`](Self::factorize). For repeated factorizations on the same sparsity pattern
+    /// (e.g., parameter/frequency sweeps), prefer analyzing once and calling
+    /// [`factorize`](Self::factorize) repeatedly.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used for symbolic upload and GPU factorization.
+    /// - `a`: square `n × n` Hermitian positive-definite [`ComplexCsrMatrix`].
+    /// - `ordering`: fill-reducing ordering strategy (e.g., [`Ordering::Amd`]).
+    ///
+    /// # Returns
+    ///
+    /// A factorized [`ComplexSparseCholesky`] solver ready for [`solve`](Self::solve) and
+    /// [`solve_mat`](Self::solve_mat).
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square.
+    /// - [`LibreSparseError::InvalidCsr`] or [`LibreSparseError::InvalidConfig`] if symbolic
+    ///   analysis fails.
+    /// - [`LibreSparseError::NotPositiveDefinite`] if `a` is not Hermitian positive definite.
+    /// - [`LibreSparseError::DeviceError`] if GPU operations or readbacks fail.
+    ///
+    /// # References
+    ///
+    /// - Y. Chen, T. A. Davis, W. W. Hager, & S. Rajamanickam (2008), *Algorithm 887: CHOLMOD*,
+    ///   ACM Trans. Math. Softw. 35(3), Article 22.
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn factorize_csr(
         client: &ComputeClient<R>,
         a: &ComplexCsrMatrix<R, F>,
@@ -943,12 +1099,60 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
         Ok(solver)
     }
 
-    /// Underlying [`SymbolicCholesky`] plan.
+    /// Return a reference to the underlying [`SymbolicCholesky`] elimination-tree and supernode
+    /// analysis plan.
+    ///
+    /// # Returns
+    ///
+    /// Shared reference to the [`SymbolicCholesky`] plan (including permutation `perm`, supernode
+    /// descriptors, and factor non-zero counts).
     pub fn symbolic(&self) -> &SymbolicCholesky {
         &self.symbolic
     }
 
-    /// Run numeric Hermitian Cholesky factorization $P A P^T = L L^H$ on GPU.
+    /// Run GPU numeric supernodal multifrontal Hermitian Cholesky factorization
+    /// (`P A Pᵀ = L Lᴴ`) for a matrix matching the analyzed sparsity pattern.
+    ///
+    /// # Algorithm
+    ///
+    /// 1. Clears the factor buffer `L` and scatters `a`'s values into `L`, conjugating any
+    ///    entries reflected from the upper triangle into the lower triangle.
+    /// 2. Sweeps bottom-up through elimination-tree levels with zero per-supernode host
+    ///    synchronizations:
+    ///    - Zeroes contribution blocks (`CB`) in a batched launch.
+    ///    - Runs conflict-free batched child-to-parent extend-add kernels.
+    ///    - Factors small supernodes (`k_s ≤ 24`, `m_off ≤ 48`) in a single shared-memory
+    ///      batched kernel (`zpotrf(L₁₁)`, `L₂₁ = F₂₁ L₁₁⁻ᴴ`, `CB += L₂₁ L₂₁ᴴ`).
+    ///    - Factors large supernodes via blocked GPU BLAS-3 (`zpotrf`, `ztrsm`, `zherk`).
+    /// 3. Reads back a single 1-`u32` device status flag at the very end to detect any
+    ///    non-positive pivot.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to launch GPU kernels.
+    /// - `a`: square `n × n` Hermitian positive-definite [`ComplexCsrMatrix`] having the same
+    ///   sparsity pattern (and `nnz`) that was analyzed.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` on success, marking the solver as factorized and ready for
+    /// [`solve`](Self::solve) / [`solve_mat`](Self::solve_mat).
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a.nrows() != n` or `a.ncols() != n`.
+    /// - [`LibreSparseError::InvalidCsr`] if `a.nnz()` differs from the analyzed `nnz`.
+    /// - [`LibreSparseError::NotPositiveDefinite`] if a non-positive diagonal pivot is
+    ///   encountered (carrying the 1-based pivot index in `pivot`).
+    /// - [`LibreSparseError::DeviceError`] if GPU operations or status readback fail.
+    ///
+    /// # References
+    ///
+    /// - J. W. H. Liu (1992), *The multifrontal method for sparse matrix solution: Theory and
+    ///   practice*, SIAM Review 34(1), 82–109.
+    /// - Y. Chen, T. A. Davis, W. W. Hager, & S. Rajamanickam (2008), *Algorithm 887: CHOLMOD*,
+    ///   ACM Trans. Math. Softw. 35(3), Article 22.
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn factorize(
         &mut self,
         client: &ComputeClient<R>,
@@ -1438,7 +1642,35 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
         Ok(())
     }
 
-    /// Solve $A x = b$ for a single complex vector.
+    /// Solve the Hermitian positive-definite system `A x = b` for a single complex right-hand
+    /// side vector using the previously computed Cholesky factor `P A Pᵀ = L Lᴴ`.
+    ///
+    /// Executes entirely on the GPU with zero workspace allocations: permutes `y = P b`, solves
+    /// `L y ← y` bottom-up across elimination-tree levels (using batched shared-memory kernels
+    /// for small supernodes and BLAS-3 `ztrsm`/`zgemm` for large supernodes), solves
+    /// `Lᴴ z = y` top-down, and unpermutes `x = Pᵀ z`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to launch GPU solve kernels.
+    /// - `b`: right-hand side complex vector of length `n`.
+    /// - `x`: output complex vector of length `n` receiving the solution `A⁻¹ b`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`factorize`](Self::factorize) has not yet
+    ///   succeeded on this solver.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.len() != n` or `x.len() != n`.
+    ///
+    /// # References
+    ///
+    /// - Y. Chen, T. A. Davis, W. W. Hager, & S. Rajamanickam (2008), *Algorithm 887: CHOLMOD*,
+    ///   ACM Trans. Math. Softw. 35(3), Article 22.
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn solve(
         &self,
         client: &ComputeClient<R>,
@@ -1457,7 +1689,34 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
         self.solve_raw(client, 1, b_re, b_im, self.symbolic.n, x_re, x_im, self.symbolic.n)
     }
 
-    /// Solve $A X = B$ for multiple right-hand sides.
+    /// Solve the Hermitian positive-definite system `A X = B` for multiple complex right-hand
+    /// sides simultaneously on the GPU using the factor `P A Pᵀ = L Lᴴ`.
+    ///
+    /// Batches all `nrhs = b.ncols()` columns through the forward (`L Y = P B`) and backward
+    /// (`Lᴴ Z = Y`) supernodal sweeps to maximize BLAS-3 arithmetic intensity.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to launch GPU solve kernels.
+    /// - `b`: `n × nrhs` right-hand side [`ComplexDenseMatrix`].
+    /// - `x`: `n × nrhs` output [`ComplexDenseMatrix`] receiving `A⁻¹ B`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`factorize`](Self::factorize) has not yet
+    ///   succeeded on this solver.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.nrows() != n`, `x.nrows() != n`, or
+    ///   `x.ncols() != b.ncols()`.
+    ///
+    /// # References
+    ///
+    /// - Y. Chen, T. A. Davis, W. W. Hager, & S. Rajamanickam (2008), *Algorithm 887: CHOLMOD*,
+    ///   ACM Trans. Math. Softw. 35(3), Article 22.
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn solve_mat(
         &self,
         client: &ComputeClient<R>,
@@ -3556,11 +3815,45 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LdltGpuState<R, F> 
     }
 }
 
-/// GPU-resident multifrontal supernodal complex sparse $L D L^*$ solver supporting both:
-/// - [`ComplexSymmetry::Hermitian`]: $P A P^T = L D L^H$ with Bunch–Kaufman $1\times 1$ / $2\times 2$
-///   Hermitian pivots and exact [`Inertia`] (`positive`, `negative`, `zero` eigenvalue counts)
-/// - [`ComplexSymmetry::Symmetric`]: $P A P^T = L D L^T$ (unconjugated transpose) for complex-symmetric
-///   frequency-domain Helmholtz, electromagnetics/RF, and acoustics systems.
+/// GPU-resident supernodal multifrontal complex sparse `L D L*` solver with Bunch–Kaufman
+/// `1 × 1` and `2 × 2` pivoting, supporting both **Hermitian indefinite** and
+/// **complex-symmetric** linear systems.
+///
+/// Controlled by [`ComplexSymmetry`], this solver handles the two fundamental symmetric
+/// classes of indefinite complex matrices while reusing [`SymbolicCholesky`] across repeated
+/// numeric factorizations:
+///
+/// - **[`ComplexSymmetry::Hermitian`] (`A = Aᴴ`, factorization `P A Pᵀ = L D Lᴴ`)**:
+///   for Hermitian indefinite systems whose eigenvalues are real but of mixed sign, such as
+///   shifted quantum/DFT Hamiltonians `(H − σ I)`, Hermitian saddle-point systems, and
+///   spectral shift-and-invert solvers. Uses Hermitian `1 × 1` (real diagonal) and `2 × 2`
+///   Hermitian pivots and computes the exact Sylvester [`Inertia`] (`positive`, `negative`,
+///   `zero` eigenvalue counts) in a single 3-`u32` readback.
+/// - **[`ComplexSymmetry::Symmetric`] (`A = Aᵀ ≠ Aᴴ`, factorization `P A Pᵀ = L D Lᵀ`)**:
+///   for **non-Hermitian complex-symmetric** systems using the **unconjugated** transpose `Lᵀ`,
+///   which arise in frequency-domain Maxwell equations, Helmholtz wave propagation with
+///   absorbing boundaries or perfectly matched layers (PML), RF/microwave finite elements,
+///   eddy-current electromagnetics, and damped harmonic structural mechanics. Exploits
+///   symmetry for half the memory and flops of [`ComplexSparseLu`] without losing accuracy on
+///   indefinite complex-symmetric systems.
+///
+/// # Algorithm & GPU Execution
+///
+/// Performs bottom-up level-scheduled multifrontal Bunch–Kaufman factorization entirely on the
+/// GPU (batched shared-memory kernels for small supernodes `k_s ≤ 16`, `m_off ≤ 48` and
+/// blocked GPU BLAS-3 `ztrsm` / `zgemm` for large supernodes) with configurable pivot
+/// threshold (`config.pivot_threshold`), zero-pivot tolerance (`config.zero_pivot_tol`), and
+/// optional static regularization (`config.static_reg`).
+///
+/// # References
+///
+/// - I. S. Duff & J. K. Reid (1983), *The multifrontal solution of indefinite sparse symmetric
+///   linear equations*, ACM Trans. Math. Softw. 9(3), 302–325 (MA27).
+/// - I. S. Duff (2004), *MA57—A code for the solution of sparse symmetric definite and
+///   indefinite systems*, ACM Trans. Math. Softw. 30(2), 118–144 (MA57).
+/// - J. W. H. Liu (1992), *The multifrontal method for sparse matrix solution: Theory and
+///   practice*, SIAM Review 34(1), 82–109.
+/// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
 pub struct ComplexSparseLdlt<R: Runtime, F: Float> {
     symbolic: SymbolicCholesky,
     symmetry: ComplexSymmetry,
@@ -3572,7 +3865,39 @@ pub struct ComplexSparseLdlt<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R, F> {
-    /// Run symbolic analysis on a square 0-based CSR sparsity pattern.
+    /// Run symbolic analysis on a square 0-based CSR sparsity pattern `(n, row_ptr, col_ind)`
+    /// without touching the GPU (GPU workspaces are lazily allocated on the first
+    /// [`factorize`](Self::factorize) call).
+    ///
+    /// Computes the fill-reducing permutation `P` via `ordering` and builds the supernodal
+    /// elimination-tree plan using `config.supernode`.
+    ///
+    /// # Parameters
+    ///
+    /// - `n`: matrix dimension (number of rows and columns).
+    /// - `row_ptr`: 0-based CSR row pointer array of length `n + 1`.
+    /// - `col_ind`: 0-based CSR column index array of length `row_ptr[n]`.
+    /// - `symmetry`: [`ComplexSymmetry::Hermitian`] for `P A Pᵀ = L D Lᴴ` or
+    ///   [`ComplexSymmetry::Symmetric`] for `P A Pᵀ = L D Lᵀ`.
+    /// - `ordering`: fill-reducing permutation strategy (e.g., [`Ordering::Amd`],
+    ///   [`Ordering::NestedDissection`], or [`Ordering::Natural`]).
+    /// - `config`: [`LdltConfig`] specifying Bunch–Kaufman `pivot_threshold`,
+    ///   `zero_pivot_tol`, `static_reg`, and `supernode` amalgamation settings.
+    ///
+    /// # Returns
+    ///
+    /// An unfactorized [`ComplexSparseLdlt`] solver ready for [`factorize`](Self::factorize).
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidCsr`] if `(n, row_ptr, col_ind)` is not a valid CSR pattern.
+    /// - [`LibreSparseError::InvalidConfig`] if `ordering` or `config` is invalid.
+    ///
+    /// # References
+    ///
+    /// - I. S. Duff & J. K. Reid (1983), *The multifrontal solution of indefinite sparse
+    ///   symmetric linear equations*, ACM Trans. Math. Softw. 9(3), 302–325 (MA27).
+    /// - I. S. Duff (2004), *MA57*, ACM Trans. Math. Softw. 30(2), 118–144.
     pub fn analyze(
         n: usize,
         row_ptr: &[i32],
@@ -3591,7 +3916,34 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
         Ok(Self::from_symbolic(sym, symmetry, config))
     }
 
-    /// Run symbolic analysis on a device [`ComplexCsrMatrix`] and preallocate GPU workspaces.
+    /// Run symbolic analysis on a device-resident [`ComplexCsrMatrix`] and eagerly preallocate
+    /// all GPU factorization and solve workspaces.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to read the pattern and allocate device buffers.
+    /// - `a`: square `n × n` Hermitian or complex-symmetric [`ComplexCsrMatrix`] (full, lower,
+    ///   or upper triangle).
+    /// - `symmetry`: [`ComplexSymmetry::Hermitian`] (`L D Lᴴ`) or
+    ///   [`ComplexSymmetry::Symmetric`] (`L D Lᵀ`).
+    /// - `ordering`: fill-reducing ordering strategy (e.g., [`Ordering::Amd`]).
+    /// - `config`: [`LdltConfig`] controlling pivoting, regularization, and supernodes.
+    ///
+    /// # Returns
+    ///
+    /// An unfactorized [`ComplexSparseLdlt`] solver with preallocated GPU state.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+    /// - [`LibreSparseError::InvalidCsr`] or [`LibreSparseError::InvalidConfig`] if symbolic
+    ///   analysis fails.
+    /// - [`LibreSparseError::DeviceError`] if reading the sparsity pattern from the device fails.
+    ///
+    /// # References
+    ///
+    /// - I. S. Duff (2004), *MA57—A code for the solution of sparse symmetric definite and
+    ///   indefinite systems*, ACM Trans. Math. Softw. 30(2), 118–144.
     pub fn analyze_csr(
         client: &ComputeClient<R>,
         a: &ComplexCsrMatrix<R, F>,
@@ -3612,7 +3964,20 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
         Ok(solver)
     }
 
-    /// Build from a precomputed [`SymbolicCholesky`] plan.
+    /// Construct a [`ComplexSparseLdlt`] solver from a precomputed [`SymbolicCholesky`] plan.
+    ///
+    /// GPU workspaces are allocated lazily on the first [`factorize`](Self::factorize) call.
+    ///
+    /// # Parameters
+    ///
+    /// - `symbolic`: precomputed [`SymbolicCholesky`] elimination-tree and supernode plan.
+    /// - `symmetry`: [`ComplexSymmetry::Hermitian`] (`L D Lᴴ`) or
+    ///   [`ComplexSymmetry::Symmetric`] (`L D Lᵀ`).
+    /// - `config`: [`LdltConfig`] controlling Bunch–Kaufman pivoting and regularization.
+    ///
+    /// # Returns
+    ///
+    /// An unfactorized [`ComplexSparseLdlt`] solver.
     pub fn from_symbolic(
         symbolic: SymbolicCholesky,
         symmetry: ComplexSymmetry,
@@ -3629,7 +3994,39 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
         }
     }
 
-    /// One-shot analyze + factorize a Hermitian or complex-symmetric [`ComplexCsrMatrix`].
+    /// One-shot symbolic analysis and numeric GPU Bunch–Kaufman factorization (`L D Lᴴ` or
+    /// `L D Lᵀ`) of a Hermitian or complex-symmetric [`ComplexCsrMatrix`].
+    ///
+    /// Equivalent to calling [`analyze_csr`](Self::analyze_csr) followed by
+    /// [`factorize`](Self::factorize). For frequency sweeps or shift-and-invert iterations on
+    /// a fixed mesh/sparsity pattern, prefer analyzing once and calling
+    /// [`factorize`](Self::factorize) repeatedly.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used for allocation and GPU factorization.
+    /// - `a`: square `n × n` Hermitian or complex-symmetric [`ComplexCsrMatrix`].
+    /// - `symmetry`: [`ComplexSymmetry::Hermitian`] (`L D Lᴴ`) or
+    ///   [`ComplexSymmetry::Symmetric`] (`L D Lᵀ`).
+    /// - `ordering`: fill-reducing ordering strategy (e.g., [`Ordering::Amd`]).
+    /// - `config`: [`LdltConfig`] controlling pivoting, regularization, and supernodes.
+    ///
+    /// # Returns
+    ///
+    /// A factorized [`ComplexSparseLdlt`] solver ready for [`solve`](Self::solve) and
+    /// [`solve_mat`](Self::solve_mat).
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square.
+    /// - [`LibreSparseError::InvalidCsr`] or [`LibreSparseError::InvalidConfig`] if symbolic
+    ///   analysis fails.
+    /// - [`LibreSparseError::DeviceError`] if GPU operations or inertia readback fail.
+    ///
+    /// # References
+    ///
+    /// - I. S. Duff & J. K. Reid (1983), *MA27*, ACM Trans. Math. Softw. 9(3), 302–325.
+    /// - I. S. Duff (2004), *MA57*, ACM Trans. Math. Softw. 30(2), 118–144.
     pub fn factorize_csr(
         client: &ComputeClient<R>,
         a: &ComplexCsrMatrix<R, F>,
@@ -3642,18 +4039,78 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
         Ok(solver)
     }
 
-    /// Exact matrix inertia `(positive, negative, zero)` for [`ComplexSymmetry::Hermitian`]
-    /// factorizations (`None` for [`ComplexSymmetry::Symmetric`] or before factorization).
+    /// Return the exact Sylvester matrix [`Inertia`] (`positive`, `negative`, `zero` eigenvalue
+    /// counts) computed during the most recent [`ComplexSymmetry::Hermitian`] factorization.
+    ///
+    /// Useful for eigenvalue-counting / spectrum slicing (`H − σ I`), positive-definiteness
+    /// checks, and saddle-point optimality verification.
+    ///
+    /// # Returns
+    ///
+    /// `Some(Inertia)` after a successful [`ComplexSymmetry::Hermitian`] factorization, or
+    /// `None` before factorization or when `symmetry == ComplexSymmetry::Symmetric` (where
+    /// eigenvalues are generally complex and Sylvester inertia is undefined).
     pub fn inertia(&self) -> Option<Inertia> {
         self.inertia
     }
 
-    /// Symmetry mode (`Hermitian` or `Symmetric`).
+    /// Return the configured [`ComplexSymmetry`] mode ([`ComplexSymmetry::Hermitian`] for
+    /// `L D Lᴴ` or [`ComplexSymmetry::Symmetric`] for `L D Lᵀ`).
+    ///
+    /// # Returns
+    ///
+    /// The [`ComplexSymmetry`] mode fixed at analysis time.
     pub fn symmetry(&self) -> ComplexSymmetry {
         self.symmetry
     }
 
-    /// Run GPU-resident numeric multifrontal Bunch–Kaufman factorization ($L D L^H$ or $L D L^T$).
+    /// Run GPU-resident numeric multifrontal supernodal Bunch–Kaufman factorization
+    /// (`P A Pᵀ = L D Lᴴ` for [`ComplexSymmetry::Hermitian`] or `P A Pᵀ = L D Lᵀ` for
+    /// [`ComplexSymmetry::Symmetric`]).
+    ///
+    /// # Algorithm
+    ///
+    /// 1. Lazily initializes GPU workspaces if constructed via [`analyze`](Self::analyze) or
+    ///    [`from_symbolic`](Self::from_symbolic), clears `L` and device inertia counters, and
+    ///    scatters `a`'s values into `L` (conjugating reflected upper entries only in
+    ///    [`ComplexSymmetry::Hermitian`] mode).
+    /// 2. Sweeps bottom-up through elimination-tree levels:
+    ///    - Zeroes contribution blocks (`CB`) and executes conflict-free batched child-to-parent
+    ///      extend-add kernels.
+    ///    - Factors small supernodes (`k_s ≤ 16`, `m_off ≤ 48`) in a single batched
+    ///      shared-memory Bunch–Kaufman kernel with `1 × 1` and `2 × 2` symmetric/Hermitian
+    ///      pivots, applying `L₂₁` solves and Schur-complement updates into `CB`.
+    ///    - Factors large supernodes with GPU Bunch–Kaufman diagonal pivoting, `ztrsm` panel
+    ///      solves, and BLAS-3 `zgemm` Schur complements (`L₂₁ D L₂₁ᴴ` or `L₂₁ D L₂₁ᵀ`).
+    /// 3. Reads back the 3-`u32` inertia counters in a single host transfer and populates
+    ///    [`inertia`](Self::inertia) when in [`ComplexSymmetry::Hermitian`] mode.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to launch GPU kernels and read back inertia.
+    /// - `a`: square `n × n` Hermitian or complex-symmetric [`ComplexCsrMatrix`] matching the
+    ///   analyzed sparsity pattern and `nnz`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` on success, marking the solver as factorized and ready for
+    /// [`solve`](Self::solve) / [`solve_mat`](Self::solve_mat).
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a.nrows() != n` or `a.ncols() != n`.
+    /// - [`LibreSparseError::InvalidCsr`] if `a.nnz()` differs from the analyzed `nnz`.
+    /// - [`LibreSparseError::DeviceError`] if GPU operations or inertia readback fail.
+    ///
+    /// # References
+    ///
+    /// - I. S. Duff & J. K. Reid (1983), *The multifrontal solution of indefinite sparse
+    ///   symmetric linear equations*, ACM Trans. Math. Softw. 9(3), 302–325 (MA27).
+    /// - I. S. Duff (2004), *MA57—A code for the solution of sparse symmetric definite and
+    ///   indefinite systems*, ACM Trans. Math. Softw. 30(2), 118–144 (MA57).
+    /// - J. W. H. Liu (1992), *The multifrontal method for sparse matrix solution: Theory and
+    ///   practice*, SIAM Review 34(1), 82–109.
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn factorize(
         &mut self,
         client: &ComputeClient<R>,
@@ -4362,7 +4819,36 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
         Ok(())
     }
 
-    /// Solve $A x = b$ for a single complex vector on GPU.
+    /// Solve `A x = b` for a single complex right-hand side vector on the GPU using the
+    /// computed `P A Pᵀ = L D Lᴴ` (Hermitian) or `P A Pᵀ = L D Lᵀ` (complex-symmetric)
+    /// factorization.
+    ///
+    /// Executes entirely on the GPU with zero workspace allocations: permutes `y = P b`, solves
+    /// `L y ← y` bottom-up (applying per-supernode Bunch–Kaufman pivot permutations), solves the
+    /// `1 × 1` / `2 × 2` block-diagonal system `D w = y` in a single kernel launch, solves
+    /// `L* z = w` top-down (`Lᴴ` for [`ComplexSymmetry::Hermitian`], `Lᵀ` for
+    /// [`ComplexSymmetry::Symmetric`]), and unpermutes `x = Pᵀ z`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to launch GPU solve kernels.
+    /// - `b`: right-hand side complex vector of length `n`.
+    /// - `x`: output complex vector of length `n` receiving the solution `A⁻¹ b`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`factorize`](Self::factorize) has not yet
+    ///   succeeded on this solver.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.len() != n` or `x.len() != n`.
+    ///
+    /// # References
+    ///
+    /// - I. S. Duff & J. K. Reid (1983), *MA27*, ACM Trans. Math. Softw. 9(3), 302–325.
+    /// - I. S. Duff (2004), *MA57*, ACM Trans. Math. Softw. 30(2), 118–144.
     pub fn solve(
         &self,
         client: &ComputeClient<R>,
@@ -4382,7 +4868,33 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
         self.solve_raw(client, 1, b_re, b_im, n, x_re, x_im, n)
     }
 
-    /// Solve $A X = B$ for multiple right-hand sides on GPU.
+    /// Solve `A X = B` for multiple complex right-hand sides simultaneously on the GPU using
+    /// the computed `L D Lᴴ` or `L D Lᵀ` factorization.
+    ///
+    /// Processes all `nrhs = b.ncols()` right-hand side columns together through the supernodal
+    /// forward (`L`), block-diagonal (`D`), and backward (`Lᴴ` or `Lᵀ`) sweeps.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to launch GPU solve kernels.
+    /// - `b`: `n × nrhs` right-hand side [`ComplexDenseMatrix`].
+    /// - `x`: `n × nrhs` output [`ComplexDenseMatrix`] receiving `A⁻¹ B`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`factorize`](Self::factorize) has not yet
+    ///   succeeded on this solver.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.nrows() != n`, `x.nrows() != n`, or
+    ///   `x.ncols() != b.ncols()`.
+    ///
+    /// # References
+    ///
+    /// - I. S. Duff & J. K. Reid (1983), *MA27*, ACM Trans. Math. Softw. 9(3), 302–325.
+    /// - I. S. Duff (2004), *MA57*, ACM Trans. Math. Softw. 30(2), 118–144.
     pub fn solve_mat(
         &self,
         client: &ComputeClient<R>,
@@ -5055,10 +5567,42 @@ fn batched_zlu_bwd_snode_kernel<F: Float>(
     }
 }
 
-/// GPU supernodal multifrontal general unsymmetric complex sparse LU solver ($P_r A P_c = L U$).
+/// GPU supernodal multifrontal **general unsymmetric / non-Hermitian** complex sparse LU
+/// solver (`P_r A P_c = L U`).
 ///
-/// Reuses [`SymbolicLu`] across repeated numeric factorizations and supports `NoTrans`, `Trans`,
-/// and `ConjTrans` solves.
+/// Use `ComplexSparseLu` for general square complex sparse linear systems that are neither
+/// Hermitian (`A = Aᴴ`) nor complex-symmetric (`A = Aᵀ`), such as non-reciprocal
+/// electromagnetic/photonic waveguides, frequency-domain advection-diffusion-reaction,
+/// gyroscopic or Floquet systems, and general coupled multiphysics Jacobian matrices.
+///
+/// For Hermitian positive-definite systems (`A = Aᴴ ≻ 0`), prefer [`ComplexSparseCholesky`];
+/// for Hermitian indefinite (`A = Aᴴ`) or complex-symmetric (`A = Aᵀ ≠ Aᴴ`) systems, prefer
+/// [`ComplexSparseLdlt`]; for overdetermined rectangular least-squares systems (`m ≥ n`), use
+/// [`ComplexSparseQr`].
+///
+/// # Algorithm & GPU Execution
+///
+/// Reuses [`SymbolicLu`] across repeated numeric factorizations on the same sparsity pattern.
+/// The symbolic phase combines fill-reducing ordering (`Ordering`) with bipartite diagonal
+/// matching (Hopcroft–Karp by default, or Duff–Koster MC64 maximum-product weighted matching
+/// & equilibration when built via [`SymbolicLu::analyze_mc64`] and passed to
+/// [`from_symbolic`](Self::from_symbolic)). Numeric factorization executes bottom-up across
+/// elimination-tree levels with zero per-supernode host synchronizations: small supernodes
+/// (`k_s ≤ 24`, `m_off ≤ 48`) perform partial-pivoting LU, triangular solves, and Schur
+/// updates inside a single batched shared-memory kernel, while large supernodes dispatch to
+/// GPU BLAS-3 (`zgetrf`, `zlaswp`, `ztrsm`, `zgemm`). Supports `NoTrans`, `Trans`, and
+/// `ConjTrans` solves via [`ComplexOp`].
+///
+/// # References
+///
+/// - J. W. Demmel, S. C. Eisenstat, J. R. Gilbert, X. S. Li, & J. W. H. Liu (1999),
+///   *A supernodal approach to sparse partial pivoting*, SIAM J. Matrix Anal. Appl. 20(3),
+///   720–755 (SuperLU).
+/// - I. S. Duff & J. Koster (2001), *On algorithms for permuting large entries to the diagonal
+///   of a sparse matrix*, SIAM J. Matrix Anal. Appl. 22(4), 973–996 (HSL MC64).
+/// - J. W. H. Liu (1992), *The multifrontal method for sparse matrix solution: Theory and
+///   practice*, SIAM Review 34(1), 82–109.
+/// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
 pub struct ComplexSparseLu<R: Runtime, F: Float> {
     symbolic: SymbolicLu,
     factorized: bool,
@@ -5097,7 +5641,36 @@ pub struct ComplexSparseLu<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, F> {
-    /// Run symbolic LU analysis on a square 0-based CSR pattern.
+    /// Run symbolic LU analysis on a square 0-based CSR sparsity pattern
+    /// `(n, row_ptr, col_ind)` and preallocate GPU workspaces.
+    ///
+    /// Computes bipartite diagonal matching (default [`SparseLuConfig`]) and fill-reducing
+    /// ordering `ordering` via [`SymbolicLu::analyze_with_config`], then uploads supernode
+    /// metadata and level-scheduled gather/extend-add tables to the GPU.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to allocate and upload device tables.
+    /// - `n`: matrix dimension (number of rows and columns).
+    /// - `row_ptr`: 0-based CSR row pointer array of length `n + 1`.
+    /// - `col_ind`: 0-based CSR column index array of length `row_ptr[n]`.
+    /// - `ordering`: fill-reducing permutation strategy (e.g., [`Ordering::Amd`],
+    ///   [`Ordering::Colamd`], [`Ordering::NestedDissection`], or [`Ordering::Natural`]).
+    ///
+    /// # Returns
+    ///
+    /// An unfactorized [`ComplexSparseLu`] solver with preallocated GPU workspaces.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidCsr`] if `(n, row_ptr, col_ind)` is not a valid CSR pattern.
+    /// - [`LibreSparseError::InvalidConfig`] if `ordering` is invalid.
+    ///
+    /// # References
+    ///
+    /// - J. W. Demmel, S. C. Eisenstat, J. R. Gilbert, X. S. Li, & J. W. H. Liu (1999),
+    ///   *SuperLU*, SIAM J. Matrix Anal. Appl. 20(3), 720–755.
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn analyze(
         client: &ComputeClient<R>,
         n: usize,
@@ -5113,7 +5686,32 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
         Ok(Self::from_symbolic(client, sym))
     }
 
-    /// Run symbolic LU analysis on a device [`ComplexCsrMatrix`].
+    /// Run symbolic LU analysis directly on a device-resident [`ComplexCsrMatrix`] and
+    /// preallocate GPU workspaces.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to read the pattern and allocate device buffers.
+    /// - `a`: square `n × n` general complex [`ComplexCsrMatrix`].
+    /// - `ordering`: fill-reducing ordering strategy (e.g., [`Ordering::Amd`] or
+    ///   [`Ordering::Colamd`]).
+    ///
+    /// # Returns
+    ///
+    /// An unfactorized [`ComplexSparseLu`] solver ready for [`factorize`](Self::factorize).
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
+    /// - [`LibreSparseError::InvalidCsr`] or [`LibreSparseError::InvalidConfig`] if symbolic
+    ///   analysis fails.
+    /// - [`LibreSparseError::DeviceError`] if reading the sparsity pattern from the device fails.
+    ///
+    /// # References
+    ///
+    /// - J. W. Demmel, S. C. Eisenstat, J. R. Gilbert, X. S. Li, & J. W. H. Liu (1999),
+    ///   *SuperLU*, SIAM J. Matrix Anal. Appl. 20(3), 720–755.
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn analyze_csr(
         client: &ComputeClient<R>,
         a: &ComplexCsrMatrix<R, F>,
@@ -5130,7 +5728,19 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
         Self::analyze(client, a.nrows(), &rp, &ci, ordering)
     }
 
-    /// Build from a precomputed [`SymbolicLu`] plan.
+    /// Construct a [`ComplexSparseLu`] solver from a precomputed [`SymbolicLu`] plan (including
+    /// plans built with custom [`SparseLuConfig`] or MC64 matching/equilibration via
+    /// [`SymbolicLu::analyze_mc64`]), preallocating all GPU factor, pivot, contribution-block,
+    /// and single-RHS solve workspaces.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to allocate and upload device buffers.
+    /// - `symbolic`: precomputed [`SymbolicLu`] analysis plan.
+    ///
+    /// # Returns
+    ///
+    /// An unfactorized [`ComplexSparseLu`] solver ready for [`factorize`](Self::factorize).
     pub fn from_symbolic(client: &ComputeClient<R>, symbolic: SymbolicLu) -> Self {
         let l_len = symbolic.sym.l_total_elems.max(1);
         let u_len = symbolic.u_total_elems.max(1);
@@ -5293,7 +5903,39 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
         }
     }
 
-    /// One-shot analyze + factorize a general complex [`ComplexCsrMatrix`].
+    /// One-shot symbolic analysis and numeric GPU supernodal complex LU factorization
+    /// (`P_r A P_c = L U`) of a general square [`ComplexCsrMatrix`].
+    ///
+    /// Equivalent to calling [`analyze_csr`](Self::analyze_csr) followed by
+    /// [`factorize`](Self::factorize). For repeated factorizations on a fixed sparsity pattern,
+    /// analyze once and call [`factorize`](Self::factorize) repeatedly.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used for symbolic upload and GPU factorization.
+    /// - `a`: square `n × n` general complex [`ComplexCsrMatrix`].
+    /// - `ordering`: fill-reducing ordering strategy (e.g., [`Ordering::Amd`] or
+    ///   [`Ordering::Colamd`]).
+    ///
+    /// # Returns
+    ///
+    /// A factorized [`ComplexSparseLu`] solver ready for [`solve`](Self::solve),
+    /// [`solve_op`](Self::solve_op), [`solve_mat`](Self::solve_mat), and
+    /// [`solve_mat_op`](Self::solve_mat_op).
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square.
+    /// - [`LibreSparseError::InvalidCsr`] or [`LibreSparseError::InvalidConfig`] if symbolic
+    ///   analysis fails.
+    /// - [`LibreSparseError::SingularMatrix`] if an exact zero pivot is encountered.
+    /// - [`LibreSparseError::DeviceError`] if GPU operations or readbacks fail.
+    ///
+    /// # References
+    ///
+    /// - J. W. Demmel, S. C. Eisenstat, J. R. Gilbert, X. S. Li, & J. W. H. Liu (1999),
+    ///   *SuperLU*, SIAM J. Matrix Anal. Appl. 20(3), 720–755.
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn factorize_csr(
         client: &ComputeClient<R>,
         a: &ComplexCsrMatrix<R, F>,
@@ -5304,12 +5946,58 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
         Ok(solver)
     }
 
-    /// Underlying [`SymbolicLu`] plan.
+    /// Return a reference to the underlying [`SymbolicLu`] analysis plan.
+    ///
+    /// # Returns
+    ///
+    /// Shared reference to the [`SymbolicLu`] plan (containing row/column permutations `row_perm`
+    /// and `col_perm`, supernode descriptors, and factor storage layout).
     pub fn symbolic(&self) -> &SymbolicLu {
         &self.symbolic
     }
 
-    /// Run numeric GPU supernodal complex LU factorization (zero per-supernode syncs).
+    /// Run numeric GPU supernodal multifrontal complex LU factorization (`P_r A P_c = L U`)
+    /// with intra-supernode partial pivoting and zero per-supernode host synchronizations.
+    ///
+    /// # Algorithm
+    ///
+    /// 1. Clears `L`, `U`, and the device status flag, and scatters `a`'s values into the
+    ///    supernodal lower (`L`) and upper (`U`) panels.
+    /// 2. Sweeps bottom-up across elimination-tree levels:
+    ///    - Zeroes contribution blocks (`CB`) and executes conflict-free batched child-to-parent
+    ///      extend-add kernels updating `L`, `U`, and parent `CB`.
+    ///    - Factors small supernodes (`k_s ≤ 24`, `m_off ≤ 48`) in a single batched
+    ///      shared-memory kernel (`zgetrf` with partial pivoting, `L₂₁` & `U₁₂` triangular
+    ///      solves, and Schur update `CB += L₂₁ U₁₂`).
+    ///    - Factors large supernodes via blocked GPU BLAS-3 (`zgetrf`, `zlaswp`, `ztrsm`,
+    ///      `zgemm`).
+    /// 3. Reads back a single 1-`u32` status flag at the end to verify non-singularity.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to launch GPU kernels and read back status.
+    /// - `a`: square `n × n` general complex [`ComplexCsrMatrix`] matching the analyzed sparsity
+    ///   pattern.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` on success, marking the solver as factorized and ready for solve calls.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a.nrows() != n` or `a.ncols() != n`.
+    /// - [`LibreSparseError::SingularMatrix`] if a zero pivot is encountered (carrying the
+    ///   1-based column index in `pivot`).
+    /// - [`LibreSparseError::DeviceError`] if GPU operations or status readback fail.
+    ///
+    /// # References
+    ///
+    /// - J. W. Demmel, S. C. Eisenstat, J. R. Gilbert, X. S. Li, & J. W. H. Liu (1999),
+    ///   *A supernodal approach to sparse partial pivoting*, SIAM J. Matrix Anal. Appl. 20(3),
+    ///   720–755 (SuperLU).
+    /// - J. W. H. Liu (1992), *The multifrontal method for sparse matrix solution: Theory and
+    ///   practice*, SIAM Review 34(1), 82–109.
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn factorize(
         &mut self,
         client: &ComputeClient<R>,
@@ -6005,7 +6693,32 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
         Ok(())
     }
 
-    /// Solve $A x = b$ for a single complex vector.
+    /// Solve `A x = b` for a single complex right-hand side vector using the previously computed
+    /// `P_r A P_c = L U` factorization.
+    ///
+    /// Convenience wrapper around [`solve_op`](Self::solve_op) with [`ComplexOp::NoTrans`].
+    /// Executes entirely on the GPU with zero per-solve allocations.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to launch GPU solve kernels.
+    /// - `b`: right-hand side complex vector of length `n`.
+    /// - `x`: output complex vector of length `n` receiving `A⁻¹ b`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`factorize`](Self::factorize) has not yet
+    ///   succeeded.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.len() != n` or `x.len() != n`.
+    ///
+    /// # References
+    ///
+    /// - J. W. Demmel, S. C. Eisenstat, J. R. Gilbert, X. S. Li, & J. W. H. Liu (1999),
+    ///   *SuperLU*, SIAM J. Matrix Anal. Appl. 20(3), 720–755.
     pub fn solve(
         &self,
         client: &ComputeClient<R>,
@@ -6015,7 +6728,38 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
         self.solve_op(client, ComplexOp::NoTrans, b, x)
     }
 
-    /// Solve $\operatorname{op}(A) x = b$ (`NoTrans`, `Trans`, or `ConjTrans`).
+    /// Solve `op(A) x = b` for a single complex right-hand side vector, where `op(A)` is
+    /// `A` ([`ComplexOp::NoTrans`]), `Aᵀ` ([`ComplexOp::Trans`]), or `Aᴴ`
+    /// ([`ComplexOp::ConjTrans`]).
+    ///
+    /// Reuses the single `P_r A P_c = L U` factorization to solve forward (`A x = b`),
+    /// transpose (`Aᵀ x = b`), or adjoint/Hermitian-transpose (`Aᴴ x = b`) systems entirely on
+    /// the GPU with zero workspace allocations (crucial for adjoint sensitivity analysis and
+    /// two-sided Krylov/eigenproblem workflows).
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to launch GPU solve kernels.
+    /// - `op`: operator mode ([`ComplexOp::NoTrans`], [`ComplexOp::Trans`], or
+    ///   [`ComplexOp::ConjTrans`]).
+    /// - `b`: right-hand side complex vector of length `n`.
+    /// - `x`: output complex vector of length `n` receiving `op(A)⁻¹ b`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`factorize`](Self::factorize) has not yet
+    ///   succeeded.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.len() != n` or `x.len() != n`.
+    ///
+    /// # References
+    ///
+    /// - J. W. Demmel, S. C. Eisenstat, J. R. Gilbert, X. S. Li, & J. W. H. Liu (1999),
+    ///   *SuperLU*, SIAM J. Matrix Anal. Appl. 20(3), 720–755.
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn solve_op(
         &self,
         client: &ComputeClient<R>,
@@ -6036,7 +6780,32 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
         self.solve_raw(client, op, 1, b_re, b_im, n, x_re, x_im, n)
     }
 
-    /// Solve $A X = B$ for multiple right-hand sides.
+    /// Solve `A X = B` for multiple complex right-hand sides simultaneously on the GPU.
+    ///
+    /// Convenience wrapper around [`solve_mat_op`](Self::solve_mat_op) with
+    /// [`ComplexOp::NoTrans`].
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to launch GPU solve kernels.
+    /// - `b`: `n × nrhs` right-hand side [`ComplexDenseMatrix`].
+    /// - `x`: `n × nrhs` output [`ComplexDenseMatrix`] receiving `A⁻¹ B`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`factorize`](Self::factorize) has not yet
+    ///   succeeded.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.nrows() != n`, `x.nrows() != n`, or
+    ///   `x.ncols() != b.ncols()`.
+    ///
+    /// # References
+    ///
+    /// - J. W. Demmel, S. C. Eisenstat, J. R. Gilbert, X. S. Li, & J. W. H. Liu (1999),
+    ///   *SuperLU*, SIAM J. Matrix Anal. Appl. 20(3), 720–755.
     pub fn solve_mat(
         &self,
         client: &ComputeClient<R>,
@@ -6046,7 +6815,37 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
         self.solve_mat_op(client, ComplexOp::NoTrans, b, x)
     }
 
-    /// Solve $\operatorname{op}(A) X = B$ for multiple right-hand sides.
+    /// Solve `op(A) X = B` for multiple complex right-hand sides simultaneously on the GPU,
+    /// where `op(A)` is `A` ([`ComplexOp::NoTrans`]), `Aᵀ` ([`ComplexOp::Trans`]), or `Aᴴ`
+    /// ([`ComplexOp::ConjTrans`]).
+    ///
+    /// Batches all `nrhs = b.ncols()` columns through the supernodal triangular sweeps using
+    /// GPU BLAS-3 kernels.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to launch GPU solve kernels.
+    /// - `op`: operator mode ([`ComplexOp::NoTrans`], [`ComplexOp::Trans`], or
+    ///   [`ComplexOp::ConjTrans`]).
+    /// - `b`: `n × nrhs` right-hand side [`ComplexDenseMatrix`].
+    /// - `x`: `n × nrhs` output [`ComplexDenseMatrix`] receiving `op(A)⁻¹ B`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`factorize`](Self::factorize) has not yet
+    ///   succeeded.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.nrows() != n`, `x.nrows() != n`, or
+    ///   `x.ncols() != b.ncols()`.
+    ///
+    /// # References
+    ///
+    /// - J. W. Demmel, S. C. Eisenstat, J. R. Gilbert, X. S. Li, & J. W. H. Liu (1999),
+    ///   *SuperLU*, SIAM J. Matrix Anal. Appl. 20(3), 720–755.
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn solve_mat_op(
         &self,
         client: &ComputeClient<R>,
@@ -6640,8 +7439,57 @@ struct QrLevelPlan {
     large_bwd: Vec<usize>,
 }
 
-/// GPU multifrontal complex sparse QR solver ($A P_c = Q R$) for square and overdetermined
-/// rectangular (`nrows >= ncols`) complex sparse systems $\min_x \|A x - b\|_2$.
+/// GPU multifrontal complex sparse Householder QR solver (`A P_c = Q R`) for
+/// square and overdetermined rectangular (`nrows >= ncols`) complex linear
+/// systems and least-squares problems.
+///
+/// Computes a column-permuted unitary-triangular factorization
+/// `A P_c = Q R` for a general complex sparse matrix `A ∈ ℂ^(m×n)` with `m ≥ n`,
+/// where `P_c` is a fill-reducing column permutation (typically computed on the
+/// column intersection graph `Aᴴ A`), `Q ∈ ℂ^(m×m)` is implicitly represented
+/// as a tree-ordered product of unitary complex Householder reflectors
+/// (`Qᴴ Q = I`), and `R ∈ ℂ^(n×n)` is upper triangular. No symmetry or
+/// Hermiticity is assumed; complex conjugation enters both the Householder
+/// inner products (`H = I − τ v vᴴ`) and the unitary projection `Qᴴ b` during
+/// triangular solve.
+///
+/// The solver solves both square systems `A x = b` and overdetermined linear
+/// least-squares problems `min_x ‖A x − b‖₂` (and multi-RHS `min_X ‖A X − B‖_F`)
+/// directly via `Qᴴ b` without forming the normal equations `Aᴴ A`, avoiding
+/// squaring the condition number `κ(A)`.
+///
+/// # Algorithm
+///
+/// 1. **Symbolic analysis** ([`Self::analyze`], [`Self::analyze_with_config`],
+///    [`Self::analyze_csr`]): builds a column-elimination-tree [`SymbolicQr`]
+///    supernodal frontal plan using the chosen [`Ordering`] (e.g., COLAMD or
+///    nested dissection on `Aᴴ A`).
+/// 2. **Numeric factorization** ([`Self::factorize`]): scatters `A` into device
+///    frontal buffers in SoA (`front_re`, `front_im`) layout and traverses the
+///    assembly tree bottom-up level by level. Small fronts are factored with a
+///    fused batched GPU kernel that computes Householder QR and scatters the
+///    rectangular contribution block (`r_cb × m_off`) into the parent front in
+///    a single launch per level; large fronts use a blocked BLAS-3 complex
+///    Householder QR routine (`zgeqrf`) backed by a preallocated workspace
+///    followed by a contribution-block scatter kernel.
+/// 3. **Least-squares solve** ([`Self::solve`], [`Self::solve_mat`]): applies
+///    `Qᴴ` to the right-hand side bottom-up across the frontal tree, performs
+///    top-down supernodal back-substitution with `R`, and applies the column
+///    unpermutation `x = P_c y`.
+///
+/// Reusing one [`ComplexSparseQr`] across repeated [`Self::factorize`] calls on
+/// matrices sharing the same sparsity pattern avoids symbolic re-analysis and
+/// performs zero GPU allocations during factorization and single-RHS solves.
+///
+/// # References
+///
+/// - T. A. Davis, *Algorithm 915, SuiteSparseQR: Multifrontal multithreaded
+///   rank-revealing sparse QR factorization*, ACM Trans. Math. Softw. 38(1),
+///   Article 8 (2011).
+/// - J. W. H. Liu, *The multifrontal method for sparse matrix solution: Theory
+///   and practice*, SIAM Review 34(1), 82–109 (1992).
+/// - T. A. Davis, *Direct Methods for Sparse Linear Systems*, SIAM (2006),
+///   Ch. 5 & Ch. 10.
 pub struct ComplexSparseQr<R: Runtime, F: Float> {
     symbolic: SymbolicQr,
     factorized: bool,
@@ -6679,7 +7527,46 @@ pub struct ComplexSparseQr<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, F> {
-    /// Run symbolic QR analysis on a rectangular (`nrows >= ncols`) 0-based CSR pattern.
+    /// Run symbolic QR analysis on a rectangular (`nrows >= ncols`) 0-based CSR
+    /// sparsity pattern using default supernode settings and allocate all GPU
+    /// buffers.
+    ///
+    /// Computes the column fill-reducing ordering, column elimination tree, and
+    /// supernodal multifrontal structure of `A P_c = Q R` via
+    /// [`SymbolicQr::analyze`], then preallocates device frontal storage,
+    /// Householder scalar (`tau`) buffers, batched level schedules, and
+    /// workspaces via [`Self::from_symbolic`]. Call [`Self::factorize`] next to
+    /// supply complex numerical values.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to allocate and populate device
+    ///   buffers.
+    /// - `nrows`: Number of rows `m` of `A` (must satisfy `nrows >= ncols`).
+    /// - `ncols`: Number of columns `n` of `A`.
+    /// - `row_ptr`: 0-based CSR row pointer array of length `nrows + 1`.
+    /// - `col_ind`: 0-based CSR column index array of length `row_ptr[nrows]`.
+    /// - `ordering`: Fill-reducing column ordering strategy ([`Ordering`]).
+    ///
+    /// # Returns
+    ///
+    /// An unfactorized [`ComplexSparseQr`] instance ready for
+    /// [`Self::factorize`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `nrows < ncols`
+    ///   (underdetermined systems are not supported).
+    /// - [`LibreSparseError::InvalidCsr`] if `row_ptr` or `col_ind` violates
+    ///   0-based CSR invariants (wrong length, non-monotonic offsets, or
+    ///   out-of-range column indices).
+    /// - [`LibreSparseError::InvalidConfig`] if the requested [`Ordering`] is
+    ///   invalid for the input dimensions.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis, *Algorithm 915, SuiteSparseQR*, ACM Trans. Math. Softw.
+    ///   38(1), Article 8 (2011).
     pub fn analyze(
         client: &ComputeClient<R>,
         nrows: usize,
@@ -6692,7 +7579,43 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
         Ok(Self::from_symbolic(client, sym))
     }
 
-    /// Run symbolic QR analysis with custom [`SupernodeConfig`].
+    /// Run symbolic QR analysis on a rectangular (`nrows >= ncols`) 0-based CSR
+    /// sparsity pattern with custom supernode amalgamation settings.
+    ///
+    /// Identical to [`Self::analyze`], except that relaxed supernode
+    /// amalgamation and frontal-matrix grouping are controlled by `config` via
+    /// [`SymbolicQr::analyze_with_config`]. Tuning `config` lets callers trade
+    /// a modest increase in explicit zeros within fronts for higher GPU BLAS-3
+    /// arithmetic intensity.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to allocate and populate device
+    ///   buffers.
+    /// - `nrows`: Number of rows `m` of `A` (must satisfy `nrows >= ncols`).
+    /// - `ncols`: Number of columns `n` of `A`.
+    /// - `row_ptr`: 0-based CSR row pointer array of length `nrows + 1`.
+    /// - `col_ind`: 0-based CSR column index array of length `row_ptr[nrows]`.
+    /// - `ordering`: Fill-reducing column ordering strategy ([`Ordering`]).
+    /// - `config`: Supernode amalgamation configuration ([`SupernodeConfig`]).
+    ///
+    /// # Returns
+    ///
+    /// An unfactorized [`ComplexSparseQr`] instance ready for
+    /// [`Self::factorize`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `nrows < ncols`.
+    /// - [`LibreSparseError::InvalidCsr`] if `row_ptr` or `col_ind` violates
+    ///   0-based CSR invariants.
+    /// - [`LibreSparseError::InvalidConfig`] if `ordering` or `config` is
+    ///   invalid.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis, *Algorithm 915, SuiteSparseQR*, ACM Trans. Math. Softw.
+    ///   38(1), Article 8 (2011).
     pub fn analyze_with_config(
         client: &ComputeClient<R>,
         nrows: usize,
@@ -6706,7 +7629,33 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
         Ok(Self::from_symbolic(client, sym))
     }
 
-    /// Run symbolic QR analysis on a device [`ComplexCsrMatrix`] (`nrows >= ncols`).
+    /// Run symbolic QR analysis directly from a device-resident
+    /// [`ComplexCsrMatrix`] (`nrows >= ncols`).
+    ///
+    /// Reads only the sparsity structure (`row_ptr`, `col_ind`) of `a` to the
+    /// host via [`ComplexCsrMatrix::pattern_to_host`] and delegates to
+    /// [`Self::analyze`]. The numerical values of `a` are not read until
+    /// [`Self::factorize`] is called.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client.
+    /// - `a`: Device-resident complex sparse matrix (`nrows >= ncols`) whose
+    ///   sparsity pattern defines the symbolic plan.
+    /// - `ordering`: Fill-reducing column ordering strategy ([`Ordering`]).
+    ///
+    /// # Returns
+    ///
+    /// An unfactorized [`ComplexSparseQr`] instance ready for
+    /// [`Self::factorize`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DeviceError`] if reading the CSR pattern from the
+    ///   device fails.
+    /// - [`LibreSparseError::DimensionMismatch`],
+    ///   [`LibreSparseError::InvalidCsr`], or
+    ///   [`LibreSparseError::InvalidConfig`] propagated from [`Self::analyze`].
     pub fn analyze_csr(
         client: &ComputeClient<R>,
         a: &ComplexCsrMatrix<R, F>,
@@ -6716,7 +7665,30 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
         Self::analyze(client, a.nrows(), a.ncols(), &rp, &ci, ordering)
     }
 
-    /// Build from a precomputed [`SymbolicQr`] plan.
+    /// Build a [`ComplexSparseQr`] solver from a precomputed [`SymbolicQr`]
+    /// plan.
+    ///
+    /// Uploads all static index maps (supernode columns, child-to-parent
+    /// relative row/column maps, column permutation, CSR-to-front scatter
+    /// indices, original RHS scatter indices, and packed per-front metadata) to
+    /// the device, classifies each assembly-tree level into batched small
+    /// fronts vs. large BLAS-3 fronts for factorization, `Qᴴ` application, and
+    /// triangular back-substitution, and preallocates the single-RHS solve
+    /// workspace and large-front `zgeqrf` workspace.
+    ///
+    /// Sharing a cloned [`SymbolicQr`] across multiple solvers avoids repeating
+    /// host-side ordering and elimination-tree analysis.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to allocate and initialize device
+    ///   buffers.
+    /// - `symbolic`: Precomputed symbolic QR plan ([`SymbolicQr`]).
+    ///
+    /// # Returns
+    ///
+    /// An unfactorized [`ComplexSparseQr`] instance ready for
+    /// [`Self::factorize`].
     pub fn from_symbolic(client: &ComputeClient<R>, symbolic: SymbolicQr) -> Self {
         let f_len = symbolic.total_front_elems.max(1);
         let t_len = symbolic.total_tau_elems.max(1);
@@ -6917,7 +7889,34 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
         }
     }
 
-    /// One-shot analyze + factorize a [`ComplexCsrMatrix`].
+    /// Convenience one-shot symbolic analysis and numeric QR factorization of a
+    /// device-resident [`ComplexCsrMatrix`].
+    ///
+    /// Equivalent to calling [`Self::analyze_csr`] followed immediately by
+    /// [`Self::factorize`]. If multiple matrices share the same sparsity
+    /// pattern, prefer calling [`Self::analyze_csr`] once and reusing
+    /// [`Self::factorize`] to avoid repeating symbolic analysis and GPU buffer
+    /// allocation.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client.
+    /// - `a`: Device-resident rectangular or square complex sparse matrix
+    ///   (`nrows >= ncols`) to analyze and factorize.
+    /// - `ordering`: Fill-reducing column ordering strategy ([`Ordering`]).
+    ///
+    /// # Returns
+    ///
+    /// A factorized [`ComplexSparseQr`] instance ready for [`Self::solve`] and
+    /// [`Self::solve_mat`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DeviceError`] if reading the CSR sparsity pattern
+    ///   from the device fails during [`Self::analyze_csr`].
+    /// - [`LibreSparseError::DimensionMismatch`] if `a.nrows() < a.ncols()`.
+    /// - [`LibreSparseError::InvalidCsr`] or [`LibreSparseError::InvalidConfig`]
+    ///   propagated from symbolic analysis.
     pub fn factorize_csr(
         client: &ComputeClient<R>,
         a: &ComplexCsrMatrix<R, F>,
@@ -6928,12 +7927,62 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
         Ok(solver)
     }
 
-    /// Underlying [`SymbolicQr`] plan.
+    /// Borrow the underlying [`SymbolicQr`] plan.
+    ///
+    /// Provides read-only access to the column permutation, frontal dimensions,
+    /// assembly-tree metadata, and fill-in statistics computed during symbolic
+    /// analysis.
+    ///
+    /// # Returns
+    ///
+    /// Reference to the [`SymbolicQr`] associated with this solver.
     pub fn symbolic(&self) -> &SymbolicQr {
         &self.symbolic
     }
 
-    /// Run numeric GPU multifrontal complex QR factorization.
+    /// Run numeric GPU multifrontal complex Householder QR factorization
+    /// `A P_c = Q R`.
+    ///
+    /// Zeroes the preallocated frontal (`front_re`, `front_im`) and Householder
+    /// scalar (`tau_re`, `tau_im`) buffers, scatters the nonzeros of `a` into
+    /// their target frontal matrices, and processes the assembly tree bottom-up
+    /// level by level:
+    /// - **Small fronts** within the batched tile thresholds are factored in
+    ///   parallel by a fused GPU kernel that computes complex Householder
+    ///   reflectors (`H = I − τ v vᴴ`) and scatters each front's rectangular
+    ///   contribution block directly into its parent front in a single kernel
+    ///   launch per tree level.
+    /// - **Large fronts** are factored with a blocked BLAS-3 complex
+    ///   Householder QR kernel (`zgeqrf`) using the preallocated workspace,
+    ///   followed by a dedicated contribution-block scatter launch.
+    ///
+    /// Zero GPU memory allocations occur during `factorize`. The matrix `a`
+    /// must match the dimensions and sparsity pattern used during symbolic
+    /// analysis.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client.
+    /// - `a`: Device-resident complex sparse matrix (`nrows >= ncols`) sharing
+    ///   the analyzed sparsity pattern.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once all frontal Householder reflectors and `R` blocks have
+    /// been computed on the device.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a.nrows()` or `a.ncols()`
+    ///   does not match the dimensions stored in [`Self::symbolic`].
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis, *Algorithm 915, SuiteSparseQR: Multifrontal multithreaded
+    ///   rank-revealing sparse QR factorization*, ACM Trans. Math. Softw. 38(1),
+    ///   Article 8 (2011).
+    /// - J. W. H. Liu, *The multifrontal method for sparse matrix solution:
+    ///   Theory and practice*, SIAM Review 34(1), 82–109 (1992).
     pub fn factorize(
         &mut self,
         client: &ComputeClient<R>,
@@ -7369,7 +8418,45 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
         Ok(())
     }
 
-    /// Solve $\min_x \|A x - b\|_2$ for a single complex right-hand side.
+    /// Solve the complex linear least-squares problem `min_x ‖A x − b‖₂` (or
+    /// exact linear system `A x = b` when `nrows == ncols`) for a single
+    /// complex right-hand side.
+    ///
+    /// Executes the three-stage multifrontal QR solve entirely on the GPU using
+    /// preallocated single-RHS scratch buffers (zero device allocations):
+    /// 1. **Unitary projection (`c = Qᴴ b`)**: scatters `b` into the frontal
+    ///    RHS slots and applies the conjugate-transpose Householder reflectors
+    ///    bottom-up across the assembly tree, propagating contribution-block
+    ///    rows into parent fronts.
+    /// 2. **Triangular back-substitution (`R y = c_{0..ncols}`)**: traverses
+    ///    the assembly tree top-down, solving each front's diagonal `R` block
+    ///    and updating off-diagonal dependencies.
+    /// 3. **Column unpermutation (`x = P_c y`)**: scatters the permuted
+    ///    solution `y` back to original column order into `x`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client.
+    /// - `b`: Right-hand side complex vector of length `nrows`
+    ///   ([`ComplexDeviceVec`]).
+    /// - `x`: Output solution complex vector of length `ncols`
+    ///   ([`ComplexDeviceVec`]), overwritten with `x`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once `x` contains the least-squares solution on the device.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.len() != nrows` or
+    ///   `x.len() != ncols`.
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not
+    ///   been called yet.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis, *Algorithm 915, SuiteSparseQR*, ACM Trans. Math. Softw.
+    ///   38(1), Article 8 (2011).
     pub fn solve(
         &self,
         client: &ComputeClient<R>,
@@ -7404,7 +8491,41 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
         )
     }
 
-    /// Solve $\min_X \|A X - B\|_F$ for multiple complex right-hand sides.
+    /// Solve the multi-RHS complex linear least-squares problem
+    /// `min_X ‖A X − B‖_F` (or `A X = B` when `nrows == ncols`) for a dense
+    /// matrix of complex right-hand sides.
+    ///
+    /// Applies the bottom-up `Qᴴ B` unitary Householder projection, top-down
+    /// supernodal triangular back-substitution `R Y = (Qᴴ B)_{0..ncols, :}`,
+    /// and column unpermutation `X = P_c Y` simultaneously across all
+    /// `b.ncols()` right-hand sides. When `b.ncols() == 1`, reuses the
+    /// preallocated single-RHS scratch buffers; for `b.ncols() > 1`, allocates
+    /// temporary multi-RHS frontal workspaces sized to `b.ncols()`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client.
+    /// - `b`: Right-hand side complex dense matrix of shape `nrows × nrhs`
+    ///   ([`ComplexDenseMatrix`]).
+    /// - `x`: Output solution complex dense matrix of shape `ncols × nrhs`
+    ///   ([`ComplexDenseMatrix`]), overwritten with `X`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once `x` contains all `nrhs` least-squares solution columns on
+    /// the device.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.nrows() != nrows`,
+    ///   `x.nrows() != ncols`, or `x.ncols() != b.ncols()`.
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not
+    ///   been called yet.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis, *Algorithm 915, SuiteSparseQR*, ACM Trans. Math. Softw.
+    ///   38(1), Article 8 (2011).
     pub fn solve_mat(
         &self,
         client: &ComputeClient<R>,

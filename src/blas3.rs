@@ -1,8 +1,17 @@
-//! BLAS Level-3 column-major dense matrix operations (`gemm`, `syrk`, `trsm`).
+//! BLAS Level-3 column-major dense matrix operations ([`gemm`], [`syrk`], [`trsm`]) and
+//! zero-copy submatrix view variants ([`gemm_view`], [`syrk_view`], [`trsm_view`]).
 //!
-//! All BLAS-3 routines are built on a register-blocked shared-memory tiled `64x64x16` CubeCL
-//! micro-kernel (`4x4` per thread, `16x16` workgroup, padded shared tiles) that supports arbitrary
-//! column-major submatrix offsets and leading dimensions with zero temporary matrix copies.
+//! All BLAS-3 routines are built on register-blocked, shared-memory tiled GPU micro-kernels
+//! (`128 × 128 × 8` double-buffered XOR-swizzled `vec4` tiles for large aligned `f32`,
+//! `64 × 64 × 16` `4 × 4`/thread tiles, `32 × 32` occupancy tiles, and Split-K reductions for
+//! large-`k` skinny shapes) supporting arbitrary column-major submatrix offsets and leading
+//! dimensions with zero temporary matrix copies.
+//!
+//! # References
+//! - Dongarra, J. J., Du Croz, J., Hammarling, S., & Duff, I. S. (1990). *A Set of Level 3
+//!   Basic Linear Algebra Subprograms*. ACM Trans. Math. Softw. 16(1), 1–17.
+//! - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.). Johns Hopkins
+//!   University Press.
 
 use cubecl::prelude::*;
 
@@ -5234,11 +5243,42 @@ pub(crate) fn gemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
     }
 }
 
-/// Column-major dense matrix-matrix product:
-/// $C \leftarrow \alpha \operatorname{op}(A)\operatorname{op}(B) + \beta C$.
+/// Column-major dense matrix-matrix product: `C ← α op(A) op(B) + β C` (BLAS `GEMM`).
 ///
-/// Follows BLAS `beta == 0` overwrite semantics (does not read `C` when `beta == 0`, so NaNs in
-/// uninitialized output buffers are safely overwritten).
+/// Computes `C ← α op(A) op(B) + β C` where `op(A)` is `m × k`, `op(B)` is `k × n`, and `C`
+/// is `m × n`, all stored in column-major layout. Follows BLAS `β == 0` overwrite semantics:
+/// when `beta == 0`, `C` is overwritten without reading its prior contents (safely discarding
+/// uninitialized or `NaN` values).
+///
+/// # Algorithm
+/// Automatically dispatches across register-blocked, shared-memory tiled GPU micro-kernels
+/// based on shape, alignment, and precision:
+/// - Double-buffered 128-bit vectorized `128 × 128 × 8` (`8 × 8`/thread) or `64 × 64 × 16`
+///   (`4 × 4`/thread) XOR-swizzled shared-memory tiles with software-pipelined prefetching.
+/// - `32 × 32` medium tiles and Split-K reductions for skinny/tall shapes with large `k`.
+/// - Portable scalar shared-memory tiled kernels for unaligned dimensions and WebGPU/WGSL.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the GEMM kernels are enqueued.
+/// - `trans_a`: Whether to use `A` ([`Transpose::NoTrans`]) or `Aᵀ` ([`Transpose::Trans`]).
+/// - `trans_b`: Whether to use `B` ([`Transpose::NoTrans`]) or `Bᵀ` ([`Transpose::Trans`]).
+/// - `alpha`: Scalar multiplier `α`.
+/// - `a`: Column-major left operand [`DenseMatrix`].
+/// - `b`: Column-major right operand [`DenseMatrix`].
+/// - `beta`: Scalar multiplier `β` applied to `C` (`0` skips reading `C`).
+/// - `c`: Column-major `m × n` [`DenseMatrix`] overwritten in place with the result.
+///
+/// # Returns
+/// `Ok(())` once the kernels are enqueued.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if the inner dimensions of `op(A)` and `op(B)`
+///   differ, or if `c.nrows() != m` or `c.ncols() != n`.
+///
+/// # References
+/// - Dongarra, J. J., Du Croz, J., Hammarling, S., & Duff, I. S. (1990). *A Set of Level 3
+///   Basic Linear Algebra Subprograms*. ACM Trans. Math. Softw. 16(1), 1–17.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §1.1.
 #[allow(clippy::too_many_arguments)]
 pub fn gemm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
@@ -5632,12 +5672,43 @@ pub(crate) fn syrk_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
     );
 }
 
-/// Symmetric rank-$k$ update on a column-major matrix:
-/// - `Transpose::NoTrans`: $C \leftarrow \alpha A A^T + \beta C$ (where $A$ is $n \times k$)
-/// - `Transpose::Trans`: $C \leftarrow \alpha A^T A + \beta C$ (where $A$ is $k \times n$)
+/// Symmetric rank-`k` update on a column-major square matrix (BLAS `SYRK`):
+/// - [`Transpose::NoTrans`]: `C ← α A Aᵀ + β C` (`A` is `n × k`, `C` is `n × n`)
+/// - [`Transpose::Trans`]: `C ← α Aᵀ A + β C` (`A` is `k × n`, `C` is `n × n`)
 ///
-/// Only the triangle specified by `uplo` is read and modified; the opposite triangle of `C` is
-/// untouched. Follows BLAS `beta == 0` overwrite semantics on the active triangle.
+/// Only the triangle specified by `uplo` is read and updated; the opposite triangle of `C` is
+/// left untouched. Follows BLAS `β == 0` overwrite semantics on the active triangle.
+///
+/// # Algorithm
+/// Launches a compact 1D triangular grid of `T (T + 1) / 2` workgroups mapped via exact
+/// triangular block decoding so zero off-triangle workgroups are spawned, halving compute and
+/// memory traffic relative to a full `gemm`. Uses double-buffered `128 × 128 × 8` /
+/// `64 × 64 × 16` `vec4` or `32 × 32` shared-memory tiled micro-kernels with optional Split-K
+/// when `k ≫ n`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the SYRK kernels are enqueued.
+/// - `uplo`: Which triangle of `C` to update ([`Uplo::Lower`] or [`Uplo::Upper`]).
+/// - `trans`: [`Transpose::NoTrans`] for `A Aᵀ`, or [`Transpose::Trans`] for `Aᵀ A`.
+/// - `alpha`: Scalar multiplier `α`.
+/// - `a`: Column-major input [`DenseMatrix`] (`n × k` for `NoTrans`, `k × n` for `Trans`).
+/// - `beta`: Scalar multiplier `β` applied to the active triangle of `C` (`0` skips reading
+///   `C`).
+/// - `c`: Square `n × n` column-major [`DenseMatrix`] whose `uplo` triangle is updated in
+///   place.
+///
+/// # Returns
+/// `Ok(())` once the kernels are enqueued.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `c` is not square or its dimension does not
+///   match `n`.
+///
+/// # References
+/// - Dongarra, J. J., Du Croz, J., Hammarling, S., & Duff, I. S. (1990). *A Set of Level 3
+///   Basic Linear Algebra Subprograms*. ACM Trans. Math. Softw. 16(1), 1–17.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.). Johns Hopkins
+///   University Press.
 #[allow(clippy::too_many_arguments)]
 pub fn syrk<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
@@ -6165,11 +6236,48 @@ pub(crate) fn trsm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
     }
 }
 
-/// Blocked triangular matrix solve (`trsm`), overwriting `b` with the solution `X`:
-/// - `Side::Left`: $\operatorname{op}(A)\, X = \alpha B$ (`A` is `m x m`, `B` is `m x n`)
-/// - `Side::Right`: $X\, \operatorname{op}(A) = \alpha B$ (`A` is `n x n`, `B` is `m x n`)
+/// Blocked triangular matrix solve (`BLAS TRSM`), overwriting `b` with the solution `X`:
+/// - [`Side::Left`]: `op(A) X = α B` (`A` is `m × m`, `B` is `m × n`)
+/// - [`Side::Right`]: `X op(A) = α B` (`A` is `n × n`, `B` is `m × n`)
 ///
-/// Only the triangle of `A` specified by `uplo` is read.
+/// Only the triangle of `A` specified by `uplo` is read; the opposite triangle is untouched.
+/// When `diag == Diag::Unit`, the diagonal entries of `A` are assumed equal to `1` and are
+/// not accessed.
+///
+/// # Algorithm
+/// Uses a blocked right-looking / left-looking macro-panel sweep:
+/// - Diagonal macro-panels (up to `256` rows/cols in `f32` or `128` in `f64` for `Side::Left`,
+///   `128`/`64` for `Side::Right` on 32-lane plane backends; `32` on WGSL) are solved in fused
+///   warp-shuffle kernels keeping 32×32 mini-panels in shared memory.
+/// - Trailing off-diagonal updates are dispatched to tiled BLAS-3 [`gemm`] micro-kernels so
+///   the bulk of the work runs at full GEMM throughput.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the solve kernels are enqueued.
+/// - `side`: Whether `op(A)` multiplies `X` on the left ([`Side::Left`]) or right
+///   ([`Side::Right`]).
+/// - `uplo`: Which triangle of `A` stores the triangular factor ([`Uplo::Lower`] or
+///   [`Uplo::Upper`]).
+/// - `trans`: Whether to use `A` ([`Transpose::NoTrans`]) or `Aᵀ` ([`Transpose::Trans`]).
+/// - `diag`: Whether `A` has a unit diagonal ([`Diag::Unit`]) or explicit diagonal entries
+///   ([`Diag::NonUnit`]).
+/// - `alpha`: Scalar multiplier `α` applied to the right-hand side `B`.
+/// - `a`: Square column-major triangular [`DenseMatrix`] (`m × m` for `Side::Left`, `n × n`
+///   for `Side::Right`).
+/// - `b`: Column-major `m × n` [`DenseMatrix`] containing `B` on entry and overwritten in
+///   place with `X` on exit.
+///
+/// # Returns
+/// `Ok(())` once the kernels are enqueued.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square or its dimension does not
+///   match `b.nrows()` (`Side::Left`) or `b.ncols()` (`Side::Right`).
+///
+/// # References
+/// - Dongarra, J. J., Du Croz, J., Hammarling, S., & Duff, I. S. (1990). *A Set of Level 3
+///   Basic Linear Algebra Subprograms*. ACM Trans. Math. Softw. 16(1), 1–17.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §3.1.
 #[allow(clippy::too_many_arguments)]
 pub fn trsm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
@@ -6219,8 +6327,34 @@ pub fn trsm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// Zero-copy submatrix `gemm`: `C <- alpha * op(A) * op(B) + beta * C` operating directly on
-/// [`DenseView`] / [`DenseViewMut`] slices without copying.
+/// Zero-copy submatrix matrix-matrix product: `C ← α op(A) op(B) + β C` operating directly on
+/// column-major [`DenseView`] / [`DenseViewMut`] slices without copying.
+///
+/// Identical mathematically and algorithmically to [`gemm`], but indexes directly into the
+/// parent matrices using each view's linear offset and leading dimension `ld`. Ideal for
+/// custom blocked factorizations, Schur complements, and multi-frontal updates.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the GEMM kernels are enqueued.
+/// - `trans_a`: Whether to use `A` ([`Transpose::NoTrans`]) or `Aᵀ` ([`Transpose::Trans`]).
+/// - `trans_b`: Whether to use `B` ([`Transpose::NoTrans`]) or `Bᵀ` ([`Transpose::Trans`]).
+/// - `alpha`: Scalar multiplier `α`.
+/// - `a`: Read-only column-major submatrix view [`DenseView`] of the left operand.
+/// - `b`: Read-only column-major submatrix view [`DenseView`] of the right operand.
+/// - `beta`: Scalar multiplier `β` applied to `C` (`0` overwrites `C` without reading it).
+/// - `c`: Mutable column-major submatrix view [`DenseViewMut`] overwritten in place with the
+///   result.
+///
+/// # Returns
+/// `Ok(())` once the kernels are enqueued.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if the inner dimensions of `op(A)` and `op(B)`
+///   differ, or if `c`'s dimensions do not match `(m, n)`.
+///
+/// # References
+/// - Dongarra, J. J., Du Croz, J., Hammarling, S., & Duff, I. S. (1990). *A Set of Level 3
+///   Basic Linear Algebra Subprograms*. ACM Trans. Math. Softw. 16(1), 1–17.
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_view<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
@@ -6283,8 +6417,36 @@ pub fn gemm_view<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// Zero-copy submatrix symmetric rank-`k` update (`syrk`) operating directly on
-/// [`DenseView`] / [`DenseViewMut`] slices without copying.
+/// Zero-copy submatrix symmetric rank-`k` update (`SYRK`) operating directly on column-major
+/// [`DenseView`] / [`DenseViewMut`] slices without copying:
+/// - [`Transpose::NoTrans`]: `C ← α A Aᵀ + β C` (`A` is `n × k`)
+/// - [`Transpose::Trans`]: `C ← α Aᵀ A + β C` (`A` is `k × n`)
+///
+/// Only the triangle of `C` specified by `uplo` is read and modified. Uses the same compact
+/// triangular tiled GPU kernels as [`syrk`] directly on the submatrix offsets and leading
+/// dimensions.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the SYRK kernels are enqueued.
+/// - `uplo`: Which triangle of `C` to update ([`Uplo::Lower`] or [`Uplo::Upper`]).
+/// - `trans`: [`Transpose::NoTrans`] for `A Aᵀ`, or [`Transpose::Trans`] for `Aᵀ A`.
+/// - `alpha`: Scalar multiplier `α`.
+/// - `a`: Read-only column-major submatrix view [`DenseView`] of the input factor.
+/// - `beta`: Scalar multiplier `β` applied to the active triangle of `C` (`0` skips reading
+///   `C`).
+/// - `c`: Square mutable column-major submatrix view [`DenseViewMut`] whose `uplo` triangle
+///   is updated in place.
+///
+/// # Returns
+/// `Ok(())` once the kernels are enqueued.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `c` is not square or its dimension does not
+///   match `n`.
+///
+/// # References
+/// - Dongarra, J. J., Du Croz, J., Hammarling, S., & Duff, I. S. (1990). *A Set of Level 3
+///   Basic Linear Algebra Subprograms*. ACM Trans. Math. Softw. 16(1), 1–17.
 #[allow(clippy::too_many_arguments)]
 pub fn syrk_view<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
@@ -6331,8 +6493,40 @@ pub fn syrk_view<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// Zero-copy submatrix triangular solve (`trsm`) operating directly on
-/// [`DenseView`] / [`DenseViewMut`] slices without copying.
+/// Zero-copy submatrix triangular matrix solve (`TRSM`) operating directly on column-major
+/// [`DenseView`] / [`DenseViewMut`] slices without copying:
+/// - [`Side::Left`]: `op(A) X = α B` (`A` is `m × m`, `B` is `m × n`)
+/// - [`Side::Right`]: `X op(A) = α B` (`A` is `n × n`, `B` is `m × n`)
+///
+/// Overwrites `b` in place with `X`, accessing only the triangle of `A` specified by `uplo`.
+/// Delegates to the same blocked macro-panel and tiled-GEMM kernels as [`trsm`] using the
+/// views' offsets and leading dimensions.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the solve kernels are enqueued.
+/// - `side`: Whether `op(A)` multiplies `X` on the left ([`Side::Left`]) or right
+///   ([`Side::Right`]).
+/// - `uplo`: Which triangle of `A` holds the triangular factor ([`Uplo::Lower`] or
+///   [`Uplo::Upper`]).
+/// - `trans`: Whether to solve with `A` ([`Transpose::NoTrans`]) or `Aᵀ`
+///   ([`Transpose::Trans`]).
+/// - `diag`: Whether `A` has a unit diagonal ([`Diag::Unit`]) or explicit diagonal entries
+///   ([`Diag::NonUnit`]).
+/// - `alpha`: Scalar multiplier `α` applied to `B`.
+/// - `a`: Square read-only column-major submatrix view [`DenseView`] of the triangular factor.
+/// - `b`: Mutable column-major submatrix view [`DenseViewMut`] containing `B` on entry and
+///   overwritten in place with `X` on exit.
+///
+/// # Returns
+/// `Ok(())` once the kernels are enqueued.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square or its dimension does not
+///   match `b.nrows()` (`Side::Left`) or `b.ncols()` (`Side::Right`).
+///
+/// # References
+/// - Dongarra, J. J., Du Croz, J., Hammarling, S., & Duff, I. S. (1990). *A Set of Level 3
+///   Basic Linear Algebra Subprograms*. ACM Trans. Math. Softw. 16(1), 1–17.
 #[allow(clippy::too_many_arguments)]
 pub fn trsm_view<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,

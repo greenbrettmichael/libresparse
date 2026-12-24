@@ -1,14 +1,33 @@
-//! Dense Singular Value Decomposition (`gesvd`) via Chan's R-SVD for tall/wide matrices, GPU
-//! blocked Golub–Kahan bidiagonalization (`gebrd` / `labrd`), Jordan–Wielandt symmetric
-//! tridiagonal Divide-and-Conquer with GPU GEMM merging, and GPU blocked compact-WY
-//! back-transformation (`ormbr`).
+//! Dense Singular Value Decomposition (`gesvd`) and SVD-based minimum-norm linear least squares
+//! (`gelsd` and `gelsd_mat`) on GPU.
 //!
-//! Conventions match LAPACK (`dgesvd`/`sgesvd`) and cuSOLVER (`cusolverDn*gesvd`):
-//! - Computes $A = U \operatorname{diag}(\sigma) V^T$ where $A$ is `m x n` and $k = \min(m, n)$.
+//! # Solvers
+//! - [`gesvd`]: Economy (thin) SVD `A = U Σ Vᵀ` via Chan's R-SVD QR pre-reduction for tall/wide
+//!   matrices, GPU blocked Golub–Kahan Householder bidiagonalization (`gebrd` / `labrd`),
+//!   Jordan–Wielandt symmetric tridiagonal Divide-and-Conquer with GPU GEMM merging (or implicit
+//!   QL for singular-values-only / small dimensions), and GPU blocked compact-WY
+//!   back-transformation (`ormbr`).
+//! - [`gelsd`] / [`gelsd_mat`]: Minimum-2-norm linear least-squares solvers for general
+//!   overdetermined, underdetermined, or rank-deficient dense systems via the Moore–Penrose
+//!   pseudoinverse `A⁺ = V Σ⁺ Uᵀ`.
+//!
+//! # Conventions
+//! Conventions match LAPACK (`dgesvd`/`sgesvd`, `dgelsd`/`sgelsd`) and NVIDIA cuSOLVER
+//! (`cusolverDn*gesvd`):
+//! - Computes `A = U diag(σ) Vᵀ` where `A` is `m × n` and `k = min(m, n)`.
 //! - Singular values are non-negative and sorted in descending order
-//!   ($\sigma_0 \ge \sigma_1 \ge \dots \ge \sigma_{k-1} \ge 0$).
-//! - When [`SvdJob::Thin`] is requested, `u` is `m x k` with orthonormal columns ($U^T U = I_k$)
-//!   and `vt` is `k x n` with orthonormal rows ($V^T V = I_k$).
+//!   (`σ₀ ≥ σ₁ ≥ … ≥ σₖ₋₁ ≥ 0`).
+//! - When [`SvdJob::Thin`] is requested, `u` is `m × k` with orthonormal columns (`Uᵀ U = Iₖ`)
+//!   and `vt` is `k × n` with orthonormal rows (`Vᵀ V = Iₖ`).
+//!
+//! # References
+//! - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.). Johns Hopkins
+//!   University Press.
+//! - Chan, T. F. (1982). An improved algorithm for computing the singular value decomposition.
+//!   *ACM Transactions on Mathematical Software*, 8(1), 72–83.
+//! - Gu, M., & Eisenstat, S. C. (1995). A divide-and-conquer algorithm for the bidiagonal SVD.
+//!   *SIAM Journal on Matrix Analysis and Applications*, 16(1), 79–92.
+//! - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.). SIAM.
 
 use core::mem::size_of;
 
@@ -31,23 +50,33 @@ const CHAN_RSVD_NUM: usize = 8;
 const CHAN_RSVD_DEN: usize = 5; // 1.6
 
 /// Singular vector computation mode for [`gesvd`] (matching LAPACK `JOBU` / `JOBVT`).
+///
+/// Choosing [`SvdJob::ValuesOnly`] omits singular vector accumulation and Householder
+/// back-transformation, which is substantially faster when only the singular spectrum is needed
+/// (e.g., 2-norm, condition number, nuclear norm, or numerical rank estimation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SvdJob {
     /// Compute singular values only (`JOBU = 'N'`, `JOBVT = 'N'`).
     ValuesOnly,
-    /// Compute economy (thin) singular vectors: `U` is `m x k` and `Vt` is `k x n` (`k = min(m, n)`).
+    /// Compute economy (thin) singular vectors: `U` is `m × k` and `Vᵀ` is `k × n` where
+    /// `k = min(m, n)` (`JOBU = 'S'`, `JOBVT = 'S'`).
     Thin,
 }
 
-/// Output of [`gesvd`]: descending singular values and optional thin singular vectors
-/// ($A = U \operatorname{diag}(\sigma) V^T$).
+/// Output of [`gesvd`]: descending singular values and optional economy (thin) singular vectors
+/// satisfying `A = U diag(σ) Vᵀ`.
+///
+/// Used for low-rank approximation, pseudoinverse computation, orthogonal Procrustes problems,
+/// total least squares, principal component analysis (PCA), and numerical rank determination.
 pub struct SvdResult<R: Runtime, F: Float> {
-    /// Singular values in descending non-negative order ($\sigma_0 \ge \dots \ge \sigma_{k-1} \ge 0$).
+    /// Singular values on device in descending non-negative order (`σ₀ ≥ … ≥ σₖ₋₁ ≥ 0`),
+    /// length `k = min(m, n)`.
     pub singular_values: DeviceVec<R, F>,
-    /// Left singular vectors `U` (`m x k`, orthonormal columns) when [`SvdJob::Thin`] is requested.
+    /// Left singular vectors `U` (`m × k`, orthonormal columns `Uᵀ U = Iₖ`) when [`SvdJob::Thin`]
+    /// is requested, or `None` for [`SvdJob::ValuesOnly`].
     pub u: Option<DenseMatrix<R, F>>,
-    /// Right singular vectors transposed `Vt` (`k x n`, orthonormal rows) when [`SvdJob::Thin`] is
-    /// requested.
+    /// Transposed right singular vectors `Vᵀ` (`k × n`, orthonormal rows `Vᵀ V = Iₖ`) when
+    /// [`SvdJob::Thin`] is requested, or `None` for [`SvdJob::ValuesOnly`].
     pub vt: Option<DenseMatrix<R, F>>,
 }
 
@@ -1323,16 +1352,47 @@ fn gesvd_tall_or_square<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     })
 }
 
-/// Compute the Singular Value Decomposition $A = U \operatorname{diag}(\sigma) V^T$ of a real
-/// `m x n` dense matrix `a` (`gesvd`).
+/// Compute the Singular Value Decomposition `A = U Σ Vᵀ` (`A = U diag(σ) Vᵀ`) of a general real
+/// `m × n` dense matrix `a` (`gesvd`).
 ///
 /// # Algorithm
-/// - For wide matrices (`m < n`), transposes `A` on GPU, solves `A^T = U_t diag(S) Vt_t`, and
-///   returns `U = Vt_t^T`, `Vt = U_t^T`.
-/// - For tall matrices (`m > 1.6 * n`), applies Chan's R-SVD (`geqrf` -> SVD of `R` -> `ormqr`).
-/// - For square / near-square matrices, runs GPU blocked Golub–Kahan bidiagonalization (`gebrd`),
-///   Jordan–Wielandt Divide-and-Conquer with GPU GEMM merging, and GPU blocked compact-WY
-///   back-transformation (`ormbr`).
+/// - **Wide matrices (`m < n`)**: Transposes `A` on GPU, computes the thin SVD of `Aᵀ = U_t Σ V_tᵀ`,
+///   and returns `U = V_tᵀᵀ` and `Vᵀ = U_tᵀ`.
+/// - **Tall matrices (`m > 1.6 n`)**: Applies Chan's R-SVD pre-reduction — computes a thin QR
+///   factorization `A = Q R` (`geqrf`), runs the square SVD of `R` (`n × n`), and back-transforms
+///   `U ← Q U_R` (`ormqr`).
+/// - **Square / near-square matrices**: Executes GPU blocked Golub–Kahan Householder
+///   bidiagonalization (`gebrd` / `labrd`, panel width 32) reducing `A = Q_B B P_Bᵀ`, solves the
+///   bidiagonal singular spectrum via the Jordan–Wielandt symmetric tridiagonal embedding using
+///   implicit QL (for [`SvdJob::ValuesOnly`] or small sizes) or Divide-and-Conquer with GPU GEMM
+///   merging (for [`SvdJob::Thin`]), and applies GPU blocked compact-WY back-transformation
+///   (`ormbr`).
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used to allocate device buffers and launch GPU kernels.
+/// - `job`: Singular vector computation mode — [`SvdJob::ValuesOnly`] computes only `σ`, while
+///   [`SvdJob::Thin`] also computes economy factors `U` (`m × k`) and `Vᵀ` (`k × n`),
+///   `k = min(m, n)`.
+/// - `a`: Real `m × n` column-major [`DenseMatrix`] on device (not modified).
+///
+/// # Returns
+/// A [`SvdResult`] containing non-negative singular values in descending order
+/// (`σ₀ ≥ σ₁ ≥ … ≥ σₖ₋₁ ≥ 0`) and, when `job == SvdJob::Thin`, orthonormal `U` (`Uᵀ U = Iₖ`) and
+/// `Vᵀ` (`Vᵀ V = Iₖ`). Degenerate empty matrices (`m == 0` or `n == 0`) return empty outputs.
+///
+/// # Errors
+/// Propagates device/BLAS errors from internal QR or GEMM operations if allocation or kernel
+/// dispatch fails.
+///
+/// # References
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §5.4 & §8.6. Johns
+///   Hopkins University Press.
+/// - Chan, T. F. (1982). An improved algorithm for computing the singular value decomposition.
+///   *ACM Transactions on Mathematical Software*, 8(1), 72–83.
+/// - Gu, M., & Eisenstat, S. C. (1995). A divide-and-conquer algorithm for the bidiagonal SVD.
+///   *SIAM Journal on Matrix Analysis and Applications*, 16(1), 79–92.
+/// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+///   `dgesvd`/`sgesvd`. SIAM.
 pub fn gesvd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     job: SvdJob,
@@ -1421,24 +1481,38 @@ pub fn gesvd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 // Divide-and-Conquer SVD Least Squares (`gelsd`, `gelsd_mat`)
 // ============================================================================
 
-/// Result of single-RHS SVD minimum-norm least-squares solver [`gelsd`].
+/// Result of the single-right-hand-side SVD minimum-norm least-squares solver [`gelsd`].
+///
+/// Used for overdetermined regression, underdetermined minimum-norm interpolation, and
+/// rank-deficient or ill-conditioned linear systems where normal equations or QR without column
+/// pivoting lose accuracy. Computes `x = A⁺ b = V Σ⁺ Uᵀ b` using a truncated singular value
+/// threshold `rcond`.
 pub struct GelsdResult<R: Runtime, F: Float> {
-    /// Minimum-2-norm solution vector `x` (length `n`) minimizing $\|A x - b\|_2$.
+    /// Minimum-2-norm solution vector `x` on device (length `n`) minimizing `‖A x - b‖₂` and,
+    /// among all minimizers, minimizing `‖x‖₂`.
     pub x: DeviceVec<R, F>,
-    /// Singular values of `A` in descending order (length `min(m, n)`).
+    /// Singular values of `A` on device in descending order (`σ₀ ≥ … ≥ σₖ₋₁ ≥ 0`, length
+    /// `k = min(m, n)`).
     pub singular_values: DeviceVec<R, F>,
-    /// Effective numerical rank of `A` (number of singular values strictly greater than
-    /// `rcond * sigma_max`).
+    /// Effective numerical rank of `A`: the number of singular values strictly greater than
+    /// `rcond_eff · σ₀`.
     pub rank: usize,
 }
 
-/// Result of multi-RHS SVD minimum-norm least-squares solver [`gelsd_mat`].
+/// Result of the multi-right-hand-side SVD minimum-norm least-squares solver [`gelsd_mat`].
+///
+/// Used for batch rank-deficient least-squares regression, multivariate calibration, and
+/// Moore–Penrose pseudoinverse application `X = A⁺ B = V Σ⁺ Uᵀ B` across `nrhs` right-hand sides
+/// simultaneously while sharing a single SVD of `A`.
 pub struct GelsdMatResult<R: Runtime, F: Float> {
-    /// Minimum-2-norm solution matrix `X` (`n x nrhs`) minimizing $\|A X - B\|_F$.
+    /// Minimum-Frobenius-norm solution matrix `X` on device (`n × nrhs`) minimizing `‖A X - B‖_F`
+    /// with each column `X[:, j]` having minimum 2-norm among all minimizers of `‖A x - B[:, j]‖₂`.
     pub x: DenseMatrix<R, F>,
-    /// Singular values of `A` in descending order (length `min(m, n)`).
+    /// Singular values of `A` on device in descending order (`σ₀ ≥ … ≥ σₖ₋₁ ≥ 0`, length
+    /// `k = min(m, n)`).
     pub singular_values: DeviceVec<R, F>,
-    /// Effective numerical rank of `A`.
+    /// Effective numerical rank of `A`: the number of singular values strictly greater than
+    /// `rcond_eff · σ₀`.
     pub rank: usize,
 }
 
@@ -1518,13 +1592,38 @@ fn compute_svd_inv_scale<F: Float + num_traits::Float>(
 }
 
 /// Solve the general (possibly rank-deficient, overdetermined, or underdetermined) linear
-/// least-squares problem $\min_x \|A x - b\|_2$ via divide-and-conquer SVD ([`gesvd`]), returning
-/// the **minimum-2-norm** solution $x = V \Sigma^+ U^T b$ and effective numerical rank.
+/// least-squares problem `min_x ‖A x - b‖₂` via divide-and-conquer SVD ([`gesvd`]), returning
+/// the **minimum-2-norm** solution `x = A⁺ b = V Σ⁺ Uᵀ b` and effective numerical rank.
 ///
-/// Mirrors LAPACK `dgelsd`/`sgelsd`:
-/// - Singular values $\sigma_i \le \text{rcond} \cdot \sigma_0$ are treated as zero.
-/// - Passing `rcond = None` (or a negative value) selects the machine-precision default
-///   $\max(m, n) \cdot \varepsilon$.
+/// Mirrors LAPACK `dgelsd`/`sgelsd`.
+///
+/// # Algorithm
+/// 1. Computes the economy SVD `A = U diag(σ) Vᵀ` via [`gesvd`] with [`SvdJob::Thin`].
+/// 2. Determines the effective numerical rank `r` by zeroing singular values
+///    `σᵢ ≤ rcond_eff · σ₀`, where `rcond_eff = rcond` if finite and non-negative, or
+///    `max(m, n) · ε` otherwise (with `ε = f32::EPSILON` or `f64::EPSILON`).
+/// 3. Evaluates `y = Uᵀ b` via GPU `gemv`, scales `y[i] ← σᵢ⁻¹ y[i]` for `i < r` (and `0` for
+///    `i ≥ r`), and back-projects `x = V y = (Vᵀ)ᵀ y` via GPU `gemv`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used to allocate buffers and launch GPU kernels.
+/// - `a`: Real `m × n` column-major design matrix on device (not modified).
+/// - `b`: Right-hand-side vector on device of length `m`.
+/// - `rcond`: Optional relative singular-value cutoff threshold. Passing `None` (or a negative /
+///   non-finite value) selects the machine-precision default `max(m, n) · ε`.
+///
+/// # Returns
+/// A [`GelsdResult`] containing the minimum-2-norm solution `x` (length `n`), all `min(m, n)`
+/// descending singular values of `A`, and the effective numerical `rank`.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `b.len() != a.nrows()`.
+///
+/// # References
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §5.5. Johns Hopkins
+///   University Press.
+/// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+///   `dgelsd`/`sgelsd`. SIAM.
 pub fn gelsd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,
@@ -1592,8 +1691,39 @@ pub fn gelsd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     })
 }
 
-/// Multi-RHS divide-and-conquer SVD minimum-norm least-squares solver $\min_X \|A X - B\|_F$
-/// returning $X = V \Sigma^+ U^T B$ (`n x nrhs`) and effective numerical rank.
+/// Multi-right-hand-side divide-and-conquer SVD minimum-norm least-squares solver
+/// `min_X ‖A X - B‖_F`, returning `X = A⁺ B = V Σ⁺ Uᵀ B` (`n × nrhs`) and the effective numerical
+/// rank.
+///
+/// Mirrors LAPACK `dgelsd`/`sgelsd` for multiple right-hand sides, reusing a single economy SVD of
+/// `A` across all `nrhs` columns of `B`.
+///
+/// # Algorithm
+/// 1. Computes the economy SVD `A = U diag(σ) Vᵀ` via [`gesvd`] with [`SvdJob::Thin`].
+/// 2. Computes the effective numerical rank `r` using threshold `rcond_eff · σ₀` (defaulting to
+///    `max(m, n) · ε` when `rcond` is `None`, negative, or non-finite).
+/// 3. Computes `Y = Uᵀ B` (`k × nrhs`) via GPU `gemm`, scales each row `i < r` by `σᵢ⁻¹` (and
+///    zeros rows `i ≥ r`), and back-projects `X = V Y = (Vᵀ)ᵀ Y` (`n × nrhs`) via GPU `gemm`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used to allocate buffers and launch GPU kernels.
+/// - `a`: Real `m × n` column-major design matrix on device (not modified).
+/// - `b`: Real `m × nrhs` column-major right-hand-side matrix on device (not modified).
+/// - `rcond`: Optional relative singular-value cutoff threshold. Passing `None` (or a negative /
+///   non-finite value) selects the machine-precision default `max(m, n) · ε`.
+///
+/// # Returns
+/// A [`GelsdMatResult`] containing the `n × nrhs` minimum-Frobenius-norm solution `X`, all
+/// `min(m, n)` descending singular values of `A`, and the effective numerical `rank`.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `b.nrows() != a.nrows()`.
+///
+/// # References
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §5.5. Johns Hopkins
+///   University Press.
+/// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+///   `dgelsd`/`sgelsd`. SIAM.
 pub fn gelsd_mat<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,

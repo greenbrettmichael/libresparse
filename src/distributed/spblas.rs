@@ -1,12 +1,38 @@
-//! Distributed Sparse BLAS & Krylov Solvers (`cuSPARSE Mg` parity).
+//! Distributed Sparse BLAS, Domain-Decomposition Preconditioners, and Krylov Solvers
+//! (`cuSPARSE Mg` parity).
 //!
-//! Provides 1D row-partitioned distributed vectors ([`DistributedVec`]), dense matrices
-//! ([`DistributedDenseMatrix`]), and sparse CSR matrices ([`DistributedCsrMatrix`]) with
-//! GPU-packed halo exchanges (automatic CUDA NVLink/PCIe P2P fast path + host-staged fallback),
-//! communication/computation overlap (`A_diag` local SpMV overlapped with halo exchange),
-//! distributed BLAS-1, distributed `SpMV`/`SpMM`, distributed preconditioners (Jacobi,
-//! Block-Jacobi, Restricted Additive Schwarz), and distributed Krylov solvers (`PCG`,
-//! `GMRES(m)` with single-collective CGS2, `BiCGSTAB`).
+//! This module provides 1D contiguous row-partitioned linear algebra across `P` GPUs or MPI ranks
+//! using the [`Communicator`] abstraction:
+//!
+//! - **Partitioning & Distributed Containers**: [`RowPartition`] maps global row/column indices
+//!   `0..N` onto ranks `P = {0, …, n_ranks - 1}`. [`DistributedVec`] and
+//!   [`DistributedDenseMatrix`] store each rank's contiguous slice on GPU, while
+//!   [`DistributedCsrMatrix`] splits each rank's local rows into an on-rank diagonal block
+//!   `A_diag` and an off-rank block `A_off` paired with a precomputed [`HaloExchangePlan`].
+//! - **Communication-Hiding Halo Exchange**: During [`dist_csr_spmv`], outgoing ghost entries are
+//!   gathered on GPU, local `A_diag x_local` executes asynchronously on the GPU while peer ghost
+//!   values are exchanged over CUDA NVLink/PCIe P2P (`cuMemcpyPeerAsync`) or host-staged
+//!   `Alltoallv`, and `A_off x_halo` is accumulated into `y_local` once remote data arrives.
+//! - **Distributed BLAS-1 & SpMM**: [`dist_dot`], [`dist_nrm2`], [`dist_axpy`], [`dist_scal`],
+//!   and [`dist_csr_spmm`].
+//! - **Distributed Preconditioners**: [`DistIdentityPreconditioner`], [`DistJacobiPreconditioner`],
+//!   communication-free [`DistBlockJacobiPreconditioner`] (with local GPU `IC(0)`, `ILU(0)`,
+//!   exact Cholesky, or exact LU via [`BlockJacobiLocalSolver`]), and 1-layer overlapping
+//!   Restricted Additive Schwarz ([`DistRasPreconditioner`]).
+//! - **Distributed Krylov Solvers**: [`dist_pcg_solve`] (SPD systems), [`dist_gmres_solve`]
+//!   (restarted right-preconditioned `GMRES(m)` with batched single-collective CGS2
+//!   orthogonalization), and [`dist_bicgstab_solve`] (general non-symmetric systems).
+//!
+//! # References
+//!
+//! - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003 (Ch. 11: Parallel
+//!   Implementations).
+//! - S. Balay et al., *PETSc/TAO Users Manual*, Argonne National Laboratory, 2024 (parallel
+//!   `MPIAIJ` split-diagonal/off-diagonal storage and halo scatter).
+//! - M. A. Heroux et al., "An overview of the Trilinos project," *ACM Trans. Math. Softw.*,
+//!   31(3):397–423, 2005 (Tpetra `Map` / `Import` halo communication model).
+//! - X.-C. Cai and M. Sarkis, "A restricted additive Schwarz preconditioner for general sparse
+//!   linear systems," *SIAM J. Sci. Comput.*, 21(2):792–797, 1999.
 
 #[cfg(feature = "cuda")]
 use core::any::{Any, TypeId};
@@ -250,9 +276,22 @@ fn device_alltoallv_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 // RowPartition (1D Contiguous Row Ownership Map)
 // ============================================================================
 
-/// Contiguous 1D row partitioning of a global dimension `N` across `P` ranks.
+/// Contiguous 1D row (or column) ownership descriptor partitioning a global index space `0..N`
+/// across `P = {0, …, n_ranks - 1}` ranks.
 ///
-/// Rank `p` owns global rows `row_starts[p]..row_starts[p + 1]`.
+/// Commonly used together with [`HaloExchangePlan`] in PETSc- / Tpetra-style distributed PDE
+/// and graph iterative solvers to define how rows of [`DistributedCsrMatrix`],
+/// [`DistributedVec`], and [`DistributedDenseMatrix`] are distributed across GPUs or MPI ranks.
+/// Rank `p` owns the contiguous half-open range `[row_starts[p], row_starts[p + 1])`.
+///
+/// Two distributed objects are compatible for communication-free local operations (`dist_axpy`,
+/// `dist_dot`, `copy_from`) when their [`RowPartition`] descriptors compare equal (`==`).
+///
+/// # References
+///
+/// - S. Balay et al., *PETSc/TAO Users Manual*, Argonne National Laboratory, 2024.
+/// - M. A. Heroux et al., "An overview of the Trilinos project," *ACM Trans. Math. Softw.*,
+///   31(3):397–423, 2005 (Tpetra contiguous `Map`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowPartition {
     row_starts: Vec<usize>,
@@ -260,7 +299,26 @@ pub struct RowPartition {
 }
 
 impl RowPartition {
-    /// Balanced block partition of `global_nrows` across `size` ranks.
+    /// Construct a balanced contiguous 1D block partition of `global_nrows` rows across `size`
+    /// ranks.
+    ///
+    /// Ranks `0 .. (global_nrows % size)` receive `⌊global_nrows / size⌋ + 1` rows and the
+    /// remaining ranks receive `⌊global_nrows / size⌋` rows, ensuring a load imbalance of at most
+    /// one row across all GPUs.
+    ///
+    /// # Parameters
+    ///
+    /// - `global_nrows`: Total global dimension `N`.
+    /// - `rank`: Calling worker's zero-based rank index in `0..size`.
+    /// - `size`: Total number of ranks `P ≥ 1`.
+    ///
+    /// # Returns
+    ///
+    /// A [`RowPartition`] describing the balanced 1D ownership map for `rank`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if `size == 0` or `rank >= size`.
     pub fn uniform(global_nrows: usize, rank: usize, size: usize) -> Result<Self> {
         if size == 0 {
             return Err(LibreSparseError::InvalidConfig(
@@ -284,7 +342,24 @@ impl RowPartition {
         Ok(Self { row_starts, rank })
     }
 
-    /// Construct from explicit per-rank row counts.
+    /// Construct a contiguous 1D partition from explicit per-rank row counts.
+    ///
+    /// Commonly used for heterogeneous multi-GPU setups (e.g., discrete + integrated GPU) or
+    /// weighted mesh partitions where different ranks own different numbers of rows.
+    ///
+    /// # Parameters
+    ///
+    /// - `counts`: Non-empty slice of length `P` where `counts[r]` is the number of rows owned by
+    ///   rank `r`.
+    /// - `rank`: Calling worker's zero-based rank index in `0..counts.len()`.
+    ///
+    /// # Returns
+    ///
+    /// A [`RowPartition`] whose prefix sums match `counts`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if `counts` is empty or `rank >= counts.len()`.
     pub fn from_row_counts(counts: &[usize], rank: usize) -> Result<Self> {
         if counts.is_empty() {
             return Err(LibreSparseError::InvalidConfig(
@@ -307,7 +382,23 @@ impl RowPartition {
         Ok(Self { row_starts, rank })
     }
 
-    /// Construct from monotonic `row_starts` of length `size + 1` with `row_starts[0] == 0`.
+    /// Construct a contiguous 1D partition directly from a monotonic prefix-sum offset array
+    /// `row_starts` of length `P + 1`.
+    ///
+    /// # Parameters
+    ///
+    /// - `row_starts`: Non-decreasing prefix offsets of length `P + 1` with `row_starts[0] == 0`
+    ///   and `row_starts[P] == N`. Rank `r` owns `row_starts[r]..row_starts[r + 1]`.
+    /// - `rank`: Calling worker's zero-based rank index in `0..P`.
+    ///
+    /// # Returns
+    ///
+    /// A validated [`RowPartition`] for `rank`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if `row_starts.len() < 2`, `row_starts[0] != 0`,
+    ///   `row_starts` is not non-decreasing, or `rank >= row_starts.len() - 1`.
     pub fn from_row_starts(row_starts: Vec<usize>, rank: usize) -> Result<Self> {
         if row_starts.len() < 2 || row_starts[0] != 0 {
             return Err(LibreSparseError::InvalidConfig(
@@ -330,52 +421,111 @@ impl RowPartition {
         Ok(Self { row_starts, rank })
     }
 
+    /// Return the zero-based rank index `p ∈ {0, …, P - 1}` associated with this partition view.
+    ///
+    /// # Returns
+    ///
+    /// Calling rank index.
     #[inline]
     pub fn rank(&self) -> usize {
         self.rank
     }
 
+    /// Return the total number of ranks `P ≥ 1` in this partition.
+    ///
+    /// # Returns
+    ///
+    /// Partition rank count `P`.
     #[inline]
     pub fn size(&self) -> usize {
         self.row_starts.len() - 1
     }
 
+    /// Return the total global number of rows `N` summed across all ranks.
+    ///
+    /// # Returns
+    ///
+    /// Global dimension `N = row_starts[P]`.
     #[inline]
     pub fn global_nrows(&self) -> usize {
         *self.row_starts.last().unwrap_or(&0)
     }
 
+    /// Return the inclusive global start index of the calling rank's owned rows.
+    ///
+    /// # Returns
+    ///
+    /// `row_starts[self.rank()]`.
     #[inline]
     pub fn row_start(&self) -> usize {
         self.row_starts[self.rank]
     }
 
+    /// Return the exclusive global end index of the calling rank's owned rows.
+    ///
+    /// # Returns
+    ///
+    /// `row_starts[self.rank() + 1]`.
     #[inline]
     pub fn row_end(&self) -> usize {
         self.row_starts[self.rank + 1]
     }
 
+    /// Return the number of rows owned locally by the calling rank (`row_end() - row_start()`).
+    ///
+    /// # Returns
+    ///
+    /// Local row count `n_local`.
     #[inline]
     pub fn local_nrows(&self) -> usize {
         self.row_end() - self.row_start()
     }
 
+    /// Return the half-open global row range `row_start()..row_end()` owned by the calling rank.
+    ///
+    /// # Returns
+    ///
+    /// `Range<usize>` covering this rank's owned global indices.
     #[inline]
     pub fn row_range(&self) -> core::ops::Range<usize> {
         self.row_start()..self.row_end()
     }
 
+    /// Return the full prefix-sum offset slice of length `P + 1`.
+    ///
+    /// # Returns
+    ///
+    /// Slice `&[usize]` where rank `r` owns `row_starts[r]..row_starts[r + 1]`.
     #[inline]
     pub fn row_starts(&self) -> &[usize] {
         &self.row_starts
     }
 
+    /// Return the number of rows owned by rank `r`.
+    ///
+    /// # Parameters
+    ///
+    /// - `r`: Target rank index in `0..self.size()`.
+    ///
+    /// # Returns
+    ///
+    /// Row count `row_starts[r + 1] - row_starts[r]` for rank `r`.
     #[inline]
     pub fn rank_row_count(&self, r: usize) -> usize {
         self.row_starts[r + 1] - self.row_starts[r]
     }
 
-    /// Return the owning rank `p` for a global row index `g < global_nrows()`.
+    /// Locate the owning rank `p` for a global row index `global_row < global_nrows()` in
+    /// `O(log P)` time via binary search (`partition_point`).
+    ///
+    /// # Parameters
+    ///
+    /// - `global_row`: Zero-based global row or column index in `0..self.global_nrows()`.
+    ///
+    /// # Returns
+    ///
+    /// Owning rank index `p ∈ {0, …, P - 1}` such that
+    /// `row_starts[p] ≤ global_row < row_starts[p + 1]`.
     #[inline]
     pub fn owner_of(&self, global_row: usize) -> usize {
         let pos = self.row_starts.partition_point(|&s| s <= global_row);
@@ -387,14 +537,36 @@ impl RowPartition {
 // DistributedVec<R, F> & DistributedDenseMatrix<R, F>
 // ============================================================================
 
-/// 1D row-partitioned vector distributed across `P` GPUs / ranks.
+/// 1D contiguous row-partitioned GPU vector distributed across `P` GPUs or MPI ranks.
+///
+/// Commonly used as the right-hand side `b`, iterate `x`, residual `r`, and Krylov basis vectors
+/// in [`dist_pcg_solve`], [`dist_gmres_solve`], [`dist_bicgstab_solve`], and [`dist_csr_spmv`].
+/// Each rank stores only its owned subvector `x[row_start..row_end]` in GPU memory as a
+/// [`DeviceVec`] paired with its [`RowPartition`] metadata.
 pub struct DistributedVec<R: Runtime, F: Float> {
     local: DeviceVec<R, F>,
     partition: RowPartition,
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedVec<R, F> {
-    /// Upload the local slice of a full host vector `global` according to `partition`.
+    /// Extract and upload the calling rank's local slice from a full global host vector.
+    ///
+    /// Slices `global[partition.row_range()]` and transfers only those `local_nrows` entries to
+    /// the calling rank's GPU.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `partition`: [`RowPartition`] defining global dimension and this rank's owned slice.
+    /// - `global`: Complete host vector of length `partition.global_nrows()`.
+    ///
+    /// # Returns
+    ///
+    /// A [`DistributedVec`] storing this rank's portion of `global` on device.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `global.len() != partition.global_nrows()`.
     pub fn from_global_host(
         client: &ComputeClient<R>,
         partition: RowPartition,
@@ -416,7 +588,25 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedVec<R, F
         Ok(Self { local, partition })
     }
 
-    /// Upload a rank's already-partitioned local slice.
+    /// Upload a rank's already-partitioned local host slice to GPU memory.
+    ///
+    /// Preferred for large-scale multi-node MPI runs where no single rank holds the full global
+    /// vector in host RAM.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `partition`: [`RowPartition`] for this rank.
+    /// - `local_data`: Host slice of length `partition.local_nrows()` containing this rank's
+    ///   owned entries.
+    ///
+    /// # Returns
+    ///
+    /// A [`DistributedVec`] holding `local_data` on device.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `local_data.len() != partition.local_nrows()`.
     pub fn from_local_host(
         client: &ComputeClient<R>,
         partition: RowPartition,
@@ -437,7 +627,20 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedVec<R, F
         Ok(Self { local, partition })
     }
 
-    /// Wrap an existing local [`DeviceVec`] with a [`RowPartition`].
+    /// Wrap an existing GPU-resident [`DeviceVec`] with its [`RowPartition`] without copying.
+    ///
+    /// # Parameters
+    ///
+    /// - `partition`: [`RowPartition`] describing global ownership for this rank.
+    /// - `local`: Device vector of length `partition.local_nrows()`.
+    ///
+    /// # Returns
+    ///
+    /// A [`DistributedVec`] taking ownership of `local`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `local.len() != partition.local_nrows()`.
     pub fn from_local_device(partition: RowPartition, local: DeviceVec<R, F>) -> Result<Self> {
         if local.len() != partition.local_nrows() {
             return Err(LibreSparseError::DimensionMismatch {
@@ -449,38 +652,86 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedVec<R, F
         Ok(Self { local, partition })
     }
 
-    /// Allocate a zero-initialized distributed vector.
+    /// Allocate a zero-initialized distributed vector on the calling rank's GPU.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `partition`: [`RowPartition`] determining the local buffer length.
+    ///
+    /// # Returns
+    ///
+    /// A zero-filled [`DistributedVec`] with `local_len() == partition.local_nrows()`.
     pub fn zeros(client: &ComputeClient<R>, partition: RowPartition) -> Self {
         let local = DeviceVec::zeros(client, partition.local_nrows());
         Self { local, partition }
     }
 
+    /// Return a reference to this vector's [`RowPartition`].
+    ///
+    /// # Returns
+    ///
+    /// Shared reference to the underlying [`RowPartition`].
     #[inline]
     pub fn partition(&self) -> &RowPartition {
         &self.partition
     }
 
+    /// Return the global length `N` of the distributed vector across all ranks.
+    ///
+    /// # Returns
+    ///
+    /// Global element count `partition.global_nrows()`.
     #[inline]
     pub fn global_len(&self) -> usize {
         self.partition.global_nrows()
     }
 
+    /// Return the number of elements owned locally on this rank's GPU.
+    ///
+    /// # Returns
+    ///
+    /// Local element count `n_local`.
     #[inline]
     pub fn local_len(&self) -> usize {
         self.local.len()
     }
 
+    /// Return a shared reference to the underlying local GPU [`DeviceVec`].
+    ///
+    /// # Returns
+    ///
+    /// Reference to this rank's local [`DeviceVec`].
     #[inline]
     pub fn local(&self) -> &DeviceVec<R, F> {
         &self.local
     }
 
+    /// Return a mutable reference to the underlying local GPU [`DeviceVec`].
+    ///
+    /// # Returns
+    ///
+    /// Mutable reference to this rank's local [`DeviceVec`].
     #[inline]
     pub fn local_mut(&mut self) -> &mut DeviceVec<R, F> {
         &mut self.local
     }
 
-    /// Copy `other` into `self` on device (requires matching partitions).
+    /// Copy the contents of `other` into `self` directly on device (zero communication).
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `other`: Source [`DistributedVec`] with an identical [`RowPartition`].
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once `self`'s local device buffer holds a copy of `other`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if `self.partition() != other.partition()`.
+    /// - Propagates any device copy error from `DeviceVec::copy_from`.
     pub fn copy_from(&mut self, client: &ComputeClient<R>, other: &Self) -> Result<()> {
         if self.partition != other.partition {
             return Err(LibreSparseError::InvalidConfig(
@@ -493,7 +744,26 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedVec<R, F
         Ok(())
     }
 
-    /// Gather the complete global vector onto host memory on every rank.
+    /// Gather the complete global vector of length `global_len()` onto host memory on every rank.
+    ///
+    /// Downloads each rank's local device slice to host and performs a variable-size
+    /// [`Communicator::allgatherv_bytes`] collective across `comm`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `comm`: [`Communicator`] spanning all ranks in `self.partition()`.
+    ///
+    /// # Returns
+    ///
+    /// A host `Vec<F>` of length `self.global_len()` containing the assembled global vector.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DeviceError`] if the device-to-host download or `allgatherv_bytes`
+    ///   collective fails.
+    /// - [`LibreSparseError::InvalidConfig`] or [`LibreSparseError::DimensionMismatch`] if
+    ///   `comm.size()` does not match `self.partition().size()`.
     pub fn gather_global(
         &self,
         client: &ComputeClient<R>,
@@ -514,7 +784,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedVec<R, F
     }
 }
 
-/// 1D row-partitioned dense matrix (`global_nrows x ncols`, column-major per rank).
+/// 1D contiguous row-partitioned dense matrix of global shape `global_nrows × ncols`, stored
+/// column-major on each rank's GPU.
+///
+/// Commonly used for multi-RHS sparse matrix-matrix multiplication ([`dist_csr_spmm`]),
+/// block-Krylov / eigensolver tall-skinny blocks, and graph neural network (GNN) node-feature
+/// propagation across multiple GPUs. Each rank owns `local_nrows × ncols` entries in a local
+/// column-major [`DenseMatrix`] governed by its [`RowPartition`].
 pub struct DistributedDenseMatrix<R: Runtime, F: Float> {
     local: DenseMatrix<R, F>,
     partition: RowPartition,
@@ -522,7 +798,30 @@ pub struct DistributedDenseMatrix<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedDenseMatrix<R, F> {
-    /// Upload a rank's row slice from a global column-major host matrix (`global_nrows x ncols`).
+    /// Extract and upload the calling rank's row block from a global column-major host matrix of
+    /// shape `global_nrows × ncols`.
+    ///
+    /// Copies rows `partition.row_range()` from each of the `ncols` columns into a contiguous
+    /// local column-major buffer and uploads it to the calling rank's GPU.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `partition`: [`RowPartition`] defining global row count and this rank's owned range.
+    /// - `ncols`: Number of columns `k` (replicated across all ranks).
+    /// - `global_col_major`: Host slice of length `partition.global_nrows() * ncols` in
+    ///   column-major layout (`entry(r, c) = global_col_major[r + c * global_nrows]`).
+    ///
+    /// # Returns
+    ///
+    /// A [`DistributedDenseMatrix`] holding this rank's `local_nrows × ncols` slice on device.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if
+    ///   `global_col_major.len() != partition.global_nrows() * ncols`.
+    /// - Propagates any [`LibreSparseError::InvalidMatrix`] or device upload error from
+    ///   `DenseMatrix::from_col_major`.
     pub fn from_global_col_major(
         client: &ComputeClient<R>,
         partition: RowPartition,
@@ -558,7 +857,17 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedDenseMat
         })
     }
 
-    /// Allocate a zero-initialized distributed dense matrix.
+    /// Allocate a zero-initialized distributed dense matrix on the calling rank's GPU.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `partition`: [`RowPartition`] determining `local_nrows`.
+    /// - `ncols`: Number of columns `k`.
+    ///
+    /// # Returns
+    ///
+    /// A zero-filled [`DistributedDenseMatrix`] of global shape `global_nrows × ncols`.
     pub fn zeros(client: &ComputeClient<R>, partition: RowPartition, ncols: usize) -> Self {
         let local = DenseMatrix::zeros(client, partition.local_nrows(), ncols);
         Self {
@@ -568,37 +877,87 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedDenseMat
         }
     }
 
+    /// Return a reference to this matrix's [`RowPartition`].
+    ///
+    /// # Returns
+    ///
+    /// Shared reference to the underlying [`RowPartition`].
     #[inline]
     pub fn partition(&self) -> &RowPartition {
         &self.partition
     }
 
+    /// Return the global number of rows `M` summed across all ranks.
+    ///
+    /// # Returns
+    ///
+    /// Global row count `partition.global_nrows()`.
     #[inline]
     pub fn global_nrows(&self) -> usize {
         self.partition.global_nrows()
     }
 
+    /// Return the number of rows owned locally on this rank's GPU.
+    ///
+    /// # Returns
+    ///
+    /// Local row count `partition.local_nrows()`.
     #[inline]
     pub fn local_nrows(&self) -> usize {
         self.partition.local_nrows()
     }
 
+    /// Return the number of columns `k` (identical on every rank).
+    ///
+    /// # Returns
+    ///
+    /// Column count `ncols`.
     #[inline]
     pub fn ncols(&self) -> usize {
         self.ncols
     }
 
+    /// Return a shared reference to this rank's local column-major GPU [`DenseMatrix`].
+    ///
+    /// # Returns
+    ///
+    /// Reference to the local `local_nrows × ncols` [`DenseMatrix`].
     #[inline]
     pub fn local(&self) -> &DenseMatrix<R, F> {
         &self.local
     }
 
+    /// Return a mutable reference to this rank's local column-major GPU [`DenseMatrix`].
+    ///
+    /// # Returns
+    ///
+    /// Mutable reference to the local `local_nrows × ncols` [`DenseMatrix`].
     #[inline]
     pub fn local_mut(&mut self) -> &mut DenseMatrix<R, F> {
         &mut self.local
     }
 
-    /// Gather the complete global column-major dense matrix (`global_nrows x ncols`) on every rank.
+    /// Gather the complete global column-major dense matrix (`global_nrows × ncols`) onto host
+    /// memory on every rank.
+    ///
+    /// Downloads each rank's local column-major block, exchanges blocks across `comm` via
+    /// [`Communicator::allgatherv_bytes`], and unpacks each rank's row stripe into the global
+    /// column-major layout.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `comm`: [`Communicator`] spanning all ranks in `self.partition()`.
+    ///
+    /// # Returns
+    ///
+    /// A host `Vec<F>` of length `global_nrows() * ncols()` in column-major order.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DeviceError`] if the device download or `allgatherv_bytes` fails.
+    /// - [`LibreSparseError::InvalidConfig`] or [`LibreSparseError::DimensionMismatch`] if
+    ///   `comm.size()` does not match `self.partition().size()`.
     pub fn gather_global_col_major(
         &self,
         client: &ComputeClient<R>,
@@ -639,7 +998,24 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedDenseMat
 // HaloExchangePlan & DistributedCsrMatrix<R, F>
 // ============================================================================
 
-/// Precomputed communication plan for sparse halo exchange across ranks.
+/// Precomputed sparse ghost-entry (halo) communication schedule across `P` ranks.
+///
+/// Commonly used together with [`RowPartition`] and [`DistributedCsrMatrix`] to perform repeated
+/// ghost-value exchanges in distributed PDE iterative solvers (`dist_csr_spmv`, `dist_csr_spmm`)
+/// and Restricted Additive Schwarz preconditioning ([`DistRasPreconditioner`]) without repeating
+/// sparsity discovery on every iteration.
+///
+/// Stores GPU-resident gather indices (`send_local_indices`) so outgoing boundary entries are
+/// packed directly on the GPU into a contiguous per-destination buffer and exchanged via
+/// zero-host-copy CUDA NVLink/PCIe P2P (`Communicator::try_cuda_p2p_alltoallv`) when peer GPUs
+/// are present, or via host-staged [`Communicator::alltoallv_bytes`] otherwise.
+///
+/// # References
+///
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003 (Ch. 11.5).
+/// - S. Balay et al., *PETSc/TAO Users Manual*, Argonne National Laboratory, 2024 (`VecScatter`).
+/// - M. A. Heroux et al., "An overview of the Trilinos project," *ACM Trans. Math. Softw.*,
+///   31(3):397–423, 2005 (Tpetra `Import`).
 pub struct HaloExchangePlan<R: Runtime> {
     send_local_indices: DeviceVec<R, u32>,
     send_counts: Vec<usize>,
@@ -652,29 +1028,58 @@ pub struct HaloExchangePlan<R: Runtime> {
 }
 
 impl<R: Runtime> HaloExchangePlan<R> {
-    /// Number of remote ghost entries received by this rank.
+    /// Return the total number of remote ghost entries received by this rank.
+    ///
+    /// Equal to the number of unique off-rank column indices referenced in this rank's rows of
+    /// the associated [`DistributedCsrMatrix`].
+    ///
+    /// # Returns
+    ///
+    /// Ghost vector length `n_halo`.
     #[inline]
     pub fn num_halo(&self) -> usize {
         self.total_recv
     }
 
-    /// Number of local entries sent to remote ranks by this rank.
+    /// Return the total number of local entries sent from this rank to remote ranks.
+    ///
+    /// # Returns
+    ///
+    /// Total outgoing element count `Σ_q send_counts[q]`.
     #[inline]
     pub fn num_send(&self) -> usize {
         self.total_send
     }
 
-    /// Sorted global column indices of the ghost entries received by this rank.
+    /// Return the sorted global column indices of the ghost entries received by this rank.
+    ///
+    /// Entry `h` in `0..self.num_halo()` corresponds to column `h` of the off-diagonal block
+    /// `A_off` and global column `halo_global_cols()[h]`.
+    ///
+    /// # Returns
+    ///
+    /// Strictly increasing slice of length `self.num_halo()`.
     #[inline]
     pub fn halo_global_cols(&self) -> &[usize] {
         &self.halo_global_cols
     }
 
+    /// Return the per-source-rank ghost entry counts received by this rank.
+    ///
+    /// # Returns
+    ///
+    /// Slice of length `P` where element `q` is the number of ghost entries received from rank
+    /// `q`.
     #[inline]
     pub fn recv_counts(&self) -> &[usize] {
         &self.recv_counts
     }
 
+    /// Return the per-destination-rank local entry counts sent by this rank.
+    ///
+    /// # Returns
+    ///
+    /// Slice of length `P` where element `q` is the number of owned entries sent to rank `q`.
     #[inline]
     pub fn send_counts(&self) -> &[usize] {
         &self.send_counts
@@ -705,7 +1110,30 @@ impl<R: Runtime> HaloExchangePlan<R> {
         out
     }
 
-    /// Exchange a distributed vector's halo entries, returning a device vector of length `num_halo()`.
+    /// Exchange ghost entries of a distributed vector across `comm`, returning a GPU-resident
+    /// halo vector of length `self.num_halo()`.
+    ///
+    /// Gathers this rank's outgoing boundary entries on GPU via a 1D gather kernel and transfers
+    /// them across all ranks via direct CUDA P2P (`Communicator::try_cuda_p2p_alltoallv`) when
+    /// available, or host-staged [`Communicator::alltoallv_bytes`] otherwise.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `comm`: [`Communicator`] spanning all ranks in the plan.
+    /// - `x_local`: Calling rank's local [`DeviceVec`] slice corresponding to its column
+    ///   partition.
+    ///
+    /// # Returns
+    ///
+    /// A [`DeviceVec`] of length `self.num_halo()` ordered to match [`Self::halo_global_cols`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DeviceError`] if CUDA P2P synchronization/copy, device-to-host
+    ///   transfer, or `alltoallv_bytes` fails.
+    /// - [`LibreSparseError::InvalidConfig`] or [`LibreSparseError::DimensionMismatch`] if `comm`
+    ///   size or peer metadata disagrees with the plan.
     pub fn exchange_vec<F: Float + CubeElement + num_traits::Float>(
         &self,
         client: &ComputeClient<R>,
@@ -727,7 +1155,32 @@ impl<R: Runtime> HaloExchangePlan<R> {
         Ok(recv_buf)
     }
 
-    /// Exchange a distributed dense matrix's halo rows (`num_halo() x ncols`, column-major).
+    /// Exchange ghost rows of a distributed column-major dense matrix across `comm`, returning a
+    /// GPU-resident column-major [`DenseMatrix`] of shape `self.num_halo() × x_local.ncols()`.
+    ///
+    /// Packs outgoing rows from column-major `x_local` into a contiguous row-major send buffer on
+    /// GPU (so each destination rank's rows form one contiguous slice), performs the peer
+    /// `Alltoallv` exchange (CUDA P2P or host-staged), and unpacks the received row-major halo
+    /// buffer back into column-major layout on GPU.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `comm`: [`Communicator`] spanning all ranks in the plan.
+    /// - `x_local`: Calling rank's local column-major [`DenseMatrix`] of shape
+    ///   `local_ncols × k`.
+    ///
+    /// # Returns
+    ///
+    /// A column-major [`DenseMatrix`] of shape `self.num_halo() × x_local.ncols()` containing the
+    /// remote rows indexed by [`Self::halo_global_cols`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DeviceError`] if CUDA P2P, host-device staging, or `alltoallv_bytes`
+    ///   fails.
+    /// - [`LibreSparseError::InvalidConfig`] or [`LibreSparseError::DimensionMismatch`] if `comm`
+    ///   metadata disagrees with the plan.
     pub fn exchange_dense<F: Float + CubeElement + num_traits::Float>(
         &self,
         client: &ComputeClient<R>,
@@ -783,8 +1236,31 @@ impl<R: Runtime> HaloExchangePlan<R> {
     }
 }
 
-/// 1D row-partitioned distributed CSR matrix split into local diagonal (`A_diag`) and
-/// remote off-diagonal (`A_off`) blocks with a precomputed [`HaloExchangePlan`].
+/// 1D contiguous row-partitioned distributed CSR matrix split into local diagonal (`A_diag`) and
+/// remote off-diagonal (`A_off`) blocks paired with a precomputed [`HaloExchangePlan`].
+///
+/// Commonly used to represent large sparse PDE discretizations, finite-element stiffness matrices,
+/// and graph Laplacians across multiple GPUs or MPI ranks in iterative Krylov solves
+/// ([`dist_pcg_solve`], [`dist_gmres_solve`], [`dist_bicgstab_solve`]) and sparse matrix-matrix
+/// products ([`dist_csr_spmm`]).
+///
+/// Following PETSc's `MPIAIJ` storage model, each rank `p` stores its owned rows as two compact
+/// GPU [`CsrMatrix`] blocks:
+/// - `A_diag` (`local_nrows × local_ncols`): entries whose global columns fall inside this rank's
+///   column range `[c_0, c_1)`, re-indexed to `0..local_ncols`.
+/// - `A_off` (`local_nrows × num_halo`): entries referencing remote columns, re-indexed to
+///   `0..num_halo` matching [`HaloExchangePlan::halo_global_cols`].
+///
+/// This split allows [`dist_csr_spmv`] to overlap asynchronous GPU execution of `A_diag x_local`
+/// with off-rank halo communication, and lets [`DistJacobiPreconditioner`] and
+/// [`DistBlockJacobiPreconditioner`] operate directly on `A_diag` with zero communication.
+///
+/// # References
+///
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003 (Ch. 11.5).
+/// - S. Balay et al., *PETSc/TAO Users Manual*, Argonne National Laboratory, 2024 (`MPIAIJ`).
+/// - M. A. Heroux et al., "An overview of the Trilinos project," *ACM Trans. Math. Softw.*,
+///   31(3):397–423, 2005 (Tpetra `CrsMatrix`).
 pub struct DistributedCsrMatrix<R: Runtime, F: Float> {
     row_partition: RowPartition,
     col_partition: RowPartition,
@@ -798,7 +1274,35 @@ pub struct DistributedCsrMatrix<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedCsrMatrix<R, F> {
-    /// Partition a global host CSR matrix across `comm` using a uniform 1D row partition.
+    /// Partition a global host CSR matrix across `comm` using balanced uniform 1D row and column
+    /// [`RowPartition`]s.
+    ///
+    /// Convenience constructor for single-node multi-GPU workloads or moderate-size matrices where
+    /// the full CSR structure is already available on host. Delegates to
+    /// [`Self::from_global_csr_with_partition`].
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `comm`: [`Communicator`] spanning all `P` ranks.
+    /// - `nrows`: Global number of rows `M`.
+    /// - `ncols`: Global number of columns `N`.
+    /// - `row_ptr`: Global CSR row pointer slice of length `nrows + 1`.
+    /// - `col_idx`: Global CSR column index slice of length `nnz` (`0..ncols`).
+    /// - `values`: Global CSR nonzero value slice of length `nnz`.
+    ///
+    /// # Returns
+    ///
+    /// This rank's [`DistributedCsrMatrix`] with split `A_diag`, `A_off`, and precomputed
+    /// [`HaloExchangePlan`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if `comm.size() == 0`.
+    /// - [`LibreSparseError::DimensionMismatch`] if `row_ptr.len() != nrows + 1`.
+    /// - [`LibreSparseError::InvalidCsr`] if CSR arrays are malformed or contain out-of-range
+    ///   column indices.
+    /// - [`LibreSparseError::DeviceError`] if collective halo discovery or GPU upload fails.
     pub fn from_global_csr_host(
         client: &ComputeClient<R>,
         comm: &dyn Communicator,
@@ -815,7 +1319,33 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedCsrMatri
         )
     }
 
-    /// Partition a global host CSR matrix using explicit row and column [`RowPartition`]s.
+    /// Partition a global host CSR matrix across `comm` using explicit row and column
+    /// [`RowPartition`] descriptors.
+    ///
+    /// Slices out the calling rank's row range `row_partition.row_range()`, rebases its local
+    /// `row_ptr` to start at `0`, and delegates to [`Self::from_local_csr_host`].
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `comm`: [`Communicator`] spanning all `P` ranks.
+    /// - `row_partition`: 1D partition of global rows `0..M`.
+    /// - `col_partition`: 1D partition of global columns `0..N` (determines `A_diag` vs. `A_off`
+    ///   ownership and matches the input vector `x` partition in [`dist_csr_spmv`]).
+    /// - `row_ptr`: Global CSR row pointers of length `row_partition.global_nrows() + 1`.
+    /// - `col_idx`: Global CSR column indices of length `nnz`.
+    /// - `values`: Global CSR nonzero values of length `nnz`.
+    ///
+    /// # Returns
+    ///
+    /// This rank's [`DistributedCsrMatrix`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if
+    ///   `row_ptr.len() != row_partition.global_nrows() + 1`.
+    /// - [`LibreSparseError::InvalidCsr`] or [`LibreSparseError::DeviceError`] if CSR validation,
+    ///   halo discovery, or GPU upload fails.
     pub fn from_global_csr_with_partition(
         client: &ComputeClient<R>,
         comm: &dyn Communicator,
@@ -853,9 +1383,44 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedCsrMatri
         )
     }
 
-    /// Build a [`DistributedCsrMatrix`] directly from each rank's local rows (with global column
-    /// indices `0..col_partition.global_nrows()`), computing the exact [`HaloExchangePlan`] via
-    /// collective communication.
+    /// Construct a [`DistributedCsrMatrix`] directly from each rank's already-distributed local
+    /// CSR rows (with global column indices in `0..col_partition.global_nrows()`).
+    ///
+    /// Preferred for large-scale multi-node MPI simulations where each rank assembles only its
+    /// own finite-element / finite-volume rows. Executes two `Alltoallv` collectives to discover
+    /// exact peer ghost requests, builds the GPU-resident [`HaloExchangePlan`], splits the local
+    /// rows into `A_diag` and `A_off`, and uploads both CSR blocks to GPU memory.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `comm`: [`Communicator`] spanning all `P` ranks.
+    /// - `row_partition`: 1D partition of global rows `0..M`.
+    /// - `col_partition`: 1D partition of global columns `0..N`.
+    /// - `local_row_ptr`: Local CSR row pointer slice of length `row_partition.local_nrows() + 1`
+    ///   starting at `0`.
+    /// - `local_col_idx`: Local CSR global column indices of length `nnz_local` in
+    ///   `0..col_partition.global_nrows()`.
+    /// - `local_values`: Local CSR nonzero values of length `nnz_local`.
+    ///
+    /// # Returns
+    ///
+    /// This rank's [`DistributedCsrMatrix`] ready for [`dist_csr_spmv`], [`dist_csr_spmm`], and
+    /// distributed preconditioner construction.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if
+    ///   `local_row_ptr.len() != row_partition.local_nrows() + 1`.
+    /// - [`LibreSparseError::InvalidCsr`] if `local_col_idx.len() != nnz_local`,
+    ///   `local_values.len() != nnz_local`, any column index is out of range, or `CsrMatrix`
+    ///   validation fails.
+    /// - [`LibreSparseError::DeviceError`] if collective halo exchange fails.
+    ///
+    /// # References
+    ///
+    /// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003 (Ch. 11.5).
+    /// - S. Balay et al., *PETSc/TAO Users Manual*, Argonne National Laboratory, 2024.
     pub fn from_local_csr_host(
         client: &ComputeClient<R>,
         comm: &dyn Communicator,
@@ -1020,46 +1585,92 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedCsrMatri
         })
     }
 
+    /// Return the row [`RowPartition`] governing output vectors `y` in `y ← α A x + β y`.
+    ///
+    /// # Returns
+    ///
+    /// Shared reference to the row partition.
     #[inline]
     pub fn row_partition(&self) -> &RowPartition {
         &self.row_partition
     }
 
+    /// Return the column [`RowPartition`] governing input vectors `x` in `y ← α A x + β y`.
+    ///
+    /// # Returns
+    ///
+    /// Shared reference to the column partition.
     #[inline]
     pub fn col_partition(&self) -> &RowPartition {
         &self.col_partition
     }
 
+    /// Return the global number of rows `M` of the distributed matrix.
+    ///
+    /// # Returns
+    ///
+    /// Global row count `row_partition.global_nrows()`.
     #[inline]
     pub fn global_nrows(&self) -> usize {
         self.row_partition.global_nrows()
     }
 
+    /// Return the global number of columns `N` of the distributed matrix.
+    ///
+    /// # Returns
+    ///
+    /// Global column count `col_partition.global_nrows()`.
     #[inline]
     pub fn global_ncols(&self) -> usize {
         self.col_partition.global_nrows()
     }
 
+    /// Return the number of rows owned locally by the calling rank.
+    ///
+    /// # Returns
+    ///
+    /// Local row count `row_partition.local_nrows()`.
     #[inline]
     pub fn local_nrows(&self) -> usize {
         self.row_partition.local_nrows()
     }
 
+    /// Return the local on-rank diagonal CSR block `A_diag` (`local_nrows × local_ncols`).
+    ///
+    /// # Returns
+    ///
+    /// Shared reference to `A_diag` on this rank's GPU.
     #[inline]
     pub fn diag_matrix(&self) -> &CsrMatrix<R, F> {
         &self.a_diag
     }
 
+    /// Return the local off-rank CSR block `A_off` (`local_nrows × max(num_halo, 1)`), whose
+    /// columns index directly into the ghost vector produced by [`HaloExchangePlan::exchange_vec`].
+    ///
+    /// # Returns
+    ///
+    /// Shared reference to `A_off` on this rank's GPU.
     #[inline]
     pub fn off_matrix(&self) -> &CsrMatrix<R, F> {
         &self.a_off
     }
 
+    /// Return the precomputed [`HaloExchangePlan`] associated with this matrix's off-rank columns.
+    ///
+    /// # Returns
+    ///
+    /// Shared reference to the [`HaloExchangePlan`].
     #[inline]
     pub fn halo_plan(&self) -> &HaloExchangePlan<R> {
         &self.halo
     }
 
+    /// Return the total number of nonzeros owned by the calling rank (`nnz(A_diag) + nnz(A_off)`).
+    ///
+    /// # Returns
+    ///
+    /// Local nonzero count `nnz_local`.
     #[inline]
     pub fn local_nnz(&self) -> usize {
         self.local_values.len()
@@ -1070,7 +1681,31 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedCsrMatri
 // Distributed BLAS-1, SpMV & SpMM
 // ============================================================================
 
-/// Distributed inner product `x^T y` across all ranks (accumulated in `f64`).
+/// Compute the distributed inner product `xᵀ y = Σ_{p=0}^{P-1} x_pᵀ y_p` across all ranks,
+/// accumulated in `f64` precision.
+///
+/// Computes each rank's partial inner product on GPU via [`crate::dot`], downloads the scalar,
+/// and performs a single scalar `Allreduce(SUM)` via [`Communicator::allreduce_sum_f64`].
+///
+/// # Parameters
+///
+/// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+/// - `comm`: [`Communicator`] spanning all `P` ranks.
+/// - `x`: First distributed vector.
+/// - `y`: Second distributed vector with the same [`RowPartition`] as `x`.
+///
+/// # Returns
+///
+/// Global inner product `xᵀ y` as `f64` (identical on every rank).
+///
+/// # Errors
+///
+/// - [`LibreSparseError::InvalidConfig`] if `x.partition() != y.partition()`.
+/// - [`LibreSparseError::DeviceError`] if the local GPU reduction or `allreduce_sum_f64` fails.
+///
+/// # References
+///
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003 (Ch. 11.4).
 pub fn dist_dot<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     comm: &dyn Communicator,
@@ -1093,7 +1728,24 @@ pub fn dist_dot<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     allreduce_scalar_f64(comm, local_val)
 }
 
-/// Distributed Euclidean 2-norm `||x||_2` across all ranks.
+/// Compute the distributed Euclidean 2-norm `‖x‖₂ = √(xᵀ x)` across all ranks.
+///
+/// Evaluates [`dist_dot`] on `(x, x)` and takes the square root, clamping small negative roundoff
+/// to `0.0`.
+///
+/// # Parameters
+///
+/// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+/// - `comm`: [`Communicator`] spanning all `P` ranks.
+/// - `x`: Distributed vector whose global Euclidean norm is computed.
+///
+/// # Returns
+///
+/// Global 2-norm `‖x‖₂` as `f64` (identical on every rank).
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DeviceError`] if the local GPU reduction or `Allreduce` fails.
 pub fn dist_nrm2<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     comm: &dyn Communicator,
@@ -1102,7 +1754,26 @@ pub fn dist_nrm2<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(dist_dot(client, comm, x, x)?.max(0.0).sqrt())
 }
 
-/// Distributed AXPY: `y <- alpha * x + y` (embarrassingly parallel, zero communication).
+/// Compute the distributed AXPY vector update `y ← α x + y` on GPU (zero communication).
+///
+/// Because `x` and `y` share the same [`RowPartition`], every rank executes [`crate::axpy`]
+/// independently on its local GPU slice without any collective synchronization.
+///
+/// # Parameters
+///
+/// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+/// - `alpha`: Scalar multiplier `α`.
+/// - `x`: Source distributed vector.
+/// - `y`: Destination distributed vector updated in place (`y ← α x + y`).
+///
+/// # Returns
+///
+/// `Ok(())` after launching the local GPU AXPY kernel.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::InvalidConfig`] if `x.partition() != y.partition()`.
+/// - Propagates any [`LibreSparseError`] from the local [`crate::axpy`] kernel.
 pub fn dist_axpy<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     alpha: F,
@@ -1120,7 +1791,23 @@ pub fn dist_axpy<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// Distributed SCAL: `x <- alpha * x` (embarrassingly parallel, zero communication).
+/// Scale a distributed vector in place on GPU: `x ← α x` (zero communication).
+///
+/// Embarrassingly parallel across all ranks via [`crate::scal`].
+///
+/// # Parameters
+///
+/// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+/// - `alpha`: Scalar multiplier `α`.
+/// - `x`: Distributed vector scaled in place.
+///
+/// # Returns
+///
+/// `Ok(())` after launching the local GPU scaling kernel.
+///
+/// # Errors
+///
+/// - Propagates any [`LibreSparseError`] from the local [`crate::scal`] kernel.
 pub fn dist_scal<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     alpha: F,
@@ -1132,10 +1819,45 @@ pub fn dist_scal<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// Distributed Sparse Matrix-Vector product: `y <- alpha * A * x + beta * y`.
+/// Compute the distributed Sparse Matrix-Vector product `y ← α A x + β y` with overlapped local
+/// compute and halo exchange.
 ///
-/// Overlaps local `A_diag * x_local` GPU execution with off-rank halo communication, using
-/// zero-host-copy CUDA P2P when peer-capable GPUs are present.
+/// # Algorithm
+///
+/// Each rank `p` decomposes its owned rows as `y_p ← α A_diag x_p + β y_p + α A_off x_halo`:
+/// 1. **Pack**: Gather outgoing boundary elements of `x_p` on GPU using `a.halo_plan()`.
+/// 2. **Overlap compute**: Enqueue `y_p ← α A_diag x_p + β y_p` asynchronously on the GPU.
+/// 3. **Halo exchange**: Exchange packed boundary entries across `comm` via zero-host-copy CUDA
+///    NVLink/PCIe P2P (`cuMemcpyPeerAsync`) when available, or host-staged `Alltoallv` otherwise,
+///    overlapping communication latency with step 2.
+/// 4. **Off-diagonal accumulation**: Enqueue `y_p ← α A_off x_halo + y_p` on GPU.
+///
+/// # Parameters
+///
+/// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+/// - `comm`: [`Communicator`] spanning all `P` ranks.
+/// - `alpha`: Scalar multiplier `α` for `A x`.
+/// - `a`: Distributed CSR matrix (`M × N`).
+/// - `x`: Input distributed vector whose partition matches `a.col_partition()`.
+/// - `beta`: Scalar multiplier `β` for the existing contents of `y`.
+/// - `y`: Output distributed vector whose partition matches `a.row_partition()`, updated in place.
+///
+/// # Returns
+///
+/// `Ok(())` once both local diagonal and remote off-diagonal contributions have been applied to
+/// `y`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::InvalidConfig`] if `x.partition() != a.col_partition()` or
+///   `y.partition() != a.row_partition()`.
+/// - [`LibreSparseError::DeviceError`] if CUDA P2P or host-staged halo transfer fails.
+/// - Propagates any [`LibreSparseError`] from the local [`csr_spmv`] kernels.
+///
+/// # References
+///
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003 (Ch. 11.5).
+/// - S. Balay et al., *PETSc/TAO Users Manual*, Argonne National Laboratory, 2024.
 pub fn dist_csr_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     comm: &dyn Communicator,
@@ -1188,7 +1910,39 @@ pub fn dist_csr_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// Distributed Sparse Matrix - Dense Matrix product: `C <- alpha * A * B + beta * C`.
+/// Compute the distributed Sparse Matrix – Dense Matrix product `C ← α A B + β C`.
+///
+/// Evaluates `C_p ← α A_diag B_p + β C_p` locally on GPU, exchanges ghost rows `B_halo` across
+/// `comm` via [`HaloExchangePlan::exchange_dense`] (GPU row-major pack → CUDA P2P or host-staged
+/// `Alltoallv` → GPU column-major unpack), and accumulates `C_p ← α A_off B_halo + C_p`.
+///
+/// # Parameters
+///
+/// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+/// - `comm`: [`Communicator`] spanning all `P` ranks.
+/// - `alpha`: Scalar multiplier `α` for `A B`.
+/// - `a`: Distributed CSR matrix (`M × N`).
+/// - `b`: Input distributed dense matrix (`N × k`) whose partition matches `a.col_partition()`.
+/// - `beta`: Scalar multiplier `β` for the existing contents of `c`.
+/// - `c`: Output distributed dense matrix (`M × k`) whose partition matches `a.row_partition()`
+///   and `c.ncols() == b.ncols()`, updated in place.
+///
+/// # Returns
+///
+/// `Ok(())` once `C` holds `α A B + β C` across all ranks.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::InvalidConfig`] if `b.partition() != a.col_partition()`,
+///   `c.partition() != a.row_partition()`, or `b.ncols() != c.ncols()`.
+/// - [`LibreSparseError::DeviceError`] if dense halo exchange fails.
+/// - Propagates any [`LibreSparseError`] from the local [`csr_spmm`] kernels.
+///
+/// # References
+///
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003 (Ch. 11).
+/// - M. A. Heroux et al., "An overview of the Trilinos project," *ACM Trans. Math. Softw.*,
+///   31(3):397–423, 2005.
 pub fn dist_csr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     comm: &dyn Communicator,
@@ -1245,10 +1999,36 @@ pub fn dist_csr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 // Distributed Linear Operator & Preconditioner Traits
 // ============================================================================
 
-/// Distributed square linear operator `y <- A x`.
+/// Distributed square linear operator abstraction `y ← A x` over a 1D [`RowPartition`].
+///
+/// Implemented automatically for [`DistributedCsrMatrix`] via [`dist_csr_spmv`], and can be
+/// implemented for matrix-free PDE stencils, block-structured operators, or Schur complements so
+/// they work directly with [`dist_pcg_solve`], [`dist_gmres_solve`], and [`dist_bicgstab_solve`].
 pub trait DistributedLinearOperator<R: Runtime, F: Float> {
+    /// Return the [`RowPartition`] shared by the operator's domain and codomain vectors.
+    ///
+    /// # Returns
+    ///
+    /// Shared reference to the square operator's [`RowPartition`].
     fn partition(&self) -> &RowPartition;
 
+    /// Apply the distributed linear operator `y ← A x` across all ranks in `comm`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `comm`: [`Communicator`] spanning all ranks in `self.partition()`.
+    /// - `x`: Input distributed vector.
+    /// - `y`: Output distributed vector overwritten with `A x`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once `y` holds the distributed action `A x`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if `x` or `y` has a mismatched [`RowPartition`].
+    /// - [`LibreSparseError::DeviceError`] if communication or GPU execution fails.
     fn apply(
         &self,
         client: &ComputeClient<R>,
@@ -1276,8 +2056,34 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedLinearOp
     }
 }
 
-/// Distributed preconditioner `z <- M^{-1} r`.
+/// Distributed preconditioner abstraction `z ← M⁻¹ r` for parallel Krylov solvers.
+///
+/// Implemented by:
+/// - [`DistIdentityPreconditioner`]: unpreconditioned solve (`M = I`).
+/// - [`DistJacobiPreconditioner`]: diagonal scaling (`M = diag(A)`, zero communication).
+/// - [`DistBlockJacobiPreconditioner`]: independent per-rank subdomain solves on `A_diag` (zero
+///   communication on `apply`).
+/// - [`DistRasPreconditioner`]: 1-layer overlapping Restricted Additive Schwarz (one halo exchange
+///   on `apply`, stronger convergence across subdomain interfaces).
 pub trait DistributedPreconditioner<R: Runtime, F: Float> {
+    /// Apply the preconditioner `z ← M⁻¹ r` across all ranks in `comm`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `comm`: [`Communicator`] spanning all `P` ranks (unused by communication-free
+    ///   preconditioners, used for halo exchange in [`DistRasPreconditioner`]).
+    /// - `r`: Input distributed residual vector.
+    /// - `z`: Output distributed preconditioned vector overwritten with `M⁻¹ r`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once `z` holds `M⁻¹ r`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if `r` and `z` partitions disagree.
+    /// - [`LibreSparseError::DeviceError`] if local GPU solve, mutex lock, or halo transfer fails.
     fn apply(
         &self,
         client: &ComputeClient<R>,
@@ -1286,12 +2092,21 @@ pub trait DistributedPreconditioner<R: Runtime, F: Float> {
         z: &mut DistributedVec<R, F>,
     ) -> Result<()>;
 
+    /// Hint returning `true` when this preconditioner is the exact identity `M = I`.
+    ///
+    /// # Returns
+    ///
+    /// `true` for [`DistIdentityPreconditioner`], `false` by default.
     fn is_identity(&self) -> bool {
         false
     }
 }
 
-/// Distributed identity preconditioner (`z <- r`).
+/// Distributed identity preconditioner (`z ← r`, `M = I`).
+///
+/// Commonly used when running unpreconditioned [`dist_pcg_solve`], [`dist_gmres_solve`], or
+/// [`dist_bicgstab_solve`] on already well-conditioned systems or when benchmarking raw Krylov
+/// convergence.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DistIdentityPreconditioner;
 
@@ -1313,12 +2128,39 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedPrecondi
     }
 }
 
-/// Distributed diagonal (Jacobi) preconditioner (zero communication on apply).
+/// Distributed diagonal (Jacobi) preconditioner `M = diag(A)` with zero communication on `apply`.
+///
+/// Commonly used as a lightweight baseline preconditioner for diagonally dominant matrices or
+/// GPU-bandwidth-bound PDE problems where even a single triangular solve is too expensive. Each
+/// rank extracts the inverse diagonal of its local `A_diag` block independently via
+/// [`JacobiPreconditioner`].
+///
+/// # References
+///
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003 (Ch. 10.2 & 11).
 pub struct DistJacobiPreconditioner<R: Runtime, F: Float> {
     local: Option<JacobiPreconditioner<R, F>>,
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistJacobiPreconditioner<R, F> {
+    /// Build a distributed diagonal preconditioner from each rank's local `A_diag` block.
+    ///
+    /// Performs zero inter-rank communication because the global diagonal entries of a square
+    /// row/column-aligned [`DistributedCsrMatrix`] lie strictly within `A_diag`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `a`: Distributed CSR matrix whose local diagonal block `a.diag_matrix()` is inverted.
+    ///
+    /// # Returns
+    ///
+    /// A [`DistJacobiPreconditioner`] ready for [`DistributedPreconditioner::apply`].
+    ///
+    /// # Errors
+    ///
+    /// - Propagates any [`LibreSparseError`] returned by [`JacobiPreconditioner::from_csr`]
+    ///   (e.g., invalid or non-square diagonal block).
     pub fn from_distributed_csr(
         client: &ComputeClient<R>,
         a: &DistributedCsrMatrix<R, F>,
@@ -1349,16 +2191,27 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedPrecondi
     }
 }
 
-/// Local subdomain solver used inside [`DistBlockJacobiPreconditioner`].
+/// Local per-rank subdomain solver selected inside [`DistBlockJacobiPreconditioner`].
+///
+/// Controls the accuracy vs. setup/memory trade-off for inverting each rank's diagonal block
+/// `A_pp = A_diag`:
+/// - Choose [`Self::Ic0`] or [`Self::Cholesky`] for symmetric positive-definite (SPD) systems
+///   solved with [`dist_pcg_solve`].
+/// - Choose [`Self::Ilu0`] or [`Self::Lu`] for general non-symmetric or indefinite systems solved
+///   with [`dist_gmres_solve`] or [`dist_bicgstab_solve`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockJacobiLocalSolver {
-    /// Local GPU `IC(0)` factorization of `A_diag` (SPD).
+    /// Zero-fill incomplete Cholesky `IC(0)` factorization of `A_diag` on GPU (for SPD systems;
+    /// low memory footprint, fast setup).
     Ic0,
-    /// Local GPU `ILU(0)` factorization of `A_diag` (general).
+    /// Zero-fill incomplete LU `ILU(0)` factorization of `A_diag` on GPU (for general non-symmetric
+    /// systems; low memory footprint, fast setup).
     Ilu0,
-    /// Exact local GPU multifrontal `SparseCholesky` of `A_diag` (SPD).
+    /// Exact local GPU multifrontal [`SparseCholesky`] factorization of `A_diag` with AMD
+    /// ordering (for SPD systems; strongest zero-overlap subdomain preconditioner).
     Cholesky,
-    /// Exact local GPU multifrontal `SparseLu` of `A_diag` (general).
+    /// Exact local GPU multifrontal [`SparseLu`] factorization of `A_diag` with AMD ordering (for
+    /// general non-symmetric systems; strongest zero-overlap subdomain preconditioner).
     Lu,
 }
 
@@ -1371,13 +2224,46 @@ enum LocalSubdomainSolver<R: Runtime, F: Float + CubeElement> {
     Lu(Mutex<SparseLu<R, F>>),
 }
 
-/// Distributed Block-Jacobi preconditioner (`M_p = A_{pp}`, independent GPU solve per rank,
-/// zero communication on `apply`).
+/// Communication-free distributed Block-Jacobi preconditioner (`M = block_diag(A_00, …, A_{P-1,P-1})`).
+///
+/// Commonly used when minimizing inter-GPU / MPI latency is paramount: every rank independently
+/// factorizes its own diagonal block `A_diag` using the chosen [`BlockJacobiLocalSolver`] and
+/// performs zero communication during both construction and [`DistributedPreconditioner::apply`].
+///
+/// Compared to [`DistRasPreconditioner`], Block-Jacobi avoids halo communication inside the
+/// preconditioner at the expense of slightly more Krylov iterations across subdomain boundaries
+/// (non-overlapping additive Schwarz vs. 1-layer overlapping Restricted Additive Schwarz).
+///
+/// # References
+///
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003 (Ch. 11.6 & 14).
+/// - S. Balay et al., *PETSc/TAO Users Manual*, Argonne National Laboratory, 2024 (`PCBJACOBI`).
 pub struct DistBlockJacobiPreconditioner<R: Runtime, F: Float + CubeElement> {
     solver: LocalSubdomainSolver<R, F>,
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistBlockJacobiPreconditioner<R, F> {
+    /// Factorize each rank's local diagonal block `a.diag_matrix()` using the requested
+    /// [`BlockJacobiLocalSolver`] with zero inter-rank communication.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `a`: Distributed CSR matrix whose local diagonal block `A_diag` is factorized.
+    /// - `mode`: Choice of local GPU subdomain factorization (`Ic0`, `Ilu0`, `Cholesky`, or `Lu`).
+    ///
+    /// # Returns
+    ///
+    /// A [`DistBlockJacobiPreconditioner`] ready for communication-free `apply` calls.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotPositiveDefinite`] if `mode` is `Ic0` or `Cholesky` and `A_diag`
+    ///   is not SPD.
+    /// - [`LibreSparseError::SingularMatrix`] or [`LibreSparseError::NumericalBreakdown`] if
+    ///   `mode` is `Ilu0` or `Lu` and `A_diag` encounters a zero pivot.
+    /// - [`LibreSparseError::InvalidCsr`] or [`LibreSparseError::DeviceError`] if local
+    ///   factorization fails.
     pub fn from_distributed_csr(
         client: &ComputeClient<R>,
         a: &DistributedCsrMatrix<R, F>,
@@ -1439,11 +2325,36 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedPrecondi
 
 /// Distributed **Restricted Additive Schwarz (RAS)** preconditioner with 1-layer algebraic overlap.
 ///
-/// During construction, each rank exchanges the sparse rows corresponding to its halo vertices
-/// (`halo_global_cols`) via `comm`, builds the exact overlapping local matrix $A_{\Omega_p'}$ of
-/// dimension `local_nrows + num_halo`, and factorizes it on GPU using exact multifrontal
-/// [`SparseLu`]. On each `apply`, a single halo exchange forms `[r_local; r_halo]`, GPU solve
-/// computes `z_ext`, and the first `local_nrows` entries are restricted back to `z_local`.
+/// Commonly preferred over [`DistBlockJacobiPreconditioner`] for elliptic and convection-diffusion
+/// PDEs partitioned across many GPUs: adding a 1-hop overlap layer across subdomain boundaries
+/// dramatically reduces Krylov iteration counts (and unlike classical Additive Schwarz, RAS drops
+/// remote overlap updates on restriction so it requires only **one** halo exchange per `apply`
+/// instead of two, while also converging faster in practice).
+///
+/// # Algorithm
+///
+/// - **Setup** ([`Self::from_distributed_csr`]): Each rank exchanges the sparse matrix rows
+///   corresponding to its ghost columns (`halo_global_cols`) via `Alltoallv`, assembles the
+///   overlapping local submatrix `A_{Ω_p'}` of dimension `n_ext = local_nrows + num_halo` on
+///   indices `[0..local_nrows (owned); local_nrows..n_ext (halo)]`, and factorizes it on GPU
+///   using exact multifrontal [`SparseLu`] with AMD ordering.
+/// - **Apply**: Evaluates `M_RAS⁻¹ r = Σ_p R_p⁰ᵀ A_{Ω_p'}⁻¹ R_p^δ r` by performing a single
+///   [`HaloExchangePlan::exchange_vec`] to assemble `r_ext = [r_local; r_halo]`, solving
+///   `A_{Ω_p'} z_ext = r_ext` on GPU, and restricting the first `local_nrows` entries back into
+///   `z_local` (discarding the overlap halo components).
+///
+/// Because `M_RAS⁻¹` is generally non-symmetric even when `A` is symmetric, pair
+/// `DistRasPreconditioner` with [`dist_gmres_solve`] or [`dist_bicgstab_solve`] rather than
+/// [`dist_pcg_solve`].
+///
+/// # References
+///
+/// - X.-C. Cai and M. Sarkis, "A restricted additive Schwarz preconditioner for general sparse
+///   linear systems," *SIAM J. Sci. Comput.*, 21(2):792–797, 1999.
+/// - B. Smith, P. Bjørstad, and W. Gropp, *Domain Decomposition: Parallel Multilevel Methods for
+///   Elliptic Partial Differential Equations*, Cambridge University Press, 1996.
+/// - A. Toselli and O. Widlund, *Domain Decomposition Methods — Algorithms and Theory*, Springer,
+///   2005.
 pub struct DistRasPreconditioner<R: Runtime, F: Float> {
     local_nrows: usize,
     num_halo: usize,
@@ -1452,6 +2363,37 @@ pub struct DistRasPreconditioner<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistRasPreconditioner<R, F> {
+    /// Construct a 1-layer overlapping Restricted Additive Schwarz preconditioner from a
+    /// [`DistributedCsrMatrix`].
+    ///
+    /// Exchanges the sparse CSR rows for each rank's 1-hop ghost vertices across `comm`, builds
+    /// the extended overlapping CSR matrix `A_{Ω_p'}` of order `local_nrows + num_halo`, and
+    /// computes its exact GPU multifrontal LU factorization with AMD fill-reducing ordering.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL [`ComputeClient`] for the calling rank's GPU.
+    /// - `comm`: [`Communicator`] spanning all `P` ranks.
+    /// - `a`: Distributed CSR matrix whose local and 1-hop halo rows define the overlapping
+    ///   subdomains.
+    ///
+    /// # Returns
+    ///
+    /// A [`DistRasPreconditioner`] ready for use with [`dist_gmres_solve`] or
+    /// [`dist_bicgstab_solve`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::SingularMatrix`] if any rank's extended overlapping submatrix
+    ///   `A_{Ω_p'}` is singular.
+    /// - [`LibreSparseError::InvalidCsr`] if assembling the overlapping CSR matrix fails.
+    /// - [`LibreSparseError::DeviceError`] if collective `Alltoallv` row exchange or GPU
+    ///   factorization fails.
+    ///
+    /// # References
+    ///
+    /// - X.-C. Cai and M. Sarkis, "A restricted additive Schwarz preconditioner for general sparse
+    ///   linear systems," *SIAM J. Sci. Comput.*, 21(2):792–797, 1999.
     pub fn from_distributed_csr(
         client: &ComputeClient<R>,
         comm: &dyn Communicator,
@@ -1707,7 +2649,50 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedPrecondi
 // Distributed Krylov Solvers (PCG, GMRES(m), BiCGSTAB)
 // ============================================================================
 
-/// Distributed Preconditioned Conjugate Gradient (`PCG`) for symmetric positive-definite systems.
+/// Solves a distributed symmetric positive-definite (SPD) linear system `A x = b` using
+/// Preconditioned Conjugate Gradient (`PCG`).
+///
+/// Implements the standard preconditioned Conjugate Gradient recurrence over a
+/// [`RowPartition`]-distributed operator [`DistributedLinearOperator`] and SPD
+/// [`DistributedPreconditioner`]. Each iteration requires:
+///
+/// 1. One distributed operator application `A p` (with halo exchange),
+/// 2. One distributed preconditioner application `M⁻¹ r`,
+/// 3. Three scalar global `Allreduce` reductions (`pᵀ A p`, `‖r‖₂`, and `rᵀ z`), plus local
+///    GPU `axpy` / `scal` updates.
+///
+/// Convergence is tested against the combined stopping criterion
+/// `‖r_k‖₂ ≤ max(config.atol, config.rtol · ‖b‖₂)` in the global Euclidean norm. If a
+/// non-positive curvature `pᵀ A p ≤ 0` or a non-finite inner product is encountered
+/// (indicating an indefinite operator or preconditioner), the solver terminates early and
+/// returns `Ok(SolveReport { converged: false, .. })` rather than failing with an error.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client for the rank's GPU.
+/// - `comm`: Communicator shared across all participating ranks.
+/// - `a`: Distributed symmetric positive-definite linear operator `A`.
+/// - `precond`: Distributed SPD preconditioner approximating `A⁻¹` (e.g.,
+///   [`DistIdentityPreconditioner`], [`DistJacobiPreconditioner`], or a symmetric
+///   [`DistBlockJacobiPreconditioner`]).
+/// - `b`: Distributed right-hand side vector `b`, matching `a.partition()`.
+/// - `x`: Distributed solution vector containing the initial guess on entry and overwritten
+///   in place with the approximate solution on exit; must match `a.partition()`.
+/// - `config`: Iteration limit and relative/absolute convergence tolerances ([`IterativeConfig`]).
+///
+/// # Returns
+/// A [`SolveReport`] with convergence status, iteration count, initial and final global
+/// residual norms, and relative residual `‖r‖₂ / max(‖b‖₂, 1)`.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidConfig`] if `config.validate()` fails or if `b` or `x` does
+///   not share `a.partition()`.
+/// - Propagates any operator, preconditioner, GPU kernel, or communicator collective errors.
+///
+/// # References
+/// - M. R. Hestenes and E. Stiefel, *Methods of Conjugate Gradients for Solving Linear
+///   Systems*, Journal of Research of the National Bureau of Standards, 49(6):409–436, 1952.
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003,
+///   Algorithm 9.1 (Preconditioned Conjugate Gradient).
 pub fn dist_pcg_solve<R, F, A, M>(
     client: &ComputeClient<R>,
     comm: &dyn Communicator,
@@ -1813,8 +2798,57 @@ where
     })
 }
 
-/// Distributed restarted right-preconditioned `GMRES(m)` with single-collective CGS2
-/// orthogonalization for general non-symmetric linear systems.
+/// Solves a general non-symmetric distributed linear system `A x = b` using restarted
+/// right-preconditioned `GMRES(m)` with single-collective batched Classical Gram–Schmidt
+/// orthogonalization.
+///
+/// Builds an Arnoldi basis `V_m = [v_0, …, v_{m-1}]` for the right-preconditioned Krylov
+/// subspace `K_m(A M⁻¹, r_0)` so that the Arnoldi residual norm tracks the true unpreconditioned
+/// residual `‖b - A x_k‖₂` directly. To minimize distributed collective latency, each Arnoldi
+/// step batches all `j + 1` local inner products `v_iᵀ w` into a **single** `Allreduce` via
+/// [`Communicator::allreduce_sum_f64`] (instead of `j + 1` sequential reductions as in
+/// Modified Gram–Schmidt). When `config.reorthogonalize` is enabled, a second batched
+/// Classical Gram–Schmidt pass (`CGS2`) is performed to maintain near-machine-precision
+/// orthogonality with only two collectives per Arnoldi step.
+///
+/// The upper Hessenberg least-squares problem is updated incrementally on the host using
+/// Givens rotations; at convergence or restart `m`, the triangular system is back-solved, the
+/// preconditioned update `x ← x + M⁻¹ (V_k y)` is applied, and the true residual `b - A x`
+/// is recomputed to guard against finite-precision drift.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client for the rank's GPU.
+/// - `comm`: Communicator shared across all participating ranks.
+/// - `a`: Distributed linear operator `A` (may be non-symmetric or indefinite).
+/// - `precond`: Distributed right preconditioner `M⁻¹` (e.g., [`DistBlockJacobiPreconditioner`],
+///   [`DistRasPreconditioner`], [`DistJacobiPreconditioner`], or
+///   [`DistIdentityPreconditioner`]).
+/// - `b`: Distributed right-hand side vector `b`, matching `a.partition()`.
+/// - `x`: Distributed solution vector containing the initial guess on entry and overwritten
+///   in place with the approximate solution on exit; must match `a.partition()`.
+/// - `config`: Restart dimension `m`, maximum total iterations, tolerances, and `CGS2`
+///   reorthogonalization toggle ([`GmresConfig`]).
+///
+/// # Returns
+/// A [`SolveReport`] containing convergence status (checked against the recomputed true
+/// residual `‖b - A x‖₂ ≤ max(config.atol, config.rtol · ‖b‖₂)`), total Arnoldi iterations,
+/// initial and final residual norms, and relative residual.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidConfig`] if `config.restart == 0` or if `b` or `x` does not
+///   share `a.partition()`.
+/// - Propagates any operator, preconditioner, GPU kernel, host-transfer, or communicator
+///   collective errors.
+///
+/// # References
+/// - Y. Saad and M. H. Schultz, *GMRES: A Generalized Minimal Residual Algorithm for Solving
+///   Nonsymmetric Linear Systems*, SIAM J. Sci. Stat. Comput., 7(3):856–869, 1986.
+/// - J. W. Daniel, W. B. Gragg, L. Kaufman, and G. W. Stewart, *Reorthogonalization and
+///   Stable Algorithms for Updating the Gram-Schmidt QR Factorization*, Math. Comp.,
+///   30(136):772–795, 1976.
+/// - L. Giraud, J. Langou, and M. Rozložník, *The Loss of Orthogonality in the Gram-Schmidt
+///   Orthogonalization Process*, Computers & Mathematics with Applications, 50(7):1069–1075,
+///   2005.
 pub fn dist_gmres_solve<R, F, A, M>(
     client: &ComputeClient<R>,
     comm: &dyn Communicator,
@@ -2015,7 +3049,49 @@ where
     })
 }
 
-/// Distributed right-preconditioned `BiCGSTAB` for general non-symmetric linear systems.
+/// Solves a general non-symmetric distributed linear system `A x = b` using
+/// right-preconditioned Biconjugate Gradient Stabilized (`BiCGSTAB`).
+///
+/// Combines short-recurrence Petrov–Galerkin Krylov updates (requiring constant `O(n_local)`
+/// workspace regardless of iteration count, unlike `GMRES(m)`) with a local 1-step minimal
+/// residual (`GMRES(1)`) stabilization pass per iteration. Each iteration performs two
+/// preconditioner applications (`M⁻¹ p`, `M⁻¹ s`), two distributed operator applications
+/// (`A p̂`, `A ŝ`), and batches the stabilization inner products `(tᵀ s, tᵀ t)` into a single
+/// 2-element [`Communicator::allreduce_sum_f64`] collective to reduce synchronization latency.
+///
+/// Convergence is checked both at the half-step (`‖s‖₂ ≤ tol`) and at the full step
+/// (`‖r‖₂ ≤ tol`) where `tol = max(config.atol, config.rtol · ‖b‖₂)`. If a Lanczos or
+/// stabilization breakdown occurs (`|ρ| ≤ 1e-300`, `|r̂ᵀ v| ≤ 1e-300`, `tᵀ t ≤ 1e-300`, or
+/// `|ω| ≤ 1e-300`), the solver stops cleanly and returns
+/// `Ok(SolveReport { converged: false, .. })`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client for the rank's GPU.
+/// - `comm`: Communicator shared across all participating ranks.
+/// - `a`: Distributed linear operator `A` (may be non-symmetric or indefinite).
+/// - `precond`: Distributed right preconditioner `M⁻¹` (e.g., [`DistBlockJacobiPreconditioner`],
+///   [`DistRasPreconditioner`], [`DistJacobiPreconditioner`], or
+///   [`DistIdentityPreconditioner`]).
+/// - `b`: Distributed right-hand side vector `b`, matching `a.partition()`.
+/// - `x`: Distributed solution vector containing the initial guess on entry and overwritten
+///   in place with the approximate solution on exit; must match `a.partition()`.
+/// - `config`: Iteration limit and relative/absolute convergence tolerances ([`IterativeConfig`]).
+///
+/// # Returns
+/// A [`SolveReport`] reporting convergence status, iteration count, initial and final global
+/// residual norms, and relative residual `‖r‖₂ / max(‖b‖₂, 1)`.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidConfig`] if `config.validate()` fails or if `b` or `x` does
+///   not share `a.partition()`.
+/// - Propagates any operator, preconditioner, GPU kernel, host-transfer, or communicator
+///   collective errors.
+///
+/// # References
+/// - H. A. van der Vorst, *Bi-CGSTAB: A Fast and Smoothly Converging Variant of Bi-CG for the
+///   Solution of Nonsymmetric Linear Systems*, SIAM J. Sci. Stat. Comput., 13(2):631–644, 1992.
+/// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, 2003,
+///   Algorithm 7.7 (Preconditioned BiCGSTAB).
 pub fn dist_bicgstab_solve<R, F, A, M>(
     client: &ComputeClient<R>,
     comm: &dyn Communicator,

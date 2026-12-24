@@ -37,14 +37,13 @@ b_np = np.ones(n * n, dtype=np.float64)
 A = ls.CsrMatrix.from_scipy(ctx, A_scipy)
 b = ls.DeviceVec.from_numpy(ctx, b_np)
 
-# 1. Sparse Direct Cholesky
-chol = ls.SparseCholesky(ctx, A, ordering="nd")
-chol.factorize(A)
+# 1. Sparse Direct Cholesky (analyze + factorize)
+chol = ls.SparseCholesky.factorize(A, ordering="nd")
 x_direct = chol.solve(b).to_numpy()
 
 # 2. Algebraic Multigrid + PCG
-amg = ls.Preconditioner.amg(ctx, A)
-x_pcg, report = ls.pcg(ctx, A, b, precond=amg, rtol=1e-10)
+amg = ls.Preconditioner.amg(A)
+x_pcg, report = ls.pcg(A, b, precond=amg, rtol=1e-10)
 print(f"PCG converged={report.converged} in {report.iterations} iters")
 ```
 
@@ -63,6 +62,14 @@ m_ls = ls.from_dlpack(ctx, t_in)
 # Zero-copy export back to PyTorch
 t_out = torch.from_dlpack(m_ls)
 ```
+
+## Full Python API Reference
+
+Browse the complete class-by-class and function-by-function Python API documentation (all **33 classes** with methods/properties, **43 functions**, DLPack v1.0 protocol, parameters, exceptions, and references):
+
+- [Python API Overview, DLPack v1.0 Interop & Symbol Index](/api-python/)
+- [Core Containers, Sparse Formats, Direct Solvers, Preconditioners & Krylov](/api-python/core-and-solvers)
+- [Spectral, Randomized, Tensors, Trace, Tensor Cores, Optimization & Multi-GPU](/api-python/advanced-and-distributed)
 
 ## Multi-GPU, Tensor Cores, Randomized & Optimization in Python
 

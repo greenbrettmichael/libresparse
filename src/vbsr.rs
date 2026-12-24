@@ -1,26 +1,40 @@
 //! Variable-Block Sparse Row (`VBSR`) container, GPU block-sparse SpMV (`NoTrans` / `Trans`),
-//! and GPU Schur Complement Elimination ([`BlockSchurEliminator`]) for heterogeneous block systems
-//! such as Bundle Adjustment (`SPARSE_SCHUR`, `DENSE_SCHUR`, `ITERATIVE_SCHUR`) and coupled FEM.
+//! and GPU Schur Complement Elimination ([`BlockSchurEliminator`]) for heterogeneous block
+//! systems such as Bundle Adjustment (`SPARSE_SCHUR`, `DENSE_SCHUR`, `ITERATIVE_SCHUR`) and
+//! coupled multiphysics FEM.
 //!
 //! ## Block Storage Layout
-//! Each nonzero block `(bi, bj)` in [`VbsrMatrix`] has dimensions `row_block_sizes[bi] x
-//! col_block_sizes[bj]` stored in **row-major** order inside a contiguous device buffer `values`.
-//! All kernels use packed `u32` metadata buffers (`<= 6` storage buffers per kernel), zero float
-//! atomics, and deterministic fixed-order accumulation across CUDA, Vulkan SPIR-V, and WebGPU/WGSL.
+//! Each nonzero block `(bi, bj)` in [`VbsrMatrix`] has dimensions
+//! `row_block_sizes[bi] × col_block_sizes[bj]` stored in **row-major** order inside a single
+//! contiguous device buffer `values`. All kernels use packed `u32` metadata buffers (`≤ 6`
+//! storage buffers per kernel), zero float atomics, and deterministic fixed-order accumulation
+//! across CUDA, Vulkan SPIR-V, and WebGPU/WGSL.
 //!
 //! ## Schur Complement Elimination
-//! Given a $2 \times 2$ block symmetric positive-definite linear system:
-//! $$\begin{pmatrix} B & E \\ E^T & C \end{pmatrix} \begin{pmatrix} \Delta x_B \\ \Delta x_C \end{pmatrix} = \begin{pmatrix} g_B \\ g_C \end{pmatrix}$$
-//! where $C = \operatorname{blkdiag}(C_0, C_1, \dots, C_{n_c - 1})$ has variable-size SPD diagonal
-//! blocks and $E$ is a [`VbsrMatrix`], [`BlockSchurEliminator`] computes on GPU:
-//! 1. Parallel per-block Cholesky factorization $C_k = L_k L_k^T$ and triangular solve
-//!    $Y_{ik} = E_{ik} L_k^{-T}$ (so $E_{ik} C_k^{-1} E_{jk}^T = Y_{ik} Y_{jk}^T$).
-//! 2. Reduced right-hand side $g_S = g_B - E C^{-1} g_C = g_B - Y (L^{-1} g_C)$.
-//! 3. Explicit reduced Schur complement $S = B - E C^{-1} E^T$ into either a [`DenseMatrix`]
-//!    (`DENSE_SCHUR`) or a pre-allocated [`CsrMatrix`] (`SPARSE_SCHUR`), **or** matrix-free
-//!    application via [`SchurLinearOperator`] (`ITERATIVE_SCHUR`, implementing [`LinearOperator`]).
-//! 4. Parallel GPU back-substitution $\Delta x_C = C^{-1} (g_C - E^T \Delta x_B)$ after solving
-//!    $S \Delta x_B = g_S$.
+//! Given a `2 × 2` block symmetric positive-definite linear system:
+//!
+//! ```text
+//! [ B   E ] [ Δx_B ] = [ g_B ]
+//! [ Eᵀ  C ] [ Δx_C ]   [ g_C ]
+//! ```
+//!
+//! where `C = blkdiag(C_0, C_1, ..., C_{n_c - 1})` has variable-size SPD diagonal blocks and
+//! `E` is a [`VbsrMatrix`], [`BlockSchurEliminator`] computes on the GPU:
+//! 1. Parallel per-block Cholesky factorization `C_k = L_k L_kᵀ` and row-wise triangular solve
+//!    `Y_{ik} = E_{ik} L_k⁻ᵀ` (so `E_{ik} C_k⁻¹ E_{jk}ᵀ = Y_{ik} Y_{jk}ᵀ`).
+//! 2. Reduced right-hand side `g_S = g_B - E C⁻¹ g_C = g_B - Y (L⁻¹ g_C)`.
+//! 3. Explicit reduced Schur complement `S = B - E C⁻¹ Eᵀ` assembled into either a
+//!    [`DenseMatrix`] (`DENSE_SCHUR`) or a pre-allocated [`CsrMatrix`] (`SPARSE_SCHUR`),
+//!    **or** matrix-free application via [`SchurLinearOperator`] (`ITERATIVE_SCHUR`,
+//!    implementing [`LinearOperator`]).
+//! 4. Parallel GPU back-substitution `Δx_C = C⁻¹ (g_C - Eᵀ Δx_B)` after solving
+//!    `S Δx_B = g_S`.
+//!
+//! # References
+//! - B. Triggs, P. F. McLauchlan, R. I. Hartley, and A. W. Fitzgibbon (2000), *Bundle
+//!   Adjustment — A Modern Synthesis*, Vision Algorithms: Theory and Practice, LNCS 1883,
+//!   Springer, pp. 298–372.
+//! - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM.
 
 use core::marker::PhantomData;
 use core::mem::size_of;
@@ -1328,10 +1342,26 @@ fn upload_u32<R: Runtime>(client: &ComputeClient<R>, data: &[u32]) -> Handle {
 /// GPU-resident Variable-Block Sparse Row (`VBSR`) matrix supporting arbitrary heterogeneous
 /// row and column block sizes.
 ///
-/// Each nonzero block `(bi, bj)` has shape `row_block_sizes[bi] x col_block_sizes[bj]` stored in
-/// row-major order inside `values`. Both `NoTrans` and `Trans` SpMV execute atomics-free on GPU
-/// against the same `values` buffer, so [`VbsrMatrix::update_values`] refreshes both directions
-/// with zero allocations and zero extra transpose passes.
+/// Commonly used to represent heterogeneous coupling matrices in nonlinear least-squares and
+/// multiphysics problems where parameter blocks have different dimensions — for example,
+/// camera-to-landmark visibility Jacobians `E` in Bundle Adjustment (6- or 9-DOF camera poses
+/// coupled to 3-DOF 3D landmarks, or mixed calibrated/uncalibrated camera models), factor-graph
+/// SLAM, and multi-field finite-element discretizations with varying DOFs per node.
+///
+/// Each nonzero block `(bi, bj)` has shape `row_block_sizes[bi] × col_block_sizes[bj]` stored
+/// in row-major order inside a single contiguous device buffer `values`. Both `NoTrans` and
+/// `Trans` SpMV execute deterministically without float atomics on the GPU against the exact
+/// same `values` buffer via precomputed packed metadata, so [`VbsrMatrix::update_values`] and
+/// [`VbsrMatrix::update_values_device`] refresh both directions with zero extra transpose
+/// passes.
+///
+/// Implements [`LinearOperator`] for square matrices (`nrows == ncols`).
+///
+/// # References
+/// - B. Triggs, P. F. McLauchlan, R. I. Hartley, and A. W. Fitzgibbon (2000), *Bundle
+///   Adjustment — A Modern Synthesis*, Vision Algorithms: Theory and Practice, LNCS 1883,
+///   Springer, pp. 298–372.
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM.
 #[derive(Debug)]
 pub struct VbsrMatrix<R: Runtime, F: Float + CubeElement> {
     row_block_sizes: Vec<usize>,
@@ -1355,15 +1385,34 @@ pub struct VbsrMatrix<R: Runtime, F: Float + CubeElement> {
 }
 
 impl<R: Runtime, F: Float + CubeElement> VbsrMatrix<R, F> {
-    /// Validate host VBSR arrays and upload to GPU.
+    /// Validates host VBSR block geometry and values, builds packed forward and transpose
+    /// metadata tables, and uploads the matrix to the GPU.
     ///
-    /// - `row_block_sizes`: length `num_block_rows`, every entry `>= 1`.
-    /// - `col_block_sizes`: length `num_block_cols`, every entry `>= 1`.
-    /// - `block_row_ptr`: length `num_block_rows + 1`, monotonic, starting at `0`, ending at `nnzb`.
-    /// - `block_col_ind`: length `nnzb`, entries in `0..num_block_cols` (strictly increasing per
-    ///   block row or unique per block row).
-    /// - `values`: contiguous row-major entries for all `nnzb` blocks, total length
-    ///   `sum_{b=(bi,bj)} row_block_sizes[bi] * col_block_sizes[bj]`.
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `row_block_sizes`: Slice of length `num_block_rows` giving the scalar row height of
+    ///   each block row (every entry must be `>= 1`).
+    /// - `col_block_sizes`: Slice of length `num_block_cols` giving the scalar column width of
+    ///   each block column (every entry must be `>= 1`).
+    /// - `block_row_ptr`: Monotonic 0-based block-row pointer slice of length
+    ///   `num_block_rows + 1` with `block_row_ptr[0] == 0` and
+    ///   `block_row_ptr[num_block_rows] == block_col_ind.len()`.
+    /// - `block_col_ind`: Block column index slice of length `nnzb`, with every entry in
+    ///   `0..num_block_cols` (unique per block row).
+    /// - `values`: Contiguous row-major scalar entries for all `nnzb` blocks in CSR block order,
+    ///   with total length `Σ_{b=(bi,bj)} row_block_sizes[bi] * col_block_sizes[bj]`.
+    ///
+    /// # Returns
+    /// A GPU-resident [`VbsrMatrix`] ready for [`vbsr_spmv`], [`vbsr_spmv_op`], and
+    /// [`BlockSchurEliminator::analyze`].
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidConfig`] if any entry in `row_block_sizes` or
+    ///   `col_block_sizes` is `0`.
+    /// - [`LibreSparseError::InvalidCsr`] if `block_row_ptr` has the wrong length, does not
+    ///   start at `0`, is non-monotonic, or disagrees with `block_col_ind.len()`; if any block
+    ///   column index is out of bounds; if dimension/offset arithmetic overflows `usize`; or if
+    ///   `values.len()` does not match the sum of all block areas.
     pub fn from_host(
         client: &ComputeClient<R>,
         row_block_sizes: &[usize],
@@ -1545,66 +1594,83 @@ impl<R: Runtime, F: Float + CubeElement> VbsrMatrix<R, F> {
         })
     }
 
+    /// Returns the total scalar row count `Σ_i row_block_sizes[i]`.
     #[inline]
     pub fn nrows(&self) -> usize {
         self.nrows
     }
 
+    /// Returns the total scalar column count `Σ_j col_block_sizes[j]`.
     #[inline]
     pub fn ncols(&self) -> usize {
         self.ncols
     }
 
+    /// Returns the number of block rows `row_block_sizes.len()`.
     #[inline]
     pub fn num_block_rows(&self) -> usize {
         self.row_block_sizes.len()
     }
 
+    /// Returns the number of block columns `col_block_sizes.len()`.
     #[inline]
     pub fn num_block_cols(&self) -> usize {
         self.col_block_sizes.len()
     }
 
+    /// Returns the number of stored nonzero variable-size blocks (`nnzb`).
     #[inline]
     pub fn nnzb(&self) -> usize {
         self.nnzb
     }
 
+    /// Returns the total number of stored scalar values across all blocks
+    /// (`Σ_{b=(bi,bj)} row_block_sizes[bi] * col_block_sizes[bj]`).
     #[inline]
     pub fn nnz_values(&self) -> usize {
         self.nnz_values
     }
 
+    /// Returns the per-block-row scalar heights (length `num_block_rows`).
     #[inline]
     pub fn row_block_sizes(&self) -> &[usize] {
         &self.row_block_sizes
     }
 
+    /// Returns the per-block-column scalar widths (length `num_block_cols`).
     #[inline]
     pub fn col_block_sizes(&self) -> &[usize] {
         &self.col_block_sizes
     }
 
+    /// Returns the inclusive prefix sums of `row_block_sizes` (length `num_block_rows + 1`),
+    /// giving the starting scalar row index of each block row.
     #[inline]
     pub fn row_block_offsets(&self) -> &[usize] {
         &self.row_block_offsets
     }
 
+    /// Returns the inclusive prefix sums of `col_block_sizes` (length `num_block_cols + 1`),
+    /// giving the starting scalar column index of each block column.
     #[inline]
     pub fn col_block_offsets(&self) -> &[usize] {
         &self.col_block_offsets
     }
 
+    /// Returns the 0-based CSR block-row pointer array (length `num_block_rows + 1`).
     #[inline]
     pub fn block_row_ptr(&self) -> &[i32] {
         &self.block_row_ptr
     }
 
+    /// Returns the 0-based block column index array (length `nnzb`).
     #[inline]
     pub fn block_col_ind(&self) -> &[i32] {
         &self.block_col_ind
     }
 
+    /// Returns the inclusive prefix sums of block value counts (length `nnzb + 1`), giving the
+    /// starting offset of each block inside the contiguous `values` buffer.
     #[inline]
     pub fn block_val_offsets(&self) -> &[usize] {
         &self.block_val_offsets
@@ -1615,7 +1681,21 @@ impl<R: Runtime, F: Float + CubeElement> VbsrMatrix<R, F> {
         &self.values
     }
 
-    /// Update the numeric block values from host without re-allocating metadata.
+    /// Replaces the numeric block values from a host slice without rebuilding forward or
+    /// transpose metadata.
+    ///
+    /// Both `NoTrans` and `Trans` SpMV read the updated `values` buffer directly on subsequent
+    /// calls.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `values`: Replacement contiguous row-major block values of length `self.nnz_values()`.
+    ///
+    /// # Returns
+    /// `Ok(())` after uploading the replacement values to the GPU.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `values.len() != self.nnz_values()`.
     pub fn update_values(&mut self, client: &ComputeClient<R>, values: &[F]) -> Result<()> {
         if values.len() != self.nnz_values {
             return Err(LibreSparseError::DimensionMismatch {
@@ -1630,7 +1710,19 @@ impl<R: Runtime, F: Float + CubeElement> VbsrMatrix<R, F> {
         Ok(())
     }
 
-    /// Update the numeric block values from an existing device vector.
+    /// Replaces the numeric block values from an existing GPU [`DeviceVec`] without host
+    /// transfers or metadata rebuilds.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `values`: Device vector of length `self.nnz_values()` containing the new contiguous
+    ///   row-major block entries.
+    ///
+    /// # Returns
+    /// `Ok(())` after copying `values` on the device.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `values.len() != self.nnz_values()`.
     pub fn update_values_device(
         &mut self,
         client: &ComputeClient<R>,
@@ -1651,7 +1743,16 @@ impl<R: Runtime, F: Float + CubeElement> VbsrMatrix<R, F> {
         Ok(())
     }
 
-    /// Download the contiguous block values array back to host.
+    /// Downloads the contiguous row-major block values buffer back to host memory.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    ///
+    /// # Returns
+    /// A host `Vec<F>` of length `self.nnz_values()`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`] if reading the device buffer fails.
     pub fn values_to_host(&self, client: &ComputeClient<R>) -> Result<Vec<F>> {
         if self.nnz_values == 0 {
             return Ok(Vec::new());
@@ -1662,8 +1763,19 @@ impl<R: Runtime, F: Float + CubeElement> VbsrMatrix<R, F> {
         Ok(F::from_bytes(&bytes)[..self.nnz_values].to_vec())
     }
 
-    /// Convert this VBSR matrix into a scalar [`CsrMatrix`] (preserving all stored block entries
-    /// in sorted column order within each scalar row).
+    /// Converts this [`VbsrMatrix`] into a scalar [`CsrMatrix`], preserving all stored entries
+    /// of every block in ascending column order within each scalar row.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    ///
+    /// # Returns
+    /// A newly constructed device [`CsrMatrix`] of shape `self.nrows() × self.ncols()`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`] if downloading `values` fails.
+    /// - [`LibreSparseError::InvalidCsr`] if constructing the resulting CSR matrix fails
+    ///   validation.
     pub fn to_csr(&self, client: &ComputeClient<R>) -> Result<CsrMatrix<R, F>> {
         let vals = self.values_to_host(client)?;
         let mut row_ptr = Vec::with_capacity(self.nrows + 1);
@@ -1839,7 +1951,29 @@ impl<R: Runtime, F: Float + CubeElement> VbsrMatrix<R, F> {
     }
 }
 
-/// Deterministic GPU VBSR matrix-vector product: `y <- alpha * A * x + beta * y`.
+/// Computes the deterministic GPU VBSR sparse matrix-vector product `y ← α A x + β y`.
+///
+/// Dynamically selects between a group-parallel (32- or 64-lane) shared-memory reduction
+/// kernel for wide/dense block rows and a 1-thread-per-row kernel for tall/sparse matrices,
+/// with zero float atomics and BLAS `β == 0` overwrite semantics.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client.
+/// - `alpha`: Scalar multiplier `α`.
+/// - `a`: `m × n` [`VbsrMatrix`].
+/// - `x`: Input device vector of length `n`.
+/// - `beta`: Scalar multiplier `β` applied to prior entries of `y` (skipped when `0`).
+/// - `y`: Input/output device vector of length `m` (updated in place).
+///
+/// # Returns
+/// `Ok(())` after enqueuing the GPU VBSR SpMV kernel.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `x.len() != a.ncols()` or
+///   `y.len() != a.nrows()`.
+///
+/// # References
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM.
 pub fn vbsr_spmv<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     alpha: F,
@@ -1851,8 +1985,30 @@ pub fn vbsr_spmv<R: Runtime, F: Float + CubeElement>(
     a.spmv_with_values(client, Transpose::NoTrans, alpha, &a.values, x, beta, y)
 }
 
-/// Deterministic GPU VBSR matrix-vector product with optional transpose:
-/// `y <- alpha * op(A) * x + beta * y`.
+/// Computes the deterministic GPU VBSR sparse matrix-vector product with an optional
+/// transpose: `y ← α op(A) x + β y`.
+///
+/// Both [`Transpose::NoTrans`] and [`Transpose::Trans`] read the exact same `values` buffer
+/// using the precomputed forward and transpose metadata stored inside [`VbsrMatrix`], so no
+/// matrix transposition or temporary allocation is required for `Aᵀ x`.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client.
+/// - `trans`: Transpose selector ([`Transpose::NoTrans`] for `A`, [`Transpose::Trans`] for `Aᵀ`).
+/// - `alpha`: Scalar multiplier `α`.
+/// - `a`: `m × n` [`VbsrMatrix`].
+/// - `x`: Input device vector of length `n` (`NoTrans`) or `m` (`Trans`).
+/// - `beta`: Scalar multiplier `β` applied to prior entries of `y` (skipped when `0`).
+/// - `y`: Input/output device vector of length `m` (`NoTrans`) or `n` (`Trans`).
+///
+/// # Returns
+/// `Ok(())` after enqueuing the GPU VBSR SpMV kernel.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `x` or `y` does not match `op(A)`.
+///
+/// # References
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM.
 pub fn vbsr_spmv_op<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     trans: Transpose,
@@ -1895,9 +2051,20 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F
 // BlockSchurEliminator<R, F> & SchurLinearOperator
 // ============================================================================
 
-/// Precomputed GPU schedule for assembling the explicit sparse Schur complement
-/// $S = B - E C^{-1} E^T$ directly into a fixed-pattern [`CsrMatrix`] with zero allocations and
-/// zero float atomics per Levenberg-Marquardt iteration.
+/// Precomputed GPU symbolic plan and conflict-free scatter schedule for assembling the
+/// explicit sparse reduced Schur complement `S = B - E C⁻¹ Eᵀ` directly into a fixed-pattern
+/// [`CsrMatrix`] (`SPARSE_SCHUR`).
+///
+/// Commonly constructed once via [`BlockSchurEliminator::build_csr_plan`] before a nonlinear
+/// Bundle Adjustment or Levenberg-Marquardt solve, paired with a single
+/// [`Self::allocate_schur_csr`] call, and then reused across every subsequent iteration via
+/// [`BlockSchurEliminator::eliminate_csr`] with **zero GPU allocations** and **zero float
+/// atomics**. The resulting sparse `S` can be factored with [`crate::SparseCholesky`].
+///
+/// # References
+/// - B. Triggs, P. F. McLauchlan, R. I. Hartley, and A. W. Fitzgibbon (2000), *Bundle
+///   Adjustment — A Modern Synthesis*, Vision Algorithms: Theory and Practice, LNCS 1883,
+///   Springer, pp. 298–372.
 pub struct SchurCsrPlan<R: Runtime> {
     n_b: usize,
     row_ptr: Vec<i32>,
@@ -1918,8 +2085,20 @@ pub struct SchurCsrPlan<R: Runtime> {
 }
 
 impl<R: Runtime> SchurCsrPlan<R> {
-    /// Allocate a zero-initialized [`CsrMatrix`] with the precomputed sparsity pattern of
-    /// $S = B - E C^{-1} E^T$.
+    /// Allocates a zero-initialized [`CsrMatrix`] with the exact precomputed sparsity pattern
+    /// of the reduced Schur complement `S = B - E C⁻¹ Eᵀ`.
+    ///
+    /// Pass the returned matrix repeatedly into [`BlockSchurEliminator::eliminate_csr`] to
+    /// overwrite its numeric values in place on each nonlinear iteration.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    ///
+    /// # Returns
+    /// A newly allocated `dim() × dim()` [`CsrMatrix`] with `nnz()` structural nonzeros.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidCsr`] if uploading the CSR pattern fails validation.
     pub fn allocate_schur_csr<F: Float + CubeElement>(
         &self,
         client: &ComputeClient<R>,
@@ -1935,23 +2114,51 @@ impl<R: Runtime> SchurCsrPlan<R> {
         )
     }
 
+    /// Returns the scalar dimension `n_b` of the square reduced Schur complement `S`.
     #[inline]
     pub fn dim(&self) -> usize {
         self.n_b
     }
 
+    /// Returns the number of structural nonzeros in the precomputed CSR sparsity pattern of `S`.
     #[inline]
     pub fn nnz(&self) -> usize {
         self.nnz_s
     }
 }
 
-/// GPU Schur Complement Eliminator for $2 \times 2$ variable-block SPD systems:
-/// $$\begin{pmatrix} B & E \\ E^T & C \end{pmatrix} \begin{pmatrix} \Delta x_B \\ \Delta x_C \end{pmatrix} = \begin{pmatrix} g_B \\ g_C \end{pmatrix}$$
+/// GPU Schur Complement Eliminator for `2 × 2` variable-block symmetric positive-definite
+/// systems:
 ///
-/// Built once from the sparsity pattern of $E$ (`VbsrMatrix`) and reused across arbitrarily many
-/// nonlinear Levenberg-Marquardt steps with **zero GPU allocations**, **zero float atomics**, and
-/// **deterministic bit-reproducible** results across CUDA, Vulkan SPIR-V, and WebGPU/WGSL.
+/// ```text
+/// [ B   E ] [ Δx_B ] = [ g_B ]
+/// [ Eᵀ  C ] [ Δx_C ]   [ g_C ]
+/// ```
+///
+/// Commonly used as the linear-system engine for large-scale Bundle Adjustment (eliminating
+/// hundreds of thousands of independent 3D landmark blocks `C_k` to form the reduced camera
+/// system `S Δx_B = g_S`), SLAM, and static condensation in finite-element analysis. Supports
+/// all three standard Schur solver strategies:
+/// - **`DENSE_SCHUR`**: assemble `S = B - E C⁻¹ Eᵀ` into a [`DenseMatrix`] via
+///   [`Self::eliminate_dense`] and solve with dense Cholesky ([`crate::potrf`] /
+///   [`crate::potrs_vec`]).
+/// - **`SPARSE_SCHUR`**: precompute a [`SchurCsrPlan`] via [`Self::build_csr_plan`], assemble
+///   `S` into a [`CsrMatrix`] via [`Self::eliminate_csr`], and solve with
+///   [`crate::SparseCholesky`].
+/// - **`ITERATIVE_SCHUR`**: apply `S` matrix-free via [`Self::apply_schur`] or
+///   [`Self::as_linear_operator`] ([`SchurLinearOperator`]) inside [`crate::pcg_solve`],
+///   [`crate::FcgSolver`], or [`crate::FgmresSolver`].
+///
+/// Built once from the block sparsity pattern of `E` ([`VbsrMatrix`]) and reused across
+/// arbitrarily many nonlinear Levenberg-Marquardt iterations with **zero GPU allocations**,
+/// **zero float atomics**, and **deterministic bit-reproducible** accumulation across CUDA,
+/// Vulkan SPIR-V, and WebGPU/WGSL.
+///
+/// # References
+/// - B. Triggs, P. F. McLauchlan, R. I. Hartley, and A. W. Fitzgibbon (2000), *Bundle
+///   Adjustment — A Modern Synthesis*, Vision Algorithms: Theory and Practice, LNCS 1883,
+///   Springer, pp. 298–372.
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM.
 pub struct BlockSchurEliminator<R: Runtime, F: Float + CubeElement> {
     n_b: usize,
     n_c: usize,
@@ -1998,8 +2205,29 @@ pub struct BlockSchurEliminator<R: Runtime, F: Float + CubeElement> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminator<R, F> {
-    /// Analyze the block sparsity structure of $E$ (`VbsrMatrix`) and preallocate all GPU
-    /// workspaces and conflict-free Schur assembly schedules.
+    /// Analyzes the block sparsity structure of the coupling matrix `E` ([`VbsrMatrix`]) and
+    /// preallocates all persistent GPU workspaces and conflict-free Schur assembly schedules.
+    ///
+    /// Computes the lower-triangular (`bi >= bj`) symbolic Schur block pattern `E C⁻¹ Eᵀ`
+    /// (halving assembly FLOPs and mirroring symmetric upper blocks on write) and partitions
+    /// blocks between a cooperative SMEM-tiled split-K kernel (for small uniform `C_k` blocks
+    /// such as 3D landmarks) and a general variable-block fallback kernel.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `e`: Coupling matrix `E` of shape `n_b × n_c` in [`VbsrMatrix`] format.
+    ///
+    /// # Returns
+    /// A reusable [`BlockSchurEliminator`] ready for [`Self::factorize_c`],
+    /// [`Self::eliminate_rhs`], [`Self::eliminate_dense`], [`Self::build_csr_plan`],
+    /// [`Self::apply_schur`], and [`Self::back_substitute`].
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::EmptyInput`] if `e.nrows() == 0` or `e.ncols() == 0`.
+    ///
+    /// # References
+    /// - B. Triggs et al. (2000), *Bundle Adjustment — A Modern Synthesis*, LNCS 1883,
+    ///   pp. 298–372.
     pub fn analyze(client: &ComputeClient<R>, e: &VbsrMatrix<R, F>) -> Result<Self> {
         let n_b = e.nrows();
         let n_c = e.ncols();
@@ -2193,37 +2421,109 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminato
         })
     }
 
+    /// Returns the total scalar dimension `n_b` of the retained (`B`-partition)
+    /// variables (e.g., camera / pose parameters).
+    ///
+    /// # Returns
+    ///
+    /// Sum of the row block sizes of `E`, equal to the order of the reduced
+    /// Schur complement `S`.
     #[inline]
     pub fn n_b(&self) -> usize {
         self.n_b
     }
 
+    /// Returns the total scalar dimension `n_c` of the eliminated (`C`-partition)
+    /// variables (e.g., 3D landmark coordinates).
+    ///
+    /// # Returns
+    ///
+    /// Sum of the column block sizes of `E`, equal to the order of the
+    /// block-diagonal matrix `C`.
     #[inline]
     pub fn n_c(&self) -> usize {
         self.n_c
     }
 
+    /// Returns the number of variable-size blocks in the retained `B` partition.
+    ///
+    /// # Returns
+    ///
+    /// Number of block rows of `E`.
     #[inline]
     pub fn num_b_blocks(&self) -> usize {
         self.num_b_blocks
     }
 
+    /// Returns the number of variable-size diagonal blocks in the eliminated
+    /// `C` partition.
+    ///
+    /// # Returns
+    ///
+    /// Number of block columns of `E` (i.e., the number of diagonal blocks
+    /// `C_k`).
     #[inline]
     pub fn num_c_blocks(&self) -> usize {
         self.num_c_blocks
     }
 
-    /// Expected length of the flattened `c_diag_blocks` vector (`sum_k c_block_sizes[k]^2`).
+    /// Returns the expected scalar length of the flattened `c_diag_blocks`
+    /// buffer passed to [`Self::factorize_c`].
+    ///
+    /// # Returns
+    ///
+    /// `∑_k c_block_sizes[k]²`, the sum of squared sizes of all diagonal blocks
+    /// `C_k` stored contiguously in row-major order.
     #[inline]
     pub fn c_total_values(&self) -> usize {
         self.c_total_vals
     }
 
-    /// Factor all diagonal blocks $C_k = L_k L_k^T$ in parallel on GPU and compute
-    /// $Y_{ik} = E_{ik} L_k^{-T}$.
+    /// Factors every diagonal block `C_k = L_k L_kᵀ` in parallel on the GPU
+    /// and computes the transformed coupling blocks `Y_{ik} = E_{ik} L_k⁻ᵀ`.
     ///
-    /// Returns [`LibreSparseError::NotPositiveDefinite`] if any landmark block $C_k$ fails
-    /// Cholesky factorization (allowing Levenberg-Marquardt damping increase and retry).
+    /// All diagonal blocks `C_k` (each of variable size `c_k × c_k`) are
+    /// factored concurrently via batched lower-triangular Cholesky
+    /// decomposition, followed immediately by a pipelined row-wise triangular
+    /// solve producing `Y = E L_C⁻ᵀ`. Caching `L_C` and `Y` internally turns
+    /// subsequent Schur complement products `E C⁻¹ Eᵀ` into symmetric
+    /// `Y Yᵀ` products, halving work and guaranteeing symmetry.
+    ///
+    /// Runs with zero device allocations per call, reading back only a 4-byte
+    /// status flag in the common SPD success case (and reading the full
+    /// per-block status array only if a non-positive pivot is detected).
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client.
+    /// - `c_diag_blocks`: Flattened device vector of length
+    ///   [`Self::c_total_values`] holding the contiguous row-major diagonal
+    ///   blocks `C_0, C_1, …`.
+    /// - `e`: Coupling matrix `E` with the same VBSR sparsity pattern analyzed
+    ///   in [`Self::analyze`].
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once `L_C` and `Y` have been computed on device.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `c_diag_blocks.len()` does
+    ///   not equal [`Self::c_total_values`], or if `e` does not match the
+    ///   analyzed scalar dimensions or stored value count.
+    /// - [`LibreSparseError::NotPositiveDefinite`] if any diagonal block `C_k`
+    ///   encounters a non-positive pivot during Cholesky factorization
+    ///   (`pivot` reports the 1-based block index `k + 1`), enabling
+    ///   Levenberg–Marquardt damping adjustment and retry.
+    /// - [`LibreSparseError::DeviceError`] if reading the device factorization
+    ///   status buffer fails.
+    ///
+    /// # References
+    ///
+    /// - B. Triggs, P. F. McLauchlan, R. I. Hartley, and A. W. Fitzgibbon,
+    ///   *"Bundle Adjustment — A Modern Synthesis"*, in *Vision Algorithms:
+    ///   Theory and Practice* (ICCV 1999 Workshop), LNCS 1883, pp. 298–372,
+    ///   Springer, 2000.
     pub fn factorize_c(
         &mut self,
         client: &ComputeClient<R>,
@@ -2324,8 +2624,41 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminato
         Ok(())
     }
 
-    /// Compute the reduced right-hand side `g_s = g_b - E C^{-1} g_c` on GPU, retaining
-    /// $z_C = L_C^{-1} g_C$ internally for subsequent [`Self::back_substitute`].
+    /// Computes the reduced Schur right-hand side `g_s = g_b - E C⁻¹ g_c` on
+    /// the GPU and caches `z_c = L_C⁻¹ g_c` for [`Self::back_substitute`].
+    ///
+    /// First solves `L_k z_k = g_{c,k}` in parallel across all `C` blocks using
+    /// the Cholesky factors computed by [`Self::factorize_c`], then evaluates
+    /// `g_s ← g_b - Y z_c` using the cached transformed coupling values `Y`.
+    /// Must be called after [`Self::factorize_c`].
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client.
+    /// - `e`: Coupling matrix `E` whose VBSR sparsity pattern matches the
+    ///   analyzed structure.
+    /// - `g_b`: Right-hand side vector for the retained `B` partition, of
+    ///   length `n_b`.
+    /// - `g_c`: Right-hand side vector for the eliminated `C` partition, of
+    ///   length `n_c`.
+    /// - `g_s`: Output vector of length `n_b` receiving the reduced right-hand
+    ///   side `g_b - E C⁻¹ g_c`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once `g_s` and the internal `z_c` buffer have been updated.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `g_b` or `g_s` does not
+    ///   have length `n_b`, if `g_c` does not have length `n_c`, or if `e` has
+    ///   incompatible dimensions.
+    ///
+    /// # References
+    ///
+    /// - B. Triggs, P. F. McLauchlan, R. I. Hartley, and A. W. Fitzgibbon,
+    ///   *"Bundle Adjustment — A Modern Synthesis"*, LNCS 1883, pp. 298–372,
+    ///   Springer, 2000.
     pub fn eliminate_rhs(
         &mut self,
         client: &ComputeClient<R>,
@@ -2385,11 +2718,42 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminato
         )
     }
 
-    /// Assemble the explicit **dense** reduced Schur complement $S = B - E C^{-1} E^T$ into a
-    /// column-major [`DenseMatrix`] (`n_b x n_b`) for `DENSE_SCHUR` (e.g., followed by
-    /// [`crate::potrf`] / [`crate::potrs_vec`]).
+    /// Assembles the explicit **dense** reduced Schur complement
+    /// `S = B - E C⁻¹ Eᵀ` into a column-major `n_b × n_b` [`DenseMatrix`]
+    /// (`DENSE_SCHUR`).
     ///
-    /// Pass `b_dense = None` to assemble $-E C^{-1} E^T$ into a zeroed `s_dense`.
+    /// Suitable for problems with moderate `n_b` where `S` is subsequently
+    /// factored with dense Cholesky ([`crate::potrf`] and [`crate::potrs_vec`]).
+    /// Each unique lower-triangular Schur block `(i, j)` (`i ≥ j`) is
+    /// accumulated conflict-free via `∑_k Y_{ik} Y_{jk}ᵀ` (using cooperative
+    /// Split-K shared-memory tiling for uniform-dimension blocks and a
+    /// symmetric per-entry fallback kernel otherwise) and mirrored to `(j, i)`
+    /// without floating-point atomics. Must be called after [`Self::factorize_c`].
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client.
+    /// - `b_dense`: Optional dense `n_b × n_b` matrix `B`. Pass `None` to
+    ///   zero `s_dense` first and assemble `-E C⁻¹ Eᵀ`.
+    /// - `s_dense`: Output column-major `n_b × n_b` [`DenseMatrix`] receiving
+    ///   the symmetric Schur complement `S`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once the full symmetric dense Schur complement has been written
+    /// to `s_dense`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `s_dense` does not have
+    ///   shape `n_b × n_b`, or if `b_dense` is `Some` with dimensions that do
+    ///   not match `s_dense`.
+    ///
+    /// # References
+    ///
+    /// - B. Triggs, P. F. McLauchlan, R. I. Hartley, and A. W. Fitzgibbon,
+    ///   *"Bundle Adjustment — A Modern Synthesis"*, LNCS 1883, pp. 298–372,
+    ///   Springer, 2000.
     pub fn eliminate_dense(
         &self,
         client: &ComputeClient<R>,
@@ -2504,11 +2868,37 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminato
         (self.num_fallback_contribs * 3).max(1)
     }
 
-    /// Precompute the exact CSR sparsity pattern and conflict-free GPU scatter maps for
-    /// $S = B - E C^{-1} E^T$ (`SPARSE_SCHUR`).
+    /// Precomputes the exact CSR sparsity pattern and conflict-free GPU
+    /// scatter maps for `S = B - E C⁻¹ Eᵀ` (`SPARSE_SCHUR`).
     ///
-    /// Pass `b_pattern = Some((b_row_ptr, b_col_ind))` if $B$ is a CSR matrix of size `n_b x n_b`,
-    /// or `None` if $B$ is zero (or added later).
+    /// Takes the union of `B`'s CSR sparsity pattern (if supplied) and all
+    /// scalar entries covered by the symbolic Schur blocks of `E C⁻¹ Eᵀ` (both
+    /// lower-triangular blocks and their symmetric upper-triangular mirrors),
+    /// deduplicates and sorts every row, and builds device index tables for
+    /// zero-allocation, atomic-free assembly via [`Self::eliminate_csr`].
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client.
+    /// - `b_pattern`: Optional host CSR sparsity pattern `(b_row_ptr, b_col_ind)`
+    ///   of the `n_b × n_b` block `B`. Pass `None` if `B` is zero or added
+    ///   separately.
+    ///
+    /// # Returns
+    ///
+    /// A reusable [`SchurCsrPlan`] encoding the exact sorted CSR pattern and
+    /// GPU assembly schedule for `S`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `b_pattern` is `Some` and
+    ///   `b_row_ptr.len() != self.n_b() + 1`.
+    ///
+    /// # References
+    ///
+    /// - B. Triggs, P. F. McLauchlan, R. I. Hartley, and A. W. Fitzgibbon,
+    ///   *"Bundle Adjustment — A Modern Synthesis"*, LNCS 1883, pp. 298–372,
+    ///   Springer, 2000.
     pub fn build_csr_plan(
         &self,
         client: &ComputeClient<R>,
@@ -2699,9 +3089,44 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminato
         })
     }
 
-    /// Assemble the explicit **sparse** reduced Schur complement $S = B - E C^{-1} E^T$ into a
-    /// pre-allocated [`CsrMatrix`] created by [`SchurCsrPlan::allocate_schur_csr`], with zero GPU
-    /// allocations and zero float atomics.
+    /// Assembles the explicit **sparse** reduced Schur complement
+    /// `S = B - E C⁻¹ Eᵀ` into a pre-allocated [`CsrMatrix`] (`SPARSE_SCHUR`).
+    ///
+    /// Initializes `s_csr` from `b_csr` (or zeros if `b_csr` is `None`) using
+    /// the plan's direct mapping table, then subtracts `Y Yᵀ` via cooperative
+    /// Split-K register-tiled kernels and a symmetric fallback kernel. Runs
+    /// with zero GPU allocations and zero floating-point atomics, making it
+    /// ideal for repeated nonlinear optimization iterations paired with a
+    /// sparse direct solver such as [`crate::SparseCholesky`]. Must be called
+    /// after [`Self::factorize_c`].
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client.
+    /// - `plan`: Precomputed [`SchurCsrPlan`] returned by
+    ///   [`Self::build_csr_plan`].
+    /// - `b_csr`: Optional device [`CsrMatrix`] for `B` whose sparsity pattern
+    ///   matches the `b_pattern` passed to [`Self::build_csr_plan`]. Pass
+    ///   `None` to assemble `-E C⁻¹ Eᵀ`.
+    /// - `s_csr`: Pre-allocated [`CsrMatrix`] created by
+    ///   [`SchurCsrPlan::allocate_schur_csr`] whose values are overwritten with
+    ///   `S`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once `s_csr` holds the updated symmetric Schur complement.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `s_csr` does not match the
+    ///   dimensions (`plan.dim() × plan.dim()`) or nonzero count (`plan.nnz()`)
+    ///   of `plan`.
+    ///
+    /// # References
+    ///
+    /// - B. Triggs, P. F. McLauchlan, R. I. Hartley, and A. W. Fitzgibbon,
+    ///   *"Bundle Adjustment — A Modern Synthesis"*, LNCS 1883, pp. 298–372,
+    ///   Springer, 2000.
     pub fn eliminate_csr(
         &self,
         client: &ComputeClient<R>,
@@ -2810,10 +3235,44 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminato
         Ok(())
     }
 
-    /// Apply the implicit matrix-free Schur complement operator:
-    /// `y = B * x - E C^{-1} E^T * x = B * x - Y (Y^T x)` (`ITERATIVE_SCHUR`).
+    /// Applies the implicit matrix-free Schur complement operator
+    /// `y = (B - E C⁻¹ Eᵀ) x = B x - Y (Yᵀ x)` (`ITERATIVE_SCHUR`).
     ///
-    /// Executes with zero GPU allocations and zero float atomics.
+    /// Evaluates `y ← B x` via `b_op`, followed by `u_scratch ← Yᵀ x` and
+    /// `y ← y - Y u_scratch` using the cached transformed coupling values `Y`
+    /// from [`Self::factorize_c`]. Executes with zero GPU allocations and zero
+    /// floating-point atomics, avoiding explicit assembly of `S` for very large
+    /// problems.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client.
+    /// - `b_op`: Linear operator applying the `n_b × n_b` block `B`.
+    /// - `e`: Coupling matrix `E` whose VBSR sparsity pattern matches the
+    ///   analyzed structure.
+    /// - `x`: Input vector of length `n_b`.
+    /// - `y`: Output vector of length `n_b` receiving `S x`.
+    /// - `u_scratch`: Caller-provided workspace vector of length `n_c` used to
+    ///   store the intermediate vector `Yᵀ x`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once `y` holds `S x`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `x` or `y` does not have
+    ///   length `n_b`, if `u_scratch` does not have length `n_c`, or if `b_op`
+    ///   or `e` reports a dimension mismatch.
+    /// - Any other [`LibreSparseError`] propagated by `b_op.apply`.
+    ///
+    /// # References
+    ///
+    /// - S. Agarwal, N. Snavely, S. M. Seitz, and R. Szeliski, *"Bundle
+    ///   Adjustment in the Large"*, European Conference on Computer Vision
+    ///   (ECCV), LNCS 6312, pp. 29–42, Springer, 2010.
+    /// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM,
+    ///   2003.
     pub fn apply_schur<B: LinearOperator<R, F>>(
         &self,
         client: &ComputeClient<R>,
@@ -2861,9 +3320,25 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminato
         )
     }
 
-    /// Wrap `(self, b_op, e)` into an implicit [`SchurLinearOperator`] implementing
-    /// [`LinearOperator`] for direct use in [`crate::pcg_solve`], [`crate::FgmresSolver`],
-    /// [`crate::FcgSolver`], etc. (`ITERATIVE_SCHUR`).
+    /// Wraps `(self, b_op, e)` into a matrix-free [`SchurLinearOperator`]
+    /// implementing [`LinearOperator`] for iterative Krylov solvers
+    /// (`ITERATIVE_SCHUR`).
+    ///
+    /// Allocates a single internal `n_c`-element device scratch vector once so
+    /// that each Krylov matrix-vector product via [`crate::pcg_solve`],
+    /// [`crate::PcgSolver`], [`crate::FgmresSolver`], [`crate::FcgSolver`], or
+    /// [`crate::GmresSolver`] executes with zero per-iteration allocations.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client used to allocate the scratch
+    ///   vector.
+    /// - `b_op`: Borrowed linear operator representing the `B` block.
+    /// - `e`: Borrowed coupling matrix `E` matching the analyzed VBSR pattern.
+    ///
+    /// # Returns
+    ///
+    /// A [`SchurLinearOperator`] borrowing `self`, `b_op`, and `e`.
     pub fn as_linear_operator<'a, B: LinearOperator<R, F>>(
         &'a self,
         client: &ComputeClient<R>,
@@ -2878,9 +3353,38 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminato
         }
     }
 
-    /// Parallel GPU back-substitution: compute $\Delta x_C = C^{-1} (g_C - E^T \Delta x_B)$
-    /// using the $L_C$ and $z_C = L_C^{-1} g_C$ cached from [`Self::factorize_c`] and
-    /// [`Self::eliminate_rhs`].
+    /// Performs parallel GPU back-substitution to recover the eliminated
+    /// variables `Δx_C = C⁻¹ (g_C - Eᵀ Δx_B)`.
+    ///
+    /// Using the cached Cholesky factors `L_C` from [`Self::factorize_c`] and
+    /// intermediate vector `z_C = L_C⁻¹ g_C` from [`Self::eliminate_rhs`],
+    /// evaluates `u_C ← Yᵀ Δx_B` and then solves the block-diagonal upper
+    /// triangular system `L_Cᵀ Δx_C = z_C - u_C` in parallel across all `C`
+    /// blocks. Runs with zero device allocations.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client.
+    /// - `e`: Coupling matrix `E` matching the analyzed VBSR pattern.
+    /// - `dx_b`: Solution vector `Δx_B` of the reduced Schur system
+    ///   `S Δx_B = g_s`, of length `n_b`.
+    /// - `dx_c`: Output vector of length `n_c` receiving the recovered
+    ///   `C`-partition solution `Δx_C`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` once `dx_c` has been computed on device.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `dx_b.len() != self.n_b()`,
+    ///   if `dx_c.len() != self.n_c()`, or if `e` has incompatible dimensions.
+    ///
+    /// # References
+    ///
+    /// - B. Triggs, P. F. McLauchlan, R. I. Hartley, and A. W. Fitzgibbon,
+    ///   *"Bundle Adjustment — A Modern Synthesis"*, LNCS 1883, pp. 298–372,
+    ///   Springer, 2000.
     pub fn back_substitute(
         &mut self,
         client: &ComputeClient<R>,
@@ -2937,8 +3441,20 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BlockSchurEliminato
     }
 }
 
-/// Matrix-free [`LinearOperator`] representing the implicit Schur complement
-/// $S = B - E C^{-1} E^T$ for `ITERATIVE_SCHUR` Krylov solves.
+/// Matrix-free [`LinearOperator`] adapter representing the implicit Schur
+/// complement `S = B - E C⁻¹ Eᵀ` for `ITERATIVE_SCHUR` Krylov solves.
+///
+/// Constructed via [`BlockSchurEliminator::as_linear_operator`], this adapter
+/// borrows the factored [`BlockSchurEliminator`], the `B`-block operator, and
+/// the VBSR coupling matrix `E`, and owns a persistent `n_c`-element device
+/// scratch buffer so that every [`LinearOperator::apply`] call delegates to
+/// [`BlockSchurEliminator::apply_schur`] with zero device allocations.
+///
+/// Commonly passed directly to [`crate::pcg_solve`], [`crate::PcgSolver`],
+/// [`crate::FcgSolver`], or [`crate::FgmresSolver`] (often paired with a
+/// block-Jacobi preconditioner on `B`) for large-scale bundle adjustment and
+/// nonlinear least-squares problems where explicitly forming `S` would exceed
+/// memory or time budgets.
 pub struct SchurLinearOperator<'a, R: Runtime, F: Float + CubeElement, B: LinearOperator<R, F>> {
     eliminator: &'a BlockSchurEliminator<R, F>,
     b_op: &'a B,

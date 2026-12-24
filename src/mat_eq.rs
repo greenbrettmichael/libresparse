@@ -1,21 +1,45 @@
-//! Dense linear matrix equations: Sylvester, discrete Sylvester, continuous Lyapunov,
-//! Cholesky-factor continuous Lyapunov (Hammarling), and discrete (Stein) Lyapunov.
+//! Dense linear matrix equation solvers: continuous and discrete Sylvester equations,
+//! continuous and discrete (Stein) Lyapunov equations, and Hammarling's direct
+//! Cholesky-factor continuous Lyapunov solver.
 //!
-//! Conventions follow SLICOT / MATLAB / control-theory standards:
-//! - [`sylvester`]: solves $A X + X B = C$ via Bartels–Stewart (real Schur [`gees`],
-//!   quasi-triangular Sylvester solve, and GPU BLAS-3 back-transformation).
-//! - [`dsylvester`]: solves discrete Sylvester $A X B + X = C$ via real Schur decomposition,
-//!   $O(m^2 n + m n^2)$ quasi-triangular block recursion, and GPU BLAS-3 back-transformation.
-//! - [`lyap`]: solves continuous Lyapunov $A X + X A^T + Q = 0$ via a single [`gees`] Schur
-//!   decomposition, quasi-triangular Lyapunov solve, and GPU BLAS-3 back-transformation.
-//! - [`lyap_chol`]: solves $A X + X A^T + B B^T = 0$ (for Hurwitz-stable $A$) directly for an
-//!   upper-triangular Cholesky factor $R$ with $X = R^T R$ via Hammarling's method (1982) without
-//!   forming $B B^T$ or squaring $\kappa(B)$.
-//! - [`dlyap`]: solves discrete (Stein) Lyapunov $A X A^T - X + Q = 0$ via Barraud's Schur-based
-//!   $O(n^3)$ quasi-triangular solver and GPU BLAS-3 back-transformation.
+//! Conventions follow SLICOT, MATLAB (`lyap`, `dlyap`, `lyapchol`, `sylvester`), and
+//! linear control-theory standards:
+//! - [`sylvester`]: solves the continuous-time Sylvester equation `A X + X B = C` via the
+//!   Bartels–Stewart algorithm (real Schur decompositions via [`gees`], quasi-triangular
+//!   Sylvester solve, and GPU BLAS-3 back-transformation).
+//! - [`dsylvester`]: solves the discrete-time Sylvester equation `A X B + X = C` via real
+//!   Schur decompositions, an `O(m² n + m n²)` quasi-triangular block recursion, and GPU
+//!   BLAS-3 back-transformation.
+//! - [`lyap`]: solves the continuous-time Lyapunov equation `A X + X Aᵀ + Q = 0` via a
+//!   single [`gees`] real Schur decomposition, quasi-triangular Lyapunov solve, and GPU
+//!   BLAS-3 back-transformation.
+//! - [`lyap_chol`]: solves the factored continuous-time Lyapunov equation
+//!   `A X + X Aᵀ + B Bᵀ = 0` (for Hurwitz-stable `A`) directly for an upper-triangular
+//!   Cholesky factor `R` with `X = Rᵀ R` via Hammarling's method without forming `B Bᵀ` or
+//!   squaring `κ(B)`.
+//! - [`dlyap`]: solves the discrete-time (Stein) Lyapunov equation `A X Aᵀ - X + Q = 0`
+//!   via Barraud's `O(n³)` Schur-based quasi-triangular solver and GPU BLAS-3
+//!   back-transformation.
+//!
+//! ## Typical Applications
+//! Dense Lyapunov and Sylvester equations arise throughout linear systems and control
+//! theory (controllability and observability Gramians, balanced truncation model order
+//! reduction, stability certification, steady-state covariance of continuous/discrete
+//! stochastic linear systems, and Newton–Kleinman Algebraic Riccati polishing) as well as
+//! invariant-subspace separation and block-diagonalization in numerical linear algebra.
 //!
 //! All GPU kernels and BLAS/LAPACK calls are 100% portable across CUDA, Vulkan SPIR-V, and
 //! WebGPU/WGSL.
+//!
+//! ## References
+//! - R. H. Bartels & G. W. Stewart (1972), *Algorithm 432: Solution of the Matrix Equation
+//!   AX + XB = C*, Communications of the ACM 15(9), 820–826.
+//! - G. H. Golub, S. Nash & C. Van Loan (1979), *A Hessenberg–Schur Method for the
+//!   Problem AX + XB = C*, IEEE Transactions on Automatic Control 24(6), 909–913.
+//! - S. J. Hammarling (1982), *Numerical Solution of the Stable, Non-Negative Definite
+//!   Lyapunov Equation*, IMA Journal of Numerical Analysis 2(3), 303–323.
+//! - A. Y. Barraud (1977), *A Numerical Algorithm to Solve AᵀXA − X = Q*, IEEE
+//!   Transactions on Automatic Control 22(5), 883–885.
 
 use cubecl::prelude::*;
 
@@ -199,10 +223,9 @@ fn is_symmetric_f64(n: usize, a: &[f64]) -> bool {
 // Quasi-Triangular Matrix Equation Solvers (Host f64 Core)
 // ============================================================================
 
-/// Solve the real quasi-upper-triangular continuous Sylvester equation
-/// $$R Y + Y S = C$$
-/// in place (`c` is overwritten with `Y`, column-major `m x n`), where `r` (`m x m`) and
-/// `s` (`n x n`) are in real Schur form (column-major).
+/// Solve the real quasi-upper-triangular continuous Sylvester equation `R Y + Y S = C`
+/// in place (`c` is overwritten with `Y`, column-major `m × n`), where `r` (`m × m`) and
+/// `s` (`n × n`) are in real Schur form (column-major).
 pub(crate) fn solve_quasi_tri_sylvester_f64(
     m: usize,
     n: usize,
@@ -293,9 +316,8 @@ pub(crate) fn solve_quasi_tri_sylvester_f64(
     Ok(())
 }
 
-/// Solve the real quasi-upper-triangular continuous Lyapunov equation
-/// $$R Y + Y R^T = C$$
-/// in place (`c` is overwritten with `Y`, column-major `n x n`), where `r` (`n x n`) is in real
+/// Solve the real quasi-upper-triangular continuous Lyapunov equation `R Y + Y Rᵀ = C`
+/// in place (`c` is overwritten with `Y`, column-major `n × n`), where `r` (`n × n`) is in real
 /// Schur form (column-major). Works for both symmetric and non-symmetric `C`.
 pub(crate) fn solve_quasi_tri_lyap_f64(
     n: usize,
@@ -406,9 +428,8 @@ pub(crate) fn solve_quasi_tri_lyap_f64(
     Ok(())
 }
 
-/// Solve the real quasi-upper-triangular discrete Sylvester equation
-/// $$R Y S + Y = C$$
-/// in place (`c` is overwritten with `Y`, column-major `m x n`), in $O(m^2 n + m n^2)$ flops.
+/// Solve the real quasi-upper-triangular discrete Sylvester equation `R Y S + Y = C`
+/// in place (`c` is overwritten with `Y`, column-major `m × n`), in `O(m² n + m n²)` flops.
 pub(crate) fn solve_quasi_tri_dsylvester_f64(
     m: usize,
     n: usize,
@@ -511,8 +532,8 @@ pub(crate) fn solve_quasi_tri_dsylvester_f64(
 }
 
 /// Solve the real quasi-upper-triangular discrete Lyapunov (Stein) equation
-/// $$S Y S^T - Y + Q = 0 \iff Y - S Y S^T = Q$$
-/// in place (`q_mat` is overwritten with `Y`, column-major `n x n`), in $O(n^3)$ flops.
+/// `S Y Sᵀ - Y + Q = 0` (equivalently `Y - S Y Sᵀ = Q`)
+/// in place (`q_mat` is overwritten with `Y`, column-major `n × n`), in `O(n³)` flops.
 pub(crate) fn solve_quasi_tri_dlyap_f64(
     n: usize,
     s: &[f64],
@@ -1114,19 +1135,43 @@ fn hammarling_schur_f64(n: usize, s: &[f64], g_in: &[f64]) -> Result<Vec<f64>> {
 // Public GPU Matrix Equation Solvers
 // ============================================================================
 
-/// Solve the continuous-time Sylvester equation
-/// $$A X + X B = C$$
-/// via the Bartels–Stewart algorithm:
-/// 1. Real Schur decompositions $A = U R U^T$ and $B = V S V^T$ via [`gees`].
-/// 2. GPU BLAS-3 transformation $\tilde{C} = U^T C V$.
-/// 3. Quasi-triangular Sylvester solve $R Y + Y S = \tilde{C}$ in `f64`.
-/// 4. GPU BLAS-3 back-transformation $X = U Y V^T$.
+/// Solve the continuous-time Sylvester equation `A X + X B = C` via the Bartels–Stewart
+/// algorithm.
 ///
-/// # Dimensions
-/// - `a`: `m x m`
-/// - `b`: `n x n`
-/// - `c`: `m x n`
-/// - Returns `X`: `m x n`
+/// Reduces `A` and `B` to real Schur form on GPU, solves the resulting quasi-triangular
+/// Sylvester system in `f64`, and transforms the solution back on GPU:
+/// 1. Real Schur decompositions `A = U R Uᵀ` and `B = V S Vᵀ` via [`gees`].
+/// 2. GPU BLAS-3 transformation `C̃ = Uᵀ C V`.
+/// 3. Block back-substitution on the quasi-triangular system `R Y + Y S = C̃` in `f64`
+///    (handling `1 × 1` and `2 × 2` real Schur blocks with complete-pivoting `≤ 4 × 4`
+///    Kronecker solves).
+/// 4. GPU BLAS-3 back-transformation `X = U Y Vᵀ`.
+///
+/// A unique solution exists if and only if `λ_i(A) + λ_j(B) ≠ 0` for all eigenvalue pairs
+/// `(λ_i(A), λ_j(B))`.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client.
+/// - `a`: Square `m × m` dense coefficient matrix `A`.
+/// - `b`: Square `n × n` dense coefficient matrix `B`.
+/// - `c`: Dense `m × n` right-hand-side matrix `C`.
+///
+/// # Returns
+/// The dense `m × n` solution matrix `X` satisfying `A X + X B = C` (or an empty `m × n`
+/// zero matrix if `m == 0` or `n == 0`).
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square, `b` is not square, or
+///   `c` does not have shape `m × n`.
+/// - [`LibreSparseError::SingularMatrix`] if `A` and `-B` share a common eigenvalue
+///   (`λ_i(A) + λ_j(B) ≈ 0`), making the Sylvester operator singular.
+/// - Propagates any GPU BLAS/LAPACK or host-transfer error from [`gees`] or [`gemm`].
+///
+/// # References
+/// - R. H. Bartels & G. W. Stewart (1972), *Algorithm 432: Solution of the Matrix Equation
+///   AX + XB = C*, Communications of the ACM 15(9), 820–826.
+/// - G. H. Golub, S. Nash & C. Van Loan (1979), *A Hessenberg–Schur Method for the
+///   Problem AX + XB = C*, IEEE Transactions on Automatic Control 24(6), 909–913.
 pub fn sylvester<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,
@@ -1227,11 +1272,43 @@ pub fn sylvester<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(x)
 }
 
-/// Solve the discrete-time Sylvester equation
-/// $$A X B + X = C$$
-/// via real Schur decompositions $A = U R U^T$, $B = V S V^T$, an $O(m^2 n + m n^2)$
-/// quasi-triangular block solver for $R Y S + Y = U^T C V$, and GPU BLAS-3 back-transformation
-/// $X = U Y V^T$.
+/// Solve the discrete-time Sylvester equation `A X B + X = C` via real Schur reduction.
+///
+/// Reduces `A` and `B` to real Schur form on GPU, solves the resulting quasi-triangular
+/// discrete Sylvester system in `f64` in `O(m² n + m n²)` flops, and transforms the solution
+/// back on GPU:
+/// 1. Real Schur decompositions `A = U R Uᵀ` and `B = V S Vᵀ` via [`gees`].
+/// 2. GPU BLAS-3 transformation `C̃ = Uᵀ C V`.
+/// 3. Block back-substitution on `R Y S + Y = C̃` in `f64`, handling `1 × 1` and `2 × 2`
+///    real Schur blocks via complete-pivoting `≤ 4 × 4` Kronecker solves.
+/// 4. GPU BLAS-3 back-transformation `X = U Y Vᵀ`.
+///
+/// A unique solution exists if and only if `λ_i(A) · λ_j(B) ≠ -1` for all eigenvalue pairs
+/// `(λ_i(A), λ_j(B))`.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client.
+/// - `a`: Square `m × m` dense coefficient matrix `A`.
+/// - `b`: Square `n × n` dense coefficient matrix `B`.
+/// - `c`: Dense `m × n` right-hand-side matrix `C`.
+///
+/// # Returns
+/// The dense `m × n` solution matrix `X` satisfying `A X B + X = C` (or an empty `m × n`
+/// zero matrix if `m == 0` or `n == 0`).
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square, `b` is not square, or
+///   `c` does not have shape `m × n`.
+/// - [`LibreSparseError::SingularMatrix`] if `λ_i(A) · λ_j(B) ≈ -1` for some eigenvalue
+///   pair, making the discrete Sylvester operator singular.
+/// - Propagates any GPU BLAS/LAPACK or host-transfer error from [`gees`] or [`gemm`].
+///
+/// # References
+/// - G. H. Golub, S. Nash & C. Van Loan (1979), *A Hessenberg–Schur Method for the
+///   Problem AX + XB = C*, IEEE Transactions on Automatic Control 24(6), 909–913.
+/// - A. Barraud (1977), *A Numerical Algorithm to Solve Aᵀ X A - X = Q*, IEEE Transactions
+///   on Automatic Control 22(5), 883–885.
+/// - N. J. Higham (2002), *Accuracy and Stability of Numerical Algorithms* (2nd ed.), SIAM.
 pub fn dsylvester<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,
@@ -1329,15 +1406,42 @@ pub fn dsylvester<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(x)
 }
 
-/// Solve the continuous-time Lyapunov equation
-/// $$A X + X A^T + Q = 0$$
-/// using a single real Schur decomposition $A = U R U^T$ ([`gees`]), GPU BLAS-3 transformation
-/// $\tilde{Q} = -U^T Q U$, quasi-triangular Lyapunov solve $R Y + Y R^T = \tilde{Q}$, and GPU
-/// BLAS-3 back-transformation $X = U Y U^T$.
+/// Solve the continuous-time Lyapunov equation `A X + X Aᵀ + Q = 0` via the
+/// Bartels–Stewart algorithm.
 ///
-/// Works for both symmetric and non-symmetric $Q$. When $A$ is Hurwitz-stable
-/// ($\operatorname{Re}(\lambda_i(A)) < 0$) and $Q \succeq 0$, the returned solution $X$ is
-/// symmetric positive semidefinite.
+/// Uses a single real Schur decomposition on GPU and solves the reduced quasi-triangular
+/// Lyapunov system in `f64`:
+/// 1. Real Schur decomposition `A = U R Uᵀ` via [`gees`].
+/// 2. GPU BLAS-3 transformation `Q̃ = -Uᵀ Q U`.
+/// 3. Block back-substitution on `R Y + Y Rᵀ = Q̃` in `f64` (exploiting symmetry when `Q̃`
+///    is symmetric within `1e-12 · max(‖Q̃‖_max, 1)`).
+/// 4. GPU BLAS-3 back-transformation `X = U Y Uᵀ` (followed by explicit GPU symmetrization
+///    when `Q` is symmetric).
+///
+/// Works for both symmetric and non-symmetric `Q`, provided `λ_i(A) + λ_j(A) ≠ 0` for all
+/// eigenvalue pairs. When `A` is Hurwitz-stable (`Re(λ_i(A)) < 0`) and `Q ≽ 0`, the unique
+/// solution `X` is symmetric positive semidefinite.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client.
+/// - `a`: Square `n × n` dense coefficient matrix `A`.
+/// - `q`: Square `n × n` dense right-hand-side matrix `Q` (symmetric or general).
+///
+/// # Returns
+/// The dense `n × n` solution matrix `X` satisfying `A X + X Aᵀ + Q = 0` (or an empty
+/// `0 × 0` matrix if `n == 0`).
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square or `q` does not have
+///   shape `n × n`.
+/// - [`LibreSparseError::SingularMatrix`] if `λ_i(A) + λ_j(A) ≈ 0` for some eigenvalue
+///   pair (e.g., imaginary-axis or opposing eigenvalues).
+/// - Propagates any GPU BLAS/LAPACK or host-transfer error from [`gees`] or [`gemm`].
+///
+/// # References
+/// - R. H. Bartels & G. W. Stewart (1972), *Algorithm 432: Solution of the Matrix Equation
+///   AX + XB = C*, Communications of the ACM 15(9), 820–826.
+/// - B. N. Datta (2004), *Numerical Methods for Linear Control Systems*, Elsevier.
 pub fn lyap<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,
@@ -1427,14 +1531,45 @@ pub fn lyap<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 }
 
-/// Solve the factored continuous-time Lyapunov equation
-/// $$A X + X A^T + B B^T = 0, \qquad X = R^T R$$
-/// directly for an upper-triangular Cholesky factor $R \in \mathbb{R}^{n \times n}$ (with
-/// non-negative diagonal) via Hammarling's method (1982).
+/// Solve the factored continuous-time Lyapunov equation `A X + X Aᵀ + B Bᵀ = 0` directly for
+/// an upper-triangular Cholesky factor `R ∈ ℝ^(n × n)` (`X = Rᵀ R`) via Hammarling's method.
 ///
-/// Requires $A \in \mathbb{R}^{n \times n}$ to be Hurwitz-stable ($\operatorname{Re}(\lambda(A)) < 0$).
-/// `b` has shape `n x p` (arbitrary `p >= 1`). Because $B B^T$ is never explicitly formed,
-/// `lyap_chol` avoids squaring the condition number of $B$.
+/// Rewrites the equation as `Mᵀ (Rᵀ R) + (Rᵀ R) M + Cᵀ C = 0` with `M = Aᵀ` and `C = Bᵀ`,
+/// avoiding explicit formation of `B Bᵀ` (which would square the condition number of `B` and
+/// could lose positive-semidefiniteness in floating-point arithmetic):
+/// 1. Real Schur decomposition `Aᵀ = U S Uᵀ` via [`gees`], verifying Hurwitz stability
+///    (`Re(λ(A)) < 0`).
+/// 2. GPU transformation `C̃ = Bᵀ U` and Householder QR reduction to an upper-triangular
+///    factor `G` (`Gᵀ G = C̃ᵀ C̃`).
+/// 3. Hammarling's block recursion in `f64` solving `Sᵀ (U_sᵀ U_s) + (U_sᵀ U_s) S + Gᵀ G = 0`
+///    for upper-triangular `U_s` using Givens QR updates across `1 × 1` and `2 × 2` Schur
+///    blocks.
+/// 4. GPU back-transformation `P = U_s Uᵀ` and QR factorization via [`geqrf`], extracting
+///    the upper-triangular factor `R` with non-negative diagonal entries.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client.
+/// - `a`: Square `n × n` dense Hurwitz-stable coefficient matrix `A` (`Re(λ(A)) < 0`).
+/// - `b`: Dense `n × p` right-hand-side factor `B` (any `p >= 0`).
+///
+/// # Returns
+/// An upper-triangular dense `n × n` matrix `R` with non-negative diagonal entries such that
+/// `X = Rᵀ R` satisfies `A X + X Aᵀ + B Bᵀ = 0` (returns an `n × n` zero matrix if `p == 0`,
+/// or `0 × 0` if `n == 0`).
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square or `b.nrows() != a.nrows()`.
+/// - [`LibreSparseError::InvalidConfig`] if `A` is not Hurwitz-stable (any eigenvalue has
+///   `Re(λ) >= 0`).
+/// - [`LibreSparseError::SingularMatrix`] if a `2 × 2` Schur block solve encounters a
+///   singular Kronecker system.
+/// - Propagates any GPU BLAS/LAPACK or host-transfer error from [`gees`], [`gemm`], or
+///   [`geqrf`].
+///
+/// # References
+/// - S. J. Hammarling (1982), *Numerical Solution of the Stable, Non-Negative Definite
+///   Lyapunov Equation*, IMA Journal of Numerical Analysis 2(3), 303–323.
+/// - N. J. Higham (2002), *Accuracy and Stability of Numerical Algorithms* (2nd ed.), SIAM.
 pub fn lyap_chol<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,
@@ -1526,15 +1661,42 @@ pub fn lyap_chol<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(r_out)
 }
 
-/// Solve the discrete-time (Stein) Lyapunov equation
-/// $$A X A^T - X + Q = 0$$
-/// using a single real Schur decomposition $A = U S U^T$ ([`gees`]), GPU BLAS-3 transformation
-/// $\tilde{Q} = U^T Q U$, Barraud's $O(n^3)$ quasi-triangular Stein solver
-/// $S Y S^T - Y + \tilde{Q} = 0$, and GPU BLAS-3 back-transformation $X = U Y U^T$.
+/// Solve the discrete-time (Stein) Lyapunov equation `A X Aᵀ - X + Q = 0` via Barraud's
+/// real Schur algorithm.
 ///
-/// Works for any $A$ satisfying $\lambda_i(A) \lambda_j(A) \ne 1$ and both symmetric and
-/// non-symmetric $Q$. When $A$ is Schur-stable ($|\lambda_i(A)| < 1$) and $Q \succeq 0$, the
-/// returned solution $X$ is symmetric positive semidefinite.
+/// Uses a single real Schur decomposition on GPU and solves the reduced quasi-triangular
+/// Stein system in `f64` in `O(n³)` flops:
+/// 1. Real Schur decomposition `A = U S Uᵀ` via [`gees`].
+/// 2. GPU BLAS-3 transformation `Q̃ = Uᵀ Q U`.
+/// 3. Barraud's block back-substitution on `S Y Sᵀ - Y + Q̃ = 0` in `f64` (exploiting
+///    symmetry when `Q̃` is symmetric within `1e-12 · max(‖Q̃‖_max, 1)`).
+/// 4. GPU BLAS-3 back-transformation `X = U Y Uᵀ` (followed by explicit GPU symmetrization
+///    when `Q` is symmetric).
+///
+/// A unique solution exists if and only if `λ_i(A) · λ_j(A) ≠ 1` for all eigenvalue pairs.
+/// When `A` is Schur-stable (`|λ_i(A)| < 1`) and `Q ≽ 0`, the unique solution `X` is
+/// symmetric positive semidefinite.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client.
+/// - `a`: Square `n × n` dense coefficient matrix `A`.
+/// - `q`: Square `n × n` dense right-hand-side matrix `Q` (symmetric or general).
+///
+/// # Returns
+/// The dense `n × n` solution matrix `X` satisfying `A X Aᵀ - X + Q = 0` (or an empty
+/// `0 × 0` matrix if `n == 0`).
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square or `q` does not have
+///   shape `n × n`.
+/// - [`LibreSparseError::SingularMatrix`] if `λ_i(A) · λ_j(A) ≈ 1` for some eigenvalue
+///   pair (e.g., eigenvalues on the unit circle or reciprocal pairs).
+/// - Propagates any GPU BLAS/LAPACK or host-transfer error from [`gees`] or [`gemm`].
+///
+/// # References
+/// - A. Barraud (1977), *A Numerical Algorithm to Solve Aᵀ X A - X = Q*, IEEE Transactions
+///   on Automatic Control 22(5), 883–885.
+/// - B. N. Datta (2004), *Numerical Methods for Linear Control Systems*, Elsevier.
 pub fn dlyap<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,

@@ -1,18 +1,50 @@
-//! GPU tridiagonal (`gtsv2`) and pentadiagonal (`gpsv`) banded linear solvers.
+//! GPU tridiagonal (`gtsv2`) and pentadiagonal (`gpsv`) banded direct linear solvers.
 //!
 //! Portable drop-in replacements for NVIDIA `cuSPARSE` banded direct solvers across CUDA,
-//! Vulkan (`wgpu-spirv`), and WebGPU/WGSL (`wgpu`):
-//! - **Real & Complex Tridiagonal Solvers**:
-//!   - [`gtsv2_nopivot`], [`gtsv2_nopivot_strided_batch`]: hybrid GPU Parallel Cyclic Reduction
-//!     (PCR, SMEM-resident for $m \le 256$ and global ping-pong for large $m$) + batched GPU
-//!     Thomas solver (for high batch counts).
-//!   - [`gtsv2`], [`gtsv2_strided_batch`]: GPU partial-pivoted tridiagonal solver (stable even
-//!     with zero diagonal pivots).
-//!   - [`zgtsv2_nopivot`], [`zgtsv2_nopivot_strided_batch`], [`zgtsv2`],
-//!     [`zgtsv2_strided_batch`]: complex split-SoA counterparts.
+//! Vulkan (`wgpu-spirv`), and WebGPU/WGSL (`wgpu`), targeting ADI PDE sweeps, spline
+//! interpolation, 4th-order finite-difference / biharmonic stencils, and compact Padé schemes:
+//!
+//! - **Real Tridiagonal Solvers**:
+//!   - [`gtsv2_nopivot`], [`gtsv2_nopivot_strided_batch`]: multi-regime no-pivot solver combining
+//!     shared-memory Parallel Cyclic Reduction (PCR, `m <= 256`), single-CTA Wang-style two-sided
+//!     register Thomas + SMEM PCR (`257 <= m <= 1024`), coalesced `16 × 16` SMEM-tiled batched
+//!     Thomas (`m > 1024`, `batch_count >= 64`), and recursive boundary-only separator
+//!     partitioning (`m > 1024`, `batch_count < 64`).
+//!   - [`gtsv2`], [`gtsv2_strided_batch`]: partial-pivoted tridiagonal solver combining
+//!     asynchronous multi-level separator-partitioned partial pivoting (for large single or
+//!     small-batch systems) with per-system partial-pivoted Gaussian elimination storing 3 upper
+//!     diagonals `(u₀, u₁, u₂)`. Numerically stable even for indefinite or zero-diagonal systems.
+//! - **Complex Tridiagonal Solvers** (split-SoA [`ComplexDeviceVec`]):
+//!   - [`zgtsv2_nopivot`], [`zgtsv2_nopivot_strided_batch`]: complex batched Thomas algorithm
+//!     without pivoting.
+//!   - [`zgtsv2`], [`zgtsv2_strided_batch`]: complex batched partial-pivoted elimination
+//!     comparing squared magnitudes `|b|² >= |a|²`.
 //! - **Real & Complex Batched Pentadiagonal Solvers**:
-//!   - [`gpsv_strided_batch`], [`zgpsv_strided_batch`]: GPU batched 5-diagonal solvers for
-//!     4th-order finite differences, biharmonic operators, and compact Padé schemes.
+//!   - [`gpsv_strided_batch`]: coalesced `16 × 16` SMEM-tiled batched Doolittle/Crout
+//!     5-diagonal LU solver without pivoting.
+//!   - [`zgpsv_strided_batch`]: complex split-SoA 5-diagonal Doolittle/Crout LU solver packed to
+//!     stay within WebGPU/WGSL storage-buffer limits (`<= 4` storage buffers per kernel).
+//!
+//! # Storage Layout & Boundary Conventions
+//!
+//! For strided-batched routines solving `batch_count` independent `m × m` systems, system `k`
+//! (`0 <= k < batch_count`) occupies entries `k * batch_stride .. k * batch_stride + m` of each
+//! diagonal vector and the in-place right-hand side / solution vector `x`. Out-of-band boundary
+//! slots (`dl[0]` and `du[m - 1]` for tridiagonal; additionally `ds[0..2]` and `dw[m - 2..m]`
+//! for pentadiagonal) are ignored and never need to be zeroed by the caller.
+//!
+//! # References
+//!
+//! - R. W. Hockney (1965), *A Fast Direct Solution of Poisson's Equation Using Fourier Analysis*,
+//!   J. ACM 12(1), 95–113 (Cyclic Reduction).
+//! - R. W. Hockney & C. R. Jesshope (1981), *Parallel Computers: Architecture, Programming and
+//!   Algorithms*, Adam Hilger (Parallel Cyclic Reduction).
+//! - H. H. Wang (1981), *A Parallel Method for Tridiagonal Equations*, ACM Trans. Math. Softw.
+//!   7(2), 170–183 (partitioned two-sided elimination / separator method).
+//! - Y. Zhang, J. Cohen & J. D. Owens (2010), *Fast Tridiagonal Solvers on the GPU*, Proc. 15th
+//!   ACM SIGPLAN Symp. on Principles and Practice of Parallel Programming (PPoPP '10), 127–136.
+//! - G. H. Golub & C. F. Van Loan (2013), *Matrix Computations*, 4th ed., Johns Hopkins
+//!   University Press, §4.3 (Banded Systems and Tridiagonal/Pentadiagonal LU Factorization).
 
 use cubecl::prelude::*;
 
@@ -1421,11 +1453,63 @@ fn gtsv2_pivoted_batched_kernel<F: Float + CubeElement>(
     }
 }
 
-/// GPU strided-batched tridiagonal solver without pivoting (`cusparseDgtsv2StridedBatch` /
-/// `cusparseDgtsv2_nopivot`).
+/// Solves `batch_count` independent real `m × m` tridiagonal linear systems `T⁽ᵏ⁾ x⁽ᵏ⁾ = b⁽ᵏ⁾`
+/// in place on the GPU without pivoting (`cusparseDgtsv2_nopivot` /
+/// `cusparseDgtsv2StridedBatch` no-pivot equivalent).
 ///
-/// Solves `batch_count` independent $m \times m$ tridiagonal systems $T^{(k)} x^{(k)} = b^{(k)}$
-/// in place (`x` holds input RHS and receives output solution; `dl`, `d`, `du` are not modified).
+/// Automatically dispatches across four GPU algorithmic tiers based on `(m, batch_count)`:
+/// 1. `m <= 256`: zero-allocation single-CTA-per-system shared-memory Parallel Cyclic Reduction
+///    (PCR) in `O(m log₂ m)` work and `O(log₂ m)` depth.
+/// 2. `257 <= m <= 1024`: zero-allocation single-CTA-per-system Wang-style two-sided register
+///    Thomas elimination combined with a shared-memory PCR solve on the reduced `(p - 1)`
+///    separator system (`128` or `256` threads per CTA).
+/// 3. `m > 1024` and `batch_count >= 64`: coalesced `16 × 16` shared-memory tiled batched Thomas
+///    algorithm in `O(m)` work per system using an interleaved `c'` workspace.
+/// 4. `m > 1024` and `batch_count < 64`: recursive boundary-only separator partitioning
+///    (stride `33`), reducing interior partitions via two-sided register Thomas, recursively
+///    solving the reduced separator tridiagonal system, and recovering interiors via
+///    shared-memory back-substitution.
+///
+/// Because no pivoting is performed, this routine is intended for diagonally dominant or
+/// symmetric positive-definite tridiagonal systems (e.g., 1D/ADI finite-difference sweeps and
+/// cubic splines). For indefinite or zero-diagonal systems, use [`gtsv2_strided_batch`].
+///
+/// # Parameters
+///
+/// - `client`: Compute client used to allocate temporary workspaces (for `m > 1024`) and launch
+///   GPU kernels.
+/// - `m`: Dimension of each `m × m` tridiagonal system. If `m == 0`, returns `Ok(())` immediately.
+/// - `dl`: Subdiagonal device vector; for system `k`, entries `k * batch_stride + 1 .. k * batch_stride + m`
+///   hold the lower diagonal `T[i, i - 1]`. Entry `dl[k * batch_stride]` is ignored. Not modified.
+/// - `d`: Main diagonal device vector; for system `k`, entries `k * batch_stride .. k * batch_stride + m`
+///   hold `T[i, i]`. Not modified.
+/// - `du`: Superdiagonal device vector; for system `k`, entries `k * batch_stride .. k * batch_stride + m - 1`
+///   hold `T[i, i + 1]`. Entry `du[k * batch_stride + m - 1]` is ignored. Not modified.
+/// - `x`: In-place right-hand side and solution device vector; on entry, holds `b⁽ᵏ⁾` at offset
+///   `k * batch_stride`, and on return is overwritten in place with `x⁽ᵏ⁾`.
+/// - `batch_count`: Number of independent tridiagonal systems to solve. If `batch_count == 0`,
+///   returns `Ok(())` immediately.
+/// - `batch_stride`: Element stride between consecutive systems in `dl`, `d`, `du`, and `x`
+///   (must satisfy `batch_stride >= m` when `m > 0 && batch_count > 0`).
+///
+/// # Returns
+///
+/// `Ok(())` after launching the solver kernels; solutions are written in place into `x`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `batch_stride < m` or if any of `dl`, `d`, `du`,
+///   or `x` has length smaller than `(batch_count - 1) * batch_stride + m`.
+///
+/// # References
+///
+/// - R. W. Hockney & C. R. Jesshope (1981), *Parallel Computers: Architecture, Programming and
+///   Algorithms*, Adam Hilger (Parallel Cyclic Reduction).
+/// - H. H. Wang (1981), *A Parallel Method for Tridiagonal Equations*, ACM Trans. Math. Softw.
+///   7(2), 170–183.
+/// - Y. Zhang, J. Cohen & J. D. Owens (2010), *Fast Tridiagonal Solvers on the GPU*, PPoPP '10,
+///   127–136.
+/// - G. H. Golub & C. F. Van Loan (2013), *Matrix Computations*, 4th ed., §4.3.1.
 #[allow(clippy::too_many_arguments)]
 pub fn gtsv2_nopivot_strided_batch<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
@@ -1597,7 +1681,47 @@ pub fn gtsv2_nopivot_strided_batch<R: Runtime, F: Float + CubeElement>(
     Ok(())
 }
 
-/// GPU single-system tridiagonal solver without pivoting (`cusparseDgtsv2_nopivot`).
+/// Solves a single real `m × m` tridiagonal linear system `T x = b` in place on the GPU without
+/// pivoting (`cusparseDgtsv2_nopivot`).
+///
+/// Convenience wrapper around [`gtsv2_nopivot_strided_batch`] with `batch_count = 1` and
+/// `batch_stride = m`, selecting shared-memory PCR (`m <= 256`), single-CTA Wang two-sided
+/// Thomas + PCR (`257 <= m <= 1024`), or recursive boundary-only separator partitioning
+/// (`m > 1024`).
+///
+/// Intended for diagonally dominant or symmetric positive-definite tridiagonal matrices; for
+/// indefinite or zero-diagonal systems, use [`gtsv2`].
+///
+/// # Parameters
+///
+/// - `client`: Compute client used to allocate temporary workspaces (for `m > 1024`) and launch
+///   GPU kernels.
+/// - `m`: System dimension. If `m == 0`, returns `Ok(())` immediately.
+/// - `dl`: Subdiagonal [`DeviceVec`] of length at least `m`; entries `1..m` hold `T[i, i - 1]`
+///   and `dl[0]` is ignored. Not modified.
+/// - `d`: Main diagonal [`DeviceVec`] of length at least `m` holding `T[i, i]`. Not modified.
+/// - `du`: Superdiagonal [`DeviceVec`] of length at least `m`; entries `0..m - 1` hold
+///   `T[i, i + 1]` and `du[m - 1]` is ignored. Not modified.
+/// - `x`: In-place right-hand side and solution [`DeviceVec`] of length at least `m`; holds `b`
+///   on entry and is overwritten in place with `x`.
+///
+/// # Returns
+///
+/// `Ok(())` after launching the solver kernels; the solution overwrites `x` in place.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `m > 0` and any of `dl`, `d`, `du`, or `x` has
+///   length smaller than `m`.
+///
+/// # References
+///
+/// - R. W. Hockney & C. R. Jesshope (1981), *Parallel Computers: Architecture, Programming and
+///   Algorithms*, Adam Hilger.
+/// - H. H. Wang (1981), *A Parallel Method for Tridiagonal Equations*, ACM Trans. Math. Softw.
+///   7(2), 170–183.
+/// - Y. Zhang, J. Cohen & J. D. Owens (2010), *Fast Tridiagonal Solvers on the GPU*, PPoPP '10,
+///   127–136.
 pub fn gtsv2_nopivot<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     m: usize,
@@ -1718,9 +1842,56 @@ fn gtsv2_pivoted_sep_recursive<R: Runtime, F: Float + CubeElement>(
     Ok(())
 }
 
-/// GPU strided-batched tridiagonal solver with partial pivoting (`cusparseDgtsv2StridedBatch`).
+/// Solves `batch_count` independent real `m × m` tridiagonal linear systems `T⁽ᵏ⁾ x⁽ᵏ⁾ = b⁽ᵏ⁾`
+/// in place on the GPU with partial pivoting (`cusparseDgtsv2StridedBatch`).
 ///
-/// Numerically stable even for indefinite or zero-diagonal tridiagonal systems.
+/// Numerically stable even for non-diagonally-dominant, indefinite, or zero-diagonal tridiagonal
+/// systems. Automatically selects between two GPU strategies based on `(m, batch_count)`:
+/// 1. `m > 32` and `batch_count < 64`: asynchronous multi-level separator-partitioned partial
+///    pivoting (stride `9`, base case `m <= 32` in shared memory) guarded by a single device
+///    failure flag (pivot tolerance `1e-12`). If any interior sub-block is nearly singular, `x`
+///    is left untouched and execution transparently falls back to strategy 2.
+/// 2. Otherwise (or on fallback): one thread per system performing partial-pivoted Gaussian
+///    elimination `P T = L U`, storing the 3 upper-factor diagonals `(u₀, u₁, u₂)` (accounting
+///    for 2nd-superdiagonal fill-in induced by row interchanges) before back-substitution.
+///
+/// # Parameters
+///
+/// - `client`: Compute client used to allocate temporary factor/separator workspaces, launch GPU
+///   kernels, and read the trailing fallback flag (when `m > 32 && batch_count < 64`).
+/// - `m`: Dimension of each `m × m` tridiagonal system. If `m == 0`, returns `Ok(())` immediately.
+/// - `dl`: Subdiagonal [`DeviceVec`]; for system `k`, entries `k * batch_stride + 1 .. k * batch_stride + m`
+///   hold `T[i, i - 1]`. Entry `dl[k * batch_stride]` is ignored. Not modified.
+/// - `d`: Main diagonal [`DeviceVec`]; for system `k`, entries `k * batch_stride .. k * batch_stride + m`
+///   hold `T[i, i]`. Not modified.
+/// - `du`: Superdiagonal [`DeviceVec`]; for system `k`, entries `k * batch_stride .. k * batch_stride + m - 1`
+///   hold `T[i, i + 1]`. Entry `du[k * batch_stride + m - 1]` is ignored. Not modified.
+/// - `x`: In-place right-hand side and solution [`DeviceVec`]; on entry, holds `b⁽ᵏ⁾` at offset
+///   `k * batch_stride`, and on return is overwritten in place with `x⁽ᵏ⁾`.
+/// - `batch_count`: Number of independent tridiagonal systems to solve. If `batch_count == 0`,
+///   returns `Ok(())` immediately.
+/// - `batch_stride`: Element stride between consecutive systems in `dl`, `d`, `du`, and `x`
+///   (must satisfy `batch_stride >= m` when `m > 0 && batch_count > 0`).
+///
+/// # Returns
+///
+/// `Ok(())` once the pivoted solve completes; solutions overwrite `x` in place.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `batch_stride < m` or if any of `dl`, `d`, `du`,
+///   or `x` has length smaller than `(batch_count - 1) * batch_stride + m`.
+/// - [`LibreSparseError::DeviceError`] if reading back the separator-path fallback flag fails on
+///   the device (only possible when `m > 32 && batch_count < 64`).
+///
+/// # References
+///
+/// - G. H. Golub & C. F. Van Loan (2013), *Matrix Computations*, 4th ed., §4.3.2 (Gaussian
+///   Elimination with Partial Pivoting for Banded Systems).
+/// - H. H. Wang (1981), *A Parallel Method for Tridiagonal Equations*, ACM Trans. Math. Softw.
+///   7(2), 170–183.
+/// - Y. Zhang, J. Cohen & J. D. Owens (2010), *Fast Tridiagonal Solvers on the GPU*, PPoPP '10,
+///   127–136.
 #[allow(clippy::too_many_arguments)]
 pub fn gtsv2_strided_batch<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
@@ -1787,7 +1958,42 @@ pub fn gtsv2_strided_batch<R: Runtime, F: Float + CubeElement>(
     Ok(())
 }
 
-/// GPU single-system tridiagonal solver with partial pivoting (`cusparseDgtsv2`).
+/// Solves a single real `m × m` tridiagonal linear system `T x = b` in place on the GPU with
+/// partial pivoting (`cusparseDgtsv2`).
+///
+/// Convenience wrapper around [`gtsv2_strided_batch`] with `batch_count = 1` and
+/// `batch_stride = m`. Numerically stable even for indefinite or zero-diagonal tridiagonal
+/// matrices, using multi-level separator-partitioned partial pivoting for `m > 32` with
+/// automatic fallback to full partial-pivoted elimination storing `(u₀, u₁, u₂)`.
+///
+/// # Parameters
+///
+/// - `client`: Compute client used to allocate temporary workspaces and launch GPU kernels.
+/// - `m`: System dimension. If `m == 0`, returns `Ok(())` immediately.
+/// - `dl`: Subdiagonal [`DeviceVec`] of length at least `m`; entries `1..m` hold `T[i, i - 1]`
+///   and `dl[0]` is ignored. Not modified.
+/// - `d`: Main diagonal [`DeviceVec`] of length at least `m` holding `T[i, i]`. Not modified.
+/// - `du`: Superdiagonal [`DeviceVec`] of length at least `m`; entries `0..m - 1` hold
+///   `T[i, i + 1]` and `du[m - 1]` is ignored. Not modified.
+/// - `x`: In-place right-hand side and solution [`DeviceVec`] of length at least `m`; holds `b`
+///   on entry and is overwritten in place with `x`.
+///
+/// # Returns
+///
+/// `Ok(())` once the pivoted solve completes; the solution overwrites `x` in place.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `m > 0` and any of `dl`, `d`, `du`, or `x` has
+///   length smaller than `m`.
+/// - [`LibreSparseError::DeviceError`] if reading back the separator-path fallback flag fails on
+///   the device (for `m > 32`).
+///
+/// # References
+///
+/// - G. H. Golub & C. F. Van Loan (2013), *Matrix Computations*, 4th ed., §4.3.2.
+/// - H. H. Wang (1981), *A Parallel Method for Tridiagonal Equations*, ACM Trans. Math. Softw.
+///   7(2), 170–183.
 pub fn gtsv2<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     m: usize,
@@ -2124,7 +2330,57 @@ fn pack_complex_tridiag<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(packed)
 }
 
-/// Complex GPU strided-batched tridiagonal solver without pivoting (`cusparseZgtsv2_nopivot`).
+/// Solves `batch_count` independent complex `m × m` tridiagonal linear systems
+/// `T⁽ᵏ⁾ x⁽ᵏ⁾ = b⁽ᵏ⁾` in place on the GPU without pivoting (`cusparseZgtsv2_nopivot` /
+/// strided-batch equivalent).
+///
+/// Operates on split-SoA [`ComplexDeviceVec`] inputs. To remain within WebGPU/WGSL storage-buffer
+/// binding limits (`<= 4` storage buffers per kernel), packs `(dl, d, du)` into a single
+/// interleaved real/imaginary buffer (`6 * batch_count * m` scalars, zeroing out-of-band boundary
+/// entries `dl[0]` and `du[m - 1]` per system) and runs one-thread-per-system complex Thomas
+/// elimination (forward sweep storing complex `c'` in a `2 * batch_count * m` workspace followed
+/// by back-substitution) in `O(m)` work per system.
+///
+/// Intended for diagonally dominant or non-singular well-pivoted complex tridiagonal systems
+/// (e.g., Helmholtz / Schrödinger Crank–Nicolson ADI sweeps). For indefinite or zero-diagonal
+/// systems, use [`zgtsv2_strided_batch`].
+///
+/// # Parameters
+///
+/// - `client`: Compute client used to allocate the packed diagonal and `c'` workspaces and launch
+///   GPU kernels.
+/// - `m`: Dimension of each `m × m` complex tridiagonal system. If `m == 0`, returns `Ok(())`
+///   immediately.
+/// - `dl`: Complex subdiagonal [`ComplexDeviceVec`]; for system `k`, entries
+///   `k * batch_stride + 1 .. k * batch_stride + m` hold `T[i, i - 1]`. Entry
+///   `dl[k * batch_stride]` is ignored. Not modified.
+/// - `d`: Complex main diagonal [`ComplexDeviceVec`]; for system `k`, entries
+///   `k * batch_stride .. k * batch_stride + m` hold `T[i, i]`. Not modified.
+/// - `du`: Complex superdiagonal [`ComplexDeviceVec`]; for system `k`, entries
+///   `k * batch_stride .. k * batch_stride + m - 1` hold `T[i, i + 1]`. Entry
+///   `du[k * batch_stride + m - 1]` is ignored. Not modified.
+/// - `x`: In-place complex right-hand side and solution [`ComplexDeviceVec`]; on entry, holds
+///   `b⁽ᵏ⁾` at offset `k * batch_stride`, and on return is overwritten in place with `x⁽ᵏ⁾`.
+/// - `batch_count`: Number of independent systems to solve. If `batch_count == 0`, returns
+///   `Ok(())` immediately.
+/// - `batch_stride`: Element stride between consecutive systems in `dl`, `d`, `du`, and `x`
+///   (must satisfy `batch_stride >= m` when `m > 0 && batch_count > 0`).
+///
+/// # Returns
+///
+/// `Ok(())` after launching the complex Thomas kernels; solutions overwrite `x` in place.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `batch_stride < m` or if any of `dl`, `d`, `du`,
+///   or `x` has length smaller than `(batch_count - 1) * batch_stride + m`.
+///
+/// # References
+///
+/// - G. H. Golub & C. F. Van Loan (2013), *Matrix Computations*, 4th ed., §4.3.1 (Tridiagonal
+///   LU Factorization / Thomas Algorithm).
+/// - Y. Zhang, J. Cohen & J. D. Owens (2010), *Fast Tridiagonal Solvers on the GPU*, PPoPP '10,
+///   127–136.
 #[allow(clippy::too_many_arguments)]
 pub fn zgtsv2_nopivot_strided_batch<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
@@ -2169,7 +2425,39 @@ pub fn zgtsv2_nopivot_strided_batch<R: Runtime, F: Float + CubeElement + num_tra
     Ok(())
 }
 
-/// Complex GPU single-system tridiagonal solver without pivoting.
+/// Solves a single complex `m × m` tridiagonal linear system `T x = b` in place on the GPU
+/// without pivoting (`cusparseZgtsv2_nopivot`).
+///
+/// Convenience wrapper around [`zgtsv2_nopivot_strided_batch`] with `batch_count = 1` and
+/// `batch_stride = m`, operating on split-SoA [`ComplexDeviceVec`] buffers via the complex
+/// Thomas algorithm in `O(m)` work. For indefinite or zero-diagonal complex systems, use
+/// [`zgtsv2`].
+///
+/// # Parameters
+///
+/// - `client`: Compute client used to allocate temporary workspaces and launch GPU kernels.
+/// - `m`: System dimension. If `m == 0`, returns `Ok(())` immediately.
+/// - `dl`: Complex subdiagonal [`ComplexDeviceVec`] of length at least `m`; entries `1..m` hold
+///   `T[i, i - 1]` and `dl[0]` is ignored. Not modified.
+/// - `d`: Complex main diagonal [`ComplexDeviceVec`] of length at least `m` holding `T[i, i]`.
+///   Not modified.
+/// - `du`: Complex superdiagonal [`ComplexDeviceVec`] of length at least `m`; entries `0..m - 1`
+///   hold `T[i, i + 1]` and `du[m - 1]` is ignored. Not modified.
+/// - `x`: In-place complex right-hand side and solution [`ComplexDeviceVec`] of length at least
+///   `m`; holds `b` on entry and is overwritten in place with `x`.
+///
+/// # Returns
+///
+/// `Ok(())` after launching the complex Thomas kernels; the solution overwrites `x` in place.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `m > 0` and any of `dl`, `d`, `du`, or `x` has
+///   length smaller than `m`.
+///
+/// # References
+///
+/// - G. H. Golub & C. F. Van Loan (2013), *Matrix Computations*, 4th ed., §4.3.1.
 pub fn zgtsv2_nopivot<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     m: usize,
@@ -2181,7 +2469,52 @@ pub fn zgtsv2_nopivot<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     zgtsv2_nopivot_strided_batch(client, m, dl, d, du, x, 1, m)
 }
 
-/// Complex GPU strided-batched tridiagonal solver with partial pivoting (`cusparseZgtsv2StridedBatch`).
+/// Solves `batch_count` independent complex `m × m` tridiagonal linear systems
+/// `T⁽ᵏ⁾ x⁽ᵏ⁾ = b⁽ᵏ⁾` in place on the GPU with partial pivoting (`cusparseZgtsv2StridedBatch`).
+///
+/// Numerically stable even for indefinite or zero-diagonal complex tridiagonal systems. Operates
+/// on split-SoA [`ComplexDeviceVec`] inputs: packs `(dl, d, du)` into a single interleaved
+/// real/imaginary buffer (`6 * batch_count * m` scalars, zeroing `dl[0]` and `du[m - 1]` per
+/// system) to stay within WebGPU/WGSL storage-buffer limits (`<= 4` storage buffers), then
+/// executes one-thread-per-system complex partial-pivoted Gaussian elimination `P T = L U`
+/// comparing squared magnitudes `|b|² >= |a|²` and storing 3 complex upper-factor diagonals
+/// `(u₀, u₁, u₂)` (`6 * batch_count * m` scalars) before back-substitution.
+///
+/// # Parameters
+///
+/// - `client`: Compute client used to allocate the packed diagonal and upper-factor workspaces
+///   and launch GPU kernels.
+/// - `m`: Dimension of each `m × m` complex tridiagonal system. If `m == 0`, returns `Ok(())`
+///   immediately.
+/// - `dl`: Complex subdiagonal [`ComplexDeviceVec`]; for system `k`, entries
+///   `k * batch_stride + 1 .. k * batch_stride + m` hold `T[i, i - 1]`. Entry
+///   `dl[k * batch_stride]` is ignored. Not modified.
+/// - `d`: Complex main diagonal [`ComplexDeviceVec`]; for system `k`, entries
+///   `k * batch_stride .. k * batch_stride + m` hold `T[i, i]`. Not modified.
+/// - `du`: Complex superdiagonal [`ComplexDeviceVec`]; for system `k`, entries
+///   `k * batch_stride .. k * batch_stride + m - 1` hold `T[i, i + 1]`. Entry
+///   `du[k * batch_stride + m - 1]` is ignored. Not modified.
+/// - `x`: In-place complex right-hand side and solution [`ComplexDeviceVec`]; on entry, holds
+///   `b⁽ᵏ⁾` at offset `k * batch_stride`, and on return is overwritten in place with `x⁽ᵏ⁾`.
+/// - `batch_count`: Number of independent systems to solve. If `batch_count == 0`, returns
+///   `Ok(())` immediately.
+/// - `batch_stride`: Element stride between consecutive systems in `dl`, `d`, `du`, and `x`
+///   (must satisfy `batch_stride >= m` when `m > 0 && batch_count > 0`).
+///
+/// # Returns
+///
+/// `Ok(())` after launching the complex partial-pivoted solver kernels; solutions overwrite `x`
+/// in place.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `batch_stride < m` or if any of `dl`, `d`, `du`,
+///   or `x` has length smaller than `(batch_count - 1) * batch_stride + m`.
+///
+/// # References
+///
+/// - G. H. Golub & C. F. Van Loan (2013), *Matrix Computations*, 4th ed., §4.3.2 (Gaussian
+///   Elimination with Partial Pivoting for Banded Systems).
 #[allow(clippy::too_many_arguments)]
 pub fn zgtsv2_strided_batch<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
@@ -2226,7 +2559,40 @@ pub fn zgtsv2_strided_batch<R: Runtime, F: Float + CubeElement + num_traits::Flo
     Ok(())
 }
 
-/// Complex GPU single-system tridiagonal solver with partial pivoting (`cusparseZgtsv2`).
+/// Solves a single complex `m × m` tridiagonal linear system `T x = b` in place on the GPU with
+/// partial pivoting (`cusparseZgtsv2`).
+///
+/// Convenience wrapper around [`zgtsv2_strided_batch`] with `batch_count = 1` and
+/// `batch_stride = m`, operating on split-SoA [`ComplexDeviceVec`] buffers via complex
+/// partial-pivoted Gaussian elimination `P T = L U` (storing 3 complex upper-factor diagonals
+/// `(u₀, u₁, u₂)`). Numerically stable even for indefinite or zero-diagonal complex systems.
+///
+/// # Parameters
+///
+/// - `client`: Compute client used to allocate temporary workspaces and launch GPU kernels.
+/// - `m`: System dimension. If `m == 0`, returns `Ok(())` immediately.
+/// - `dl`: Complex subdiagonal [`ComplexDeviceVec`] of length at least `m`; entries `1..m` hold
+///   `T[i, i - 1]` and `dl[0]` is ignored. Not modified.
+/// - `d`: Complex main diagonal [`ComplexDeviceVec`] of length at least `m` holding `T[i, i]`.
+///   Not modified.
+/// - `du`: Complex superdiagonal [`ComplexDeviceVec`] of length at least `m`; entries `0..m - 1`
+///   hold `T[i, i + 1]` and `du[m - 1]` is ignored. Not modified.
+/// - `x`: In-place complex right-hand side and solution [`ComplexDeviceVec`] of length at least
+///   `m`; holds `b` on entry and is overwritten in place with `x`.
+///
+/// # Returns
+///
+/// `Ok(())` after launching the complex partial-pivoted solver kernels; the solution overwrites
+/// `x` in place.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `m > 0` and any of `dl`, `d`, `du`, or `x` has
+///   length smaller than `m`.
+///
+/// # References
+///
+/// - G. H. Golub & C. F. Van Loan (2013), *Matrix Computations*, 4th ed., §4.3.2.
 pub fn zgtsv2<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     m: usize,
@@ -2429,11 +2795,61 @@ fn gpsv_tiled_batched_kernel<F: Float + CubeElement>(
     }
 }
 
-/// GPU strided-batched pentadiagonal solver (`cusparseDgpsvInterleavedBatch` equivalent).
+/// Solves `batch_count` independent real `m × m` pentadiagonal linear systems `P⁽ᵏ⁾ x⁽ᵏ⁾ = b⁽ᵏ⁾`
+/// in place on the GPU without pivoting (`cusparseDgpsvInterleavedBatch` equivalent).
 ///
-/// Solves `batch_count` independent $m \times m$ pentadiagonal systems defined by 5 diagonals
-/// `(ds, dl, d, du, dw)` (2nd subdiagonal, 1st subdiagonal, main diagonal, 1st superdiagonal,
-/// 2nd superdiagonal), overwriting `x` in place with the solution while keeping diagonals intact.
+/// Targets 4th-order finite-difference discretizations, biharmonic operators, and compact Padé
+/// schemes. Executes in a single GPU launch with zero diagonal-packing overhead using a coalesced
+/// `16 × 16` shared-memory tiled batched Doolittle/Crout pentadiagonal LU factorization: each
+/// 64-thread CTA stages 16 systems × 16 rows into bank-conflict-free shared memory, computes the
+/// forward recurrence `(αᵢ, βᵢ, yᵢ)` storing `(α, β)` in a coalesced `2 * batch_count * m`
+/// interleaved workspace, and runs tiled back-substitution in `O(m)` work per system.
+///
+/// Because no pivoting is performed, the pentadiagonal systems must be non-singular without row
+/// interchanges (e.g., diagonally dominant or symmetric positive-definite).
+///
+/// # Parameters
+///
+/// - `client`: Compute client used to allocate the `2 * batch_count * m` `(α, β)` workspace and
+///   launch the tiled pentadiagonal kernel.
+/// - `m`: Dimension of each `m × m` pentadiagonal system. If `m == 0`, returns `Ok(())`
+///   immediately.
+/// - `ds`: Second subdiagonal [`DeviceVec`]; for system `k`, entries
+///   `k * batch_stride + 2 .. k * batch_stride + m` hold `P[i, i - 2]`. Entries at local indices
+///   `0` and `1` are ignored. Not modified.
+/// - `dl`: First subdiagonal [`DeviceVec`]; for system `k`, entries
+///   `k * batch_stride + 1 .. k * batch_stride + m` hold `P[i, i - 1]`. Entry at local index `0`
+///   is ignored. Not modified.
+/// - `d`: Main diagonal [`DeviceVec`]; for system `k`, entries
+///   `k * batch_stride .. k * batch_stride + m` hold `P[i, i]`. Not modified.
+/// - `du`: First superdiagonal [`DeviceVec`]; for system `k`, entries
+///   `k * batch_stride .. k * batch_stride + m - 1` hold `P[i, i + 1]`. Entry at local index
+///   `m - 1` is ignored. Not modified.
+/// - `dw`: Second superdiagonal [`DeviceVec`]; for system `k`, entries
+///   `k * batch_stride .. k * batch_stride + m - 2` hold `P[i, i + 2]`. Entries at local indices
+///   `m - 2` and `m - 1` are ignored. Not modified.
+/// - `x`: In-place right-hand side and solution [`DeviceVec`]; on entry, holds `b⁽ᵏ⁾` at offset
+///   `k * batch_stride`, and on return is overwritten in place with `x⁽ᵏ⁾`.
+/// - `batch_count`: Number of independent pentadiagonal systems to solve. If `batch_count == 0`,
+///   returns `Ok(())` immediately.
+/// - `batch_stride`: Element stride between consecutive systems in `ds`, `dl`, `d`, `du`, `dw`,
+///   and `x` (must satisfy `batch_stride >= m` when `m > 0 && batch_count > 0`).
+///
+/// # Returns
+///
+/// `Ok(())` after launching the tiled pentadiagonal solver kernel; solutions overwrite `x` in
+/// place while all five diagonals remain untouched.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `batch_stride < m` or if any of `ds`, `dl`, `d`,
+///   `du`, `dw`, or `x` has length smaller than `(batch_count - 1) * batch_stride + m`.
+///
+/// # References
+///
+/// - G. H. Golub & C. F. Van Loan (2013), *Matrix Computations*, 4th ed., §4.3.1 (Banded LU
+///   Factorization Without Pivoting).
+/// - NVIDIA `cuSPARSE` Documentation, `cusparseDgpsvInterleavedBatch`.
 #[allow(clippy::too_many_arguments)]
 pub fn gpsv_strided_batch<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
@@ -2638,7 +3054,64 @@ fn zgpsv_batched_kernel<F: Float + CubeElement>(
     }
 }
 
-/// Complex GPU strided-batched pentadiagonal solver (`cusparseZgpsvInterleavedBatch` equivalent).
+/// Solves `batch_count` independent complex `m × m` pentadiagonal linear systems
+/// `P⁽ᵏ⁾ x⁽ᵏ⁾ = b⁽ᵏ⁾` in place on the GPU without pivoting (`cusparseZgpsvInterleavedBatch`
+/// equivalent).
+///
+/// Operates on split-SoA [`ComplexDeviceVec`] inputs for 4th-order complex PDE discretizations,
+/// biharmonic / Helmholtz operators, and compact Padé schemes. Packs all five complex diagonals
+/// `(ds, dl, d, du, dw)` into a single interleaved buffer (`10 * batch_count * m` scalars,
+/// zeroing out-of-band boundary slots `ds[0..2]`, `dl[0]`, `du[m - 1]`, and `dw[m - 2..m]` per
+/// system) to stay within WebGPU/WGSL storage-buffer limits (`<= 4` storage buffers per kernel),
+/// then runs one-thread-per-system complex Doolittle/Crout pentadiagonal elimination storing
+/// complex `(α, β)` in a `4 * batch_count * m` workspace followed by back-substitution in `O(m)`
+/// work per system.
+///
+/// Because no pivoting is performed, the pentadiagonal systems must be non-singular without row
+/// interchanges.
+///
+/// # Parameters
+///
+/// - `client`: Compute client used to allocate the packed diagonal (`10 * batch_count * m`) and
+///   `(α, β)` (`4 * batch_count * m`) workspaces and launch GPU kernels.
+/// - `m`: Dimension of each `m × m` complex pentadiagonal system. If `m == 0`, returns `Ok(())`
+///   immediately.
+/// - `ds`: Complex second subdiagonal [`ComplexDeviceVec`]; for system `k`, entries
+///   `k * batch_stride + 2 .. k * batch_stride + m` hold `P[i, i - 2]`. Entries at local indices
+///   `0` and `1` are ignored. Not modified.
+/// - `dl`: Complex first subdiagonal [`ComplexDeviceVec`]; for system `k`, entries
+///   `k * batch_stride + 1 .. k * batch_stride + m` hold `P[i, i - 1]`. Entry at local index `0`
+///   is ignored. Not modified.
+/// - `d`: Complex main diagonal [`ComplexDeviceVec`]; for system `k`, entries
+///   `k * batch_stride .. k * batch_stride + m` hold `P[i, i]`. Not modified.
+/// - `du`: Complex first superdiagonal [`ComplexDeviceVec`]; for system `k`, entries
+///   `k * batch_stride .. k * batch_stride + m - 1` hold `P[i, i + 1]`. Entry at local index
+///   `m - 1` is ignored. Not modified.
+/// - `dw`: Complex second superdiagonal [`ComplexDeviceVec`]; for system `k`, entries
+///   `k * batch_stride .. k * batch_stride + m - 2` hold `P[i, i + 2]`. Entries at local indices
+///   `m - 2` and `m - 1` are ignored. Not modified.
+/// - `x`: In-place complex right-hand side and solution [`ComplexDeviceVec`]; on entry, holds
+///   `b⁽ᵏ⁾` at offset `k * batch_stride`, and on return is overwritten in place with `x⁽ᵏ⁾`.
+/// - `batch_count`: Number of independent complex pentadiagonal systems to solve. If
+///   `batch_count == 0`, returns `Ok(())` immediately.
+/// - `batch_stride`: Element stride between consecutive systems in `ds`, `dl`, `d`, `du`, `dw`,
+///   and `x` (must satisfy `batch_stride >= m` when `m > 0 && batch_count > 0`).
+///
+/// # Returns
+///
+/// `Ok(())` after launching the complex pentadiagonal solver kernels; solutions overwrite `x` in
+/// place while all five diagonals remain untouched.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `batch_stride < m` or if any of `ds`, `dl`, `d`,
+///   `du`, `dw`, or `x` has length smaller than `(batch_count - 1) * batch_stride + m`.
+///
+/// # References
+///
+/// - G. H. Golub & C. F. Van Loan (2013), *Matrix Computations*, 4th ed., §4.3.1 (Banded LU
+///   Factorization Without Pivoting).
+/// - NVIDIA `cuSPARSE` Documentation, `cusparseZgpsvInterleavedBatch`.
 #[allow(clippy::too_many_arguments)]
 pub fn zgpsv_strided_batch<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,

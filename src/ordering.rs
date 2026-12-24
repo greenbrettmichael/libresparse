@@ -1,45 +1,98 @@
-//! Multilevel Nested Dissection (`nested_dissection_order`) fill-reducing ordering.
+//! Fill-reducing permutations, bandwidth reduction, multilevel graph partitioning, and matrix
+//! permutation utilities for sparse direct and preconditioned iterative solvers.
 //!
-//! Implements a pure-Rust METIS-style multilevel graph partitioner designed for 2D/3D meshes,
-//! FEM stiffness matrices, and large bundle-adjustment / SLAM graphs where Nested Dissection
-//! achieves significantly lower Cholesky / $L D L^T$ fill-in than local greedy orderings (AMD):
+//! Sparse factorizations (`P A Pᵀ = L Lᵀ`, `P A Pᵀ = L D Lᵀ`, `P_r D_r A D_c P_c = L U`, and
+//! `A P = Q R`) depend critically on the elimination order `P` to limit structural fill-in, expose
+//! dense supernodes for GPU BLAS-3 kernels, and minimize elimination-tree height. This module
+//! provides pure-Rust ordering and partitioning algorithms:
 //!
-//! 1. **Connected-component decomposition**: orders independent components separately.
-//! 2. **Heavy-Edge Matching (HEM) coarsening**: collapses matched vertex pairs with accumulated
-//!    vertex and edge weights until the coarse graph has `<= 60` vertices.
-//! 3. **Multi-start GGGP + BFS initial bisection** on the coarsest graph, converting each
-//!    candidate to a vertex separator via **exact König minimum vertex cover** (Hopcroft–Karp)
-//!    and **Weighted Node-FM refinement**.
-//! 4. **Multilevel uncoarsening with Weighted 2-Way Node-FM separator refinement** at every level,
-//!    directly minimizing vertex separator weight while preserving partition balance.
-//! 5. **Recursive dissection** down to leaf threshold (`n <= 128`), ordering both leaves and
-//!    separators with **Halo-aware AMD** (`amd_order_halo`) so boundary vertices adjacent to
-//!    ancestor separators retain their true external degrees and are eliminated last.
+//! - **Approximate Minimum Degree ([`amd_order`])**: local greedy minimum-degree ordering using the
+//!   quotient-graph element model, approximate external degrees, and supervariable absorption
+//!   (Amestoy, Davis & Duff 1996, 2004). Fast and low-fill on general sparse symmetric graphs.
+//! - **Column Approximate Minimum Degree ([`colamd_order`])**: orders columns of a rectangular or
+//!   nonsymmetric matrix `A` to minimize fill in the Cholesky factor of `Aᵀ A` without forming
+//!   `Aᵀ A` explicitly (Davis, Gilbert, Larimore & Ng 2004). Ideal for [`crate::SparseLu`] and
+//!   [`crate::SparseQr`].
+//! - **Multilevel Nested Dissection ([`nested_dissection_order`])**: METIS-style multilevel
+//!   recursive vertex-separator dissection using connected-component splitting, Heavy-Edge
+//!   Matching (HEM) coarsening, multi-start Greedy Graph Growing / BFS initial bisection, exact
+//!   König minimum vertex covers (Hopcroft–Karp), Weighted 2-Way Node-FM refinement, and Halo-aware
+//!   AMD leaf/separator ordering (George 1973; Karypis & Kumar 1998). Significantly reduces fill
+//!   and operation counts over local greedy orderings on large 2D/3D meshes, finite-element
+//!   stiffness matrices, and SLAM/bundle-adjustment graphs.
+//! - **Multilevel k-Way Graph Partitioning ([`k_way_partition`], [`k_way_partition_csr`])**:
+//!   recursive HEM + Fiduccia–Mattheyses edge-cut bisection producing balanced, low-cut subdomains
+//!   for domain decomposition (e.g., overlapping Schwarz preconditioners).
+//! - **Reverse Cuthill–McKee ([`rcm_order`], [`rcm_order_csr`])**: bandwidth- and profile-reducing
+//!   ordering using George–Liu pseudo-peripheral roots and degree-sorted BFS reversal (Cuthill &
+//!   McKee 1969; George & Liu 1981), plus [`csr_bandwidth_and_profile`] diagnostics.
+//! - **GPU Multi-Color Ordering ([`multicolor_order`])**: parallel graph coloring via
+//!   [`crate::gpu_graph_coloring`] to collapse triangular DAG depth for GPU triangular solves and
+//!   incomplete factorizations.
+//! - **GPU CSR Permutation ([`csr_permute`], [`csr_permute_symmetric`])**: computes `P_r A P_cᵀ`
+//!   or `P A Pᵀ` with sorted column indices and single-kernel value gathering on the device.
 
 use std::collections::{HashMap, VecDeque};
 
 const NONE: usize = usize::MAX;
 
-/// Fill-reducing permutation strategy for sparse direct symbolic analysis.
+/// Fill-reducing or locality-improving permutation strategy for sparse symbolic analysis and
+/// preconditioning.
+///
+/// Passed to sparse direct symbolic analyzers ([`crate::SymbolicCholesky`],
+/// [`crate::SparseCholesky`], [`crate::SparseLdlt`], [`crate::SparseLu`], [`crate::SparseQr`]) and
+/// incomplete-factorization preconditioners to select the permutation `P` applied prior to
+/// factorization.
+///
+/// # Choosing an Ordering
+/// - **[`Ordering::Amd`]**: best general-purpose default for symmetric positive definite (SPD) and
+///   symmetric indefinite systems up to medium-large scale (fast analysis, low fill on irregular
+///   graphs and 2D problems).
+/// - **[`Ordering::NestedDissection`]**: preferred for large 3D meshes, finite-element stiffness
+///   matrices, and large bundle-adjustment / SLAM graphs where global vertex separators yield
+///   asymptotically lower fill and shallower, wider elimination trees for GPU parallelism.
+/// - **[`Ordering::Colamd`]**: preferred for nonsymmetric sparse LU (`P_r D_r A D_c P_c = L U`)
+///   and rectangular sparse QR (`A P = Q R`) because it bounds fill in `Aᵀ A` directly from the
+///   nonsymmetric/rectangular sparsity pattern.
+/// - **[`Ordering::Rcm`]**: minimizes matrix bandwidth and envelope profile rather than direct
+///   factorization fill; best for improving SpMV/SpTRSV cache locality, banded solvers, and
+///   level-scheduled incomplete factorizations (`IC(0)`, `ILU(0)`).
+/// - **[`Ordering::Natural`]**: skips reordering (`P = I`), useful when the matrix is already
+///   ordered externally or for benchmarking fill reduction.
+/// - **[`Ordering::Custom`]**: injects a user-computed permutation (e.g., from [`multicolor_order`]
+///   or an external partitioner such as METIS/SCOTCH).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ordering {
-    /// Identity permutation ($P = I$).
+    /// Identity permutation (`P = I`), preserving the caller's original row/column numbering.
     Natural,
-    /// Approximate Minimum Degree (AMD) fill-reducing ordering (Amestoy, Davis, Duff).
+    /// Approximate Minimum Degree (AMD) fill-reducing ordering (Amestoy, Davis & Duff 1996, 2004).
+    ///
+    /// Fast, low-fill local greedy ordering on the symmetrized adjacency graph `A + Aᵀ`.
     Amd,
-    /// Pure-Rust Multilevel Nested Dissection ordering (Heavy-Edge coarsening + FM refinement +
-    /// exact König vertex separator + AMD leaves), minimizing fill on 3D meshes and large graphs.
+    /// Pure-Rust Multilevel Nested Dissection ordering (George 1973; Karypis & Kumar 1998).
+    ///
+    /// Uses Heavy-Edge Matching coarsening, exact König minimum vertex separators, Weighted 2-Way
+    /// Node-FM refinement, and Halo-aware AMD on leaves and separators to minimize fill and tree
+    /// depth on 2D/3D meshes and large sparse graphs.
     NestedDissection,
-    /// Column Approximate Minimum Degree (COLAMD) ordering on $A^T A$ without forming $A^T A$
-    /// (Davis–Gilbert–Larimore–Ng), ideal for nonsymmetric sparse LU and sparse QR.
-    /// For symmetric Cholesky / $L D L^T$, falls back to [`Ordering::Amd`].
+    /// Column Approximate Minimum Degree (COLAMD) ordering on `Aᵀ A` without forming `Aᵀ A`
+    /// (Davis, Gilbert, Larimore & Ng 2004).
+    ///
+    /// Ideal for nonsymmetric [`crate::SparseLu`] and rectangular [`crate::SparseQr`]. When passed
+    /// to symmetric Cholesky or `L D Lᵀ` analysis, falls back to [`Ordering::Amd`].
     Colamd,
-    /// Reverse Cuthill–McKee (RCM) bandwidth- and profile-reducing ordering (George–Liu
-    /// pseudo-peripheral root per connected component + degree-sorted BFS reversed).
-    /// Improves cache locality in SpMV/SpTRSV and reduces fill/levels in incomplete factorizations.
+    /// Reverse Cuthill–McKee (RCM) bandwidth- and profile-reducing ordering (Cuthill & McKee 1969;
+    /// George & Liu 1981).
+    ///
+    /// Finds a George–Liu pseudo-peripheral root per connected component, runs degree-sorted BFS,
+    /// and reverses the traversal to shrink the lower-triangular envelope and improve cache
+    /// locality in SpMV, SpTRSV, and incomplete factorizations.
     Rcm,
     /// User-supplied permutation `perm` of `0..n` where ordered index `i` maps to original index
-    /// `perm[i]` (e.g., from external METIS / nested dissection / multicolor ordering).
+    /// `perm[i]`.
+    ///
+    /// Useful for supplying permutations from [`multicolor_order`], external METIS/SCOTCH runs, or
+    /// domain-specific geometric orderings. Validated during symbolic analysis.
     Custom(Vec<usize>),
 }
 
@@ -1128,12 +1181,42 @@ fn nd_order_recursive(
     }
 }
 
-/// Compute a fill-reducing permutation `perm` of `0..n` using Multilevel Nested Dissection
-/// (METIS-style Heavy-Edge coarsening + multilevel 2-way Node-FM separator refinement +
-/// Halo-aware AMD leaf ordering).
+/// Compute a fill-reducing permutation `perm` of `0..n` using pure-Rust Multilevel Nested
+/// Dissection.
 ///
-/// `adj` must be a symmetric undirected adjacency list without self-loops (the same format
-/// accepted by [`amd_order`]).
+/// Implements a METIS-style recursive vertex-separator dissection pipeline tailored to 2D/3D
+/// meshes, finite-element stiffness matrices, and large SLAM / bundle-adjustment graphs:
+/// 1. **Connected-component splitting**: decomposes disconnected subgraphs and orders each
+///    component independently.
+/// 2. **Heavy-Edge Matching (HEM) coarsening**: repeatedly contracts matched vertex pairs while
+///    accumulating vertex and edge weights until the coarse graph reaches `≤ 60` vertices.
+/// 3. **Multi-start initial vertex separator**: runs Greedy Graph Growing (GGGP) and BFS
+///    bisections from diverse pseudo-peripheral and distributed seeds, refines edge cuts with
+///    Fiduccia–Mattheyses (FM), extracts an exact minimum vertex separator via König's theorem
+///    (Hopcroft–Karp maximum bipartite matching), and polishes with Weighted 2-Way Node-FM.
+/// 4. **Multilevel uncoarsening**: projects the separator back through all coarsening levels,
+///    applying Weighted 2-Way Node-FM refinement at every level to minimize separator vertex
+///    weight while maintaining partition balance.
+/// 5. **Recursive dissection & Halo-aware AMD**: recursively orders both halves before the
+///    separator down to leaf size `≤ 128`, ordering leaves and separators with Halo-aware AMD so
+///    boundary vertices adjacent to ancestor separators retain their true external degrees.
+///
+/// # References
+/// - A. George (1973), *Nested Dissection of a Regular Finite Element Mesh*, SIAM J. Numer.
+///   Anal. 10(2), pp. 345–363.
+/// - G. Karypis & V. Kumar (1998), *A Fast and High Quality Multilevel Scheme for Partitioning
+///   Irregular Graphs*, SIAM J. Sci. Comput. 20(1), pp. 359–392 (METIS).
+/// - P. R. Amestoy, T. A. Davis & I. S. Duff (2004), *Algorithm 837: AMD, An Approximate Minimum
+///   Degree Ordering Algorithm*, ACM Trans. Math. Softw. 30(3), pp. 381–388.
+///
+/// # Parameters
+/// - `n`: Number of vertices (matrix dimension).
+/// - `adj`: Symmetric, self-loop-free undirected adjacency list of length `n` where `adj[u]` lists
+///   the neighbors `v ∈ 0..n` of vertex `u` (same format as [`amd_order`]).
+///
+/// # Returns
+/// A fill-reducing permutation `perm` of `0..n` where ordered index `i` maps to original vertex
+/// `perm[i]` (so the reordered matrix is `P A Pᵀ`).
 pub fn nested_dissection_order(n: usize, adj: &[Vec<usize>]) -> Vec<usize> {
     if n == 0 {
         return Vec::new();
@@ -1234,12 +1317,31 @@ fn multilevel_edge_bisection(adj: &[Vec<usize>]) -> Vec<u8> {
     part
 }
 
-/// Recursive multilevel `k`-way graph partitioner built on Heavy-Edge Matching coarsening and
-/// Fiduccia–Mattheyses bisection refinement.
+/// Partition an undirected graph into `num_parts` balanced, low-cut subdomains via recursive
+/// multilevel bisection.
 ///
-/// Returns `part` of length `n` with `part[v] in 0..actual_parts` (where `actual_parts =
-/// num_parts.clamp(1, n.max(1))`), producing balanced, low-cut subdomains suitable for
-/// overlapping Schwarz domain decomposition.
+/// Repeatedly splits the largest current subdomain using multilevel Heavy-Edge Matching (HEM)
+/// coarsening, multi-start pseudo-peripheral BFS initial bisection, and boundary
+/// Fiduccia–Mattheyses (FM) edge-cut refinement during uncoarsening. Subdomain IDs are sorted
+/// deterministically by their minimum original vertex index.
+///
+/// Primarily used to build balanced subdomains for overlapping Schwarz domain-decomposition
+/// preconditioners and parallel block solvers.
+///
+/// # References
+/// - G. Karypis & V. Kumar (1998), *A Fast and High Quality Multilevel Scheme for Partitioning
+///   Irregular Graphs*, SIAM J. Sci. Comput. 20(1), pp. 359–392 (METIS).
+/// - C. M. Fiduccia & R. M. Mattheyses (1982), *A Linear-Time Heuristic for Improving Network
+///   Partitions*, Proc. 19th Design Automation Conference, pp. 175–181.
+///
+/// # Parameters
+/// - `n`: Number of vertices in the graph.
+/// - `adj`: Symmetric, self-loop-free undirected adjacency list of length `n`.
+/// - `num_parts`: Requested number of subdomains (clamped internally to `1..=n.max(1)`).
+///
+/// # Returns
+/// A partition assignment vector `part` of length `n` with `part[v] ∈ 0..actual_parts`, where
+/// `actual_parts = num_parts.clamp(1, n.max(1))` (or empty when `n == 0`).
 pub fn k_way_partition(n: usize, adj: &[Vec<usize>], num_parts: usize) -> Vec<usize> {
     if n == 0 {
         return Vec::new();
@@ -1293,7 +1395,28 @@ pub fn k_way_partition(n: usize, adj: &[Vec<usize>], num_parts: usize) -> Vec<us
     part
 }
 
-/// Multilevel `k`-way graph partitioning directly from a square CSR sparsity pattern.
+/// Partition the symmetrized adjacency graph of a square 0-based CSR matrix into `num_parts`
+/// balanced, low-cut subdomains via [`k_way_partition`].
+///
+/// Symmetrizes the pattern (`A + Aᵀ`, dropping self-loops and duplicate edges) and runs recursive
+/// multilevel HEM + Fiduccia–Mattheyses bisection.
+///
+/// # References
+/// - G. Karypis & V. Kumar (1998), *A Fast and High Quality Multilevel Scheme for Partitioning
+///   Irregular Graphs*, SIAM J. Sci. Comput. 20(1), pp. 359–392 (METIS).
+///
+/// # Parameters
+/// - `n`: Matrix dimension (`A` is `n × n`).
+/// - `row_ptr`: 0-based CSR row pointer slice of length `n + 1`.
+/// - `col_ind`: 0-based CSR column index slice of length `row_ptr[n]` with entries in `0..n`.
+/// - `num_parts`: Requested number of subdomains (clamped to `1..=n.max(1)`).
+///
+/// # Returns
+/// A partition assignment vector `part` of length `n` with `part[v] ∈ 0..actual_parts`.
+///
+/// # Errors
+/// Returns `Result` for consistency with other CSR ordering APIs; valid 0-based CSR inputs always
+/// succeed with `Ok(part)`.
 pub fn k_way_partition_csr(
     n: usize,
     row_ptr: &[i32],
@@ -1308,8 +1431,31 @@ pub fn k_way_partition_csr(
 // Approximate Minimum Degree (AMD) — Amestoy, Davis, Duff (1996/2004)
 // ============================================================================
 
-/// Compute an Approximate Minimum Degree (AMD) fill-reducing ordering for an undirected graph
-/// `adj` on `n` vertices.
+/// Compute an Approximate Minimum Degree (AMD) fill-reducing permutation `perm` of `0..n` for an
+/// undirected adjacency graph.
+///
+/// Implements the quotient-graph elimination algorithm of Amestoy, Davis & Duff:
+/// - Represents eliminated cliques implicitly as elements, avoiding explicit fill-edge storage.
+/// - Computes tight upper bounds on external degrees in time proportional to element sizes.
+/// - Performs aggressive element absorption and hash-based indistinguishable supervariable
+///   detection so cliques with identical adjacency are eliminated together.
+/// - Defers dense rows/columns (degree `≥ max(16, 10 sqrt(n))` for `n > 256`) to the end of the
+///   ordering to prevent quadratic blow-up on arrowhead and constraint-coupled matrices.
+///
+/// # References
+/// - P. R. Amestoy, T. A. Davis & I. S. Duff (1996), *An Approximate Minimum Degree Ordering
+///   Algorithm*, SIAM J. Matrix Anal. Appl. 17(4), pp. 886–905.
+/// - P. R. Amestoy, T. A. Davis & I. S. Duff (2004), *Algorithm 837: AMD, An Approximate Minimum
+///   Degree Ordering Algorithm*, ACM Trans. Math. Softw. 30(3), pp. 381–388.
+///
+/// # Parameters
+/// - `n`: Number of vertices (matrix dimension).
+/// - `adj`: Symmetric, self-loop-free undirected adjacency list of length `n` where `adj[u]`
+///   contains the neighbors of vertex `u` in `0..n`.
+///
+/// # Returns
+/// A fill-reducing permutation `perm` of `0..n` where ordered index `i` maps to original vertex
+/// `perm[i]` (producing the reordered matrix `P A Pᵀ`).
 pub fn amd_order(n: usize, adj: &[Vec<usize>]) -> Vec<usize> {
     amd_order_halo(n, n, adj)
 }
@@ -1623,13 +1769,37 @@ pub(crate) fn amd_order_halo(n_active: usize, total_n: usize, adj: &[Vec<usize>]
     perm
 }
 
-/// Pure-Rust Column Approximate Minimum Degree (COLAMD) ordering on a rectangular `nrows × ncols`
-/// 0-based CSR pattern without forming $A^T A$.
+/// Compute a pure-Rust Column Approximate Minimum Degree (COLAMD) ordering on a rectangular
+/// `nrows × ncols` 0-based CSR sparsity pattern without explicitly forming `Aᵀ A`.
 ///
-/// Treats each non-dense row of $A$ as an initial quotient-graph element over its column indices,
-/// defers dense columns, applies exact element absorption and hash-based supercolumn merging, and
-/// returns a permutation `perm` of `0..ncols` where ordered column `j` maps to original column
-/// `perm[j]`.
+/// Treats each non-dense row of `A` as an initial quotient-graph clique (element) over its column
+/// indices, defers dense rows (length `> max(16, 10 sqrt(ncols))`) and dense columns (incidence
+/// `> max(16, 10 sqrt(max(nrows, ncols)))`) to avoid quadratic blow-up, and iteratively eliminates
+/// the column with minimum approximate external degree in `Aᵀ A` while applying element absorption
+/// and hash-based indistinguishable supercolumn merging.
+///
+/// Recommended column ordering for nonsymmetric sparse LU (`P_r D_r A D_c P_c = L U` in
+/// [`crate::SparseLu`]) and overdetermined/rectangular sparse QR (`A P = Q R` in
+/// [`crate::SparseQr`]), where the Cholesky factor of `Pᵀ Aᵀ A P` bounds the structural fill of
+/// `R` and the column upper bound of `L` and `U` under partial pivoting.
+///
+/// # References
+/// - T. A. Davis, J. R. Gilbert, S. I. Larimore & E. G. Ng (2004), *A Column Approximate Minimum
+///   Degree Ordering Algorithm*, ACM Trans. Math. Softw. 30(3), pp. 353–376.
+/// - T. A. Davis, J. R. Gilbert, S. I. Larimore & E. G. Ng (2004), *Algorithm 836: COLAMD, a
+///   Column Approximate Minimum Degree Ordering Algorithm*, ACM Trans. Math. Softw. 30(3),
+///   pp. 377–380.
+///
+/// # Parameters
+/// - `nrows`: Number of rows of `A`.
+/// - `ncols`: Number of columns of `A`.
+/// - `row_ptr`: 0-based CSR row pointer slice of length `nrows + 1`.
+/// - `col_ind`: 0-based CSR column index slice of length `row_ptr[nrows]`, with column indices in
+///   `0..ncols`.
+///
+/// # Returns
+/// A column permutation `perm` of `0..ncols` where ordered column `j` maps to original column
+/// `perm[j]` (forming the column-permuted matrix `A P`).
 pub fn colamd_order(nrows: usize, ncols: usize, row_ptr: &[i32], col_ind: &[i32]) -> Vec<usize> {
     if ncols <= 2 || nrows == 0 {
         return (0..ncols).collect();
@@ -2191,11 +2361,33 @@ fn george_liu_pseudo_peripheral(
 }
 
 /// Compute a Reverse Cuthill–McKee (`RCM`) bandwidth- and profile-reducing permutation on an
-/// undirected adjacency graph `adj` (`0..n`, no self-loops).
+/// undirected adjacency graph.
 ///
-/// Returns `perm` where ordered index `i` maps to original vertex `perm[i]`. Handles disconnected
-/// graphs by ordering each connected component independently with a George–Liu pseudo-peripheral
-/// root, sorting BFS neighbors by ascending degree, and reversing each component's traversal.
+/// For each connected component (selected deterministically starting from the lowest-degree
+/// unvisited vertex):
+/// 1. Finds a pseudo-peripheral starting vertex using the George–Liu level-structure heuristic.
+/// 2. Runs breadth-first search, visiting unvisited neighbors of each vertex in ascending order of
+///    degree (breaking ties by vertex index).
+/// 3. Reverses the resulting component ordering (the *Reverse* step of George 1971), which keeps
+///    the same matrix bandwidth while strictly reducing or preserving the lower-triangular profile
+///    (envelope).
+///
+/// Improves memory locality in SpMV and SpTRSV, lowers envelope storage for banded/skyline
+/// solvers, and reduces fill and level depth in incomplete factorizations.
+///
+/// # References
+/// - E. Cuthill & J. McKee (1969), *Reducing the Bandwidth of Sparse Symmetric Matrices*, Proc.
+///   24th National Conference ACM, pp. 157–172.
+/// - A. George & J. W. H. Liu (1981), *Computer Solution of Large Sparse Positive Definite
+///   Systems*, Prentice-Hall, Chapter 4.
+///
+/// # Parameters
+/// - `n`: Number of vertices (matrix dimension).
+/// - `adj`: Symmetric, self-loop-free undirected adjacency list of length `n`.
+///
+/// # Returns
+/// A permutation `perm` of `0..n` where ordered index `i` maps to original vertex `perm[i]`
+/// (for reordered matrix `P A Pᵀ`).
 pub fn rcm_order(n: usize, adj: &[Vec<usize>]) -> Vec<usize> {
     if n <= 1 {
         return (0..n).collect();
@@ -2254,20 +2446,61 @@ pub fn rcm_order(n: usize, adj: &[Vec<usize>]) -> Vec<usize> {
     perm
 }
 
-/// Compute a Reverse Cuthill–McKee (`RCM`) permutation directly from a square 0-based CSR pattern
-/// `(n, row_ptr, col_ind)` (symmetrizing $A + A^T$ automatically).
+/// Compute a Reverse Cuthill–McKee (`RCM`) bandwidth- and profile-reducing permutation directly
+/// from a square 0-based CSR sparsity pattern.
+///
+/// Validates the CSR arrays, builds the symmetrized undirected adjacency graph of `A + Aᵀ`
+/// (ignoring self-loops and duplicates), and delegates to [`rcm_order`].
+///
+/// # References
+/// - E. Cuthill & J. McKee (1969), *Reducing the Bandwidth of Sparse Symmetric Matrices*, Proc.
+///   24th National Conference ACM, pp. 157–172.
+/// - A. George & J. W. H. Liu (1981), *Computer Solution of Large Sparse Positive Definite
+///   Systems*, Prentice-Hall, Chapter 4.
+///
+/// # Parameters
+/// - `n`: Matrix dimension (`A` is `n × n`).
+/// - `row_ptr`: 0-based CSR row pointer slice of length `n + 1` (non-decreasing, starting at `0`).
+/// - `col_ind`: 0-based CSR column index slice of length `row_ptr[n]`, with column indices in
+///   `0..n`.
+///
+/// # Returns
+/// A permutation `perm` of `0..n` where ordered index `i` maps to original index `perm[i]`.
+///
+/// # Errors
+/// - [`crate::LibreSparseError::InvalidCsr`] if `row_ptr` or `col_ind` violates 0-based CSR
+///   structure or contains out-of-bounds indices.
 pub fn rcm_order_csr(n: usize, row_ptr: &[i32], col_ind: &[i32]) -> crate::error::Result<Vec<usize>> {
     crate::symbolic::validate_csr_pattern(n, row_ptr, col_ind)?;
     let adj = symmetric_adj_from_csr(n, row_ptr, col_ind);
     Ok(rcm_order(n, &adj))
 }
 
-/// Compute `(bandwidth, profile)` of a square CSR matrix pattern under an optional symmetric
-/// permutation `perm` (`ordered_idx -> orig_idx`).
+/// Compute the structural `(bandwidth, profile)` of a square CSR matrix pattern under an optional
+/// symmetric permutation `P A Pᵀ`.
 ///
-/// - **Bandwidth**: $\max_{(i, j) \in S(P A P^T)} |i - j|$.
-/// - **Profile (envelope)**: $\sum_{i=0}^{n-1} \left(i - \min_{j \le i,\, (i,j) \in S(P A P^T)} j\right)$,
-///   using the symmetrized pattern $S(P (A + A^T) P^T)$.
+/// Uses the symmetrized pattern `S = pattern(P (A + Aᵀ) Pᵀ)`:
+/// - **Bandwidth**: `max_{(i, j) ∈ S} |i - j|`, the maximum distance of any non-zero from the main
+///   diagonal.
+/// - **Profile (envelope)**: `∑_{i=0}^{n-1} (i - min_{j ≤ i, (i, j) ∈ S} j)`, the total number of
+///   strictly lower-triangular entries inside the row envelope of `P (A + Aᵀ) Pᵀ`.
+///
+/// Useful for quantitatively evaluating bandwidth- and profile-reduction orderings such as
+/// [`rcm_order`] and [`rcm_order_csr`].
+///
+/// # References
+/// - A. George & J. W. H. Liu (1981), *Computer Solution of Large Sparse Positive Definite
+///   Systems*, Prentice-Hall, Chapter 4.
+///
+/// # Parameters
+/// - `n`: Matrix dimension (`A` is `n × n`).
+/// - `row_ptr`: 0-based CSR row pointer slice of length `n + 1`.
+/// - `col_ind`: 0-based CSR column index slice of length `row_ptr[n]`.
+/// - `perm`: Optional symmetric permutation slice of length `n` (`ordered_idx -> orig_idx`). If
+///   `None`, measures the matrix in its natural ordering (`P = I`).
+///
+/// # Returns
+/// A tuple `(bandwidth, profile)` (returns `(0, 0)` when `n == 0`).
 pub fn csr_bandwidth_and_profile(
     n: usize,
     row_ptr: &[i32],
@@ -2352,17 +2585,35 @@ pub(crate) fn resolve_square_ordering(
 }
 
 /// Compute a GPU parallel multi-color permutation ordering from a square
-/// [`CsrMatrix`](crate::types::CsrMatrix) using
-/// deterministic GPU Jones–Plassmann + First-Fit graph coloring
-/// ([`gpu_graph_coloring`](crate::gpu_graph_coloring)).
+/// [`CsrMatrix`](crate::CsrMatrix) using deterministic GPU Jones–Plassmann + First-Fit greedy
+/// graph coloring ([`gpu_graph_coloring`](crate::gpu_graph_coloring)).
 ///
-/// Grouping vertices by independent color class (`0..num_colors`) collapses the triangular DAG
-/// depth of $L$ and $U$ in $P A P^T$ to at most `num_colors` (e.g., 2–4 wavefront levels on
-/// structured 2D/3D grids), enabling massive GPU parallelism in triangular solves and incomplete
-/// factorizations.
+/// Grouping vertices by independent color class (`0..num_colors`) guarantees that no two vertices
+/// of the same color share an edge, collapsing the triangular DAG depth of `L` and `U` in
+/// `P A Pᵀ` to at most `num_colors` (e.g., 2–4 wavefront levels on structured 2D/3D grids) and
+/// unlocking high GPU concurrency in triangular solves (`SpTRSV`), Gauss–Seidel smoothers, and
+/// incomplete factorizations (`IC(0)`, `ILU(0)`).
 ///
-/// Returns `(perm, coloring)` where `perm[new_idx] = orig_idx` can be passed directly to
-/// [`Ordering::Custom`] or [`csr_permute_symmetric`].
+/// # References
+/// - M. T. Jones & P. E. Plassmann (1993), *A Parallel Graph Coloring Heuristic*, SIAM J. Sci.
+///   Comput. 14(3), pp. 654–669.
+/// - M. Naumov, P. Castonguay & J. Cohen (2015), *Parallel Graph Coloring with Applications to
+///   the Incomplete-LU Factorization on the GPU*, NVIDIA Technical Report NVR-2015-001.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client associated with the device owning `a`.
+/// - `a`: Square (`n × n`) device-resident [`CsrMatrix`](crate::CsrMatrix) whose sparsity graph is
+///   colored.
+///
+/// # Returns
+/// A tuple `(perm, coloring)` where `perm` (`perm[new_idx] = orig_idx`) can be passed directly to
+/// [`Ordering::Custom`] or [`csr_permute_symmetric`], and `coloring` is the device
+/// [`GraphColoring`](crate::GraphColoring) metadata.
+///
+/// # Errors
+/// - [`crate::LibreSparseError::DimensionMismatch`] if `a` is not square.
+/// - [`crate::LibreSparseError::InvalidCsr`] or [`crate::LibreSparseError::DeviceError`] if
+///   coloring setup or device transfers fail.
 pub fn multicolor_order<R: cubecl::prelude::Runtime, F: cubecl::prelude::Float + cubecl::prelude::CubeElement>(
     client: &cubecl::prelude::ComputeClient<R>,
     a: &crate::types::CsrMatrix<R, F>,
@@ -2394,7 +2645,7 @@ mod permute_kernel {
 }
 use permute_kernel::permute_gather_values_kernel;
 
-/// Build the permuted sorted CSR pattern `(new_row_ptr, new_col_ind, src_map)` for $B = P_r A P_c^T$
+/// Build the permuted sorted CSR pattern `(new_row_ptr, new_col_ind, src_map)` for `B = P_r A P_cᵀ`
 /// where `row_perm[new_r] = orig_r` and `col_perm[new_c] = orig_c`.
 pub(crate) fn build_permuted_csr_pattern(
     nrows: usize,
@@ -2433,11 +2684,28 @@ pub(crate) fn build_permuted_csr_pattern(
     Ok((new_row_ptr, new_col_ind, src_map))
 }
 
-/// Permute a device [`CsrMatrix`](crate::CsrMatrix) to $B = P_r A P_c^T$ with sorted column
+/// Permute a device [`CsrMatrix`](crate::CsrMatrix) into `B = P_r A P_cᵀ` with ascending column
 /// indices per row, gathering numeric values on the GPU in a single kernel launch.
 ///
-/// Row `i` of the output comes from original row `row_perm[i]`, and column `j` comes from original
-/// column `col_perm[j]`.
+/// Row `i` of `B` comes from original row `row_perm[i]`, and column `j` of `B` comes from
+/// original column `col_perm[j]`, so `B[i, j] = A[row_perm[i], col_perm[j]]`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client associated with the device owning `a`.
+/// - `a`: Device-resident [`CsrMatrix`](crate::CsrMatrix) of shape `nrows × ncols`.
+/// - `row_perm`: Row permutation slice of length `a.nrows()` (`new_row -> orig_row`).
+/// - `col_perm`: Column permutation slice of length `a.ncols()` (`new_col -> orig_col`).
+///
+/// # Returns
+/// A newly allocated device [`CsrMatrix`](crate::CsrMatrix) storing `P_r A P_cᵀ` with sorted
+/// column indices in every row.
+///
+/// # Errors
+/// - [`crate::LibreSparseError::DimensionMismatch`] if `row_perm.len() != a.nrows()` or
+///   `col_perm.len() != a.ncols()`.
+/// - [`crate::LibreSparseError::InvalidConfig`] if `row_perm` or `col_perm` is not a valid
+///   bijection of `0..nrows` / `0..ncols`.
+/// - [`crate::LibreSparseError::DeviceError`] if reading the CSR pattern from the device fails.
 pub fn csr_permute<
     R: cubecl::prelude::Runtime,
     F: cubecl::prelude::Float + cubecl::prelude::CubeElement,
@@ -2481,8 +2749,26 @@ pub fn csr_permute<
     ))
 }
 
-/// Symmetrically permute a square device [`CsrMatrix`](crate::CsrMatrix) to $B = P A P^T$
-/// (where `perm[new_idx] = orig_idx`), gathering numeric values on the GPU.
+/// Symmetrically permute a square device [`CsrMatrix`](crate::CsrMatrix) into `B = P A Pᵀ` with
+/// ascending column indices per row, gathering numeric values on the GPU.
+///
+/// Convenience wrapper over [`csr_permute`] applying `perm` identically to rows and columns so
+/// `B[i, j] = A[perm[i], perm[j]]`. Preserves symmetry, positive definiteness, and Sylvester
+/// inertia.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client associated with the device owning `a`.
+/// - `a`: Square (`n × n`) device-resident [`CsrMatrix`](crate::CsrMatrix).
+/// - `perm`: Symmetric permutation slice of length `n` (`new_idx -> orig_idx`), e.g. from
+///   [`amd_order`], [`nested_dissection_order`], [`rcm_order`], or [`multicolor_order`].
+///
+/// # Returns
+/// A newly allocated device [`CsrMatrix`](crate::CsrMatrix) storing `P A Pᵀ`.
+///
+/// # Errors
+/// - [`crate::LibreSparseError::DimensionMismatch`] if `a` is not square or `perm.len() != a.nrows()`.
+/// - [`crate::LibreSparseError::InvalidConfig`] if `perm` is not a valid bijection of `0..n`.
+/// - [`crate::LibreSparseError::DeviceError`] if reading the CSR pattern from the device fails.
 pub fn csr_permute_symmetric<
     R: cubecl::prelude::Runtime,
     F: cubecl::prelude::Float + cubecl::prelude::CubeElement,

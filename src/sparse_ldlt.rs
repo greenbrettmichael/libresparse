@@ -1,18 +1,24 @@
-//! GPU supernodal / multifrontal sparse symmetric indefinite $L D L^T$ direct solver
-//! ([`SparseLdlt`]) with intra-supernode $1\times 1$ / $2\times 2$ Bunch–Kaufman pivoting,
-//! optional static regularization, and exact inertia reporting.
+//! GPU supernodal / multifrontal sparse symmetric indefinite `L D Lᵀ` direct solver
+//! ([`SparseLdlt`]) with intra-supernode `1×1` / `2×2` Bunch–Kaufman pivoting, optional symmetric
+//! equilibration and static regularization, and exact Sylvester inertia reporting.
 //!
-//! Computes $P A P^T = L D L^T$ (with intra-supernode pivot permutations $P_s$ that preserve the
-//! exact symbolic fill pattern of [`SymbolicCholesky`]) and solves $A x = b$ or $A X = B$
-//! entirely on the GPU:
-//! - Handles symmetric indefinite systems (including KKT saddle-point matrices with zero
-//!   diagonal blocks, Helmholtz operators, and interior-point Newton systems).
-//! - Reports exact matrix **inertia** ([`Inertia`]: positive, negative, and zero eigenvalues of $D$).
-//! - Supports [`Ordering::Amd`], [`Ordering::NestedDissection`], [`Ordering::Natural`], and
-//!   [`Ordering::Custom`].
-//! - **Zero float atomics** and **zero workspace allocations** during [`SparseLdlt::factorize`]
-//!   and [`SparseLdlt::solve`].
-//! - Portable across CUDA, Vulkan SPIR-V, and WGPU/WGSL (`<= 8` storage buffers, `< 16 KB` SMEM).
+//! Computes `P A Pᵀ = L D Lᵀ` (or `P (D_s A D_s) Pᵀ = L D Lᵀ` when symmetric equilibration is
+//! enabled), where `L` is unit lower-triangular and `D` is block-diagonal with `1×1` and `2×2`
+//! symmetric blocks, and solves `A x = b` or `A X = B` entirely on the GPU:
+//! - **Designed for symmetric indefinite systems**: KKT / saddle-point matrices with zero diagonal
+//!   blocks (quadratic programming, interior-point optimization, Stokes / incompressible fluid
+//!   flow), Helmholtz / acoustic operators, and shift-invert symmetric eigensolvers (`A - σ B`).
+//! - **Exact inertia reporting ([`Inertia`])**: counts positive, negative, and zero eigenvalues of
+//!   `D`, matching the eigenvalue signs of `A` by Sylvester's Law of Inertia (preserved under
+//!   symmetric congruence scaling `D_s A D_s`).
+//! - **Analyze-once, refactorize-many**: reuses [`SymbolicCholesky`] across arbitrarily many
+//!   numeric factorizations by performing intra-supernode symmetric pivot permutations `P_s` that
+//!   preserve the static fill pattern, with **zero GPU workspace allocations** and **zero host
+//!   synchronization** during [`SparseLdlt::factorize_device_status`] and [`SparseLdlt::solve`].
+//! - **Zero floating-point atomics** and portable across CUDA, Vulkan SPIR-V, and WebGPU/WGSL.
+//!
+//! For strictly symmetric positive definite (SPD) systems, [`crate::SparseCholesky`] avoids
+//! pivoting overhead and is typically faster.
 
 use core::marker::PhantomData;
 use core::mem::size_of;
@@ -59,37 +65,58 @@ const SOLVE_BWD_GEMV_COLS: usize = 16;
 const ZERO_CHUNK_ELEMS: usize = 4096;
 const MAX_GRID_X: usize = 32_768;
 
-/// Inertia of a symmetric matrix $A$: counts of positive, negative, and zero eigenvalues
-/// (matching Sylvester's Law of Inertia from the block-diagonal factor $D$ in $P A P^T = L D L^T$).
+/// Sylvester inertia of a symmetric matrix `A`: counts of strictly positive, strictly negative,
+/// and zero eigenvalues.
+///
+/// Computed directly from the `1×1` and `2×2` block-diagonal pivots of `D` during
+/// [`SparseLdlt::factorize`] (`P A Pᵀ = L D Lᵀ`). By Sylvester's Law of Inertia, these counts
+/// equal the eigenvalue signs of `A` (and remain invariant under symmetric congruence scaling
+/// `D_s A D_s`). Used by interior-point optimization (checking KKT second-order sufficiency
+/// `(n_primal, n_dual, 0)`) and shift-invert eigenvalue solvers (counting eigenvalues below a
+/// shift `σ`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Inertia {
-    /// Number of strictly positive eigenvalues of $D$.
+    /// Number of strictly positive eigenvalues of `D`.
     pub positive: usize,
-    /// Number of strictly negative eigenvalues of $D$.
+    /// Number of strictly negative eigenvalues of `D`.
     pub negative: usize,
-    /// Number of zero / singular pivots encountered in $D$.
+    /// Number of zero / singular pivots encountered in `D`.
     pub zero: usize,
 }
 
-/// Configuration for [`SparseLdlt`] numeric factorization.
+/// Configuration for [`SparseLdlt`] symbolic analysis and numeric Bunch–Kaufman factorization.
+///
+/// Controls the Bunch–Kaufman pivoting stability threshold, singular-pivot detection and optional
+/// Clarabel/OSQP-style static diagonal regularization, supernode amalgamation, and optional
+/// symmetric equilibration.
 #[derive(Debug, Clone, Copy)]
 pub struct LdltConfig {
-    /// Bunch–Kaufman pivoting threshold $\alpha \in (0, 0.6404]$ (default `0.01`, matching
-    /// PARDISO / MA57 sparse indefinite solvers). Higher values increase stability at the cost of
-    /// more $2\times 2$ pivots.
+    /// Bunch–Kaufman pivoting threshold `α ∈ (0, 0.6404]` (default: `0.01`, matching PARDISO and
+    /// HSL MA57 sparse indefinite defaults).
+    ///
+    /// Larger values (up to `(1 + sqrt(17)) / 8 ≈ 0.6404`) enforce stricter element-growth bounds
+    /// at the cost of selecting more `2×2` pivots; smaller values favor faster `1×1` pivots when
+    /// diagonals are well-conditioned.
     pub pivot_threshold: f64,
-    /// Pivots with magnitude `<= zero_pivot_tol` are treated as singular (or statically
-    /// regularized when `static_reg > 0.0`). Default `1e-13`.
+    /// Pivot columns whose maximum entry magnitude is `≤ zero_pivot_tol` are classified as
+    /// singular (or replaced via `static_reg` when `static_reg > 0.0`). Default: `1e-13`.
     pub zero_pivot_tol: f64,
-    /// Optional Clarabel / OSQP-style static diagonal regularization applied when a pivot column
-    /// has norm `<= zero_pivot_tol` (default `0.0`, disabled). When positive, a singular pivot is
-    /// replaced with `+/- static_reg` matching the sign of the diagonal (or `+static_reg` if 0).
+    /// Optional Clarabel / OSQP-style static diagonal regularization applied whenever a pivot
+    /// column has norm `≤ zero_pivot_tol` (default: `0.0`, disabled).
+    ///
+    /// When strictly positive, a singular pivot is perturbed to `+static_reg` (if the diagonal is
+    /// `≥ 0`) or `-static_reg` (if the diagonal is `< 0`), keeping KKT factorizations nonsingular
+    /// in interior-point and ADMM QP solvers.
     pub static_reg: f64,
-    /// Supernode amalgamation parameters for symbolic analysis.
+    /// Relaxed supernode amalgamation settings ([`SupernodeConfig`]) used during symbolic
+    /// analysis.
     pub supernode: SupernodeConfig,
-    /// Optional symmetric equilibration ($D_s A D_s$) applied before factorization and undone
-    /// automatically during solve (default: [`EquilibrationMethod::None`]). Preserves symmetry
-    /// and exact Sylvester [`Inertia`].
+    /// Optional symmetric equilibration (`D_s A D_s`) applied before numeric factorization and
+    /// undone automatically during solve (default: [`EquilibrationMethod::None`]).
+    ///
+    /// Always runs in symmetric congruence mode (`D_r = D_c = D_s`), preserving symmetry and exact
+    /// Sylvester [`Inertia`]. Recommended ([`EquilibrationMethod::RuizInf`] or
+    /// [`EquilibrationMethod::Mc64`]) for badly scaled KKT and saddle-point systems.
     pub equilibration: EquilibrationMethod,
 }
 
@@ -105,13 +132,24 @@ impl Default for LdltConfig {
     }
 }
 
-/// Device-resident inertia buffer (`[positive, negative, zero]` as `u32`).
+/// Device-resident inertia counter buffer (`[positive, negative, zero]` stored as three `u32`
+/// elements) returned by [`SparseLdlt::factorize_device_status`].
+///
+/// Allows callers to enqueue numeric factorization without blocking the host and inspect the
+/// resulting Sylvester [`Inertia`] lazily via [`Self::read_inertia`].
 pub struct LdltInertiaStatus<R: Runtime> {
     handle: Handle,
     _marker: PhantomData<R>,
 }
 
 impl<R: Runtime> LdltInertiaStatus<R> {
+    /// Allocate a zero-initialized `[0, 0, 0]` device inertia status buffer.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used to allocate the 3-element `u32` device buffer.
+    ///
+    /// # Returns
+    /// A new [`LdltInertiaStatus`] initialized to zero counts on the device.
     pub fn zero(client: &ComputeClient<R>) -> Self {
         let handle = client.create_from_slice(u32::as_bytes(&[0u32, 0u32, 0u32]));
         Self {
@@ -133,7 +171,19 @@ impl<R: Runtime> LdltInertiaStatus<R> {
         &self.handle
     }
 
-    /// Read the computed [`Inertia`] back to the host.
+    /// Synchronize and read the computed Sylvester [`Inertia`] back to the host.
+    ///
+    /// # Parameters
+    /// - `&self`: Device-resident inertia buffer populated by
+    ///   [`SparseLdlt::factorize_device_status`].
+    /// - `client`: CubeCL compute client associated with the device owning this buffer.
+    ///
+    /// # Returns
+    /// The host-side [`Inertia`] (`positive`, `negative`, `zero` eigenvalue counts).
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`] if reading the 3-element status buffer from the GPU
+    ///   fails or returns fewer than 3 `u32` values.
     pub fn read_inertia(&self, client: &ComputeClient<R>) -> Result<Inertia> {
         let bytes = client
             .read_one(self.handle.clone())
@@ -3617,7 +3667,22 @@ struct LdltLevelPlan {
     fwd_num_targets: usize,
 }
 
-/// GPU supernodal / multifrontal sparse symmetric indefinite $L D L^T$ direct solver.
+/// GPU supernodal / multifrontal sparse symmetric indefinite `L D Lᵀ` direct solver
+/// (`P A Pᵀ = L D Lᵀ`).
+///
+/// Designed for **symmetric indefinite** sparse systems where Cholesky factorization does not
+/// exist — including KKT / saddle-point matrices (interior-point optimization, quadratic
+/// programming, Stokes / mixed finite elements), Helmholtz / wave-propagation operators, and
+/// shift-invert symmetric eigenvalue solves (`A - σ B`):
+/// - Performs intra-supernode `1×1` and `2×2` Bunch–Kaufman symmetric pivoting with configurable
+///   threshold `α`, preserving the static [`SymbolicCholesky`] fill structure so the solver
+///   supports an **analyze-once, refactorize-many** workflow with zero workspace allocations.
+/// - Optionally applies symmetric equilibration (`D_s A D_s`) and Clarabel/OSQP-style static
+///   diagonal regularization via [`LdltConfig`].
+/// - Computes and reports exact Sylvester [`Inertia`] (`positive`, `negative`, `zero` eigenvalue
+///   counts) on every factorization.
+///
+/// For strictly symmetric positive definite (SPD) systems, prefer [`crate::SparseCholesky`].
 pub struct SparseLdlt<R: Runtime, F: Float + CubeElement> {
     pub(crate) symbolic: SymbolicCholesky,
     pub(crate) expected_pattern_id: Option<u64>,
@@ -3657,7 +3722,35 @@ pub struct SparseLdlt<R: Runtime, F: Float + CubeElement> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
-    /// Run CPU symbolic analysis (with default [`LdltConfig`]) and allocate all GPU buffers.
+    /// Run CPU symbolic analysis on a square 0-based CSR pattern with default [`LdltConfig`] and
+    /// pre-allocate all GPU factor, pivot, and workspace buffers.
+    ///
+    /// Accepts full symmetric, lower-triangular, or upper-triangular CSR sparsity patterns.
+    ///
+    /// # References
+    /// - I. S. Duff & J. K. Reid (1983), *The Multifrontal Solution of Indefinite Sparse Symmetric
+    ///   Linear Equations*, ACM Trans. Math. Softw. 9(3), pp. 302–325 (MA27).
+    /// - I. S. Duff (2004), *MA57 — A Code for the Solution of Sparse Symmetric Definite and
+    ///   Indefinite Systems*, ACM Trans. Math. Softw. 30(2), pp. 118–144.
+    /// - O. Schenk & K. Gärtner (2006), *On Fast Factorization Pivoting Methods for Sparse
+    ///   Symmetric Indefinite Systems*, Electron. Trans. Numer. Anal. 23, pp. 158–179 (PARDISO).
+    /// - J. R. Bunch & L. Kaufman (1977), *Some Stable Methods for Calculating Inertia and Solving
+    ///   Symmetric Linear Systems*, Math. Comp. 31(137), pp. 163–179.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used to upload symbolic metadata and allocate GPU buffers.
+    /// - `n`: Matrix dimension (`A` is `n × n`).
+    /// - `row_ptr`: 0-based CSR row pointer slice of length `n + 1`.
+    /// - `col_ind`: 0-based CSR column index slice of length `row_ptr[n]` with entries in `0..n`.
+    /// - `ordering`: Fill-reducing permutation strategy ([`Ordering`]).
+    ///
+    /// # Returns
+    /// An unfactorized [`SparseLdlt`] solver ready for repeated [`Self::factorize`] calls.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidCsr`] if `row_ptr` or `col_ind` is malformed or out of bounds.
+    /// - [`LibreSparseError::DimensionMismatch`] or [`LibreSparseError::InvalidConfig`] if
+    ///   `ordering` is an invalid [`Ordering::Custom`] permutation.
     pub fn analyze(
         client: &ComputeClient<R>,
         n: usize,
@@ -3668,7 +3761,35 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
         Self::analyze_with_config(client, n, row_ptr, col_ind, ordering, LdltConfig::default())
     }
 
-    /// Run CPU symbolic analysis with explicit [`LdltConfig`] and allocate all GPU buffers.
+    /// Run CPU symbolic analysis with an explicit [`LdltConfig`] and pre-allocate all GPU buffers.
+    ///
+    /// Allows configuring the Bunch–Kaufman pivot threshold, singular-pivot tolerance, optional
+    /// static regularization, supernode amalgamation, and symmetric equilibration.
+    ///
+    /// # References
+    /// - I. S. Duff (2004), *MA57 — A Code for the Solution of Sparse Symmetric Definite and
+    ///   Indefinite Systems*, ACM Trans. Math. Softw. 30(2), pp. 118–144.
+    /// - O. Schenk & K. Gärtner (2006), *On Fast Factorization Pivoting Methods for Sparse
+    ///   Symmetric Indefinite Systems*, Electron. Trans. Numer. Anal. 23, pp. 158–179 (PARDISO).
+    /// - J. R. Bunch & L. Kaufman (1977), *Some Stable Methods for Calculating Inertia and Solving
+    ///   Symmetric Linear Systems*, Math. Comp. 31(137), pp. 163–179.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used to allocate GPU buffers.
+    /// - `n`: Matrix dimension (`A` is `n × n`).
+    /// - `row_ptr`: 0-based CSR row pointer slice of length `n + 1`.
+    /// - `col_ind`: 0-based CSR column index slice of length `row_ptr[n]` with entries in `0..n`.
+    /// - `ordering`: Fill-reducing permutation strategy ([`Ordering`]).
+    /// - `config`: Bunch–Kaufman pivoting, regularization, supernode, and equilibration settings
+    ///   ([`LdltConfig`]).
+    ///
+    /// # Returns
+    /// An unfactorized [`SparseLdlt`] solver ready for [`Self::factorize`].
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidCsr`] if `row_ptr` or `col_ind` is malformed or out of bounds.
+    /// - [`LibreSparseError::DimensionMismatch`] or [`LibreSparseError::InvalidConfig`] if
+    ///   `ordering` is an invalid [`Ordering::Custom`] permutation.
     pub fn analyze_with_config(
         client: &ComputeClient<R>,
         n: usize,
@@ -3682,9 +3803,34 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
         Ok(Self::from_symbolic_with_config(client, symbolic, config))
     }
 
-    /// Run symbolic analysis directly from a device-resident [`CsrMatrix`] (reading only its
-    /// integer sparsity pattern `row_ptr` and `col_ind`, not its numeric values) with default
-    /// [`LdltConfig`] and bind this solver to `a`'s sparsity pattern identity.
+    /// Run symbolic `L D Lᵀ` analysis directly from a device-resident square [`CsrMatrix`] with
+    /// default [`LdltConfig`] and bind this solver to `a`'s sparsity pattern identity.
+    ///
+    /// Downloads only the integer sparsity pattern (`row_ptr`, `col_ind`), ignoring numeric values.
+    /// Supports mixed-precision patterns where `Src` differs from `F` (e.g., analyzing an `f64`
+    /// matrix to construct an `f32` solver for mixed-precision iterative refinement).
+    ///
+    /// # References
+    /// - I. S. Duff & J. K. Reid (1983), *The Multifrontal Solution of Indefinite Sparse Symmetric
+    ///   Linear Equations*, ACM Trans. Math. Softw. 9(3), pp. 302–325 (MA27).
+    /// - O. Schenk & K. Gärtner (2006), *On Fast Factorization Pivoting Methods for Sparse
+    ///   Symmetric Indefinite Systems*, Electron. Trans. Numer. Anal. 23, pp. 158–179 (PARDISO).
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client associated with the device owning `a`.
+    /// - `a`: Square (`n × n`) device-resident [`CsrMatrix`] (full symmetric, lower-triangular, or
+    ///   upper-triangular storage).
+    /// - `ordering`: Fill-reducing permutation strategy ([`Ordering`]).
+    ///
+    /// # Returns
+    /// An unfactorized [`SparseLdlt`] solver bound to `a.pattern_id()`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is non-square or `ordering` is a
+    ///   [`Ordering::Custom`] permutation of wrong length.
+    /// - [`LibreSparseError::InvalidCsr`] or [`LibreSparseError::InvalidConfig`] if the pattern or
+    ///   custom permutation is invalid.
+    /// - [`LibreSparseError::DeviceError`] if reading `a`'s pattern to the host fails.
     pub fn analyze_csr<Src: Float + CubeElement>(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, Src>,
@@ -3693,7 +3839,31 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
         Self::analyze_csr_with_config(client, a, ordering, LdltConfig::default())
     }
 
-    /// Same as [`Self::analyze_csr`] with an explicit [`LdltConfig`].
+    /// Run symbolic `L D Lᵀ` analysis directly from a device-resident square [`CsrMatrix`] with an
+    /// explicit [`LdltConfig`].
+    ///
+    /// Same as [`Self::analyze_csr`], applying custom Bunch–Kaufman, regularization, supernode,
+    /// and equilibration settings.
+    ///
+    /// # References
+    /// - I. S. Duff (2004), *MA57*, ACM Trans. Math. Softw. 30(2), pp. 118–144.
+    /// - O. Schenk & K. Gärtner (2006), *PARDISO*, Electron. Trans. Numer. Anal. 23, pp. 158–179.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client associated with the device owning `a`.
+    /// - `a`: Square (`n × n`) device-resident [`CsrMatrix`].
+    /// - `ordering`: Fill-reducing permutation strategy ([`Ordering`]).
+    /// - `config`: Solver configuration ([`LdltConfig`]).
+    ///
+    /// # Returns
+    /// An unfactorized [`SparseLdlt`] solver bound to `a.pattern_id()`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is non-square or `ordering` is a
+    ///   [`Ordering::Custom`] permutation of wrong length.
+    /// - [`LibreSparseError::InvalidCsr`] or [`LibreSparseError::InvalidConfig`] if the pattern or
+    ///   custom permutation is invalid.
+    /// - [`LibreSparseError::DeviceError`] if reading `a`'s pattern to the host fails.
     pub fn analyze_csr_with_config<Src: Float + CubeElement>(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, Src>,
@@ -3714,14 +3884,36 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
         Ok(solver)
     }
 
-    /// Construct a GPU [`SparseLdlt`] solver from a precomputed [`SymbolicCholesky`] with default
-    /// [`LdltConfig`].
+    /// Construct a GPU [`SparseLdlt`] solver from a precomputed [`SymbolicCholesky`] plan using
+    /// default [`LdltConfig`] settings.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used to upload metadata and allocate GPU buffers.
+    /// - `symbolic`: Precomputed [`SymbolicCholesky`] factorization plan.
+    ///
+    /// # Returns
+    /// An unfactorized [`SparseLdlt`] solver ready for [`Self::factorize`] or
+    /// [`Self::factorize_device_status`].
     pub fn from_symbolic(client: &ComputeClient<R>, symbolic: SymbolicCholesky) -> Self {
         Self::from_symbolic_with_config(client, symbolic, LdltConfig::default())
     }
 
-    /// Construct a GPU [`SparseLdlt`] solver from a precomputed [`SymbolicCholesky`] and explicit
-    /// [`LdltConfig`].
+    /// Construct a GPU [`SparseLdlt`] solver from a precomputed [`SymbolicCholesky`] plan and an
+    /// explicit [`LdltConfig`].
+    ///
+    /// Uploads all static symbolic tables and pre-allocates the supernodal factor buffer
+    /// `l_values`, `W_10` workspace, `D` diagonal/subdiagonal buffer, intra-supernode pivot
+    /// metadata, contribution-block workspace, and solve scratch vectors on the GPU.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used to upload metadata and allocate GPU buffers.
+    /// - `symbolic`: Precomputed [`SymbolicCholesky`] factorization plan.
+    /// - `config`: Bunch–Kaufman pivoting, regularization, supernode, and equilibration settings
+    ///   ([`LdltConfig`]).
+    ///
+    /// # Returns
+    /// An unfactorized [`SparseLdlt`] solver ready for [`Self::factorize`] or
+    /// [`Self::factorize_device_status`].
     pub fn from_symbolic_with_config(
         client: &ComputeClient<R>,
         symbolic: SymbolicCholesky,
@@ -4116,32 +4308,96 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
         }
     }
 
-    /// Matrix dimension `n`.
+    /// Return the matrix dimension `n` of the analyzed `n × n` symmetric matrix.
+    ///
+    /// # Parameters
+    /// - `&self`: Solver instance.
+    ///
+    /// # Returns
+    /// The matrix order `n`.
     #[inline]
     pub fn dim(&self) -> usize {
         self.symbolic.n
     }
 
-    /// Returns `true` if numeric factors are currently populated and valid for [`Self::solve`].
+    /// Return `true` if numeric `L D Lᵀ` factors are currently populated and valid for
+    /// [`Self::solve`], [`Self::solve_mat`], and [`Self::solve_mat_in_place`].
+    ///
+    /// # Parameters
+    /// - `&self`: Solver instance.
+    ///
+    /// # Returns
+    /// `true` after a successful factorization; `false` otherwise.
     #[inline]
     pub fn is_factorized(&self) -> bool {
         self.factorized
     }
 
-    /// Underlying symbolic factorization plan.
+    /// Return a reference to the underlying precomputed [`SymbolicCholesky`] plan.
+    ///
+    /// # Parameters
+    /// - `&self`: Solver instance.
+    ///
+    /// # Returns
+    /// Shared reference to the [`SymbolicCholesky`] symbolic structure and permutation metadata.
     #[inline]
     pub fn symbolic(&self) -> &SymbolicCholesky {
         &self.symbolic
     }
 
-    /// Last inertia computed by [`Self::factorize`].
+    /// Return the last Sylvester [`Inertia`] read back to the host by [`Self::factorize`].
+    ///
+    /// Note: if only [`Self::factorize_device_status`] was called, read the returned
+    /// [`LdltInertiaStatus`] directly instead.
+    ///
+    /// # Parameters
+    /// - `&self`: Solver instance.
+    ///
+    /// # Returns
+    /// The cached [`Inertia`] (`positive`, `negative`, `zero` counts).
     #[inline]
     pub fn inertia(&self) -> Inertia {
         self.last_inertia
     }
 
-    /// Perform GPU numeric $L D L^T$ factorization with **zero host synchronization** and **zero
-    /// workspace allocations**, returning an owned handle to the device-resident [`LdltInertiaStatus`].
+    /// Perform GPU numeric supernodal / multifrontal symmetric indefinite `L D Lᵀ` factorization
+    /// (`P A Pᵀ = L D Lᵀ`, or `P D_s A D_s Pᵀ = L D Lᵀ` when symmetric equilibration is enabled)
+    /// with **zero host synchronization** and **zero workspace allocations** (when equilibration is
+    /// [`EquilibrationMethod::None`]).
+    ///
+    /// Sweeps bottom-up across elimination-tree levels: for each supernode, performs conflict-free
+    /// child-to-parent extend-add, intra-supernode `1×1` / `2×2` Bunch–Kaufman pivoting on the
+    /// diagonal block `F_11`, off-diagonal solve `W_10` / `L_21` respecting `1×1` and `2×2` pivot
+    /// blocks, and symmetric Schur complement accumulation `C_s ← C_s - L_21 D_11 L_21ᵀ`.
+    /// Accumulates Sylvester inertia counts into a device-resident [`LdltInertiaStatus`].
+    ///
+    /// # References
+    /// - I. S. Duff & J. K. Reid (1983), *The Multifrontal Solution of Indefinite Sparse Symmetric
+    ///   Linear Equations*, ACM Trans. Math. Softw. 9(3), pp. 302–325 (MA27).
+    /// - I. S. Duff (2004), *MA57 — A Code for the Solution of Sparse Symmetric Definite and
+    ///   Indefinite Systems*, ACM Trans. Math. Softw. 30(2), pp. 118–144.
+    /// - O. Schenk & K. Gärtner (2006), *On Fast Factorization Pivoting Methods for Sparse
+    ///   Symmetric Indefinite Systems*, Electron. Trans. Numer. Anal. 23, pp. 158–179 (PARDISO).
+    /// - J. R. Bunch & L. Kaufman (1977), *Some Stable Methods for Calculating Inertia and Solving
+    ///   Symmetric Linear Systems*, Math. Comp. 31(137), pp. 163–179.
+    ///
+    /// # Parameters
+    /// - `&mut self`: Solver instance whose pre-allocated factor and pivot buffers will be
+    ///   overwritten.
+    /// - `client`: CubeCL compute client associated with the device owning `self` and `a`.
+    /// - `a`: Square (`n × n`) symmetric [`CsrMatrix`] sharing the exact sparsity pattern analyzed
+    ///   when creating `self`.
+    ///
+    /// # Returns
+    /// An owned [`LdltInertiaStatus`] handle holding device-resident `[positive, negative, zero]`
+    /// inertia counts.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a.nrows() != self.dim()`,
+    ///   `a.ncols() != self.dim()`, or `a.nnz() != self.symbolic().nnz_a()`.
+    /// - [`LibreSparseError::InvalidCsr`] if `self` was created via [`Self::analyze_csr`] and
+    ///   `a.pattern_id()` does not match the analyzed matrix.
+    /// - [`LibreSparseError::DeviceError`] if optional symmetric equilibration fails on the device.
     pub fn factorize_device_status(
         &mut self,
         client: &ComputeClient<R>,
@@ -4734,7 +4990,48 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
         Ok(status)
     }
 
-    /// Perform GPU numeric $L D L^T$ factorization and return the computed [`Inertia`].
+    /// Performs GPU numeric symmetric indefinite `L D Lᵀ` factorization and returns the
+    /// matrix [`Inertia`].
+    ///
+    /// Executes the supernodal multifrontal Bunch–Kaufman factorization via
+    /// [`Self::factorize_device_status`] and synchronizes once to read back the diagonal
+    /// inertia counts and singularity status. On success, the solver caches the returned
+    /// [`Inertia`] (accessible via [`Self::inertia`]) and marks the factors valid for
+    /// [`Self::solve`], [`Self::solve_mat`], and [`Self::solve_mat_in_place`].
+    ///
+    /// This method can be called repeatedly on matrices sharing the same sparsity pattern
+    /// (for example across interior-point or SQP iterations) while reusing the symbolic
+    /// analysis and pre-allocated GPU buffers.
+    ///
+    /// # References
+    ///
+    /// - J. R. Bunch and L. Kaufman, *"Some Stable Methods for Calculating Inertia and Solving
+    ///   Symmetric Linear Systems"*, Mathematics of Computation 31(137):163–179, 1977.
+    /// - I. S. Duff, *"MA57—A Code for the Solution of Sparse Symmetric Definite and Indefinite
+    ///   Systems"*, ACM TOMS 30(2):118–144, 2004.
+    /// - O. Schenk and K. Gärtner, *"On Fast Factorization Pivoting Methods for Sparse
+    ///   Symmetric Indefinite Systems"*, ETNA 23:158–179, 2006.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Mutable reference to this solver; stores the numeric `L`, `D`, and intra-front
+    ///   pivot factors and updates [`Self::inertia`] upon success.
+    /// - `client`: Active CubeCL compute client used to run GPU kernels and read back inertia.
+    /// - `a`: Symmetric sparse matrix in device CSR format matching the analyzed sparsity
+    ///   pattern and dimension. Both full symmetric CSR and lower-triangular-only CSR are
+    ///   accepted; only lower-triangular entries (`row ≥ col`) are assembled.
+    ///
+    /// # Returns
+    ///
+    /// The computed [`Inertia`] `(positive, negative, zero)` eigenvalue counts of `A` (which
+    /// are preserved under congruence `P D_s A D_s Pᵀ = L D Lᵀ` by Sylvester's law of inertia).
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square or its dimension does not
+    ///   match [`Self::dim`].
+    /// - [`LibreSparseError::SingularMatrix`] if an unrecoverable singular pivot occurs (for
+    ///   instance when `static_pivot_eps == 0.0` and a zero pivot is encountered).
     pub fn factorize(
         &mut self,
         client: &ComputeClient<R>,
@@ -4754,8 +5051,45 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
         Ok(inertia)
     }
 
-    /// Solve $A x = b$ using the current GPU $L D L^T$ factors (zero workspace allocations, zero
-    /// host synchronization).
+    /// Solves the symmetric linear system `A x = b` using the current GPU `L D Lᵀ` factors.
+    ///
+    /// Executes the full five-stage solve entirely on the GPU with **zero workspace
+    /// allocations** and **zero host synchronization**:
+    ///
+    /// 1. Optional symmetric equilibration `b̃ = D_s b` followed by fill-reducing permutation
+    ///    `y = P b̃`.
+    /// 2. Bottom-up supernodal forward substitution `L z = y` (applying intra-supernode
+    ///    Bunch–Kaufman permutations).
+    /// 3. Block-diagonal solve `D w = z` across 1×1 and 2×2 pivots.
+    /// 4. Top-down supernodal backward substitution `Lᵀ x_p = w` (applying inverse
+    ///    intra-supernode permutations).
+    /// 5. Inverse permutation `x = Pᵀ x_p` and optional equilibration unscaling `x ← D_s x`.
+    ///
+    /// # References
+    ///
+    /// - J. R. Bunch and L. Kaufman, *"Some Stable Methods for Calculating Inertia and Solving
+    ///   Symmetric Linear Systems"*, Mathematics of Computation 31(137):163–179, 1977.
+    /// - J. W. H. Liu, *"The Multifrontal Method for Sparse Matrix Solution: Theory and Practice"*,
+    ///   SIAM Review 34(1):82–109, 1992.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Mutable reference to this factorized solver (reuses internal device scratch
+    ///   vectors).
+    /// - `client`: Active CubeCL compute client.
+    /// - `b`: Right-hand side device vector of length [`Self::dim`].
+    /// - `x`: Output device vector of length [`Self::dim`] overwritten with the solution.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` after enqueueing the GPU triangular and block-diagonal solve kernels.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] or
+    ///   [`Self::factorize_device_status`] has not been called successfully.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.len()` or `x.len()` does not equal
+    ///   [`Self::dim`].
     pub fn solve(
         &mut self,
         client: &ComputeClient<R>,
@@ -5039,8 +5373,36 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
         Ok(())
     }
 
-    /// Solve $A X = B$ for multiple right-hand sides stored in column-major [`DenseMatrix`]es
-    /// (out-of-place, matching [`crate::SparseCholesky::solve_mat`]).
+    /// Solves the multi-right-hand-side symmetric linear system `A X = B` out-of-place for
+    /// column-major [`DenseMatrix`]es.
+    ///
+    /// Matches the out-of-place signature of [`crate::SparseCholesky::solve_mat`]. Extracts
+    /// each column of `b`, applies the full GPU `L D Lᵀ` solve (including any configured
+    /// symmetric equilibration), and writes the resulting column into `x`.
+    ///
+    /// # References
+    ///
+    /// - J. R. Bunch and L. Kaufman, *"Some Stable Methods for Calculating Inertia and Solving
+    ///   Symmetric Linear Systems"*, Mathematics of Computation 31(137):163–179, 1977.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Mutable reference to this factorized solver.
+    /// - `client`: Active CubeCL compute client.
+    /// - `b`: Column-major right-hand side matrix `B` of dimensions `n × nrhs`, where
+    ///   `n == self.dim()`.
+    /// - `x`: Column-major output matrix `X` of dimensions `n × nrhs` overwritten with the
+    ///   solution.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` after solving all `nrhs` columns on the GPU.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if the solver has not been factorized yet.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.nrows() != self.dim()`,
+    ///   `x.nrows() != self.dim()`, or `b.ncols() != x.ncols()`.
     pub fn solve_mat(
         &mut self,
         client: &ComputeClient<R>,
@@ -5109,7 +5471,32 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
         Ok(())
     }
 
-    /// Solve $A X = B$ for a dense matrix of right-hand sides `b` (overwriting `b` in-place).
+    /// Solves the multi-right-hand-side symmetric linear system `A X = B` in-place, overwriting
+    /// `b` with the solution `X`.
+    ///
+    /// Processes each column of `b` through [`Self::solve`] using reusable single-column device
+    /// buffers, avoiding allocation of a separate `n × nrhs` output matrix.
+    ///
+    /// # References
+    ///
+    /// - J. R. Bunch and L. Kaufman, *"Some Stable Methods for Calculating Inertia and Solving
+    ///   Symmetric Linear Systems"*, Mathematics of Computation 31(137):163–179, 1977.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Mutable reference to this factorized solver.
+    /// - `client`: Active CubeCL compute client.
+    /// - `b`: Column-major right-hand side matrix `B` of dimensions `n × nrhs` (`n == self.dim()`)
+    ///   that is overwritten in-place with the solution `X = A⁻¹ B`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` after overwriting all columns of `b` with the corresponding solutions.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if the solver has not been factorized yet.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.nrows() != self.dim()`.
     pub fn solve_mat_in_place(
         &mut self,
         client: &ComputeClient<R>,

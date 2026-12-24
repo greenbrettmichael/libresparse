@@ -1,23 +1,69 @@
-//! Distributed & Multi-GPU Multifrontal Sparse Direct Solvers (`cuDSS MG` parity).
+//! Distributed and multi-GPU multifrontal sparse direct solvers (`cuDSS MG` style).
 //!
-//! Uses exact recursive multilevel Nested Dissection vertex separators
-//! ([`DomainDecompositionPlan`]) to permute an $n \times n$ sparse system into exact block-arrow
-//! form with $P$ mutually independent interior subdomains $\Omega_0, \dots, \Omega_{P-1}$ and
-//! global vertex separator $\Gamma$:
+//! This module implements exact non-overlapping domain-decomposition (Schur-complement) sparse
+//! direct solvers for symmetric positive-definite (Cholesky), symmetric indefinite (`L D Lᵀ`
+//! with exact global Sylvester [`Inertia`]), and general non-symmetric (`LU` with transpose
+//! solves) linear systems across multiple GPUs or distributed MPI ranks.
 //!
-//! $$P_{\text{nd}} A P_{\text{nd}}^T = \begin{pmatrix}
-//!   A_{00} & & & B_0 \\
-//!   & \ddots & & \vdots \\
-//!   & & A_{P-1,P-1} & B_{P-1} \\
-//!   C_0 & \cdots & C_{P-1} & A_{\Gamma\Gamma}
-//! \end{pmatrix}$$
+//! # Block-Arrow Nested Dissection Formulation
 //!
-//! Each rank / GPU $p$ factorizes its interior subdomain $A_{pp}$ concurrently using GPU
-//! multifrontal [`SparseCholesky`], [`SparseLdlt`], or [`SparseLu`], computes its local Schur
-//! contribution $\Delta S_p = -C_p A_{pp}^{-1} B_p$ on GPU via batched `solve_mat` + `gemm`,
-//! reduces the global Schur complement $S_\Gamma$ across `comm`, and factorizes $S_\Gamma$ on GPU
-//! with [`DenseCholesky`], [`DenseLdlt`] (yielding exact global Sylvester [`Inertia`]), or
-//! [`DenseLu`].
+//! [`DomainDecompositionPlan`] recursively partitions the symmetric adjacency graph of an
+//! `n × n` sparse matrix via multilevel Nested Dissection vertex separators into `P` mutually
+//! independent interior subdomains `Ω_0, …, Ω_{P-1}` (with **strictly zero cross-edges**
+//! between any `Ω_p` and `Ω_q`, `p ≠ q`) and a global vertex separator `Γ`:
+//!
+//! ```text
+//!               ┌ A_{0,0}                 B_0     ┐
+//!               │          ⋱              ⋮       │
+//! P_nd A P_ndᵀ =│            A_{P-1,P-1}  B_{P-1} │
+//!               └ C_0      ⋯   C_{P-1}    A_{Γ,Γ} ┘
+//! ```
+//!
+//! (For symmetric systems `C_p = B_pᵀ`; for general non-symmetric systems a global
+//! Hopcroft–Karp maximum matching row permutation `Q_r` is applied first so structurally
+//! nonzero pivots lie on the diagonal of `Q_r A`.)
+//!
+//! # Distributed Schur-Complement Factorization and Solve
+//!
+//! 1. **Symbolic analysis** (`analyze`): computes [`DomainDecompositionPlan`], builds reusable
+//!    per-rank gather maps from global CSR indices to local `(A_pp, B_p, C_p, A_{Γ,Γ})`, and
+//!    runs local GPU symbolic analysis ([`SparseCholesky`], [`SparseLdlt`], or [`SparseLu`]) on
+//!    each rank's interior block `A_pp`.
+//! 2. **Numeric factorization** (`factorize` / `refactorize`): each rank / GPU `p` concurrently
+//!    factorizes `A_pp`, evaluates its local Schur-complement update
+//!    `ΔS_p = -C_p A_pp⁻¹ B_p` on GPU via batched `solve_mat` (or half-cost forward solve
+//!    `Z = L_pp⁻¹ P B_p`, `ΔS_p = -Zᵀ Z` for Cholesky) and `gemm`, reduces the global Schur
+//!    complement `S_Γ = A_{Γ,Γ} + Σ_p ΔS_p` across `comm`, and factorizes `S_Γ` on GPU using
+//!    [`DenseCholesky`], [`DenseLdlt`] (accumulating exact global Sylvester [`Inertia`]), or
+//!    [`DenseLu`]. Subsequent numeric updates with the same sparsity pattern reuse the symbolic
+//!    plan via `refactorize`.
+//! 3. **Triangular solve** (`solve` / `solve_mat`): computes local interior contributions
+//!    `y_p = A_pp⁻¹ b_p`, reduces the condensed separator right-hand side
+//!    `g_Γ = b_Γ - Σ_p C_p y_p`, solves `S_Γ x_Γ = g_Γ`, substitutes back into each interior
+//!    `A_pp x_p = b_p - B_p x_Γ` in parallel, and gathers the global solution vector(s).
+//!
+//! # Choosing Between `DistributedSparse*` and `MultiGpuSparse*`
+//!
+//! - Use [`DistributedSparseCholesky`], [`DistributedSparseLdlt`], and [`DistributedSparseLu`]
+//!   inside an explicit SPMD loop (one solver instance per rank/GPU communicating over any
+//!   [`Communicator`], such as [`crate::distributed::comm::MpiComm`] across nodes or
+//!   [`crate::distributed::comm::InProcessComm`] across threads).
+//! - Use [`MultiGpuSparseCholesky`], [`MultiGpuSparseLdlt`], and [`MultiGpuSparseLu`] as
+//!   ergonomic single-process multi-GPU facades (`cuDSS MG` style) that manage per-GPU solver
+//!   instances and scoped worker threads automatically over a [`MultiGpuContext`].
+//!
+//! # References
+//! - A. George, *Nested Dissection of a Regular Finite Element Mesh*, SIAM J. Numer. Anal.,
+//!   10(2):345–363, 1973.
+//! - B. F. Smith, P. E. Bjørstad, and W. D. Gropp, *Domain Decomposition: Parallel Multilevel
+//!   Methods for Elliptic Partial Differential Equations*, Cambridge University Press, 1996.
+//! - A. Toselli and O. B. Widlund, *Domain Decomposition Methods — Algorithms and Theory*,
+//!   Springer, 2005.
+//! - P. R. Amestoy, I. S. Duff, J.-Y. L'Excellent, and J. Koster, *A Fully Asynchronous
+//!   Multifrontal Solver Using Distributed Dynamic Scheduling*, SIAM J. Matrix Anal. Appl.,
+//!   23(1):15–41, 2001.
+//! - X. S. Li and J. W. Demmel, *SuperLU_DIST: A Scalable Distributed-Memory Sparse Direct
+//!   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
 
 use core::mem::size_of;
 
@@ -122,31 +168,71 @@ fn allreduce_sum_slice<F: Float + CubeElement + num_traits::Float>(
 // Exact Multilevel Nested Dissection Domain Decomposition Plan
 // ============================================================================
 
-/// Exact $P$-way Nested Dissection domain decomposition of an $n \times n$ sparse graph.
+/// Exact `P`-way Nested Dissection domain decomposition plan for an `n × n` sparse graph.
 ///
-/// Guarantees **zero cross-edges** between any two distinct interior subdomains $\Omega_p$ and
-/// $\Omega_q$ ($p \neq q$); all inter-subdomain edges pass exclusively through the global vertex
-/// separator $\Gamma$.
+/// Commonly used by [`DistributedSparseCholesky`], [`DistributedSparseLdlt`], and
+/// [`DistributedSparseLu`] (as well as custom domain-decomposition preconditioners or Schur
+/// solvers) to permute a sparse matrix into exact block-arrow form. It partitions the vertex
+/// set `{0, …, n - 1}` into `P` disjoint interior subdomains `Ω_0, …, Ω_{P-1}` and a global
+/// vertex separator `Γ` while guaranteeing **strictly zero cross-edges** between any two
+/// distinct interior subdomains `Ω_p` and `Ω_q` (`p ≠ q`); every inter-subdomain coupling
+/// passes exclusively through `Γ`.
+///
+/// For general non-symmetric systems, the plan also stores a row-matching permutation
+/// (`match_row_perm`) so that row `i` of `Q_r A` maps to original row `match_row_perm[i]`.
+///
+/// # References
+/// - A. George, *Nested Dissection of a Regular Finite Element Mesh*, SIAM J. Numer. Anal.,
+///   10(2):345–363, 1973.
+/// - G. Karypis and V. Kumar, *A Fast and High Quality Multilevel Scheme for Partitioning
+///   Irregular Graphs*, SIAM J. Sci. Comput., 20(1):359–392, 1998.
 #[derive(Debug, Clone)]
 pub struct DomainDecompositionPlan {
     n: usize,
     num_parts: usize,
-    /// `domains[p]` holds the original column (and matched row) indices belonging to $\Omega_p$.
+    /// `domains[p]` holds the original column (and matched row) indices belonging to `Ω_p`.
     domains: Vec<Vec<usize>>,
-    /// Global separator vertex indices $\Gamma$.
+    /// Global separator vertex indices `Γ`.
     separator: Vec<usize>,
-    /// `owner[v] = p` for interior vertex in $\Omega_p$, or `num_parts` for separator vertex in $\Gamma$.
+    /// `owner[v] = p` for interior vertex in `Ω_p`, or `num_parts` for separator vertex in `Γ`.
     owner: Vec<usize>,
     /// Local index of `v` within `domains[owner[v]]` or within `separator`.
     local_idx: Vec<usize>,
-    /// Row-matching permutation (`row i` of $Q_r A$ is original row `match_row_perm[i]`).
+    /// Row-matching permutation (`row i` of `Q_r A` is original row `match_row_perm[i]`).
     /// For symmetric solvers this is the identity `0..n`.
     match_row_perm: Vec<usize>,
 }
 
 impl DomainDecompositionPlan {
-    /// Partition a symmetric graph `adj` (`0..n`) into `num_parts >= 1` exact independent
-    /// subdomains plus a global vertex separator $\Gamma$.
+    /// Builds an exact `num_parts`-way Nested Dissection domain decomposition from a symmetric
+    /// adjacency list.
+    ///
+    /// Recursively bisects the vertex set using multilevel vertex separators until `num_parts`
+    /// subdomains are obtained. At every bisection level, any boundary vertex on side `0` still
+    /// adjacent to side `1` is promoted to the separator `Γ`, enforcing the strict
+    /// zero-cross-edge invariant between distinct interior subdomains. When `num_parts == 1`,
+    /// all vertices are placed in `Ω_0` with an empty separator (`|Γ| = 0`).
+    ///
+    /// # Parameters
+    /// - `adj`: Symmetric adjacency lists for vertices `0..n` (`adj[u]` lists neighbors of `u`).
+    /// - `num_parts`: Number of interior subdomains `P` (typically equal to
+    ///   [`Communicator::size`]); must be `>= 1`.
+    /// - `match_row_perm`: Row-matching permutation of length `n` mapping matched row `i` to
+    ///   original row `match_row_perm[i]` (pass `(0..n).collect()` for symmetric matrices).
+    ///
+    /// # Returns
+    /// A [`DomainDecompositionPlan`] encoding the `P` disjoint interior subdomains `Ω_p`, the
+    /// global vertex separator `Γ`, and vertex-to-owner lookup tables.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidConfig`] if `num_parts == 0`.
+    /// - [`LibreSparseError::DimensionMismatch`] if `match_row_perm.len() != adj.len()`.
+    ///
+    /// # References
+    /// - A. George, *Nested Dissection of a Regular Finite Element Mesh*, SIAM J. Numer. Anal.,
+    ///   10(2):345–363, 1973.
+    /// - G. Karypis and V. Kumar, *A Fast and High Quality Multilevel Scheme for Partitioning
+    ///   Irregular Graphs*, SIAM J. Sci. Comput., 20(1):359–392, 1998.
     pub fn build(adj: &[Vec<usize>], num_parts: usize, match_row_perm: Vec<usize>) -> Result<Self> {
         let n = adj.len();
         if num_parts == 0 {
@@ -270,35 +356,64 @@ impl DomainDecompositionPlan {
         Self::recurse_bisect(global_adj, &right_nodes, mid, r1, g2l, domains, separator);
     }
 
+    /// Returns the total matrix dimension `n` (number of graph vertices).
+    ///
+    /// # Returns
+    /// Total number of vertices `n = |Γ| + Σ_p |Ω_p|`.
     #[inline]
     pub fn dim(&self) -> usize {
         self.n
     }
 
+    /// Returns the number of interior subdomains `P` in the decomposition.
+    ///
+    /// # Returns
+    /// Subdomain count `P >= 1`.
     #[inline]
     pub fn num_parts(&self) -> usize {
         self.num_parts
     }
 
-    /// Global separator size $|\Gamma|$.
+    /// Returns the global vertex separator size `|Γ|`.
+    ///
+    /// This determines the dimension of the dense global Schur complement `S_Γ` (`|Γ| × |Γ|`)
+    /// assembled during factorization.
+    ///
+    /// # Returns
+    /// Number of vertices in the global separator `Γ`.
     #[inline]
     pub fn separator_size(&self) -> usize {
         self.separator.len()
     }
 
-    /// Interior subdomain size $|\Omega_p|$ for rank `p`.
+    /// Returns the number of interior vertices `|Ω_p|` owned by subdomain `p`.
+    ///
+    /// # Parameters
+    /// - `p`: Subdomain (rank) index in `0..self.num_parts()`.
+    ///
+    /// # Returns
+    /// Interior subdomain size `|Ω_p|`.
     #[inline]
     pub fn domain_size(&self, p: usize) -> usize {
         self.domains[p].len()
     }
 
-    /// Vertices belonging to interior subdomain $\Omega_p$.
+    /// Returns the slice of global vertex indices belonging to interior subdomain `Ω_p`.
+    ///
+    /// # Parameters
+    /// - `p`: Subdomain (rank) index in `0..self.num_parts()`.
+    ///
+    /// # Returns
+    /// Slice of original column (and matched row) indices in `Ω_p`.
     #[inline]
     pub fn domain_nodes(&self, p: usize) -> &[usize] {
         &self.domains[p]
     }
 
-    /// Global separator vertex indices $\Gamma$.
+    /// Returns the slice of global vertex indices forming the vertex separator `Γ`.
+    ///
+    /// # Returns
+    /// Slice of original column (and matched row) indices in `Γ`.
     #[inline]
     pub fn separator_nodes(&self) -> &[usize] {
         &self.separator
@@ -309,23 +424,23 @@ impl DomainDecompositionPlan {
 // Subdomain Extraction Map (Reusable Across Numeric Refactorizations)
 // ============================================================================
 
-/// Precomputed gather maps from global CSR value indices into rank `p`'s local $A_{pp}$, $B_p$,
-/// $C_p$, and (for rank 0) $A_{\Gamma\Gamma}$, enabling zero-reanalysis numeric `refactorize`.
+/// Precomputed gather maps from global CSR value indices into rank `p`'s local `A_pp`, `B_p`,
+/// `C_p`, and (for rank 0) `A_{Γ,Γ}`, enabling zero-reanalysis numeric `refactorize`.
 struct LocalSubdomainMap {
-    /// Local interior size $n_p$.
+    /// Local interior size `n_p`.
     n_p: usize,
-    /// Global separator indices actively coupled to $\Omega_p$ (sorted subset of `0..|\Gamma|`).
+    /// Global separator indices actively coupled to `Ω_p` (sorted subset of `0..|Γ|`).
     active_sep: Vec<usize>,
-    /// CSR structure of $A_{pp}$ (`n_p x n_p`).
+    /// CSR structure of `A_pp` (`n_p × n_p`).
     a_pp_row_ptr: Vec<i32>,
     a_pp_col_idx: Vec<i32>,
-    /// Index into global CSR `values` for each nonzero in $A_{pp}$.
+    /// Index into global CSR `values` for each nonzero in `A_pp`.
     a_pp_src_idx: Vec<usize>,
-    /// Entries of $B_p$ (`n_p x s_p`): `(local_row, local_sep_col, global_csr_val_idx)`.
+    /// Entries of `B_p` (`n_p × s_p`): `(local_row, local_sep_col, global_csr_val_idx)`.
     b_p_entries: Vec<(usize, usize, usize)>,
-    /// Entries of $C_p$ (`s_p x n_p`): `(local_sep_row, local_col, global_csr_val_idx)`.
+    /// Entries of `C_p` (`s_p × n_p`): `(local_sep_row, local_col, global_csr_val_idx)`.
     c_p_entries: Vec<(usize, usize, usize)>,
-    /// Entries of $A_{\Gamma\Gamma}$ (`s x s`, populated only on rank 0): `(sep_r, sep_c, val_idx)`.
+    /// Entries of `A_{Γ,Γ}` (`s × s`, populated only on rank 0): `(sep_r, sep_c, val_idx)`.
     a_gg_entries: Vec<(usize, usize, usize)>,
 }
 
@@ -594,26 +709,82 @@ fn build_csr_from_triples<R: Runtime, F: Float + CubeElement + num_traits::Float
     Ok((csr, src))
 }
 
-/// Distributed / multi-GPU multifrontal sparse Cholesky solver ($A = L L^T$ for SPD $A$).
+/// Distributed and multi-GPU multifrontal sparse Cholesky solver (`A = L Lᵀ`) for symmetric
+/// positive-definite (SPD) linear systems.
+///
+/// Commonly used in SPMD applications (both multi-node MPI via
+/// [`crate::distributed::comm::MpiComm`] and multi-threaded multi-GPU via
+/// [`crate::distributed::comm::InProcessComm`]) when solving large SPD sparse systems from
+/// elliptic PDEs, structural mechanics, or normal equations where the factorization exceeds a
+/// single GPU's memory or compute budget. For single-process multi-GPU applications without a
+/// manual SPMD loop, see the [`MultiGpuSparseCholesky`] facade.
+///
+/// Uses [`DomainDecompositionPlan`] to partition `A` into `P` independent interior SPD blocks
+/// `A_pp` and a global vertex separator `Γ`. Each rank keeps its sparse coupling blocks `B_p`
+/// and `B_pᵀ` on GPU in CSR format for `O(nnz(B_p))` solves, computes `Z = L_pp⁻¹ P B_p` via a
+/// half-cost forward solve and `ΔS_p = -Zᵀ Z` via `gemm`, reduces the symmetric global Schur
+/// complement `S_Γ` across `comm`, and factorizes `S_Γ = L_Γ L_Γᵀ` on rank 0 using GPU
+/// [`DenseCholesky`].
+///
+/// # References
+/// - A. George, *Nested Dissection of a Regular Finite Element Mesh*, SIAM J. Numer. Anal.,
+///   10(2):345–363, 1973.
+/// - B. F. Smith, P. E. Bjørstad, and W. D. Gropp, *Domain Decomposition: Parallel Multilevel
+///   Methods for Elliptic Partial Differential Equations*, Cambridge University Press, 1996.
+/// - T. A. Davis, *Direct Methods for Sparse Linear Systems*, SIAM, 2006.
 pub struct DistributedSparseCholesky<R: Runtime, F: Float + CubeElement> {
     plan: DomainDecompositionPlan,
     rank: usize,
     map: LocalSubdomainMap,
     local_csr: Option<CsrMatrix<R, F>>,
     local_chol: Option<SparseCholesky<R, F>>,
-    /// Sparse coupling matrix $B_p$ (`n_p x s_p`) on device for $O(\mathrm{nnz}(B_p))$ solves & GPU scatter.
+    /// Sparse coupling matrix `B_p` (`n_p × s_p`) on device for `O(nnz(B_p))` solves and GPU scatter.
     b_p_csr: Option<CsrMatrix<R, F>>,
     b_p_src_idx: Vec<usize>,
-    /// Sparse transpose coupling matrix $B_p^T$ (`s_p x n_p`) on device for $O(\mathrm{nnz}(B_p))$ solves.
+    /// Sparse transpose coupling matrix `B_pᵀ` (`s_p × n_p`) on device for `O(nnz(B_p))` solves.
     b_p_t_csr: Option<CsrMatrix<R, F>>,
     b_p_t_src_idx: Vec<usize>,
-    /// Dense separator Cholesky factor $S_\Gamma = L_\Gamma L_\Gamma^T$ (stored on rank 0).
+    /// Dense separator Cholesky factor `S_Γ = L_Γ L_Γᵀ` (stored on rank 0).
     sep_chol: Option<DenseCholesky<R, F>>,
     factorized: bool,
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseCholesky<R, F> {
-    /// Perform distributed symbolic analysis (exact Nested Dissection + per-GPU symbolic Cholesky).
+    /// Performs distributed symbolic analysis for an `n × n` symmetric positive-definite CSR
+    /// sparsity pattern.
+    ///
+    /// Builds the exact `comm.size()`-way [`DomainDecompositionPlan`] from the symmetrized CSR
+    /// graph, constructs reusable per-rank gather maps for `A_pp`, `B_p`, `B_pᵀ`, and `A_{Γ,Γ}`,
+    /// uploads the sparse coupling structures to GPU, and executes local GPU symbolic Cholesky
+    /// analysis ([`SparseCholesky::analyze_csr`]) on each rank's interior block `A_pp` using the
+    /// specified fill-reducing `ordering`.
+    ///
+    /// All ranks in `comm` must pass identical `(n, row_ptr, col_idx)`.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client for this rank's GPU.
+    /// - `comm`: Communicator shared across all participating ranks.
+    /// - `n`: Global matrix dimension `n` (square `n × n`).
+    /// - `row_ptr`: Global CSR row pointer array of length `n + 1`.
+    /// - `col_idx`: Global CSR column index array of length `nnz`.
+    /// - `ordering`: Fill-reducing permutation strategy ([`Ordering`]) applied locally to each
+    ///   rank's interior block `A_pp`.
+    ///
+    /// # Returns
+    /// An unfactorized [`DistributedSparseCholesky`] handle ready for [`Self::factorize`] and
+    /// repeated [`Self::refactorize`] calls on matrices with the same sparsity pattern.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `row_ptr.len() != n + 1` or
+    ///   `col_idx.len() != row_ptr[n]`.
+    /// - [`LibreSparseError::InvalidCsr`] or [`LibreSparseError::InvalidConfig`] if CSR
+    ///   construction or domain decomposition fails.
+    /// - Propagates any local GPU symbolic Cholesky error.
+    ///
+    /// # References
+    /// - A. George, *Nested Dissection of a Regular Finite Element Mesh*, SIAM J. Numer. Anal.,
+    ///   10(2):345–363, 1973.
+    /// - T. A. Davis, *Direct Methods for Sparse Linear Systems*, SIAM, 2006, Chapter 4.
     pub fn analyze(
         client: &ComputeClient<R>,
         comm: &dyn Communicator,
@@ -673,22 +844,63 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseCh
         })
     }
 
+    /// Returns the global matrix dimension `n`.
+    ///
+    /// # Returns
+    /// Matrix dimension `n`.
     #[inline]
     pub fn dim(&self) -> usize {
         self.plan.n
     }
 
+    /// Returns the Nested Dissection [`DomainDecompositionPlan`] computed during analysis.
+    ///
+    /// # Returns
+    /// Reference to the solver's [`DomainDecompositionPlan`].
     #[inline]
     pub fn plan(&self) -> &DomainDecompositionPlan {
         &self.plan
     }
 
+    /// Returns `true` if a valid numeric factorization is currently stored and ready for solves.
+    ///
+    /// # Returns
+    /// `true` after a successful [`Self::factorize`] or [`Self::refactorize`], `false` otherwise.
     #[inline]
     pub fn is_factorized(&self) -> bool {
         self.factorized
     }
 
-    /// Compute the distributed numeric Cholesky factorization across all ranks.
+    /// Computes the distributed numeric Cholesky factorization across all ranks.
+    ///
+    /// Each rank gathers its numeric values for `A_pp`, factorizes `A_pp = Pᵀ L_pp L_ppᵀ P`
+    /// locally on GPU, scatters sparse `B_p` into a dense GPU buffer, computes the permuted
+    /// forward solve `Z = L_pp⁻¹ P B_p` (twice as fast as a full triangular solve), and forms
+    /// its symmetric Schur-complement contribution `ΔS_p = -Zᵀ Z` via GPU `gemm`. Contributions
+    /// are summed across `comm` with `A_{Γ,Γ}` (added on rank 0), symmetrized, and factorized on
+    /// rank 0 with [`DenseCholesky::factorize_new`]. Failure on any rank is synchronized across
+    /// `comm` so all ranks return an error consistently.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client for this rank's GPU.
+    /// - `comm`: Communicator shared across all participating ranks.
+    /// - `global_values`: Global CSR nonzero values matching the sparsity pattern passed to
+    ///   [`Self::analyze`].
+    ///
+    /// # Returns
+    /// `Ok(())` once all interior blocks and the global Schur complement have been factorized.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::NotPositiveDefinite`] if any local interior block `A_pp` or the
+    ///   global Schur complement `S_Γ` fails positive-definiteness during Cholesky factorization.
+    /// - Propagates any GPU kernel, memory transfer, or communicator collective errors.
+    ///
+    /// # References
+    /// - B. F. Smith, P. E. Bjørstad, and W. D. Gropp, *Domain Decomposition: Parallel Multilevel
+    ///   Methods for Elliptic Partial Differential Equations*, Cambridge University Press, 1996,
+    ///   Section 4.1 (Schur Complement Methods).
+    /// - G. H. Golub and C. F. Van Loan, *Matrix Computations*, 4th ed., Johns Hopkins
+    ///   University Press, 2013, Section 4.2.
     pub fn factorize(
         &mut self,
         client: &ComputeClient<R>,
@@ -822,7 +1034,28 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseCh
         Ok(())
     }
 
-    /// Refactorize with new numeric values reusing the existing Nested Dissection & symbolic plan.
+    /// Refactorizes the matrix with new numeric values while reusing the existing Nested
+    /// Dissection plan and per-GPU symbolic Cholesky structures.
+    ///
+    /// Equivalent to calling [`Self::factorize`] with updated CSR nonzero values for the same
+    /// sparsity pattern, avoiding symbolic reanalysis overhead across nonlinear Newton iterations
+    /// or time steps.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client for this rank's GPU.
+    /// - `comm`: Communicator shared across all participating ranks.
+    /// - `global_values`: Updated global CSR nonzero values matching the analyzed sparsity pattern.
+    ///
+    /// # Returns
+    /// `Ok(())` once the updated numeric factorization succeeds across all ranks.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::NotPositiveDefinite`] if any interior block `A_pp` or the global
+    ///   Schur complement `S_Γ` is not positive definite.
+    /// - Propagates any GPU kernel, memory transfer, or communicator collective errors.
+    ///
+    /// # References
+    /// - T. A. Davis, *Direct Methods for Sparse Linear Systems*, SIAM, 2006, Section 4.9.
     pub fn refactorize(
         &mut self,
         client: &ComputeClient<R>,
@@ -832,7 +1065,35 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseCh
         self.factorize(client, comm, global_values)
     }
 
-    /// Solve $A x = b$ for a single RHS vector (returns the global solution on every rank).
+    /// Solves the SPD system `A x = b` for a single right-hand side vector, returning the global
+    /// solution vector on every rank.
+    ///
+    /// Executes the three-stage Schur-complement triangular solve:
+    /// 1. Local interior solve `y_p = A_pp⁻¹ b_p` and sparse GPU SpMV contribution
+    ///    `Δg_p = -B_pᵀ y_p` on every rank concurrently;
+    /// 2. Global `Allreduce(SUM)` of `g_Γ = b_Γ + Σ_p Δg_p`, dense GPU Cholesky solve
+    ///    `S_Γ x_Γ = g_Γ` on rank 0, and broadcast of `x_Γ` to all ranks;
+    /// 3. Parallel interior back-substitution `A_pp x_p = b_p - B_p x_Γ` via sparse GPU SpMV,
+    ///    followed by `Allgatherv` assembly of the full solution `x`.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client for this rank's GPU.
+    /// - `comm`: Communicator shared across all participating ranks.
+    /// - `b_global`: Global right-hand side vector of length `self.dim()`.
+    ///
+    /// # Returns
+    /// The global solution vector `x` of length `self.dim()` (identical on every rank).
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not completed
+    ///   successfully.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b_global.len() != self.dim()`.
+    /// - Propagates any local solve, GPU SpMV, memory transfer, or communicator collective errors.
+    ///
+    /// # References
+    /// - B. F. Smith, P. E. Bjørstad, and W. D. Gropp, *Domain Decomposition: Parallel Multilevel
+    ///   Methods for Elliptic Partial Differential Equations*, Cambridge University Press, 1996,
+    ///   Section 4.1.
     pub fn solve(
         &mut self,
         client: &ComputeClient<R>,
@@ -938,7 +1199,33 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseCh
         assemble_global_solution(comm, &self.plan, 1, &x_local_host, &x_sep, false)
     }
 
-    /// Solve $A X = B$ for `nrhs` column-major right-hand sides.
+    /// Solves the SPD system `A X = B` for `nrhs` column-major right-hand sides simultaneously,
+    /// returning the global column-major solution matrix on every rank.
+    ///
+    /// Batches all `nrhs` right-hand sides through GPU `solve_mat` and sparse GPU `csr_spmm`
+    /// (`B_pᵀ Y_p` and `B_p X_Γ`), amortizing kernel launch and collective communication latency
+    /// across multiple right-hand sides.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client for this rank's GPU.
+    /// - `comm`: Communicator shared across all participating ranks.
+    /// - `nrhs`: Number of right-hand side columns (`0` returns an empty `Vec`).
+    /// - `b_global_cm`: Column-major global right-hand side buffer of length `self.dim() * nrhs`.
+    ///
+    /// # Returns
+    /// Column-major global solution matrix `X` of length `self.dim() * nrhs` (identical on every
+    /// rank).
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not completed
+    ///   successfully.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b_global_cm.len() != self.dim() * nrhs`.
+    /// - Propagates any local batched solve, GPU SpMM, memory transfer, or communicator errors.
+    ///
+    /// # References
+    /// - B. F. Smith, P. E. Bjørstad, and W. D. Gropp, *Domain Decomposition: Parallel Multilevel
+    ///   Methods for Elliptic Partial Differential Equations*, Cambridge University Press, 1996,
+    ///   Section 4.1.
     pub fn solve_mat(
         &mut self,
         client: &ComputeClient<R>,
@@ -1075,8 +1362,29 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseCh
 // DistributedSparseLdlt<R, F> (Symmetric Indefinite + Exact Global Inertia)
 // ============================================================================
 
-/// Distributed / multi-GPU symmetric indefinite multifrontal $L D L^T$ solver with exact global
-/// Sylvester [`Inertia`].
+/// Distributed and multi-GPU symmetric indefinite multifrontal sparse `L D Lᵀ` solver with
+/// exact global Sylvester [`Inertia`].
+///
+/// Commonly used in SPMD applications for large symmetric indefinite linear systems — such as
+/// KKT saddle-point systems in interior-point optimization, mixed finite elements (Stokes /
+/// elasticity), or shift-and-invert eigenvalue solvers — where positive definiteness does not
+/// hold and exact inertia `(n_+, n_-, n_0)` is needed for trust-region regularization or
+/// spectrum slicing. For single-process multi-GPU usage without an explicit SPMD loop, see
+/// [`MultiGpuSparseLdlt`].
+///
+/// Partitions the matrix via [`DomainDecompositionPlan`], factorizes each interior subdomain
+/// `A_pp` concurrently with GPU [`SparseLdlt`] (Bunch–Kaufman `1×1` / `2×2` pivoting), forms
+/// `ΔS_p = -B_pᵀ A_pp⁻¹ B_p` on GPU, reduces the global Schur complement `S_Γ`, and factorizes
+/// `S_Γ` with [`DenseLdlt`]. By Sylvester's law of inertia and block-congruence, the exact
+/// global inertia equals `inertia(A) = Σ_p inertia(A_pp) + inertia(S_Γ)`.
+///
+/// # References
+/// - J. R. Bunch and L. Kaufman, *Some Stable Methods for Calculating Inertia and Solving
+///   Symmetric Linear Systems*, Math. Comp., 31(137):163–179, 1977.
+/// - I. S. Duff and J. K. Reid, *The Multifrontal Solution of Indefinite Sparse Symmetric
+///   Linear Systems*, ACM Trans. Math. Softw., 9(3):302–325, 1983.
+/// - O. Schenk and K. Gärtner, *On Fast Factorization Pivoting Methods for Sparse Symmetric
+///   Indefinite Systems*, Electron. Trans. Numer. Anal., 23:158–179, 2006.
 pub struct DistributedSparseLdlt<R: Runtime, F: Float + CubeElement> {
     plan: DomainDecompositionPlan,
     rank: usize,
@@ -1090,7 +1398,39 @@ pub struct DistributedSparseLdlt<R: Runtime, F: Float + CubeElement> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLdlt<R, F> {
-    /// Perform distributed symbolic analysis for a symmetric indefinite matrix.
+    /// Performs distributed symbolic analysis for an `n × n` symmetric indefinite CSR sparsity
+    /// pattern.
+    ///
+    /// Builds the exact `comm.size()`-way [`DomainDecompositionPlan`] from the symmetrized CSR
+    /// graph, constructs reusable per-rank gather maps, and runs local GPU symbolic `L D Lᵀ`
+    /// analysis ([`SparseLdlt::analyze_csr_with_config`]) on each rank's interior block `A_pp`.
+    ///
+    /// All ranks in `comm` must pass identical `(n, row_ptr, col_idx)`.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client for this rank's GPU.
+    /// - `comm`: Communicator shared across all participating ranks.
+    /// - `n`: Global matrix dimension `n` (square `n × n`).
+    /// - `row_ptr`: Global CSR row pointer array of length `n + 1`.
+    /// - `col_idx`: Global CSR column index array of length `nnz`.
+    /// - `ordering`: Fill-reducing permutation strategy ([`Ordering`]) applied locally to each
+    ///   rank's interior block `A_pp`.
+    /// - `config`: Local `L D Lᵀ` pivoting and regularization configuration ([`LdltConfig`]).
+    ///
+    /// # Returns
+    /// An unfactorized [`DistributedSparseLdlt`] handle ready for [`Self::factorize`] and
+    /// repeated [`Self::refactorize`] calls on matrices with the same sparsity pattern.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `row_ptr.len() != n + 1` or
+    ///   `col_idx.len() != row_ptr[n]`.
+    /// - [`LibreSparseError::InvalidCsr`] or [`LibreSparseError::InvalidConfig`] if CSR
+    ///   construction, domain decomposition, or `config` validation fails.
+    /// - Propagates any local GPU symbolic `L D Lᵀ` error.
+    ///
+    /// # References
+    /// - I. S. Duff and J. K. Reid, *The Multifrontal Solution of Indefinite Sparse Symmetric
+    ///   Linear Systems*, ACM Trans. Math. Softw., 9(3):302–325, 1983.
     pub fn analyze(
         client: &ComputeClient<R>,
         comm: &dyn Communicator,
@@ -1135,29 +1475,75 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLd
         })
     }
 
+    /// Returns the global matrix dimension `n`.
+    ///
+    /// # Returns
+    /// Matrix dimension `n`.
     #[inline]
     pub fn dim(&self) -> usize {
         self.plan.n
     }
 
+    /// Returns the Nested Dissection [`DomainDecompositionPlan`] computed during analysis.
+    ///
+    /// # Returns
+    /// Reference to the solver's [`DomainDecompositionPlan`].
     #[inline]
     pub fn plan(&self) -> &DomainDecompositionPlan {
         &self.plan
     }
 
+    /// Returns `true` if a valid numeric factorization is currently stored and ready for solves.
+    ///
+    /// # Returns
+    /// `true` after a successful [`Self::factorize`] or [`Self::refactorize`], `false` otherwise.
     #[inline]
     pub fn is_factorized(&self) -> bool {
         self.factorized
     }
 
-    /// Exact global Sylvester [`Inertia`] (`positive`, `negative`, `zero` eigenvalues) summed
-    /// across all interior subdomains and the Schur-complement separator.
+    /// Returns the exact global Sylvester [`Inertia`] (`positive`, `negative`, and `zero`
+    /// eigenvalue counts) of the factorized symmetric matrix.
+    ///
+    /// Computed as `Σ_p inertia(A_pp) + inertia(S_Γ)` via [`Communicator::allreduce_sum_u64`].
+    /// Returns [`Inertia::default`] before the first successful factorization.
+    ///
+    /// # Returns
+    /// Global [`Inertia`] `(n_+, n_-, n_0)` of the factorized matrix `A`.
     #[inline]
     pub fn inertia(&self) -> Inertia {
         self.inertia
     }
 
-    /// Compute the distributed numeric $L D L^T$ factorization and exact global Sylvester inertia.
+    /// Computes the distributed numeric `L D Lᵀ` factorization and exact global Sylvester
+    /// [`Inertia`] across all ranks.
+    ///
+    /// Each rank factorizes its interior block `A_pp` on GPU with [`SparseLdlt`], builds the
+    /// dense coupling matrix `B_p` on GPU, solves `A_pp W_p = B_p`, computes
+    /// `ΔS_p = -B_pᵀ W_p` via GPU `gemm`, reduces both the interior inertia counts and the
+    /// global Schur complement `S_Γ` across `comm`, symmetrizes `S_Γ`, and factorizes `S_Γ` on
+    /// GPU via [`DenseLdlt::factorize_new`].
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client for this rank's GPU.
+    /// - `comm`: Communicator shared across all participating ranks.
+    /// - `global_values`: Global CSR nonzero values matching the sparsity pattern passed to
+    ///   [`Self::analyze`].
+    ///
+    /// # Returns
+    /// `Ok(())` once the distributed `L D Lᵀ` factorization and global [`Inertia`] have been
+    /// computed.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::SingularMatrix`] if any local interior block `A_pp` or the global
+    ///   Schur complement `S_Γ` encounters an exact zero pivot (unless regularized by `config`).
+    /// - Propagates any GPU kernel, memory transfer, or communicator collective errors.
+    ///
+    /// # References
+    /// - J. R. Bunch and L. Kaufman, *Some Stable Methods for Calculating Inertia and Solving
+    ///   Symmetric Linear Systems*, Math. Comp., 31(137):163–179, 1977.
+    /// - B. F. Smith, P. E. Bjørstad, and W. D. Gropp, *Domain Decomposition: Parallel Multilevel
+    ///   Methods for Elliptic Partial Differential Equations*, Cambridge University Press, 1996.
     pub fn factorize(
         &mut self,
         client: &ComputeClient<R>,
@@ -1271,7 +1657,28 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLd
         Ok(())
     }
 
-    /// Refactorize with new numeric values reusing the existing Nested Dissection & symbolic plan.
+    /// Refactorizes the matrix with new numeric values while reusing the existing Nested
+    /// Dissection plan and per-GPU symbolic `L D Lᵀ` structures, updating the global [`Inertia`].
+    ///
+    /// Equivalent to calling [`Self::factorize`] with updated CSR nonzero values for the same
+    /// sparsity pattern.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client for this rank's GPU.
+    /// - `comm`: Communicator shared across all participating ranks.
+    /// - `global_values`: Updated global CSR nonzero values matching the analyzed sparsity pattern.
+    ///
+    /// # Returns
+    /// `Ok(())` once the updated numeric `L D Lᵀ` factorization and global [`Inertia`] succeed.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::SingularMatrix`] if any interior block `A_pp` or the global Schur
+    ///   complement `S_Γ` is numerically singular.
+    /// - Propagates any GPU kernel, memory transfer, or communicator collective errors.
+    ///
+    /// # References
+    /// - I. S. Duff and J. K. Reid, *The Multifrontal Solution of Indefinite Sparse Symmetric
+    ///   Linear Systems*, ACM Trans. Math. Softw., 9(3):302–325, 1983.
     pub fn refactorize(
         &mut self,
         client: &ComputeClient<R>,
@@ -1281,7 +1688,33 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLd
         self.factorize(client, comm, global_values)
     }
 
-    /// Solve $A x = b$ for a single RHS vector.
+    /// Solves the symmetric indefinite system `A x = b` for a single right-hand side vector,
+    /// returning the global solution vector on every rank.
+    ///
+    /// Executes the three-stage Schur-complement triangular solve:
+    /// 1. Local interior solve `y_p = A_pp⁻¹ b_p` and GPU `gemv` contribution `Δg_p = -B_pᵀ y_p`;
+    /// 2. Global `Allreduce(SUM)` of `g_Γ = b_Γ + Σ_p Δg_p` and dense GPU `L D Lᵀ` solve
+    ///    `S_Γ x_Γ = g_Γ`;
+    /// 3. Parallel interior back-substitution `A_pp x_p = b_p - B_p x_Γ` followed by `Allgatherv`
+    ///    assembly of the global vector `x`.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client for this rank's GPU.
+    /// - `comm`: Communicator shared across all participating ranks.
+    /// - `b_global`: Global right-hand side vector of length `self.dim()`.
+    ///
+    /// # Returns
+    /// The global solution vector `x` of length `self.dim()` (identical on every rank).
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not completed
+    ///   successfully.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b_global.len() != self.dim()`.
+    /// - Propagates any local solve, GPU BLAS, memory transfer, or communicator collective errors.
+    ///
+    /// # References
+    /// - B. F. Smith, P. E. Bjørstad, and W. D. Gropp, *Domain Decomposition: Parallel Multilevel
+    ///   Methods for Elliptic Partial Differential Equations*, Cambridge University Press, 1996.
     pub fn solve(
         &mut self,
         client: &ComputeClient<R>,
@@ -1388,7 +1821,31 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLd
         assemble_global_solution(comm, &self.plan, 1, &x_local_host, &x_sep, false)
     }
 
-    /// Solve $A X = B$ for `nrhs` column-major right-hand sides.
+    /// Solves the symmetric indefinite system `A X = B` for `nrhs` column-major right-hand sides
+    /// simultaneously, returning the global column-major solution matrix on every rank.
+    ///
+    /// Batches all `nrhs` columns through GPU `solve_mat` and dense GPU `gemm` (`B_pᵀ Y_p` and
+    /// `B_p X_Γ`), minimizing kernel launch and collective communication overhead.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client for this rank's GPU.
+    /// - `comm`: Communicator shared across all participating ranks.
+    /// - `nrhs`: Number of right-hand side columns (`0` returns an empty `Vec`).
+    /// - `b_global_cm`: Column-major global right-hand side buffer of length `self.dim() * nrhs`.
+    ///
+    /// # Returns
+    /// Column-major global solution matrix `X` of length `self.dim() * nrhs` (identical on every
+    /// rank).
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not completed
+    ///   successfully.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b_global_cm.len() != self.dim() * nrhs`.
+    /// - Propagates any local batched solve, GPU `gemm`, memory transfer, or communicator errors.
+    ///
+    /// # References
+    /// - B. F. Smith, P. E. Bjørstad, and W. D. Gropp, *Domain Decomposition: Parallel Multilevel
+    ///   Methods for Elliptic Partial Differential Equations*, Cambridge University Press, 1996.
     pub fn solve_mat(
         &mut self,
         client: &ComputeClient<R>,
@@ -1519,8 +1976,28 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLd
 // DistributedSparseLu<R, F> (General Non-Symmetric + Transpose Solve)
 // ============================================================================
 
-/// Distributed / multi-GPU general non-symmetric multifrontal sparse LU solver with global
-/// Hopcroft–Karp row matching and full `NoTrans` / `Trans` single- and multi-RHS solves.
+/// Distributed and multi-GPU general non-symmetric multifrontal sparse `LU` solver with global
+/// Hopcroft–Karp row matching and full `NoTrans` / `Trans` solves.
+///
+/// Commonly used in SPMD applications for large non-symmetric sparse linear systems — such as
+/// convection-diffusion / Navier–Stokes CFD, circuit simulation (SPICE), and coupled
+/// multiphysics Jacobians — where matrices lack symmetry or have zero diagonal entries. For
+/// single-process multi-GPU usage without an explicit SPMD loop, see [`MultiGpuSparseLu`].
+///
+/// During analysis, a global Hopcroft–Karp maximum-cardinality bipartite matching computes a
+/// row permutation `Q_r` placing structurally nonzero pivots on the diagonal of `Q_r A`. The
+/// symmetrized graph of `Q_r A + (Q_r A)ᵀ` is then partitioned via [`DomainDecompositionPlan`]
+/// into independent interior subdomains `A_pp` coupled to the global separator `Γ` via distinct
+/// off-diagonal blocks `B_p` and `C_p`. Each rank factorizes `A_pp` on GPU with [`SparseLu`],
+/// forms `ΔS_p = -C_p A_pp⁻¹ B_p`, reduces `S_Γ` across `comm`, and factorizes `S_Γ` on GPU
+/// with [`DenseLu`]. Both `A x = b` and `Aᵀ x = b` (single- and multi-RHS) are supported.
+///
+/// # References
+/// - J. E. Hopcroft and R. M. Karp, *An n^{5/2} Algorithm for Maximum Matchings in Bipartite
+///   Graphs*, SIAM J. Comput., 2(4):225–231, 1973.
+/// - X. S. Li and J. W. Demmel, *SuperLU_DIST: A Scalable Distributed-Memory Sparse Direct
+///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
+/// - T. A. Davis, *Direct Methods for Sparse Linear Systems*, SIAM, 2006.
 pub struct DistributedSparseLu<R: Runtime, F: Float> {
     plan: DomainDecompositionPlan,
     rank: usize,
@@ -1534,8 +2011,43 @@ pub struct DistributedSparseLu<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLu<R, F> {
-    /// Perform distributed symbolic analysis (Hopcroft–Karp matching + exact Nested Dissection +
-    /// per-GPU symbolic LU).
+    /// Performs distributed symbolic analysis for an `n × n` general non-symmetric CSR sparsity
+    /// pattern.
+    ///
+    /// Computes a global Hopcroft–Karp maximum matching row permutation `Q_r`, builds the
+    /// symmetrized adjacency graph of `Q_r A + (Q_r A)ᵀ`, constructs the `comm.size()`-way
+    /// [`DomainDecompositionPlan`], builds reusable per-rank gather maps for `A_pp`, `B_p`,
+    /// `C_p`, and `A_{Γ,Γ}`, and runs local GPU symbolic `LU` analysis
+    /// ([`SparseLu::analyze_csr_with_config`]) on each rank's interior block `A_pp`.
+    ///
+    /// All ranks in `comm` must pass identical `(n, row_ptr, col_idx)`.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client for this rank's GPU.
+    /// - `comm`: Communicator shared across all participating ranks.
+    /// - `n`: Global matrix dimension `n` (square `n × n`).
+    /// - `row_ptr`: Global CSR row pointer array of length `n + 1`.
+    /// - `col_idx`: Global CSR column index array of length `nnz`.
+    /// - `ordering`: Fill-reducing permutation strategy ([`Ordering`]) applied locally to each
+    ///   rank's interior block `A_pp` (overrides `config.ordering`).
+    /// - `config`: Local `LU` pivoting threshold and numerical parameters ([`SparseLuConfig`]).
+    ///
+    /// # Returns
+    /// An unfactorized [`DistributedSparseLu`] handle ready for [`Self::factorize`] and
+    /// repeated [`Self::refactorize`] calls on matrices with the same sparsity pattern.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `row_ptr.len() != n + 1` or
+    ///   `col_idx.len() != row_ptr[n]`.
+    /// - [`LibreSparseError::InvalidCsr`] or [`LibreSparseError::InvalidConfig`] if CSR
+    ///   construction, domain decomposition, or local configuration fails.
+    /// - Propagates any local GPU symbolic `LU` error.
+    ///
+    /// # References
+    /// - J. E. Hopcroft and R. M. Karp, *An n^{5/2} Algorithm for Maximum Matchings in Bipartite
+    ///   Graphs*, SIAM J. Comput., 2(4):225–231, 1973.
+    /// - X. S. Li and J. W. Demmel, *SuperLU_DIST: A Scalable Distributed-Memory Sparse Direct
+    ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
     pub fn analyze(
         client: &ComputeClient<R>,
         comm: &dyn Communicator,
@@ -1596,22 +2108,62 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLu
         })
     }
 
+    /// Returns the global matrix dimension `n`.
+    ///
+    /// # Returns
+    /// Matrix dimension `n`.
     #[inline]
     pub fn dim(&self) -> usize {
         self.plan.n
     }
 
+    /// Returns the Nested Dissection [`DomainDecompositionPlan`] (including the Hopcroft–Karp
+    /// row matching permutation) computed during analysis.
+    ///
+    /// # Returns
+    /// Reference to the solver's [`DomainDecompositionPlan`].
     #[inline]
     pub fn plan(&self) -> &DomainDecompositionPlan {
         &self.plan
     }
 
+    /// Returns `true` if a valid numeric factorization is currently stored and ready for solves.
+    ///
+    /// # Returns
+    /// `true` after a successful [`Self::factorize`] or [`Self::refactorize`], `false` otherwise.
     #[inline]
     pub fn is_factorized(&self) -> bool {
         self.factorized
     }
 
-    /// Compute the distributed numeric LU factorization across all ranks.
+    /// Computes the distributed numeric `LU` factorization across all ranks.
+    ///
+    /// Each rank updates and factorizes its interior block `A_pp` on GPU with [`SparseLu`],
+    /// builds dense GPU coupling blocks `B_p` (`n_p × s_p`) and `C_p` (`s_p × n_p`), solves
+    /// `A_pp W_p = B_p` via `solve_mat`, evaluates its local non-symmetric Schur update
+    /// `ΔS_p = -C_p W_p` via GPU `gemm`, reduces `S_Γ = A_{Γ,Γ} + Σ_p ΔS_p` across `comm`, and
+    /// factorizes `S_Γ` on GPU with [`DenseLu::factorize_new`]. Failure on any rank is
+    /// synchronized across `comm` so all ranks return an error consistently.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client for this rank's GPU.
+    /// - `comm`: Communicator shared across all participating ranks.
+    /// - `global_values`: Global CSR nonzero values matching the sparsity pattern passed to
+    ///   [`Self::analyze`].
+    ///
+    /// # Returns
+    /// `Ok(())` once all interior blocks and the global Schur complement have been factorized.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::SingularMatrix`] if any local interior block `A_pp` or the global
+    ///   Schur complement `S_Γ` is numerically singular.
+    /// - Propagates any GPU kernel, memory transfer, or communicator collective errors.
+    ///
+    /// # References
+    /// - X. S. Li and J. W. Demmel, *SuperLU_DIST: A Scalable Distributed-Memory Sparse Direct
+    ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
+    /// - G. H. Golub and C. F. Van Loan, *Matrix Computations*, 4th ed., Johns Hopkins
+    ///   University Press, 2013, Section 3.4.
     pub fn factorize(
         &mut self,
         client: &ComputeClient<R>,
@@ -1699,7 +2251,28 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLu
         Ok(())
     }
 
-    /// Refactorize with new numeric values reusing the existing Nested Dissection & symbolic plan.
+    /// Refactorizes the matrix with new numeric values while reusing the existing Hopcroft–Karp
+    /// matching, Nested Dissection plan, and per-GPU symbolic `LU` structures.
+    ///
+    /// Equivalent to calling [`Self::factorize`] with updated CSR nonzero values for the same
+    /// sparsity pattern.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client for this rank's GPU.
+    /// - `comm`: Communicator shared across all participating ranks.
+    /// - `global_values`: Updated global CSR nonzero values matching the analyzed sparsity pattern.
+    ///
+    /// # Returns
+    /// `Ok(())` once the updated numeric `LU` factorization succeeds across all ranks.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::SingularMatrix`] if any interior block `A_pp` or the global Schur
+    ///   complement `S_Γ` is numerically singular.
+    /// - Propagates any GPU kernel, memory transfer, or communicator collective errors.
+    ///
+    /// # References
+    /// - X. S. Li and J. W. Demmel, *SuperLU_DIST: A Scalable Distributed-Memory Sparse Direct
+    ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
     pub fn refactorize(
         &mut self,
         client: &ComputeClient<R>,
@@ -1709,7 +2282,28 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLu
         self.factorize(client, comm, global_values)
     }
 
-    /// Solve $A x = b$.
+    /// Solves the non-symmetric system `A x = b` for a single right-hand side vector, returning
+    /// the global solution vector on every rank.
+    ///
+    /// Convenience wrapper around [`Self::solve_op`] with [`Transpose::NoTrans`].
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client for this rank's GPU.
+    /// - `comm`: Communicator shared across all participating ranks.
+    /// - `b_global`: Global right-hand side vector of length `self.dim()`.
+    ///
+    /// # Returns
+    /// The global solution vector `x` of length `self.dim()` (identical on every rank).
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not completed
+    ///   successfully.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b_global.len() != self.dim()`.
+    /// - Propagates any local solve, GPU `gemm`, memory transfer, or communicator errors.
+    ///
+    /// # References
+    /// - X. S. Li and J. W. Demmel, *SuperLU_DIST: A Scalable Distributed-Memory Sparse Direct
+    ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
     pub fn solve(
         &mut self,
         client: &ComputeClient<R>,
@@ -1719,7 +2313,30 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLu
         self.solve_op(client, comm, Transpose::NoTrans, b_global)
     }
 
-    /// Solve $\operatorname{op}(A) x = b$ (`Transpose::NoTrans` or `Transpose::Trans`).
+    /// Solves `op(A) x = b` for a single right-hand side vector, where `op(A)` is `A`
+    /// ([`Transpose::NoTrans`]) or `Aᵀ` ([`Transpose::Trans`]).
+    ///
+    /// Convenience wrapper around [`Self::solve_mat_op`] with `nrhs = 1`.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client for this rank's GPU.
+    /// - `comm`: Communicator shared across all participating ranks.
+    /// - `trans`: Whether to solve with `A` ([`Transpose::NoTrans`]) or `Aᵀ`
+    ///   ([`Transpose::Trans`]).
+    /// - `b_global`: Global right-hand side vector of length `self.dim()`.
+    ///
+    /// # Returns
+    /// The global solution vector `x` of length `self.dim()` (identical on every rank).
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not completed
+    ///   successfully.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b_global.len() != self.dim()`.
+    /// - Propagates any local solve, GPU `gemm`, memory transfer, or communicator errors.
+    ///
+    /// # References
+    /// - X. S. Li and J. W. Demmel, *SuperLU_DIST: A Scalable Distributed-Memory Sparse Direct
+    ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
     pub fn solve_op(
         &mut self,
         client: &ComputeClient<R>,
@@ -1730,7 +2347,30 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLu
         self.solve_mat_op(client, comm, trans, 1, b_global)
     }
 
-    /// Solve $A X = B$ for `nrhs` column-major right-hand sides.
+    /// Solves `A X = B` for `nrhs` column-major right-hand sides simultaneously, returning the
+    /// global column-major solution matrix on every rank.
+    ///
+    /// Convenience wrapper around [`Self::solve_mat_op`] with [`Transpose::NoTrans`].
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client for this rank's GPU.
+    /// - `comm`: Communicator shared across all participating ranks.
+    /// - `nrhs`: Number of right-hand side columns (`0` returns an empty `Vec`).
+    /// - `b_global_cm`: Column-major global right-hand side buffer of length `self.dim() * nrhs`.
+    ///
+    /// # Returns
+    /// Column-major global solution matrix `X` of length `self.dim() * nrhs` (identical on every
+    /// rank).
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not completed
+    ///   successfully.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b_global_cm.len() != self.dim() * nrhs`.
+    /// - Propagates any local batched solve, GPU `gemm`, memory transfer, or communicator errors.
+    ///
+    /// # References
+    /// - X. S. Li and J. W. Demmel, *SuperLU_DIST: A Scalable Distributed-Memory Sparse Direct
+    ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
     pub fn solve_mat(
         &mut self,
         client: &ComputeClient<R>,
@@ -1741,7 +2381,41 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLu
         self.solve_mat_op(client, comm, Transpose::NoTrans, nrhs, b_global_cm)
     }
 
-    /// Solve $\operatorname{op}(A) X = B$ for `nrhs` column-major right-hand sides.
+    /// Solves `op(A) X = B` for `nrhs` column-major right-hand sides simultaneously, where `op(A)`
+    /// is `A` ([`Transpose::NoTrans`]) or `Aᵀ` ([`Transpose::Trans`]).
+    ///
+    /// Applies the Hopcroft–Karp row permutation `Q_r` on the right-hand side (for `NoTrans`) or
+    /// its inverse on the output (for `Trans`) and executes the three-stage Schur-complement
+    /// batched solve:
+    /// 1. Local interior solve `op(A_pp) Y_p = B_p_rhs` and Schur RHS reduction
+    ///    `ΔG_p = -C_p Y_p` (for `NoTrans`) or `ΔG_p = -B_pᵀ Y_p` (for `Trans`);
+    /// 2. Global `Allreduce(SUM)` of `G_Γ` and dense GPU `LU` solve `op(S_Γ) X_Γ = G_Γ`;
+    /// 3. Parallel interior back-substitution with `-B_p X_Γ` (`NoTrans`) or `-C_pᵀ X_Γ`
+    ///    (`Trans`), followed by `Allgatherv` assembly of the global solution matrix `X`.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client for this rank's GPU.
+    /// - `comm`: Communicator shared across all participating ranks.
+    /// - `trans`: Whether to solve with `A` ([`Transpose::NoTrans`]) or `Aᵀ`
+    ///   ([`Transpose::Trans`]).
+    /// - `nrhs`: Number of right-hand side columns (`0` returns an empty `Vec`).
+    /// - `b_global_cm`: Column-major global right-hand side buffer of length `self.dim() * nrhs`.
+    ///
+    /// # Returns
+    /// Column-major global solution matrix `X` of length `self.dim() * nrhs` (identical on every
+    /// rank).
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not completed
+    ///   successfully.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b_global_cm.len() != self.dim() * nrhs`.
+    /// - Propagates any local batched solve, GPU `gemm`, memory transfer, or communicator errors.
+    ///
+    /// # References
+    /// - X. S. Li and J. W. Demmel, *SuperLU_DIST: A Scalable Distributed-Memory Sparse Direct
+    ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
+    /// - B. F. Smith, P. E. Bjørstad, and W. D. Gropp, *Domain Decomposition: Parallel Multilevel
+    ///   Methods for Elliptic Partial Differential Equations*, Cambridge University Press, 1996.
     pub fn solve_mat_op(
         &mut self,
         client: &ComputeClient<R>,
@@ -1956,12 +2630,55 @@ where
     results.into_iter().map(|r| r.unwrap()).collect()
 }
 
-/// Single-process multi-GPU sparse Cholesky solver (`cuDSS MG` style).
+/// Ergonomic single-process multi-GPU sparse Cholesky solver (`cuDSS MG` style) for symmetric
+/// positive-definite (SPD) linear systems.
+///
+/// Commonly used on single-node multi-GPU workstations and servers (e.g., 2–8 GPUs connected
+/// via NVLink or PCIe) to accelerate large SPD sparse factorizations without writing an explicit
+/// SPMD thread loop. Wraps one [`DistributedSparseCholesky`] instance per GPU in a
+/// [`MultiGpuContext`] and dispatches `analyze`, `factorize`, `refactorize`, and `solve*`
+/// concurrently across scoped host threads communicating over
+/// [`crate::distributed::comm::InProcessComm`]. For multi-node MPI execution, use
+/// [`DistributedSparseCholesky`] directly.
+///
+/// # References
+/// - A. George, *Nested Dissection of a Regular Finite Element Mesh*, SIAM J. Numer. Anal.,
+///   10(2):345–363, 1973.
+/// - B. F. Smith, P. E. Bjørstad, and W. D. Gropp, *Domain Decomposition: Parallel Multilevel
+///   Methods for Elliptic Partial Differential Equations*, Cambridge University Press, 1996.
 pub struct MultiGpuSparseCholesky<R: Runtime, F: Float + CubeElement> {
     solvers: Vec<DistributedSparseCholesky<R, F>>,
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseCholesky<R, F> {
+    /// Performs multi-GPU symbolic analysis across all devices in `mg`.
+    ///
+    /// Spawns one worker per GPU via [`MultiGpuContext::run_spmd`] and invokes
+    /// [`DistributedSparseCholesky::analyze`] on each device using the same Nested Dissection
+    /// decomposition (`num_parts = mg.num_devices()`).
+    ///
+    /// # Parameters
+    /// - `mg`: Multi-GPU execution context owning the device clients and communicators.
+    /// - `n`: Global matrix dimension `n` (square `n × n`).
+    /// - `row_ptr`: Global CSR row pointer array of length `n + 1`.
+    /// - `col_idx`: Global CSR column index array of length `nnz`.
+    /// - `ordering`: Fill-reducing [`Ordering`] applied locally to each GPU's interior block.
+    ///
+    /// # Returns
+    /// An unfactorized [`MultiGpuSparseCholesky`] solver ready for [`Self::factorize`] and
+    /// [`Self::refactorize`].
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `row_ptr.len() != n + 1` or
+    ///   `col_idx.len() != row_ptr[n]`.
+    /// - [`LibreSparseError::InvalidCsr`] or [`LibreSparseError::InvalidConfig`] on invalid CSR
+    ///   structure or decomposition configuration.
+    /// - [`LibreSparseError::DeviceError`] if a worker thread panics.
+    /// - Propagates any per-GPU symbolic Cholesky error.
+    ///
+    /// # References
+    /// - A. George, *Nested Dissection of a Regular Finite Element Mesh*, SIAM J. Numer. Anal.,
+    ///   10(2):345–363, 1973.
     pub fn analyze(
         mg: &MultiGpuContext<R>,
         n: usize,
@@ -1975,21 +2692,52 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseChole
         Ok(Self { solvers })
     }
 
+    /// Returns the global matrix dimension `n`.
+    ///
+    /// # Returns
+    /// Matrix dimension `n`.
     #[inline]
     pub fn dim(&self) -> usize {
         self.solvers[0].dim()
     }
 
+    /// Returns the number of GPUs participating in this multi-GPU solver.
+    ///
+    /// # Returns
+    /// Device count `P` matching the [`MultiGpuContext`] used during [`Self::analyze`].
     #[inline]
     pub fn num_devices(&self) -> usize {
         self.solvers.len()
     }
 
+    /// Returns the global Nested Dissection vertex separator size `|Γ|`.
+    ///
+    /// # Returns
+    /// Separator dimension `|Γ|` (dimension of the dense global Schur complement `S_Γ`).
     #[inline]
     pub fn separator_size(&self) -> usize {
         self.solvers[0].plan().separator_size()
     }
 
+    /// Computes the multi-GPU numeric Cholesky factorization across all devices in `mg`.
+    ///
+    /// Delegates concurrently to [`DistributedSparseCholesky::factorize`] on every device.
+    ///
+    /// # Parameters
+    /// - `mg`: Multi-GPU context with `mg.num_devices() == self.num_devices()`.
+    /// - `global_values`: Global CSR nonzero values matching the analyzed sparsity pattern.
+    ///
+    /// # Returns
+    /// `Ok(())` once all interior subdomains and the global Schur complement are factorized.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `mg.num_devices() != self.num_devices()`.
+    /// - [`LibreSparseError::NotPositiveDefinite`] if any interior block or `S_Γ` is not SPD.
+    /// - [`LibreSparseError::DeviceError`] if a worker thread panics or a GPU operation fails.
+    ///
+    /// # References
+    /// - B. F. Smith, P. E. Bjørstad, and W. D. Gropp, *Domain Decomposition: Parallel Multilevel
+    ///   Methods for Elliptic Partial Differential Equations*, Cambridge University Press, 1996.
     pub fn factorize(&mut self, mg: &MultiGpuContext<R>, global_values: &[F]) -> Result<()> {
         run_spmd_mut(mg, &mut self.solvers, |_rank, client, comm, s| {
             s.factorize(client, comm, global_values)
@@ -1997,10 +2745,50 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseChole
         Ok(())
     }
 
+    /// Refactorizes the matrix with new numeric values while reusing the symbolic Nested
+    /// Dissection plan across all GPUs.
+    ///
+    /// Equivalent to [`Self::factorize`] without re-running symbolic analysis.
+    ///
+    /// # Parameters
+    /// - `mg`: Multi-GPU context with `mg.num_devices() == self.num_devices()`.
+    /// - `global_values`: Updated global CSR nonzero values matching the analyzed sparsity pattern.
+    ///
+    /// # Returns
+    /// `Ok(())` once the updated numeric Cholesky factorization succeeds.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `mg.num_devices() != self.num_devices()`.
+    /// - [`LibreSparseError::NotPositiveDefinite`] if any interior block or `S_Γ` is not SPD.
+    /// - [`LibreSparseError::DeviceError`] if a worker thread panics or a GPU operation fails.
+    ///
+    /// # References
+    /// - T. A. Davis, *Direct Methods for Sparse Linear Systems*, SIAM, 2006, Section 4.9.
     pub fn refactorize(&mut self, mg: &MultiGpuContext<R>, global_values: &[F]) -> Result<()> {
         self.factorize(mg, global_values)
     }
 
+    /// Solves the SPD system `A x = b` across all GPUs for a single right-hand side vector.
+    ///
+    /// Delegates concurrently to [`DistributedSparseCholesky::solve`] and returns the assembled
+    /// global solution vector from rank 0.
+    ///
+    /// # Parameters
+    /// - `mg`: Multi-GPU context with `mg.num_devices() == self.num_devices()`.
+    /// - `b_global`: Global right-hand side vector of length `self.dim()`.
+    ///
+    /// # Returns
+    /// The global solution vector `x` of length `self.dim()`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not succeeded.
+    /// - [`LibreSparseError::DimensionMismatch`] if `mg.num_devices() != self.num_devices()` or
+    ///   `b_global.len() != self.dim()`.
+    /// - [`LibreSparseError::DeviceError`] if a worker thread panics or a GPU operation fails.
+    ///
+    /// # References
+    /// - B. F. Smith, P. E. Bjørstad, and W. D. Gropp, *Domain Decomposition: Parallel Multilevel
+    ///   Methods for Elliptic Partial Differential Equations*, Cambridge University Press, 1996.
     pub fn solve(&mut self, mg: &MultiGpuContext<R>, b_global: &[F]) -> Result<Vec<F>> {
         let mut outs = run_spmd_mut(mg, &mut self.solvers, |_rank, client, comm, s| {
             s.solve(client, comm, b_global)
@@ -2008,6 +2796,28 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseChole
         Ok(outs.swap_remove(0))
     }
 
+    /// Solves the SPD system `A X = B` across all GPUs for `nrhs` column-major right-hand sides.
+    ///
+    /// Delegates concurrently to [`DistributedSparseCholesky::solve_mat`] and returns the
+    /// assembled column-major global solution matrix from rank 0.
+    ///
+    /// # Parameters
+    /// - `mg`: Multi-GPU context with `mg.num_devices() == self.num_devices()`.
+    /// - `nrhs`: Number of right-hand side columns (`0` returns an empty `Vec`).
+    /// - `b_global_cm`: Column-major global right-hand side buffer of length `self.dim() * nrhs`.
+    ///
+    /// # Returns
+    /// Column-major global solution matrix `X` of length `self.dim() * nrhs`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not succeeded.
+    /// - [`LibreSparseError::DimensionMismatch`] if `mg.num_devices() != self.num_devices()` or
+    ///   `b_global_cm.len() != self.dim() * nrhs`.
+    /// - [`LibreSparseError::DeviceError`] if a worker thread panics or a GPU operation fails.
+    ///
+    /// # References
+    /// - B. F. Smith, P. E. Bjørstad, and W. D. Gropp, *Domain Decomposition: Parallel Multilevel
+    ///   Methods for Elliptic Partial Differential Equations*, Cambridge University Press, 1996.
     pub fn solve_mat(
         &mut self,
         mg: &MultiGpuContext<R>,
@@ -2021,13 +2831,53 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseChole
     }
 }
 
-/// Single-process multi-GPU symmetric indefinite sparse $L D L^T$ solver with exact global
-/// Sylvester [`Inertia`] (`cuDSS MG` style).
+/// Ergonomic single-process multi-GPU symmetric indefinite sparse `L D Lᵀ` solver with exact
+/// global Sylvester [`Inertia`] (`cuDSS MG` style).
+///
+/// Commonly used on single-node multi-GPU workstations and servers for large symmetric
+/// indefinite KKT systems, mixed finite elements, and shift-and-invert eigensolvers where both
+/// factorization throughput and exact inertia `(n_+, n_-, n_0)` are required without writing an
+/// explicit SPMD thread loop. Wraps one [`DistributedSparseLdlt`] per GPU in a
+/// [`MultiGpuContext`]. For multi-node MPI execution, use [`DistributedSparseLdlt`] directly.
+///
+/// # References
+/// - J. R. Bunch and L. Kaufman, *Some Stable Methods for Calculating Inertia and Solving
+///   Symmetric Linear Systems*, Math. Comp., 31(137):163–179, 1977.
+/// - I. S. Duff and J. K. Reid, *The Multifrontal Solution of Indefinite Sparse Symmetric
+///   Linear Systems*, ACM Trans. Math. Softw., 9(3):302–325, 1983.
 pub struct MultiGpuSparseLdlt<R: Runtime, F: Float + CubeElement> {
     solvers: Vec<DistributedSparseLdlt<R, F>>,
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseLdlt<R, F> {
+    /// Performs multi-GPU symbolic `L D Lᵀ` analysis across all devices in `mg`.
+    ///
+    /// Spawns one worker per GPU via [`MultiGpuContext::run_spmd`] and invokes
+    /// [`DistributedSparseLdlt::analyze`] on each device.
+    ///
+    /// # Parameters
+    /// - `mg`: Multi-GPU execution context owning the device clients and communicators.
+    /// - `n`: Global matrix dimension `n` (square `n × n`).
+    /// - `row_ptr`: Global CSR row pointer array of length `n + 1`.
+    /// - `col_idx`: Global CSR column index array of length `nnz`.
+    /// - `ordering`: Fill-reducing [`Ordering`] applied locally to each GPU's interior block.
+    /// - `config`: Local `L D Lᵀ` pivoting and regularization configuration ([`LdltConfig`]).
+    ///
+    /// # Returns
+    /// An unfactorized [`MultiGpuSparseLdlt`] solver ready for [`Self::factorize`] and
+    /// [`Self::refactorize`].
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `row_ptr.len() != n + 1` or
+    ///   `col_idx.len() != row_ptr[n]`.
+    /// - [`LibreSparseError::InvalidCsr`] or [`LibreSparseError::InvalidConfig`] on invalid CSR
+    ///   structure, decomposition, or `config`.
+    /// - [`LibreSparseError::DeviceError`] if a worker thread panics.
+    /// - Propagates any per-GPU symbolic `L D Lᵀ` error.
+    ///
+    /// # References
+    /// - I. S. Duff and J. K. Reid, *The Multifrontal Solution of Indefinite Sparse Symmetric
+    ///   Linear Systems*, ACM Trans. Math. Softw., 9(3):302–325, 1983.
     pub fn analyze(
         mg: &MultiGpuContext<R>,
         n: usize,
@@ -2050,26 +2900,64 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseLdlt<
         Ok(Self { solvers })
     }
 
+    /// Returns the global matrix dimension `n`.
+    ///
+    /// # Returns
+    /// Matrix dimension `n`.
     #[inline]
     pub fn dim(&self) -> usize {
         self.solvers[0].dim()
     }
 
+    /// Returns the number of GPUs participating in this multi-GPU solver.
+    ///
+    /// # Returns
+    /// Device count `P` matching the [`MultiGpuContext`] used during [`Self::analyze`].
     #[inline]
     pub fn num_devices(&self) -> usize {
         self.solvers.len()
     }
 
+    /// Returns the global Nested Dissection vertex separator size `|Γ|`.
+    ///
+    /// # Returns
+    /// Separator dimension `|Γ|` (dimension of the dense global Schur complement `S_Γ`).
     #[inline]
     pub fn separator_size(&self) -> usize {
         self.solvers[0].plan().separator_size()
     }
 
+    /// Returns the exact global Sylvester [`Inertia`] (`positive`, `negative`, `zero` eigenvalue
+    /// counts) of the factorized symmetric matrix.
+    ///
+    /// # Returns
+    /// Global [`Inertia`] `(n_+, n_-, n_0)` computed during the latest [`Self::factorize`] or
+    /// [`Self::refactorize`].
     #[inline]
     pub fn inertia(&self) -> Inertia {
         self.solvers[0].inertia()
     }
 
+    /// Computes the multi-GPU numeric `L D Lᵀ` factorization and exact global [`Inertia`] across
+    /// all devices in `mg`.
+    ///
+    /// Delegates concurrently to [`DistributedSparseLdlt::factorize`] on every device.
+    ///
+    /// # Parameters
+    /// - `mg`: Multi-GPU context with `mg.num_devices() == self.num_devices()`.
+    /// - `global_values`: Global CSR nonzero values matching the analyzed sparsity pattern.
+    ///
+    /// # Returns
+    /// `Ok(())` once all interior subdomains and the global Schur complement are factorized.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `mg.num_devices() != self.num_devices()`.
+    /// - [`LibreSparseError::SingularMatrix`] if any interior block or `S_Γ` is singular.
+    /// - [`LibreSparseError::DeviceError`] if a worker thread panics or a GPU operation fails.
+    ///
+    /// # References
+    /// - J. R. Bunch and L. Kaufman, *Some Stable Methods for Calculating Inertia and Solving
+    ///   Symmetric Linear Systems*, Math. Comp., 31(137):163–179, 1977.
     pub fn factorize(&mut self, mg: &MultiGpuContext<R>, global_values: &[F]) -> Result<()> {
         run_spmd_mut(mg, &mut self.solvers, |_rank, client, comm, s| {
             s.factorize(client, comm, global_values)
@@ -2077,10 +2965,52 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseLdlt<
         Ok(())
     }
 
+    /// Refactorizes the matrix with new numeric values while reusing the symbolic Nested
+    /// Dissection plan across all GPUs, updating the global [`Inertia`].
+    ///
+    /// Equivalent to [`Self::factorize`] without re-running symbolic analysis.
+    ///
+    /// # Parameters
+    /// - `mg`: Multi-GPU context with `mg.num_devices() == self.num_devices()`.
+    /// - `global_values`: Updated global CSR nonzero values matching the analyzed sparsity pattern.
+    ///
+    /// # Returns
+    /// `Ok(())` once the updated numeric `L D Lᵀ` factorization succeeds.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `mg.num_devices() != self.num_devices()`.
+    /// - [`LibreSparseError::SingularMatrix`] if any interior block or `S_Γ` is singular.
+    /// - [`LibreSparseError::DeviceError`] if a worker thread panics or a GPU operation fails.
+    ///
+    /// # References
+    /// - I. S. Duff and J. K. Reid, *The Multifrontal Solution of Indefinite Sparse Symmetric
+    ///   Linear Systems*, ACM Trans. Math. Softw., 9(3):302–325, 1983.
     pub fn refactorize(&mut self, mg: &MultiGpuContext<R>, global_values: &[F]) -> Result<()> {
         self.factorize(mg, global_values)
     }
 
+    /// Solves the symmetric indefinite system `A x = b` across all GPUs for a single right-hand
+    /// side vector.
+    ///
+    /// Delegates concurrently to [`DistributedSparseLdlt::solve`] and returns the assembled
+    /// global solution vector from rank 0.
+    ///
+    /// # Parameters
+    /// - `mg`: Multi-GPU context with `mg.num_devices() == self.num_devices()`.
+    /// - `b_global`: Global right-hand side vector of length `self.dim()`.
+    ///
+    /// # Returns
+    /// The global solution vector `x` of length `self.dim()`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not succeeded.
+    /// - [`LibreSparseError::DimensionMismatch`] if `mg.num_devices() != self.num_devices()` or
+    ///   `b_global.len() != self.dim()`.
+    /// - [`LibreSparseError::DeviceError`] if a worker thread panics or a GPU operation fails.
+    ///
+    /// # References
+    /// - B. F. Smith, P. E. Bjørstad, and W. D. Gropp, *Domain Decomposition: Parallel Multilevel
+    ///   Methods for Elliptic Partial Differential Equations*, Cambridge University Press, 1996.
     pub fn solve(&mut self, mg: &MultiGpuContext<R>, b_global: &[F]) -> Result<Vec<F>> {
         let mut outs = run_spmd_mut(mg, &mut self.solvers, |_rank, client, comm, s| {
             s.solve(client, comm, b_global)
@@ -2088,6 +3018,29 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseLdlt<
         Ok(outs.swap_remove(0))
     }
 
+    /// Solves the symmetric indefinite system `A X = B` across all GPUs for `nrhs` column-major
+    /// right-hand sides.
+    ///
+    /// Delegates concurrently to [`DistributedSparseLdlt::solve_mat`] and returns the assembled
+    /// column-major global solution matrix from rank 0.
+    ///
+    /// # Parameters
+    /// - `mg`: Multi-GPU context with `mg.num_devices() == self.num_devices()`.
+    /// - `nrhs`: Number of right-hand side columns (`0` returns an empty `Vec`).
+    /// - `b_global_cm`: Column-major global right-hand side buffer of length `self.dim() * nrhs`.
+    ///
+    /// # Returns
+    /// Column-major global solution matrix `X` of length `self.dim() * nrhs`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not succeeded.
+    /// - [`LibreSparseError::DimensionMismatch`] if `mg.num_devices() != self.num_devices()` or
+    ///   `b_global_cm.len() != self.dim() * nrhs`.
+    /// - [`LibreSparseError::DeviceError`] if a worker thread panics or a GPU operation fails.
+    ///
+    /// # References
+    /// - B. F. Smith, P. E. Bjørstad, and W. D. Gropp, *Domain Decomposition: Parallel Multilevel
+    ///   Methods for Elliptic Partial Differential Equations*, Cambridge University Press, 1996.
     pub fn solve_mat(
         &mut self,
         mg: &MultiGpuContext<R>,
@@ -2101,12 +3054,54 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseLdlt<
     }
 }
 
-/// Single-process multi-GPU general non-symmetric sparse LU solver (`cuDSS MG` style).
+/// Ergonomic single-process multi-GPU general non-symmetric sparse `LU` solver (`cuDSS MG`
+/// style) with Hopcroft–Karp row matching and full `NoTrans` / `Trans` solves.
+///
+/// Commonly used on single-node multi-GPU workstations and servers for large non-symmetric
+/// sparse linear systems (CFD, circuit simulation, coupled Jacobians) without writing an
+/// explicit SPMD thread loop. Wraps one [`DistributedSparseLu`] per GPU in a
+/// [`MultiGpuContext`]. For multi-node MPI execution, use [`DistributedSparseLu`] directly.
+///
+/// # References
+/// - J. E. Hopcroft and R. M. Karp, *An n^{5/2} Algorithm for Maximum Matchings in Bipartite
+///   Graphs*, SIAM J. Comput., 2(4):225–231, 1973.
+/// - X. S. Li and J. W. Demmel, *SuperLU_DIST: A Scalable Distributed-Memory Sparse Direct
+///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
 pub struct MultiGpuSparseLu<R: Runtime, F: Float> {
     solvers: Vec<DistributedSparseLu<R, F>>,
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseLu<R, F> {
+    /// Performs multi-GPU symbolic `LU` analysis (including global Hopcroft–Karp row matching
+    /// and Nested Dissection) across all devices in `mg`.
+    ///
+    /// Spawns one worker per GPU via [`MultiGpuContext::run_spmd`] and invokes
+    /// [`DistributedSparseLu::analyze`] on each device.
+    ///
+    /// # Parameters
+    /// - `mg`: Multi-GPU execution context owning the device clients and communicators.
+    /// - `n`: Global matrix dimension `n` (square `n × n`).
+    /// - `row_ptr`: Global CSR row pointer array of length `n + 1`.
+    /// - `col_idx`: Global CSR column index array of length `nnz`.
+    /// - `ordering`: Fill-reducing [`Ordering`] applied locally to each GPU's interior block
+    ///   (overrides `config.ordering`).
+    /// - `config`: Local `LU` pivoting and numerical configuration ([`SparseLuConfig`]).
+    ///
+    /// # Returns
+    /// An unfactorized [`MultiGpuSparseLu`] solver ready for [`Self::factorize`] and
+    /// [`Self::refactorize`].
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `row_ptr.len() != n + 1` or
+    ///   `col_idx.len() != row_ptr[n]`.
+    /// - [`LibreSparseError::InvalidCsr`] or [`LibreSparseError::InvalidConfig`] on invalid CSR
+    ///   structure, decomposition, or `config`.
+    /// - [`LibreSparseError::DeviceError`] if a worker thread panics.
+    /// - Propagates any per-GPU symbolic `LU` error.
+    ///
+    /// # References
+    /// - X. S. Li and J. W. Demmel, *SuperLU_DIST: A Scalable Distributed-Memory Sparse Direct
+    ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
     pub fn analyze(
         mg: &MultiGpuContext<R>,
         n: usize,
@@ -2129,21 +3124,52 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseLu<R,
         Ok(Self { solvers })
     }
 
+    /// Returns the global matrix dimension `n`.
+    ///
+    /// # Returns
+    /// Matrix dimension `n`.
     #[inline]
     pub fn dim(&self) -> usize {
         self.solvers[0].dim()
     }
 
+    /// Returns the number of GPUs participating in this multi-GPU solver.
+    ///
+    /// # Returns
+    /// Device count `P` matching the [`MultiGpuContext`] used during [`Self::analyze`].
     #[inline]
     pub fn num_devices(&self) -> usize {
         self.solvers.len()
     }
 
+    /// Returns the global Nested Dissection vertex separator size `|Γ|`.
+    ///
+    /// # Returns
+    /// Separator dimension `|Γ|` (dimension of the dense global Schur complement `S_Γ`).
     #[inline]
     pub fn separator_size(&self) -> usize {
         self.solvers[0].plan().separator_size()
     }
 
+    /// Computes the multi-GPU numeric `LU` factorization across all devices in `mg`.
+    ///
+    /// Delegates concurrently to [`DistributedSparseLu::factorize`] on every device.
+    ///
+    /// # Parameters
+    /// - `mg`: Multi-GPU context with `mg.num_devices() == self.num_devices()`.
+    /// - `global_values`: Global CSR nonzero values matching the analyzed sparsity pattern.
+    ///
+    /// # Returns
+    /// `Ok(())` once all interior subdomains and the global Schur complement are factorized.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `mg.num_devices() != self.num_devices()`.
+    /// - [`LibreSparseError::SingularMatrix`] if any interior block or `S_Γ` is singular.
+    /// - [`LibreSparseError::DeviceError`] if a worker thread panics or a GPU operation fails.
+    ///
+    /// # References
+    /// - X. S. Li and J. W. Demmel, *SuperLU_DIST: A Scalable Distributed-Memory Sparse Direct
+    ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
     pub fn factorize(&mut self, mg: &MultiGpuContext<R>, global_values: &[F]) -> Result<()> {
         run_spmd_mut(mg, &mut self.solvers, |_rank, client, comm, s| {
             s.factorize(client, comm, global_values)
@@ -2151,14 +3177,79 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseLu<R,
         Ok(())
     }
 
+    /// Refactorizes the matrix with new numeric values while reusing the Hopcroft–Karp matching
+    /// and symbolic Nested Dissection plan across all GPUs.
+    ///
+    /// Equivalent to [`Self::factorize`] without re-running symbolic analysis.
+    ///
+    /// # Parameters
+    /// - `mg`: Multi-GPU context with `mg.num_devices() == self.num_devices()`.
+    /// - `global_values`: Updated global CSR nonzero values matching the analyzed sparsity pattern.
+    ///
+    /// # Returns
+    /// `Ok(())` once the updated numeric `LU` factorization succeeds.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `mg.num_devices() != self.num_devices()`.
+    /// - [`LibreSparseError::SingularMatrix`] if any interior block or `S_Γ` is singular.
+    /// - [`LibreSparseError::DeviceError`] if a worker thread panics or a GPU operation fails.
+    ///
+    /// # References
+    /// - X. S. Li and J. W. Demmel, *SuperLU_DIST: A Scalable Distributed-Memory Sparse Direct
+    ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
     pub fn refactorize(&mut self, mg: &MultiGpuContext<R>, global_values: &[F]) -> Result<()> {
         self.factorize(mg, global_values)
     }
 
+    /// Solves the non-symmetric system `A x = b` across all GPUs for a single right-hand side
+    /// vector.
+    ///
+    /// Convenience wrapper around [`Self::solve_op`] with [`Transpose::NoTrans`].
+    ///
+    /// # Parameters
+    /// - `mg`: Multi-GPU context with `mg.num_devices() == self.num_devices()`.
+    /// - `b_global`: Global right-hand side vector of length `self.dim()`.
+    ///
+    /// # Returns
+    /// The global solution vector `x` of length `self.dim()`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not succeeded.
+    /// - [`LibreSparseError::DimensionMismatch`] if `mg.num_devices() != self.num_devices()` or
+    ///   `b_global.len() != self.dim()`.
+    /// - [`LibreSparseError::DeviceError`] if a worker thread panics or a GPU operation fails.
+    ///
+    /// # References
+    /// - X. S. Li and J. W. Demmel, *SuperLU_DIST: A Scalable Distributed-Memory Sparse Direct
+    ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
     pub fn solve(&mut self, mg: &MultiGpuContext<R>, b_global: &[F]) -> Result<Vec<F>> {
         self.solve_op(mg, Transpose::NoTrans, b_global)
     }
 
+    /// Solves `op(A) x = b` across all GPUs for a single right-hand side vector, where `op(A)`
+    /// is `A` ([`Transpose::NoTrans`]) or `Aᵀ` ([`Transpose::Trans`]).
+    ///
+    /// Delegates concurrently to [`DistributedSparseLu::solve_op`] and returns the assembled
+    /// global solution vector from rank 0.
+    ///
+    /// # Parameters
+    /// - `mg`: Multi-GPU context with `mg.num_devices() == self.num_devices()`.
+    /// - `trans`: Whether to solve with `A` ([`Transpose::NoTrans`]) or `Aᵀ`
+    ///   ([`Transpose::Trans`]).
+    /// - `b_global`: Global right-hand side vector of length `self.dim()`.
+    ///
+    /// # Returns
+    /// The global solution vector `x` of length `self.dim()`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not succeeded.
+    /// - [`LibreSparseError::DimensionMismatch`] if `mg.num_devices() != self.num_devices()` or
+    ///   `b_global.len() != self.dim()`.
+    /// - [`LibreSparseError::DeviceError`] if a worker thread panics or a GPU operation fails.
+    ///
+    /// # References
+    /// - X. S. Li and J. W. Demmel, *SuperLU_DIST: A Scalable Distributed-Memory Sparse Direct
+    ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
     pub fn solve_op(
         &mut self,
         mg: &MultiGpuContext<R>,
@@ -2171,6 +3262,27 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseLu<R,
         Ok(outs.swap_remove(0))
     }
 
+    /// Solves `A X = B` across all GPUs for `nrhs` column-major right-hand sides.
+    ///
+    /// Convenience wrapper around [`Self::solve_mat_op`] with [`Transpose::NoTrans`].
+    ///
+    /// # Parameters
+    /// - `mg`: Multi-GPU context with `mg.num_devices() == self.num_devices()`.
+    /// - `nrhs`: Number of right-hand side columns (`0` returns an empty `Vec`).
+    /// - `b_global_cm`: Column-major global right-hand side buffer of length `self.dim() * nrhs`.
+    ///
+    /// # Returns
+    /// Column-major global solution matrix `X` of length `self.dim() * nrhs`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not succeeded.
+    /// - [`LibreSparseError::DimensionMismatch`] if `mg.num_devices() != self.num_devices()` or
+    ///   `b_global_cm.len() != self.dim() * nrhs`.
+    /// - [`LibreSparseError::DeviceError`] if a worker thread panics or a GPU operation fails.
+    ///
+    /// # References
+    /// - X. S. Li and J. W. Demmel, *SuperLU_DIST: A Scalable Distributed-Memory Sparse Direct
+    ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
     pub fn solve_mat(
         &mut self,
         mg: &MultiGpuContext<R>,
@@ -2180,6 +3292,31 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MultiGpuSparseLu<R,
         self.solve_mat_op(mg, Transpose::NoTrans, nrhs, b_global_cm)
     }
 
+    /// Solves `op(A) X = B` across all GPUs for `nrhs` column-major right-hand sides, where
+    /// `op(A)` is `A` ([`Transpose::NoTrans`]) or `Aᵀ` ([`Transpose::Trans`]).
+    ///
+    /// Delegates concurrently to [`DistributedSparseLu::solve_mat_op`] and returns the assembled
+    /// column-major global solution matrix from rank 0.
+    ///
+    /// # Parameters
+    /// - `mg`: Multi-GPU context with `mg.num_devices() == self.num_devices()`.
+    /// - `trans`: Whether to solve with `A` ([`Transpose::NoTrans`]) or `Aᵀ`
+    ///   ([`Transpose::Trans`]).
+    /// - `nrhs`: Number of right-hand side columns (`0` returns an empty `Vec`).
+    /// - `b_global_cm`: Column-major global right-hand side buffer of length `self.dim() * nrhs`.
+    ///
+    /// # Returns
+    /// Column-major global solution matrix `X` of length `self.dim() * nrhs`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not succeeded.
+    /// - [`LibreSparseError::DimensionMismatch`] if `mg.num_devices() != self.num_devices()` or
+    ///   `b_global_cm.len() != self.dim() * nrhs`.
+    /// - [`LibreSparseError::DeviceError`] if a worker thread panics or a GPU operation fails.
+    ///
+    /// # References
+    /// - X. S. Li and J. W. Demmel, *SuperLU_DIST: A Scalable Distributed-Memory Sparse Direct
+    ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
     pub fn solve_mat_op(
         &mut self,
         mg: &MultiGpuContext<R>,

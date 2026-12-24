@@ -1,6 +1,9 @@
-//! Python `PyO3` bindings for GPU Tensor Decompositions:
+//! Python `PyO3` bindings for GPU Multilinear Algebra and Tensor Decompositions:
 //! `DenseTensor`, `TuckerResult`, `CpResult`, `TtResult`, `hosvd`, `tucker_hooi`,
 //! `mttkrp`, `cp_als`, `tt_svd`, and `tt_round`.
+//!
+//! Supports GPU-accelerated higher-order SVD (ST-HOSVD), Tucker HOOI, Canonical Polyadic
+//! Alternating Least Squares (CP-ALS), and Tensor-Train (TT / MPS) compression and rounding.
 
 use libresparse::{
     CpConfig, CpDecomposition, CpInit, DenseTensor, Transpose, TtConfig, TtTensor, TuckerConfig,
@@ -114,10 +117,28 @@ fn build_tt_config(
 // PyDenseTensor
 // ============================================================================
 
-/// GPU-resident N-way dense tensor.
+/// GPU-resident N-way dense tensor for multilinear algebra and tensor decompositions.
 ///
-/// NumPy interoperability (`from_numpy` / `to_numpy`) uses standard NumPy C (row-major) order
-/// automatically, while GPU storage uses column-major layout for zero-copy BLAS-3 contractions.
+/// Stores an arbitrary-order real tensor ``T ∈ ℝ^(I₁ × I₂ × … × I_d)`` on the GPU
+/// in column-major (Fortran) mode ordering for zero-copy BLAS-3 contractions and
+/// matricizations, while automatically converting to and from standard NumPy
+/// C-order (row-major) arrays in `from_numpy` and `to_numpy`.
+///
+/// Commonly used as the input and core representation for Tucker decompositions
+/// (`hosvd`, `tucker_hooi`), Canonical Polyadic decompositions (`cp_als`),
+/// Tensor-Train compression (`tt_svd`), mode-n products (`ttm`), and MTTKRP
+/// kernels (`mttkrp`).
+///
+/// Attributes
+/// ----------
+/// shape : tuple[int, ...]
+///     Tuple of mode dimensions ``(I₁, I₂, ..., I_d)``.
+/// ndim : int
+///     Tensor order (number of modes ``d``).
+/// numel : int
+///     Total number of scalar entries ``∏ I_k``.
+/// dtype : str
+///     Element data type, either ``'float32'`` or ``'float64'``.
 #[pyclass(name = "DenseTensor")]
 pub struct PyDenseTensor {
     pub(crate) ctx: PyContext,
@@ -154,7 +175,31 @@ impl PyDenseTensor {
 
 #[pymethods]
 impl PyDenseTensor {
-    /// Allocate a zero-initialized GPU tensor of `shape`.
+    /// Allocate a zero-initialized GPU tensor of the given shape.
+    ///
+    /// Parameters
+    /// ----------
+    /// ctx : Context
+    ///     GPU execution context on which to allocate the tensor.
+    /// shape : Sequence[int]
+    ///     Mode dimensions ``(I₁, I₂, ..., I_d)`` of the tensor.
+    /// dtype : str, default='float64'
+    ///     Element data type: ``'float64'`` (alias ``'f64'``) or
+    ///     ``'float32'`` (alias ``'f32'``).
+    ///
+    /// Returns
+    /// -------
+    /// DenseTensor
+    ///     Zero-initialized GPU tensor with the requested `shape` and `dtype`.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If `dtype` is unrecognized or ``'float64'`` is requested on a WGPU
+    ///     backend without `wgpu-spirv` FP64 support.
+    /// RuntimeError
+    ///     If `shape` is invalid (e.g., empty or zero-sized mode) or GPU
+    ///     allocation fails.
     #[staticmethod]
     #[pyo3(signature = (ctx, shape, dtype="float64"))]
     fn zeros(ctx: PyContext, shape: Vec<usize>, dtype: &str) -> PyResult<Self> {
@@ -187,7 +232,33 @@ impl PyDenseTensor {
         Ok(Self { ctx, inner })
     }
 
-    /// Upload an N-D NumPy `float64` or `float32` array (standard C-order) to the GPU.
+    /// Upload an N-dimensional NumPy array (C-order) to the GPU as a `DenseTensor`.
+    ///
+    /// Automatically converts standard NumPy row-major (C-order) layout to the
+    /// internal column-major GPU tensor layout while preserving the logical
+    /// shape ``(I₁, I₂, ..., I_d)``.
+    ///
+    /// Parameters
+    /// ----------
+    /// ctx : Context
+    ///     GPU execution context on which to allocate the tensor.
+    /// array : numpy.ndarray
+    ///     Input N-D NumPy array with dtype ``float64`` or ``float32``.
+    ///
+    /// Returns
+    /// -------
+    /// DenseTensor
+    ///     GPU-resident tensor containing the uploaded values.
+    ///
+    /// Raises
+    /// ------
+    /// TypeError
+    ///     If `array` is not a ``float64`` or ``float32`` NumPy `ndarray`.
+    /// ValueError
+    ///     If `array` has dtype ``float64`` on a WGPU backend without
+    ///     `wgpu-spirv` FP64 support.
+    /// RuntimeError
+    ///     If `array` has an invalid shape or host-to-device upload fails.
     #[staticmethod]
     fn from_numpy(ctx: PyContext, array: &Bound<'_, PyAny>) -> PyResult<Self> {
         if let Ok(arr) = array.extract::<PyReadonlyArrayDyn<'_, f64>>() {
@@ -231,6 +302,20 @@ impl PyDenseTensor {
     }
 
     /// Download this GPU tensor to a standard C-order NumPy `ndarray`.
+    ///
+    /// Converts from the internal GPU column-major layout back to standard
+    /// NumPy row-major (C-order) memory layout with shape ``self.shape``.
+    ///
+    /// Returns
+    /// -------
+    /// numpy.ndarray
+    ///     Contiguous NumPy array with shape ``self.shape`` and dtype
+    ///     ``float32`` or ``float64``.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If device-to-host transfer fails.
     fn to_numpy<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let shape: Vec<usize> = self.shape_slice().to_vec();
         match (&self.inner, &*self.ctx.handle) {
@@ -262,27 +347,75 @@ impl PyDenseTensor {
         }
     }
 
+    /// Tuple of mode dimensions ``(I₁, I₂, ..., I_d)``.
+    ///
+    /// Returns
+    /// -------
+    /// tuple[int, ...]
+    ///     Size of the tensor along each mode.
     #[getter]
     fn shape<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         PyTuple::new(py, self.shape_slice())
     }
 
+    /// Tensor order (number of modes ``d``).
+    ///
+    /// Returns
+    /// -------
+    /// int
+    ///     Number of dimensions.
     #[getter]
     fn ndim(&self) -> usize {
         self.shape_slice().len()
     }
 
+    /// Total number of scalar elements ``∏ I_k``.
+    ///
+    /// Returns
+    /// -------
+    /// int
+    ///     Element count.
     #[getter]
     fn numel(&self) -> usize {
         self.shape_slice().iter().product()
     }
 
+    /// Scalar element data type.
+    ///
+    /// Returns
+    /// -------
+    /// str
+    ///     Either ``'float32'`` or ``'float64'``.
     #[getter]
     fn dtype(&self) -> &'static str {
         self.dtype_str()
     }
 
-    /// Mode-`mode` matricization (unfolding) on GPU.
+    /// Compute the mode-``mode`` matricization (unfolding) ``X_(mode)`` on GPU.
+    ///
+    /// Arranges the mode-``mode`` fibers of this tensor as columns of a GPU
+    /// `DenseMatrix` of shape ``(I_mode, ∏_{k != mode} I_k)`` following the
+    /// standard Kolda & Bader (2009) column ordering.
+    ///
+    /// Parameters
+    /// ----------
+    /// mode : int
+    ///     0-based mode index ``0 <= mode < ndim`` to unfold along.
+    ///
+    /// Returns
+    /// -------
+    /// DenseMatrix
+    ///     GPU-resident matricized tensor of shape ``(I_mode, numel // I_mode)``.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If `mode >= ndim` or GPU execution fails.
+    ///
+    /// References
+    /// ----------
+    /// Kolda, T. G., & Bader, B. W. (2009). "Tensor decompositions and
+    /// applications." *SIAM Review*, 51(3), 455–500.
     fn unfold(&self, mode: usize) -> PyResult<PyDenseMatrix> {
         let inner = match (&self.inner, &*self.ctx.handle) {
             #[cfg(feature = "cuda")]
@@ -309,7 +442,32 @@ impl PyDenseTensor {
         })
     }
 
-    /// Inverse mode-`mode` unfolding (folding) from a `DenseMatrix` back into a `DenseTensor`.
+    /// Fold a mode-``mode`` matricization back into an N-way `DenseTensor` on GPU.
+    ///
+    /// Exact inverse of `unfold(mode)`: reshapes and permutes a GPU
+    /// `DenseMatrix` of shape ``(shape[mode], ∏_{k != mode} shape[k])`` back
+    /// into a `DenseTensor` of shape `shape`.
+    ///
+    /// Parameters
+    /// ----------
+    /// mat : DenseMatrix
+    ///     Mode-``mode`` unfolded matrix on GPU.
+    /// mode : int
+    ///     0-based mode index ``0 <= mode < len(shape)``.
+    /// shape : Sequence[int]
+    ///     Target tensor shape ``(I₁, I₂, ..., I_d)``.
+    ///
+    /// Returns
+    /// -------
+    /// DenseTensor
+    ///     Folded GPU tensor with shape `shape` and the same dtype/backend as
+    ///     `mat`.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If `mode` is out of bounds or `mat.shape` does not match the
+    ///     unfolding dimensions of `shape`.
     #[staticmethod]
     fn fold(mat: &PyDenseMatrix, mode: usize, shape: Vec<usize>) -> PyResult<Self> {
         let inner = match (&mat.inner, &*mat.ctx.handle) {
@@ -337,7 +495,41 @@ impl PyDenseTensor {
         })
     }
 
-    /// Mode-`mode` tensor-matrix product `X x_mode op(mat)` on GPU.
+    /// Compute the mode-``mode`` tensor-matrix product (TTM) on GPU.
+    ///
+    /// Contracts mode ``mode`` of this tensor with matrix ``M = op(mat)``:
+    /// ``Y = X ×_{mode} M``, where ``op(mat) = mat`` if ``trans=False`` or
+    /// ``matᵀ`` if ``trans=True``. If ``op(mat)`` has shape ``(J, I_mode)``,
+    /// the output tensor has the same shape as `self` except dimension `mode`
+    /// becomes ``J``.
+    ///
+    /// Parameters
+    /// ----------
+    /// mode : int
+    ///     0-based mode index ``0 <= mode < ndim`` along which to contract.
+    /// mat : DenseMatrix
+    ///     Contraction matrix on the same GPU backend and dtype as `self`.
+    ///     Must have ``mat.ncols == self.shape[mode]`` when ``trans=False``,
+    ///     or ``mat.nrows == self.shape[mode]`` when ``trans=True``.
+    /// trans : bool, default=False
+    ///     If `True`, contract with ``matᵀ`` instead of ``mat``.
+    ///
+    /// Returns
+    /// -------
+    /// DenseTensor
+    ///     Contracted GPU tensor with updated mode-``mode`` dimension.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If `self` and `mat` have mismatched GPU backends or dtypes.
+    /// RuntimeError
+    ///     If `mode >= ndim`, dimensions do not conform, or GPU execution fails.
+    ///
+    /// References
+    /// ----------
+    /// Kolda, T. G., & Bader, B. W. (2009). "Tensor decompositions and
+    /// applications." *SIAM Review*, 51(3), 455–500.
     #[pyo3(signature = (mode, mat, trans=false))]
     fn ttm(&self, mode: usize, mat: &PyDenseMatrix, trans: bool) -> PyResult<Self> {
         let tr = if trans {
@@ -374,7 +566,17 @@ impl PyDenseTensor {
         })
     }
 
-    /// Frobenius norm computed on GPU.
+    /// Compute the Frobenius norm ``‖T‖_F = √(∑ T[i₁,…,i_d]²)`` on GPU.
+    ///
+    /// Returns
+    /// -------
+    /// float
+    ///     Non-negative Frobenius norm as a Python ``float``.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If the GPU reduction fails.
     fn frobenius_norm(&self) -> PyResult<f64> {
         match (&self.inner, &*self.ctx.handle) {
             #[cfg(feature = "cuda")]
@@ -397,7 +599,28 @@ impl PyDenseTensor {
         }
     }
 
-    /// Relative Frobenius error `||self - other||_F / ||self||_F` on GPU.
+    /// Compute the relative Frobenius error ``‖self - other‖_F / ‖self‖_F`` on GPU.
+    ///
+    /// Convenient for evaluating the reconstruction accuracy of `TuckerResult`,
+    /// `CpResult`, and `TtResult` approximations against the original tensor.
+    ///
+    /// Parameters
+    /// ----------
+    /// other : DenseTensor
+    ///     Comparison tensor with the same shape, dtype, and GPU backend as
+    ///     `self`.
+    ///
+    /// Returns
+    /// -------
+    /// float
+    ///     Relative Frobenius error ``‖self - other‖_F / ‖self‖_F``.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If `self` and `other` have mismatched GPU backends or dtypes.
+    /// RuntimeError
+    ///     If tensor shapes differ or GPU execution fails.
     fn relative_error(&self, other: &Self) -> PyResult<f64> {
         match (&self.inner, &other.inner, &*self.ctx.handle) {
             #[cfg(feature = "cuda")]
@@ -435,7 +658,45 @@ impl PyDenseTensor {
 // PyTuckerResult
 // ============================================================================
 
-/// GPU-resident Tucker decomposition (`core`, orthonormal `factors`, `reconstruct`).
+/// GPU-resident Tucker tensor decomposition: ``T ≈ G ×₁ U₁ ×₂ U₂ … ×_d U_d``.
+///
+/// Returned by `hosvd` and `tucker_hooi`. Represents a ``d``-way tensor ``T``
+/// of shape ``(I₁, …, I_d)`` as a smaller ``d``-way core tensor ``G`` of shape
+/// ``(R₁, …, R_d)`` multiplied along each mode ``n`` by an orthonormal factor
+/// matrix ``U_n ∈ ℝ^(I_n × R_n)``. Widely used for multilinear dimensionality
+/// reduction, scientific data compression, and denoising.
+///
+/// Attributes
+/// ----------
+/// shape : tuple of int
+///     Shape ``(I₁, …, I_d)`` of the original tensor.
+/// ranks : tuple of int
+///     Multilinear Tucker ranks ``(R₁, …, R_d)`` (shape of `core`).
+/// iterations : int
+///     Number of HOOI sweeps performed (``0`` for single-pass ST-HOSVD).
+/// converged : bool
+///     Whether HOOI met its convergence tolerance (``True`` for ST-HOSVD).
+/// compression_ratio : float
+///     Ratio of original tensor element count to total stored Tucker entries
+///     (core plus all factor matrices).
+/// core : DenseTensor
+///     GPU-resident core tensor ``G`` of shape `ranks`.
+/// factors : list of DenseMatrix
+///     Orthonormal mode factor matrices ``[U₁, …, U_d]`` on GPU, where
+///     ``U_n`` has shape ``(I_n, R_n)``.
+///
+/// References
+/// ----------
+/// Kolda, T. G., & Bader, B. W. (2009). "Tensor decompositions and
+/// applications." *SIAM Review*, 51(3), 455–500.
+///
+/// De Lathauwer, L., De Moor, B., & Vandewalle, J. (2000a). "A multilinear
+/// singular value decomposition." *SIAM Journal on Matrix Analysis and
+/// Applications*, 21(4), 1253–1278.
+///
+/// De Lathauwer, L., De Moor, B., & Vandewalle, J. (2000b). "On the best
+/// rank-1 and rank-(R₁, R₂, …, R_N) approximation of higher-order tensors."
+/// *SIAM Journal on Matrix Analysis and Applications*, 21(4), 1324–1342.
 #[pyclass(name = "TuckerResult")]
 pub struct PyTuckerResult {
     ctx: PyContext,
@@ -444,6 +705,7 @@ pub struct PyTuckerResult {
 
 #[pymethods]
 impl PyTuckerResult {
+    /// Shape ``(I₁, …, I_d)`` of the original decomposed tensor.
     #[getter]
     fn shape<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let s = match &self.inner {
@@ -459,6 +721,7 @@ impl PyTuckerResult {
         PyTuple::new(py, s)
     }
 
+    /// Multilinear Tucker ranks ``(R₁, …, R_d)``, equal to ``core.shape``.
     #[getter]
     fn ranks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let r = match &self.inner {
@@ -474,6 +737,7 @@ impl PyTuckerResult {
         PyTuple::new(py, r)
     }
 
+    /// Number of HOOI iterations executed (``0`` for ST-HOSVD).
     #[getter]
     fn iterations(&self) -> usize {
         match &self.inner {
@@ -488,6 +752,7 @@ impl PyTuckerResult {
         }
     }
 
+    /// Whether the decomposition converged within tolerance.
     #[getter]
     fn converged(&self) -> bool {
         match &self.inner {
@@ -502,6 +767,7 @@ impl PyTuckerResult {
         }
     }
 
+    /// Storage compression ratio ``∏ I_n / (∏ R_n + ∑ I_n R_n)``.
     #[getter]
     fn compression_ratio(&self) -> f64 {
         match &self.inner {
@@ -516,6 +782,7 @@ impl PyTuckerResult {
         }
     }
 
+    /// Device-cloned GPU core tensor ``G`` of shape `ranks`.
     #[getter]
     fn core(&self) -> PyDenseTensor {
         let inner = match (&self.inner, &*self.ctx.handle) {
@@ -543,6 +810,7 @@ impl PyTuckerResult {
         }
     }
 
+    /// Device-cloned list of orthonormal mode factor matrices ``[U₁, …, U_d]``.
     #[getter]
     fn factors(&self) -> Vec<PyDenseMatrix> {
         match (&self.inner, &*self.ctx.handle) {
@@ -586,6 +854,19 @@ impl PyTuckerResult {
         }
     }
 
+    /// Reconstruct the full dense tensor ``T̂ = G ×₁ U₁ … ×_d U_d`` on GPU.
+    ///
+    /// Contracts the core tensor with every mode factor matrix in sequence.
+    ///
+    /// Returns
+    /// -------
+    /// DenseTensor
+    ///     Reconstructed GPU tensor of shape `shape`.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If GPU contraction or allocation fails.
     fn reconstruct(&self) -> PyResult<PyDenseTensor> {
         let inner = match (&self.inner, &*self.ctx.handle) {
             #[cfg(feature = "cuda")]
@@ -617,7 +898,48 @@ impl PyTuckerResult {
 // PyCpResult
 // ============================================================================
 
-/// GPU-resident CP (CANDECOMP/PARAFAC) decomposition (`weights`, `factors`, `fit`, `reconstruct`).
+/// GPU-resident CP (CANDECOMP/PARAFAC) tensor decomposition.
+///
+/// Returned by `cp_als`. Represents a ``d``-way tensor ``T`` of shape
+/// ``(I₁, …, I_d)`` as a weighted sum of ``R`` rank-1 outer products:
+///
+///     T ≈ ∑_{r=1}^R λ_r · (a₁^(r) ∘ a₂^(r) ∘ … ∘ a_d^(r))
+///
+/// where ``λ`` is the weight vector of length ``R`` and each factor matrix
+/// ``A_n ∈ ℝ^(I_n × R)`` has unit-norm columns. Widely used in chemometrics,
+/// signal processing, latent factor analysis, and multi-way recommender
+/// systems where unique, interpretable rank-1 components are desired.
+///
+/// Attributes
+/// ----------
+/// shape : tuple of int
+///     Shape ``(I₁, …, I_d)`` of the original tensor.
+/// rank : int
+///     CP rank ``R`` (number of rank-1 components).
+/// iterations : int
+///     Number of alternating least-squares (ALS) sweeps executed.
+/// converged : bool
+///     Whether relative fit change fell below tolerance before `max_iters`.
+/// fit : float
+///     Explained-variance fit ``1 - ‖T - T̂‖_F / ‖T‖_F ∈ (-∞, 1]``.
+/// weights : DeviceVec
+///     GPU vector ``λ`` of length ``R`` holding component magnitudes.
+/// factors : list of DenseMatrix
+///     Unit-column factor matrices ``[A₁, …, A_d]`` on GPU, where ``A_n`` has
+///     shape ``(I_n, R)``.
+///
+/// References
+/// ----------
+/// Kolda, T. G., & Bader, B. W. (2009). "Tensor decompositions and
+/// applications." *SIAM Review*, 51(3), 455–500.
+///
+/// Carroll, J. D., & Chang, J. J. (1970). "Analysis of individual differences
+/// in multidimensional scaling via an N-way generalization of 'Eckart–Young'
+/// decomposition." *Psychometrika*, 35(3), 283–319.
+///
+/// Harshman, R. A. (1970). "Foundations of the PARAFAC procedure: Models and
+/// conditions for an 'explanatory' multimodal factor analysis." *UCLA Working
+/// Papers in Phonetics*, 16, 1–84.
 #[pyclass(name = "CpResult")]
 pub struct PyCpResult {
     ctx: PyContext,
@@ -626,6 +948,7 @@ pub struct PyCpResult {
 
 #[pymethods]
 impl PyCpResult {
+    /// Shape ``(I₁, …, I_d)`` of the original decomposed tensor.
     #[getter]
     fn shape<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let s = match &self.inner {
@@ -641,6 +964,7 @@ impl PyCpResult {
         PyTuple::new(py, s)
     }
 
+    /// CP rank ``R`` (number of rank-1 outer-product components).
     #[getter]
     fn rank(&self) -> usize {
         match &self.inner {
@@ -655,6 +979,7 @@ impl PyCpResult {
         }
     }
 
+    /// Number of CP-ALS iterations performed.
     #[getter]
     fn iterations(&self) -> usize {
         match &self.inner {
@@ -669,6 +994,7 @@ impl PyCpResult {
         }
     }
 
+    /// Whether CP-ALS converged within tolerance before `max_iters`.
     #[getter]
     fn converged(&self) -> bool {
         match &self.inner {
@@ -683,6 +1009,7 @@ impl PyCpResult {
         }
     }
 
+    /// Final explained-variance fit ``1 - ‖T - T̂‖_F / ‖T‖_F``.
     #[getter]
     fn fit(&self) -> f64 {
         match &self.inner {
@@ -697,6 +1024,7 @@ impl PyCpResult {
         }
     }
 
+    /// Device-cloned GPU vector of component weights ``λ`` of length `rank`.
     #[getter]
     fn weights(&self) -> PyDeviceVec {
         let inner = match (&self.inner, &*self.ctx.handle) {
@@ -724,6 +1052,7 @@ impl PyCpResult {
         }
     }
 
+    /// Device-cloned list of unit-column factor matrices ``[A₁, …, A_d]``.
     #[getter]
     fn factors(&self) -> Vec<PyDenseMatrix> {
         match (&self.inner, &*self.ctx.handle) {
@@ -767,6 +1096,17 @@ impl PyCpResult {
         }
     }
 
+    /// Reconstruct the full dense Kruskal tensor ``T̂ = ⟦λ; A₁, …, A_d⟧`` on GPU.
+    ///
+    /// Returns
+    /// -------
+    /// DenseTensor
+    ///     Reconstructed GPU tensor of shape `shape`.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If GPU reconstruction or allocation fails.
     fn reconstruct(&self) -> PyResult<PyDenseTensor> {
         let inner = match (&self.inner, &*self.ctx.handle) {
             #[cfg(feature = "cuda")]
@@ -798,7 +1138,42 @@ impl PyCpResult {
 // PyTtResult
 // ============================================================================
 
-/// GPU-resident Tensor-Train (TT / MPS) decomposition (`cores`, `ranks`, `frobenius_norm`, `dot`, `round`).
+/// GPU-resident Tensor-Train (TT / Matrix Product State) decomposition.
+///
+/// Returned by `tt_svd` and `tt_round` / `TtResult.round`. Represents a
+/// ``d``-way tensor ``T`` of shape ``(I₁, …, I_d)`` as a chain of 3-way core
+/// tensors ``G₁, …, G_d`` of shapes ``(r_{k-1}, I_k, r_k)`` with boundary
+/// ranks ``r₀ = r_d = 1``:
+///
+///     T(i₁, …, i_d) ≈ G₁[:, i₁, :] G₂[:, i₂, :] … G_d[:, i_d, :]
+///
+/// Storage grows linearly with dimension ``d`` as ``O(d · I · r²)`` rather
+/// than exponentially, circumventing the curse of dimensionality for
+/// high-dimensional PDEs, quantum many-body states (MPS), and stochastic
+/// collocation.
+///
+/// Attributes
+/// ----------
+/// shape : tuple of int
+///     Mode dimensions ``(I₁, …, I_d)`` of the represented tensor.
+/// ranks : tuple of int
+///     TT bond ranks ``(r₀, r₁, …, r_d)`` of length ``ndim + 1`` with
+///     ``r₀ = r_d = 1``.
+/// ndim : int
+///     Tensor order ``d`` (number of TT cores).
+/// max_rank : int
+///     Maximum internal TT rank ``max_k r_k``.
+/// compression_ratio : float
+///     Ratio of dense element count ``∏ I_k`` to total TT core entries
+///     ``∑ r_{k-1} I_k r_k``.
+/// cores : list of DenseTensor
+///     GPU-resident 3-way core tensors ``[G₁, …, G_d]``, where ``G_k`` has
+///     shape ``(r_{k-1}, I_k, r_k)``.
+///
+/// References
+/// ----------
+/// Oseledets, I. V. (2011). "Tensor-Train decomposition." *SIAM Journal on
+/// Scientific Computing*, 33(5), 2295–2317.
 #[pyclass(name = "TtResult")]
 pub struct PyTtResult {
     ctx: PyContext,
@@ -807,6 +1182,7 @@ pub struct PyTtResult {
 
 #[pymethods]
 impl PyTtResult {
+    /// Mode dimensions ``(I₁, …, I_d)`` of the represented tensor.
     #[getter]
     fn shape<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let s = match &self.inner {
@@ -822,6 +1198,7 @@ impl PyTtResult {
         PyTuple::new(py, s)
     }
 
+    /// TT bond ranks ``(r₀, r₁, …, r_d)`` of length ``ndim + 1`` (``r₀ = r_d = 1``).
     #[getter]
     fn ranks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let r = match &self.inner {
@@ -837,6 +1214,7 @@ impl PyTtResult {
         PyTuple::new(py, r)
     }
 
+    /// Tensor order ``d`` (number of modes / TT cores).
     #[getter]
     fn ndim(&self) -> usize {
         match &self.inner {
@@ -851,6 +1229,7 @@ impl PyTtResult {
         }
     }
 
+    /// Maximum TT bond rank ``max_k r_k``.
     #[getter]
     fn max_rank(&self) -> usize {
         match &self.inner {
@@ -865,6 +1244,7 @@ impl PyTtResult {
         }
     }
 
+    /// Storage compression ratio ``∏ I_k / ∑ (r_{k-1} · I_k · r_k)``.
     #[getter]
     fn compression_ratio(&self) -> f64 {
         match &self.inner {
@@ -879,6 +1259,7 @@ impl PyTtResult {
         }
     }
 
+    /// Device-cloned list of 3-way TT cores ``[G₁, …, G_d]`` on GPU.
     #[getter]
     fn cores(&self) -> Vec<PyDenseTensor> {
         match (&self.inner, &*self.ctx.handle) {
@@ -922,6 +1303,20 @@ impl PyTtResult {
         }
     }
 
+    /// Reconstruct the full dense tensor from the Tensor-Train cores on GPU.
+    ///
+    /// Contracts all cores ``G₁, …, G_d`` sequentially along their bond
+    /// indices to materialize a dense tensor of shape `shape`.
+    ///
+    /// Returns
+    /// -------
+    /// DenseTensor
+    ///     Reconstructed GPU tensor of shape `shape`.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If GPU contraction or memory allocation fails.
     fn reconstruct(&self) -> PyResult<PyDenseTensor> {
         let inner = match (&self.inner, &*self.ctx.handle) {
             #[cfg(feature = "cuda")]
@@ -948,6 +1343,20 @@ impl PyTtResult {
         })
     }
 
+    /// Compute the Frobenius norm ``‖T‖_F`` directly in Tensor-Train format on GPU.
+    ///
+    /// Contracts transfer matrices core-by-core in ``O(d · I · r³)``
+    /// operations without materializing the full dense tensor.
+    ///
+    /// Returns
+    /// -------
+    /// float
+    ///     Frobenius norm ``‖T‖_F = √⟨T, T⟩``.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If GPU contraction fails.
     fn frobenius_norm(&self) -> PyResult<f64> {
         match (&self.inner, &*self.ctx.handle) {
             #[cfg(feature = "cuda")]
@@ -970,6 +1379,28 @@ impl PyTtResult {
         }
     }
 
+    /// Compute the Frobenius inner product ``⟨self, other⟩`` directly in TT format on GPU.
+    ///
+    /// Evaluates the inner product of two Tensor-Train tensors of identical
+    /// shape in ``O(d · I · r³)`` operations without forming dense tensors.
+    ///
+    /// Parameters
+    /// ----------
+    /// other : TtResult
+    ///     Second Tensor-Train tensor with the same shape, dtype, and GPU
+    ///     backend as `self`.
+    ///
+    /// Returns
+    /// -------
+    /// float
+    ///     Scalar inner product ``∑_{i₁,…,i_d} self(i₁,…,i_d) · other(i₁,…,i_d)``.
+    ///
+    /// Raises
+    /// ------
+    /// ValueError
+    ///     If `self` and `other` have mismatched GPU backends or dtypes.
+    /// RuntimeError
+    ///     If shapes differ or GPU contraction fails.
     fn dot(&self, other: &Self) -> PyResult<f64> {
         match (&self.inner, &other.inner, &*self.ctx.handle) {
             #[cfg(feature = "cuda")]
@@ -994,6 +1425,41 @@ impl PyTtResult {
         }
     }
 
+    /// Re-compress (round) this Tensor-Train tensor on GPU (Oseledets Algorithm 2).
+    ///
+    /// Convenience method equivalent to ``tt_round(self, ...)``. Performs a
+    /// right-to-left QR orthogonalization sweep followed by a left-to-right
+    /// SVD truncation sweep to reduce TT ranks while guaranteeing
+    /// ``‖T - T_round‖_F <= rel_tol · ‖T‖_F`` (unless further capped by
+    /// `max_rank` or `max_ranks`).
+    ///
+    /// Parameters
+    /// ----------
+    /// rel_tol : float, default=1e-6
+    ///     Target relative Frobenius truncation error ``ε``.
+    /// max_rank : int, optional
+    ///     Uniform upper bound on every internal TT bond rank.
+    /// max_ranks : sequence of int, optional
+    ///     Per-bond upper bounds on internal TT ranks (length ``ndim - 1`` or
+    ///     ``ndim + 1``).
+    /// use_rsvd : bool, default=False
+    ///     If ``True``, use randomized SVD during the truncation sweep.
+    /// oversampling : int, default=8
+    ///     Randomized SVD oversampling parameter when ``use_rsvd=True``.
+    /// power_iters : int, default=1
+    ///     Randomized SVD power iterations when ``use_rsvd=True``.
+    /// seed : int, optional
+    ///     Optional PRNG seed for deterministic randomized SVD.
+    ///
+    /// Returns
+    /// -------
+    /// TtResult
+    ///     Re-compressed Tensor-Train tensor on GPU.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If rank bounds are invalid or GPU rounding fails.
     #[pyo3(signature = (*, rel_tol=1e-6, max_rank=None, max_ranks=None, use_rsvd=false, oversampling=8, power_iters=1, seed=None))]
     #[allow(clippy::too_many_arguments)]
     fn round(
@@ -1023,7 +1489,59 @@ impl PyTtResult {
 // Top-Level Tensor Decomposition Functions
 // ============================================================================
 
-/// Sequentially Truncated Higher-Order SVD (ST-HOSVD) on GPU.
+/// Compute a Sequentially Truncated Higher-Order SVD (ST-HOSVD) Tucker decomposition on GPU.
+///
+/// Computes a Tucker factorization ``T ≈ G ×₁ U₁ ×₂ U₂ … ×_d U_d`` by
+/// sequentially unfolding along each mode ``n = 0, …, d - 1``, extracting the
+/// leading left singular vectors ``U_n``, and projecting the intermediate core
+/// tensor before moving to the next mode. This single-pass quasi-optimal
+/// decomposition satisfies ``‖T - T̂‖_F <= √d · ‖T - T_best‖_F`` and is
+/// commonly used directly for multilinear compression or as the initialization
+/// for `tucker_hooi`.
+///
+/// Parameters
+/// ----------
+/// tensor : DenseTensor
+///     Input ``d``-way GPU tensor of shape ``(I₁, …, I_d)`` (``float32`` or
+///     ``float64``).
+/// ranks : sequence of int, optional
+///     Target multilinear ranks ``(R₁, …, R_d)`` of length ``tensor.ndim``.
+///     At least one of `ranks` or `rel_tol` must be provided.
+/// rel_tol : float, optional
+///     Target relative Frobenius truncation error ``ε`` for adaptive rank
+///     selection (each mode truncates to error ``ε / √d``). When combined with
+///     `ranks`, both constraints are enforced.
+/// use_rsvd : bool, default=False
+///     If ``True``, use randomized SVD for mode unfoldings instead of full SVD.
+/// oversampling : int, default=8
+///     Gaussian sketch oversampling parameter when ``use_rsvd=True``.
+/// power_iters : int, default=1
+///     Subspace power iterations when ``use_rsvd=True``.
+/// seed : int, optional
+///     Optional PRNG seed for deterministic randomized SVD.
+///
+/// Returns
+/// -------
+/// TuckerResult
+///     GPU-resident Tucker decomposition containing `core`, orthonormal
+///     `factors`, `ranks`, and `compression_ratio`.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If both `ranks` and `rel_tol` are ``None``.
+/// RuntimeError
+///     If `ranks` length or bounds are invalid, or if GPU SVD / contraction
+///     fails.
+///
+/// References
+/// ----------
+/// De Lathauwer, L., De Moor, B., & Vandewalle, J. (2000a). "A multilinear
+/// singular value decomposition." *SIAM Journal on Matrix Analysis and
+/// Applications*, 21(4), 1253–1278.
+///
+/// Kolda, T. G., & Bader, B. W. (2009). "Tensor decompositions and
+/// applications." *SIAM Review*, 51(3), 455–500.
 #[pyfunction]
 #[pyo3(signature = (tensor, ranks=None, *, rel_tol=None, use_rsvd=false, oversampling=8, power_iters=1, seed=None))]
 #[allow(clippy::too_many_arguments)]
@@ -1082,7 +1600,56 @@ fn hosvd(
     })
 }
 
-/// Higher-Order Orthogonal Iteration (HOOI) Tucker decomposition on GPU.
+/// Compute a Higher-Order Orthogonal Iteration (HOOI) Tucker decomposition on GPU.
+///
+/// Finds a locally optimal multilinear rank-``(R₁, …, R_d)`` Tucker
+/// approximation ``T ≈ G ×₁ U₁ ×₂ U₂ … ×_d U_d`` minimizing
+/// ``‖T - G ×₁ U₁ … ×_d U_d‖_F`` over orthonormal factor matrices ``U_n``.
+/// Initializes from ST-HOSVD (`hosvd`) and alternates mode-by-mode subspace
+/// projections until the relative change in core Frobenius norm falls below
+/// `tol` or `max_iters` sweeps are completed.
+///
+/// Parameters
+/// ----------
+/// tensor : DenseTensor
+///     Input ``d``-way GPU tensor of shape ``(I₁, …, I_d)`` (``float32`` or
+///     ``float64``).
+/// ranks : sequence of int
+///     Target multilinear Tucker ranks ``(R₁, …, R_d)`` of length
+///     ``tensor.ndim`` with ``1 <= R_n <= I_n``.
+/// max_iters : int, default=50
+///     Maximum number of alternating HOOI sweeps.
+/// tol : float, default=1e-6
+///     Convergence tolerance on relative core-norm improvement between sweeps.
+/// use_rsvd : bool, default=False
+///     If ``True``, use randomized SVD for mode projections instead of full SVD.
+/// oversampling : int, default=8
+///     Gaussian sketch oversampling parameter when ``use_rsvd=True``.
+/// power_iters : int, default=1
+///     Subspace power iterations when ``use_rsvd=True``.
+/// seed : int, optional
+///     Optional PRNG seed for deterministic randomized SVD.
+///
+/// Returns
+/// -------
+/// TuckerResult
+///     GPU-resident Tucker decomposition containing `core`, orthonormal
+///     `factors`, `iterations`, `converged`, and `compression_ratio`.
+///
+/// Raises
+/// ------
+/// RuntimeError
+///     If `ranks` length or bounds are invalid, or if GPU SVD / contraction
+///     fails.
+///
+/// References
+/// ----------
+/// De Lathauwer, L., De Moor, B., & Vandewalle, J. (2000b). "On the best
+/// rank-1 and rank-(R₁, R₂, …, R_N) approximation of higher-order tensors."
+/// *SIAM Journal on Matrix Analysis and Applications*, 21(4), 1324–1342.
+///
+/// Kolda, T. G., & Bader, B. W. (2009). "Tensor decompositions and
+/// applications." *SIAM Review*, 51(3), 455–500.
 #[pyfunction]
 #[pyo3(signature = (tensor, ranks, *, max_iters=50, tol=1e-6, use_rsvd=false, oversampling=8, power_iters=1, seed=None))]
 #[allow(clippy::too_many_arguments)]
@@ -1131,7 +1698,47 @@ fn tucker_hooi(
     })
 }
 
-/// Matricized Tensor Times Khatri–Rao Product (MTTKRP) on GPU.
+/// Compute the Matricized Tensor Times Khatri–Rao Product (MTTKRP) on GPU.
+///
+/// Evaluates the mode-``n`` matricized product
+///
+///     M = T_(n) · (A_d ⊙ … ⊙ A_{n+1} ⊙ A_{n-1} ⊙ … ⊙ A₁)
+///
+/// where ``T_(n)`` is the mode-``n`` unfolding of `tensor` and ``⊙`` denotes
+/// the column-wise Khatri–Rao product of all factor matrices except mode
+/// `mode`. MTTKRP is the core computational kernel of CP-ALS (`cp_als`) and
+/// gradient-based CP optimization.
+///
+/// Parameters
+/// ----------
+/// tensor : DenseTensor
+///     Input ``d``-way GPU tensor of shape ``(I₁, …, I_d)`` (``float32`` or
+///     ``float64``).
+/// factors : sequence of DenseMatrix
+///     List of ``d`` GPU factor matrices ``[A₁, …, A_d]`` sharing the same
+///     backend and dtype as `tensor`, where ``A_k`` has shape ``(I_k, R)``.
+///     (The `mode`-th entry is ignored in the Khatri–Rao product but must
+///     still have matching backend and dtype.)
+/// mode : int
+///     Target mode index ``n ∈ [0, tensor.ndim)``.
+///
+/// Returns
+/// -------
+/// DenseMatrix
+///     GPU matrix of shape ``(I_n, R)`` containing the mode-``n`` MTTKRP.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If any factor matrix has a mismatched GPU backend or dtype.
+/// RuntimeError
+///     If `mode` is out of range, factor dimensions are incompatible, or GPU
+///     execution fails.
+///
+/// References
+/// ----------
+/// Kolda, T. G., & Bader, B. W. (2009). "Tensor decompositions and
+/// applications." *SIAM Review*, 51(3), 455–500.
 #[pyfunction]
 fn mttkrp(
     tensor: &PyDenseTensor,
@@ -1195,7 +1802,67 @@ fn mttkrp(
     })
 }
 
-/// Canonical Polyadic Alternating Least Squares (CP-ALS) decomposition on GPU.
+/// Compute a Canonical Polyadic Alternating Least Squares (CP-ALS) decomposition on GPU.
+///
+/// Approximates a ``d``-way tensor ``T`` of shape ``(I₁, …, I_d)`` as a
+/// weighted sum of ``R`` rank-1 outer products:
+///
+///     T ≈ ∑_{r=1}^R λ_r · (a₁^(r) ∘ a₂^(r) ∘ … ∘ a_d^(r))
+///
+/// Alternates across modes ``n = 0, …, d - 1``, forming the mode-``n`` MTTKRP
+/// and solving the ``R × R`` Gram normal equations (with optional Tikhonov
+/// regularization) to update factor matrix ``A_n`` and normalize its columns
+/// into weight vector ``λ``.
+///
+/// Parameters
+/// ----------
+/// tensor : DenseTensor
+///     Input ``d``-way GPU tensor of shape ``(I₁, …, I_d)`` (``float32`` or
+///     ``float64``).
+/// rank : int
+///     Target CP rank ``R >= 1`` (number of rank-1 components).
+/// max_iters : int, default=100
+///     Maximum number of ALS sweeps.
+/// tol : float, default=1e-6
+///     Convergence tolerance on the relative change in explained-variance fit
+///     between consecutive sweeps.
+/// init : str, default='hosvd'
+///     Factor initialization strategy: ``'hosvd'`` (alias ``'svd'``) for
+///     leading mode singular vectors, or ``'random'`` (alias ``'rand'``) for
+///     random Gaussian factors.
+/// regularization : float, default=0.0
+///     Non-negative Tikhonov / ridge regularization added to the ``R × R``
+///     Gram matrix diagonal in each mode update to stabilize ill-conditioned
+///     subproblems.
+/// seed : int, optional
+///     Optional PRNG seed for deterministic initialization when
+///     ``init='random'``.
+///
+/// Returns
+/// -------
+/// CpResult
+///     GPU-resident CP decomposition containing `weights`, unit-column
+///     `factors`, `fit`, `iterations`, and `converged`.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If `init` is unrecognized.
+/// RuntimeError
+///     If `rank` is invalid or GPU ALS execution fails.
+///
+/// References
+/// ----------
+/// Kolda, T. G., & Bader, B. W. (2009). "Tensor decompositions and
+/// applications." *SIAM Review*, 51(3), 455–500.
+///
+/// Carroll, J. D., & Chang, J. J. (1970). "Analysis of individual differences
+/// in multidimensional scaling via an N-way generalization of 'Eckart–Young'
+/// decomposition." *Psychometrika*, 35(3), 283–319.
+///
+/// Harshman, R. A. (1970). "Foundations of the PARAFAC procedure: Models and
+/// conditions for an 'explanatory' multimodal factor analysis." *UCLA Working
+/// Papers in Phonetics*, 16, 1–84.
 #[pyfunction]
 #[pyo3(signature = (tensor, rank, *, max_iters=100, tol=1e-6, init="hosvd", regularization=0.0, seed=None))]
 #[allow(clippy::too_many_arguments)]
@@ -1242,7 +1909,51 @@ fn cp_als(
     })
 }
 
-/// Tensor-Train SVD (TT-SVD, Oseledets Algorithm 1) on GPU.
+/// Compute a Tensor-Train SVD (TT-SVD, Oseledets Algorithm 1) decomposition on GPU.
+///
+/// Decomposes a dense ``d``-way tensor ``T`` into a Tensor-Train (Matrix
+/// Product State) chain of 3-way cores ``G₁, …, G_d`` by sequential
+/// left-to-right unfolding and truncated SVD. Each intermediate bond SVD
+/// truncates singular values at threshold ``δ = (rel_tol / √(d - 1)) · ‖T‖_F``,
+/// guaranteeing a quasi-optimal global Frobenius error
+/// ``‖T - T_TT‖_F <= rel_tol · ‖T‖_F`` (when not further restricted by
+/// `max_rank` or `max_ranks`).
+///
+/// Parameters
+/// ----------
+/// tensor : DenseTensor
+///     Input ``d``-way GPU tensor of shape ``(I₁, …, I_d)`` (``float32`` or
+///     ``float64``).
+/// rel_tol : float, default=1e-6
+///     Target relative Frobenius accuracy ``ε``.
+/// max_rank : int, optional
+///     Optional uniform cap on every internal TT bond rank ``r_k``.
+/// max_ranks : sequence of int, optional
+///     Optional per-bond rank caps (length ``ndim - 1`` or ``ndim + 1``).
+/// use_rsvd : bool, default=False
+///     If ``True``, use randomized SVD at each unfolding step.
+/// oversampling : int, default=8
+///     Gaussian sketch oversampling parameter when ``use_rsvd=True``.
+/// power_iters : int, default=1
+///     Subspace power iterations when ``use_rsvd=True``.
+/// seed : int, optional
+///     Optional PRNG seed for deterministic randomized SVD.
+///
+/// Returns
+/// -------
+/// TtResult
+///     GPU-resident Tensor-Train decomposition containing `cores`, `ranks`,
+///     `max_rank`, and `compression_ratio`.
+///
+/// Raises
+/// ------
+/// RuntimeError
+///     If rank constraints are invalid or GPU SVD / reshaping fails.
+///
+/// References
+/// ----------
+/// Oseledets, I. V. (2011). "Tensor-Train decomposition." *SIAM Journal on
+/// Scientific Computing*, 33(5), 2295–2317.
 #[pyfunction]
 #[pyo3(signature = (tensor, *, rel_tol=1e-6, max_rank=None, max_ranks=None, use_rsvd=false, oversampling=8, power_iters=1, seed=None))]
 #[allow(clippy::too_many_arguments)]
@@ -1290,7 +2001,48 @@ fn tt_svd(
     })
 }
 
-/// Tensor-Train Rounding (Oseledets Algorithm 2) on GPU.
+/// Re-compress (round) a Tensor-Train tensor on GPU (Oseledets Algorithm 2).
+///
+/// Reduces inflated TT bond ranks (for instance after TT addition or Hadamard
+/// products) without materializing the dense tensor. Performs a right-to-left
+/// QR orthogonalization sweep followed by a left-to-right truncated SVD sweep
+/// in ``O(d · I · r³)`` operations, guaranteeing
+/// ``‖T - T_round‖_F <= rel_tol · ‖T‖_F`` (unless further capped by `max_rank`
+/// or `max_ranks`).
+///
+/// Parameters
+/// ----------
+/// tt : TtResult
+///     Input GPU-resident Tensor-Train tensor.
+/// rel_tol : float, default=1e-6
+///     Target relative Frobenius truncation error ``ε``.
+/// max_rank : int, optional
+///     Optional uniform cap on every internal TT bond rank ``r_k``.
+/// max_ranks : sequence of int, optional
+///     Optional per-bond rank caps (length ``ndim - 1`` or ``ndim + 1``).
+/// use_rsvd : bool, default=False
+///     If ``True``, use randomized SVD during the truncation sweep.
+/// oversampling : int, default=8
+///     Gaussian sketch oversampling parameter when ``use_rsvd=True``.
+/// power_iters : int, default=1
+///     Subspace power iterations when ``use_rsvd=True``.
+/// seed : int, optional
+///     Optional PRNG seed for deterministic randomized SVD.
+///
+/// Returns
+/// -------
+/// TtResult
+///     Rounded GPU-resident Tensor-Train tensor with reduced bond ranks.
+///
+/// Raises
+/// ------
+/// RuntimeError
+///     If rank constraints are invalid or GPU QR / SVD fails.
+///
+/// References
+/// ----------
+/// Oseledets, I. V. (2011). "Tensor-Train decomposition." *SIAM Journal on
+/// Scientific Computing*, 33(5), 2295–2317.
 #[pyfunction]
 #[pyo3(signature = (tt, *, rel_tol=1e-6, max_rank=None, max_ranks=None, use_rsvd=false, oversampling=8, power_iters=1, seed=None))]
 #[allow(clippy::too_many_arguments)]

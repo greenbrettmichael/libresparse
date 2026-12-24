@@ -1,8 +1,17 @@
-//! Deterministic GPU CSR transpose (`csr_transpose`, [`CsrTransposePlan`]), transpose SpMV
-//! (`csr_spmv_op`), and CSR × Dense SpMM (`csr_spmm`).
+//! Deterministic GPU CSR transpose ([`csr_transpose`], [`CsrTransposePlan`]), transposed `SpMV`
+//! ([`csr_spmv_op`]), and CSR × Dense sparse matrix-matrix multiplication ([`csr_spmm`]).
 //!
-//! All kernels are strictly bit-for-bit deterministic, use zero float atomic operations, and run
-//! portably across CUDA, Vulkan SPIR-V, and WebGPU/WGSL.
+//! All kernels are strictly bit-for-bit deterministic, use zero floating-point atomic operations,
+//! and run portably across CUDA, Vulkan SPIR-V, and WebGPU/WGSL.
+//!
+//! # References
+//! - Bell & Garland (2009), *Implementing Sparse Matrix-Vector Multiplication on
+//!   Throughput-Oriented Processors*, SC09.
+//! - Greathouse & Daga (2014), *Efficient Sparse Matrix-Vector Multiplication on GPUs Using the
+//!   CSR Storage Format*, SC14.
+//! - Gustavson (1978), *Two Fast Algorithms for Sparse Matrices: Multiplication and Permuted
+//!   Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
+//! - Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
 
 use core::marker::PhantomData;
 use core::mem::size_of;
@@ -389,11 +398,28 @@ fn transpose_scatter_structure<R: Runtime, F: Float + CubeElement>(
     (t_row_ptr, t_col_ind, perm)
 }
 
-/// Precomputed symbolic GPU CSR transpose plan (`A -> A^T`).
+/// Precomputed symbolic GPU CSR transpose plan (`A → Aᵀ`).
 ///
-/// Reuses the exact gather permutation across numeric refactorizations or nonlinear iterations
-/// (e.g., Levenberg-Marquardt Jacobian updates) so updating `A^T` values costs a single coalesced
-/// gather kernel with zero sorting or allocations.
+/// Captures the exact transposed CSR index arrays (`t_row_ptr`, `t_col_ind`) and value-gather
+/// permutation `perm` so that repeated numeric transpositions of matrices sharing the same
+/// sparsity pattern avoid re-running histogram, prefix-scan, scatter, and per-row sorting passes.
+///
+/// # Common Use Cases
+/// - **Nonlinear least squares & optimization** (Gauss-Newton / Levenberg-Marquardt): updating
+///   `Jᵀ` in place every iteration before forming `Jᵀ J` or computing `Jᵀ r`.
+/// - **Algebraic multigrid (AMG)**: repeatedly forming Galerkin triple products `Pᵀ A P` when
+///   operator coefficients evolve on a fixed mesh.
+/// - **Transpose Krylov solvers** (`CGNR`, `LSQR`, `LSMR`): amortizing `Aᵀ` construction across
+///   many matrix-vector products.
+///
+/// With a precomputed plan, [`CsrTransposePlan::update_values`] refreshes `Aᵀ` in a single
+/// coalesced gather kernel (`dst[k] = src[perm[k]]`) with zero allocations and zero host
+/// synchronization.
+///
+/// # References
+/// - Gustavson (1978), *Two Fast Algorithms for Sparse Matrices: Multiplication and Permuted
+///   Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
+/// - Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
 pub struct CsrTransposePlan<R: Runtime> {
     src_nrows: usize,
     src_ncols: usize,
@@ -406,8 +432,33 @@ pub struct CsrTransposePlan<R: Runtime> {
 }
 
 impl<R: Runtime> CsrTransposePlan<R> {
-    /// Analyze the CSR structure of `a` entirely on GPU using a deterministic counting-sort +
-    /// per-row sort pipeline and build a reusable transpose plan.
+    /// Analyze the CSR sparsity pattern of `a` entirely on the GPU and build a reusable
+    /// transpose plan (`A → Aᵀ`).
+    ///
+    /// # Algorithm
+    /// Runs a 4-pass deterministic GPU counting-sort pipeline with zero host-side sorting:
+    /// 1. **Column histogram**: counts entries per column of `A` (= row lengths of `Aᵀ`) using
+    ///    `u32` integer atomics.
+    /// 2. **Prefix scan**: computes `t_row_ptr` via an exclusive `u32` scan.
+    /// 3. **CTA-bounded SMEM scatter**: locates source rows via a shared-memory `row_ptr` slice
+    ///    and scatters `(orig_row, orig_idx)` pairs into `Aᵀ` row buckets.
+    /// 4. **Per-row deterministic sort**: sorts `(t_col_ind, perm)` ascending within each row of
+    ///    `Aᵀ` using insertion sort (`len ≤ 32`) or iterative in-place heapsort (`len > 32`),
+    ///    guaranteeing sorted CSR columns and a bit-reproducible gather permutation.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `a`: Source 0-based `m × n` [`CsrMatrix`] whose sparsity pattern will be analyzed.
+    ///
+    /// # Returns
+    /// A [`CsrTransposePlan`] bound to `a`'s dimensions and sparsity pattern identity.
+    ///
+    /// # Errors
+    /// Currently infallible for valid [`CsrMatrix`] inputs; returns `Result` for API consistency.
+    ///
+    /// # References
+    /// - Gustavson (1978), *Two Fast Algorithms for Sparse Matrices: Multiplication and Permuted
+    ///   Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
     pub fn analyze<F: Float + CubeElement>(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
@@ -492,8 +543,29 @@ impl<R: Runtime> CsrTransposePlan<R> {
         self.nnz
     }
 
-    /// Allocate and return `A^T` sharing this plan's structural buffers (`row_ptr`, `col_ind`)
-    /// with values gathered from `a`.
+    /// Allocate and return `Aᵀ`, sharing this plan's structural buffers (`t_row_ptr`, `t_col_ind`)
+    /// and gathering numeric values from `a` in a single GPU launch.
+    ///
+    /// # Algorithm
+    /// Launches a 1D gather kernel (`dst[k] = src[perm[k]]`) over all `nnz` entries using the
+    /// precomputed deterministic permutation, avoiding any re-sorting or host synchronization.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `a`: Source [`CsrMatrix`] matching this plan's dimensions, nonzero count, and sparsity
+    ///   pattern identity.
+    ///
+    /// # Returns
+    /// A newly allocated `n × m` [`CsrMatrix`] representing `Aᵀ` with strictly sorted column
+    /// indices per row.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidCsr`] if `a`'s shape, nonzero count, or `pattern_id` does not
+    ///   match the matrix originally analyzed by [`Self::analyze`].
+    ///
+    /// # References
+    /// - Gustavson (1978), *Two Fast Algorithms for Sparse Matrices: Multiplication and Permuted
+    ///   Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
     pub fn transpose<F: Float + CubeElement>(
         &self,
         client: &ComputeClient<R>,
@@ -539,7 +611,30 @@ impl<R: Runtime> CsrTransposePlan<R> {
         ))
     }
 
-    /// Update an existing transposed matrix `a_t`'s values in-place from `a` with zero allocations.
+    /// Update an existing transposed matrix `a_t`'s values in place from `a` with zero GPU
+    /// allocations and zero host synchronization.
+    ///
+    /// # Algorithm
+    /// Executes the single-launch coalesced permutation gather kernel (`dst[k] = src[perm[k]]`)
+    /// directly into `a_t`'s device values buffer, ideal for inner loops of nonlinear solvers or
+    /// time-stepping discretizations with constant sparsity patterns.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `a`: Source [`CsrMatrix`] with updated numeric values and matching sparsity pattern.
+    /// - `a_t`: Pre-allocated transposed [`CsrMatrix`] (typically produced by [`Self::transpose`])
+    ///   whose values buffer is overwritten in place.
+    ///
+    /// # Returns
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidCsr`] if either `a` or `a_t` does not match this plan's
+    ///   dimensions, nonzero count, or source sparsity pattern identity.
+    ///
+    /// # References
+    /// - Gustavson (1978), *Two Fast Algorithms for Sparse Matrices: Multiplication and Permuted
+    ///   Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
     pub fn update_values<F: Float + CubeElement>(
         &self,
         client: &ComputeClient<R>,
@@ -579,7 +674,31 @@ impl<R: Runtime> CsrTransposePlan<R> {
     }
 }
 
-/// Deterministically transpose a 0-based [`CsrMatrix`] (`A -> A^T`) entirely on GPU.
+/// Deterministically transpose a 0-based [`CsrMatrix`] (`A → Aᵀ`) entirely on the GPU.
+///
+/// Convenience one-shot wrapper that builds a [`CsrTransposePlan`] via
+/// [`CsrTransposePlan::analyze`] and immediately applies [`CsrTransposePlan::transpose`]. When
+/// transposing matrices with the same sparsity pattern repeatedly, construct a
+/// [`CsrTransposePlan`] once and call [`CsrTransposePlan::update_values`] instead.
+///
+/// # Algorithm
+/// Uses the 4-pass deterministic GPU counting-sort, exclusive prefix-scan, SMEM-bounded scatter,
+/// and per-row sort pipeline followed by a single coalesced value gather, guaranteeing strictly
+/// sorted column indices in every row of `Aᵀ`.
+///
+/// # Parameters
+/// - `client`: Active CubeCL GPU compute client.
+/// - `a`: Source 0-based `m × n` [`CsrMatrix`].
+///
+/// # Returns
+/// A newly allocated `n × m` [`CsrMatrix`] equal to `Aᵀ` with sorted CSR column indices.
+///
+/// # Errors
+/// Propagates any error from [`CsrTransposePlan::analyze`] or [`CsrTransposePlan::transpose`].
+///
+/// # References
+/// - Gustavson (1978), *Two Fast Algorithms for Sparse Matrices: Multiplication and Permuted
+///   Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
 pub fn csr_transpose<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, F>,
@@ -588,12 +707,44 @@ pub fn csr_transpose<R: Runtime, F: Float + CubeElement>(
     plan.transpose(client, a)
 }
 
-/// Deterministic CSR SpMV supporting both `Transpose::NoTrans` and `Transpose::Trans`:
-/// `y <- alpha * op(A) * x + beta * y`.
+/// Deterministic CSR sparse matrix-vector multiplication with optional transpose:
+/// `y ← α op(A) x + β y`.
 ///
-/// For repeated transpose multiplies with the same sparsity pattern (e.g., CGNR/LSMR), prefer
-/// building a [`CsrTransposePlan`] (or [`crate::krylov::CsrTransposePair`]) once and calling
-/// [`csr_spmv`] directly on `A^T`.
+/// Supports both [`Transpose::NoTrans`] (`op(A) = A`) and [`Transpose::Trans`] (`op(A) = Aᵀ`)
+/// with zero floating-point atomics and bit-reproducible output.
+///
+/// # Algorithm
+/// - For [`Transpose::NoTrans`], dispatches directly to [`csr_spmv`].
+/// - For [`Transpose::Trans`], explicitly computes the deterministic GPU transpose `Aᵀ` via
+///   [`csr_transpose`] and executes [`csr_spmv`] on `Aᵀ`, avoiding non-deterministic atomic
+///   scatters into `y`.
+///
+/// For repeated transpose multiplies with an invariant sparsity pattern (e.g., `CGNR`, `LSQR`, or
+/// `LSMR`), prefer precomputing a [`CsrTransposePlan`] (or [`crate::CsrTransposePair`]) once and
+/// calling [`csr_spmv`] directly on `Aᵀ`.
+///
+/// # Parameters
+/// - `client`: Active CubeCL GPU compute client.
+/// - `trans`: Operation selector ([`Transpose::NoTrans`] for `A`, [`Transpose::Trans`] for `Aᵀ`).
+/// - `alpha`: Scalar multiplier `α` applied to `op(A) x`.
+/// - `a`: Device-resident 0-based `m × n` [`CsrMatrix`].
+/// - `x`: Input device vector of length `n` (`NoTrans`) or `m` (`Trans`).
+/// - `beta`: Scalar multiplier `β` applied to prior `y` values (overwrite semantics when `0`).
+/// - `y`: Output device vector of length `m` (`NoTrans`) or `n` (`Trans`), updated in place.
+///
+/// # Returns
+/// `Ok(())` on success, updating `y ← α op(A) x + β y` on device.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `x.len()` does not match `op(A).ncols` or
+///   `y.len()` does not match `op(A).nrows`.
+///
+/// # References
+/// - Bell & Garland (2009), *Implementing Sparse Matrix-Vector Multiplication on
+///   Throughput-Oriented Processors*, SC09.
+/// - Greathouse & Daga (2014), *Efficient Sparse Matrix-Vector Multiplication on GPUs Using the
+///   CSR Storage Format*, SC14.
+/// - Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
 pub fn csr_spmv_op<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     trans: Transpose,
@@ -1020,8 +1171,52 @@ fn csr_spmm_subwarp_col4_kernel<F: Float + CubeElement>(
     }
 }
 
-/// Sparse matrix × column-major dense matrix multiply (`SpMM`):
-/// `C <- alpha * op(A) * B + beta * C`, with BLAS-compliant `beta == 0` overwrite semantics.
+/// Deterministic GPU CSR × Dense sparse matrix-matrix multiplication (`SpMM`):
+/// `C ← α op(A) B + β C`.
+///
+/// Multiplies a 0-based [`CsrMatrix`] (optionally transposed) by a column-major [`DenseMatrix`]
+/// `B`, accumulating into column-major `C` with zero floating-point atomics and bit-reproducible
+/// results across CUDA, Vulkan SPIR-V, and WebGPU/WGSL.
+///
+/// # Algorithm
+/// When `trans_a == Transpose::Trans`, `Aᵀ` is formed deterministically on the GPU via
+/// [`csr_transpose`] first. The SpMM dispatcher then selects the fastest zero-atomic tiled kernel
+/// based on the mean row degree (`avg_nnz = nnz / m`), right-hand-side width `n = B.ncols()`,
+/// grid bounds, and hardware 32-lane subgroup support:
+/// - **Sub-warp CSR-Vector 4-column register-tiled kernel** (`avg_nnz ≥ 24`, `n ≥ 4`, 32-lane
+///   plane backends): assigns `lanes ∈ {8, 16, 32}` threads per row to stream `A` cooperatively
+///   across 4 consecutive columns of `B`/`C` and reduces via fixed-order `plane_shuffle_xor`.
+/// - **8-column / 4-column register-tiled row-coalesced kernels** (`n ≥ 8` or `n ≥ 4`): each
+///   thread accumulates 8 or 4 consecutive columns of one row of `C` in registers, reusing every
+///   `(col_ind, value)` load of `A` 8× or 4× while issuing 100%-coalesced column-major stores.
+/// - **1-column-per-thread fallback** (`n < 4` or grids exceeding `MAX_GRID_BLOCKS`).
+///
+/// Strictly enforces BLAS `β == 0` overwrite semantics (never reads uninitialized or `NaN` prior
+/// entries of `C`).
+///
+/// # Parameters
+/// - `client`: Active CubeCL GPU compute client.
+/// - `trans_a`: Transpose selector for `A` ([`Transpose::NoTrans`] or [`Transpose::Trans`]).
+/// - `alpha`: Scalar multiplier `α` applied to `op(A) B`.
+/// - `a`: Device-resident 0-based [`CsrMatrix`] such that `op(A)` has shape `m × k`.
+/// - `b`: Column-major dense matrix of shape `k × n` ([`DenseMatrix`]).
+/// - `beta`: Scalar multiplier `β` applied to prior `C` entries (overwrite semantics when `0`).
+/// - `c`: Column-major dense output matrix of shape `m × n`, updated in place.
+///
+/// # Returns
+/// `Ok(())` on success, leaving `C ← α op(A) B + β C` on device. Returns immediately if `m == 0`
+/// or `n == 0`.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `b.nrows() != op(A).ncols`,
+///   `c.nrows() != op(A).nrows`, or `c.ncols() != b.ncols()`.
+///
+/// # References
+/// - Bell & Garland (2009), *Implementing Sparse Matrix-Vector Multiplication on
+///   Throughput-Oriented Processors*, SC09.
+/// - Greathouse & Daga (2014), *Efficient Sparse Matrix-Vector Multiplication on GPUs Using the
+///   CSR Storage Format*, SC14.
+/// - Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
 pub fn csr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     trans_a: Transpose,

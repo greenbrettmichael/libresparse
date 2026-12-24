@@ -1,10 +1,31 @@
 //! Specialized GPU-native sparse matrix formats: `SELL-C-σ` ([`SellCsMatrix`]) and
 //! `Blocked-ELL` ([`BlockedEllMatrix`], `CUSPARSE_FORMAT_BLOCKED_ELL` parity).
 //!
-//! Both formats are designed for high-throughput, coalesced, low-divergence GPU `SpMV` and `SpMM`
-//! on power-law graphs, unstructured FEM meshes, and block-pruned deep-learning weights across
-//! CUDA, Vulkan (`wgpu-spirv`), and WebGPU/WGSL (`wgpu`), staying strictly within WebGPU limits
-//! (`<= 8` storage buffers, `< 16 KB` shared memory, workgroup-uniform `sync_cube()`).
+//! While CSR is the universal interchange format, its variable row lengths cause warp
+//! divergence and uncoalesced column/value loads on irregular matrices, and its scalar layout
+//! leaves BLAS-3 register and shared-memory reuse unexploited on block-structured matrices.
+//! This module provides two complementary GPU-friendly formats:
+//!
+//! - **`SELL-C-σ` ([`SellCsMatrix`])**: Sliced ELLPACK with local descending row-length
+//!   sorting inside windows of height `σ`. Ideal for memory-bandwidth-bound `SpMV` and `SpMM`
+//!   on unstructured FEM meshes, power-law graphs, and general irregular sparsity patterns
+//!   where standard ELLPACK would incur excessive padding overhead.
+//! - **`Blocked-ELL` ([`BlockedEllMatrix`])**: Fixed-size `b × b` dense blocks stored in
+//!   NVIDIA `cuSPARSE`-compatible row-major padded ELL layout. Ideal for block-pruned deep
+//!   learning weights, vector-valued PDEs, and multi-DOF finite-element operators where
+//!   shared-memory caching (`SpMV`) and `16 × 32` SMEM-tiled BLAS-3 kernels (`SpMM`) yield
+//!   dramatically higher arithmetic intensity than scalar CSR.
+//!
+//! Both formats stay strictly within portable WebGPU limits (`≤ 8` storage buffers per kernel,
+//! `< 16 KB` shared memory, workgroup-uniform `sync_cube()` barriers) so the same kernels run
+//! across CUDA, Vulkan (`wgpu-spirv`), and WebGPU/WGSL (`wgpu`).
+//!
+//! # References
+//! - M. Kreutzer, G. Hager, G. Wellein, H. Fehske, and A. R. Bishop (2014), *A Unified Sparse
+//!   Matrix Data Format for Efficient General Sparse Matrix-Vector Multiplication on Modern
+//!   Processors with Wide SIMD Units*, SIAM J. Sci. Comput. 36(5), C401–C423.
+//! - N. Bell and M. Garland (2009), *Implementing Sparse Matrix-Vector Multiplication on
+//!   Throughput-Oriented Processors*, SC '09.
 
 use std::collections::BTreeSet;
 
@@ -36,13 +57,30 @@ fn grid_2d_for_threads(total_threads: usize, block_size: u32) -> (CubeCount, Cub
 // 1. SELL-C-σ (Sliced ELLPACK with Local Row-Length Sorting)
 // ============================================================================
 
-/// Configuration for building a [`SellCsMatrix`] (`SELL-C-σ`).
+/// Configuration parameters controlling the slice geometry and local row-length sorting
+/// window of a [`SellCsMatrix`] (`SELL-C-σ`).
+///
+/// Tuning `(slice_size, sigma)` balances memory coalescing against zero-padding overhead and
+/// cache locality of the input vector `x`:
+/// - `slice_size` (`C`) should match the hardware SIMD/warp width (default `32`).
+/// - Larger `sigma` (`σ`) reduces padding on skewed degree distributions (e.g., power-law
+///   graphs) at the cost of permuting rows further apart, which can slightly reduce `x`-vector
+///   cache locality on spatially ordered meshes.
+///
+/// # References
+/// - M. Kreutzer et al. (2014), *A Unified Sparse Matrix Data Format for Efficient General
+///   Sparse Matrix-Vector Multiplication on Modern Processors with Wide SIMD Units*, SIAM J.
+///   Sci. Comput. 36(5), C401–C423.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SellCsConfig {
-    /// Slice height `C` (default `32`, matching GPU warp width).
+    /// Slice height `C` — number of consecutive rows grouped into each column-major ELLPACK
+    /// slice (default `32`, matching GPU warp width; must be `>= 1`).
     pub slice_size: usize,
-    /// Local row-length sorting window height `σ` (default `256`; `1` disables row permutation,
-    /// `usize::MAX` sorts the entire matrix globally by descending row length).
+    /// Local row-length sorting window height `σ` (default `256`).
+    ///
+    /// Rows inside each contiguous window of `σ` rows are sorted by descending nonzero count
+    /// before slicing into groups of `C`. Setting `sigma = 1` disables row permutation
+    /// (pure `SELL-C`), whereas `sigma = usize::MAX` sorts the entire matrix globally.
     pub sigma: usize,
 }
 
@@ -55,12 +93,25 @@ impl Default for SellCsConfig {
     }
 }
 
-/// GPU-native `SELL-C-σ` (Sliced ELLPACK) sparse matrix (`CUSPARSE_FORMAT_SLICED_ELLPACK` parity).
+/// GPU-native `SELL-C-σ` (Sliced ELLPACK) sparse matrix (`CUSPARSE_FORMAT_SLICED_ELLPACK`
+/// parity).
 ///
-/// Rows are grouped into slices of height `C` (after optional local descending-length sorting
-/// inside windows of height `σ`). Within slice `s`, entries are stored column-major at
-/// `slice_offsets[s] + j * C + lane` so warp lanes perform 100%-coalesced stride-1 loads with
-/// zero branch divergence across all `slice_width` iterations.
+/// Commonly used to accelerate repeated memory-bandwidth-bound `SpMV` and `SpMM` operations
+/// (for example inside Krylov solvers via its [`LinearOperator`] implementation) on
+/// unstructured FEM/FVM meshes, power-law graphs, and irregular sparse matrices where
+/// CSR suffers from warp divergence and plain ELLPACK wastes memory on long outlier rows.
+///
+/// Rows are optionally sorted by descending nonzero count within windows of height `σ`,
+/// partitioned into slices of height `C`, and stored column-major within each slice `s` at
+/// offset `slice_offsets[s] + j * C + lane`. Padding slots carry sentinel column index `-1`
+/// and value `0.0`. Because all `C` lanes in a slice iterate over the same `slice_width`
+/// slots with stride-1 loads, warps achieve 100%-coalesced reads of `col_ind` and `values`
+/// with zero loop-trip divergence.
+///
+/// # References
+/// - M. Kreutzer, G. Hager, G. Wellein, H. Fehske, and A. R. Bishop (2014), *A Unified Sparse
+///   Matrix Data Format for Efficient General Sparse Matrix-Vector Multiplication on Modern
+///   Processors with Wide SIMD Units*, SIAM J. Sci. Comput. 36(5), C401–C423.
 pub struct SellCsMatrix<R: Runtime, F: Float> {
     nrows: usize,
     ncols: usize,
@@ -78,42 +129,44 @@ pub struct SellCsMatrix<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement> SellCsMatrix<R, F> {
-    /// Number of logical rows.
+    /// Returns the number of logical rows `m` of the matrix.
     pub fn nrows(&self) -> usize {
         self.nrows
     }
 
-    /// Number of logical columns.
+    /// Returns the number of logical columns `n` of the matrix.
     pub fn ncols(&self) -> usize {
         self.ncols
     }
 
-    /// Number of stored structural nonzeros (excluding zero-padding).
+    /// Returns the number of stored structural nonzeros (excluding zero-padding slots).
     pub fn nnz(&self) -> usize {
         self.nnz
     }
 
-    /// Slice height `C`.
+    /// Returns the slice height `C`.
     pub fn slice_size(&self) -> usize {
         self.slice_size
     }
 
-    /// Sorting window height `σ`.
+    /// Returns the effective sorting window height `σ` (`>= 1`).
     pub fn sigma(&self) -> usize {
         self.sigma
     }
 
-    /// Number of slices `ceil(nrows / C)`.
+    /// Returns the number of slices `ceil(nrows / C)`.
     pub fn num_slices(&self) -> usize {
         self.num_slices
     }
 
-    /// Total number of allocated value/column slots across all slices (including padding).
+    /// Returns the total number of allocated value/column slots across all slices (including
+    /// padding slots).
     pub fn padded_len(&self) -> usize {
         self.sell_values_size
     }
 
-    /// Storage fill ratio `padded_len / nnz` (`1.0` means zero padding overhead).
+    /// Returns the storage fill ratio `padded_len / nnz` (`1.0` indicates zero padding
+    /// overhead; also returns `1.0` when `nnz == 0`).
     pub fn fill_ratio(&self) -> f64 {
         if self.nnz == 0 {
             1.0
@@ -122,17 +175,45 @@ impl<R: Runtime, F: Float + CubeElement> SellCsMatrix<R, F> {
         }
     }
 
-    /// Row permutation `row_perm[sorted_row] = original_row` (length `nrows`).
+    /// Returns the host-side row permutation mapping `row_perm[sorted_row] = original_row`
+    /// (length `nrows`).
     pub fn row_perm(&self) -> &[usize] {
         &self.row_perm_host
     }
 
-    /// Convert a device [`CsrMatrix`] into `SELL-C-σ` with default `C = 32, σ = 256`.
+    /// Converts a device [`CsrMatrix`] into a [`SellCsMatrix`] using the default
+    /// [`SellCsConfig`] (`C = 32`, `σ = 256`).
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `a`: Source device CSR matrix.
+    ///
+    /// # Returns
+    /// A newly allocated device [`SellCsMatrix`] representing `a`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`] if reading the CSR pattern to the host fails.
+    /// - [`LibreSparseError::InvalidConfig`] if the padded `SELL-C-σ` buffer size overflows
+    ///   `usize`.
     pub fn from_csr(client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Self> {
         csr_to_sellcs_with_config(client, a, SellCsConfig::default())
     }
 
-    /// Convert a device [`CsrMatrix`] into `SELL-C-σ` with explicit `(slice_size, sigma)`.
+    /// Converts a device [`CsrMatrix`] into a [`SellCsMatrix`] with an explicit
+    /// [`SellCsConfig`].
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `a`: Source device CSR matrix.
+    /// - `config`: Slice height `C` and sorting window `σ` settings.
+    ///
+    /// # Returns
+    /// A newly allocated device [`SellCsMatrix`] representing `a`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidConfig`] if `config.slice_size == 0` or if the padded
+    ///   buffer length overflows `usize`.
+    /// - [`LibreSparseError::DeviceError`] if reading the CSR pattern to the host fails.
     pub fn from_csr_with_config(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
@@ -141,7 +222,20 @@ impl<R: Runtime, F: Float + CubeElement> SellCsMatrix<R, F> {
         csr_to_sellcs_with_config(client, a, config)
     }
 
-    /// Download the `SELL-C-σ` matrix back into a CSR matrix on device.
+    /// Converts this [`SellCsMatrix`] back into a device [`CsrMatrix`] containing the exact
+    /// non-padded structural entries in sorted column order per row.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    ///
+    /// # Returns
+    /// A device [`CsrMatrix`] with the same logical dimensions and structural nonzeros.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`] if downloading the `SELL-C-σ` buffers to the host
+    ///   fails.
+    /// - [`LibreSparseError::InvalidCsr`] if reconstructing the resulting CSR matrix fails
+    ///   validation.
     pub fn to_csr(&self, client: &ComputeClient<R>) -> Result<CsrMatrix<R, F>> {
         sellcs_to_csr(client, self)
     }
@@ -353,7 +447,27 @@ fn sellcs_spmm_kernel<F: Float + CubeElement>(
     }
 }
 
-/// Convert a device [`CsrMatrix`] into [`SellCsMatrix`] (`SELL-C-σ`) with default `C = 32, σ = 256`.
+/// Converts a device [`CsrMatrix`] into a [`SellCsMatrix`] (`SELL-C-σ`) using the default
+/// [`SellCsConfig`] (`C = 32`, `σ = 256`).
+///
+/// Convenience wrapper around [`csr_to_sellcs_with_config`].
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client used to enqueue the GPU packing kernel.
+/// - `a`: Source device CSR matrix.
+///
+/// # Returns
+/// A newly allocated device [`SellCsMatrix`] with column-major slices of height `32` and local
+/// descending row-length sorting within windows of `256` rows.
+///
+/// # Errors
+/// - [`LibreSparseError::DeviceError`] if reading the CSR row offsets to the host fails.
+/// - [`LibreSparseError::InvalidConfig`] if the padded `SELL-C-σ` buffer size overflows `usize`.
+///
+/// # References
+/// - M. Kreutzer, G. Hager, G. Wellein, H. Fehske, and A. R. Bishop (2014), *A Unified Sparse
+///   Matrix Data Format for Efficient General Sparse Matrix-Vector Multiplication on Modern
+///   Processors with Wide SIMD Units*, SIAM J. Sci. Comput. 36(5), C401–C423.
 pub fn csr_to_sellcs<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, F>,
@@ -361,7 +475,32 @@ pub fn csr_to_sellcs<R: Runtime, F: Float + CubeElement>(
     csr_to_sellcs_with_config(client, a, SellCsConfig::default())
 }
 
-/// Convert a device [`CsrMatrix`] into [`SellCsMatrix`] (`SELL-C-σ`) with custom configuration.
+/// Converts a device [`CsrMatrix`] into a [`SellCsMatrix`] (`SELL-C-σ`) with explicit slice
+/// height `C` and sorting window `σ`.
+///
+/// The host computes the local descending row-length permutation within each window of `σ`
+/// rows and the per-slice prefix offsets `slice_offsets`, then a single GPU packing kernel
+/// scatters the CSR column indices and numeric values into column-major slices (padding
+/// shorter rows in each slice with column index `-1` and value `0.0`).
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client used to enqueue the GPU packing kernel.
+/// - `a`: Source device CSR matrix.
+/// - `config`: [`SellCsConfig`] specifying `slice_size` (`C >= 1`) and sorting window `sigma`
+///   (`0` is clamped to `1`).
+///
+/// # Returns
+/// A newly allocated device [`SellCsMatrix`] representing `a`.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidConfig`] if `config.slice_size == 0` or if the total padded
+///   slot count overflows `usize`.
+/// - [`LibreSparseError::DeviceError`] if reading the CSR row pointers to the host fails.
+///
+/// # References
+/// - M. Kreutzer, G. Hager, G. Wellein, H. Fehske, and A. R. Bishop (2014), *A Unified Sparse
+///   Matrix Data Format for Efficient General Sparse Matrix-Vector Multiplication on Modern
+///   Processors with Wide SIMD Units*, SIAM J. Sci. Comput. 36(5), C401–C423.
 pub fn csr_to_sellcs_with_config<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, F>,
@@ -478,7 +617,25 @@ pub fn csr_to_sellcs_with_config<R: Runtime, F: Float + CubeElement>(
     })
 }
 
-/// Convert a [`SellCsMatrix`] back to a device [`CsrMatrix`] (exact non-padded structural entries).
+/// Converts a device [`SellCsMatrix`] back into a device [`CsrMatrix`] containing the exact
+/// non-padded structural entries in ascending column order per row.
+///
+/// Downloads the `SELL-C-σ` slice offsets, column indices, and values to the host, un-permutes
+/// rows via `row_perm`, drops padding slots (`col_ind < 0`), sorts columns within each row,
+/// and uploads the resulting CSR matrix back to the device.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client.
+/// - `a`: Source `SELL-C-σ` matrix on device.
+///
+/// # Returns
+/// A newly constructed device [`CsrMatrix`] with the same logical dimensions and structural
+/// nonzeros as `a`.
+///
+/// # Errors
+/// - [`LibreSparseError::DeviceError`] if reading the `SELL-C-σ` device buffers to the host
+///   fails.
+/// - [`LibreSparseError::InvalidCsr`] if reconstructing the CSR matrix fails validation.
 pub fn sellcs_to_csr<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     a: &SellCsMatrix<R, F>,
@@ -524,7 +681,32 @@ pub fn sellcs_to_csr<R: Runtime, F: Float + CubeElement>(
     CsrMatrix::from_host(client, nrows, ncols, &row_ptr, &col_ind, &values)
 }
 
-/// GPU `SELL-C-σ` SpMV: `y <- alpha * A * x + beta * y`.
+/// Computes the GPU `SELL-C-σ` sparse matrix-vector product `y ← α A x + β y`.
+///
+/// Assigns one thread per sorted row so that all `C` lanes in a slice perform coalesced
+/// stride-1 reads of `col_ind` and `values` across `slice_width` uniform iterations, writing
+/// the accumulated result to the un-permuted row `row_perm[tid]`. Respects BLAS `β == 0`
+/// overwrite semantics without reading `y`.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client.
+/// - `a`: `m × n` sparse matrix in `SELL-C-σ` format.
+/// - `x`: Input device vector of length `n`.
+/// - `y`: Input/output device vector of length `m` (overwritten in place).
+/// - `alpha`: Scalar multiplier `α`.
+/// - `beta`: Scalar multiplier `β` applied to the prior contents of `y` (skipped when `0`).
+///
+/// # Returns
+/// `Ok(())` after enqueuing the GPU SpMV kernel.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `x.len() != a.ncols()` or
+///   `y.len() != a.nrows()`.
+///
+/// # References
+/// - M. Kreutzer, G. Hager, G. Wellein, H. Fehske, and A. R. Bishop (2014), *A Unified Sparse
+///   Matrix Data Format for Efficient General Sparse Matrix-Vector Multiplication on Modern
+///   Processors with Wide SIMD Units*, SIAM J. Sci. Comput. 36(5), C401–C423.
 pub fn sellcs_spmv<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     a: &SellCsMatrix<R, F>,
@@ -572,7 +754,34 @@ pub fn sellcs_spmv<R: Runtime, F: Float + CubeElement>(
     Ok(())
 }
 
-/// GPU `SELL-C-σ` SpMV with transpose selector (`y <- alpha * op(A) * x + beta * y`).
+/// Computes the GPU `SELL-C-σ` sparse matrix-vector product with an optional transpose:
+/// `y ← α op(A) x + β y`.
+///
+/// For [`Transpose::NoTrans`], dispatches directly to [`sellcs_spmv`]. For
+/// [`Transpose::Trans`], converts `a` via [`sellcs_to_csr`] and invokes
+/// [`crate::csr_spmv_op`].
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client.
+/// - `op`: Transpose selector ([`Transpose::NoTrans`] for `A`, [`Transpose::Trans`] for `Aᵀ`).
+/// - `a`: `m × n` sparse matrix in `SELL-C-σ` format.
+/// - `x`: Input device vector of length `n` (`NoTrans`) or `m` (`Trans`).
+/// - `y`: Input/output device vector of length `m` (`NoTrans`) or `n` (`Trans`).
+/// - `alpha`: Scalar multiplier `α`.
+/// - `beta`: Scalar multiplier `β`.
+///
+/// # Returns
+/// `Ok(())` after enqueuing the SpMV operation.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `x` or `y` does not match `op(A)`.
+/// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if `op` is
+///   [`Transpose::Trans`] and converting `a` to CSR fails.
+///
+/// # References
+/// - M. Kreutzer et al. (2014), *A Unified Sparse Matrix Data Format for Efficient General
+///   Sparse Matrix-Vector Multiplication on Modern Processors with Wide SIMD Units*, SIAM J.
+///   Sci. Comput. 36(5), C401–C423.
 pub fn sellcs_spmv_op<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     op: Transpose,
@@ -591,7 +800,32 @@ pub fn sellcs_spmv_op<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 }
 
-/// GPU `SELL-C-σ` SpMM: `C <- alpha * A * B + beta * C` (`B` and `C` column-major).
+/// Computes the GPU `SELL-C-σ` sparse-matrix times dense-matrix product
+/// `C ← α A B + β C`, where `B` and `C` are column-major [`DenseMatrix`] operands.
+///
+/// Uses a register-tiled (`TILE_K = 4`) coalesced kernel in which each thread computes 4
+/// consecutive output columns of one sorted row, reusing every loaded `(col_ind, value)` pair
+/// four times across `B`. Respects BLAS `β == 0` overwrite semantics.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client.
+/// - `a`: `m × n` sparse matrix in `SELL-C-σ` format.
+/// - `b`: `n × k` column-major dense input matrix.
+/// - `c_out`: `m × k` column-major dense output matrix (updated in place).
+/// - `alpha`: Scalar multiplier `α`.
+/// - `beta`: Scalar multiplier `β` applied to the prior contents of `c_out` (skipped when `0`).
+///
+/// # Returns
+/// `Ok(())` after enqueuing the GPU SpMM kernel.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `b.nrows() != a.ncols()`,
+///   `c_out.nrows() != a.nrows()`, or `c_out.ncols() != b.ncols()`.
+///
+/// # References
+/// - M. Kreutzer et al. (2014), *A Unified Sparse Matrix Data Format for Efficient General
+///   Sparse Matrix-Vector Multiplication on Modern Processors with Wide SIMD Units*, SIAM J.
+///   Sci. Comput. 36(5), C401–C423.
 pub fn sellcs_spmm<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     a: &SellCsMatrix<R, F>,
@@ -675,11 +909,26 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F
 
 /// GPU-native `Blocked-ELL` sparse matrix (`CUSPARSE_FORMAT_BLOCKED_ELL` parity).
 ///
-/// Stores fixed `block_size × block_size` dense blocks per block row in the exact NVIDIA
-/// `cuSPARSE` row-major value layout:
+/// Commonly used for block-pruned deep-learning weight matrices, multi-DOF finite-element
+/// discretizations, and structured block-sparse operators with uniform or near-uniform block
+/// density per block row (especially `block_size` multiples of `16`, such as `16`, `32`, or
+/// `64`). Unlike [`BsrMatrix`], every block row stores a fixed padded width of
+/// `max_blocks_per_row` blocks (`ell_cols = max_blocks_per_row * block_size`), enabling
+/// branch-free indexing, shared-memory `x`-vector reuse in [`blocked_ell_spmv`], and
+/// 100%-coalesced `16 × 32` SMEM-tiled BLAS-3 block-GEMM in [`blocked_ell_spmm`].
+///
+/// Matches the exact NVIDIA `cuSPARSE` row-major value layout:
 /// - `ell_col_ind[br * max_blocks_per_row + s]` holds the block column index (`-1` if empty).
-/// - `ell_values[r * ell_cols + s * block_size + lc]` holds entry `(r, bc * block_size + lc)`,
-///   where `ell_cols = max_blocks_per_row * block_size`.
+/// - `ell_values[r * ell_cols + s * block_size + lc]` holds entry
+///   `(r, bc * block_size + lc)`, where `r = br * block_size + lr` and
+///   `ell_cols = max_blocks_per_row * block_size`.
+///
+/// Implements [`LinearOperator`] so a `BlockedEllMatrix` can be passed directly into Krylov
+/// solvers.
+///
+/// # References
+/// - N. Bell and M. Garland (2009), *Implementing Sparse Matrix-Vector Multiplication on
+///   Throughput-Oriented Processors*, SC '09.
 pub struct BlockedEllMatrix<R: Runtime, F: Float> {
     nrows: usize,
     ncols: usize,
@@ -694,7 +943,31 @@ pub struct BlockedEllMatrix<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement> BlockedEllMatrix<R, F> {
-    /// Construct a [`BlockedEllMatrix`] directly from host `ell_col_ind` and row-major `ell_values`.
+    /// Constructs a [`BlockedEllMatrix`] directly from host `ell_col_ind` and row-major
+    /// `ell_values` arrays matching the `cuSPARSE` `CUSPARSE_FORMAT_BLOCKED_ELL` layout.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `nrows`: Logical number of scalar rows `m`.
+    /// - `ncols`: Logical number of scalar columns `n`.
+    /// - `block_size`: Dense block dimension `b >= 1` (`ellBlockSize`).
+    /// - `ell_cols`: Padded column width `max_blocks_per_row * block_size` (must be a multiple
+    ///   of `block_size`).
+    /// - `ell_col_ind`: Block column index table of length
+    ///   `ceil(nrows / block_size) * (ell_cols / block_size)`; negative entries (`-1`) mark
+    ///   inactive padding slots.
+    /// - `ell_values`: Row-major padded value array of length
+    ///   `ceil(nrows / block_size) * block_size * ell_cols`.
+    ///
+    /// # Returns
+    /// A GPU-resident [`BlockedEllMatrix`] owning device copies of `ell_col_ind` and
+    /// `ell_values`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidConfig`] if `block_size == 0` or `ell_cols` is not a
+    ///   multiple of `block_size`.
+    /// - [`LibreSparseError::DimensionMismatch`] if `ell_col_ind.len()` or `ell_values.len()`
+    ///   does not match the expected padded sizes.
     pub fn from_host(
         client: &ComputeClient<R>,
         nrows: usize,
@@ -758,7 +1031,20 @@ impl<R: Runtime, F: Float + CubeElement> BlockedEllMatrix<R, F> {
         })
     }
 
-    /// Convert a device [`CsrMatrix`] into [`BlockedEllMatrix`] with block dimension `block_size`.
+    /// Converts a device [`CsrMatrix`] into a [`BlockedEllMatrix`] with dense block dimension
+    /// `block_size`.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `a`: Source device CSR matrix.
+    /// - `block_size`: Dense block dimension `b >= 1`.
+    ///
+    /// # Returns
+    /// A newly allocated device [`BlockedEllMatrix`] covering all nonzeros of `a`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidConfig`] if `block_size == 0`.
+    /// - [`LibreSparseError::DeviceError`] if reading the CSR pattern to the host fails.
     pub fn from_csr(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
@@ -767,52 +1053,65 @@ impl<R: Runtime, F: Float + CubeElement> BlockedEllMatrix<R, F> {
         csr_to_blocked_ell(client, a, block_size)
     }
 
-    /// Convert a device [`BsrMatrix`] directly into [`BlockedEllMatrix`].
+    /// Converts a device [`BsrMatrix`] directly into a [`BlockedEllMatrix`] on the GPU,
+    /// preserving `a.block_size()`.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `a`: Source device BSR matrix.
+    ///
+    /// # Returns
+    /// A newly allocated device [`BlockedEllMatrix`] with the same block pattern and values.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`] if reading the BSR block pattern to the host fails.
     pub fn from_bsr(client: &ComputeClient<R>, a: &BsrMatrix<R, F>) -> Result<Self> {
         bsr_to_blocked_ell(client, a)
     }
 
-    /// Logical row count.
+    /// Returns the logical scalar row count `m`.
     pub fn nrows(&self) -> usize {
         self.nrows
     }
 
-    /// Logical column count.
+    /// Returns the logical scalar column count `n`.
     pub fn ncols(&self) -> usize {
         self.ncols
     }
 
-    /// Dense block dimension `block_size` (`ellBlockSize`).
+    /// Returns the dense square block dimension `block_size` (`ellBlockSize`).
     pub fn block_size(&self) -> usize {
         self.block_size
     }
 
-    /// Number of block rows `ceil(nrows / block_size)`.
+    /// Returns the number of block rows `ceil(nrows / block_size)`.
     pub fn num_block_rows(&self) -> usize {
         self.num_block_rows
     }
 
-    /// Number of block columns `ceil(ncols / block_size)`.
+    /// Returns the number of block columns `ceil(ncols / block_size)`.
     pub fn num_block_cols(&self) -> usize {
         self.num_block_cols
     }
 
-    /// Maximum blocks stored per block row (`ell_cols / block_size`).
+    /// Returns the maximum number of blocks stored per block row (`ell_cols / block_size`).
     pub fn max_blocks_per_row(&self) -> usize {
         self.max_blocks_per_row
     }
 
-    /// Padded column width `ell_cols = max_blocks_per_row * block_size`.
+    /// Returns the padded scalar column width `ell_cols = max_blocks_per_row * block_size`.
     pub fn ell_cols(&self) -> usize {
         self.ell_cols
     }
 
-    /// Number of active (`ell_col_ind >= 0`) blocks.
+    /// Returns the number of active (`ell_col_ind >= 0`) dense blocks.
     pub fn nnz_blocks(&self) -> usize {
         self.nnz_blocks
     }
 
-    /// Ratio of allocated block slots to active blocks (`1.0` for uniform block-sparse matrices).
+    /// Returns the ratio of allocated block slots to active blocks
+    /// `(num_block_rows * max_blocks_per_row) / nnz_blocks` (`1.0` for uniform block-sparse
+    /// matrices or when `nnz_blocks == 0`).
     pub fn block_fill_ratio(&self) -> f64 {
         if self.nnz_blocks == 0 {
             1.0
@@ -821,7 +1120,17 @@ impl<R: Runtime, F: Float + CubeElement> BlockedEllMatrix<R, F> {
         }
     }
 
-    /// Download `ell_col_ind` and `ell_values` to host.
+    /// Downloads `ell_col_ind` and row-major `ell_values` back to host memory.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    ///
+    /// # Returns
+    /// A tuple `(ell_col_ind, ell_values)` truncated to the exact logical padded lengths
+    /// `num_block_rows * max_blocks_per_row` and `num_block_rows * block_size * ell_cols`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`] if reading the device buffers fails.
     pub fn to_host(&self, client: &ComputeClient<R>) -> Result<(Vec<i32>, Vec<F>)> {
         let mut ci = self.ell_col_ind.to_vec(client)?;
         let mut vals = self.ell_values.to_vec(client)?;
@@ -830,7 +1139,19 @@ impl<R: Runtime, F: Float + CubeElement> BlockedEllMatrix<R, F> {
         Ok((ci, vals))
     }
 
-    /// Convert back to a device [`CsrMatrix`] (dropping exact zeros).
+    /// Converts this [`BlockedEllMatrix`] back to a device [`CsrMatrix`], omitting exact
+    /// numerical zeros and sorting column indices within each row.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    ///
+    /// # Returns
+    /// A newly constructed device [`CsrMatrix`] with dimensions `nrows × ncols`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DeviceError`] if downloading the `Blocked-ELL` buffers fails.
+    /// - [`LibreSparseError::InvalidCsr`] if reconstructing the resulting CSR matrix fails
+    ///   validation.
     pub fn to_csr(&self, client: &ComputeClient<R>) -> Result<CsrMatrix<R, F>>
     where
         F: num_traits::Float,
@@ -1272,7 +1593,30 @@ fn blocked_ell_spmm_general_kernel<F: Float + CubeElement>(
     }
 }
 
-/// Convert a device [`CsrMatrix`] into [`BlockedEllMatrix`] with dense block size `block_size`.
+/// Converts a device [`CsrMatrix`] into a [`BlockedEllMatrix`] with dense block dimension
+/// `block_size`.
+///
+/// The host determines the sorted set of active block columns per block row and allocates
+/// `ell_col_ind` (padded with `-1`) and zero-initialized row-major `ell_values`, then a GPU
+/// scatter kernel populates `ell_values` via binary search over each block row's sorted
+/// block-column prefix. Matrix dimensions do not need to be exact multiples of `block_size`;
+/// partial boundary blocks are zero-padded.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client.
+/// - `a`: Source device CSR matrix of shape `m × n`.
+/// - `block_size`: Dense square block dimension `b >= 1` (`ellBlockSize`).
+///
+/// # Returns
+/// A GPU-resident [`BlockedEllMatrix`] representing `a`.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidConfig`] if `block_size == 0`.
+/// - [`LibreSparseError::DeviceError`] if reading the CSR sparsity pattern to the host fails.
+///
+/// # References
+/// - N. Bell and M. Garland (2009), *Implementing Sparse Matrix-Vector Multiplication on
+///   Throughput-Oriented Processors*, SC '09.
 pub fn csr_to_blocked_ell<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, F>,
@@ -1366,7 +1710,23 @@ pub fn csr_to_blocked_ell<R: Runtime, F: Float + CubeElement>(
     })
 }
 
-/// Convert a device [`BsrMatrix`] directly into [`BlockedEllMatrix`] on the GPU.
+/// Converts a device [`BsrMatrix`] directly into a [`BlockedEllMatrix`] on the GPU without
+/// downloading numeric block values.
+///
+/// Reads only the BSR block pattern `(row_ptr, col_ind)` to build the padded `ell_col_ind`
+/// table, then launches a GPU copy kernel that transposes the block-by-block BSR value layout
+/// into the `cuSPARSE` row-major `Blocked-ELL` layout.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client.
+/// - `a`: Source device [`BsrMatrix`].
+///
+/// # Returns
+/// A GPU-resident [`BlockedEllMatrix`] with the same block size, dimensions, and active block
+/// count as `a`.
+///
+/// # Errors
+/// - [`LibreSparseError::DeviceError`] if reading the BSR block pattern to the host fails.
 pub fn bsr_to_blocked_ell<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     a: &BsrMatrix<R, F>,
@@ -1430,7 +1790,20 @@ pub fn bsr_to_blocked_ell<R: Runtime, F: Float + CubeElement>(
     })
 }
 
-/// Convert a [`BlockedEllMatrix`] back to a device [`CsrMatrix`] (omitting exact zeros).
+/// Converts a device [`BlockedEllMatrix`] back to a device [`CsrMatrix`], omitting exact
+/// numerical zeros and sorting column indices in ascending order per row.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client.
+/// - `a`: Source device `Blocked-ELL` matrix.
+///
+/// # Returns
+/// A newly constructed device [`CsrMatrix`] of shape `a.nrows() × a.ncols()`.
+///
+/// # Errors
+/// - [`LibreSparseError::DeviceError`] if downloading `ell_col_ind` or `ell_values` fails.
+/// - [`LibreSparseError::InvalidCsr`] if reconstructing the resulting CSR matrix fails
+///   validation.
 pub fn blocked_ell_to_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &BlockedEllMatrix<R, F>,
@@ -1479,7 +1852,32 @@ pub fn blocked_ell_to_csr<R: Runtime, F: Float + CubeElement + num_traits::Float
     CsrMatrix::from_host(client, a.nrows, a.ncols, &row_ptr, &col_ind, &csr_vals)
 }
 
-/// GPU `Blocked-ELL` SpMV: `y <- alpha * A * x + beta * y`.
+/// Computes the GPU `Blocked-ELL` sparse matrix-vector product `y ← α A x + β y`.
+///
+/// For `4 ≤ block_size ≤ 32` (with at least one block column), dispatches a shared-memory
+/// cooperative kernel where `block_size` threads per block row load each `x` block into
+/// shared memory once and reuse it across all `block_size` rows (cutting global `x` traffic
+/// by `block_size ×`). For other block sizes, falls back to a general 1-thread-per-row
+/// coalesced kernel. Respects BLAS `β == 0` overwrite semantics.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client.
+/// - `a`: `m × n` sparse matrix in `Blocked-ELL` format.
+/// - `x`: Input device vector of length `n`.
+/// - `y`: Input/output device vector of length `m` (updated in place).
+/// - `alpha`: Scalar multiplier `α`.
+/// - `beta`: Scalar multiplier `β` applied to prior entries of `y` (skipped when `0`).
+///
+/// # Returns
+/// `Ok(())` after enqueuing the GPU SpMV kernel.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `x.len() != a.ncols()` or
+///   `y.len() != a.nrows()`.
+///
+/// # References
+/// - N. Bell and M. Garland (2009), *Implementing Sparse Matrix-Vector Multiplication on
+///   Throughput-Oriented Processors*, SC '09.
 pub fn blocked_ell_spmv<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     a: &BlockedEllMatrix<R, F>,
@@ -1549,7 +1947,33 @@ pub fn blocked_ell_spmv<R: Runtime, F: Float + CubeElement>(
     Ok(())
 }
 
-/// GPU `Blocked-ELL` SpMV with transpose selector (`y <- alpha * op(A) * x + beta * y`).
+/// Computes the GPU `Blocked-ELL` sparse matrix-vector product with an optional transpose:
+/// `y ← α op(A) x + β y`.
+///
+/// For [`Transpose::NoTrans`], dispatches directly to [`blocked_ell_spmv`]. For
+/// [`Transpose::Trans`], converts `a` via [`blocked_ell_to_csr`] and invokes
+/// [`crate::csr_spmv_op`].
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client.
+/// - `op`: Transpose selector ([`Transpose::NoTrans`] for `A`, [`Transpose::Trans`] for `Aᵀ`).
+/// - `a`: `m × n` sparse matrix in `Blocked-ELL` format.
+/// - `x`: Input device vector of length `n` (`NoTrans`) or `m` (`Trans`).
+/// - `y`: Input/output device vector of length `m` (`NoTrans`) or `n` (`Trans`).
+/// - `alpha`: Scalar multiplier `α`.
+/// - `beta`: Scalar multiplier `β`.
+///
+/// # Returns
+/// `Ok(())` after enqueuing the SpMV operation.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `x` or `y` does not match `op(A)`.
+/// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if `op` is
+///   [`Transpose::Trans`] and converting `a` to CSR fails.
+///
+/// # References
+/// - N. Bell and M. Garland (2009), *Implementing Sparse Matrix-Vector Multiplication on
+///   Throughput-Oriented Processors*, SC '09.
 pub fn blocked_ell_spmv_op<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     op: Transpose,
@@ -1568,10 +1992,33 @@ pub fn blocked_ell_spmv_op<R: Runtime, F: Float + CubeElement + num_traits::Floa
     }
 }
 
-/// GPU `Blocked-ELL` SpMM: `C <- alpha * A * B + beta * C` (`B` and `C` column-major).
+/// Computes the GPU `Blocked-ELL` sparse-matrix times dense-matrix product
+/// `C ← α A B + β C`, where `B` and `C` are column-major [`DenseMatrix`] operands.
 ///
-/// For `block_size` divisible by `16` (`16`, `32`, `64`, …), dispatches the 100%-coalesced
-/// `16 × 32` SMEM-tiled BLAS-3 block-GEMM kernel (`6.5 KB` `f64` / `3.26 KB` `f32` SMEM).
+/// For `block_size` divisible by `16` (`16`, `32`, `64`, …), dispatches a 100%-coalesced
+/// `16 × 32` shared-memory-tiled BLAS-3 block-GEMM kernel (`6.5 KB` `f64` / `3.26 KB` `f32`
+/// padded SMEM, bank-conflict-free and WGSL-safe). For arbitrary block sizes, falls back to a
+/// 4-column register-tiled (`TILE_K = 4`) coalesced kernel. Respects BLAS `β == 0` overwrite
+/// semantics.
+///
+/// # Parameters
+/// - `client`: Active CubeCL compute client.
+/// - `a`: `m × n` sparse matrix in `Blocked-ELL` format.
+/// - `b`: `n × k` column-major dense input matrix.
+/// - `c_out`: `m × k` column-major dense output matrix (updated in place).
+/// - `alpha`: Scalar multiplier `α`.
+/// - `beta`: Scalar multiplier `β` applied to prior entries of `c_out` (skipped when `0`).
+///
+/// # Returns
+/// `Ok(())` after enqueuing the GPU SpMM kernel.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `b.nrows() != a.ncols()`,
+///   `c_out.nrows() != a.nrows()`, or `c_out.ncols() != b.ncols()`.
+///
+/// # References
+/// - N. Bell and M. Garland (2009), *Implementing Sparse Matrix-Vector Multiplication on
+///   Throughput-Oriented Processors*, SC '09.
 pub fn blocked_ell_spmm<R: Runtime, F: Float + CubeElement>(
     client: &ComputeClient<R>,
     a: &BlockedEllMatrix<R, F>,

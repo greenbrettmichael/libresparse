@@ -1,25 +1,32 @@
-//! GPU supernodal / multifrontal sparse direct SPD Cholesky solver (`SparseCholesky`).
+//! GPU supernodal / multifrontal sparse direct SPD Cholesky solver ([`SparseCholesky`]).
 //!
-//! Computes $P A P^T = L L^T$ and solves $A x = b$ (or $A X = B$) entirely on the GPU using the
-//! precomputed CPU symbolic plan ([`SymbolicCholesky`]):
-//! - **Zero GPU workspace allocations** and **zero host synchronization** during
-//!   [`SparseCholesky::factorize_device_status`] and [`SparseCholesky::solve`].
-//! - **Zero float atomics** anywhere in factorization or solve:
-//!   - Extend-add executes in conflict-free child-rank batches (`ExtendAddBatch`).
-//!   - Forward-solve off-diagonal accumulation uses deterministic CSR gather tables
-//!     (`LevelForwardGather`).
+//! Computes `P A Pᵀ = L Lᵀ` and solves `A x = b` (or multi-RHS `A X = B`) entirely on the GPU
+//! using a precomputed CPU symbolic plan ([`SymbolicCholesky`]). Designed for **symmetric positive
+//! definite (SPD)** systems such as elliptic PDE discretizations, elasticity stiffness matrices,
+//! normal equations, and Levenberg–Marquardt Gauss–Newton steps — separating one-time symbolic
+//! analysis from repeatable numeric factorizations:
+//!
+//! - **Analyze-once, refactorize-many**: symbolic analysis computes fill-reducing ordering,
+//!   elimination tree, supernodal panels, and static workspace packing once per sparsity pattern.
+//!   Subsequent calls to [`SparseCholesky::factorize_device_status`] and [`SparseCholesky::solve`]
+//!   perform **zero GPU workspace allocations** and **zero host synchronization**.
+//! - **Zero floating-point atomics** anywhere in factorization or triangular solves:
+//!   - Child-to-parent extend-add executes in conflict-free child-rank batches.
+//!   - Forward-solve off-diagonal accumulation uses deterministic CSR gather tables.
 //!   - Backward-solve off-diagonal gathers read strictly from already-solved ancestor levels.
 //! - **Hybrid batched + BLAS-3 execution**:
-//!   - Small supernodes (`ncols <= 32`) are factored and solved in parallel batched shared-memory
-//!     kernels (1 workgroup per supernode).
-//!   - Large supernodes (`ncols > 32` or large fronts) dispatch directly to blocked
-//!     [`potrf_submatrix`](crate::cholesky::potrf_submatrix),
-//!     [`trsm_submatrix`](crate::blas3::trsm_submatrix),
-//!     [`syrk_submatrix`](crate::blas3::syrk_submatrix), and
-//!     [`gemm_submatrix`](crate::blas3::gemm_submatrix).
-//! - **Portable across CUDA, Vulkan SPIR-V, and WGPU/WGSL**: all shared memory buffers are
-//!   `< 16 KB`, all `sync_cube()` calls are workgroup-uniform, every kernel uses `<= 5` storage
-//!   buffers, and all grids stay safely below WebGPU's 65,535 workgroup-per-axis limit.
+//!   - Small supernodes (`ncols ≤ 32`) are factored and solved in parallel batched shared-memory
+//!     kernels (one workgroup per supernode).
+//!   - Medium/large supernodes dispatch to blocked dense panel Cholesky (`potrf`), triangular
+//!     solve (`trsm`), symmetric rank-k update (`syrk`, optionally Tensor Core accelerated in
+//!     `f32`), and `gemm` kernels.
+//! - **Cross-backend portable** (CUDA, Vulkan SPIR-V, and WebGPU/WGSL): shared memory stays within
+//!   hardware limits, all workgroup barriers are uniform, storage buffer bindings stay compact,
+//!   and launch grids stay below WebGPU's 65,535 workgroup-per-axis cap.
+//!
+//! For symmetric **indefinite** systems (saddle-point / KKT, Helmholtz, shift-invert eigenvalue
+//! shifts), use [`crate::SparseLdlt`] instead. For nonsymmetric systems, use [`crate::SparseLu`];
+//! for rectangular least-squares systems, use [`crate::SparseQr`].
 
 use core::marker::PhantomData;
 use core::mem::size_of;
@@ -2202,10 +2209,24 @@ struct DeviceLevelSchedule {
 // Public SparseCholesky Solver
 // ============================================================================
 
-/// GPU supernodal / multifrontal sparse direct Cholesky solver ($P A P^T = L L^T$).
+/// GPU supernodal / multifrontal sparse direct Cholesky solver for symmetric positive definite
+/// (SPD) systems (`P A Pᵀ = L Lᵀ`).
 ///
-/// Separates symbolic analysis (once per sparsity pattern) from numeric factorization (repeatable
-/// with zero workspace allocations or host synchronization) and triangular solves.
+/// Built around an **analyze-once, refactorize-many** lifecycle ideal for nonlinear PDEs,
+/// Levenberg–Marquardt optimization, interior-point normal equations, and implicit time-stepping:
+/// 1. **Symbolic analysis** ([`Self::analyze`], [`Self::analyze_csr`], or [`Self::from_symbolic`]):
+///    runs once on the CPU to compute the fill-reducing permutation `P`, elimination tree,
+///    amalgamated supernodes, and static GPU workspace packing, then pre-allocates all device
+///    factor and workspace buffers.
+/// 2. **Numeric factorization** ([`Self::factorize`] or [`Self::factorize_device_status`]):
+///    scatters the CSR values of `A` into supernodal panels and executes a bottom-up multifrontal
+///    sweep over elimination-tree levels with zero workspace allocations and zero floating-point
+///    atomics.
+/// 3. **Triangular solve** ([`Self::solve`] or [`Self::solve_mat`]): computes
+///    `x = Pᵀ L⁻ᵀ L⁻¹ P b` on the GPU with zero host synchronization.
+///
+/// For symmetric **indefinite** matrices, use [`crate::SparseLdlt`]. For nonsymmetric matrices,
+/// use [`crate::SparseLu`]. For rectangular least-squares systems, use [`crate::SparseQr`].
 pub struct SparseCholesky<R: Runtime, F: Float + CubeElement> {
     pub(crate) symbolic: SymbolicCholesky,
     pub(crate) expected_pattern_id: Option<u64>,
@@ -2231,7 +2252,37 @@ pub struct SparseCholesky<R: Runtime, F: Float + CubeElement> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F> {
-    /// Run CPU symbolic analysis on `(n, row_ptr, col_ind)` and pre-allocate all GPU buffers.
+    /// Run CPU symbolic Cholesky analysis on a square 0-based CSR pattern with default
+    /// [`SupernodeConfig`] settings and pre-allocate all GPU factor and workspace buffers.
+    ///
+    /// Accepts full symmetric, lower-triangular, or upper-triangular CSR sparsity patterns.
+    /// Call [`Self::factorize`] (or [`Self::factorize_device_status`]) afterwards with a
+    /// matching device [`CsrMatrix`] before calling [`Self::solve`].
+    ///
+    /// # References
+    /// - J. W. H. Liu (1992), *The Multifrontal Method for Sparse Matrix Solution*, SIAM Review
+    ///   34(1), pp. 82–109.
+    /// - Y. Chen, T. A. Davis, W. W. Hager & S. Rajamanickam (2008), *Algorithm 887: CHOLMOD,
+    ///   Supernodal Sparse Cholesky Factorization and Update/Downdate*, ACM Trans. Math. Softw.
+    ///   35(3), Article 22.
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used to upload symbolic tables and pre-allocate GPU
+    ///   factor and workspace buffers.
+    /// - `n`: Matrix dimension (`A` is `n × n`).
+    /// - `row_ptr`: 0-based CSR row pointer slice of length `n + 1`.
+    /// - `col_ind`: 0-based CSR column index slice of length `row_ptr[n]` with entries in `0..n`.
+    /// - `ordering`: Fill-reducing permutation strategy ([`Ordering`]).
+    ///
+    /// # Returns
+    /// An unfactorized [`SparseCholesky`] solver ready for repeated [`Self::factorize`] calls on
+    /// matrices sharing `(n, row_ptr, col_ind)`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidCsr`] if `row_ptr` or `col_ind` is malformed or out of bounds.
+    /// - [`LibreSparseError::DimensionMismatch`] or [`LibreSparseError::InvalidConfig`] if
+    ///   `ordering` is an invalid [`Ordering::Custom`] permutation.
     pub fn analyze(
         client: &ComputeClient<R>,
         n: usize,
@@ -2243,7 +2294,35 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
         Ok(Self::from_symbolic(client, symbolic))
     }
 
-    /// Run CPU symbolic analysis with custom [`SupernodeConfig`] and pre-allocate all GPU buffers.
+    /// Run CPU symbolic Cholesky analysis with custom [`SupernodeConfig`] amalgamation settings
+    /// and pre-allocate all GPU factor and workspace buffers.
+    ///
+    /// Identical to [`Self::analyze`], exposing supernode amalgamation controls
+    /// ([`SupernodeConfig`]) to tune GPU BLAS-3 panel widths vs explicit-zero overhead.
+    ///
+    /// # References
+    /// - J. W. H. Liu (1992), *The Multifrontal Method for Sparse Matrix Solution*, SIAM Review
+    ///   34(1), pp. 82–109.
+    /// - Y. Chen, T. A. Davis, W. W. Hager & S. Rajamanickam (2008), *Algorithm 887: CHOLMOD*,
+    ///   ACM Trans. Math. Softw. 35(3), Article 22.
+    /// - C. Ashcraft & R. Grimes (1989), *The Influence of Relaxed Supernode Partitions on the
+    ///   Multifrontal Method*, ACM Trans. Math. Softw. 15(4), pp. 291–309.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used to allocate GPU buffers.
+    /// - `n`: Matrix dimension (`A` is `n × n`).
+    /// - `row_ptr`: 0-based CSR row pointer slice of length `n + 1`.
+    /// - `col_ind`: 0-based CSR column index slice of length `row_ptr[n]` with entries in `0..n`.
+    /// - `ordering`: Fill-reducing permutation strategy ([`Ordering`]).
+    /// - `config`: Relaxed supernode amalgamation configuration ([`SupernodeConfig`]).
+    ///
+    /// # Returns
+    /// An unfactorized [`SparseCholesky`] solver with pre-allocated GPU buffers.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidCsr`] if `row_ptr` or `col_ind` is malformed or out of bounds.
+    /// - [`LibreSparseError::DimensionMismatch`] or [`LibreSparseError::InvalidConfig`] if
+    ///   `ordering` is an invalid [`Ordering::Custom`] permutation.
     pub fn analyze_with_config(
         client: &ComputeClient<R>,
         n: usize,
@@ -2256,12 +2335,35 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
         Ok(Self::from_symbolic(client, symbolic))
     }
 
-    /// Run symbolic analysis directly from a device-resident [`CsrMatrix`] (reading only its
-    /// integer sparsity pattern `row_ptr` and `col_ind`, not its numeric values) and bind this
-    /// solver to `a`'s sparsity pattern identity.
+    /// Run symbolic Cholesky analysis directly from a device-resident square [`CsrMatrix`] and
+    /// bind this solver to `a`'s sparsity pattern identity.
     ///
-    /// Supports mixed-precision patterns (`Src` may differ from `F`, e.g., analyzing an `f64`
-    /// matrix for an `f32` Cholesky factor).
+    /// Downloads only the integer sparsity pattern (`row_ptr`, `col_ind`), ignoring numeric values.
+    /// Supports mixed-precision analysis where the matrix scalar type `Src` differs from the
+    /// solver precision `F` (e.g., analyzing an `f64` matrix to build an `f32` Cholesky factor
+    /// for mixed-precision iterative refinement).
+    ///
+    /// # References
+    /// - J. W. H. Liu (1992), *The Multifrontal Method for Sparse Matrix Solution*, SIAM Review
+    ///   34(1), pp. 82–109.
+    /// - Y. Chen, T. A. Davis, W. W. Hager & S. Rajamanickam (2008), *Algorithm 887: CHOLMOD*,
+    ///   ACM Trans. Math. Softw. 35(3), Article 22.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client associated with the device owning `a`.
+    /// - `a`: Square (`n × n`) device-resident [`CsrMatrix`] whose sparsity pattern is analyzed.
+    ///   May store full symmetric, lower-triangular, or upper-triangular structure.
+    /// - `ordering`: Fill-reducing permutation strategy ([`Ordering`]).
+    ///
+    /// # Returns
+    /// An unfactorized [`SparseCholesky`] solver bound to `a.pattern_id()`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is non-square or `ordering` is a
+    ///   [`Ordering::Custom`] permutation of wrong length.
+    /// - [`LibreSparseError::InvalidCsr`] or [`LibreSparseError::InvalidConfig`] if the pattern or
+    ///   custom permutation is invalid.
+    /// - [`LibreSparseError::DeviceError`] if reading `a`'s pattern to the host fails.
     pub fn analyze_csr<Src: Float + CubeElement>(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, Src>,
@@ -2270,7 +2372,33 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
         Self::analyze_csr_with_config(client, a, ordering, SupernodeConfig::default())
     }
 
-    /// Same as [`Self::analyze_csr`] with an explicit [`SupernodeConfig`].
+    /// Run symbolic Cholesky analysis directly from a device-resident square [`CsrMatrix`] with
+    /// explicit [`SupernodeConfig`] amalgamation settings.
+    ///
+    /// Same as [`Self::analyze_csr`], allowing callers to customize supernode amalgamation
+    /// parameters for the target GPU.
+    ///
+    /// # References
+    /// - Y. Chen, T. A. Davis, W. W. Hager & S. Rajamanickam (2008), *Algorithm 887: CHOLMOD*,
+    ///   ACM Trans. Math. Softw. 35(3), Article 22.
+    /// - C. Ashcraft & R. Grimes (1989), *The Influence of Relaxed Supernode Partitions on the
+    ///   Multifrontal Method*, ACM Trans. Math. Softw. 15(4), pp. 291–309.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client associated with the device owning `a`.
+    /// - `a`: Square (`n × n`) device-resident [`CsrMatrix`] whose sparsity pattern is analyzed.
+    /// - `ordering`: Fill-reducing permutation strategy ([`Ordering`]).
+    /// - `config`: Relaxed supernode amalgamation configuration ([`SupernodeConfig`]).
+    ///
+    /// # Returns
+    /// An unfactorized [`SparseCholesky`] solver bound to `a.pattern_id()`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is non-square or `ordering` is a
+    ///   [`Ordering::Custom`] permutation of wrong length.
+    /// - [`LibreSparseError::InvalidCsr`] or [`LibreSparseError::InvalidConfig`] if the pattern or
+    ///   custom permutation is invalid.
+    /// - [`LibreSparseError::DeviceError`] if reading `a`'s pattern to the host fails.
     pub fn analyze_csr_with_config<Src: Float + CubeElement>(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, Src>,
@@ -2291,7 +2419,20 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
         Ok(solver)
     }
 
-    /// Construct a GPU solver from a precomputed [`SymbolicCholesky`] plan.
+    /// Construct a GPU [`SparseCholesky`] solver from a precomputed [`SymbolicCholesky`] plan.
+    ///
+    /// Uploads static supernode metadata, extend-add tile schedules, and CSR scatter tables to the
+    /// device and pre-allocates reusable factor (`l_values`), contribution-block (`cb_workspace`),
+    /// and solve scratch buffers. Allows sharing one CPU symbolic analysis across multiple solver
+    /// instances or precisions (`f32` / `f64`).
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used to allocate and populate GPU buffers.
+    /// - `symbolic`: Precomputed [`SymbolicCholesky`] factorization plan.
+    ///
+    /// # Returns
+    /// An unfactorized [`SparseCholesky`] solver ready for [`Self::factorize`] or
+    /// [`Self::factorize_device_status`].
     pub fn from_symbolic(client: &ComputeClient<R>, symbolic: SymbolicCholesky) -> Self {
         let ns = symbolic.snodes.len();
         let mut meta_flat = Vec::with_capacity(ns * 8);
@@ -2743,45 +2884,108 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
         }
     }
 
-    /// Enable or disable low-precision Tensor Core acceleration (`f16` / `bf16` / `tf32` inputs,
-    /// `f32` accumulation) for large supernode Schur updates during `f32` factorization.
+    /// Enable or disable low-precision Tensor Core acceleration (`f16` / `bf16` / `tf32` inputs
+    /// with `f32` accumulation) for large supernode Schur updates during `f32` factorization.
     ///
-    /// Has no effect when `F = f64`. Pair with [`mixed_precision_sparse_cholesky_lowp_solve`](crate::mixed_precision_sparse_cholesky_lowp_solve)
-    /// to refine the resulting approximate factor back to full `f32` or `f64` accuracy.
+    /// Has no effect when `F = f64`. Pair with
+    /// [`mixed_precision_sparse_cholesky_lowp_solve`](crate::mixed_precision_sparse_cholesky_lowp_solve)
+    /// to iteratively refine the resulting approximate factor back to full `f32` or `f64`
+    /// accuracy.
+    ///
+    /// # Parameters
+    /// - `&mut self`: Solver instance to configure.
+    /// - `lowp`: Desired [`LowPrecision`] mode, or `None` for standard full-precision `syrk`
+    ///   updates.
     pub fn set_low_precision(&mut self, lowp: Option<LowPrecision>) {
         self.lowp = lowp;
     }
 
-    /// Currently configured low-precision Tensor Core mode for `f32` Schur updates, if any.
+    /// Return the currently configured low-precision Tensor Core mode for `f32` Schur updates, if
+    /// any.
+    ///
+    /// # Parameters
+    /// - `&self`: Solver instance.
+    ///
+    /// # Returns
+    /// `Some(mode)` if Tensor Core `syrk` acceleration is enabled, or `None` otherwise.
     #[inline]
     pub fn low_precision(&self) -> Option<LowPrecision> {
         self.lowp
     }
 
-    /// Underlying symbolic factorization plan.
+    /// Return a reference to the underlying precomputed [`SymbolicCholesky`] plan.
+    ///
+    /// # Parameters
+    /// - `&self`: Solver instance.
+    ///
+    /// # Returns
+    /// Shared reference to the [`SymbolicCholesky`] symbolic structure and permutation metadata.
     #[inline]
     pub fn symbolic(&self) -> &SymbolicCholesky {
         &self.symbolic
     }
 
-    /// Matrix dimension `n`.
+    /// Return the matrix dimension `n` of the analyzed `n × n` SPD matrix.
+    ///
+    /// # Parameters
+    /// - `&self`: Solver instance.
+    ///
+    /// # Returns
+    /// The matrix order `n`.
     #[inline]
     pub fn dim(&self) -> usize {
         self.symbolic.dim()
     }
 
-    /// Returns `true` if numeric factors are currently populated and valid for [`Self::solve`].
+    /// Return `true` if numeric Cholesky factors are currently populated and valid for
+    /// [`Self::solve`] and [`Self::solve_mat`].
+    ///
+    /// # Parameters
+    /// - `&self`: Solver instance.
+    ///
+    /// # Returns
+    /// `true` after a successful factorization; `false` before factorization or after a failed
+    /// [`Self::factorize`] call.
     #[inline]
     pub fn is_factorized(&self) -> bool {
         self.factorized
     }
 
-    /// Numeric sparse Cholesky factorization ($P A P^T = L L^T$) with **zero host synchronization**
-    /// and **zero workspace allocations**.
+    /// Perform GPU numeric supernodal / multifrontal Cholesky factorization (`P A Pᵀ = L Lᵀ`)
+    /// with **zero host synchronization** and **zero workspace allocations**.
     ///
-    /// Returns an owned handle to the device-resident [`CholeskyStatus`]; call
-    /// [`CholeskyStatus::check`] (or use [`SparseCholesky::factorize`]) to verify positive
-    /// definiteness on the host.
+    /// Scatters `a`'s values into the pre-allocated supernodal factor buffer and sweeps bottom-up
+    /// across elimination-tree levels: for each level, performs conflict-free child-to-parent
+    /// extend-add, dense diagonal block Cholesky (`L_11 = chol(F_11)`), off-diagonal triangular
+    /// solve (`L_21 ← F_21 L_11⁻ᵀ`), and symmetric rank-k Schur complement update
+    /// (`C_s ← C_s - L_21 L_21ᵀ`).
+    ///
+    /// Returns an owned handle to the device-resident [`CholeskyStatus`] without stalling the GPU
+    /// command stream. Call [`CholeskyStatus::check`] (or use [`Self::factorize`]) to verify
+    /// positive definiteness on the host.
+    ///
+    /// # References
+    /// - J. W. H. Liu (1992), *The Multifrontal Method for Sparse Matrix Solution*, SIAM Review
+    ///   34(1), pp. 82–109.
+    /// - Y. Chen, T. A. Davis, W. W. Hager & S. Rajamanickam (2008), *Algorithm 887: CHOLMOD*,
+    ///   ACM Trans. Math. Softw. 35(3), Article 22.
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
+    ///
+    /// # Parameters
+    /// - `&mut self`: Solver instance whose pre-allocated factor buffer `L` will be overwritten.
+    /// - `client`: CubeCL compute client associated with the device owning `self` and `a`.
+    /// - `a`: Square (`n × n`) SPD [`CsrMatrix`] sharing the exact sparsity pattern analyzed when
+    ///   creating `self`.
+    ///
+    /// # Returns
+    /// A device-resident [`CholeskyStatus`] recording `0` on success or the 1-based ordered column
+    /// index of the first non-positive pivot.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `a.nrows() != self.dim()`,
+    ///   `a.ncols() != self.dim()`, or `a.nnz() != self.symbolic().nnz_a()`.
+    /// - [`LibreSparseError::InvalidCsr`] if `self` was created via [`Self::analyze_csr`] and
+    ///   `a.pattern_id()` does not match the analyzed matrix.
     pub fn factorize_device_status(
         &mut self,
         client: &ComputeClient<R>,
@@ -3377,11 +3581,47 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
         Ok(CholeskyStatus::from_handle(self.status.handle().clone()))
     }
 
-    /// Numeric sparse Cholesky factorization ($P A P^T = L L^T$) with host-side SPD check.
+    /// Performs numeric sparse Cholesky factorization `P A Pᵀ = L Lᵀ` with a host-side SPD check.
     ///
-    /// Returns [`LibreSparseError::NotPositiveDefinite`] if a non-positive pivot is encountered
-    /// (leaving the solver unfactorized so subsequent `solve()` calls return
-    /// [`LibreSparseError::NotFactorized`]).
+    /// Executes the full GPU supernodal multifrontal factorization via
+    /// [`Self::factorize_device_status`] and then reads back the device status word to verify
+    /// that every diagonal pivot was strictly positive. Because all workspace buffers are
+    /// pre-allocated during analysis, repeated calls on matrices sharing the same sparsity
+    /// pattern (e.g., Newton or interior-point iterations) reuse the symbolic structure and
+    /// device memory without reallocation.
+    ///
+    /// If a non-positive pivot is detected, the solver is marked unfactorized so subsequent
+    /// [`Self::solve`] or [`Self::solve_mat`] calls fail cleanly with
+    /// [`LibreSparseError::NotFactorized`].
+    ///
+    /// # References
+    ///
+    /// - J. W. H. Liu, *"The Multifrontal Method for Sparse Matrix Solution: Theory and Practice"*,
+    ///   SIAM Review 34(1):82–109, 1992.
+    /// - Y. Chen, T. A. Davis, W. W. Hager, and S. Rajamanickam, *"Algorithm 887: CHOLMOD,
+    ///   Supernodal Sparse Cholesky Factorization and Update/Downdate"*, ACM TOMS 35(3), 2008.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Mutable reference to this solver; stores the numeric Cholesky factor `L` and
+    ///   marks the solver factorized upon success.
+    /// - `client`: Active CubeCL compute client used to execute GPU factorization kernels and
+    ///   check the device status word.
+    /// - `a`: Symmetric positive-definite sparse matrix in device CSR format whose dimensions
+    ///   and sparsity pattern match the symbolic analysis. Both full symmetric CSR and
+    ///   lower-triangular-only CSR are supported; only lower-triangular entries (`row ≥ col`)
+    ///   contribute to the factor.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` when every pivot is strictly positive and `L` is ready for triangular solves.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square or its dimension does not
+    ///   match [`Self::dim`].
+    /// - [`LibreSparseError::NotPositiveDefinite`] if a zero or negative diagonal pivot is
+    ///   encountered during factorization.
     pub fn factorize(
         &mut self,
         client: &ComputeClient<R>,
@@ -3730,9 +3970,42 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
         }
     }
 
-    /// Solve $A x = b$ using the previously computed sparse Cholesky factor ($P A P^T = L L^T$).
+    /// Solves the symmetric positive-definite linear system `A x = b` using the previously
+    /// computed sparse Cholesky factor (`P A Pᵀ = L Lᵀ`).
     ///
-    /// Performs **zero GPU allocations** and **zero host synchronization**.
+    /// Executes the complete permutation and supernodal triangular solve sequence on the GPU
+    /// with **zero GPU allocations** and **zero host synchronization**:
+    ///
+    /// 1. Permutes the right-hand side `y = P b`.
+    /// 2. Solves `L w = y` bottom-up across the elimination-tree supernode levels.
+    /// 3. Solves `Lᵀ y = w` top-down across the supernode levels.
+    /// 4. Applies the inverse permutation `x = Pᵀ y`.
+    ///
+    /// # References
+    ///
+    /// - J. W. H. Liu, *"The Multifrontal Method for Sparse Matrix Solution: Theory and Practice"*,
+    ///   SIAM Review 34(1):82–109, 1992.
+    /// - Y. Chen, T. A. Davis, W. W. Hager, and S. Rajamanickam, *"Algorithm 887: CHOLMOD,
+    ///   Supernodal Sparse Cholesky Factorization and Update/Downdate"*, ACM TOMS 35(3), 2008.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Mutable reference to this factorized solver (reuses pre-allocated device
+    ///   permutation and forward-solve scratch buffers).
+    /// - `client`: Active CubeCL compute client.
+    /// - `b`: Right-hand side device vector of length [`Self::dim`].
+    /// - `x`: Output device vector of length [`Self::dim`] overwritten with the solution.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` after enqueueing all solve kernels on `client`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] or
+    ///   [`Self::factorize_device_status`] has not succeeded yet.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.len()` or `x.len()` does not equal
+    ///   [`Self::dim`].
     pub fn solve(
         &mut self,
         client: &ComputeClient<R>,
@@ -3800,7 +4073,36 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
         Ok(())
     }
 
-    /// Solve $A X = B$ for multiple right-hand sides stored in column-major [`DenseMatrix`]es.
+    /// Solves the multi-right-hand-side system `A X = B` for column-major [`DenseMatrix`]es.
+    ///
+    /// Applies the supernodal forward (`L W = P B`) and backward (`Lᵀ Y = W`) triangular solves
+    /// simultaneously across all `nrhs = b.ncols()` right-hand sides, switching automatically
+    /// from batched matrix-vector kernels for small `nrhs` to BLAS-3 TRSM/GEMM kernels on large
+    /// supernodes when `nrhs` is large, and finishes with `X = Pᵀ Y`.
+    ///
+    /// # References
+    ///
+    /// - Y. Chen, T. A. Davis, W. W. Hager, and S. Rajamanickam, *"Algorithm 887: CHOLMOD,
+    ///   Supernodal Sparse Cholesky Factorization and Update/Downdate"*, ACM TOMS 35(3), 2008.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Mutable reference to this factorized solver.
+    /// - `client`: Active CubeCL compute client.
+    /// - `b`: Column-major right-hand side matrix `B` of dimensions `n × nrhs`, where
+    ///   `n == self.dim()`.
+    /// - `x`: Column-major output matrix `X` of dimensions `n × nrhs` overwritten with the
+    ///   solution.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` after enqueueing the batched multi-RHS solve on `client`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if the solver has not been factorized yet.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.nrows() != self.dim()`,
+    ///   `x.nrows() != self.dim()`, or `b.ncols() != x.ncols()`.
     pub fn solve_mat(
         &mut self,
         client: &ComputeClient<R>,

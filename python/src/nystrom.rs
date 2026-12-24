@@ -1,6 +1,9 @@
-//! Python `PyO3` bindings for Randomized Nyström Low-Rank Approximation and
+//! Python `PyO3` bindings for GPU Randomized Nyström Low-Rank Approximation and
 //! Frangella–Tropp–Udell Nyström-PCG Preconditioning (`NystromResult`, `nystrom_approx`,
 //! `nystrom_pcg`, `Preconditioner.nystrom`).
+//!
+//! Targets symmetric positive semi-definite (SPSD) kernel, graph Laplacian, covariance,
+//! and regularized least-squares operators `(A + μ I) x = b`.
 
 use libresparse::{
     Backend, ComputeClient, DeviceVec, IterativeConfig, LibreSparseError, LinearOperator,
@@ -264,7 +267,40 @@ enum NystromInner {
     WgpuF64(NystromApprox<WgpuRuntime, f64>),
 }
 
-/// Output of randomized Nyström approximation: `A ≈ U * diag(eigenvalues) * U^T`.
+/// Result of a GPU Randomized Nyström low-rank approximation.
+///
+/// Stores the truncated eigendecomposition of the Nyström surrogate
+/// ``Â = U @ diag(eigenvalues) @ Uᵀ ≈ A`` for an ``n × n`` symmetric positive
+/// semi-definite (SPSD) linear operator ``A``, where ``U`` is ``n × k`` with
+/// orthonormal columns and ``eigenvalues`` are non-negative and sorted in
+/// descending order.
+///
+/// Commonly used for scalable kernel ridge regression, Gaussian process
+/// approximations, spectral clustering, effective-dimension estimation, and
+/// constructing Frangella–Tropp–Udell Nyström preconditioners for
+/// ``(A + μ I) x = b`` without re-sketching ``A``.
+///
+/// Attributes
+/// ----------
+/// nrows : int
+///     Ambient dimension ``n`` of the approximated square operator.
+/// rank : int
+///     Approximation rank ``k``.
+/// eigenvalues : DeviceVec
+///     GPU-resident vector of length ``k`` holding the top approximate
+///     eigenvalues in descending order.
+/// eigenvalues_host : list[float]
+///     Host copy of the top ``k`` approximate eigenvalues in ``float64``.
+/// eigenvectors : DenseMatrix
+///     GPU-resident ``n × k`` matrix ``U`` of orthonormal approximate
+///     eigenvectors.
+/// tail_eigenvalue : float
+///     Smallest retained approximate eigenvalue ``λ_k`` (or oversampled tail
+///     estimate) used to set the complementary spectrum in Nyström
+///     preconditioning.
+/// shift_used : float
+///     Numerical stabilization shift ``ν`` added during the Cholesky step of
+///     the shifted Nyström factorization.
 #[pyclass(name = "NystromResult")]
 pub struct PyNystromResult {
     ctx: PyContext,
@@ -405,7 +441,29 @@ impl PyNystromResult {
         }
     }
 
-    /// Estimate the effective dimension `d_eff(mu) = sum_i lam_i / (lam_i + mu)`.
+    /// Estimate the effective dimension (degrees of freedom) ``d_eff(μ)``.
+    ///
+    /// Evaluates ``d_eff(μ) = ∑_{i=1}^k λ_i / (λ_i + μ)`` from the top ``k``
+    /// approximate eigenvalues of ``A``. Useful for diagnosing whether the
+    /// sketch rank ``k`` is large enough to achieve rapid Nyström-PCG
+    /// convergence (Frangella, Tropp & Udell 2023 show near-constant iteration
+    /// counts once ``k ≳ d_eff(μ)``).
+    ///
+    /// Parameters
+    /// ----------
+    /// mu : float
+    ///     Non-negative Tikhonov / ridge regularization shift ``μ``.
+    ///
+    /// Returns
+    /// -------
+    /// float
+    ///     Estimated effective dimension ``d_eff(μ) ∈ [0, k]``.
+    ///
+    /// References
+    /// ----------
+    /// Frangella, Z., Tropp, J. A., & Udell, M. (2023). "Randomized Nyström
+    /// preconditioning." *SIAM Journal on Matrix Analysis and Applications*,
+    /// 44(2), 718–752.
     fn effective_dimension(&self, mu: f64) -> f64 {
         match &self.inner {
             #[cfg(feature = "cuda")]
@@ -419,7 +477,28 @@ impl PyNystromResult {
         }
     }
 
-    /// Apply the low-rank Nyström surrogate on GPU: `y = U * diag(eigenvalues) * (U^T * x)`.
+    /// Apply the low-rank Nyström surrogate to a GPU vector: ``y = Â x``.
+    ///
+    /// Computes ``y = U @ (diag(eigenvalues) @ (Uᵀ @ x))`` in ``O(n k)``
+    /// operations on the GPU without forming the dense ``n × n`` matrix.
+    ///
+    /// Parameters
+    /// ----------
+    /// x : DeviceVec
+    ///     Input GPU vector of length ``nrows`` matching this result's backend
+    ///     and dtype.
+    ///
+    /// Returns
+    /// -------
+    /// DeviceVec
+    ///     Output GPU vector of length ``nrows``.
+    ///
+    /// Raises
+    /// ------
+    /// TypeError
+    ///     If `x` has a mismatched backend or dtype.
+    /// RuntimeError
+    ///     If ``len(x) != nrows`` or GPU execution fails.
     fn apply(&self, x: &PyDeviceVec) -> PyResult<PyDeviceVec> {
         let n = self.nrows();
         let inner = match (&self.inner, &x.inner, self.ctx.handle.as_ref()) {
@@ -475,7 +554,22 @@ impl PyNystromResult {
         })
     }
 
-    /// Materialize the dense `n x n` Nyström approximation `U * diag(eigenvalues) * U^T` on GPU.
+    /// Materialize the dense ``n × n`` Nyström approximation on GPU.
+    ///
+    /// Computes ``Â = U @ diag(eigenvalues) @ Uᵀ`` as a GPU `DenseMatrix`.
+    /// Intended for moderate ``n`` or verification; for large ``n``, prefer
+    /// `apply` or `to_preconditioner`.
+    ///
+    /// Returns
+    /// -------
+    /// DenseMatrix
+    ///     Symmetric positive semi-definite GPU matrix of shape
+    ///     ``(nrows, nrows)`` with the same backend and dtype.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If GPU allocation or GEMM fails.
     fn reconstruct_dense(&self) -> PyResult<PyDenseMatrix> {
         let inner = match (&self.inner, self.ctx.handle.as_ref()) {
             #[cfg(feature = "cuda")]
@@ -502,8 +596,37 @@ impl PyNystromResult {
         })
     }
 
-    /// Build a GPU `Preconditioner` from this Nyström approximation for `(A + mu * I) x = b`
-    /// without re-sketching `A`.
+    /// Build a GPU Nyström `Preconditioner` for ``(A + μ I) x = b`` without re-sketching.
+    ///
+    /// Constructs the Frangella–Tropp–Udell randomized Nyström preconditioner
+    /// ``P⁻¹ = (λ_k + μ) U (Λ + μ I)⁻¹ Uᵀ + (I - U Uᵀ)`` directly from this
+    /// cached approximation. Especially useful when sweeping over multiple
+    /// regularization values ``μ`` (e.g., cross-validation in kernel ridge
+    /// regression or interior-point Newton steps) while reusing a single
+    /// randomized sketch of ``A``.
+    ///
+    /// Parameters
+    /// ----------
+    /// mu : float, default=0.0
+    ///     Non-negative regularization shift ``μ`` for ``(A + μ I)``.
+    ///
+    /// Returns
+    /// -------
+    /// Preconditioner
+    ///     GPU preconditioner compatible with `pcg_solve` and other Krylov
+    ///     solvers on the same backend and dtype.
+    ///
+    /// Raises
+    /// ------
+    /// RuntimeError
+    ///     If `mu` is invalid (e.g., negative or leads to a singular
+    ///     preconditioner) or GPU construction fails.
+    ///
+    /// References
+    /// ----------
+    /// Frangella, Z., Tropp, J. A., & Udell, M. (2023). "Randomized Nyström
+    /// preconditioning." *SIAM Journal on Matrix Analysis and Applications*,
+    /// 44(2), 718–752.
     #[pyo3(signature = (mu=0.0))]
     fn to_preconditioner(&self, mu: f64) -> PyResult<PyPreconditioner> {
         let n = self.nrows();
@@ -587,10 +710,77 @@ impl PyNystromResult {
 // Top-Level Functions: `nystrom_approx` and `nystrom_pcg`
 // ============================================================================
 
-/// Compute a shifted/truncated randomized Nyström approximation `A ≈ U * diag(lambda) * U^T`.
+/// Compute a shifted/truncated GPU Randomized Nyström approximation ``A ≈ U Λ Uᵀ``.
 ///
-/// `a` may be a `CsrMatrix`, a `DenseMatrix`, or a Python matrix-free callable
-/// `matvec(x: DeviceVec) -> DeviceVec` (in which case `ctx` and `dim` must be provided).
+/// Forms a stabilized Nyström surrogate of an ``n × n`` symmetric positive
+/// semi-definite (SPSD) linear operator ``A`` using a single randomized sketch
+/// ``Y = A Ω`` (Tropp et al. 2017): applies a small stabilization shift ``ν``
+/// to ``Ωᵀ Y``, computes its Cholesky factor, and extracts the top ``rank``
+/// approximate eigenpairs via GPU SVD/eigendecomposition.
+///
+/// Commonly used for scalable kernel methods, Gaussian processes, spectral
+/// analysis, effective-dimension estimation, and building reusable Nyström
+/// preconditioners (`NystromResult.to_preconditioner`).
+///
+/// Parameters
+/// ----------
+/// a : CsrMatrix or DenseMatrix or callable
+///     Square ``n × n`` SPSD operator. May be a GPU `CsrMatrix`, a GPU
+///     `DenseMatrix`, or a matrix-free Python callable
+///     ``matvec(x: DeviceVec) -> DeviceVec | ndarray`` (in which case `ctx`
+///     and `dim` must be provided).
+/// rank : int, default=16
+///     Target truncation rank ``k``.
+/// oversampling : int, default=0
+///     Extra sketch columns ``p >= 0`` (total sketch width ``l = rank + p``)
+///     to improve spectral accuracy and estimate the tail eigenvalue.
+/// shift : float, optional
+///     Explicit Cholesky stabilization shift ``ν >= 0``. If ``None``, chosen
+///     automatically proportional to ``ε_mach · ‖Y‖_F``.
+/// power_iters : int, default=0
+///     Number of subspace power iterations applied to sharpen the sketch for
+///     slowly decaying spectra.
+/// sketch : str, default='gaussian'
+///     Random test-matrix distribution: ``'gaussian'`` (alias ``'gauss'``) or
+///     ``'srht'`` (alias ``'hadamard'``; Subsampled Randomized Hadamard
+///     Transform).
+/// seed : int, optional
+///     Optional 64-bit RNG seed for reproducible sketch generation.
+/// ctx : Context, optional
+///     GPU execution context. Required when `a` is a matrix-free callable;
+///     ignored for `CsrMatrix` and `DenseMatrix`.
+/// dim : int, optional
+///     Operator dimension ``n``. Required when `a` is a matrix-free callable;
+///     ignored for `CsrMatrix` and `DenseMatrix`.
+/// dtype : str, default='float64'
+///     Scalar dtype (``'float32'``/``'f32'`` or ``'float64'``/``'f64'``) used
+///     when `a` is a matrix-free callable.
+///
+/// Returns
+/// -------
+/// NystromResult
+///     GPU-resident truncated eigendecomposition ``U Λ Uᵀ`` and metadata.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If `sketch` or `dtype` is invalid, or if `a` is callable without `ctx`
+///     or `dim`.
+/// TypeError
+///     If `a` is not a `CsrMatrix`, `DenseMatrix`, or callable.
+/// RuntimeError
+///     If `dtype='float64'` is requested on a backend without FP64 support, or
+///     if the operator is non-square / GPU factorization fails.
+///
+/// References
+/// ----------
+/// Tropp, J. A., Yurtsever, A., Udell, M., & Cevher, V. (2017). "Fixed-rank
+/// approximation of a positive-semidefinite matrix from streaming data."
+/// *Advances in Neural Information Processing Systems (NeurIPS)*, 30.
+///
+/// Frangella, Z., Tropp, J. A., & Udell, M. (2023). "Randomized Nyström
+/// preconditioning." *SIAM Journal on Matrix Analysis and Applications*,
+/// 44(2), 718–752.
 #[pyfunction]
 #[pyo3(signature = (
     a,
@@ -803,9 +993,72 @@ pub(crate) fn build_nystrom_precond(
     ))
 }
 
-/// Solve `(A + mu * I) x = b` on GPU using Frangella–Tropp–Udell Nyström-PCG.
+/// Solve ``(A + μ I) x = b`` on GPU using Frangella–Tropp–Udell Nyström-PCG.
 ///
-/// Supports `CsrMatrix` and `DenseMatrix`. Returns `(x: DeviceVec, report: SolveReport)`.
+/// Builds a randomized Nyström preconditioner for the symmetric positive
+/// semi-definite operator ``A`` (plus regularization shift ``μ >= 0``) and
+/// solves ``(A + μ I) x = b`` via Preconditioned Conjugate Gradient on the
+/// GPU. Achieves near-constant PCG iteration counts independent of condition
+/// number whenever ``rank ≳ d_eff(μ)`` (Frangella, Tropp & Udell 2023).
+///
+/// Commonly used for large-scale kernel ridge regression, Gaussian process
+/// inference, regularized graph Laplacian systems, and ill-conditioned Tikhonov
+/// normal equations.
+///
+/// Parameters
+/// ----------
+/// a : CsrMatrix or DenseMatrix
+///     Square ``n × n`` symmetric positive semi-definite GPU matrix.
+/// b : DeviceVec
+///     Right-hand side GPU vector of length ``n`` matching `a`'s backend and
+///     dtype.
+/// mu : float, default=0.0
+///     Non-negative Tikhonov / ridge regularization shift ``μ`` added to the
+///     diagonal of ``A`` (forming ``A + μ I``).
+/// rank : int, default=16
+///     Nyström approximation rank ``k``.
+/// oversampling : int, default=0
+///     Extra sketch columns ``p >= 0`` beyond `rank`.
+/// shift : float, optional
+///     Explicit stabilization shift ``ν`` for the Nyström Cholesky step; if
+///     ``None``, chosen automatically.
+/// power_iters : int, default=0
+///     Number of subspace power iterations for sharpening the Nyström sketch.
+/// sketch : str, default='gaussian'
+///     Random sketch distribution: ``'gaussian'`` (alias ``'gauss'``) or
+///     ``'srht'`` (alias ``'hadamard'``).
+/// seed : int, optional
+///     Optional 64-bit RNG seed for reproducible sketching.
+/// tol : float, default=1e-8
+///     Relative residual stopping tolerance ``rtol`` for PCG.
+/// max_iters : int, default=1000
+///     Maximum number of PCG iterations.
+///
+/// Returns
+/// -------
+/// tuple[DeviceVec, SolveReport]
+///     Solution vector ``x`` on GPU (same backend and dtype as `a`) and
+///     convergence diagnostics `SolveReport`.
+///
+/// Raises
+/// ------
+/// ValueError
+///     If `sketch` is invalid.
+/// TypeError
+///     If `a` is not a `CsrMatrix` or `DenseMatrix`, or if `a` and `b` have
+///     mismatched GPU backends or dtypes.
+/// RuntimeError
+///     If `a` is non-square, `len(b) != n`, `mu < 0`, or GPU execution fails.
+///
+/// References
+/// ----------
+/// Frangella, Z., Tropp, J. A., & Udell, M. (2023). "Randomized Nyström
+/// preconditioning." *SIAM Journal on Matrix Analysis and Applications*,
+/// 44(2), 718–752.
+///
+/// Tropp, J. A., Yurtsever, A., Udell, M., & Cevher, V. (2017). "Fixed-rank
+/// approximation of a positive-semidefinite matrix from streaming data."
+/// *Advances in Neural Information Processing Systems (NeurIPS)*, 30.
 #[pyfunction]
 #[pyo3(signature = (
     a,

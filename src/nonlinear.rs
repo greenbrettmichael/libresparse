@@ -1,20 +1,42 @@
-//! Jacobian-Free Newton–Krylov ([`JfnkSolver`]) and GPU-resident
-//! Anderson Acceleration ([`AndersonAccelerator`]).
+//! Nonlinear system solvers and fixed-point accelerators on GPU: Jacobian-Free
+//! Newton–Krylov ([`JfnkSolver`]) and Anderson Acceleration ([`AndersonAccelerator`]).
 //!
-//! - [`JfnkSolver`]: Solves nonlinear systems $F(x) = 0$ on GPU without forming or storing
-//!   the Jacobian $J(x) = \partial F / \partial x$. Evaluates directional finite-difference
-//!   Jacobian–vector products (forward or central, Pernice–Walker perturbation $\varepsilon$,
-//!   plus optional exact user JVP override), adapts inner Krylov tolerances via
-//!   Eisenstat–Walker forcing terms ([`ForcingStrategy::Choice1`] / [`ForcingStrategy::Choice2`]),
-//!   globalizes steps with safeguarded Armijo / quadratic–cubic backtracking line search, and
-//!   accepts any `libresparse` [`Preconditioner`] (AMG, ParILU0, ILUT, Additive Schwarz, lagging
-//!   `SparseLu`, etc.) with configurable refresh intervals.
-//! - [`AndersonAccelerator`]: GPU-resident Anderson mixing `AA(m)` for fixed-point maps
-//!   $x = g(x)$ ($f(x) = g(x) - x = 0$). Maintains an incremental GPU thin QR factorization
-//!   ($\Delta F = Q R$) updated via CGS2 orthogonalization and Givens column-deletion
-//!   (`qr_delete_col`), solving the tiny $m \times m$ Tikhonov-regularized least-squares
-//!   subproblem in `f64` without squaring $\kappa(\Delta F)$, with condition-number column
-//!   dropping, damping $\beta$, safeguarding, and periodic restart.
+//! - [`JfnkSolver`]: Solves large nonlinear systems `F(x) = 0` on GPU without explicitly
+//!   forming or storing the Jacobian `J(x) = ∂F/∂x`. Evaluates directional finite-difference
+//!   Jacobian–vector products (forward or central, with Pernice–Walker perturbation `ε`,
+//!   plus an optional analytic JVP override via [`NonlinearSystem::eval_jvp`]), adapts inner
+//!   Krylov tolerances via Eisenstat–Walker forcing terms ([`ForcingStrategy::Choice1`] and
+//!   [`ForcingStrategy::Choice2`]), globalizes Newton steps with safeguarded Armijo
+//!   quadratic–cubic backtracking line search, and accepts any `libresparse`
+//!   [`Preconditioner`] (AMG, ParILU0, ILUT, Additive Schwarz, lagging `SparseLu`, etc.)
+//!   with configurable refresh intervals.
+//! - [`AndersonAccelerator`]: GPU-resident Anderson mixing `AA(m)` for fixed-point problems
+//!   `x = g(x)` (equivalently `f(x) = g(x) - x = 0`). Maintains an incremental GPU thin QR
+//!   factorization `ΔF = Q R` updated via CGS2 orthogonalization and Givens column deletion,
+//!   solves the small `m × m` Tikhonov-regularized least-squares subproblem in `f64`
+//!   without squaring `κ(ΔF)`, and supports condition-number column pruning, damping `β`,
+//!   step safeguarding, and periodic restarts.
+//!
+//! ## Typical Applications
+//! - **JFNK**: Coupled multiphysics and steady/implicit-time nonlinear PDEs (Navier–Stokes,
+//!   radiation hydrodynamics, reactive transport, hyperelasticity, phase-field models) where
+//!   assembling an exact analytical Jacobian is expensive or impractical.
+//! - **Anderson Acceleration**: Self-consistent field (SCF) / Kohn–Sham DFT electronic
+//!   structure loops, Picard fixed-point iterations for nonlinear elliptic PDEs, proximal
+//!   splitting / Douglas–Rachford / ADMM acceleration, and coupled fluid–structure
+//!   interaction (FSI) fixed-point coupling.
+//!
+//! ## References
+//! - D. A. Knoll & D. E. Keyes (2004), *Jacobian-Free Newton–Krylov Methods: A Survey of
+//!   Approaches and Applications*, Journal of Computational Physics 193(2), 357–397.
+//! - S. C. Eisenstat & H. F. Walker (1996), *Choosing the Forcing Terms in an Inexact
+//!   Newton Method*, SIAM Journal on Scientific Computing 17(1), 16–32.
+//! - M. Pernice & H. F. Walker (1998), *NITSOL: A Newton Iterative Solver for Nonlinear
+//!   Systems*, SIAM Journal on Scientific Computing 19(1), 302–318.
+//! - D. G. Anderson (1965), *Iterative Procedures for Nonlinear Integral Equations*, Journal
+//!   of the ACM 12(4), 547–560.
+//! - H. F. Walker & P. Ni (2011), *Anderson Acceleration for Fixed-Point Iterations*, SIAM
+//!   Journal on Numerical Analysis 49(4), 1715–1735.
 
 use core::cell::RefCell;
 
@@ -362,12 +384,32 @@ fn shift_cols_left<R: Runtime, F: Float + CubeElement>(
 // Part 1: Jacobian-Free Newton–Krylov (JFNK)
 // ============================================================================
 
-/// Nonlinear system $F(x) = 0$ evaluated on GPU for [`JfnkSolver`].
+/// Nonlinear system `F(x) = 0` evaluated on GPU for [`JfnkSolver`].
+///
+/// Implementors provide residual evaluation on GPU (`eval_residual`) and may optionally supply
+/// an exact analytical Jacobian–vector product (`eval_jvp`) or a lagging preconditioner update
+/// hook (`update_preconditioner`). Commonly used for steady and implicit-time PDEs
+/// (Navier–Stokes, reactive transport, hyperelasticity, phase-field models) and large-scale
+/// multiphysics equilibrium problems.
 pub trait NonlinearSystem<R: Runtime, F: Float + CubeElement + num_traits::Float> {
-    /// Dimension $n$ of the unknown vector $x \in \mathbb{R}^n$ and residual $F(x) \in \mathbb{R}^n$.
+    /// Return the state and residual vector dimension `n` (`x, F(x) ∈ ℝⁿ`).
+    ///
+    /// # Returns
+    /// The problem dimension `n`.
     fn dim(&self) -> usize;
 
-    /// Evaluate $F(x)$ on GPU and write the result into `f_out`.
+    /// Evaluate the nonlinear residual `F(x)` on GPU and write it into `f_out`.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `x`: Current state iterate `x` of length `self.dim()`.
+    /// - `f_out`: Output buffer of length `self.dim()` overwritten with `F(x)`.
+    ///
+    /// # Returns
+    /// `Ok(())` on success.
+    ///
+    /// # Errors
+    /// Propagates any user-defined or GPU execution error encountered during evaluation.
     fn eval_residual(
         &mut self,
         client: &ComputeClient<R>,
@@ -375,10 +417,24 @@ pub trait NonlinearSystem<R: Runtime, F: Float + CubeElement + num_traits::Float
         f_out: &mut DeviceVec<R, F>,
     ) -> Result<()>;
 
-    /// Optional analytic Jacobian–vector product $J(x) v$.
+    /// Optional analytic Jacobian–vector product `J(x) v` evaluated on GPU.
     ///
-    /// Return `Ok(true)` if `jv_out` was populated analytically, or `Ok(false)` (default) to let
+    /// When implemented, avoids finite-difference truncation and cancellation error inside the
+    /// inner Krylov solver.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `x`: Linearization point `x` of length `self.dim()`.
+    /// - `v`: Direction vector `v` of length `self.dim()`.
+    /// - `jv_out`: Output buffer of length `self.dim()` overwritten with `J(x) v` when
+    ///   returning `Ok(true)`.
+    ///
+    /// # Returns
+    /// `Ok(true)` if `jv_out` was populated analytically, or `Ok(false)` (default) to let
     /// [`JfnkSolver`] compute the directional finite-difference JVP automatically.
+    ///
+    /// # Errors
+    /// Propagates any user-defined or GPU execution error.
     fn eval_jvp(
         &mut self,
         _client: &ComputeClient<R>,
@@ -389,8 +445,23 @@ pub trait NonlinearSystem<R: Runtime, F: Float + CubeElement + num_traits::Float
         Ok(false)
     }
 
-    /// Optional hook called whenever [`JfnkSolver`] requests a preconditioner refresh (e.g. to
-    /// re-assemble or refactorize a lagging Jacobian preconditioner).
+    /// Optional hook invoked whenever [`JfnkSolver`] requests a preconditioner refresh.
+    ///
+    /// Typical implementations re-assemble or refactorize a lagging Jacobian preconditioner
+    /// (e.g., ILU, AMG, or sparse LU) every `JfnkConfig::precond_refresh_interval` outer
+    /// Newton iterations.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `x`: Current outer Newton iterate `x_k`.
+    /// - `f`: Current residual vector `F(x_k)`.
+    /// - `iter`: Zero-based outer Newton iteration index `k`.
+    ///
+    /// # Returns
+    /// `Ok(())` on success (default no-op).
+    ///
+    /// # Errors
+    /// Propagates any preconditioner assembly or factorization error.
     fn update_preconditioner(
         &mut self,
         _client: &ComputeClient<R>,
@@ -402,23 +473,36 @@ pub trait NonlinearSystem<R: Runtime, F: Float + CubeElement + num_traits::Float
     }
 }
 
-/// Eisenstat–Walker inexact Newton forcing-term strategy controlling the inner Krylov tolerance
-/// $\|J(x_k) s_k + F(x_k)\|_2 \le \eta_k \|F(x_k)\|_2$.
+/// Eisenstat–Walker inexact Newton forcing-term strategy controlling the inner Krylov
+/// termination tolerance `‖J(x_k) s_k + F(x_k)‖₂ ≤ η_k ‖F(x_k)‖₂`.
+///
+/// Adapts `η_k` automatically as the nonlinear residual decreases to prevent oversolving the
+/// linear Newton system far from the solution while recovering superlinear or quadratic
+/// convergence near the root.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ForcingStrategy {
-    /// Constant forcing term $\eta_k = \eta$.
+    /// Constant forcing term `η_k = η` (clamped to `[1e-12, 0.99]`).
     Fixed(f64),
     /// Eisenstat–Walker Choice 1:
-    /// $\eta_k = \frac{\left|\|F_k\| - \|F_{k-1} + J_{k-1} s_{k-1}\|\right|}{\|F_{k-1}\|}$
-    /// with safeguard $\eta_k \ge \eta_{k-1}^{(1+\sqrt{5})/2}$.
-    Choice1 { eta_max: f64, eta_0: f64 },
-    /// Eisenstat–Walker Choice 2 (default):
-    /// $\eta_k = \gamma \left(\|F_k\| / \|F_{k-1}\|\right)^\alpha$
-    /// with safeguard $\eta_k \ge \gamma \eta_{k-1}^\alpha$.
-    Choice2 {
-        gamma: f64,
-        alpha: f64,
+    /// `η_k = |‖F_k‖₂ - ‖F_{k-1} + J_{k-1} s_{k-1}‖₂| / ‖F_{k-1}‖₂`
+    /// with golden-ratio safeguard `η_k >= η_{k-1}^((1 + √5)/2)` when the safeguard exceeds `0.1`.
+    Choice1 {
+        /// Upper cap `η_max` on the forcing term (e.g., `0.9`).
         eta_max: f64,
+        /// Initial forcing term `η₀` used on the first Newton step (e.g., `0.5`).
+        eta_0: f64,
+    },
+    /// Eisenstat–Walker Choice 2 (default):
+    /// `η_k = γ · (‖F_k‖₂ / ‖F_{k-1}‖₂)^α`
+    /// with safeguard `η_k >= γ · η_{k-1}^α` when the safeguard exceeds `0.1`.
+    Choice2 {
+        /// Scaling multiplier `γ ∈ (0, 1]` (default: `0.9`).
+        gamma: f64,
+        /// Convergence order exponent `α ∈ (1, 2]` (default: `2.0` for quadratic convergence).
+        alpha: f64,
+        /// Upper cap `η_max` on the forcing term (default: `0.9`).
+        eta_max: f64,
+        /// Initial forcing term `η₀` used on the first Newton step (default: `0.5`).
         eta_0: f64,
     },
 }
@@ -434,14 +518,23 @@ impl Default for ForcingStrategy {
     }
 }
 
-/// Inner Krylov solver used at each JFNK Newton step.
+/// Inner Krylov linear solver used at each outer JFNK Newton step to solve
+/// `J(x_k) s_k = -F(x_k)` approximately to relative tolerance `η_k`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JfnkKrylovMethod {
     /// Restarted right-preconditioned GMRES(`restart`).
-    Gmres { restart: usize },
-    /// Restarted Flexible GMRES(`restart`) (supports variable/nonlinear preconditioners).
-    Fgmres { restart: usize },
-    /// Right-preconditioned BiCGSTAB.
+    Gmres {
+        /// Arnoldi Krylov subspace restart dimension `m` (clamped to `[1, min(n, max_krylov_iters)]`).
+        restart: usize,
+    },
+    /// Restarted Flexible GMRES(`restart`), supporting variable or nonlinear inner
+    /// preconditioners (e.g., nested iterative solves).
+    Fgmres {
+        /// Flexible Arnoldi restart dimension `m` (clamped to `[1, min(n, max_krylov_iters)]`).
+        restart: usize,
+    },
+    /// Right-preconditioned BiCGSTAB (short-recurrence, constant memory; useful when GMRES
+    /// basis storage is prohibitive).
     BiCgStab,
 }
 
@@ -451,29 +544,34 @@ impl Default for JfnkKrylovMethod {
     }
 }
 
-/// Directional finite-difference approximation for $J(x) v$.
+/// Directional finite-difference approximation for the Jacobian–vector product `J(x) v`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FiniteDiffScheme {
-    /// First-order forward difference: $(F(x + \varepsilon v) - F(x)) / \varepsilon$ (1 eval/JVP).
+    /// First-order forward difference `(F(x + ε v) - F(x)) / ε` (1 residual evaluation per
+    /// JVP; Pernice–Walker `ε` uses `√ε_mach`).
     #[default]
     Forward,
-    /// Second-order central difference: $(F(x + \varepsilon v) - F(x - \varepsilon v)) / (2\varepsilon)$
-    /// (2 evals/JVP, higher accuracy when `f32` or nonlinear curvature is strong).
+    /// Second-order central difference `(F(x + ε v) - F(x - ε v)) / (2 ε)` (2 residual
+    /// evaluations per JVP; Pernice–Walker `ε` uses `ε_mach^(1/3)`, higher accuracy in `f32`
+    /// or under strong nonlinear curvature).
     Central,
 }
 
 /// Configuration for [`JfnkSolver`].
+///
+/// Controls outer Newton convergence tolerances, Eisenstat–Walker forcing terms, inner Krylov
+/// solver selection, directional finite-difference perturbation settings, Armijo backtracking
+/// line search parameters, and lagging preconditioner refresh cadence.
 #[derive(Debug, Clone, Copy)]
 pub struct JfnkConfig {
     /// Maximum outer Newton iterations (default: `50`).
     pub max_iters: usize,
-    /// Absolute residual norm stopping tolerance $\|F(x)\|_2 \le \text{atol}$ (default: `1e-10`).
+    /// Absolute residual norm stopping tolerance `‖F(x)‖₂ ≤ atol` (default: `1e-10`).
     pub atol: f64,
-    /// Relative residual norm stopping tolerance $\|F(x)\|_2 \le \text{rtol} \|F(x_0)\|_2$
-    /// (default: `1e-8`).
+    /// Relative residual norm stopping tolerance `‖F(x)‖₂ ≤ rtol · ‖F(x₀)‖₂` (default: `1e-8`).
     pub rtol: f64,
-    /// Step-size stopping tolerance $\|\alpha s\|_2 \le \text{step\_tol} (1 + \|x\|_2)$
-    /// (default: `1e-12`).
+    /// Step-size stopping tolerance `‖α s‖₂ ≤ step_tol · (1 + ‖x‖₂)` (triggered when
+    /// `‖F(x)‖₂ ≤ 10 · max(atol, rtol · ‖F(x₀)‖₂)`; default: `1e-12`).
     pub step_tol: f64,
     /// Eisenstat–Walker forcing-term policy (default: [`ForcingStrategy::Choice2`]).
     pub forcing: ForcingStrategy,
@@ -483,17 +581,19 @@ pub struct JfnkConfig {
     pub max_krylov_iters: usize,
     /// Directional finite-difference scheme (default: [`FiniteDiffScheme::Forward`]).
     pub fd_scheme: FiniteDiffScheme,
-    /// Optional fixed finite-difference perturbation $\varepsilon$. When `None` (default), uses
-    /// the Pernice–Walker formula $\varepsilon = \frac{\sqrt{\epsilon_{\text{mach}}}}{\|v\|_2}\sqrt{1 + \|x\|_2}$.
+    /// Optional fixed finite-difference perturbation `ε > 0`. When `None` (default), uses the
+    /// Pernice–Walker formula `ε = c · √(1 + ‖x‖₂) / ‖v‖₂`, where `c = √ε_mach` for
+    /// [`FiniteDiffScheme::Forward`] and `c = ε_mach^(1/3)` for [`FiniteDiffScheme::Central`].
     pub fd_eps: Option<f64>,
-    /// Maximum backtracking line-search halvings/interpolations per Newton step (default: `12`).
+    /// Maximum backtracking line-search trials per Newton step (default: `12`).
     pub max_line_search_steps: usize,
-    /// Armijo sufficient-decrease constant $c_1 \in (0, 1)$ (default: `1e-4`).
+    /// Armijo sufficient-decrease constant `c₁ ∈ (0, 1)` on the merit function
+    /// `φ(α) = ½ ‖F(x + α s)‖₂²` (default: `1e-4`).
     pub armijo_c1: f64,
-    /// Minimum line-search step fraction $\alpha_{\min}$ (default: `1e-6`).
+    /// Minimum line-search step fraction `α_min` (default: `1e-6`).
     pub min_alpha: f64,
-    /// Call `system.update_preconditioner` every `precond_refresh_interval` outer iterations
-    /// (`0` disables refreshes; default: `1`).
+    /// Invoke [`NonlinearSystem::update_preconditioner`] every `precond_refresh_interval`
+    /// outer Newton iterations (`0` disables refreshes; default: `1`).
     pub precond_refresh_interval: usize,
 }
 
@@ -545,24 +645,27 @@ impl JfnkConfig {
     }
 }
 
-/// Convergence report returned by [`JfnkSolver`].
+/// Convergence report returned by [`JfnkSolver::solve`] and
+/// [`JfnkSolver::solve_unpreconditioned`].
 #[derive(Debug, Clone, Copy)]
 pub struct JfnkReport {
-    /// `true` if residual norm met `atol`/`rtol` or step converged cleanly.
+    /// `true` if the residual norm met `max(atol, rtol · ‖F(x₀)‖₂)` or the step-size
+    /// stopping criterion was satisfied with residual within `10×` of the target tolerance.
     pub converged: bool,
-    /// Number of outer Newton steps taken.
+    /// Number of outer Newton iterations executed.
     pub iterations: usize,
-    /// Total calls to `NonlinearSystem::eval_residual` (including FD JVPs and line search).
+    /// Total calls to [`NonlinearSystem::eval_residual`] (including finite-difference JVPs
+    /// and Armijo backtracking line-search trials).
     pub function_evals: usize,
-    /// Total Jacobian–vector products evaluated inside Krylov solves.
+    /// Total Jacobian–vector products evaluated inside the inner Krylov solver.
     pub jvp_evals: usize,
-    /// Total inner Krylov iterations accumulated across all Newton steps.
+    /// Total inner Krylov iterations accumulated across all outer Newton steps.
     pub linear_iters: usize,
-    /// Initial residual norm $\|F(x_0)\|_2$.
+    /// Initial residual Euclidean norm `‖F(x₀)‖₂`.
     pub initial_residual: f64,
-    /// Final residual norm $\|F(x^*)\|_2$.
+    /// Final residual Euclidean norm `‖F(x*)‖₂`.
     pub final_residual: f64,
-    /// Final accepted step norm $\|\alpha s\|_2$.
+    /// Euclidean norm `‖α s‖₂` of the final accepted damped Newton step.
     pub final_step_norm: f64,
 }
 
@@ -663,11 +766,60 @@ where
     }
 }
 
-/// GPU Jacobian-Free Newton–Krylov nonlinear root-finder ($F(x) = 0$).
+/// GPU Jacobian-Free Newton–Krylov (JFNK) solver for large-scale nonlinear systems
+/// `F(x) = 0`.
+///
+/// Solves coupled nonlinear algebraic and discretized PDE systems on GPU without forming or
+/// storing the Jacobian matrix `J(x) = ∂F/∂x`. Commonly used for steady and implicit-time
+/// multiphysics PDEs (Navier–Stokes, reactive transport, radiation hydrodynamics,
+/// hyperelasticity, phase-field models).
 pub struct JfnkSolver;
 
 impl JfnkSolver {
-    /// Solve $F(x) = 0$ on GPU starting from initial guess `x`, with right preconditioner `precond`.
+    /// Solve `F(x) = 0` on GPU starting from initial guess `x` using a right preconditioner
+    /// `precond`.
+    ///
+    /// ## Algorithm
+    /// 1. Evaluates `F(x₀)` and sets target tolerance `tol = max(atol, rtol · ‖F(x₀)‖₂)`.
+    /// 2. At each outer Newton iteration `k`:
+    ///    - Refreshes the preconditioner via [`NonlinearSystem::update_preconditioner`] every
+    ///      `config.precond_refresh_interval` iterations (when non-zero).
+    ///    - Solves the inexact Newton linear system `J(x_k) s_k = -F(x_k)` to relative
+    ///      tolerance `η_k` using [`JfnkKrylovMethod`] (`Gmres`, `Fgmres`, or `BiCgStab`),
+    ///      evaluating matrix–vector products via [`NonlinearSystem::eval_jvp`] if provided or
+    ///      directional finite differences ([`FiniteDiffScheme::Forward`] /
+    ///      [`FiniteDiffScheme::Central`]) with Pernice–Walker perturbation scaling otherwise.
+    ///    - Globalizes `s_k` with safeguarded Armijo backtracking line search (quadratic on
+    ///      first backtrack, cubic thereafter) on `φ(α) = ½ ‖F(x_k + α s_k)‖₂²`.
+    ///    - Updates the Eisenstat–Walker forcing term `η_{k+1}` per `config.forcing`.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `system`: User-supplied [`NonlinearSystem`] implementing `F(x)` (and optionally
+    ///   analytic JVPs and preconditioner updates).
+    /// - `precond`: Right [`Preconditioner`] applied inside the inner Krylov solver.
+    /// - `x`: Initial guess vector of length `system.dim()`, overwritten in place with the
+    ///   final iterate.
+    /// - `config`: Solver configuration ([`JfnkConfig`]).
+    ///
+    /// # Returns
+    /// A [`JfnkReport`] summarizing convergence status, outer Newton iterations, residual
+    /// evaluations, JVP evaluations, inner Krylov iterations, and initial/final residual norms.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidConfig`] if `config` fails validation (`max_iters == 0`,
+    ///   `max_krylov_iters == 0`, negative/non-finite `atol`/`rtol`, or non-positive/non-finite
+    ///   `fd_eps`).
+    /// - [`LibreSparseError::DimensionMismatch`] if `x.len() != system.dim()`.
+    /// - Propagates any residual evaluation, JVP, preconditioner, inner Krylov, or GPU error.
+    ///
+    /// # References
+    /// - D. A. Knoll & D. E. Keyes (2004), *Jacobian-Free Newton–Krylov Methods: A Survey of
+    ///   Approaches and Applications*, Journal of Computational Physics 193(2), 357–397.
+    /// - S. C. Eisenstat & H. F. Walker (1996), *Choosing the Forcing Terms in an Inexact
+    ///   Newton Method*, SIAM Journal on Scientific Computing 17(1), 16–32.
+    /// - M. Pernice & H. F. Walker (1998), *NITSOL: A Newton Iterative Solver for Nonlinear
+    ///   Systems*, SIAM Journal on Scientific Computing 19(1), 302–318.
     pub fn solve<R, F, S, P>(
         client: &ComputeClient<R>,
         system: &mut S,
@@ -964,6 +1116,27 @@ impl JfnkSolver {
     }
 
     /// Convenience wrapper around [`Self::solve`] using [`IdentityPreconditioner`].
+    ///
+    /// Solves `F(x) = 0` on GPU without preconditioning.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL compute client.
+    /// - `system`: User-supplied [`NonlinearSystem`] implementing `F(x)`.
+    /// - `x`: Initial guess vector of length `system.dim()`, overwritten in place with the
+    ///   final iterate.
+    /// - `config`: Solver configuration ([`JfnkConfig`]).
+    ///
+    /// # Returns
+    /// A [`JfnkReport`] summarizing convergence status, iterations, evaluations, and residuals.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidConfig`] if `config` fails validation.
+    /// - [`LibreSparseError::DimensionMismatch`] if `x.len() != system.dim()`.
+    /// - Propagates any residual evaluation, JVP, Krylov, or GPU error.
+    ///
+    /// # References
+    /// - D. A. Knoll & D. E. Keyes (2004), *Jacobian-Free Newton–Krylov Methods: A Survey of
+    ///   Approaches and Applications*, Journal of Computational Physics 193(2), 357–397.
     pub fn solve_unpreconditioned<R, F, S>(
         client: &ComputeClient<R>,
         system: &mut S,
@@ -1044,31 +1217,67 @@ fn update_forcing_term(
 // Part 2: GPU-Resident Anderson Acceleration AA(m)
 // ============================================================================
 
-/// Configuration for [`AndersonAccelerator`].
+/// Configuration for [`AndersonAccelerator`] (`AA(m)`).
+///
+/// Controls history window depth, Picard mixing/damping, Tikhonov regularization,
+/// QR condition-number pruning, safeguarding, periodic restarts, and stopping tolerances
+/// for GPU-accelerated fixed-point iteration `x = g(x)`.
+///
+/// # Common Use Cases
+///
+/// - Accelerating self-consistent field (SCF / DFT) and Kohn–Sham density mixing loops
+///   (Pulay DIIS).
+/// - Accelerating proximal splitting, ADMM, Douglas–Rachford, and monotone operator
+///   fixed-point iterations.
+/// - Accelerating partitioned multiphysics and fluid–structure interaction (FSI) coupling
+///   loops.
 #[derive(Debug, Clone, Copy)]
 pub struct AndersonConfig {
-    /// Anderson history window depth $m$ (default: `10`). `0` degenerates to pure Picard mixing.
+    /// Anderson history window depth `m` (default: `10`).
+    ///
+    /// Number of past difference pairs `(Δf_j, Δg_j)` retained in the least-squares
+    /// mixing subproblem. Setting `history = 0` degenerates to pure damped Picard
+    /// iteration `x_{k+1} = (1 − β) x_k + β g(x_k)`.
     pub history: usize,
-    /// Mixing / damping parameter $\beta \in (0, 1]$ (default: `1.0`).
+    /// Mixing / damping parameter `β ∈ (0, 2]` (default: `1.0`).
+    ///
+    /// Typical values lie in `(0, 1]` (under-relaxation for stability), while values in
+    /// `(1, 2]` apply over-relaxation. Must be finite and in `(0, 2]`.
     pub beta: f64,
-    /// Tikhonov regularization parameter $\lambda \ge 0$ in
-    /// $\min_\gamma \|\Delta F \gamma - f_k\|_2^2 + \lambda \|\gamma\|_2^2$ (default: `1e-10`).
+    /// Tikhonov regularization parameter `λ ≥ 0` (default: `1e-10`).
+    ///
+    /// Regularizes the small `k × k` least-squares subproblem
+    /// `min_γ ‖ΔF γ − f_k‖₂² + λ ‖γ‖₂²` (equivalently `min_γ ‖R γ − c‖₂² + λ ‖γ‖₂²`)
+    /// to prevent coefficient blow-up when recent residual differences are nearly
+    /// collinear. Setting `0.0` solves the unregularized triangular system directly.
     pub reg: f64,
-    /// Maximum tolerated condition number of the QR factor $R$; oldest history columns are dropped
-    /// via Givens `qr_delete_col` until $\kappa(R) \le \text{max\_cond}$ (default: `1e12`).
+    /// Maximum tolerated condition number of the QR factor `R` (default: `1e12`).
+    ///
+    /// Whenever the estimated condition number `κ(R)` exceeds `max_cond` and more than
+    /// one history column is active, the oldest column is removed via Givens QR column
+    /// deletion until `κ(R) ≤ max_cond`. Must be finite and `≥ 1.0`.
     pub max_cond: f64,
-    /// Optional safeguarding factor: if `Some(c)` and the extrapolated step norm exceeds
-    /// `c * ||f_k||_2` (or `||f_k||_2 > c * best_res`), falls back to a damped Picard step and
-    /// clears stale history (default: `Some(10.0)`).
+    /// Optional safeguarding factor against explosive steps or residual growth
+    /// (default: `Some(10.0)`).
+    ///
+    /// When `Some(c)`, if the current residual norm satisfies `‖f_k‖₂ > c · max(best_res, 1e-30)`
+    /// or the extrapolated step norm satisfies `‖x_{k+1} − x_k‖₂ > c · (‖f_k‖₂ + 1e-14)`,
+    /// the accelerator clears stale history and falls back to a damped Picard step.
+    /// Set to `None` to disable safeguarding.
     pub safeguard_factor: Option<f64>,
-    /// Optional periodic restart interval (clears history every `K` steps; default: `None`).
+    /// Optional periodic restart interval `K` (default: `None`).
+    ///
+    /// When `Some(k)` with `k > 0`, clears the accumulated QR history every `k` calls
+    /// to [`AndersonAccelerator::step`].
     pub restart_interval: Option<usize>,
-    /// Maximum iterations for [`AndersonAccelerator::solve`] (default: `200`).
+    /// Maximum fixed-point evaluations performed by [`AndersonAccelerator::solve`]
+    /// (default: `200`).
     pub max_iters: usize,
-    /// Absolute fixed-point residual tolerance $\|g(x) - x\|_2 \le \text{atol}$ (default: `1e-10`).
+    /// Absolute fixed-point residual tolerance `‖g(x) − x‖₂ ≤ atol` for
+    /// [`AndersonAccelerator::solve`] (default: `1e-10`).
     pub atol: f64,
-    /// Relative fixed-point residual tolerance $\|g(x) - x\|_2 \le \text{rtol} \|g(x_0) - x_0\|_2$
-    /// (default: `1e-8`).
+    /// Relative fixed-point residual tolerance `‖g(x) − x‖₂ ≤ rtol · ‖g(x₀) − x₀‖₂` for
+    /// [`AndersonAccelerator::solve`] (default: `1e-8`).
     pub rtol: f64,
 }
 
@@ -1112,30 +1321,56 @@ impl AndersonConfig {
 /// Convergence report returned by [`AndersonAccelerator::solve`].
 #[derive(Debug, Clone, Copy)]
 pub struct AndersonReport {
-    /// `true` if $\|g(x) - x\|_2 \le \max(\text{atol}, \text{rtol}\|g(x_0) - x_0\|_2)$.
+    /// `true` if `‖g(x) − x‖₂ ≤ max(atol, rtol · ‖g(x₀) − x₀‖₂)` was reached within `max_iters`.
     pub converged: bool,
-    /// Number of fixed-point evaluations performed.
+    /// Number of fixed-point map evaluations `g(x)` performed.
     pub iterations: usize,
-    /// Initial residual norm $\|g(x_0) - x_0\|_2$.
+    /// Initial fixed-point residual norm `‖g(x₀) − x₀‖₂`.
     pub initial_residual: f64,
-    /// Final residual norm $\|g(x^*) - x^*\|_2$.
+    /// Final fixed-point residual norm `‖g(x) − x‖₂` at termination.
     pub final_residual: f64,
-    /// Number of history restarts performed.
+    /// Number of periodic history restarts triggered during the solve.
     pub restarts: usize,
-    /// Number of safeguarding fallbacks to damped Picard steps.
+    /// Number of safeguarding fallbacks to damped Picard steps triggered during the solve.
     pub safeguard_fallbacks: usize,
 }
 
-/// GPU-resident Anderson Acceleration `AA(m)` for fixed-point problems $x = g(x)$.
+/// GPU-resident Anderson Acceleration `AA(m)` for fixed-point problems `x = g(x)`.
+///
+/// Accelerates slowly converging fixed-point iterations `x_{k+1} = g(x_k)` by computing
+/// an optimal affine combination of the last `m` iterates that minimizes the linearized
+/// fixed-point residual `f(x) = g(x) − x` in the Euclidean 2-norm:
+///
+/// `min_γ ‖ΔF_k γ − f_k‖₂² + λ ‖γ‖₂²`
+///
+/// followed by the damped mixing update
+///
+/// `x_{k+1} = (1 − β) (x_k − ΔX_k γ) + β (g_k − ΔG_k γ) = (1 − β) x_k + β g_k − ΔG_k γ + (1 − β) ΔF_k γ`.
 ///
 /// Supports both:
-/// - **Incremental stepping** via [`Self::step`] inside user-driven SCF/DFT, proximal splitting,
-///   or coupled multiphysics loops; and
+/// - **Incremental stepping** via [`Self::step`] inside user-driven SCF/DFT, proximal
+///   splitting, or coupled multiphysics loops; and
 /// - **Turnkey solving** via [`Self::solve`] for any GPU fixed-point map closure.
 ///
-/// Internally maintains an incremental GPU thin QR factorization $\Delta F = Q R$ (`Q` in
-/// `n × m` column-major GPU memory, `R` in `f64` host memory) updated with CGS2 orthogonalization
-/// and Givens `qr_delete_col` when sliding the history window or pruning ill-conditioned columns.
+/// Internally maintains an incremental GPU thin QR factorization `ΔF = Q R` (`Q` in
+/// `n × m` column-major GPU memory, `R` in `f64` host memory) updated with two-pass
+/// Classical Gram–Schmidt (`CGS2`) orthogonalization and Givens QR column deletion when
+/// sliding the history window or pruning ill-conditioned columns.
+///
+/// # Common Use Cases
+///
+/// - Self-consistent field (SCF) and Kohn–Sham DFT density mixing (Pulay DIIS).
+/// - Accelerating proximal gradient, ADMM, and operator-splitting iterations.
+/// - Partitioned multiphysics coupling (fluid–structure, thermal–mechanical, neutronics).
+///
+/// # References
+///
+/// - D. G. Anderson (1965), *Iterative Procedures for Nonlinear Integral Equations*,
+///   Journal of the ACM 12(4), 547–560.
+/// - H. F. Walker and P. Ni (2011), *Anderson Acceleration for Fixed-Point Iterations*,
+///   SIAM Journal on Numerical Analysis 49(4), 1715–1735.
+/// - A. Toth and C. T. Kelley (2015), *Convergence Analysis for Anderson Acceleration*,
+///   SIAM Journal on Numerical Analysis 53(2), 805–819.
 pub struct AndersonAccelerator<R: Runtime, F: Float> {
     n: usize,
     config: AndersonConfig,
@@ -1143,30 +1378,30 @@ pub struct AndersonAccelerator<R: Runtime, F: Float> {
     depth: usize,
     /// Total calls to `step` since creation or `reset`.
     step_count: usize,
-    /// Previous iterate $x_{k-1}$ (`Some` once at least one step has been observed).
+    /// Whether a previous iterate `x_{k−1}` has been recorded (`true` after the first step).
     has_prev: bool,
     x_prev: DeviceVec<R, F>,
     f_prev: DeviceVec<R, F>,
     g_prev: DeviceVec<R, F>,
-    /// Column-major history of $\Delta F$ (`n × m`, active cols `0..depth`).
+    /// Column-major history of `ΔF` (`n × m`, active cols `0..depth`).
     df_hist: DenseMatrix<R, F>,
-    /// Column-major history of $\Delta G$ (`n × m`, active cols `0..depth`).
+    /// Column-major history of `ΔG` (`n × m`, active cols `0..depth`).
     dg_hist: DenseMatrix<R, F>,
-    /// Orthonormal basis $Q$ of $\Delta F = Q R$ (`n × m`, active cols `0..depth`).
+    /// Orthonormal basis `Q` of `ΔF = Q R` (`n × m`, active cols `0..depth`).
     q_df: DenseMatrix<R, F>,
     /// Scratch matrix (`n × m`) for Givens `Q * U` updates and column shifts.
     mat_scratch: DenseMatrix<R, F>,
-    /// Host `f64` upper-triangular factor $R$ stored column-major with leading dimension `m`.
+    /// Host `f64` upper-triangular factor `R` stored column-major with leading dimension `m`.
     r_host: Vec<f64>,
     /// Reusable device scratch vectors.
     f_curr: DeviceVec<R, F>,
     delta_f: DeviceVec<R, F>,
     delta_g: DeviceVec<R, F>,
     q_work: DeviceVec<R, F>,
-    /// Small device vector of length `m` for `Q^T v` / `gamma` transfers.
+    /// Small device vector of length `m` for `Qᵀ v` / `γ` transfers.
     small_vec: DeviceVec<R, F>,
     small_vec2: DeviceVec<R, F>,
-    /// Small device matrix (`m × m`) for Givens orthogonal rotation $U$.
+    /// Small device matrix (`m × m`) for Givens orthogonal rotation `U`.
     rot_mat: DenseMatrix<R, F>,
     /// Best residual norm seen so far (for safeguarding).
     best_res: f64,
@@ -1176,7 +1411,33 @@ pub struct AndersonAccelerator<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AndersonAccelerator<R, F> {
-    /// Allocate a GPU-resident Anderson accelerator for vectors of dimension `n`.
+    /// Allocate a GPU-resident Anderson accelerator for fixed-point vectors of dimension `n`.
+    ///
+    /// Pre-allocates the `n × max(history, 1)` GPU history matrices (`ΔF`, `ΔG`, `Q`, and
+    /// scratch workspace) and reusable device vectors so subsequent [`Self::step`] calls
+    /// avoid bulk allocations.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL GPU compute client.
+    /// - `n`: State vector dimension.
+    /// - `config`: [`AndersonConfig`] controlling history depth, damping, regularization,
+    ///   QR conditioning, safeguarding, and tolerances.
+    ///
+    /// # Returns
+    ///
+    /// A freshly initialized [`AndersonAccelerator`] with empty history (`depth == 0`).
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if `config.beta` is not finite or outside
+    ///   `(0, 2]`, `config.reg` is not finite or `< 0`, or `config.max_cond` is not finite
+    ///   or `< 1`.
+    ///
+    /// # References
+    ///
+    /// - H. F. Walker and P. Ni (2011), *Anderson Acceleration for Fixed-Point Iterations*,
+    ///   SIAM Journal on Numerical Analysis 49(4), 1715–1735.
     pub fn new(client: &ComputeClient<R>, n: usize, config: AndersonConfig) -> Result<Self> {
         config.validate()?;
         let m = config.history.max(1);
@@ -1207,7 +1468,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AndersonAccelerator
         })
     }
 
-    /// Clear accumulated history (e.g. for an explicit restart).
+    /// Clear accumulated QR history and previous-iterate state (explicit restart).
+    ///
+    /// Resets the active history depth to `0`, clears the host `R` factor, forgets the
+    /// previous `(x, f, g)` snapshot, and resets `best_res` to `+∞` so the next
+    /// [`Self::step`] begins with a fresh damped Picard step.
     pub fn reset(&mut self) {
         self.depth = 0;
         self.has_prev = false;
@@ -1215,21 +1480,56 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AndersonAccelerator
         self.best_res = f64::INFINITY;
     }
 
-    /// Current active history depth ($0 \le \text{depth} \le m$).
+    /// Return the current active history depth (`0 ≤ depth ≤ history`).
     #[inline]
     pub fn depth(&self) -> usize {
         self.depth
     }
 
-    /// Vector dimension $n$.
+    /// Return the state vector dimension `n` configured at construction.
     #[inline]
     pub fn dim(&self) -> usize {
         self.n
     }
 
-    /// Perform one Anderson acceleration update given current iterate `x` and fixed-point
-    /// evaluation `g_x = g(x)`, writing the next iterate into `x_next` and returning the
-    /// current fixed-point residual norm $\|g(x) - x\|_2$.
+    /// Perform one GPU Anderson acceleration update given iterate `x` and fixed-point image
+    /// `g_x = g(x)`, writing the extrapolated iterate into `x_next`.
+    ///
+    /// Forms the fixed-point residual `f_k = g(x_k) − x_k` and its 2-norm `‖f_k‖₂` on GPU,
+    /// updates the sliding thin QR factorization `ΔF = Q R` via two-pass Classical
+    /// Gram–Schmidt (`CGS2`) and Givens column deletion (also pruning oldest columns whenever
+    /// `κ(R) > max_cond`), solves the small `k × k` Tikhonov-regularized least-squares
+    /// subproblem `min_γ ‖R γ − Qᵀ f_k‖₂² + λ ‖γ‖₂²` in `f64` on host, and assembles
+    /// `x_{k+1} = (1 − β) x_k + β g_k − ΔG γ + (1 − β) ΔF γ` on GPU.
+    ///
+    /// If `restart_interval` triggers or `safeguard_factor` detects excessive residual growth
+    /// or an overly large extrapolated step, the history is cleared and a damped Picard step
+    /// `(1 − β) x_k + β g_k` is emitted instead.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL GPU compute client.
+    /// - `x`: Current iterate vector `x_k` of length `n` on GPU.
+    /// - `g_x`: Fixed-point evaluation `g(x_k)` of length `n` on GPU.
+    /// - `x_next`: Output device vector of length `n` receiving the next iterate `x_{k+1}`.
+    ///
+    /// # Returns
+    ///
+    /// The Euclidean 2-norm `‖g(x_k) − x_k‖₂` of the current fixed-point residual (or `0.0`
+    /// when `n == 0`).
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `x`, `g_x`, or `x_next` does not have
+    ///   length `self.dim()`.
+    /// - GPU buffer, BLAS, or device-transfer errors propagated from underlying CubeCL ops.
+    ///
+    /// # References
+    ///
+    /// - H. F. Walker and P. Ni (2011), *Anderson Acceleration for Fixed-Point Iterations*,
+    ///   SIAM Journal on Numerical Analysis 49(4), 1715–1735.
+    /// - A. Toth and C. T. Kelley (2015), *Convergence Analysis for Anderson Acceleration*,
+    ///   SIAM Journal on Numerical Analysis 53(2), 805–819.
     pub fn step(
         &mut self,
         client: &ComputeClient<R>,
@@ -1451,7 +1751,38 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AndersonAccelerator
         Ok(res_norm)
     }
 
-    /// Solve the fixed-point problem $x = g(x)$ on GPU until $\|g(x) - x\|_2 \le \max(\text{atol}, \text{rtol} \|g(x_0) - x_0\|_2)$.
+    /// Solve the fixed-point problem `x = g(x)` on GPU using Anderson Acceleration `AA(m)`.
+    ///
+    /// Resets the accelerator's internal history and counters, then iteratively evaluates
+    /// `g_x = g(x)` and advances `x` via [`Self::step`] until either the residual norm
+    /// satisfies `‖g(x) − x‖₂ ≤ max(atol, rtol · ‖g(x₀) − x₀‖₂)` (accepting `g(x)` as the
+    /// final iterate) or `config.max_iters` evaluations have been performed.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL GPU compute client.
+    /// - `g_map`: Fixed-point map closure `(client, x, g_x) -> Result<()>` writing `g(x)`
+    ///   into `g_x` on GPU.
+    /// - `x`: Initial guess vector of length `self.dim()` on GPU, overwritten in place with
+    ///   the converged fixed point (or last iterate if `max_iters` is reached).
+    ///
+    /// # Returns
+    ///
+    /// An [`AndersonReport`] summarizing convergence status, fixed-point evaluation count,
+    /// initial and final residual 2-norms, restarts, and safeguard fallbacks. When
+    /// `self.dim() == 0`, returns immediately with `converged = true` and `iterations = 0`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `x.len() != self.dim()`.
+    /// - Any error returned by `g_map` or underlying GPU operations.
+    ///
+    /// # References
+    ///
+    /// - D. G. Anderson (1965), *Iterative Procedures for Nonlinear Integral Equations*,
+    ///   Journal of the ACM 12(4), 547–560.
+    /// - H. F. Walker and P. Ni (2011), *Anderson Acceleration for Fixed-Point Iterations*,
+    ///   SIAM Journal on Numerical Analysis 49(4), 1715–1735.
     pub fn solve<G>(
         &mut self,
         client: &ComputeClient<R>,
@@ -1612,7 +1943,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AndersonAccelerator
     }
 
     /// Delete the oldest column (column 0) from `df_hist`, `dg_hist`, `q_df`, and `r_host`
-    /// using Givens rotations (`qr_delete_col`) to maintain $\Delta F = Q R$ cleanly.
+    /// using Givens rotations (`qr_delete_col`) to maintain `ΔF = Q R` cleanly.
     fn delete_oldest_column(&mut self, client: &ComputeClient<R>) -> Result<()> {
         let k = self.depth;
         if k == 0 {
@@ -1711,8 +2042,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AndersonAccelerator
         Ok(())
     }
 
-    /// Estimate condition number of the active $k \times k$ upper-triangular factor $R$ via
-    /// diagonal ratio + triangular inverse norm bound (fast $O(k^2)$ on host).
+    /// Estimate condition number of the active `k × k` upper-triangular factor `R` via
+    /// diagonal ratio + triangular inverse norm bound (fast `O(k²)` on host).
     fn estimate_r_cond(&self) -> f64 {
         let k = self.depth;
         if k <= 1 {
@@ -1760,9 +2091,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AndersonAccelerator
     }
 }
 
-/// Solve $\min_\gamma \|R \gamma - c\|_2^2 + \lambda \|\gamma\|_2^2$ for small $k \times k$
-/// upper-triangular $R$ (stored column-major with leading dimension `ld_r`) using `f64`
-/// Householder QR on the stacked $(2k) \times k$ system $\begin{bmatrix} R \\ \sqrt{\lambda} I \end{bmatrix}$.
+/// Solve `min_γ ‖R γ − c‖₂² + λ ‖γ‖₂²` for small `k × k` upper-triangular `R` (stored
+/// column-major with leading dimension `ld_r`) using `f64` Householder QR on the stacked
+/// `(2k) × k` system `[R; √λ I]`.
 fn solve_regularized_upper_tri(
     r_host: &[f64],
     ld_r: usize,

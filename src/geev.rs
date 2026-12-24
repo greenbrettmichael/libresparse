@@ -1,24 +1,36 @@
 //! Non-symmetric dense eigensolver (`geev`), real Schur decomposition (`gees`),
-//! and blocked Householder Hessenberg reduction (`gehrd` / `orghr`).
+//! and blocked Householder upper Hessenberg reduction (`gehrd` / `orghr`).
 //!
+//! # Routines
 //! Conventions match LAPACK (`dgehrd`/`sgehrd`, `dorghr`/`sorghr`, `dgees`/`sgees`,
 //! `dgeev`/`sgeev`) and NVIDIA cuSOLVER (`cusolverDnXgeev`):
-//! - [`gehrd`] reduces a general real `n x n` matrix $A$ to upper Hessenberg form
-//!   $A = Q H Q^T$ via GPU blocked `lahr2` Householder reduction (panel width 32, zero
-//!   host syncs, 80% of FLOPs in GPU BLAS-3 `gemm`).
-//! - [`orghr`] forms the explicit orthogonal matrix $Q$ from [`GehrdResult`] via GPU
-//!   blocked compact-WY [`ormqr_submatrix`](crate::qr::ormqr_submatrix).
-//! - [`gees`] computes the real Schur decomposition $A = Q T Q^T$ with quasi-upper-triangular
-//!   $T$ ($1{\times}1$ real blocks and standardized $2{\times}2$ complex-conjugate blocks) using
+//! - [`gehrd`]: Reduces a general real `n × n` matrix `A` to upper Hessenberg form
+//!   `A = Q H Qᵀ` via GPU blocked `lahr2` Householder reduction (panel width 32, zero
+//!   host synchronizations, ~80% of FLOPs in GPU BLAS-3 `gemm`).
+//! - [`orghr`]: Forms the explicit orthogonal matrix `Q` from [`GehrdResult`] via GPU
+//!   blocked compact-WY `ormqr_submatrix`.
+//! - [`gees`]: Computes the real Schur decomposition `A = Q T Qᵀ` with quasi-upper-triangular
+//!   `T` (`1 × 1` real diagonal blocks and standardized `2 × 2` complex-conjugate blocks) using
 //!   Braman–Byers–Mathias multi-shift Francis QR (`dlaqr0`/`dlaqr3`/`dlaqr5`) with Aggressive
-//!   Early Deflation and multi-threaded Level-3 tiled similarity updates.
-//! - [`geev`] computes all eigenvalues $(\lambda_{\mathrm{re}}, \lambda_{\mathrm{im}})$ and
-//!   optional left/right eigenvectors ($v_L^H A = \lambda v_L^H$, $A v_R = \lambda v_R$) using
-//!   Parlett–Reinsch exact power-of-2 balancing (`gebal`/`gebak`), real Schur reduction,
-//!   parallel Schur eigenvector back/forward substitution (`dtrevc3`), and GPU `gemm`
-//!   back-transformation. Complex conjugate pairs at indices `(j, j+1)` use LAPACK real/imag
-//!   column packing: column `j` holds $\operatorname{Re}(v)$ and column `j+1` holds
-//!   $\operatorname{Im}(v)$ for $\lambda_j = \alpha + i\beta$ ($\beta > 0$).
+//!   Early Deflation and Level-3 tiled similarity updates (CPU for `n < 512`, GPU-resident
+//!   BLAS-3 for `n ≥ 512`).
+//! - [`geev`]: Computes all eigenvalues `(λ_re, λ_im)` and optional left/right eigenvectors
+//!   (`v_Lᴴ A = λ v_Lᴴ`, `A v_R = λ v_R`) using Parlett–Reinsch exact power-of-2 balancing
+//!   (`gebal`/`gebak`), real Schur reduction, parallel Schur eigenvector back/forward
+//!   substitution (`dtrevc3`), and GPU `gemm` back-transformation. Complex conjugate pairs at
+//!   indices `(j, j + 1)` use LAPACK real/imaginary column packing: column `j` holds `Re(v)` and
+//!   column `j + 1` holds `Im(v)` for `λⱼ = α + i β` (`β > 0`), and `λⱼ₊₁ = α − i β` has
+//!   eigenvector `Re(v) − i Im(v)`.
+//!
+//! # References
+//! - Francis, J. G. F. (1961, 1962). The QR transformation: A unitary analogue to the LR
+//!   transformation — Parts 1 & 2. *The Computer Journal*, 4(3), 265–271; 4(4), 332–345.
+//! - Braman, K., Byers, R., & Mathias, R. (2002). The multishift QR algorithm. Part I:
+//!   Maintaining well-focused shifts and level 3 performance; Part II: Aggressive early
+//!   deflation. *SIAM Journal on Matrix Analysis and Applications*, 23(4), 929–973.
+//! - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.). Johns Hopkins
+//!   University Press.
+//! - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.). SIAM.
 
 use cubecl::prelude::*;
 
@@ -49,59 +61,94 @@ const MULTISHIFT_MIN_NH: usize = 64;
 const MAX_NBM: usize = 32;
 
 /// Schur vector computation mode for [`gees`] (matching LAPACK `JOBVS`).
+///
+/// Controls whether the orthogonal Schur basis `Q` is accumulated alongside the quasi-upper-triangular
+/// Schur factor `T`. Choose [`SchurJob::SchurOnly`] when only the eigenvalues or the Schur form `T`
+/// itself is required, or [`SchurJob::SchurAndVectors`] when solving matrix equations (Sylvester,
+/// Lyapunov, Riccati) or evaluating matrix functions (`exp(A)`, `log(A)`, `sqrt(A)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SchurJob {
-    /// Compute the real Schur form $T$ and eigenvalues only (`JOBVS = 'N'`).
+    /// Compute the real Schur form `T` and eigenvalues only (`JOBVS = 'N'`).
     SchurOnly,
-    /// Compute the real Schur form $T$, eigenvalues, and orthogonal Schur vectors $Q$ (`JOBVS = 'V'`).
+    /// Compute the real Schur form `T`, eigenvalues, and orthogonal Schur vectors `Q`
+    /// (`JOBVS = 'V'`).
     SchurAndVectors,
 }
 
-/// Eigenvector computation mode for [`geev`] (matching LAPACK `JOBVL` / `JOBVR`).
+/// Eigenvector computation mode for [`geev`] (matching LAPACK `JOBVL` and `JOBVR`).
+///
+/// Independently controls whether left eigenvectors (`v_Lᴴ A = λ v_Lᴴ`) and/or right eigenvectors
+/// (`A v_R = λ v_R`) are computed. Setting both to [`GeevJob::None`] skips Schur vector
+/// accumulation (`Q`) and full off-diagonal Schur updates, accelerating eigenvalue-only stability
+/// analysis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GeevJob {
     /// Do not compute this eigenvector matrix (`'N'`).
     None,
-    /// Compute unit-norm eigenvectors in LAPACK real/imag column packing (`'V'`).
+    /// Compute unit-2-norm eigenvectors in LAPACK real/imaginary column packing (`'V'`).
     Compute,
 }
 
-/// Output of [`gehrd`]: upper Hessenberg matrix $H$ + compact Householder reflectors.
+/// Output of [`gehrd`]: upper Hessenberg matrix `H` and compact Householder reflectors.
+///
+/// Encodes the orthogonal similarity reduction `A = Q H Qᵀ` in LAPACK's packed in-place storage
+/// format. Used as the front-end reduction stage for Francis QR ([`gees`], [`geev`]), frequency
+/// response evaluation `(s I - A)⁻¹` in control theory, and explicit orthogonal basis generation
+/// via [`orghr`].
 pub struct GehrdResult<R: Runtime, F: Float> {
-    /// `n x n` matrix storing the upper Hessenberg matrix $H$ on and above the first
-    /// subdiagonal, and the elementary Householder reflector tails below the first subdiagonal
-    /// (matching LAPACK `dgehrd`).
+    /// `n × n` column-major matrix on device storing the upper Hessenberg matrix `H` on and above
+    /// the first subdiagonal, and the elementary Householder reflector tails below the first
+    /// subdiagonal (matching LAPACK `dgehrd`).
     pub hessenberg: DenseMatrix<R, F>,
-    /// Scalar factors $\tau_j$ (`len = n.saturating_sub(1)`) of the elementary reflectors
-    /// $H_j = I - \tau_j v_j v_j^T$ (`tau[n-2] = 0`).
+    /// Scalar factors `τⱼ` (`len = n.saturating_sub(1)`) of the elementary reflectors
+    /// `Hⱼ = I - τⱼ vⱼ vⱼᵀ` (`tau[n - 2] = 0` when `n ≥ 2`).
     pub tau: DeviceVec<R, F>,
 }
 
-/// Output of [`gees`]: real Schur form $T$, optional orthogonal Schur vectors $Q$, and eigenvalues.
+/// Output of [`gees`]: real Schur form `T`, optional orthogonal Schur vectors `Q`, and eigenvalues.
+///
+/// Represents the orthogonal similarity factorization `A = Q T Qᵀ` where `Q` is orthogonal
+/// (`Qᵀ Q = I`) and `T` is quasi-upper-triangular (`1 × 1` blocks for real eigenvalues and
+/// standardized `2 × 2` blocks for complex-conjugate pairs). Because `Q` is orthogonal (condition
+/// number 1), the real Schur decomposition is preferred over full eigendecomposition for
+/// evaluating matrix functions (`exp(A)`, `sqrt(A)`, `log(A)`), solving Sylvester, Lyapunov, and
+/// algebraic Riccati equations in control theory, and computing invariant subspaces of
+/// non-normal or defective matrices.
 pub struct SchurResult<R: Runtime, F: Float> {
-    /// Quasi-upper-triangular real Schur factor $T$ (`n x n`).
+    /// Quasi-upper-triangular real Schur factor `T` (`n × n`) on device.
     pub schur_form: DenseMatrix<R, F>,
-    /// Orthogonal Schur vectors $Q$ (`n x n`, $A = Q T Q^T$) when [`SchurJob::SchurAndVectors`]
-    /// is requested, or `None` for [`SchurJob::SchurOnly`].
+    /// Orthogonal Schur vectors `Q` (`n × n`, `A = Q T Qᵀ`, `Qᵀ Q = I`) when
+    /// [`SchurJob::SchurAndVectors`] is requested, or `None` for [`SchurJob::SchurOnly`].
     pub schur_vectors: Option<DenseMatrix<R, F>>,
-    /// Real parts of the `n` eigenvalues (in Schur diagonal block order).
+    /// Real parts of the `n` eigenvalues on device (in Schur diagonal block order).
     pub eigenvalues_re: DeviceVec<R, F>,
-    /// Imaginary parts of the `n` eigenvalues (complex conjugate pairs appear consecutively
-    /// with positive imaginary part first).
+    /// Imaginary parts of the `n` eigenvalues on device (complex conjugate pairs appear
+    /// consecutively with positive imaginary part first).
     pub eigenvalues_im: DeviceVec<R, F>,
 }
 
-/// Output of [`geev`]: eigenvalues and optional left/right eigenvectors.
+/// Output of [`geev`]: general non-symmetric eigenvalues and optional left/right eigenvectors.
+///
+/// Used for linear dynamical systems stability analysis (spectral abscissa / spectral radius),
+/// modal analysis of non-self-adjoint operators, Markov chain stationary distributions (left
+/// eigenvectors), and eigenvalue sensitivity / condition number estimation (`1 / |v_Lᴴ v_R|`).
+///
+/// Complex conjugate eigenpairs `(α + i β, α − i β)` follow LAPACK `dgeev` column packing:
+/// - If `eigenvalues_im[j] == 0`, column `j` is the real unit-norm eigenvector.
+/// - If `eigenvalues_im[j] > 0`, `eigenvalues_im[j + 1] == -eigenvalues_im[j]` and columns
+///   `j` and `j + 1` store `Re(v)` and `Im(v)` for `v = Re(v) + i Im(v)` (normalized so
+///   `‖Re(v)‖₂² + ‖Im(v)‖₂² = 1`), with the conjugate eigenvector `Re(v) − i Im(v)` for `j + 1`.
 pub struct GeevResult<R: Runtime, F: Float> {
-    /// Real parts of the `n` eigenvalues.
+    /// Real parts of the `n` eigenvalues on device.
     pub eigenvalues_re: DeviceVec<R, F>,
-    /// Imaginary parts of the `n` eigenvalues.
+    /// Imaginary parts of the `n` eigenvalues on device (conjugate pairs stored consecutively as
+    /// `+β, −β` with `β > 0`).
     pub eigenvalues_im: DeviceVec<R, F>,
-    /// Left eigenvectors (`n x n`, LAPACK column packing, $v_L^H A = \lambda v_L^H$) when
-    /// `job_vl == GeevJob::Compute`.
+    /// Left eigenvectors (`n × n`, LAPACK column packing, `v_Lᴴ A = λ v_Lᴴ`) when
+    /// `job_vl == GeevJob::Compute`, or `None` for [`GeevJob::None`].
     pub left_eigenvectors: Option<DenseMatrix<R, F>>,
-    /// Right eigenvectors (`n x n`, LAPACK column packing, $A v_R = \lambda v_R$) when
-    /// `job_vr == GeevJob::Compute`.
+    /// Right eigenvectors (`n × n`, LAPACK column packing, `A v_R = λ v_R`) when
+    /// `job_vr == GeevJob::Compute`, or `None` for [`GeevJob::None`].
     pub right_eigenvectors: Option<DenseMatrix<R, F>>,
 }
 
@@ -572,9 +619,36 @@ fn lahr2_panel_step_kernel<F: Float>(
 
 /// GPU blocked Householder reduction to upper Hessenberg form (`dgehrd` / `sgehrd`).
 ///
-/// Reduces a general real `n x n` matrix $A$ to $A = Q H Q^T$ where $H$ is upper Hessenberg
-/// (zero below the first subdiagonal) and $Q = H_0 H_1 \cdots H_{n-3}$ is represented by the
-/// compact Householder reflectors stored below the first subdiagonal together with `tau`.
+/// Reduces a general real `n × n` matrix `A` via orthogonal similarity to `A = Q H Qᵀ`, where `H`
+/// is upper Hessenberg (zero strictly below the first subdiagonal) and
+/// `Q = H₀ H₁ ⋯ Hₙ₋₃` is stored implicitly via the elementary Householder reflector tails below
+/// the first subdiagonal together with the scalar factors `tau`.
+///
+/// # Algorithm
+/// Executes LAPACK's blocked `lahr2` panel factorization on GPU (panel width 32) using fused
+/// single-CTA Householder generation and compact-WY triangular factor accumulation (`T`), followed
+/// by Level-3 GPU `gemm_submatrix` two-sided trailing updates (`H ← (I - V Tᵀ Vᵀ) (H - Y T Vᵀ)`),
+/// keeping ~80% of FLOPs in BLAS-3 with zero host synchronizations.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used to allocate device buffers and launch GPU kernels.
+/// - `a`: General real square `n × n` column-major [`DenseMatrix`] on device (not modified).
+///
+/// # Returns
+/// A [`GehrdResult`] containing the packed `n × n` matrix (`H` on and above the first subdiagonal,
+/// Householder reflector vectors below it) and the `tau` vector of length `n.saturating_sub(1)`.
+/// Matrices with `n ≤ 2` are already upper Hessenberg and are copied unchanged with zero `tau`.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidMatrix`] if `a` is not square (`a.nrows() != a.ncols()`).
+///
+/// # References
+/// - Quintana-Ortí, G., & van de Geijn, R. (2006). Improving the performance of reduction to
+///   Hessenberg form. *ACM Transactions on Mathematical Software*, 32(2), 180–194.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §7.4.2. Johns
+///   Hopkins University Press.
+/// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+///   `dgehrd`/`sgehrd`. SIAM.
 pub fn gehrd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,
@@ -807,10 +881,33 @@ pub fn gehrd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(GehrdResult { hessenberg: h, tau })
 }
 
-/// Generate the explicit `n x n` orthogonal matrix $Q$ from [`gehrd`] (`dorghr` / `sorghr`).
+/// Generate the explicit `n × n` orthogonal matrix `Q` from a [`GehrdResult`] (`dorghr` / `sorghr`).
 ///
-/// Satisfies $A = Q H Q^T$ and $Q^T Q = I_n$, where $H$ is the upper Hessenberg part of
-/// `gehrd_res.hessenberg`.
+/// Forms `Q = H₀ H₁ ⋯ Hₙ₋₃` so that `A = Q H Qᵀ` and `Qᵀ Q = Iₙ`, where `H` is the upper
+/// Hessenberg part of `gehrd_res.hessenberg`.
+///
+/// # Algorithm
+/// Initializes `Q = Iₙ` on GPU and applies the `n - 2` elementary Householder reflectors stored
+/// below the first subdiagonal of `gehrd_res.hessenberg` to the trailing `(n - 1) × (n - 1)`
+/// submatrix `Q[1..n, 1..n]` using GPU blocked compact-WY `ormqr_submatrix`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used to allocate `Q` and launch GPU kernels.
+/// - `gehrd_res`: Output of [`gehrd`] containing the packed Householder reflectors and `tau`
+///   factors.
+///
+/// # Returns
+/// The explicit `n × n` column-major orthogonal matrix `Q` on device (`Qᵀ Q = Iₙ`). For `n ≤ 2`,
+/// returns the identity matrix `Iₙ`.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidMatrix`] if `gehrd_res.hessenberg` is not square.
+///
+/// # References
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §5.1.6 & §7.4.2.
+///   Johns Hopkins University Press.
+/// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+///   `dorghr`/`sorghr`. SIAM.
 pub fn orghr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     gehrd_res: &GehrdResult<R, F>,
@@ -4651,12 +4748,47 @@ fn f64_col_major_to_padded_vec<R: Runtime, F: Float + CubeElement + num_traits::
 // Public `gees` & `geev` Entry Points
 // ============================================================================
 
-/// Compute the real Schur decomposition $A = Q T Q^T$ of a general real `n x n` matrix (`dgees` / `sgees`).
+/// Compute the real Schur decomposition `A = Q T Qᵀ` of a general real `n × n` matrix
+/// (`dgees` / `sgees`).
 ///
-/// Uses blocked Householder Hessenberg reduction (blocked CPU `dlahr2` for `n < 512`, GPU
-/// [`gehrd`] + [`orghr`] for `n >= 512`), followed by Braman–Byers–Mathias multi-shift Francis QR
-/// with Aggressive Early Deflation (`dlaqr0`/`dlaqr3`/`dlaqr5`) — CPU for `n < 512`, GPU-resident
-/// BLAS-3 for `n >= 512`.
+/// Produces an orthogonal matrix `Q` (`Qᵀ Q = I`, when requested) and a quasi-upper-triangular
+/// real Schur matrix `T` whose diagonal consists of `1 × 1` blocks (real eigenvalues) and
+/// standardized `2 × 2` blocks (complex-conjugate eigenvalue pairs `α ± i β`).
+///
+/// # Algorithm
+/// 1. **Upper Hessenberg reduction**: Blocked CPU `dlahr2` for `n < 512`, or GPU blocked
+///    [`gehrd`] + [`orghr`] for `n ≥ 512`.
+/// 2. **Multi-shift Francis QR with Aggressive Early Deflation**: Reduces the upper Hessenberg
+///    matrix to standardized real Schur form using Braman–Byers–Mathias multi-shift bulge chasing
+///    and Aggressive Early Deflation (`dlaqr0`/`dlaqr3`/`dlaqr5`) — multi-threaded CPU for
+///    `n < 512` and GPU-resident BLAS-3 off-diagonal similarity updates for `n ≥ 512`.
+/// 3. **Eigenvalue extraction**: Reads all `n` eigenvalues directly from the `1 × 1` and `2 × 2`
+///    diagonal blocks of `T`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used to allocate device buffers and launch GPU kernels.
+/// - `a`: General real square `n × n` column-major [`DenseMatrix`] on device (not modified).
+/// - `job`: Whether to compute only `T` and the eigenvalues ([`SchurJob::SchurOnly`]) or also
+///   accumulate the orthogonal Schur basis `Q` ([`SchurJob::SchurAndVectors`]).
+///
+/// # Returns
+/// A [`SchurResult`] containing the quasi-upper-triangular factor `T`, optional orthogonal Schur
+/// vectors `Q`, and the real/imaginary parts of all `n` eigenvalues in Schur block order.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidMatrix`] if `a` is not square (`a.nrows() != a.ncols()`).
+/// - [`LibreSparseError::NonConvergence`] if the multi-shift Francis QR iteration fails to
+///   converge within the iteration budget.
+///
+/// # References
+/// - Francis, J. G. F. (1961, 1962). The QR transformation: A unitary analogue to the LR
+///   transformation — Parts 1 & 2. *The Computer Journal*, 4(3), 265–271; 4(4), 332–345.
+/// - Braman, K., Byers, R., & Mathias, R. (2002). The multishift QR algorithm. Parts I & II.
+///   *SIAM Journal on Matrix Analysis and Applications*, 23(4), 929–973.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §7.5. Johns Hopkins
+///   University Press.
+/// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+///   `dgees`/`sgees`. SIAM.
 pub fn gees<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,
@@ -4762,16 +4894,54 @@ pub fn gees<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 }
 
 /// Compute all eigenvalues and optional left/right eigenvectors of a general non-symmetric real
-/// `n x n` matrix (`dgeev` / `sgeev`).
+/// `n × n` matrix (`dgeev` / `sgeev`).
 ///
-/// Pipeline:
-/// 1. Parlett–Reinsch exact power-of-2 balancing (`gebal`).
-/// 2. Blocked Householder Hessenberg reduction (blocked CPU `dlahr2` for `nh < 512`, GPU
-///    [`gehrd`] + [`orghr`] for `nh >= 512`).
-/// 3. Multi-shift Francis QR with Aggressive Early Deflation (`dlaqr0`/`dlaqr3`/`dlaqr5`) —
-///    CPU for `nh < 512`, GPU-resident BLAS-3 for `nh >= 512`.
-/// 4. Multi-threaded real-Schur eigenvector back/forward substitution (`dtrevc3`), blocked
-///    back-transformation ($V = Q Y$), and inverse balancing (`gebak`) with unit normalization.
+/// Solves `A v_R = λ v_R` (right eigenvectors) and/or `v_Lᴴ A = λ v_Lᴴ` (left eigenvectors).
+/// Complex conjugate eigenpairs `(α + i β, α − i β)` with `β > 0` are returned consecutively in
+/// LAPACK column packing (column `j` = `Re(v)`, column `j + 1` = `Im(v)`, unit-2-norm).
+///
+/// # Algorithm
+/// 1. **Balancing (`gebal`)**: Applies Parlett–Reinsch permutation and exact power-of-2 diagonal
+///    similarity scaling to isolate already-decoupled eigenvalues and reduce the 1-norm of the
+///    active block `bal.ilo..bal.ihi` of size `nh`.
+/// 2. **Upper Hessenberg reduction**: Blocked CPU `dlahr2` for `nh < 512`, or GPU blocked
+///    [`gehrd`] + [`orghr`] for `nh ≥ 512`.
+/// 3. **Multi-shift Francis QR with Aggressive Early Deflation**: Reduces the active block to
+///    standardized real Schur form (`dlaqr0`/`dlaqr3`/`dlaqr5`) — multi-threaded CPU for
+///    `nh < 512`, GPU-resident BLAS-3 for `nh ≥ 512`. When both `job_vl` and `job_vr` are
+///    [`GeevJob::None`], skips accumulating `Q` and off-diagonal Schur updates.
+/// 4. **Eigenvector extraction & back-transformation**: Multi-threaded real-Schur eigenvector
+///    back/forward substitution (`dtrevc3`), GPU/blocked back-transformation `V = Q Y`, inverse
+///    balancing (`gebak`), and unit-2-norm column normalization.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used to allocate device buffers and launch GPU kernels.
+/// - `a`: General real square `n × n` column-major [`DenseMatrix`] on device (not modified).
+/// - `job_vl`: Whether to compute left eigenvectors (`v_Lᴴ A = λ v_Lᴴ`): [`GeevJob::None`] or
+///   [`GeevJob::Compute`].
+/// - `job_vr`: Whether to compute right eigenvectors (`A v_R = λ v_R`): [`GeevJob::None`] or
+///   [`GeevJob::Compute`].
+///
+/// # Returns
+/// A [`GeevResult`] containing the real and imaginary parts of all `n` eigenvalues on device and
+/// the requested `n × n` left/right eigenvector matrices in LAPACK column packing.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidMatrix`] if `a` is not square (`a.nrows() != a.ncols()`).
+/// - [`LibreSparseError::NonConvergence`] if the multi-shift Francis QR iteration fails to
+///   converge within the iteration budget.
+///
+/// # References
+/// - Parlett, B. N., & Reinsch, C. (1969). Balancing a matrix for calculation of eigenvalues and
+///   eigenvectors. *Numerische Mathematik*, 13(4), 293–304.
+/// - Francis, J. G. F. (1961, 1962). The QR transformation: A unitary analogue to the LR
+///   transformation — Parts 1 & 2. *The Computer Journal*, 4(3), 265–271; 4(4), 332–345.
+/// - Braman, K., Byers, R., & Mathias, R. (2002). The multishift QR algorithm. Parts I & II.
+///   *SIAM Journal on Matrix Analysis and Applications*, 23(4), 929–973.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §7.5–§7.6. Johns
+///   Hopkins University Press.
+/// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+///   `dgeev`/`sgeev`. SIAM.
 pub fn geev<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,

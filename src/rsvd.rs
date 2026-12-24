@@ -1,14 +1,30 @@
-//! Randomized & Truncated Singular Value Decomposition (Halko–Martinsson–Tropp subspace
+//! Randomized Truncated Singular Value Decomposition (Halko–Martinsson–Tropp subspace
 //! iteration) for large sparse ([`CsrMatrix`], [`CsrTransposePair`]), dense ([`DenseMatrix`]),
 //! and matrix-free ([`RectangularOperator`]) operators.
 //!
-//! Computes a rank-$k$ approximate SVD $A \approx U_k \operatorname{diag}(\sigma_k) V_k^T$
-//! entirely on GPU using:
-//! - Pure-`u32` GPU Gaussian random sketch generation (zero host transfer, WebGPU/WGSL portable),
-//! - BLAS-3 `csr_spmm` / `gemm` subspace iteration ($q$ power iterations with intermediate
-//!   Householder QR stabilization via [`crate::geqrf`] + [`crate::ormqr`]),
-//! - QR-reduced tiny $\ell \times \ell$ SVD via [`crate::gesvd`] ($\ell = \min(\min(m, n), k + p)$),
-//!   avoiding expensive full $n \times \ell$ bidiagonalization.
+//! # Algorithm
+//! Computes a rank-`k` approximate SVD `A ≈ Uₖ diag(σₖ) Vₖᵀ` on GPU following Halko, Martinsson,
+//! and Tropp (2011, Algorithms 4.4 & 5.1):
+//! 1. **Random sketching**: Generates a deterministic `n × ℓ` (`ℓ = min(min(m, n), k + p)`)
+//!    standard-normal Gaussian test matrix `Ω` directly on GPU (pure-`u32` Box–Muller PRNG, zero
+//!    host transfer, WebGPU/WGSL portable) and samples `Y = A Ω`.
+//! 2. **Stabilized subspace power iteration**: Runs `q` power iterations alternating
+//!    `Z = orth(Aᵀ Q)` and `Q = orth(A Z)` via BLAS-3 `csr_spmm` / `gemm` and tall-skinny
+//!    Cholesky-QR2/QR3 orthonormalization (with automatic Householder QR fallback for
+//!    rank-deficient matrices).
+//! 3. **Projected small SVD**: Forms `Bᵀ = Aᵀ Q`, orthonormalizes `Bᵀ = Q_B R_B`, computes the
+//!    tiny `ℓ × ℓ` SVD `R_Bᵀ = Û diag(σ) V̂ᵀ` (on CPU in `f64` for `ℓ ≤ 128` or GPU [`gesvd`]
+//!    otherwise), and lifts the top `k` factors `U = Q Û[:, 0..k]` and `Vᵀ = V̂ᵀ[0..k, :] Q_Bᵀ`.
+//!
+//! Wide matrices (`m < n`) are handled transparently by running the tall core on `Aᵀ` and
+//! transposing the resulting `U` and `Vᵀ` factors.
+//!
+//! # References
+//! - Halko, N., Martinsson, P. G., & Tropp, J. A. (2011). Finding structure with randomness:
+//!   Probabilistic algorithms for constructing approximate matrix decompositions. *SIAM Review*,
+//!   53(2), 217–288.
+//! - Martinsson, P. G., & Tropp, J. A. (2020). Randomized numerical linear algebra: Foundations
+//!   and algorithms. *Acta Numerica*, 29, 403–572.
 
 use cubecl::prelude::*;
 
@@ -27,24 +43,37 @@ use crate::svd::{SvdJob, gesvd};
 use crate::traits::RectangularOperator;
 use crate::types::{CsrMatrix, DeviceVec, launch_config_1d};
 
-/// Configuration for randomized truncated SVD ([`rsvd_csr`], [`rsvd_dense`], [`rsvd_operator`]).
+/// Configuration for randomized truncated SVD ([`rsvd_operator`], [`rsvd_csr`],
+/// [`rsvd_csr_pair`], and [`rsvd_dense`]).
+///
+/// Controls target rank `k`, oversampling `p`, subspace power iterations `q`, and PRNG seed for
+/// Halko–Martinsson–Tropp randomized range finding.
 #[derive(Debug, Clone, Copy)]
 pub struct RsvdConfig {
-    /// Target truncation rank $k$ (`1 <= rank <= min(m, n)`).
+    /// Target truncation rank `k` (`1 <= rank <= min(m, n)`).
     pub rank: usize,
-    /// Extra Gaussian sketch columns $p$ beyond `rank` (default: `10`). Larger oversampling
-    /// tightens the approximation error bound at minimal extra cost.
+    /// Extra Gaussian sketch columns `p` beyond `rank` (default: `10`), yielding sketch width
+    /// `ℓ = min(min(m, n), rank + oversampling)`. Larger oversampling tightens the probabilistic
+    /// error bound at modest extra cost.
     pub oversampling: usize,
-    /// Number of subspace power iterations $q$ (default: `2`). Increasing `power_iters`
-    /// exponentially suppresses tail singular values when the spectrum decays slowly.
+    /// Number of subspace power iterations `q` (default: `2`). Each iteration performs one
+    /// `Aᵀ Q` and one `A Z` block multiply plus orthonormalization, exponentially suppressing
+    /// tail singular values (`(σⱼ / σₖ)^(2q + 1)`) when the spectrum decays slowly.
     pub power_iters: usize,
-    /// Deterministic PRNG seed for the GPU Gaussian test matrix $\Omega$.
+    /// Deterministic PRNG seed for generating the GPU Gaussian test matrix `Ω`.
     pub seed: u64,
 }
 
 impl RsvdConfig {
     /// Create a configuration for target rank `rank` with sensible defaults (`oversampling = 10`,
-    /// `power_iters = 2`).
+    /// `power_iters = 2`, deterministic seed `0x5EED_CAFE_1234_5678`).
+    ///
+    /// # Parameters
+    /// - `rank`: Target truncation rank `k` (`1 <= rank <= min(m, n)`).
+    ///
+    /// # Returns
+    /// A configured [`RsvdConfig`] ready for [`rsvd_operator`], [`rsvd_csr`], [`rsvd_csr_pair`],
+    /// or [`rsvd_dense`].
     pub fn new(rank: usize) -> Self {
         Self {
             rank,
@@ -69,13 +98,20 @@ impl RsvdConfig {
     }
 }
 
-/// Output of randomized truncated SVD: $A \approx U \operatorname{diag}(\sigma) V^T$.
+/// Output of randomized truncated SVD: rank-`k` approximation `A ≈ U diag(σ) Vᵀ`.
+///
+/// Used for large-scale truncated PCA / latent semantic analysis (LSA), recommender system
+/// matrix factorization, data compression, and low-rank operator approximation where computing a
+/// full dense SVD is prohibitive.
 pub struct TruncatedSvdResult<R: Runtime, F: Float> {
-    /// Top $k$ singular values in descending non-negative order ($\sigma_0 \ge \dots \ge \sigma_{k-1} \ge 0$).
+    /// Top `k` approximate singular values on device in descending non-negative order
+    /// (`σ₀ ≥ σ₁ ≥ … ≥ σₖ₋₁ ≥ 0`).
     pub singular_values: DeviceVec<R, F>,
-    /// Left singular vectors `U` (`m x k`, column-major with orthonormal columns $U^T U = I_k$).
+    /// Approximate left singular vectors `U` (`m × k`, column-major with orthonormal columns
+    /// `Uᵀ U = Iₖ`) on device.
     pub u: DenseMatrix<R, F>,
-    /// Right singular vectors transposed `Vt` (`k x n`, column-major with orthonormal rows $V^T V = I_k$).
+    /// Transposed approximate right singular vectors `Vᵀ` (`k × n`, column-major with orthonormal
+    /// rows `Vᵀ V = Iₖ`) on device.
     pub vt: DenseMatrix<R, F>,
 }
 
@@ -410,10 +446,46 @@ fn rsvd_tall_core<
     })
 }
 
-/// Compute a randomized rank-$k$ truncated SVD of any [`RectangularOperator`] on GPU.
+/// Compute a randomized rank-`k` truncated SVD `A ≈ U diag(σ) Vᵀ` of any [`RectangularOperator`]
+/// on GPU via Halko–Martinsson–Tropp subspace iteration.
 ///
 /// Automatically dispatches to BLAS-3 `csr_spmm` for [`CsrTransposePair`] and `gemm` for
-/// [`DenseMatrix`], and handles both tall ($m \ge n$) and wide ($m < n$) matrices seamlessly.
+/// [`DenseMatrix`], and handles both tall (`m ≥ n`) and wide (`m < n`) operators seamlessly
+/// (transposing the core iteration on `Aᵀ` for wide operators).
+///
+/// # Algorithm
+/// 1. Validates `1 <= config.rank <= min(m, n)` and sets sketch width
+///    `ℓ = min(min(m, n), rank + oversampling)`.
+/// 2. Draws a deterministic GPU Gaussian test matrix `Ω` (`n × ℓ`) and forms `Y = A Ω`.
+/// 3. Runs `config.power_iters` stabilized subspace iterations (`Z = orth(Aᵀ Q)`, `Q = orth(A Z)`),
+///    using a zero-host-sync GPU Shifted Cholesky-QR3 fast path for L2-resident sketches
+///    (`n ≥ 4 ℓ`, `ℓ ≤ 56`, `≤ 4 MiB`) and adaptive Cholesky-QR / Householder QR fallback
+///    otherwise.
+/// 4. Projects `Bᵀ = Aᵀ Q`, computes thin QR `Bᵀ = Q_B R_B`, solves the small `ℓ × ℓ` SVD of
+///    `R_Bᵀ` (CPU `f64` for `ℓ ≤ 128`, GPU [`gesvd`] otherwise), and lifts `U = Q Û[:, 0..k]`
+///    and `Vᵀ = V̂ᵀ[0..k, :] Q_Bᵀ` via GPU `gemm`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used to allocate sketch buffers and launch GPU kernels.
+/// - `op`: Any `m × n` linear operator implementing [`RectangularOperator`] (providing forward
+///   and transpose block applications).
+/// - `config`: Randomized SVD configuration ([`RsvdConfig`]) specifying `rank`, `oversampling`,
+///   `power_iters`, and `seed`.
+///
+/// # Returns
+/// A [`TruncatedSvdResult`] containing the top `k = config.rank` descending singular values on
+/// device, orthonormal `U` (`m × k`), and orthonormal `Vᵀ` (`k × n`).
+///
+/// # Errors
+/// - [`LibreSparseError::EmptyInput`] if `op.nrows() == 0` or `op.ncols() == 0`.
+/// - [`LibreSparseError::InvalidConfig`] if `config.rank == 0` or
+///   `config.rank > min(op.nrows(), op.ncols())`.
+/// - Propagates operator or BLAS errors encountered during subspace iteration.
+///
+/// # References
+/// - Halko, N., Martinsson, P. G., & Tropp, J. A. (2011). Finding structure with randomness:
+///   Probabilistic algorithms for constructing approximate matrix decompositions. *SIAM Review*,
+///   53(2), 217–288.
 pub fn rsvd_operator<
     R: Runtime,
     F: Float + CubeElement + num_traits::Float,
@@ -451,10 +523,30 @@ pub fn rsvd_operator<
     }
 }
 
-/// Compute a randomized rank-$k$ truncated SVD of a sparse [`CsrMatrix`] on GPU.
+/// Compute a randomized rank-`k` truncated SVD `A ≈ U diag(σ) Vᵀ` of a sparse [`CsrMatrix`] on GPU.
 ///
-/// Transposes `a` once on GPU so all forward and transpose subspace iterations execute at full
-/// `csr_spmm` throughput with zero float atomics.
+/// Transposes `a` once on GPU (`csr_transpose`) so all forward (`A Z`) and transpose (`Aᵀ Q`)
+/// subspace iterations execute at full BLAS-3 `csr_spmm` throughput with zero float atomics.
+/// If you plan to call randomized SVD multiple times on the same sparse matrix, pre-build a
+/// [`CsrTransposePair`] and call [`rsvd_csr_pair`] to avoid repeating the transpose.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used for sparse transpose, `csr_spmm`, and QR/SVD kernels.
+/// - `a`: Sparse `m × n` [`CsrMatrix`] on device (not modified).
+/// - `config`: Randomized SVD configuration ([`RsvdConfig`]).
+///
+/// # Returns
+/// A [`TruncatedSvdResult`] containing the top `k = config.rank` singular values and orthonormal
+/// singular vectors `U` (`m × k`) and `Vᵀ` (`k × n`).
+///
+/// # Errors
+/// - [`LibreSparseError::EmptyInput`] if `a` has zero rows or columns.
+/// - [`LibreSparseError::InvalidConfig`] if `config.rank == 0` or `config.rank > min(m, n)`.
+///
+/// # References
+/// - Halko, N., Martinsson, P. G., & Tropp, J. A. (2011). Finding structure with randomness:
+///   Probabilistic algorithms for constructing approximate matrix decompositions. *SIAM Review*,
+///   53(2), 217–288.
 pub fn rsvd_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, F>,
@@ -466,8 +558,29 @@ pub fn rsvd_csr<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     rsvd_operator(client, &pair, config)
 }
 
-/// Compute a randomized rank-$k$ truncated SVD of a pre-transposed [`CsrTransposePair`] on GPU
-/// (zero transpose cost).
+/// Compute a randomized rank-`k` truncated SVD `A ≈ U diag(σ) Vᵀ` of a pre-transposed
+/// [`CsrTransposePair`] on GPU with zero transpose overhead.
+///
+/// Delegates directly to [`rsvd_operator`] using both stored CSR factors `(A, Aᵀ)` for BLAS-3
+/// `csr_spmm` subspace iterations.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used to launch GPU kernels.
+/// - `pair`: Pre-transposed sparse matrix pair [`CsrTransposePair`] on device.
+/// - `config`: Randomized SVD configuration ([`RsvdConfig`]).
+///
+/// # Returns
+/// A [`TruncatedSvdResult`] with the top `k = config.rank` singular values and orthonormal `U`,
+/// `Vᵀ`.
+///
+/// # Errors
+/// - [`LibreSparseError::EmptyInput`] if `pair` has zero rows or columns.
+/// - [`LibreSparseError::InvalidConfig`] if `config.rank == 0` or `config.rank > min(m, n)`.
+///
+/// # References
+/// - Halko, N., Martinsson, P. G., & Tropp, J. A. (2011). Finding structure with randomness:
+///   Probabilistic algorithms for constructing approximate matrix decompositions. *SIAM Review*,
+///   53(2), 217–288.
 pub fn rsvd_csr_pair<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     pair: &CsrTransposePair<R, F>,
@@ -476,8 +589,29 @@ pub fn rsvd_csr_pair<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     rsvd_operator(client, pair, config)
 }
 
-/// Compute a randomized rank-$k$ truncated SVD of a column-major [`DenseMatrix`] on GPU using
-/// BLAS-3 `gemm` subspace iteration.
+/// Compute a randomized rank-`k` truncated SVD `A ≈ U diag(σ) Vᵀ` of a column-major
+/// [`DenseMatrix`] on GPU using BLAS-3 `gemm` subspace iteration.
+///
+/// Significantly faster than full dense [`gesvd`] when `config.rank ≪ min(m, n)`. Delegates
+/// directly to [`rsvd_operator`].
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used to launch GPU kernels.
+/// - `a`: Dense `m × n` column-major [`DenseMatrix`] on device (not modified).
+/// - `config`: Randomized SVD configuration ([`RsvdConfig`]).
+///
+/// # Returns
+/// A [`TruncatedSvdResult`] with the top `k = config.rank` singular values and orthonormal `U`,
+/// `Vᵀ`.
+///
+/// # Errors
+/// - [`LibreSparseError::EmptyInput`] if `a` has zero rows or columns.
+/// - [`LibreSparseError::InvalidConfig`] if `config.rank == 0` or `config.rank > min(m, n)`.
+///
+/// # References
+/// - Halko, N., Martinsson, P. G., & Tropp, J. A. (2011). Finding structure with randomness:
+///   Probabilistic algorithms for constructing approximate matrix decompositions. *SIAM Review*,
+///   53(2), 217–288.
 pub fn rsvd_dense<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,

@@ -1,25 +1,48 @@
 //! Portable GPU Dense Tensor Container and Multilinear Tensor Decompositions.
 //!
 //! # Containers & Primitives
-//! - **[`DenseTensor<R, F>`]**: Device-resident $N$-way tensor in column-major (Fortran) order
-//!   matching [`DenseMatrix`] and Kolda & Bader (2009) conventions. Provides GPU mode-$n$
-//!   unfolding ([`DenseTensor::unfold`]), folding ([`DenseTensor::fold`]), mode-$n$ tensor-matrix
-//!   product ([`DenseTensor::ttm`]), multi-mode contraction ([`DenseTensor::ttm_chain`]),
-//!   Frobenius norm, and zero-copy 2D matrix/vector views.
+//! - **[`DenseTensor`]**: Device-resident `N`-way tensor in column-major (Fortran) order
+//!   matching [`DenseMatrix`] and Kolda & Bader (2009) conventions. Provides GPU mode-`n`
+//!   unfolding ([`DenseTensor::unfold`]), folding ([`DenseTensor::fold`]), mode-`n`
+//!   tensor-matrix product ([`DenseTensor::ttm`]), multi-mode contraction
+//!   ([`DenseTensor::ttm_chain`]), Frobenius norm, and zero-copy 2D matrix/vector views.
 //! - **[`mttkrp`]**: Progressive dimension-tree GPU Matricized Tensor Times Khatri–Rao Product
-//!   (MTTKRP) for arbitrary tensor order $N \ge 2$, using zero-copy BLAS-3 GEMM for the largest
-//!   outer contraction followed by portable mode-reduction kernels (zero Khatri–Rao materialization).
+//!   (MTTKRP) for arbitrary tensor order `N >= 2`, using zero-copy BLAS-3 GEMM for the largest
+//!   outer contraction followed by portable mode-reduction kernels (zero Khatri–Rao
+//!   materialization).
 //!
 //! # Decompositions
 //! - **Tucker / ST-HOSVD & HOOI** ([`hosvd`], [`hosvd_with_config`], [`tucker_hooi`],
-//!   [`TuckerConfig`], [`TuckerDecomposition`]): Sequentially truncated HOSVD and Higher-Order
-//!   Orthogonal Iteration reusing GPU [`gesvd`] / [`rsvd_dense`].
-//! - **CP-ALS** ([`cp_als`], [`CpConfig`], [`CpInit`], [`CpDecomposition`]): Canonical Polyadic
-//!   decomposition via progressive GPU MTTKRP, high-precision Gram normal equations, and $O(I R + R^2)$
-//!   exact fit tracking without full reconstruction.
+//!   [`TuckerConfig`], [`TuckerDecomposition`]): Sequentially truncated Higher-Order SVD and
+//!   Higher-Order Orthogonal Iteration (`T ≈ G ×₀ U₀ ×₁ U₁ … ×_{N-1} U_{N-1}`) reusing GPU
+//!   [`gesvd`] / [`rsvd_dense`]. Ideal for multilinear subspace compression of scientific
+//!   simulation fields, hyperspectral imagery, and video tensors.
+//! - **CP-ALS** ([`cp_als`], [`CpConfig`], [`CpInit`], [`CpDecomposition`]): Canonical
+//!   Polyadic (PARAFAC / Kruskal) decomposition via progressive GPU MTTKRP, high-precision
+//!   Gram normal equations, and `O(I R + R²)` exact fit tracking without full reconstruction.
+//!   Widely used for latent factor discovery in chemometrics, neuroimaging (fMRI/EEG),
+//!   recommender systems, and signal processing.
 //! - **Tensor-Train SVD & Rounding** ([`tt_svd`], [`tt_round`], [`TtConfig`], [`TtTensor`]):
 //!   Oseledets (2011) sequential SVD compression and QR+SVD compressed-format rounding with
-//!   zero-copy column-major bond reshaping.
+//!   zero-copy column-major bond reshaping, breaking the curse of dimensionality (`O(N I r²)`
+//!   storage) for high-dimensional PDEs, quantum many-body states (MPS), and ML model
+//!   compression.
+//!
+//! # References
+//! - Kolda, T. G., & Bader, B. W. (2009). *Tensor Decompositions and Applications*.
+//!   SIAM Review, 51(3), 455–500.
+//! - De Lathauwer, L., De Moor, B., & Vandewalle, J. (2000a).
+//!   *A Multilinear Singular Value Decomposition*. SIAM J. Matrix Anal. Appl., 21(4), 1253–1278.
+//! - De Lathauwer, L., De Moor, B., & Vandewalle, J. (2000b).
+//!   *On the Best Rank-(R₁, R₂, …, R_N) Approximation of Higher-Order Tensors*.
+//!   SIAM J. Matrix Anal. Appl., 21(4), 1324–1342.
+//! - Carroll, J. D., & Chang, J. J. (1970). *Analysis of Individual Differences in
+//!   Multidimensional Scaling via an N-way Generalization of "Eckart–Young" Decomposition*.
+//!   Psychometrika, 35(3), 283–319.
+//! - Harshman, R. A. (1970). *Foundations of the PARAFAC Procedure: Models and Conditions
+//!   for an "Explanatory" Multi-Modal Factor Analysis*. UCLA Working Papers in Phonetics, 16, 1–84.
+//! - Oseledets, I. V. (2011). *Tensor-Train Decomposition*.
+//!   SIAM J. Sci. Comput., 33(5), 2295–2317.
 //!
 //! All GPU kernels are strictly portable across CUDA, Vulkan (`wgpu-spirv`), and WebGPU/WGSL
 //! (`wgpu`): pure-`u32` indexing (no `u64`), zero float atomics, `<= 3` storage buffers, and
@@ -76,7 +99,7 @@ fn tensor_unfold_kernel<F: Float>(
     }
 }
 
-/// Mode-`n` folding (exact inverse of [`tensor_unfold_kernel`]):
+/// Mode-`n` folding (exact inverse of `tensor_unfold_kernel`):
 /// column-major `src` of shape `i_n x (i_before * i_after)` ->
 /// column-major tensor `dst` of logical shape `(i_before, i_n, i_after)`.
 #[cube(launch_unchecked)]
@@ -333,11 +356,19 @@ fn checked_numel(shape: &[usize]) -> Result<usize> {
     Ok(n)
 }
 
-/// Device-resident $N$-way dense tensor stored in column-major (Fortran) order.
+/// Device-resident `N`-way dense tensor stored in column-major (Fortran) order.
 ///
-/// Element $(i_0, i_1, \dots, i_{N-1})$ resides at linear index
-/// $\sum_{k=0}^{N-1} i_k \prod_{m < k} I_m$, matching [`DenseMatrix`] when $N = 2$ and
-/// Kolda & Bader (2009) tensor unfolding conventions.
+/// Element `(i_0, i_1, …, i_{N-1})` resides at linear offset
+/// `Σ_{k=0}^{N-1} i_k · Π_{m < k} I_m`, where mode `0` varies fastest and mode `N - 1`
+/// varies slowest. This layout matches [`DenseMatrix`] when `N = 2` and follows the
+/// standard Kolda & Bader (2009) matricization convention so that mode-`0` unfolding and
+/// Tensor-Train bond reshapes are zero-copy views.
+///
+/// Commonly used to store multi-dimensional scientific datasets on GPU — such as 3D/4D
+/// PDE simulation fields, hyperspectral imagery, chemometric excitation-emission matrices,
+/// neuroimaging volumes, and multi-way recommender arrays — and serves as the primary
+/// input/output container for [`hosvd`], [`tucker_hooi`], [`cp_als`], [`tt_svd`], and
+/// [`mttkrp`].
 pub struct DenseTensor<R: Runtime, F: Float> {
     handle: Handle,
     shape: Vec<usize>,
@@ -346,31 +377,46 @@ pub struct DenseTensor<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float> DenseTensor<R, F> {
-    /// Dimensions `[I_0, I_1, ..., I_{N-1}]`.
+    /// Mode dimensions `[I_0, I_1, …, I_{N-1}]`.
+    ///
+    /// # Returns
+    /// Slice of extents along each mode.
     #[inline]
     pub fn shape(&self) -> &[usize] {
         &self.shape
     }
 
-    /// Number of modes (order $N$).
+    /// Number of modes (tensor order `N`).
+    ///
+    /// # Returns
+    /// Number of dimensions `self.shape().len()`.
     #[inline]
     pub fn ndim(&self) -> usize {
         self.shape.len()
     }
 
-    /// Total number of elements $\prod_{k=0}^{N-1} I_k$.
+    /// Total number of stored scalar elements `Π_{k=0}^{N-1} I_k`.
+    ///
+    /// # Returns
+    /// Total element count.
     #[inline]
     pub fn numel(&self) -> usize {
         self.numel
     }
 
-    /// Returns `true` if any dimension is zero.
+    /// Returns `true` if any dimension has extent zero (`numel() == 0`).
+    ///
+    /// # Returns
+    /// `true` if the tensor contains zero elements, `false` otherwise.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.numel == 0
     }
 
-    /// Column-major strides `[1, I_0, I_0 * I_1, ...]`.
+    /// Column-major (Fortran-order) linear strides `[1, I_0, I_0 * I_1, …]`.
+    ///
+    /// # Returns
+    /// Vector of per-mode strides with length `self.ndim()`.
     pub fn strides(&self) -> Vec<usize> {
         let mut s = Vec::with_capacity(self.shape.len());
         let mut acc = 1usize;
@@ -388,14 +434,31 @@ impl<R: Runtime, F: Float> DenseTensor<R, F> {
         &self.handle
     }
 
-    /// Construct a CubeCL [`ArrayArg`] referencing this tensor's device buffer.
+    /// Construct a CubeCL [`ArrayArg`] referencing this tensor's contiguous device buffer.
+    ///
+    /// # Returns
+    /// An [`ArrayArg`] covering `self.numel().max(1)` elements for GPU kernel launches.
     #[inline]
     pub fn as_array_arg(&self) -> ArrayArg<R> {
         unsafe { ArrayArg::from_raw_parts(self.handle.clone(), self.numel.max(1)) }
     }
 
-    /// Zero-copy view of this tensor's buffer as a tightly-packed `nrows x ncols` [`DenseMatrix`]
-    /// (`nrows * ncols == numel`).
+    /// Zero-copy view of this tensor's device buffer as a tightly-packed `nrows × ncols`
+    /// column-major [`DenseMatrix`] (`ld == nrows`, `nrows * ncols == numel`).
+    ///
+    /// Useful for viewing a mode-`0` unfolding (`I_0 × Π_{m > 0} I_m`), a mode-`(N-1)`
+    /// right matricization (`Π_{m < N-1} I_m × I_{N-1}`), or a Tensor-Train bond reshaping
+    /// directly as a BLAS-3 matrix without copying device memory.
+    ///
+    /// # Parameters
+    /// - `nrows`: Number of rows of the returned matrix view.
+    /// - `ncols`: Number of columns of the returned matrix view.
+    ///
+    /// # Returns
+    /// A [`DenseMatrix`] aliasing the same underlying GPU buffer.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `nrows * ncols != self.numel()`.
     pub fn as_dense_view(&self, nrows: usize, ncols: usize) -> Result<DenseMatrix<R, F>> {
         if nrows.saturating_mul(ncols) != self.numel {
             return Err(LibreSparseError::DimensionMismatch {
@@ -411,7 +474,19 @@ impl<R: Runtime, F: Float> DenseTensor<R, F> {
         ))
     }
 
-    /// Zero-copy reshape of this tensor into a new shape with the same total element count.
+    /// Zero-copy reshape of this tensor into a new logical shape with identical element count.
+    ///
+    /// # Parameters
+    /// - `new_shape`: Target mode extents `[J_0, …, J_{M-1}]` whose product must equal
+    ///   `self.numel()`.
+    ///
+    /// # Returns
+    /// A new [`DenseTensor`] sharing the same underlying GPU buffer with shape `new_shape`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidConfig`] if `new_shape` is empty.
+    /// - [`LibreSparseError::InvalidMatrix`] if the product of `new_shape` overflows `usize`.
+    /// - [`LibreSparseError::DimensionMismatch`] if `Π J_k != self.numel()`.
     pub fn reshape_view(&self, new_shape: &[usize]) -> Result<Self> {
         let new_numel = checked_numel(new_shape)?;
         if new_numel != self.numel {
@@ -429,7 +504,10 @@ impl<R: Runtime, F: Float> DenseTensor<R, F> {
         })
     }
 
-    /// Zero-copy view of this tensor's underlying buffer as a flat [`DeviceVec`].
+    /// Zero-copy view of this tensor's underlying buffer as a flat 1D [`DeviceVec`].
+    ///
+    /// # Returns
+    /// A [`DeviceVec`] of length `self.numel()` aliasing the tensor's GPU memory.
     pub fn as_vec_view(&self) -> DeviceVec<R, F> {
         DeviceVec::from_handle_len(self.handle.clone(), self.numel)
     }
@@ -457,7 +535,18 @@ impl<R: Runtime, F: Float> DenseTensor<R, F> {
 }
 
 impl<R: Runtime, F: Float + CubeElement> DenseTensor<R, F> {
-    /// Allocate an uninitialized tensor on GPU.
+    /// Allocate an uninitialized [`DenseTensor`] of the given `shape` on GPU.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `shape`: Mode extents `[I_0, …, I_{N-1}]` (must be non-empty).
+    ///
+    /// # Returns
+    /// A newly allocated GPU-resident [`DenseTensor`] with uninitialized memory.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidConfig`] if `shape` is empty.
+    /// - [`LibreSparseError::InvalidMatrix`] if `Π I_k` overflows `usize`.
     pub fn uninit(client: &ComputeClient<R>, shape: &[usize]) -> Result<Self> {
         let numel = checked_numel(shape)?;
         let handle = client.empty(numel.max(1) * size_of::<F>());
@@ -469,7 +558,18 @@ impl<R: Runtime, F: Float + CubeElement> DenseTensor<R, F> {
         })
     }
 
-    /// Allocate a zero-filled tensor on GPU.
+    /// Allocate a zero-filled [`DenseTensor`] of the given `shape` on GPU.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `shape`: Mode extents `[I_0, …, I_{N-1}]` (must be non-empty).
+    ///
+    /// # Returns
+    /// A newly allocated GPU-resident [`DenseTensor`] initialized to all zeros.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidConfig`] if `shape` is empty.
+    /// - [`LibreSparseError::InvalidMatrix`] if `Π I_k` overflows `usize`.
     pub fn zeros(client: &ComputeClient<R>, shape: &[usize]) -> Result<Self> {
         let numel = checked_numel(shape)?;
         let v = DeviceVec::<R, F>::zeros(client, numel);
@@ -482,6 +582,21 @@ impl<R: Runtime, F: Float + CubeElement> DenseTensor<R, F> {
     }
 
     /// Upload a column-major (Fortran-order) host slice into a GPU [`DenseTensor`].
+    ///
+    /// Mode `0` varies fastest in `data` and mode `N - 1` varies slowest.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `shape`: Mode extents `[I_0, …, I_{N-1}]`.
+    /// - `data`: Host slice of length `Π I_k` in column-major order.
+    ///
+    /// # Returns
+    /// A newly allocated GPU-resident [`DenseTensor`] containing `data`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidConfig`] if `shape` is empty.
+    /// - [`LibreSparseError::InvalidMatrix`] if `Π I_k` overflows `usize`.
+    /// - [`LibreSparseError::DimensionMismatch`] if `data.len() != Π I_k`.
     pub fn from_slice(client: &ComputeClient<R>, shape: &[usize], data: &[F]) -> Result<Self> {
         let numel = checked_numel(shape)?;
         if data.len() != numel {
@@ -504,7 +619,23 @@ impl<R: Runtime, F: Float + CubeElement> DenseTensor<R, F> {
         })
     }
 
-    /// Upload a row-major (C/NumPy-order) host slice into a column-major GPU [`DenseTensor`].
+    /// Upload a row-major (C / NumPy-order) host slice into a column-major GPU [`DenseTensor`].
+    ///
+    /// Permutes `data` on the host from row-major layout (last index fastest) to column-major
+    /// layout (first index fastest) before uploading to device memory.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `shape`: Mode extents `[I_0, …, I_{N-1}]`.
+    /// - `data`: Host slice of length `Π I_k` in row-major (C) order.
+    ///
+    /// # Returns
+    /// A newly allocated column-major GPU-resident [`DenseTensor`].
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidConfig`] if `shape` is empty.
+    /// - [`LibreSparseError::InvalidMatrix`] if `Π I_k` overflows `usize`.
+    /// - [`LibreSparseError::DimensionMismatch`] if `data.len() != Π I_k`.
     pub fn from_row_major_slice(
         client: &ComputeClient<R>,
         shape: &[usize],
@@ -546,7 +677,17 @@ impl<R: Runtime, F: Float + CubeElement> DenseTensor<R, F> {
         Self::from_slice(client, shape, &col_data)
     }
 
-    /// Wrap a [`DenseMatrix`] as a 2D [`DenseTensor`] (zero-copy if tightly packed, else copies on GPU).
+    /// Wrap a [`DenseMatrix`] as a 2-way [`DenseTensor`] of shape `[nrows, ncols]`.
+    ///
+    /// Zero-copy when `mat.ld() == mat.nrows()`; otherwise performs a GPU device copy to
+    /// produce a tightly-packed tensor buffer.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `mat`: Source 2D [`DenseMatrix`].
+    ///
+    /// # Returns
+    /// A 2-way [`DenseTensor`] with shape `[mat.nrows(), mat.ncols()]`.
     pub fn from_dense(client: &ComputeClient<R>, mat: &DenseMatrix<R, F>) -> Self {
         if mat.ld() == mat.nrows() {
             Self {
@@ -567,11 +708,29 @@ impl<R: Runtime, F: Float + CubeElement> DenseTensor<R, F> {
     }
 
     /// Download the tensor to a column-major (Fortran-order) host `Vec<F>`.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    ///
+    /// # Returns
+    /// A host vector of length `self.numel()` in column-major order.
+    ///
+    /// # Errors
+    /// Propagates any device-to-host read error from [`DeviceVec::to_vec`].
     pub fn to_vec(&self, client: &ComputeClient<R>) -> Result<Vec<F>> {
         self.as_vec_view().to_vec(client)
     }
 
-    /// Download the tensor to a row-major (C/NumPy-order) host `Vec<F>`.
+    /// Download the tensor to a row-major (C / NumPy-order) host `Vec<F>`.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    ///
+    /// # Returns
+    /// A host vector of length `self.numel()` ordered with the last mode varying fastest.
+    ///
+    /// # Errors
+    /// Propagates any device-to-host read error from [`Self::to_vec`].
     pub fn to_row_major_vec(&self, client: &ComputeClient<R>) -> Result<Vec<F>> {
         let col_data = self.to_vec(client)?;
         if self.numel == 0 || self.shape.len() <= 1 {
@@ -599,6 +758,12 @@ impl<R: Runtime, F: Float + CubeElement> DenseTensor<R, F> {
     }
 
     /// Allocate a fresh device copy of this tensor entirely on GPU.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    ///
+    /// # Returns
+    /// An independent GPU-resident [`DenseTensor`] with identical shape and contents.
     pub fn clone_device(&self, client: &ComputeClient<R>) -> Self {
         let cloned_vec = self.as_vec_view().clone_device(client);
         Self {
@@ -609,10 +774,27 @@ impl<R: Runtime, F: Float + CubeElement> DenseTensor<R, F> {
         }
     }
 
-    /// Mode-`n` unfolding (matricization) on GPU: returns a tightly-packed column-major
-    /// [`DenseMatrix`] $X_{(n)}$ of shape `shape[mode] x (numel / shape[mode])`.
+    /// Mode-`n` unfolding (matricization) on GPU following Kolda & Bader (2009).
     ///
-    /// For `mode == 0`, this is an $O(1)$ GPU copy (or contiguous layout without permutation).
+    /// Arranges the mode-`mode` fibers of `X` as the columns of a tightly-packed column-major
+    /// [`DenseMatrix`] `X_(mode)` of shape `I_mode × (numel / I_mode)`, where the remaining
+    /// modes `(0, …, mode - 1, mode + 1, …, N - 1)` are ordered in column-major (Fortran)
+    /// order. For `mode == 0`, the tensor memory is already laid out as `X_(0)` and executes
+    /// as a direct device copy without permutation.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `mode`: 0-based mode index to unfold (`0 <= mode < self.ndim()`).
+    ///
+    /// # Returns
+    /// Tightly-packed `shape[mode] × (numel / shape[mode])` [`DenseMatrix`] `X_(mode)`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidConfig`] if `mode >= self.ndim()`.
+    ///
+    /// # References
+    /// - Kolda, T. G., & Bader, B. W. (2009). *Tensor Decompositions and Applications*.
+    ///   SIAM Review, 51(3), 455–500.
     pub fn unfold(&self, client: &ComputeClient<R>, mode: usize) -> Result<DenseMatrix<R, F>> {
         if mode >= self.shape.len() {
             return Err(LibreSparseError::InvalidConfig(format!(
@@ -651,8 +833,27 @@ impl<R: Runtime, F: Float + CubeElement> DenseTensor<R, F> {
         Ok(out)
     }
 
-    /// Inverse mode-`n` unfolding (folding) on GPU: converts a column-major matrix `mat` of shape
-    /// `shape[mode] x (prod(shape) / shape[mode])` back into a [`DenseTensor`] of shape `shape`.
+    /// Inverse mode-`n` unfolding (refolding) on GPU.
+    ///
+    /// Exact inverse of [`DenseTensor::unfold`]: converts a column-major matrix `mat` of shape
+    /// `shape[mode] × (Π shape / shape[mode])` back into an `N`-way column-major
+    /// [`DenseTensor`] of shape `shape`. For `mode == 0` with tightly-packed `mat`
+    /// (`ld == nrows`), executes as a direct device copy.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `mat`: Mode-`mode` matricized [`DenseMatrix`].
+    /// - `mode`: 0-based mode index corresponding to the rows of `mat` (`0 <= mode < shape.len()`).
+    /// - `shape`: Target `N`-way tensor dimensions `[I_0, …, I_{N-1}]`.
+    ///
+    /// # Returns
+    /// Reconstructed GPU-resident [`DenseTensor`] of shape `shape`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidConfig`] if `shape` is empty or `mode >= shape.len()`.
+    /// - [`LibreSparseError::InvalidMatrix`] if `Π shape` overflows `usize`.
+    /// - [`LibreSparseError::DimensionMismatch`] if `mat.nrows() != shape[mode]` or
+    ///   `mat.ncols() != (Π shape) / shape[mode]`.
     pub fn fold(
         client: &ComputeClient<R>,
         mat: &DenseMatrix<R, F>,
@@ -708,7 +909,16 @@ impl<R: Runtime, F: Float + CubeElement> DenseTensor<R, F> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseTensor<R, F> {
-    /// Compute the Frobenius norm $\|\mathcal{X}\|_F$ entirely on GPU.
+    /// Compute the Frobenius norm `‖X‖_F = (Σ X(i_0, …, i_{N-1})²)^(1/2)` entirely on GPU.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    ///
+    /// # Returns
+    /// Frobenius norm as `f64` (`0.0` for empty tensors).
+    ///
+    /// # Errors
+    /// Propagates any GPU BLAS-1 [`nrm2`] error.
     pub fn frobenius_norm(&self, client: &ComputeClient<R>) -> Result<f64> {
         if self.numel == 0 {
             return Ok(0.0);
@@ -718,7 +928,20 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseTensor<R, F> {
         Ok(num_traits::ToPrimitive::to_f64(&nrm).unwrap_or(0.0))
     }
 
-    /// Compute relative Frobenius error $\|\mathcal{X} - \mathcal{Y}\|_F / \|\mathcal{X}\|_F$ on GPU.
+    /// Compute the relative Frobenius error `‖X - Y‖_F / ‖X‖_F` on GPU.
+    ///
+    /// When `‖X‖_F == 0`, returns the absolute error `‖X - Y‖_F`.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `other`: Tensor `Y` to compare against `self` (`X`); must have identical shape.
+    ///
+    /// # Returns
+    /// Relative Frobenius difference as `f64`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidConfig`] if `self.shape() != other.shape()`.
+    /// - Propagates any GPU BLAS-1 (`axpy`, `nrm2`) error.
     pub fn relative_error(&self, client: &ComputeClient<R>, other: &Self) -> Result<f64> {
         if self.shape != other.shape {
             return Err(LibreSparseError::InvalidConfig(format!(
@@ -738,13 +961,37 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseTensor<R, F> {
         }
     }
 
-    /// Mode-`n` tensor-matrix product $\mathcal{Y} = \mathcal{X} \times_n \operatorname{op}(M)$ on GPU.
+    /// Mode-`n` tensor-matrix product (TTM) `Y = X ×_mode op(M)` on GPU.
     ///
-    /// - If `trans == Transpose::NoTrans`: `mat` has shape `J x I_n`, replacing `shape[mode]` with `J`.
-    /// - If `trans == Transpose::Trans`: `mat` has shape `I_n x J`, contracting with $M^T$ (`J x I_n`),
-    ///   replacing `shape[mode]` with `J`.
+    /// Multiplies every mode-`mode` fiber of `X` by `op(M)`:
+    /// - If `trans == Transpose::NoTrans`: `mat` has shape `J × I_mode`, replacing
+    ///   `shape[mode]` with `J`.
+    /// - If `trans == Transpose::Trans`: `mat` has shape `I_mode × J`, contracting with
+    ///   `Mᵀ` (`J × I_mode`), replacing `shape[mode]` with `J`.
     ///
-    /// Modes `0` and `ndim - 1` execute as a single zero-copy BLAS-3 `gemm` with no unfold/fold copies.
+    /// Boundary modes (`mode == 0` and `mode == ndim - 1`) execute as a single zero-copy
+    /// BLAS-3 [`gemm`] without unfolding or refolding; interior modes unfold, multiply via
+    /// [`gemm`], and refold on GPU.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `mode`: 0-based mode index along which to contract (`0 <= mode < self.ndim()`).
+    /// - `mat`: Factor [`DenseMatrix`] `M`.
+    /// - `trans`: Whether to contract with `M` ([`Transpose::NoTrans`]) or `Mᵀ`
+    ///   ([`Transpose::Trans`]).
+    ///
+    /// # Returns
+    /// Contracted [`DenseTensor`] `Y` with `shape[mode]` replaced by `J`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidConfig`] if `mode >= self.ndim()`.
+    /// - [`LibreSparseError::DimensionMismatch`] if the contracting dimension of `op(mat)`
+    ///   does not equal `self.shape()[mode]`.
+    /// - Propagates any GPU BLAS-3 [`gemm`] error.
+    ///
+    /// # References
+    /// - Kolda, T. G., & Bader, B. W. (2009). *Tensor Decompositions and Applications*.
+    ///   SIAM Review, 51(3), 455–500.
     pub fn ttm(
         &self,
         client: &ComputeClient<R>,
@@ -833,11 +1080,30 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseTensor<R, F> {
         Self::fold(client, &y_unf, mode, &out_shape)
     }
 
-    /// Multi-mode tensor-matrix chain contraction:
-    /// $\mathcal{Y} = \mathcal{X} \times_{m \ne \text{skip\_mode}} \operatorname{op}(U_m)$.
+    /// Multi-mode tensor-matrix chain contraction (TTMc):
+    /// `Y = X ×_{m ≠ skip_mode} op(U_m)`.
     ///
-    /// Contracts modes in greedy order of largest dimension reduction ($R_m / I_m$ smallest first)
-    /// to minimize intermediate tensor volume and FLOPs.
+    /// Contracts all modes (except `skip_mode`, when `Some`) in greedy order of largest
+    /// relative dimension reduction (`out_dim / in_dim` ascending) so intermediate tensors
+    /// shrink as early as possible, minimizing memory traffic and FLOPs. This is the core
+    /// operation for Tucker reconstruction (`skip_mode = None`, `Transpose::NoTrans`) and
+    /// HOOI subproblem projections (`skip_mode = Some(n)`, `Transpose::Trans`).
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    /// - `factors`: Slice of `self.ndim()` factor matrices `[U_0, …, U_{N-1}]`.
+    /// - `skip_mode`: Optional 0-based mode index to leave uncontracted (the corresponding
+    ///   entry in `factors` is ignored).
+    /// - `trans`: Whether to contract with `U_m` ([`Transpose::NoTrans`]) or `U_mᵀ`
+    ///   ([`Transpose::Trans`]).
+    ///
+    /// # Returns
+    /// Contracted GPU-resident [`DenseTensor`] `Y`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::DimensionMismatch`] if `factors.len() != self.ndim()` or any
+    ///   contracted factor matrix has incompatible dimensions.
+    /// - Propagates any error from [`DenseTensor::ttm`].
     pub fn ttm_chain(
         &self,
         client: &ComputeClient<R>,
@@ -1067,7 +1333,7 @@ fn left_singular_vectors<R: Runtime, F: Float + CubeElement + num_traits::Float>
 }
 
 /// Choose truncation rank `r` (`1 <= r <= max_r`) such that
-/// $\sum_{i \ge r} \sigma_i^2 \le \delta^2$.
+/// `Σ_{i >= r} σ_i² <= δ²`.
 fn choose_truncation_rank(sv: &[f64], delta: f64, max_rank: usize) -> usize {
     let cap = max_rank.min(sv.len()).max(1);
     if sv.is_empty() || delta <= 0.0 {
@@ -1175,27 +1441,38 @@ fn cpu_cholesky_lower(a: &[f64], n: usize) -> Option<Vec<f64>> {
 // Tucker Decomposition: ST-HOSVD & HOOI
 // ============================================================================
 
-/// Configuration for Tucker decomposition ([`hosvd_with_config`], [`tucker_hooi`]).
+/// Configuration for Tucker tensor decompositions ([`hosvd_with_config`], [`tucker_hooi`]).
+///
+/// Controls target multilinear ranks `[R_0, …, R_{N-1}]` (or adaptive Frobenius error
+/// truncation via `rel_tol`), HOOI alternating iteration limits and stopping tolerance, and
+/// whether mode factor extraction uses exact GPU SVD ([`gesvd`]) or randomized SVD
+/// ([`rsvd_dense`]).
+///
+/// Commonly used for multilinear subspace compression of 3D/4D scientific simulation fields,
+/// hyperspectral imaging, video tensors, and denoising via multilinear projection.
 #[derive(Debug, Clone)]
 pub struct TuckerConfig {
-    /// Target multilinear ranks `[R_0, R_1, ..., R_{N-1}]`.
+    /// Target multilinear ranks `[R_0, R_1, …, R_{N-1}]`.
     ///
-    /// If empty (or any entry is `0` while `rel_tol` is `Some`), ST-HOSVD selects each mode rank
-    /// adaptively to meet `rel_tol`.
+    /// If empty (or any entry is `0` while `rel_tol` is `Some`), ST-HOSVD selects each mode
+    /// rank adaptively to meet `rel_tol`. Non-zero entries act as upper bounds when `rel_tol`
+    /// is also set.
     pub ranks: Vec<usize>,
-    /// Optional relative Frobenius truncation tolerance $\varepsilon$ for adaptive rank selection
-    /// in ST-HOSVD (`None` uses exact `ranks`).
+    /// Optional relative Frobenius truncation tolerance `ε` for adaptive rank selection
+    /// in ST-HOSVD (`None` uses fixed `ranks`). Each mode truncates tail singular energy
+    /// `Σ_{i >= R_m} σ_i² <= (ε · ‖X‖_F)² / N`.
     pub rel_tol: Option<f64>,
     /// Maximum alternating sweeps for [`tucker_hooi`] (default: `50`).
     pub max_iters: usize,
-    /// Relative core-norm convergence tolerance for [`tucker_hooi`] (default: `1e-6`).
+    /// Relative core-norm convergence tolerance `|‖G_k‖_F - ‖G_{k-1}‖_F| / ‖X‖_F <= tol`
+    /// for [`tucker_hooi`] (default: `1e-6`).
     pub tol: f64,
     /// Use GPU randomized SVD ([`rsvd_dense`]) instead of exact [`gesvd`] when
     /// `rank + oversampling < min(m, n)` (default: `false`).
     pub use_rsvd: bool,
-    /// Randomized SVD oversampling columns $p$ when `use_rsvd == true` (default: `8`).
+    /// Randomized SVD oversampling columns `p` when `use_rsvd == true` (default: `8`).
     pub oversampling: usize,
-    /// Randomized SVD power iterations $q$ when `use_rsvd == true` (default: `1`).
+    /// Randomized SVD power iterations `q` when `use_rsvd == true` (default: `1`).
     pub power_iters: usize,
     /// Deterministic PRNG seed for randomized SVD (default: `0x5EED_70C8_0000_0001`).
     pub seed: u64,
@@ -1203,6 +1480,15 @@ pub struct TuckerConfig {
 
 impl TuckerConfig {
     /// Create a fixed-rank Tucker configuration with exact GPU SVD.
+    ///
+    /// Defaults: `rel_tol = None`, `max_iters = 50`, `tol = 1e-6`, `use_rsvd = false`,
+    /// `oversampling = 8`, `power_iters = 1`.
+    ///
+    /// # Parameters
+    /// - `ranks`: Target multilinear ranks `[R_0, …, R_{N-1}]` (`1 <= R_m <= I_m`).
+    ///
+    /// # Returns
+    /// A new [`TuckerConfig`].
     pub fn new(ranks: Vec<usize>) -> Self {
         Self {
             ranks,
@@ -1217,6 +1503,15 @@ impl TuckerConfig {
     }
 
     /// Create an adaptive tolerance-driven ST-HOSVD configuration.
+    ///
+    /// Leaves `ranks` empty so every mode rank is chosen automatically to satisfy
+    /// `‖X - X̂‖_F <= rel_tol * ‖X‖_F`.
+    ///
+    /// # Parameters
+    /// - `rel_tol`: Target relative Frobenius error tolerance `ε >= 0`.
+    ///
+    /// # Returns
+    /// A new [`TuckerConfig`].
     pub fn with_rel_tol(rel_tol: f64) -> Self {
         Self {
             ranks: Vec::new(),
@@ -1230,57 +1525,100 @@ impl TuckerConfig {
         }
     }
 
-    /// Set maximum HOOI iterations.
+    /// Set maximum alternating sweeps for [`tucker_hooi`].
+    ///
+    /// # Parameters
+    /// - `max_iters`: Maximum HOOI iterations (`0` returns the ST-HOSVD initialization directly).
+    ///
+    /// # Returns
+    /// Updated [`TuckerConfig`].
     pub fn with_max_iters(mut self, max_iters: usize) -> Self {
         self.max_iters = max_iters;
         self
     }
 
-    /// Set HOOI convergence tolerance.
+    /// Set relative core-norm convergence tolerance for [`tucker_hooi`].
+    ///
+    /// # Parameters
+    /// - `tol`: Stopping threshold on `|‖G_k‖_F - ‖G_{k-1}‖_F| / ‖X‖_F`.
+    ///
+    /// # Returns
+    /// Updated [`TuckerConfig`].
     pub fn with_tol(mut self, tol: f64) -> Self {
         self.tol = tol;
         self
     }
 
-    /// Enable or disable GPU randomized SVD (`rsvd_dense`) for mode factor extraction.
+    /// Enable or disable GPU randomized SVD ([`rsvd_dense`]) for mode factor extraction.
+    ///
+    /// # Parameters
+    /// - `use_rsvd`: If `true`, uses randomized SVD whenever `rank + oversampling < min(m, n)`
+    ///   (and `rel_tol` is `None` in ST-HOSVD).
+    ///
+    /// # Returns
+    /// Updated [`TuckerConfig`].
     pub fn with_rsvd(mut self, use_rsvd: bool) -> Self {
         self.use_rsvd = use_rsvd;
         self
     }
 
-    /// Set randomized SVD seed.
+    /// Set deterministic PRNG seed for randomized SVD mode sketches.
+    ///
+    /// # Parameters
+    /// - `seed`: 64-bit PRNG seed.
+    ///
+    /// # Returns
+    /// Updated [`TuckerConfig`].
     pub fn with_seed(mut self, seed: u64) -> Self {
         self.seed = seed;
         self
     }
 }
 
-/// GPU-resident Tucker decomposition $\mathcal{X} \approx \mathcal{G} \times_0 U_0 \times_1 \dots \times_{N-1} U_{N-1}$.
+/// GPU-resident Tucker decomposition `X ≈ G ×₀ U₀ ×₁ U₁ … ×_{N-1} U_{N-1}`.
+///
+/// Represents an `N`-way tensor as a smaller dense core tensor `G` of shape
+/// `[R_0, …, R_{N-1}]` multiplied along each mode `n` by a column-orthonormal factor matrix
+/// `U_n ∈ ℝ^(I_n × R_n)` (`U_nᵀ U_n = I_{R_n}`).
+///
+/// Commonly used for multilinear PCA / subspace compression of scientific simulation fields,
+/// hyperspectral/medical imaging, denoising, and dimensionality reduction where mode
+/// subspaces interact through a dense coupling core `G`.
 pub struct TuckerDecomposition<R: Runtime, F: Float> {
-    /// Compressed core tensor $\mathcal{G}$ of shape `[R_0, ..., R_{N-1}]`.
+    /// Compressed core tensor `G` of shape `[R_0, …, R_{N-1}]` on GPU.
     pub core: DenseTensor<R, F>,
-    /// Orthonormal factor matrices $U_n \in \mathbb{R}^{I_n \times R_n}$ ($U_n^T U_n = I_{R_n}$).
+    /// Column-orthonormal factor matrices `U_n ∈ ℝ^(I_n × R_n)` (`U_nᵀ U_n = I_{R_n}`) on GPU.
     pub factors: Vec<DenseMatrix<R, F>>,
     /// Number of HOOI alternating sweeps executed (`0` for direct ST-HOSVD).
     pub iterations: usize,
     /// `true` if HOOI met its convergence tolerance (always `true` for ST-HOSVD).
     pub converged: bool,
-    /// Relative Frobenius approximation error $\|\mathcal{X} - \hat{\mathcal{X}}\|_F / \|\mathcal{X}\|_F$.
+    /// Relative Frobenius approximation error `‖X - X̂‖_F / ‖X‖_F` computed via the
+    /// orthogonality identity `‖X - X̂‖_F² = ‖X‖_F² - ‖G‖_F²`.
     pub rel_error: f64,
 }
 
 impl<R: Runtime, F: Float> TuckerDecomposition<R, F> {
-    /// Original tensor shape `[I_0, ..., I_{N-1}]`.
+    /// Original tensor shape `[I_0, …, I_{N-1}]`.
+    ///
+    /// # Returns
+    /// Vector of original mode extents inferred from the row counts of `factors`.
     pub fn shape(&self) -> Vec<usize> {
         self.factors.iter().map(DenseMatrix::nrows).collect()
     }
 
-    /// Multilinear core ranks `[R_0, ..., R_{N-1}]`.
+    /// Multilinear core ranks `[R_0, …, R_{N-1}]`.
+    ///
+    /// # Returns
+    /// Slice of core tensor dimensions.
     pub fn ranks(&self) -> &[usize] {
         self.core.shape()
     }
 
-    /// Compression ratio $\frac{\prod_n I_n}{\prod_n R_n + \sum_n I_n R_n}$.
+    /// Storage compression ratio `(Π_n I_n) / (Π_n R_n + Σ_n I_n R_n)`.
+    ///
+    /// # Returns
+    /// Ratio of uncompressed element count to total elements stored in `core` and `factors`.
     pub fn compression_ratio(&self) -> f64 {
         let orig: usize = self.factors.iter().map(DenseMatrix::nrows).product();
         let stored: usize = self.core.numel()
@@ -1298,7 +1636,18 @@ impl<R: Runtime, F: Float> TuckerDecomposition<R, F> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> TuckerDecomposition<R, F> {
-    /// Reconstruct the full dense tensor $\hat{\mathcal{X}} = \mathcal{G} \times_0 U_0 \dots \times_{N-1} U_{N-1}$ on GPU.
+    /// Reconstruct the full dense tensor `X̂ = G ×₀ U₀ ×₁ … ×_{N-1} U_{N-1}` on GPU.
+    ///
+    /// Delegates to [`DenseTensor::ttm_chain`] so contractions proceed in optimal order.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    ///
+    /// # Returns
+    /// Reconstructed GPU-resident [`DenseTensor`] of shape `self.shape()`.
+    ///
+    /// # Errors
+    /// Propagates any error from [`DenseTensor::ttm_chain`].
     pub fn reconstruct(&self, client: &ComputeClient<R>) -> Result<DenseTensor<R, F>> {
         self.core
             .ttm_chain(client, &self.factors, None, Transpose::NoTrans)
@@ -1306,6 +1655,33 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> TuckerDecomposition
 }
 
 /// Sequentially Truncated Higher-Order SVD (ST-HOSVD) with fixed multilinear ranks `ranks`.
+///
+/// Convenience wrapper around [`hosvd_with_config`] using [`TuckerConfig::new`] (exact GPU
+/// thin SVD on each mode unfolding). Computes a quasi-optimal Tucker approximation
+/// `X ≈ G ×₀ U₀ ×₁ … ×_{N-1} U_{N-1}` satisfying `‖X - X̂‖_F <= √N · ‖X - X_best‖_F`.
+///
+/// # Parameters
+/// - `client`: Active CubeCL GPU compute client.
+/// - `tensor`: Input `N`-way GPU-resident [`DenseTensor`].
+/// - `ranks`: Target multilinear ranks `[R_0, …, R_{N-1}]` (`1 <= R_m <= I_m`).
+///
+/// # Returns
+/// A [`TuckerDecomposition`] with `iterations = 0`, `converged = true`, and exact `rel_error`.
+///
+/// # Errors
+/// - [`LibreSparseError::EmptyInput`] if `tensor` is empty.
+/// - [`LibreSparseError::DimensionMismatch`] if `ranks.len() != tensor.ndim()`.
+/// - [`LibreSparseError::InvalidConfig`] if any rank is `0` or exceeds `tensor.shape()[m]`.
+/// - Propagates any GPU SVD or unfolding/folding error.
+///
+/// # References
+/// - De Lathauwer, L., De Moor, B., & Vandewalle, J. (2000a).
+///   *A Multilinear Singular Value Decomposition*. SIAM J. Matrix Anal. Appl., 21(4), 1253–1278.
+/// - Vannieuwenhoven, N., Vandebril, R., & Meerbergen, K. (2012).
+///   *A New Truncation Strategy for the Higher-Order Singular Value Decomposition*.
+///   SIAM J. Sci. Comput., 34(2), A1027–A1052.
+/// - Kolda, T. G., & Bader, B. W. (2009). *Tensor Decompositions and Applications*.
+///   SIAM Review, 51(3), 455–500.
 pub fn hosvd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     tensor: &DenseTensor<R, F>,
@@ -1314,8 +1690,44 @@ pub fn hosvd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     hosvd_with_config(client, tensor, &TuckerConfig::new(ranks.to_vec()))
 }
 
-/// Sequentially Truncated Higher-Order SVD (ST-HOSVD) with full [`TuckerConfig`] control
-/// (fixed ranks, adaptive `rel_tol` truncation, and optional GPU `rsvd`).
+/// Sequentially Truncated Higher-Order SVD (ST-HOSVD) with full [`TuckerConfig`] control.
+///
+/// Iterates over modes `m = 0, …, N - 1`, unfolding the current partially contracted core
+/// along mode `m`, computing its thin SVD `G_(m) = U_m Σ_m V_mᵀ` (via GPU [`gesvd`] or
+/// [`rsvd_dense`]), retaining the leading `R_m` columns of `U_m`, and folding
+/// `Σ_m[0..R_m] V_mᵀ[0..R_m, :]` directly as the shrunk core for the next mode. Because each
+/// mode shrinks the active core immediately, subsequent mode SVDs operate on progressively
+/// smaller matrices.
+///
+/// Supports fixed multilinear ranks (`config.ranks`), adaptive relative Frobenius truncation
+/// (`config.rel_tol` using per-mode energy budget `δ = rel_tol * ‖X‖_F / √N`), and optional
+/// GPU randomized SVD (`config.use_rsvd`).
+///
+/// # Parameters
+/// - `client`: Active CubeCL GPU compute client.
+/// - `tensor`: Input `N`-way GPU-resident [`DenseTensor`].
+/// - `config`: [`TuckerConfig`] controlling target ranks, adaptive tolerance, and SVD method.
+///
+/// # Returns
+/// A [`TuckerDecomposition`] containing the compressed `core`, orthonormal `factors`, and
+/// exact `rel_error`.
+///
+/// # Errors
+/// - [`LibreSparseError::EmptyInput`] if `tensor` is empty.
+/// - [`LibreSparseError::DimensionMismatch`] if `config.ranks` is non-empty and
+///   `config.ranks.len() != tensor.ndim()`.
+/// - [`LibreSparseError::InvalidConfig`] if a rank entry is `0` when `rel_tol` is `None`, or
+///   exceeds the corresponding tensor mode extent.
+/// - Propagates any GPU SVD (`gesvd`/`rsvd_dense`), unfolding, or folding error.
+///
+/// # References
+/// - De Lathauwer, L., De Moor, B., & Vandewalle, J. (2000a).
+///   *A Multilinear Singular Value Decomposition*. SIAM J. Matrix Anal. Appl., 21(4), 1253–1278.
+/// - Vannieuwenhoven, N., Vandebril, R., & Meerbergen, K. (2012).
+///   *A New Truncation Strategy for the Higher-Order Singular Value Decomposition*.
+///   SIAM J. Sci. Comput., 34(2), A1027–A1052.
+/// - Kolda, T. G., & Bader, B. W. (2009). *Tensor Decompositions and Applications*.
+///   SIAM Review, 51(3), 455–500.
 pub fn hosvd_with_config<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     tensor: &DenseTensor<R, F>,
@@ -1429,8 +1841,45 @@ pub fn hosvd_with_config<R: Runtime, F: Float + CubeElement + num_traits::Float>
     })
 }
 
-/// Higher-Order Orthogonal Iteration (HOOI) initialized from ST-HOSVD for best low multilinear
-/// rank approximation on GPU (De Lathauwer–De Moor–Vandewalle 2000).
+/// Higher-Order Orthogonal Iteration (HOOI) on GPU for best low multilinear-rank Tucker
+/// approximation (De Lathauwer, De Moor & Vandewalle, 2000b).
+///
+/// # Algorithm
+/// 1. **ST-HOSVD initialization**: Calls [`hosvd_with_config`] to determine multilinear ranks
+///    `[R_0, …, R_{N-1}]` and high-quality initial orthonormal factor matrices `U_0, …, U_{N-1}`.
+/// 2. **Alternating least-squares refinement**: In each sweep, for every mode `n = 0, …, N - 1`:
+///    - Projects `Y = X ×_{m ≠ n} U_mᵀ` via [`DenseTensor::ttm_chain`].
+///    - Unfolds `Y_(n)` and updates `U_n` to its leading `R_n` left singular vectors (using a
+///      QR-compressed wide-matrix fast path when `ncols > 1.5 * nrows`, or [`rsvd_dense`] when
+///      `config.use_rsvd == true`).
+///    - Updates the core `G = Y_{N-1} ×_{N-1} U_{N-1}ᵀ` reusing the final mode's projection
+///      and checks convergence `|‖G_k‖_F - ‖G_{k-1}‖_F| / ‖X‖_F <= config.tol`.
+///
+/// Monotonically increases `‖G‖_F` (equivalently decreasing `‖X - X̂‖_F`) at every sweep,
+/// typically improving substantially upon direct ST-HOSVD for noisy or non-exact low-rank
+/// tensors.
+///
+/// # Parameters
+/// - `client`: Active CubeCL GPU compute client.
+/// - `tensor`: Input `N`-way GPU-resident [`DenseTensor`].
+/// - `config`: [`TuckerConfig`] controlling target ranks / adaptive tolerance, `max_iters`,
+///   convergence `tol`, and optional randomized SVD parameters.
+///
+/// # Returns
+/// A [`TuckerDecomposition`] with refined `core`, orthonormal `factors`, sweep count
+/// `iterations`, `converged` flag, and exact `rel_error`.
+///
+/// # Errors
+/// - [`LibreSparseError::EmptyInput`] if `tensor` is empty.
+/// - Propagates any configuration validation, SVD, QR, or contraction errors from
+///   [`hosvd_with_config`] and mode updates.
+///
+/// # References
+/// - De Lathauwer, L., De Moor, B., & Vandewalle, J. (2000b).
+///   *On the Best Rank-(R₁, R₂, …, R_N) Approximation of Higher-Order Tensors*.
+///   SIAM J. Matrix Anal. Appl., 21(4), 1324–1342.
+/// - Kolda, T. G., & Bader, B. W. (2009). *Tensor Decompositions and Applications*.
+///   SIAM Review, 51(3), 455–500.
 pub fn tucker_hooi<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     tensor: &DenseTensor<R, F>,
@@ -1515,11 +1964,43 @@ pub fn tucker_hooi<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 // ============================================================================
 
 /// Compute the Matricized Tensor Times Khatri–Rao Product (MTTKRP) along `mode` on GPU:
-/// $$M^{(n)} = X_{(n)} \left(\bigodot_{m \ne n} A^{(m)}\right) \in \mathbb{R}^{I_n \times R}.$$
+/// `M^(n) = X_(n) · (⊙_{m ≠ n} A^(m)) ∈ ℝ^(I_n × R)`.
 ///
-/// Uses progressive mode contraction: the first contraction executes as a zero-copy BLAS-3 GPU
-/// `gemm`, and each remaining mode contracts via a lightweight 3-buffer GPU kernel without ever
-/// materializing the full Khatri–Rao product or unfolding the tensor.
+/// The MTTKRP is the dominant computational kernel of CP-ALS and tensor regression. Instead
+/// of unfolding `X` or explicitly materializing the exponentially large Khatri–Rao matrix
+/// `(Π_{m ≠ n} I_m) × R`, this implementation executes a progressive dimension-tree
+/// contraction:
+/// 1. For `N = 2`, executes a single zero-copy BLAS-3 [`gemm`].
+/// 2. For `N >= 3` and `mode != N - 1`, contracts mode `N - 1` first via zero-copy BLAS-3
+///    [`gemm`] (`(Π_{m < N-1} I_m) × I_{N-1}` times `A^(N-1)`), then contracts each remaining
+///    mode `m ≠ mode` sequentially via a portable 3-buffer GPU reduction kernel with rank `R`
+///    as the outermost dimension.
+/// 3. For `N >= 3` and `mode == N - 1`, contracts mode `0` first via zero-copy BLAS-3
+///    [`gemm`] (`(A^(0))ᵀ` times `I_0 × (Π_{m > 0} I_m)`), reduces intermediate modes with rank
+///    `R` innermost, and transposes the final `R × I_{N-1}` matrix to `I_{N-1} × R`.
+///
+/// # Parameters
+/// - `client`: Active CubeCL GPU compute client.
+/// - `tensor`: Input `N`-way GPU-resident [`DenseTensor`] with `N >= 2`.
+/// - `factors`: Slice of `N` factor matrices `[A^(0), …, A^(N-1)]` of common column count `R`;
+///   for every `m != mode`, `factors[m].nrows()` must equal `tensor.shape()[m]`.
+/// - `mode`: 0-based target mode `n` (`0 <= mode < tensor.ndim()`).
+///
+/// # Returns
+/// A GPU-resident [`DenseMatrix`] of shape `tensor.shape()[mode] × R`.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidConfig`] if `tensor.ndim() < 2` or `mode >= tensor.ndim()`.
+/// - [`LibreSparseError::DimensionMismatch`] if `factors.len() != tensor.ndim()`, if any
+///   `factors[m]` (`m != mode`) has `nrows() != tensor.shape()[m]`, or if factor column counts
+///   do not match.
+/// - Propagates any GPU BLAS-3 [`gemm`] error.
+///
+/// # References
+/// - Kolda, T. G., & Bader, B. W. (2009). *Tensor Decompositions and Applications*.
+///   SIAM Review, 51(3), 455–500.
+/// - Phan, A.-H., Tichavský, P., & Cichocki, A. (2013). *Fast Alternating LS Algorithms for
+///   High Order CANDECOMP/PARAFAC Tensor Factorizations*. IEEE Trans. Signal Process., 61(19).
 pub fn mttkrp<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     tensor: &DenseTensor<R, F>,
@@ -1716,34 +2197,63 @@ pub fn mttkrp<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 }
 
-/// Initialization strategy for [`cp_als`].
+/// Factor matrix initialization strategy for Canonical Polyadic ALS ([`cp_als`]).
+///
+/// Initialization significantly influences convergence speed and local-minimum quality in
+/// non-convex CP decomposition. [`CpInit::Hosvd`] is deterministic and usually converges in
+/// fewer sweeps for well-conditioned low-rank tensors, while [`CpInit::Random`] allows
+/// multi-start exploration via [`CpConfig::with_seed`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CpInit {
-    /// Deterministic leading singular vectors along each mode (with Gaussian completion if `rank > I_n`).
+    /// Initialize modes `1..N` from the leading left singular vectors of each mode unfolding
+    /// `X_(n)` (padded with deterministic Gaussian columns if `rank > I_n`), and mode `0`
+    /// with a Gaussian matrix since mode `0` is updated first on sweep `0`.
     Hosvd,
-    /// Deterministic GPU Gaussian random factor matrices seeded by [`CpConfig::seed`].
+    /// Initialize all factor matrices from deterministic GPU Gaussian random matrices seeded
+    /// by [`CpConfig::seed`], normalized to unit column 2-norm.
     Random,
 }
 
 /// Configuration for Canonical Polyadic Alternating Least Squares ([`cp_als`]).
+///
+/// Controls target CP rank `R`, maximum alternating sweeps, fit-change convergence
+/// tolerance, factor initialization strategy, ridge regularization for the `R × R` Gram
+/// normal equations, and deterministic PRNG seed.
+///
+/// Commonly used in chemometrics (fluorescence spectroscopy / PARAFAC), neuroimaging
+/// (fMRI/EEG multi-subject factor analysis), recommender systems, and multi-way latent
+/// component discovery where rank-1 outer products are essentially unique under Kruskal's
+/// theorem.
 #[derive(Debug, Clone, Copy)]
 pub struct CpConfig {
-    /// Target CP rank $R \ge 1$.
+    /// Target CP rank `R >= 1` (number of rank-1 outer-product components).
     pub rank: usize,
-    /// Maximum ALS sweeps (default: `200`).
+    /// Maximum ALS sweeps over all `N` modes (default: `200`).
     pub max_iters: usize,
-    /// Relative fit-change stopping tolerance (default: `1e-6`).
+    /// Stopping tolerance on the absolute fit change `|fit_k - fit_{k-1}| <= tol`
+    /// (default: `1e-6`).
     pub tol: f64,
     /// Factor initialization strategy (default: [`CpInit::Hosvd`]).
     pub init: CpInit,
-    /// Small ridge regularization added to the $R \times R$ Gram normal equations (default: `1e-12`).
+    /// Ridge regularization `μ` added to the diagonal of the `R × R` Hadamard Gram matrix
+    /// `V = *_{m ≠ n} (A^(m)ᵀ A^(m))` to guard against collinear factors (default: `1e-12`).
     pub regularization: f64,
-    /// Deterministic PRNG seed (default: `0x5EED_C0DE_0000_0001`).
+    /// Deterministic PRNG seed for random initialization and Gaussian completion
+    /// (default: `0x5EED_C0DE_0000_0001`).
     pub seed: u64,
 }
 
 impl CpConfig {
-    /// Create a default CP-ALS configuration for target `rank`.
+    /// Create a default CP-ALS configuration for target rank `rank`.
+    ///
+    /// Defaults: `max_iters = 200`, `tol = 1e-6`, `init = CpInit::Hosvd`,
+    /// `regularization = 1e-12`, `seed = 0x5EED_C0DE_0000_0001`.
+    ///
+    /// # Parameters
+    /// - `rank`: Target CP rank `R >= 1`.
+    ///
+    /// # Returns
+    /// A new [`CpConfig`].
     pub fn new(rank: usize) -> Self {
         Self {
             rank,
@@ -1755,68 +2265,122 @@ impl CpConfig {
         }
     }
 
-    /// Set maximum ALS iterations.
+    /// Set maximum ALS sweeps.
+    ///
+    /// # Parameters
+    /// - `max_iters`: Maximum number of full-mode ALS sweeps.
+    ///
+    /// # Returns
+    /// Updated [`CpConfig`].
     pub fn with_max_iters(mut self, max_iters: usize) -> Self {
         self.max_iters = max_iters;
         self
     }
 
     /// Set relative fit-change convergence tolerance.
+    ///
+    /// # Parameters
+    /// - `tol`: Convergence threshold on `|fit_k - fit_{k-1}|`.
+    ///
+    /// # Returns
+    /// Updated [`CpConfig`].
     pub fn with_tol(mut self, tol: f64) -> Self {
         self.tol = tol;
         self
     }
 
-    /// Set factor initialization method.
+    /// Set factor initialization method ([`CpInit::Hosvd`] or [`CpInit::Random`]).
+    ///
+    /// # Parameters
+    /// - `init`: Initialization strategy.
+    ///
+    /// # Returns
+    /// Updated [`CpConfig`].
     pub fn with_init(mut self, init: CpInit) -> Self {
         self.init = init;
         self
     }
 
-    /// Set Gram ridge regularization.
+    /// Set ridge regularization added to the `R × R` Gram normal equations.
+    ///
+    /// # Parameters
+    /// - `reg`: Non-negative diagonal ridge parameter `μ`.
+    ///
+    /// # Returns
+    /// Updated [`CpConfig`].
     pub fn with_regularization(mut self, reg: f64) -> Self {
         self.regularization = reg;
         self
     }
 
-    /// Set deterministic PRNG seed.
+    /// Set deterministic PRNG seed for random initialization or rank-completion padding.
+    ///
+    /// # Parameters
+    /// - `seed`: 64-bit PRNG seed.
+    ///
+    /// # Returns
+    /// Updated [`CpConfig`].
     pub fn with_seed(mut self, seed: u64) -> Self {
         self.seed = seed;
         self
     }
 }
 
-/// GPU-resident Canonical Polyadic (CP / Kruskal) decomposition:
-/// $$\mathcal{X} \approx \sum_{r=0}^{R-1} \lambda_r\, a_r^{(0)} \circ a_r^{(1)} \circ \dots \circ a_r^{(N-1)}.$$
+/// GPU-resident Canonical Polyadic (CP / PARAFAC / Kruskal) tensor decomposition:
+/// `X ≈ Σ_{r=0}^{R-1} λ_r · a_r^(0) ∘ a_r^(1) ∘ … ∘ a_r^(N-1)`.
+///
+/// Represents an `N`-way tensor as a weighted sum of `R` rank-1 outer products with
+/// unit-2-norm factor columns. Unlike Tucker decompositions, CP has no dense core tensor
+/// (`O(R · Σ_n I_n)` storage) and its factors are essentially unique (up to column scaling
+/// and permutation) under mild Kruskal-rank conditions, making it the standard tool for
+/// interpretable latent factor extraction in chemometrics, neuroimaging (fMRI/EEG),
+/// psychometrics, and multi-way signal processing.
 pub struct CpDecomposition<R: Runtime, F: Float> {
-    /// Component weights $\lambda \in \mathbb{R}^R$ on GPU.
+    /// Component weights `λ ∈ ℝ^R` stored on GPU.
     pub weights: DeviceVec<R, F>,
-    /// Unit-column-norm factor matrices $A^{(n)} \in \mathbb{R}^{I_n \times R}$ on GPU.
+    /// Unit-column-norm factor matrices `A^(n) ∈ ℝ^(I_n × R)` stored on GPU.
     pub factors: Vec<DenseMatrix<R, F>>,
-    /// Number of ALS iterations executed.
+    /// Number of ALS sweeps executed.
     pub iterations: usize,
-    /// `true` if relative fit change met `tol`.
+    /// `true` if `|fit_k - fit_{k-1}| <= tol` was satisfied before reaching `max_iters`.
     pub converged: bool,
-    /// Goodness of fit $1 - \|\mathcal{X} - \hat{\mathcal{X}}\|_F / \|\mathcal{X}\|_F$.
+    /// Goodness of fit `1 - ‖X - X̂‖_F / ‖X‖_F` (in `(-∞, 1]`; `1.0` is an exact fit).
     pub fit: f64,
-    /// Relative Frobenius approximation error $\|\mathcal{X} - \hat{\mathcal{X}}\|_F / \|\mathcal{X}\|_F$.
+    /// Relative Frobenius approximation error `‖X - X̂‖_F / ‖X‖_F`.
     pub rel_error: f64,
 }
 
 impl<R: Runtime, F: Float> CpDecomposition<R, F> {
-    /// Tensor shape `[I_0, ..., I_{N-1}]`.
+    /// Original tensor shape `[I_0, …, I_{N-1}]`.
+    ///
+    /// # Returns
+    /// Vector of mode extents inferred from the row counts of `factors`.
     pub fn shape(&self) -> Vec<usize> {
         self.factors.iter().map(DenseMatrix::nrows).collect()
     }
 
-    /// CP rank $R$.
+    /// CP rank `R` (number of rank-1 outer-product components).
+    ///
+    /// # Returns
+    /// Rank `R = self.weights.len()`.
     pub fn rank(&self) -> usize {
         self.weights.len()
     }
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CpDecomposition<R, F> {
-    /// Reconstruct the full dense tensor $\hat{\mathcal{X}}$ on GPU via progressive Khatri–Rao + GEMM.
+    /// Reconstruct the full dense tensor `X̂` on GPU via progressive Khatri–Rao product and
+    /// BLAS-3 [`gemm`]: `X̂_(0) = (A^(0) diag(λ)) · (A^(1) ⊙ … ⊙ A^(N-1))ᵀ`.
+    ///
+    /// # Parameters
+    /// - `client`: Active CubeCL GPU compute client.
+    ///
+    /// # Returns
+    /// Reconstructed GPU-resident [`DenseTensor`] of shape `self.shape()`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::EmptyInput`] if `self.factors` is empty.
+    /// - Propagates any GPU BLAS-3 [`gemm`] or shape error.
     pub fn reconstruct(&self, client: &ComputeClient<R>) -> Result<DenseTensor<R, F>> {
         let ndim = self.factors.len();
         if ndim == 0 {
@@ -1890,7 +2454,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CpDecomposition<R, 
     }
 }
 
-/// Compute $G = A^T A$ (`r x r`) on GPU and download as column-major `f64` host slice.
+/// Compute `G = Aᵀ A` (`r × r`) on GPU and download as column-major `f64` host slice.
 fn factor_gram_host<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,
@@ -1935,7 +2499,7 @@ fn normalize_factor_cols<R: Runtime, F: Float + CubeElement + num_traits::Float>
     Ok((normalized, norms))
 }
 
-/// Compute column-wise inner products $\sum_i A_{i, r} B_{i, r}$ for `r = 0..R` on GPU.
+/// Compute column-wise inner products `Σ_i A[i, r] * B[i, r]` for `r = 0..R` on GPU.
 fn col_inner_products_host<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     a: &DenseMatrix<R, F>,
@@ -1960,11 +2524,51 @@ fn col_inner_products_host<R: Runtime, F: Float + CubeElement + num_traits::Floa
         .collect())
 }
 
-/// Canonical Polyadic Alternating Least Squares (CP-ALS) decomposition on GPU.
+/// Canonical Polyadic Alternating Least Squares (CP-ALS / PARAFAC) decomposition on GPU.
 ///
-/// Uses progressive GPU [`mttkrp`] (BLAS-3 GEMM + lightweight reduction kernels), high-precision
-/// Gram normal equations, and $O(I R + R^2)$ exact fit evaluation without reconstructing the full
-/// tensor at each iteration.
+/// Fits `X ≈ Σ_{r=0}^{R-1} λ_r · a_r^(0) ∘ a_r^(1) ∘ … ∘ a_r^(N-1)` by solving a sequence of
+/// mode-wise linear least-squares problems while holding all other factor matrices fixed.
+///
+/// # Algorithm
+/// 1. **Initialization**: Builds unit-column-norm initial factors `A^(0..N)` via
+///    [`CpInit::Hosvd`] (leading mode singular vectors) or [`CpInit::Random`] (GPU Gaussian),
+///    and precomputes Gram matrices `G^(m) = (A^(m))ᵀ A^(m)` (`R × R`).
+/// 2. **ALS sweep**: For each mode `n = 0, …, N - 1`:
+///    - Computes `M = X_(n) · (⊙_{m ≠ n} A^(m))` via progressive GPU [`mttkrp`] without
+///      materializing the Khatri–Rao product.
+///    - Forms the Hadamard Gram matrix `V = *_{m ≠ n} G^(m)` in `f64` and solves the normal
+///      equations `A_new V = M` via ridge-regularized Cholesky (with SVD pseudoinverse
+///      fallback) followed by a single GPU BLAS-3 [`gemm`].
+///    - Normalizes columns of `A_new` to unit 2-norm, storing the norms into `λ`, and updates
+///      `G^(n)`.
+/// 3. **Exact `O(I_{N-1} R + R²)` fit evaluation**: Reuses the final mode's MTTKRP `M^(N-1)`
+///    to compute `⟨X, X̂⟩ = Σ_r λ_r ⟨A^(N-1)[:, r], M^(N-1)[:, r]⟩` and
+///    `‖X̂‖_F² = Σ_{p, q} λ_p λ_q Π_m G^(m)[p, q]`, evaluating `‖X - X̂‖_F` exactly without
+///    reconstructing the full tensor.
+///
+/// # Parameters
+/// - `client`: Active CubeCL GPU compute client.
+/// - `tensor`: Input non-empty `N`-way GPU-resident [`DenseTensor`] with `N >= 2`.
+/// - `config`: [`CpConfig`] specifying rank `R`, maximum sweeps, convergence tolerance `tol`,
+///   initialization strategy, Gram ridge regularization, and PRNG seed.
+///
+/// # Returns
+/// A [`CpDecomposition`] containing GPU-resident `weights`, unit-norm `factors`, iteration
+/// count, convergence flag, `fit`, and `rel_error`.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidConfig`] if `tensor.ndim() < 2`, `tensor.is_empty()`, or
+///   `config.rank == 0`.
+/// - Propagates any GPU error from [`mttkrp`], SVD initialization, or BLAS-3 [`gemm`].
+///
+/// # References
+/// - Carroll, J. D., & Chang, J. J. (1970). *Analysis of Individual Differences in
+///   Multidimensional Scaling via an N-way Generalization of "Eckart–Young" Decomposition*.
+///   Psychometrika, 35(3), 283–319.
+/// - Harshman, R. A. (1970). *Foundations of the PARAFAC Procedure: Models and Conditions
+///   for an "Explanatory" Multi-Modal Factor Analysis*. UCLA Working Papers in Phonetics, 16, 1–84.
+/// - Kolda, T. G., & Bader, B. W. (2009). *Tensor Decompositions and Applications*.
+///   SIAM Review, 51(3), 455–500.
 pub fn cp_als<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     tensor: &DenseTensor<R, F>,
@@ -2146,20 +2750,37 @@ pub fn cp_als<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 // ============================================================================
 
 /// Configuration for Tensor-Train SVD ([`tt_svd`]) and TT-rounding ([`tt_round`]).
+///
+/// Controls both accuracy-driven truncation (`rel_tol`) and optional explicit bond-rank caps
+/// (`max_rank` or `max_ranks`) when compressing high-dimensional tensors into Tensor-Train
+/// (Matrix Product State) format. Commonly used to trade off approximation error against the
+/// `O(N I r²)` compressed memory footprint in quantum many-body simulations, high-dimensional
+/// parametric PDEs, and neural-network weight compression.
+///
+/// # References
+/// - Oseledets, I. V. (2011). "Tensor-Train Decomposition." *SIAM Journal on Scientific
+///   Computing*, 33(5), 2295–2317.
 #[derive(Debug, Clone)]
 pub struct TtConfig {
-    /// Target relative Frobenius approximation accuracy $\varepsilon$ (default: `1e-6`).
+    /// Target relative Frobenius approximation accuracy `ε ≥ 0` (default: `1e-6`).
+    ///
+    /// Distributed across the `N - 1` bonds using the per-bond SVD truncation threshold
+    /// `δ = (ε / √(N - 1)) · ‖X‖_F`, which guarantees `‖X - X̂‖_F ≤ ε · ‖X‖_F` when bond
+    /// ranks are uncapped. Set to `0.0` to truncate solely by rank caps.
     pub rel_tol: f64,
-    /// Optional uniform maximum TT bond rank across all $N - 1$ bonds (`None` = uncapped).
+    /// Optional uniform maximum TT bond rank across all `N - 1` internal bonds
+    /// (`None` = uncapped; must be `>= 1` if `Some`).
     pub max_rank: Option<usize>,
-    /// Optional per-bond rank caps `[R_1, ..., R_{N-1}]` (overrides `max_rank` when non-empty).
+    /// Optional explicit per-bond maximum ranks `[R_1, ..., R_{N-1}]` (default: empty).
+    ///
+    /// When non-empty, overrides `max_rank`; must have length `ndim - 1` and all entries `>= 1`.
     pub max_ranks: Vec<usize>,
-    /// Use GPU randomized SVD (`rsvd_dense`) when a bond cap is specified and
-    /// `max_rank + oversampling < min(m, n)` (default: `false`).
+    /// Whether to use GPU randomized SVD ([`rsvd_dense`]) in [`tt_svd`] whenever a bond cap
+    /// is specified and `cap + oversampling < min(m, n)` (default: `false`).
     pub use_rsvd: bool,
-    /// Oversampling columns for randomized SVD (default: `8`).
+    /// Number of oversampling columns used when `use_rsvd` is enabled (default: `8`).
     pub oversampling: usize,
-    /// Power iterations for randomized SVD (default: `1`).
+    /// Number of subspace power iterations used when `use_rsvd` is enabled (default: `1`).
     pub power_iters: usize,
     /// Deterministic PRNG seed for randomized SVD (default: `0x5EED_7750_0000_0001`).
     pub seed: u64,
@@ -2180,7 +2801,13 @@ impl Default for TtConfig {
 }
 
 impl TtConfig {
-    /// Create a tolerance-driven TT configuration.
+    /// Creates a tolerance-driven [`TtConfig`] with uncapped bond ranks.
+    ///
+    /// # Parameters
+    /// - `rel_tol`: Target relative Frobenius error `ε ≥ 0`.
+    ///
+    /// # Returns
+    /// A [`TtConfig`] initialized with `rel_tol` and default values for all other fields.
     pub fn with_rel_tol(rel_tol: f64) -> Self {
         Self {
             rel_tol,
@@ -2188,19 +2815,41 @@ impl TtConfig {
         }
     }
 
-    /// Set a uniform maximum TT bond rank.
+    /// Sets a uniform maximum TT bond rank across all `N - 1` internal bonds.
+    ///
+    /// # Parameters
+    /// - `max_rank`: Maximum internal bond rank (`>= 1`).
+    ///
+    /// # Returns
+    /// The updated [`TtConfig`] with `max_rank = Some(max_rank)`.
     pub fn with_max_rank(mut self, max_rank: usize) -> Self {
         self.max_rank = Some(max_rank);
         self
     }
 
-    /// Set explicit per-bond maximum ranks `[R_1, ..., R_{N-1}]`.
+    /// Sets explicit per-bond maximum ranks `[R_1, ..., R_{N-1}]`.
+    ///
+    /// Overrides `max_rank` when non-empty.
+    ///
+    /// # Parameters
+    /// - `max_ranks`: Per-bond rank caps of length `N - 1` (each entry `>= 1`).
+    ///
+    /// # Returns
+    /// The updated [`TtConfig`].
     pub fn with_max_ranks(mut self, max_ranks: Vec<usize>) -> Self {
         self.max_ranks = max_ranks;
         self
     }
 
-    /// Enable or disable randomized SVD for bounded-rank TT compression.
+    /// Enables or disables randomized SVD ([`rsvd_dense`]) for bounded-rank [`tt_svd`]
+    /// compression.
+    ///
+    /// # Parameters
+    /// - `use_rsvd`: If `true`, uses randomized SVD on each bond unfolding where
+    ///   `cap + oversampling < min(m, n)`.
+    ///
+    /// # Returns
+    /// The updated [`TtConfig`].
     pub fn with_rsvd(mut self, use_rsvd: bool) -> Self {
         self.use_rsvd = use_rsvd;
         self
@@ -2246,50 +2895,87 @@ impl TtConfig {
     }
 }
 
-/// GPU-resident Tensor-Train (TT / Matrix Product State) decomposition:
-/// $$\mathcal{X}(i_0, \dots, i_{N-1}) = G_0[0, i_0, :] \, G_1[:, i_1, :] \cdots G_{N-1}[:, i_{N-1}, 0].$$
+/// GPU-resident Tensor-Train (TT / Matrix Product State) decomposition.
 ///
-/// Each core $G_k$ is stored as a 3D [`DenseTensor`] of shape `[r_k, I_k, r_{k+1}]` in column-major
-/// order (`r_0 = r_N = 1`), enabling zero-copy bond reshaping and BLAS-3 GEMM contractions.
+/// Represents an `N`-way tensor `X` of shape `[I_0, ..., I_{N-1}]` as a chain of 3-way core
+/// tensors `G_0, ..., G_{N-1}`:
+///
+/// `X(i_0, ..., i_{N-1}) = G_0[0, i_0, :] · G_1[:, i_1, :] · ... · G_{N-1}[:, i_{N-1}, 0]`
+///
+/// Each core `G_k` is stored as a 3D [`DenseTensor`] of shape `[r_k, I_k, r_{k+1}]` in
+/// column-major order with boundary ranks `r_0 = r_N = 1`, enabling zero-copy bond reshaping
+/// and BLAS-3 GEMM contractions.
+///
+/// By replacing exponential `O(I^N)` dense storage with linear-in-order `O(N I r²)` storage,
+/// Tensor-Train format breaks the curse of dimensionality and is widely used for quantum
+/// many-body states (MPS/DMRG), high-dimensional parametric PDEs and Fokker–Planck equations,
+/// multivariate quadrature, and neural-network weight compression.
+///
+/// Produced by [`tt_svd`] and re-compressed in place (without reconstruction) by [`tt_round`].
+///
+/// # References
+/// - Oseledets, I. V. (2011). "Tensor-Train Decomposition." *SIAM Journal on Scientific
+///   Computing*, 33(5), 2295–2317.
 pub struct TtTensor<R: Runtime, F: Float> {
-    /// 3D TT cores $G_0, \dots, G_{N-1}$, where `cores[k]` has shape `[r_k, I_k, r_{k+1}]`.
+    /// 3D TT core tensors `G_0, ..., G_{N-1}`, where `cores[k]` has shape `[r_k, I_k, r_{k+1}]`.
     pub cores: Vec<DenseTensor<R, F>>,
-    /// Logical tensor shape `[I_0, ..., I_{N-1}]`.
+    /// Logical tensor dimensions `[I_0, ..., I_{N-1}]`.
     pub shape: Vec<usize>,
-    /// TT bond ranks `[1, r_1, ..., r_{N-1}, 1]`.
+    /// TT bond ranks `[1, r_1, ..., r_{N-1}, 1]` of length `ndim + 1`.
     pub ranks: Vec<usize>,
 }
 
 impl<R: Runtime, F: Float> TtTensor<R, F> {
-    /// Tensor order $N$.
+    /// Returns the tensor order (number of modes `N`).
+    ///
+    /// # Returns
+    /// The number of modes `self.shape.len()`.
     #[inline]
     pub fn ndim(&self) -> usize {
         self.shape.len()
     }
 
-    /// Logical tensor dimensions `[I_0, ..., I_{N-1}]`.
+    /// Returns the logical tensor dimensions `[I_0, ..., I_{N-1}]`.
+    ///
+    /// # Returns
+    /// A slice of mode lengths.
     #[inline]
     pub fn shape(&self) -> &[usize] {
         &self.shape
     }
 
-    /// TT ranks `[1, r_1, ..., r_{N-1}, 1]`.
+    /// Returns the TT bond ranks `[1, r_1, ..., r_{N-1}, 1]`.
+    ///
+    /// # Returns
+    /// A slice of length `N + 1` giving the left and right bond dimensions of every core.
     #[inline]
     pub fn ranks(&self) -> &[usize] {
         &self.ranks
     }
 
-    /// Maximum internal TT bond rank.
+    /// Returns the maximum internal TT bond rank `max_k r_k`.
+    ///
+    /// # Returns
+    /// The largest bond rank in `self.ranks`, or `1` if empty.
     pub fn max_rank(&self) -> usize {
         self.ranks.iter().copied().max().unwrap_or(1)
     }
 
-    /// Total stored elements across all TT cores $\sum_k r_k I_k r_{k+1}$.
+    /// Returns the total number of scalar elements stored across all TT cores,
+    /// `∑_k r_k · I_k · r_{k+1}`.
+    ///
+    /// # Returns
+    /// Sum of element counts over `self.cores`.
     pub fn stored_numel(&self) -> usize {
         self.cores.iter().map(DenseTensor::numel).sum()
     }
 
-    /// Compression ratio $\frac{\prod_k I_k}{\sum_k r_k I_k r_{k+1}}$.
+    /// Returns the storage compression ratio `(∏_k I_k) / (∑_k r_k · I_k · r_{k+1})`.
+    ///
+    /// Values greater than `1.0` indicate net memory savings over the dense tensor.
+    ///
+    /// # Returns
+    /// Ratio of dense element count to compressed TT core element count (`1.0` if empty).
     pub fn compression_ratio(&self) -> f64 {
         let orig: usize = self.shape.iter().product();
         let stored = self.stored_numel();
@@ -2302,7 +2988,18 @@ impl<R: Runtime, F: Float> TtTensor<R, F> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> TtTensor<R, F> {
-    /// Reconstruct the full dense tensor on GPU via sequential zero-copy BLAS-3 GEMM contractions.
+    /// Reconstructs the full dense `N`-way tensor on GPU via sequential left-to-right
+    /// zero-copy BLAS-3 GEMM core contractions.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used to allocate buffers and dispatch GEMM kernels.
+    ///
+    /// # Returns
+    /// A GPU-resident [`DenseTensor`] of shape `self.shape`.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::EmptyInput`] if the TT tensor has zero cores (`ndim == 0`).
+    /// - Propagates any internal view-reshaping or BLAS-3 GEMM errors.
     pub fn reconstruct(&self, client: &ComputeClient<R>) -> Result<DenseTensor<R, F>> {
         let ndim = self.cores.len();
         if ndim == 0 {
@@ -2337,8 +3034,26 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> TtTensor<R, F> {
         DenseTensor::from_packed_dense(&cur, self.shape.clone())
     }
 
-    /// Exact Frobenius norm $\|\mathcal{X}\|_F$ computed directly in TT format via right-to-left
-    /// QR orthogonalization (without reconstructing the full tensor).
+    /// Computes the exact Frobenius norm `‖X‖_F` directly in compressed TT format without
+    /// reconstructing the full tensor.
+    ///
+    /// Performs a right-to-left QR orthogonalization sweep over cores `G_{N-1}, ..., G_1`,
+    /// absorbing each triangular factor `Rᵀ` into core `G_{k-1}`. Because orthogonal
+    /// transformations preserve the Frobenius norm, the exact norm equals `‖G_0‖_F` at the
+    /// end of the sweep, avoiding the square-root precision loss of `√⟨X, X⟩`.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used to run QR, GEMM, and norm kernels.
+    ///
+    /// # Returns
+    /// The exact Frobenius norm `‖X‖_F` as `f64` (`0.0` if `ndim == 0`).
+    ///
+    /// # Errors
+    /// Propagates any GPU QR factorization, GEMM, or norm reduction errors.
+    ///
+    /// # References
+    /// - Oseledets, I. V. (2011). "Tensor-Train Decomposition." *SIAM Journal on Scientific
+    ///   Computing*, 33(5), 2295–2317 (Section 4.2).
     pub fn frobenius_norm(&self, client: &ComputeClient<R>) -> Result<f64> {
         let ndim = self.cores.len();
         if ndim == 0 {
@@ -2378,8 +3093,26 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> TtTensor<R, F> {
         right_cores[0].frobenius_norm(client)
     }
 
-    /// Exact inner product $\langle \mathcal{X}, \mathcal{Y} \rangle$ between two TT tensors of
-    /// identical shape computed directly in compressed TT format without reconstruction.
+    /// Computes the exact Frobenius inner product `⟨X, Y⟩` between two TT tensors of identical
+    /// shape directly in compressed TT format without reconstruction.
+    ///
+    /// Sweeps left-to-right across modes `k = 0, ..., N - 1`, updating a small transfer matrix
+    /// `E_k` of shape `r^X_k × r^Y_k` via two BLAS-3 GEMMs per mode in `O(N I r³)` flops.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used for GPU GEMM contractions.
+    /// - `other`: Second [`TtTensor`] with the same logical shape as `self`.
+    ///
+    /// # Returns
+    /// The exact inner product `⟨self, other⟩` as `f64` (`0.0` if `ndim == 0`).
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidConfig`] if `self.shape != other.shape`.
+    /// - Propagates any GPU GEMM or device transfer errors.
+    ///
+    /// # References
+    /// - Oseledets, I. V. (2011). "Tensor-Train Decomposition." *SIAM Journal on Scientific
+    ///   Computing*, 33(5), 2295–2317 (Section 4.2).
     pub fn dot(&self, client: &ComputeClient<R>, other: &Self) -> Result<f64> {
         if self.shape != other.shape {
             return Err(LibreSparseError::InvalidConfig(format!(
@@ -2436,10 +3169,39 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> TtTensor<R, F> {
     }
 }
 
-/// Tensor-Train SVD (TT-SVD, Oseledets 2011 Algorithm 1) on GPU.
+/// Compresses an `N`-way [`DenseTensor`] into Tensor-Train format on GPU via TT-SVD.
 ///
-/// Compresses an $N$-way [`DenseTensor`] into [`TtTensor`] format with relative Frobenius accuracy
-/// `config.rel_tol` and optional bond rank caps, using zero-copy column-major bond reshaping.
+/// Sequentially reshapes the remaining tensor `C` into `(r_k · I_k) × (I_{k+1} · ... · I_{N-1})`
+/// via zero-copy column-major views and computes a truncated thin SVD (using [`gesvd`] or
+/// optionally [`rsvd_dense`] when `config.use_rsvd` is enabled and a bond cap applies). Each
+/// left singular factor `U_k` becomes left-orthogonal TT core `G_k` of shape
+/// `[r_k, I_k, r_{k+1}]`, and `Σ_k V_kᵀ` carries forward to mode `k + 1`.
+///
+/// With uncapped ranks and `config.rel_tol = ε`, truncating each bond with threshold
+/// `δ = (ε / √(N - 1)) · ‖X‖_F` guarantees the quasi-optimal global bound
+/// `‖X - X̂‖_F ≤ ε · ‖X‖_F` (and within `√(N - 1)` of the best fixed-TT-rank approximation).
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used to run GPU SVD, norm, and reshaping kernels.
+/// - `tensor`: Input GPU-resident `N`-way [`DenseTensor`] to compress.
+/// - `config`: [`TtConfig`] specifying the target relative tolerance `rel_tol`, optional bond
+///   rank caps (`max_rank` / `max_ranks`), and optional randomized SVD parameters.
+///
+/// # Returns
+/// A GPU-resident [`TtTensor`] approximating `tensor`, with left-orthogonal cores
+/// `G_0, ..., G_{N-2}` and all singular-value weight concentrated in `G_{N-1}`.
+///
+/// # Errors
+/// - [`LibreSparseError::EmptyInput`] if `tensor` has zero dimensions or zero elements.
+/// - [`LibreSparseError::InvalidConfig`] if `config.rel_tol` is negative or non-finite,
+///   `config.max_rank == Some(0)`, or any entry of `config.max_ranks` is `0`.
+/// - [`LibreSparseError::DimensionMismatch`] if `config.max_ranks` is non-empty and its length
+///   is not `tensor.ndim() - 1`.
+/// - Propagates any GPU SVD (`gesvd` / `rsvd_dense`) or device transfer errors.
+///
+/// # References
+/// - Oseledets, I. V. (2011). "Tensor-Train Decomposition." *SIAM Journal on Scientific
+///   Computing*, 33(5), 2295–2317 (Algorithm 1).
 pub fn tt_svd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     tensor: &DenseTensor<R, F>,
@@ -2546,11 +3308,41 @@ pub fn tt_svd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     })
 }
 
-/// Tensor-Train Rounding (Oseledets 2011 Algorithm 2) on GPU.
+/// Re-compresses an existing [`TtTensor`] directly in compressed TT format via TT-Rounding.
 ///
-/// Re-compresses an existing [`TtTensor`] to accuracy `config.rel_tol` and/or lower bond rank caps
-/// directly in compressed TT format (right-to-left QR orthogonalization sweep followed by
-/// left-to-right SVD truncation sweep), never materializing the full $N$-way tensor.
+/// Performs a two-pass sweep on GPU without ever materializing the full `N`-way tensor,
+/// costing `O(N I r³)` flops:
+/// 1. **Right-to-left QR orthogonalization**: Makes cores `G_{N-1}, ..., G_1` right-orthogonal
+///    and absorbs each triangular factor into the preceding core, so `‖G_0‖_F = ‖X‖_F`.
+/// 2. **Left-to-right SVD truncation**: Computes a thin SVD ([`gesvd`]) of each core `G_k`
+///    (reshaped as `(r_k · I_k) × r_{k+1}`), truncating singular values using per-bond
+///    threshold `δ = (ε / √(N - 1)) · ‖X‖_F` and any configured bond rank caps, and absorbs
+///    `Σ_k V_kᵀ` into `G_{k+1}`.
+///
+/// Commonly used after TT algebraic operations (addition, Hadamard product, or operator
+/// application) that inflate internal bond ranks.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used to run GPU QR, SVD, and GEMM kernels.
+/// - `tt`: Existing GPU-resident [`TtTensor`] to re-compress.
+/// - `config`: [`TtConfig`] specifying the target relative tolerance `rel_tol` and optional
+///   bond rank caps (`max_rank` / `max_ranks`).
+///
+/// # Returns
+/// A new GPU-resident [`TtTensor`] with reduced bond ranks satisfying `‖tt - rounded‖_F ≤
+/// config.rel_tol · ‖tt‖_F` when bond ranks are uncapped.
+///
+/// # Errors
+/// - [`LibreSparseError::EmptyInput`] if `tt` has zero modes (`tt.ndim() == 0`).
+/// - [`LibreSparseError::InvalidConfig`] if `config.rel_tol` is negative or non-finite,
+///   `config.max_rank == Some(0)`, or any entry of `config.max_ranks` is `0`.
+/// - [`LibreSparseError::DimensionMismatch`] if `config.max_ranks` is non-empty and its length
+///   is not `tt.ndim() - 1`.
+/// - Propagates any GPU QR, SVD, or GEMM errors.
+///
+/// # References
+/// - Oseledets, I. V. (2011). "Tensor-Train Decomposition." *SIAM Journal on Scientific
+///   Computing*, 33(5), 2295–2317 (Algorithm 2).
 pub fn tt_round<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     tt: &TtTensor<R, F>,

@@ -1,27 +1,40 @@
-//! GPU multifrontal supernodal sparse direct Householder QR solver (`SparseQr`).
+//! GPU multifrontal supernodal sparse direct Householder QR solver ([`SparseQr`]).
 //!
-//! Computes a sparse multifrontal Householder QR factorization $A P_c = Q R$ for general
-//! rectangular ($m \ge n$) or square sparse matrices $A \in \mathbb{R}^{m \times n}$ directly on
-//! the GPU without forming the normal equations $A^T A$:
-//! - **Fill-reducing column ordering**: supports [`Ordering::Colamd`] (default, Davis–Gilbert–
-//!   Larimore–Ng COLAMD without forming $A^T A$), [`Ordering::Amd`], [`Ordering::NestedDissection`],
-//!   [`Ordering::Natural`], and [`Ordering::Custom`].
+//! Computes a sparse multifrontal Householder QR factorization `A P_c = Q R` for general
+//! overdetermined rectangular (`m ≥ n`) or square (`m = n`) sparse matrices `A ∈ ℝ^(m × n)`
+//! directly on the GPU without forming the normal equations `Aᵀ A` (avoiding squaring the
+//! condition number `κ(A)`):
+//!
+//! - **Fill-reducing column ordering**: supports [`Ordering::Colamd`] (recommended default;
+//!   COLAMD directly on `A` without forming `Aᵀ A`), [`Ordering::Amd`],
+//!   [`Ordering::NestedDissection`], [`Ordering::Rcm`], [`Ordering::Natural`], and
+//!   [`Ordering::Custom`].
 //! - **Conflict-free multifrontal assembly**: every child contribution block writes to a disjoint
-//!   row slice of its parent frontal matrix, so an entire elimination-tree level assembles in **one
-//!   parallel GPU launch** with zero atomics.
+//!   row slice of its parent frontal matrix, so an entire elimination-tree level assembles in
+//!   **one parallel GPU launch** with zero atomics.
 //! - **Hybrid batched SMEM + Tier-2 BLAS-3 execution**:
-//!   - Small frontal matrices (`h <= 32 && w <= 32`) are factored in parallel batched shared-memory
-//!     kernels (1 CTA per front).
-//!   - Large frontal matrices dispatch to Tier-2 blocked compact-WY [`geqrf`](crate::qr::geqrf)
-//!     and [`ormqr_submatrix`](crate::qr::ormqr_submatrix).
+//!   - Small frontal matrices (`h ≤ 32` and `w ≤ 32`) are factored in parallel batched
+//!     shared-memory Householder QR kernels (one workgroup per front).
+//!   - Large frontal matrices dispatch to Tier-2 blocked compact-WY [`crate::geqrf`] and
+//!     orthogonal reflector application (cf. [`crate::ormqr`]).
 //! - **Full thin-QR operations**:
-//!   - [`SparseQr::solve_ls`] & [`SparseQr::solve_ls_mat`]: overdetermined / square linear least
-//!     squares $\min_X \|A X - B\|_F$.
-//!   - [`SparseQr::apply_qt`] & [`SparseQr::apply_qt_mat`]: thin orthogonal projection $Q_1^T B$.
-//!   - [`SparseQr::apply_q`] & [`SparseQr::apply_q_mat`]: thin orthogonal application $Q_1 Y$.
+//!   - [`SparseQr::solve_ls`] & [`SparseQr::solve_ls_mat`]: overdetermined or square linear
+//!     least squares `min_X ‖A X - B‖_F`.
+//!   - [`SparseQr::apply_qt`] & [`SparseQr::apply_qt_mat`]: thin orthogonal projection `Q_1ᵀ B`.
+//!   - [`SparseQr::apply_q`] & [`SparseQr::apply_q_mat`]: thin orthogonal application `Q_1 Y`.
 //!   - [`SparseQr::solve_r`] & [`SparseQr::solve_r_mat`]: upper-triangular back-substitution
-//!     $R P_c^T X = C$.
-//! - Implements [`DirectSolver`] for square ($m = n$) nonsingular sparse systems.
+//!     `R P_cᵀ X = C`.
+//! - Implements [`DirectSolver`] for square (`m = n`) nonsingular sparse systems.
+//!
+//! # References
+//!
+//! - T. A. Davis, *"Algorithm 915, SuiteSparseQR: Multifrontal Multithreaded Rank-Revealing
+//!   Sparse QR Factorization"*, ACM TOMS 38(1):8:1–8:22, 2011.
+//! - J. R. Gilbert, E. G. Ng, and B. W. Peyton, *"An Efficient Algorithm to Compute Row and
+//!   Column Counts for Sparse Cholesky Factorization"*, SIAM J. Matrix Anal. Appl.
+//!   15(4):1075–1091, 1994.
+//! - T. A. Davis, J. R. Gilbert, S. I. Larimore, and E. G. Ng, *"A Column Approximate Minimum
+//!   Degree Ordering Algorithm"*, ACM TOMS 30(3):353–376, 2004 (COLAMD).
 
 use core::marker::PhantomData;
 use core::mem::size_of;
@@ -132,6 +145,16 @@ pub(crate) struct QrFrontMeta {
 }
 
 /// Complete CPU symbolic factorization plan for multifrontal supernodal [`SparseQr`].
+///
+/// Encodes the fill-reducing column permutation `P_c`, the post-ordered column elimination tree
+/// of `Aᵀ A` (computed in `O(nnz(A))` via the row-star graph without explicitly forming `Aᵀ A`),
+/// amalgamated supernode frontal dimensions, disjoint child-to-parent assembly offsets, original
+/// row assignments, and deterministic CSR scatter maps.
+///
+/// Built once for an `m × n` (`m ≥ n`) sparsity pattern and uploaded to the GPU via
+/// [`SparseQr::from_symbolic`] (or implicitly through [`SparseQr::analyze`] /
+/// [`SparseQr::analyze_csr`]) so repeated numeric QR factorizations on the same pattern reuse
+/// the entire symbolic structure and device buffers.
 #[derive(Debug, Clone)]
 pub struct SymbolicQr {
     pub(crate) nrows: usize,
@@ -155,7 +178,44 @@ pub struct SymbolicQr {
 }
 
 impl SymbolicQr {
-    /// Run symbolic QR analysis on a rectangular (`nrows >= ncols`) 0-based CSR sparsity pattern.
+    /// Runs symbolic QR analysis on a rectangular (`nrows ≥ ncols`) 0-based CSR sparsity pattern
+    /// using default [`SupernodeConfig`] amalgamation settings.
+    ///
+    /// Computes the fill-reducing column permutation `P_c`, constructs the `O(nnz(A))` row-star
+    /// graph whose filled structure matches the Cholesky factor of `(A P_c)ᵀ (A P_c)`, builds
+    /// the post-ordered column elimination tree and supernode fronts, assigns each non-empty row
+    /// of `A` to the front owning its minimum ordered column, and precomputes exact frontal
+    /// heights and CSR scatter tables.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis, *"Algorithm 915, SuiteSparseQR: Multifrontal Multithreaded Rank-Revealing
+    ///   Sparse QR Factorization"*, ACM TOMS 38(1):8:1–8:22, 2011.
+    /// - J. R. Gilbert, E. G. Ng, and B. W. Peyton, *"An Efficient Algorithm to Compute Row and
+    ///   Column Counts for Sparse Cholesky Factorization"*, SIAM J. Matrix Anal. Appl.
+    ///   15(4):1075–1091, 1994.
+    /// - T. A. Davis, J. R. Gilbert, S. I. Larimore, and E. G. Ng, *"A Column Approximate Minimum
+    ///   Degree Ordering Algorithm"*, ACM TOMS 30(3):353–376, 2004 (COLAMD).
+    ///
+    /// # Parameters
+    ///
+    /// - `nrows`: Number of rows `m` of `A` (must satisfy `nrows ≥ ncols`).
+    /// - `ncols`: Number of columns `n` of `A`.
+    /// - `row_ptr`: 0-based CSR row pointer slice of length `nrows + 1`.
+    /// - `col_ind`: 0-based CSR column index slice of length `row_ptr[nrows]`.
+    /// - `ordering`: Fill-reducing column [`Ordering`] (typically [`Ordering::Colamd`]).
+    ///
+    /// # Returns
+    ///
+    /// A [`SymbolicQr`] plan ready to inspect or upload via [`SparseQr::from_symbolic`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidMatrix`] if `nrows < ncols`.
+    /// - [`LibreSparseError::InvalidCsr`] if `(nrows, ncols, row_ptr, col_ind)` is not a valid
+    ///   0-based CSR pattern.
+    /// - [`LibreSparseError::InvalidConfig`] if `ordering` is [`Ordering::Custom`] and does not
+    ///   contain a valid permutation of `0..ncols`.
     pub fn analyze(
         nrows: usize,
         ncols: usize,
@@ -173,7 +233,40 @@ impl SymbolicQr {
         )
     }
 
-    /// Run symbolic QR analysis with custom [`SupernodeConfig`] amalgamation parameters.
+    /// Runs symbolic QR analysis on a rectangular (`nrows ≥ ncols`) 0-based CSR sparsity pattern
+    /// with custom [`SupernodeConfig`] amalgamation parameters.
+    ///
+    /// Identical to [`Self::analyze`], but allows tuning relaxed supernode merging to trade a
+    /// small amount of explicit zero padding in `R` for larger BLAS-3 frontal matrices.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis, *"Algorithm 915, SuiteSparseQR: Multifrontal Multithreaded Rank-Revealing
+    ///   Sparse QR Factorization"*, ACM TOMS 38(1):8:1–8:22, 2011.
+    /// - J. R. Gilbert, E. G. Ng, and B. W. Peyton, *"An Efficient Algorithm to Compute Row and
+    ///   Column Counts for Sparse Cholesky Factorization"*, SIAM J. Matrix Anal. Appl.
+    ///   15(4):1075–1091, 1994.
+    ///
+    /// # Parameters
+    ///
+    /// - `nrows`: Number of rows `m` of `A` (must satisfy `nrows ≥ ncols`).
+    /// - `ncols`: Number of columns `n` of `A`.
+    /// - `row_ptr`: 0-based CSR row pointer slice of length `nrows + 1`.
+    /// - `col_ind`: 0-based CSR column index slice of length `row_ptr[nrows]`.
+    /// - `ordering`: Fill-reducing column [`Ordering`] (typically [`Ordering::Colamd`]).
+    /// - `config`: [`SupernodeConfig`] controlling supernode amalgamation thresholds.
+    ///
+    /// # Returns
+    ///
+    /// A [`SymbolicQr`] plan ready to inspect or upload via [`SparseQr::from_symbolic`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidMatrix`] if `nrows < ncols`.
+    /// - [`LibreSparseError::InvalidCsr`] if `(nrows, ncols, row_ptr, col_ind)` is not a valid
+    ///   0-based CSR pattern.
+    /// - [`LibreSparseError::InvalidConfig`] if `ordering` is [`Ordering::Custom`] and does not
+    ///   contain a valid permutation of `0..ncols`.
     pub fn analyze_with_config(
         nrows: usize,
         ncols: usize,
@@ -441,55 +534,134 @@ impl SymbolicQr {
         })
     }
 
-    /// Number of rows `m` of $A$.
+    /// Returns the number of rows `m` of the analyzed matrix `A`.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Reference to this symbolic QR plan.
+    ///
+    /// # Returns
+    ///
+    /// Row count `m` (`≥ ncols()`).
     #[inline]
     pub fn nrows(&self) -> usize {
         self.nrows
     }
 
-    /// Number of columns `n` of $A$.
+    /// Returns the number of columns `n` of the analyzed matrix `A`.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Reference to this symbolic QR plan.
+    ///
+    /// # Returns
+    ///
+    /// Column count `n` (`≤ nrows()`).
     #[inline]
     pub fn ncols(&self) -> usize {
         self.ncols
     }
 
-    /// Number of nonzeros in the analyzed CSR pattern.
+    /// Returns the number of structural nonzeros in the analyzed CSR pattern of `A`.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Reference to this symbolic QR plan.
+    ///
+    /// # Returns
+    ///
+    /// Total nonzero count `nnz(A)`.
     #[inline]
     pub fn nnz_a(&self) -> usize {
         self.nnz_a
     }
 
-    /// Number of structural nonzeros in the upper-triangular factor $R$.
+    /// Returns the number of structural nonzeros in the upper-triangular factor `R`.
+    ///
+    /// Equals the true nonzero count of the Cholesky factor of `(A P_c)ᵀ (A P_c)` (excluding
+    /// supernodal amalgamation padding).
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Reference to this symbolic QR plan.
+    ///
+    /// # Returns
+    ///
+    /// Structural nonzero count `nnz(R)`.
     #[inline]
     pub fn nnz_r(&self) -> usize {
         self.nnz_r
     }
 
-    /// Number of amalgamated supernodes.
+    /// Returns the number of amalgamated supernode fronts in the column elimination tree.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Reference to this symbolic QR plan.
+    ///
+    /// # Returns
+    ///
+    /// Total count of supernode frontal matrices.
     #[inline]
     pub fn num_supernodes(&self) -> usize {
         self.fronts.len()
     }
 
-    /// Column permutation `col_perm` (`ordered col j` maps to `original col col_perm[j]`).
+    /// Returns the fill-reducing column permutation `P_c`.
+    ///
+    /// Ordered column `j` of `A P_c` corresponds to original column `col_perm[j]` of `A`.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Reference to this symbolic QR plan.
+    ///
+    /// # Returns
+    ///
+    /// Slice of length [`Self::ncols`] mapping ordered column indices to original column indices.
     #[inline]
     pub fn col_perm(&self) -> &[usize] {
         &self.col_perm
     }
 
-    /// Inverse column permutation (`original col c` maps to `ordered col inv_col_perm[c]`).
+    /// Returns the inverse column permutation `P_c⁻¹`.
+    ///
+    /// Original column `c` of `A` maps to ordered column `inv_col_perm[c]` of `A P_c`.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Reference to this symbolic QR plan.
+    ///
+    /// # Returns
+    ///
+    /// Slice of length [`Self::ncols`] mapping original column indices to ordered column indices.
     #[inline]
     pub fn inv_col_perm(&self) -> &[usize] {
         &self.inv_col_perm
     }
 
-    /// Largest frontal matrix height across the elimination tree.
+    /// Returns the largest frontal matrix height (row count) across the elimination tree.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Reference to this symbolic QR plan.
+    ///
+    /// # Returns
+    ///
+    /// Maximum frontal row count `max_s h_s`.
     #[inline]
     pub fn max_front_height(&self) -> usize {
         self.max_front_height
     }
 
-    /// Largest frontal matrix width across the elimination tree.
+    /// Returns the largest frontal matrix width (column count) across the elimination tree.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Reference to this symbolic QR plan.
+    ///
+    /// # Returns
+    ///
+    /// Maximum frontal column count `max_s w_s`.
     #[inline]
     pub fn max_front_width(&self) -> usize {
         self.max_front_width
@@ -1117,9 +1289,20 @@ struct QrLevelDev {
 
 /// GPU multifrontal supernodal sparse direct Householder QR solver.
 ///
-/// Factorizes general rectangular ($m \ge n$) or square sparse matrices $A P_c = Q R$ and solves
-/// linear least-squares problems $\min_x \|A x - b\|_2$, orthogonal projections $Q_1^T b$ /
-/// $Q_1 y$, and upper-triangular solves $R P_c^T x = c$ entirely on the GPU.
+/// Factorizes general overdetermined rectangular (`m ≥ n`) or square (`m = n`) sparse matrices
+/// `A P_c = Q R` directly on the GPU without forming the normal equations `Aᵀ A`. Ideal for
+/// ill-conditioned linear least squares, bundle adjustment / SLAM Gauss–Newton steps,
+/// constrained optimization, and square nonsingular systems where orthogonality is preferred
+/// over partial pivoting.
+///
+/// Follows the **analyze-once, factorize-many, solve-many** workflow:
+/// 1. Analyze a sparsity pattern once via [`Self::analyze`], [`Self::analyze_with_config`],
+///    [`Self::analyze_csr`], or [`Self::from_symbolic`].
+/// 2. Call [`Self::factorize`] for each numeric matrix matching that sparsity pattern.
+/// 3. Solve least-squares systems ([`Self::solve_ls`], [`Self::solve_ls_mat`]), apply thin
+///    orthogonal factors ([`Self::apply_qt`], [`Self::apply_qt_mat`], [`Self::apply_q`],
+///    [`Self::apply_q_mat`]), or back-substitute with `R` ([`Self::solve_r`],
+///    [`Self::solve_r_mat`]).
 pub struct SparseQr<R: Runtime, F: Float> {
     symbolic: SymbolicQr,
     pattern_id: Option<u64>,
@@ -1146,8 +1329,36 @@ pub struct SparseQr<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
-    /// Run symbolic QR analysis on a host CSR sparsity pattern (`nrows >= ncols`) and allocate
-    /// GPU workspaces.
+    /// Runs symbolic QR analysis on a host CSR sparsity pattern (`nrows ≥ ncols`) using default
+    /// [`SupernodeConfig`] settings and allocates persistent GPU workspaces.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis, *"Algorithm 915, SuiteSparseQR: Multifrontal Multithreaded Rank-Revealing
+    ///   Sparse QR Factorization"*, ACM TOMS 38(1):8:1–8:22, 2011.
+    /// - T. A. Davis, J. R. Gilbert, S. I. Larimore, and E. G. Ng, *"A Column Approximate Minimum
+    ///   Degree Ordering Algorithm"*, ACM TOMS 30(3):353–376, 2004 (COLAMD).
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client used to allocate device buffers and upload
+    ///   symbolic tables.
+    /// - `nrows`: Number of rows `m` of `A` (must satisfy `nrows ≥ ncols`).
+    /// - `ncols`: Number of columns `n` of `A`.
+    /// - `row_ptr`: 0-based CSR row pointer slice of length `nrows + 1`.
+    /// - `col_ind`: 0-based CSR column index slice of length `row_ptr[nrows]`.
+    /// - `ordering`: Fill-reducing column [`Ordering`] (typically [`Ordering::Colamd`]).
+    ///
+    /// # Returns
+    ///
+    /// An unfactorized [`SparseQr`] solver ready for [`Self::factorize`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidMatrix`] if `nrows < ncols`.
+    /// - [`LibreSparseError::InvalidCsr`] if `(nrows, ncols, row_ptr, col_ind)` is not a valid
+    ///   0-based CSR pattern.
+    /// - [`LibreSparseError::InvalidConfig`] if `ordering` is an invalid [`Ordering::Custom`].
     pub fn analyze(
         client: &ComputeClient<R>,
         nrows: usize,
@@ -1160,7 +1371,34 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
         Ok(Self::from_symbolic(client, symbolic))
     }
 
-    /// Run symbolic QR analysis on a host CSR sparsity pattern with custom [`SupernodeConfig`].
+    /// Runs symbolic QR analysis on a host CSR sparsity pattern with custom [`SupernodeConfig`]
+    /// amalgamation settings and allocates GPU workspaces.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis, *"Algorithm 915, SuiteSparseQR: Multifrontal Multithreaded Rank-Revealing
+    ///   Sparse QR Factorization"*, ACM TOMS 38(1):8:1–8:22, 2011.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client.
+    /// - `nrows`: Number of rows `m` of `A` (must satisfy `nrows ≥ ncols`).
+    /// - `ncols`: Number of columns `n` of `A`.
+    /// - `row_ptr`: 0-based CSR row pointer slice of length `nrows + 1`.
+    /// - `col_ind`: 0-based CSR column index slice of length `row_ptr[nrows]`.
+    /// - `ordering`: Fill-reducing column [`Ordering`] (typically [`Ordering::Colamd`]).
+    /// - `config`: [`SupernodeConfig`] controlling supernode amalgamation thresholds.
+    ///
+    /// # Returns
+    ///
+    /// An unfactorized [`SparseQr`] solver ready for [`Self::factorize`].
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidMatrix`] if `nrows < ncols`.
+    /// - [`LibreSparseError::InvalidCsr`] if `(nrows, ncols, row_ptr, col_ind)` is not a valid
+    ///   0-based CSR pattern.
+    /// - [`LibreSparseError::InvalidConfig`] if `ordering` is an invalid [`Ordering::Custom`].
     pub fn analyze_with_config(
         client: &ComputeClient<R>,
         nrows: usize,
@@ -1175,7 +1413,34 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
         Ok(Self::from_symbolic(client, symbolic))
     }
 
-    /// Run symbolic QR analysis on a device [`CsrMatrix`] (`nrows >= ncols`).
+    /// Runs symbolic QR analysis on a device [`CsrMatrix`] (`nrows ≥ ncols`) and allocates GPU
+    /// workspaces.
+    ///
+    /// Downloads `row_ptr` and `col_ind` once to the host to build [`SymbolicQr`] and records
+    /// `a.pattern_id()` so subsequent [`Self::factorize`] calls verify pattern compatibility in
+    /// `O(1)`.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis, *"Algorithm 915, SuiteSparseQR: Multifrontal Multithreaded Rank-Revealing
+    ///   Sparse QR Factorization"*, ACM TOMS 38(1):8:1–8:22, 2011.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client.
+    /// - `a`: Rectangular (`a.nrows() ≥ a.ncols()`) or square sparse matrix in device CSR format.
+    /// - `ordering`: Fill-reducing column [`Ordering`] (typically [`Ordering::Colamd`]).
+    ///
+    /// # Returns
+    ///
+    /// An unfactorized [`SparseQr`] solver bound to `a`'s sparsity pattern.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidMatrix`] if `a.nrows() < a.ncols()`.
+    /// - [`LibreSparseError::InvalidCsr`] if `a`'s CSR index arrays are invalid.
+    /// - [`LibreSparseError::InvalidConfig`] if `ordering` is an invalid [`Ordering::Custom`].
+    /// - [`LibreSparseError::DeviceError`] if reading `a`'s CSR pattern from the GPU fails.
     pub fn analyze_csr(
         client: &ComputeClient<R>,
         a: &CsrMatrix<R, F>,
@@ -1187,7 +1452,21 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
         Ok(solver)
     }
 
-    /// Upload a precomputed [`SymbolicQr`] plan to GPU and allocate workspaces.
+    /// Uploads a precomputed [`SymbolicQr`] plan to the GPU and allocates persistent factor and
+    /// solve workspaces.
+    ///
+    /// Allocates flat GPU storage for all frontal Householder factors (`front_values`), scalar
+    /// reflector weights (`tau_values`), frontal RHS staging (`rhs_front`), and back-substitution
+    /// scratch (`y_work`), along with static per-level assembly and solve tables.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: Active CubeCL compute client.
+    /// - `symbolic`: Precomputed [`SymbolicQr`] plan to take ownership of and upload.
+    ///
+    /// # Returns
+    ///
+    /// An unfactorized [`SparseQr`] solver ready for [`Self::factorize`].
     pub fn from_symbolic(client: &ComputeClient<R>, symbolic: SymbolicQr) -> Self {
         let num_snodes = symbolic.fronts.len();
         let front_bytes = symbolic.total_front_elems.max(1) * size_of::<F>();
@@ -1317,31 +1596,101 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
         }
     }
 
-    /// Borrow the underlying [`SymbolicQr`] analysis plan.
+    /// Borrows the underlying [`SymbolicQr`] analysis plan.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Reference to this solver.
+    ///
+    /// # Returns
+    ///
+    /// Immutable reference to the [`SymbolicQr`] plan (column permutation, frontal counts, and
+    /// nonzero statistics).
     #[inline]
     pub fn symbolic(&self) -> &SymbolicQr {
         &self.symbolic
     }
 
-    /// Number of rows `m` of $A$.
+    /// Returns the number of rows `m` of the analyzed matrix `A`.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Reference to this solver.
+    ///
+    /// # Returns
+    ///
+    /// Row count `m` (`≥ ncols()`).
     #[inline]
     pub fn nrows(&self) -> usize {
         self.symbolic.nrows
     }
 
-    /// Number of columns `n` of $A$.
+    /// Returns the number of columns `n` of the analyzed matrix `A`.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Reference to this solver.
+    ///
+    /// # Returns
+    ///
+    /// Column count `n` (`≤ nrows()`).
     #[inline]
     pub fn ncols(&self) -> usize {
         self.symbolic.ncols
     }
 
-    /// Returns `true` if [`factorize`](Self::factorize) has populated numeric QR factors.
+    /// Returns `true` if [`Self::factorize`] has populated numeric Householder QR factors.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Reference to this solver.
+    ///
+    /// # Returns
+    ///
+    /// `true` when the solver is ready for orthogonal applications and least-squares solves.
     #[inline]
     pub fn is_factorized(&self) -> bool {
         self.factorized
     }
 
-    /// Perform GPU multifrontal supernodal Householder QR factorization of `a`.
+    /// Performs GPU multifrontal supernodal Householder QR factorization `A P_c = Q R` of `a`.
+    ///
+    /// Scatters the numeric CSR entries of `a` into pre-allocated frontal matrices and traverses
+    /// the column elimination tree bottom-up level by level:
+    /// 1. Assembles all child contribution blocks into disjoint parent row slices in a single
+    ///    atomic-free GPU launch per level.
+    /// 2. Factors small fronts (`h_s ≤ 32` and `w_s ≤ 32`) in a batched shared-memory
+    ///    Householder QR kernel.
+    /// 3. Factors large fronts via Tier-2 blocked compact-WY [`crate::geqrf`].
+    ///
+    /// Householder reflectors (`v_j`, `τ_j`) and the upper-triangular `R` blocks are retained
+    /// on the GPU for subsequent [`Self::apply_qt`], [`Self::apply_q`], [`Self::solve_r`], and
+    /// [`Self::solve_ls`] calls. Can be called repeatedly for new numeric values sharing the
+    /// same sparsity pattern without re-running symbolic analysis.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis, *"Algorithm 915, SuiteSparseQR: Multifrontal Multithreaded Rank-Revealing
+    ///   Sparse QR Factorization"*, ACM TOMS 38(1):8:1–8:22, 2011.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Mutable reference to this solver; stores the Householder reflectors and `R`
+    ///   factor in device memory and sets [`Self::is_factorized`] to `true`.
+    /// - `client`: Active CubeCL compute client.
+    /// - `a`: Rectangular (`m × n`, `m ≥ n`) or square sparse matrix in device CSR format
+    ///   matching the analyzed dimensions and sparsity pattern.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` after enqueueing the multifrontal Householder QR factorization on `client`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a.nrows()`, `a.ncols()`, or `a.nnz()` does
+    ///   not match the analyzed symbolic plan.
+    /// - [`LibreSparseError::InvalidCsr`] if `self` was created via [`Self::analyze_csr`] and
+    ///   `a.pattern_id()` differs from the analyzed CSR pattern.
     pub fn factorize(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
         if a.nrows() != self.symbolic.nrows || a.ncols() != self.symbolic.ncols {
             return Err(LibreSparseError::DimensionMismatch {
@@ -1973,7 +2322,30 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
         Ok(())
     }
 
-    /// Compute the thin orthogonal projection $c = Q_1^T b \in \mathbb{R}^n$ from $b \in \mathbb{R}^m$.
+    /// Computes the thin orthogonal projection `c = Q_1ᵀ b ∈ ℝⁿ` from `b ∈ ℝᵐ`.
+    ///
+    /// Applies the stored multifrontal Householder reflectors in bottom-up elimination-tree
+    /// order without explicitly forming the dense orthogonal matrix `Q_1`.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis, *"Algorithm 915, SuiteSparseQR: Multifrontal Multithreaded Rank-Revealing
+    ///   Sparse QR Factorization"*, ACM TOMS 38(1):8:1–8:22, 2011.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Mutable reference to this factorized solver (reuses frontal RHS workspace).
+    /// - `client`: Active CubeCL compute client.
+    /// - `b`: Input device vector of length `m == self.nrows()`.
+    ///
+    /// # Returns
+    ///
+    /// A newly allocated [`DeviceVec`] of length `n == self.ncols()` containing `Q_1ᵀ b`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not been called yet.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.len() != self.nrows()`.
     pub fn apply_qt(
         &mut self,
         client: &ComputeClient<R>,
@@ -1998,7 +2370,33 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
         Ok(c)
     }
 
-    /// Compute the thin orthogonal projection $C = Q_1^T B \in \mathbb{R}^{n \times \text{nrhs}}$.
+    /// Computes the multi-RHS thin orthogonal projection `C = Q_1ᵀ B ∈ ℝ^(n × nrhs)` from
+    /// `B ∈ ℝ^(m × nrhs)`.
+    ///
+    /// Applies the stored multifrontal Householder reflectors simultaneously across all
+    /// `nrhs = b.ncols()` right-hand sides in bottom-up tree order.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis, *"Algorithm 915, SuiteSparseQR: Multifrontal Multithreaded Rank-Revealing
+    ///   Sparse QR Factorization"*, ACM TOMS 38(1):8:1–8:22, 2011.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Mutable reference to this factorized solver.
+    /// - `client`: Active CubeCL compute client.
+    /// - `b`: Column-major input [`DenseMatrix`] of dimensions `m × nrhs`, where
+    ///   `m == self.nrows()`.
+    ///
+    /// # Returns
+    ///
+    /// A newly allocated column-major [`DenseMatrix`] of dimensions `n × nrhs`
+    /// (`n == self.ncols()`) containing `Q_1ᵀ B`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not been called yet.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.nrows() != self.nrows()`.
     pub fn apply_qt_mat(
         &mut self,
         client: &ComputeClient<R>,
@@ -2016,7 +2414,30 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
         Ok(c)
     }
 
-    /// Apply thin $Q_1$: compute $x = Q_1 y \in \mathbb{R}^m$ from $y \in \mathbb{R}^n$.
+    /// Applies the thin orthogonal factor `Q_1`, computing `x = Q_1 y ∈ ℝᵐ` from `y ∈ ℝⁿ`.
+    ///
+    /// Traverses the column elimination tree top-down in reverse reflector order without
+    /// forming `Q_1` explicitly. Rows of `A` that are structurally empty remain zero in `x`.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis, *"Algorithm 915, SuiteSparseQR: Multifrontal Multithreaded Rank-Revealing
+    ///   Sparse QR Factorization"*, ACM TOMS 38(1):8:1–8:22, 2011.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Mutable reference to this factorized solver.
+    /// - `client`: Active CubeCL compute client.
+    /// - `y`: Input device vector of length `n == self.ncols()`.
+    ///
+    /// # Returns
+    ///
+    /// A newly allocated [`DeviceVec`] of length `m == self.nrows()` containing `Q_1 y`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not been called yet.
+    /// - [`LibreSparseError::DimensionMismatch`] if `y.len() != self.ncols()`.
     pub fn apply_q(
         &mut self,
         client: &ComputeClient<R>,
@@ -2041,7 +2462,33 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
         Ok(x)
     }
 
-    /// Apply thin $Q_1$: compute $X = Q_1 Y \in \mathbb{R}^{m \times \text{nrhs}}$.
+    /// Applies the thin orthogonal factor `Q_1` to multiple columns, computing
+    /// `X = Q_1 Y ∈ ℝ^(m × nrhs)` from `Y ∈ ℝ^(n × nrhs)`.
+    ///
+    /// Traverses the elimination tree top-down in reverse reflector order across all
+    /// `nrhs = y.ncols()` columns simultaneously.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis, *"Algorithm 915, SuiteSparseQR: Multifrontal Multithreaded Rank-Revealing
+    ///   Sparse QR Factorization"*, ACM TOMS 38(1):8:1–8:22, 2011.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Mutable reference to this factorized solver.
+    /// - `client`: Active CubeCL compute client.
+    /// - `y`: Column-major input [`DenseMatrix`] of dimensions `n × nrhs`, where
+    ///   `n == self.ncols()`.
+    ///
+    /// # Returns
+    ///
+    /// A newly allocated column-major [`DenseMatrix`] of dimensions `m × nrhs`
+    /// (`m == self.nrows()`) containing `Q_1 Y`.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not been called yet.
+    /// - [`LibreSparseError::DimensionMismatch`] if `y.nrows() != self.ncols()`.
     pub fn apply_q_mat(
         &mut self,
         client: &ComputeClient<R>,
@@ -2059,7 +2506,38 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
         Ok(x)
     }
 
-    /// Solve the upper-triangular system $R P_c^T x = c$ for a single RHS vector `c` (length `n`).
+    /// Solves the upper-triangular system `R P_cᵀ x = c` for a single right-hand side vector
+    /// `c ∈ ℝⁿ`.
+    ///
+    /// Performs top-down supernodal upper-triangular back-substitution on the GPU, unpermutes
+    /// the columns by `P_c` into `x`, and checks the device status flag for zero diagonal
+    /// entries of `R` (rank deficiency).
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis, *"Algorithm 915, SuiteSparseQR: Multifrontal Multithreaded Rank-Revealing
+    ///   Sparse QR Factorization"*, ACM TOMS 38(1):8:1–8:22, 2011.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Mutable reference to this factorized solver.
+    /// - `client`: Active CubeCL compute client.
+    /// - `c`: Right-hand side device vector of length `n == self.ncols()` (typically produced
+    ///   by [`Self::apply_qt`]).
+    /// - `x`: Output device vector of length `n == self.ncols()` overwritten with the solution.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` when `R` is nonsingular and `x` holds the back-substituted solution.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not been called yet.
+    /// - [`LibreSparseError::DimensionMismatch`] if `c.len() != self.ncols()` or
+    ///   `x.len() != self.ncols()`.
+    /// - [`LibreSparseError::SingularMatrix`] if a zero diagonal entry is encountered in `R`
+    ///   (indicating `A` is numerically rank-deficient).
+    /// - [`LibreSparseError::DeviceError`] if reading back the device singularity flag fails.
     pub fn solve_r(
         &mut self,
         client: &ComputeClient<R>,
@@ -2077,7 +2555,38 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
         self.solve_r_raw(client, c.handle(), n, x.handle(), n, 1)
     }
 
-    /// Solve the upper-triangular system $R P_c^T X = C$ for multiple column-major RHS `C`.
+    /// Solves the multi-RHS upper-triangular system `R P_cᵀ X = C` for column-major
+    /// [`DenseMatrix`]es.
+    ///
+    /// Performs batched top-down supernodal back-substitution across all `nrhs = c.ncols()`
+    /// columns, unpermutes columns by `P_c` into `x`, and verifies that `R` has no zero
+    /// diagonal entries.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis, *"Algorithm 915, SuiteSparseQR: Multifrontal Multithreaded Rank-Revealing
+    ///   Sparse QR Factorization"*, ACM TOMS 38(1):8:1–8:22, 2011.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Mutable reference to this factorized solver.
+    /// - `client`: Active CubeCL compute client.
+    /// - `c`: Column-major right-hand side matrix `C` of dimensions `n × nrhs`
+    ///   (`n == self.ncols()`, typically produced by [`Self::apply_qt_mat`]).
+    /// - `x`: Column-major output matrix `X` of dimensions `n × nrhs` overwritten with the
+    ///   solution.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` when `R` is nonsingular and `x` holds the solution.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not been called yet.
+    /// - [`LibreSparseError::DimensionMismatch`] if `c.nrows() != self.ncols()`,
+    ///   `x.nrows() != self.ncols()`, or `c.ncols() != x.ncols()`.
+    /// - [`LibreSparseError::SingularMatrix`] if `R` has a zero diagonal entry.
+    /// - [`LibreSparseError::DeviceError`] if reading back the device singularity flag fails.
     pub fn solve_r_mat(
         &mut self,
         client: &ComputeClient<R>,
@@ -2101,8 +2610,38 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
         self.solve_r_raw(client, c.handle(), c.ld(), x.handle(), x.ld(), c.ncols())
     }
 
-    /// Solve the sparse linear least-squares problem $\min_x \|A x - b\|_2$ (`b.len() == m`,
-    /// `x.len() == n`).
+    /// Solves the sparse linear least-squares problem `min_x ‖A x - b‖_2` using the computed
+    /// Householder QR factorization (`A P_c = Q R`).
+    ///
+    /// Computes `c = Q_1ᵀ b` via [`Self::apply_qt`] and then solves `R P_cᵀ x = c` via
+    /// [`Self::solve_r`]. For square nonsingular `A` (`m = n`), this solves `A x = b` directly
+    /// with backward stability proportional to `κ(A)` rather than `κ(A)²`.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis, *"Algorithm 915, SuiteSparseQR: Multifrontal Multithreaded Rank-Revealing
+    ///   Sparse QR Factorization"*, ACM TOMS 38(1):8:1–8:22, 2011.
+    /// - Å. Björck, *"Numerical Methods for Least Squares Problems"*, SIAM, 1996.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Mutable reference to this factorized solver.
+    /// - `client`: Active CubeCL compute client.
+    /// - `b`: Right-hand side device vector of length `m == self.nrows()`.
+    /// - `x`: Output device vector of length `n == self.ncols()` overwritten with the
+    ///   least-squares minimizer.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` when `A` has full column rank and `x` holds the least-squares solution.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not been called yet.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.len() != self.nrows()` or
+    ///   `x.len() != self.ncols()`.
+    /// - [`LibreSparseError::SingularMatrix`] if `R` is singular (column-rank-deficient `A`).
+    /// - [`LibreSparseError::DeviceError`] if checking the device singularity flag fails.
     pub fn solve_ls(
         &mut self,
         client: &ComputeClient<R>,
@@ -2127,8 +2666,38 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseQr<R, F> {
         self.solve_r(client, &c, x)
     }
 
-    /// Solve the multi-RHS sparse linear least-squares problem $\min_X \|A X - B\|_F$
-    /// (`b` is `m x nrhs`, `x` is `n x nrhs`).
+    /// Solves the multi-RHS sparse linear least-squares problem `min_X ‖A X - B‖_F` using the
+    /// computed Householder QR factorization (`A P_c = Q R`).
+    ///
+    /// Computes `C = Q_1ᵀ B` via [`Self::apply_qt_mat`] and then solves `R P_cᵀ X = C` via
+    /// [`Self::solve_r_mat`] across all `nrhs = b.ncols()` right-hand sides simultaneously.
+    ///
+    /// # References
+    ///
+    /// - T. A. Davis, *"Algorithm 915, SuiteSparseQR: Multifrontal Multithreaded Rank-Revealing
+    ///   Sparse QR Factorization"*, ACM TOMS 38(1):8:1–8:22, 2011.
+    /// - Å. Björck, *"Numerical Methods for Least Squares Problems"*, SIAM, 1996.
+    ///
+    /// # Parameters
+    ///
+    /// - `self`: Mutable reference to this factorized solver.
+    /// - `client`: Active CubeCL compute client.
+    /// - `b`: Column-major right-hand side matrix `B` of dimensions `m × nrhs`, where
+    ///   `m == self.nrows()`.
+    /// - `x`: Column-major output matrix `X` of dimensions `n × nrhs`, where
+    ///   `n == self.ncols()`, overwritten with the least-squares minimizers.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` when `A` has full column rank and `x` holds the least-squares solutions.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not been called yet.
+    /// - [`LibreSparseError::DimensionMismatch`] if `b.nrows() != self.nrows()`,
+    ///   `x.nrows() != self.ncols()`, or `b.ncols() != x.ncols()`.
+    /// - [`LibreSparseError::SingularMatrix`] if `R` is singular (column-rank-deficient `A`).
+    /// - [`LibreSparseError::DeviceError`] if checking the device singularity flag fails.
     pub fn solve_ls_mat(
         &mut self,
         client: &ComputeClient<R>,

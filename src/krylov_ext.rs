@@ -1,15 +1,33 @@
-//! Least-Squares & Flexible Krylov iterative solvers:
-//! - [`LsqrSolver`] / [`lsqr_solve`]: Preconditioned Paige–Saunders **LSQR** for damped rectangular
-//!   least squares $\min_x \|A x - b\|_2^2 + \|\operatorname{diag}(d) x\|_2^2$ via $M$-preconditioned
-//!   Golub–Kahan bidiagonalization (never forms $A^T A$ or squares $\kappa(A)$).
-//! - [`LsmrSolver`] / [`lsmr_solve`]: Preconditioned Fong–Saunders **LSMR** minimizing
-//!   $\|A^T r - D^2 x\|_{M^{-1}}$ monotonically at every iteration.
-//! - [`FgmresSolver`] / [`fgmres_solve`]: Flexible restarted **FGMRES(m)** permitting variable or
-//!   nonlinear preconditioners $M_j$ across iterations.
+//! Extended Krylov iterative solvers for rectangular least-squares problems, variable/nonlinear
+//! preconditioners, and low-memory non-symmetric systems.
+//!
+//! # Solvers
+//! - [`LsqrSolver`] / [`lsqr_solve`]: Preconditioned Paige–Saunders **LSQR** for rectangular and
+//!   Tikhonov-damped least-squares problems `min_x ‖A x - b‖₂² + ‖diag(d) x‖₂²` via
+//!   `M`-preconditioned Golub–Kahan bidiagonalization (never forms `Aᵀ A` and avoids squaring the
+//!   condition number `κ(A)`).
+//! - [`LsmrSolver`] / [`lsmr_solve`]: Preconditioned Fong–Saunders **LSMR**, mathematically
+//!   equivalent to MINRES on the normal equations, minimizing `‖Aᵀ r - D² x‖_{M⁻¹}` monotonically
+//!   at every iteration.
+//! - [`FgmresSolver`] / [`fgmres_solve`]: Flexible restarted **FGMRES(m)** permitting variable,
+//!   inner-iterative, or nonlinear preconditioners `M_j` that change from iteration to iteration.
 //! - [`FcgSolver`] / [`fcg_solve`]: Notay's truncated Flexible Conjugate Gradient **FCG(m_max)**
-//!   for SPD systems with variable preconditioners.
+//!   for SPD systems with variable or inexact SPD preconditioners (such as AMG K-cycles or inner
+//!   Krylov solvers).
 //! - [`IdrsSolver`] / [`idrs_solve`]: Sonneveld–van Gijzen right-preconditioned **IDR(s)** with
-//!   Sleijpen–van der Vorst $\omega$-stabilization for general non-symmetric systems.
+//!   Sleijpen–van der Vorst `ω`-stabilization for general non-symmetric systems in `O(s)` memory.
+//!
+//! # References
+//! - C. C. Paige and M. A. Saunders (1982), *LSQR: An Algorithm for Sparse Linear Equations and
+//!   Sparse Least Squares*, ACM Trans. Math. Softw., 8(1):43–71.
+//! - D. C.-L. Fong and M. A. Saunders (2011), *LSMR: An Iterative Algorithm for Sparse
+//!   Least-Squares Problems*, SIAM J. Sci. Comput., 33(5):2950–2971.
+//! - Y. Saad (1993), *A Flexible Inner-Outer Preconditioned GMRES Algorithm*, SIAM J. Sci.
+//!   Comput., 14(2):461–469.
+//! - Y. Notay (2000), *Flexible Conjugate Gradients*, SIAM J. Sci. Comput., 22(4):1444–1460.
+//! - P. Sonneveld and M. B. van Gijzen (2008), *IDR(s): A Family of Simple and Fast Algorithms
+//!   for Solving Large Nonsymmetric Systems of Linear Equations*, SIAM J. Sci. Comput.,
+//!   31(2):1035–1062.
 
 use core::mem::size_of;
 
@@ -652,12 +670,30 @@ fn read_f64_tri<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 // 1. Preconditioned LSQR (Paige & Saunders, 1982)
 // ============================================================================
 
-/// Workspace-reusable preconditioned **LSQR** solver for rectangular / damped least-squares
-/// problems $\min_x \|A x - b\|_2^2 + \|\operatorname{diag}(d) x\|_2^2$.
+/// Workspace-reusable preconditioned **LSQR** solver for rectangular, overdetermined,
+/// underdetermined, and Tikhonov-damped least-squares problems:
 ///
-/// Uses $M$-preconditioned Golub–Kahan bidiagonalization (requiring an SPD preconditioner `M` or
-/// [`IdentityPreconditioner`](crate::IdentityPreconditioner)), never forms $A^T A$, and avoids
-/// squaring the condition number $\kappa(A)$.
+/// `min_x ‖A x - b‖₂² + ‖diag(d) x‖₂²`
+///
+/// # Usage and Pairing
+/// Use `LsqrSolver` for sparse linear least-squares problems, ill-conditioned rectangular systems,
+/// tomographic/geophysical inverse problems, and Levenberg–Marquardt / Gauss–Newton subproblems.
+/// Unlike [`CgnrSolver`](crate::CgnrSolver), LSQR relies on Golub–Kahan bidiagonalization and
+/// **never forms `Aᵀ A`**, avoiding squaring the condition number `κ(A)` and providing superior
+/// numerical stability on poorly conditioned operators. When monotonic decrease of the
+/// normal-equation residual `‖Aᵀ r - D² x‖_{M⁻¹}` is preferred on inconsistent problems, consider
+/// [`LsmrSolver`].
+///
+/// Pairs with any [`RectangularOperator`] (such as [`CsrTransposePair`](crate::CsrTransposePair))
+/// and a **fixed, symmetric positive-definite (SPD)** right-side preconditioner `M` acting on the
+/// `n`-dimensional unknown space, such as [`IdentityPreconditioner`](crate::IdentityPreconditioner),
+/// [`JacobiPreconditioner`](crate::JacobiPreconditioner) (diagonal of `Aᵀ A + D²`), or
+/// [`BlockJacobiPreconditioner`](crate::BlockJacobiPreconditioner).
+///
+/// # References
+/// - C. C. Paige and M. A. Saunders (1982), *LSQR: An Algorithm for Sparse Linear Equations and
+///   Sparse Least Squares*, ACM Trans. Math. Softw., 8(1):43–71.
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, Chapter 8.
 pub struct LsqrSolver<R: Runtime, F: Float> {
     nrows: usize,
     ncols: usize,
@@ -678,7 +714,16 @@ pub struct LsqrSolver<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement> LsqrSolver<R, F> {
-    /// Pre-allocate an LSQR workspace for `m x n` rectangular operators.
+    /// Pre-allocate a reusable LSQR GPU workspace for `nrows × ncols` rectangular operators.
+    ///
+    /// # Parameters
+    /// - `client`: Compute client used to allocate device working vectors and reduction buffers.
+    /// - `nrows`: Number of rows `m` of the rectangular operator `A`.
+    /// - `ncols`: Number of columns `n` of the rectangular operator `A`.
+    ///
+    /// # Returns
+    /// An initialized [`LsqrSolver`] whose internal buffers are reused across [`Self::solve`] calls
+    /// with zero per-solve GPU allocations.
     pub fn new(client: &ComputeClient<R>, nrows: usize, ncols: usize) -> Self {
         Self {
             nrows,
@@ -700,11 +745,19 @@ impl<R: Runtime, F: Float + CubeElement> LsqrSolver<R, F> {
         }
     }
 
+    /// Number of rows `m` this workspace was allocated for.
+    ///
+    /// # Returns
+    /// Expected row dimension `m` of `op` and length of `b`.
     #[inline]
     pub fn nrows(&self) -> usize {
         self.nrows
     }
 
+    /// Number of columns `n` this workspace was allocated for.
+    ///
+    /// # Returns
+    /// Expected column dimension `n` of `op` and length of `x` (and optional `diag_damp`).
     #[inline]
     pub fn ncols(&self) -> usize {
         self.ncols
@@ -712,13 +765,50 @@ impl<R: Runtime, F: Float + CubeElement> LsqrSolver<R, F> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
-    /// Solve $\min_x \|A x - b\|_2^2 + \|\operatorname{diag}(d) x\|_2^2$ (when `diag_damp` is
-    /// `Some(d)`) or $\min_x \|A x - b\|_2^2$ (when `diag_damp` is `None`).
+    /// Solve the rectangular or damped least-squares problem
+    /// `min_x ‖A x - b‖₂² + ‖diag(d) x‖₂²` (or `min_x ‖A x - b‖₂²` when `diag_damp` is `None`)
+    /// via `M`-preconditioned Golub–Kahan bidiagonalization and Givens QR updates.
     ///
-    /// Converges when **either** the augmented residual $\|r\|_2 \le \max(\text{atol}, \text{rtol}
-    /// \|b\|_2)$ (consistent systems) **or** the normal-equation gradient
-    /// $\|A^T r - D^2 x\|_2 \le \max(\text{atol}, \text{rtol} \|A^T b\|_2)$ (inconsistent
-    /// least-squares systems).
+    /// # Algorithm
+    /// Runs Paige–Saunders bidiagonalization on the augmented operator `[A; diag(d)]` in the
+    /// `M`-inner product (`ṽ_k = M⁻¹ v_k`, `α_k = √⟨g_k, M⁻¹ g_k⟩`) and applies incremental
+    /// Givens rotations to reduce the bidiagonal matrix `B_k` to upper triangular form. Uses fused
+    /// GPU kernels to combine vector updates and squared-norm reductions, with a specialized
+    /// copy-free fast path when `precond.is_identity()` is `true`.
+    ///
+    /// Convergence is verified on the GPU against true residuals when **either**:
+    /// - the augmented residual satisfies `‖r‖₂ ≤ max(atol, rtol · ‖b‖₂)` (consistent systems), or
+    /// - the normal-equation gradient satisfies `‖Aᵀ r - D² x‖₂ ≤ max(atol, rtol · ‖Aᵀ b‖₂)`
+    ///   (inconsistent least-squares systems).
+    ///
+    /// # References
+    /// - C. C. Paige and M. A. Saunders (1982), *LSQR: An Algorithm for Sparse Linear Equations
+    ///   and Sparse Least Squares*, ACM Trans. Math. Softw., 8(1):43–71.
+    ///
+    /// # Parameters
+    /// - `client`: Compute client used to launch GPU kernels and synchronize scalar readbacks.
+    /// - `op`: Rectangular linear operator `A` (`m × n`) supporting forward and transpose applies.
+    /// - `precond`: Symmetric positive-definite preconditioner `M` on `ℝⁿ` approximating
+    ///   `Aᵀ A + diag(d)²` (or [`IdentityPreconditioner`](crate::IdentityPreconditioner)).
+    /// - `diag_damp`: Optional Tikhonov / Levenberg–Marquardt diagonal damping vector `d` of
+    ///   length `n`; pass `None` for undamped least squares.
+    /// - `b`: Right-hand side vector of length `m` on the device.
+    /// - `x`: Initial guess vector of length `n` on entry (zero initial guess takes a fast path);
+    ///   overwritten in-place with the computed least-squares solution on exit.
+    /// - `config`: Iteration limit, relative/absolute tolerances, and residual verification cadence.
+    ///
+    /// # Returns
+    /// A [`SolveReport`] reporting convergence status, iterations executed, and normal-equation
+    /// residual norm `‖Aᵀ (b - A x) - D² x‖₂` (relative to `‖Aᵀ b‖₂`).
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidConfig`] if `config` fails validation.
+    /// - [`LibreSparseError::EmptyInput`] if `nrows == 0` or `ncols == 0`.
+    /// - [`LibreSparseError::DimensionMismatch`] if `op`, `b`, `x`, or `diag_damp` dimensions do
+    ///   not match `(nrows, ncols)`.
+    /// - [`LibreSparseError::NumericalBreakdown`] if the preconditioner produces a non-positive or
+    ///   non-finite quadratic form `⟨g, M⁻¹ g⟩` (indicating `M` is not SPD).
+    /// - [`LibreSparseError::DeviceError`] or errors propagated from `op` or `precond`.
     #[allow(clippy::too_many_arguments)]
     pub fn solve<A, P>(
         &mut self,
@@ -1352,8 +1442,39 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
     }
 }
 
-/// Convenience wrapper allocating a temporary [`LsqrSolver`] workspace and solving
-/// $\min_x \|A x - b\|_2^2 + \|\operatorname{diag}(d) x\|_2^2$ via preconditioned **LSQR**.
+/// Solve a rectangular or Tikhonov-damped least-squares problem
+/// `min_x ‖A x - b‖₂² + ‖diag(d) x‖₂²` using preconditioned Paige–Saunders **LSQR**.
+///
+/// Convenience wrapper that allocates a temporary [`LsqrSolver`] workspace and delegates to
+/// [`LsqrSolver::solve`]. For repeated solves with the same operator shape `(m, n)`, reuse a
+/// persistent [`LsqrSolver`] to avoid per-call GPU buffer allocations.
+///
+/// # Algorithm
+/// Uses `M`-preconditioned Golub–Kahan bidiagonalization with Givens QR updates without forming
+/// `Aᵀ A`, avoiding squaring the condition number `κ(A)`.
+///
+/// # References
+/// - C. C. Paige and M. A. Saunders (1982), *LSQR: An Algorithm for Sparse Linear Equations and
+///   Sparse Least Squares*, ACM Trans. Math. Softw., 8(1):43–71.
+///
+/// # Parameters
+/// - `client`: Compute client used for GPU buffer allocation and kernel launches.
+/// - `op`: Rectangular linear operator `A` (`m × n`) implementing [`RectangularOperator`].
+/// - `precond`: Symmetric positive-definite preconditioner `M` on `ℝⁿ` (or
+///   [`IdentityPreconditioner`](crate::IdentityPreconditioner)).
+/// - `diag_damp`: Optional diagonal Tikhonov / Levenberg–Marquardt damping vector `d` of length
+///   `n`; pass `None` for undamped least squares.
+/// - `b`: Right-hand side vector of length `m` on the device.
+/// - `x`: Initial guess vector of length `n` on entry; overwritten with the computed solution on
+///   exit.
+/// - `config`: Iteration limit, relative/absolute tolerances, and check interval.
+///
+/// # Returns
+/// A [`SolveReport`] with convergence status, iteration count, and normal-equation residual norm.
+///
+/// # Errors
+/// Propagates all validation, dimension, numerical breakdown, and device errors from
+/// [`LsqrSolver::solve`].
 #[allow(clippy::too_many_arguments)]
 pub fn lsqr_solve<R, F, A, P>(
     client: &ComputeClient<R>,
@@ -1378,11 +1499,28 @@ where
 // 2. Preconditioned LSMR (Fong & Saunders, 2011)
 // ============================================================================
 
-/// Workspace-reusable preconditioned **LSMR** solver (Fong & Saunders, 2011) for damped
-/// rectangular least-squares problems $\min_x \|A x - b\|_2^2 + \|\operatorname{diag}(d) x\|_2^2$.
+/// Workspace-reusable preconditioned **LSMR** solver for rectangular, overdetermined,
+/// underdetermined, and Tikhonov-damped least-squares problems:
 ///
-/// Minimizes the normal-equation residual $\|A^T r - D^2 x\|_{M^{-1}}$ monotonically at every
-/// iteration and typically terminates sooner and more smoothly than LSQR on inconsistent systems.
+/// `min_x ‖A x - b‖₂² + ‖diag(d) x‖₂²`
+///
+/// # Usage and Pairing
+/// Use `LsmrSolver` for sparse linear least-squares and regularized inverse problems, especially
+/// **inconsistent** or early-stopped systems (e.g., inexact Gauss–Newton / Levenberg–Marquardt
+/// steps). Mathematically equivalent to MINRES on the normal equations `(Aᵀ A + D²) x = Aᵀ b`,
+/// LSMR minimizes the normal-equation residual `‖Aᵀ r - D² x‖_{M⁻¹}` **monotonically** at every
+/// iteration (whereas LSQR only guarantees monotonic decrease of `‖r‖₂`), typically terminating
+/// sooner and more smoothly without ever forming `Aᵀ A`.
+///
+/// Pairs with any [`RectangularOperator`] (such as [`CsrTransposePair`](crate::CsrTransposePair))
+/// and a **fixed, symmetric positive-definite (SPD)** preconditioner `M` on `ℝⁿ` such as
+/// [`IdentityPreconditioner`](crate::IdentityPreconditioner),
+/// [`JacobiPreconditioner`](crate::JacobiPreconditioner), or
+/// [`BlockJacobiPreconditioner`](crate::BlockJacobiPreconditioner).
+///
+/// # References
+/// - D. C.-L. Fong and M. A. Saunders (2011), *LSMR: An Iterative Algorithm for Sparse
+///   Least-Squares Problems*, SIAM J. Sci. Comput., 33(5):2950–2971.
 pub struct LsmrSolver<R: Runtime, F: Float> {
     nrows: usize,
     ncols: usize,
@@ -1404,7 +1542,16 @@ pub struct LsmrSolver<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement> LsmrSolver<R, F> {
-    /// Pre-allocate an LSMR workspace for `m x n` rectangular operators.
+    /// Pre-allocate a reusable LSMR GPU workspace for `nrows × ncols` rectangular operators.
+    ///
+    /// # Parameters
+    /// - `client`: Compute client used to allocate device working vectors and reduction buffers.
+    /// - `nrows`: Number of rows `m` of the rectangular operator `A`.
+    /// - `ncols`: Number of columns `n` of the rectangular operator `A`.
+    ///
+    /// # Returns
+    /// An initialized [`LsmrSolver`] whose internal buffers are reused across [`Self::solve`] calls
+    /// with zero per-solve GPU allocations.
     pub fn new(client: &ComputeClient<R>, nrows: usize, ncols: usize) -> Self {
         Self {
             nrows,
@@ -1427,11 +1574,19 @@ impl<R: Runtime, F: Float + CubeElement> LsmrSolver<R, F> {
         }
     }
 
+    /// Number of rows `m` this workspace was allocated for.
+    ///
+    /// # Returns
+    /// Expected row dimension `m` of `op` and length of `b`.
     #[inline]
     pub fn nrows(&self) -> usize {
         self.nrows
     }
 
+    /// Number of columns `n` this workspace was allocated for.
+    ///
+    /// # Returns
+    /// Expected column dimension `n` of `op` and length of `x` (and optional `diag_damp`).
     #[inline]
     pub fn ncols(&self) -> usize {
         self.ncols
@@ -1439,7 +1594,46 @@ impl<R: Runtime, F: Float + CubeElement> LsmrSolver<R, F> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
-    /// Solve $\min_x \|A x - b\|_2^2 + \|\operatorname{diag}(d) x\|_2^2$ via preconditioned LSMR.
+    /// Solve the rectangular or damped least-squares problem
+    /// `min_x ‖A x - b‖₂² + ‖diag(d) x‖₂²` (or `min_x ‖A x - b‖₂²` when `diag_damp` is `None`)
+    /// via preconditioned Fong–Saunders **LSMR**.
+    ///
+    /// # Algorithm
+    /// Combines `M`-preconditioned Golub–Kahan bidiagonalization of `[A; diag(d)]` with two
+    /// sequential Givens QR factorizations—first reducing `B_k` to upper bidiagonal `R_k`, then
+    /// reducing `R_kᵀ`—to update search directions `h`, `h̄`, and iterate `x` in a single fused GPU
+    /// kernel launch per iteration. Monotonically decreases `‖Aᵀ r - D² x‖_{M⁻¹}` and verifies
+    /// true residuals on the GPU before declaring convergence when either
+    /// `‖r‖₂ ≤ max(atol, rtol · ‖b‖₂)` or `‖Aᵀ r - D² x‖₂ ≤ max(atol, rtol · ‖Aᵀ b‖₂)`.
+    ///
+    /// # References
+    /// - D. C.-L. Fong and M. A. Saunders (2011), *LSMR: An Iterative Algorithm for Sparse
+    ///   Least-Squares Problems*, SIAM J. Sci. Comput., 33(5):2950–2971.
+    ///
+    /// # Parameters
+    /// - `client`: Compute client used to launch GPU kernels and synchronize scalar readbacks.
+    /// - `op`: Rectangular linear operator `A` (`m × n`) supporting forward and transpose applies.
+    /// - `precond`: Symmetric positive-definite preconditioner `M` on `ℝⁿ` (or
+    ///   [`IdentityPreconditioner`](crate::IdentityPreconditioner)).
+    /// - `diag_damp`: Optional diagonal Tikhonov / Levenberg–Marquardt damping vector `d` of length
+    ///   `n`; pass `None` for undamped least squares.
+    /// - `b`: Right-hand side vector of length `m` on the device.
+    /// - `x`: Initial guess vector of length `n` on entry (zero initial guess takes a fast path);
+    ///   overwritten in-place with the computed least-squares solution on exit.
+    /// - `config`: Iteration limit and relative/absolute residual tolerances.
+    ///
+    /// # Returns
+    /// A [`SolveReport`] reporting convergence status, iterations executed, and normal-equation
+    /// residual norm `‖Aᵀ (b - A x) - D² x‖₂` (relative to `‖Aᵀ b‖₂`).
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidConfig`] if `config` fails validation.
+    /// - [`LibreSparseError::EmptyInput`] if `nrows == 0` or `ncols == 0`.
+    /// - [`LibreSparseError::DimensionMismatch`] if `op`, `b`, `x`, or `diag_damp` dimensions do
+    ///   not match `(nrows, ncols)`.
+    /// - [`LibreSparseError::NumericalBreakdown`] if `⟨g, M⁻¹ g⟩` is negative or non-finite
+    ///   (indicating `M` is not SPD).
+    /// - [`LibreSparseError::DeviceError`] or errors propagated from `op` or `precond`.
     #[allow(clippy::too_many_arguments)]
     pub fn solve<A, P>(
         &mut self,
@@ -2080,8 +2274,41 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
     }
 }
 
-/// Convenience wrapper allocating a temporary [`LsmrSolver`] workspace and solving
-/// $\min_x \|A x - b\|_2^2 + \|\operatorname{diag}(d) x\|_2^2$ via preconditioned **LSMR**.
+/// Solve a rectangular or Tikhonov-damped least-squares problem
+/// `min_x ‖A x - b‖₂² + ‖diag(d) x‖₂²` using preconditioned Fong–Saunders **LSMR**.
+///
+/// Convenience wrapper that allocates a temporary [`LsmrSolver`] workspace and delegates to
+/// [`LsmrSolver::solve`]. For repeated solves of the same shape `(m, n)`, prefer reusing a
+/// [`LsmrSolver`] to eliminate per-call GPU allocations.
+///
+/// # Algorithm
+/// Applies `M`-preconditioned Golub–Kahan bidiagonalization with two sequential Givens QR
+/// factorizations, monotonically decreasing the normal-equation residual `‖Aᵀ r - D² x‖_{M⁻¹}`
+/// without forming `Aᵀ A`.
+///
+/// # References
+/// - D. C.-L. Fong and M. A. Saunders (2011), *LSMR: An Iterative Algorithm for Sparse
+///   Least-Squares Problems*, SIAM J. Sci. Comput., 33(5):2950–2971.
+///
+/// # Parameters
+/// - `client`: Compute client used for GPU buffer allocation and kernel launches.
+/// - `op`: Rectangular `m × n` operator `A` implementing [`RectangularOperator`].
+/// - `precond`: Symmetric positive-definite preconditioner `M` on `ℝⁿ` (or
+///   [`IdentityPreconditioner`](crate::IdentityPreconditioner)).
+/// - `diag_damp`: Optional diagonal damping vector `d` of length `n`; pass `None` for undamped
+///   least squares.
+/// - `b`: Right-hand side vector of length `m` on the device.
+/// - `x`: Initial guess vector of length `n` on entry; overwritten with the computed solution on
+///   exit.
+/// - `config`: Iteration limit and relative/absolute tolerances.
+///
+/// # Returns
+/// A [`SolveReport`] reporting convergence status, iterations executed, and normal-equation
+/// residual norms.
+///
+/// # Errors
+/// Propagates all validation, dimension, numerical breakdown, and device errors from
+/// [`LsmrSolver::solve`].
 #[allow(clippy::too_many_arguments)]
 pub fn lsmr_solve<R, F, A, P>(
     client: &ComputeClient<R>,
@@ -2106,11 +2333,26 @@ where
 // 3. Flexible Restarted GMRES — FGMRES(m) (Saad, 1993)
 // ============================================================================
 
-/// Workspace-reusable **Flexible GMRES(m)** (`FGMRES`, Saad 1993) solver.
+/// Workspace-reusable restarted **Flexible GMRES(m)** (`FGMRES`) solver for general non-symmetric
+/// linear systems `A x = b` with variable, inner-iterative, or nonlinear right preconditioners.
 ///
-/// Unlike [`GmresSolver`](crate::GmresSolver), `FgmresSolver` stores both the Arnoldi basis `V`
-/// (`n × (m + 1)`) and the preconditioned search directions `Z` (`n × m`, where $z_j = M_j^{-1} v_j$),
-/// enabling variable, inner-iterative, or nonlinear preconditioners across iterations.
+/// # Usage and Pairing
+/// Use `FgmresSolver` whenever the right preconditioner `M_j` changes across iterations—for
+/// example, inner Krylov solvers (GMRES-in-GMRES, PCG-in-FGMRES), variable-tolerance AMG
+/// K-cycles, domain-decomposition with inexact local solves, or nonlinear preconditioners. Unlike
+/// standard [`GmresSolver`](crate::GmresSolver), `FgmresSolver` stores both the orthonormal
+/// Arnoldi basis `V` (`n × (m + 1)`) and the explicitly preconditioned search directions `Z`
+/// (`n × m`, where `z_j = M_j⁻¹ v_j`), reconstructing the solution directly via `x ← x + Z y`
+/// without assuming `M_j` is constant. If the preconditioner is fixed (e.g., `ILU(0)`, `ILU(k)`,
+/// `ILUT`, fixed AMG V-cycle), standard [`GmresSolver`](crate::GmresSolver) uses roughly half the
+/// basis memory.
+///
+/// Pairs with any square [`LinearOperator`] and any [`Preconditioner`] (fixed or variable).
+///
+/// # References
+/// - Y. Saad (1993), *A Flexible Inner-Outer Preconditioned GMRES Algorithm*, SIAM J. Sci.
+///   Comput., 14(2):461–469.
+/// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, Section 9.4.1.
 pub struct FgmresSolver<R: Runtime, F: Float> {
     dim: usize,
     max_restart: usize,
@@ -2132,7 +2374,20 @@ pub struct FgmresSolver<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement> FgmresSolver<R, F> {
-    /// Allocate a reusable FGMRES workspace for `n x n` linear systems up to restart `max_restart`.
+    /// Allocate a reusable FGMRES GPU workspace for `n × n` linear systems up to restart
+    /// dimension `max_restart`.
+    ///
+    /// If a subsequent [`Self::solve`] call requests a larger effective restart dimension than
+    /// `max_restart`, the `V` and `Z` bases automatically grow once and are reused thereafter.
+    ///
+    /// # Parameters
+    /// - `client`: Compute client used to allocate the dense `V` and `Z` basis matrices and
+    ///   working vectors.
+    /// - `n`: System dimension (`op.nrows()`).
+    /// - `max_restart`: Initial Krylov subspace restart capacity `m` (clamped to at least `1`).
+    ///
+    /// # Returns
+    /// An initialized [`FgmresSolver`] workspace.
     pub fn new(client: &ComputeClient<R>, n: usize, max_restart: usize) -> Self {
         let cap = max_restart.max(1);
         Self {
@@ -2156,11 +2411,19 @@ impl<R: Runtime, F: Float + CubeElement> FgmresSolver<R, F> {
         }
     }
 
+    /// Problem dimension `n` this workspace was allocated for.
+    ///
+    /// # Returns
+    /// Expected system size `n` for `op`, `b`, and `x`.
     #[inline]
     pub fn dim(&self) -> usize {
         self.dim
     }
 
+    /// Current Krylov subspace restart capacity `max_restart`.
+    ///
+    /// # Returns
+    /// Maximum restart length `m` supported without reallocating `V` and `Z`.
     #[inline]
     pub fn max_restart(&self) -> usize {
         self.max_restart
@@ -2184,7 +2447,46 @@ impl<R: Runtime, F: Float + CubeElement> FgmresSolver<R, F> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> FgmresSolver<R, F> {
-    /// Solve `A x = b` with a possibly variable preconditioner `precond` using Flexible GMRES(m).
+    /// Solve a general non-symmetric linear system `A x = b` with a possibly variable right
+    /// preconditioner using restarted Flexible GMRES (`FGMRES(m)`).
+    ///
+    /// # Algorithm
+    /// Each restart cycle builds the Arnoldi relation `A Z_m = V_{m+1} H̄_m` where
+    /// `z_j = M_j⁻¹ v_j` is stored explicitly in `Z[:, j]` and `w = A z_j` is orthogonalized
+    /// against `V[:, 0..=j]` via BLAS-2 `gemv` Classical Gram–Schmidt (with a second CGS2 / DGKS
+    /// pass when `config.reorthogonalize` is `true`). Incremental Givens rotations reduce the
+    /// upper Hessenberg matrix `H̄_m` on the host, tracking the minimal residual norm
+    /// `|g_{j+1}| = ‖b - A x_{j+1}‖₂`. At cycle exit, `H y = g` is back-solved, `x` is updated as
+    /// `x ← x + Z[:, 0..k] y`, and the true Euclidean residual `‖b - A x‖₂` is verified against
+    /// `max(atol, rtol · ‖b‖₂)`.
+    ///
+    /// # References
+    /// - Y. Saad (1993), *A Flexible Inner-Outer Preconditioned GMRES Algorithm*, SIAM J. Sci.
+    ///   Comput., 14(2):461–469.
+    /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM, Section
+    ///   9.4.1.
+    ///
+    /// # Parameters
+    /// - `client`: Compute client used to execute GPU kernels and synchronize Hessenberg entries.
+    /// - `op`: Square `n × n` linear operator `A` implementing [`LinearOperator`].
+    /// - `precond`: Right preconditioner `M_j` implementing [`Preconditioner`] (may vary or be
+    ///   nonlinear across calls).
+    /// - `b`: Right-hand side vector of length `n` on the device.
+    /// - `x`: Initial guess vector of length `n` on entry; overwritten in-place with the computed
+    ///   solution on exit.
+    /// - `config`: Restart length `m`, iteration limit, tolerances, and reorthogonalization flag.
+    ///
+    /// # Returns
+    /// A [`SolveReport`] reporting convergence status, total Arnoldi iterations, and verified true
+    /// residual norms.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidConfig`] if `config.max_iters == 0` or `config.restart == 0`.
+    /// - [`LibreSparseError::EmptyInput`] if `self.dim == 0`.
+    /// - [`LibreSparseError::DimensionMismatch`] if `op.nrows()`, `b.len()`, or `x.len()` does not
+    ///   equal `self.dim`.
+    /// - [`LibreSparseError::DeviceError`] or errors propagated from `op`, `precond`, or BLAS-2
+    ///   `gemv`.
     pub fn solve<A, P>(
         &mut self,
         client: &ComputeClient<R>,
@@ -2486,7 +2788,39 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> FgmresSolver<R, F> 
     }
 }
 
-/// Convenience wrapper for restarted **Flexible GMRES(m)** (`FGMRES`, Saad 1993).
+/// Solve a general non-symmetric linear system `A x = b` with a possibly variable or nonlinear
+/// right preconditioner using restarted **Flexible GMRES(m)** (`FGMRES`).
+///
+/// Convenience wrapper that allocates a temporary [`FgmresSolver`] workspace and delegates to
+/// [`FgmresSolver::solve`]. For repeated solves of the same dimension `n`, prefer reusing an
+/// [`FgmresSolver`] to avoid reallocating the `V` and `Z` Krylov bases.
+///
+/// # Algorithm
+/// Builds the flexible Arnoldi factorization `A Z_m = V_{m+1} H̄_m` using BLAS-2 CGS / CGS2
+/// orthogonalization and Givens QR reduction, updating `x ← x + Z_k y` at each restart boundary.
+///
+/// # References
+/// - Y. Saad (1993), *A Flexible Inner-Outer Preconditioned GMRES Algorithm*, SIAM J. Sci.
+///   Comput., 14(2):461–469.
+///
+/// # Parameters
+/// - `client`: Compute client used for GPU buffer allocation and kernel launches.
+/// - `op`: Square `n × n` linear operator `A` implementing [`LinearOperator`].
+/// - `precond`: Right preconditioner `M_j` implementing [`Preconditioner`] (may vary across
+///   iterations).
+/// - `b`: Right-hand side vector of length `n` on the device.
+/// - `x`: Initial guess vector of length `n` on entry; overwritten with the computed solution on
+///   exit.
+/// - `config`: Restart length `m`, iteration limit, tolerances, and reorthogonalization flag.
+///
+/// # Returns
+/// A [`SolveReport`] reporting convergence status, total iterations, and verified true residuals.
+///
+/// # Errors
+/// - [`LibreSparseError::EmptyInput`] if `op.nrows() == 0`.
+/// - Propagates [`LibreSparseError::InvalidConfig`], [`LibreSparseError::DimensionMismatch`],
+///   [`LibreSparseError::DeviceError`], and operator/preconditioner errors from
+///   [`FgmresSolver::solve`].
 pub fn fgmres_solve<R, F, A, P>(
     client: &ComputeClient<R>,
     op: &A,
@@ -2514,17 +2848,25 @@ where
 // 4. Truncated Flexible Conjugate Gradient — FCG(m_max) (Notay, 2000)
 // ============================================================================
 
-/// Configuration for Notay's truncated Flexible Conjugate Gradient ([`FcgSolver`] / [`fcg_solve`]).
+/// Configuration for Notay's truncated Flexible Conjugate Gradient (`FCG(m_max)`) solver
+/// ([`FcgSolver`] / [`fcg_solve`]).
+///
+/// Controls the iteration budget, truncation window `m_max` for explicit `A`-orthogonalization
+/// against previous search directions, and stopping tolerances `‖r_k‖₂ ≤ max(atol, rtol · ‖b‖₂)`.
 #[derive(Debug, Clone, Copy)]
 pub struct FcgConfig {
-    /// Maximum number of iterations.
+    /// Maximum number of FCG iterations allowed. Must be `≥ 1` (default: `1_000`).
     pub max_iters: usize,
-    /// Number of previous search directions retained for A-orthogonalization (`m_max >= 1`,
-    /// default `10`; `1` corresponds to Polak–Ribière / IPC-CG).
+    /// Number of previous `(d_j, A d_j)` search-direction pairs retained in the ring buffer for
+    /// explicit `A`-orthogonalization (`m_max ≥ 1`, default: `10`). Setting `1` recovers
+    /// Polak–Ribière / Inexact Preconditioned CG (`IPCG`), while larger values (`5..=20`) recover
+    /// near-full CG optimality when the preconditioner varies strongly.
     pub truncation: usize,
-    /// Relative residual tolerance: `||r||_2 <= max(atol, rtol * ||b||_2)`.
+    /// Relative residual tolerance: converges when `‖r_k‖₂ ≤ max(atol, rtol · ‖b‖₂)`. Must be
+    /// finite and `≥ 0.0` (default: `1e-8`).
     pub rtol: f64,
-    /// Absolute residual tolerance floor.
+    /// Absolute residual tolerance floor: converges when `‖r_k‖₂ ≤ max(atol, rtol · ‖b‖₂)`.
+    /// Must be finite and `≥ 0.0` (default: `0.0`).
     pub atol: f64,
 }
 
@@ -2560,11 +2902,26 @@ impl FcgConfig {
     }
 }
 
-/// Workspace-reusable truncated **Flexible Conjugate Gradient** (`FCG(m_max)`, Notay 2000) solver
-/// for SPD systems with variable or inexact preconditioners.
+/// Workspace-reusable truncated **Flexible Conjugate Gradient** (`FCG(m_max)`) solver for
+/// symmetric positive-definite (SPD) linear systems `A x = b` with variable, inexact, or
+/// nonlinear preconditioners.
 ///
-/// Uses BLAS-2 `gemv` orthogonalization against a ring buffer of up to `truncation` previous
-/// `(d_j, A d_j)` pairs on GPU.
+/// # Usage and Pairing
+/// Standard [`PcgSolver`](crate::PcgSolver) assumes a **fixed** linear SPD preconditioner and can
+/// lose `A`-orthogonality or diverge if `M_k` varies from step to step. Use `FcgSolver` on SPD
+/// systems paired with **variable or nonlinear** SPD-like preconditioners such as:
+/// - Algebraic Multigrid K-cycles ([`AmgCycle::K`](crate::AmgCycle::K) in
+///   [`AmgPreconditioner`](crate::AmgPreconditioner)).
+/// - Inner Krylov solvers (e.g., PCG-in-FCG or GMRES-in-FCG) with loose or adaptive tolerances.
+/// - Domain decomposition preconditioners with inexact local iterative subdomain solves.
+///
+/// Retains a ring buffer of up to `truncation` (`m_max`) previous `(d_j, A d_j)` pairs on the GPU
+/// and performs explicit `A`-orthogonalization via two BLAS-2 `gemv` launches per iteration. For
+/// **fixed** SPD preconditioners, prefer [`PcgSolver`](crate::PcgSolver) for lower memory and
+/// fused kernel throughput.
+///
+/// # References
+/// - Y. Notay (2000), *Flexible Conjugate Gradients*, SIAM J. Sci. Comput., 22(4):1444–1460.
 pub struct FcgSolver<R: Runtime, F: Float> {
     dim: usize,
     max_trunc: usize,
@@ -2582,7 +2939,21 @@ pub struct FcgSolver<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement> FcgSolver<R, F> {
-    /// Pre-allocate an FCG workspace for `n x n` SPD systems with truncation window `max_trunc`.
+    /// Pre-allocate a reusable FCG GPU workspace for `n × n` SPD linear systems with initial
+    /// truncation window capacity `max_trunc`.
+    ///
+    /// If a subsequent [`Self::solve`] call requests a larger `config.truncation` than
+    /// `max_trunc`, the `(D, Q)` history matrices automatically grow once and are reused
+    /// thereafter.
+    ///
+    /// # Parameters
+    /// - `client`: Compute client used to allocate the dense `d_hist`/`q_hist` ring buffers and
+    ///   working vectors.
+    /// - `n`: System dimension (`op.nrows()`).
+    /// - `max_trunc`: Initial truncation window capacity `m_max` (clamped to at least `1`).
+    ///
+    /// # Returns
+    /// An initialized [`FcgSolver`] workspace.
     pub fn new(client: &ComputeClient<R>, n: usize, max_trunc: usize) -> Self {
         let cap = max_trunc.max(1);
         Self {
@@ -2602,6 +2973,10 @@ impl<R: Runtime, F: Float + CubeElement> FcgSolver<R, F> {
         }
     }
 
+    /// Problem dimension `n` this workspace was allocated for.
+    ///
+    /// # Returns
+    /// Expected system size `n` for `op`, `b`, and `x`.
     #[inline]
     pub fn dim(&self) -> usize {
         self.dim
@@ -2620,7 +2995,46 @@ impl<R: Runtime, F: Float + CubeElement> FcgSolver<R, F> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> FcgSolver<R, F> {
-    /// Solve SPD `A x = b` with a possibly variable preconditioner using truncated `FCG(m_max)`.
+    /// Solve the symmetric positive-definite linear system `A x = b` with a possibly variable
+    /// preconditioner using Notay's truncated Flexible Conjugate Gradient `FCG(m_max)`.
+    ///
+    /// # Algorithm
+    /// At each iteration `k`:
+    /// 1. Applies the (possibly varying) preconditioner `z_k = M_k⁻¹ r_k`.
+    /// 2. Explicitly `A`-orthogonalizes `d_k = z_k - Σ_j (⟨z_k, q_j⟩ / ⟨d_j, q_j⟩) d_j` against
+    ///    the `min(k, m_max)` stored `(d_j, q_j = A d_j)` pairs via two BLAS-2 `gemv` launches.
+    /// 3. Computes `q_k = A d_k`, exact line-search step `α_k = ⟨d_k, r_k⟩ / ⟨d_k, q_k⟩`, updates
+    ///    `x_{k+1} = x_k + α_k d_k` and `r_{k+1} = r_k - α_k q_k`, and stores `(d_k, q_k)` into
+    ///    ring-buffer slot `k mod m_max`.
+    ///
+    /// Terminates when `‖r_k‖₂ ≤ max(atol, rtol · ‖b‖₂)` or `config.max_iters` is reached.
+    ///
+    /// # References
+    /// - Y. Notay (2000), *Flexible Conjugate Gradients*, SIAM J. Sci. Comput., 22(4):1444–1460.
+    ///
+    /// # Parameters
+    /// - `client`: Compute client used to launch GPU kernels and scalar reductions.
+    /// - `op`: Symmetric positive-definite `n × n` linear operator `A` implementing
+    ///   [`LinearOperator`].
+    /// - `precond`: Preconditioner `M_k` implementing [`Preconditioner`] (may vary or be nonlinear
+    ///   across iterations).
+    /// - `b`: Right-hand side vector of length `n` on the device.
+    /// - `x`: Initial guess vector of length `n` on entry; overwritten in-place with the computed
+    ///   solution on exit.
+    /// - `config`: Iteration limit, truncation window `m_max`, and relative/absolute tolerances.
+    ///
+    /// # Returns
+    /// A [`SolveReport`] reporting convergence status, iterations executed, and Euclidean residual
+    /// norms.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidConfig`] if `config` fails validation.
+    /// - [`LibreSparseError::EmptyInput`] if `self.dim == 0`.
+    /// - [`LibreSparseError::DimensionMismatch`] if `op.nrows()`, `b.len()`, or `x.len()` does not
+    ///   match `self.dim`.
+    /// - [`LibreSparseError::NumericalBreakdown`] if `⟨d_k, A d_k⟩ ≤ 0` or non-finite (indicating
+    ///   `A` is not SPD).
+    /// - [`LibreSparseError::DeviceError`] or errors propagated from `op`, `precond`, or `gemv`.
     pub fn solve<A, P>(
         &mut self,
         client: &ComputeClient<R>,
@@ -2827,7 +3241,48 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> FcgSolver<R, F> {
     }
 }
 
-/// Convenience wrapper for truncated **Flexible Conjugate Gradient** (`FCG(m_max)`, Notay 2000).
+/// Solves a symmetric positive-definite (SPD) linear system `A x = b` with a possibly variable
+/// or nonlinear preconditioner using truncated **Flexible Conjugate Gradient** (`FCG(m_max)`).
+///
+/// Convenience one-shot wrapper around [`FcgSolver::new`] and [`FcgSolver::solve`]. For
+/// repeated solves of the same dimension `n`, prefer reusing an [`FcgSolver`] to avoid
+/// reallocating the `(d, A d)` direction-history ring buffers on every call.
+///
+/// # Algorithm
+///
+/// Executes Notay's truncated Flexible CG: at each iteration `k`, applies the (possibly
+/// iteration-dependent) preconditioner `z_k = M_k⁻¹ r_k`, explicitly `A`-orthogonalizes `z_k`
+/// against the most recent `min(k, m_max)` stored search directions `(d_j, q_j = A d_j)` via
+/// two BLAS-2 `gemv` launches, updates `x` and `r` along the resulting direction `d_k`, and
+/// overwrites ring-buffer slot `k mod m_max`.
+///
+/// # References
+///
+/// - Y. Notay, *"Flexible Conjugate Gradients"*, SIAM J. Sci. Comput., 22(4):1444–1460, 2000.
+///
+/// # Parameters
+///
+/// - `client`: CubeCL compute client used to allocate temporary workspace and launch kernels.
+/// - `op`: Symmetric positive-definite `n × n` [`LinearOperator`] representing `A`.
+/// - `precond`: Possibly variable or nonlinear [`Preconditioner`] (e.g., an inner iterative
+///   solver, inexact AMG cycle, or adaptive domain-decomposition preconditioner).
+/// - `b`: Right-hand side device vector of length `n`.
+/// - `x`: Initial guess on entry; overwritten in place with the computed solution on exit.
+/// - `config`: Iteration limit, truncation window `m_max`, and stopping tolerances
+///   ([`FcgConfig`]).
+///
+/// # Returns
+///
+/// A [`SolveReport`] reporting convergence, iteration count, and Euclidean residual norms.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::EmptyInput`] if `op.nrows() == 0`.
+/// - [`LibreSparseError::InvalidConfig`] if `config` fails validation.
+/// - [`LibreSparseError::DimensionMismatch`] if `b.len() != op.nrows()` or `x.len() != op.nrows()`.
+/// - [`LibreSparseError::NumericalBreakdown`] if `⟨d, A d⟩ ≤ 0` or is non-finite (indicating
+///   `A` is not SPD).
+/// - [`LibreSparseError::DeviceError`] if a device readback fails.
 pub fn fcg_solve<R, F, A, P>(
     client: &ComputeClient<R>,
     op: &A,
@@ -2854,19 +3309,29 @@ where
 // 5. Right-Preconditioned IDR(s) (Sonneveld & van Gijzen, 2008)
 // ============================================================================
 
-/// Configuration for right-preconditioned **IDR(s)** ([`IdrsSolver`] / [`idrs_solve`]).
+/// Configuration parameters for right-preconditioned **IDR(s)** ([`IdrsSolver`] / [`idrs_solve`]).
+///
+/// Controls the shadow-space dimension `s`, iteration budget, stopping tolerances, and the
+/// Sleijpen–van der Vorst `ω`-stabilization angle threshold.
 #[derive(Debug, Clone, Copy)]
 pub struct IdrsConfig {
-    /// Maximum number of matrix-vector products / iterations.
+    /// Maximum number of matrix-vector products (`op.apply` calls) permitted before terminating
+    /// with `converged = false` (must be `>= 1`; default `1_000`).
     pub max_iters: usize,
-    /// Shadow space dimension `s` (default `4`; typical values `2..=8`).
+    /// Dimension `s` of the orthonormal shadow space `P` (`n × s`, must be `>= 1`; default `4`,
+    /// typical values `2..=8`). Larger `s` increases work and storage linearly (`O(s)` vectors)
+    /// while approaching full-GMRES convergence on strongly non-normal matrices; `s = 1` behaves
+    /// similarly to BiCGSTAB.
     pub s: usize,
-    /// Relative residual tolerance: `||r||_2 <= max(atol, rtol * ||b||_2)`.
+    /// Relative Euclidean residual tolerance (must be finite and `>= 0.0`; default `1e-8`).
+    /// Convergence requires `‖r_k‖₂ ≤ max(atol, rtol · ‖b‖₂)`.
     pub rtol: f64,
-    /// Absolute residual tolerance floor.
+    /// Absolute Euclidean residual tolerance floor (must be finite and `>= 0.0`; default `0.0`).
     pub atol: f64,
-    /// Sleijpen–van der Vorst $\omega$-stabilization angle threshold $\kappa \in [0, 1]$
-    /// (default `0.7`).
+    /// Sleijpen–van der Vorst `ω`-stabilization angle threshold `κ ∈ [0, 1]` (default `0.7`).
+    /// Whenever `|cos ∠(t, r)| < angle`, `ω` is rescaled away from zero to preserve convergence
+    /// on matrices with strongly skew-symmetric or complex-conjugate spectra. Setting `0.0`
+    /// disables angle stabilization (pure minimal-residual `ω`).
     pub angle: f64,
 }
 
@@ -2968,11 +3433,37 @@ fn splitmix64(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Workspace-reusable right-preconditioned **IDR(s)** (Sonneveld & van Gijzen, 2008) solver for
+/// Workspace-reusable right-preconditioned **IDR(s)** (Induced Dimension Reduction) solver for
 /// general non-symmetric linear systems `A x = b`.
 ///
-/// Requires only `O(s)` workspace vectors (`s = 4` default) and often converges faster and more
-/// reliably than BiCGSTAB on strongly non-symmetric convection-diffusion and circuit matrices.
+/// Implements the biorthogonalized Sonneveld–van Gijzen `IDR(s)` algorithm, generating residuals
+/// in nested shrinking Sonneveld spaces `G_j` of codimension `s` using only `O(s)` workspace
+/// vectors (`3 s + 4` vectors of length `n`, with `s = 4` by default).
+///
+/// # When to Use
+///
+/// - **Matrix class**: General non-symmetric, indefinite, or strongly non-normal square linear
+///   systems (convection-dominated PDEs, Helmholtz/Maxwell systems, circuit simulation) where
+///   short-recurrence [`crate::BiCgStabSolver`] stagnates or oscillates, yet restarted
+///   [`crate::GmresSolver`] requires too much basis memory (`m` large).
+/// - **Preconditioning**: Uses **right** preconditioning (`A M⁻¹ u = b`, `x = M⁻¹ u`), so the
+///   tracked residual is the exact unpreconditioned residual `r = b - A x`. Pairs naturally with
+///   [`crate::Ilu0Preconditioner`], [`crate::IlukPreconditioner`], [`crate::IlutPreconditioner`],
+///   [`crate::SpaiPreconditioner`], or [`crate::AinvPreconditioner`].
+/// - **Workspace reuse**: Pre-allocates the deterministic orthonormal shadow basis `P` (`n × s`),
+///   search/image matrices `U` and `G` (`n × s`), and scratch vectors once in [`IdrsSolver::new`];
+///   automatically expands capacity once if a subsequent [`IdrsSolver::solve`] requests a larger `s`.
+///
+/// # References
+///
+/// - P. Sonneveld and M. B. van Gijzen, *"IDR(s): A Family of Simple and Fast Algorithms for
+///   Solving Large Nonsymmetric Systems of Linear Equations"*, SIAM J. Sci. Comput.,
+///   31(2):1035–1062, 2008.
+/// - M. B. van Gijzen and P. Sonneveld, *"Algorithm 913: An Elegant IDR(s) Variant that
+///   Efficiently Exploits Biorthogonality Properties"*, ACM Trans. Math. Softw., 38(1):5:1–5:19,
+///   2011.
+/// - G. L. G. Sleijpen and H. A. van der Vorst, *"Maintaining Convergence Properties of
+///   BiCGstab Methods in Finite Precision Arithmetic"*, Numerical Algorithms, 10(2):203–223, 1995.
 pub struct IdrsSolver<R: Runtime, F: Float> {
     dim: usize,
     max_s: usize,
@@ -2989,7 +3480,22 @@ pub struct IdrsSolver<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IdrsSolver<R, F> {
-    /// Pre-allocate an IDR(s) workspace for `n x n` linear systems up to shadow dimension `max_s`.
+    /// Pre-allocates an IDR(s) workspace for `n × n` linear systems up to shadow dimension
+    /// `max_s`.
+    ///
+    /// Builds a deterministic, well-conditioned orthonormal shadow basis `P` (`n × max_s.max(1)`)
+    /// using a seeded `splitmix64` sequence orthogonalized via Modified Gram–Schmidt in `f64`.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to allocate GPU buffers and upload `P`.
+    /// - `n`: Matrix and vector dimension.
+    /// - `max_s`: Initial shadow-space capacity (clamped to at least `1`; grows on demand if a
+    ///   later [`IdrsSolver::solve`] requests a larger [`IdrsConfig::s`]).
+    ///
+    /// # Returns
+    ///
+    /// A new [`IdrsSolver`] ready for repeated solves of dimension `n`.
     pub fn new(client: &ComputeClient<R>, n: usize, max_s: usize) -> Self {
         let cap = max_s.max(1);
         let p_mat = Self::build_shadow_basis(client, n, cap);
@@ -3046,6 +3552,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IdrsSolver<R, F> {
             .expect("valid shadow basis matrix dimensions")
     }
 
+    /// Returns the problem dimension `n` this workspace was allocated for.
     #[inline]
     pub fn dim(&self) -> usize {
         self.dim
@@ -3062,7 +3569,58 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IdrsSolver<R, F> {
         self.s_handle = client.empty(s * size_of::<F>());
     }
 
-    /// Solve general non-symmetric `A x = b` via right-preconditioned **IDR(s)**.
+    /// Solves a general non-symmetric linear system `A x = b` via right-preconditioned **IDR(s)**,
+    /// reusing this workspace.
+    ///
+    /// # Algorithm
+    ///
+    /// Implements the van Gijzen–Sonneveld biorthogonalized `IDR(s)` cycle (`s_eff = min(config.s, n)`):
+    ///
+    /// 1. Projects the current residual `f = Pᵀ r` onto the orthonormal shadow space `P`.
+    /// 2. For `k = 0 .. s_eff`, solves the small `(s_eff - k) × (s_eff - k)` dense system
+    ///    `M[k.., k..] c = f[k..]` on the host via partial-pivoting LU, forms
+    ///    `v = r - ∑ c_i G[:, i]`, applies right preconditioning `z = M⁻¹ v`, builds
+    ///    `U[:, k] = ω z + ∑ c_i U[:, i]` and `G[:, k] = A U[:, k]`, biorthogonalizes `(G[:, k], U[:, k])`
+    ///    against columns `0..k` with respect to `P`, and updates `(x, r)` to drive `r` into the
+    ///    next Sonneveld space `G_{j+1}`.
+    /// 3. Computes a new stabilization scalar `ω = ⟨t, r⟩ / ‖t‖₂²` (with `t = A M⁻¹ r`), applying
+    ///    Sleijpen–van der Vorst angle stabilization whenever `|⟨t, r⟩ / (‖t‖₂ ‖r‖₂)| < config.angle`,
+    ///    and updates `x ← x + ω M⁻¹ r`, `r ← r - ω t`.
+    /// 4. Counts every `op.apply` call as one iteration and checks `‖r‖₂ ≤ max(atol, rtol · ‖b‖₂)`.
+    ///
+    /// # References
+    ///
+    /// - P. Sonneveld and M. B. van Gijzen, *"IDR(s): A Family of Simple and Fast Algorithms for
+    ///   Solving Large Nonsymmetric Systems of Linear Equations"*, SIAM J. Sci. Comput.,
+    ///   31(2):1035–1062, 2008.
+    /// - M. B. van Gijzen and P. Sonneveld, *"Algorithm 913: An Elegant IDR(s) Variant that
+    ///   Efficiently Exploits Biorthogonality Properties"*, ACM Trans. Math. Softw., 38(1):5:1–5:19,
+    ///   2011.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to launch GPU kernels.
+    /// - `op`: Square `n × n` [`LinearOperator`] representing `A`.
+    /// - `precond`: Stationary right [`Preconditioner`] approximating `A⁻¹`.
+    /// - `b`: Right-hand side device vector of length `n`.
+    /// - `x`: Initial guess on entry; overwritten in place with the approximate solution on exit.
+    /// - `config`: Shadow dimension `s`, iteration cap, tolerances, and angle stabilization
+    ///   threshold ([`IdrsConfig`]).
+    ///
+    /// # Returns
+    ///
+    /// A [`SolveReport`] containing convergence status, total operator-application count, and
+    /// initial/final/relative Euclidean residual norms.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::InvalidConfig`] if `config` fails validation.
+    /// - [`LibreSparseError::EmptyInput`] if `self.dim() == 0`.
+    /// - [`LibreSparseError::DimensionMismatch`] if `op.nrows()`, `b.len()`, or `x.len()` does
+    ///   not equal `self.dim()`.
+    /// - [`LibreSparseError::NumericalBreakdown`] if the small shadow matrix `M` is singular, a
+    ///   diagonal pivot `M[k, k]` vanishes, `‖A M⁻¹ r‖₂ == 0`, or `ω` is zero/non-finite.
+    /// - [`LibreSparseError::DeviceError`] if a device readback fails.
     pub fn solve<A, P>(
         &mut self,
         client: &ComputeClient<R>,
@@ -3424,7 +3982,52 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IdrsSolver<R, F> {
     }
 }
 
-/// Convenience wrapper for right-preconditioned **IDR(s)** (Sonneveld & van Gijzen, 2008).
+/// Solves a general non-symmetric linear system `A x = b` using right-preconditioned **IDR(s)**
+/// (Induced Dimension Reduction).
+///
+/// Convenience one-shot wrapper around [`IdrsSolver::new`] and [`IdrsSolver::solve`]. For
+/// repeated solves of the same dimension `n`, prefer reusing an [`IdrsSolver`] to avoid
+/// rebuilding the orthonormal shadow basis `P` and reallocating GPU workspace on every call.
+///
+/// # Algorithm
+///
+/// Runs the van Gijzen–Sonneveld biorthogonalized right-preconditioned `IDR(s)` method with
+/// shadow dimension `s = min(config.s, n)`, forcing successive residuals into shrinking
+/// Sonneveld spaces `G_j` using `O(s)` storage (`3 s + 4` device vectors), small host LU solves
+/// on the `s × s` shadow matrix `M`, and Sleijpen–van der Vorst angle-stabilized `ω` updates.
+///
+/// # References
+///
+/// - P. Sonneveld and M. B. van Gijzen, *"IDR(s): A Family of Simple and Fast Algorithms for
+///   Solving Large Nonsymmetric Systems of Linear Equations"*, SIAM J. Sci. Comput.,
+///   31(2):1035–1062, 2008.
+/// - M. B. van Gijzen and P. Sonneveld, *"Algorithm 913: An Elegant IDR(s) Variant that
+///   Efficiently Exploits Biorthogonality Properties"*, ACM Trans. Math. Softw., 38(1):5:1–5:19,
+///   2011.
+///
+/// # Parameters
+///
+/// - `client`: CubeCL compute client used to allocate temporary workspace and launch kernels.
+/// - `op`: Square `n × n` [`LinearOperator`] representing `A`.
+/// - `precond`: Stationary right [`Preconditioner`] approximating `A⁻¹`.
+/// - `b`: Right-hand side device vector of length `n`.
+/// - `x`: Initial guess on entry; overwritten in place with the approximate solution on exit.
+/// - `config`: Shadow dimension `s`, iteration cap, tolerances, and angle stabilization
+///   threshold ([`IdrsConfig`]).
+///
+/// # Returns
+///
+/// A [`SolveReport`] containing convergence status, total operator-application count, and
+/// initial/final/relative Euclidean residual norms.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::EmptyInput`] if `op.nrows() == 0`.
+/// - [`LibreSparseError::InvalidConfig`] if `config` fails validation.
+/// - [`LibreSparseError::DimensionMismatch`] if `b.len() != op.nrows()` or `x.len() != op.nrows()`.
+/// - [`LibreSparseError::NumericalBreakdown`] if the small shadow matrix `M` is singular, a
+///   diagonal pivot `M[k, k]` vanishes, `‖A M⁻¹ r‖₂ == 0`, or `ω` is zero/non-finite.
+/// - [`LibreSparseError::DeviceError`] if a device readback fails.
 pub fn idrs_solve<R, F, A, P>(
     client: &ComputeClient<R>,
     op: &A,

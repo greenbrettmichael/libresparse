@@ -1,18 +1,40 @@
-//! Blocked dense symmetric indefinite factorization (`sytrf` / `sytrs`) with
-//! Bunch–Kaufman $1{\times}1$ / $2{\times}2$ partial pivoting and exact Sylvester
-//! [`Inertia`] reporting.
+//! Blocked dense symmetric indefinite factorization ([`sytrf`], [`sytrs`], [`sytrs_vec`],
+//! [`sytrf_solve`], [`sytrf_solve_mat`]) with Bunch–Kaufman `1 × 1` / `2 × 2` partial pivoting,
+//! exact Sylvester [`Inertia`] reporting, and the stateful [`DenseLdlt`] direct solver.
 //!
 //! Conventions match LAPACK (`dsytrf`/`ssytrf`, `dsytrs`/`ssytrs`) and NVIDIA cuSOLVER
 //! (`cusolverDn{D,S}sytrf`, `cusolverDnXsytrs`):
-//! - For [`Uplo::Lower`], factors $P A P^T = L D L^T$ in-place in the lower triangle of `a`.
-//! - For [`Uplo::Upper`], factors $P A P^T = U D U^T$ in-place in the upper triangle of `a`.
-//! - Pivot array `ipiv` uses 1-based LAPACK encoding:
-//!   - `ipiv[k] > 0`: $1{\times}1$ diagonal block at `k`, row/col `k` swapped with `ipiv[k] - 1`.
-//!   - `ipiv[k] < 0`: $2{\times}2$ diagonal block at `(k, k+1)` (`Uplo::Lower`, with
-//!     `ipiv[k] == ipiv[k+1]`, row/col `k+1` swapped with `-ipiv[k] - 1`) or at `(k-1, k)`
-//!     (`Uplo::Upper`, with `ipiv[k] == ipiv[k-1]`, row/col `k-1` swapped with `-ipiv[k] - 1`).
-//! - Uses a single-CTA zero-host-sync GPU Bunch–Kaufman panel kernel (`nb = 64`) paired with
-//!   triangular-strip GPU BLAS-3 `gemm` trailing updates and blocked GPU `sytrs` solves.
+//! - For [`Uplo::Lower`], factors `P A Pᵀ = L D Lᵀ` in place in the lower triangle of `a`.
+//! - For [`Uplo::Upper`], factors `P A Pᵀ = U D Uᵀ` in place in the upper triangle of `a`.
+//! - The 1-based LAPACK pivot array `ipiv` encodes symmetric interchanges and block sizes:
+//!   - `ipiv[k] > 0`: `1 × 1` diagonal block at `k`; row/col `k` swapped with `ipiv[k] - 1`.
+//!   - `ipiv[k] < 0`: `2 × 2` diagonal block at `(k, k + 1)` for [`Uplo::Lower`] (with
+//!     `ipiv[k] == ipiv[k + 1]`, row/col `k + 1` swapped with `-ipiv[k] - 1`), or at
+//!     `(k - 1, k)` for [`Uplo::Upper`] (with `ipiv[k] == ipiv[k - 1]`, row/col `k - 1`
+//!     swapped with `-ipiv[k] - 1`).
+//!
+//! # Algorithm
+//! Uses a blocked right-looking Bunch–Kaufman (`lasyf`) factorization with pivoting threshold
+//! `α = (1 + √17) / 8 ≈ 0.6404`:
+//! - Single-CTA zero-host-sync GPU Bunch–Kaufman panel kernels (`nb = 64`) build up to 64
+//!   columns of `L` and `W = L D` while choosing `1 × 1` or `2 × 2` symmetric pivots.
+//! - Trailing Schur-complement updates (`A₂₂ ← A₂₂ - L₂₁ W₂₁ᵀ`) execute via compact triangular
+//!   GPU BLAS-3 `GEMM`.
+//! - Upper-triangle factorization reduces identically to the lower-triangle path via the
+//!   exchange-matrix similarity `B = J A J` (`J_{i, n-1-i} = 1`).
+//!
+//! # High-Level vs Low-Level API
+//! - Use [`DenseLdlt`] for reusable indefinite solver handles (ideal for KKT / saddle-point
+//!   systems, interior-point optimization, and inertia checking) implementing [`DirectSolver`].
+//! - Use [`sytrf`] / [`sytrs`] / [`sytrs_vec`] for in-place LAPACK-style factor/solve control.
+//!
+//! # References
+//! - Bunch, J. R., & Kaufman, L. (1977). *Some Stable Methods for Calculating Inertia and
+//!   Solving Symmetric Linear Systems*. Mathematics of Computation 31(137), 163–179.
+//! - Ashcraft, C., Grimes, R. G., & Lewis, J. G. (1998). *Accurate Symmetric Indefinite Linear
+//!   Equation Solvers*. SIAM J. Matrix Anal. Appl. 20(2), 513–561.
+//! - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+//!   `xSYTRF` / `xSYTRS`. SIAM.
 
 use cubecl::prelude::*;
 
@@ -30,15 +52,22 @@ use crate::types::{DeviceVec, launch_config_1d};
 const SYTRF_BLOCK_SIZE: usize = 64;
 /// Panel width for blocked GPU `sytrs` forward/backward solves.
 const SYTRS_BLOCK_SIZE: usize = 64;
-/// Optimal Bunch–Kaufman pivoting constant $\alpha = (1 + \sqrt{17}) / 8$.
+/// Optimal Bunch–Kaufman pivoting constant `α = (1 + √17) / 8`.
 const BK_ALPHA: f64 = 0.640_388_203_202_207_6;
 
 /// Bunch–Kaufman pivot record and exact Sylvester [`Inertia`] returned by [`sytrf`].
+///
+/// Stores the 1-based LAPACK `ipiv` permutation/block-structure array, the triangle selector
+/// [`Uplo`], exact eigenvalue sign counts (`positive`, `negative`, `zero` via Sylvester's Law
+/// of Inertia on the block-diagonal `D`), and the 1-based index of the first exact zero pivot.
+/// Commonly passed to [`sytrs`] / [`sytrs_vec`] for solving `A X = B`, or inspected in
+/// nonlinear optimization and interior-point methods (e.g., checking whether a KKT matrix has
+/// the required `(n_primal, n_dual, 0)` inertia).
 #[derive(Debug, Clone)]
 pub struct SytrfPivots {
     /// 1-based LAPACK `ipiv` array of length `n`.
     ipiv: Vec<i32>,
-    /// Exact inertia (counts of positive, negative, and zero eigenvalues of $D$).
+    /// Exact inertia (counts of positive, negative, and zero eigenvalues of `D`).
     inertia: Inertia,
     /// Matrix triangle used during factorization.
     uplo: Uplo,
@@ -47,37 +76,63 @@ pub struct SytrfPivots {
 }
 
 impl SytrfPivots {
-    /// Borrow the 1-based LAPACK `ipiv` slice.
+    /// Borrow the 1-based LAPACK `ipiv` pivot slice of length `n`.
+    ///
+    /// Positive entries denote `1 × 1` pivots (`ipiv[k] - 1` is the 0-based swap partner);
+    /// negative pairs denote `2 × 2` pivots (`-ipiv[k] - 1` is the 0-based swap partner).
+    ///
+    /// # Returns
+    /// Slice of 1-based LAPACK pivot indices.
     #[inline]
     pub fn ipiv(&self) -> &[i32] {
         &self.ipiv
     }
 
-    /// Exact Sylvester inertia of the factorized symmetric matrix.
+    /// Return the exact Sylvester [`Inertia`] `(positive, negative, zero)` of the factorized
+    /// symmetric matrix `A`.
+    ///
+    /// Computed from the eigenvalues of the `1 × 1` and `2 × 2` blocks of `D`, which by
+    /// Sylvester's Law of Inertia share the exact eigenvalue signs of `A`.
+    ///
+    /// # Returns
+    /// The [`Inertia`] struct of eigenvalue sign counts.
     #[inline]
     pub fn inertia(&self) -> Inertia {
         self.inertia
     }
 
-    /// Triangle (`Uplo::Lower` or `Uplo::Upper`) used to produce these pivots.
+    /// Return the triangle ([`Uplo::Lower`] or [`Uplo::Upper`]) used to produce these pivots.
+    ///
+    /// # Returns
+    /// The [`Uplo`] triangle selector passed to [`sytrf`].
     #[inline]
     pub fn uplo(&self) -> Uplo {
         self.uplo
     }
 
-    /// Dimension `n` of the factorized matrix.
+    /// Return the order `n` of the factorized `n × n` symmetric matrix.
+    ///
+    /// # Returns
+    /// Matrix dimension `n`.
     #[inline]
     pub fn dim(&self) -> usize {
         self.ipiv.len()
     }
 
-    /// Returns `true` if any zero pivot was encountered in $D$.
+    /// Return `true` if any exact zero eigenvalue was encountered in the block diagonal `D`.
+    ///
+    /// # Returns
+    /// `true` when `self.inertia().zero > 0`.
     #[inline]
     pub fn is_singular(&self) -> bool {
         self.inertia.zero > 0
     }
 
-    /// 1-based index of the first exact zero pivot (`0` if nonsingular, matching LAPACK `info`).
+    /// Return the 1-based index of the first exact zero pivot (`0` if nonsingular), matching
+    /// LAPACK `xSYTRF` `INFO` semantics.
+    ///
+    /// # Returns
+    /// `0` for a nonsingular factorization, or a 1-based index `1..=n` of the first zero pivot.
     #[inline]
     pub fn first_zero_pivot(&self) -> usize {
         self.first_zero_pivot
@@ -1140,15 +1195,51 @@ fn sytrf_lower_in_place<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     })
 }
 
-/// Blocked dense Bunch–Kaufman symmetric indefinite factorization (`dsytrf` / `ssytrf`).
+/// Blocked dense Bunch–Kaufman symmetric indefinite factorization (`P A Pᵀ = L D Lᵀ` or
+/// `P A Pᵀ = U D Uᵀ`, LAPACK `SYTRF`).
 ///
-/// Overwrites the specified triangle `uplo` of `a` with $L$ and $D$ ($P A P^T = L D L^T$ for
-/// [`Uplo::Lower`]) or $U$ and $D$ ($P A P^T = U D U^T$ for [`Uplo::Upper`]), returning
+/// Overwrites the triangle of `a` selected by `uplo` in place with unit-triangular `L` (or `U`)
+/// and symmetric block-diagonal `D` (`1 × 1` and `2 × 2` diagonal blocks), returning
 /// [`SytrfPivots`] containing the 1-based LAPACK `ipiv` array and exact Sylvester [`Inertia`].
+/// The opposite strict triangle of `a` is not read.
 ///
-/// Exact singular pivots are recorded in [`SytrfPivots::inertia`] (`inertia.zero > 0`) without
-/// aborting factorization (matching LAPACK `dsytrf`), while [`sytrs`] returns
-/// [`LibreSparseError::SingularMatrix`] if solving with a singular factor.
+/// # Algorithm
+/// Uses blocked right-looking Bunch–Kaufman diagonal pivoting (`lasyf`, panel width `nb = 64`,
+/// threshold `α = (1 + √17) / 8`):
+/// - Each panel runs in a single GPU CTA without mid-panel host synchronization, selecting
+///   either a `1 × 1` or `2 × 2` symmetric pivot to bound element growth while maintaining
+///   symmetry.
+/// - Trailing Schur complements (`A₂₂ ← A₂₂ - L₂₁ W₂₁ᵀ`) are updated via compact triangular
+///   GPU BLAS-3 `GEMM`.
+/// - For [`Uplo::Upper`], maps `B = J A J` (anti-diagonal reversal), factors the lower
+///   triangle, and transforms `L`, `D`, and `ipiv` back to exact LAPACK upper-triangle format.
+///
+/// Exact zero pivots are recorded in [`SytrfPivots::inertia`] (`inertia.zero > 0`) and
+/// [`SytrfPivots::first_zero_pivot`] without aborting factorization (matching LAPACK `xSYTRF`);
+/// subsequent calls to [`sytrs`] will return [`LibreSparseError::SingularMatrix`].
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the factorization kernels are executed.
+/// - `uplo`: Which triangle of `a` holds the symmetric matrix and receives the factor
+///   ([`Uplo::Lower`] for `L D Lᵀ`, [`Uplo::Upper`] for `U D Uᵀ`).
+/// - `a`: Square `n × n` column-major [`DenseMatrix`] overwritten in place on the `uplo`
+///   triangle.
+///
+/// # Returns
+/// A [`SytrfPivots`] record holding the 1-based LAPACK `ipiv` array, [`Inertia`], and
+/// singularity metadata.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidMatrix`] if `a` is not square (`a.nrows() != a.ncols()`).
+/// - [`LibreSparseError::DeviceError`] if device-to-host transfer of the pivot array fails.
+///
+/// # References
+/// - Bunch, J. R., & Kaufman, L. (1977). *Some Stable Methods for Calculating Inertia and
+///   Solving Symmetric Linear Systems*. Mathematics of Computation 31(137), 163–179.
+/// - Ashcraft, C., Grimes, R. G., & Lewis, J. G. (1998). *Accurate Symmetric Indefinite Linear
+///   Equation Solvers*. SIAM J. Matrix Anal. Appl. 20(2), 513–561.
+/// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+///   `xSYTRF`. SIAM.
 pub fn sytrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     uplo: Uplo,
@@ -1232,7 +1323,7 @@ pub fn sytrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 }
 
 /// Partition `0..n` into contiguous panels of width up to `SYTRS_BLOCK_SIZE` without splitting
-/// any $2{\times}2$ diagonal block in `ipiv`.
+/// any `2 × 2` diagonal block in `ipiv`.
 fn build_sytrs_panels(ipiv: &[i32], uplo: Uplo) -> (Vec<(usize, usize)>, Vec<u32>, Vec<u32>) {
     let n = ipiv.len();
     let mut block_starts = Vec::with_capacity(n);
@@ -1278,8 +1369,43 @@ fn build_sytrs_panels(ipiv: &[i32], uplo: Uplo) -> (Vec<(usize, usize)>, Vec<u32
     (panels, block_starts, block_sizes)
 }
 
-/// Solve $A X = B$ in-place for multiple right-hand sides `b` (`n x nrhs`) using a Bunch–Kaufman
-/// factorization produced by [`sytrf`] (`dsytrs` / `ssytrs`).
+/// Solve `A X = B` in place for multiple column-major right-hand sides `b` (`n × nrhs`) using
+/// a Bunch–Kaufman factorization produced by [`sytrf`] (LAPACK `SYTRS`).
+///
+/// # Algorithm
+/// Composes the global symmetric permutation `P` from `pivots.ipiv()`, partitions the diagonal
+/// into panels of width up to 64 without splitting any `2 × 2` block, and executes a blocked
+/// three-stage GPU solve:
+/// 1. Permute `B ← P B`, then apply blocked forward (or backward for [`Uplo::Upper`])
+///    unit-triangular solves (`L Y = P B` or `U Y = P B`) using BLAS-3 `GEMM` / `GEMV` updates.
+/// 2. Solve the block-diagonal `1 × 1` and `2 × 2` system `D Z = Y` in parallel across all
+///    blocks and right-hand sides.
+/// 3. Apply the transposed triangular solve (`Lᵀ W = Z` or `Uᵀ W = Z`) and inverse permutation
+///    `X ← Pᵀ W`.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the solve kernels are enqueued.
+/// - `uplo`: Triangle used during [`sytrf`] (must match `pivots.uplo()`).
+/// - `factor`: Square `n × n` column-major [`DenseMatrix`] containing the Bunch–Kaufman
+///   factors from [`sytrf`].
+/// - `pivots`: [`SytrfPivots`] returned by the matching [`sytrf`] call.
+/// - `b`: Column-major `n × nrhs` [`DenseMatrix`] containing `B` on entry and overwritten in
+///   place with `X` on exit.
+///
+/// # Returns
+/// `Ok(())` once all solve stages are enqueued.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidMatrix`] if `factor` is not square.
+/// - [`LibreSparseError::DimensionMismatch`] if `pivots.dim() != n` or `b.nrows() != n`.
+/// - [`LibreSparseError::InvalidConfig`] if `pivots.uplo() != uplo`.
+/// - [`LibreSparseError::SingularMatrix`] if `pivots.is_singular()` is `true`.
+///
+/// # References
+/// - Bunch, J. R., & Kaufman, L. (1977). *Some Stable Methods for Calculating Inertia and
+///   Solving Symmetric Linear Systems*. Mathematics of Computation 31(137), 163–179.
+/// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+///   `xSYTRS`. SIAM.
 pub fn sytrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     uplo: Uplo,
@@ -1726,8 +1852,32 @@ pub fn sytrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// Solve $A x = b$ in-place for a single right-hand side vector `b` using a Bunch–Kaufman
+/// Solve `A x = b` in place for a single right-hand side vector `b` using a Bunch–Kaufman
 /// factorization produced by [`sytrf`].
+///
+/// Wraps `b` as a zero-copy `n × 1` [`DenseMatrix`] and delegates to [`sytrs`].
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the solve kernels are enqueued.
+/// - `uplo`: Triangle used during [`sytrf`] (must match `pivots.uplo()`).
+/// - `factor`: Square `n × n` column-major [`DenseMatrix`] from [`sytrf`].
+/// - `pivots`: [`SytrfPivots`] returned by the matching [`sytrf`] call.
+/// - `b`: Length-`n` [`DeviceVec`] containing `b` on entry and overwritten in place with `x`.
+///
+/// # Returns
+/// `Ok(())` once the solve kernels are enqueued.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidMatrix`] if `factor` is not square.
+/// - [`LibreSparseError::DimensionMismatch`] if `pivots.dim() != n` or `b.len() != n`.
+/// - [`LibreSparseError::InvalidConfig`] if `pivots.uplo() != uplo`.
+/// - [`LibreSparseError::SingularMatrix`] if `pivots.is_singular()` is `true`.
+///
+/// # References
+/// - Bunch, J. R., & Kaufman, L. (1977). *Some Stable Methods for Calculating Inertia and
+///   Solving Symmetric Linear Systems*. Mathematics of Computation 31(137), 163–179.
+/// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
+///   `xSYTRS`. SIAM.
 pub fn sytrs_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     uplo: Uplo,
@@ -1740,7 +1890,32 @@ pub fn sytrs_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     sytrs(client, uplo, factor, pivots, &mut b_mat)
 }
 
-/// Convenience out-of-place symmetric indefinite solve $A x = b$, returning `(x, inertia)`.
+/// Out-of-place convenience solver for a symmetric indefinite linear system `A x = b` via
+/// Bunch–Kaufman factorization, returning `(x, inertia)`.
+///
+/// Clones `a` and `b` on the device, factors the copy via [`sytrf`], solves via [`sytrs_vec`],
+/// and returns both the solution vector and exact Sylvester [`Inertia`]. Neither `a` nor `b`
+/// is modified.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used for cloning, factorization, and solve.
+/// - `uplo`: Which triangle of `a` stores the symmetric matrix ([`Uplo::Lower`] or
+///   [`Uplo::Upper`]).
+/// - `a`: Square `n × n` column-major symmetric [`DenseMatrix`] (left unmodified).
+/// - `b`: Right-hand side [`DeviceVec`] of length `n` (left unmodified).
+///
+/// # Returns
+/// A tuple `(x, inertia)` containing the solution [`DeviceVec`] and exact [`Inertia`] of `A`.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidMatrix`] if `a` is not square.
+/// - [`LibreSparseError::DimensionMismatch`] if `b.len() != a.nrows()`.
+/// - [`LibreSparseError::SingularMatrix`] if `a` has a zero eigenvalue in `D`.
+/// - [`LibreSparseError::DeviceError`] if reading pivot metadata fails.
+///
+/// # References
+/// - Bunch, J. R., & Kaufman, L. (1977). *Some Stable Methods for Calculating Inertia and
+///   Solving Symmetric Linear Systems*. Mathematics of Computation 31(137), 163–179.
 pub fn sytrf_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     uplo: Uplo,
@@ -1754,7 +1929,33 @@ pub fn sytrf_solve<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok((x, piv.inertia()))
 }
 
-/// Convenience out-of-place multi-RHS symmetric indefinite solve $A X = B$, returning `(X, inertia)`.
+/// Out-of-place convenience solver for a multi-RHS symmetric indefinite linear system
+/// `A X = B` via Bunch–Kaufman factorization, returning `(X, inertia)`.
+///
+/// Clones `a` and `b` on the device, factors the copy via [`sytrf`], solves via [`sytrs`],
+/// and returns both the solution matrix and exact Sylvester [`Inertia`]. Neither `a` nor `b`
+/// is modified.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client used for cloning, factorization, and solve.
+/// - `uplo`: Which triangle of `a` stores the symmetric matrix ([`Uplo::Lower`] or
+///   [`Uplo::Upper`]).
+/// - `a`: Square `n × n` column-major symmetric [`DenseMatrix`] (left unmodified).
+/// - `b`: Column-major `n × nrhs` right-hand side [`DenseMatrix`] (left unmodified).
+///
+/// # Returns
+/// A tuple `(x, inertia)` containing the `n × nrhs` solution [`DenseMatrix`] and exact
+/// [`Inertia`] of `A`.
+///
+/// # Errors
+/// - [`LibreSparseError::InvalidMatrix`] if `a` is not square.
+/// - [`LibreSparseError::DimensionMismatch`] if `b.nrows() != a.nrows()`.
+/// - [`LibreSparseError::SingularMatrix`] if `a` has a zero eigenvalue in `D`.
+/// - [`LibreSparseError::DeviceError`] if reading pivot metadata fails.
+///
+/// # References
+/// - Bunch, J. R., & Kaufman, L. (1977). *Some Stable Methods for Calculating Inertia and
+///   Solving Symmetric Linear Systems*. Mathematics of Computation 31(137), 163–179.
 pub fn sytrf_solve_mat<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     uplo: Uplo,
@@ -1768,9 +1969,15 @@ pub fn sytrf_solve_mat<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok((x, piv.inertia()))
 }
 
-/// Reusable stateful dense symmetric indefinite direct solver ($P A P^T = L D L^T$ or $U D U^T$),
-/// implementing [`DirectSolver`] alongside [`DenseCholesky`](crate::DenseCholesky) and
-/// [`DenseLu`](crate::DenseLu).
+/// Reusable stateful dense symmetric indefinite direct solver (`P A Pᵀ = L D Lᵀ` or
+/// `P A Pᵀ = U D Uᵀ` with Bunch–Kaufman pivoting), implementing [`DirectSolver`] alongside
+/// [`DenseCholesky`](crate::DenseCholesky) and [`DenseLu`](crate::DenseLu).
+///
+/// Commonly used for symmetric indefinite systems such as KKT / saddle-point matrices in
+/// constrained optimization (SQP, interior-point methods), indefinite Hessians with inertia
+/// monitoring, and mixed finite-element formulations. Stores both the packed triangular/block-
+/// diagonal factor matrix and [`SytrfPivots`] (including exact Sylvester [`Inertia`]) for
+/// repeated out-of-place solves via [`DirectSolver::solve`] and [`DirectSolver::solve_mat`].
 pub struct DenseLdlt<R: Runtime, F: Float> {
     uplo: Uplo,
     factor: Option<DenseMatrix<R, F>>,
@@ -1778,7 +1985,14 @@ pub struct DenseLdlt<R: Runtime, F: Float> {
 }
 
 impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseLdlt<R, F> {
-    /// Create an unfactorized [`DenseLdlt`] solver reading triangle `uplo`.
+    /// Create an empty, unfactorized [`DenseLdlt`] solver targeting triangle `uplo`.
+    ///
+    /// # Parameters
+    /// - `uplo`: Which triangle ([`Uplo::Lower`] for `L D Lᵀ`, [`Uplo::Upper`] for `U D Uᵀ`)
+    ///   will be read during factorization.
+    ///
+    /// # Returns
+    /// An unfactorized [`DenseLdlt`] handle.
     pub fn new(uplo: Uplo) -> Self {
         Self {
             uplo,
@@ -1787,7 +2001,24 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseLdlt<R, F> {
         }
     }
 
-    /// Factorize `a` out-of-place and return a ready-to-solve [`DenseLdlt`].
+    /// Convenience constructor that clones `a` on the device and immediately computes its
+    /// Bunch–Kaufman `L D Lᵀ` / `U D Uᵀ` factorization.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used for cloning and factorization.
+    /// - `uplo`: Which triangle of `a` stores the symmetric matrix.
+    /// - `a`: Square `n × n` column-major symmetric [`DenseMatrix`] (left unmodified).
+    ///
+    /// # Returns
+    /// A factorized [`DenseLdlt`] ready for solves and inertia inspection.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidMatrix`] if `a` is not square.
+    /// - [`LibreSparseError::DeviceError`] if reading pivot metadata fails.
+    ///
+    /// # References
+    /// - Bunch, J. R., & Kaufman, L. (1977). *Some Stable Methods for Calculating Inertia and
+    ///   Solving Symmetric Linear Systems*. Mathematics of Computation 31(137), 163–179.
     pub fn factorize_new(
         client: &ComputeClient<R>,
         uplo: Uplo,
@@ -1798,13 +2029,46 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseLdlt<R, F> {
         Ok(solver)
     }
 
-    /// Factorize `a` out-of-place (cloning `a` on device).
+    /// Clone `a` on the device and compute its Bunch–Kaufman factorization via [`sytrf`],
+    /// replacing any previously stored factors.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used for cloning and factorization.
+    /// - `a`: Square `n × n` column-major symmetric [`DenseMatrix`] (left unmodified).
+    ///
+    /// # Returns
+    /// `Ok(())` once the factorization and inertia have been stored.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidMatrix`] if `a` is not square.
+    /// - [`LibreSparseError::DeviceError`] if reading pivot metadata fails.
+    ///
+    /// # References
+    /// - Bunch, J. R., & Kaufman, L. (1977). *Some Stable Methods for Calculating Inertia and
+    ///   Solving Symmetric Linear Systems*. Mathematics of Computation 31(137), 163–179.
     pub fn factorize(&mut self, client: &ComputeClient<R>, a: &DenseMatrix<R, F>) -> Result<()> {
         let a_copy = a.clone_device(client);
         self.factorize_in_place(client, a_copy)
     }
 
-    /// Factorize `a` in-place, taking ownership of its device buffer.
+    /// Factorize `a` in place via [`sytrf`] without an extra device copy, taking ownership of
+    /// its GPU buffer.
+    ///
+    /// # Parameters
+    /// - `client`: CubeCL compute client used for factorization.
+    /// - `a`: Owned square `n × n` column-major symmetric [`DenseMatrix`] consumed and
+    ///   overwritten in place on its `self.uplo()` triangle.
+    ///
+    /// # Returns
+    /// `Ok(())` once the factorization and [`SytrfPivots`] are stored.
+    ///
+    /// # Errors
+    /// - [`LibreSparseError::InvalidMatrix`] if `a` is not square.
+    /// - [`LibreSparseError::DeviceError`] if reading pivot metadata fails.
+    ///
+    /// # References
+    /// - Bunch, J. R., & Kaufman, L. (1977). *Some Stable Methods for Calculating Inertia and
+    ///   Solving Symmetric Linear Systems*. Mathematics of Computation 31(137), 163–179.
     pub fn factorize_in_place(
         &mut self,
         client: &ComputeClient<R>,
@@ -1816,25 +2080,38 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseLdlt<R, F> {
         Ok(())
     }
 
-    /// Triangle (`Uplo::Lower` or `Uplo::Upper`) used by this solver.
+    /// Return the triangle ([`Uplo::Lower`] or [`Uplo::Upper`]) configured for this solver.
+    ///
+    /// # Returns
+    /// The configured [`Uplo`] selector.
     #[inline]
     pub fn uplo(&self) -> Uplo {
         self.uplo
     }
 
-    /// Borrow the factorized matrix if factorized.
+    /// Borrow the packed factorized matrix (`L`/`D` or `U`/`D`) if a factorization is stored.
+    ///
+    /// # Returns
+    /// `Some(&DenseMatrix)` if factorized, or `None` if unfactorized.
     #[inline]
     pub fn factor(&self) -> Option<&DenseMatrix<R, F>> {
         self.factor.as_ref()
     }
 
-    /// Borrow the Bunch–Kaufman pivots & inertia if factorized.
+    /// Borrow the Bunch–Kaufman [`SytrfPivots`] (pivot array and inertia) if factorized.
+    ///
+    /// # Returns
+    /// `Some(&SytrfPivots)` if factorized, or `None` if unfactorized.
     #[inline]
     pub fn pivots(&self) -> Option<&SytrfPivots> {
         self.pivots.as_ref()
     }
 
-    /// Exact Sylvester [`Inertia`] of the most recent factorization (or default zeros if unfactorized).
+    /// Return the exact Sylvester [`Inertia`] of the most recent factorization, or all-zero
+    /// counts if unfactorized.
+    ///
+    /// # Returns
+    /// The [`Inertia`] of the factorized symmetric matrix.
     #[inline]
     pub fn inertia(&self) -> Inertia {
         self.pivots

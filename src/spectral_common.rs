@@ -1,7 +1,22 @@
-//! Shared types, portable GPU helpers, and small-dimension `f64` dense spectral kernels used by
-//! Sparse iterative eigensolvers ([`crate::lobpcg`], [`crate::krylov_eigen`], [`crate::shift_invert`])
-//! and randomized SVD ([`crate::rsvd`]).
+//! Canonical spectral target selectors, result containers, portable GPU primitives, and
+//! small-dimension `f64` dense spectral kernels shared across sparse iterative eigensolvers
+//! ([`crate::lobpcg_solve`], [`crate::lanczos_eig`], [`crate::arnoldi_eig`],
+//! [`crate::shift_invert_sym_eig`]), randomized SVD ([`crate::rsvd_operator`]), and randomized
+//! Nyström methods ([`crate::nystrom_approx`]).
 //!
+//! # Public Types
+//! - [`EigenTarget`]: Selects which part of the real spectrum to compute in symmetric sparse
+//!   eigensolvers (`SmallestAlgebraic`, `LargestAlgebraic`, `LargestMagnitude`, `SmallestMagnitude`).
+//! - [`NonSymEigenTarget`]: Selects which part of the complex spectrum to compute in
+//!   non-symmetric Krylov–Schur / Arnoldi eigensolvers (`LargestMagnitude`, `SmallestMagnitude`,
+//!   `LargestReal`, `SmallestReal`, `LargestImag`).
+//! - [`SparseEigenResult`]: Unified result container returned by LOBPCG, Thick-Restart Lanczos,
+//!   and symmetric Shift-and-Invert solvers.
+//! - [`NonSymEigenResult`]: Unified result container returned by Krylov–Schur / Arnoldi and
+//!   non-symmetric Shift-and-Invert solvers, using LAPACK `dgeev` real/imaginary column packing
+//!   for complex conjugate eigenpairs.
+//!
+//! # Portability
 //! All GPU kernels in this module are strictly portable across CUDA, Vulkan SPIR-V, and
 //! WebGPU/WGSL: pure-`u32` PRNG (no `u64` in shaders), zero float atomics, `<= 6` storage buffers,
 //! and `<= 4 KB` shared memory.
@@ -21,85 +36,121 @@ use crate::types::{DeviceVec, MAX_GRID_BLOCKS, launch_config_1d};
 // Public Spectral Enums & Result Containers
 // ============================================================================
 
-/// Which part of the real spectrum to compute for symmetric sparse eigensolvers
-/// ([`crate::lobpcg_solve`], [`crate::lanczos_eig`]).
+/// Selects which part of the real spectrum to compute for symmetric sparse eigensolvers
+/// ([`crate::lobpcg_solve`], [`crate::lobpcg_solve_generalized`], [`crate::lanczos_eig`], and
+/// [`crate::lanczos_eig_b_inner`]).
+///
+/// Mirrors ARPACK's symmetric `WHICH` parameter (`"SA"`, `"LA"`, `"LM"`, `"SM"`).
+///
+/// Note: For interior or smallest-magnitude eigenvalues of indefinite or strongly clustered
+/// matrices, standard Krylov/LOBPCG methods converge slowly; prefer [`crate::shift_invert_sym_eig`]
+/// with a shift `σ` near the region of interest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EigenTarget {
-    /// Smallest algebraic eigenvalues ($\lambda_0 \le \lambda_1 \le \dots$).
+    /// Smallest algebraic eigenvalues (`λ₀ ≤ λ₁ ≤ …`, ARPACK `"SA"`). Common for ground states,
+    /// lowest vibrational modes, and graph Laplacian Fiedler vectors.
     SmallestAlgebraic,
-    /// Largest algebraic eigenvalues ($\lambda_0 \ge \lambda_1 \ge \dots$).
+    /// Largest algebraic eigenvalues (`λ₀ ≥ λ₁ ≥ …`, ARPACK `"LA"`). Common for principal
+    /// components and leading covariance/kernel modes.
     LargestAlgebraic,
-    /// Largest magnitude eigenvalues ($|\lambda_0| \ge |\lambda_1| \ge \dots$).
+    /// Largest magnitude eigenvalues (`|λ₀| ≥ |λ₁| ≥ …`, ARPACK `"LM"`). Used for spectral radius
+    /// estimation and shift-and-invert back-transformation.
     LargestMagnitude,
-    /// Smallest magnitude eigenvalues ($|\lambda_0| \le |\lambda_1| \le \dots$).
+    /// Smallest magnitude eigenvalues (`|λ₀| ≤ |λ₁| ≤ …`, ARPACK `"SM"`). Targets eigenvalues
+    /// closest to zero.
     SmallestMagnitude,
 }
 
-/// Which part of the complex spectrum to compute for non-symmetric sparse eigensolvers
+/// Selects which part of the complex spectrum to compute for non-symmetric sparse eigensolvers
 /// ([`crate::arnoldi_eig`]).
+///
+/// Mirrors ARPACK's non-symmetric `WHICH` parameter (`"LM"`, `"SM"`, `"LR"`, `"SR"`, `"LI"`).
+/// For interior eigenvalues near a target shift `σ ∈ ℝ`, prefer
+/// [`crate::shift_invert_nonsym_eig`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NonSymEigenTarget {
-    /// Largest magnitude ($|\lambda|$ descending, ARPACK `"LM"`).
+    /// Largest magnitude (`|λ|` descending, ARPACK `"LM"`). Used for spectral radius, dominant
+    /// Markov modes, and shift-and-invert spectral transformation.
     LargestMagnitude,
-    /// Smallest magnitude ($|\lambda|$ ascending, ARPACK `"SM"`).
+    /// Smallest magnitude (`|λ|` ascending, ARPACK `"SM"`). Targets eigenvalues closest to the
+    /// origin.
     SmallestMagnitude,
-    /// Largest real part ($\operatorname{Re}(\lambda)$ descending, ARPACK `"LR"`).
+    /// Largest real part (`Re(λ)` descending, ARPACK `"LR"`). Used for continuous-time linear
+    /// stability analysis (rightmost poles / spectral abscissa).
     LargestReal,
-    /// Smallest real part ($\operatorname{Re}(\lambda)$ ascending, ARPACK `"SR"`).
+    /// Smallest real part (`Re(λ)` ascending, ARPACK `"SR"`). Targets leftmost eigenvalues in the
+    /// complex plane.
     SmallestReal,
-    /// Largest imaginary magnitude ($|\operatorname{Im}(\lambda)|$ descending, ARPACK `"LI"`).
+    /// Largest imaginary magnitude (`|Im(λ)|` descending, ARPACK `"LI"`). Targets highest-frequency
+    /// oscillatory modes.
     LargestImag,
 }
 
-/// Result of a symmetric sparse iterative eigensolver (`LOBPCG`, Thick-Restart Lanczos, or
-/// symmetric Shift-and-Invert).
+/// Canonical result container for symmetric sparse iterative eigensolvers: LOBPCG
+/// ([`crate::lobpcg_solve`], [`crate::lobpcg_solve_generalized`]), Thick-Restart Lanczos
+/// ([`crate::lanczos_eig`], [`crate::lanczos_eig_b_inner`]), and symmetric Shift-and-Invert
+/// ([`crate::shift_invert_sym_eig`], [`crate::shift_invert_sym_eig_with_operator`]).
+///
+/// Carries the converged (or best available) eigenvalues on host in `f64`, the corresponding
+/// column-major eigenvector matrix on device, per-eigenpair residual norms, and convergence
+/// telemetry.
 pub struct SparseEigenResult<R: Runtime, F: Float> {
-    /// Computed eigenvalues sorted according to the requested [`EigenTarget`] (or distance from
-    /// shift $\sigma$ for shift-and-invert).
+    /// Computed eigenvalues on host (`f64`), sorted according to the requested [`EigenTarget`]
+    /// (or ascending distance `|λ - σ|` from the shift `σ` for shift-and-invert).
     pub eigenvalues: Vec<f64>,
-    /// Column-major GPU matrix (`n x k`) whose column `j` is the eigenvector corresponding to
-    /// `eigenvalues[j]` (Euclidean-orthonormal for standard problems, $B$-orthonormal for
-    /// generalized $A x = \lambda B x$).
+    /// Column-major GPU matrix (`n × k`) whose column `j` is the eigenvector corresponding to
+    /// `eigenvalues[j]`: Euclidean-orthonormal (`Vᵀ V = I`) for standard problems `A x = λ x`, or
+    /// `B`-orthonormal (`Vᵀ B V = I`) for generalized symmetric-definite problems `A x = λ B x`.
     pub eigenvectors: DenseMatrix<R, F>,
-    /// Residual 2-norms $\|A x_j - \lambda_j B x_j\|_2$ for each returned eigenpair.
+    /// Residual 2-norms `‖A xⱼ - λⱼ B xⱼ‖₂` (with `B = I` for standard problems) for each
+    /// returned eigenpair.
     pub residual_norms: Vec<f64>,
-    /// `true` if all requested eigenpairs met the convergence tolerance.
+    /// `true` if all requested eigenpairs met the convergence tolerance within the iteration or
+    /// restart budget.
     pub converged: bool,
-    /// Number of eigenpairs that satisfied the convergence tolerance.
+    /// Number of returned eigenpairs that individually satisfied the convergence tolerance.
     pub num_converged: usize,
-    /// Number of outer iterations / restarts executed.
+    /// Number of outer iterations (LOBPCG) or restart cycles (Lanczos / Shift-and-Invert)
+    /// executed.
     pub iterations: usize,
-    /// Total single-vector equivalent operator applications of `A`.
+    /// Total single-vector equivalent applications of the primary operator `A` (or shift-invert
+    /// operator `T = (A - σ B)⁻¹ B`).
     pub matvecs: usize,
 }
 
-/// Result of a non-symmetric sparse iterative eigensolver (Krylov–Schur / Arnoldi or non-symmetric
-/// Shift-and-Invert).
+/// Canonical result container for non-symmetric sparse iterative eigensolvers: Krylov–Schur /
+/// Arnoldi ([`crate::arnoldi_eig`]) and non-symmetric Shift-and-Invert
+/// ([`crate::shift_invert_nonsym_eig`], [`crate::shift_invert_nonsym_eig_with_operator`]).
 ///
-/// Complex conjugate eigenpairs $(\alpha + i \beta, \alpha - i \beta)$ follow the standard LAPACK
-/// `dgeev` real-storage convention:
+/// Complex conjugate eigenpairs `(α + i β, α − i β)` follow the standard LAPACK `dgeev`
+/// real-storage column-packing convention:
 /// - If `eigenvalues_im[j] == 0.0`, column `j` of `eigenvectors` is the real eigenvector.
 /// - If `eigenvalues_im[j] > 0.0`, `eigenvalues_im[j + 1] == -eigenvalues_im[j]` and columns `j`
-///   and `j + 1` of `eigenvectors` hold the real and imaginary parts $(v_r, v_i)$ of the conjugate
-///   eigenvector pair $v_r \pm i v_i$.
+///   and `j + 1` of `eigenvectors` hold the real and imaginary parts `(v_r, v_i)` of the conjugate
+///   eigenvector pair `v_r ± i v_i`.
+///
+/// Note that when the requested `k` cuts across a complex conjugate pair, the solver includes both
+/// members of the pair so the returned count (`eigenvalues_re.len()`) may be `k + 1`.
 pub struct NonSymEigenResult<R: Runtime, F: Float> {
-    /// Real parts of the computed eigenvalues.
+    /// Real parts of the computed eigenvalues on host (`f64`), ordered by [`NonSymEigenTarget`]
+    /// (or ascending `|λ - σ|` for shift-and-invert).
     pub eigenvalues_re: Vec<f64>,
-    /// Imaginary parts of the computed eigenvalues (conjugate pairs stored consecutively as
-    /// `+im, -im`).
+    /// Imaginary parts of the computed eigenvalues on host (`f64`), with complex conjugate pairs
+    /// stored consecutively as `+β, −β` (`β > 0`).
     pub eigenvalues_im: Vec<f64>,
-    /// Column-major GPU matrix (`n x ncols`) storing real and complex-pair eigenvectors using
-    /// LAPACK `dgeev` packing.
+    /// Column-major GPU matrix (`n × ncols`) storing real and complex-conjugate eigenvectors in
+    /// LAPACK `dgeev` real/imaginary column packing.
     pub eigenvectors: DenseMatrix<R, F>,
-    /// Residual 2-norms for each returned eigenpair.
+    /// Residual 2-norms `‖A vⱼ - λⱼ vⱼ‖₂` (evaluated over complex arithmetic for conjugate pairs)
+    /// for each returned eigenpair.
     pub residual_norms: Vec<f64>,
-    /// `true` if all requested eigenpairs met the convergence tolerance.
+    /// `true` if all requested eigenpairs met the convergence tolerance within the restart budget.
     pub converged: bool,
-    /// Number of eigenpairs that satisfied the convergence tolerance.
+    /// Number of returned eigenpairs that individually satisfied the convergence tolerance.
     pub num_converged: usize,
     /// Number of Krylov–Schur restart cycles executed.
     pub iterations: usize,
-    /// Total single-vector operator applications of `A`.
+    /// Total single-vector applications of `A` (or shift-invert operator `(A - σ I)⁻¹`).
     pub matvecs: usize,
 }
 

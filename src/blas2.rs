@@ -1,4 +1,19 @@
-//! BLAS Level-2 column-major dense matrix-vector operations (`gemv`, `trsv`).
+//! BLAS Level-2 column-major dense matrix-vector operations ([`gemv`], [`trsv`]).
+//!
+//! All matrices use Fortran/LAPACK column-major storage with arbitrary leading dimension `ld`.
+//! Both routines dispatch to 128-bit vectorized (`4 × f32` or `2 × f64`) and warp/plane
+//! shuffle-accelerated GPU kernels on CUDA and Vulkan SPIR-V, falling back cleanly to portable
+//! shared-memory kernels on WebGPU/WGSL.
+//!
+//! This module also implements [`LinearOperator`] and [`RectangularOperator`] for
+//! [`DenseMatrix`], delegating single-vector products to [`gemv`] and multi-vector products to
+//! `crate::blas3::gemm`.
+//!
+//! # References
+//! - Dongarra, J. J., Du Croz, J., Hammarling, S., & Hanson, R. J. (1988). *An Extended Set of
+//!   FORTRAN Basic Linear Algebra Subprograms*. ACM Trans. Math. Softw. 14(1), 1–17.
+//! - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.). Johns Hopkins
+//!   University Press.
 
 use cubecl::prelude::*;
 
@@ -1766,11 +1781,47 @@ pub(crate) fn gemv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
     }
 }
 
-/// Column-major dense matrix-vector product:
-/// $y \leftarrow \alpha \operatorname{op}(A) x + \beta y$.
+/// Column-major dense matrix-vector product: `y ← α op(A) x + β y` (BLAS `GEMV`).
 ///
-/// Follows BLAS `beta == 0` overwrite semantics (does not read `y` when `beta == 0`, so NaNs in
-/// uninitialized output buffers are safely overwritten).
+/// Computes a general matrix-vector multiplication where `op(A) = A` when
+/// `trans == Transpose::NoTrans` (an `m × n` matrix) or `op(A) = Aᵀ` when
+/// `trans == Transpose::Trans` (an `n × m` operator).
+///
+/// # Algorithm
+/// - **`Transpose::NoTrans`**: Dispatches to 2D K-sliced shared-memory reduction kernels
+///   (`32 × 8` or `16 × 16` workgroups, with 128-bit vectorized loads when `nrows` and `ld`
+///   are aligned) so column-major reads are fully coalesced across threads in X.
+/// - **`Transpose::Trans`**: Dispatches to warp-per-column (4-column multi-accumulator or
+///   single-column) `plane_sum` kernels on 32-lane plane backends, or block-per-column
+///   shared-memory reductions on tall-skinny shapes and WebGPU/WGSL.
+///
+/// Follows BLAS `β == 0` overwrite semantics: when `beta == 0`, `y` is not read before being
+/// overwritten, so uninitialized or `NaN` entries in `y` are safely discarded.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the kernel is enqueued.
+/// - `trans`: Whether to multiply by `A` ([`Transpose::NoTrans`]) or `Aᵀ`
+///   ([`Transpose::Trans`]).
+/// - `alpha`: Scalar multiplier `α`.
+/// - `a`: Column-major `m × n` [`DenseMatrix`].
+/// - `x`: Input [`DeviceVec`] of length `n` (for `NoTrans`) or `m` (for `Trans`).
+/// - `beta`: Scalar multiplier `β` applied to the existing entries of `y` (`0` overwrites `y`
+///   without reading it).
+/// - `y`: Input/output [`DeviceVec`] of length `m` (for `NoTrans`) or `n` (for `Trans`),
+///   updated in place.
+///
+/// # Returns
+/// `Ok(())` once the kernel is enqueued.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `x.len()` or `y.len()` does not match the
+///   dimensions of `op(A)`.
+///
+/// # References
+/// - Dongarra, J. J., Du Croz, J., Hammarling, S., & Hanson, R. J. (1988). *An Extended Set of
+///   FORTRAN Basic Linear Algebra Subprograms*. ACM Trans. Math. Softw. 14(1), 1–17.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.). Johns Hopkins
+///   University Press.
 pub fn gemv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     trans: Transpose,
@@ -2083,11 +2134,44 @@ pub(crate) fn trsv_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
     }
 }
 
-/// Blocked in-place triangular solve: solve $\operatorname{op}(A)\, x = b$, overwriting `x` with
-/// the solution.
+/// Blocked in-place triangular linear system solve: `op(A) x = b`, overwriting `x` with the
+/// solution (BLAS `TRSV`).
 ///
-/// Only the triangle specified by `uplo` is accessed. When `diag == Diag::Unit`, the diagonal of
-/// `A` is treated as `1.0` and is not read.
+/// Solves `L x = b`, `Lᵀ x = b`, `U x = b`, or `Uᵀ x = b` where `A` is an `n × n` column-major
+/// triangular matrix. Only the triangle specified by `uplo` is read; the opposite triangle is
+/// never accessed. When `diag == Diag::Unit`, the diagonal entries of `A` are assumed to be
+/// `1` and are not read.
+///
+/// # Algorithm
+/// Uses a blocked forward sweep (for lower `op(A)`) or backward sweep (for upper `op(A)`):
+/// each diagonal macro-panel (up to 1024 rows in `f32` or 256 rows in `f64` on 32-lane
+/// plane backends; 32 rows on WGSL) is solved in shared memory using warp-shuffle
+/// `plane_shuffle` substitution across 32-wide mini-panels with pre-inverted diagonals, and
+/// trailing right-hand side blocks are updated via [`gemv`]-style submatrix updates.
+///
+/// # Parameters
+/// - `client`: CubeCL compute client on which the solve kernels are enqueued.
+/// - `uplo`: Which triangle of `A` holds the triangular factor ([`Uplo::Lower`] or
+///   [`Uplo::Upper`]).
+/// - `trans`: Whether to solve with `A` ([`Transpose::NoTrans`]) or `Aᵀ`
+///   ([`Transpose::Trans`]).
+/// - `diag`: Whether `A` has a unit diagonal ([`Diag::Unit`], diagonal assumed `1`) or
+///   explicit diagonal entries ([`Diag::NonUnit`]).
+/// - `a`: Square `n × n` column-major [`DenseMatrix`] containing the triangular factor.
+/// - `x`: Length-`n` [`DeviceVec`] containing the right-hand side `b` on entry and overwritten
+///   in place with the solution `x` on exit.
+///
+/// # Returns
+/// `Ok(())` once the kernels are enqueued.
+///
+/// # Errors
+/// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`)
+///   or if `x.len() != a.nrows()`.
+///
+/// # References
+/// - Dongarra, J. J., Du Croz, J., Hammarling, S., & Hanson, R. J. (1988). *An Extended Set of
+///   FORTRAN Basic Linear Algebra Subprograms*. ACM Trans. Math. Softw. 14(1), 1–17.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §3.1.
 pub fn trsv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     uplo: Uplo,

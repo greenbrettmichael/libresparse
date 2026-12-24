@@ -1,19 +1,35 @@
-//! Low-rank Cholesky and QR factorization updates & downdates on GPU.
+//! Low-rank Cholesky and QR factorization updates and downdates on GPU.
 //!
-//! Designed for active-set quadratic programming, square-root Kalman filtering,
-//! recursive/sequential least squares, and online Gaussian process updates:
-//! - [`cholupdate`] / [`cholupdate_rank_k`]: $O(n^2)$ / $O(k n^2)$ Cholesky rank-1 and
-//!   rank-$k$ updates ($A' = A + X X^T$) and stabilized hyperbolic downdates
-//!   ($A' = A - X X^T$) for both [`Uplo::Lower`] ($L L^T$) and [`Uplo::Upper`] ($U^T U$).
-//! - [`qrupdate_rank1`]: $O(m n)$ rank-1 QR update ($Q' R' = Q R + u v^T$) supporting both
-//!   full ($m \times m$) and thin ($m \times n$) orthogonal factors $Q$.
-//! - [`qr_insert_col`] / [`qr_delete_col`]: $O(m n)$ column insertion and deletion for both
-//!   full and thin QR factorizations.
-//! - [`qr_append_row`] / [`qr_delete_row`]: $O(m n)$ row append (full and thin QR) and
+//! # Overview
+//!
+//! Modifying an existing matrix factorization in `O(n²)` or `O(m n)` operations avoids the
+//! `O(n³)` / `O(m n²)` cost of recomputing a factorization from scratch. These primitives
+//! are designed for active-set quadratic programming, square-root Kalman filtering,
+//! recursive/sequential least squares, and online Gaussian process inference:
+//! - [`cholupdate`] and [`cholupdate_rank_k`]: `O(n²)` / `O(k n²)` Cholesky rank-1 and
+//!   rank-`k` positive updates (`A' = A + X Xᵀ`) and stabilized hyperbolic downdates
+//!   (`A' = A - X Xᵀ`) for both [`Uplo::Lower`] (`L Lᵀ`) and [`Uplo::Upper`] (`Uᵀ U`).
+//! - [`qrupdate_rank1`]: `O(m n)` rank-1 QR update (`Q' R' = Q R + u vᵀ`) supporting both
+//!   full (`m × m`) and thin (`m × p`, `p < m`) orthonormal factors `Q`.
+//! - [`qr_insert_col`] and [`qr_delete_col`]: `O(m n)` column insertion and deletion for
+//!   both full and thin QR factorizations.
+//! - [`qr_append_row`] and [`qr_delete_row`]: `O(m n)` row append (full and thin QR) and
 //!   Golub–Van Loan row deletion (full QR).
 //!
-//! All operations use blocked pipelined GPU rotation kernels (`B = 64` rotations per launch,
-//! zero intermediate host syncs, coalesced memory access, 100% WGSL-uniform barriers).
+//! All routines use blocked pipelined GPU Givens/hyperbolic rotation kernels (`B = 64`
+//! rotations per launch, zero intermediate host synchronizations, coalesced memory access).
+//!
+//! # References
+//!
+//! - Gill, P. E., Golub, G. H., Murray, W., & Saunders, M. A. (1974). Methods for modifying
+//!   matrix factorizations. *Mathematics of Computation*, 28(126), 505–535.
+//! - Daniel, J. W., Gragg, W. B., Kaufman, L., & Stewart, G. W. (1976). Reorthogonalization
+//!   and stable algorithms for updating the Gram–Schmidt QR factorization. *Mathematics of
+//!   Computation*, 30(136), 772–795.
+//! - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), Section 6.5.
+//!   Johns Hopkins University Press.
+//! - Seeger, M. (2004). Low rank updates for the Cholesky decomposition. Technical report,
+//!   University of California at Berkeley.
 
 use cubecl::prelude::*;
 
@@ -27,13 +43,20 @@ use crate::types::{DeviceVec, launch_config_1d};
 /// Rotation block width for pipelined GPU Cholesky and QR update kernels.
 const ROT_BLOCK_SIZE: usize = 64;
 
-/// Sign of a low-rank Cholesky modification: $+ x x^T$ ([`UpdateSign::Update`]) or
-/// $- x x^T$ ([`UpdateSign::Downdate`]).
+/// Sign of a symmetric low-rank Cholesky modification (`A' = A ± x xᵀ` or `A ± X Xᵀ`).
+///
+/// Passed to [`cholupdate`] and [`cholupdate_rank_k`] to select between an unconditionally
+/// positive-definite Givens rank update and a hyperbolic rank downdate that checks for loss
+/// of positive definiteness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UpdateSign {
-    /// Positive rank update: $A' = A + x x^T$ (or $A + X X^T$).
+    /// Positive rank update: `A' = A + x xᵀ` (rank-1) or `A' = A + X Xᵀ` (rank-`k`),
+    /// applied via orthogonal Givens rotations. Always preserves positive definiteness.
     Update,
-    /// Negative rank downdate: $A' = A - x x^T$ (or $A - X X^T$).
+    /// Negative rank downdate: `A' = A - x xᵀ` (rank-1) or `A' = A - X Xᵀ` (rank-`k`),
+    /// applied via stabilized hyperbolic transformations. Fails with
+    /// [`LibreSparseError::NotPositiveDefinite`] if the modified matrix ceases to be
+    /// symmetric positive definite.
     Downdate,
 }
 
@@ -557,14 +580,51 @@ fn cholupdate_chunk_with_scratch<R: Runtime, F: Float + CubeElement + num_traits
     }
 }
 
-/// Rank-1 Cholesky factorization update ($A' = A + x x^T$) or downdate ($A' = A - x x^T$)
-/// in $O(n^2)$ operations on GPU.
+/// Performs an in-place rank-1 Cholesky factorization update (`A' = A + x xᵀ`) or
+/// downdate (`A' = A - x xᵀ`) in `O(n²)` operations on GPU.
 ///
-/// Updates `factor` in-place:
-/// - For [`Uplo::Lower`], `factor` stores $L$ with $A = L L^T$ and is updated to $L'$ with $L' L'^T = L L^T \pm x x^T$.
-/// - For [`Uplo::Upper`], `factor` stores $U$ with $A = U^T U$ and is updated to $U'$ with $U'^T U' = U^T U \pm x x^T$.
+/// Updates the triangular Cholesky factor `factor` directly without forming `A`:
+/// - For [`Uplo::Lower`], `factor` stores the lower-triangular factor `L` with `A = L Lᵀ`,
+///   and is updated in place to `L'` satisfying `L' L'ᵀ = L Lᵀ ± x xᵀ`.
+/// - For [`Uplo::Upper`], `factor` stores the upper-triangular factor `U` with `A = Uᵀ U`,
+///   and is updated in place to `U'` satisfying `U'ᵀ U' = Uᵀ U ± x xᵀ`.
 ///
-/// Returns [`LibreSparseError::NotPositiveDefinite`] if a downdate loses positive definiteness.
+/// Positive updates ([`UpdateSign::Update`]) apply orthogonal Givens rotations; downdates
+/// ([`UpdateSign::Downdate`]) apply stabilized hyperbolic rotations and verify positive
+/// definiteness at every diagonal pivot via a single status readback at the end.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to allocate workspace and launch kernels.
+/// - `uplo`: Which triangle of `factor` holds the Cholesky factor ([`Uplo::Lower`] for `L`,
+///   [`Uplo::Upper`] for `U`).
+/// - `factor`: Square `n × n` column-major dense matrix holding the Cholesky factor on
+///   device; updated in place.
+/// - `x`: Device update vector of length `n` (not modified).
+/// - `sign`: Whether to perform a positive update (`+ x xᵀ`, [`UpdateSign::Update`]) or
+///   negative downdate (`- x xᵀ`, [`UpdateSign::Downdate`]).
+///
+/// # Returns
+///
+/// `Ok(())` on success. If `n == 0`, returns immediately without modifying `factor`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::InvalidMatrix`] if `factor` is not square (`nrows != ncols`).
+/// - [`LibreSparseError::DimensionMismatch`] if `x.len() != n`.
+/// - [`LibreSparseError::NotPositiveDefinite`] if `sign == UpdateSign::Downdate` and the
+///   downdated matrix is not positive definite (carries the 1-based failing pivot index).
+/// - [`LibreSparseError::DeviceError`] if reading back the downdate status flag from device
+///   memory fails.
+///
+/// # References
+///
+/// - Gill, P. E., Golub, G. H., Murray, W., & Saunders, M. A. (1974). Methods for modifying
+///   matrix factorizations. *Mathematics of Computation*, 28(126), 505–535.
+/// - Seeger, M. (2004). Low rank updates for the Cholesky decomposition. Technical report,
+///   University of California at Berkeley.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), Section 6.5.4.
+///   Johns Hopkins University Press.
 pub fn cholupdate<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     uplo: Uplo,
@@ -606,12 +666,53 @@ pub fn cholupdate<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// Rank-$k$ Cholesky factorization update ($A' = A + X X^T$) or downdate ($A' = A - X X^T$)
-/// in $O(k n^2)$ operations on GPU (`x` is `n x k`, column-major).
+/// Performs an in-place rank-`k` Cholesky factorization update (`A' = A + X Xᵀ`) or
+/// downdate (`A' = A - X Xᵀ`) in `O(k n²)` operations on GPU.
 ///
-/// Fuses up to 8 updates per pass over `L` / `U` (`CHOL_FUSED_KB = 8`) with register-resident
-/// trailing updates and zero intermediate host syncs across all `k` columns.
-/// Returns [`LibreSparseError::NotPositiveDefinite`] if a downdate loses positive definiteness.
+/// Updates the triangular Cholesky factor `factor` directly without forming `A`:
+/// - For [`Uplo::Lower`], updates `L` (`A = L Lᵀ`) to `L'` satisfying
+///   `L' L'ᵀ = L Lᵀ ± X Xᵀ`.
+/// - For [`Uplo::Upper`], updates `U` (`A = Uᵀ U`) to `U'` satisfying
+///   `U'ᵀ U' = Uᵀ U ± X Xᵀ`.
+///
+/// Fuses up to `8` update columns per memory pass over the factor with register-resident
+/// trailing updates and zero intermediate host synchronizations across all `k` columns.
+/// For [`UpdateSign::Downdate`], positive definiteness is checked across all `k` steps with
+/// a single final status readback.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to allocate workspace and launch kernels.
+/// - `uplo`: Which triangle of `factor` holds the Cholesky factor ([`Uplo::Lower`] for `L`,
+///   [`Uplo::Upper`] for `U`).
+/// - `factor`: Square `n × n` column-major dense matrix holding the Cholesky factor on
+///   device; updated in place.
+/// - `x`: Dense `n × k` column-major update matrix on device (not modified).
+/// - `sign`: Whether to perform a positive update (`+ X Xᵀ`, [`UpdateSign::Update`]) or
+///   negative downdate (`- X Xᵀ`, [`UpdateSign::Downdate`]).
+///
+/// # Returns
+///
+/// `Ok(())` on success. If `n == 0` or `x.ncols() == 0`, returns immediately without
+/// modifying `factor`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::InvalidMatrix`] if `factor` is not square (`nrows != ncols`).
+/// - [`LibreSparseError::DimensionMismatch`] if `x.nrows() != n`.
+/// - [`LibreSparseError::NotPositiveDefinite`] if `sign == UpdateSign::Downdate` and the
+///   downdated matrix ceases to be positive definite (carries the 1-based failing pivot index).
+/// - [`LibreSparseError::DeviceError`] if reading back the downdate status flag from device
+///   memory fails.
+///
+/// # References
+///
+/// - Gill, P. E., Golub, G. H., Murray, W., & Saunders, M. A. (1974). Methods for modifying
+///   matrix factorizations. *Mathematics of Computation*, 28(126), 505–535.
+/// - Seeger, M. (2004). Low rank updates for the Cholesky decomposition. Technical report,
+///   University of California at Berkeley.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), Section 6.5.4.
+///   Johns Hopkins University Press.
 pub fn cholupdate_rank_k<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     uplo: Uplo,
@@ -1478,13 +1579,51 @@ fn build_w_ext_kernel<F: Float + CubeElement>(w_src: &Array<F>, w_dst: &mut Arra
 // Public QR Update Entry Points
 // ============================================================================
 
-/// Rank-1 QR factorization update ($Q' R' = Q R + u v^T$) in $O(m n)$ operations on GPU.
+/// Performs an in-place rank-1 QR factorization update `Q' R' = Q R + u vᵀ` in `O(m n)`
+/// operations on GPU.
 ///
-/// Supports both:
-/// - **Full QR**: `q` is `m x m` orthogonal, `r` is `m x n` upper triangular.
-/// - **Thin QR**: `q` is `m x p` orthonormal (`p = n < m`), `r` is `p x n` upper triangular.
-///   The orthogonal component $u_\perp = u - Q (Q^T u)$ is handled via a temporary rank-1
-///   subspace extension (`p + 1` columns) and dropped once upper triangularity is restored.
+/// Supports both full and thin QR factorizations:
+/// - **Full QR** (`Q` is `m × m` orthogonal, `R` is `m × n` upper triangular): forms
+///   `w = Qᵀ u`, applies bottom-up Givens rotations to reduce `w` to `±||w||_2 e_0` (turning
+///   `R` into upper Hessenberg form), adds the rank-1 update `w_0 vᵀ` to row 0 of `R`, and
+///   restores upper triangularity with top-down Givens rotations.
+/// - **Thin QR** (`Q` is `m × p` orthonormal with `p < m`, `R` is `p × n` upper triangular):
+///   computes `w = Qᵀ u` and the orthogonal residual `u_⊥ = u - Q w` using two-pass Classical
+///   Gram–Schmidt (CGS2) reorthogonalization. If `||u_⊥||_2 > 0`, temporarily extends `Q`
+///   and `R` by one column/row (`p + 1`), applies the Givens sweeps, and projects back to
+///   `m × p` and `p × n`.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to allocate workspace and launch kernels.
+/// - `q`: Dense `m × p` column-major matrix with orthonormal columns (`p <= m`); updated in
+///   place to `Q'`.
+/// - `r`: Dense `p × n` column-major upper-triangular matrix; updated in place to `R'`.
+/// - `u`: Device left update vector of length `m` (not modified).
+/// - `v`: Device right update vector of length `n` (not modified).
+///
+/// # Returns
+///
+/// `Ok(())` on success. If `m == 0`, `n == 0`, or `p == 0`, returns immediately without
+/// modifying `q` or `r`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `r.nrows() != q.ncols()`, `u.len() != m`,
+///   or `v.len() != n`.
+/// - [`LibreSparseError::InvalidMatrix`] if `q.ncols() > q.nrows()` (`p > m`).
+/// - [`LibreSparseError::DeviceError`] if reading the residual norm `||u_⊥||_2` back from
+///   device memory fails on the thin QR path.
+///
+/// # References
+///
+/// - Gill, P. E., Golub, G. H., Murray, W., & Saunders, M. A. (1974). Methods for modifying
+///   matrix factorizations. *Mathematics of Computation*, 28(126), 505–535.
+/// - Daniel, J. W., Gragg, W. B., Kaufman, L., & Stewart, G. W. (1976). Reorthogonalization
+///   and stable algorithms for updating the Gram–Schmidt QR factorization. *Mathematics of
+///   Computation*, 30(136), 772–795.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), Section 6.5.1.
+///   Johns Hopkins University Press.
 pub fn qrupdate_rank1<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     q: &mut DenseMatrix<R, F>,
@@ -1829,13 +1968,51 @@ pub fn qrupdate_rank1<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// Insert a new column `col` (`len = m`) at position `col_idx` (`0..=n`) into a QR factorization
-/// $A = Q R$, updating `q` in-place and returning the new upper-triangular factor $R'$.
+/// Inserts a new column `col` at column index `col_idx` (`0..=n`) into a QR factorization
+/// `A = Q R`, updating `q` in place and returning the new upper-triangular factor `R'`.
 ///
-/// Supports both:
-/// - **Full QR** (`q` is `m x m`, `r` is `m x n`): keeps `q` `m x m` and returns `R'` (`m x (n+1)`).
-/// - **Thin QR** (`q` is `m x p` with `p < m`, `r` is `p x n`): grows `q` to `m x (p+1)` and
-///   returns `R'` (`(p+1) x (n+1)`).
+/// Supports both full and thin QR factorizations in `O(m n)` operations:
+/// - **Full QR** (`Q` is `m × m`, `R` is `m × n`): projects `c = Qᵀ col`, inserts `c` at
+///   column `col_idx` of `R` (producing an `m × (n + 1)` matrix), and zeros subdiagonal
+///   entries `col_idx + 1 .. m` via bottom-up Givens rotations accumulated into `Q`.
+///   `Q` remains `m × m` and `R'` has shape `m × (n + 1)`.
+/// - **Thin QR** (`Q` is `m × p` with `p < m`, `R` is `p × n`): computes `c = Qᵀ col` and
+///   its orthogonal complement `u_⊥ = col - Q c` via two-pass Classical Gram–Schmidt (CGS2),
+///   grows `Q` in place to `m × (p + 1)` by appending `u_⊥ / ||u_⊥||_2`, inserts
+///   `[c; ||u_⊥||_2]` at column `col_idx` of a zero-padded `R`, and restores upper
+///   triangularity via bottom-up Givens rotations. Returns `R'` of shape `(p + 1) × (n + 1)`.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to allocate workspace and launch kernels.
+/// - `q`: Dense `m × p` column-major matrix with orthonormal columns (`p <= m`); updated in
+///   place (and grown to `m × (p + 1)` on the thin QR path).
+/// - `r`: Dense `p × n` column-major upper-triangular factor (not modified).
+/// - `col_idx`: 0-based insertion column index (`0 <= col_idx <= n`).
+/// - `col`: Device vector of length `m` containing the column to insert (not modified).
+///
+/// # Returns
+///
+/// A newly allocated [`DenseMatrix`] containing the updated upper-triangular factor `R'`
+/// (`m × (n + 1)` for full QR, `(p + 1) × (n + 1)` for thin QR, or `0 × (n + 1)` when
+/// `m == 0`).
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `r.nrows() != q.ncols()` or `col.len() != m`.
+/// - [`LibreSparseError::InvalidConfig`] if `col_idx > r.ncols()`.
+/// - [`LibreSparseError::DeviceError`] if reading `||u_⊥||_2` back from device memory fails
+///   on the thin QR path.
+///
+/// # References
+///
+/// - Gill, P. E., Golub, G. H., Murray, W., & Saunders, M. A. (1974). Methods for modifying
+///   matrix factorizations. *Mathematics of Computation*, 28(126), 505–535.
+/// - Daniel, J. W., Gragg, W. B., Kaufman, L., & Stewart, G. W. (1976). Reorthogonalization
+///   and stable algorithms for updating the Gram–Schmidt QR factorization. *Mathematics of
+///   Computation*, 30(136), 772–795.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), Section 6.5.2.
+///   Johns Hopkins University Press.
 pub fn qr_insert_col<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     q: &mut DenseMatrix<R, F>,
@@ -2063,11 +2240,45 @@ pub fn qr_insert_col<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(r_new)
 }
 
-/// Delete column `col_idx` (`0..n`) from a QR factorization $A = Q R$, updating `q` in-place
-/// and returning the updated upper-triangular factor $R'$.
+/// Deletes column `col_idx` (`0..n`) from a QR factorization `A = Q R`, updating `q` in
+/// place and returning the updated upper-triangular factor `R'`.
 ///
-/// Supports both full QR (`q` stays `m x m`, `R'` is `m x (n-1)`) and thin QR (`p == n < m`,
-/// `q` shrinks to `m x (n-1)`, `R'` is `(n-1) x (n-1)`).
+/// Removes column `col_idx` from `R` (shifting columns `col_idx + 1 .. n` one position
+/// left, leaving a single nonzero subdiagonal in columns `col_idx .. min(p - 1, n - 1)`)
+/// and restores upper triangularity via top-down Givens rotations accumulated into `Q` in
+/// `O(m n)` operations:
+/// - **Full QR** (`Q` is `m × m`, `R` is `m × n`): `Q` remains `m × m` and `R'` has shape
+///   `m × (n - 1)`.
+/// - **Thin QR** (`p == n < m`): drops the newly zeroed last row of `R` and last column of
+///   `Q`, shrinking `Q` in place to `m × (n - 1)` and returning `R'` of shape
+///   `(n - 1) × (n - 1)`.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to allocate workspace and launch kernels.
+/// - `q`: Dense `m × p` column-major matrix with orthonormal columns; updated in place (and
+///   shrunk to `m × (n - 1)` when `p == n < m`).
+/// - `r`: Dense `p × n` column-major upper-triangular factor (not modified).
+/// - `col_idx`: 0-based column index to remove (`0 <= col_idx < n`).
+///
+/// # Returns
+///
+/// A newly allocated [`DenseMatrix`] containing the updated upper-triangular factor `R'`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `r.nrows() != q.ncols()`.
+/// - [`LibreSparseError::InvalidConfig`] if `col_idx >= r.ncols()`.
+///
+/// # References
+///
+/// - Gill, P. E., Golub, G. H., Murray, W., & Saunders, M. A. (1974). Methods for modifying
+///   matrix factorizations. *Mathematics of Computation*, 28(126), 505–535.
+/// - Daniel, J. W., Gragg, W. B., Kaufman, L., & Stewart, G. W. (1976). Reorthogonalization
+///   and stable algorithms for updating the Gram–Schmidt QR factorization. *Mathematics of
+///   Computation*, 30(136), 772–795.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), Section 6.5.2.
+///   Johns Hopkins University Press.
 pub fn qr_delete_col<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     q: &mut DenseMatrix<R, F>,
@@ -2161,12 +2372,41 @@ pub fn qr_delete_col<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok(r_del)
 }
 
-/// Append a new row `row` (`len = n`) to the bottom of $A = Q R$ (`m x n` $\to$ `(m+1) x n`),
-/// returning the updated `(Q', R')` in $O(m n)$ operations on GPU.
+/// Appends a new row `row` (length `n`) to the bottom of `A = Q R` (`m × n` → `(m + 1) × n`),
+/// returning the updated factorization `(Q', R')` in `O(m n)` operations on GPU.
 ///
-/// Supports both:
-/// - **Full QR** (`q` is `m x m`, `r` is `m x n`): returns `Q'` (`(m+1) x (m+1)`) and `R'` (`(m+1) x n`).
-/// - **Thin QR** (`q` is `m x n` with `n < m`, `r` is `n x n`): returns `Q'` (`(m+1) x n`) and `R'` (`n x n`).
+/// Forms the block-augmented factorization `diag(Q, 1) * [R; rowᵀ]` and annihilates the
+/// appended bottom row across columns `0 .. min(p, n)` using blocked Givens rotations
+/// accumulated into the right of the augmented `Q`:
+/// - **Full QR** (`Q` is `m × m`, `R` is `m × n`): returns `Q'` of shape
+///   `(m + 1) × (m + 1)` and `R'` of shape `(m + 1) × n`.
+/// - **Thin QR** (`Q` is `m × n` with `n < m`, `R` is `n × n`): drops the zeroed bottom
+///   row of `R` and extra column of `Q`, returning `Q'` of shape `(m + 1) × n` and `R'` of
+///   shape `n × n`.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to allocate workspace and launch kernels.
+/// - `q`: Dense `m × p` column-major matrix with orthonormal columns (not modified).
+/// - `r`: Dense `p × n` column-major upper-triangular factor (not modified).
+/// - `row`: Device vector of length `n` containing the row to append (not modified).
+///
+/// # Returns
+///
+/// A tuple `(Q', R')` of newly allocated [`DenseMatrix`] factors for the `(m + 1) × n`
+/// augmented matrix `[A; rowᵀ]`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::DimensionMismatch`] if `r.nrows() != q.ncols()` or
+///   `row.len() != r.ncols()`.
+///
+/// # References
+///
+/// - Gill, P. E., Golub, G. H., Murray, W., & Saunders, M. A. (1974). Methods for modifying
+///   matrix factorizations. *Mathematics of Computation*, 28(126), 505–535.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), Section 6.5.3.
+///   Johns Hopkins University Press.
 pub fn qr_append_row<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     q: &DenseMatrix<R, F>,
@@ -2322,9 +2562,43 @@ pub fn qr_append_row<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     Ok((q_ext, r_ext))
 }
 
-/// Delete row `row_idx` (`0..m`) from a full QR factorization $A = Q R$ (`Q` is `m x m`,
-/// `R` is `m x n`), returning `(Q', R')` of shapes `(m-1) x (m-1)` and `(m-1) x n` in $O(m n)$
-/// operations on GPU (Golub–Van Loan row-deletion algorithm).
+/// Deletes row `row_idx` (`0..m`) from a full QR factorization `A = Q R`, returning the
+/// updated factorization `(Q', R')` in `O(m n)` operations on GPU.
+///
+/// Implements the Golub–Van Loan row-deletion algorithm: extracts row `row_idx` of `Q`
+/// (`q_row`), computes `m - 1` bottom-up Givens rotations reducing `q_row` to `±e_0ᵀ`,
+/// applies those rotations to the left of `R` and the right of `Q`, and drops row `row_idx`
+/// and column `0` from `Q` together with row `0` from `R` (the remaining `(m - 1) × n`
+/// submatrix of `R` is already upper triangular).
+///
+/// Requires a full `m × m` orthogonal factor `Q`.
+///
+/// # Parameters
+///
+/// - `client`: Active CubeCL compute client used to allocate workspace and launch kernels.
+/// - `q`: Dense `m × m` column-major orthogonal matrix (not modified).
+/// - `r`: Dense `m × n` column-major upper-triangular factor (not modified).
+/// - `row_idx`: 0-based row index to remove (`0 <= row_idx < m`).
+///
+/// # Returns
+///
+/// A tuple `(Q', R')` of newly allocated [`DenseMatrix`] factors with shapes
+/// `(m - 1) × (m - 1)` and `(m - 1) × n` representing the matrix obtained by deleting row
+/// `row_idx` from `A`.
+///
+/// # Errors
+///
+/// - [`LibreSparseError::InvalidMatrix`] if `q` is not a full square `m × m` matrix
+///   (`q.ncols() != q.nrows()`).
+/// - [`LibreSparseError::DimensionMismatch`] if `r.nrows() != m`.
+/// - [`LibreSparseError::InvalidConfig`] if `row_idx >= m`.
+///
+/// # References
+///
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), Section 6.5.3.
+///   Johns Hopkins University Press.
+/// - Gill, P. E., Golub, G. H., Murray, W., & Saunders, M. A. (1974). Methods for modifying
+///   matrix factorizations. *Mathematics of Computation*, 28(126), 505–535.
 pub fn qr_delete_row<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     client: &ComputeClient<R>,
     q: &DenseMatrix<R, F>,
