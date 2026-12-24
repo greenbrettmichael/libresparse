@@ -71,7 +71,7 @@ endif()
 if(LIBRESPARSE_BUILD_EXAMPLES)
     add_executable(ceres_style_lm examples/ceres_style_lm.cpp)
     set_target_properties(ceres_style_lm PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
-    target_compile_options(ceres_style_lm PRIVATE -Wall -Wextra -Werror)
+    target_compile_options(ceres_style_lm PRIVATE -Wall -Wextra -Werror -pedantic)
     target_link_libraries(ceres_style_lm PRIVATE libresparse::libresparse)
     if(NOT LIBRESPARSE_STATIC AND UNIX AND NOT APPLE)
         set_target_properties(ceres_style_lm PROPERTIES

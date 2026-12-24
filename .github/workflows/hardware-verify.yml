@@ -35,6 +35,10 @@ concurrency:
   group: hardware-verify-${{ inputs.backends || 'all' }}-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  RUSTFLAGS: "-D warnings"
+  RUSTDOCFLAGS: "-D warnings"
+
 jobs:
   nvidia-gpu:
     name: NVIDIA GPU (CUDA + Vulkan SPIR-V + WGPU)
@@ -86,7 +90,7 @@ jobs:
           pip install --upgrade pip
           pip install "maturin>=1.7,<2.0" "numpy>=1.24" "scipy>=1.10" "pytest>=7.4"
           (cd python && maturin develop --release --features cuda,wgpu-spirv)
-          pytest -v python/tests/test_libresparse.py
+          pytest -v -W error python/tests/test_libresparse.py
 
       - name: Capture NVIDIA benchmarks (optional)
         if: ${{ inputs.run_benchmarks }}
@@ -167,7 +171,7 @@ jobs:
           pip install --upgrade pip
           pip install "maturin>=1.7,<2.0" "numpy>=1.24" "scipy>=1.10" "pytest>=7.4"
           (cd python && maturin develop --release --no-default-features --features wgpu-spirv)
-          pytest -v python/tests/test_libresparse.py
+          pytest -v -W error python/tests/test_libresparse.py
 
       - name: Capture AMD benchmarks (optional)
         if: ${{ inputs.run_benchmarks }}
@@ -238,7 +242,7 @@ jobs:
           pip install --upgrade pip
           pip install "maturin>=1.7,<2.0" "numpy>=1.24" "scipy>=1.10" "pytest>=7.4"
           (cd python && maturin develop --release --no-default-features --features wgpu-spirv)
-          pytest -v python/tests/test_libresparse.py
+          pytest -v -W error python/tests/test_libresparse.py
 
       - name: Capture Intel benchmarks (optional)
         if: ${{ inputs.run_benchmarks }}
@@ -295,7 +299,7 @@ jobs:
           pip install --upgrade pip
           pip install "maturin>=1.7,<2.0" "numpy>=1.24" "scipy>=1.10" "pytest>=7.4"
           (cd python && maturin develop --release --no-default-features --features wgpu)
-          pytest -v python/tests/test_libresparse.py
+          pytest -v -W error python/tests/test_libresparse.py
 
       - name: Capture Apple Silicon benchmarks (optional)
         if: ${{ inputs.run_benchmarks }}

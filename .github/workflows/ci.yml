@@ -16,6 +16,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Treat all Rust compiler and rustdoc warnings as errors across every CI job.
+  RUSTFLAGS: "-D warnings"
+  RUSTDOCFLAGS: "-D warnings"
   # Cap parallel rustc invocations to avoid OOM on 16 GB GitHub-hosted runners
   # when compiling monomorphized GPU kernel tests (LLVM codegen units still
   # saturate all 4 vCPUs).
@@ -23,7 +26,7 @@ env:
 
 jobs:
   fmt-and-clippy:
-    name: Format & Clippy
+    name: Format, Clippy & Rustdoc
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -43,7 +46,7 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: clippy-v1
+          key: clippy-v2
           workspaces: |
             . -> target
             python -> python/target
@@ -53,18 +56,24 @@ jobs:
           cargo fmt --all --check
           cargo fmt --manifest-path python/Cargo.toml --check
 
-      - name: Clippy — default / CUDA / WGPU / SPIR-V / interop
+      - name: Clippy — default / CUDA / WGPU / SPIR-V / interop (all targets)
         run: |
-          cargo clippy --lib --tests -- -D warnings
-          cargo clippy --lib --tests --features cuda -- -D warnings
-          cargo clippy --lib --tests --features wgpu -- -D warnings
-          cargo clippy --lib --tests --features wgpu-spirv -- -D warnings
-          cargo clippy --lib --tests --features all-interop -- -D warnings
+          cargo clippy --all-targets --no-default-features -- -D warnings
+          cargo clippy --all-targets --features cuda -- -D warnings
+          cargo clippy --all-targets --features wgpu -- -D warnings
+          cargo clippy --all-targets --features wgpu-spirv,all-interop -- -D warnings
+          cargo clippy --all-targets --features cuda,wgpu-spirv,all-interop -- -D warnings
 
-      - name: Clippy — C API & Python bindings
+      - name: Clippy — C API & Python bindings (all targets)
         run: |
-          cargo clippy -p libresparse-capi --features cuda,wgpu-spirv -- -D warnings
-          cargo clippy --manifest-path python/Cargo.toml --no-default-features --features wgpu-spirv -- -D warnings
+          cargo clippy -p libresparse-capi --all-targets --features wgpu -- -D warnings
+          cargo clippy -p libresparse-capi --all-targets --features cuda,wgpu-spirv -- -D warnings
+          cargo clippy --manifest-path python/Cargo.toml --all-targets --no-default-features --features wgpu-spirv -- -D warnings
+          cargo clippy --manifest-path python/Cargo.toml --all-targets -- -D warnings
+
+      - name: Rustdoc (-D warnings)
+        run: |
+          cargo doc --no-deps --features cuda,wgpu-spirv,all-interop
 
   c-header-check:
     name: C99 / C++11 Header Check
@@ -295,4 +304,4 @@ jobs:
           python -m pip install --upgrade pip
           pip install "maturin>=1.7,<2.0" "numpy>=1.24" "scipy>=1.10" "pytest>=7.4"
           (cd python && maturin develop --release --no-default-features --features wgpu-spirv)
-          pytest -v python/tests/test_libresparse.py
+          pytest -v -W error python/tests/test_libresparse.py

@@ -22,6 +22,25 @@ export default defineConfig({
       // and the generated C/C++ API reference route chunks (~700-800 kB) as individual async chunks.
       chunkSizeWarningLimit: 1500,
     },
+    plugins: process.env.CI
+      ? [
+          {
+            name: 'vite-warnings-as-errors-in-ci',
+            configResolved(config) {
+              const origWarn = config.logger.warn.bind(config.logger)
+              config.logger.warn = (msg, options) => {
+                origWarn(msg, options)
+                throw new Error(`Vite warning treated as error in CI: ${msg}`)
+              }
+              const origWarnOnce = config.logger.warnOnce.bind(config.logger)
+              config.logger.warnOnce = (msg, options) => {
+                origWarnOnce(msg, options)
+                throw new Error(`Vite warning treated as error in CI: ${msg}`)
+              }
+            },
+          },
+        ]
+      : [],
     resolve: {
       alias: {
         '@bench-data': path.resolve(__dirname, '../../benches/data'),
