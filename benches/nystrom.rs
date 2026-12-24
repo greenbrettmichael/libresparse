@@ -168,8 +168,24 @@ impl<R: Backend, F: Scalar> LinearOperator<R, F> for SpikedLaplacianOp<R, F> {
         let r = self.v.ncols();
         let mut t = DeviceVec::<R, F>::zeros(client, r);
         csr_spmv(client, F::one(), &self.laplacian, x, F::zero(), y)?;
-        gemv(client, Transpose::Trans, F::one(), &self.v, x, F::zero(), &mut t)?;
-        gemv(client, Transpose::NoTrans, F::one(), &self.v, &t, F::one(), y)?;
+        gemv(
+            client,
+            Transpose::Trans,
+            F::one(),
+            &self.v,
+            x,
+            F::zero(),
+            &mut t,
+        )?;
+        gemv(
+            client,
+            Transpose::NoTrans,
+            F::one(),
+            &self.v,
+            &t,
+            F::one(),
+            y,
+        )?;
         Ok(())
     }
 }
@@ -258,7 +274,8 @@ fn bench_rbf_krr<R: Backend, F: BenchFloat>(
                 p_sweep.update_regularization(client, m).unwrap();
                 let op_m = ShiftedOperator::new(&k_gpu, m);
                 x_nys.copy_from(client, &zeros).unwrap();
-                let rep_m = pcg_solve(client, &op_m, &p_sweep, &b_gpu, &mut x_nys, &pcg_cfg).unwrap();
+                let rep_m =
+                    pcg_solve(client, &op_m, &p_sweep, &b_gpu, &mut x_nys, &pcg_cfg).unwrap();
                 sweep_iters.push(rep_m.iterations);
             }
             let _ = cubecl::future::block_on(client.sync());
@@ -342,7 +359,10 @@ fn bench_spiked_laplacian<R: Backend, F: BenchFloat>(
 }
 
 fn run_suite<R: Backend, F: BenchFloat>(client: &ComputeClient<R>, backend_label: &str) {
-    println!("\n=== Randomized Nystrom & Nystrom-PCG Benchmark ({backend_label} / {}) ===", F::NAME);
+    println!(
+        "\n=== Randomized Nystrom & Nystrom-PCG Benchmark ({backend_label} / {}) ===",
+        F::NAME
+    );
     bench_rbf_krr::<R, F>(client, backend_label, 2048, 64, 16, 1e-4);
     bench_rbf_krr::<R, F>(client, backend_label, 4096, 64, 16, 1e-4);
     bench_spiked_laplacian::<R, F>(client, backend_label, 64, 24);

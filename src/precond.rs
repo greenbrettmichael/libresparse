@@ -250,7 +250,9 @@ fn ic0_wide_level_kernel<F: Float>(
     let count = level_count_u32 as usize;
     while idx < count {
         let row = level_rows[start + idx] as usize;
-        ic0_factorize_row::<F>(row, l_row_ptr, entry_meta, dot_pairs, l_vals, inv_diag, status);
+        ic0_factorize_row::<F>(
+            row, l_row_ptr, entry_meta, dot_pairs, l_vals, inv_diag, status,
+        );
         idx += stride;
     }
 }
@@ -281,7 +283,9 @@ fn ic0_fused_levels_kernel<F: Float>(
         let mut idx = tid;
         while idx < count {
             let row = level_rows[start + idx] as usize;
-            ic0_factorize_row::<F>(row, l_row_ptr, entry_meta, dot_pairs, l_vals, inv_diag, status);
+            ic0_factorize_row::<F>(
+                row, l_row_ptr, entry_meta, dot_pairs, l_vals, inv_diag, status,
+            );
             idx += block_dim;
         }
         sync_storage();

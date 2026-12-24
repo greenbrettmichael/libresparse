@@ -1,0 +1,256 @@
+name: Hardware Verification (Self-Hosted Multi-GPU)
+
+# SECURITY: Triggered EXCLUSIVELY by manual workflow_dispatch (or protected releases).
+# NEVER add pull_request or pull_request_target triggers to this workflow so untrusted
+# fork code cannot execute on maintainer self-hosted GPU runners.
+on:
+  workflow_dispatch:
+    inputs:
+      backends:
+        description: "Self-hosted GPU runner subset to verify"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - nvidia
+          - amd
+          - intel
+      run_benchmarks:
+        description: "Also capture benchmark artifacts (feeds into docs/benchmarks)"
+        required: false
+        default: false
+        type: boolean
+      intel_fp64_workaround:
+        description: "Set fp64_workaround_enabled=true on Intel ANV (Xe-LP / Arc Alchemist fallback)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hardware-verify-${{ inputs.backends || 'all' }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  nvidia-gpu:
+    name: NVIDIA GPU (CUDA + Vulkan SPIR-V + WGPU)
+    if: >-
+      github.repository == 'greenbrettmichael/libresparse' &&
+      (inputs.backends == 'all' || inputs.backends == 'nvidia')
+    runs-on: [self-hosted, linux, gpu-nvidia]
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Hardware & driver diagnostics
+        run: |
+          nvidia-smi
+          nvidia-smi topo -m || true
+          vulkaninfo --summary || true
+          rustc --version
+          cargo --version
+
+      - name: Rust tests — CUDA (f32 + f64 + complex + interop + distributed)
+        run: |
+          cargo test --release --features cuda,all-interop
+
+      - name: Rust tests — Vulkan SPIR-V (f32 + f64) & WebGPU WGSL (f32)
+        run: |
+          NV_ICD=$(ls /usr/share/vulkan/icd.d/nvidia_icd*.json 2>/dev/null | head -n 1 || true)
+          if [ -n "$NV_ICD" ]; then
+            export VK_DRIVER_FILES="$NV_ICD"
+            export VK_ICD_FILENAMES="$NV_ICD"
+          fi
+          cargo test --release --features wgpu-spirv
+          cargo test --release --features wgpu
+
+      - name: C / C++ ABI tests (CUDA + Vulkan SPIR-V)
+        run: |
+          cmake -S capi -B capi/build-nvidia \
+            -DLIBRESPARSE_FEATURES=cuda,wgpu-spirv \
+            -DLIBRESPARSE_PROFILE=release
+          cmake --build capi/build-nvidia
+          ctest --test-dir capi/build-nvidia --output-on-failure
+          ./capi/build-nvidia/ceres_style_lm
+
+      - name: Python + DLPack v1.0 tests (CUDA + Vulkan SPIR-V)
+        run: |
+          PYTHON_BIN=$(command -v python3.12 || command -v python3.13 || command -v python3.11 || command -v python3)
+          "$PYTHON_BIN" -m venv .venv-hw-nvidia
+          source .venv-hw-nvidia/bin/activate
+          pip install --upgrade pip
+          pip install "maturin>=1.7,<2.0" "numpy>=1.24" "scipy>=1.10" "pytest>=7.4"
+          (cd python && maturin develop --release --features cuda,wgpu-spirv)
+          pytest -v python/tests/test_libresparse.py
+
+      - name: Capture NVIDIA benchmarks (optional)
+        if: ${{ inputs.run_benchmarks }}
+        run: |
+          mkdir -p artifacts/nvidia
+          cargo bench --bench scale --features cuda 2>&1 | tee artifacts/nvidia/scale_cuda.log
+          cargo bench --bench scale --features wgpu-spirv 2>&1 | tee artifacts/nvidia/scale_wgpu_spirv.log
+          cargo bench --bench tensor_core --features cuda 2>&1 | tee artifacts/nvidia/tensor_core_cuda.log
+          if [ "$(nvidia-smi --list-gpus | wc -l)" -ge 2 ]; then
+            cargo bench --bench distributed --features cuda 2>&1 | tee artifacts/nvidia/distributed_cuda.log
+          fi
+          cp -r benches/data artifacts/nvidia/data || true
+
+      - name: Upload NVIDIA benchmark artifacts
+        if: ${{ inputs.run_benchmarks }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmarks-nvidia-${{ github.run_number }}
+          path: artifacts/nvidia
+          retention-days: 30
+
+  amd-gpu:
+    name: AMD GPU / APU (Mesa RADV + ROCm/HIP)
+    if: >-
+      github.repository == 'greenbrettmichael/libresparse' &&
+      (inputs.backends == 'all' || inputs.backends == 'amd')
+    runs-on: [self-hosted, linux, gpu-amd]
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Hardware & driver diagnostics
+        run: |
+          vulkaninfo --summary || true
+          rocminfo | head -n 60 || true
+          rustc --version
+          cargo --version
+
+      - name: Select Mesa RADV Vulkan ICD
+        run: |
+          RADV_ICD=$(ls /usr/share/vulkan/icd.d/radeon_icd*.json 2>/dev/null | head -n 1 || true)
+          if [ -z "$RADV_ICD" ]; then
+            echo "::error::Mesa RADV ICD (radeon_icd*.json) not found in /usr/share/vulkan/icd.d/"
+            exit 1
+          fi
+          echo "Using Mesa RADV ICD: $RADV_ICD"
+          echo "VK_DRIVER_FILES=$RADV_ICD" >> "$GITHUB_ENV"
+          echo "VK_ICD_FILENAMES=$RADV_ICD" >> "$GITHUB_ENV"
+
+      - name: Rust tests — Mesa RADV (wgpu-spirv f32/f64 + wgpu f32 + interop)
+        run: |
+          cargo test --release --features wgpu-spirv,all-interop
+          cargo test --release --features wgpu
+
+      - name: Rust tests — ROCm / HIP (when hip feature is wired)
+        run: |
+          if grep -qE '^hip\s*=' Cargo.toml; then
+            cargo test --release --features hip
+          else
+            echo "Skipping HIP suite: 'hip' feature is not yet wired in Cargo.toml."
+          fi
+
+      - name: C / C++ ABI tests (Mesa RADV wgpu-spirv)
+        run: |
+          cmake -S capi -B capi/build-amd \
+            -DLIBRESPARSE_FEATURES=wgpu-spirv \
+            -DLIBRESPARSE_PROFILE=release
+          cmake --build capi/build-amd
+          ctest --test-dir capi/build-amd --output-on-failure
+          ./capi/build-amd/ceres_style_lm
+
+      - name: Python + DLPack v1.0 tests (Mesa RADV wgpu-spirv)
+        run: |
+          PYTHON_BIN=$(command -v python3.12 || command -v python3.13 || command -v python3.11 || command -v python3)
+          "$PYTHON_BIN" -m venv .venv-hw-amd
+          source .venv-hw-amd/bin/activate
+          pip install --upgrade pip
+          pip install "maturin>=1.7,<2.0" "numpy>=1.24" "scipy>=1.10" "pytest>=7.4"
+          (cd python && maturin develop --release --no-default-features --features wgpu-spirv)
+          pytest -v python/tests/test_libresparse.py
+
+      - name: Capture AMD benchmarks (optional)
+        if: ${{ inputs.run_benchmarks }}
+        run: |
+          mkdir -p artifacts/amd
+          cargo bench --bench scale --features wgpu-spirv 2>&1 | tee artifacts/amd/scale_radv_spirv.log
+          cargo bench --bench scale --features wgpu 2>&1 | tee artifacts/amd/scale_radv_wgpu.log
+          cp -r benches/data artifacts/amd/data || true
+
+      - name: Upload AMD benchmark artifacts
+        if: ${{ inputs.run_benchmarks }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmarks-amd-${{ github.run_number }}
+          path: artifacts/amd
+          retention-days: 30
+
+  intel-gpu:
+    name: Intel GPU / iGPU (Mesa ANV)
+    if: >-
+      github.repository == 'greenbrettmichael/libresparse' &&
+      (inputs.backends == 'all' || inputs.backends == 'intel')
+    runs-on: [self-hosted, linux, gpu-intel]
+    timeout-minutes: 90
+    env:
+      fp64_workaround_enabled: ${{ inputs.intel_fp64_workaround && 'true' || 'false' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Hardware & driver diagnostics
+        run: |
+          vulkaninfo --summary || true
+          echo "fp64_workaround_enabled=$fp64_workaround_enabled"
+          rustc --version
+          cargo --version
+
+      - name: Select Mesa ANV Vulkan ICD
+        run: |
+          ANV_ICD=$(ls /usr/share/vulkan/icd.d/intel_icd*.json 2>/dev/null | head -n 1 || true)
+          if [ -z "$ANV_ICD" ]; then
+            echo "::error::Mesa ANV ICD (intel_icd*.json) not found in /usr/share/vulkan/icd.d/"
+            exit 1
+          fi
+          echo "Using Mesa ANV ICD: $ANV_ICD"
+          echo "VK_DRIVER_FILES=$ANV_ICD" >> "$GITHUB_ENV"
+          echo "VK_ICD_FILENAMES=$ANV_ICD" >> "$GITHUB_ENV"
+
+      - name: Rust tests — Mesa ANV (wgpu-spirv f32/f64 + wgpu f32 + interop)
+        run: |
+          cargo test --release --features wgpu-spirv,all-interop
+          cargo test --release --features wgpu
+
+      - name: C / C++ ABI tests (Mesa ANV wgpu-spirv)
+        run: |
+          cmake -S capi -B capi/build-intel \
+            -DLIBRESPARSE_FEATURES=wgpu-spirv \
+            -DLIBRESPARSE_PROFILE=release
+          cmake --build capi/build-intel
+          ctest --test-dir capi/build-intel --output-on-failure
+          ./capi/build-intel/ceres_style_lm
+
+      - name: Python + DLPack v1.0 tests (Mesa ANV wgpu-spirv)
+        run: |
+          PYTHON_BIN=$(command -v python3.12 || command -v python3.13 || command -v python3.11 || command -v python3)
+          "$PYTHON_BIN" -m venv .venv-hw-intel
+          source .venv-hw-intel/bin/activate
+          pip install --upgrade pip
+          pip install "maturin>=1.7,<2.0" "numpy>=1.24" "scipy>=1.10" "pytest>=7.4"
+          (cd python && maturin develop --release --no-default-features --features wgpu-spirv)
+          pytest -v python/tests/test_libresparse.py
+
+      - name: Capture Intel benchmarks (optional)
+        if: ${{ inputs.run_benchmarks }}
+        run: |
+          mkdir -p artifacts/intel
+          cargo bench --bench scale --features wgpu-spirv 2>&1 | tee artifacts/intel/scale_anv_spirv.log
+          cargo bench --bench scale --features wgpu 2>&1 | tee artifacts/intel/scale_anv_wgpu.log
+          cp -r benches/data artifacts/intel/data || true
+
+      - name: Upload Intel benchmark artifacts
+        if: ${{ inputs.run_benchmarks }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmarks-intel-${{ github.run_number }}
+          path: artifacts/intel
+          retention-days: 30

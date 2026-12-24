@@ -206,7 +206,18 @@ pub unsafe extern "C" fn ls_csr_sddmm_mixed(
         let a = unsafe { ref_or_err(a, "a") }?;
         let b = unsafe { ref_or_err(b, "b") }?;
         let c = unsafe { mut_or_err(c, "c") }?;
-        dispatch_ctx!(ctx, csr_sddmm_mixed_impl, prec, ta, tb, alpha, a, b, beta, c)
+        dispatch_ctx!(
+            ctx,
+            csr_sddmm_mixed_impl,
+            prec,
+            ta,
+            tb,
+            alpha,
+            a,
+            b,
+            beta,
+            c
+        )
     })
 }
 
@@ -339,7 +350,8 @@ where
     LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
 {
     let am = a.borrow_typed("ls_mixed_precision_sparse_cholesky_lowp_solve a")?;
-    let sf32 = solver_f32.borrow_typed_mut("ls_mixed_precision_sparse_cholesky_lowp_solve solver_f32")?;
+    let sf32 =
+        solver_f32.borrow_typed_mut("ls_mixed_precision_sparse_cholesky_lowp_solve solver_f32")?;
     let bv = b.borrow_typed("ls_mixed_precision_sparse_cholesky_lowp_solve b")?;
     let xv = x.borrow_typed_mut("ls_mixed_precision_sparse_cholesky_lowp_solve x")?;
     let rep = mixed_precision_sparse_cholesky_lowp_solve(ctx.client(), am, sf32, bv, xv, cfg)?;
@@ -476,8 +488,16 @@ pub unsafe extern "C" fn ls_mixed_precision_sparse_lu_lowp_solve(
         let x = unsafe { mut_or_err(x, "x") }?;
         let dtype = a.dtype();
         let cfg = parse_lowp_cfg_or_default(config, dtype)?;
-        let rep =
-            dispatch_ctx_dtype!(ctx, dtype, mp_sparse_lu_lowp_impl, a, solver_f32, b, x, &cfg)?;
+        let rep = dispatch_ctx_dtype!(
+            ctx,
+            dtype,
+            mp_sparse_lu_lowp_impl,
+            a,
+            solver_f32,
+            b,
+            x,
+            &cfg
+        )?;
         if !out_report.is_null() {
             unsafe { *out_report = rep };
         }

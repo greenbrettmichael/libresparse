@@ -179,6 +179,19 @@ pub use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
 // ----------------------------------------------------------------------------
 // Core Error, Descriptors, Containers & Traits
 // ----------------------------------------------------------------------------
+pub use batched::{
+    BatchedCholeskyStatus, BatchedDenseMatrix, BatchedLuPivots, BatchedLuStatus,
+    gemm_strided_batched, geqrf_strided_batched, getrf_strided_batched,
+    getrf_strided_batched_device_status, getrs_strided_batched, getrs_vec_strided_batched,
+    ormqr_strided_batched, potrf_strided_batched, potrf_strided_batched_device_status,
+    potrs_strided_batched, potrs_vec_strided_batched, qr_solve_strided_batched,
+    syrk_strided_batched, trsm_strided_batched,
+};
+pub use bsr::{
+    BsrIc0Preconditioner, BsrIlu0Preconditioner, BsrMatrix, BsrSpgemmPlan, BsrTriangularAnalysis,
+    bsr_gram, bsr_spgemm, bsr_spmm, bsr_spmv, bsr_spmv_op, bsr_sptrsv, bsr_transpose,
+};
+pub use dense::{DenseMatrix, DenseView, DenseViewMut, cast_dense, dense_add_diagonal};
 pub use descriptors::{Diag, Side, Transpose, Uplo};
 pub use error::{LibreSparseError, Result};
 pub use interop::MatrixMarketSymmetry;
@@ -187,22 +200,8 @@ pub use types::{
     CsrMatrix, CsrMatrix64, DeviceScalar, DeviceVec, csr_add_diagonal, csr_cast_values,
     csr_row_norms_sq, csr_scale_cols,
 };
-pub use dense::{DenseMatrix, DenseView, DenseViewMut, cast_dense, dense_add_diagonal};
-pub use bsr::{
-    BsrIc0Preconditioner, BsrIlu0Preconditioner, BsrMatrix, BsrSpgemmPlan,
-    BsrTriangularAnalysis, bsr_gram, bsr_spgemm, bsr_spmm, bsr_spmv, bsr_spmv_op, bsr_sptrsv,
-    bsr_transpose,
-};
 pub use vbsr::{
     BlockSchurEliminator, SchurCsrPlan, SchurLinearOperator, VbsrMatrix, vbsr_spmv, vbsr_spmv_op,
-};
-pub use batched::{
-    BatchedCholeskyStatus, BatchedDenseMatrix, BatchedLuPivots, BatchedLuStatus,
-    gemm_strided_batched, geqrf_strided_batched, getrf_strided_batched,
-    getrf_strided_batched_device_status, getrs_strided_batched, getrs_vec_strided_batched,
-    ormqr_strided_batched, potrf_strided_batched, potrf_strided_batched_device_status,
-    potrs_strided_batched, potrs_vec_strided_batched, qr_solve_strided_batched,
-    syrk_strided_batched, trsm_strided_batched,
 };
 
 // ----------------------------------------------------------------------------
@@ -269,9 +268,7 @@ pub use smoothers::{
     ChebyshevConfig, ChebyshevSmoother, GraphColoring, L1JacobiSmoother, MulticolorGsConfig,
     MulticolorGsSmoother, Smoother, SweepDirection, estimate_spectral_radius, gpu_graph_coloring,
 };
-pub use spai::{
-    AinvConfig, AinvPreconditioner, SpaiConfig, SpaiPattern, SpaiPreconditioner,
-};
+pub use spai::{AinvConfig, AinvPreconditioner, SpaiConfig, SpaiPattern, SpaiPreconditioner};
 
 // ----------------------------------------------------------------------------
 // Sparse Direct Solvers, Orderings, Equilibration & Mixed-Precision Refinement
@@ -308,7 +305,9 @@ pub use nystrom::{
     NystromApprox, NystromConfig, NystromPreconditioner, NystromSketch, ShiftedOperator,
     nystrom_approx, nystrom_approx_csr, nystrom_approx_dense, nystrom_pcg_solve,
 };
-pub use rsvd::{RsvdConfig, TruncatedSvdResult, rsvd_csr, rsvd_csr_pair, rsvd_dense, rsvd_operator};
+pub use rsvd::{
+    RsvdConfig, TruncatedSvdResult, rsvd_csr, rsvd_csr_pair, rsvd_dense, rsvd_operator,
+};
 pub use shift_invert::{
     ShiftInvertNonSymConfig, ShiftInvertNonSymOperator, ShiftInvertSymConfig,
     ShiftInvertSymOperator, shift_invert_nonsym_eig, shift_invert_nonsym_eig_with_operator,
@@ -344,8 +343,7 @@ pub use complex::{
 };
 pub use complex_dense::{
     ComplexDenseCholesky, ComplexDenseLu, ComplexDenseQr, zgeqrf, zgetrf, zgetrs, zgetrs_vec,
-    zlu_solve, zlu_solve_mat, zormqr, zpotrf, zpotrs, zpotrs_vec, zqr_solve, zqr_solve_mat,
-    zunmqr,
+    zlu_solve, zlu_solve_mat, zormqr, zpotrf, zpotrs, zpotrs_vec, zqr_solve, zqr_solve_mat, zunmqr,
 };
 pub use complex_krylov::{
     ComplexBiCgStabSolver, ComplexCocgSolver, ComplexCsymSolver, ComplexGmresSolver,
@@ -362,10 +360,9 @@ pub use complex_spectral::{ComplexEigenResult, ComplexSvdResult, zgesvd, zheevd,
 // Matrix Functions, 64-bit Sparse Pipeline & Zero-Copy GPU Interop
 // ----------------------------------------------------------------------------
 pub use csr64::{
-    CsrTriangularAnalysis64, SparseCholesky64, SparseLdlt64, SparseLu64, SparseQr64,
-    csr_geam_i64, csr_spgemm_i64, csr_spmm_i64, csr_spmv_op_i64, csr_sptrsv_i64, csr_transpose_i64,
+    CsrTriangularAnalysis64, SparseCholesky64, SparseLdlt64, SparseLu64, SparseQr64, csr_geam_i64,
+    csr_spgemm_i64, csr_spmm_i64, csr_spmv_op_i64, csr_sptrsv_i64, csr_transpose_i64,
 };
-pub use gpu_interop::{GpuBufferDesc, GpuMemoryKind};
 #[cfg(feature = "cuda")]
 pub use gpu_interop::{
     CudaBufferView, complex_dense_as_cuda_views, complex_vec_as_cuda_views,
@@ -375,6 +372,7 @@ pub use gpu_interop::{
     dense_copy_from_cuda_ptr, dense_copy_to_cuda_ptr, dense_from_cuda_ptr, vec_as_cuda_view,
     vec_copy_from_cuda_ptr, vec_copy_to_cuda_ptr, vec_from_cuda_ptr,
 };
+pub use gpu_interop::{GpuBufferDesc, GpuMemoryKind};
 #[cfg(feature = "wgpu")]
 pub use gpu_interop::{
     WgpuBufferView, csr_values_as_wgpu_view, csr64_values_as_wgpu_view, dense_as_wgpu_view,
@@ -439,9 +437,7 @@ pub use sparse_formats::{
 // ----------------------------------------------------------------------------
 // GPU Optimization & Nonlinear Solvers
 // ----------------------------------------------------------------------------
-pub use admm_qp::{
-    AdmmQpConfig, AdmmQpReport, AdmmQpSolution, AdmmQpSolver, QP_INFTY, QpStatus,
-};
+pub use admm_qp::{AdmmQpConfig, AdmmQpReport, AdmmQpSolution, AdmmQpSolver, QP_INFTY, QpStatus};
 pub use nlls::{
     BlockSchurMethod, BlockSchurNormalEquations, BlockSchurProblem, DoglegConfig, DoglegSolver,
     LevenbergMarquardtSolver, LmConfig, NllsJacobian, NllsLinearSolver, NllsProblem, NllsReport,
@@ -492,8 +488,6 @@ pub use tensor_core::{
 // ----------------------------------------------------------------------------
 // Multi-GPU & Distributed Linear Algebra (cuDSS MG / cuSPARSE Mg Parity)
 // ----------------------------------------------------------------------------
-#[cfg(feature = "cuda")]
-pub use distributed::{cuda_device_count, cuda_peer_matrix};
 pub use distributed::{
     BlockJacobiLocalSolver, Communicator, DistBlockJacobiPreconditioner,
     DistIdentityPreconditioner, DistJacobiPreconditioner, DistRasPreconditioner,
@@ -504,6 +498,8 @@ pub use distributed::{
     RowPartition, SingleRankComm, dist_axpy, dist_bicgstab_solve, dist_csr_spmm, dist_csr_spmv,
     dist_dot, dist_gmres_solve, dist_nrm2, dist_pcg_solve, dist_scal,
 };
+#[cfg(feature = "cuda")]
+pub use distributed::{cuda_device_count, cuda_peer_matrix};
 
 // ----------------------------------------------------------------------------
 // Curated Prelude & Low-Level Escape Hatch
@@ -550,27 +546,26 @@ pub mod prelude {
         ComplexDenseMatrix, ComplexDenseQr, ComplexDeviceVec, ComplexEigenResult,
         ComplexExpmvResult, ComplexGmresSolver, ComplexIc0Preconditioner,
         ComplexIdentityPreconditioner, ComplexIlu0Preconditioner, ComplexJacobiPreconditioner,
-        ComplexLinearOperator, ComplexLogmResult, ComplexMinresSolver, ComplexOp,
-        ComplexPcgSolver, ComplexPowmResult, ComplexPreconditioner, ComplexSparseCholesky,
-        ComplexSparseCholesky64, ComplexSparseLdlt, ComplexSparseLdlt64, ComplexSparseLu,
-        ComplexSparseLu64, ComplexSparseQr, ComplexSparseQr64, ComplexSqrtmResult,
-        ComplexSvdResult, ComplexSymmetry, CooMatrix, CpConfig, CpDecomposition, CpInit,
-        CscMatrix, CsrMatrix, CsrMatrix64, CsrTransposePair, CsrTriangularAnalysis64, CurConfig,
-        CurCoreMethod, CurDecomposition, DenseCholesky, DenseLdlt, DenseLu, DenseMatrix,
-        DenseTensor, DenseView, DenseViewMut, DeviceScalar, DeviceVec, Diag, DirectSolver,
-        DoglegConfig, DoglegSolver, EigenTarget, EksmConfig, EquilibrationConfig,
-        EquilibrationMethod, EquilibrationResult, ExpmFrechetResult, ExpmvConfig, ExpmvResult,
-        FcgConfig, FcgSolver, FgmresSolver, FiniteDiffScheme, ForcingStrategy, GeevJob, GeevResult,
-        GehrdResult, GelsdMatResult, GelsdResult, GenEigType, Geqp3Result, GmresConfig,
-        GmresSolver, GpuBufferDesc, GpuMemoryKind, GraphColoring, HutchppConfig,
-        HybridMemoryConfig, HybridSparseCholesky, HybridStats, Ic0Preconditioner, IckConfig,
-        IckPreconditioner, IdConfig, IdMethod, IdSide, IdentityPreconditioner, IdrsConfig,
-        IdrsSolver, Ilu0Preconditioner, IlukConfig, IlukPreconditioner, IlutConfig,
-        IlutPreconditioner, Inertia, InterpolativeDecomp, IrConfig, IrReport, IterativeConfig,
-        JacobiPreconditioner, JfnkConfig, JfnkKrylovMethod, JfnkReport, JfnkSolver,
-        L1JacobiSmoother, LanczosConfig, LdltConfig, LevenbergMarquardtSolver, LibreSparseError,
-        LinearOperator, LmConfig, LobpcgConfig, LocalSolverKind, LogDetResult, LogmConfig,
-        LogmResult, LowPrecision, LowPrecisionRefinementConfig, LowRankAdiConfig,
+        ComplexLinearOperator, ComplexLogmResult, ComplexMinresSolver, ComplexOp, ComplexPcgSolver,
+        ComplexPowmResult, ComplexPreconditioner, ComplexSparseCholesky, ComplexSparseCholesky64,
+        ComplexSparseLdlt, ComplexSparseLdlt64, ComplexSparseLu, ComplexSparseLu64,
+        ComplexSparseQr, ComplexSparseQr64, ComplexSqrtmResult, ComplexSvdResult, ComplexSymmetry,
+        CooMatrix, CpConfig, CpDecomposition, CpInit, CscMatrix, CsrMatrix, CsrMatrix64,
+        CsrTransposePair, CsrTriangularAnalysis64, CurConfig, CurCoreMethod, CurDecomposition,
+        DenseCholesky, DenseLdlt, DenseLu, DenseMatrix, DenseTensor, DenseView, DenseViewMut,
+        DeviceScalar, DeviceVec, Diag, DirectSolver, DoglegConfig, DoglegSolver, EigenTarget,
+        EksmConfig, EquilibrationConfig, EquilibrationMethod, EquilibrationResult,
+        ExpmFrechetResult, ExpmvConfig, ExpmvResult, FcgConfig, FcgSolver, FgmresSolver,
+        FiniteDiffScheme, ForcingStrategy, GeevJob, GeevResult, GehrdResult, GelsdMatResult,
+        GelsdResult, GenEigType, Geqp3Result, GmresConfig, GmresSolver, GpuBufferDesc,
+        GpuMemoryKind, GraphColoring, HutchppConfig, HybridMemoryConfig, HybridSparseCholesky,
+        HybridStats, Ic0Preconditioner, IckConfig, IckPreconditioner, IdConfig, IdMethod, IdSide,
+        IdentityPreconditioner, IdrsConfig, IdrsSolver, Ilu0Preconditioner, IlukConfig,
+        IlukPreconditioner, IlutConfig, IlutPreconditioner, Inertia, InterpolativeDecomp, IrConfig,
+        IrReport, IterativeConfig, JacobiPreconditioner, JfnkConfig, JfnkKrylovMethod, JfnkReport,
+        JfnkSolver, L1JacobiSmoother, LanczosConfig, LdltConfig, LevenbergMarquardtSolver,
+        LibreSparseError, LinearOperator, LmConfig, LobpcgConfig, LocalSolverKind, LogDetResult,
+        LogmConfig, LogmResult, LowPrecision, LowPrecisionRefinementConfig, LowRankAdiConfig,
         LowRankLyapResult, LowRankSylvesterResult, LsmrSolver, LsqrSolver, MatrixFunTraceConfig,
         MatrixFunction, MatrixMarketSymmetry, Mc64Result, MemoryEstimate, MinresSolver,
         MulticolorGsConfig, MulticolorGsSmoother, NllsJacobian, NllsLinearSolver, NllsProblem,
@@ -597,10 +592,10 @@ pub mod prelude {
         cholupdate_rank_k, coo_spmv, coo_to_csr_i64, cp_als, csc_spmm, csc_spmv, csc_spmv_op,
         csc_to_csr, csr_bandwidth_and_profile, csr_geam_i64, csr_permute, csr_permute_symmetric,
         csr_prune, csr_sddmm, csr_sddmm_bf16, csr_sddmm_f16, csr_sddmm_mixed, csr_sort_indices,
-        csr_spgemm_i64, csr_spmm_bf16, csr_spmm_f16, csr_spmm_i64, csr_spmm_mixed,
-        csr_spmv_op_i64, csr_spsm, csr_spsm_i64, csr_spsm_op, csr_sptrsv_i64, csr_to_blocked_ell,
-        csr_to_coo, csr_to_csc, csr_to_dense, csr_to_sellcs, csr_to_sellcs_with_config,
-        csr_transpose_i64, cur_decomp, dare, dense_to_csr, dlyap, dsylvester, equilibrate_csr,
+        csr_spgemm_i64, csr_spmm_bf16, csr_spmm_f16, csr_spmm_i64, csr_spmm_mixed, csr_spmv_op_i64,
+        csr_spsm, csr_spsm_i64, csr_spsm_op, csr_sptrsv_i64, csr_to_blocked_ell, csr_to_coo,
+        csr_to_csc, csr_to_dense, csr_to_sellcs, csr_to_sellcs_with_config, csr_transpose_i64,
+        cur_decomp, dare, dense_to_csr, dlyap, dsylvester, equilibrate_csr,
         estimate_spectral_radius, eval_robust_loss_and_weights, expm, expm_frechet, expmv,
         expmv_symmetric, f16, fcg_solve, fgmres_solve, gather_vec, gees, geev, gehrd, gelsd,
         gelsd_mat, gemm_bf16, gemm_bf16_out_bf16, gemm_f16, gemm_f16_out_f16, gemm_mixed,
@@ -616,14 +611,14 @@ pub mod prelude {
         mixed_precision_dense_lu_solve, mixed_precision_gmres_ir_refine,
         mixed_precision_sparse_cholesky_lowp_solve, mixed_precision_sparse_ldlt_refine,
         mixed_precision_sparse_ldlt_solve, mixed_precision_sparse_lu_lowp_solve,
-        mixed_precision_sparse_lu_refine, mixed_precision_sparse_lu_solve, mttkrp, multicolor_order,
-        nystrom_approx, nystrom_approx_csr, nystrom_approx_dense, nystrom_pcg_solve, orghr,
-        ormqr_vbatched, pcg_solve, polar, potrf_vbatched, potrf_vbatched_device_status,
-        potrs_vbatched, powm, qr_append_row, qr_delete_col, qr_delete_row, qr_insert_col,
-        qr_pivoted_solve, qr_pivoted_solve_mat, qr_solve_vbatched, qrupdate_rank1, rcm_order,
-        rcm_order_csr, rsvd_csr, rsvd_csr_pair, rsvd_dense, rsvd_operator, scatter_vec,
-        sellcs_spmm, sellcs_spmv, sellcs_spmv_op, sellcs_to_csr, shift_invert_nonsym_eig,
-        shift_invert_nonsym_eig_with_operator, shift_invert_sym_eig,
+        mixed_precision_sparse_lu_refine, mixed_precision_sparse_lu_solve, mttkrp,
+        multicolor_order, nystrom_approx, nystrom_approx_csr, nystrom_approx_dense,
+        nystrom_pcg_solve, orghr, ormqr_vbatched, pcg_solve, polar, potrf_vbatched,
+        potrf_vbatched_device_status, potrs_vbatched, powm, qr_append_row, qr_delete_col,
+        qr_delete_row, qr_insert_col, qr_pivoted_solve, qr_pivoted_solve_mat, qr_solve_vbatched,
+        qrupdate_rank1, rcm_order, rcm_order_csr, rsvd_csr, rsvd_csr_pair, rsvd_dense,
+        rsvd_operator, scatter_vec, sellcs_spmm, sellcs_spmv, sellcs_spmv_op, sellcs_to_csr,
+        shift_invert_nonsym_eig, shift_invert_nonsym_eig_with_operator, shift_invert_sym_eig,
         shift_invert_sym_eig_with_operator, spvec_axpby, spvec_rot, spvv, sqrtm,
         supports_tensor_core, syevd_strided_batched, sygvd, sylvester, sylvester_low_rank_eksm,
         syrk_view, sytrf, sytrf_solve, sytrf_solve_mat, sytrs, sytrs_vec, tensor_core_capabilities,
@@ -638,8 +633,6 @@ pub mod prelude {
         zlu_solve, zlu_solve_mat, zminres_solve, znrm2, zormqr, zpcg_solve, zpotrf, zpotrs,
         zpotrs_vec, zpowm, zqr_solve, zqr_solve_mat, zscal, zsqrtm, zsyrk, ztrsm, ztrsv, zunmqr,
     };
-    #[cfg(feature = "cuda")]
-    pub use crate::{cuda_device_count, cuda_peer_matrix};
     pub use crate::{
         BlockJacobiLocalSolver, Communicator, DistBlockJacobiPreconditioner,
         DistIdentityPreconditioner, DistJacobiPreconditioner, DistRasPreconditioner,
@@ -651,6 +644,8 @@ pub mod prelude {
         dist_csr_spmm, dist_csr_spmv, dist_dot, dist_gmres_solve, dist_nrm2, dist_pcg_solve,
         dist_scal,
     };
+    #[cfg(feature = "cuda")]
+    pub use crate::{cuda_device_count, cuda_peer_matrix};
 }
 
 /// Advanced building blocks and low-level escape hatches for custom GPU algorithms.

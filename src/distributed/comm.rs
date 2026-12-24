@@ -234,12 +234,7 @@ pub trait Communicator: Send + Sync {
     /// - [`LibreSparseError::InvalidConfig`] or [`LibreSparseError::DimensionMismatch`] if
     ///   `recv_counts.len() != self.size()` or buffer lengths do not match the declared counts.
     /// - [`LibreSparseError::DeviceError`] if the transport backend fails.
-    fn allgatherv_bytes(
-        &self,
-        send: &[u8],
-        recv_counts: &[usize],
-        recv: &mut [u8],
-    ) -> Result<()>;
+    fn allgatherv_bytes(&self, send: &[u8], recv_counts: &[usize], recv: &mut [u8]) -> Result<()>;
 
     /// Variable-size `Alltoallv` exchanging arbitrary byte slices between every pair of ranks.
     ///
@@ -457,12 +452,7 @@ impl Communicator for SingleRankComm {
         Ok(())
     }
 
-    fn allgatherv_bytes(
-        &self,
-        send: &[u8],
-        recv_counts: &[usize],
-        recv: &mut [u8],
-    ) -> Result<()> {
+    fn allgatherv_bytes(&self, send: &[u8], recv_counts: &[usize], recv: &mut [u8]) -> Result<()> {
         if recv_counts.len() != 1 || recv_counts[0] != send.len() || recv.len() < send.len() {
             return Err(LibreSparseError::InvalidConfig(
                 "SingleRankComm::allgatherv_bytes: mismatched buffer lengths".into(),
@@ -584,14 +574,12 @@ mod cuda_p2p {
                 device_get_count: core::mem::transmute::<*mut c_void, FnCuDeviceGetCount>(
                     load_sym(lib, b"cuDeviceGetCount\0")?,
                 ),
-                device_can_access_peer: core::mem::transmute::<
-                    *mut c_void,
-                    FnCuDeviceCanAccessPeer,
-                >(load_sym(lib, b"cuDeviceCanAccessPeer\0")?),
-                primary_ctx_retain: core::mem::transmute::<
-                    *mut c_void,
-                    FnCuDevicePrimaryCtxRetain,
-                >(load_sym(lib, b"cuDevicePrimaryCtxRetain\0")?),
+                device_can_access_peer: core::mem::transmute::<*mut c_void, FnCuDeviceCanAccessPeer>(
+                    load_sym(lib, b"cuDeviceCanAccessPeer\0")?,
+                ),
+                primary_ctx_retain: core::mem::transmute::<*mut c_void, FnCuDevicePrimaryCtxRetain>(
+                    load_sym(lib, b"cuDevicePrimaryCtxRetain\0")?,
+                ),
                 ctx_push_current: core::mem::transmute::<*mut c_void, FnCuCtxPushCurrent>(
                     load_sym(lib, b"cuCtxPushCurrent_v2\0")?,
                 ),
@@ -599,10 +587,9 @@ mod cuda_p2p {
                     lib,
                     b"cuCtxPopCurrent_v2\0",
                 )?),
-                ctx_enable_peer_access: core::mem::transmute::<
-                    *mut c_void,
-                    FnCuCtxEnablePeerAccess,
-                >(load_sym(lib, b"cuCtxEnablePeerAccess\0")?),
+                ctx_enable_peer_access: core::mem::transmute::<*mut c_void, FnCuCtxEnablePeerAccess>(
+                    load_sym(lib, b"cuCtxEnablePeerAccess\0")?,
+                ),
                 memcpy_peer_async: core::mem::transmute::<*mut c_void, FnCuMemcpyPeerAsync>(
                     load_sym(lib, b"cuMemcpyPeerAsync\0")?,
                 ),
@@ -1077,21 +1064,17 @@ impl Communicator for InProcessComm {
             });
         }
         {
-            let mut slots = self
-                .shared
-                .slots
-                .lock()
-                .map_err(|_| LibreSparseError::DeviceError("InProcessComm mutex poisoned".into()))?;
+            let mut slots = self.shared.slots.lock().map_err(|_| {
+                LibreSparseError::DeviceError("InProcessComm mutex poisoned".into())
+            })?;
             slots.f64_slots[self.rank].clear();
             slots.f64_slots[self.rank].extend_from_slice(local);
         }
         self.shared.barrier.wait();
         {
-            let slots = self
-                .shared
-                .slots
-                .lock()
-                .map_err(|_| LibreSparseError::DeviceError("InProcessComm mutex poisoned".into()))?;
+            let slots = self.shared.slots.lock().map_err(|_| {
+                LibreSparseError::DeviceError("InProcessComm mutex poisoned".into())
+            })?;
             global.fill(0.0);
             for r in 0..self.shared.size {
                 let s = &slots.f64_slots[r];
@@ -1113,21 +1096,17 @@ impl Communicator for InProcessComm {
             });
         }
         {
-            let mut slots = self
-                .shared
-                .slots
-                .lock()
-                .map_err(|_| LibreSparseError::DeviceError("InProcessComm mutex poisoned".into()))?;
+            let mut slots = self.shared.slots.lock().map_err(|_| {
+                LibreSparseError::DeviceError("InProcessComm mutex poisoned".into())
+            })?;
             slots.f32_slots[self.rank].clear();
             slots.f32_slots[self.rank].extend_from_slice(local);
         }
         self.shared.barrier.wait();
         {
-            let slots = self
-                .shared
-                .slots
-                .lock()
-                .map_err(|_| LibreSparseError::DeviceError("InProcessComm mutex poisoned".into()))?;
+            let slots = self.shared.slots.lock().map_err(|_| {
+                LibreSparseError::DeviceError("InProcessComm mutex poisoned".into())
+            })?;
             global.fill(0.0);
             for r in 0..self.shared.size {
                 let s = &slots.f32_slots[r];
@@ -1149,21 +1128,17 @@ impl Communicator for InProcessComm {
             });
         }
         {
-            let mut slots = self
-                .shared
-                .slots
-                .lock()
-                .map_err(|_| LibreSparseError::DeviceError("InProcessComm mutex poisoned".into()))?;
+            let mut slots = self.shared.slots.lock().map_err(|_| {
+                LibreSparseError::DeviceError("InProcessComm mutex poisoned".into())
+            })?;
             slots.u64_slots[self.rank].clear();
             slots.u64_slots[self.rank].extend_from_slice(local);
         }
         self.shared.barrier.wait();
         {
-            let slots = self
-                .shared
-                .slots
-                .lock()
-                .map_err(|_| LibreSparseError::DeviceError("InProcessComm mutex poisoned".into()))?;
+            let slots = self.shared.slots.lock().map_err(|_| {
+                LibreSparseError::DeviceError("InProcessComm mutex poisoned".into())
+            })?;
             global.fill(0);
             for r in 0..self.shared.size {
                 let s = &slots.u64_slots[r];
@@ -1185,21 +1160,17 @@ impl Communicator for InProcessComm {
             });
         }
         {
-            let mut slots = self
-                .shared
-                .slots
-                .lock()
-                .map_err(|_| LibreSparseError::DeviceError("InProcessComm mutex poisoned".into()))?;
+            let mut slots = self.shared.slots.lock().map_err(|_| {
+                LibreSparseError::DeviceError("InProcessComm mutex poisoned".into())
+            })?;
             slots.f64_slots[self.rank].clear();
             slots.f64_slots[self.rank].extend_from_slice(local);
         }
         self.shared.barrier.wait();
         {
-            let slots = self
-                .shared
-                .slots
-                .lock()
-                .map_err(|_| LibreSparseError::DeviceError("InProcessComm mutex poisoned".into()))?;
+            let slots = self.shared.slots.lock().map_err(|_| {
+                LibreSparseError::DeviceError("InProcessComm mutex poisoned".into())
+            })?;
             global.fill(f64::NEG_INFINITY);
             for r in 0..self.shared.size {
                 let s = &slots.f64_slots[r];
@@ -1223,21 +1194,17 @@ impl Communicator for InProcessComm {
             });
         }
         {
-            let mut slots = self
-                .shared
-                .slots
-                .lock()
-                .map_err(|_| LibreSparseError::DeviceError("InProcessComm mutex poisoned".into()))?;
+            let mut slots = self.shared.slots.lock().map_err(|_| {
+                LibreSparseError::DeviceError("InProcessComm mutex poisoned".into())
+            })?;
             slots.i32_slots[self.rank].clear();
             slots.i32_slots[self.rank].extend_from_slice(local);
         }
         self.shared.barrier.wait();
         {
-            let slots = self
-                .shared
-                .slots
-                .lock()
-                .map_err(|_| LibreSparseError::DeviceError("InProcessComm mutex poisoned".into()))?;
+            let slots = self.shared.slots.lock().map_err(|_| {
+                LibreSparseError::DeviceError("InProcessComm mutex poisoned".into())
+            })?;
             global.fill(i32::MAX);
             for r in 0..self.shared.size {
                 let s = &slots.i32_slots[r];
@@ -1260,21 +1227,17 @@ impl Communicator for InProcessComm {
             )));
         }
         if self.rank == root {
-            let mut slots = self
-                .shared
-                .slots
-                .lock()
-                .map_err(|_| LibreSparseError::DeviceError("InProcessComm mutex poisoned".into()))?;
+            let mut slots = self.shared.slots.lock().map_err(|_| {
+                LibreSparseError::DeviceError("InProcessComm mutex poisoned".into())
+            })?;
             slots.byte_slots[root].clear();
             slots.byte_slots[root].extend_from_slice(buf);
         }
         self.shared.barrier.wait();
         if self.rank != root {
-            let slots = self
-                .shared
-                .slots
-                .lock()
-                .map_err(|_| LibreSparseError::DeviceError("InProcessComm mutex poisoned".into()))?;
+            let slots = self.shared.slots.lock().map_err(|_| {
+                LibreSparseError::DeviceError("InProcessComm mutex poisoned".into())
+            })?;
             let src = &slots.byte_slots[root];
             if src.len() != buf.len() {
                 return Err(LibreSparseError::DimensionMismatch {
@@ -1289,12 +1252,7 @@ impl Communicator for InProcessComm {
         Ok(())
     }
 
-    fn allgatherv_bytes(
-        &self,
-        send: &[u8],
-        recv_counts: &[usize],
-        recv: &mut [u8],
-    ) -> Result<()> {
+    fn allgatherv_bytes(&self, send: &[u8], recv_counts: &[usize], recv: &mut [u8]) -> Result<()> {
         if recv_counts.len() != self.shared.size {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "InProcessComm::allgatherv_bytes",
@@ -1303,21 +1261,17 @@ impl Communicator for InProcessComm {
             });
         }
         {
-            let mut slots = self
-                .shared
-                .slots
-                .lock()
-                .map_err(|_| LibreSparseError::DeviceError("InProcessComm mutex poisoned".into()))?;
+            let mut slots = self.shared.slots.lock().map_err(|_| {
+                LibreSparseError::DeviceError("InProcessComm mutex poisoned".into())
+            })?;
             slots.byte_slots[self.rank].clear();
             slots.byte_slots[self.rank].extend_from_slice(send);
         }
         self.shared.barrier.wait();
         {
-            let slots = self
-                .shared
-                .slots
-                .lock()
-                .map_err(|_| LibreSparseError::DeviceError("InProcessComm mutex poisoned".into()))?;
+            let slots = self.shared.slots.lock().map_err(|_| {
+                LibreSparseError::DeviceError("InProcessComm mutex poisoned".into())
+            })?;
             let mut off = 0usize;
             for (r, &cnt) in recv_counts.iter().enumerate() {
                 let s = &slots.byte_slots[r];
@@ -1358,22 +1312,18 @@ impl Communicator for InProcessComm {
         // Pack `(send_displ, send_count)` per destination inside this rank's byte slot using a
         // simple contiguous copy: store full `send` slice + metadata in `p2p_send_ptrs` fields.
         {
-            let mut slots = self
-                .shared
-                .slots
-                .lock()
-                .map_err(|_| LibreSparseError::DeviceError("InProcessComm mutex poisoned".into()))?;
+            let mut slots = self.shared.slots.lock().map_err(|_| {
+                LibreSparseError::DeviceError("InProcessComm mutex poisoned".into())
+            })?;
             slots.byte_slots[self.rank].clear();
             slots.byte_slots[self.rank].extend_from_slice(send);
             slots.p2p_send_ptrs[self.rank] = (0, send_counts.to_vec(), send_displs.to_vec());
         }
         self.shared.barrier.wait();
         {
-            let slots = self
-                .shared
-                .slots
-                .lock()
-                .map_err(|_| LibreSparseError::DeviceError("InProcessComm mutex poisoned".into()))?;
+            let slots = self.shared.slots.lock().map_err(|_| {
+                LibreSparseError::DeviceError("InProcessComm mutex poisoned".into())
+            })?;
             for src_r in 0..p {
                 let rcnt = recv_counts[src_r];
                 if rcnt == 0 {
@@ -1431,11 +1381,9 @@ impl Communicator for InProcessComm {
 
         let p = self.shared.size;
         {
-            let mut slots = self
-                .shared
-                .slots
-                .lock()
-                .map_err(|_| LibreSparseError::DeviceError("InProcessComm mutex poisoned".into()))?;
+            let mut slots = self.shared.slots.lock().map_err(|_| {
+                LibreSparseError::DeviceError("InProcessComm mutex poisoned".into())
+            })?;
             slots.p2p_send_ptrs[self.rank] = (
                 send_dev_ptr,
                 send_counts_bytes.to_vec(),
@@ -1446,11 +1394,9 @@ impl Communicator for InProcessComm {
 
         // Snapshot peer pointers without holding the mutex during CUDA P2P copies.
         let peers: Vec<(u64, usize, usize)> = {
-            let slots = self
-                .shared
-                .slots
-                .lock()
-                .map_err(|_| LibreSparseError::DeviceError("InProcessComm mutex poisoned".into()))?;
+            let slots = self.shared.slots.lock().map_err(|_| {
+                LibreSparseError::DeviceError("InProcessComm mutex poisoned".into())
+            })?;
             (0..p)
                 .map(|src_r| {
                     let (ptr, ref scnts, ref sdispls) = slots.p2p_send_ptrs[src_r];
@@ -1598,13 +1544,8 @@ mod mpi_dyn {
                 MpichOp,
                 MpichComm,
             ) -> c_int,
-            bcast: unsafe extern "C" fn(
-                *mut c_void,
-                c_int,
-                MpichDatatype,
-                c_int,
-                MpichComm,
-            ) -> c_int,
+            bcast:
+                unsafe extern "C" fn(*mut c_void, c_int, MpichDatatype, c_int, MpichComm) -> c_int,
             allgatherv: unsafe extern "C" fn(
                 *const c_void,
                 c_int,
@@ -1686,10 +1627,8 @@ mod mpi_dyn {
                 lib,
                 b"MPI_Initialized\0",
             )?);
-            let finalized = core::mem::transmute::<*mut c_void, FnMpiFinalized>(sym(
-                lib,
-                b"MPI_Finalized\0",
-            )?);
+            let finalized =
+                core::mem::transmute::<*mut c_void, FnMpiFinalized>(sym(lib, b"MPI_Finalized\0")?);
             let init_thread = core::mem::transmute::<*mut c_void, FnMpiInitThread>(sym(
                 lib,
                 b"MPI_Init_thread\0",
@@ -1994,8 +1933,14 @@ impl MpiComm {
                     comm_size,
                     ..
                 } => {
-                    mpi_dyn::check(unsafe { comm_rank(*comm_world, &mut rank) }, "MPI_Comm_rank")?;
-                    mpi_dyn::check(unsafe { comm_size(*comm_world, &mut size) }, "MPI_Comm_size")?;
+                    mpi_dyn::check(
+                        unsafe { comm_rank(*comm_world, &mut rank) },
+                        "MPI_Comm_rank",
+                    )?;
+                    mpi_dyn::check(
+                        unsafe { comm_size(*comm_world, &mut size) },
+                        "MPI_Comm_size",
+                    )?;
                 }
                 mpi_dyn::MpiAbi::Mpich {
                     comm_world,
@@ -2003,8 +1948,14 @@ impl MpiComm {
                     comm_size,
                     ..
                 } => {
-                    mpi_dyn::check(unsafe { comm_rank(*comm_world, &mut rank) }, "MPI_Comm_rank")?;
-                    mpi_dyn::check(unsafe { comm_size(*comm_world, &mut size) }, "MPI_Comm_size")?;
+                    mpi_dyn::check(
+                        unsafe { comm_rank(*comm_world, &mut rank) },
+                        "MPI_Comm_rank",
+                    )?;
+                    mpi_dyn::check(
+                        unsafe { comm_size(*comm_world, &mut size) },
+                        "MPI_Comm_size",
+                    )?;
                 }
             }
             Ok(Self {
@@ -2382,12 +2333,7 @@ impl Communicator for MpiComm {
         }
     }
 
-    fn allgatherv_bytes(
-        &self,
-        send: &[u8],
-        recv_counts: &[usize],
-        recv: &mut [u8],
-    ) -> Result<()> {
+    fn allgatherv_bytes(&self, send: &[u8], recv_counts: &[usize], recv: &mut [u8]) -> Result<()> {
         use core::ffi::{c_int, c_void};
         if recv_counts.len() != self.size {
             return Err(LibreSparseError::DimensionMismatch {
@@ -2750,9 +2696,7 @@ impl MultiGpuContext<cubecl::cuda::CudaRuntime> {
         }
         let clients: Vec<_> = ordinals
             .iter()
-            .map(|&ord| {
-                cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(ord))
-            })
+            .map(|&ord| cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(ord)))
             .collect();
         let dev_ids: Vec<i32> = ordinals.iter().map(|&ord| ord as i32).collect();
         let comms = InProcessComm::new_cuda_p2p(dev_ids)?;

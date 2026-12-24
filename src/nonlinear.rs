@@ -1057,7 +1057,9 @@ impl JfnkSolver {
                 };
                 alpha_prev = alpha;
                 phi_prev = phi;
-                alpha = alpha_new.clamp(0.1 * alpha, 0.5 * alpha).max(config.min_alpha);
+                alpha = alpha_new
+                    .clamp(0.1 * alpha, 0.5 * alpha)
+                    .max(config.min_alpha);
             }
 
             if !accepted {
@@ -1549,14 +1551,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AndersonAccelerator
         }
 
         // f_curr = g(x) - x
-        launch_axpby_into(
-            client,
-            g_x,
-            x,
-            &mut self.f_curr,
-            F::new(1.0),
-            F::new(-1.0),
-        );
+        launch_axpby_into(client, g_x, x, &mut self.f_curr, F::new(1.0), F::new(-1.0));
         let res_norm = f_to_f64(nrm2(client, &self.f_curr)?);
 
         // Periodic restart check.
@@ -1687,7 +1682,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AndersonAccelerator
 
         let gamma_dev = DeviceVec::<R, F>::from_slice(
             client,
-            &gamma.iter().map(|&v| f_from_f64::<F>(v)).collect::<Vec<F>>(),
+            &gamma
+                .iter()
+                .map(|&v| f_from_f64::<F>(v))
+                .collect::<Vec<F>>(),
         );
 
         // Compute x_next = (1 - beta) x + beta g_x - delta_G * gamma + (1 - beta) * delta_F * gamma.

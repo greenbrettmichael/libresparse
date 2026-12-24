@@ -1962,4 +1962,3 @@ impl<'a, R: Runtime, F: Float + CubeElement> DenseViewMut<'a, R, F> {
         self.as_view().to_col_major_vec(client)
     }
 }
-

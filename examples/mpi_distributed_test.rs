@@ -169,8 +169,7 @@ fn main() -> libresparse::Result<()> {
     let x_true: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.21).sin() + 1.0).collect();
     let b_ref = csr_spmv_host(n, &rp, &ci, &vals, &x_true);
     let part = RowPartition::uniform(n, rank, size)?;
-    let a_dist =
-        DistributedCsrMatrix::from_global_csr_host(&client, &comm, n, n, &rp, &ci, &vals)?;
+    let a_dist = DistributedCsrMatrix::from_global_csr_host(&client, &comm, n, n, &rp, &ci, &vals)?;
     let x_dist = DistributedVec::from_global_host(&client, part.clone(), &x_true)?;
     let mut y_dist = DistributedVec::zeros(&client, part.clone());
     dist_csr_spmv(&client, &comm, 1.0, &a_dist, &x_dist, 0.0, &mut y_dist)?;
@@ -265,8 +264,7 @@ fn main() -> libresparse::Result<()> {
     assert!(rel_err(&x_bi.gather_global(&client, &comm)?, &x_ns_true) < 1e-9);
 
     // 3. DistributedSparseCholesky over real MPI
-    let mut chol =
-        DistributedSparseCholesky::analyze(&client, &comm, n, &rp, &ci, Ordering::Amd)?;
+    let mut chol = DistributedSparseCholesky::analyze(&client, &comm, n, &rp, &ci, Ordering::Amd)?;
     chol.factorize(&client, &comm, &vals)?;
     let x_chol = chol.solve(&client, &comm, &b_ref)?;
     let err_chol = rel_err(&x_chol, &x_true);
@@ -274,7 +272,9 @@ fn main() -> libresparse::Result<()> {
 
     // 4. DistributedSparseLdlt over real MPI (check inertia!)
     let (n_ind, rp_ind, ci_ind, vals_ind) = grid_2d_indefinite(16, 16);
-    let x_ind_true: Vec<f64> = (0..n_ind).map(|i| ((i as f64) * 0.31).sin() - 0.2).collect();
+    let x_ind_true: Vec<f64> = (0..n_ind)
+        .map(|i| ((i as f64) * 0.31).sin() - 0.2)
+        .collect();
     let b_ind = csr_spmv_host(n_ind, &rp_ind, &ci_ind, &vals_ind, &x_ind_true);
     let mut ldlt = DistributedSparseLdlt::analyze(
         &client,

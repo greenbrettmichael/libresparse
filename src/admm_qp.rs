@@ -708,9 +708,8 @@ fn build_kkt_base_csr<R: Runtime, F: Float + CubeElement>(
 
     // Bottom m rows: A_bar, then explicit 0.0 diagonal at column n + r
     for r in 0..m {
-        let mut entries: Vec<(usize, f64)> = Vec::with_capacity(
-            (a_bar.row_ptr[r + 1] - a_bar.row_ptr[r]) + 1,
-        );
+        let mut entries: Vec<(usize, f64)> =
+            Vec::with_capacity((a_bar.row_ptr[r + 1] - a_bar.row_ptr[r]) + 1);
         for idx in a_bar.row_ptr[r]..a_bar.row_ptr[r + 1] {
             entries.push((a_bar.col_idx[idx], a_bar.vals[idx]));
         }
@@ -1058,12 +1057,20 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
         // Rebuild canonical full symmetric P on GPU so SpMV P*x is exact even if user passed triangle.
         let p_rp: Vec<i32> = p_orig_host.row_ptr.iter().map(|&v| v as i32).collect();
         let p_ci: Vec<i32> = p_orig_host.col_idx.iter().map(|&v| v as i32).collect();
-        let p_vs: Vec<F> = p_orig_host.vals.iter().map(|&v| f_from_f64::<F>(v)).collect();
+        let p_vs: Vec<F> = p_orig_host
+            .vals
+            .iter()
+            .map(|&v| f_from_f64::<F>(v))
+            .collect();
         let p_orig = CsrMatrix::from_host(client, n, n, &p_rp, &p_ci, &p_vs)?;
 
         let a_rp: Vec<i32> = a_orig_host.row_ptr.iter().map(|&v| v as i32).collect();
         let a_ci: Vec<i32> = a_orig_host.col_idx.iter().map(|&v| v as i32).collect();
-        let a_vs: Vec<F> = a_orig_host.vals.iter().map(|&v| f_from_f64::<F>(v)).collect();
+        let a_vs: Vec<F> = a_orig_host
+            .vals
+            .iter()
+            .map(|&v| f_from_f64::<F>(v))
+            .collect();
         let a_orig = CsrMatrix::from_host(client, m, n, &a_rp, &a_ci, &a_vs)?;
         let at_orig = if m > 0 && n > 0 {
             csr_transpose(client, &a_orig)?
@@ -1083,7 +1090,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
 
         let d_dev = DeviceVec::from_slice(
             client,
-            &d_host.iter().map(|&v| f_from_f64::<F>(v)).collect::<Vec<F>>(),
+            &d_host
+                .iter()
+                .map(|&v| f_from_f64::<F>(v))
+                .collect::<Vec<F>>(),
         );
         let d_inv_dev = DeviceVec::from_slice(
             client,
@@ -1094,7 +1104,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
         );
         let e_dev = DeviceVec::from_slice(
             client,
-            &e_host.iter().map(|&v| f_from_f64::<F>(v)).collect::<Vec<F>>(),
+            &e_host
+                .iter()
+                .map(|&v| f_from_f64::<F>(v))
+                .collect::<Vec<F>>(),
         );
         let e_inv_dev = DeviceVec::from_slice(
             client,
@@ -1108,7 +1121,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
         q_orig.copy_from(client, q)?;
 
         let mut q_bar = DeviceVec::<R, F>::zeros(client, n);
-        launch_scaled_mul_vec(client, &d_dev, &q_orig, &mut q_bar, f_from_f64::<F>(c_scale));
+        launch_scaled_mul_vec(
+            client,
+            &d_dev,
+            &q_orig,
+            &mut q_bar,
+            f_from_f64::<F>(c_scale),
+        );
 
         let l_bar = DeviceVec::<R, F>::zeros(client, m);
         let u_bar = DeviceVec::<R, F>::zeros(client, m);
@@ -1144,8 +1163,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
         }
 
         let rho_scalar = config.rho.clamp(config.rho_min, config.rho_max);
-        let (rho_vec, rho_inv_vec, diag_shift) =
-            build_rho_vectors(client, rho_scalar, config.rho_min, config.rho_max, &ctypes, n);
+        let (rho_vec, rho_inv_vec, diag_shift) = build_rho_vectors(
+            client,
+            rho_scalar,
+            config.rho_min,
+            config.rho_max,
+            &ctypes,
+            n,
+        );
 
         // Build base SQD KKT CSR matrix and perform symbolic + initial numeric SparseLdlt.
         let kkt_base = build_kkt_base_csr(client, &p_bar_host, &a_bar_host, config.sigma)?;
@@ -1324,11 +1349,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
     /// # Errors
     /// - [`LibreSparseError::DimensionMismatch`] if `new_q.len() != self.num_vars()`.
     /// - Propagates any GPU device-copy error.
-    pub fn update_q(
-        &mut self,
-        client: &ComputeClient<R>,
-        new_q: &DeviceVec<R, F>,
-    ) -> Result<()> {
+    pub fn update_q(&mut self, client: &ComputeClient<R>, new_q: &DeviceVec<R, F>) -> Result<()> {
         if new_q.len() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "AdmmQpSolver::update_q",
@@ -1560,7 +1581,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
             }
 
             // 2. Solve SQD KKT system on GPU via cached SparseLdlt (zero host sync).
-            self.kkt_solver.solve(client, &self.kkt_rhs, &mut self.kkt_sol)?;
+            self.kkt_solver
+                .solve(client, &self.kkt_rhs, &mut self.kkt_sol)?;
 
             // 3. Fused over-relaxed primal x update + zero-SpMV slack z & dual y update.
             {
@@ -1629,8 +1651,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
                 let norm_d = rd / d_scale.max(1e-10);
                 if norm_p > 0.0 && norm_d > 0.0 && norm_p.is_finite() && norm_d.is_finite() {
                     let ratio = (norm_p / norm_d).sqrt();
-                    let rho_new = (self.rho_scalar * ratio)
-                        .clamp(self.config.rho_min, self.config.rho_max);
+                    let rho_new =
+                        (self.rho_scalar * ratio).clamp(self.config.rho_min, self.config.rho_max);
                     let tol = self.config.adaptive_rho_tolerance.max(1.01);
                     if rho_new > self.rho_scalar * tol || rho_new < self.rho_scalar / tol {
                         self.rho_scalar = rho_new;
@@ -1792,11 +1814,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
         Ok((prim_res, dual_res, eps_p, eps_d, prim_scale, dual_scale))
     }
 
-    fn eval_objective(
-        &mut self,
-        client: &ComputeClient<R>,
-        x: &DeviceVec<R, F>,
-    ) -> Result<f64> {
+    fn eval_objective(&mut self, client: &ComputeClient<R>, x: &DeviceVec<R, F>) -> Result<f64> {
         csr_spmv_op(
             client,
             Transpose::NoTrans,
@@ -2083,7 +2101,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
         }
         let y_pol = DeviceVec::from_slice(
             client,
-            &y_pol_h.iter().map(|&v| f_from_f64::<F>(v)).collect::<Vec<F>>(),
+            &y_pol_h
+                .iter()
+                .map(|&v| f_from_f64::<F>(v))
+                .collect::<Vec<F>>(),
         );
 
         // Compute z_pol = A x_pol and check box feasibility & KKT residuals.
@@ -2115,7 +2136,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdmmQpSolver<R, F> 
         }
         let z_pol = DeviceVec::from_slice(
             client,
-            &z_pol_h.iter().map(|&v| f_from_f64::<F>(v)).collect::<Vec<F>>(),
+            &z_pol_h
+                .iter()
+                .map(|&v| f_from_f64::<F>(v))
+                .collect::<Vec<F>>(),
         );
 
         // Dual residual P x_pol + q + A^T y_pol

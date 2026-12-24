@@ -427,7 +427,7 @@ impl PyMultiGpuContext {
         }
     }
 
-    /// Create a WGPU multi-rank context with `num_devices` ranks on `DiscreteGpu(0)`.
+    /// Create a WGPU multi-rank context with `num_devices` ranks on `DefaultDevice`.
     ///
     /// Useful for portable Vulkan / Metal / DX12 multi-rank domain
     /// decomposition or testing multi-GPU algorithms on single-GPU hosts.
@@ -451,7 +451,7 @@ impl PyMultiGpuContext {
     fn from_wgpu(num_devices: usize) -> PyResult<Self> {
         #[cfg(feature = "wgpu")]
         {
-            let devices = vec![WgpuDevice::DiscreteGpu(0); num_devices];
+            let devices = vec![WgpuDevice::DefaultDevice; num_devices];
             let ctx = MultiGpuContext::from_wgpu_devices(&devices).map_err(map_err)?;
             let spirv = cfg!(feature = "wgpu-spirv");
             Ok(Self {
@@ -814,7 +814,11 @@ impl PyMultiGpuSparseCholesky {
     /// RuntimeError
     ///     If the matrix is not symmetric positive definite (non-positive pivot)
     ///     or if GPU factorization fails.
-    fn factorize(&mut self, ctx: &PyMultiGpuContext, a_or_values: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn factorize(
+        &mut self,
+        ctx: &PyMultiGpuContext,
+        a_or_values: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
         match (&mut self.inner, ctx.inner.as_ref()) {
             #[cfg(feature = "cuda")]
             (MgCholInner::CudaF32(s), MgCtxInner::Cuda(mg)) => {
@@ -895,13 +899,17 @@ impl PyMultiGpuSparseCholesky {
             (MgCholInner::CudaF32(s), MgCtxInner::Cuda(mg), 2) => {
                 let (nrows, nrhs, bcm) = extract_col_major_f32(b)?;
                 let xcm = s.solve_mat(mg, nrhs, &bcm).map_err(map_err)?;
-                Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?.into_any().unbind())
+                Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?
+                    .into_any()
+                    .unbind())
             }
             #[cfg(feature = "cuda")]
             (MgCholInner::CudaF64(s), MgCtxInner::Cuda(mg), 2) => {
                 let (nrows, nrhs, bcm) = extract_col_major_f64(b)?;
                 let xcm = s.solve_mat(mg, nrhs, &bcm).map_err(map_err)?;
-                Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?.into_any().unbind())
+                Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?
+                    .into_any()
+                    .unbind())
             }
             #[cfg(feature = "wgpu")]
             (MgCholInner::WgpuF32(s), MgCtxInner::Wgpu { ctx: mg, .. }, 1) => {
@@ -913,7 +921,9 @@ impl PyMultiGpuSparseCholesky {
             (MgCholInner::WgpuF32(s), MgCtxInner::Wgpu { ctx: mg, .. }, 2) => {
                 let (nrows, nrhs, bcm) = extract_col_major_f32(b)?;
                 let xcm = s.solve_mat(mg, nrhs, &bcm).map_err(map_err)?;
-                Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?.into_any().unbind())
+                Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?
+                    .into_any()
+                    .unbind())
             }
             #[cfg(feature = "wgpu-spirv")]
             (MgCholInner::WgpuF64(s), MgCtxInner::Wgpu { ctx: mg, .. }, 1) => {
@@ -925,7 +935,9 @@ impl PyMultiGpuSparseCholesky {
             (MgCholInner::WgpuF64(s), MgCtxInner::Wgpu { ctx: mg, .. }, 2) => {
                 let (nrows, nrhs, bcm) = extract_col_major_f64(b)?;
                 let xcm = s.solve_mat(mg, nrhs, &bcm).map_err(map_err)?;
-                Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?.into_any().unbind())
+                Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?
+                    .into_any()
+                    .unbind())
             }
             _ => Err(PyValueError::new_err(
                 "b must be a 1D or 2D NumPy array matching the solver backend",
@@ -1303,13 +1315,17 @@ impl PyMultiGpuSparseLdlt {
             (MgLdltInner::CudaF32(s), MgCtxInner::Cuda(mg), 2) => {
                 let (nrows, nrhs, bcm) = extract_col_major_f32(b)?;
                 let xcm = s.solve_mat(mg, nrhs, &bcm).map_err(map_err)?;
-                Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?.into_any().unbind())
+                Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?
+                    .into_any()
+                    .unbind())
             }
             #[cfg(feature = "cuda")]
             (MgLdltInner::CudaF64(s), MgCtxInner::Cuda(mg), 2) => {
                 let (nrows, nrhs, bcm) = extract_col_major_f64(b)?;
                 let xcm = s.solve_mat(mg, nrhs, &bcm).map_err(map_err)?;
-                Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?.into_any().unbind())
+                Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?
+                    .into_any()
+                    .unbind())
             }
             #[cfg(feature = "wgpu")]
             (MgLdltInner::WgpuF32(s), MgCtxInner::Wgpu { ctx: mg, .. }, 1) => {
@@ -1321,7 +1337,9 @@ impl PyMultiGpuSparseLdlt {
             (MgLdltInner::WgpuF32(s), MgCtxInner::Wgpu { ctx: mg, .. }, 2) => {
                 let (nrows, nrhs, bcm) = extract_col_major_f32(b)?;
                 let xcm = s.solve_mat(mg, nrhs, &bcm).map_err(map_err)?;
-                Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?.into_any().unbind())
+                Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?
+                    .into_any()
+                    .unbind())
             }
             #[cfg(feature = "wgpu-spirv")]
             (MgLdltInner::WgpuF64(s), MgCtxInner::Wgpu { ctx: mg, .. }, 1) => {
@@ -1333,7 +1351,9 @@ impl PyMultiGpuSparseLdlt {
             (MgLdltInner::WgpuF64(s), MgCtxInner::Wgpu { ctx: mg, .. }, 2) => {
                 let (nrows, nrhs, bcm) = extract_col_major_f64(b)?;
                 let xcm = s.solve_mat(mg, nrhs, &bcm).map_err(map_err)?;
-                Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?.into_any().unbind())
+                Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?
+                    .into_any()
+                    .unbind())
             }
             _ => Err(PyValueError::new_err(
                 "b must be a 1D or 2D NumPy array matching the solver backend",
@@ -1612,7 +1632,11 @@ impl PyMultiGpuSparseLu {
     /// RuntimeError
     ///     If the matrix is structurally or numerically singular or GPU
     ///     factorization fails.
-    fn factorize(&mut self, ctx: &PyMultiGpuContext, a_or_values: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn factorize(
+        &mut self,
+        ctx: &PyMultiGpuContext,
+        a_or_values: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
         match (&mut self.inner, ctx.inner.as_ref()) {
             #[cfg(feature = "cuda")]
             (MgLuInner::CudaF32(s), MgCtxInner::Cuda(mg)) => {
@@ -1702,13 +1726,17 @@ impl PyMultiGpuSparseLu {
             (MgLuInner::CudaF32(s), MgCtxInner::Cuda(mg), 2) => {
                 let (nrows, nrhs, bcm) = extract_col_major_f32(b)?;
                 let xcm = s.solve_mat_op(mg, tr, nrhs, &bcm).map_err(map_err)?;
-                Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?.into_any().unbind())
+                Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?
+                    .into_any()
+                    .unbind())
             }
             #[cfg(feature = "cuda")]
             (MgLuInner::CudaF64(s), MgCtxInner::Cuda(mg), 2) => {
                 let (nrows, nrhs, bcm) = extract_col_major_f64(b)?;
                 let xcm = s.solve_mat_op(mg, tr, nrhs, &bcm).map_err(map_err)?;
-                Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?.into_any().unbind())
+                Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?
+                    .into_any()
+                    .unbind())
             }
             #[cfg(feature = "wgpu")]
             (MgLuInner::WgpuF32(s), MgCtxInner::Wgpu { ctx: mg, .. }, 1) => {
@@ -1720,7 +1748,9 @@ impl PyMultiGpuSparseLu {
             (MgLuInner::WgpuF32(s), MgCtxInner::Wgpu { ctx: mg, .. }, 2) => {
                 let (nrows, nrhs, bcm) = extract_col_major_f32(b)?;
                 let xcm = s.solve_mat_op(mg, tr, nrhs, &bcm).map_err(map_err)?;
-                Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?.into_any().unbind())
+                Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?
+                    .into_any()
+                    .unbind())
             }
             #[cfg(feature = "wgpu-spirv")]
             (MgLuInner::WgpuF64(s), MgCtxInner::Wgpu { ctx: mg, .. }, 1) => {
@@ -1732,7 +1762,9 @@ impl PyMultiGpuSparseLu {
             (MgLuInner::WgpuF64(s), MgCtxInner::Wgpu { ctx: mg, .. }, 2) => {
                 let (nrows, nrhs, bcm) = extract_col_major_f64(b)?;
                 let xcm = s.solve_mat_op(mg, tr, nrhs, &bcm).map_err(map_err)?;
-                Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?.into_any().unbind())
+                Ok(col_major_to_pyarray2(py, nrows, nrhs, &xcm)?
+                    .into_any()
+                    .unbind())
             }
             _ => Err(PyValueError::new_err(
                 "b must be a 1D or 2D NumPy array matching the solver backend",
@@ -1859,41 +1891,78 @@ fn run_krylov_typed<R: Backend, F: Scalar>(
                     let m = DistIdentityPreconditioner;
                     match solver_kind {
                         0 => dist_pcg_solve(client, comm, &a_dist, &m, &b_dist, &mut x_dist, icfg)?,
-                        1 => dist_gmres_solve(client, comm, &a_dist, &m, &b_dist, &mut x_dist, gcfg)?,
-                        _ => dist_bicgstab_solve(client, comm, &a_dist, &m, &b_dist, &mut x_dist, icfg)?,
+                        1 => {
+                            dist_gmres_solve(client, comm, &a_dist, &m, &b_dist, &mut x_dist, gcfg)?
+                        }
+                        _ => dist_bicgstab_solve(
+                            client,
+                            comm,
+                            &a_dist,
+                            &m,
+                            &b_dist,
+                            &mut x_dist,
+                            icfg,
+                        )?,
                     }
                 }
                 PrecondChoice::Jacobi => {
                     let m = DistJacobiPreconditioner::from_distributed_csr(client, &a_dist)?;
                     match solver_kind {
                         0 => dist_pcg_solve(client, comm, &a_dist, &m, &b_dist, &mut x_dist, icfg)?,
-                        1 => dist_gmres_solve(client, comm, &a_dist, &m, &b_dist, &mut x_dist, gcfg)?,
-                        _ => dist_bicgstab_solve(client, comm, &a_dist, &m, &b_dist, &mut x_dist, icfg)?,
+                        1 => {
+                            dist_gmres_solve(client, comm, &a_dist, &m, &b_dist, &mut x_dist, gcfg)?
+                        }
+                        _ => dist_bicgstab_solve(
+                            client,
+                            comm,
+                            &a_dist,
+                            &m,
+                            &b_dist,
+                            &mut x_dist,
+                            icfg,
+                        )?,
                     }
                 }
                 PrecondChoice::BlockJacobi(bj) => {
-                    let m = DistBlockJacobiPreconditioner::from_distributed_csr(client, &a_dist, bj)?;
+                    let m =
+                        DistBlockJacobiPreconditioner::from_distributed_csr(client, &a_dist, bj)?;
                     match solver_kind {
                         0 => dist_pcg_solve(client, comm, &a_dist, &m, &b_dist, &mut x_dist, icfg)?,
-                        1 => dist_gmres_solve(client, comm, &a_dist, &m, &b_dist, &mut x_dist, gcfg)?,
-                        _ => dist_bicgstab_solve(client, comm, &a_dist, &m, &b_dist, &mut x_dist, icfg)?,
+                        1 => {
+                            dist_gmres_solve(client, comm, &a_dist, &m, &b_dist, &mut x_dist, gcfg)?
+                        }
+                        _ => dist_bicgstab_solve(
+                            client,
+                            comm,
+                            &a_dist,
+                            &m,
+                            &b_dist,
+                            &mut x_dist,
+                            icfg,
+                        )?,
                     }
                 }
                 PrecondChoice::Ras => {
                     let m = DistRasPreconditioner::from_distributed_csr(client, comm, &a_dist)?;
                     match solver_kind {
                         0 => dist_pcg_solve(client, comm, &a_dist, &m, &b_dist, &mut x_dist, icfg)?,
-                        1 => dist_gmres_solve(client, comm, &a_dist, &m, &b_dist, &mut x_dist, gcfg)?,
-                        _ => dist_bicgstab_solve(client, comm, &a_dist, &m, &b_dist, &mut x_dist, icfg)?,
+                        1 => {
+                            dist_gmres_solve(client, comm, &a_dist, &m, &b_dist, &mut x_dist, gcfg)?
+                        }
+                        _ => dist_bicgstab_solve(
+                            client,
+                            comm,
+                            &a_dist,
+                            &m,
+                            &b_dist,
+                            &mut x_dist,
+                            icfg,
+                        )?,
                     }
                 }
             };
             let xg = x_dist.gather_global(client, comm)?;
-            Ok(if rank == 0 {
-                Some((xg, rep))
-            } else {
-                None
-            })
+            Ok(if rank == 0 { Some((xg, rep)) } else { None })
         })
         .map_err(map_err)?;
     let (xg, rep) = outs.into_iter().next().flatten().unwrap();
@@ -2153,7 +2222,9 @@ fn mg_csr_spmm<'py>(
                 beta as f32,
                 &ccm,
             )?;
-            Ok(col_major_to_pyarray2(py, nrows, nrhs, &out)?.into_any().unbind())
+            Ok(col_major_to_pyarray2(py, nrows, nrhs, &out)?
+                .into_any()
+                .unbind())
         }
         #[cfg(feature = "cuda")]
         (
@@ -2170,9 +2241,12 @@ fn mg_csr_spmm<'py>(
                 Some(arr) => extract_col_major_f64(arr)?.2,
                 None => vec![0.0f64; nrows * nrhs],
             };
-            let out =
-                run_spmm_typed(mg, n, nrhs, &row_ptr, &col_ind, &values, alpha, &bcm, beta, &ccm)?;
-            Ok(col_major_to_pyarray2(py, nrows, nrhs, &out)?.into_any().unbind())
+            let out = run_spmm_typed(
+                mg, n, nrhs, &row_ptr, &col_ind, &values, alpha, &bcm, beta, &ccm,
+            )?;
+            Ok(col_major_to_pyarray2(py, nrows, nrhs, &out)?
+                .into_any()
+                .unbind())
         }
         #[cfg(feature = "wgpu")]
         (
@@ -2201,7 +2275,9 @@ fn mg_csr_spmm<'py>(
                 beta as f32,
                 &ccm,
             )?;
-            Ok(col_major_to_pyarray2(py, nrows, nrhs, &out)?.into_any().unbind())
+            Ok(col_major_to_pyarray2(py, nrows, nrhs, &out)?
+                .into_any()
+                .unbind())
         }
         #[cfg(feature = "wgpu-spirv")]
         (
@@ -2221,9 +2297,12 @@ fn mg_csr_spmm<'py>(
                 Some(arr) => extract_col_major_f64(arr)?.2,
                 None => vec![0.0f64; nrows * nrhs],
             };
-            let out =
-                run_spmm_typed(mg, n, nrhs, &row_ptr, &col_ind, &values, alpha, &bcm, beta, &ccm)?;
-            Ok(col_major_to_pyarray2(py, nrows, nrhs, &out)?.into_any().unbind())
+            let out = run_spmm_typed(
+                mg, n, nrhs, &row_ptr, &col_ind, &values, alpha, &bcm, beta, &ccm,
+            )?;
+            Ok(col_major_to_pyarray2(py, nrows, nrhs, &out)?
+                .into_any()
+                .unbind())
         }
         #[allow(unreachable_patterns)]
         _ => Err(PyRuntimeError::new_err(
@@ -2264,7 +2343,17 @@ fn dispatch_krylov<'py>(
                 None => vec![0.0f32; n],
             };
             let (out, rep) = run_krylov_typed(
-                mg, solver_kind, pk, n, &row_ptr, &col_ind, &values, &bv, &xv, icfg, gcfg,
+                mg,
+                solver_kind,
+                pk,
+                n,
+                &row_ptr,
+                &col_ind,
+                &values,
+                &bv,
+                &xv,
+                icfg,
+                gcfg,
             )?;
             Ok((PyArray1::from_vec(py, out).into_any().unbind(), rep))
         }
@@ -2284,7 +2373,17 @@ fn dispatch_krylov<'py>(
                 None => vec![0.0f64; n],
             };
             let (out, rep) = run_krylov_typed(
-                mg, solver_kind, pk, n, &row_ptr, &col_ind, &values, &bv, &xv, icfg, gcfg,
+                mg,
+                solver_kind,
+                pk,
+                n,
+                &row_ptr,
+                &col_ind,
+                &values,
+                &bv,
+                &xv,
+                icfg,
+                gcfg,
             )?;
             Ok((PyArray1::from_vec(py, out).into_any().unbind(), rep))
         }
@@ -2304,7 +2403,17 @@ fn dispatch_krylov<'py>(
                 None => vec![0.0f32; n],
             };
             let (out, rep) = run_krylov_typed(
-                mg, solver_kind, pk, n, &row_ptr, &col_ind, &values, &bv, &xv, icfg, gcfg,
+                mg,
+                solver_kind,
+                pk,
+                n,
+                &row_ptr,
+                &col_ind,
+                &values,
+                &bv,
+                &xv,
+                icfg,
+                gcfg,
             )?;
             Ok((PyArray1::from_vec(py, out).into_any().unbind(), rep))
         }
@@ -2327,7 +2436,17 @@ fn dispatch_krylov<'py>(
                 None => vec![0.0f64; n],
             };
             let (out, rep) = run_krylov_typed(
-                mg, solver_kind, pk, n, &row_ptr, &col_ind, &values, &bv, &xv, icfg, gcfg,
+                mg,
+                solver_kind,
+                pk,
+                n,
+                &row_ptr,
+                &col_ind,
+                &values,
+                &bv,
+                &xv,
+                icfg,
+                gcfg,
             )?;
             Ok((PyArray1::from_vec(py, out).into_any().unbind(), rep))
         }
@@ -2427,7 +2546,18 @@ fn mg_pcg_solve<'py>(
         atol,
         check_interval: 1,
     };
-    dispatch_krylov(py, 0, ctx, a, b, precond, x0, icfg, GmresConfig::default(), dtype)
+    dispatch_krylov(
+        py,
+        0,
+        ctx,
+        a,
+        b,
+        precond,
+        x0,
+        icfg,
+        GmresConfig::default(),
+        dtype,
+    )
 }
 
 /// Solve a general non-symmetric sparse linear system ``A x = b`` via
@@ -2522,7 +2652,18 @@ fn mg_gmres_solve<'py>(
         atol,
         reorthogonalize,
     };
-    dispatch_krylov(py, 1, ctx, a, b, precond, x0, IterativeConfig::default(), gcfg, dtype)
+    dispatch_krylov(
+        py,
+        1,
+        ctx,
+        a,
+        b,
+        precond,
+        x0,
+        IterativeConfig::default(),
+        gcfg,
+        dtype,
+    )
 }
 
 /// Solve a general non-symmetric sparse linear system ``A x = b`` via
@@ -2606,7 +2747,18 @@ fn mg_bicgstab_solve<'py>(
         atol,
         check_interval: 1,
     };
-    dispatch_krylov(py, 2, ctx, a, b, precond, x0, icfg, GmresConfig::default(), dtype)
+    dispatch_krylov(
+        py,
+        2,
+        ctx,
+        a,
+        b,
+        precond,
+        x0,
+        icfg,
+        GmresConfig::default(),
+        dtype,
+    )
 }
 
 /// Register all Multi-GPU & distributed symbols into the `_libresparse` Python module.

@@ -241,7 +241,13 @@ pub(crate) fn zero_vec_in_place<R: Runtime, F: Float + CubeElement>(
     }
     let (cc, cd) = launch_config_1d(n);
     unsafe {
-        zero_vec_in_place_kernel::launch_unchecked::<F, R>(client, cc, cd, x.as_array_arg(), n as u32);
+        zero_vec_in_place_kernel::launch_unchecked::<F, R>(
+            client,
+            cc,
+            cd,
+            x.as_array_arg(),
+            n as u32,
+        );
     }
 }
 
@@ -726,7 +732,10 @@ pub fn estimate_spectral_radius<R: Runtime, F: Float + CubeElement + num_traits:
         if k > 0 {
             axpy(client, f64_to_f::<F>(-beta_prev), &q_prev, &mut w)?;
         }
-        let alpha_k = dot(client, &q_cur, &w)?.to_host(client)?.to_f64().unwrap_or(0.0);
+        let alpha_k = dot(client, &q_cur, &w)?
+            .to_host(client)?
+            .to_f64()
+            .unwrap_or(0.0);
         alphas.push(alpha_k);
 
         if k + 1 == steps {

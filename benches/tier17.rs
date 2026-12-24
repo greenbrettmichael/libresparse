@@ -36,7 +36,7 @@ use libresparse::{
     AdmmQpConfig, AdmmQpSolver, AmgConfig, AmgPreconditioner, AndersonAccelerator, AndersonConfig,
     CsrMatrix, DenseMatrix, DeviceVec, DoglegConfig, DoglegSolver, ForcingStrategy, JfnkConfig,
     JfnkKrylovMethod, JfnkSolver, LevenbergMarquardtSolver, LmConfig, NllsJacobian,
-    NllsLinearSolver, NllsProblem, NonlinearSystem, Ordering, ParIluConfig, ParIlu0Preconditioner,
+    NllsLinearSolver, NllsProblem, NonlinearSystem, Ordering, ParIlu0Preconditioner, ParIluConfig,
     Result as LsResult, RobustLoss, Transpose, csr_spmv, eval_robust_loss_and_weights, gemv,
 };
 
@@ -101,7 +101,10 @@ fn lcg(st: &mut u64) -> f64 {
 fn launch_1d(len: usize) -> (CubeCount, CubeDim) {
     let dim = 256usize;
     let blocks = len.div_ceil(dim).clamp(1, 65_535);
-    (CubeCount::Static(blocks as u32, 1, 1), CubeDim::new_1d(dim as u32))
+    (
+        CubeCount::Static(blocks as u32, 1, 1),
+        CubeDim::new_1d(dim as u32),
+    )
 }
 
 // ============================================================================
@@ -766,7 +769,9 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
     {
         let m = 1_048_576usize;
         let mut st = 0x1703_2026_u64;
-        let r_h: Vec<F> = (0..m).map(|_| F::from_f64_lossy(2.0 * lcg(&mut st))).collect();
+        let r_h: Vec<F> = (0..m)
+            .map(|_| F::from_f64_lossy(2.0 * lcg(&mut st)))
+            .collect();
         let r_dev = DeviceVec::from_slice(client, &r_h);
         let mut w_dev = DeviceVec::zeros(client, m);
         let ms = bench_gpu(client, 3, 15, || {
@@ -846,7 +851,8 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
         );
 
         // AMG-preconditioned
-        let amg = AmgPreconditioner::from_csr_with_config(client, &lap, AmgConfig::default()).unwrap();
+        let amg =
+            AmgPreconditioner::from_csr_with_config(client, &lap, AmgConfig::default()).unwrap();
         let mut rep_amg = None;
         let ms_amg = bench_gpu(client, 1, 3, || {
             let mut x = DeviceVec::zeros(client, n);
@@ -916,7 +922,10 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
     }
 
     // ---- Pillar 3a & 3b: GPU ADMM QP (2D Poisson Optimal-Control Box QP) ----
-    for &(nx, label) in &[(64usize, "P3a QP 64x64 n=4096"), (128usize, "P3b QP 128x128 n=16384")] {
+    for &(nx, label) in &[
+        (64usize, "P3a QP 64x64 n=4096"),
+        (128usize, "P3b QP 128x128 n=16384"),
+    ] {
         let n = nx * nx;
         let p = laplacian_2d_csr::<R, F>(client, nx, nx);
         let a = identity_csr::<R, F>(client, n);
@@ -928,7 +937,8 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
             for ix in 0..nx {
                 let sx = (ix as f64 + 1.0) / (nx as f64 + 1.0);
                 let sy = (iy as f64 + 1.0) / (nx as f64 + 1.0);
-                let base = -2.0 * (std::f64::consts::PI * sx).sin() * (std::f64::consts::PI * sy).sin();
+                let base =
+                    -2.0 * (std::f64::consts::PI * sx).sin() * (std::f64::consts::PI * sy).sin();
                 q_h.push(F::from_f64_lossy(base));
                 q2_h.push(F::from_f64_lossy(base * 1.03 + 0.01));
                 l_h.push(F::from_f64_lossy(0.0));
@@ -978,7 +988,9 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
         solver.update_q(client, &q2).unwrap();
         let mut ws_rep = None;
         let ws_ms = bench_gpu(client, 1, 3, || {
-            solver.warm_start(client, Some(&sol0.x), Some(&sol0.y)).unwrap();
+            solver
+                .warm_start(client, Some(&sol0.x), Some(&sol0.y))
+                .unwrap();
             ws_rep = Some(solver.solve(client).unwrap().report);
         });
         let rws = ws_rep.unwrap();

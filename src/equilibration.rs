@@ -656,18 +656,10 @@ fn equil_row_step_kernel<F: Float>(
             }
             k += 1;
         }
-        let nrm = if norm_kind == 1u32 {
-            F::sqrt(acc)
-        } else {
-            acc
-        };
+        let nrm = if norm_kind == 1u32 { F::sqrt(acc) } else { acc };
         if nrm > tiny {
             imbalance[row] = F::abs(one - nrm);
-            let factor = if use_sqrt != 0u32 {
-                F::sqrt(nrm)
-            } else {
-                nrm
-            };
+            let factor = if use_sqrt != 0u32 { F::sqrt(nrm) } else { nrm };
             d_row[row] = dr / factor;
         } else {
             imbalance[row] = zero;
@@ -716,11 +708,7 @@ fn equil_sym_step_kernel<F: Float>(
             }
             k += 1;
         }
-        let nrm = if norm_kind == 1u32 {
-            F::sqrt(acc)
-        } else {
-            acc
-        };
+        let nrm = if norm_kind == 1u32 { F::sqrt(acc) } else { acc };
         if nrm > tiny {
             imbalance[row] = F::abs(one - nrm);
             d_out[row] = dr / F::sqrt(nrm);
@@ -772,11 +760,7 @@ fn equil_eval_imbalance_kernel<F: Float>(
             }
             k += 1;
         }
-        let nrm = if norm_kind == 1u32 {
-            F::sqrt(acc)
-        } else {
-            acc
-        };
+        let nrm = if norm_kind == 1u32 { F::sqrt(acc) } else { acc };
         if nrm > tiny {
             imbalance[row] = F::abs(one - nrm);
         } else {
@@ -816,12 +800,7 @@ fn scale_csr_values_kernel<F: Float>(
 
 /// Elementwise vector product: `out[i] = scale[i] * inp[i]`.
 #[cube(launch_unchecked)]
-fn vec_hadamard_kernel<F: Float>(
-    scale: &Array<F>,
-    inp: &Array<F>,
-    out: &mut Array<F>,
-    n_u32: u32,
-) {
+fn vec_hadamard_kernel<F: Float>(scale: &Array<F>, inp: &Array<F>, out: &mut Array<F>, n_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -1081,7 +1060,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> EquilibrationResult
             return Err(LibreSparseError::DimensionMismatch {
                 context: "EquilibrationResult::scale_rhs",
                 expected: n,
-                actual: if b.len() != n { b.len() } else { b_scaled.len() },
+                actual: if b.len() != n {
+                    b.len()
+                } else {
+                    b_scaled.len()
+                },
             });
         }
         if n == 0 {

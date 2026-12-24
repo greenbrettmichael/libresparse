@@ -470,8 +470,7 @@ fn bench_sparse_case<R: Runtime, F: BenchFloat>(
     }
     let ms = median_ms(times);
     let scalar_bytes = if F::is_f64() { 8.0 } else { 4.0 };
-    let bytes =
-        (nnz as f64) * (4.0 + 2.0 * scalar_bytes) + (n as f64) * (4.0 + 4.0 * scalar_bytes);
+    let bytes = (nnz as f64) * (4.0 + 2.0 * scalar_bytes) + (n as f64) * (4.0 + 4.0 * scalar_bytes);
     let gbs = bytes / (ms * 1e6);
     println!("  zcsr_spmv ({label:<14}): {ms:8.3} ms  ({gbs:6.1} GB/s)");
 
@@ -868,12 +867,9 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
                 let bh: Vec<Complex<F>> = (0..n).map(|i| det_c(1150 + i as u64)).collect();
                 let b = ComplexDeviceVec::<R, F>::from_slice(client, &bh);
                 let mut x = ComplexDeviceVec::<R, F>::zeros(client, n);
-                let mut slu = ComplexSparseLu::<R, F>::analyze_csr(
-                    client,
-                    &a_lu,
-                    Ordering::NestedDissection,
-                )
-                .unwrap();
+                let mut slu =
+                    ComplexSparseLu::<R, F>::analyze_csr(client, &a_lu, Ordering::NestedDissection)
+                        .unwrap();
                 slu.factorize(client, &a_lu).unwrap();
                 slu.solve(client, &b, &mut x).unwrap();
                 sync_device(client);
@@ -1056,8 +1052,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
 
         {
             let (n, rp, ci, vals) = make_2d_magnetic_laplacian::<F>(256, 256, 0.2, 0.35);
-            let a_hpd =
-                ComplexCsrMatrix::<R, F>::from_host(client, n, n, &rp, &ci, &vals).unwrap();
+            let a_hpd = ComplexCsrMatrix::<R, F>::from_host(client, n, n, &rp, &ci, &vals).unwrap();
             let bh: Vec<Complex<F>> = (0..n).map(|i| det_c(1300 + i as u64)).collect();
             let b = ComplexDeviceVec::<R, F>::from_slice(client, &bh);
             let jac = ComplexJacobiPreconditioner::from_csr(client, &a_hpd).unwrap();

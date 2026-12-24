@@ -670,8 +670,8 @@ fn refine_node_separator_fm(g: &WeightedGraph, side: &mut [u8], max_passes: usiz
                 if new_wb > 0 {
                     let ab = new_wa + new_wb;
                     let imbal = new_wa.abs_diff(new_wb);
-                    let bal_ok = (new_wa * 100 <= ab * 62 && new_wb * 100 <= ab * 62)
-                        || imbal < cur_imbal;
+                    let bal_ok =
+                        (new_wa * 100 <= ab * 62 && new_wb * 100 <= ab * 62) || imbal < cur_imbal;
                     if bal_ok {
                         let gain = (wu as isize) - (pb as isize);
                         if gain > best_gain || (gain == best_gain && imbal < best_move_imbal) {
@@ -690,8 +690,8 @@ fn refine_node_separator_fm(g: &WeightedGraph, side: &mut [u8], max_passes: usiz
                 if new_wa > 0 {
                     let ab = new_wa + new_wb;
                     let imbal = new_wa.abs_diff(new_wb);
-                    let bal_ok = (new_wa * 100 <= ab * 62 && new_wb * 100 <= ab * 62)
-                        || imbal < cur_imbal;
+                    let bal_ok =
+                        (new_wa * 100 <= ab * 62 && new_wb * 100 <= ab * 62) || imbal < cur_imbal;
                     if bal_ok {
                         let gain = (wu as isize) - (pa as isize);
                         if gain > best_gain || (gain == best_gain && imbal < best_move_imbal) {
@@ -1225,7 +1225,13 @@ pub fn nested_dissection_order(n: usize, adj: &[Vec<usize>]) -> Vec<usize> {
     let mut eliminated = vec![false; n];
     let mut scratch_map = vec![usize::MAX; n];
     let mut perm = Vec::with_capacity(n);
-    nd_order_recursive(adj, &all_nodes, &mut eliminated, &mut scratch_map, &mut perm);
+    nd_order_recursive(
+        adj,
+        &all_nodes,
+        &mut eliminated,
+        &mut scratch_map,
+        &mut perm,
+    );
     perm
 }
 
@@ -1498,32 +1504,34 @@ pub(crate) fn amd_order_halo(n_active: usize, total_n: usize, adj: &[Vec<usize>]
     let mut next = vec![NONE; n];
     let mut prev = vec![NONE; n];
 
-    let bucket_insert = |v: usize, d: usize, head: &mut [usize], next: &mut [usize], prev: &mut [usize]| {
-        let d = d.min(n);
-        let h = head[d];
-        next[v] = h;
-        prev[v] = NONE;
-        if h != NONE {
-            prev[h] = v;
-        }
-        head[d] = v;
-    };
+    let bucket_insert =
+        |v: usize, d: usize, head: &mut [usize], next: &mut [usize], prev: &mut [usize]| {
+            let d = d.min(n);
+            let h = head[d];
+            next[v] = h;
+            prev[v] = NONE;
+            if h != NONE {
+                prev[h] = v;
+            }
+            head[d] = v;
+        };
 
-    let bucket_remove = |v: usize, d: usize, head: &mut [usize], next: &mut [usize], prev: &mut [usize]| {
-        let d = d.min(n);
-        let p = prev[v];
-        let nx = next[v];
-        if p != NONE {
-            next[p] = nx;
-        } else {
-            head[d] = nx;
-        }
-        if nx != NONE {
-            prev[nx] = p;
-        }
-        next[v] = NONE;
-        prev[v] = NONE;
-    };
+    let bucket_remove =
+        |v: usize, d: usize, head: &mut [usize], next: &mut [usize], prev: &mut [usize]| {
+            let d = d.min(n);
+            let p = prev[v];
+            let nx = next[v];
+            if p != NONE {
+                next[p] = nx;
+            } else {
+                head[d] = nx;
+            }
+            if nx != NONE {
+                prev[nx] = p;
+            }
+            next[v] = NONE;
+            prev[v] = NONE;
+        };
 
     let mut dense_nodes = Vec::new();
     let mut is_dense = vec![false; n];
@@ -1705,8 +1713,7 @@ pub(crate) fn amd_order_halo(n_active: usize, total_n: usize, adj: &[Vec<usize>]
             };
             deg[i] = d_new;
 
-            let mut h = var_vars[i].len().wrapping_mul(31)
-                ^ var_elems[i].len().wrapping_mul(131);
+            let mut h = var_vars[i].len().wrapping_mul(31) ^ var_elems[i].len().wrapping_mul(131);
             for &v in &var_vars[i] {
                 h = h.wrapping_add(v.wrapping_mul(2654435761));
             }
@@ -1883,32 +1890,34 @@ pub fn colamd_order(nrows: usize, ncols: usize, row_ptr: &[i32], col_ind: &[i32]
     let mut next = vec![NONE; ncols];
     let mut prev = vec![NONE; ncols];
 
-    let bucket_insert = |v: usize, d: usize, head: &mut [usize], next: &mut [usize], prev: &mut [usize]| {
-        let d = d.min(ncols);
-        let h = head[d];
-        next[v] = h;
-        prev[v] = NONE;
-        if h != NONE {
-            prev[h] = v;
-        }
-        head[d] = v;
-    };
+    let bucket_insert =
+        |v: usize, d: usize, head: &mut [usize], next: &mut [usize], prev: &mut [usize]| {
+            let d = d.min(ncols);
+            let h = head[d];
+            next[v] = h;
+            prev[v] = NONE;
+            if h != NONE {
+                prev[h] = v;
+            }
+            head[d] = v;
+        };
 
-    let bucket_remove = |v: usize, d: usize, head: &mut [usize], next: &mut [usize], prev: &mut [usize]| {
-        let d = d.min(ncols);
-        let p = prev[v];
-        let nx = next[v];
-        if p != NONE {
-            next[p] = nx;
-        } else {
-            head[d] = nx;
-        }
-        if nx != NONE {
-            prev[nx] = p;
-        }
-        next[v] = NONE;
-        prev[v] = NONE;
-    };
+    let bucket_remove =
+        |v: usize, d: usize, head: &mut [usize], next: &mut [usize], prev: &mut [usize]| {
+            let d = d.min(ncols);
+            let p = prev[v];
+            let nx = next[v];
+            if p != NONE {
+                next[p] = nx;
+            } else {
+                head[d] = nx;
+            }
+            if nx != NONE {
+                prev[nx] = p;
+            }
+            next[v] = NONE;
+            prev[v] = NONE;
+        };
 
     let mut min_deg = ncols;
     for c in 0..ncols {
@@ -2345,10 +2354,7 @@ fn george_liu_pseudo_peripheral(
         best_depth = max_depth;
 
         // Pick minimum-degree vertex in the deepest BFS level (deterministic tie-break by index).
-        if let Some(&next_root) = last_level
-            .iter()
-            .min_by_key(|&&u| (adj[u].len(), u))
-        {
+        if let Some(&next_root) = last_level.iter().min_by_key(|&&u| (adj[u].len(), u)) {
             if next_root == root {
                 break;
             }
@@ -2470,7 +2476,11 @@ pub fn rcm_order(n: usize, adj: &[Vec<usize>]) -> Vec<usize> {
 /// # Errors
 /// - [`crate::LibreSparseError::InvalidCsr`] if `row_ptr` or `col_ind` violates 0-based CSR
 ///   structure or contains out-of-bounds indices.
-pub fn rcm_order_csr(n: usize, row_ptr: &[i32], col_ind: &[i32]) -> crate::error::Result<Vec<usize>> {
+pub fn rcm_order_csr(
+    n: usize,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+) -> crate::error::Result<Vec<usize>> {
     crate::symbolic::validate_csr_pattern(n, row_ptr, col_ind)?;
     let adj = symmetric_adj_from_csr(n, row_ptr, col_ind);
     Ok(rcm_order(n, &adj))
@@ -2546,11 +2556,7 @@ pub fn csr_bandwidth_and_profile(
             }
         }
     }
-    let profile: usize = min_col
-        .iter()
-        .enumerate()
-        .map(|(i, &lo)| i - lo)
-        .sum();
+    let profile: usize = min_col.iter().enumerate().map(|(i, &lo)| i - lo).sum();
     (max_bw, profile)
 }
 
@@ -2614,7 +2620,10 @@ pub(crate) fn resolve_square_ordering(
 /// - [`crate::LibreSparseError::DimensionMismatch`] if `a` is not square.
 /// - [`crate::LibreSparseError::InvalidCsr`] or [`crate::LibreSparseError::DeviceError`] if
 ///   coloring setup or device transfers fail.
-pub fn multicolor_order<R: cubecl::prelude::Runtime, F: cubecl::prelude::Float + cubecl::prelude::CubeElement>(
+pub fn multicolor_order<
+    R: cubecl::prelude::Runtime,
+    F: cubecl::prelude::Float + cubecl::prelude::CubeElement,
+>(
     client: &cubecl::prelude::ComputeClient<R>,
     a: &crate::types::CsrMatrix<R, F>,
 ) -> crate::error::Result<(Vec<usize>, crate::smoothers::GraphColoring<R>)> {
@@ -2786,4 +2795,3 @@ pub fn csr_permute_symmetric<
     }
     csr_permute(client, a, perm, perm)
 }
-

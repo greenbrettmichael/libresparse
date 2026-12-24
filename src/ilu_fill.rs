@@ -42,7 +42,9 @@ use cubecl::prelude::*;
 use cubecl::server::Handle;
 
 use crate::descriptors::Uplo;
-use crate::equilibration::{EquilibrationConfig, EquilibrationMethod, EquilibrationResult, equilibrate_csr};
+use crate::equilibration::{
+    EquilibrationConfig, EquilibrationMethod, EquilibrationResult, equilibrate_csr,
+};
 use crate::error::{LibreSparseError, Result};
 use crate::ordering::{Ordering, build_permuted_csr_pattern, resolve_square_ordering};
 use crate::par_ilu::{ParIc0Preconditioner, ParIlu0Preconditioner, ParIluApplyMode, ParIluConfig};
@@ -627,7 +629,9 @@ fn ick_wide_level_kernel<F: Float>(
     let count = level_count_u32 as usize;
     while idx < count {
         let row = level_rows[start + idx] as usize;
-        ick_factorize_row::<F>(row, l_row_ptr, entry_meta, dot_pairs, l_vals, inv_diag, status);
+        ick_factorize_row::<F>(
+            row, l_row_ptr, entry_meta, dot_pairs, l_vals, inv_diag, status,
+        );
         idx += stride;
     }
 }
@@ -1105,9 +1109,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> WavefrontIckInner<R
             .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
         let st = i32::from_bytes(&status_bytes)[0];
         if st > 0 {
-            return Err(LibreSparseError::NotPositiveDefinite {
-                pivot: st as usize,
-            });
+            return Err(LibreSparseError::NotPositiveDefinite { pivot: st as usize });
         }
 
         unsafe {
@@ -1276,8 +1278,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IckPreconditioner<R
         let n = a.nrows();
         let (rp, ci) = a.pattern_to_host(client)?;
         let perm = resolve_square_ordering(n, &rp, &ci, &config.ordering)?;
-        let (p_rp, p_ci, p_src_map) =
-            build_permuted_csr_pattern(n, n, &rp, &ci, &perm, &perm)?;
+        let (p_rp, p_ci, p_src_map) = build_permuted_csr_pattern(n, n, &rp, &ci, &perm, &perm)?;
         let (s_rp, s_ci, s_map) = symmetrize_csr_pattern(n, &p_rp, &p_ci, &p_src_map);
         let (k_rp, k_ci, k_map) = symbolic_iluk_pattern(
             n,
@@ -1880,8 +1881,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IlukPreconditioner<
         let n = a.nrows();
         let (rp, ci) = a.pattern_to_host(client)?;
         let perm = resolve_square_ordering(n, &rp, &ci, &config.ordering)?;
-        let (p_rp, p_ci, p_src_map) =
-            build_permuted_csr_pattern(n, n, &rp, &ci, &perm, &perm)?;
+        let (p_rp, p_ci, p_src_map) = build_permuted_csr_pattern(n, n, &rp, &ci, &perm, &perm)?;
         let (k_rp, k_ci, k_map) = symbolic_iluk_pattern(
             n,
             &p_rp,
@@ -2147,8 +2147,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IlutPreconditioner<
         let (rp, ci, vals_f) = a_work.to_host(client)?;
         let perm = resolve_square_ordering(n, &rp, &ci, &config.ordering)?;
         let inv_perm = invert_permutation(&perm);
-        let (p_rp, p_ci, p_src_map) =
-            build_permuted_csr_pattern(n, n, &rp, &ci, &perm, &perm)?;
+        let (p_rp, p_ci, p_src_map) = build_permuted_csr_pattern(n, n, &rp, &ci, &perm, &perm)?;
 
         let drop_tol = config.drop_tol.max(0.0);
         let p_fill = config.max_fill_per_row;

@@ -2,6 +2,8 @@
 //! and two-sided CUR Decomposition (`cur_decomp`) across CUDA, Vulkan (`wgpu-spirv`), and
 //! WebGPU (`wgpu`).
 
+#![cfg(any(feature = "cuda", feature = "wgpu"))]
+
 mod common;
 
 use std::collections::HashSet;
@@ -196,7 +198,10 @@ fn check_id_exact_low_rank_column_and_row<R: Runtime, F: TestFloat>(client: &Com
                         for row in 0..m {
                             let c_val = skel_host[row + j_pos * m];
                             let a_val = a_f[row + col_idx * m].to_f64_val();
-                            assert_eq!(c_val, a_val, "skeleton column mismatch at ({row}, {j_pos})");
+                            assert_eq!(
+                                c_val, a_val,
+                                "skeleton column mismatch at ({row}, {j_pos})"
+                            );
                         }
                     }
 
@@ -321,7 +326,10 @@ fn check_id_decaying_spectrum_and_adaptive_tol<R: Runtime, F: TestFloat>(
 
     // Direct Column ID
     let id_dir = interpolative_decomp(client, &a_dev, &IdConfig::direct(k)).unwrap();
-    let err_dir = frob_rel_err(&a_host, &to_f64_vec(client, &id_dir.reconstruct(client).unwrap()));
+    let err_dir = frob_rel_err(
+        &a_host,
+        &to_f64_vec(client, &id_dir.reconstruct(client).unwrap()),
+    );
     assert!(
         err_dir < 15.0 * opt_rel + 1e-5,
         "Direct ID err={err_dir:.3e}, opt_svd={opt_rel:.3e}"
@@ -334,7 +342,10 @@ fn check_id_decaying_spectrum_and_adaptive_tol<R: Runtime, F: TestFloat>(
         &IdConfig::new(k).with_oversampling(10).with_power_iters(2),
     )
     .unwrap();
-    let err_rand = frob_rel_err(&a_host, &to_f64_vec(client, &id_rand.reconstruct(client).unwrap()));
+    let err_rand = frob_rel_err(
+        &a_host,
+        &to_f64_vec(client, &id_rand.reconstruct(client).unwrap()),
+    );
     assert!(
         err_rand < 15.0 * opt_rel + 1e-5,
         "Randomized ID err={err_rand:.3e}, opt_svd={opt_rel:.3e}"
@@ -350,7 +361,10 @@ fn check_id_decaying_spectrum_and_adaptive_tol<R: Runtime, F: TestFloat>(
             .with_power_iters(2),
     )
     .unwrap();
-    let err_row = frob_rel_err(&a_host, &to_f64_vec(client, &id_row.reconstruct(client).unwrap()));
+    let err_row = frob_rel_err(
+        &a_host,
+        &to_f64_vec(client, &id_row.reconstruct(client).unwrap()),
+    );
     assert!(
         err_row < 15.0 * opt_rel + 1e-5,
         "Randomized Row ID err={err_row:.3e}, opt_svd={opt_rel:.3e}"
@@ -358,12 +372,8 @@ fn check_id_decaying_spectrum_and_adaptive_tol<R: Runtime, F: TestFloat>(
 
     // Adaptive tolerance rank selection: 0.55^16 ~ 7.0e-5, 0.55^25 ~ 3.2e-7.
     let tol = if F::is_f64() { 1e-5 } else { 1e-3 };
-    let id_adapt = interpolative_decomp(
-        client,
-        &a_dev,
-        &IdConfig::direct(40).with_tol(Some(tol)),
-    )
-    .unwrap();
+    let id_adapt =
+        interpolative_decomp(client, &a_dev, &IdConfig::direct(40).with_tol(Some(tol))).unwrap();
     assert!(
         id_adapt.rank() < 40 && id_adapt.rank() >= 5,
         "expected adaptive rank strictly below max_rank=40, got {}",
@@ -521,8 +531,14 @@ fn check_cur_full_rank_decaying_and_asymmetric_ranks<R: Runtime, F: TestFloat>(
     assert_eq!(cur_ls.col_indices, cur_ix.col_indices);
     assert_eq!(cur_ls.row_indices, cur_ix.row_indices);
 
-    let err_ls = frob_rel_err(&a_host, &to_f64_vec(client, &cur_ls.reconstruct(client).unwrap()));
-    let err_ix = frob_rel_err(&a_host, &to_f64_vec(client, &cur_ix.reconstruct(client).unwrap()));
+    let err_ls = frob_rel_err(
+        &a_host,
+        &to_f64_vec(client, &cur_ls.reconstruct(client).unwrap()),
+    );
+    let err_ix = frob_rel_err(
+        &a_host,
+        &to_f64_vec(client, &cur_ix.reconstruct(client).unwrap()),
+    );
     assert!(
         err_ls <= err_ix + 1e-5,
         "LeastSquares core ({err_ls:.3e}) should be <= Intersection core ({err_ix:.3e})"
@@ -606,11 +622,11 @@ fn check_id_cur_edge_cases_and_validation<R: Runtime, F: TestFloat>(client: &Com
     let id_rd = interpolative_decomp(client, &a_rd, &IdConfig::direct(7)).unwrap();
     assert_eq!(id_rd.rank(), 7);
     assert_eq!(id_rd.numerical_rank, 4);
-    let err_rd = frob_rel_err(&a_rd_host, &to_f64_vec(client, &id_rd.reconstruct(client).unwrap()));
-    assert!(
-        err_rd < exact_tol,
-        "Rank-deficient ID rel_err={err_rd:.3e}"
+    let err_rd = frob_rel_err(
+        &a_rd_host,
+        &to_f64_vec(client, &id_rd.reconstruct(client).unwrap()),
     );
+    assert!(err_rd < exact_tol, "Rank-deficient ID rel_err={err_rd:.3e}");
 
     for cm in [CurCoreMethod::LeastSquares, CurCoreMethod::Intersection] {
         let cur_rd = cur_decomp(client, &a_rd, &CurConfig::direct(7).with_core_method(cm)).unwrap();
@@ -630,13 +646,20 @@ fn check_id_cur_edge_cases_and_validation<R: Runtime, F: TestFloat>(client: &Com
     let id_z = interpolative_decomp(client, &a_zero, &IdConfig::direct(4)).unwrap();
     assert_eq!(id_z.numerical_rank, 0);
     assert_eq!(
-        frob_rel_err(&zeros_host, &to_f64_vec(client, &id_z.reconstruct(client).unwrap())),
+        frob_rel_err(
+            &zeros_host,
+            &to_f64_vec(client, &id_z.reconstruct(client).unwrap())
+        ),
         0.0
     );
     for cm in [CurCoreMethod::LeastSquares, CurCoreMethod::Intersection] {
-        let cur_z = cur_decomp(client, &a_zero, &CurConfig::direct(4).with_core_method(cm)).unwrap();
+        let cur_z =
+            cur_decomp(client, &a_zero, &CurConfig::direct(4).with_core_method(cm)).unwrap();
         assert_eq!(
-            frob_rel_err(&zeros_host, &to_f64_vec(client, &cur_z.reconstruct(client).unwrap())),
+            frob_rel_err(
+                &zeros_host,
+                &to_f64_vec(client, &cur_z.reconstruct(client).unwrap())
+            ),
             0.0
         );
     }

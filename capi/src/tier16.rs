@@ -172,7 +172,17 @@ pub unsafe extern "C" fn ls_sellcs_spmv(
         let a = unsafe { ref_or_err(a, "a")? };
         let x = unsafe { ref_or_err(x, "x")? };
         let y = unsafe { mut_or_err(y, "y")? };
-        dispatch_ctx_dtype!(ctx, a.dtype(), sellcs_spmv_impl, trans, alpha, a, x, beta, y)
+        dispatch_ctx_dtype!(
+            ctx,
+            a.dtype(),
+            sellcs_spmv_impl,
+            trans,
+            alpha,
+            a,
+            x,
+            beta,
+            y
+        )
     })
 }
 

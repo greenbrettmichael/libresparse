@@ -27,8 +27,8 @@ use crate::error::{
     ref_or_err, slice_or_err, write_out_handle,
 };
 use crate::types::{
-    FfiScalar, LS_DTYPE_F64, LsAinvConfig, LsAmgConfig, LsArnoldiConfig, LsBatched,
-    LsBsr, LsContext, LsCsr, LsDense, LsDenseLdlt, LsEigJob, LsEquilibrationConfig, LsFcgConfig,
+    FfiScalar, LS_DTYPE_F64, LsAinvConfig, LsAmgConfig, LsArnoldiConfig, LsBatched, LsBsr,
+    LsContext, LsCsr, LsDense, LsDenseLdlt, LsEigJob, LsEquilibrationConfig, LsFcgConfig,
     LsGeevJob, LsGmresConfig, LsIdrsConfig, LsIlukConfig, LsIlutConfig, LsInertia, LsLanczosConfig,
     LsLobpcgConfig, LsParIluConfig, LsPrecond, LsRefinementConfig, LsRefinementReport,
     LsRsvdConfig, LsSchurJob, LsSolveReport, LsSpaiConfig, LsSvdJob, LsTranspose, LsUpdateSign,
@@ -178,7 +178,15 @@ where
     let am = a.borrow_typed("ls_bsr_spmv")?;
     let xv = x.borrow_typed("ls_bsr_spmv")?;
     let yv = y.borrow_typed_mut("ls_bsr_spmv")?;
-    bsr_spmv_op(ctx, trans, F::from_f64_val(alpha), am, xv, F::from_f64_val(beta), yv)?;
+    bsr_spmv_op(
+        ctx,
+        trans,
+        F::from_f64_val(alpha),
+        am,
+        xv,
+        F::from_f64_val(beta),
+        yv,
+    )?;
     Ok(())
 }
 
@@ -218,7 +226,15 @@ where
     let am = a.borrow_typed("ls_bsr_spmm")?;
     let bm = b.borrow_typed("ls_bsr_spmm")?;
     let cm = c.borrow_typed_mut("ls_bsr_spmm")?;
-    bsr_spmm(ctx, trans, F::from_f64_val(alpha), am, bm, F::from_f64_val(beta), cm)?;
+    bsr_spmm(
+        ctx,
+        trans,
+        F::from_f64_val(alpha),
+        am,
+        bm,
+        F::from_f64_val(beta),
+        cm,
+    )?;
     Ok(())
 }
 
@@ -671,7 +687,14 @@ where
         let pm = p.borrow_typed("ls_fgmres_solve")?;
         fgmres_solve(ctx, am, pm, bv, xv, cfg)?
     } else {
-        fgmres_solve(ctx, am, &libresparse_core::IdentityPreconditioner, bv, xv, cfg)?
+        fgmres_solve(
+            ctx,
+            am,
+            &libresparse_core::IdentityPreconditioner,
+            bv,
+            xv,
+            cfg,
+        )?
     };
     Ok(rep.into())
 }
@@ -730,7 +753,14 @@ where
         let pm = p.borrow_typed("ls_fcg_solve")?;
         fcg_solve(ctx, am, pm, bv, xv, cfg)?
     } else {
-        fcg_solve(ctx, am, &libresparse_core::IdentityPreconditioner, bv, xv, cfg)?
+        fcg_solve(
+            ctx,
+            am,
+            &libresparse_core::IdentityPreconditioner,
+            bv,
+            xv,
+            cfg,
+        )?
     };
     Ok(rep.into())
 }
@@ -789,7 +819,14 @@ where
         let pm = p.borrow_typed("ls_idrs_solve")?;
         idrs_solve(ctx, am, pm, bv, xv, cfg)?
     } else {
-        idrs_solve(ctx, am, &libresparse_core::IdentityPreconditioner, bv, xv, cfg)?
+        idrs_solve(
+            ctx,
+            am,
+            &libresparse_core::IdentityPreconditioner,
+            bv,
+            xv,
+            cfg,
+        )?
     };
     Ok(rep.into())
 }
@@ -850,11 +887,22 @@ where
         let pm = p.borrow_typed("ls_lobpcg_solve")?;
         lobpcg_solve(ctx, am, pm, cfg, None, None)?
     } else {
-        lobpcg_solve(ctx, am, &libresparse_core::IdentityPreconditioner, cfg, None, None)?
+        lobpcg_solve(
+            ctx,
+            am,
+            &libresparse_core::IdentityPreconditioner,
+            cfg,
+            None,
+            None,
+        )?
     };
     let k = res.eigenvalues.len().min(out_eigs.len());
     out_eigs[..k].copy_from_slice(&res.eigenvalues[..k]);
-    Ok((LsDense::from_typed(res.eigenvectors), res.eigenvalues.len(), res.converged))
+    Ok((
+        LsDense::from_typed(res.eigenvectors),
+        res.eigenvalues.len(),
+        res.converged,
+    ))
 }
 
 #[unsafe(no_mangle)]
@@ -871,9 +919,14 @@ pub unsafe extern "C" fn ls_lobpcg_solve(
     ffi_exec(|| {
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
         let a = unsafe { ref_or_err(a, "a") }?;
-        let p = if precond.is_null() { None } else { Some(unsafe { &*precond }) };
+        let p = if precond.is_null() {
+            None
+        } else {
+            Some(unsafe { &*precond })
+        };
         let cfg = LobpcgConfig::try_from(*unsafe { ref_or_err(config, "config") }?)?;
-        let eigs = unsafe { mut_slice_or_err(out_eigenvalues, eigenvalues_cap, "out_eigenvalues") }?;
+        let eigs =
+            unsafe { mut_slice_or_err(out_eigenvalues, eigenvalues_cap, "out_eigenvalues") }?;
         let (vecs, _k, conv) = dispatch_ctx_dtype!(ctx, a.dtype(), lobpcg_impl, a, p, &cfg, eigs)?;
         if !out_eigenvectors.is_null() {
             unsafe { write_out_handle(out_eigenvectors, vecs, "out_eigenvectors") }?;
@@ -916,7 +969,8 @@ pub unsafe extern "C" fn ls_lanczos_eig(
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
         let a = unsafe { ref_or_err(a, "a") }?;
         let cfg = LanczosConfig::try_from(*unsafe { ref_or_err(config, "config") }?)?;
-        let eigs = unsafe { mut_slice_or_err(out_eigenvalues, eigenvalues_cap, "out_eigenvalues") }?;
+        let eigs =
+            unsafe { mut_slice_or_err(out_eigenvalues, eigenvalues_cap, "out_eigenvalues") }?;
         let (vecs, conv) = dispatch_ctx_dtype!(ctx, a.dtype(), lanczos_impl, a, &cfg, eigs)?;
         if !out_eigenvectors.is_null() {
             unsafe { write_out_handle(out_eigenvectors, vecs, "out_eigenvectors") }?;
@@ -944,7 +998,11 @@ where
     let k = res.eigenvalues_re.len().min(out_re.len()).min(out_im.len());
     out_re[..k].copy_from_slice(&res.eigenvalues_re[..k]);
     out_im[..k].copy_from_slice(&res.eigenvalues_im[..k]);
-    Ok((LsDense::from_typed(res.eigenvectors), res.eigenvalues_re.len(), res.converged))
+    Ok((
+        LsDense::from_typed(res.eigenvectors),
+        res.eigenvalues_re.len(),
+        res.converged,
+    ))
 }
 
 #[unsafe(no_mangle)]
@@ -1135,7 +1193,10 @@ where
 {
     let am = a.borrow_typed("ls_gehrd")?;
     let res = gehrd(ctx, am)?;
-    Ok((LsDense::from_typed(res.hessenberg), LsVec::from_typed(res.tau)))
+    Ok((
+        LsDense::from_typed(res.hessenberg),
+        LsVec::from_typed(res.tau),
+    ))
 }
 
 #[unsafe(no_mangle)]
@@ -1271,7 +1332,9 @@ where
     LsDenseLdlt: TypedRef<R, F, Target = DenseLdlt<R, F>>,
 {
     let am = a.borrow_typed("ls_dense_ldlt_factor")?;
-    Ok(LsDenseLdlt::from_typed(DenseLdlt::<R, F>::factorize_new(ctx, uplo, am)?))
+    Ok(LsDenseLdlt::from_typed(DenseLdlt::<R, F>::factorize_new(
+        ctx, uplo, am,
+    )?))
 }
 
 #[unsafe(no_mangle)]

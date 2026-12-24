@@ -174,7 +174,11 @@ fn rel_residual_trans<R: Runtime, F: TestFloat>(
     rel_residual(client, &at, x, b)
 }
 
-fn make_rhs<R: Runtime, F: TestFloat>(client: &ComputeClient<R>, n: usize, seed: u64) -> DeviceVec<R, F> {
+fn make_rhs<R: Runtime, F: TestFloat>(
+    client: &ComputeClient<R>,
+    n: usize,
+    seed: u64,
+) -> DeviceVec<R, F> {
     let vals: Vec<F> = (0..n)
         .map(|i| F::from_f64(det_val(seed.wrapping_add(i as u64))))
         .collect();
@@ -432,7 +436,10 @@ fn check_equilibration_and_mc64<R: Runtime, F: TestFloat>(client: &ComputeClient
                 found_unit_diag = true;
             }
         }
-        assert!(found_unit_diag, "MC64 must place unit entry on diagonal row {r}");
+        assert!(
+            found_unit_diag,
+            "MC64 must place unit entry on diagonal row {r}"
+        );
     }
 
     // 3. SparseLu with MC64 & MC64+Ruiz solves zero-diagonal ill-scaled matrix (NoTrans & Trans).
@@ -529,7 +536,8 @@ fn check_equilibration_and_mc64<R: Runtime, F: TestFloat>(client: &ComputeClient
             equilibration: method,
             ..Default::default()
         };
-        let mut ldlt = SparseLdlt::analyze_csr_with_config(client, &a_kkt, Ordering::Amd, cfg).unwrap();
+        let mut ldlt =
+            SparseLdlt::analyze_csr_with_config(client, &a_kkt, Ordering::Amd, cfg).unwrap();
         ldlt.factorize(client, &a_kkt).unwrap();
         let inertia = ldlt.inertia();
         assert_eq!(
@@ -627,13 +635,17 @@ fn check_par_ic_and_par_ilu<R: Runtime, F: TestFloat>(client: &ComputeClient<R>)
         a_mod.update_values(client, &vals_mod).unwrap();
         let mut a_same_pat = build_poisson_2d::<R, F>(client, nx, ny, 0.25);
         // Refactorize using the original matrix handle updated in place!
-        let pre_orig = ParIc0Preconditioner::from_csr_with_config(client, &a_same_pat, &cfg).unwrap();
+        let pre_orig =
+            ParIc0Preconditioner::from_csr_with_config(client, &a_same_pat, &cfg).unwrap();
         let mut pre_ref = pre_orig;
         a_same_pat.update_values(client, &vals_mod).unwrap();
         pre_ref.refactorize(client, &a_same_pat).unwrap();
         let mut x2 = DeviceVec::<R, F>::zeros(client, n);
         let rep2 = pcg_solve(client, &a_same_pat, &pre_ref, &b, &mut x2, &iter_cfg).unwrap();
-        assert!(rep2.converged, "PCG+ParIC({label}) after refactorize failed");
+        assert!(
+            rep2.converged,
+            "PCG+ParIC({label}) after refactorize failed"
+        );
         assert!(rel_residual(client, &a_same_pat, &x2, &b) < tol * 20.0);
         let _ = a_mod;
     }
@@ -912,7 +924,10 @@ fn check_iluk_ick_and_ilut<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) 
     .unwrap();
     let mut x_zd = DeviceVec::<R, F>::zeros(client, n_z);
     let rep_zd = gmres_solve(client, &a_zd, &ilut_mc64, &b_zd, &mut x_zd, &gmres_cfg).unwrap();
-    assert!(rep_zd.converged, "GMRES+ILUT(MC64Ruiz) on zero-diagonal system failed");
+    assert!(
+        rep_zd.converged,
+        "GMRES+ILUT(MC64Ruiz) on zero-diagonal system failed"
+    );
     assert!(rel_residual(client, &a_zd, &x_zd, &b_zd) < tol * 50.0);
 }
 
@@ -1145,7 +1160,10 @@ fn check_spai_and_ainv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
             None,
         )
         .unwrap();
-        assert!(eig_res.converged, "LOBPCG+SAINV should converge all 3 eigenpairs");
+        assert!(
+            eig_res.converged,
+            "LOBPCG+SAINV should converge all 3 eigenpairs"
+        );
     }
 
     // 3. Nonsymmetric AINV: GMRES + BiCGSTAB + apply_mat parity.
@@ -1179,7 +1197,8 @@ fn check_spai_and_ainv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         let zc = z_col.to_vec(client).unwrap();
         for row in 0..n {
             assert!(
-                (z_ainv_host[col * n + row].to_f64_val() - zc[row].to_f64_val()).abs() < diff_tol * 10.0
+                (z_ainv_host[col * n + row].to_f64_val() - zc[row].to_f64_val()).abs()
+                    < diff_tol * 10.0
             );
         }
     }
@@ -1193,9 +1212,9 @@ fn check_spai_and_ainv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
 macro_rules! preconditioners_suite {
     ($mod_name:ident, $runtime:ty, $device:expr, $float:ty) => {
         mod $mod_name {
+            use super::*;
             #[allow(unused_imports)]
             use cubecl::Runtime;
-            use super::*;
 
             #[test]
             fn rcm_and_multicolor_orderings() {

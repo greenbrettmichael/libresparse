@@ -15,13 +15,13 @@ use libresparse_core::{
 
 #[cfg(feature = "cuda")]
 use libresparse_core::{
-    csr64_update_values_from_cuda_ptr, csr64_values_as_cuda_view, csr_update_values_from_cuda_ptr,
-    csr_values_as_cuda_view, dense_as_cuda_view, dense_copy_to_cuda_ptr, dense_from_cuda_ptr,
+    csr_update_values_from_cuda_ptr, csr_values_as_cuda_view, csr64_update_values_from_cuda_ptr,
+    csr64_values_as_cuda_view, dense_as_cuda_view, dense_copy_to_cuda_ptr, dense_from_cuda_ptr,
     vec_as_cuda_view, vec_copy_to_cuda_ptr, vec_from_cuda_ptr,
 };
 #[cfg(feature = "wgpu")]
 use libresparse_core::{
-    csr64_values_as_wgpu_view, csr_values_as_wgpu_view, dense_as_wgpu_view, vec_as_wgpu_view,
+    csr_values_as_wgpu_view, csr64_values_as_wgpu_view, dense_as_wgpu_view, vec_as_wgpu_view,
 };
 
 #[cfg(feature = "cuda")]
@@ -485,9 +485,9 @@ fn csr64_create_f32_impl<R: Backend>(
 where
     LsCsr64: TypedRef<R, f32, Target = CsrMatrix64<R, f32>>,
 {
-    Ok(LsCsr64::from_typed(ctx.csr64_from_host(
-        nrows, ncols, row_ptr, col_idx, values,
-    )?))
+    Ok(LsCsr64::from_typed(
+        ctx.csr64_from_host(nrows, ncols, row_ptr, col_idx, values)?,
+    ))
 }
 
 #[unsafe(no_mangle)]
@@ -522,9 +522,9 @@ fn csr64_create_f64_impl<R: Backend>(
 where
     LsCsr64: TypedRef<R, f64, Target = CsrMatrix64<R, f64>>,
 {
-    Ok(LsCsr64::from_typed(ctx.csr64_from_host(
-        nrows, ncols, row_ptr, col_idx, values,
-    )?))
+    Ok(LsCsr64::from_typed(
+        ctx.csr64_from_host(nrows, ncols, row_ptr, col_idx, values)?,
+    ))
 }
 
 #[unsafe(no_mangle)]

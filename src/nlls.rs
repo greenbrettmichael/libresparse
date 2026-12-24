@@ -41,6 +41,7 @@
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 
+use crate::JacobiPreconditioner;
 use crate::blas1::{axpby, dot, nrm2, scal};
 use crate::blas2::gemv;
 use crate::blas3::gemm;
@@ -51,7 +52,6 @@ use crate::error::{LibreSparseError, Result};
 use crate::krylov_ext::{LsmrSolver, LsqrSolver};
 use crate::ordering::Ordering;
 use crate::pcg::{IdentityPreconditioner, IterativeConfig, pcg_solve};
-use crate::JacobiPreconditioner;
 use crate::qr::qr_solve;
 use crate::sparse_cholesky::SparseCholesky;
 use crate::sparse_qr::SparseQr;
@@ -287,7 +287,12 @@ fn check_csr_full_diag_kernel(
 
 /// Elementwise multiply: `dst[i] = a[i] * b[i]`.
 #[cube(launch_unchecked)]
-fn elem_mul_kernel<F: Float + CubeElement>(a: &Array<F>, b: &Array<F>, dst: &mut Array<F>, len: u32) {
+fn elem_mul_kernel<F: Float + CubeElement>(
+    a: &Array<F>,
+    b: &Array<F>,
+    dst: &mut Array<F>,
+    len: u32,
+) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = len as usize;
@@ -542,7 +547,6 @@ fn concat_two_vecs_kernel<F: Float + CubeElement>(
         i += stride;
     }
 }
-
 
 // ============================================================================
 // Public Configuration & Result Types
@@ -1270,7 +1274,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator
         x: &DeviceVec<R, F>,
         y: &mut DeviceVec<R, F>,
     ) -> Result<()> {
-        gemv(client, Transpose::NoTrans, F::new(1.0), self.a, x, F::new(0.0), y)
+        gemv(
+            client,
+            Transpose::NoTrans,
+            F::new(1.0),
+            self.a,
+            x,
+            F::new(0.0),
+            y,
+        )
     }
     fn apply_transpose(
         &self,
@@ -1278,7 +1290,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator
         x: &DeviceVec<R, F>,
         y: &mut DeviceVec<R, F>,
     ) -> Result<()> {
-        gemv(client, Transpose::Trans, F::new(1.0), self.a, x, F::new(0.0), y)
+        gemv(
+            client,
+            Transpose::Trans,
+            F::new(1.0),
+            self.a,
+            x,
+            F::new(0.0),
+            y,
+        )
     }
 }
 
@@ -1468,7 +1488,10 @@ fn ensure_csr_full_diagonal<R: Runtime, F: Float + CubeElement + num_traits::Flo
         }
         nrp.push(nci.len() as i32);
     }
-    Ok((CsrMatrix::from_host(client, n, n, &nrp, &nci, &nvals)?, false))
+    Ok((
+        CsrMatrix::from_host(client, n, n, &nrp, &nci, &nvals)?,
+        false,
+    ))
 }
 
 /// Build augmented `(m + n) x n` sparse CSR matrix `[J_w; diag(damp)]` for `SparseQr`.
@@ -1669,7 +1692,15 @@ where
             let jw = scale_dense_rows(client, j_mat, sqrt_w);
             let d2 = compute_diag_scaling_dense(client, &jw, jacobi_scaling, min_diag, max_diag);
             let mut g = DeviceVec::<R, F>::zeros(client, n);
-            gemv(client, Transpose::Trans, F::new(1.0), &jw, rw, F::new(0.0), &mut g)?;
+            gemv(
+                client,
+                Transpose::Trans,
+                F::new(1.0),
+                &jw,
+                rw,
+                F::new(0.0),
+                &mut g,
+            )?;
             let h = if solver_kind == NllsLinearSolver::DenseCholesky {
                 let mut h_mat = DenseMatrix::<R, F>::zeros(client, n, n);
                 gemm(
@@ -1782,9 +1813,15 @@ where
     F: Float + CubeElement + num_traits::Float,
 {
     match (prep, jac) {
-        (PreparedIteration::Dense { jw, .. }, _) => {
-            gemv(client, Transpose::NoTrans, F::new(1.0), jw, p, F::new(0.0), out_m)
-        }
+        (PreparedIteration::Dense { jw, .. }, _) => gemv(
+            client,
+            Transpose::NoTrans,
+            F::new(1.0),
+            jw,
+            p,
+            F::new(0.0),
+            out_m,
+        ),
         (PreparedIteration::Sparse { jw, .. }, _) => {
             csr_spmv(client, F::new(1.0), jw, p, F::new(0.0), out_m)
         }
@@ -1964,9 +2001,7 @@ where
                 }
                 (
                     PreparedIteration::Sparse {
-                        jw,
-                        jwt: Some(jwt),
-                        ..
+                        jw, jwt: Some(jwt), ..
                     },
                     _,
                 ) => {
@@ -2244,8 +2279,13 @@ impl LevenbergMarquardtSolver {
                 axpby(client, F::new(1.0), &dx, F::new(1.0), &mut x_trial)?;
                 problem.eval_residual(client, &x_trial, &mut r_trial)?;
                 residual_evals += 1;
-                let trial_cost =
-                    eval_robust_loss_and_weights(client, &r_trial, bs, cfg.loss, &mut sqrt_w_trial)?;
+                let trial_cost = eval_robust_loss_and_weights(
+                    client,
+                    &r_trial,
+                    bs,
+                    cfg.loss,
+                    &mut sqrt_w_trial,
+                )?;
 
                 let actual_red = cost - trial_cost;
                 let rho = if pred > 0.0 {
@@ -2967,8 +3007,13 @@ impl DoglegSolver {
                 axpby(client, F::new(1.0), &p, F::new(1.0), &mut x_trial)?;
                 problem.eval_residual(client, &x_trial, &mut r_trial)?;
                 residual_evals += 1;
-                let trial_cost =
-                    eval_robust_loss_and_weights(client, &r_trial, bs, cfg.loss, &mut sqrt_w_trial)?;
+                let trial_cost = eval_robust_loss_and_weights(
+                    client,
+                    &r_trial,
+                    bs,
+                    cfg.loss,
+                    &mut sqrt_w_trial,
+                )?;
 
                 let actual_red = cost - trial_cost;
                 let rho = if pred > 0.0 {
@@ -3057,5 +3102,13 @@ fn _keep_helpers_wired<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     y: &mut DeviceVec<R, F>,
 ) -> Result<()> {
     scale_csr_rows_into(client, a, w, dst);
-    csr_spmv_op(client, Transpose::NoTrans, F::new(1.0), a, x, F::new(0.0), y)
+    csr_spmv_op(
+        client,
+        Transpose::NoTrans,
+        F::new(1.0),
+        a,
+        x,
+        F::new(0.0),
+        y,
+    )
 }

@@ -64,6 +64,7 @@ export default defineConfig({
           items: [
             { text: 'Quickstart & Backends', link: '/guide/getting-started' },
             { text: 'Architecture & Precision', link: '/guide/architecture' },
+            { text: 'CI/CD & Self-Hosted Runners', link: '/guide/ci-and-runners' },
           ],
         },
         {

@@ -157,10 +157,7 @@ fn build_poisson_3d<F: BenchFloat>(
 }
 
 /// Build a regular 7-block-per-row BSR matrix (simulating 3D FEM / SE(3) pose graph).
-fn build_bsr_grid<F: BenchFloat>(
-    mb: usize,
-    b: usize,
-) -> (Vec<i32>, Vec<i32>, Vec<F>) {
+fn build_bsr_grid<F: BenchFloat>(mb: usize, b: usize) -> (Vec<i32>, Vec<i32>, Vec<F>) {
     let mut rp = Vec::with_capacity(mb + 1);
     let mut ci = Vec::with_capacity(mb * 7);
     let mut vals = Vec::with_capacity(mb * 7 * b * b);
@@ -188,10 +185,7 @@ fn build_bsr_grid<F: BenchFloat>(
     (rp, ci, vals)
 }
 
-fn build_rect_jacobian<F: BenchFloat>(
-    m: usize,
-    k: usize,
-) -> (Vec<i32>, Vec<i32>, Vec<F>) {
+fn build_rect_jacobian<F: BenchFloat>(m: usize, k: usize) -> (Vec<i32>, Vec<i32>, Vec<F>) {
     let mut rp = Vec::with_capacity(m + 1);
     let mut ci = Vec::with_capacity(m * 5);
     let mut vals = Vec::with_capacity(m * 5);
@@ -314,22 +308,38 @@ fn run_tier5_benchmarks<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, ba
         let ci64: Vec<i64> = ci32.iter().map(|&x| x as i64).collect();
         let nnz = vals.len();
         let a64 = CsrMatrix64::from_host(client, n, n, &rp64, &ci64, &vals).unwrap();
-        let x_host: Vec<F> = (0..n).map(|i| F::from_f64_lossy(det_val(i as u64))).collect();
+        let x_host: Vec<F> = (0..n)
+            .map(|i| F::from_f64_lossy(det_val(i as u64)))
+            .collect();
         let x = DeviceVec::from_slice(client, &x_host);
         let mut y = DeviceVec::zeros(client, n);
 
         // Warmup
         for _ in 0..3 {
-            csr_spmv_i64(client, F::from_f64_lossy(1.0), &a64, &x, F::from_f64_lossy(0.0), &mut y)
-                .unwrap();
+            csr_spmv_i64(
+                client,
+                F::from_f64_lossy(1.0),
+                &a64,
+                &x,
+                F::from_f64_lossy(0.0),
+                &mut y,
+            )
+            .unwrap();
         }
         sync_device(client);
 
         let mut times = Vec::with_capacity(15);
         for _ in 0..15 {
             let t0 = Instant::now();
-            csr_spmv_i64(client, F::from_f64_lossy(1.0), &a64, &x, F::from_f64_lossy(0.0), &mut y)
-                .unwrap();
+            csr_spmv_i64(
+                client,
+                F::from_f64_lossy(1.0),
+                &a64,
+                &x,
+                F::from_f64_lossy(0.0),
+                &mut y,
+            )
+            .unwrap();
             sync_device(client);
             times.push(t0.elapsed().as_secs_f64());
         }
@@ -337,9 +347,7 @@ fn run_tier5_benchmarks<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, ba
         // Bytes moved: rp64 (n+1)*8 + ci64 nnz*8 + vals nnz*fbytes + x+y 2*n*fbytes
         let bytes = ((n + 1) * 8 + nnz * (8 + fbytes) + 2 * n * fbytes) as f64;
         let gbs = bytes / (ms * 1e6);
-        println!(
-            "  csr_spmv_i64 {g}x{g} (n={n:6}, nnz={nnz:7}): {ms:6.3} ms ({gbs:6.1} GB/s)"
-        );
+        println!("  csr_spmv_i64 {g}x{g} (n={n:6}, nnz={nnz:7}): {ms:6.3} ms ({gbs:6.1} GB/s)");
     }
 
     // ------------------------------------------------------------------------
@@ -351,21 +359,37 @@ fn run_tier5_benchmarks<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, ba
         let nnzb = ci.len();
         let n = mb * b;
         let bsr = BsrMatrix::from_host(client, mb, mb, b, &rp, &ci, &vals).unwrap();
-        let x_host: Vec<F> = (0..n).map(|i| F::from_f64_lossy(det_val(i as u64 + 19))).collect();
+        let x_host: Vec<F> = (0..n)
+            .map(|i| F::from_f64_lossy(det_val(i as u64 + 19)))
+            .collect();
         let x = DeviceVec::from_slice(client, &x_host);
         let mut y = DeviceVec::zeros(client, n);
 
         for _ in 0..3 {
-            bsr_spmv(client, F::from_f64_lossy(1.0), &bsr, &x, F::from_f64_lossy(0.0), &mut y)
-                .unwrap();
+            bsr_spmv(
+                client,
+                F::from_f64_lossy(1.0),
+                &bsr,
+                &x,
+                F::from_f64_lossy(0.0),
+                &mut y,
+            )
+            .unwrap();
         }
         sync_device(client);
 
         let mut times = Vec::with_capacity(15);
         for _ in 0..15 {
             let t0 = Instant::now();
-            bsr_spmv(client, F::from_f64_lossy(1.0), &bsr, &x, F::from_f64_lossy(0.0), &mut y)
-                .unwrap();
+            bsr_spmv(
+                client,
+                F::from_f64_lossy(1.0),
+                &bsr,
+                &x,
+                F::from_f64_lossy(0.0),
+                &mut y,
+            )
+            .unwrap();
             sync_device(client);
             times.push(t0.elapsed().as_secs_f64());
         }
@@ -406,18 +430,37 @@ fn run_tier5_benchmarks<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, ba
         let a = CsrMatrix::from_host(client, n, n, &rp_a, &ci_a, &vals_a).unwrap();
         let b = CsrMatrix::from_host(client, n, n, &rp_b, &ci_b, &vals_b).unwrap();
 
-        let _ = csr_geam(client, F::from_f64_lossy(1.0), &a, F::from_f64_lossy(0.5), &b).unwrap();
+        let _ = csr_geam(
+            client,
+            F::from_f64_lossy(1.0),
+            &a,
+            F::from_f64_lossy(0.5),
+            &b,
+        )
+        .unwrap();
         let plan = CsrGeamPlan::analyze(client, &a, &b).unwrap();
         let mut c_reuse = plan
-            .compute(client, F::from_f64_lossy(1.0), &a, F::from_f64_lossy(0.5), &b)
+            .compute(
+                client,
+                F::from_f64_lossy(1.0),
+                &a,
+                F::from_f64_lossy(0.5),
+                &b,
+            )
             .unwrap();
         sync_device(client);
 
         let mut times_full = Vec::with_capacity(11);
         for _ in 0..11 {
             let t0 = Instant::now();
-            let _ =
-                csr_geam(client, F::from_f64_lossy(1.0), &a, F::from_f64_lossy(0.5), &b).unwrap();
+            let _ = csr_geam(
+                client,
+                F::from_f64_lossy(1.0),
+                &a,
+                F::from_f64_lossy(0.5),
+                &b,
+            )
+            .unwrap();
             sync_device(client);
             times_full.push(t0.elapsed().as_secs_f64());
         }
@@ -508,7 +551,9 @@ fn run_tier5_benchmarks<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, ba
     {
         let (n, rp, ci, vals) = build_poisson_3d::<F>(24, 24, 24, 0.5);
         let a = CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap();
-        let b_host: Vec<F> = (0..n).map(|i| F::from_f64_lossy(det_val(i as u64 + 77))).collect();
+        let b_host: Vec<F> = (0..n)
+            .map(|i| F::from_f64_lossy(det_val(i as u64 + 77)))
+            .collect();
         let b = DeviceVec::from_slice(client, &b_host);
         let mut x = DeviceVec::zeros(client, n);
 
@@ -563,7 +608,9 @@ fn run_tier5_benchmarks<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, ba
             build_poisson_3d::<F>(g, g, g, shift)
         };
         let a = CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap();
-        let b_host: Vec<F> = (0..n).map(|i| F::from_f64_lossy(det_val(i as u64 + 333))).collect();
+        let b_host: Vec<F> = (0..n)
+            .map(|i| F::from_f64_lossy(det_val(i as u64 + 333)))
+            .collect();
         let b = DeviceVec::from_slice(client, &b_host);
         let mut x = DeviceVec::zeros(client, n);
 

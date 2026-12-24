@@ -266,7 +266,9 @@ fn build_sparse_rsvd_matrix<R: Runtime, F: BenchFloat>(
     let mut row_cols = Vec::with_capacity(nnz_per_row);
     for i in 0..m {
         row_cols.clear();
-        let mut s = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(17);
+        let mut s = (i as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(17);
         while row_cols.len() < nnz_per_row {
             s = splitmix64(s);
             let c = (s as usize) % n;
@@ -328,7 +330,10 @@ fn build_dense_rsvd_matrix<R: Runtime, F: BenchFloat>(
 }
 
 fn bench_lobpcg_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &str) {
-    println!("\n=== Tier 9.1: LOBPCG Preconditioned Block Eigensolver [{backend} / {}] ===", F::NAME);
+    println!(
+        "\n=== Tier 9.1: LOBPCG Preconditioned Block Eigensolver [{backend} / {}] ===",
+        F::NAME
+    );
     let tol = if F::is_f64() { 1.0e-7 } else { 1.0e-3 };
     let k = 8usize;
 
@@ -343,7 +348,8 @@ fn bench_lobpcg_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, back
         let _ = AmgPreconditioner::from_csr_with_config(client, &a, AmgConfig::default()).unwrap();
         sync_device(client);
         let t0 = Instant::now();
-        let amg = AmgPreconditioner::from_csr_with_config(client, &a, AmgConfig::default()).unwrap();
+        let amg =
+            AmgPreconditioner::from_csr_with_config(client, &a, AmgConfig::default()).unwrap();
         sync_device(client);
         let setup_ms = t0.elapsed().as_secs_f64() * 1e3;
 
@@ -409,7 +415,8 @@ fn bench_lobpcg_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, back
         for _ in 0..3 {
             sync_device(client);
             let t = Instant::now();
-            let res = lobpcg_solve_generalized(client, &a, Some(&b), &amg, &cfg, None, None).unwrap();
+            let res =
+                lobpcg_solve_generalized(client, &a, Some(&b), &amg, &cfg, None, None).unwrap();
             sync_device(client);
             assert!(res.converged, "LOBPCG Gen+AMG 2D 256^2 did not converge");
             giters = res.iterations;
@@ -430,7 +437,8 @@ fn bench_lobpcg_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, back
         let _ = AmgPreconditioner::from_csr_with_config(client, &a, AmgConfig::default()).unwrap();
         sync_device(client);
         let t0 = Instant::now();
-        let amg = AmgPreconditioner::from_csr_with_config(client, &a, AmgConfig::default()).unwrap();
+        let amg =
+            AmgPreconditioner::from_csr_with_config(client, &a, AmgConfig::default()).unwrap();
         sync_device(client);
         let setup_ms = t0.elapsed().as_secs_f64() * 1e3;
 
@@ -473,7 +481,8 @@ fn bench_lobpcg_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, back
         let _ = AmgPreconditioner::from_csr_with_config(client, &a, AmgConfig::default()).unwrap();
         sync_device(client);
         let t0 = Instant::now();
-        let amg = AmgPreconditioner::from_csr_with_config(client, &a, AmgConfig::default()).unwrap();
+        let amg =
+            AmgPreconditioner::from_csr_with_config(client, &a, AmgConfig::default()).unwrap();
         sync_device(client);
         let setup_ms = t0.elapsed().as_secs_f64() * 1e3;
 
@@ -511,7 +520,10 @@ fn bench_lobpcg_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, back
 }
 
 fn bench_lanczos_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &str) {
-    println!("\n=== Tier 9.2: Thick-Restart Lanczos [{backend} / {}] ===", F::NAME);
+    println!(
+        "\n=== Tier 9.2: Thick-Restart Lanczos [{backend} / {}] ===",
+        F::NAME
+    );
     let tol = if F::is_f64() { 1.0e-8 } else { 1.0e-4 };
     let k = 8usize;
     let ncv = 48usize;
@@ -640,13 +652,22 @@ fn bench_lanczos_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, bac
 }
 
 fn bench_arnoldi_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &str) {
-    println!("\n=== Tier 9.3: Krylov-Schur / Arnoldi [{backend} / {}] ===", F::NAME);
+    println!(
+        "\n=== Tier 9.3: Krylov-Schur / Arnoldi [{backend} / {}] ===",
+        F::NAME
+    );
     let tol = if F::is_f64() { 1.0e-8 } else { 1.0e-4 };
     let k = 8usize;
     let ncv = 36usize;
 
     for (g, targets) in [
-        (128usize, vec![("LM", NonSymEigenTarget::LargestMagnitude), ("LR", NonSymEigenTarget::LargestReal)]),
+        (
+            128usize,
+            vec![
+                ("LM", NonSymEigenTarget::LargestMagnitude),
+                ("LR", NonSymEigenTarget::LargestReal),
+            ],
+        ),
         (256usize, vec![("LM", NonSymEigenTarget::LargestMagnitude)]),
     ] {
         let n = g * g;
@@ -689,7 +710,10 @@ fn bench_arnoldi_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, bac
 }
 
 fn bench_shift_invert_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &str) {
-    println!("\n=== Tier 9.4: Shift-and-Invert Spectral Transformation [{backend} / {}] ===", F::NAME);
+    println!(
+        "\n=== Tier 9.4: Shift-and-Invert Spectral Transformation [{backend} / {}] ===",
+        F::NAME
+    );
     let tol = if F::is_f64() { 1.0e-8 } else { 1.0e-4 };
     let sigma = 0.5f64;
     let k = 8usize;
@@ -703,26 +727,14 @@ fn bench_shift_invert_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>
     ] {
         let n = a.nrows();
         // Warm up JIT shaders on this exact supernode geometry before timing steady-state factor.
-        let _ = ShiftInvertSymOperator::new(
-            client,
-            &a,
-            None,
-            sigma,
-            Ordering::Amd,
-            Default::default(),
-        )
-        .unwrap();
+        let _ =
+            ShiftInvertSymOperator::new(client, &a, None, sigma, Ordering::Amd, Default::default())
+                .unwrap();
         sync_device(client);
         let t0 = Instant::now();
-        let op = ShiftInvertSymOperator::new(
-            client,
-            &a,
-            None,
-            sigma,
-            Ordering::Amd,
-            Default::default(),
-        )
-        .unwrap();
+        let op =
+            ShiftInvertSymOperator::new(client, &a, None, sigma, Ordering::Amd, Default::default())
+                .unwrap();
         sync_device(client);
         let factor_ms = t0.elapsed().as_secs_f64() * 1e3;
 
@@ -807,11 +819,7 @@ fn bench_shift_invert_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>
             mv = res.matvecs;
             nconv = res.num_converged;
             kret = res.eigenvalues_re.len();
-            max_res = res
-                .residual_norms
-                .iter()
-                .copied()
-                .fold(0.0f64, f64::max);
+            max_res = res.residual_norms.iter().copied().fold(0.0f64, f64::max);
             n_re = res.eigenvalues_re[0];
             n_im = res.eigenvalues_im[0];
             samples.push(t.elapsed().as_secs_f64());
@@ -825,7 +833,10 @@ fn bench_shift_invert_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>
 }
 
 fn bench_rsvd_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &str) {
-    println!("\n=== Tier 9.5: Randomized & Truncated SVD (HMT) [{backend} / {}] ===", F::NAME);
+    println!(
+        "\n=== Tier 9.5: Randomized & Truncated SVD (HMT) [{backend} / {}] ===",
+        F::NAME
+    );
 
     // 1. Sparse 100K x 40K (nnz = 1.6M)
     {

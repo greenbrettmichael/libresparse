@@ -25,9 +25,9 @@ use libresparse::{
     Complex, ComplexCsrMatrix, ComplexDenseMatrix, ComplexDeviceVec, ComplexIc0Preconditioner,
     ComplexIlu0Preconditioner, ComplexJacobiPreconditioner, ComplexOp, ComplexSparseCholesky,
     ComplexSparseLdlt, ComplexSparseLu, ComplexSparseQr, ComplexSymmetry, Diag, EigJob, GenEigType,
-    GmresConfig, IterativeConfig, LdltConfig, Ordering, Side, SvdJob, Uplo,
-    zbicgstab_solve, zcocg_solve, zcsr_spmm, zcsr_spmv, zcsym_solve, zgemm, zgeqrf, zgesvd, zgetrf,
-    zgmres_solve, zheevd, zhegvd, zherk, zpcg_solve, zpotrf, ztrsm,
+    GmresConfig, IterativeConfig, LdltConfig, Ordering, Side, SvdJob, Uplo, zbicgstab_solve,
+    zcocg_solve, zcsr_spmm, zcsr_spmv, zcsym_solve, zgemm, zgeqrf, zgesvd, zgetrf, zgmres_solve,
+    zheevd, zhegvd, zherk, zpcg_solve, zpotrf, ztrsm,
 };
 
 trait BenchFloat: Float + CubeElement + num_traits::Float {
@@ -378,19 +378,35 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
         let xh: Vec<Complex<F>> = (0..n).map(|i| det_c(500 + i as u64)).collect();
         let x = ComplexDeviceVec::<R, F>::from_slice(client, &xh);
         let mut y = ComplexDeviceVec::<R, F>::zeros(client, n);
-        zcsr_spmv(client, c_from(1.0, 0.0), &a_csr, &x, c_from(0.0, 0.0), &mut y).unwrap();
+        zcsr_spmv(
+            client,
+            c_from(1.0, 0.0),
+            &a_csr,
+            &x,
+            c_from(0.0, 0.0),
+            &mut y,
+        )
+        .unwrap();
         sync_device(client);
         let mut times = Vec::with_capacity(21);
         for _ in 0..21 {
             let t0 = Instant::now();
-            zcsr_spmv(client, c_from(1.0, 0.0), &a_csr, &x, c_from(0.0, 0.0), &mut y).unwrap();
+            zcsr_spmv(
+                client,
+                c_from(1.0, 0.0),
+                &a_csr,
+                &x,
+                c_from(0.0, 0.0),
+                &mut y,
+            )
+            .unwrap();
             sync_device(client);
             times.push(t0.elapsed().as_secs_f64() * 1e3);
         }
         let ms = median_ms(times);
         let scalar_bytes = if F::is_f64() { 8.0 } else { 4.0 };
-        let bytes = (nnz as f64) * (4.0 + 2.0 * scalar_bytes)
-            + (n as f64) * (4.0 + 4.0 * scalar_bytes);
+        let bytes =
+            (nnz as f64) * (4.0 + 2.0 * scalar_bytes) + (n as f64) * (4.0 + 4.0 * scalar_bytes);
         let gbs = bytes / (ms * 1e6);
         println!("  zcsr_spmv (65k):       {ms:8.3} ms  ({gbs:6.1} GB/s)");
 
@@ -398,12 +414,28 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
         let bh: Vec<Complex<F>> = (0..n * nrhs).map(|i| det_c(600 + i as u64)).collect();
         let b = ComplexDenseMatrix::<R, F>::from_col_major(client, n, nrhs, &bh).unwrap();
         let mut c = ComplexDenseMatrix::<R, F>::zeros(client, n, nrhs);
-        zcsr_spmm(client, c_from(1.0, 0.0), &a_csr, &b, c_from(0.0, 0.0), &mut c).unwrap();
+        zcsr_spmm(
+            client,
+            c_from(1.0, 0.0),
+            &a_csr,
+            &b,
+            c_from(0.0, 0.0),
+            &mut c,
+        )
+        .unwrap();
         sync_device(client);
         let mut times = Vec::with_capacity(11);
         for _ in 0..11 {
             let t0 = Instant::now();
-            zcsr_spmm(client, c_from(1.0, 0.0), &a_csr, &b, c_from(0.0, 0.0), &mut c).unwrap();
+            zcsr_spmm(
+                client,
+                c_from(1.0, 0.0),
+                &a_csr,
+                &b,
+                c_from(0.0, 0.0),
+                &mut c,
+            )
+            .unwrap();
             sync_device(client);
             times.push(t0.elapsed().as_secs_f64() * 1e3);
         }
@@ -571,8 +603,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
         // SparseLu (100x100, n=10,000)
         let (nl, lrp, lci, lvals) = make_2d_complex_convdiff::<F>(100, 100);
         let a_lu = ComplexCsrMatrix::<R, F>::from_host(client, nl, nl, &lrp, &lci, &lvals).unwrap();
-        let mut slu =
-            ComplexSparseLu::<R, F>::analyze_csr(client, &a_lu, Ordering::Amd).unwrap();
+        let mut slu = ComplexSparseLu::<R, F>::analyze_csr(client, &a_lu, Ordering::Amd).unwrap();
         slu.factorize(client, &a_lu).unwrap();
         slu.solve(client, &b, &mut x).unwrap();
         sync_device(client);
@@ -633,7 +664,8 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
         );
 
         let (_, rp4s, ci4s, v4_s) = make_2d_helmholtz_sym::<F>(64, 64, 1.5, 0.4);
-        let a4_s = ComplexCsrMatrix::<R, F>::from_host(client, n4, n4, &rp4s, &ci4s, &v4_s).unwrap();
+        let a4_s =
+            ComplexCsrMatrix::<R, F>::from_host(client, n4, n4, &rp4s, &ci4s, &v4_s).unwrap();
         let mut ldlt_s = ComplexSparseLdlt::<R, F>::analyze_csr(
             client,
             &a4_s,
@@ -665,7 +697,8 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
         );
 
         let (_, rp4q, ci4q, v4_q) = make_2d_complex_convdiff::<F>(64, 64);
-        let a4_q = ComplexCsrMatrix::<R, F>::from_host(client, n4, n4, &rp4q, &ci4q, &v4_q).unwrap();
+        let a4_q =
+            ComplexCsrMatrix::<R, F>::from_host(client, n4, n4, &rp4q, &ci4q, &v4_q).unwrap();
         let mut sqr =
             ComplexSparseQr::<R, F>::analyze_csr(client, &a4_q, Ordering::Colamd).unwrap();
         sqr.factorize(client, &a4_q).unwrap();

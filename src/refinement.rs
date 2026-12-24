@@ -244,11 +244,23 @@ pub fn mixed_precision_dense_cholesky_solve<R: Runtime>(
     for iter in 0..=config.max_iters {
         // r = b - A * x  (exact f64 GEMV).
         r_f64.copy_from(client, b)?;
-        gemv(client, Transpose::NoTrans, -1.0f64, a, x, 1.0f64, &mut r_f64)?;
+        gemv(
+            client,
+            Transpose::NoTrans,
+            -1.0f64,
+            a,
+            x,
+            1.0f64,
+            &mut r_f64,
+        )?;
         let r_norm = nrm2(client, &r_f64)?;
         last_resid = r_norm;
         if r_norm <= tol || iter == config.max_iters {
-            let rel = if b_norm > 0.0 { r_norm / b_norm } else { r_norm };
+            let rel = if b_norm > 0.0 {
+                r_norm / b_norm
+            } else {
+                r_norm
+            };
             return Ok(RefinementReport {
                 iterations: iter,
                 residual_norm: r_norm,
@@ -383,7 +395,11 @@ pub fn mixed_precision_sparse_cholesky_refine<R: Runtime>(
         let r_norm = nrm2(client, &r_f64)?;
         last_resid = r_norm;
         if r_norm <= tol || iter == config.max_iters {
-            let rel = if b_norm > 0.0 { r_norm / b_norm } else { r_norm };
+            let rel = if b_norm > 0.0 {
+                r_norm / b_norm
+            } else {
+                r_norm
+            };
             return Ok(RefinementReport {
                 iterations: iter,
                 residual_norm: r_norm,
@@ -561,11 +577,23 @@ pub fn mixed_precision_dense_lu_solve<R: Runtime>(
     let mut last_resid = f64::INFINITY;
     for iter in 0..=config.max_iters {
         r_f64.copy_from(client, b)?;
-        gemv(client, Transpose::NoTrans, -1.0f64, a, x, 1.0f64, &mut r_f64)?;
+        gemv(
+            client,
+            Transpose::NoTrans,
+            -1.0f64,
+            a,
+            x,
+            1.0f64,
+            &mut r_f64,
+        )?;
         let r_norm = nrm2(client, &r_f64)?;
         last_resid = r_norm;
         if r_norm <= tol || iter == config.max_iters {
-            let rel = if b_norm > 0.0 { r_norm / b_norm } else { r_norm };
+            let rel = if b_norm > 0.0 {
+                r_norm / b_norm
+            } else {
+                r_norm
+            };
             return Ok(RefinementReport {
                 iterations: iter,
                 residual_norm: r_norm,
@@ -654,7 +682,11 @@ fn refine_sparse_direct_f32<R: Runtime, S: DirectSolver<R, f32> + ?Sized>(
         let r_norm = nrm2(client, &r_f64)?;
         last_resid = r_norm;
         if r_norm <= tol || iter == config.max_iters {
-            let rel = if b_norm > 0.0 { r_norm / b_norm } else { r_norm };
+            let rel = if b_norm > 0.0 {
+                r_norm / b_norm
+            } else {
+                r_norm
+            };
             return Ok(RefinementReport {
                 iterations: iter,
                 residual_norm: r_norm,
@@ -1057,4 +1089,3 @@ where
         converged: rep.converged,
     })
 }
-

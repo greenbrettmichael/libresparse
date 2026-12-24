@@ -727,7 +727,12 @@ fn zhetrd_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 }
 
 #[cube(launch_unchecked)]
-fn copy_single_elem_kernel<F: Float>(src: &Array<F>, dst: &mut Array<F>, src_idx: u32, dst_idx: u32) {
+fn copy_single_elem_kernel<F: Float>(
+    src: &Array<F>,
+    dst: &mut Array<F>,
+    src_idx: u32,
+    dst_idx: u32,
+) {
     if ABSOLUTE_POS == 0 {
         dst[dst_idx as usize] = src[src_idx as usize];
     }
@@ -2149,9 +2154,5 @@ pub fn zgesvd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         }
         _ => (None, None),
     };
-    Ok(ComplexSvdResult {
-        s: res_h.s,
-        u,
-        vt,
-    })
+    Ok(ComplexSvdResult { s: res_h.s, u, vt })
 }

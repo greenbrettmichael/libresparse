@@ -565,14 +565,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> PcgSolver<R, F> {
 
         // Compute ||b||_2.
         dot_into_with_scratch(client, b, b, &mut self.bb, &mut self.scratch)?;
-        let bb_host = self
-            .bb
-            .to_host(client)?
-            .to_f64()
-            .ok_or_else(|| LibreSparseError::NumericalBreakdown {
+        let bb_host = self.bb.to_host(client)?.to_f64().ok_or_else(|| {
+            LibreSparseError::NumericalBreakdown {
                 iteration: 0,
                 reason: "failed to convert ||b||^2 to f64".to_string(),
-            })?;
+            }
+        })?;
         if !bb_host.is_finite() || bb_host < 0.0 {
             return Err(LibreSparseError::NumericalBreakdown {
                 iteration: 0,
@@ -588,14 +586,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> PcgSolver<R, F> {
         axpy(client, F::new(-1.0), &self.ap, &mut self.r)?;
 
         dot_into_with_scratch(client, &self.r, &self.r, &mut self.rr, &mut self.scratch)?;
-        let rr0 = self
-            .rr
-            .to_host(client)?
-            .to_f64()
-            .ok_or_else(|| LibreSparseError::NumericalBreakdown {
+        let rr0 = self.rr.to_host(client)?.to_f64().ok_or_else(|| {
+            LibreSparseError::NumericalBreakdown {
                 iteration: 0,
                 reason: "failed to convert ||r_0||^2 to f64".to_string(),
-            })?;
+            }
+        })?;
         if !rr0.is_finite() || rr0 < 0.0 {
             return Err(LibreSparseError::NumericalBreakdown {
                 iteration: 0,
@@ -651,13 +647,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> PcgSolver<R, F> {
                 )?;
             } else {
                 op.apply(client, &self.p, &mut self.ap)?;
-                dot_into_with_scratch(
-                    client,
-                    &self.p,
-                    &self.ap,
-                    &mut self.pap,
-                    &mut self.scratch,
-                )?;
+                dot_into_with_scratch(client, &self.p, &self.ap, &mut self.pap, &mut self.scratch)?;
             }
 
             let should_check = iter % config.check_interval == 0 || iter == config.max_iters;
@@ -732,11 +722,35 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> PcgSolver<R, F> {
             }
 
             if should_check {
-                let reads = client.read(vec![
-                    self.rr.handle().clone(),
-                    self.breakdown_flag.clone(),
-                ]);
+                let reads =
+                    client.read(vec![self.rr.handle().clone(), self.breakdown_flag.clone()]);
+                let rr_val = *F::from_bytes(&reads[0]).first().ok_or_else(|| {
+                    LibreSparseError::DeviceError("short residual norm read".to_string())
+                })?;
+                let rr_host = rr_val.to_f64().unwrap_or(f64::NAN);
                 let broke = *u32::from_bytes(&reads[1]).first().unwrap_or(&0) != 0;
+
+                // If PCG already converged before this `check_interval` tick, `p^T A p` may
+                // underflow to 0 in `f32` (with `alpha = 0`, leaving `x` and `r` intact). Accept
+                // convergence when the finite residual is already within `tol`.
+                if rr_host.is_finite() && rr_host >= 0.0 {
+                    let r_norm = rr_host.sqrt();
+                    last_residual_norm = r_norm;
+                    if r_norm <= tol {
+                        let rel = if b_norm > 0.0 {
+                            r_norm / b_norm
+                        } else {
+                            r_norm
+                        };
+                        return Ok(SolveReport {
+                            converged: true,
+                            iterations: iter,
+                            residual_norm: r_norm,
+                            initial_residual_norm,
+                            relative_residual: rel,
+                        });
+                    }
+                }
                 if broke {
                     return Err(LibreSparseError::NumericalBreakdown {
                         iteration: iter,
@@ -744,29 +758,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> PcgSolver<R, F> {
                             .to_string(),
                     });
                 }
-                let rr_val = *F::from_bytes(&reads[0]).first().ok_or_else(|| {
-                    LibreSparseError::DeviceError("short residual norm read".to_string())
-                })?;
-                let rr_host = rr_val.to_f64().unwrap_or(f64::NAN);
                 if !rr_host.is_finite() || rr_host < 0.0 {
                     return Err(LibreSparseError::NumericalBreakdown {
                         iteration: iter,
                         reason: format!(
                             "non-finite or negative ||r||^2 ({rr_host}) — matrix may not be SPD"
                         ),
-                    });
-                }
-                let r_norm = rr_host.sqrt();
-                last_residual_norm = r_norm;
-
-                if r_norm <= tol {
-                    let rel = if b_norm > 0.0 { r_norm / b_norm } else { r_norm };
-                    return Ok(SolveReport {
-                        converged: true,
-                        iterations: iter,
-                        residual_norm: r_norm,
-                        initial_residual_norm,
-                        relative_residual: rel,
                     });
                 }
                 if iter == config.max_iters {

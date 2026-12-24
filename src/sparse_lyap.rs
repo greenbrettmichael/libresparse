@@ -1016,7 +1016,13 @@ fn estimate_spectral_bounds<R: Runtime, F: Float + CubeElement + num_traits::Flo
     if n0 <= 1e-30 {
         return Ok((1.0, 100.0));
     }
-    dense_axpby_gpu(client, zero, &v.clone_device(client), f_from(1.0 / n0), &mut v);
+    dense_axpby_gpu(
+        client,
+        zero,
+        &v.clone_device(client),
+        f_from(1.0 / n0),
+        &mut v,
+    );
 
     // Power iteration on A for largest magnitude eigenvalue b_max.
     let mut w = DenseMatrix::<R, F>::zeros(client, n, 1);
@@ -1385,10 +1391,7 @@ pub fn lyap_low_rank_eksm<R: Runtime, F: Float + CubeElement + num_traits::Float
     }
 
     let cutoff = (trunc_tol * trunc_tol).max(1e-30) * lam_max;
-    let mut kept_indices: Vec<usize> = (0..d)
-        .rev()
-        .filter(|&i| eigvals[i] > cutoff)
-        .collect();
+    let mut kept_indices: Vec<usize> = (0..d).rev().filter(|&i| eigvals[i] > cutoff).collect();
     if kept_indices.is_empty() {
         kept_indices.push(d - 1);
     }
@@ -1561,7 +1564,11 @@ pub fn lyap_low_rank_adi<R: Runtime, F: Float + CubeElement + num_traits::Float>
                 config.ordering.clone(),
             )?);
         } else {
-            lu_opt = Some(SparseLu::analyze_csr(client, &base_a, config.ordering.clone())?);
+            lu_opt = Some(SparseLu::analyze_csr(
+                client,
+                &base_a,
+                config.ordering.clone(),
+            )?);
         }
         config.shifts.clone()
     } else {

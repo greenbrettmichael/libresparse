@@ -1,0 +1,335 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # Cap parallel rustc invocations to avoid OOM on 16 GB GitHub-hosted runners
+  # when compiling monomorphized GPU kernel tests (LLVM codegen units still
+  # saturate all 4 vCPUs).
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  fmt-and-clippy:
+    name: Format & Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12 (for PyO3 clippy)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: clippy-v1
+          workspaces: |
+            . -> target
+            python -> python/target
+
+      - name: Check formatting (workspace + python)
+        run: |
+          cargo fmt --all --check
+          cargo fmt --manifest-path python/Cargo.toml --check
+
+      - name: Clippy — default / CUDA / WGPU / SPIR-V / interop
+        run: |
+          cargo clippy --lib --tests -- -D warnings
+          cargo clippy --lib --tests --features cuda -- -D warnings
+          cargo clippy --lib --tests --features wgpu -- -D warnings
+          cargo clippy --lib --tests --features wgpu-spirv -- -D warnings
+          cargo clippy --lib --tests --features all-interop -- -D warnings
+
+      - name: Clippy — C API & Python bindings
+        run: |
+          cargo clippy -p libresparse-capi --features cuda,wgpu-spirv -- -D warnings
+          cargo clippy --manifest-path python/Cargo.toml --no-default-features --features wgpu-spirv -- -D warnings
+
+  c-header-check:
+    name: C99 / C++11 Header Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate capi/include/libresparse.h under strict C99 & C++11/17
+        run: |
+          cc  -std=c99   -Wall -Wextra -Werror -pedantic -fsyntax-only capi/include/libresparse.h
+          c++ -x c++ -std=c++11 -Wall -Wextra -Werror -pedantic -fsyntax-only capi/include/libresparse.h
+          c++ -x c++ -std=c++17 -Wall -Wextra -Werror -pedantic -fsyntax-only capi/include/libresparse.h
+
+  rust-lavapipe-spirv:
+    name: Rust Lavapipe SPIR-V (${{ matrix.shard.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - name: core-dense-batched
+            args: >-
+              --lib
+              --test api_ergonomics
+              --test interop
+              --test gpu_interop
+              --test blas1_spmv_pcg
+              --test dense_blas_cholesky_qr
+              --test dense_lu_ldlt_rank
+              --test dense_spectral
+              --test batched
+          - name: sparse-direct-formats
+            args: >-
+              --test sparse_formats
+              --test sparse_ops
+              --test csr64
+              --test bsr_and_vbsr
+              --test sparse_cholesky
+              --test sparse_direct
+              --test banded
+              --test tensor_core
+          - name: krylov-precond-spectral
+            args: >-
+              --test krylov_and_refinement
+              --test preconditioners
+              --test amg_and_smoothers
+              --test schwarz
+              --test sparse_spectral
+              --test nystrom
+              --test id_cur
+              --test trace
+          - name: complex-matfun-opt-dist
+            args: >-
+              --test complex
+              --test matfun
+              --test control_equations
+              --test nonlinear
+              --test nlls
+              --test admm_qp
+              --test tensor
+              --test distributed
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Mesa Lavapipe software Vulkan
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers vulkan-tools
+
+      - name: Configure Lavapipe Vulkan ICD
+        run: |
+          LVP_ICD=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -n 1 || true)
+          if [ -z "$LVP_ICD" ]; then
+            echo "::error::Mesa Lavapipe ICD (lvp_icd*.json) not found in /usr/share/vulkan/icd.d/"
+            exit 1
+          fi
+          echo "Using Lavapipe ICD: $LVP_ICD"
+          echo "VK_DRIVER_FILES=$LVP_ICD" >> "$GITHUB_ENV"
+          echo "VK_ICD_FILENAMES=$LVP_ICD" >> "$GITHUB_ENV"
+          VK_DRIVER_FILES="$LVP_ICD" VK_ICD_FILENAMES="$LVP_ICD" vulkaninfo --summary || true
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: lavapipe-spirv-${{ matrix.shard.name }}-v1
+
+      - name: Run Rust integration tests (wgpu-spirv + all-interop)
+        run: |
+          cargo test --release --features wgpu-spirv,all-interop ${{ matrix.shard.args }} -- --test-threads=2
+
+  rust-lavapipe-wgsl:
+    name: Rust Lavapipe WGSL (f32)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Mesa Lavapipe software Vulkan
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers vulkan-tools
+
+      - name: Configure Lavapipe Vulkan ICD
+        run: |
+          LVP_ICD=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -n 1 || true)
+          if [ -z "$LVP_ICD" ]; then
+            echo "::error::Mesa Lavapipe ICD (lvp_icd*.json) not found in /usr/share/vulkan/icd.d/"
+            exit 1
+          fi
+          echo "VK_DRIVER_FILES=$LVP_ICD" >> "$GITHUB_ENV"
+          echo "VK_ICD_FILENAMES=$LVP_ICD" >> "$GITHUB_ENV"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: lavapipe-wgsl-v1
+
+      - name: Run WGSL (f32) shader smoke suite on Lavapipe
+        run: |
+          cargo test --release --features wgpu \
+            --test blas1_spmv_pcg \
+            --test dense_blas_cholesky_qr \
+            --test dense_lu_ldlt_rank \
+            --test sparse_ops \
+            --test sparse_cholesky \
+            --test krylov_and_refinement \
+            --test batched \
+            --test complex \
+            --test distributed \
+            -- --test-threads=2
+
+  capi-lavapipe:
+    name: C / C++ ABI on Lavapipe
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Mesa Lavapipe & CMake
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers vulkan-tools cmake
+
+      - name: Configure Lavapipe Vulkan ICD
+        run: |
+          LVP_ICD=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -n 1 || true)
+          if [ -z "$LVP_ICD" ]; then
+            echo "::error::Mesa Lavapipe ICD (lvp_icd*.json) not found in /usr/share/vulkan/icd.d/"
+            exit 1
+          fi
+          echo "VK_DRIVER_FILES=$LVP_ICD" >> "$GITHUB_ENV"
+          echo "VK_ICD_FILENAMES=$LVP_ICD" >> "$GITHUB_ENV"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: capi-lavapipe-v1
+
+      - name: Build & test C99 ABI + C++17 Ceres-style example
+        run: |
+          cmake -S capi -B capi/build-lvp \
+            -DLIBRESPARSE_FEATURES=wgpu-spirv \
+            -DLIBRESPARSE_PROFILE=release
+          cmake --build capi/build-lvp
+          ctest --test-dir capi/build-lvp --output-on-failure
+          ./capi/build-lvp/ceres_style_lm
+
+  python-lavapipe:
+    name: Python + DLPack on Lavapipe
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Mesa Lavapipe software Vulkan
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers vulkan-tools
+
+      - name: Configure Lavapipe Vulkan ICD
+        run: |
+          LVP_ICD=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -n 1 || true)
+          if [ -z "$LVP_ICD" ]; then
+            echo "::error::Mesa Lavapipe ICD (lvp_icd*.json) not found in /usr/share/vulkan/icd.d/"
+            exit 1
+          fi
+          echo "VK_DRIVER_FILES=$LVP_ICD" >> "$GITHUB_ENV"
+          echo "VK_ICD_FILENAMES=$LVP_ICD" >> "$GITHUB_ENV"
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: python/pyproject.toml
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: python-lavapipe-v1
+          workspaces: |
+            . -> target
+            python -> python/target
+
+      - name: Build libresparse wheel (wgpu-spirv) & run pytest
+        run: |
+          python -m venv .venv-ci
+          source .venv-ci/bin/activate
+          python -m pip install --upgrade pip
+          pip install "maturin>=1.7,<2.0" "numpy>=1.24" "scipy>=1.10" "pytest>=7.4"
+          (cd python && maturin develop --release --no-default-features --features wgpu-spirv)
+          pytest -v python/tests/test_libresparse.py
+
+  macos-metal:
+    name: macOS Apple Silicon (Metal / WGPU)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-metal-v1
+
+      - name: Compile check (wgpu + all-interop) & unit tests
+        run: |
+          cargo test --release --features wgpu,all-interop --lib --test api_ergonomics --test interop
+          cargo test --release --features wgpu --no-run \
+            --test blas1_spmv_pcg \
+            --test dense_blas_cholesky_qr \
+            --test distributed
+
+      - name: Run Metal WGPU f32 smoke tests (if Metal GPU is exposed in VM)
+        run: |
+          if system_profiler SPDisplaysDataType 2>/dev/null | grep -qi "Metal"; then
+            echo "Metal GPU detected — running WGPU f32 smoke tests"
+            cargo test --release --features wgpu \
+              --test blas1_spmv_pcg \
+              --test dense_blas_cholesky_qr \
+              --test distributed \
+              -- --test-threads=2
+          else
+            echo "No Metal GPU exposed in virtualized macOS runner; compile + CPU checks passed."
+          fi

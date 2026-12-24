@@ -70,7 +70,9 @@ pub enum LibreSparseError {
 
     /// Iterative solver or matrix-function routine failed to reach the target tolerance within
     /// the configured iteration limit.
-    #[error("solver did not converge within {iterations} iterations (residual norm = {residual_norm:e})")]
+    #[error(
+        "solver did not converge within {iterations} iterations (residual norm = {residual_norm:e})"
+    )]
     NonConvergence {
         /// Total number of iterations executed before aborting.
         iterations: usize,
@@ -92,7 +94,9 @@ pub enum LibreSparseError {
     },
 
     /// One or more matrices in a batched Cholesky factorization are not positive definite.
-    #[error("batch matrix {batch} is not positive definite (leading minor of order {pivot} is not positive)")]
+    #[error(
+        "batch matrix {batch} is not positive definite (leading minor of order {pivot} is not positive)"
+    )]
     BatchedNotPositiveDefinite {
         /// 0-based index of the first failing matrix in the batch.
         batch: usize,

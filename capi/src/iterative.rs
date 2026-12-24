@@ -977,8 +977,7 @@ pub unsafe extern "C" fn ls_pcg_solve_callback(
         let b = unsafe { ref_or_err(b, "b") }?;
         let x = unsafe { mut_or_err(x, "x") }?;
         let cfg = read_iter_cfg(config);
-        let rep =
-            dispatch_ctx_dtype!(ctx, dtype, pcg_cb_impl, dim, f, user_data, p, b, x, &cfg)?;
+        let rep = dispatch_ctx_dtype!(ctx, dtype, pcg_cb_impl, dim, f, user_data, p, b, x, &cfg)?;
         if !out_report.is_null() {
             unsafe { *out_report = rep };
         }
@@ -1202,8 +1201,7 @@ pub unsafe extern "C" fn ls_gmres_solve_callback(
         let b = unsafe { ref_or_err(b, "b") }?;
         let x = unsafe { mut_or_err(x, "x") }?;
         let cfg = read_gmres_cfg(config);
-        let rep =
-            dispatch_ctx_dtype!(ctx, dtype, gmres_cb_impl, dim, f, user_data, p, b, x, &cfg)?;
+        let rep = dispatch_ctx_dtype!(ctx, dtype, gmres_cb_impl, dim, f, user_data, p, b, x, &cfg)?;
         if !out_report.is_null() {
             unsafe { *out_report = rep };
         }

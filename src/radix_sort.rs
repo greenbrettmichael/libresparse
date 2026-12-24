@@ -452,7 +452,8 @@ pub fn radix_sort_u32_pairs_device<R: Runtime>(
         });
     }
     let n = keys_in.len();
-    let (sk, sv) = radix_sort_u32_pairs_handles(client, keys_in.handle(), vals_in.handle(), n, num_bits);
+    let (sk, sv) =
+        radix_sort_u32_pairs_handles(client, keys_in.handle(), vals_in.handle(), n, num_bits);
     Ok((DeviceVec::from_handle(sk, n), DeviceVec::from_handle(sv, n)))
 }
 

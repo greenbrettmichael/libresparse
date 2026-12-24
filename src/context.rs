@@ -363,10 +363,7 @@ impl<R: Runtime> GpuContext<R> {
     /// # Returns
     /// A [`ComplexDeviceVec`] of length `data.len()` in device memory.
     #[inline]
-    pub fn complex_vec_from_slice<F: Scalar>(
-        &self,
-        data: &[Complex<F>],
-    ) -> ComplexDeviceVec<R, F> {
+    pub fn complex_vec_from_slice<F: Scalar>(&self, data: &[Complex<F>]) -> ComplexDeviceVec<R, F> {
         ComplexDeviceVec::from_slice(&self.client, data)
     }
 

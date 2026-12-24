@@ -188,12 +188,7 @@ impl SymbolicCholesky {
     ///   `!= n`.
     /// - [`LibreSparseError::InvalidConfig`] if `ordering` is [`Ordering::Custom`] and is not a
     ///   valid bijection of `0..n`.
-    pub fn analyze(
-        n: usize,
-        row_ptr: &[i32],
-        col_ind: &[i32],
-        ordering: Ordering,
-    ) -> Result<Self> {
+    pub fn analyze(n: usize, row_ptr: &[i32], col_ind: &[i32], ordering: Ordering) -> Result<Self> {
         Self::analyze_with_config(n, row_ptr, col_ind, ordering, SupernodeConfig::default())
     }
 
@@ -404,8 +399,14 @@ impl SymbolicCholesky {
         }
 
         // 8. Static contribution-block liveness workspace packing (zero GPU allocs during factorize).
-        let (cb_offsets, cb_workspace_elems) =
-            pack_contribution_blocks(ns, &final_ncols, &final_rows, &final_parent, &snode_level, &level_snodes);
+        let (cb_offsets, cb_workspace_elems) = pack_contribution_blocks(
+            ns,
+            &final_ncols,
+            &final_rows,
+            &final_parent,
+            &snode_level,
+            &level_snodes,
+        );
 
         // 9. Pack flat supernode rows, L value offsets, and child -> parent relative row maps.
         let mut snode_rows_flat = Vec::<u32>::new();
@@ -785,7 +786,11 @@ pub(crate) fn invert_permutation(perm: &[usize]) -> Vec<usize> {
     inv
 }
 
-pub(crate) fn build_symmetric_adjacency(n: usize, row_ptr: &[i32], col_ind: &[i32]) -> Vec<Vec<usize>> {
+pub(crate) fn build_symmetric_adjacency(
+    n: usize,
+    row_ptr: &[i32],
+    col_ind: &[i32],
+) -> Vec<Vec<usize>> {
     let mut adj = vec![Vec::<usize>::new(); n];
     for i in 0..n {
         let start = row_ptr[i] as usize;

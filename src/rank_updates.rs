@@ -86,11 +86,7 @@ const CHOL_FUSED_KB: usize = 8;
 /// `l_jj` and update element `w_j`. For downdates, `p0 == 0.0` is also the failure sentinel
 /// because any valid downdate has `r > 0` and `gamma = r / l_jj != 0.0`.
 #[cube]
-fn chol_compute_rot<F: Float>(
-    l_jj: F,
-    w_j: F,
-    #[comptime] is_downdate: bool,
-) -> (F, F, F, u32) {
+fn chol_compute_rot<F: Float>(l_jj: F, w_j: F, #[comptime] is_downdate: bool) -> (F, F, F, u32) {
     if comptime!(is_downdate) {
         let abs_l = F::abs(l_jj);
         let abs_w = F::abs(w_j);
@@ -259,8 +255,7 @@ fn cholupdate_diag_rk_kernel<F: Float>(
                     } else {
                         w7
                     };
-                    let (r_new, p0, p1, fail_flag) =
-                        chol_compute_rot::<F>(l_val, wv, is_downdate);
+                    let (r_new, p0, p1, fail_flag) = chol_compute_rot::<F>(l_val, wv, is_downdate);
                     if comptime!(is_downdate) && fail_flag != 0u32 {
                         failed = true;
                         status[0] = (j0 + k + 1) as u32;
@@ -1565,7 +1560,12 @@ fn build_r_pad_zero_row_kernel<F: Float>(
 
 /// Build `w_ext` (`p + 1`) = `[w[0..p], tail_val]`.
 #[cube(launch_unchecked)]
-fn build_w_ext_kernel<F: Float + CubeElement>(w_src: &Array<F>, w_dst: &mut Array<F>, p_u32: u32, tail_val: F) {
+fn build_w_ext_kernel<F: Float + CubeElement>(
+    w_src: &Array<F>,
+    w_dst: &mut Array<F>,
+    p_u32: u32,
+    tail_val: F,
+) {
     let p = p_u32 as usize;
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -1667,7 +1667,15 @@ pub fn qrupdate_rank1<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     // 1. Compute w = Q^T * u (length p).
     let mut w = DeviceVec::<R, F>::zeros(client, p);
-    gemv(client, Transpose::Trans, F::new(1.0), q, u, F::new(0.0), &mut w)?;
+    gemv(
+        client,
+        Transpose::Trans,
+        F::new(1.0),
+        q,
+        u,
+        F::new(0.0),
+        &mut w,
+    )?;
 
     if p == m {
         // Full QR path: u lies entirely in span(Q).
@@ -1834,7 +1842,8 @@ pub fn qrupdate_rank1<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let mut q_ext = DenseMatrix::<R, F>::uninit(client, m, p1);
     let mut r_ext = DenseMatrix::<R, F>::uninit(client, p1, n);
     let w_ext = DeviceVec::<R, F>::uninit(client, p1);
-    let inv_norm = F::from(1.0 / norm_perp_f64).unwrap_or_else(|| F::new((1.0 / norm_perp_f64) as f32));
+    let inv_norm =
+        F::from(1.0 / norm_perp_f64).unwrap_or_else(|| F::new((1.0 / norm_perp_f64) as f32));
 
     let (qe_cc, qe_cd) = launch_config_1d(m * p1);
     unsafe {

@@ -110,7 +110,10 @@ fn bench_gpu_suite<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClien
         let bytes = (n * n + 2 * n) as f64 * elem;
         let inner = if n >= 4096 { 10 } else { 30 };
 
-        for &(tname, trans) in &[("NoTrans", Transpose::NoTrans), ("Trans  ", Transpose::Trans)] {
+        for &(tname, trans) in &[
+            ("NoTrans", Transpose::NoTrans),
+            ("Trans  ", Transpose::Trans),
+        ] {
             for _ in 0..5 {
                 gemv(client, trans, alpha, &a, &x, beta, &mut y).unwrap();
             }
@@ -210,7 +213,16 @@ fn bench_gpu_suite<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClien
         };
 
         for _ in 0..3 {
-            syrk(client, Uplo::Lower, Transpose::NoTrans, alpha, &a, beta, &mut c).unwrap();
+            syrk(
+                client,
+                Uplo::Lower,
+                Transpose::NoTrans,
+                alpha,
+                &a,
+                beta,
+                &mut c,
+            )
+            .unwrap();
         }
         sync_device(client);
 
@@ -218,7 +230,16 @@ fn bench_gpu_suite<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClien
         for _ in 0..5 {
             let t0 = Instant::now();
             for _ in 0..inner {
-                syrk(client, Uplo::Lower, Transpose::NoTrans, alpha, &a, beta, &mut c).unwrap();
+                syrk(
+                    client,
+                    Uplo::Lower,
+                    Transpose::NoTrans,
+                    alpha,
+                    &a,
+                    beta,
+                    &mut c,
+                )
+                .unwrap();
             }
             sync_device(client);
             samples.push(t0.elapsed().as_secs_f64() / inner as f64);
@@ -237,8 +258,8 @@ fn bench_gpu_suite<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClien
     let nrhs = 64usize;
     for &n in &[256usize, 512, 1024] {
         let l = DenseMatrix::from_col_major(client, n, n, &build_lower_tri::<F>(n)).unwrap();
-        let b_src = DenseMatrix::from_col_major(client, n, nrhs, &build_dense::<F>(n, nrhs, 41))
-            .unwrap();
+        let b_src =
+            DenseMatrix::from_col_major(client, n, nrhs, &build_dense::<F>(n, nrhs, 41)).unwrap();
         let mut b = b_src.clone_device(client);
         let one = F::from_f64_lossy(1.0);
 
@@ -339,8 +360,9 @@ fn bench_gpu_suite<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClien
                 median_secs(v_samples) * 1e6
             );
 
-            let b_src = DenseMatrix::from_col_major(client, n, nrhs, &build_dense::<F>(n, nrhs, 53))
-                .unwrap();
+            let b_src =
+                DenseMatrix::from_col_major(client, n, nrhs, &build_dense::<F>(n, nrhs, 53))
+                    .unwrap();
             let mut b = b_src.clone_device(client);
             for _ in 0..3 {
                 b.copy_from(client, &b_src).unwrap();
@@ -397,8 +419,8 @@ fn bench_gpu_suite<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClien
             gflops
         );
 
-        let c_src = DenseMatrix::from_col_major(client, m, nrhs, &build_dense::<F>(m, nrhs, 71))
-            .unwrap();
+        let c_src =
+            DenseMatrix::from_col_major(client, m, nrhs, &build_dense::<F>(m, nrhs, 71)).unwrap();
         let mut c = c_src.clone_device(client);
         for _ in 0..2 {
             c.copy_from(client, &c_src).unwrap();

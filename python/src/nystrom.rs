@@ -5,16 +5,16 @@
 //! Targets symmetric positive semi-definite (SPSD) kernel, graph Laplacian, covariance,
 //! and regularized least-squares operators `(A + μ I) x = b`.
 
+#[cfg(feature = "cuda")]
+use libresparse::CudaRuntime;
+#[cfg(feature = "wgpu")]
+use libresparse::WgpuRuntime;
 use libresparse::{
     Backend, ComputeClient, DeviceVec, IterativeConfig, LibreSparseError, LinearOperator,
     NystromApprox, NystromConfig, NystromPreconditioner, NystromSketch, Result as CoreResult,
     Scalar, nystrom_approx as core_nystrom_approx, nystrom_approx_csr, nystrom_approx_dense,
     nystrom_pcg_solve,
 };
-#[cfg(feature = "cuda")]
-use libresparse::CudaRuntime;
-#[cfg(feature = "wgpu")]
-use libresparse::WgpuRuntime;
 
 use numpy::PyReadonlyArray1;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
@@ -242,11 +242,10 @@ impl<R: Backend, F: PyNystromScalar<R>> LinearOperator<R, F> for PyCallbackLinea
             let x_py = F::wrap_vec(self.ctx.clone(), x.clone_device(client));
             let py_x = Py::new(py, x_py)
                 .map_err(|e| LibreSparseError::DeviceError(format!("Python error: {e}")))?;
-            let res = self
-                .matvec
-                .bind(py)
-                .call1((py_x,))
-                .map_err(|e| LibreSparseError::DeviceError(format!("Python matvec error: {e}")))?;
+            let res =
+                self.matvec.bind(py).call1((py_x,)).map_err(|e| {
+                    LibreSparseError::DeviceError(format!("Python matvec error: {e}"))
+                })?;
             F::copy_py_vec_into(client, &res, y)
         })
     }
@@ -892,7 +891,13 @@ fn nystrom_approx(
                 core_nystrom_approx::<WgpuRuntime, f32, _>(client, &op, cfg).map_err(map_err)?,
             ),
             #[cfg(feature = "wgpu-spirv")]
-            (ClientHandle::Wgpu { client, spirv: true }, Dtype::F64) => NystromInner::WgpuF64(
+            (
+                ClientHandle::Wgpu {
+                    client,
+                    spirv: true,
+                },
+                Dtype::F64,
+            ) => NystromInner::WgpuF64(
                 core_nystrom_approx::<WgpuRuntime, f64, _>(client, &op, cfg).map_err(map_err)?,
             ),
             _ => {
@@ -1142,44 +1147,28 @@ fn nystrom_pcg(
     if let Ok(dense) = a.extract::<PyRef<'_, PyDenseMatrix>>() {
         let (x_inner, rep) = match (&dense.inner, &b.inner, dense.ctx.handle.as_ref()) {
             #[cfg(feature = "cuda")]
-            (
-                DenseInner::CudaF32(am),
-                VecInner::CudaF32(bv),
-                ClientHandle::Cuda { client, .. },
-            ) => {
+            (DenseInner::CudaF32(am), VecInner::CudaF32(bv), ClientHandle::Cuda { client, .. }) => {
                 let mut x = DeviceVec::<CudaRuntime, f32>::zeros(client, am.nrows());
                 let rep = nystrom_pcg_solve(client, am, mu, bv, &mut x, nys_cfg, &pcg_cfg)
                     .map_err(map_err)?;
                 (VecInner::CudaF32(x), rep)
             }
             #[cfg(feature = "cuda")]
-            (
-                DenseInner::CudaF64(am),
-                VecInner::CudaF64(bv),
-                ClientHandle::Cuda { client, .. },
-            ) => {
+            (DenseInner::CudaF64(am), VecInner::CudaF64(bv), ClientHandle::Cuda { client, .. }) => {
                 let mut x = DeviceVec::<CudaRuntime, f64>::zeros(client, am.nrows());
                 let rep = nystrom_pcg_solve(client, am, mu, bv, &mut x, nys_cfg, &pcg_cfg)
                     .map_err(map_err)?;
                 (VecInner::CudaF64(x), rep)
             }
             #[cfg(feature = "wgpu")]
-            (
-                DenseInner::WgpuF32(am),
-                VecInner::WgpuF32(bv),
-                ClientHandle::Wgpu { client, .. },
-            ) => {
+            (DenseInner::WgpuF32(am), VecInner::WgpuF32(bv), ClientHandle::Wgpu { client, .. }) => {
                 let mut x = DeviceVec::<WgpuRuntime, f32>::zeros(client, am.nrows());
                 let rep = nystrom_pcg_solve(client, am, mu, bv, &mut x, nys_cfg, &pcg_cfg)
                     .map_err(map_err)?;
                 (VecInner::WgpuF32(x), rep)
             }
             #[cfg(feature = "wgpu-spirv")]
-            (
-                DenseInner::WgpuF64(am),
-                VecInner::WgpuF64(bv),
-                ClientHandle::Wgpu { client, .. },
-            ) => {
+            (DenseInner::WgpuF64(am), VecInner::WgpuF64(bv), ClientHandle::Wgpu { client, .. }) => {
                 let mut x = DeviceVec::<WgpuRuntime, f64>::zeros(client, am.nrows());
                 let rep = nystrom_pcg_solve(client, am, mu, bv, &mut x, nys_cfg, &pcg_cfg)
                     .map_err(map_err)?;

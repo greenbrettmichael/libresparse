@@ -315,8 +315,12 @@ fn run_distributed_spblas_and_krylov_f64<R: Runtime>(mg: &MultiGpuContext<R>) {
                     b_mat_host[row + col * n] = ((row * 3 + col * 11) as f64 * 0.13).cos();
                 }
             }
-            let b_mat =
-                DistributedDenseMatrix::from_global_col_major(client, part.clone(), k, &b_mat_host)?;
+            let b_mat = DistributedDenseMatrix::from_global_col_major(
+                client,
+                part.clone(),
+                k,
+                &b_mat_host,
+            )?;
             let mut c_mat = DistributedDenseMatrix::zeros(client, part.clone(), k);
             dist_csr_spmm(client, comm, 1.0, &a_dist, &b_mat, 0.0, &mut c_mat)?;
             let c_glb = c_mat.gather_global_col_major(client, comm)?;
@@ -458,7 +462,8 @@ fn run_distributed_direct_solvers_f64<R: Runtime>(mg: &MultiGpuContext<R>) {
     let x_true: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.23).sin() + 1.5).collect();
     let b = csr_spmv_host(n, &rp, &ci, &vals, &x_true);
 
-    let mut chol = MultiGpuSparseCholesky::<R, f64>::analyze(mg, n, &rp, &ci, Ordering::Amd).unwrap();
+    let mut chol =
+        MultiGpuSparseCholesky::<R, f64>::analyze(mg, n, &rp, &ci, Ordering::Amd).unwrap();
     chol.factorize(mg, &vals).unwrap();
     let x_sol = chol.solve(mg, &b).unwrap();
     let err = rel_err_f64(&x_sol, &x_true);
@@ -504,7 +509,9 @@ fn run_distributed_direct_solvers_f64<R: Runtime>(mg: &MultiGpuContext<R>) {
 
     // 2. MultiGpuSparseLdlt (indefinite + exact global Sylvester Inertia!)
     let (n_ind, rp_ind, ci_ind, vals_ind) = grid_2d_indefinite(18, 18);
-    let x_ind_true: Vec<f64> = (0..n_ind).map(|i| ((i as f64) * 0.41).sin() - 0.3).collect();
+    let x_ind_true: Vec<f64> = (0..n_ind)
+        .map(|i| ((i as f64) * 0.41).sin() - 0.3)
+        .collect();
     let b_ind = csr_spmv_host(n_ind, &rp_ind, &ci_ind, &vals_ind, &x_ind_true);
 
     let mut ldlt = MultiGpuSparseLdlt::<R, f64>::analyze(
@@ -677,14 +684,18 @@ fn run_distributed_suite_f32<R: Runtime>(mg: &MultiGpuContext<R>) {
                 reorthogonalize: true,
             },
         )?;
-        assert!(rep_g.converged, "f32 dist_gmres_solve(RAS) failed: {rep_g:?}");
+        assert!(
+            rep_g.converged,
+            "f32 dist_gmres_solve(RAS) failed: {rep_g:?}"
+        );
         assert!(rel_err_f32(&x_gmres.gather_global(client, comm)?, &x_true) < 1e-4);
         Ok(())
     })
     .unwrap();
 
     // 2. MultiGpuSparseCholesky (f32)
-    let mut chol = MultiGpuSparseCholesky::<R, f32>::analyze(mg, n, &rp, &ci, Ordering::Amd).unwrap();
+    let mut chol =
+        MultiGpuSparseCholesky::<R, f32>::analyze(mg, n, &rp, &ci, Ordering::Amd).unwrap();
     chol.factorize(mg, &vals).unwrap();
     let x_chol = chol.solve(mg, &b_ref).unwrap();
     assert!(rel_err_f32(&x_chol, &x_true) < 1e-4);
@@ -692,7 +703,9 @@ fn run_distributed_suite_f32<R: Runtime>(mg: &MultiGpuContext<R>) {
     // 3. MultiGpuSparseLdlt (f32) + exact inertia
     let (n_ind, rp_ind, ci_ind, vals_ind_f64) = grid_2d_indefinite(10, 10);
     let vals_ind: Vec<f32> = vals_ind_f64.iter().map(|&v| v as f32).collect();
-    let x_ind_f64: Vec<f64> = (0..n_ind).map(|i| ((i as f64) * 0.31).sin() + 0.4).collect();
+    let x_ind_f64: Vec<f64> = (0..n_ind)
+        .map(|i| ((i as f64) * 0.31).sin() + 0.4)
+        .collect();
     let x_ind: Vec<f32> = x_ind_f64.iter().map(|&v| v as f32).collect();
     let b_ind_f64 = csr_spmv_host(n_ind, &rp_ind, &ci_ind, &vals_ind_f64, &x_ind_f64);
     let b_ind: Vec<f32> = b_ind_f64.iter().map(|&v| v as f32).collect();
@@ -738,9 +751,7 @@ fn run_distributed_suite_f32<R: Runtime>(mg: &MultiGpuContext<R>) {
     .unwrap();
     lu.factorize(mg, &vals_lu).unwrap();
     assert!(rel_err_f32(&lu.solve(mg, &b_lu).unwrap(), &x_lu) < 1e-4);
-    assert!(
-        rel_err_f32(&lu.solve_op(mg, Transpose::Trans, &b_lu_t).unwrap(), &x_lu) < 1e-4
-    );
+    assert!(rel_err_f32(&lu.solve_op(mg, Transpose::Trans, &b_lu_t).unwrap(), &x_lu) < 1e-4);
 }
 
 // ============================================================================
@@ -791,11 +802,9 @@ fn cuda_topology_and_multi_rank_distributed_suite() {
 fn wgpu_two_rank_and_heterogeneous_two_device_suite() {
     use libresparse::WgpuDevice;
 
-    let mg_same = MultiGpuContext::from_wgpu_devices(&[
-        WgpuDevice::DiscreteGpu(0),
-        WgpuDevice::DiscreteGpu(0),
-    ])
-    .unwrap();
+    let mg_same =
+        MultiGpuContext::from_wgpu_devices(&[WgpuDevice::DefaultDevice, WgpuDevice::DefaultDevice])
+            .unwrap();
     run_distributed_suite_f32(&mg_same);
 
     #[cfg(feature = "wgpu-spirv")]
@@ -804,48 +813,54 @@ fn wgpu_two_rank_and_heterogeneous_two_device_suite() {
         run_distributed_direct_solvers_f64(&mg_same);
     }
 
-    // Real 2-distinct-Vulkan-device heterogeneous execution (Discrete GPU + Vulkan CPU lavapipe).
-    let mg_hetero =
-        MultiGpuContext::from_wgpu_devices(&[WgpuDevice::DiscreteGpu(0), WgpuDevice::Cpu])
+    // Real 2-distinct-Vulkan-device heterogeneous execution (Default GPU + Vulkan CPU lavapipe).
+    // On CPU-only Lavapipe CI both ranks map to Lavapipe; on discrete/iGPU Linux hosts they span
+    // two distinct Vulkan adapters.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mg_hetero =
+            MultiGpuContext::from_wgpu_devices(&[WgpuDevice::DefaultDevice, WgpuDevice::Cpu])
+                .unwrap();
+        let (n, rp, ci, vals_f64) = grid_2d_spd(10, 10, 4.5);
+        let vals: Vec<f32> = vals_f64.iter().map(|&v| v as f32).collect();
+        let x_true_f64: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.23).sin() + 1.0).collect();
+        let x_true: Vec<f32> = x_true_f64.iter().map(|&v| v as f32).collect();
+        let b_ref: Vec<f32> = csr_spmv_host(n, &rp, &ci, &vals_f64, &x_true_f64)
+            .iter()
+            .map(|&v| v as f32)
+            .collect();
+        mg_hetero
+            .run_spmd(|rank, client, comm| {
+                let part = RowPartition::uniform(n, rank, 2)?;
+                let a_dist = DistributedCsrMatrix::from_global_csr_host(
+                    client, comm, n, n, &rp, &ci, &vals,
+                )?;
+                let x_dist = DistributedVec::from_global_host(client, part.clone(), &x_true)?;
+                let mut y_dist = DistributedVec::zeros(client, part.clone());
+                dist_csr_spmv(client, comm, 1.0f32, &a_dist, &x_dist, 0.0f32, &mut y_dist)?;
+                assert!(rel_err_f32(&y_dist.gather_global(client, comm)?, &b_ref) < 1e-5);
+                let b_dist = DistributedVec::from_global_host(client, part.clone(), &b_ref)?;
+                let ras = DistRasPreconditioner::from_distributed_csr(client, comm, &a_dist)?;
+                let mut x_sol = DistributedVec::zeros(client, part);
+                let rep = dist_gmres_solve(
+                    client,
+                    comm,
+                    &a_dist,
+                    &ras,
+                    &b_dist,
+                    &mut x_sol,
+                    GmresConfig {
+                        max_iters: 200,
+                        restart: 30,
+                        rtol: 1e-5,
+                        atol: 0.0,
+                        reorthogonalize: true,
+                    },
+                )?;
+                assert!(rep.converged);
+                assert!(rel_err_f32(&x_sol.gather_global(client, comm)?, &x_true) < 1e-4);
+                Ok(())
+            })
             .unwrap();
-    let (n, rp, ci, vals_f64) = grid_2d_spd(10, 10, 4.5);
-    let vals: Vec<f32> = vals_f64.iter().map(|&v| v as f32).collect();
-    let x_true_f64: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.23).sin() + 1.0).collect();
-    let x_true: Vec<f32> = x_true_f64.iter().map(|&v| v as f32).collect();
-    let b_ref: Vec<f32> = csr_spmv_host(n, &rp, &ci, &vals_f64, &x_true_f64)
-        .iter()
-        .map(|&v| v as f32)
-        .collect();
-    mg_hetero
-        .run_spmd(|rank, client, comm| {
-            let part = RowPartition::uniform(n, rank, 2)?;
-            let a_dist =
-                DistributedCsrMatrix::from_global_csr_host(client, comm, n, n, &rp, &ci, &vals)?;
-            let x_dist = DistributedVec::from_global_host(client, part.clone(), &x_true)?;
-            let mut y_dist = DistributedVec::zeros(client, part.clone());
-            dist_csr_spmv(client, comm, 1.0f32, &a_dist, &x_dist, 0.0f32, &mut y_dist)?;
-            assert!(rel_err_f32(&y_dist.gather_global(client, comm)?, &b_ref) < 1e-5);
-            let b_dist = DistributedVec::from_global_host(client, part.clone(), &b_ref)?;
-            let ras = DistRasPreconditioner::from_distributed_csr(client, comm, &a_dist)?;
-            let mut x_sol = DistributedVec::zeros(client, part);
-            let rep = dist_gmres_solve(
-                client,
-                comm,
-                &a_dist,
-                &ras,
-                &b_dist,
-                &mut x_sol,
-                GmresConfig {
-                    max_iters: 200,
-                    restart: 30,
-                    rtol: 1e-5,
-                    atol: 0.0,
-                    reorthogonalize: true,
-                },
-            )?;
-            assert!(rep.converged);
-            assert!(rel_err_f32(&x_sol.gather_global(client, comm)?, &x_true) < 1e-4);
-            Ok(())
-        })
-        .unwrap();
+    }
 }

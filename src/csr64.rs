@@ -42,7 +42,6 @@
 //! - I. S. Duff, R. G. Grimes, and J. G. Lewis, "Sparse Matrix Test Problems," *ACM Trans. Math.
 //!   Softw.* 15(1):1–14, 1989.
 
-
 use core::marker::PhantomData;
 
 use cubecl::prelude::*;
@@ -216,12 +215,9 @@ pub fn csr_spmv_op_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 && let Some(plane_dim) = plane_reduction_dim(client)
             {
                 let warps_per_cta = WORKGROUP_SIZE / plane_dim;
-                let blocks = (a.nrows() as u32)
-                    .div_ceil(warps_per_cta)
-                    .clamp(1, 65535);
+                let blocks = (a.nrows() as u32).div_ceil(warps_per_cta).clamp(1, 65535);
                 let beta_is_zero = beta == F::new(0.0);
-                let wide_index =
-                    a.nnz() > u32::MAX as usize || a.ncols() > u32::MAX as usize;
+                let wide_index = a.nnz() > u32::MAX as usize || a.ncols() > u32::MAX as usize;
                 unsafe {
                     csr_spmv_i64_warp_kernel::launch_unchecked::<F, R>(
                         client,
@@ -1533,14 +1529,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky64<R,
     ) -> Result<Self> {
         let (bridge, rp32, ci32) =
             Csr64PatternBridge::from_csr64(client, a, "SparseCholesky64::analyze_csr64")?;
-        let inner = SparseCholesky::analyze_with_config(
-            client,
-            a.nrows(),
-            &rp32,
-            &ci32,
-            ordering,
-            config,
-        )?;
+        let inner =
+            SparseCholesky::analyze_with_config(client, a.nrows(), &rp32, &ci32, ordering, config)?;
         Ok(Self { inner, bridge })
     }
 
@@ -1837,7 +1827,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt64<R, F> 
     /// - [`LibreSparseError::SingularMatrix`] if an unrecoverable zero pivot is encountered and
     ///   static regularization is disabled.
     /// - [`LibreSparseError::DeviceError`] if a GPU execution or readback failure occurs.
-    pub fn factorize(&mut self, client: &ComputeClient<R>, a: &CsrMatrix64<R, F>) -> Result<Inertia> {
+    pub fn factorize(
+        &mut self,
+        client: &ComputeClient<R>,
+        a: &CsrMatrix64<R, F>,
+    ) -> Result<Inertia> {
         let view = self
             .bridge
             .borrow_values_as_csr32(a, "SparseLdlt64::factorize")?;

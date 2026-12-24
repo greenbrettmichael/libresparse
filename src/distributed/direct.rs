@@ -126,10 +126,7 @@ fn broadcast_slice<F: Float + CubeElement + num_traits::Float>(
         return Ok(());
     }
     let bytes = unsafe {
-        core::slice::from_raw_parts_mut(
-            buf.as_mut_ptr().cast::<u8>(),
-            core::mem::size_of_val(buf),
-        )
+        core::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), core::mem::size_of_val(buf))
     };
     comm.bcast_bytes(root, bytes)
 }
@@ -1003,9 +1000,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseCh
                 let half: F = f_from_f64(0.5);
                 for j in 0..s_total {
                     for i in (j + 1)..s_total {
-                        let avg = (global_schur[i + j * s_total]
-                            + global_schur[j + i * s_total])
-                            * half;
+                        let avg =
+                            (global_schur[i + j * s_total] + global_schur[j + i * s_total]) * half;
                         global_schur[i + j * s_total] = avg;
                         global_schur[j + i * s_total] = avg;
                     }
@@ -1784,10 +1780,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLd
             allreduce_sum_slice(comm, &g_local, &mut g_global)?;
             let g_dev = DeviceVec::from_slice(client, &g_global);
             let mut x_sep_dev = DeviceVec::<R, F>::zeros(client, s_total);
-            self.sep_ldlt
-                .as_mut()
-                .expect("sep_ldlt factorized")
-                .solve(client, &g_dev, &mut x_sep_dev)?;
+            self.sep_ldlt.as_mut().expect("sep_ldlt factorized").solve(
+                client,
+                &g_dev,
+                &mut x_sep_dev,
+            )?;
             x_sep_dev.to_vec(client)?
         } else {
             Vec::new()
@@ -2191,28 +2188,26 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLu
             } else if sp > 0 {
                 let b_cm = self.map.build_b_p_col_major(global_values);
                 let c_cm = self.map.build_c_p_col_major(global_values);
-                let res =
-                    DenseMatrix::from_col_major(client, self.map.n_p, sp, &b_cm).and_then(
-                        |b_dev| {
-                            let c_dev =
-                                DenseMatrix::from_col_major(client, sp, self.map.n_p, &c_cm)?;
-                            let mut w_dev = DenseMatrix::<R, F>::zeros(client, self.map.n_p, sp);
-                            let mut delta_s = DenseMatrix::<R, F>::zeros(client, sp, sp);
-                            lu.solve_mat(client, &b_dev, &mut w_dev)?;
-                            gemm(
-                                client,
-                                Transpose::NoTrans,
-                                Transpose::NoTrans,
-                                f_from_f64(-1.0),
-                                &c_dev,
-                                &w_dev,
-                                F::zero(),
-                                &mut delta_s,
-                            )?;
-                            let ds_cm = delta_s.to_col_major_vec(client)?;
-                            Ok((b_dev, c_dev, ds_cm))
-                        },
-                    );
+                let res = DenseMatrix::from_col_major(client, self.map.n_p, sp, &b_cm).and_then(
+                    |b_dev| {
+                        let c_dev = DenseMatrix::from_col_major(client, sp, self.map.n_p, &c_cm)?;
+                        let mut w_dev = DenseMatrix::<R, F>::zeros(client, self.map.n_p, sp);
+                        let mut delta_s = DenseMatrix::<R, F>::zeros(client, sp, sp);
+                        lu.solve_mat(client, &b_dev, &mut w_dev)?;
+                        gemm(
+                            client,
+                            Transpose::NoTrans,
+                            Transpose::NoTrans,
+                            f_from_f64(-1.0),
+                            &c_dev,
+                            &w_dev,
+                            F::zero(),
+                            &mut delta_s,
+                        )?;
+                        let ds_cm = delta_s.to_col_major_vec(client)?;
+                        Ok((b_dev, c_dev, ds_cm))
+                    },
+                );
                 match res {
                     Ok((b_dev, c_dev, ds_cm)) => {
                         for (lc, &gc) in self.map.active_sep.iter().enumerate() {
@@ -2574,14 +2569,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedSparseLu
             Vec::new()
         };
 
-        assemble_global_solution(
-            comm,
-            &self.plan,
-            nrhs,
-            &x_local_cm,
-            &x_sep,
-            is_trans,
-        )
+        assemble_global_solution(comm, &self.plan, nrhs, &x_local_cm, &x_sep, is_trans)
     }
 }
 
@@ -2607,7 +2595,12 @@ where
         });
     }
     if p == 1 {
-        return Ok(vec![f(0, &mg.clients()[0], &mg.comms()[0], &mut solvers[0])?]);
+        return Ok(vec![f(
+            0,
+            &mg.clients()[0],
+            &mg.comms()[0],
+            &mut solvers[0],
+        )?]);
     }
     let mut results: Vec<Option<Result<T>>> = (0..p).map(|_| None).collect();
     std::thread::scope(|s| {

@@ -298,8 +298,8 @@ fn vec_cast_impl<R: Backend>(
     dst_dtype: LsDtype,
 ) -> FfiResult<LsVec>
 where
-    LsVec: TypedRef<R, f32, Target = DeviceVec<R, f32>>
-        + TypedRef<R, f64, Target = DeviceVec<R, f64>>,
+    LsVec:
+        TypedRef<R, f32, Target = DeviceVec<R, f32>> + TypedRef<R, f64, Target = DeviceVec<R, f64>>,
 {
     match (src.dtype(), dst_dtype) {
         (LS_DTYPE_F32, LS_DTYPE_F32) => {
@@ -312,11 +312,23 @@ where
         }
         (LS_DTYPE_F64, LS_DTYPE_F32) => {
             let s = <LsVec as TypedRef<R, f64>>::borrow_typed(src, "ls_vec_cast")?;
-            Ok(<LsVec as TypedRef<R, f32>>::from_typed(cast_vec::<R, f64, f32>(ctx, s)))
+            Ok(<LsVec as TypedRef<R, f32>>::from_typed(cast_vec::<
+                R,
+                f64,
+                f32,
+            >(
+                ctx, s
+            )))
         }
         (LS_DTYPE_F32, LS_DTYPE_F64) => {
             let s = <LsVec as TypedRef<R, f32>>::borrow_typed(src, "ls_vec_cast")?;
-            Ok(<LsVec as TypedRef<R, f64>>::from_typed(cast_vec::<R, f32, f64>(ctx, s)))
+            Ok(<LsVec as TypedRef<R, f64>>::from_typed(cast_vec::<
+                R,
+                f32,
+                f64,
+            >(
+                ctx, s
+            )))
         }
         _ => Err(FfiError::invalid("invalid dtype in ls_vec_cast")),
     }
@@ -657,19 +669,35 @@ where
     match (src.dtype(), dst_dtype) {
         (LS_DTYPE_F32, LS_DTYPE_F32) => {
             let s = <LsDense as TypedRef<R, f32>>::borrow_typed(src, "ls_dense_cast")?;
-            Ok(<LsDense as TypedRef<R, f32>>::from_typed(s.clone_device(ctx)))
+            Ok(<LsDense as TypedRef<R, f32>>::from_typed(
+                s.clone_device(ctx),
+            ))
         }
         (LS_DTYPE_F64, LS_DTYPE_F64) => {
             let s = <LsDense as TypedRef<R, f64>>::borrow_typed(src, "ls_dense_cast")?;
-            Ok(<LsDense as TypedRef<R, f64>>::from_typed(s.clone_device(ctx)))
+            Ok(<LsDense as TypedRef<R, f64>>::from_typed(
+                s.clone_device(ctx),
+            ))
         }
         (LS_DTYPE_F64, LS_DTYPE_F32) => {
             let s = <LsDense as TypedRef<R, f64>>::borrow_typed(src, "ls_dense_cast")?;
-            Ok(<LsDense as TypedRef<R, f32>>::from_typed(cast_dense::<R, f64, f32>(ctx, s)))
+            Ok(<LsDense as TypedRef<R, f32>>::from_typed(cast_dense::<
+                R,
+                f64,
+                f32,
+            >(
+                ctx, s
+            )))
         }
         (LS_DTYPE_F32, LS_DTYPE_F64) => {
             let s = <LsDense as TypedRef<R, f32>>::borrow_typed(src, "ls_dense_cast")?;
-            Ok(<LsDense as TypedRef<R, f64>>::from_typed(cast_dense::<R, f32, f64>(ctx, s)))
+            Ok(<LsDense as TypedRef<R, f64>>::from_typed(cast_dense::<
+                R,
+                f32,
+                f64,
+            >(
+                ctx, s
+            )))
         }
         _ => Err(FfiError::invalid("invalid dtype in ls_dense_cast")),
     }
@@ -1099,9 +1127,9 @@ where
     LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
 {
     let uplo = parse_uplo(uplo)?;
-    Ok(LsCsr::from_typed(
-        ctx.csr_from_symmetric_triangle(n, uplo, row_ptr, col_ind, values)?,
-    ))
+    Ok(LsCsr::from_typed(ctx.csr_from_symmetric_triangle(
+        n, uplo, row_ptr, col_ind, values,
+    )?))
 }
 
 fn csr_from_coo_impl<R: Backend, F: FfiScalar>(
@@ -1225,25 +1253,49 @@ fn csr_cast_impl<R: Backend>(
     dst_dtype: LsDtype,
 ) -> FfiResult<LsCsr>
 where
-    LsCsr: TypedRef<R, f32, Target = CsrMatrix<R, f32>>
-        + TypedRef<R, f64, Target = CsrMatrix<R, f64>>,
+    LsCsr:
+        TypedRef<R, f32, Target = CsrMatrix<R, f32>> + TypedRef<R, f64, Target = CsrMatrix<R, f64>>,
 {
     match (src.dtype(), dst_dtype) {
         (LS_DTYPE_F32, LS_DTYPE_F32) => {
             let s = <LsCsr as TypedRef<R, f32>>::borrow_typed(src, "ls_csr_cast")?;
-            Ok(<LsCsr as TypedRef<R, f32>>::from_typed(csr_cast_values::<R, f32, f32>(ctx, s)))
+            Ok(<LsCsr as TypedRef<R, f32>>::from_typed(csr_cast_values::<
+                R,
+                f32,
+                f32,
+            >(
+                ctx, s
+            )))
         }
         (LS_DTYPE_F64, LS_DTYPE_F64) => {
             let s = <LsCsr as TypedRef<R, f64>>::borrow_typed(src, "ls_csr_cast")?;
-            Ok(<LsCsr as TypedRef<R, f64>>::from_typed(csr_cast_values::<R, f64, f64>(ctx, s)))
+            Ok(<LsCsr as TypedRef<R, f64>>::from_typed(csr_cast_values::<
+                R,
+                f64,
+                f64,
+            >(
+                ctx, s
+            )))
         }
         (LS_DTYPE_F64, LS_DTYPE_F32) => {
             let s = <LsCsr as TypedRef<R, f64>>::borrow_typed(src, "ls_csr_cast")?;
-            Ok(<LsCsr as TypedRef<R, f32>>::from_typed(csr_cast_values::<R, f64, f32>(ctx, s)))
+            Ok(<LsCsr as TypedRef<R, f32>>::from_typed(csr_cast_values::<
+                R,
+                f64,
+                f32,
+            >(
+                ctx, s
+            )))
         }
         (LS_DTYPE_F32, LS_DTYPE_F64) => {
             let s = <LsCsr as TypedRef<R, f32>>::borrow_typed(src, "ls_csr_cast")?;
-            Ok(<LsCsr as TypedRef<R, f64>>::from_typed(csr_cast_values::<R, f32, f64>(ctx, s)))
+            Ok(<LsCsr as TypedRef<R, f64>>::from_typed(csr_cast_values::<
+                R,
+                f32,
+                f64,
+            >(
+                ctx, s
+            )))
         }
         _ => Err(FfiError::invalid("invalid dtype in ls_csr_cast")),
     }
@@ -1601,10 +1653,7 @@ pub unsafe extern "C" fn ls_csr_to_host_f32(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ls_csr_sort_indices(
-    ctx: *const LsContext,
-    csr: *mut LsCsr,
-) -> LsStatus {
+pub unsafe extern "C" fn ls_csr_sort_indices(ctx: *const LsContext, csr: *mut LsCsr) -> LsStatus {
     ffi_exec(|| {
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
         let csr = unsafe { mut_or_err(csr, "csr") }?;

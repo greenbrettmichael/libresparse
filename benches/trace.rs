@@ -236,12 +236,16 @@ fn vec_rel_err(exact: &[f64], approx: &[f64]) -> f64 {
 
 fn run_suite<R: Backend, F: BenchFloat>(client: &ComputeClient<R>, backend_name: &str) {
     println!();
-    println!("==========================================================================================");
+    println!(
+        "=========================================================================================="
+    );
     println!(
         " Stochastic Trace & Diagonal Benchmarks — backend={backend_name} dtype={}",
         F::NAME
     );
-    println!("==========================================================================================");
+    println!(
+        "=========================================================================================="
+    );
 
     // ---- Workload 1: Dense smooth RBF kernel (2048 x 2048) ----
     let n_rbf = 2048;

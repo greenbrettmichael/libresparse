@@ -190,7 +190,9 @@ fn bench_gpu_suite<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClien
         let (n, rp, ci, vals) = build_poisson_2d_csr::<F>(g, g, 0.5);
         let a = CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap();
         let analysis = CsrTriangularAnalysis::analyze(client, n, &rp, &ci, Uplo::Lower).unwrap();
-        let b_host: Vec<F> = (0..n).map(|i| F::from_f64_lossy((i % 13) as f64 + 1.0)).collect();
+        let b_host: Vec<F> = (0..n)
+            .map(|i| F::from_f64_lossy((i % 13) as f64 + 1.0))
+            .collect();
         let b = DeviceVec::from_slice(client, &b_host);
         let mut x = DeviceVec::zeros(client, n);
 
@@ -244,7 +246,13 @@ fn bench_gpu_suite<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClien
         }
         sync_device(client);
 
-        let inner_fac = if g >= 150 { 3 } else if g >= 100 { 5 } else { 10 };
+        let inner_fac = if g >= 150 {
+            3
+        } else if g >= 100 {
+            5
+        } else {
+            10
+        };
         let mut fac_samples = Vec::with_capacity(5);
         for _ in 0..5 {
             let t0 = Instant::now();
@@ -257,7 +265,9 @@ fn bench_gpu_suite<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClien
         let fac_ms = median_secs(fac_samples) * 1e3;
 
         // Single-RHS solve
-        let b_host: Vec<F> = (0..n).map(|i| F::from_f64_lossy((i % 17) as f64 * 0.1 + 1.0)).collect();
+        let b_host: Vec<F> = (0..n)
+            .map(|i| F::from_f64_lossy((i % 17) as f64 * 0.1 + 1.0))
+            .collect();
         let b = DeviceVec::from_slice(client, &b_host);
         let mut x = DeviceVec::zeros(client, n);
         for _ in 0..3 {

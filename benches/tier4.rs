@@ -182,10 +182,7 @@ fn build_block_diag_spd_csr<F: BenchFloat>(
     (n, rp, ci, vals)
 }
 
-fn build_rect_jacobian<F: BenchFloat>(
-    m: usize,
-    n: usize,
-) -> (Vec<i32>, Vec<i32>, Vec<F>) {
+fn build_rect_jacobian<F: BenchFloat>(m: usize, n: usize) -> (Vec<i32>, Vec<i32>, Vec<F>) {
     let mut rp = Vec::with_capacity(m + 1);
     let mut ci = Vec::with_capacity(m * 6);
     let mut vals = Vec::with_capacity(m * 6);
@@ -815,7 +812,8 @@ fn bench_mixed_precision<R: Runtime>(label: &str, client: &ComputeClient<R>) {
         for _ in 0..3 {
             sync_device(client);
             let t0 = Instant::now();
-            let _ = mixed_precision_dense_cholesky_solve(client, &a_src, &b, &mut x, &rcfg).unwrap();
+            let _ =
+                mixed_precision_dense_cholesky_solve(client, &a_src, &b, &mut x, &rcfg).unwrap();
             sync_device(client);
             mp_samples.push(t0.elapsed().as_secs_f64());
         }
@@ -855,10 +853,9 @@ fn bench_mixed_precision<R: Runtime>(label: &str, client: &ComputeClient<R>) {
         let mut s_f64 =
             SparseCholesky::<R, f64>::analyze(client, n, &rp, &ci, Ordering::Amd).unwrap();
 
-        let rep = mixed_precision_sparse_cholesky_solve(
-            client, &a_f64, &mut s_f32, &b, &mut x, &rcfg,
-        )
-        .unwrap();
+        let rep =
+            mixed_precision_sparse_cholesky_solve(client, &a_f64, &mut s_f32, &b, &mut x, &rcfg)
+                .unwrap();
         s_f64.factorize(client, &a_f64).unwrap();
         s_f64.solve(client, &b, &mut x).unwrap();
         sync_device(client);

@@ -2,6 +2,8 @@
 //! (`hutchpp_trace`, `hutchpp_trace_fun`, `hutchpp_trace_fun_with`, `hutchpp_trace_expmv`,
 //! `xtrace`, `xtrace_diag`, `xtrace_diag_nonsym`).
 
+#![cfg(any(feature = "cuda", feature = "wgpu"))]
+
 mod common;
 
 use common::TestFloat;
@@ -185,7 +187,11 @@ impl<R: Runtime, F: TestFloat> LinearOperator<R, F> for MatrixFreeDiagPlusLowRan
         x: &DeviceVec<R, F>,
         y: &mut DeviceVec<R, F>,
     ) -> CoreResult<()> {
-        let x_host: Vec<f64> = x.to_vec(client)?.into_iter().map(TestFloat::to_f64_val).collect();
+        let x_host: Vec<f64> = x
+            .to_vec(client)?
+            .into_iter()
+            .map(TestFloat::to_f64_val)
+            .collect();
         let u_host: Vec<f64> = self
             .u_dev
             .to_col_major_vec(client)?
@@ -330,8 +336,7 @@ fn check_hutchpp_matrix_function_slq_and_expmv<R: Runtime, F: TestFloat>(
 
     // Custom closure f(x) = 1 / (1 + x).
     let exact_custom: f64 = lams.iter().map(|&x| 1.0 / (1.0 + x)).sum();
-    let res_custom =
-        hutchpp_trace_fun_with(client, &a_dev, |x| 1.0 / (1.0 + x), &cfg).unwrap();
+    let res_custom = hutchpp_trace_fun_with(client, &a_dev, |x| 1.0 / (1.0 + x), &cfg).unwrap();
     let rel_custom = (res_custom.trace - exact_custom).abs() / exact_custom.abs();
     assert!(
         rel_custom < 5e-2,
@@ -342,7 +347,13 @@ fn check_hutchpp_matrix_function_slq_and_expmv<R: Runtime, F: TestFloat>(
     // 2. Sparse CSR 2D SPD Laplacian: logdet via Hutch++ SLQ vs exact syevd eigenvalues.
     let (lap_csr, _) = make_laplacian_csr::<R, F>(client, 8, 8, 1.0);
     let lap_dense = libresparse::csr_to_dense(client, &lap_csr).unwrap();
-    let eig = syevd(client, EigJob::ValuesOnly, libresparse::Uplo::Lower, &lap_dense).unwrap();
+    let eig = syevd(
+        client,
+        EigJob::ValuesOnly,
+        libresparse::Uplo::Lower,
+        &lap_dense,
+    )
+    .unwrap();
     let lap_lams: Vec<f64> = eig
         .eigenvalues
         .to_vec(client)
@@ -367,11 +378,8 @@ fn check_hutchpp_matrix_function_slq_and_expmv<R: Runtime, F: TestFloat>(
 
     // 3. hutchpp_trace_expmv on symmetric AND non-symmetric matrices compared against dense expm.
     let n_exp = 32;
-    let mut ns_host = make_nonsym_low_rank_host(
-        n_exp,
-        &[1.2, 0.9, 0.6, 0.4, 0.25, 0.15, 0.08, 0.04],
-        0x404,
-    );
+    let mut ns_host =
+        make_nonsym_low_rank_host(n_exp, &[1.2, 0.9, 0.6, 0.4, 0.25, 0.15, 0.08, 0.04], 0x404);
     // Add slight diagonal shift so exp(t A) has non-trivial full-rank + low-rank part.
     for i in 0..n_exp {
         ns_host[i + i * n_exp] -= 0.1;
@@ -441,7 +449,12 @@ fn check_xtrace_exact_low_rank_identity_and_nonsym<R: Runtime, F: TestFloat>(
         ProbeDistribution::Gaussian,
         ProbeDistribution::Rademacher,
     ] {
-        let res = xtrace(client, &a_dev, &XTraceConfig::new(16).with_distribution(dist)).unwrap();
+        let res = xtrace(
+            client,
+            &a_dev,
+            &XTraceConfig::new(16).with_distribution(dist),
+        )
+        .unwrap();
         let rel = (res.trace - exact_tr).abs() / exact_tr;
         assert!(
             rel < exact_tol,
@@ -462,7 +475,12 @@ fn check_xtrace_exact_low_rank_identity_and_nonsym<R: Runtime, F: TestFloat>(
     let id_dev = DenseMatrix::from_col_major(client, n_id, n_id, &id_host).unwrap();
     let exact_id_tr = c_val * (n_id as f64);
     for dist in [ProbeDistribution::Sphere, ProbeDistribution::Gaussian] {
-        let res = xtrace(client, &id_dev, &XTraceConfig::new(16).with_distribution(dist)).unwrap();
+        let res = xtrace(
+            client,
+            &id_dev,
+            &XTraceConfig::new(16).with_distribution(dist),
+        )
+        .unwrap();
         let rel = (res.trace - exact_id_tr).abs() / exact_id_tr;
         assert!(
             rel < exact_tol,
@@ -564,8 +582,14 @@ fn check_xtrace_diag_sym_nonsym_and_matrix_free<R: Runtime, F: TestFloat>(
         .collect();
     let tr_rel = (res.trace - exact_tr).abs() / exact_tr;
     let diag_rel = vec_rel_err(&exact_diag, &est_diag);
-    assert!(tr_rel < exact_tol, "xtrace_diag low-rank trace rel={tr_rel:e}");
-    assert!(diag_rel < exact_tol, "xtrace_diag low-rank diag rel={diag_rel:e}");
+    assert!(
+        tr_rel < exact_tol,
+        "xtrace_diag low-rank trace rel={tr_rel:e}"
+    );
+    assert!(
+        diag_rel < exact_tol,
+        "xtrace_diag low-rank diag rel={diag_rel:e}"
+    );
     assert!(est_se.iter().all(|&v| v < exact_tol * exact_tr));
 
     // 2. Smooth RBF kernel: XDiag recovers diagonal accurately with moderate sample count.
@@ -585,8 +609,14 @@ fn check_xtrace_diag_sym_nonsym_and_matrix_free<R: Runtime, F: TestFloat>(
         .collect();
     let rbf_diag_rel = vec_rel_err(&exact_rbf_diag, &rbf_diag);
     let rbf_tr_rel = (rbf_res.trace - exact_rbf_tr).abs() / exact_rbf_tr;
-    assert!(rbf_diag_rel < 5e-2, "xtrace_diag RBF diag rel={rbf_diag_rel:e}");
-    assert!(rbf_tr_rel < 1e-2, "xtrace_diag RBF trace rel={rbf_tr_rel:e}");
+    assert!(
+        rbf_diag_rel < 5e-2,
+        "xtrace_diag RBF diag rel={rbf_diag_rel:e}"
+    );
+    assert!(
+        rbf_tr_rel < 1e-2,
+        "xtrace_diag RBF trace rel={rbf_tr_rel:e}"
+    );
 
     // 3. Non-symmetric low-rank matrix (DenseMatrix & CsrTransposePair) via xtrace_diag_nonsym.
     let ns_host = make_nonsym_low_rank_host(n, &lams, 0x808);

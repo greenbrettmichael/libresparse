@@ -532,11 +532,7 @@ fn solve_small_ls_qr(
 }
 
 /// Build static SPAI pattern `M` with guaranteed sorted columns and mandatory diagonal.
-fn ensure_diagonal_csr_pattern(
-    n: usize,
-    rp: &[i32],
-    ci: &[i32],
-) -> (Vec<i32>, Vec<i32>) {
+fn ensure_diagonal_csr_pattern(n: usize, rp: &[i32], ci: &[i32]) -> (Vec<i32>, Vec<i32>) {
     let mut out_rp = Vec::with_capacity(n + 1);
     let mut out_ci = Vec::with_capacity(ci.len() + n);
     out_rp.push(0i32);
@@ -1611,8 +1607,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AinvPreconditioner<
 
         let (rp, ci, vals_f) = a.to_host(client)?;
         let perm = resolve_square_ordering(n, &rp, &ci, &config.ordering)?;
-        let (p_rp, p_ci, p_src_map) =
-            build_permuted_csr_pattern(n, n, &rp, &ci, &perm, &perm)?;
+        let (p_rp, p_ci, p_src_map) = build_permuted_csr_pattern(n, n, &rp, &ci, &perm, &perm)?;
         let p_vals: Vec<f64> = p_src_map
             .iter()
             .map(|&s| num_traits::ToPrimitive::to_f64(&vals_f[s as usize]).unwrap_or(0.0))
@@ -2029,7 +2024,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> Preconditioner<R, F
 
         let mut t1 = DenseMatrix::<R, F>::zeros(client, self.n, k);
         let t2 = DenseMatrix::<R, F>::zeros(client, self.n, k);
-        csr_spmm(client, Transpose::NoTrans, one, &self.wt_mat, r, zero, &mut t1)?;
+        csr_spmm(
+            client,
+            Transpose::NoTrans,
+            one,
+            &self.wt_mat,
+            r,
+            zero,
+            &mut t1,
+        )?;
         scale_raw_mat_rows(
             client,
             &self.inv_d,

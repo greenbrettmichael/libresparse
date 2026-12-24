@@ -523,205 +523,205 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AdditiveSchwarzPrec
 
         // 3. Build local subdomain solver (either GPU strided-batched dense or block-diagonal sparse).
         let use_batched_dense = config.use_gpu_batched && max_ext <= BATCHED_DENSE_THRESHOLD;
-        let (local_solver, ext_buf_len, restrict_src_host, restrict_w_host, slot_of_node, used_cholesky) =
-            if use_batched_dense {
-                let pad_n = max_ext.max(1);
-                let buf_len = actual_sub * pad_n;
-                let mut r_src = vec![-1i32; buf_len];
-                let mut r_w = vec![F::new(0.0); buf_len];
-                let mut node_slots: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n]; // (sub_id, slot_in_buf)
+        let (
+            local_solver,
+            ext_buf_len,
+            restrict_src_host,
+            restrict_w_host,
+            slot_of_node,
+            used_cholesky,
+        ) = if use_batched_dense {
+            let pad_n = max_ext.max(1);
+            let buf_len = actual_sub * pad_n;
+            let mut r_src = vec![-1i32; buf_len];
+            let mut r_w = vec![F::new(0.0); buf_len];
+            let mut node_slots: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n]; // (sub_id, slot_in_buf)
 
-                // Pack column-major dense blocks (identity-padded in rows n_i..pad_n).
-                let mut batched_data = vec![F::new(0.0); actual_sub * pad_n * pad_n];
-                let mut g2l = vec![usize::MAX; n];
-                for (sid, ext) in ext_sets.iter().enumerate() {
-                    let sub_n = ext.len();
-                    for (li, &g) in ext.iter().enumerate() {
-                        g2l[g] = li;
-                        let slot = sid * pad_n + li;
-                        r_src[slot] = g as i32;
-                        r_w[slot] = match config.variant {
-                            SchwarzVariant::ScaledAdditive => {
-                                let m = (mult[g].max(1)) as f64;
-                                F::from(1.0 / m.sqrt()).unwrap_or_else(|| F::new(1.0))
-                            }
-                            _ => F::new(1.0),
-                        };
-                        node_slots[g].push((sid, slot));
-                    }
-                    let mat_off = sid * pad_n * pad_n;
-                    for (li, &g) in ext.iter().enumerate() {
-                        let rs = rp[g] as usize;
-                        let re = rp[g + 1] as usize;
-                        for k in rs..re {
-                            let c = ci[k] as usize;
-                            let lj = g2l[c];
-                            if lj != usize::MAX {
-                                // Column-major: mat_off + lj * pad_n + li
-                                batched_data[mat_off + lj * pad_n + li] = vals[k];
-                            }
+            // Pack column-major dense blocks (identity-padded in rows n_i..pad_n).
+            let mut batched_data = vec![F::new(0.0); actual_sub * pad_n * pad_n];
+            let mut g2l = vec![usize::MAX; n];
+            for (sid, ext) in ext_sets.iter().enumerate() {
+                let sub_n = ext.len();
+                for (li, &g) in ext.iter().enumerate() {
+                    g2l[g] = li;
+                    let slot = sid * pad_n + li;
+                    r_src[slot] = g as i32;
+                    r_w[slot] = match config.variant {
+                        SchwarzVariant::ScaledAdditive => {
+                            let m = (mult[g].max(1)) as f64;
+                            F::from(1.0 / m.sqrt()).unwrap_or_else(|| F::new(1.0))
                         }
-                    }
-                    for d in sub_n..pad_n {
-                        batched_data[mat_off + d * pad_n + d] = F::new(1.0);
-                    }
-                    for &g in ext {
-                        g2l[g] = usize::MAX;
+                        _ => F::new(1.0),
+                    };
+                    node_slots[g].push((sid, slot));
+                }
+                let mat_off = sid * pad_n * pad_n;
+                for (li, &g) in ext.iter().enumerate() {
+                    let rs = rp[g] as usize;
+                    let re = rp[g + 1] as usize;
+                    for k in rs..re {
+                        let c = ci[k] as usize;
+                        let lj = g2l[c];
+                        if lj != usize::MAX {
+                            // Column-major: mat_off + lj * pad_n + li
+                            batched_data[mat_off + lj * pad_n + li] = vals[k];
+                        }
                     }
                 }
+                for d in sub_n..pad_n {
+                    batched_data[mat_off + d * pad_n + d] = F::new(1.0);
+                }
+                for &g in ext {
+                    g2l[g] = usize::MAX;
+                }
+            }
 
-                let (solver, is_chol) = if try_chol {
-                    let mut bmat = BatchedDenseMatrix::from_col_major(
-                        client,
-                        actual_sub,
-                        pad_n,
-                        pad_n,
-                        &batched_data,
-                    )?;
-                    match potrf_strided_batched(client, &mut bmat) {
-                        Ok(()) => (
-                            LocalSubdomainSolver::BatchedDenseCholesky {
-                                factors: bmat,
-                                pad_n,
-                                num_sub: actual_sub,
-                            },
-                            true,
-                        ),
-                        Err(e) if config.local_solver == LocalSolverKind::Auto => {
-                            let _ = e;
-                            let mut bmat_lu = BatchedDenseMatrix::from_col_major(
-                                client,
-                                actual_sub,
-                                pad_n,
-                                pad_n,
-                                &batched_data,
-                            )?;
-                            let pivots = getrf_strided_batched(client, &mut bmat_lu)?;
-                            (
-                                LocalSubdomainSolver::BatchedDenseLu {
-                                    factors: bmat_lu,
-                                    pivots,
-                                    pad_n,
-                                    num_sub: actual_sub,
-                                },
-                                false,
-                            )
-                        }
-                        Err(e) => return Err(e),
-                    }
-                } else {
-                    let mut bmat_lu = BatchedDenseMatrix::from_col_major(
-                        client,
-                        actual_sub,
-                        pad_n,
-                        pad_n,
-                        &batched_data,
-                    )?;
-                    let pivots = getrf_strided_batched(client, &mut bmat_lu)?;
-                    (
-                        LocalSubdomainSolver::BatchedDenseLu {
-                            factors: bmat_lu,
-                            pivots,
+            let (solver, is_chol) = if try_chol {
+                let mut bmat = BatchedDenseMatrix::from_col_major(
+                    client,
+                    actual_sub,
+                    pad_n,
+                    pad_n,
+                    &batched_data,
+                )?;
+                match potrf_strided_batched(client, &mut bmat) {
+                    Ok(()) => (
+                        LocalSubdomainSolver::BatchedDenseCholesky {
+                            factors: bmat,
                             pad_n,
                             num_sub: actual_sub,
                         },
-                        false,
-                    )
-                };
-
-                (solver, buf_len, r_src, r_w, node_slots, is_chol)
-            } else {
-                // Block-diagonal CSR matrix A_blk = diag(A_0, ..., A_{p-1}) of size total_ext.
-                let mut r_src = Vec::with_capacity(total_ext);
-                let mut r_w = Vec::with_capacity(total_ext);
-                let mut node_slots: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
-                let mut blk_rp = Vec::with_capacity(total_ext + 1);
-                let mut blk_ci = Vec::new();
-                let mut blk_vals = Vec::new();
-                blk_rp.push(0i32);
-
-                let mut g2l = vec![usize::MAX; n];
-                let mut row_off = 0usize;
-                for (sid, ext) in ext_sets.iter().enumerate() {
-                    for (li, &g) in ext.iter().enumerate() {
-                        g2l[g] = li;
-                        let slot = row_off + li;
-                        r_src.push(g as i32);
-                        r_w.push(match config.variant {
-                            SchwarzVariant::ScaledAdditive => {
-                                let m = (mult[g].max(1)) as f64;
-                                F::from(1.0 / m.sqrt()).unwrap_or_else(|| F::new(1.0))
-                            }
-                            _ => F::new(1.0),
-                        });
-                        node_slots[g].push((sid, slot));
-                    }
-                    for &g in ext {
-                        let rs = rp[g] as usize;
-                        let re = rp[g + 1] as usize;
-                        for k in rs..re {
-                            let c = ci[k] as usize;
-                            let lj = g2l[c];
-                            if lj != usize::MAX {
-                                blk_ci.push((row_off + lj) as i32);
-                                blk_vals.push(vals[k]);
-                            }
-                        }
-                        blk_rp.push(blk_ci.len() as i32);
-                    }
-                    for &g in ext {
-                        g2l[g] = usize::MAX;
-                    }
-                    row_off += ext.len();
-                }
-
-                let a_blk = CsrMatrix::from_host(
-                    client,
-                    total_ext,
-                    total_ext,
-                    &blk_rp,
-                    &blk_ci,
-                    &blk_vals,
-                )?;
-
-                let (solver, is_chol) = if try_chol {
-                    let mut chol = SparseCholesky::analyze_csr(client, &a_blk, Ordering::Amd)?;
-                    match chol.factorize(client, &a_blk) {
-                        Ok(()) => (
-                            LocalSubdomainSolver::BlockSparseCholesky {
-                                solver: Box::new(Mutex::new(chol)),
-                                total_ext,
+                        true,
+                    ),
+                    Err(e) if config.local_solver == LocalSolverKind::Auto => {
+                        let _ = e;
+                        let mut bmat_lu = BatchedDenseMatrix::from_col_major(
+                            client,
+                            actual_sub,
+                            pad_n,
+                            pad_n,
+                            &batched_data,
+                        )?;
+                        let pivots = getrf_strided_batched(client, &mut bmat_lu)?;
+                        (
+                            LocalSubdomainSolver::BatchedDenseLu {
+                                factors: bmat_lu,
+                                pivots,
+                                pad_n,
+                                num_sub: actual_sub,
                             },
-                            true,
-                        ),
-                        Err(e) if config.local_solver == LocalSolverKind::Auto => {
-                            let _ = e;
-                            let mut lu = SparseLu::analyze_csr(client, &a_blk, Ordering::Colamd)?;
-                            lu.factorize(client, &a_blk)?;
-                            (
-                                LocalSubdomainSolver::BlockSparseLu {
-                                    solver: Box::new(Mutex::new(lu)),
-                                    total_ext,
-                                },
-                                false,
-                            )
-                        }
-                        Err(e) => return Err(e),
+                            false,
+                        )
                     }
-                } else {
-                    let mut lu = SparseLu::analyze_csr(client, &a_blk, Ordering::Colamd)?;
-                    lu.factorize(client, &a_blk)?;
-                    (
-                        LocalSubdomainSolver::BlockSparseLu {
-                            solver: Box::new(Mutex::new(lu)),
+                    Err(e) => return Err(e),
+                }
+            } else {
+                let mut bmat_lu = BatchedDenseMatrix::from_col_major(
+                    client,
+                    actual_sub,
+                    pad_n,
+                    pad_n,
+                    &batched_data,
+                )?;
+                let pivots = getrf_strided_batched(client, &mut bmat_lu)?;
+                (
+                    LocalSubdomainSolver::BatchedDenseLu {
+                        factors: bmat_lu,
+                        pivots,
+                        pad_n,
+                        num_sub: actual_sub,
+                    },
+                    false,
+                )
+            };
+
+            (solver, buf_len, r_src, r_w, node_slots, is_chol)
+        } else {
+            // Block-diagonal CSR matrix A_blk = diag(A_0, ..., A_{p-1}) of size total_ext.
+            let mut r_src = Vec::with_capacity(total_ext);
+            let mut r_w = Vec::with_capacity(total_ext);
+            let mut node_slots: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+            let mut blk_rp = Vec::with_capacity(total_ext + 1);
+            let mut blk_ci = Vec::new();
+            let mut blk_vals = Vec::new();
+            blk_rp.push(0i32);
+
+            let mut g2l = vec![usize::MAX; n];
+            let mut row_off = 0usize;
+            for (sid, ext) in ext_sets.iter().enumerate() {
+                for (li, &g) in ext.iter().enumerate() {
+                    g2l[g] = li;
+                    let slot = row_off + li;
+                    r_src.push(g as i32);
+                    r_w.push(match config.variant {
+                        SchwarzVariant::ScaledAdditive => {
+                            let m = (mult[g].max(1)) as f64;
+                            F::from(1.0 / m.sqrt()).unwrap_or_else(|| F::new(1.0))
+                        }
+                        _ => F::new(1.0),
+                    });
+                    node_slots[g].push((sid, slot));
+                }
+                for &g in ext {
+                    let rs = rp[g] as usize;
+                    let re = rp[g + 1] as usize;
+                    for k in rs..re {
+                        let c = ci[k] as usize;
+                        let lj = g2l[c];
+                        if lj != usize::MAX {
+                            blk_ci.push((row_off + lj) as i32);
+                            blk_vals.push(vals[k]);
+                        }
+                    }
+                    blk_rp.push(blk_ci.len() as i32);
+                }
+                for &g in ext {
+                    g2l[g] = usize::MAX;
+                }
+                row_off += ext.len();
+            }
+
+            let a_blk =
+                CsrMatrix::from_host(client, total_ext, total_ext, &blk_rp, &blk_ci, &blk_vals)?;
+
+            let (solver, is_chol) = if try_chol {
+                let mut chol = SparseCholesky::analyze_csr(client, &a_blk, Ordering::Amd)?;
+                match chol.factorize(client, &a_blk) {
+                    Ok(()) => (
+                        LocalSubdomainSolver::BlockSparseCholesky {
+                            solver: Box::new(Mutex::new(chol)),
                             total_ext,
                         },
-                        false,
-                    )
-                };
-
-                (solver, total_ext, r_src, r_w, node_slots, is_chol)
+                        true,
+                    ),
+                    Err(e) if config.local_solver == LocalSolverKind::Auto => {
+                        let _ = e;
+                        let mut lu = SparseLu::analyze_csr(client, &a_blk, Ordering::Colamd)?;
+                        lu.factorize(client, &a_blk)?;
+                        (
+                            LocalSubdomainSolver::BlockSparseLu {
+                                solver: Box::new(Mutex::new(lu)),
+                                total_ext,
+                            },
+                            false,
+                        )
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else {
+                let mut lu = SparseLu::analyze_csr(client, &a_blk, Ordering::Colamd)?;
+                lu.factorize(client, &a_blk)?;
+                (
+                    LocalSubdomainSolver::BlockSparseLu {
+                        solver: Box::new(Mutex::new(lu)),
+                        total_ext,
+                    },
+                    false,
+                )
             };
+
+            (solver, total_ext, r_src, r_w, node_slots, is_chol)
+        };
 
         // 4. Build zero-atomic prolongation gather CSR map for each global vertex v in 0..n.
         let mut p_rp = Vec::with_capacity(n + 1);
@@ -1119,7 +1119,8 @@ fn build_coarse_correction<R: Runtime, F: Float + CubeElement + num_traits::Floa
                     continue;
                 }
                 let k_local = modes.min(m);
-                let local_vecs = compute_local_spectral_modes(core, rp, ci, vals, &mut g2l, k_local);
+                let local_vecs =
+                    compute_local_spectral_modes(core, rp, ci, vals, &mut g2l, k_local);
                 for vec_l in local_vecs {
                     let mut col = Vec::with_capacity(m);
                     for (li, &g) in core.iter().enumerate() {
@@ -1156,7 +1157,11 @@ fn build_coarse_correction<R: Runtime, F: Float + CubeElement + num_traits::Floa
                     a,
                     &iface_nodes,
                     kind,
-                    if is_spd { Ordering::Amd } else { Ordering::Colamd },
+                    if is_spd {
+                        Ordering::Amd
+                    } else {
+                        Ordering::Colamd
+                    },
                 )?;
                 schur.factorize(client, a)?;
                 let n_schur = iface_nodes.len();
@@ -1197,7 +1202,11 @@ fn build_coarse_correction<R: Runtime, F: Float + CubeElement + num_traits::Floa
                         min_nbr = part[u];
                     }
                 }
-                let key = if p < min_nbr { (p, min_nbr) } else { (min_nbr, p) };
+                let key = if p < min_nbr {
+                    (p, min_nbr)
+                } else {
+                    (min_nbr, p)
+                };
                 face_groups.entry(key).or_default().push(v);
             }
             let mut basis: Vec<Vec<(usize, f64)>> =

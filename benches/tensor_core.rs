@@ -109,7 +109,12 @@ fn build_block_sparse_csr(
     (row_ptr, col_ind, vals)
 }
 
-fn build_laplacian_3d(nx: usize, ny: usize, nz: usize, asym: f64) -> (Vec<i32>, Vec<i32>, Vec<f64>) {
+fn build_laplacian_3d(
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    asym: f64,
+) -> (Vec<i32>, Vec<i32>, Vec<f64>) {
     let n = nx * ny * nz;
     let mut row_ptr = Vec::with_capacity(n + 1);
     let mut col_ind = Vec::with_capacity(7 * n);
@@ -362,7 +367,16 @@ fn run_spmm_sddmm_benchmarks<R: Backend>(client: &ComputeClient<R>) {
         let wl = format!("SpMM N={nrhs}");
 
         let f32_ms = bench_gpu(client, 2, 10, || {
-            csr_spmm(client, Transpose::NoTrans, 1.0f32, &a_csr32, &b32, 0.0f32, &mut c32).unwrap();
+            csr_spmm(
+                client,
+                Transpose::NoTrans,
+                1.0f32,
+                &a_csr32,
+                &b32,
+                0.0f32,
+                &mut c32,
+            )
+            .unwrap();
         });
         println!(
             "{:<18} {:<20} {:>10.3} {:>12.1} {:>9.2}x",
@@ -651,9 +665,8 @@ fn run_refinement_benchmarks_f64<R: Backend>(client: &ComputeClient<R>) {
         let cfg = LowPrecisionRefinementConfig::for_f64(prec);
         let mut rep_opt = None;
         let ms = bench_gpu(client, 1, 5, || {
-            let r =
-                mixed_precision_dense_cholesky_lowp_solve(client, &a64, &b64, &mut x64, &cfg)
-                    .unwrap();
+            let r = mixed_precision_dense_cholesky_lowp_solve(client, &a64, &b64, &mut x64, &cfg)
+                .unwrap();
             rep_opt = Some(r);
         });
         let r = rep_opt.unwrap();
@@ -713,8 +726,8 @@ fn run_refinement_benchmarks_f64<R: Backend>(client: &ComputeClient<R>) {
         let cfg = LowPrecisionRefinementConfig::for_f64(prec);
         let mut rep_opt = None;
         let ms = bench_gpu(client, 1, 5, || {
-            let r = mixed_precision_dense_lu_lowp_solve(client, &g64, &bg64, &mut x64, &cfg)
-                .unwrap();
+            let r =
+                mixed_precision_dense_lu_lowp_solve(client, &g64, &bg64, &mut x64, &cfg).unwrap();
             rep_opt = Some(r);
         });
         let r = rep_opt.unwrap();
@@ -745,10 +758,10 @@ fn run_refinement_benchmarks_f64<R: Backend>(client: &ComputeClient<R>) {
     let bs = DeviceVec::<R, f64>::from_slice(client, &bs_host);
     let mut xs = DeviceVec::<R, f64>::zeros(client, ns);
 
-    let mut chol64 = SparseCholesky::<R, f64>::analyze_csr(client, &a_sp, Ordering::NestedDissection)
-        .unwrap();
-    let mut chol32 = SparseCholesky::<R, f32>::analyze_csr(client, &a_sp, Ordering::NestedDissection)
-        .unwrap();
+    let mut chol64 =
+        SparseCholesky::<R, f64>::analyze_csr(client, &a_sp, Ordering::NestedDissection).unwrap();
+    let mut chol32 =
+        SparseCholesky::<R, f32>::analyze_csr(client, &a_sp, Ordering::NestedDissection).unwrap();
 
     let sp_f64_ms = bench_gpu(client, 1, 5, || {
         chol64.factorize(client, &a_sp).unwrap();
@@ -865,15 +878,9 @@ fn run_refinement_benchmarks_f64<R: Backend>(client: &ComputeClient<R>) {
         let cfg = LowPrecisionRefinementConfig::for_f64(prec);
         let mut rep_opt = None;
         let ms = bench_gpu(client, 1, 5, || {
-            let r = mixed_precision_sparse_lu_lowp_solve(
-                client,
-                &al_sp,
-                &mut lu32,
-                &bl,
-                &mut xl,
-                &cfg,
-            )
-            .unwrap();
+            let r =
+                mixed_precision_sparse_lu_lowp_solve(client, &al_sp, &mut lu32, &bl, &mut xl, &cfg)
+                    .unwrap();
             rep_opt = Some(r);
         });
         let r = rep_opt.unwrap();

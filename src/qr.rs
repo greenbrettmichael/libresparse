@@ -90,7 +90,9 @@ fn reduce_32<F: Float>(
             sred[base] = sred[base] + sred[base + 1];
         }
         sync_cube();
-        sred[base]
+        let out = sred[base];
+        sync_cube();
+        out
     }
 }
 
@@ -403,8 +405,7 @@ fn geqrf_panel_kernel<F: Float>(
                             acc += vr * a[col2_base + r4];
                             r4 += block_size;
                         }
-                        let sub_dot =
-                            block_reduce_sum::<F>(acc, block_size, use_plane, num_warps);
+                        let sub_dot = block_reduce_sum::<F>(acc, block_size, use_plane, num_warps);
                         if tid == 0 {
                             let dot = a[col2_base + r0] + sub_dot;
                             let factor = tau_c * dot;
@@ -648,7 +649,11 @@ fn tsqr_local_qr_kernel<F: Float>(
                     let mut acc = F::new(0.0);
                     let mut r4 = c + 1 + lane;
                     while r4 < h {
-                        let vr = if use_sv { sv[r4] } else { q_work[col_base + r4] };
+                        let vr = if use_sv {
+                            sv[r4]
+                        } else {
+                            q_work[col_base + r4]
+                        };
                         acc += vr * q_work[col2_base + r4];
                         r4 += plane_dim;
                     }
@@ -661,7 +666,11 @@ fn tsqr_local_qr_kernel<F: Float>(
                         let mut nsq = F::new(0.0);
                         let mut r5 = c + 1 + lane;
                         while r5 < h {
-                            let vr = if use_sv { sv[r5] } else { q_work[col_base + r5] };
+                            let vr = if use_sv {
+                                sv[r5]
+                            } else {
+                                q_work[col_base + r5]
+                            };
                             let nv = q_work[col2_base + r5] - factor * vr;
                             q_work[col2_base + r5] = nv;
                             nmax = F::max(nmax, F::abs(nv));
@@ -679,7 +688,11 @@ fn tsqr_local_qr_kernel<F: Float>(
                     } else {
                         let mut r5 = c + 1 + lane;
                         while r5 < h {
-                            let vr = if use_sv { sv[r5] } else { q_work[col_base + r5] };
+                            let vr = if use_sv {
+                                sv[r5]
+                            } else {
+                                q_work[col_base + r5]
+                            };
                             q_work[col2_base + r5] -= factor * vr;
                             r5 += plane_dim;
                         }
@@ -695,7 +708,11 @@ fn tsqr_local_qr_kernel<F: Float>(
                     let mut acc = F::new(0.0);
                     let mut r4 = c + 1 + tid;
                     while r4 < h {
-                        let vr = if use_sv { sv[r4] } else { q_work[col_base + r4] };
+                        let vr = if use_sv {
+                            sv[r4]
+                        } else {
+                            q_work[col_base + r4]
+                        };
                         acc += vr * q_work[col2_base + r4];
                         r4 += TSQR_THREADS;
                     }
@@ -709,7 +726,11 @@ fn tsqr_local_qr_kernel<F: Float>(
                     let factor = s_scalar[3];
                     let mut r5 = c + 1 + tid;
                     while r5 < h {
-                        let vr = if use_sv { sv[r5] } else { q_work[col_base + r5] };
+                        let vr = if use_sv {
+                            sv[r5]
+                        } else {
+                            q_work[col_base + r5]
+                        };
                         q_work[col2_base + r5] -= factor * vr;
                         r5 += TSQR_THREADS;
                     }
@@ -2247,24 +2268,8 @@ fn apply_larfb<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     z_scratch: RawBuf<'_>,
 ) {
     apply_larfb_offset::<R, F>(
-        client,
-        t_trans,
-        m,
-        lda,
-        0,
-        j0,
-        jb,
-        cn,
-        use_plane,
-        qr_buf,
-        tau_buf,
-        c_buf,
-        c_offset,
-        ldc,
-        t_scratch,
-        g_scratch,
-        y_scratch,
-        z_scratch,
+        client, t_trans, m, lda, 0, j0, jb, cn, use_plane, qr_buf, tau_buf, c_buf, c_offset, ldc,
+        t_scratch, g_scratch, y_scratch, z_scratch,
     );
 }
 
@@ -2554,18 +2559,7 @@ fn apply_larfb_wide_offset<R: Runtime, F: Float + CubeElement + num_traits::Floa
 
     // 5. Apply C <- C - Y * (op(T) * (Y^T * C)) via 3 wide BLAS-3 GEMMs.
     apply_larfb_wide_from_yt::<R, F>(
-        client,
-        t_trans,
-        pm,
-        jb,
-        cn,
-        y_buf,
-        t_buf,
-        c_buf,
-        c_offset,
-        ldc,
-        w_buf,
-        z_buf,
+        client, t_trans, pm, jb, cn, y_buf, t_buf, c_buf, c_offset, ldc, w_buf, z_buf,
     );
 }
 
@@ -2683,7 +2677,8 @@ pub(crate) fn ormqr_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
         return;
     }
 
-    let (use_plane, _) = plane_reduce_params(client);
+    let (use_plane_raw, num_warps) = plane_reduce_params(client);
+    let use_plane = use_plane_raw && num_warps == 8;
     let t_scratch = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE * QR_BLOCK_SIZE);
     let g_scratch = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE * QR_BLOCK_SIZE);
     let y_scratch = DeviceVec::<R, F>::uninit(client, m_sub * QR_BLOCK_SIZE);
@@ -2810,13 +2805,14 @@ pub fn geqrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let a_buf = a.raw_buf();
     let tau_buf = RawBuf::new(tau.handle(), tau.len());
     let (use_plane, num_warps) = plane_reduce_params(client);
-    let (panel_threads, panel_warps) =
-        if core::mem::size_of::<F>() == 4 && use_plane && num_warps == 8 && m >= 512 {
-            (512u32, 16usize)
-        } else {
-            (REDUCE_BLOCK_SIZE, num_warps)
-        };
-    let sred_len = if use_plane { 1usize } else { 256usize };
+    let use_plane32 = use_plane && num_warps == 8;
+    let (panel_threads, panel_warps) = if core::mem::size_of::<F>() == 4 && use_plane32 && m >= 512
+    {
+        (512u32, 16usize)
+    } else {
+        (REDUCE_BLOCK_SIZE, num_warps)
+    };
+    let sred_len = if use_plane32 { 1usize } else { 256usize };
 
     let macro_nb = if core::mem::size_of::<F>() == 4 {
         QR_MACRO_NB_F32
@@ -2829,7 +2825,11 @@ pub fn geqrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         TSQR_MIN_M_F64
     };
     let use_two_level = k > QR_BLOCK_SIZE && n > QR_BLOCK_SIZE;
-    let nb = if use_two_level { macro_nb } else { QR_BLOCK_SIZE };
+    let nb = if use_two_level {
+        macro_nb
+    } else {
+        QR_BLOCK_SIZE
+    };
 
     // Pre-allocate reusable compact WY scratch buffers.
     let trailing_max = n.saturating_sub(QR_BLOCK_SIZE).max(1);
@@ -2961,7 +2961,7 @@ pub fn geqrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                         r_ld as u32,
                         c0 as u32,
                         pm_macro as u32,
-                        use_plane,
+                        use_plane32,
                         sred_len,
                     );
                     tsqr_reconstruct_top_kernel::launch_unchecked::<F, R>(
@@ -3039,7 +3039,7 @@ pub fn geqrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                             lda as u32,
                             c0 as u32,
                             pm_macro as u32,
-                            use_plane,
+                            use_plane32,
                             sred_len,
                         );
                         larft_from_gram_kernel::launch_unchecked::<F, R>(
@@ -3065,7 +3065,7 @@ pub fn geqrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     cb,
                     rem_p,
                     QR_BLOCK_SIZE,
-                    use_plane,
+                    use_plane32,
                     y_macro_buf,
                     c0 + c0 * pm_macro,
                     pm_macro,
@@ -3183,7 +3183,7 @@ pub fn geqrf<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     jb_macro,
                     trailing_cols,
                     QR_BLOCK_SIZE,
-                    use_plane,
+                    use_plane32,
                     y_macro_buf,
                     0,
                     pm_macro,
@@ -3350,7 +3350,8 @@ pub fn ormqr_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let qr_buf = qr.raw_buf();
     let tau_buf = RawBuf::new(tau.handle(), tau.len());
     let x_buf = RawBuf::new(x.handle(), x.len());
-    let (use_plane, _) = plane_reduce_params(client);
+    let (use_plane_raw, num_warps) = plane_reduce_params(client);
+    let use_plane = use_plane_raw && num_warps == 8;
 
     let t_scratch = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE * QR_BLOCK_SIZE);
     let g_scratch = DeviceVec::<R, F>::uninit(client, QR_BLOCK_SIZE * QR_BLOCK_SIZE);

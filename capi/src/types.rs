@@ -6,28 +6,28 @@ use libresparse_core::{
     AdditiveSchwarzPreconditioner, AdmmQpConfig, AdmmQpReport, AdmmQpSolver, AinvConfig,
     AinvPreconditioner, AmgConfig, AmgCycle, AmgMethod, AmgPreconditioner, AmgSmootherKind,
     AndersonAccelerator, AndersonConfig, AndersonReport, ArnoldiConfig, Backend,
-    BatchedDenseMatrix, BatchedLuPivots, BatchedSparseCholesky, BatchedSparseLdlt,
-    BatchedSparseLu, BlockJacobiPreconditioner, BlockedEllMatrix, BsrMatrix, CareMethod,
-    CoarseSpaceKind, Complex, ComplexBsrMatrix, ComplexCscMatrix, ComplexCsrMatrix,
-    ComplexCsrMatrix64, ComplexDenseMatrix, ComplexDeviceVec, ComplexIc0Preconditioner,
-    ComplexIdentityPreconditioner, ComplexIlu0Preconditioner, ComplexJacobiPreconditioner,
-    ComplexOp, ComplexPreconditioner, ComplexSparseCholesky, ComplexSparseLdlt, ComplexSparseLu,
-    ComplexSparseQr, ComplexSymmetry, ComputeClient, CooMatrix, CpConfig, CpDecomposition, CpInit,
-    CscMatrix, CsrMatrix, CsrMatrix64, CsrTransposePair, CsrTriangularAnalysis64, CurConfig,
-    CurCoreMethod, CurDecomposition, DenseLdlt, DenseLu, DenseMatrix, DenseTensor, DeviceVec, Diag,
-    DoglegConfig, EigJob, EigenTarget, EksmConfig, EquilibrationConfig, EquilibrationMethod,
-    ExpmvConfig, FcgConfig, FiniteDiffScheme, ForcingStrategy, GeevJob, GenEigType, GmresConfig,
-    GpuBufferDesc, GpuContext, GpuMemoryKind, HutchppConfig, HybridMemoryConfig,
-    HybridSparseCholesky, HybridStats, Ic0Preconditioner, IckConfig, IckPreconditioner, IdConfig,
-    IdMethod, IdSide, IdentityPreconditioner, IdrsConfig, Ilu0Preconditioner, IlukConfig,
-    IlukPreconditioner, IlutConfig, IlutPreconditioner, Inertia, InterpolativeDecomp, IrConfig,
-    IrReport, IterativeConfig, JacobiPreconditioner, JfnkConfig, JfnkKrylovMethod, JfnkReport,
-    LanczosConfig, LdltConfig, LibreSparseError, LmConfig, LobpcgConfig, LocalSolverKind,
-    LogDetResult, LogmConfig, LowPrecision, LowPrecisionRefinementConfig, LowRankAdiConfig,
-    MatrixFunTraceConfig, MatrixFunction, MemoryEstimate, NllsLinearSolver, NllsReport,
-    NllsTermination, NonSymEigenTarget, NystromConfig, NystromPreconditioner, NystromSketch,
-    Ordering, ParIc0Preconditioner, ParIlu0Preconditioner, ParIluApplyMode, ParIluConfig,
-    PolarConfig, Preconditioner, ProbeDistribution, QpStatus, RefinementConfig, RefinementReport,
+    BatchedDenseMatrix, BatchedLuPivots, BatchedSparseCholesky, BatchedSparseLdlt, BatchedSparseLu,
+    BlockJacobiPreconditioner, BlockedEllMatrix, BsrMatrix, CareMethod, CoarseSpaceKind, Complex,
+    ComplexBsrMatrix, ComplexCscMatrix, ComplexCsrMatrix, ComplexCsrMatrix64, ComplexDenseMatrix,
+    ComplexDeviceVec, ComplexIc0Preconditioner, ComplexIdentityPreconditioner,
+    ComplexIlu0Preconditioner, ComplexJacobiPreconditioner, ComplexOp, ComplexPreconditioner,
+    ComplexSparseCholesky, ComplexSparseLdlt, ComplexSparseLu, ComplexSparseQr, ComplexSymmetry,
+    ComputeClient, CooMatrix, CpConfig, CpDecomposition, CpInit, CscMatrix, CsrMatrix, CsrMatrix64,
+    CsrTransposePair, CsrTriangularAnalysis64, CurConfig, CurCoreMethod, CurDecomposition,
+    DenseLdlt, DenseLu, DenseMatrix, DenseTensor, DeviceVec, Diag, DoglegConfig, EigJob,
+    EigenTarget, EksmConfig, EquilibrationConfig, EquilibrationMethod, ExpmvConfig, FcgConfig,
+    FiniteDiffScheme, ForcingStrategy, GeevJob, GenEigType, GmresConfig, GpuBufferDesc, GpuContext,
+    GpuMemoryKind, HutchppConfig, HybridMemoryConfig, HybridSparseCholesky, HybridStats,
+    Ic0Preconditioner, IckConfig, IckPreconditioner, IdConfig, IdMethod, IdSide,
+    IdentityPreconditioner, IdrsConfig, Ilu0Preconditioner, IlukConfig, IlukPreconditioner,
+    IlutConfig, IlutPreconditioner, Inertia, InterpolativeDecomp, IrConfig, IrReport,
+    IterativeConfig, JacobiPreconditioner, JfnkConfig, JfnkKrylovMethod, JfnkReport, LanczosConfig,
+    LdltConfig, LibreSparseError, LmConfig, LobpcgConfig, LocalSolverKind, LogDetResult,
+    LogmConfig, LowPrecision, LowPrecisionRefinementConfig, LowRankAdiConfig, MatrixFunTraceConfig,
+    MatrixFunction, MemoryEstimate, NllsLinearSolver, NllsReport, NllsTermination,
+    NonSymEigenTarget, NystromConfig, NystromPreconditioner, NystromSketch, Ordering,
+    ParIc0Preconditioner, ParIlu0Preconditioner, ParIluApplyMode, ParIluConfig, PolarConfig,
+    Preconditioner, ProbeDistribution, QpStatus, RefinementConfig, RefinementReport,
     RefinementStrategy, Result as CoreResult, RiccatiConfig, RobustLoss, RsvdConfig, Scalar,
     SchurFactorKind, SchurJob, SchwarzConfig, SchwarzVariant, SellCsConfig, SellCsMatrix, Side,
     SolveReport, SpaiConfig, SpaiPattern, SpaiPreconditioner, SparseCholesky, SparseCholesky64,
@@ -100,7 +100,9 @@ pub fn parse_transpose(v: LsTranspose) -> FfiResult<Transpose> {
     match v {
         LS_NO_TRANS => Ok(Transpose::NoTrans),
         LS_TRANS => Ok(Transpose::Trans),
-        _ => Err(FfiError::invalid(format!("invalid ls_transpose_t value: {v}"))),
+        _ => Err(FfiError::invalid(format!(
+            "invalid ls_transpose_t value: {v}"
+        ))),
     }
 }
 
@@ -135,7 +137,9 @@ pub fn parse_ordering(v: LsOrdering) -> FfiResult<Ordering> {
         LS_ORDERING_NESTED_DISSECTION => Ok(Ordering::NestedDissection),
         LS_ORDERING_COLAMD => Ok(Ordering::Colamd),
         LS_ORDERING_RCM => Ok(Ordering::Rcm),
-        _ => Err(FfiError::invalid(format!("invalid ls_ordering_t value: {v}"))),
+        _ => Err(FfiError::invalid(format!(
+            "invalid ls_ordering_t value: {v}"
+        ))),
     }
 }
 
@@ -143,7 +147,9 @@ pub fn parse_eig_job(v: LsEigJob) -> FfiResult<EigJob> {
     match v {
         LS_EIG_VALUES_ONLY => Ok(EigJob::ValuesOnly),
         LS_EIG_VALUES_AND_VECTORS => Ok(EigJob::ValuesAndVectors),
-        _ => Err(FfiError::invalid(format!("invalid ls_eig_job_t value: {v}"))),
+        _ => Err(FfiError::invalid(format!(
+            "invalid ls_eig_job_t value: {v}"
+        ))),
     }
 }
 
@@ -152,7 +158,9 @@ pub fn parse_gen_eig_type(v: LsGenEigType) -> FfiResult<GenEigType> {
         LS_GEN_EIG_AX_LAMBDA_BX => Ok(GenEigType::AxEqLambdaBx),
         LS_GEN_EIG_ABX_LAMBDA_X => Ok(GenEigType::AbxEqLambdaX),
         LS_GEN_EIG_BAX_LAMBDA_X => Ok(GenEigType::BaxEqLambdaX),
-        _ => Err(FfiError::invalid(format!("invalid ls_gen_eig_type_t value: {v}"))),
+        _ => Err(FfiError::invalid(format!(
+            "invalid ls_gen_eig_type_t value: {v}"
+        ))),
     }
 }
 
@@ -160,7 +168,9 @@ pub fn parse_svd_job(v: LsSvdJob) -> FfiResult<SvdJob> {
     match v {
         LS_SVD_VALUES_ONLY => Ok(SvdJob::ValuesOnly),
         LS_SVD_THIN_VECTORS => Ok(SvdJob::Thin),
-        _ => Err(FfiError::invalid(format!("invalid ls_svd_job_t value: {v}"))),
+        _ => Err(FfiError::invalid(format!(
+            "invalid ls_svd_job_t value: {v}"
+        ))),
     }
 }
 
@@ -255,7 +265,9 @@ pub fn parse_amg_method(v: LsAmgMethod) -> FfiResult<AmgMethod> {
     match v {
         LS_AMG_SMOOTHED_AGGREGATION => Ok(AmgMethod::SmoothedAggregation),
         LS_AMG_CLASSICAL => Ok(AmgMethod::Classical),
-        _ => Err(FfiError::invalid(format!("invalid ls_amg_method_t value: {v}"))),
+        _ => Err(FfiError::invalid(format!(
+            "invalid ls_amg_method_t value: {v}"
+        ))),
     }
 }
 
@@ -264,7 +276,9 @@ pub fn parse_amg_cycle(v: LsAmgCycle) -> FfiResult<AmgCycle> {
         LS_AMG_CYCLE_V => Ok(AmgCycle::V),
         LS_AMG_CYCLE_W => Ok(AmgCycle::W),
         LS_AMG_CYCLE_K => Ok(AmgCycle::K),
-        _ => Err(FfiError::invalid(format!("invalid ls_amg_cycle_t value: {v}"))),
+        _ => Err(FfiError::invalid(format!(
+            "invalid ls_amg_cycle_t value: {v}"
+        ))),
     }
 }
 
@@ -274,7 +288,9 @@ pub fn parse_eigen_target(v: LsEigenTarget) -> FfiResult<EigenTarget> {
         LS_EIG_LARGEST_ALGEBRAIC => Ok(EigenTarget::LargestAlgebraic),
         LS_EIG_LARGEST_MAGNITUDE => Ok(EigenTarget::LargestMagnitude),
         LS_EIG_SMALLEST_MAGNITUDE => Ok(EigenTarget::SmallestMagnitude),
-        _ => Err(FfiError::invalid(format!("invalid ls_eigen_target_t value: {v}"))),
+        _ => Err(FfiError::invalid(format!(
+            "invalid ls_eigen_target_t value: {v}"
+        ))),
     }
 }
 
@@ -285,7 +301,9 @@ pub fn parse_nonsym_eigen_target(v: LsNonSymEigenTarget) -> FfiResult<NonSymEige
         LS_NSEIG_LARGEST_REAL => Ok(NonSymEigenTarget::LargestReal),
         LS_NSEIG_SMALLEST_REAL => Ok(NonSymEigenTarget::SmallestReal),
         LS_NSEIG_LARGEST_IMAG => Ok(NonSymEigenTarget::LargestImag),
-        _ => Err(FfiError::invalid(format!("invalid ls_nonsym_eigen_target_t value: {v}"))),
+        _ => Err(FfiError::invalid(format!(
+            "invalid ls_nonsym_eigen_target_t value: {v}"
+        ))),
     }
 }
 
@@ -296,7 +314,9 @@ pub fn parse_equil_method(v: LsEquilibrationMethod) -> FfiResult<EquilibrationMe
         LS_EQUIL_RUIZ_L2 => Ok(EquilibrationMethod::RuizL2),
         LS_EQUIL_SINKHORN_L1 => Ok(EquilibrationMethod::SinkhornL1),
         LS_EQUIL_MC64 => Ok(EquilibrationMethod::Mc64),
-        _ => Err(FfiError::invalid(format!("invalid ls_equil_method_t value: {v}"))),
+        _ => Err(FfiError::invalid(format!(
+            "invalid ls_equil_method_t value: {v}"
+        ))),
     }
 }
 
@@ -304,7 +324,9 @@ pub fn parse_schur_job(v: LsSchurJob) -> FfiResult<SchurJob> {
     match v {
         LS_SCHUR_ONLY => Ok(SchurJob::SchurOnly),
         LS_SCHUR_AND_VECTORS => Ok(SchurJob::SchurAndVectors),
-        _ => Err(FfiError::invalid(format!("invalid ls_schur_job_t value: {v}"))),
+        _ => Err(FfiError::invalid(format!(
+            "invalid ls_schur_job_t value: {v}"
+        ))),
     }
 }
 
@@ -312,7 +334,9 @@ pub fn parse_geev_job(v: LsGeevJob) -> FfiResult<GeevJob> {
     match v {
         LS_GEEV_NONE => Ok(GeevJob::None),
         LS_GEEV_COMPUTE => Ok(GeevJob::Compute),
-        _ => Err(FfiError::invalid(format!("invalid ls_geev_job_t value: {v}"))),
+        _ => Err(FfiError::invalid(format!(
+            "invalid ls_geev_job_t value: {v}"
+        ))),
     }
 }
 
@@ -320,7 +344,9 @@ pub fn parse_update_sign(v: LsUpdateSign) -> FfiResult<UpdateSign> {
     match v {
         LS_UPDATE_ADD => Ok(UpdateSign::Update),
         LS_UPDATE_SUB => Ok(UpdateSign::Downdate),
-        _ => Err(FfiError::invalid(format!("invalid ls_update_sign_t value: {v}"))),
+        _ => Err(FfiError::invalid(format!(
+            "invalid ls_update_sign_t value: {v}"
+        ))),
     }
 }
 
@@ -329,7 +355,9 @@ pub fn parse_complex_op(v: LsComplexOp) -> FfiResult<ComplexOp> {
         LS_COMPLEX_NO_TRANS => Ok(ComplexOp::NoTrans),
         LS_COMPLEX_TRANS => Ok(ComplexOp::Trans),
         LS_COMPLEX_CONJ_TRANS => Ok(ComplexOp::ConjTrans),
-        _ => Err(FfiError::invalid(format!("invalid ls_complex_op_t value: {v}"))),
+        _ => Err(FfiError::invalid(format!(
+            "invalid ls_complex_op_t value: {v}"
+        ))),
     }
 }
 
@@ -337,7 +365,9 @@ pub fn parse_complex_symmetry(v: LsComplexSymmetry) -> FfiResult<ComplexSymmetry
     match v {
         LS_COMPLEX_HERMITIAN => Ok(ComplexSymmetry::Hermitian),
         LS_COMPLEX_SYMMETRIC => Ok(ComplexSymmetry::Symmetric),
-        _ => Err(FfiError::invalid(format!("invalid ls_complex_symmetry_t value: {v}"))),
+        _ => Err(FfiError::invalid(format!(
+            "invalid ls_complex_symmetry_t value: {v}"
+        ))),
     }
 }
 
@@ -843,7 +873,11 @@ impl TryFrom<LsLobpcgConfig> for LobpcgConfig {
     fn try_from(c: LsLobpcgConfig) -> FfiResult<Self> {
         Ok(LobpcgConfig {
             num_eigenvalues: c.num_eigenvalues,
-            block_size: if c.block_size == 0 { None } else { Some(c.block_size) },
+            block_size: if c.block_size == 0 {
+                None
+            } else {
+                Some(c.block_size)
+            },
             target: parse_eigen_target(c.target)?,
             tol: c.tol,
             max_iter: c.max_iter,
@@ -2838,7 +2872,9 @@ pub fn parse_cp_init(v: LsCpInit) -> FfiResult<CpInit> {
     match v {
         LS_CP_INIT_HOSVD => Ok(CpInit::Hosvd),
         LS_CP_INIT_RANDOM => Ok(CpInit::Random),
-        _ => Err(FfiError::invalid(format!("invalid ls_cp_init_t value: {v}"))),
+        _ => Err(FfiError::invalid(format!(
+            "invalid ls_cp_init_t value: {v}"
+        ))),
     }
 }
 
@@ -2933,7 +2969,9 @@ pub fn parse_id_side(v: LsIdSide) -> FfiResult<IdSide> {
     match v {
         LS_ID_COLUMN => Ok(IdSide::Column),
         LS_ID_ROW => Ok(IdSide::Row),
-        _ => Err(FfiError::invalid(format!("invalid ls_id_side_t value: {v}"))),
+        _ => Err(FfiError::invalid(format!(
+            "invalid ls_id_side_t value: {v}"
+        ))),
     }
 }
 

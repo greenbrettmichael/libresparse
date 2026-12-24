@@ -148,7 +148,12 @@ pub(crate) fn schur_blocks(n: usize, t: &[f64]) -> Vec<(usize, usize)> {
 /// Solve a tiny `d x d` linear system (`d <= 4`) using Gaussian elimination with complete pivoting.
 /// `a` is row-major `d x d`, `b` is length `d`. Returns `Err(SingularMatrix)` if singular.
 #[inline]
-fn solve_tiny_linear(d: usize, a: &mut [f64; 16], b: &mut [f64; 4], x: &mut [f64; 4]) -> Result<()> {
+fn solve_tiny_linear(
+    d: usize,
+    a: &mut [f64; 16],
+    b: &mut [f64; 4],
+    x: &mut [f64; 4],
+) -> Result<()> {
     let mut col_perm = [0usize, 1, 2, 3];
     for k in 0..d {
         let mut piv_r = k;
@@ -871,13 +876,7 @@ fn host_qr_upper_factor(rows: usize, cols: usize, a_in: &[f64]) -> Vec<f64> {
 /// Update an upper-triangular `rem x rem` matrix `g` (embedded at `(off, off)` of `n x n`
 /// column-major `g_full`) with an extra `k_rows x rem` row block `y` (row-major `k_rows x rem`)
 /// so that `g_new^T g_new = g_old^T g_old + y^T y`, using Givens rotations.
-fn givens_qr_update_upper(
-    n: usize,
-    g_full: &mut [f64],
-    off: usize,
-    k_rows: usize,
-    y: &mut [f64],
-) {
+fn givens_qr_update_upper(n: usize, g_full: &mut [f64], off: usize, k_rows: usize, y: &mut [f64]) {
     let rem = n - off;
     for r in 0..k_rows {
         let y_row = r * rem;

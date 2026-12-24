@@ -336,10 +336,22 @@ fn gemm_tile128_vec4_kernel<F: Float + CubeElement>(
     let mut bs_tile = SharedMemory::<Vector<F, Const<4>>>::new(512usize);
 
     let zero4 = Vector::<F, Const<4>>::new(F::new(0.0));
-    let mut c00 = zero4; let mut c01 = zero4; let mut c02 = zero4; let mut c03 = zero4;
-    let mut c04 = zero4; let mut c05 = zero4; let mut c06 = zero4; let mut c07 = zero4;
-    let mut c10 = zero4; let mut c11 = zero4; let mut c12 = zero4; let mut c13 = zero4;
-    let mut c14 = zero4; let mut c15 = zero4; let mut c16 = zero4; let mut c17 = zero4;
+    let mut c00 = zero4;
+    let mut c01 = zero4;
+    let mut c02 = zero4;
+    let mut c03 = zero4;
+    let mut c04 = zero4;
+    let mut c05 = zero4;
+    let mut c06 = zero4;
+    let mut c07 = zero4;
+    let mut c10 = zero4;
+    let mut c11 = zero4;
+    let mut c12 = zero4;
+    let mut c13 = zero4;
+    let mut c14 = zero4;
+    let mut c15 = zero4;
+    let mut c16 = zero4;
+    let mut c17 = zero4;
 
     // Precomputed loader coordinates
     let v_nt = tid & 31;
@@ -577,28 +589,225 @@ fn gemm_tile128_vec4_kernel<F: Float + CubeElement>(
     let r4_0 = row_start4 + tx;
     let r4_1 = r4_0 + 16;
     let g0 = col_start + ty * 4;
-    let g1 = g0 + 1; let g2 = g0 + 2; let g3 = g0 + 3;
-    let g4 = g0 + 64; let g5 = g4 + 1; let g6 = g4 + 2; let g7 = g4 + 3;
+    let g1 = g0 + 1;
+    let g2 = g0 + 2;
+    let g3 = g0 + 3;
+    let g4 = g0 + 64;
+    let g5 = g4 + 1;
+    let g6 = g4 + 2;
+    let g7 = g4 + 3;
 
     if comptime!(!is_splitk) {
         let alpha4 = Vector::<F, Const<4>>::new(alpha);
         let beta4 = Vector::<F, Const<4>>::new(beta);
-        write_c_vec4(c, c_off4, ldc4, r4_0, g0, m4, n, alpha4, beta4, c00, beta_is_zero);
-        write_c_vec4(c, c_off4, ldc4, r4_0, g1, m4, n, alpha4, beta4, c01, beta_is_zero);
-        write_c_vec4(c, c_off4, ldc4, r4_0, g2, m4, n, alpha4, beta4, c02, beta_is_zero);
-        write_c_vec4(c, c_off4, ldc4, r4_0, g3, m4, n, alpha4, beta4, c03, beta_is_zero);
-        write_c_vec4(c, c_off4, ldc4, r4_0, g4, m4, n, alpha4, beta4, c04, beta_is_zero);
-        write_c_vec4(c, c_off4, ldc4, r4_0, g5, m4, n, alpha4, beta4, c05, beta_is_zero);
-        write_c_vec4(c, c_off4, ldc4, r4_0, g6, m4, n, alpha4, beta4, c06, beta_is_zero);
-        write_c_vec4(c, c_off4, ldc4, r4_0, g7, m4, n, alpha4, beta4, c07, beta_is_zero);
-        write_c_vec4(c, c_off4, ldc4, r4_1, g0, m4, n, alpha4, beta4, c10, beta_is_zero);
-        write_c_vec4(c, c_off4, ldc4, r4_1, g1, m4, n, alpha4, beta4, c11, beta_is_zero);
-        write_c_vec4(c, c_off4, ldc4, r4_1, g2, m4, n, alpha4, beta4, c12, beta_is_zero);
-        write_c_vec4(c, c_off4, ldc4, r4_1, g3, m4, n, alpha4, beta4, c13, beta_is_zero);
-        write_c_vec4(c, c_off4, ldc4, r4_1, g4, m4, n, alpha4, beta4, c14, beta_is_zero);
-        write_c_vec4(c, c_off4, ldc4, r4_1, g5, m4, n, alpha4, beta4, c15, beta_is_zero);
-        write_c_vec4(c, c_off4, ldc4, r4_1, g6, m4, n, alpha4, beta4, c16, beta_is_zero);
-        write_c_vec4(c, c_off4, ldc4, r4_1, g7, m4, n, alpha4, beta4, c17, beta_is_zero);
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_0,
+            g0,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c00,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_0,
+            g1,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c01,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_0,
+            g2,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c02,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_0,
+            g3,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c03,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_0,
+            g4,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c04,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_0,
+            g5,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c05,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_0,
+            g6,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c06,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_0,
+            g7,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c07,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_1,
+            g0,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c10,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_1,
+            g1,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c11,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_1,
+            g2,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c12,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_1,
+            g3,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c13,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_1,
+            g4,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c14,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_1,
+            g5,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c15,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_1,
+            g6,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c16,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_1,
+            g7,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c17,
+            beta_is_zero,
+        );
     } else {
         let p_base = slice * (m4 * n);
         let one4 = Vector::<F, Const<4>>::new(F::new(1.0));
@@ -834,10 +1043,58 @@ fn gemm_tile64_vec4_kernel<F: Float + CubeElement>(
     if comptime!(!is_splitk) {
         let alpha4 = Vector::<F, Const<4>>::new(alpha);
         let beta4 = Vector::<F, Const<4>>::new(beta);
-        write_c_vec4(c, c_off4, ldc4, r4, g0, m4, n, alpha4, beta4, c0, beta_is_zero);
-        write_c_vec4(c, c_off4, ldc4, r4, g0 + 1, m4, n, alpha4, beta4, c1, beta_is_zero);
-        write_c_vec4(c, c_off4, ldc4, r4, g0 + 2, m4, n, alpha4, beta4, c2, beta_is_zero);
-        write_c_vec4(c, c_off4, ldc4, r4, g0 + 3, m4, n, alpha4, beta4, c3, beta_is_zero);
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4,
+            g0,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c0,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4,
+            g0 + 1,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c1,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4,
+            g0 + 2,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c2,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4,
+            g0 + 3,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c3,
+            beta_is_zero,
+        );
     } else {
         let p_base = slice * (m4 * n);
         let one4 = Vector::<F, Const<4>>::new(F::new(1.0));
@@ -879,7 +1136,7 @@ fn gemm_tile64x32_vec4_kernel<F: Float + CubeElement>(
 ) {
     let tx = UNIT_POS_X as usize; // 0..15 (16 vec4 = 64 rows)
     let ty = UNIT_POS_Y as usize; // 0..7  (8 vec4 = 32 cols)
-    let tid = ty * 16 + tx;       // 0..127 (4 warps)
+    let tid = ty * 16 + tx; // 0..127 (4 warps)
     let lane = (tid & 31) as u32;
 
     let m = m_u32 as usize;
@@ -1103,10 +1360,58 @@ fn gemm_tile64x32_vec4_kernel<F: Float + CubeElement>(
     if comptime!(!is_splitk) {
         let alpha4 = Vector::<F, Const<4>>::new(alpha);
         let beta4 = Vector::<F, Const<4>>::new(beta);
-        write_c_vec4(c, c_off4, ldc4, r4, g0, m4, n, alpha4, beta4, c0, beta_is_zero);
-        write_c_vec4(c, c_off4, ldc4, r4, g0 + 1, m4, n, alpha4, beta4, c1, beta_is_zero);
-        write_c_vec4(c, c_off4, ldc4, r4, g0 + 2, m4, n, alpha4, beta4, c2, beta_is_zero);
-        write_c_vec4(c, c_off4, ldc4, r4, g0 + 3, m4, n, alpha4, beta4, c3, beta_is_zero);
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4,
+            g0,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c0,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4,
+            g0 + 1,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c1,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4,
+            g0 + 2,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c2,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4,
+            g0 + 3,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c3,
+            beta_is_zero,
+        );
     } else {
         let p_base = slice * (m4 * n);
         let one4 = Vector::<F, Const<4>>::new(F::new(1.0));
@@ -1180,10 +1485,22 @@ fn syrk_tile128_vec4_kernel<F: Float + CubeElement>(
     let mut bs_tile = SharedMemory::<Vector<F, Const<4>>>::new(512usize);
 
     let zero4 = Vector::<F, Const<4>>::new(F::new(0.0));
-    let mut c00 = zero4; let mut c01 = zero4; let mut c02 = zero4; let mut c03 = zero4;
-    let mut c04 = zero4; let mut c05 = zero4; let mut c06 = zero4; let mut c07 = zero4;
-    let mut c10 = zero4; let mut c11 = zero4; let mut c12 = zero4; let mut c13 = zero4;
-    let mut c14 = zero4; let mut c15 = zero4; let mut c16 = zero4; let mut c17 = zero4;
+    let mut c00 = zero4;
+    let mut c01 = zero4;
+    let mut c02 = zero4;
+    let mut c03 = zero4;
+    let mut c04 = zero4;
+    let mut c05 = zero4;
+    let mut c06 = zero4;
+    let mut c07 = zero4;
+    let mut c10 = zero4;
+    let mut c11 = zero4;
+    let mut c12 = zero4;
+    let mut c13 = zero4;
+    let mut c14 = zero4;
+    let mut c15 = zero4;
+    let mut c16 = zero4;
+    let mut c17 = zero4;
 
     let v_nt = tid & 31;
     let kk_nt = tid >> 5usize;
@@ -1403,28 +1720,273 @@ fn syrk_tile128_vec4_kernel<F: Float + CubeElement>(
     let r4_0 = row_start4 + tx;
     let r4_1 = r4_0 + 16;
     let g0 = col_start + ty * 4;
-    let g1 = g0 + 1; let g2 = g0 + 2; let g3 = g0 + 3;
-    let g4 = g0 + 64; let g5 = g4 + 1; let g6 = g4 + 2; let g7 = g4 + 3;
+    let g1 = g0 + 1;
+    let g2 = g0 + 2;
+    let g3 = g0 + 3;
+    let g4 = g0 + 64;
+    let g5 = g4 + 1;
+    let g6 = g4 + 2;
+    let g7 = g4 + 3;
 
     if comptime!(!is_splitk) {
         let alpha4 = Vector::<F, Const<4>>::new(alpha);
         let beta4 = Vector::<F, Const<4>>::new(beta);
-        write_syrk_vec4(c, c_off4, ldc4, r4_0, g0, n4, n, alpha, beta, alpha4, beta4, c00, is_lower, beta_is_zero);
-        write_syrk_vec4(c, c_off4, ldc4, r4_0, g1, n4, n, alpha, beta, alpha4, beta4, c01, is_lower, beta_is_zero);
-        write_syrk_vec4(c, c_off4, ldc4, r4_0, g2, n4, n, alpha, beta, alpha4, beta4, c02, is_lower, beta_is_zero);
-        write_syrk_vec4(c, c_off4, ldc4, r4_0, g3, n4, n, alpha, beta, alpha4, beta4, c03, is_lower, beta_is_zero);
-        write_syrk_vec4(c, c_off4, ldc4, r4_0, g4, n4, n, alpha, beta, alpha4, beta4, c04, is_lower, beta_is_zero);
-        write_syrk_vec4(c, c_off4, ldc4, r4_0, g5, n4, n, alpha, beta, alpha4, beta4, c05, is_lower, beta_is_zero);
-        write_syrk_vec4(c, c_off4, ldc4, r4_0, g6, n4, n, alpha, beta, alpha4, beta4, c06, is_lower, beta_is_zero);
-        write_syrk_vec4(c, c_off4, ldc4, r4_0, g7, n4, n, alpha, beta, alpha4, beta4, c07, is_lower, beta_is_zero);
-        write_syrk_vec4(c, c_off4, ldc4, r4_1, g0, n4, n, alpha, beta, alpha4, beta4, c10, is_lower, beta_is_zero);
-        write_syrk_vec4(c, c_off4, ldc4, r4_1, g1, n4, n, alpha, beta, alpha4, beta4, c11, is_lower, beta_is_zero);
-        write_syrk_vec4(c, c_off4, ldc4, r4_1, g2, n4, n, alpha, beta, alpha4, beta4, c12, is_lower, beta_is_zero);
-        write_syrk_vec4(c, c_off4, ldc4, r4_1, g3, n4, n, alpha, beta, alpha4, beta4, c13, is_lower, beta_is_zero);
-        write_syrk_vec4(c, c_off4, ldc4, r4_1, g4, n4, n, alpha, beta, alpha4, beta4, c14, is_lower, beta_is_zero);
-        write_syrk_vec4(c, c_off4, ldc4, r4_1, g5, n4, n, alpha, beta, alpha4, beta4, c15, is_lower, beta_is_zero);
-        write_syrk_vec4(c, c_off4, ldc4, r4_1, g6, n4, n, alpha, beta, alpha4, beta4, c16, is_lower, beta_is_zero);
-        write_syrk_vec4(c, c_off4, ldc4, r4_1, g7, n4, n, alpha, beta, alpha4, beta4, c17, is_lower, beta_is_zero);
+        write_syrk_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_0,
+            g0,
+            n4,
+            n,
+            alpha,
+            beta,
+            alpha4,
+            beta4,
+            c00,
+            is_lower,
+            beta_is_zero,
+        );
+        write_syrk_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_0,
+            g1,
+            n4,
+            n,
+            alpha,
+            beta,
+            alpha4,
+            beta4,
+            c01,
+            is_lower,
+            beta_is_zero,
+        );
+        write_syrk_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_0,
+            g2,
+            n4,
+            n,
+            alpha,
+            beta,
+            alpha4,
+            beta4,
+            c02,
+            is_lower,
+            beta_is_zero,
+        );
+        write_syrk_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_0,
+            g3,
+            n4,
+            n,
+            alpha,
+            beta,
+            alpha4,
+            beta4,
+            c03,
+            is_lower,
+            beta_is_zero,
+        );
+        write_syrk_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_0,
+            g4,
+            n4,
+            n,
+            alpha,
+            beta,
+            alpha4,
+            beta4,
+            c04,
+            is_lower,
+            beta_is_zero,
+        );
+        write_syrk_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_0,
+            g5,
+            n4,
+            n,
+            alpha,
+            beta,
+            alpha4,
+            beta4,
+            c05,
+            is_lower,
+            beta_is_zero,
+        );
+        write_syrk_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_0,
+            g6,
+            n4,
+            n,
+            alpha,
+            beta,
+            alpha4,
+            beta4,
+            c06,
+            is_lower,
+            beta_is_zero,
+        );
+        write_syrk_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_0,
+            g7,
+            n4,
+            n,
+            alpha,
+            beta,
+            alpha4,
+            beta4,
+            c07,
+            is_lower,
+            beta_is_zero,
+        );
+        write_syrk_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_1,
+            g0,
+            n4,
+            n,
+            alpha,
+            beta,
+            alpha4,
+            beta4,
+            c10,
+            is_lower,
+            beta_is_zero,
+        );
+        write_syrk_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_1,
+            g1,
+            n4,
+            n,
+            alpha,
+            beta,
+            alpha4,
+            beta4,
+            c11,
+            is_lower,
+            beta_is_zero,
+        );
+        write_syrk_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_1,
+            g2,
+            n4,
+            n,
+            alpha,
+            beta,
+            alpha4,
+            beta4,
+            c12,
+            is_lower,
+            beta_is_zero,
+        );
+        write_syrk_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_1,
+            g3,
+            n4,
+            n,
+            alpha,
+            beta,
+            alpha4,
+            beta4,
+            c13,
+            is_lower,
+            beta_is_zero,
+        );
+        write_syrk_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_1,
+            g4,
+            n4,
+            n,
+            alpha,
+            beta,
+            alpha4,
+            beta4,
+            c14,
+            is_lower,
+            beta_is_zero,
+        );
+        write_syrk_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_1,
+            g5,
+            n4,
+            n,
+            alpha,
+            beta,
+            alpha4,
+            beta4,
+            c15,
+            is_lower,
+            beta_is_zero,
+        );
+        write_syrk_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_1,
+            g6,
+            n4,
+            n,
+            alpha,
+            beta,
+            alpha4,
+            beta4,
+            c16,
+            is_lower,
+            beta_is_zero,
+        );
+        write_syrk_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_1,
+            g7,
+            n4,
+            n,
+            alpha,
+            beta,
+            alpha4,
+            beta4,
+            c17,
+            is_lower,
+            beta_is_zero,
+        );
     } else {
         let p_base = slice * (n4 * n);
         let one4 = Vector::<F, Const<4>>::new(F::new(1.0));
@@ -1645,10 +2207,70 @@ fn syrk_tile64_vec4_kernel<F: Float + CubeElement>(
     if comptime!(!is_splitk) {
         let alpha4 = Vector::<F, Const<4>>::new(alpha);
         let beta4 = Vector::<F, Const<4>>::new(beta);
-        write_syrk_vec4(c, c_off4, ldc4, r4, g0, n4, n, alpha, beta, alpha4, beta4, c0, is_lower, beta_is_zero);
-        write_syrk_vec4(c, c_off4, ldc4, r4, g0 + 1, n4, n, alpha, beta, alpha4, beta4, c1, is_lower, beta_is_zero);
-        write_syrk_vec4(c, c_off4, ldc4, r4, g0 + 2, n4, n, alpha, beta, alpha4, beta4, c2, is_lower, beta_is_zero);
-        write_syrk_vec4(c, c_off4, ldc4, r4, g0 + 3, n4, n, alpha, beta, alpha4, beta4, c3, is_lower, beta_is_zero);
+        write_syrk_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4,
+            g0,
+            n4,
+            n,
+            alpha,
+            beta,
+            alpha4,
+            beta4,
+            c0,
+            is_lower,
+            beta_is_zero,
+        );
+        write_syrk_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4,
+            g0 + 1,
+            n4,
+            n,
+            alpha,
+            beta,
+            alpha4,
+            beta4,
+            c1,
+            is_lower,
+            beta_is_zero,
+        );
+        write_syrk_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4,
+            g0 + 2,
+            n4,
+            n,
+            alpha,
+            beta,
+            alpha4,
+            beta4,
+            c2,
+            is_lower,
+            beta_is_zero,
+        );
+        write_syrk_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4,
+            g0 + 3,
+            n4,
+            n,
+            alpha,
+            beta,
+            alpha4,
+            beta4,
+            c3,
+            is_lower,
+            beta_is_zero,
+        );
     } else {
         let p_base = slice * (n4 * n);
         let one4 = Vector::<F, Const<4>>::new(F::new(1.0));
@@ -2335,10 +2957,58 @@ fn syrk_tile32_kernel<F: Float + CubeElement>(
     let g0 = col_start + ty;
     let g1 = g0 + 16;
 
-    write_syrk_elem(c, c_off, ldc, r0, g0, n, alpha, beta, c00, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r0, g1, n, alpha, beta, c01, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r1, g0, n, alpha, beta, c10, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r1, g1, n, alpha, beta, c11, is_lower, beta_is_zero);
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r0,
+        g0,
+        n,
+        alpha,
+        beta,
+        c00,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r0,
+        g1,
+        n,
+        alpha,
+        beta,
+        c01,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r1,
+        g0,
+        n,
+        alpha,
+        beta,
+        c10,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r1,
+        g1,
+        n,
+        alpha,
+        beta,
+        c11,
+        is_lower,
+        beta_is_zero,
+    );
 }
 
 #[cube(launch_unchecked)]
@@ -2382,22 +3052,70 @@ fn gemm_tile128_kernel<F: Float + CubeElement>(
     let mut as_tile = SharedMemory::<F>::new(TILE128_K * TILE128_PAD);
     let mut bs_tile = SharedMemory::<F>::new(TILE128_K * TILE128_PAD);
 
-    let mut c00 = F::new(0.0); let mut c01 = F::new(0.0); let mut c02 = F::new(0.0); let mut c03 = F::new(0.0);
-    let mut c04 = F::new(0.0); let mut c05 = F::new(0.0); let mut c06 = F::new(0.0); let mut c07 = F::new(0.0);
-    let mut c10 = F::new(0.0); let mut c11 = F::new(0.0); let mut c12 = F::new(0.0); let mut c13 = F::new(0.0);
-    let mut c14 = F::new(0.0); let mut c15 = F::new(0.0); let mut c16 = F::new(0.0); let mut c17 = F::new(0.0);
-    let mut c20 = F::new(0.0); let mut c21 = F::new(0.0); let mut c22 = F::new(0.0); let mut c23 = F::new(0.0);
-    let mut c24 = F::new(0.0); let mut c25 = F::new(0.0); let mut c26 = F::new(0.0); let mut c27 = F::new(0.0);
-    let mut c30 = F::new(0.0); let mut c31 = F::new(0.0); let mut c32 = F::new(0.0); let mut c33 = F::new(0.0);
-    let mut c34 = F::new(0.0); let mut c35 = F::new(0.0); let mut c36 = F::new(0.0); let mut c37 = F::new(0.0);
-    let mut c40 = F::new(0.0); let mut c41 = F::new(0.0); let mut c42 = F::new(0.0); let mut c43 = F::new(0.0);
-    let mut c44 = F::new(0.0); let mut c45 = F::new(0.0); let mut c46 = F::new(0.0); let mut c47 = F::new(0.0);
-    let mut c50 = F::new(0.0); let mut c51 = F::new(0.0); let mut c52 = F::new(0.0); let mut c53 = F::new(0.0);
-    let mut c54 = F::new(0.0); let mut c55 = F::new(0.0); let mut c56 = F::new(0.0); let mut c57 = F::new(0.0);
-    let mut c60 = F::new(0.0); let mut c61 = F::new(0.0); let mut c62 = F::new(0.0); let mut c63 = F::new(0.0);
-    let mut c64 = F::new(0.0); let mut c65 = F::new(0.0); let mut c66 = F::new(0.0); let mut c67 = F::new(0.0);
-    let mut c70 = F::new(0.0); let mut c71 = F::new(0.0); let mut c72 = F::new(0.0); let mut c73 = F::new(0.0);
-    let mut c74 = F::new(0.0); let mut c75 = F::new(0.0); let mut c76 = F::new(0.0); let mut c77 = F::new(0.0);
+    let mut c00 = F::new(0.0);
+    let mut c01 = F::new(0.0);
+    let mut c02 = F::new(0.0);
+    let mut c03 = F::new(0.0);
+    let mut c04 = F::new(0.0);
+    let mut c05 = F::new(0.0);
+    let mut c06 = F::new(0.0);
+    let mut c07 = F::new(0.0);
+    let mut c10 = F::new(0.0);
+    let mut c11 = F::new(0.0);
+    let mut c12 = F::new(0.0);
+    let mut c13 = F::new(0.0);
+    let mut c14 = F::new(0.0);
+    let mut c15 = F::new(0.0);
+    let mut c16 = F::new(0.0);
+    let mut c17 = F::new(0.0);
+    let mut c20 = F::new(0.0);
+    let mut c21 = F::new(0.0);
+    let mut c22 = F::new(0.0);
+    let mut c23 = F::new(0.0);
+    let mut c24 = F::new(0.0);
+    let mut c25 = F::new(0.0);
+    let mut c26 = F::new(0.0);
+    let mut c27 = F::new(0.0);
+    let mut c30 = F::new(0.0);
+    let mut c31 = F::new(0.0);
+    let mut c32 = F::new(0.0);
+    let mut c33 = F::new(0.0);
+    let mut c34 = F::new(0.0);
+    let mut c35 = F::new(0.0);
+    let mut c36 = F::new(0.0);
+    let mut c37 = F::new(0.0);
+    let mut c40 = F::new(0.0);
+    let mut c41 = F::new(0.0);
+    let mut c42 = F::new(0.0);
+    let mut c43 = F::new(0.0);
+    let mut c44 = F::new(0.0);
+    let mut c45 = F::new(0.0);
+    let mut c46 = F::new(0.0);
+    let mut c47 = F::new(0.0);
+    let mut c50 = F::new(0.0);
+    let mut c51 = F::new(0.0);
+    let mut c52 = F::new(0.0);
+    let mut c53 = F::new(0.0);
+    let mut c54 = F::new(0.0);
+    let mut c55 = F::new(0.0);
+    let mut c56 = F::new(0.0);
+    let mut c57 = F::new(0.0);
+    let mut c60 = F::new(0.0);
+    let mut c61 = F::new(0.0);
+    let mut c62 = F::new(0.0);
+    let mut c63 = F::new(0.0);
+    let mut c64 = F::new(0.0);
+    let mut c65 = F::new(0.0);
+    let mut c66 = F::new(0.0);
+    let mut c67 = F::new(0.0);
+    let mut c70 = F::new(0.0);
+    let mut c71 = F::new(0.0);
+    let mut c72 = F::new(0.0);
+    let mut c73 = F::new(0.0);
+    let mut c74 = F::new(0.0);
+    let mut c75 = F::new(0.0);
+    let mut c76 = F::new(0.0);
+    let mut c77 = F::new(0.0);
 
     let mut k0 = 0usize;
     while k0 < k {
@@ -2484,22 +3202,70 @@ fn gemm_tile128_kernel<F: Float + CubeElement>(
             let b6 = bs_tile[base + ty + 96];
             let b7 = bs_tile[base + ty + 112];
 
-            c00 += a0 * b0; c01 += a0 * b1; c02 += a0 * b2; c03 += a0 * b3;
-            c04 += a0 * b4; c05 += a0 * b5; c06 += a0 * b6; c07 += a0 * b7;
-            c10 += a1 * b0; c11 += a1 * b1; c12 += a1 * b2; c13 += a1 * b3;
-            c14 += a1 * b4; c15 += a1 * b5; c16 += a1 * b6; c17 += a1 * b7;
-            c20 += a2 * b0; c21 += a2 * b1; c22 += a2 * b2; c23 += a2 * b3;
-            c24 += a2 * b4; c25 += a2 * b5; c26 += a2 * b6; c27 += a2 * b7;
-            c30 += a3 * b0; c31 += a3 * b1; c32 += a3 * b2; c33 += a3 * b3;
-            c34 += a3 * b4; c35 += a3 * b5; c36 += a3 * b6; c37 += a3 * b7;
-            c40 += a4 * b0; c41 += a4 * b1; c42 += a4 * b2; c43 += a4 * b3;
-            c44 += a4 * b4; c45 += a4 * b5; c46 += a4 * b6; c47 += a4 * b7;
-            c50 += a5 * b0; c51 += a5 * b1; c52 += a5 * b2; c53 += a5 * b3;
-            c54 += a5 * b4; c55 += a5 * b5; c56 += a5 * b6; c57 += a5 * b7;
-            c60 += a6 * b0; c61 += a6 * b1; c62 += a6 * b2; c63 += a6 * b3;
-            c64 += a6 * b4; c65 += a6 * b5; c66 += a6 * b6; c67 += a6 * b7;
-            c70 += a7 * b0; c71 += a7 * b1; c72 += a7 * b2; c73 += a7 * b3;
-            c74 += a7 * b4; c75 += a7 * b5; c76 += a7 * b6; c77 += a7 * b7;
+            c00 += a0 * b0;
+            c01 += a0 * b1;
+            c02 += a0 * b2;
+            c03 += a0 * b3;
+            c04 += a0 * b4;
+            c05 += a0 * b5;
+            c06 += a0 * b6;
+            c07 += a0 * b7;
+            c10 += a1 * b0;
+            c11 += a1 * b1;
+            c12 += a1 * b2;
+            c13 += a1 * b3;
+            c14 += a1 * b4;
+            c15 += a1 * b5;
+            c16 += a1 * b6;
+            c17 += a1 * b7;
+            c20 += a2 * b0;
+            c21 += a2 * b1;
+            c22 += a2 * b2;
+            c23 += a2 * b3;
+            c24 += a2 * b4;
+            c25 += a2 * b5;
+            c26 += a2 * b6;
+            c27 += a2 * b7;
+            c30 += a3 * b0;
+            c31 += a3 * b1;
+            c32 += a3 * b2;
+            c33 += a3 * b3;
+            c34 += a3 * b4;
+            c35 += a3 * b5;
+            c36 += a3 * b6;
+            c37 += a3 * b7;
+            c40 += a4 * b0;
+            c41 += a4 * b1;
+            c42 += a4 * b2;
+            c43 += a4 * b3;
+            c44 += a4 * b4;
+            c45 += a4 * b5;
+            c46 += a4 * b6;
+            c47 += a4 * b7;
+            c50 += a5 * b0;
+            c51 += a5 * b1;
+            c52 += a5 * b2;
+            c53 += a5 * b3;
+            c54 += a5 * b4;
+            c55 += a5 * b5;
+            c56 += a5 * b6;
+            c57 += a5 * b7;
+            c60 += a6 * b0;
+            c61 += a6 * b1;
+            c62 += a6 * b2;
+            c63 += a6 * b3;
+            c64 += a6 * b4;
+            c65 += a6 * b5;
+            c66 += a6 * b6;
+            c67 += a6 * b7;
+            c70 += a7 * b0;
+            c71 += a7 * b1;
+            c72 += a7 * b2;
+            c73 += a7 * b3;
+            c74 += a7 * b4;
+            c75 += a7 * b5;
+            c76 += a7 * b6;
+            c77 += a7 * b7;
         }
 
         sync_cube();
@@ -2507,11 +3273,21 @@ fn gemm_tile128_kernel<F: Float + CubeElement>(
     }
 
     let r0 = row_start + tx;
-    let r1 = r0 + 16; let r2 = r0 + 32; let r3 = r0 + 48;
-    let r4 = r0 + 64; let r5 = r0 + 80; let r6 = r0 + 96; let r7 = r0 + 112;
+    let r1 = r0 + 16;
+    let r2 = r0 + 32;
+    let r3 = r0 + 48;
+    let r4 = r0 + 64;
+    let r5 = r0 + 80;
+    let r6 = r0 + 96;
+    let r7 = r0 + 112;
     let g0 = col_start + ty;
-    let g1 = g0 + 16; let g2 = g0 + 32; let g3 = g0 + 48;
-    let g4 = g0 + 64; let g5 = g0 + 80; let g6 = g0 + 96; let g7 = g0 + 112;
+    let g1 = g0 + 16;
+    let g2 = g0 + 32;
+    let g3 = g0 + 48;
+    let g4 = g0 + 64;
+    let g5 = g0 + 80;
+    let g6 = g0 + 96;
+    let g7 = g0 + 112;
 
     write_c_elem(c, c_off, ldc, r0, g0, m, n, alpha, beta, c00, beta_is_zero);
     write_c_elem(c, c_off, ldc, r0, g1, m, n, alpha, beta, c01, beta_is_zero);
@@ -2620,22 +3396,70 @@ fn syrk_tile128_kernel<F: Float + CubeElement>(
     let mut as_tile = SharedMemory::<F>::new(TILE128_K * TILE128_PAD);
     let mut bs_tile = SharedMemory::<F>::new(TILE128_K * TILE128_PAD);
 
-    let mut c00 = F::new(0.0); let mut c01 = F::new(0.0); let mut c02 = F::new(0.0); let mut c03 = F::new(0.0);
-    let mut c04 = F::new(0.0); let mut c05 = F::new(0.0); let mut c06 = F::new(0.0); let mut c07 = F::new(0.0);
-    let mut c10 = F::new(0.0); let mut c11 = F::new(0.0); let mut c12 = F::new(0.0); let mut c13 = F::new(0.0);
-    let mut c14 = F::new(0.0); let mut c15 = F::new(0.0); let mut c16 = F::new(0.0); let mut c17 = F::new(0.0);
-    let mut c20 = F::new(0.0); let mut c21 = F::new(0.0); let mut c22 = F::new(0.0); let mut c23 = F::new(0.0);
-    let mut c24 = F::new(0.0); let mut c25 = F::new(0.0); let mut c26 = F::new(0.0); let mut c27 = F::new(0.0);
-    let mut c30 = F::new(0.0); let mut c31 = F::new(0.0); let mut c32 = F::new(0.0); let mut c33 = F::new(0.0);
-    let mut c34 = F::new(0.0); let mut c35 = F::new(0.0); let mut c36 = F::new(0.0); let mut c37 = F::new(0.0);
-    let mut c40 = F::new(0.0); let mut c41 = F::new(0.0); let mut c42 = F::new(0.0); let mut c43 = F::new(0.0);
-    let mut c44 = F::new(0.0); let mut c45 = F::new(0.0); let mut c46 = F::new(0.0); let mut c47 = F::new(0.0);
-    let mut c50 = F::new(0.0); let mut c51 = F::new(0.0); let mut c52 = F::new(0.0); let mut c53 = F::new(0.0);
-    let mut c54 = F::new(0.0); let mut c55 = F::new(0.0); let mut c56 = F::new(0.0); let mut c57 = F::new(0.0);
-    let mut c60 = F::new(0.0); let mut c61 = F::new(0.0); let mut c62 = F::new(0.0); let mut c63 = F::new(0.0);
-    let mut c64 = F::new(0.0); let mut c65 = F::new(0.0); let mut c66 = F::new(0.0); let mut c67 = F::new(0.0);
-    let mut c70 = F::new(0.0); let mut c71 = F::new(0.0); let mut c72 = F::new(0.0); let mut c73 = F::new(0.0);
-    let mut c74 = F::new(0.0); let mut c75 = F::new(0.0); let mut c76 = F::new(0.0); let mut c77 = F::new(0.0);
+    let mut c00 = F::new(0.0);
+    let mut c01 = F::new(0.0);
+    let mut c02 = F::new(0.0);
+    let mut c03 = F::new(0.0);
+    let mut c04 = F::new(0.0);
+    let mut c05 = F::new(0.0);
+    let mut c06 = F::new(0.0);
+    let mut c07 = F::new(0.0);
+    let mut c10 = F::new(0.0);
+    let mut c11 = F::new(0.0);
+    let mut c12 = F::new(0.0);
+    let mut c13 = F::new(0.0);
+    let mut c14 = F::new(0.0);
+    let mut c15 = F::new(0.0);
+    let mut c16 = F::new(0.0);
+    let mut c17 = F::new(0.0);
+    let mut c20 = F::new(0.0);
+    let mut c21 = F::new(0.0);
+    let mut c22 = F::new(0.0);
+    let mut c23 = F::new(0.0);
+    let mut c24 = F::new(0.0);
+    let mut c25 = F::new(0.0);
+    let mut c26 = F::new(0.0);
+    let mut c27 = F::new(0.0);
+    let mut c30 = F::new(0.0);
+    let mut c31 = F::new(0.0);
+    let mut c32 = F::new(0.0);
+    let mut c33 = F::new(0.0);
+    let mut c34 = F::new(0.0);
+    let mut c35 = F::new(0.0);
+    let mut c36 = F::new(0.0);
+    let mut c37 = F::new(0.0);
+    let mut c40 = F::new(0.0);
+    let mut c41 = F::new(0.0);
+    let mut c42 = F::new(0.0);
+    let mut c43 = F::new(0.0);
+    let mut c44 = F::new(0.0);
+    let mut c45 = F::new(0.0);
+    let mut c46 = F::new(0.0);
+    let mut c47 = F::new(0.0);
+    let mut c50 = F::new(0.0);
+    let mut c51 = F::new(0.0);
+    let mut c52 = F::new(0.0);
+    let mut c53 = F::new(0.0);
+    let mut c54 = F::new(0.0);
+    let mut c55 = F::new(0.0);
+    let mut c56 = F::new(0.0);
+    let mut c57 = F::new(0.0);
+    let mut c60 = F::new(0.0);
+    let mut c61 = F::new(0.0);
+    let mut c62 = F::new(0.0);
+    let mut c63 = F::new(0.0);
+    let mut c64 = F::new(0.0);
+    let mut c65 = F::new(0.0);
+    let mut c66 = F::new(0.0);
+    let mut c67 = F::new(0.0);
+    let mut c70 = F::new(0.0);
+    let mut c71 = F::new(0.0);
+    let mut c72 = F::new(0.0);
+    let mut c73 = F::new(0.0);
+    let mut c74 = F::new(0.0);
+    let mut c75 = F::new(0.0);
+    let mut c76 = F::new(0.0);
+    let mut c77 = F::new(0.0);
 
     let mut k0 = 0usize;
     while k0 < k {
@@ -2704,22 +3528,70 @@ fn syrk_tile128_kernel<F: Float + CubeElement>(
             let b6 = bs_tile[base + ty + 96];
             let b7 = bs_tile[base + ty + 112];
 
-            c00 += a0 * b0; c01 += a0 * b1; c02 += a0 * b2; c03 += a0 * b3;
-            c04 += a0 * b4; c05 += a0 * b5; c06 += a0 * b6; c07 += a0 * b7;
-            c10 += a1 * b0; c11 += a1 * b1; c12 += a1 * b2; c13 += a1 * b3;
-            c14 += a1 * b4; c15 += a1 * b5; c16 += a1 * b6; c17 += a1 * b7;
-            c20 += a2 * b0; c21 += a2 * b1; c22 += a2 * b2; c23 += a2 * b3;
-            c24 += a2 * b4; c25 += a2 * b5; c26 += a2 * b6; c27 += a2 * b7;
-            c30 += a3 * b0; c31 += a3 * b1; c32 += a3 * b2; c33 += a3 * b3;
-            c34 += a3 * b4; c35 += a3 * b5; c36 += a3 * b6; c37 += a3 * b7;
-            c40 += a4 * b0; c41 += a4 * b1; c42 += a4 * b2; c43 += a4 * b3;
-            c44 += a4 * b4; c45 += a4 * b5; c46 += a4 * b6; c47 += a4 * b7;
-            c50 += a5 * b0; c51 += a5 * b1; c52 += a5 * b2; c53 += a5 * b3;
-            c54 += a5 * b4; c55 += a5 * b5; c56 += a5 * b6; c57 += a5 * b7;
-            c60 += a6 * b0; c61 += a6 * b1; c62 += a6 * b2; c63 += a6 * b3;
-            c64 += a6 * b4; c65 += a6 * b5; c66 += a6 * b6; c67 += a6 * b7;
-            c70 += a7 * b0; c71 += a7 * b1; c72 += a7 * b2; c73 += a7 * b3;
-            c74 += a7 * b4; c75 += a7 * b5; c76 += a7 * b6; c77 += a7 * b7;
+            c00 += a0 * b0;
+            c01 += a0 * b1;
+            c02 += a0 * b2;
+            c03 += a0 * b3;
+            c04 += a0 * b4;
+            c05 += a0 * b5;
+            c06 += a0 * b6;
+            c07 += a0 * b7;
+            c10 += a1 * b0;
+            c11 += a1 * b1;
+            c12 += a1 * b2;
+            c13 += a1 * b3;
+            c14 += a1 * b4;
+            c15 += a1 * b5;
+            c16 += a1 * b6;
+            c17 += a1 * b7;
+            c20 += a2 * b0;
+            c21 += a2 * b1;
+            c22 += a2 * b2;
+            c23 += a2 * b3;
+            c24 += a2 * b4;
+            c25 += a2 * b5;
+            c26 += a2 * b6;
+            c27 += a2 * b7;
+            c30 += a3 * b0;
+            c31 += a3 * b1;
+            c32 += a3 * b2;
+            c33 += a3 * b3;
+            c34 += a3 * b4;
+            c35 += a3 * b5;
+            c36 += a3 * b6;
+            c37 += a3 * b7;
+            c40 += a4 * b0;
+            c41 += a4 * b1;
+            c42 += a4 * b2;
+            c43 += a4 * b3;
+            c44 += a4 * b4;
+            c45 += a4 * b5;
+            c46 += a4 * b6;
+            c47 += a4 * b7;
+            c50 += a5 * b0;
+            c51 += a5 * b1;
+            c52 += a5 * b2;
+            c53 += a5 * b3;
+            c54 += a5 * b4;
+            c55 += a5 * b5;
+            c56 += a5 * b6;
+            c57 += a5 * b7;
+            c60 += a6 * b0;
+            c61 += a6 * b1;
+            c62 += a6 * b2;
+            c63 += a6 * b3;
+            c64 += a6 * b4;
+            c65 += a6 * b5;
+            c66 += a6 * b6;
+            c67 += a6 * b7;
+            c70 += a7 * b0;
+            c71 += a7 * b1;
+            c72 += a7 * b2;
+            c73 += a7 * b3;
+            c74 += a7 * b4;
+            c75 += a7 * b5;
+            c76 += a7 * b6;
+            c77 += a7 * b7;
         }
 
         sync_cube();
@@ -2727,76 +3599,854 @@ fn syrk_tile128_kernel<F: Float + CubeElement>(
     }
 
     let r0 = row_start + tx;
-    let r1 = r0 + 16; let r2 = r0 + 32; let r3 = r0 + 48;
-    let r4 = r0 + 64; let r5 = r0 + 80; let r6 = r0 + 96; let r7 = r0 + 112;
+    let r1 = r0 + 16;
+    let r2 = r0 + 32;
+    let r3 = r0 + 48;
+    let r4 = r0 + 64;
+    let r5 = r0 + 80;
+    let r6 = r0 + 96;
+    let r7 = r0 + 112;
     let g0 = col_start + ty;
-    let g1 = g0 + 16; let g2 = g0 + 32; let g3 = g0 + 48;
-    let g4 = g0 + 64; let g5 = g0 + 80; let g6 = g0 + 96; let g7 = g0 + 112;
+    let g1 = g0 + 16;
+    let g2 = g0 + 32;
+    let g3 = g0 + 48;
+    let g4 = g0 + 64;
+    let g5 = g0 + 80;
+    let g6 = g0 + 96;
+    let g7 = g0 + 112;
 
-    write_syrk_elem(c, c_off, ldc, r0, g0, n, alpha, beta, c00, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r0, g1, n, alpha, beta, c01, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r0, g2, n, alpha, beta, c02, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r0, g3, n, alpha, beta, c03, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r0, g4, n, alpha, beta, c04, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r0, g5, n, alpha, beta, c05, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r0, g6, n, alpha, beta, c06, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r0, g7, n, alpha, beta, c07, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r1, g0, n, alpha, beta, c10, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r1, g1, n, alpha, beta, c11, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r1, g2, n, alpha, beta, c12, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r1, g3, n, alpha, beta, c13, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r1, g4, n, alpha, beta, c14, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r1, g5, n, alpha, beta, c15, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r1, g6, n, alpha, beta, c16, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r1, g7, n, alpha, beta, c17, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r2, g0, n, alpha, beta, c20, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r2, g1, n, alpha, beta, c21, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r2, g2, n, alpha, beta, c22, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r2, g3, n, alpha, beta, c23, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r2, g4, n, alpha, beta, c24, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r2, g5, n, alpha, beta, c25, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r2, g6, n, alpha, beta, c26, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r2, g7, n, alpha, beta, c27, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r3, g0, n, alpha, beta, c30, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r3, g1, n, alpha, beta, c31, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r3, g2, n, alpha, beta, c32, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r3, g3, n, alpha, beta, c33, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r3, g4, n, alpha, beta, c34, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r3, g5, n, alpha, beta, c35, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r3, g6, n, alpha, beta, c36, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r3, g7, n, alpha, beta, c37, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r4, g0, n, alpha, beta, c40, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r4, g1, n, alpha, beta, c41, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r4, g2, n, alpha, beta, c42, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r4, g3, n, alpha, beta, c43, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r4, g4, n, alpha, beta, c44, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r4, g5, n, alpha, beta, c45, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r4, g6, n, alpha, beta, c46, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r4, g7, n, alpha, beta, c47, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r5, g0, n, alpha, beta, c50, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r5, g1, n, alpha, beta, c51, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r5, g2, n, alpha, beta, c52, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r5, g3, n, alpha, beta, c53, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r5, g4, n, alpha, beta, c54, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r5, g5, n, alpha, beta, c55, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r5, g6, n, alpha, beta, c56, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r5, g7, n, alpha, beta, c57, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r6, g0, n, alpha, beta, c60, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r6, g1, n, alpha, beta, c61, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r6, g2, n, alpha, beta, c62, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r6, g3, n, alpha, beta, c63, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r6, g4, n, alpha, beta, c64, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r6, g5, n, alpha, beta, c65, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r6, g6, n, alpha, beta, c66, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r6, g7, n, alpha, beta, c67, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r7, g0, n, alpha, beta, c70, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r7, g1, n, alpha, beta, c71, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r7, g2, n, alpha, beta, c72, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r7, g3, n, alpha, beta, c73, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r7, g4, n, alpha, beta, c74, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r7, g5, n, alpha, beta, c75, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r7, g6, n, alpha, beta, c76, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r7, g7, n, alpha, beta, c77, is_lower, beta_is_zero);
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r0,
+        g0,
+        n,
+        alpha,
+        beta,
+        c00,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r0,
+        g1,
+        n,
+        alpha,
+        beta,
+        c01,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r0,
+        g2,
+        n,
+        alpha,
+        beta,
+        c02,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r0,
+        g3,
+        n,
+        alpha,
+        beta,
+        c03,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r0,
+        g4,
+        n,
+        alpha,
+        beta,
+        c04,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r0,
+        g5,
+        n,
+        alpha,
+        beta,
+        c05,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r0,
+        g6,
+        n,
+        alpha,
+        beta,
+        c06,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r0,
+        g7,
+        n,
+        alpha,
+        beta,
+        c07,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r1,
+        g0,
+        n,
+        alpha,
+        beta,
+        c10,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r1,
+        g1,
+        n,
+        alpha,
+        beta,
+        c11,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r1,
+        g2,
+        n,
+        alpha,
+        beta,
+        c12,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r1,
+        g3,
+        n,
+        alpha,
+        beta,
+        c13,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r1,
+        g4,
+        n,
+        alpha,
+        beta,
+        c14,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r1,
+        g5,
+        n,
+        alpha,
+        beta,
+        c15,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r1,
+        g6,
+        n,
+        alpha,
+        beta,
+        c16,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r1,
+        g7,
+        n,
+        alpha,
+        beta,
+        c17,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r2,
+        g0,
+        n,
+        alpha,
+        beta,
+        c20,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r2,
+        g1,
+        n,
+        alpha,
+        beta,
+        c21,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r2,
+        g2,
+        n,
+        alpha,
+        beta,
+        c22,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r2,
+        g3,
+        n,
+        alpha,
+        beta,
+        c23,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r2,
+        g4,
+        n,
+        alpha,
+        beta,
+        c24,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r2,
+        g5,
+        n,
+        alpha,
+        beta,
+        c25,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r2,
+        g6,
+        n,
+        alpha,
+        beta,
+        c26,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r2,
+        g7,
+        n,
+        alpha,
+        beta,
+        c27,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r3,
+        g0,
+        n,
+        alpha,
+        beta,
+        c30,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r3,
+        g1,
+        n,
+        alpha,
+        beta,
+        c31,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r3,
+        g2,
+        n,
+        alpha,
+        beta,
+        c32,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r3,
+        g3,
+        n,
+        alpha,
+        beta,
+        c33,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r3,
+        g4,
+        n,
+        alpha,
+        beta,
+        c34,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r3,
+        g5,
+        n,
+        alpha,
+        beta,
+        c35,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r3,
+        g6,
+        n,
+        alpha,
+        beta,
+        c36,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r3,
+        g7,
+        n,
+        alpha,
+        beta,
+        c37,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r4,
+        g0,
+        n,
+        alpha,
+        beta,
+        c40,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r4,
+        g1,
+        n,
+        alpha,
+        beta,
+        c41,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r4,
+        g2,
+        n,
+        alpha,
+        beta,
+        c42,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r4,
+        g3,
+        n,
+        alpha,
+        beta,
+        c43,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r4,
+        g4,
+        n,
+        alpha,
+        beta,
+        c44,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r4,
+        g5,
+        n,
+        alpha,
+        beta,
+        c45,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r4,
+        g6,
+        n,
+        alpha,
+        beta,
+        c46,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r4,
+        g7,
+        n,
+        alpha,
+        beta,
+        c47,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r5,
+        g0,
+        n,
+        alpha,
+        beta,
+        c50,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r5,
+        g1,
+        n,
+        alpha,
+        beta,
+        c51,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r5,
+        g2,
+        n,
+        alpha,
+        beta,
+        c52,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r5,
+        g3,
+        n,
+        alpha,
+        beta,
+        c53,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r5,
+        g4,
+        n,
+        alpha,
+        beta,
+        c54,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r5,
+        g5,
+        n,
+        alpha,
+        beta,
+        c55,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r5,
+        g6,
+        n,
+        alpha,
+        beta,
+        c56,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r5,
+        g7,
+        n,
+        alpha,
+        beta,
+        c57,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r6,
+        g0,
+        n,
+        alpha,
+        beta,
+        c60,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r6,
+        g1,
+        n,
+        alpha,
+        beta,
+        c61,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r6,
+        g2,
+        n,
+        alpha,
+        beta,
+        c62,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r6,
+        g3,
+        n,
+        alpha,
+        beta,
+        c63,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r6,
+        g4,
+        n,
+        alpha,
+        beta,
+        c64,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r6,
+        g5,
+        n,
+        alpha,
+        beta,
+        c65,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r6,
+        g6,
+        n,
+        alpha,
+        beta,
+        c66,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r6,
+        g7,
+        n,
+        alpha,
+        beta,
+        c67,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r7,
+        g0,
+        n,
+        alpha,
+        beta,
+        c70,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r7,
+        g1,
+        n,
+        alpha,
+        beta,
+        c71,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r7,
+        g2,
+        n,
+        alpha,
+        beta,
+        c72,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r7,
+        g3,
+        n,
+        alpha,
+        beta,
+        c73,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r7,
+        g4,
+        n,
+        alpha,
+        beta,
+        c74,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r7,
+        g5,
+        n,
+        alpha,
+        beta,
+        c75,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r7,
+        g6,
+        n,
+        alpha,
+        beta,
+        c76,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r7,
+        g7,
+        n,
+        alpha,
+        beta,
+        c77,
+        is_lower,
+        beta_is_zero,
+    );
 }
 
 #[cube(launch_unchecked)]
@@ -2950,22 +4600,214 @@ fn syrk_submatrix_kernel<F: Float + CubeElement>(
     let g2 = g0 + 32;
     let g3 = g0 + 48;
 
-    write_syrk_elem(c, c_off, ldc, r0, g0, n, alpha, beta, c00, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r0, g1, n, alpha, beta, c01, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r0, g2, n, alpha, beta, c02, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r0, g3, n, alpha, beta, c03, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r1, g0, n, alpha, beta, c10, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r1, g1, n, alpha, beta, c11, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r1, g2, n, alpha, beta, c12, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r1, g3, n, alpha, beta, c13, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r2, g0, n, alpha, beta, c20, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r2, g1, n, alpha, beta, c21, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r2, g2, n, alpha, beta, c22, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r2, g3, n, alpha, beta, c23, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r3, g0, n, alpha, beta, c30, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r3, g1, n, alpha, beta, c31, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r3, g2, n, alpha, beta, c32, is_lower, beta_is_zero);
-    write_syrk_elem(c, c_off, ldc, r3, g3, n, alpha, beta, c33, is_lower, beta_is_zero);
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r0,
+        g0,
+        n,
+        alpha,
+        beta,
+        c00,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r0,
+        g1,
+        n,
+        alpha,
+        beta,
+        c01,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r0,
+        g2,
+        n,
+        alpha,
+        beta,
+        c02,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r0,
+        g3,
+        n,
+        alpha,
+        beta,
+        c03,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r1,
+        g0,
+        n,
+        alpha,
+        beta,
+        c10,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r1,
+        g1,
+        n,
+        alpha,
+        beta,
+        c11,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r1,
+        g2,
+        n,
+        alpha,
+        beta,
+        c12,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r1,
+        g3,
+        n,
+        alpha,
+        beta,
+        c13,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r2,
+        g0,
+        n,
+        alpha,
+        beta,
+        c20,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r2,
+        g1,
+        n,
+        alpha,
+        beta,
+        c21,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r2,
+        g2,
+        n,
+        alpha,
+        beta,
+        c22,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r2,
+        g3,
+        n,
+        alpha,
+        beta,
+        c23,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r3,
+        g0,
+        n,
+        alpha,
+        beta,
+        c30,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r3,
+        g1,
+        n,
+        alpha,
+        beta,
+        c31,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r3,
+        g2,
+        n,
+        alpha,
+        beta,
+        c32,
+        is_lower,
+        beta_is_zero,
+    );
+    write_syrk_elem(
+        c,
+        c_off,
+        ldc,
+        r3,
+        g3,
+        n,
+        alpha,
+        beta,
+        c33,
+        is_lower,
+        beta_is_zero,
+    );
 }
 
 #[cube(launch_unchecked)]
@@ -3332,43 +5174,83 @@ fn trsm_left_gemm_update_warp<F: Float>(
 ) {
     let lane = UNIT_POS_X as usize;
     if lane < rb {
-    if comptime!(cols_per_warp == 1) {
-        if col_base < n {
-            let mut acc = sb[sb_warp + r0 + lane];
-            let x_base = sb_warp + p0;
+        if comptime!(cols_per_warp == 1) {
+            if col_base < n {
+                let mut acc = sb[sb_warp + r0 + lane];
+                let x_base = sb_warp + p0;
+                if pb == TRSM_BLOCK_SIZE {
+                    #[unroll]
+                    for k in 0..TRSM_BLOCK_SIZE {
+                        acc -= sa[k * TRSM_SMEM_STRIDE + lane] * sb[x_base + k];
+                    }
+                } else {
+                    let mut k = 0usize;
+                    while k < pb {
+                        acc -= sa[k * TRSM_SMEM_STRIDE + lane] * sb[x_base + k];
+                        k += 1;
+                    }
+                }
+                sb[sb_warp + r0 + lane] = acc;
+            }
+        } else if comptime!(cols_per_warp == 4) {
+            let c0 = sb_warp;
+            let c1 = sb_warp + max_block;
+            let c2 = sb_warp + 2 * max_block;
+            let c3 = sb_warp + 3 * max_block;
+            let mut a0 = sb[c0 + r0 + lane];
+            let mut a1 = sb[c1 + r0 + lane];
+            let mut a2 = sb[c2 + r0 + lane];
+            let mut a3 = sb[c3 + r0 + lane];
             if pb == TRSM_BLOCK_SIZE {
                 #[unroll]
                 for k in 0..TRSM_BLOCK_SIZE {
-                    acc -= sa[k * TRSM_SMEM_STRIDE + lane] * sb[x_base + k];
+                    let v = sa[k * TRSM_SMEM_STRIDE + lane];
+                    a0 -= v * sb[c0 + p0 + k];
+                    a1 -= v * sb[c1 + p0 + k];
+                    a2 -= v * sb[c2 + p0 + k];
+                    a3 -= v * sb[c3 + p0 + k];
                 }
             } else {
                 let mut k = 0usize;
                 while k < pb {
-                    acc -= sa[k * TRSM_SMEM_STRIDE + lane] * sb[x_base + k];
+                    let v = sa[k * TRSM_SMEM_STRIDE + lane];
+                    a0 -= v * sb[c0 + p0 + k];
+                    a1 -= v * sb[c1 + p0 + k];
+                    a2 -= v * sb[c2 + p0 + k];
+                    a3 -= v * sb[c3 + p0 + k];
                     k += 1;
                 }
             }
-            sb[sb_warp + r0 + lane] = acc;
-        }
-    } else if comptime!(cols_per_warp == 4) {
-        let c0 = sb_warp;
-        let c1 = sb_warp + max_block;
-        let c2 = sb_warp + 2 * max_block;
-        let c3 = sb_warp + 3 * max_block;
-        let mut a0 = sb[c0 + r0 + lane];
-        let mut a1 = sb[c1 + r0 + lane];
-        let mut a2 = sb[c2 + r0 + lane];
-        let mut a3 = sb[c3 + r0 + lane];
-        if pb == TRSM_BLOCK_SIZE {
-            #[unroll]
-            for k in 0..TRSM_BLOCK_SIZE {
-                let v = sa[k * TRSM_SMEM_STRIDE + lane];
-                a0 -= v * sb[c0 + p0 + k];
-                a1 -= v * sb[c1 + p0 + k];
-                a2 -= v * sb[c2 + p0 + k];
-                a3 -= v * sb[c3 + p0 + k];
+            if col_base < n {
+                sb[c0 + r0 + lane] = a0;
+            }
+            if col_base + 1 < n {
+                sb[c1 + r0 + lane] = a1;
+            }
+            if col_base + 2 < n {
+                sb[c2 + r0 + lane] = a2;
+            }
+            if col_base + 3 < n {
+                sb[c3 + r0 + lane] = a3;
             }
         } else {
+            // cols_per_warp == 8: 8x register reuse of sa[k, lane].
+            let c0 = sb_warp;
+            let c1 = sb_warp + max_block;
+            let c2 = sb_warp + 2 * max_block;
+            let c3 = sb_warp + 3 * max_block;
+            let c4 = sb_warp + 4 * max_block;
+            let c5 = sb_warp + 5 * max_block;
+            let c6 = sb_warp + 6 * max_block;
+            let c7 = sb_warp + 7 * max_block;
+            let mut a0 = sb[c0 + r0 + lane];
+            let mut a1 = sb[c1 + r0 + lane];
+            let mut a2 = sb[c2 + r0 + lane];
+            let mut a3 = sb[c3 + r0 + lane];
+            let mut a4 = sb[c4 + r0 + lane];
+            let mut a5 = sb[c5 + r0 + lane];
+            let mut a6 = sb[c6 + r0 + lane];
+            let mut a7 = sb[c7 + r0 + lane];
             let mut k = 0usize;
             while k < pb {
                 let v = sa[k * TRSM_SMEM_STRIDE + lane];
@@ -3376,77 +5258,37 @@ fn trsm_left_gemm_update_warp<F: Float>(
                 a1 -= v * sb[c1 + p0 + k];
                 a2 -= v * sb[c2 + p0 + k];
                 a3 -= v * sb[c3 + p0 + k];
+                a4 -= v * sb[c4 + p0 + k];
+                a5 -= v * sb[c5 + p0 + k];
+                a6 -= v * sb[c6 + p0 + k];
+                a7 -= v * sb[c7 + p0 + k];
                 k += 1;
             }
+            if col_base < n {
+                sb[c0 + r0 + lane] = a0;
+            }
+            if col_base + 1 < n {
+                sb[c1 + r0 + lane] = a1;
+            }
+            if col_base + 2 < n {
+                sb[c2 + r0 + lane] = a2;
+            }
+            if col_base + 3 < n {
+                sb[c3 + r0 + lane] = a3;
+            }
+            if col_base + 4 < n {
+                sb[c4 + r0 + lane] = a4;
+            }
+            if col_base + 5 < n {
+                sb[c5 + r0 + lane] = a5;
+            }
+            if col_base + 6 < n {
+                sb[c6 + r0 + lane] = a6;
+            }
+            if col_base + 7 < n {
+                sb[c7 + r0 + lane] = a7;
+            }
         }
-        if col_base < n {
-            sb[c0 + r0 + lane] = a0;
-        }
-        if col_base + 1 < n {
-            sb[c1 + r0 + lane] = a1;
-        }
-        if col_base + 2 < n {
-            sb[c2 + r0 + lane] = a2;
-        }
-        if col_base + 3 < n {
-            sb[c3 + r0 + lane] = a3;
-        }
-    } else {
-        // cols_per_warp == 8: 8x register reuse of sa[k, lane].
-        let c0 = sb_warp;
-        let c1 = sb_warp + max_block;
-        let c2 = sb_warp + 2 * max_block;
-        let c3 = sb_warp + 3 * max_block;
-        let c4 = sb_warp + 4 * max_block;
-        let c5 = sb_warp + 5 * max_block;
-        let c6 = sb_warp + 6 * max_block;
-        let c7 = sb_warp + 7 * max_block;
-        let mut a0 = sb[c0 + r0 + lane];
-        let mut a1 = sb[c1 + r0 + lane];
-        let mut a2 = sb[c2 + r0 + lane];
-        let mut a3 = sb[c3 + r0 + lane];
-        let mut a4 = sb[c4 + r0 + lane];
-        let mut a5 = sb[c5 + r0 + lane];
-        let mut a6 = sb[c6 + r0 + lane];
-        let mut a7 = sb[c7 + r0 + lane];
-        let mut k = 0usize;
-        while k < pb {
-            let v = sa[k * TRSM_SMEM_STRIDE + lane];
-            a0 -= v * sb[c0 + p0 + k];
-            a1 -= v * sb[c1 + p0 + k];
-            a2 -= v * sb[c2 + p0 + k];
-            a3 -= v * sb[c3 + p0 + k];
-            a4 -= v * sb[c4 + p0 + k];
-            a5 -= v * sb[c5 + p0 + k];
-            a6 -= v * sb[c6 + p0 + k];
-            a7 -= v * sb[c7 + p0 + k];
-            k += 1;
-        }
-        if col_base < n {
-            sb[c0 + r0 + lane] = a0;
-        }
-        if col_base + 1 < n {
-            sb[c1 + r0 + lane] = a1;
-        }
-        if col_base + 2 < n {
-            sb[c2 + r0 + lane] = a2;
-        }
-        if col_base + 3 < n {
-            sb[c3 + r0 + lane] = a3;
-        }
-        if col_base + 4 < n {
-            sb[c4 + r0 + lane] = a4;
-        }
-        if col_base + 5 < n {
-            sb[c5 + r0 + lane] = a5;
-        }
-        if col_base + 6 < n {
-            sb[c6 + r0 + lane] = a6;
-        }
-        if col_base + 7 < n {
-            sb[c7 + r0 + lane] = a7;
-        }
-    }
     }
 }
 
@@ -3459,7 +5301,11 @@ fn trsm_left_gemm_update_warp<F: Float>(
 /// intra-panel trailing updates cooperatively through padded shared tile `sa` so `A` is loaded
 /// once per 32x32 tile and reused across all `warps * cols_per_warp` columns.
 #[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments, clippy::collapsible_if, clippy::manual_div_ceil)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::collapsible_if,
+    clippy::manual_div_ceil
+)]
 fn trsm_left_fused_panel_kernel<F: Float>(
     a: &Array<F>,
     b: &mut Array<F>,
@@ -3577,17 +5423,7 @@ fn trsm_left_fused_panel_kernel<F: Float>(
                     }
                 } else {
                     trsm_left_solve4_warp(
-                        &sa,
-                        &mut sb,
-                        sb_warp,
-                        max_block,
-                        p0,
-                        pb,
-                        col_base,
-                        n,
-                        inv_d,
-                        true,
-                        is_unit,
+                        &sa, &mut sb, sb_warp, max_block, p0, pb, col_base, n, inv_d, true, is_unit,
                     );
                     if comptime!(cols_per_warp == 8) {
                         trsm_left_solve4_warp(
@@ -3731,16 +5567,7 @@ fn trsm_left_fused_panel_kernel<F: Float>(
                     }
                 } else {
                     trsm_left_solve4_warp(
-                        &sa,
-                        &mut sb,
-                        sb_warp,
-                        max_block,
-                        p0,
-                        pb,
-                        col_base,
-                        n,
-                        inv_d,
-                        false,
+                        &sa, &mut sb, sb_warp, max_block, p0, pb, col_base, n, inv_d, false,
                         is_unit,
                     );
                     if comptime!(cols_per_warp == 8) {
@@ -4160,178 +5987,178 @@ fn trsm_right_gemm_update_warp<F: Float>(
 ) {
     let lane = UNIT_POS_X as usize;
     if lane < cb {
-    if comptime!(rows_per_cta == 8) {
-        let r0 = warp;
-        if r0 < nr {
-            let mut acc = sb[r0 * sb_stride + c0 + lane];
+        if comptime!(rows_per_cta == 8) {
+            let r0 = warp;
+            if r0 < nr {
+                let mut acc = sb[r0 * sb_stride + c0 + lane];
+                let x0 = r0 * sb_stride + p0;
+                if pb == TRSM_BLOCK_SIZE {
+                    #[unroll]
+                    for k in 0..TRSM_BLOCK_SIZE {
+                        acc -= sb[x0 + k] * sa[k * TRSM_SMEM_STRIDE + lane];
+                    }
+                } else {
+                    let mut k = 0usize;
+                    while k < pb {
+                        acc -= sb[x0 + k] * sa[k * TRSM_SMEM_STRIDE + lane];
+                        k += 1;
+                    }
+                }
+                sb[r0 * sb_stride + c0 + lane] = acc;
+            }
+        } else if comptime!(rows_per_cta == 16) {
+            let r0 = warp;
+            let r1 = warp + TRSM_WARPS;
+            let mut a0 = sb[r0 * sb_stride + c0 + lane];
+            let mut a1 = sb[r1 * sb_stride + c0 + lane];
             let x0 = r0 * sb_stride + p0;
+            let x1 = r1 * sb_stride + p0;
             if pb == TRSM_BLOCK_SIZE {
                 #[unroll]
                 for k in 0..TRSM_BLOCK_SIZE {
-                    acc -= sb[x0 + k] * sa[k * TRSM_SMEM_STRIDE + lane];
+                    let v = sa[k * TRSM_SMEM_STRIDE + lane];
+                    a0 -= sb[x0 + k] * v;
+                    a1 -= sb[x1 + k] * v;
                 }
             } else {
                 let mut k = 0usize;
                 while k < pb {
-                    acc -= sb[x0 + k] * sa[k * TRSM_SMEM_STRIDE + lane];
+                    let v = sa[k * TRSM_SMEM_STRIDE + lane];
+                    a0 -= sb[x0 + k] * v;
+                    a1 -= sb[x1 + k] * v;
                     k += 1;
                 }
             }
-            sb[r0 * sb_stride + c0 + lane] = acc;
-        }
-    } else if comptime!(rows_per_cta == 16) {
-        let r0 = warp;
-        let r1 = warp + TRSM_WARPS;
-        let mut a0 = sb[r0 * sb_stride + c0 + lane];
-        let mut a1 = sb[r1 * sb_stride + c0 + lane];
-        let x0 = r0 * sb_stride + p0;
-        let x1 = r1 * sb_stride + p0;
-        if pb == TRSM_BLOCK_SIZE {
-            #[unroll]
-            for k in 0..TRSM_BLOCK_SIZE {
-                let v = sa[k * TRSM_SMEM_STRIDE + lane];
-                a0 -= sb[x0 + k] * v;
-                a1 -= sb[x1 + k] * v;
+            if r0 < nr {
+                sb[r0 * sb_stride + c0 + lane] = a0;
+            }
+            if r1 < nr {
+                sb[r1 * sb_stride + c0 + lane] = a1;
+            }
+        } else if comptime!(rows_per_cta == 32) {
+            let r0 = warp;
+            let r1 = warp + TRSM_WARPS;
+            let r2 = warp + 2 * TRSM_WARPS;
+            let r3 = warp + 3 * TRSM_WARPS;
+            let mut a0 = sb[r0 * sb_stride + c0 + lane];
+            let mut a1 = sb[r1 * sb_stride + c0 + lane];
+            let mut a2 = sb[r2 * sb_stride + c0 + lane];
+            let mut a3 = sb[r3 * sb_stride + c0 + lane];
+            let x0 = r0 * sb_stride + p0;
+            let x1 = r1 * sb_stride + p0;
+            let x2 = r2 * sb_stride + p0;
+            let x3 = r3 * sb_stride + p0;
+            if pb == TRSM_BLOCK_SIZE {
+                #[unroll]
+                for k in 0..TRSM_BLOCK_SIZE {
+                    let v = sa[k * TRSM_SMEM_STRIDE + lane];
+                    a0 -= sb[x0 + k] * v;
+                    a1 -= sb[x1 + k] * v;
+                    a2 -= sb[x2 + k] * v;
+                    a3 -= sb[x3 + k] * v;
+                }
+            } else {
+                let mut k = 0usize;
+                while k < pb {
+                    let v = sa[k * TRSM_SMEM_STRIDE + lane];
+                    a0 -= sb[x0 + k] * v;
+                    a1 -= sb[x1 + k] * v;
+                    a2 -= sb[x2 + k] * v;
+                    a3 -= sb[x3 + k] * v;
+                    k += 1;
+                }
+            }
+            if r0 < nr {
+                sb[r0 * sb_stride + c0 + lane] = a0;
+            }
+            if r1 < nr {
+                sb[r1 * sb_stride + c0 + lane] = a1;
+            }
+            if r2 < nr {
+                sb[r2 * sb_stride + c0 + lane] = a2;
+            }
+            if r3 < nr {
+                sb[r3 * sb_stride + c0 + lane] = a3;
             }
         } else {
-            let mut k = 0usize;
-            while k < pb {
-                let v = sa[k * TRSM_SMEM_STRIDE + lane];
-                a0 -= sb[x0 + k] * v;
-                a1 -= sb[x1 + k] * v;
-                k += 1;
+            // rows_per_cta == 64: 8x register reuse of sa[k, lane].
+            let r0 = warp;
+            let r1 = warp + TRSM_WARPS;
+            let r2 = warp + 2 * TRSM_WARPS;
+            let r3 = warp + 3 * TRSM_WARPS;
+            let r4 = warp + 4 * TRSM_WARPS;
+            let r5 = warp + 5 * TRSM_WARPS;
+            let r6 = warp + 6 * TRSM_WARPS;
+            let r7 = warp + 7 * TRSM_WARPS;
+            let mut a0 = sb[r0 * sb_stride + c0 + lane];
+            let mut a1 = sb[r1 * sb_stride + c0 + lane];
+            let mut a2 = sb[r2 * sb_stride + c0 + lane];
+            let mut a3 = sb[r3 * sb_stride + c0 + lane];
+            let mut a4 = sb[r4 * sb_stride + c0 + lane];
+            let mut a5 = sb[r5 * sb_stride + c0 + lane];
+            let mut a6 = sb[r6 * sb_stride + c0 + lane];
+            let mut a7 = sb[r7 * sb_stride + c0 + lane];
+            let x0 = r0 * sb_stride + p0;
+            let x1 = r1 * sb_stride + p0;
+            let x2 = r2 * sb_stride + p0;
+            let x3 = r3 * sb_stride + p0;
+            let x4 = r4 * sb_stride + p0;
+            let x5 = r5 * sb_stride + p0;
+            let x6 = r6 * sb_stride + p0;
+            let x7 = r7 * sb_stride + p0;
+            if pb == TRSM_BLOCK_SIZE {
+                #[unroll]
+                for k in 0..TRSM_BLOCK_SIZE {
+                    let v = sa[k * TRSM_SMEM_STRIDE + lane];
+                    a0 -= sb[x0 + k] * v;
+                    a1 -= sb[x1 + k] * v;
+                    a2 -= sb[x2 + k] * v;
+                    a3 -= sb[x3 + k] * v;
+                    a4 -= sb[x4 + k] * v;
+                    a5 -= sb[x5 + k] * v;
+                    a6 -= sb[x6 + k] * v;
+                    a7 -= sb[x7 + k] * v;
+                }
+            } else {
+                let mut k = 0usize;
+                while k < pb {
+                    let v = sa[k * TRSM_SMEM_STRIDE + lane];
+                    a0 -= sb[x0 + k] * v;
+                    a1 -= sb[x1 + k] * v;
+                    a2 -= sb[x2 + k] * v;
+                    a3 -= sb[x3 + k] * v;
+                    a4 -= sb[x4 + k] * v;
+                    a5 -= sb[x5 + k] * v;
+                    a6 -= sb[x6 + k] * v;
+                    a7 -= sb[x7 + k] * v;
+                    k += 1;
+                }
+            }
+            if r0 < nr {
+                sb[r0 * sb_stride + c0 + lane] = a0;
+            }
+            if r1 < nr {
+                sb[r1 * sb_stride + c0 + lane] = a1;
+            }
+            if r2 < nr {
+                sb[r2 * sb_stride + c0 + lane] = a2;
+            }
+            if r3 < nr {
+                sb[r3 * sb_stride + c0 + lane] = a3;
+            }
+            if r4 < nr {
+                sb[r4 * sb_stride + c0 + lane] = a4;
+            }
+            if r5 < nr {
+                sb[r5 * sb_stride + c0 + lane] = a5;
+            }
+            if r6 < nr {
+                sb[r6 * sb_stride + c0 + lane] = a6;
+            }
+            if r7 < nr {
+                sb[r7 * sb_stride + c0 + lane] = a7;
             }
         }
-        if r0 < nr {
-            sb[r0 * sb_stride + c0 + lane] = a0;
-        }
-        if r1 < nr {
-            sb[r1 * sb_stride + c0 + lane] = a1;
-        }
-    } else if comptime!(rows_per_cta == 32) {
-        let r0 = warp;
-        let r1 = warp + TRSM_WARPS;
-        let r2 = warp + 2 * TRSM_WARPS;
-        let r3 = warp + 3 * TRSM_WARPS;
-        let mut a0 = sb[r0 * sb_stride + c0 + lane];
-        let mut a1 = sb[r1 * sb_stride + c0 + lane];
-        let mut a2 = sb[r2 * sb_stride + c0 + lane];
-        let mut a3 = sb[r3 * sb_stride + c0 + lane];
-        let x0 = r0 * sb_stride + p0;
-        let x1 = r1 * sb_stride + p0;
-        let x2 = r2 * sb_stride + p0;
-        let x3 = r3 * sb_stride + p0;
-        if pb == TRSM_BLOCK_SIZE {
-            #[unroll]
-            for k in 0..TRSM_BLOCK_SIZE {
-                let v = sa[k * TRSM_SMEM_STRIDE + lane];
-                a0 -= sb[x0 + k] * v;
-                a1 -= sb[x1 + k] * v;
-                a2 -= sb[x2 + k] * v;
-                a3 -= sb[x3 + k] * v;
-            }
-        } else {
-            let mut k = 0usize;
-            while k < pb {
-                let v = sa[k * TRSM_SMEM_STRIDE + lane];
-                a0 -= sb[x0 + k] * v;
-                a1 -= sb[x1 + k] * v;
-                a2 -= sb[x2 + k] * v;
-                a3 -= sb[x3 + k] * v;
-                k += 1;
-            }
-        }
-        if r0 < nr {
-            sb[r0 * sb_stride + c0 + lane] = a0;
-        }
-        if r1 < nr {
-            sb[r1 * sb_stride + c0 + lane] = a1;
-        }
-        if r2 < nr {
-            sb[r2 * sb_stride + c0 + lane] = a2;
-        }
-        if r3 < nr {
-            sb[r3 * sb_stride + c0 + lane] = a3;
-        }
-    } else {
-        // rows_per_cta == 64: 8x register reuse of sa[k, lane].
-        let r0 = warp;
-        let r1 = warp + TRSM_WARPS;
-        let r2 = warp + 2 * TRSM_WARPS;
-        let r3 = warp + 3 * TRSM_WARPS;
-        let r4 = warp + 4 * TRSM_WARPS;
-        let r5 = warp + 5 * TRSM_WARPS;
-        let r6 = warp + 6 * TRSM_WARPS;
-        let r7 = warp + 7 * TRSM_WARPS;
-        let mut a0 = sb[r0 * sb_stride + c0 + lane];
-        let mut a1 = sb[r1 * sb_stride + c0 + lane];
-        let mut a2 = sb[r2 * sb_stride + c0 + lane];
-        let mut a3 = sb[r3 * sb_stride + c0 + lane];
-        let mut a4 = sb[r4 * sb_stride + c0 + lane];
-        let mut a5 = sb[r5 * sb_stride + c0 + lane];
-        let mut a6 = sb[r6 * sb_stride + c0 + lane];
-        let mut a7 = sb[r7 * sb_stride + c0 + lane];
-        let x0 = r0 * sb_stride + p0;
-        let x1 = r1 * sb_stride + p0;
-        let x2 = r2 * sb_stride + p0;
-        let x3 = r3 * sb_stride + p0;
-        let x4 = r4 * sb_stride + p0;
-        let x5 = r5 * sb_stride + p0;
-        let x6 = r6 * sb_stride + p0;
-        let x7 = r7 * sb_stride + p0;
-        if pb == TRSM_BLOCK_SIZE {
-            #[unroll]
-            for k in 0..TRSM_BLOCK_SIZE {
-                let v = sa[k * TRSM_SMEM_STRIDE + lane];
-                a0 -= sb[x0 + k] * v;
-                a1 -= sb[x1 + k] * v;
-                a2 -= sb[x2 + k] * v;
-                a3 -= sb[x3 + k] * v;
-                a4 -= sb[x4 + k] * v;
-                a5 -= sb[x5 + k] * v;
-                a6 -= sb[x6 + k] * v;
-                a7 -= sb[x7 + k] * v;
-            }
-        } else {
-            let mut k = 0usize;
-            while k < pb {
-                let v = sa[k * TRSM_SMEM_STRIDE + lane];
-                a0 -= sb[x0 + k] * v;
-                a1 -= sb[x1 + k] * v;
-                a2 -= sb[x2 + k] * v;
-                a3 -= sb[x3 + k] * v;
-                a4 -= sb[x4 + k] * v;
-                a5 -= sb[x5 + k] * v;
-                a6 -= sb[x6 + k] * v;
-                a7 -= sb[x7 + k] * v;
-                k += 1;
-            }
-        }
-        if r0 < nr {
-            sb[r0 * sb_stride + c0 + lane] = a0;
-        }
-        if r1 < nr {
-            sb[r1 * sb_stride + c0 + lane] = a1;
-        }
-        if r2 < nr {
-            sb[r2 * sb_stride + c0 + lane] = a2;
-        }
-        if r3 < nr {
-            sb[r3 * sb_stride + c0 + lane] = a3;
-        }
-        if r4 < nr {
-            sb[r4 * sb_stride + c0 + lane] = a4;
-        }
-        if r5 < nr {
-            sb[r5 * sb_stride + c0 + lane] = a5;
-        }
-        if r6 < nr {
-            sb[r6 * sb_stride + c0 + lane] = a6;
-        }
-        if r7 < nr {
-            sb[r7 * sb_stride + c0 + lane] = a7;
-        }
-    }
     }
 }
 
@@ -4615,8 +6442,7 @@ fn trsm_right_fused_panel_kernel<F: Float>(
             } else if lane < cb {
                 let mut k = warp;
                 while k < pb {
-                    sa[k * TRSM_SMEM_STRIDE + lane] =
-                        a[a_off + (c0 + lane) + (p0 + k) * lda];
+                    sa[k * TRSM_SMEM_STRIDE + lane] = a[a_off + (c0 + lane) + (p0 + k) * lda];
                     k += TRSM_WARPS;
                 }
             }
@@ -4823,8 +6649,7 @@ pub(crate) fn gemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::Fl
     // Column-major `vec4` packs along `m` (for `C` and `NoTrans A`), along `n` ONLY when
     // `trans_b == Trans`, and along `k` ONLY when `trans_a == Trans || trans_b == NoTrans`.
     let n_vec4_ok = trans_b == Transpose::NoTrans || (n & 3) == 0;
-    let k_vec4_ok =
-        (trans_a == Transpose::NoTrans && trans_b == Transpose::Trans) || (k & 3) == 0;
+    let k_vec4_ok = (trans_a == Transpose::NoTrans && trans_b == Transpose::Trans) || (k & 3) == 0;
     if core::mem::size_of::<F>() == 4
         && k >= 16
         && (m & 3) == 0

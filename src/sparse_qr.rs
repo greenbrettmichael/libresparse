@@ -129,18 +129,18 @@ fn build_ata_adjacency(
 #[derive(Debug, Clone)]
 pub(crate) struct QrFrontMeta {
     pub col_start: usize,
-    pub ncols: usize,         // k_s
-    pub front_width: usize,   // w_s = k_s + m_off
-    pub front_height: usize,  // h_s = r_orig + sum(r_cb(children))
+    pub ncols: usize,          // k_s
+    pub front_width: usize,    // w_s = k_s + m_off
+    pub front_height: usize,   // h_s = r_orig + sum(r_cb(children))
     pub num_reflectors: usize, // p_s = min(h_s, w_s)
     pub r_orig: usize,
-    pub r_cb: usize,          // contribution rows passed to parent
-    pub front_offset: usize,  // offset in flat front_values (h_s * w_s)
-    pub tau_offset: usize,    // offset in flat tau_values (p_s)
-    pub rhs_row_offset: usize, // offset in sum_s h_s
-    pub row_offset: usize,    // offset in snode_cols_flat (length w_s)
-    pub rel_map_offset: usize, // offset in child_rel_maps_flat (length m_off)
-    pub parent: usize,        // usize::MAX if root
+    pub r_cb: usize,            // contribution rows passed to parent
+    pub front_offset: usize,    // offset in flat front_values (h_s * w_s)
+    pub tau_offset: usize,      // offset in flat tau_values (p_s)
+    pub rhs_row_offset: usize,  // offset in sum_s h_s
+    pub row_offset: usize,      // offset in snode_cols_flat (length w_s)
+    pub rel_map_offset: usize,  // offset in child_rel_maps_flat (length m_off)
+    pub parent: usize,          // usize::MAX if root
     pub child_row_start: usize, // row start inside parent front
 }
 

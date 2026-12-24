@@ -2256,9 +2256,8 @@ fn trsm_vbatched_left_smem16_kernel<F: Float + CubeElement>(
                     }
                     s_b[base + k2 * 17usize + tx] = b2;
 
-                    let mut b1 = s_b[base + k1 * 17usize + tx]
-                        - s_a[a3 + k1] * b3
-                        - s_a[a2 + k1] * b2;
+                    let mut b1 =
+                        s_b[base + k1 * 17usize + tx] - s_a[a3 + k1] * b3 - s_a[a2 + k1] * b2;
                     if comptime!(!is_unit) {
                         b1 = b1 * s_a[a1 + k1];
                     }
@@ -2559,9 +2558,8 @@ fn trsm_vbatched_left_panel8_kernel<F: Float + CubeElement>(
                         s_b[r1 * b_stride + tx] = x1;
 
                         let r2 = kb + 2;
-                        let mut x2 = s_b[r2 * b_stride + tx]
-                            - s_a[r2] * x0
-                            - s_a[a_stride + r2] * x1;
+                        let mut x2 =
+                            s_b[r2 * b_stride + tx] - s_a[r2] * x0 - s_a[a_stride + r2] * x1;
                         if comptime!(!is_unit) {
                             x2 = x2 * s_a[2usize * a_stride + r2];
                         }
@@ -2633,8 +2631,7 @@ fn trsm_vbatched_left_panel8_kernel<F: Float + CubeElement>(
                             let mut acc = s_b[ri * b_stride + tx];
                             let mut j = 0usize;
                             while j < i {
-                                acc = acc
-                                    - s_a[j * a_stride + ri] * s_b[(kb + j) * b_stride + tx];
+                                acc = acc - s_a[j * a_stride + ri] * s_b[(kb + j) * b_stride + tx];
                                 j += 1;
                             }
                             if comptime!(!is_unit) {
@@ -2734,8 +2731,7 @@ fn trsm_vbatched_left_panel8_kernel<F: Float + CubeElement>(
                         let mut acc = s_b[ri * b_stride + tx];
                         let mut j = i + 1;
                         while j < plen {
-                            acc = acc
-                                - s_a[j * a_stride + ri] * s_b[(kb + j) * b_stride + tx];
+                            acc = acc - s_a[j * a_stride + ri] * s_b[(kb + j) * b_stride + tx];
                             j += 1;
                         }
                         if comptime!(!is_unit) {
@@ -4776,8 +4772,8 @@ fn potrf_vbatched_l2_2d_kernel<F: Float>(
                                 let p0 = a[ao + r + k0 * lda] * inv0;
                                 let p1 = (a[ao + r + k1 * lda] - p0 * l10) * inv1;
                                 let p2 = (a[ao + r + k2 * lda] - p0 * l20 - p1 * l21) * inv2;
-                                let p3 = (a[ao + r + k3 * lda] - p0 * l30 - p1 * l31 - p2 * l32)
-                                    * inv3;
+                                let p3 =
+                                    (a[ao + r + k3 * lda] - p0 * l30 - p1 * l31 - p2 * l32) * inv3;
                                 a[ao + r + k0 * lda] = p0;
                                 a[ao + r + k1 * lda] = p1;
                                 a[ao + r + k2 * lda] = p2;
@@ -4790,8 +4786,8 @@ fn potrf_vbatched_l2_2d_kernel<F: Float>(
                                 let p0 = a[ao + k0 + r * lda] * inv0;
                                 let p1 = (a[ao + k1 + r * lda] - p0 * l10) * inv1;
                                 let p2 = (a[ao + k2 + r * lda] - p0 * l20 - p1 * l21) * inv2;
-                                let p3 = (a[ao + k3 + r * lda] - p0 * l30 - p1 * l31 - p2 * l32)
-                                    * inv3;
+                                let p3 =
+                                    (a[ao + k3 + r * lda] - p0 * l30 - p1 * l31 - p2 * l32) * inv3;
                                 a[ao + k0 + r * lda] = p0;
                                 a[ao + k1 + r * lda] = p1;
                                 a[ao + k2 + r * lda] = p2;
@@ -7285,7 +7281,8 @@ fn geqrf_vbatched_kernel<F: Float>(
                 a[ao + k + c * lda] -= sc;
                 let mut r2 = k + 1;
                 while r2 < m {
-                    let ark = a[ao + r2 + k * lda]; a[ao + r2 + c * lda] -= sc * ark;
+                    let ark = a[ao + r2 + k * lda];
+                    a[ao + r2 + c * lda] -= sc * ark;
                     r2 += 1;
                 }
                 c += block_size;
@@ -8361,7 +8358,9 @@ pub fn syevd_strided_batched<R: Runtime, F: Float + CubeElement + num_traits::Fl
     }
     let eigenvalues = BatchedDenseMatrix::from_col_major(client, nb, n, 1, &all_w)?;
     let eigenvectors = if want_v {
-        Some(BatchedDenseMatrix::from_col_major(client, nb, n, n, &all_v)?)
+        Some(BatchedDenseMatrix::from_col_major(
+            client, nb, n, n, &all_v,
+        )?)
     } else {
         None
     };
@@ -8606,7 +8605,11 @@ fn gesvd_batched_tiny_kernel<F: Float + CubeElement>(
                 }
                 let mut r = 0usize;
                 while r < m {
-                    s_u[off + r + col * m] = if r == best_e { F::new(1.0) } else { F::new(0.0) };
+                    s_u[off + r + col * m] = if r == best_e {
+                        F::new(1.0)
+                    } else {
+                        F::new(0.0)
+                    };
                     r += 1;
                 }
                 // Two CGS2 passes against columns 0..col.
@@ -8622,7 +8625,8 @@ fn gesvd_batched_tiny_kernel<F: Float + CubeElement>(
                         }
                         let mut rr2 = 0usize;
                         while rr2 < m {
-                            let up = s_u[off + rr2 + prev * m]; s_u[off + rr2 + col * m] -= dot * up;
+                            let up = s_u[off + rr2 + prev * m];
+                            s_u[off + rr2 + col * m] -= dot * up;
                             rr2 += 1;
                         }
                         prev += 1;
@@ -9045,7 +9049,11 @@ fn gesvd_batched_smem_kernel<F: Float + CubeElement>(
                 }
                 let mut r = 0usize;
                 while r < m {
-                    let v0 = if r == best_e { F::new(1.0) } else { F::new(0.0) };
+                    let v0 = if r == best_e {
+                        F::new(1.0)
+                    } else {
+                        F::new(0.0)
+                    };
                     if comptime!(!transposed_input) {
                         u_out[u_base + r + col * ldu] = v0;
                     } else {
@@ -9203,12 +9211,16 @@ pub fn gesvd_strided_batched<R: Runtime, F: Float + CubeElement + num_traits::Fl
 
     let s = BatchedDenseMatrix::<R, F>::uninit(client, nb, k, 1);
     let u = if want_vecs {
-        Some(BatchedDenseMatrix::<R, F>::uninit(client, nb, m_orig, u_cols))
+        Some(BatchedDenseMatrix::<R, F>::uninit(
+            client, nb, m_orig, u_cols,
+        ))
     } else {
         None
     };
     let vt = if want_vecs {
-        Some(BatchedDenseMatrix::<R, F>::uninit(client, nb, vt_rows, n_orig))
+        Some(BatchedDenseMatrix::<R, F>::uninit(
+            client, nb, vt_rows, n_orig,
+        ))
     } else {
         None
     };

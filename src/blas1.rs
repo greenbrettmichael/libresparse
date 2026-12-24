@@ -1155,9 +1155,15 @@ pub(crate) fn finish_reduce_sum_dual<R: Runtime, F: Float + CubeElement>(
         let next_blocks = reduce_blocks_scalar(cur_n);
         if next_blocks == 1 {
             let (src_a, src_b) = if read_from_a {
-                (scratch.buf_a.as_array_arg(), scratch.rr_buf_a.as_array_arg())
+                (
+                    scratch.buf_a.as_array_arg(),
+                    scratch.rr_buf_a.as_array_arg(),
+                )
             } else {
-                (scratch.buf_b.as_array_arg(), scratch.rr_buf_b.as_array_arg())
+                (
+                    scratch.buf_b.as_array_arg(),
+                    scratch.rr_buf_b.as_array_arg(),
+                )
             };
             unsafe {
                 reduce_sum_dual_stage_kernel::launch_unchecked::<F, R>(
@@ -2752,4 +2758,3 @@ pub fn add_diag_sq_mul<R: Runtime, F: Float + CubeElement>(
     }
     Ok(())
 }
-

@@ -157,10 +157,7 @@ mod cuda_driver {
         }
         unsafe {
             Ok(CudaDriverApi {
-                init: core::mem::transmute::<*mut c_void, FnCuInit>(load_symbol(
-                    lib,
-                    b"cuInit\0",
-                )?),
+                init: core::mem::transmute::<*mut c_void, FnCuInit>(load_symbol(lib, b"cuInit\0")?),
                 ctx_get_current: core::mem::transmute::<*mut c_void, FnCuCtxGetCurrent>(
                     load_symbol(lib, b"cuCtxGetCurrent\0")?,
                 ),
@@ -1208,9 +1205,8 @@ fn wgpu_copy_d2d(
     dst_offset: u64,
     bytes: u64,
 ) {
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some(label),
-    });
+    let mut encoder =
+        device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
     if src == dst {
         let scratch = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("libresparse_d2d_same_slab_scratch"),

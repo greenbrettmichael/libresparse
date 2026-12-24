@@ -237,7 +237,10 @@ fn build_sddmm_pattern<F: BenchFloat>(n: usize, deg: usize) -> (Vec<i32>, Vec<i3
 }
 
 fn bench_pillar1<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
-    println!("\n--- Pillar 1: SpVV, Multi-RHS SpSM & SDDMM ({}) ---", F::NAME);
+    println!(
+        "\n--- Pillar 1: SpVV, Multi-RHS SpSM & SDDMM ({}) ---",
+        F::NAME
+    );
 
     // 1. SpVV: nnz = 262,144 into n = 2,097,152
     let n_vec = 2_097_152usize;
@@ -254,10 +257,7 @@ fn bench_pillar1<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
     let t_spvv = time_op(client, 3, 15, || {
         let _ = spvv(client, &sv, &y_vec).unwrap();
     });
-    println!(
-        "  SpVV (nnz=262K, n=2.1M):             {:.3} ms",
-        t_spvv
-    );
+    println!("  SpVV (nnz=262K, n=2.1M):             {:.3} ms", t_spvv);
 
     // 2. SpSM: 2D 256x256 lower triangular (n=65,536, nnz~196K, 511 levels), nrhs=8 and 32
     let (n, rp, ci, vals) = build_2d_lower_tri::<F>(256, 256);
@@ -335,10 +335,7 @@ fn bench_pillar2<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
     let t_csc = time_op(client, 2, 10, || {
         let _ = csr_to_csc(client, &a512).unwrap();
     });
-    println!(
-        "  csr_to_csc 2D-512^2 (1.31M nnz):     {:.3} ms",
-        t_csc
-    );
+    println!("  csr_to_csc 2D-512^2 (1.31M nnz):     {:.3} ms", t_csc);
 
     // 2. Complex zcsr_transpose & zcsr_spgemm on 2D 256x256 (n=65,536, nnz=327K)
     let (n256, rp256, ci256, v256) = build_2d_laplacian::<F>(256, 256);
@@ -354,14 +351,8 @@ fn bench_pillar2<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
     let t_zspg = time_op(client, 2, 8, || {
         let _ = zcsr_spgemm(client, &za, &za).unwrap();
     });
-    println!(
-        "  zcsr_transpose 2D-256^2 (327K nnz):  {:.3} ms",
-        t_ztr
-    );
-    println!(
-        "  zcsr_spgemm A*A 2D-256^2 (850K C):   {:.3} ms",
-        t_zspg
-    );
+    println!("  zcsr_transpose 2D-256^2 (327K nnz):  {:.3} ms", t_ztr);
+    println!("  zcsr_spgemm A*A 2D-256^2 (850K C):   {:.3} ms", t_zspg);
 }
 
 fn bench_pillar3<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
@@ -385,10 +376,7 @@ fn bench_pillar3<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
     let t_nopiv = time_op(client, 2, 10, || {
         gtsv2_nopivot(client, m_big, &dl, &d, &du, &mut x).unwrap();
     });
-    println!(
-        "  gtsv2_nopivot (m=262,144):           {:.3} ms",
-        t_nopiv
-    );
+    println!("  gtsv2_nopivot (m=262,144):           {:.3} ms", t_nopiv);
 
     // 2. gtsv2 (pivoted): m = 65,536
     let m_piv = 65_536usize;
@@ -399,10 +387,7 @@ fn bench_pillar3<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
     let t_piv = time_op(client, 2, 8, || {
         gtsv2(client, m_piv, &dl_p, &d_p, &du_p, &mut x_p).unwrap();
     });
-    println!(
-        "  gtsv2 pivoted (m=65,536):            {:.3} ms",
-        t_piv
-    );
+    println!("  gtsv2 pivoted (m=65,536):            {:.3} ms", t_piv);
 
     // 3. gtsv2_nopivot_strided_batch: batch=1024, m=1024 (1.05M eqs)
     let b_cnt = 1024usize;
@@ -416,8 +401,7 @@ fn bench_pillar3<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
         .collect();
     let mut x_b = DeviceVec::from_slice(client, &rhs_b);
     let t_batch = time_op(client, 2, 10, || {
-        gtsv2_nopivot_strided_batch(client, m_b, &dl_b, &d_b, &du_b, &mut x_b, b_cnt, m_b)
-            .unwrap();
+        gtsv2_nopivot_strided_batch(client, m_b, &dl_b, &d_b, &du_b, &mut x_b, b_cnt, m_b).unwrap();
     });
     let eq_per_s = (tot as f64) / (t_batch * 1e3); // Meq/s
     println!(
@@ -454,14 +438,18 @@ fn bench_pillar4<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
         F::NAME
     );
 
-    for &(label, nx, ny, nz) in &[("2D-256^2 (65.5K)", 256, 256, 1), ("3D-24^3 (13.8K)", 24, 24, 24)] {
+    for &(label, nx, ny, nz) in &[
+        ("2D-256^2 (65.5K)", 256, 256, 1),
+        ("3D-24^3 (13.8K)", 24, 24, 24),
+    ] {
         let (n, rp, ci, vals) = if nz == 1 {
             build_2d_laplacian::<F>(nx, ny)
         } else {
             build_3d_laplacian::<F>(nx, ny, nz)
         };
         let a = CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap();
-        let mut solver = SparseCholesky::analyze_csr(client, &a, Ordering::NestedDissection).unwrap();
+        let mut solver =
+            SparseCholesky::analyze_csr(client, &a, Ordering::NestedDissection).unwrap();
         solver.factorize(client, &a).unwrap();
         let b_host: Vec<F> = (0..n)
             .map(|i| F::from_f64_lossy(1.0 + (i % 19) as f64 * 0.05))
@@ -477,7 +465,9 @@ fn bench_pillar4<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
             rtol: 0.0, // force exact 2 IR steps to match CUDSS_CONFIG_IR_N_STEPS=2
         };
         let t_ir = time_op(client, 2, 8, || {
-            let _ = solver.solve_refined(client, &a, &b, &mut x, &ir_cfg).unwrap();
+            let _ = solver
+                .solve_refined(client, &a, &b, &mut x, &ir_cfg)
+                .unwrap();
         });
         let t_shift = time_op(client, 1, 5, || {
             solver
@@ -531,7 +521,9 @@ fn bench_pillar5<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
         let mut packed_x_dev = DeviceVec::<R, F>::zeros(client, batch * n);
 
         let t_bfac = time_op(client, 2, 8, || {
-            bchol.factorize_packed_values(client, &packed_v_dev).unwrap();
+            bchol
+                .factorize_packed_values(client, &packed_v_dev)
+                .unwrap();
         });
         let t_bslv = time_op(client, 2, 8, || {
             bchol
@@ -572,7 +564,9 @@ fn bench_pillar5<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
     // 3. HybridSparseCholesky: 3D 24^3 (n=13,824) in-core vs forced hybrid-slabs (2 MB limit)
     let (n3d, rp3d, ci3d, v3d) = build_3d_laplacian::<F>(24, 24, 24);
     let a3d = CsrMatrix::from_host(client, n3d, n3d, &rp3d, &ci3d, &v3d).unwrap();
-    let b3d_h: Vec<F> = (0..n3d).map(|i| F::from_f64_lossy(1.0 + (i % 7) as f64)).collect();
+    let b3d_h: Vec<F> = (0..n3d)
+        .map(|i| F::from_f64_lossy(1.0 + (i % 7) as f64))
+        .collect();
     let b3d = DeviceVec::from_slice(client, &b3d_h);
     let mut x3d = DeviceVec::<R, F>::zeros(client, n3d);
 

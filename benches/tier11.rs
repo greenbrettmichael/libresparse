@@ -555,8 +555,8 @@ fn bench_batched_spectral_suite<R: Runtime, F: BenchFloat>(client: &ComputeClien
         let gen_dev = BatchedDenseMatrix::from_col_major(client, batch, n, n, &gen_h).unwrap();
 
         // Warmup
-        let _ = syevd_strided_batched(client, Uplo::Lower, EigJob::ValuesAndVectors, &sym_dev)
-            .unwrap();
+        let _ =
+            syevd_strided_batched(client, Uplo::Lower, EigJob::ValuesAndVectors, &sym_dev).unwrap();
         let _ = gesvd_strided_batched(client, SvdJob::Thin, &gen_dev).unwrap();
         sync_device(client);
 
@@ -565,9 +565,8 @@ fn bench_batched_spectral_suite<R: Runtime, F: BenchFloat>(client: &ComputeClien
         for _ in 0..reps {
             sync_device(client);
             let t0 = Instant::now();
-            let _ =
-                syevd_strided_batched(client, Uplo::Lower, EigJob::ValuesAndVectors, &sym_dev)
-                    .unwrap();
+            let _ = syevd_strided_batched(client, Uplo::Lower, EigJob::ValuesAndVectors, &sym_dev)
+                .unwrap();
             sync_device(client);
             t_syev.push(t0.elapsed().as_secs_f64() * 1e3);
 

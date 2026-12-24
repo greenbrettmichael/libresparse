@@ -2250,4 +2250,3 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CsrMatrix<R, F> {
         Self::from_host(client, n, n, &full_rp, &full_ci, &full_vals)
     }
 }
-

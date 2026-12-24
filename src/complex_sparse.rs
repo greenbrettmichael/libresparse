@@ -1369,7 +1369,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
         ldx: usize,
     ) -> Result<()> {
         if !self.factorized {
-            return Err(LibreSparseError::NotFactorized("ComplexSparseCholesky::solve"));
+            return Err(LibreSparseError::NotFactorized(
+                "ComplexSparseCholesky::solve",
+            ));
         }
         let n = self.symbolic.n;
         if n == 0 || nrhs == 0 {
@@ -1686,7 +1688,16 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseCholes
         }
         let (b_re, b_im) = b.raw_bufs();
         let (x_re, x_im) = x.raw_bufs();
-        self.solve_raw(client, 1, b_re, b_im, self.symbolic.n, x_re, x_im, self.symbolic.n)
+        self.solve_raw(
+            client,
+            1,
+            b_re,
+            b_im,
+            self.symbolic.n,
+            x_re,
+            x_im,
+            self.symbolic.n,
+        )
     }
 
     /// Solve the Hermitian positive-definite system `A X = B` for multiple complex right-hand
@@ -1910,10 +1921,10 @@ fn batched_zldlt_small_snode_kernel<F: Float + CubeElement>(
     l_im: &mut Array<F>,
     cb_re: &mut Array<F>,
     cb_im: &mut Array<F>,
-    d_data: &mut Array<F>,           // [4*col + 0..4] = [d_re, d_im, sub_re, sub_im]
-    p_meta: &mut Array<u32>,         // [2*col + 0..2] = [d_type, local_perm]
+    d_data: &mut Array<F>,   // [4*col + 0..4] = [d_re, d_im, sub_re, sub_im]
+    p_meta: &mut Array<u32>, // [2*col + 0..2] = [d_type, local_perm]
     inertia: &mut Array<Atomic<u32>>, // [pos, neg, zero]
-    snode_plan: &Array<u32>,         // [0..8*ns] = snode_meta, [ids_off..] = batch snode IDs
+    snode_plan: &Array<u32>, // [0..8*ns] = snode_meta, [ids_off..] = batch snode IDs
     ids_off_u32: u32,
     alpha: F,
     zero_tol: F,
@@ -2137,8 +2148,6 @@ fn batched_zldlt_small_snode_kernel<F: Float + CubeElement>(
                         s_ctrl[4] += 1u32;
                     }
                 }
-                s_re[j * SMALL_LDLT_SMEM_STRIDE + j] = F::new(1.0);
-                s_im[j * SMALL_LDLT_SMEM_STRIDE + j] = F::new(0.0);
             }
             if tid > j && tid < k_s {
                 let pos = j * SMALL_LDLT_SMEM_STRIDE + tid;
@@ -2148,6 +2157,10 @@ fn batched_zldlt_small_snode_kernel<F: Float + CubeElement>(
                 s_im[pos] = wr * inv_i + wi * inv_r;
             }
             sync_cube();
+            if tid == 0 {
+                s_re[j * SMALL_LDLT_SMEM_STRIDE + j] = F::new(1.0);
+                s_im[j * SMALL_LDLT_SMEM_STRIDE + j] = F::new(0.0);
+            }
 
             if tid > j && tid < k_s {
                 let lr = s_re[j * SMALL_LDLT_SMEM_STRIDE + tid];
@@ -2245,12 +2258,6 @@ fn batched_zldlt_small_snode_kernel<F: Float + CubeElement>(
                         s_ctrl[5] += 2u32;
                     }
                 }
-                s_re[j * SMALL_LDLT_SMEM_STRIDE + j] = F::new(1.0);
-                s_im[j * SMALL_LDLT_SMEM_STRIDE + j] = F::new(0.0);
-                s_re[j * SMALL_LDLT_SMEM_STRIDE + (j + 1usize)] = F::new(0.0);
-                s_im[j * SMALL_LDLT_SMEM_STRIDE + (j + 1usize)] = F::new(0.0);
-                s_re[(j + 1usize) * SMALL_LDLT_SMEM_STRIDE + (j + 1usize)] = F::new(1.0);
-                s_im[(j + 1usize) * SMALL_LDLT_SMEM_STRIDE + (j + 1usize)] = F::new(0.0);
             }
 
             if tid > j + 1usize && tid < k_s {
@@ -2271,6 +2278,14 @@ fn batched_zldlt_small_snode_kernel<F: Float + CubeElement>(
                 s_im[p1] = n1r * inv_det_i + n1i * inv_det_r;
             }
             sync_cube();
+            if tid == 0 {
+                s_re[j * SMALL_LDLT_SMEM_STRIDE + j] = F::new(1.0);
+                s_im[j * SMALL_LDLT_SMEM_STRIDE + j] = F::new(0.0);
+                s_re[j * SMALL_LDLT_SMEM_STRIDE + (j + 1usize)] = F::new(0.0);
+                s_im[j * SMALL_LDLT_SMEM_STRIDE + (j + 1usize)] = F::new(0.0);
+                s_re[(j + 1usize) * SMALL_LDLT_SMEM_STRIDE + (j + 1usize)] = F::new(1.0);
+                s_im[(j + 1usize) * SMALL_LDLT_SMEM_STRIDE + (j + 1usize)] = F::new(0.0);
+            }
 
             if tid > j + 1usize && tid < k_s {
                 let p0 = j * SMALL_LDLT_SMEM_STRIDE + tid;
@@ -2728,17 +2743,7 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
 
         if sw_a != sw_b {
             global_z_sym_swap(
-                l_re,
-                l_im,
-                p_meta,
-                val_off,
-                nrows,
-                col_start,
-                sw_a,
-                sw_b,
-                k_s,
-                tid,
-                nthreads,
+                l_re, l_im, p_meta, val_off, nrows, col_start, sw_a, sw_b, k_s, tid, nthreads,
                 is_herm,
             );
             sync_cube();
@@ -2816,8 +2821,6 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
                         s_ctrl[4] += 1u32;
                     }
                 }
-                l_re[val_off + j + j * nrows] = F::new(1.0);
-                l_im[val_off + j + j * nrows] = F::new(0.0);
             }
             let rem = k_s - (j + 1usize);
             let mut r = j + 1usize + tid;
@@ -2837,6 +2840,10 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
                 r += nthreads;
             }
             sync_cube();
+            if tid == 0 {
+                l_re[val_off + j + j * nrows] = F::new(1.0);
+                l_im[val_off + j + j * nrows] = F::new(0.0);
+            }
 
             // Coalesced 1-warp-per-column lower-triangle rank-1 update:
             // A[gr, gc] -= L[gr, j] * (D_jj * L^*[gc, j]).
@@ -2970,12 +2977,6 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
                         s_ctrl[5] += 2u32;
                     }
                 }
-                l_re[val_off + j + j * nrows] = F::new(1.0);
-                l_im[val_off + j + j * nrows] = F::new(0.0);
-                l_re[val_off + (j + 1usize) + j * nrows] = F::new(0.0);
-                l_im[val_off + (j + 1usize) + j * nrows] = F::new(0.0);
-                l_re[val_off + (j + 1usize) + (j + 1usize) * nrows] = F::new(1.0);
-                l_im[val_off + (j + 1usize) + (j + 1usize) * nrows] = F::new(0.0);
             }
 
             let rem = k_s - (j + 2usize);
@@ -3009,6 +3010,14 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
                 r += nthreads;
             }
             sync_cube();
+            if tid == 0 {
+                l_re[val_off + j + j * nrows] = F::new(1.0);
+                l_im[val_off + j + j * nrows] = F::new(0.0);
+                l_re[val_off + (j + 1usize) + j * nrows] = F::new(0.0);
+                l_im[val_off + (j + 1usize) + j * nrows] = F::new(0.0);
+                l_re[val_off + (j + 1usize) + (j + 1usize) * nrows] = F::new(1.0);
+                l_im[val_off + (j + 1usize) + (j + 1usize) * nrows] = F::new(0.0);
+            }
 
             // Coalesced 1-warp-per-column lower-triangle rank-2 update:
             // v = D * L^*[gc, j..j+2], then A[gr, gc] -= L[gr, j]*v0 + L[gr, j+1]*v1.
@@ -3037,8 +3046,7 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
                         let l1r = s_l1_re[rr];
                         let l1i = s_l1_im[rr];
                         let dst = col_off + gr;
-                        l_re[dst] =
-                            l_re[dst] - ((l0r * v0r - l0i * v0i) + (l1r * v1r - l1i * v1i));
+                        l_re[dst] = l_re[dst] - ((l0r * v0r - l0i * v0i) + (l1r * v1r - l1i * v1i));
                         if comptime!(is_herm) && gr == gc {
                             l_im[dst] = F::new(0.0);
                         } else {
@@ -3074,8 +3082,7 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
                         let l1r = l_re[col_j1 + gr];
                         let l1i = l_im[col_j1 + gr];
                         let dst = col_off + gr;
-                        l_re[dst] =
-                            l_re[dst] - ((l0r * v0r - l0i * v0i) + (l1r * v1r - l1i * v1i));
+                        l_re[dst] = l_re[dst] - ((l0r * v0r - l0i * v0i) + (l1r * v1r - l1i * v1i));
                         if comptime!(is_herm) && gr == gc {
                             l_im[dst] = F::new(0.0);
                         } else {
@@ -3642,8 +3649,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LdltGpuState<R, F> 
             .iter()
             .filter(|m| {
                 m.nrows > m.ncols
-                    && (m.ncols > SMALL_LDLT_FACTOR_K
-                        || m.nrows - m.ncols > SMALL_LDLT_FACTOR_MOFF)
+                    && (m.ncols > SMALL_LDLT_FACTOR_K || m.nrows - m.ncols > SMALL_LDLT_FACTOR_MOFF)
             })
             .map(|m| (m.nrows - m.ncols) * m.ncols)
             .max()
@@ -3906,13 +3912,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
         ordering: Ordering,
         config: LdltConfig,
     ) -> Result<Self> {
-        let sym = SymbolicCholesky::analyze_with_config(
-            n,
-            row_ptr,
-            col_ind,
-            ordering,
-            config.supernode,
-        )?;
+        let sym =
+            SymbolicCholesky::analyze_with_config(n, row_ptr, col_ind, ordering, config.supernode)?;
         Ok(Self::from_symbolic(sym, symmetry, config))
     }
 
@@ -4486,7 +4487,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<R
             .max()
             .unwrap_or(0);
         let perm_tmp = if max_large_k > 0 {
-            Some(ComplexDenseMatrix::<R, F>::uninit(client, max_large_k, nrhs))
+            Some(ComplexDenseMatrix::<R, F>::uninit(
+                client,
+                max_large_k,
+                nrhs,
+            ))
         } else {
             None
         };
@@ -6863,7 +6868,17 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseLu<R, 
         }
         let (b_re, b_im) = b.raw_bufs();
         let (x_re, x_im) = x.raw_bufs();
-        self.solve_raw(client, op, b.ncols(), b_re, b_im, b.ld(), x_re, x_im, x.ld())
+        self.solve_raw(
+            client,
+            op,
+            b.ncols(),
+            b_re,
+            b_im,
+            b.ld(),
+            x_re,
+            x_im,
+            x.ld(),
+        )
     }
 }
 
@@ -7625,7 +7640,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexSparseQr<R, 
         ordering: Ordering,
         config: SupernodeConfig,
     ) -> Result<Self> {
-        let sym = SymbolicQr::analyze_with_config(nrows, ncols, row_ptr, col_ind, ordering, config)?;
+        let sym =
+            SymbolicQr::analyze_with_config(nrows, ncols, row_ptr, col_ind, ordering, config)?;
         Ok(Self::from_symbolic(client, sym))
     }
 

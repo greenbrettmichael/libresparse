@@ -47,7 +47,10 @@ impl FfiError {
 
     #[inline]
     pub fn null(name: &str) -> Self {
-        Self::new(LS_ERR_NULL_POINTER, format!("null pointer argument: {name}"))
+        Self::new(
+            LS_ERR_NULL_POINTER,
+            format!("null pointer argument: {name}"),
+        )
     }
 
     #[inline]

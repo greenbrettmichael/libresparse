@@ -499,9 +499,7 @@ pub(crate) fn zpotrf_submatrix<R: Runtime, F: Float + CubeElement + num_traits::
     }
     let info_dev = DeviceVec::<R, u32>::from_slice(client, &[0u32]);
     let info_buf = RawBuf::new(info_dev.handle(), 1);
-    zpotrf_submatrix_device_status::<R, F>(
-        client, uplo, n, a_re, a_im, a_offset, lda, info_buf, 0,
-    );
+    zpotrf_submatrix_device_status::<R, F>(client, uplo, n, a_re, a_im, a_offset, lda, info_buf, 0);
     let info_val = info_dev.to_vec(client)?[0] as usize;
     if info_val > 0 {
         return Err(LibreSparseError::NotPositiveDefinite { pivot: info_val });
@@ -1056,7 +1054,11 @@ fn zgetf2_panel_kernel<F: Float>(
         };
 
         if tid == 0 {
-            let piv = if piv_u32 < m_rem_u32 { piv_u32 } else { k as u32 };
+            let piv = if piv_u32 < m_rem_u32 {
+                piv_u32
+            } else {
+                k as u32
+            };
             s_piv_row[0] = piv;
             ipiv[ipiv_off + (j0_u32 as usize) + k] = (j0_u32 + piv) as i32;
             if max_mag <= F::new(0.0) {
@@ -1174,7 +1176,11 @@ fn zcalu_local_lu_kernel<F: Float>(
         r_begin + base_rows
     };
 
-    let red_len = comptime!(if use_plane { num_warps } else { ZCALU_LOCAL_THREADS });
+    let red_len = comptime!(if use_plane {
+        num_warps
+    } else {
+        ZCALU_LOCAL_THREADS
+    });
     let mut s_ur = SharedMemory::<F>::new(ib);
     let mut s_ui = SharedMemory::<F>::new(ib);
     let mut s_win = SharedMemory::<u32>::new(ib);
@@ -1287,8 +1293,9 @@ fn zcalu_local_lu_kernel<F: Float>(
                 s_max_v[tid] = best_v;
                 s_max_i[tid] = best_i;
                 sync_cube();
-                let mut stride = ZCALU_LOCAL_THREADS >> 1usize;
-                while stride > 0 {
+                #[unroll]
+                for shift in 0..8usize {
+                    let stride = comptime!(ZCALU_LOCAL_THREADS >> (shift + 1));
                     if tid < stride {
                         let va = s_max_v[tid];
                         let ia = s_max_i[tid];
@@ -1300,7 +1307,6 @@ fn zcalu_local_lu_kernel<F: Float>(
                         }
                     }
                     sync_cube();
-                    stride >>= 1usize;
                 }
                 s_max_i[0] as usize
             };
@@ -1468,8 +1474,9 @@ fn zcalu_reduce_lu_kernel<F: Float>(
             s_max_val[tid] = best_v;
             s_max_idx[tid] = best_r;
             sync_cube();
-            let mut stride = 128usize;
-            while stride > 0 {
+            #[unroll]
+            for shift in 0..8usize {
+                let stride = comptime!(128usize >> shift);
                 if tid < stride {
                     let va_s = s_max_val[tid];
                     let ia_s = s_max_idx[tid];
@@ -1481,7 +1488,6 @@ fn zcalu_reduce_lu_kernel<F: Float>(
                     }
                 }
                 sync_cube();
-                stride >>= 1usize;
             }
             (s_max_val[0], s_max_idx[0] as usize)
         };
@@ -2374,7 +2380,17 @@ pub(crate) fn zgetrf_submatrix_device_status<
     // Apply all deferred inter-macro-panel left row swaps across columns 0..k_min in 1 launch.
     if k_min > macro_nb {
         zlaswp_left_deferred::<R, F>(
-            client, a_re, a_im, a_offset, lda, k_min, ipiv_dev, ipiv_offset, macro_nb, 0, k_min,
+            client,
+            a_re,
+            a_im,
+            a_offset,
+            lda,
+            k_min,
+            ipiv_dev,
+            ipiv_offset,
+            macro_nb,
+            0,
+            k_min,
         );
     }
 }
@@ -2520,7 +2536,18 @@ pub fn zgetrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let c_one = Complex::<F>::one();
     match op {
         ComplexOp::NoTrans => {
-            zlaswp_submatrix::<R, F>(client, b_re, b_im, 0, b.ld(), b.ncols(), &ipiv_dev, 0, n, false);
+            zlaswp_submatrix::<R, F>(
+                client,
+                b_re,
+                b_im,
+                0,
+                b.ld(),
+                b.ncols(),
+                &ipiv_dev,
+                0,
+                n,
+                false,
+            );
             ztrsm_submatrix(
                 client,
                 Side::Left,
@@ -2596,7 +2623,18 @@ pub fn zgetrs<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 0,
                 b.ld(),
             );
-            zlaswp_submatrix::<R, F>(client, b_re, b_im, 0, b.ld(), b.ncols(), &ipiv_dev, 0, n, true);
+            zlaswp_submatrix::<R, F>(
+                client,
+                b_re,
+                b_im,
+                0,
+                b.ld(),
+                b.ncols(),
+                &ipiv_dev,
+                0,
+                n,
+                true,
+            );
         }
     }
     Ok(())
@@ -3415,8 +3453,16 @@ fn ztsqr_local_qr_kernel<F: Float>(
                     }
                     let mut r4 = c + 1usize + lane;
                     while r4 < h {
-                        let vr = if use_sv { sv_re[r4] } else { q_work_re[col_base + r4] };
-                        let vi = if use_sv { sv_im[r4] } else { q_work_im[col_base + r4] };
+                        let vr = if use_sv {
+                            sv_re[r4]
+                        } else {
+                            q_work_re[col_base + r4]
+                        };
+                        let vi = if use_sv {
+                            sv_im[r4]
+                        } else {
+                            q_work_im[col_base + r4]
+                        };
                         let xr = q_work_re[col2_base + r4];
                         let xi = q_work_im[col2_base + r4];
                         dot_r += vr * xr + vi * xi;
@@ -3433,12 +3479,18 @@ fn ztsqr_local_qr_kernel<F: Float>(
                     }
                     let mut r5 = c + 1usize + lane;
                     while r5 < h {
-                        let vr = if use_sv { sv_re[r5] } else { q_work_re[col_base + r5] };
-                        let vi = if use_sv { sv_im[r5] } else { q_work_im[col_base + r5] };
-                        q_work_re[col2_base + r5] =
-                            q_work_re[col2_base + r5] - (wr * vr - wi * vi);
-                        q_work_im[col2_base + r5] =
-                            q_work_im[col2_base + r5] - (wr * vi + wi * vr);
+                        let vr = if use_sv {
+                            sv_re[r5]
+                        } else {
+                            q_work_re[col_base + r5]
+                        };
+                        let vi = if use_sv {
+                            sv_im[r5]
+                        } else {
+                            q_work_im[col_base + r5]
+                        };
+                        q_work_re[col2_base + r5] = q_work_re[col2_base + r5] - (wr * vr - wi * vi);
+                        q_work_im[col2_base + r5] = q_work_im[col2_base + r5] - (wr * vi + wi * vr);
                         r5 += plane_dim;
                     }
                     c2 += num_warps;
@@ -3461,8 +3513,16 @@ fn ztsqr_local_qr_kernel<F: Float>(
                         }
                         let mut r4 = c + 1usize + lane;
                         while r4 < h {
-                            let vr = if use_sv { sv_re[r4] } else { q_work_re[col_base + r4] };
-                            let vi = if use_sv { sv_im[r4] } else { q_work_im[col_base + r4] };
+                            let vr = if use_sv {
+                                sv_re[r4]
+                            } else {
+                                q_work_re[col_base + r4]
+                            };
+                            let vi = if use_sv {
+                                sv_im[r4]
+                            } else {
+                                q_work_im[col_base + r4]
+                            };
                             let xr = q_work_re[col2_base + r4];
                             let xi = q_work_im[col2_base + r4];
                             dot_r += vr * xr + vi * xi;
@@ -3494,8 +3554,16 @@ fn ztsqr_local_qr_kernel<F: Float>(
                         }
                         let mut r5 = c + 1usize + lane;
                         while r5 < h {
-                            let vr = if use_sv { sv_re[r5] } else { q_work_re[col_base + r5] };
-                            let vi = if use_sv { sv_im[r5] } else { q_work_im[col_base + r5] };
+                            let vr = if use_sv {
+                                sv_re[r5]
+                            } else {
+                                q_work_re[col_base + r5]
+                            };
+                            let vi = if use_sv {
+                                sv_im[r5]
+                            } else {
+                                q_work_im[col_base + r5]
+                            };
                             q_work_re[col2_base + r5] =
                                 q_work_re[col2_base + r5] - (wr * vr - wi * vi);
                             q_work_im[col2_base + r5] =
@@ -4031,8 +4099,16 @@ fn ztsqr_apply_q_kernel<F: Float>(
                     }
                     let mut r4 = back + 1usize + lane;
                     while r4 < h {
-                        let vr = if use_sv { sv_re[r4] } else { q_work_re[v_col + r4] };
-                        let vi = if use_sv { sv_im[r4] } else { q_work_im[v_col + r4] };
+                        let vr = if use_sv {
+                            sv_re[r4]
+                        } else {
+                            q_work_re[v_col + r4]
+                        };
+                        let vi = if use_sv {
+                            sv_im[r4]
+                        } else {
+                            q_work_im[v_col + r4]
+                        };
                         let xr = y_out_re[y_col + r4];
                         let xi = y_out_im[y_col + r4];
                         dot_r += vr * xr + vi * xi;
@@ -4049,8 +4125,16 @@ fn ztsqr_apply_q_kernel<F: Float>(
                     }
                     let mut r5 = back + 1usize + lane;
                     while r5 < h {
-                        let vr = if use_sv { sv_re[r5] } else { q_work_re[v_col + r5] };
-                        let vi = if use_sv { sv_im[r5] } else { q_work_im[v_col + r5] };
+                        let vr = if use_sv {
+                            sv_re[r5]
+                        } else {
+                            q_work_re[v_col + r5]
+                        };
+                        let vi = if use_sv {
+                            sv_im[r5]
+                        } else {
+                            q_work_im[v_col + r5]
+                        };
                         y_out_re[y_col + r5] = y_out_re[y_col + r5] - (wr * vr - wi * vi);
                         y_out_im[y_col + r5] = y_out_im[y_col + r5] - (wr * vi + wi * vr);
                         r5 += plane_dim;
@@ -4075,8 +4159,16 @@ fn ztsqr_apply_q_kernel<F: Float>(
                         }
                         let mut r4 = back + 1usize + lane;
                         while r4 < h {
-                            let vr = if use_sv { sv_re[r4] } else { q_work_re[v_col + r4] };
-                            let vi = if use_sv { sv_im[r4] } else { q_work_im[v_col + r4] };
+                            let vr = if use_sv {
+                                sv_re[r4]
+                            } else {
+                                q_work_re[v_col + r4]
+                            };
+                            let vi = if use_sv {
+                                sv_im[r4]
+                            } else {
+                                q_work_im[v_col + r4]
+                            };
                             let xr = y_out_re[y_col + r4];
                             let xi = y_out_im[y_col + r4];
                             dot_r += vr * xr + vi * xi;
@@ -4108,8 +4200,16 @@ fn ztsqr_apply_q_kernel<F: Float>(
                         }
                         let mut r5 = back + 1usize + lane;
                         while r5 < h {
-                            let vr = if use_sv { sv_re[r5] } else { q_work_re[v_col + r5] };
-                            let vi = if use_sv { sv_im[r5] } else { q_work_im[v_col + r5] };
+                            let vr = if use_sv {
+                                sv_re[r5]
+                            } else {
+                                q_work_re[v_col + r5]
+                            };
+                            let vi = if use_sv {
+                                sv_im[r5]
+                            } else {
+                                q_work_im[v_col + r5]
+                            };
                             y_out_re[y_col + r5] = y_out_re[y_col + r5] - (wr * vr - wi * vi);
                             y_out_im[y_col + r5] = y_out_im[y_col + r5] - (wr * vi + wi * vr);
                             r5 += 32usize;
@@ -5225,8 +5325,8 @@ pub(crate) fn zgeqrf_submatrix_with_ws<R: Runtime, F: Float + CubeElement + num_
                 && cb >= 16
             {
                 // Minimizing total sequential work (pm / P + P * cb) gives P* = sqrt(pm / cb).
-                let num_blocks = ((pm as f64 / cb as f64).sqrt().round() as usize)
-                    .clamp(2, ZTSQR_MAX_BLOCKS);
+                let num_blocks =
+                    ((pm as f64 / cb as f64).sqrt().round() as usize).clamp(2, ZTSQR_MAX_BLOCKS);
                 let n_r = num_blocks * cb;
                 let (qw_re, qw_im) = tsqr.q_work.raw_bufs();
                 let (tl_re, tl_im) = tsqr.tau_loc.raw_bufs();

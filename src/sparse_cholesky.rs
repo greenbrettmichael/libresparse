@@ -152,11 +152,7 @@ fn scatter_a_to_l_kernel<F: Float>(
 
 /// Zero coalesced contribution-block chunks (`[offset, len]` pairs) in one batched launch per level.
 #[cube(launch_unchecked)]
-fn batched_zero_chunks_kernel<F: Float>(
-    cb: &mut Array<F>,
-    chunks: &Array<u32>,
-    num_chunks: u32,
-) {
+fn batched_zero_chunks_kernel<F: Float>(cb: &mut Array<F>, chunks: &Array<u32>, num_chunks: u32) {
     let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
     if bidx >= num_chunks as usize {
         terminate!();
@@ -1151,10 +1147,22 @@ fn batched_snode_syrk_64_kernel<F: Float>(
     }
 
     let zero = F::new(0.0);
-    let mut c00 = zero; let mut c10 = zero; let mut c20 = zero; let mut c30 = zero;
-    let mut c01 = zero; let mut c11 = zero; let mut c21 = zero; let mut c31 = zero;
-    let mut c02 = zero; let mut c12 = zero; let mut c22 = zero; let mut c32 = zero;
-    let mut c03 = zero; let mut c13 = zero; let mut c23 = zero; let mut c33 = zero;
+    let mut c00 = zero;
+    let mut c10 = zero;
+    let mut c20 = zero;
+    let mut c30 = zero;
+    let mut c01 = zero;
+    let mut c11 = zero;
+    let mut c21 = zero;
+    let mut c31 = zero;
+    let mut c02 = zero;
+    let mut c12 = zero;
+    let mut c22 = zero;
+    let mut c32 = zero;
+    let mut c03 = zero;
+    let mut c13 = zero;
+    let mut c23 = zero;
+    let mut c33 = zero;
 
     let load_r0 = tid & 31;
     let load_r1 = load_r0 + 32;
@@ -1232,10 +1240,22 @@ fn batched_snode_syrk_64_kernel<F: Float>(
                 let b1 = s_l[b_col + ty + 16];
                 let b2 = s_l[b_col + ty + 32];
                 let b3 = s_l[b_col + ty + 48];
-                c00 += a0 * b0; c10 += a1 * b0; c20 += a2 * b0; c30 += a3 * b0;
-                c01 += a0 * b1; c11 += a1 * b1; c21 += a2 * b1; c31 += a3 * b1;
-                c02 += a0 * b2; c12 += a1 * b2; c22 += a2 * b2; c32 += a3 * b2;
-                c03 += a0 * b3; c13 += a1 * b3; c23 += a2 * b3; c33 += a3 * b3;
+                c00 += a0 * b0;
+                c10 += a1 * b0;
+                c20 += a2 * b0;
+                c30 += a3 * b0;
+                c01 += a0 * b1;
+                c11 += a1 * b1;
+                c21 += a2 * b1;
+                c31 += a3 * b1;
+                c02 += a0 * b2;
+                c12 += a1 * b2;
+                c22 += a2 * b2;
+                c32 += a3 * b2;
+                c03 += a0 * b3;
+                c13 += a1 * b3;
+                c23 += a2 * b3;
+                c33 += a3 * b3;
             }
         } else {
             let mut kk = 0usize;
@@ -1250,10 +1270,22 @@ fn batched_snode_syrk_64_kernel<F: Float>(
                 let b1 = s_l[b_col + ty + 16];
                 let b2 = s_l[b_col + ty + 32];
                 let b3 = s_l[b_col + ty + 48];
-                c00 += a0 * b0; c10 += a1 * b0; c20 += a2 * b0; c30 += a3 * b0;
-                c01 += a0 * b1; c11 += a1 * b1; c21 += a2 * b1; c31 += a3 * b1;
-                c02 += a0 * b2; c12 += a1 * b2; c22 += a2 * b2; c32 += a3 * b2;
-                c03 += a0 * b3; c13 += a1 * b3; c23 += a2 * b3; c33 += a3 * b3;
+                c00 += a0 * b0;
+                c10 += a1 * b0;
+                c20 += a2 * b0;
+                c30 += a3 * b0;
+                c01 += a0 * b1;
+                c11 += a1 * b1;
+                c21 += a2 * b1;
+                c31 += a3 * b1;
+                c02 += a0 * b2;
+                c12 += a1 * b2;
+                c22 += a2 * b2;
+                c32 += a3 * b2;
+                c03 += a0 * b3;
+                c13 += a1 * b3;
+                c23 += a2 * b3;
+                c33 += a3 * b3;
                 kk += 1;
             }
         }
@@ -1272,28 +1304,60 @@ fn batched_snode_syrk_64_kernel<F: Float>(
     let c3 = c0 + 48;
 
     if r0 < m_off {
-        if c0 <= r0 { cb[cb_off + r0 + c0 * m_off] -= c00; }
-        if c1 <= r0 { cb[cb_off + r0 + c1 * m_off] -= c01; }
-        if c2 <= r0 { cb[cb_off + r0 + c2 * m_off] -= c02; }
-        if c3 <= r0 { cb[cb_off + r0 + c3 * m_off] -= c03; }
+        if c0 <= r0 {
+            cb[cb_off + r0 + c0 * m_off] -= c00;
+        }
+        if c1 <= r0 {
+            cb[cb_off + r0 + c1 * m_off] -= c01;
+        }
+        if c2 <= r0 {
+            cb[cb_off + r0 + c2 * m_off] -= c02;
+        }
+        if c3 <= r0 {
+            cb[cb_off + r0 + c3 * m_off] -= c03;
+        }
     }
     if r1 < m_off {
-        if c0 <= r1 { cb[cb_off + r1 + c0 * m_off] -= c10; }
-        if c1 <= r1 { cb[cb_off + r1 + c1 * m_off] -= c11; }
-        if c2 <= r1 { cb[cb_off + r1 + c2 * m_off] -= c12; }
-        if c3 <= r1 { cb[cb_off + r1 + c3 * m_off] -= c13; }
+        if c0 <= r1 {
+            cb[cb_off + r1 + c0 * m_off] -= c10;
+        }
+        if c1 <= r1 {
+            cb[cb_off + r1 + c1 * m_off] -= c11;
+        }
+        if c2 <= r1 {
+            cb[cb_off + r1 + c2 * m_off] -= c12;
+        }
+        if c3 <= r1 {
+            cb[cb_off + r1 + c3 * m_off] -= c13;
+        }
     }
     if r2 < m_off {
-        if c0 <= r2 { cb[cb_off + r2 + c0 * m_off] -= c20; }
-        if c1 <= r2 { cb[cb_off + r2 + c1 * m_off] -= c21; }
-        if c2 <= r2 { cb[cb_off + r2 + c2 * m_off] -= c22; }
-        if c3 <= r2 { cb[cb_off + r2 + c3 * m_off] -= c23; }
+        if c0 <= r2 {
+            cb[cb_off + r2 + c0 * m_off] -= c20;
+        }
+        if c1 <= r2 {
+            cb[cb_off + r2 + c1 * m_off] -= c21;
+        }
+        if c2 <= r2 {
+            cb[cb_off + r2 + c2 * m_off] -= c22;
+        }
+        if c3 <= r2 {
+            cb[cb_off + r2 + c3 * m_off] -= c23;
+        }
     }
     if r3 < m_off {
-        if c0 <= r3 { cb[cb_off + r3 + c0 * m_off] -= c30; }
-        if c1 <= r3 { cb[cb_off + r3 + c1 * m_off] -= c31; }
-        if c2 <= r3 { cb[cb_off + r3 + c2 * m_off] -= c32; }
-        if c3 <= r3 { cb[cb_off + r3 + c3 * m_off] -= c33; }
+        if c0 <= r3 {
+            cb[cb_off + r3 + c0 * m_off] -= c30;
+        }
+        if c1 <= r3 {
+            cb[cb_off + r3 + c1 * m_off] -= c31;
+        }
+        if c2 <= r3 {
+            cb[cb_off + r3 + c2 * m_off] -= c32;
+        }
+        if c3 <= r3 {
+            cb[cb_off + r3 + c3 * m_off] -= c33;
+        }
     }
 }
 
@@ -2331,7 +2395,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
         ordering: Ordering,
         config: SupernodeConfig,
     ) -> Result<Self> {
-        let symbolic = SymbolicCholesky::analyze_with_config(n, row_ptr, col_ind, ordering, config)?;
+        let symbolic =
+            SymbolicCholesky::analyze_with_config(n, row_ptr, col_ind, ordering, config)?;
         Ok(Self::from_symbolic(client, symbolic))
     }
 
@@ -2740,11 +2805,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
                 })
             };
 
-            let max_large_deg = large_by_parent
-                .values()
-                .map(|v| v.len())
-                .max()
-                .unwrap_or(0);
+            let max_large_deg = large_by_parent.values().map(|v| v.len()).max().unwrap_or(0);
             let mut extend_large_batches = Vec::with_capacity(max_large_deg);
             for rank in 0..max_large_deg {
                 let mut tiles_flat = Vec::<u32>::new();
@@ -3622,11 +3683,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
     ///   match [`Self::dim`].
     /// - [`LibreSparseError::NotPositiveDefinite`] if a zero or negative diagonal pivot is
     ///   encountered during factorization.
-    pub fn factorize(
-        &mut self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-    ) -> Result<()> {
+    pub fn factorize(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<()> {
         self.factorized = false;
         let status = self.factorize_device_status(client, a)?;
         if let Err(err) = status.check(client) {
@@ -4261,5 +4318,3 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> crate::traits::Dire
         SparseCholesky::solve_mat(self, client, b, x)
     }
 }
-
-

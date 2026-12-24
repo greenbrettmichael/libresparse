@@ -183,7 +183,13 @@ fn bench_cpu_baseline() {
     for &n in &[10_000usize, 100_000, 1_000_000, 10_000_000] {
         let x: Vec<f64> = (0..n).map(|i| ((i % 97) as f64) * 0.01).collect();
         let mut y: Vec<f64> = (0..n).map(|i| ((i % 89) as f64) * 0.01).collect();
-        let iters = if n >= 10_000_000 { 10 } else if n >= 1_000_000 { 50 } else { 200 };
+        let iters = if n >= 10_000_000 {
+            10
+        } else if n >= 1_000_000 {
+            50
+        } else {
+            200
+        };
 
         let mut samples = Vec::with_capacity(5);
         for _ in 0..5 {
@@ -302,15 +308,25 @@ fn bench_gpu<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClient<R>) 
 
     // 1. BLAS-1: axpy, dot (with scratch), inf_norm
     for &n in &[10_000usize, 100_000, 1_000_000, 10_000_000] {
-        let x_host: Vec<F> = (0..n).map(|i| F::from_f64_lossy(((i % 97) as f64) * 0.01)).collect();
-        let y_host: Vec<F> = (0..n).map(|i| F::from_f64_lossy(((i % 89) as f64) * 0.01)).collect();
+        let x_host: Vec<F> = (0..n)
+            .map(|i| F::from_f64_lossy(((i % 97) as f64) * 0.01))
+            .collect();
+        let y_host: Vec<F> = (0..n)
+            .map(|i| F::from_f64_lossy(((i % 89) as f64) * 0.01))
+            .collect();
         let x = DeviceVec::<R, F>::from_slice(client, &x_host);
         let mut y = DeviceVec::<R, F>::from_slice(client, &y_host);
         let mut out_s = DeviceScalar::<R, F>::zero(client);
         let mut scratch = DotScratch::<R, F>::new(client, n);
         let alpha = F::from_f64_lossy(0.5);
 
-        let iters = if n >= 10_000_000 { 30 } else if n >= 1_000_000 { 100 } else { 200 };
+        let iters = if n >= 10_000_000 {
+            30
+        } else if n >= 1_000_000 {
+            100
+        } else {
+            200
+        };
 
         // Warmup
         for _ in 0..5 {
@@ -390,13 +406,21 @@ fn bench_gpu<R: Runtime, F: BenchFloat>(label: &str, client: &ComputeClient<R>) 
         let (rp, ci, vals) = build_2d_poisson::<F>(nx, ny);
         let nnz = vals.len();
         let a = CsrMatrix::<R, F>::from_host(client, n, n, &rp, &ci, &vals).unwrap();
-        let x_host: Vec<F> = (0..n).map(|i| F::from_f64_lossy(((i as f64) * 0.13).sin())).collect();
+        let x_host: Vec<F> = (0..n)
+            .map(|i| F::from_f64_lossy(((i as f64) * 0.13).sin()))
+            .collect();
         let x = DeviceVec::<R, F>::from_slice(client, &x_host);
         let mut y = DeviceVec::<R, F>::zeros(client, n);
         let one = F::from_f64_lossy(1.0);
         let zero = F::from_f64_lossy(0.0);
 
-        let iters = if n >= 1_000_000 { 40 } else if n >= 250_000 { 100 } else { 200 };
+        let iters = if n >= 1_000_000 {
+            40
+        } else if n >= 250_000 {
+            100
+        } else {
+            200
+        };
 
         for _ in 0..5 {
             csr_spmv(client, one, &a, &x, zero, &mut y).unwrap();

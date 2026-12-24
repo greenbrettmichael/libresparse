@@ -327,11 +327,7 @@ pub struct CsrGeamPlan<R: Runtime> {
     _marker: PhantomData<R>,
 }
 
-fn read_u32_at<R: Runtime>(
-    client: &ComputeClient<R>,
-    buf: &Handle,
-    index: usize,
-) -> Result<u32> {
+fn read_u32_at<R: Runtime>(client: &ComputeClient<R>, buf: &Handle, index: usize) -> Result<u32> {
     let bytes = client
         .read_one(buf.clone())
         .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
@@ -1866,7 +1862,12 @@ impl<R: Runtime> CsrSpgemmPlan<R> {
         );
 
         if !self.large_rows.is_empty() {
-            let max_cap = self.large_rows.iter().map(|&(_, cap)| cap).max().unwrap_or(2048);
+            let max_cap = self
+                .large_rows
+                .iter()
+                .map(|&(_, cap)| cap)
+                .max()
+                .unwrap_or(2048);
             let g_keys = client.empty(max_cap * size_of::<u32>());
             let g_vals = client.empty(max_cap * size_of::<F>());
             for &(row, cap) in &self.large_rows {

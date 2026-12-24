@@ -128,7 +128,9 @@ impl<R: Runtime, F: Float + CubeElement> BsrMatrix<R, F> {
         let expected_vals = nnzb
             .checked_mul(block_size)
             .and_then(|v| v.checked_mul(block_size))
-            .ok_or_else(|| LibreSparseError::InvalidCsr("BSR values length overflow".to_string()))?;
+            .ok_or_else(|| {
+                LibreSparseError::InvalidCsr("BSR values length overflow".to_string())
+            })?;
         if values.len() != expected_vals {
             return Err(LibreSparseError::InvalidCsr(format!(
                 "BSR values length {} != nnzb * b^2 ({expected_vals})",
@@ -1645,10 +1647,7 @@ fn bsr_sptrsv_solve_block_row<F: Float>(
                 let x2 = x[xc + 2];
                 let x3 = x[xc + 3];
                 let v = blk * 16;
-                s0 -= values[v] * x0
-                    + values[v + 1] * x1
-                    + values[v + 2] * x2
-                    + values[v + 3] * x3;
+                s0 -= values[v] * x0 + values[v + 1] * x1 + values[v + 2] * x2 + values[v + 3] * x3;
                 s1 -= values[v + 4] * x0
                     + values[v + 5] * x1
                     + values[v + 6] * x2
@@ -1912,7 +1911,14 @@ impl<R: Runtime> BsrTriangularAnalysis<R> {
             });
         }
         let (row_ptr, col_ind) = a.pattern_to_host(client)?;
-        Self::analyze(client, a.num_block_rows(), a.block_size(), &row_ptr, &col_ind, uplo)
+        Self::analyze(
+            client,
+            a.num_block_rows(),
+            a.block_size(),
+            &row_ptr,
+            &col_ind,
+            uplo,
+        )
     }
 
     /// Analyzes a square 0-based host BSR block sparsity pattern `(mb, block_size, row_ptr,
@@ -2304,9 +2310,7 @@ fn bsr_ic0_wide_kernel<F: Float>(
     let b = b_u32 as usize;
     while idx < count {
         let brow = level_rows[start + idx] as usize;
-        bsr_ic0_factorize_block_row::<F>(
-            brow, b, l_row_ptr, entry_meta, dot_pairs, l_vals, status,
-        );
+        bsr_ic0_factorize_block_row::<F>(brow, b, l_row_ptr, entry_meta, dot_pairs, l_vals, status);
         idx += stride;
     }
 }
@@ -3301,7 +3305,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BsrIlu0Precondition
         if info != 0 {
             return Err(LibreSparseError::NumericalBreakdown {
                 iteration: 0,
-                reason: format!("BsrIlu0Preconditioner encountered a zero pivot at row {}", info - 1),
+                reason: format!(
+                    "BsrIlu0Preconditioner encountered a zero pivot at row {}",
+                    info - 1
+                ),
             });
         }
         Ok(())

@@ -19,6 +19,18 @@
 //!   for Nyström, ID/CUR, stochastic trace, tensors, Tensor Core mixed precision, optimization,
 //!   and multi-GPU distributed solvers.
 
+#![cfg_attr(
+    not(all(feature = "cuda", feature = "wgpu-spirv")),
+    allow(
+        dead_code,
+        unused_imports,
+        unused_variables,
+        unreachable_patterns,
+        unreachable_code,
+        irrefutable_let_patterns
+    )
+)]
+
 mod distributed;
 mod dlpack;
 mod id_cur;
@@ -30,6 +42,8 @@ mod trace;
 
 use std::sync::Arc;
 
+#[cfg(feature = "wgpu")]
+use libresparse::WgpuRuntime;
 use libresparse::{
     AdditiveSchwarzPreconditioner, AmgConfig, AmgPreconditioner, BlockedEllMatrix, BsrMatrix,
     CoarseSpaceKind, ComputeClient, CsrMatrix, CsrTriangularAnalysis, DenseMatrix, DeviceVec, Diag,
@@ -47,8 +61,6 @@ use libresparse::{
     CudaRuntime, cuda_memcpy_dtoh, dense_as_cuda_view, dense_from_cuda_ptr, vec_as_cuda_view,
     vec_from_cuda_ptr,
 };
-#[cfg(feature = "wgpu")]
-use libresparse::WgpuRuntime;
 
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
@@ -56,12 +68,12 @@ use numpy::{
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 
+#[cfg(feature = "cuda")]
+use crate::dlpack::export_cuda_view;
 use crate::dlpack::{
     DlFloatKind, ImportedDlTensor, KDL_CPU, KDL_CUDA, MatrixOrder, consume_dlpack, export_cpu_f32,
     export_cpu_f64,
 };
-#[cfg(feature = "cuda")]
-use crate::dlpack::export_cuda_view;
 
 pub(crate) fn map_err(e: libresparse::LibreSparseError) -> PyErr {
     PyRuntimeError::new_err(e.to_string())
@@ -664,13 +676,17 @@ impl PyDeviceVec {
         match imported {
             ImportedDlTensor::CpuF32 { shape, data } => {
                 if shape.len() != 1 {
-                    return Err(PyValueError::new_err("DeviceVec.from_dlpack expects a 1D tensor"));
+                    return Err(PyValueError::new_err(
+                        "DeviceVec.from_dlpack expects a 1D tensor",
+                    ));
                 }
                 Ok(Self::from_f32_slice(ctx, &data))
             }
             ImportedDlTensor::CpuF64 { shape, data } => {
                 if shape.len() != 1 {
-                    return Err(PyValueError::new_err("DeviceVec.from_dlpack expects a 1D tensor"));
+                    return Err(PyValueError::new_err(
+                        "DeviceVec.from_dlpack expects a 1D tensor",
+                    ));
                 }
                 Self::from_f64_slice(ctx, &data)
             }
@@ -683,7 +699,9 @@ impl PyDeviceVec {
                 ..
             } => {
                 if shape.len() != 1 {
-                    return Err(PyValueError::new_err("DeviceVec.from_dlpack expects a 1D tensor"));
+                    return Err(PyValueError::new_err(
+                        "DeviceVec.from_dlpack expects a 1D tensor",
+                    ));
                 }
                 let n = shape[0];
                 #[cfg(feature = "cuda")]
@@ -1021,13 +1039,13 @@ impl PyDenseMatrix {
     ) -> PyResult<Self> {
         let inner = match ctx.handle.as_ref() {
             #[cfg(feature = "cuda")]
-            ClientHandle::Cuda { client, .. } => {
-                DenseInner::CudaF32(DenseMatrix::from_col_major(client, nrows, ncols, data).map_err(map_err)?)
-            }
+            ClientHandle::Cuda { client, .. } => DenseInner::CudaF32(
+                DenseMatrix::from_col_major(client, nrows, ncols, data).map_err(map_err)?,
+            ),
             #[cfg(feature = "wgpu")]
-            ClientHandle::Wgpu { client, .. } => {
-                DenseInner::WgpuF32(DenseMatrix::from_col_major(client, nrows, ncols, data).map_err(map_err)?)
-            }
+            ClientHandle::Wgpu { client, .. } => DenseInner::WgpuF32(
+                DenseMatrix::from_col_major(client, nrows, ncols, data).map_err(map_err)?,
+            ),
         };
         Ok(Self {
             ctx: ctx.clone(),
@@ -1043,9 +1061,9 @@ impl PyDenseMatrix {
     ) -> PyResult<Self> {
         let inner = match ctx.handle.as_ref() {
             #[cfg(feature = "cuda")]
-            ClientHandle::Cuda { client, .. } => {
-                DenseInner::CudaF64(DenseMatrix::from_col_major(client, nrows, ncols, data).map_err(map_err)?)
-            }
+            ClientHandle::Cuda { client, .. } => DenseInner::CudaF64(
+                DenseMatrix::from_col_major(client, nrows, ncols, data).map_err(map_err)?,
+            ),
             #[cfg(feature = "wgpu-spirv")]
             ClientHandle::Wgpu {
                 client,
@@ -1236,13 +1254,17 @@ impl PyDenseMatrix {
         match imported {
             ImportedDlTensor::CpuF32 { shape, data } => {
                 if shape.len() != 2 {
-                    return Err(PyValueError::new_err("DenseMatrix.from_dlpack expects a 2D tensor"));
+                    return Err(PyValueError::new_err(
+                        "DenseMatrix.from_dlpack expects a 2D tensor",
+                    ));
                 }
                 Self::from_col_major_f32(ctx, shape[0], shape[1], &data)
             }
             ImportedDlTensor::CpuF64 { shape, data } => {
                 if shape.len() != 2 {
-                    return Err(PyValueError::new_err("DenseMatrix.from_dlpack expects a 2D tensor"));
+                    return Err(PyValueError::new_err(
+                        "DenseMatrix.from_dlpack expects a 2D tensor",
+                    ));
                 }
                 Self::from_col_major_f64(ctx, shape[0], shape[1], &data)
             }
@@ -1255,7 +1277,9 @@ impl PyDenseMatrix {
                 _guard,
             } => {
                 if shape.len() != 2 {
-                    return Err(PyValueError::new_err("DenseMatrix.from_dlpack expects a 2D tensor"));
+                    return Err(PyValueError::new_err(
+                        "DenseMatrix.from_dlpack expects a 2D tensor",
+                    ));
                 }
                 let (nrows, ncols) = (shape[0], shape[1]);
                 #[cfg(feature = "cuda")]
@@ -1373,9 +1397,15 @@ impl PyDenseMatrix {
                         rm[r * ncols + c] = cm[c * nrows + r];
                     }
                 }
-                Ok(PyArray2::from_vec2(py, &rm.chunks(ncols.max(1)).take(nrows).map(|s| s.to_vec()).collect::<Vec<_>>())
-                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
-                    .into_any())
+                Ok(PyArray2::from_vec2(
+                    py,
+                    &rm.chunks(ncols.max(1))
+                        .take(nrows)
+                        .map(|s| s.to_vec())
+                        .collect::<Vec<_>>(),
+                )
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
+                .into_any())
             }
             #[cfg(feature = "cuda")]
             (DenseInner::CudaF64(m), ClientHandle::Cuda { client, .. }) => {
@@ -1386,9 +1416,15 @@ impl PyDenseMatrix {
                         rm[r * ncols + c] = cm[c * nrows + r];
                     }
                 }
-                Ok(PyArray2::from_vec2(py, &rm.chunks(ncols.max(1)).take(nrows).map(|s| s.to_vec()).collect::<Vec<_>>())
-                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
-                    .into_any())
+                Ok(PyArray2::from_vec2(
+                    py,
+                    &rm.chunks(ncols.max(1))
+                        .take(nrows)
+                        .map(|s| s.to_vec())
+                        .collect::<Vec<_>>(),
+                )
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
+                .into_any())
             }
             #[cfg(feature = "wgpu")]
             (DenseInner::WgpuF32(m), ClientHandle::Wgpu { client, .. }) => {
@@ -1399,9 +1435,15 @@ impl PyDenseMatrix {
                         rm[r * ncols + c] = cm[c * nrows + r];
                     }
                 }
-                Ok(PyArray2::from_vec2(py, &rm.chunks(ncols.max(1)).take(nrows).map(|s| s.to_vec()).collect::<Vec<_>>())
-                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
-                    .into_any())
+                Ok(PyArray2::from_vec2(
+                    py,
+                    &rm.chunks(ncols.max(1))
+                        .take(nrows)
+                        .map(|s| s.to_vec())
+                        .collect::<Vec<_>>(),
+                )
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
+                .into_any())
             }
             #[cfg(feature = "wgpu-spirv")]
             (DenseInner::WgpuF64(m), ClientHandle::Wgpu { client, .. }) => {
@@ -1412,9 +1454,15 @@ impl PyDenseMatrix {
                         rm[r * ncols + c] = cm[c * nrows + r];
                     }
                 }
-                Ok(PyArray2::from_vec2(py, &rm.chunks(ncols.max(1)).take(nrows).map(|s| s.to_vec()).collect::<Vec<_>>())
-                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
-                    .into_any())
+                Ok(PyArray2::from_vec2(
+                    py,
+                    &rm.chunks(ncols.max(1))
+                        .take(nrows)
+                        .map(|s| s.to_vec())
+                        .collect::<Vec<_>>(),
+                )
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?
+                .into_any())
             }
             _ => unreachable!("mismatched context and dense matrix backend"),
         }
@@ -1644,13 +1692,13 @@ impl PyCsrMatrix {
     ) -> PyResult<Self> {
         let inner = match ctx.handle.as_ref() {
             #[cfg(feature = "cuda")]
-            ClientHandle::Cuda { client, .. } => {
-                CsrInner::CudaF32(CsrMatrix::from_host(client, nrows, ncols, rp, ci, vals).map_err(map_err)?)
-            }
+            ClientHandle::Cuda { client, .. } => CsrInner::CudaF32(
+                CsrMatrix::from_host(client, nrows, ncols, rp, ci, vals).map_err(map_err)?,
+            ),
             #[cfg(feature = "wgpu")]
-            ClientHandle::Wgpu { client, .. } => {
-                CsrInner::WgpuF32(CsrMatrix::from_host(client, nrows, ncols, rp, ci, vals).map_err(map_err)?)
-            }
+            ClientHandle::Wgpu { client, .. } => CsrInner::WgpuF32(
+                CsrMatrix::from_host(client, nrows, ncols, rp, ci, vals).map_err(map_err)?,
+            ),
         };
         Ok(Self {
             ctx: ctx.clone(),
@@ -1668,9 +1716,9 @@ impl PyCsrMatrix {
     ) -> PyResult<Self> {
         let inner = match ctx.handle.as_ref() {
             #[cfg(feature = "cuda")]
-            ClientHandle::Cuda { client, .. } => {
-                CsrInner::CudaF64(CsrMatrix::from_host(client, nrows, ncols, rp, ci, vals).map_err(map_err)?)
-            }
+            ClientHandle::Cuda { client, .. } => CsrInner::CudaF64(
+                CsrMatrix::from_host(client, nrows, ncols, rp, ci, vals).map_err(map_err)?,
+            ),
             #[cfg(feature = "wgpu-spirv")]
             ClientHandle::Wgpu {
                 client,
@@ -1796,11 +1844,7 @@ impl PyCsrMatrix {
     ///     If ``float64`` is requested on a WGSL WGPU context or validation fails.
     #[staticmethod]
     #[pyo3(signature = (ctx, mat, dtype=None))]
-    fn from_scipy(
-        ctx: &PyContext,
-        mat: &Bound<'_, PyAny>,
-        dtype: Option<&str>,
-    ) -> PyResult<Self> {
+    fn from_scipy(ctx: &PyContext, mat: &Bound<'_, PyAny>, dtype: Option<&str>) -> PyResult<Self> {
         let csr = mat.call_method0("tocsr")?;
         csr.call_method0("sort_indices")?;
         let shape: (usize, usize) = csr.getattr("shape")?.extract()?;
@@ -1917,7 +1961,12 @@ impl PyCsrMatrix {
     fn spmv(&self, x: &PyDeviceVec, alpha: f64) -> PyResult<PyDeviceVec> {
         let (nrows, _, _, dt) = self.shape_nnz();
         let mut y = PyDeviceVec::zeros_typed(&self.ctx, nrows, dt)?;
-        match (&self.inner, &x.inner, &mut y.inner, self.ctx.handle.as_ref()) {
+        match (
+            &self.inner,
+            &x.inner,
+            &mut y.inner,
+            self.ctx.handle.as_ref(),
+        ) {
             #[cfg(feature = "cuda")]
             (
                 CsrInner::CudaF32(a),
@@ -1985,14 +2034,20 @@ impl PyCsrMatrix {
         let (nrows, _, _, dt) = self.shape_nnz();
         let (_, k) = b.dims();
         let mut c = PyDenseMatrix::zeros(&self.ctx, nrows, k, dt.as_str())?;
-        match (&self.inner, &b.inner, &mut c.inner, self.ctx.handle.as_ref()) {
+        match (
+            &self.inner,
+            &b.inner,
+            &mut c.inner,
+            self.ctx.handle.as_ref(),
+        ) {
             #[cfg(feature = "cuda")]
             (
                 CsrInner::CudaF32(a),
                 DenseInner::CudaF32(bm),
                 DenseInner::CudaF32(cm),
                 ClientHandle::Cuda { client, .. },
-            ) => csr_spmm(client, Transpose::NoTrans, alpha as f32, a, bm, 0.0, cm).map_err(map_err)?,
+            ) => csr_spmm(client, Transpose::NoTrans, alpha as f32, a, bm, 0.0, cm)
+                .map_err(map_err)?,
             #[cfg(feature = "cuda")]
             (
                 CsrInner::CudaF64(a),
@@ -2006,7 +2061,8 @@ impl PyCsrMatrix {
                 DenseInner::WgpuF32(bm),
                 DenseInner::WgpuF32(cm),
                 ClientHandle::Wgpu { client, .. },
-            ) => csr_spmm(client, Transpose::NoTrans, alpha as f32, a, bm, 0.0, cm).map_err(map_err)?,
+            ) => csr_spmm(client, Transpose::NoTrans, alpha as f32, a, bm, 0.0, cm)
+                .map_err(map_err)?,
             #[cfg(feature = "wgpu-spirv")]
             (
                 CsrInner::WgpuF64(a),
@@ -2077,9 +2133,22 @@ impl PyCsrMatrix {
         trans_a: bool,
         trans_b: bool,
     ) -> PyResult<()> {
-        let ta = if trans_a { Transpose::Trans } else { Transpose::NoTrans };
-        let tb = if trans_b { Transpose::Trans } else { Transpose::NoTrans };
-        match (&mut self.inner, &a.inner, &b.inner, self.ctx.handle.as_ref()) {
+        let ta = if trans_a {
+            Transpose::Trans
+        } else {
+            Transpose::NoTrans
+        };
+        let tb = if trans_b {
+            Transpose::Trans
+        } else {
+            Transpose::NoTrans
+        };
+        match (
+            &mut self.inner,
+            &a.inner,
+            &b.inner,
+            self.ctx.handle.as_ref(),
+        ) {
             #[cfg(feature = "cuda")]
             (
                 CsrInner::CudaF32(c),
@@ -2162,7 +2231,12 @@ impl PyCsrMatrix {
         let (nrows, _, _, dt) = self.shape_nnz();
         let (_, k) = b.dims();
         let mut x = PyDenseMatrix::zeros(&self.ctx, nrows, k, dt.as_str())?;
-        match (&self.inner, &b.inner, &mut x.inner, self.ctx.handle.as_ref()) {
+        match (
+            &self.inner,
+            &b.inner,
+            &mut x.inner,
+            self.ctx.handle.as_ref(),
+        ) {
             #[cfg(feature = "cuda")]
             (
                 CsrInner::CudaF32(a),
@@ -2478,7 +2552,12 @@ impl PySellCsMatrix {
     fn spmv(&self, x: &PyDeviceVec, alpha: f64) -> PyResult<PyDeviceVec> {
         let (nrows, _, _, dt) = self.meta();
         let mut y = PyDeviceVec::zeros_typed(&self.ctx, nrows, dt)?;
-        match (&self.inner, &x.inner, &mut y.inner, self.ctx.handle.as_ref()) {
+        match (
+            &self.inner,
+            &x.inner,
+            &mut y.inner,
+            self.ctx.handle.as_ref(),
+        ) {
             #[cfg(feature = "cuda")]
             (
                 SellInner::CudaF32(a),
@@ -2507,7 +2586,11 @@ impl PySellCsMatrix {
                 VecInner::WgpuF64(yv),
                 ClientHandle::Wgpu { client, .. },
             ) => sellcs_spmv(client, a, xv, yv, alpha, 0.0).map_err(map_err)?,
-            _ => return Err(PyTypeError::new_err("backend or dtype mismatch in sellcs_spmv")),
+            _ => {
+                return Err(PyTypeError::new_err(
+                    "backend or dtype mismatch in sellcs_spmv",
+                ));
+            }
         }
         Ok(y)
     }
@@ -2537,7 +2620,12 @@ impl PySellCsMatrix {
         let (nrows, _, _, dt) = self.meta();
         let (_, k) = b.dims();
         let mut c = PyDenseMatrix::zeros(&self.ctx, nrows, k, dt.as_str())?;
-        match (&self.inner, &b.inner, &mut c.inner, self.ctx.handle.as_ref()) {
+        match (
+            &self.inner,
+            &b.inner,
+            &mut c.inner,
+            self.ctx.handle.as_ref(),
+        ) {
             #[cfg(feature = "cuda")]
             (
                 SellInner::CudaF32(a),
@@ -2566,7 +2654,11 @@ impl PySellCsMatrix {
                 DenseInner::WgpuF64(cm),
                 ClientHandle::Wgpu { client, .. },
             ) => sellcs_spmm(client, a, bm, cm, alpha, 0.0).map_err(map_err)?,
-            _ => return Err(PyTypeError::new_err("backend or dtype mismatch in sellcs_spmm")),
+            _ => {
+                return Err(PyTypeError::new_err(
+                    "backend or dtype mismatch in sellcs_spmm",
+                ));
+            }
         }
         Ok(c)
     }
@@ -2695,21 +2787,21 @@ impl PyBlockedEllMatrix {
     fn from_csr(csr: &PyCsrMatrix, block_size: usize) -> PyResult<Self> {
         let inner = match (&csr.inner, csr.ctx.handle.as_ref()) {
             #[cfg(feature = "cuda")]
-            (CsrInner::CudaF32(a), ClientHandle::Cuda { client, .. }) => {
-                BlockedEllInner::CudaF32(csr_to_blocked_ell(client, a, block_size).map_err(map_err)?)
-            }
+            (CsrInner::CudaF32(a), ClientHandle::Cuda { client, .. }) => BlockedEllInner::CudaF32(
+                csr_to_blocked_ell(client, a, block_size).map_err(map_err)?,
+            ),
             #[cfg(feature = "cuda")]
-            (CsrInner::CudaF64(a), ClientHandle::Cuda { client, .. }) => {
-                BlockedEllInner::CudaF64(csr_to_blocked_ell(client, a, block_size).map_err(map_err)?)
-            }
+            (CsrInner::CudaF64(a), ClientHandle::Cuda { client, .. }) => BlockedEllInner::CudaF64(
+                csr_to_blocked_ell(client, a, block_size).map_err(map_err)?,
+            ),
             #[cfg(feature = "wgpu")]
-            (CsrInner::WgpuF32(a), ClientHandle::Wgpu { client, .. }) => {
-                BlockedEllInner::WgpuF32(csr_to_blocked_ell(client, a, block_size).map_err(map_err)?)
-            }
+            (CsrInner::WgpuF32(a), ClientHandle::Wgpu { client, .. }) => BlockedEllInner::WgpuF32(
+                csr_to_blocked_ell(client, a, block_size).map_err(map_err)?,
+            ),
             #[cfg(feature = "wgpu-spirv")]
-            (CsrInner::WgpuF64(a), ClientHandle::Wgpu { client, .. }) => {
-                BlockedEllInner::WgpuF64(csr_to_blocked_ell(client, a, block_size).map_err(map_err)?)
-            }
+            (CsrInner::WgpuF64(a), ClientHandle::Wgpu { client, .. }) => BlockedEllInner::WgpuF64(
+                csr_to_blocked_ell(client, a, block_size).map_err(map_err)?,
+            ),
             _ => unreachable!(),
         };
         Ok(Self {
@@ -2812,9 +2904,7 @@ impl PyBlockedEllMatrix {
                 inner,
             });
         }
-        Err(PyTypeError::new_err(
-            "BSR data must be float32 or float64",
-        ))
+        Err(PyTypeError::new_err("BSR data must be float32 or float64"))
     }
 
     /// Convert this Blocked-ELLPACK matrix back into canonical GPU ``CsrMatrix`` format.
@@ -2879,7 +2969,12 @@ impl PyBlockedEllMatrix {
     fn spmv(&self, x: &PyDeviceVec, alpha: f64) -> PyResult<PyDeviceVec> {
         let (nrows, _, _, dt) = self.meta();
         let mut y = PyDeviceVec::zeros_typed(&self.ctx, nrows, dt)?;
-        match (&self.inner, &x.inner, &mut y.inner, self.ctx.handle.as_ref()) {
+        match (
+            &self.inner,
+            &x.inner,
+            &mut y.inner,
+            self.ctx.handle.as_ref(),
+        ) {
             #[cfg(feature = "cuda")]
             (
                 BlockedEllInner::CudaF32(a),
@@ -2908,7 +3003,11 @@ impl PyBlockedEllMatrix {
                 VecInner::WgpuF64(yv),
                 ClientHandle::Wgpu { client, .. },
             ) => blocked_ell_spmv(client, a, xv, yv, alpha, 0.0).map_err(map_err)?,
-            _ => return Err(PyTypeError::new_err("backend or dtype mismatch in blocked_ell_spmv")),
+            _ => {
+                return Err(PyTypeError::new_err(
+                    "backend or dtype mismatch in blocked_ell_spmv",
+                ));
+            }
         }
         Ok(y)
     }
@@ -2938,7 +3037,12 @@ impl PyBlockedEllMatrix {
         let (nrows, _, _, dt) = self.meta();
         let (_, k) = b.dims();
         let mut c = PyDenseMatrix::zeros(&self.ctx, nrows, k, dt.as_str())?;
-        match (&self.inner, &b.inner, &mut c.inner, self.ctx.handle.as_ref()) {
+        match (
+            &self.inner,
+            &b.inner,
+            &mut c.inner,
+            self.ctx.handle.as_ref(),
+        ) {
             #[cfg(feature = "cuda")]
             (
                 BlockedEllInner::CudaF32(a),
@@ -2967,7 +3071,11 @@ impl PyBlockedEllMatrix {
                 DenseInner::WgpuF64(cm),
                 ClientHandle::Wgpu { client, .. },
             ) => blocked_ell_spmm(client, a, bm, cm, alpha, 0.0).map_err(map_err)?,
-            _ => return Err(PyTypeError::new_err("backend or dtype mismatch in blocked_ell_spmm")),
+            _ => {
+                return Err(PyTypeError::new_err(
+                    "backend or dtype mismatch in blocked_ell_spmm",
+                ));
+            }
         }
         Ok(c)
     }
@@ -3921,7 +4029,12 @@ impl PyPreconditioner {
     ///     If ``len(r) != n`` or preconditioner application fails.
     fn apply(&self, r: &PyDeviceVec) -> PyResult<PyDeviceVec> {
         let mut z = PyDeviceVec::zeros_typed(&self.ctx, self.n, self.dtype)?;
-        match (&self.inner, &r.inner, &mut z.inner, self.ctx.handle.as_ref()) {
+        match (
+            &self.inner,
+            &r.inner,
+            &mut z.inner,
+            self.ctx.handle.as_ref(),
+        ) {
             #[cfg(feature = "cuda")]
             (
                 PrecondInner::CudaF32(p),
@@ -3950,7 +4063,11 @@ impl PyPreconditioner {
                 VecInner::WgpuF64(zv),
                 ClientHandle::Wgpu { client, .. },
             ) => p.apply(client, rv, zv).map_err(map_err)?,
-            _ => return Err(PyTypeError::new_err("backend or dtype mismatch in Preconditioner.apply")),
+            _ => {
+                return Err(PyTypeError::new_err(
+                    "backend or dtype mismatch in Preconditioner.apply",
+                ));
+            }
         }
         Ok(z)
     }
@@ -4108,8 +4225,14 @@ fn dispatch_krylov(
         ) => {
             let p = match precond {
                 Some(pr) => match &pr.inner {
-                    PrecondInner::CudaF32(bx) => Some(bx.as_ref() as &dyn Preconditioner<CudaRuntime, f32>),
-                    _ => return Err(PyTypeError::new_err("preconditioner backend/dtype mismatch")),
+                    PrecondInner::CudaF32(bx) => {
+                        Some(bx.as_ref() as &dyn Preconditioner<CudaRuntime, f32>)
+                    }
+                    _ => {
+                        return Err(PyTypeError::new_err(
+                            "preconditioner backend/dtype mismatch",
+                        ));
+                    }
                 },
                 None => None,
             };
@@ -4124,8 +4247,14 @@ fn dispatch_krylov(
         ) => {
             let p = match precond {
                 Some(pr) => match &pr.inner {
-                    PrecondInner::CudaF64(bx) => Some(bx.as_ref() as &dyn Preconditioner<CudaRuntime, f64>),
-                    _ => return Err(PyTypeError::new_err("preconditioner backend/dtype mismatch")),
+                    PrecondInner::CudaF64(bx) => {
+                        Some(bx.as_ref() as &dyn Preconditioner<CudaRuntime, f64>)
+                    }
+                    _ => {
+                        return Err(PyTypeError::new_err(
+                            "preconditioner backend/dtype mismatch",
+                        ));
+                    }
                 },
                 None => None,
             };
@@ -4140,8 +4269,14 @@ fn dispatch_krylov(
         ) => {
             let p = match precond {
                 Some(pr) => match &pr.inner {
-                    PrecondInner::WgpuF32(bx) => Some(bx.as_ref() as &dyn Preconditioner<WgpuRuntime, f32>),
-                    _ => return Err(PyTypeError::new_err("preconditioner backend/dtype mismatch")),
+                    PrecondInner::WgpuF32(bx) => {
+                        Some(bx.as_ref() as &dyn Preconditioner<WgpuRuntime, f32>)
+                    }
+                    _ => {
+                        return Err(PyTypeError::new_err(
+                            "preconditioner backend/dtype mismatch",
+                        ));
+                    }
                 },
                 None => None,
             };
@@ -4156,14 +4291,24 @@ fn dispatch_krylov(
         ) => {
             let p = match precond {
                 Some(pr) => match &pr.inner {
-                    PrecondInner::WgpuF64(bx) => Some(bx.as_ref() as &dyn Preconditioner<WgpuRuntime, f64>),
-                    _ => return Err(PyTypeError::new_err("preconditioner backend/dtype mismatch")),
+                    PrecondInner::WgpuF64(bx) => {
+                        Some(bx.as_ref() as &dyn Preconditioner<WgpuRuntime, f64>)
+                    }
+                    _ => {
+                        return Err(PyTypeError::new_err(
+                            "preconditioner backend/dtype mismatch",
+                        ));
+                    }
                 },
                 None => None,
             };
             run_krylov_typed(client, am, p, bv, xv, kind, rtol, max_iters)?
         }
-        _ => return Err(PyTypeError::new_err("backend or dtype mismatch between A and b")),
+        _ => {
+            return Err(PyTypeError::new_err(
+                "backend or dtype mismatch between A and b",
+            ));
+        }
     };
     Ok((x, report.into()))
 }
@@ -4292,7 +4437,14 @@ fn gmres(
     rtol: f64,
     max_iters: usize,
 ) -> PyResult<(PyDeviceVec, PySolveReport)> {
-    dispatch_krylov(a, b, precond, KrylovKind::Gmres { restart }, rtol, max_iters)
+    dispatch_krylov(
+        a,
+        b,
+        precond,
+        KrylovKind::Gmres { restart },
+        rtol,
+        max_iters,
+    )
 }
 
 /// Solve a general nonsymmetric linear system ``A x = b`` on GPU using
@@ -4503,7 +4655,11 @@ fn lobpcg(
             let p: &dyn Preconditioner<CudaRuntime, f32> = match precond {
                 Some(pr) => match &pr.inner {
                     PrecondInner::CudaF32(bx) => bx.as_ref(),
-                    _ => return Err(PyTypeError::new_err("preconditioner backend/dtype mismatch")),
+                    _ => {
+                        return Err(PyTypeError::new_err(
+                            "preconditioner backend/dtype mismatch",
+                        ));
+                    }
                 },
                 None => &id,
             };
@@ -4522,7 +4678,11 @@ fn lobpcg(
             let p: &dyn Preconditioner<CudaRuntime, f64> = match precond {
                 Some(pr) => match &pr.inner {
                     PrecondInner::CudaF64(bx) => bx.as_ref(),
-                    _ => return Err(PyTypeError::new_err("preconditioner backend/dtype mismatch")),
+                    _ => {
+                        return Err(PyTypeError::new_err(
+                            "preconditioner backend/dtype mismatch",
+                        ));
+                    }
                 },
                 None => &id,
             };
@@ -4541,7 +4701,11 @@ fn lobpcg(
             let p: &dyn Preconditioner<WgpuRuntime, f32> = match precond {
                 Some(pr) => match &pr.inner {
                     PrecondInner::WgpuF32(bx) => bx.as_ref(),
-                    _ => return Err(PyTypeError::new_err("preconditioner backend/dtype mismatch")),
+                    _ => {
+                        return Err(PyTypeError::new_err(
+                            "preconditioner backend/dtype mismatch",
+                        ));
+                    }
                 },
                 None => &id,
             };
@@ -4560,7 +4724,11 @@ fn lobpcg(
             let p: &dyn Preconditioner<WgpuRuntime, f64> = match precond {
                 Some(pr) => match &pr.inner {
                     PrecondInner::WgpuF64(bx) => bx.as_ref(),
-                    _ => return Err(PyTypeError::new_err("preconditioner backend/dtype mismatch")),
+                    _ => {
+                        return Err(PyTypeError::new_err(
+                            "preconditioner backend/dtype mismatch",
+                        ));
+                    }
                 },
                 None => &id,
             };

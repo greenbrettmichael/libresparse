@@ -39,9 +39,7 @@ pub fn shared_wgpu_client() -> ComputeClient<cubecl::wgpu::WgpuRuntime> {
     use std::sync::OnceLock;
     static CLIENT: OnceLock<ComputeClient<cubecl::wgpu::WgpuRuntime>> = OnceLock::new();
     CLIENT
-        .get_or_init(|| {
-            cubecl::wgpu::WgpuRuntime::client(&cubecl::wgpu::WgpuDevice::default())
-        })
+        .get_or_init(|| cubecl::wgpu::WgpuRuntime::client(&cubecl::wgpu::WgpuDevice::default()))
         .clone()
 }
 

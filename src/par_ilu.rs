@@ -335,7 +335,11 @@ fn par_ilu_init_u_kernel<F: Float + CubeElement>(
 
     while q < u_nnz {
         let s = u_src_map[q];
-        let mut v = if s >= 0i32 { src_vals[s as usize] } else { zero };
+        let mut v = if s >= 0i32 {
+            src_vals[s as usize]
+        } else {
+            zero
+        };
         let i = u_rc[2 * q] as usize;
         let j = u_rc[2 * q + 1] as usize;
         if i == j {
@@ -376,7 +380,11 @@ fn par_ilu_init_l_kernel<F: Float>(
     let zero = F::new(0.0);
     while p < l_nnz {
         let s = l_src_map[p];
-        let v = if s >= 0i32 { src_vals[s as usize] } else { zero };
+        let v = if s >= 0i32 {
+            src_vals[s as usize]
+        } else {
+            zero
+        };
         let j = l_rc[2 * p + 1] as usize;
         a_l_vals[p] = v;
         l_vals[p] = v / d_scale[j];
@@ -968,8 +976,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIc0Preconditione
         let n = a.nrows();
         let (rp, ci) = a.pattern_to_host(client)?;
         let perm = resolve_square_ordering(n, &rp, &ci, &config.ordering)?;
-        let (p_rp, p_ci, p_src_map) =
-            build_permuted_csr_pattern(n, n, &rp, &ci, &perm, &perm)?;
+        let (p_rp, p_ci, p_src_map) = build_permuted_csr_pattern(n, n, &rp, &ci, &perm, &perm)?;
         Self::from_pattern_and_csr(client, a, &perm, &p_rp, &p_ci, &p_src_map, config)
     }
 
@@ -1659,8 +1666,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIlu0Precondition
         let n = a.nrows();
         let (rp, ci) = a.pattern_to_host(client)?;
         let perm = resolve_square_ordering(n, &rp, &ci, &config.ordering)?;
-        let (p_rp, p_ci, p_src_map) =
-            build_permuted_csr_pattern(n, n, &rp, &ci, &perm, &perm)?;
+        let (p_rp, p_ci, p_src_map) = build_permuted_csr_pattern(n, n, &rp, &ci, &perm, &perm)?;
         Self::from_pattern_and_csr(client, a, &perm, &p_rp, &p_ci, &p_src_map, config)
     }
 
@@ -2060,12 +2066,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ParIlu0Precondition
             ParIluApplyMode::ExactSpTrsv => {
                 self.l_packed
                     .update_values(client, &self.l_vals_a, l_nnz.max(1), None);
-                self.u_packed.update_values(
-                    client,
-                    &self.u_csr_vals,
-                    u_nnz,
-                    Some(&self.inv_diag),
-                );
+                self.u_packed
+                    .update_values(client, &self.u_csr_vals, u_nnz, Some(&self.inv_diag));
             }
             ParIluApplyMode::JacobiIter { .. } => {
                 if let Some(ref jl) = self.jac_l {

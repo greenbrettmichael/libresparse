@@ -613,12 +613,8 @@ fn check_lanczos_all_targets<R: Runtime, F: TestFloat>(client: &ComputeClient<R>
         match target {
             EigenTarget::SmallestAlgebraic => expected.sort_by(|a, b| a.total_cmp(b)),
             EigenTarget::LargestAlgebraic => expected.sort_by(|a, b| b.total_cmp(a)),
-            EigenTarget::LargestMagnitude => {
-                expected.sort_by(|a, b| b.abs().total_cmp(&a.abs()))
-            }
-            EigenTarget::SmallestMagnitude => {
-                expected.sort_by(|a, b| a.abs().total_cmp(&b.abs()))
-            }
+            EigenTarget::LargestMagnitude => expected.sort_by(|a, b| b.abs().total_cmp(&a.abs())),
+            EigenTarget::SmallestMagnitude => expected.sort_by(|a, b| a.abs().total_cmp(&b.abs())),
         }
         let cfg = LanczosConfig {
             num_eigenvalues: k,
@@ -667,7 +663,10 @@ fn check_lanczos_all_targets<R: Runtime, F: TestFloat>(client: &ComputeClient<R>
     )
     .unwrap();
     assert!(res_mf.converged, "Matrix-free Lanczos failed to converge");
-    assert_eq!(res_mf.iterations, 1, "Full-space Lanczos should finish in 1 cycle");
+    assert_eq!(
+        res_mf.iterations, 1,
+        "Full-space Lanczos should finish in 1 cycle"
+    );
     for (j, &r) in res_mf.residual_norms.iter().enumerate() {
         assert!(
             r <= tol * (1.0 + res_mf.eigenvalues[j].abs()) * 2.0,
@@ -771,7 +770,10 @@ fn check_arnoldi_nonsym_real_and_complex<R: Runtime, F: TestFloat>(client: &Comp
             let re = res.eigenvalues_re[i];
             let im = res.eigenvalues_im[i];
             if im > 0.0 {
-                assert!(i + 1 < k_ret, "Unpaired positive imaginary eigenvalue at {i}");
+                assert!(
+                    i + 1 < k_ret,
+                    "Unpaired positive imaginary eigenvalue at {i}"
+                );
                 assert!(
                     (res.eigenvalues_re[i + 1] - re).abs() < 1e-12
                         && (res.eigenvalues_im[i + 1] + im).abs() < 1e-12,
@@ -781,7 +783,10 @@ fn check_arnoldi_nonsym_real_and_complex<R: Runtime, F: TestFloat>(client: &Comp
                 );
                 i += 2;
             } else {
-                assert_eq!(im, 0.0, "Unexpected negative unpaired imaginary part at {i}");
+                assert_eq!(
+                    im, 0.0,
+                    "Unexpected negative unpaired imaginary part at {i}"
+                );
                 i += 1;
             }
         }
@@ -806,7 +811,8 @@ fn check_arnoldi_nonsym_real_and_complex<R: Runtime, F: TestFloat>(client: &Comp
                 exp.1
             );
             assert!(
-                res.residual_norms[j] <= tol * (1.0 + res.eigenvalues_re[j].hypot(res.eigenvalues_im[j])) * 2.0,
+                res.residual_norms[j]
+                    <= tol * (1.0 + res.eigenvalues_re[j].hypot(res.eigenvalues_im[j])) * 2.0,
                 "Arnoldi({target:?}) residual[{j}] = {:.3e}",
                 res.residual_norms[j]
             );
@@ -866,15 +872,9 @@ fn check_shift_invert_sym_and_nonsym<R: Runtime, F: TestFloat>(client: &ComputeC
     let mut exact_near = exact.clone();
     exact_near.sort_by(|a, b| (a - sigma).abs().total_cmp(&(b - sigma).abs()));
 
-    let si_op = ShiftInvertSymOperator::new(
-        client,
-        &a,
-        None,
-        sigma,
-        Ordering::Amd,
-        Default::default(),
-    )
-    .unwrap();
+    let si_op =
+        ShiftInvertSymOperator::new(client, &a, None, sigma, Ordering::Amd, Default::default())
+            .unwrap();
     // Exact Sylvester inertia check!
     assert_eq!(
         si_op.inertia().negative,
@@ -908,13 +908,7 @@ fn check_shift_invert_sym_and_nonsym<R: Runtime, F: TestFloat>(client: &ComputeC
             res.eigenvalues[j],
         );
     }
-    check_orthonormality(
-        client,
-        &res.eigenvectors,
-        None,
-        ortho_tol,
-        "ShiftInvertSym",
-    );
+    check_orthonormality(client, &res.eigenvectors, None, ortho_tol, "ShiftInvertSym");
 
     // 4b. Generalized symmetric interior eigenvalues A x = lambda B x around interior sigma!
     let (gnx, gny) = (8, 8);
@@ -997,14 +991,8 @@ fn check_shift_invert_sym_and_nonsym<R: Runtime, F: TestFloat>(client: &ComputeC
         lu_config: SparseLuConfig::default(),
         seed: 31415,
     };
-    let ns_op = ShiftInvertNonSymOperator::new(
-        client,
-        &a_ns,
-        None,
-        ns_sigma,
-        &ns_cfg.lu_config,
-    )
-    .unwrap();
+    let ns_op =
+        ShiftInvertNonSymOperator::new(client, &a_ns, None, ns_sigma, &ns_cfg.lu_config).unwrap();
     let res_ns =
         shift_invert_nonsym_eig_with_operator(client, &a_ns, None, &ns_op, &ns_cfg).unwrap();
     assert!(
@@ -1203,7 +1191,10 @@ fn check_rsvd_dense_and_sparse<R: Runtime, F: TestFloat>(client: &ComputeClient<
     let ortho_tol = if F::is_f64() { 1.0e-10 } else { 2.0e-4 };
 
     // 5a. Tall dense matrix (96 x 64) + Wide dense matrix (64 x 96).
-    for (m, n, label) in [(96usize, 64usize, "rsvd_dense tall"), (64, 96, "rsvd_dense wide")] {
+    for (m, n, label) in [
+        (96usize, 64usize, "rsvd_dense tall"),
+        (64, 96, "rsvd_dense wide"),
+    ] {
         let (a_mat, _) = build_decaying_dense::<R, F>(client, m, n, 0xabcd_ef01);
         let exact = gesvd(client, SvdJob::ValuesOnly, &a_mat).unwrap();
         let exact_s: Vec<f64> = exact
@@ -1290,7 +1281,10 @@ fn check_rsvd_dense_and_sparse<R: Runtime, F: TestFloat>(client: &ComputeClient<
     }
 
     // 5b. Tall and Wide sparse CSR via `rsvd_csr` and `rsvd_csr_pair`.
-    for (m, n, label) in [(120usize, 72usize, "rsvd_csr tall"), (72, 120, "rsvd_csr wide")] {
+    for (m, n, label) in [
+        (120usize, 72usize, "rsvd_csr tall"),
+        (72, 120, "rsvd_csr wide"),
+    ] {
         let a_csr = build_rect_sparse::<R, F>(client, m, n);
         let a_dense = csr_to_dense(client, &a_csr);
         let exact = gesvd(client, SvdJob::ValuesOnly, &a_dense).unwrap();
@@ -1422,9 +1416,9 @@ fn check_rsvd_dense_and_sparse<R: Runtime, F: TestFloat>(client: &ComputeClient<
 macro_rules! sparse_spectral_suite {
     ($mod_name:ident, $runtime:ty, $device:expr, $float:ty) => {
         mod $mod_name {
+            use super::*;
             #[allow(unused_imports)]
             use cubecl::Runtime;
-            use super::*;
 
             #[test]
             fn lobpcg_standard_and_preconditioners() {

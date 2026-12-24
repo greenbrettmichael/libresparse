@@ -476,7 +476,15 @@ pub unsafe extern "C" fn ls_tensor_ttm(
         let tensor = unsafe { ref_or_err(tensor, "tensor")? };
         let mat = unsafe { ref_or_err(mat, "mat")? };
         let trans = parse_transpose(trans)?;
-        let out = dispatch_ctx_dtype!(ctx, tensor.dtype(), tensor_ttm_impl, tensor, mode, mat, trans)?;
+        let out = dispatch_ctx_dtype!(
+            ctx,
+            tensor.dtype(),
+            tensor_ttm_impl,
+            tensor,
+            mode,
+            mat,
+            trans
+        )?;
         unsafe { write_out_handle(out_tensor, out, "out_tensor") }
     })
 }
@@ -540,7 +548,11 @@ where
     LsTucker: TypedRef<R, F, Target = TuckerDecomposition<R, F>>,
 {
     let t = tensor.borrow_typed("ls_hosvd")?;
-    Ok(LsTucker::from_typed(hosvd_with_config(ctx.client(), t, cfg)?))
+    Ok(LsTucker::from_typed(hosvd_with_config(
+        ctx.client(),
+        t,
+        cfg,
+    )?))
 }
 
 fn tucker_hooi_impl<R: Backend, F: FfiScalar>(
@@ -819,10 +831,7 @@ where
     Ok(LsTensor::from_typed(c.reconstruct(ctx.client())?))
 }
 
-fn cp_weights_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
-    cp: &LsCp,
-) -> FfiResult<LsVec>
+fn cp_weights_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext<R>, cp: &LsCp) -> FfiResult<LsVec>
 where
     LsCp: TypedRef<R, F, Target = CpDecomposition<R, F>>,
     LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
@@ -1027,11 +1036,7 @@ where
     Ok(t.frobenius_norm(ctx.client())?)
 }
 
-fn tt_dot_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
-    a: &LsTt,
-    b: &LsTt,
-) -> FfiResult<f64>
+fn tt_dot_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext<R>, a: &LsTt, b: &LsTt) -> FfiResult<f64>
 where
     LsTt: TypedRef<R, F, Target = TtTensor<R, F>>,
 {

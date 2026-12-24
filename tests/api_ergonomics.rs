@@ -51,7 +51,13 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
 
     let a = ctx.csr_from_host(4, 4, &rp_a, &ci_a, &vals_a).unwrap();
     let a_same_pattern = ctx
-        .csr_from_host(4, 4, &rp_a, &ci_a, &[5.0, -1.0, -1.0, 5.0, -1.0, -1.0, 5.0, -1.0, -1.0, 5.0])
+        .csr_from_host(
+            4,
+            4,
+            &rp_a,
+            &ci_a,
+            &[5.0, -1.0, -1.0, 5.0, -1.0, -1.0, 5.0, -1.0, -1.0, 5.0],
+        )
         .unwrap();
     let a_diff_pattern = ctx.csr_from_host(4, 4, &rp_b, &ci_b, &vals_b).unwrap();
 
@@ -318,7 +324,15 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
         atol: 0.0,
         check_interval: 1,
     };
-    let rep = pcg_solve(ctx, &a, &IdentityPreconditioner, &b, &mut x_short, &short_cfg).unwrap();
+    let rep = pcg_solve(
+        ctx,
+        &a,
+        &IdentityPreconditioner,
+        &b,
+        &mut x_short,
+        &short_cfg,
+    )
+    .unwrap();
     assert!(!rep.converged);
     assert!(matches!(
         rep.into_result(),
@@ -382,7 +396,14 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
     let small_b = ctx.vec_from_slice(&[2.0f32, 2.0]);
     let mut small_x = ctx.zeros::<f32>(2);
     assert!(matches!(
-        pcg_ws.solve(ctx, &small_a, &IdentityPreconditioner, &small_b, &mut small_x, &cfg),
+        pcg_ws.solve(
+            ctx,
+            &small_a,
+            &IdentityPreconditioner,
+            &small_b,
+            &mut small_x,
+            &cfg
+        ),
         Err(LibreSparseError::DimensionMismatch { .. })
     ));
 
@@ -402,20 +423,40 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
     let rhs1 = ctx.vec_from_slice(&[2.0f32, 2.0, 2.0, 3.0]); // J * [1, 1, 1]
     let rhs2 = ctx.vec_from_slice(&[4.0f32, 2.0, 6.0, 6.0]); // J * [2, 1, 3]
     let mut sol_cgnr = ctx.zeros::<f32>(3);
-    assert!(cgnr_ws
-        .solve(ctx, &j_pair, None, &IdentityPreconditioner, &rhs1, &mut sol_cgnr, &cfg)
-        .unwrap()
-        .into_result()
-        .unwrap()
-        .converged);
+    assert!(
+        cgnr_ws
+            .solve(
+                ctx,
+                &j_pair,
+                None,
+                &IdentityPreconditioner,
+                &rhs1,
+                &mut sol_cgnr,
+                &cfg
+            )
+            .unwrap()
+            .into_result()
+            .unwrap()
+            .converged
+    );
     assert_vec_close_f32(&sol_cgnr.to_vec(ctx).unwrap(), &[1.0, 1.0, 1.0], 1e-4);
     sol_cgnr.write_slice(ctx, &[0.0f32, 0.0, 0.0]).unwrap();
-    assert!(cgnr_ws
-        .solve(ctx, &j_pair, None, &IdentityPreconditioner, &rhs2, &mut sol_cgnr, &cfg)
-        .unwrap()
-        .into_result()
-        .unwrap()
-        .converged);
+    assert!(
+        cgnr_ws
+            .solve(
+                ctx,
+                &j_pair,
+                None,
+                &IdentityPreconditioner,
+                &rhs2,
+                &mut sol_cgnr,
+                &cfg
+            )
+            .unwrap()
+            .into_result()
+            .unwrap()
+            .converged
+    );
     assert_vec_close_f32(&sol_cgnr.to_vec(ctx).unwrap(), &[2.0, 1.0, 3.0], 1e-4);
 
     // BiCgStabSolver & GmresSolver on a non-symmetric 4x4 matrix.
@@ -434,20 +475,24 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
     let mut bicg_ws = BiCgStabSolver::<R, f32>::new(ctx, 4);
     assert_eq!(bicg_ws.dim(), 4);
     let mut xb = ctx.zeros::<f32>(4);
-    assert!(bicg_ws
-        .solve(ctx, &nonsym, &IdentityPreconditioner, &ns_b1, &mut xb, &cfg)
-        .unwrap()
-        .into_result()
-        .unwrap()
-        .converged);
+    assert!(
+        bicg_ws
+            .solve(ctx, &nonsym, &IdentityPreconditioner, &ns_b1, &mut xb, &cfg)
+            .unwrap()
+            .into_result()
+            .unwrap()
+            .converged
+    );
     assert_vec_close_f32(&xb.to_vec(ctx).unwrap(), &[1.0, 1.0, 1.0, 1.0], 1e-4);
     xb.write_slice(ctx, &[0.0f32; 4]).unwrap();
-    assert!(bicg_ws
-        .solve(ctx, &nonsym, &IdentityPreconditioner, &ns_b2, &mut xb, &cfg)
-        .unwrap()
-        .into_result()
-        .unwrap()
-        .converged);
+    assert!(
+        bicg_ws
+            .solve(ctx, &nonsym, &IdentityPreconditioner, &ns_b2, &mut xb, &cfg)
+            .unwrap()
+            .into_result()
+            .unwrap()
+            .converged
+    );
     assert_vec_close_f32(&xb.to_vec(ctx).unwrap(), &[2.0, 2.0, 2.0, 2.0], 1e-4);
 
     // GmresSolver starting with max_restart=2 then dynamically growing to restart=4.
@@ -465,20 +510,38 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
         ..gmres_cfg_2
     };
     let mut xg = ctx.zeros::<f32>(4);
-    assert!(gmres_ws
-        .solve(ctx, &nonsym, &IdentityPreconditioner, &ns_b1, &mut xg, &gmres_cfg_2)
-        .unwrap()
-        .into_result()
-        .unwrap()
-        .converged);
+    assert!(
+        gmres_ws
+            .solve(
+                ctx,
+                &nonsym,
+                &IdentityPreconditioner,
+                &ns_b1,
+                &mut xg,
+                &gmres_cfg_2
+            )
+            .unwrap()
+            .into_result()
+            .unwrap()
+            .converged
+    );
     assert_vec_close_f32(&xg.to_vec(ctx).unwrap(), &[1.0, 1.0, 1.0, 1.0], 1e-4);
     xg.write_slice(ctx, &[0.0f32; 4]).unwrap();
-    assert!(gmres_ws
-        .solve(ctx, &nonsym, &IdentityPreconditioner, &ns_b2, &mut xg, &gmres_cfg_4)
-        .unwrap()
-        .into_result()
-        .unwrap()
-        .converged);
+    assert!(
+        gmres_ws
+            .solve(
+                ctx,
+                &nonsym,
+                &IdentityPreconditioner,
+                &ns_b2,
+                &mut xg,
+                &gmres_cfg_4
+            )
+            .unwrap()
+            .into_result()
+            .unwrap()
+            .converged
+    );
     assert_eq!(gmres_ws.max_restart(), 4);
     assert_vec_close_f32(&xg.to_vec(ctx).unwrap(), &[2.0, 2.0, 2.0, 2.0], 1e-4);
 
@@ -497,20 +560,24 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
     let mut minres_ws = MinresSolver::<R, f32>::new(ctx, 4);
     assert_eq!(minres_ws.dim(), 4);
     let mut xm = ctx.zeros::<f32>(4);
-    assert!(minres_ws
-        .solve(ctx, &indef, &IdentityPreconditioner, &ind_b1, &mut xm, &cfg)
-        .unwrap()
-        .into_result()
-        .unwrap()
-        .converged);
+    assert!(
+        minres_ws
+            .solve(ctx, &indef, &IdentityPreconditioner, &ind_b1, &mut xm, &cfg)
+            .unwrap()
+            .into_result()
+            .unwrap()
+            .converged
+    );
     assert_vec_close_f32(&xm.to_vec(ctx).unwrap(), &[1.0, 1.0, 1.0, 1.0], 1e-4);
     xm.write_slice(ctx, &[0.0f32; 4]).unwrap();
-    assert!(minres_ws
-        .solve(ctx, &indef, &IdentityPreconditioner, &ind_b2, &mut xm, &cfg)
-        .unwrap()
-        .into_result()
-        .unwrap()
-        .converged);
+    assert!(
+        minres_ws
+            .solve(ctx, &indef, &IdentityPreconditioner, &ind_b2, &mut xm, &cfg)
+            .unwrap()
+            .into_result()
+            .unwrap()
+            .converged
+    );
     assert_vec_close_f32(&xm.to_vec(ctx).unwrap(), &[2.0, 2.0, 2.0, 2.0], 1e-4);
 
     // -------------------------------------------------------------------------
@@ -520,7 +587,10 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
     let raw_v = ctx.vec_from_slice(&[1.0f32, 2.0, 3.0, 4.0]);
     let mat_from_v = DenseMatrix::from_vec(raw_v);
     assert_eq!((mat_from_v.nrows(), mat_from_v.ncols()), (4, 1));
-    assert_eq!(mat_from_v.to_col_major_vec(ctx).unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(
+        mat_from_v.to_col_major_vec(ctx).unwrap(),
+        vec![1.0, 2.0, 3.0, 4.0]
+    );
     let vec_back = mat_from_v.into_vec().unwrap();
     assert_eq!(vec_back.to_vec(ctx).unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
 
@@ -538,10 +608,19 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
         )
         .unwrap();
     let sub = big.submatrix(1, 1, 2, 2).unwrap();
-    assert_eq!(sub.to_col_major_vec(ctx).unwrap(), vec![6.0, 7.0, 10.0, 11.0]);
-    assert_eq!(sub.col(1).unwrap().to_col_major_vec(ctx).unwrap(), vec![10.0, 11.0]);
+    assert_eq!(
+        sub.to_col_major_vec(ctx).unwrap(),
+        vec![6.0, 7.0, 10.0, 11.0]
+    );
+    assert_eq!(
+        sub.col(1).unwrap().to_col_major_vec(ctx).unwrap(),
+        vec![10.0, 11.0]
+    );
     let sub_owned = sub.to_owned_matrix(ctx).unwrap();
-    assert_eq!(sub_owned.to_col_major_vec(ctx).unwrap(), vec![6.0, 7.0, 10.0, 11.0]);
+    assert_eq!(
+        sub_owned.to_col_major_vec(ctx).unwrap(),
+        vec![6.0, 7.0, 10.0, 11.0]
+    );
     assert!(matches!(
         big.submatrix(0, 0, 5, 2),
         Err(LibreSparseError::DimensionMismatch { .. })
@@ -573,7 +652,11 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
     let c_host = c_big.to_col_major_vec(ctx).unwrap();
     assert_eq!(c_host[0], 99.0);
     assert_eq!(c_host[15], 99.0);
-    assert_vec_close_f32(&[c_host[5], c_host[6], c_host[9], c_host[10]], &[3.0, 8.0, 5.0, 12.0], 1e-4);
+    assert_vec_close_f32(
+        &[c_host[5], c_host[6], c_host[9], c_host[10]],
+        &[3.0, 8.0, 5.0, 12.0],
+        1e-4,
+    );
 
     // syrk_view and trsm_view on submatrix views.
     let mut sym_big = ctx.dense_zeros::<f32>(3, 3);
@@ -718,7 +801,10 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
 
     let mut d_stage = ctx.dense_zeros::<f32>(2, 2);
     d_stage.write_row_major(ctx, &[1.0, 2.0, 3.0, 4.0]).unwrap();
-    assert_eq!(d_stage.to_col_major_vec(ctx).unwrap(), vec![1.0, 3.0, 2.0, 4.0]);
+    assert_eq!(
+        d_stage.to_col_major_vec(ctx).unwrap(),
+        vec![1.0, 3.0, 2.0, 4.0]
+    );
 
     // usize CSR ingestion + i32 overflow guard.
     let csr_u = ctx
@@ -796,7 +882,11 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
 2 1
 ";
     let mm_pat_dense = DenseMatrix::<R, f32>::from_matrix_market_str(ctx, mm_pattern).unwrap();
-    assert_vec_close_f32(&mm_pat_dense.to_col_major_vec(ctx).unwrap(), &[1.0, 1.0, 1.0, 0.0], 1e-5);
+    assert_vec_close_f32(
+        &mm_pat_dense.to_col_major_vec(ctx).unwrap(),
+        &[1.0, 1.0, 1.0, 0.0],
+        1e-5,
+    );
 
     let mm_arr_sym = "\
 %%MatrixMarket matrix array real symmetric
@@ -806,7 +896,11 @@ fn run_ergonomics_suite<R: Backend>(ctx: &GpuContext<R>) {
 3.0
 ";
     let mm_arr_dense = DenseMatrix::<R, f32>::from_matrix_market_str(ctx, mm_arr_sym).unwrap();
-    assert_vec_close_f32(&mm_arr_dense.to_col_major_vec(ctx).unwrap(), &[4.0, 1.5, 1.5, 3.0], 1e-5);
+    assert_vec_close_f32(
+        &mm_arr_dense.to_col_major_vec(ctx).unwrap(),
+        &[4.0, 1.5, 1.5, 3.0],
+        1e-5,
+    );
 
     // File loader round-trip using temp file.
     let tmp_path = std::env::temp_dir().join("libresparse_test_mm.mtx");

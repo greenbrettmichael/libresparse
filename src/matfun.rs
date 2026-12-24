@@ -257,11 +257,7 @@ fn dense_transpose_kernel<F: Float + CubeElement>(
 
 /// Symmetrize `dst = 0.5 * (src + src^T)` for square `n x n`.
 #[cube(launch_unchecked)]
-fn dense_symmetrize_kernel<F: Float + CubeElement>(
-    src: &Array<F>,
-    dst: &mut Array<F>,
-    n_u32: u32,
-) {
+fn dense_symmetrize_kernel<F: Float + CubeElement>(src: &Array<F>, dst: &mut Array<F>, n_u32: u32) {
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -739,7 +735,13 @@ fn z_dense_eye<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let total = n * n;
     let (cc, cd) = launch_config_1d(total);
     unsafe {
-        dense_set_eye_kernel::launch_unchecked::<F, R>(client, cc, cd, m.re().as_array_arg(), n as u32);
+        dense_set_eye_kernel::launch_unchecked::<F, R>(
+            client,
+            cc,
+            cd,
+            m.re().as_array_arg(),
+            n as u32,
+        );
     }
     m
 }
@@ -1174,7 +1176,16 @@ pub fn expm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let zero = F::new(0.0);
 
     let mut b2 = DenseMatrix::<R, F>::zeros(client, n, n);
-    gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b, &b, zero, &mut b2)?;
+    gemm(
+        client,
+        Transpose::NoTrans,
+        Transpose::NoTrans,
+        one,
+        &b,
+        &b,
+        zero,
+        &mut b2,
+    )?;
 
     let mut u = DenseMatrix::<R, F>::zeros(client, n, n);
     let mut v = DenseMatrix::<R, F>::zeros(client, n, n);
@@ -1194,7 +1205,16 @@ pub fn expm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 &b2,
                 &mut w,
             );
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b, &w, zero, &mut u)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b,
+                &w,
+                zero,
+                &mut u,
+            )?;
             dense_pade_comb4(
                 client,
                 n,
@@ -1210,7 +1230,16 @@ pub fn expm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         }
         PadeDegree::D5 => {
             let mut b4 = DenseMatrix::<R, F>::zeros(client, n, n);
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &b2, zero, &mut b4)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b2,
+                &b2,
+                zero,
+                &mut b4,
+            )?;
             dense_pade_comb4(
                 client,
                 n,
@@ -1223,7 +1252,16 @@ pub fn expm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 &b2,
                 &mut w,
             );
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b, &w, zero, &mut u)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b,
+                &w,
+                zero,
+                &mut u,
+            )?;
             dense_pade_comb4(
                 client,
                 n,
@@ -1240,8 +1278,26 @@ pub fn expm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         PadeDegree::D7 => {
             let mut b4 = DenseMatrix::<R, F>::zeros(client, n, n);
             let mut b6 = DenseMatrix::<R, F>::zeros(client, n, n);
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &b2, zero, &mut b4)?;
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &b4, zero, &mut b6)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b2,
+                &b2,
+                zero,
+                &mut b4,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b2,
+                &b4,
+                zero,
+                &mut b6,
+            )?;
             dense_pade_comb4(
                 client,
                 n,
@@ -1254,7 +1310,16 @@ pub fn expm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 &b6,
                 &mut w,
             );
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b, &w, zero, &mut u)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b,
+                &w,
+                zero,
+                &mut u,
+            )?;
             dense_pade_comb4(
                 client,
                 n,
@@ -1272,9 +1337,36 @@ pub fn expm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             let mut b4 = DenseMatrix::<R, F>::zeros(client, n, n);
             let mut b6 = DenseMatrix::<R, F>::zeros(client, n, n);
             let mut b8 = DenseMatrix::<R, F>::zeros(client, n, n);
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &b2, zero, &mut b4)?;
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &b4, zero, &mut b6)?;
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b4, &b4, zero, &mut b8)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b2,
+                &b2,
+                zero,
+                &mut b4,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b2,
+                &b4,
+                zero,
+                &mut b6,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b4,
+                &b4,
+                zero,
+                &mut b8,
+            )?;
             dense_pade_comb4(
                 client,
                 n,
@@ -1288,7 +1380,16 @@ pub fn expm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 &mut w,
             );
             dense_axpby(client, f_from(PADE9[9]), &b8, one, &mut w);
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b, &w, zero, &mut u)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b,
+                &w,
+                zero,
+                &mut u,
+            )?;
             dense_pade_comb4(
                 client,
                 n,
@@ -1306,8 +1407,26 @@ pub fn expm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         PadeDegree::D13 => {
             let mut b4 = DenseMatrix::<R, F>::zeros(client, n, n);
             let mut b6 = DenseMatrix::<R, F>::zeros(client, n, n);
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &b2, zero, &mut b4)?;
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &b4, zero, &mut b6)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b2,
+                &b2,
+                zero,
+                &mut b4,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b2,
+                &b4,
+                zero,
+                &mut b6,
+            )?;
 
             // U = B * (B6 * (c13*B6 + c11*B4 + c9*B2) + c7*B6 + c5*B4 + c3*B2 + c1*I)
             let mut hi = DenseMatrix::<R, F>::zeros(client, n, n);
@@ -1335,8 +1454,26 @@ pub fn expm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 &b6,
                 &mut w,
             );
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b6, &hi, one, &mut w)?;
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b, &w, zero, &mut u)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b6,
+                &hi,
+                one,
+                &mut w,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b,
+                &w,
+                zero,
+                &mut u,
+            )?;
 
             // V = B6 * (c12*B6 + c10*B4 + c8*B2) + c6*B6 + c4*B4 + c2*B2 + c0*I
             dense_pade_comb4(
@@ -1363,7 +1500,16 @@ pub fn expm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 &b6,
                 &mut v,
             );
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b6, &hi, one, &mut v)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b6,
+                &hi,
+                one,
+                &mut v,
+            )?;
         }
     }
 
@@ -1391,7 +1537,16 @@ pub fn expm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     if s > 0 {
         let mut tmp = DenseMatrix::<R, F>::zeros(client, n, n);
         for _ in 0..s {
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &r, &r, zero, &mut tmp)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &r,
+                &r,
+                zero,
+                &mut tmp,
+            )?;
             core::mem::swap(&mut r, &mut tmp);
         }
     }
@@ -1466,7 +1621,16 @@ pub fn zexpm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let one = F::new(1.0);
 
     let mut b2 = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
-    zgemm(client, ComplexOp::NoTrans, ComplexOp::NoTrans, one_c, &b, &b, zero_c, &mut b2)?;
+    zgemm(
+        client,
+        ComplexOp::NoTrans,
+        ComplexOp::NoTrans,
+        one_c,
+        &b,
+        &b,
+        zero_c,
+        &mut b2,
+    )?;
 
     let mut u = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
     let mut v = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
@@ -1486,7 +1650,16 @@ pub fn zexpm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 &b2,
                 &mut w,
             );
-            zgemm(client, ComplexOp::NoTrans, ComplexOp::NoTrans, one_c, &b, &w, zero_c, &mut u)?;
+            zgemm(
+                client,
+                ComplexOp::NoTrans,
+                ComplexOp::NoTrans,
+                one_c,
+                &b,
+                &w,
+                zero_c,
+                &mut u,
+            )?;
             z_dense_pade_comb4(
                 client,
                 n,
@@ -1502,7 +1675,16 @@ pub fn zexpm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         }
         PadeDegree::D5 => {
             let mut b4 = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
-            zgemm(client, ComplexOp::NoTrans, ComplexOp::NoTrans, one_c, &b2, &b2, zero_c, &mut b4)?;
+            zgemm(
+                client,
+                ComplexOp::NoTrans,
+                ComplexOp::NoTrans,
+                one_c,
+                &b2,
+                &b2,
+                zero_c,
+                &mut b4,
+            )?;
             z_dense_pade_comb4(
                 client,
                 n,
@@ -1515,7 +1697,16 @@ pub fn zexpm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 &b2,
                 &mut w,
             );
-            zgemm(client, ComplexOp::NoTrans, ComplexOp::NoTrans, one_c, &b, &w, zero_c, &mut u)?;
+            zgemm(
+                client,
+                ComplexOp::NoTrans,
+                ComplexOp::NoTrans,
+                one_c,
+                &b,
+                &w,
+                zero_c,
+                &mut u,
+            )?;
             z_dense_pade_comb4(
                 client,
                 n,
@@ -1532,8 +1723,26 @@ pub fn zexpm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         PadeDegree::D7 => {
             let mut b4 = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
             let mut b6 = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
-            zgemm(client, ComplexOp::NoTrans, ComplexOp::NoTrans, one_c, &b2, &b2, zero_c, &mut b4)?;
-            zgemm(client, ComplexOp::NoTrans, ComplexOp::NoTrans, one_c, &b2, &b4, zero_c, &mut b6)?;
+            zgemm(
+                client,
+                ComplexOp::NoTrans,
+                ComplexOp::NoTrans,
+                one_c,
+                &b2,
+                &b2,
+                zero_c,
+                &mut b4,
+            )?;
+            zgemm(
+                client,
+                ComplexOp::NoTrans,
+                ComplexOp::NoTrans,
+                one_c,
+                &b2,
+                &b4,
+                zero_c,
+                &mut b6,
+            )?;
             z_dense_pade_comb4(
                 client,
                 n,
@@ -1546,7 +1755,16 @@ pub fn zexpm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 &b6,
                 &mut w,
             );
-            zgemm(client, ComplexOp::NoTrans, ComplexOp::NoTrans, one_c, &b, &w, zero_c, &mut u)?;
+            zgemm(
+                client,
+                ComplexOp::NoTrans,
+                ComplexOp::NoTrans,
+                one_c,
+                &b,
+                &w,
+                zero_c,
+                &mut u,
+            )?;
             z_dense_pade_comb4(
                 client,
                 n,
@@ -1564,9 +1782,36 @@ pub fn zexpm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             let mut b4 = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
             let mut b6 = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
             let mut b8 = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
-            zgemm(client, ComplexOp::NoTrans, ComplexOp::NoTrans, one_c, &b2, &b2, zero_c, &mut b4)?;
-            zgemm(client, ComplexOp::NoTrans, ComplexOp::NoTrans, one_c, &b2, &b4, zero_c, &mut b6)?;
-            zgemm(client, ComplexOp::NoTrans, ComplexOp::NoTrans, one_c, &b4, &b4, zero_c, &mut b8)?;
+            zgemm(
+                client,
+                ComplexOp::NoTrans,
+                ComplexOp::NoTrans,
+                one_c,
+                &b2,
+                &b2,
+                zero_c,
+                &mut b4,
+            )?;
+            zgemm(
+                client,
+                ComplexOp::NoTrans,
+                ComplexOp::NoTrans,
+                one_c,
+                &b2,
+                &b4,
+                zero_c,
+                &mut b6,
+            )?;
+            zgemm(
+                client,
+                ComplexOp::NoTrans,
+                ComplexOp::NoTrans,
+                one_c,
+                &b4,
+                &b4,
+                zero_c,
+                &mut b8,
+            )?;
             z_dense_pade_comb4(
                 client,
                 n,
@@ -1580,7 +1825,16 @@ pub fn zexpm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 &mut w,
             );
             z_dense_axpby_real(client, f_from(PADE9[9]), &b8, one, &mut w);
-            zgemm(client, ComplexOp::NoTrans, ComplexOp::NoTrans, one_c, &b, &w, zero_c, &mut u)?;
+            zgemm(
+                client,
+                ComplexOp::NoTrans,
+                ComplexOp::NoTrans,
+                one_c,
+                &b,
+                &w,
+                zero_c,
+                &mut u,
+            )?;
             z_dense_pade_comb4(
                 client,
                 n,
@@ -1598,8 +1852,26 @@ pub fn zexpm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         PadeDegree::D13 => {
             let mut b4 = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
             let mut b6 = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
-            zgemm(client, ComplexOp::NoTrans, ComplexOp::NoTrans, one_c, &b2, &b2, zero_c, &mut b4)?;
-            zgemm(client, ComplexOp::NoTrans, ComplexOp::NoTrans, one_c, &b2, &b4, zero_c, &mut b6)?;
+            zgemm(
+                client,
+                ComplexOp::NoTrans,
+                ComplexOp::NoTrans,
+                one_c,
+                &b2,
+                &b2,
+                zero_c,
+                &mut b4,
+            )?;
+            zgemm(
+                client,
+                ComplexOp::NoTrans,
+                ComplexOp::NoTrans,
+                one_c,
+                &b2,
+                &b4,
+                zero_c,
+                &mut b6,
+            )?;
 
             let mut hi = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
             z_dense_pade_comb4(
@@ -1626,8 +1898,26 @@ pub fn zexpm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 &b6,
                 &mut w,
             );
-            zgemm(client, ComplexOp::NoTrans, ComplexOp::NoTrans, one_c, &b6, &hi, one_c, &mut w)?;
-            zgemm(client, ComplexOp::NoTrans, ComplexOp::NoTrans, one_c, &b, &w, zero_c, &mut u)?;
+            zgemm(
+                client,
+                ComplexOp::NoTrans,
+                ComplexOp::NoTrans,
+                one_c,
+                &b6,
+                &hi,
+                one_c,
+                &mut w,
+            )?;
+            zgemm(
+                client,
+                ComplexOp::NoTrans,
+                ComplexOp::NoTrans,
+                one_c,
+                &b,
+                &w,
+                zero_c,
+                &mut u,
+            )?;
 
             z_dense_pade_comb4(
                 client,
@@ -1653,7 +1943,16 @@ pub fn zexpm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 &b6,
                 &mut v,
             );
-            zgemm(client, ComplexOp::NoTrans, ComplexOp::NoTrans, one_c, &b6, &hi, one_c, &mut v)?;
+            zgemm(
+                client,
+                ComplexOp::NoTrans,
+                ComplexOp::NoTrans,
+                one_c,
+                &b6,
+                &hi,
+                one_c,
+                &mut v,
+            )?;
         }
     }
 
@@ -1689,7 +1988,16 @@ pub fn zexpm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     if s > 0 {
         let mut tmp = ComplexDenseMatrix::<R, F>::zeros(client, n, n);
         for _ in 0..s {
-            zgemm(client, ComplexOp::NoTrans, ComplexOp::NoTrans, one_c, &r, &r, zero_c, &mut tmp)?;
+            zgemm(
+                client,
+                ComplexOp::NoTrans,
+                ComplexOp::NoTrans,
+                one_c,
+                &r,
+                &r,
+                zero_c,
+                &mut tmp,
+            )?;
             core::mem::swap(&mut r, &mut tmp);
         }
     }
@@ -2237,7 +2545,11 @@ pub fn polar<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 
     let is_f64 = size_of::<F>() >= 8;
-    let eps = if is_f64 { f64::EPSILON } else { f32::EPSILON as f64 };
+    let eps = if is_f64 {
+        f64::EPSILON
+    } else {
+        f32::EPSILON as f64
+    };
     let tol = if config.tol > 0.0 {
         config.tol
     } else if is_f64 {
@@ -2294,7 +2606,11 @@ pub fn polar<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         let l2 = lk * lk;
         let dd = (4.0 * (1.0 - l2) / (l2 * l2)).cbrt();
         let sqd = (1.0 + dd).sqrt();
-        let ak = sqd + 0.5 * (8.0 - 4.0 * dd + 8.0 * (2.0 - l2) / (l2 * sqd)).max(0.0).sqrt();
+        let ak = sqd
+            + 0.5
+                * (8.0 - 4.0 * dd + 8.0 * (2.0 - l2) / (l2 * sqd))
+                    .max(0.0)
+                    .sqrt();
         let bk = (ak - 1.0) * (ak - 1.0) / 4.0;
         let ck = ak + bk - 1.0;
 
@@ -2360,7 +2676,15 @@ pub fn polar<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         } else {
             // Cholesky branch: Z = I + ck * X^T X = W W^T, Y = X Z^{-1} = (Z^{-1} X^T)^T
             let mut z = DenseMatrix::<R, F>::zeros(client, n, n);
-            syrk(client, Uplo::Lower, Transpose::Trans, f_from::<F>(ck), &x, zero, &mut z)?;
+            syrk(
+                client,
+                Uplo::Lower,
+                Transpose::Trans,
+                f_from::<F>(ck),
+                &x,
+                zero,
+                &mut z,
+            )?;
             dense_add_diagonal(client, &mut z, one, None)?;
             potrf_uplo(client, Uplo::Lower, &mut z)?;
 
@@ -2383,7 +2707,16 @@ pub fn polar<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     // H = 0.5 * (U^T A + (U^T A)^T)
     let mut uta = DenseMatrix::<R, F>::zeros(client, n, n);
-    gemm(client, Transpose::Trans, Transpose::NoTrans, one, &x, a, zero, &mut uta)?;
+    gemm(
+        client,
+        Transpose::Trans,
+        Transpose::NoTrans,
+        one,
+        &x,
+        a,
+        zero,
+        &mut uta,
+    )?;
     let h = DenseMatrix::<R, F>::zeros(client, n, n);
     let (cc_n, cd_n) = launch_config_1d(n * n);
     unsafe {
@@ -2399,12 +2732,30 @@ pub fn polar<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     // Diagnostics: ||U^T U - I||_F / sqrt(n) and ||U H - A||_F / max(||A||_F, 1)
     let mut utu = DenseMatrix::<R, F>::zeros(client, n, n);
-    gemm(client, Transpose::Trans, Transpose::NoTrans, one, &x, &x, zero, &mut utu)?;
+    gemm(
+        client,
+        Transpose::Trans,
+        Transpose::NoTrans,
+        one,
+        &x,
+        &x,
+        zero,
+        &mut utu,
+    )?;
     let eye = dense_eye::<R, F>(client, n);
     let ortho_err = dense_diff_fro_norm(client, &utu, &eye)? / (n as f64).sqrt();
 
     let mut uh = DenseMatrix::<R, F>::zeros(client, m, n);
-    gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &x, &h, zero, &mut uh)?;
+    gemm(
+        client,
+        Transpose::NoTrans,
+        Transpose::NoTrans,
+        one,
+        &x,
+        &h,
+        zero,
+        &mut uh,
+    )?;
     let recon_err = dense_diff_fro_norm(client, &uh, a)? / fro.max(1.0);
 
     Ok(PolarResult {
@@ -2662,10 +3013,16 @@ fn host_zexpm_f64(n: usize, a: &[Complex<f64>]) -> Result<Vec<Complex<f64>>> {
     let mut hi_v = vec![Complex::<f64>::zero(); n * n];
     let mut lo_v = vec![Complex::<f64>::zero(); n * n];
     for idx in 0..(n * n) {
-        hi_u[idx] = c_scale(b6[idx], PADE13[13]) + c_scale(b4[idx], PADE13[11]) + c_scale(b2[idx], PADE13[9]);
-        lo_u[idx] = c_scale(b6[idx], PADE13[7]) + c_scale(b4[idx], PADE13[5]) + c_scale(b2[idx], PADE13[3]);
-        hi_v[idx] = c_scale(b6[idx], PADE13[12]) + c_scale(b4[idx], PADE13[10]) + c_scale(b2[idx], PADE13[8]);
-        lo_v[idx] = c_scale(b6[idx], PADE13[6]) + c_scale(b4[idx], PADE13[4]) + c_scale(b2[idx], PADE13[2]);
+        hi_u[idx] = c_scale(b6[idx], PADE13[13])
+            + c_scale(b4[idx], PADE13[11])
+            + c_scale(b2[idx], PADE13[9]);
+        lo_u[idx] =
+            c_scale(b6[idx], PADE13[7]) + c_scale(b4[idx], PADE13[5]) + c_scale(b2[idx], PADE13[3]);
+        hi_v[idx] = c_scale(b6[idx], PADE13[12])
+            + c_scale(b4[idx], PADE13[10])
+            + c_scale(b2[idx], PADE13[8]);
+        lo_v[idx] =
+            c_scale(b6[idx], PADE13[6]) + c_scale(b4[idx], PADE13[4]) + c_scale(b2[idx], PADE13[2]);
     }
     for i in 0..n {
         lo_u[i + i * n].re += PADE13[1];
@@ -2913,7 +3270,11 @@ where
     }
 
     let is_f64 = size_of::<F>() >= 8;
-    let eps = if is_f64 { f64::EPSILON } else { f32::EPSILON as f64 };
+    let eps = if is_f64 {
+        f64::EPSILON
+    } else {
+        f32::EPSILON as f64
+    };
     let tol = if config.tol > 0.0 {
         config.tol
     } else if is_f64 {
@@ -2991,8 +3352,9 @@ where
                 };
                 for i in start_i..=j {
                     read_basis_col(client, &basis, i, &mut q_j);
-                    let hij = num_traits::ToPrimitive::to_f64(&dot(client, &q_j, &p)?.to_host(client)?)
-                        .unwrap_or(0.0);
+                    let hij =
+                        num_traits::ToPrimitive::to_f64(&dot(client, &q_j, &p)?.to_host(client)?)
+                            .unwrap_or(0.0);
                     if pass == 0 && symmetric && j > 0 && i == j - 1 {
                         // Already seeded h[j-1, j] from symmetry; replace with exact dot to keep consistency.
                         h[i + j * (m + 1)] = hij;
@@ -3086,7 +3448,15 @@ where
                     c_full[i] = f_from::<F>(val);
                 }
                 let c_dev = DeviceVec::<R, F>::from_slice(client, &c_full);
-                gemv(client, Transpose::NoTrans, F::new(1.0), &basis, &c_dev, F::new(0.0), &mut w)?;
+                gemv(
+                    client,
+                    Transpose::NoTrans,
+                    F::new(1.0),
+                    &basis,
+                    &c_dev,
+                    F::new(0.0),
+                    &mut w,
+                )?;
 
                 t_cur += tau;
                 substeps += 1;
@@ -3095,8 +3465,8 @@ where
 
                 // Grow tau for next substep
                 if err_loc > 0.0 {
-                    let fac = GAMMA * ((tau * tol * beta.max(1.0) / t_abs) / err_loc)
-                        .powf(1.0 / (m as f64));
+                    let fac = GAMMA
+                        * ((tau * tol * beta.max(1.0) / t_abs) / err_loc).powf(1.0 / (m as f64));
                     tau *= fac.clamp(0.2, 5.0);
                 } else {
                     tau *= 2.0;
@@ -3304,7 +3674,11 @@ where
     }
 
     let is_f64 = size_of::<F>() >= 8;
-    let eps = if is_f64 { f64::EPSILON } else { f32::EPSILON as f64 };
+    let eps = if is_f64 {
+        f64::EPSILON
+    } else {
+        f32::EPSILON as f64
+    };
     let tol = if config.tol > 0.0 {
         config.tol
     } else if is_f64 {
@@ -3353,7 +3727,11 @@ where
         }
 
         q_cur.copy_from(client, &w)?;
-        zscal(client, Complex::new(f_from::<F>(1.0 / beta), F::new(0.0)), &mut q_cur);
+        zscal(
+            client,
+            Complex::new(f_from::<F>(1.0 / beta), F::new(0.0)),
+            &mut q_cur,
+        );
         z_write_basis_col(client, &q_cur, &mut basis, 0);
 
         let mut h = vec![Complex::<f64>::zero(); (m + 1) * m];
@@ -3393,7 +3771,11 @@ where
             }
 
             q_cur.copy_from(client, &p)?;
-            zscal(client, Complex::new(f_from::<F>(1.0 / h_next), F::new(0.0)), &mut q_cur);
+            zscal(
+                client,
+                Complex::new(f_from::<F>(1.0 / h_next), F::new(0.0)),
+                &mut q_cur,
+            );
             z_write_basis_col(client, &q_cur, &mut basis, j + 1);
         }
 
@@ -3471,8 +3853,8 @@ where
                 beta = num_traits::ToPrimitive::to_f64(&znrm2(client, &w)?).unwrap_or(0.0);
 
                 if err_loc > 0.0 {
-                    let fac = GAMMA * ((tau * tol * beta.max(1.0) / t_abs) / err_loc)
-                        .powf(1.0 / (m as f64));
+                    let fac = GAMMA
+                        * ((tau * tol * beta.max(1.0) / t_abs) / err_loc).powf(1.0 / (m as f64));
                     tau *= fac.clamp(0.2, 5.0);
                 } else {
                     tau *= 2.0;
@@ -4210,11 +4592,7 @@ pub fn powm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         });
     }
 
-    let k = if p.abs() <= 1e9 {
-        p.round() as i64
-    } else {
-        0
-    };
+    let k = if p.abs() <= 1e9 { p.round() as i64 } else { 0 };
     let alpha = p - (k as f64);
 
     let lr = logm(client, a, &config.logm)?;
@@ -4330,11 +4708,7 @@ pub fn zpowm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         });
     }
 
-    let k = if p.abs() <= 1e9 {
-        p.round() as i64
-    } else {
-        0
-    };
+    let k = if p.abs() <= 1e9 { p.round() as i64 } else { 0 };
     let alpha = p - (k as f64);
 
     let lr = zlogm(client, a, &config.logm)?;
@@ -4473,10 +4847,37 @@ pub fn expm_frechet<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     // B2 = B^2, M2 = B*E + E*B
     let mut b2 = DenseMatrix::<R, F>::zeros(client, n, n);
-    gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b, &b, zero, &mut b2)?;
+    gemm(
+        client,
+        Transpose::NoTrans,
+        Transpose::NoTrans,
+        one,
+        &b,
+        &b,
+        zero,
+        &mut b2,
+    )?;
     let mut m2 = DenseMatrix::<R, F>::zeros(client, n, n);
-    gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b, &es, zero, &mut m2)?;
-    gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &es, &b, one, &mut m2)?;
+    gemm(
+        client,
+        Transpose::NoTrans,
+        Transpose::NoTrans,
+        one,
+        &b,
+        &es,
+        zero,
+        &mut m2,
+    )?;
+    gemm(
+        client,
+        Transpose::NoTrans,
+        Transpose::NoTrans,
+        one,
+        &es,
+        &b,
+        one,
+        &mut m2,
+    )?;
 
     let mut u = DenseMatrix::<R, F>::zeros(client, n, n);
     let mut v = DenseMatrix::<R, F>::zeros(client, n, n);
@@ -4488,186 +4889,789 @@ pub fn expm_frechet<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     match deg {
         PadeDegree::D3 => {
             dense_pade_comb4(
-                client, n, f_from(PADE3[1]), f_from(PADE3[3]), &b2, zero, &b2, zero, &b2, &mut w,
+                client,
+                n,
+                f_from(PADE3[1]),
+                f_from(PADE3[3]),
+                &b2,
+                zero,
+                &b2,
+                zero,
+                &b2,
+                &mut w,
             );
             dense_pade_comb4(
-                client, n, zero, f_from(PADE3[3]), &m2, zero, &m2, zero, &m2, &mut lw,
+                client,
+                n,
+                zero,
+                f_from(PADE3[3]),
+                &m2,
+                zero,
+                &m2,
+                zero,
+                &m2,
+                &mut lw,
             );
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b, &w, zero, &mut u)?;
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &es, &w, zero, &mut lu)?;
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b, &lw, one, &mut lu)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b,
+                &w,
+                zero,
+                &mut u,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &es,
+                &w,
+                zero,
+                &mut lu,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b,
+                &lw,
+                one,
+                &mut lu,
+            )?;
 
             dense_pade_comb4(
-                client, n, f_from(PADE3[0]), f_from(PADE3[2]), &b2, zero, &b2, zero, &b2, &mut v,
+                client,
+                n,
+                f_from(PADE3[0]),
+                f_from(PADE3[2]),
+                &b2,
+                zero,
+                &b2,
+                zero,
+                &b2,
+                &mut v,
             );
             dense_pade_comb4(
-                client, n, zero, f_from(PADE3[2]), &m2, zero, &m2, zero, &m2, &mut lv,
+                client,
+                n,
+                zero,
+                f_from(PADE3[2]),
+                &m2,
+                zero,
+                &m2,
+                zero,
+                &m2,
+                &mut lv,
             );
         }
         PadeDegree::D5 => {
             let mut b4 = DenseMatrix::<R, F>::zeros(client, n, n);
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &b2, zero, &mut b4)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b2,
+                &b2,
+                zero,
+                &mut b4,
+            )?;
             let mut m4 = DenseMatrix::<R, F>::zeros(client, n, n);
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &m2, zero, &mut m4)?;
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &m2, &b2, one, &mut m4)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b2,
+                &m2,
+                zero,
+                &mut m4,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &m2,
+                &b2,
+                one,
+                &mut m4,
+            )?;
 
             dense_pade_comb4(
-                client, n, f_from(PADE5[1]), f_from(PADE5[3]), &b2, f_from(PADE5[5]), &b4, zero,
-                &b2, &mut w,
+                client,
+                n,
+                f_from(PADE5[1]),
+                f_from(PADE5[3]),
+                &b2,
+                f_from(PADE5[5]),
+                &b4,
+                zero,
+                &b2,
+                &mut w,
             );
             dense_pade_comb4(
-                client, n, zero, f_from(PADE5[3]), &m2, f_from(PADE5[5]), &m4, zero, &m2, &mut lw,
+                client,
+                n,
+                zero,
+                f_from(PADE5[3]),
+                &m2,
+                f_from(PADE5[5]),
+                &m4,
+                zero,
+                &m2,
+                &mut lw,
             );
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b, &w, zero, &mut u)?;
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &es, &w, zero, &mut lu)?;
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b, &lw, one, &mut lu)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b,
+                &w,
+                zero,
+                &mut u,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &es,
+                &w,
+                zero,
+                &mut lu,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b,
+                &lw,
+                one,
+                &mut lu,
+            )?;
 
             dense_pade_comb4(
-                client, n, f_from(PADE5[0]), f_from(PADE5[2]), &b2, f_from(PADE5[4]), &b4, zero,
-                &b2, &mut v,
+                client,
+                n,
+                f_from(PADE5[0]),
+                f_from(PADE5[2]),
+                &b2,
+                f_from(PADE5[4]),
+                &b4,
+                zero,
+                &b2,
+                &mut v,
             );
             dense_pade_comb4(
-                client, n, zero, f_from(PADE5[2]), &m2, f_from(PADE5[4]), &m4, zero, &m2, &mut lv,
+                client,
+                n,
+                zero,
+                f_from(PADE5[2]),
+                &m2,
+                f_from(PADE5[4]),
+                &m4,
+                zero,
+                &m2,
+                &mut lv,
             );
         }
         PadeDegree::D7 => {
             let mut b4 = DenseMatrix::<R, F>::zeros(client, n, n);
             let mut b6 = DenseMatrix::<R, F>::zeros(client, n, n);
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &b2, zero, &mut b4)?;
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &b4, zero, &mut b6)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b2,
+                &b2,
+                zero,
+                &mut b4,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b2,
+                &b4,
+                zero,
+                &mut b6,
+            )?;
             let mut m4 = DenseMatrix::<R, F>::zeros(client, n, n);
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &m2, zero, &mut m4)?;
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &m2, &b2, one, &mut m4)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b2,
+                &m2,
+                zero,
+                &mut m4,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &m2,
+                &b2,
+                one,
+                &mut m4,
+            )?;
             let mut m6 = DenseMatrix::<R, F>::zeros(client, n, n);
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &m4, zero, &mut m6)?;
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &m2, &b4, one, &mut m6)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b2,
+                &m4,
+                zero,
+                &mut m6,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &m2,
+                &b4,
+                one,
+                &mut m6,
+            )?;
 
             dense_pade_comb4(
-                client, n, f_from(PADE7[1]), f_from(PADE7[3]), &b2, f_from(PADE7[5]), &b4,
-                f_from(PADE7[7]), &b6, &mut w,
+                client,
+                n,
+                f_from(PADE7[1]),
+                f_from(PADE7[3]),
+                &b2,
+                f_from(PADE7[5]),
+                &b4,
+                f_from(PADE7[7]),
+                &b6,
+                &mut w,
             );
             dense_pade_comb4(
-                client, n, zero, f_from(PADE7[3]), &m2, f_from(PADE7[5]), &m4, f_from(PADE7[7]),
-                &m6, &mut lw,
+                client,
+                n,
+                zero,
+                f_from(PADE7[3]),
+                &m2,
+                f_from(PADE7[5]),
+                &m4,
+                f_from(PADE7[7]),
+                &m6,
+                &mut lw,
             );
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b, &w, zero, &mut u)?;
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &es, &w, zero, &mut lu)?;
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b, &lw, one, &mut lu)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b,
+                &w,
+                zero,
+                &mut u,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &es,
+                &w,
+                zero,
+                &mut lu,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b,
+                &lw,
+                one,
+                &mut lu,
+            )?;
 
             dense_pade_comb4(
-                client, n, f_from(PADE7[0]), f_from(PADE7[2]), &b2, f_from(PADE7[4]), &b4,
-                f_from(PADE7[6]), &b6, &mut v,
+                client,
+                n,
+                f_from(PADE7[0]),
+                f_from(PADE7[2]),
+                &b2,
+                f_from(PADE7[4]),
+                &b4,
+                f_from(PADE7[6]),
+                &b6,
+                &mut v,
             );
             dense_pade_comb4(
-                client, n, zero, f_from(PADE7[2]), &m2, f_from(PADE7[4]), &m4, f_from(PADE7[6]),
-                &m6, &mut lv,
+                client,
+                n,
+                zero,
+                f_from(PADE7[2]),
+                &m2,
+                f_from(PADE7[4]),
+                &m4,
+                f_from(PADE7[6]),
+                &m6,
+                &mut lv,
             );
         }
         PadeDegree::D9 => {
             let mut b4 = DenseMatrix::<R, F>::zeros(client, n, n);
             let mut b6 = DenseMatrix::<R, F>::zeros(client, n, n);
             let mut b8 = DenseMatrix::<R, F>::zeros(client, n, n);
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &b2, zero, &mut b4)?;
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &b4, zero, &mut b6)?;
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b4, &b4, zero, &mut b8)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b2,
+                &b2,
+                zero,
+                &mut b4,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b2,
+                &b4,
+                zero,
+                &mut b6,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b4,
+                &b4,
+                zero,
+                &mut b8,
+            )?;
 
             let mut m4 = DenseMatrix::<R, F>::zeros(client, n, n);
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &m2, zero, &mut m4)?;
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &m2, &b2, one, &mut m4)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b2,
+                &m2,
+                zero,
+                &mut m4,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &m2,
+                &b2,
+                one,
+                &mut m4,
+            )?;
             let mut m6 = DenseMatrix::<R, F>::zeros(client, n, n);
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &m4, zero, &mut m6)?;
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &m2, &b4, one, &mut m6)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b2,
+                &m4,
+                zero,
+                &mut m6,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &m2,
+                &b4,
+                one,
+                &mut m6,
+            )?;
             let mut m8 = DenseMatrix::<R, F>::zeros(client, n, n);
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b4, &m4, zero, &mut m8)?;
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &m4, &b4, one, &mut m8)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b4,
+                &m4,
+                zero,
+                &mut m8,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &m4,
+                &b4,
+                one,
+                &mut m8,
+            )?;
 
             dense_pade_comb4(
-                client, n, f_from(PADE9[1]), f_from(PADE9[3]), &b2, f_from(PADE9[5]), &b4,
-                f_from(PADE9[7]), &b6, &mut w,
+                client,
+                n,
+                f_from(PADE9[1]),
+                f_from(PADE9[3]),
+                &b2,
+                f_from(PADE9[5]),
+                &b4,
+                f_from(PADE9[7]),
+                &b6,
+                &mut w,
             );
             dense_axpby(client, f_from(PADE9[9]), &b8, one, &mut w);
             dense_pade_comb4(
-                client, n, zero, f_from(PADE9[3]), &m2, f_from(PADE9[5]), &m4, f_from(PADE9[7]),
-                &m6, &mut lw,
+                client,
+                n,
+                zero,
+                f_from(PADE9[3]),
+                &m2,
+                f_from(PADE9[5]),
+                &m4,
+                f_from(PADE9[7]),
+                &m6,
+                &mut lw,
             );
             dense_axpby(client, f_from(PADE9[9]), &m8, one, &mut lw);
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b, &w, zero, &mut u)?;
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &es, &w, zero, &mut lu)?;
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b, &lw, one, &mut lu)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b,
+                &w,
+                zero,
+                &mut u,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &es,
+                &w,
+                zero,
+                &mut lu,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b,
+                &lw,
+                one,
+                &mut lu,
+            )?;
 
             dense_pade_comb4(
-                client, n, f_from(PADE9[0]), f_from(PADE9[2]), &b2, f_from(PADE9[4]), &b4,
-                f_from(PADE9[6]), &b6, &mut v,
+                client,
+                n,
+                f_from(PADE9[0]),
+                f_from(PADE9[2]),
+                &b2,
+                f_from(PADE9[4]),
+                &b4,
+                f_from(PADE9[6]),
+                &b6,
+                &mut v,
             );
             dense_axpby(client, f_from(PADE9[8]), &b8, one, &mut v);
             dense_pade_comb4(
-                client, n, zero, f_from(PADE9[2]), &m2, f_from(PADE9[4]), &m4, f_from(PADE9[6]),
-                &m6, &mut lv,
+                client,
+                n,
+                zero,
+                f_from(PADE9[2]),
+                &m2,
+                f_from(PADE9[4]),
+                &m4,
+                f_from(PADE9[6]),
+                &m6,
+                &mut lv,
             );
             dense_axpby(client, f_from(PADE9[8]), &m8, one, &mut lv);
         }
         PadeDegree::D13 => {
             let mut b4 = DenseMatrix::<R, F>::zeros(client, n, n);
             let mut b6 = DenseMatrix::<R, F>::zeros(client, n, n);
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &b2, zero, &mut b4)?;
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &b4, zero, &mut b6)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b2,
+                &b2,
+                zero,
+                &mut b4,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b2,
+                &b4,
+                zero,
+                &mut b6,
+            )?;
             let mut m4 = DenseMatrix::<R, F>::zeros(client, n, n);
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &m2, zero, &mut m4)?;
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &m2, &b2, one, &mut m4)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b2,
+                &m2,
+                zero,
+                &mut m4,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &m2,
+                &b2,
+                one,
+                &mut m4,
+            )?;
             let mut m6 = DenseMatrix::<R, F>::zeros(client, n, n);
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b2, &m4, zero, &mut m6)?;
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &m2, &b4, one, &mut m6)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b2,
+                &m4,
+                zero,
+                &mut m6,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &m2,
+                &b4,
+                one,
+                &mut m6,
+            )?;
 
             let mut hi = DenseMatrix::<R, F>::zeros(client, n, n);
             let mut lhi = DenseMatrix::<R, F>::zeros(client, n, n);
 
             // U and L_U
             dense_pade_comb4(
-                client, n, zero, f_from(PADE13[9]), &b2, f_from(PADE13[11]), &b4,
-                f_from(PADE13[13]), &b6, &mut hi,
+                client,
+                n,
+                zero,
+                f_from(PADE13[9]),
+                &b2,
+                f_from(PADE13[11]),
+                &b4,
+                f_from(PADE13[13]),
+                &b6,
+                &mut hi,
             );
             dense_pade_comb4(
-                client, n, f_from(PADE13[1]), f_from(PADE13[3]), &b2, f_from(PADE13[5]), &b4,
-                f_from(PADE13[7]), &b6, &mut w,
+                client,
+                n,
+                f_from(PADE13[1]),
+                f_from(PADE13[3]),
+                &b2,
+                f_from(PADE13[5]),
+                &b4,
+                f_from(PADE13[7]),
+                &b6,
+                &mut w,
             );
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b6, &hi, one, &mut w)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b6,
+                &hi,
+                one,
+                &mut w,
+            )?;
 
             dense_pade_comb4(
-                client, n, zero, f_from(PADE13[9]), &m2, f_from(PADE13[11]), &m4,
-                f_from(PADE13[13]), &m6, &mut lhi,
+                client,
+                n,
+                zero,
+                f_from(PADE13[9]),
+                &m2,
+                f_from(PADE13[11]),
+                &m4,
+                f_from(PADE13[13]),
+                &m6,
+                &mut lhi,
             );
             dense_pade_comb4(
-                client, n, zero, f_from(PADE13[3]), &m2, f_from(PADE13[5]), &m4,
-                f_from(PADE13[7]), &m6, &mut lw,
+                client,
+                n,
+                zero,
+                f_from(PADE13[3]),
+                &m2,
+                f_from(PADE13[5]),
+                &m4,
+                f_from(PADE13[7]),
+                &m6,
+                &mut lw,
             );
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &m6, &hi, one, &mut lw)?;
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b6, &lhi, one, &mut lw)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &m6,
+                &hi,
+                one,
+                &mut lw,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b6,
+                &lhi,
+                one,
+                &mut lw,
+            )?;
 
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b, &w, zero, &mut u)?;
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &es, &w, zero, &mut lu)?;
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b, &lw, one, &mut lu)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b,
+                &w,
+                zero,
+                &mut u,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &es,
+                &w,
+                zero,
+                &mut lu,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b,
+                &lw,
+                one,
+                &mut lu,
+            )?;
 
             // V and L_V
             dense_pade_comb4(
-                client, n, zero, f_from(PADE13[8]), &b2, f_from(PADE13[10]), &b4,
-                f_from(PADE13[12]), &b6, &mut hi,
+                client,
+                n,
+                zero,
+                f_from(PADE13[8]),
+                &b2,
+                f_from(PADE13[10]),
+                &b4,
+                f_from(PADE13[12]),
+                &b6,
+                &mut hi,
             );
             dense_pade_comb4(
-                client, n, f_from(PADE13[0]), f_from(PADE13[2]), &b2, f_from(PADE13[4]), &b4,
-                f_from(PADE13[6]), &b6, &mut v,
+                client,
+                n,
+                f_from(PADE13[0]),
+                f_from(PADE13[2]),
+                &b2,
+                f_from(PADE13[4]),
+                &b4,
+                f_from(PADE13[6]),
+                &b6,
+                &mut v,
             );
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b6, &hi, one, &mut v)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b6,
+                &hi,
+                one,
+                &mut v,
+            )?;
 
             dense_pade_comb4(
-                client, n, zero, f_from(PADE13[8]), &m2, f_from(PADE13[10]), &m4,
-                f_from(PADE13[12]), &m6, &mut lhi,
+                client,
+                n,
+                zero,
+                f_from(PADE13[8]),
+                &m2,
+                f_from(PADE13[10]),
+                &m4,
+                f_from(PADE13[12]),
+                &m6,
+                &mut lhi,
             );
             dense_pade_comb4(
-                client, n, zero, f_from(PADE13[2]), &m2, f_from(PADE13[4]), &m4,
-                f_from(PADE13[6]), &m6, &mut lv,
+                client,
+                n,
+                zero,
+                f_from(PADE13[2]),
+                &m2,
+                f_from(PADE13[4]),
+                &m4,
+                f_from(PADE13[6]),
+                &m6,
+                &mut lv,
             );
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &m6, &hi, one, &mut lv)?;
-            gemm(client, Transpose::NoTrans, Transpose::NoTrans, one, &b6, &lhi, one, &mut lv)?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &m6,
+                &hi,
+                one,
+                &mut lv,
+            )?;
+            gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                one,
+                &b6,
+                &lhi,
+                one,
+                &mut lv,
+            )?;
         }
     }
 

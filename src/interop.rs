@@ -136,9 +136,9 @@ fn parse_mm_banner(line: &str) -> Result<MmBanner> {
 fn next_data_line<Rd: BufRead>(reader: &mut Rd, buf: &mut String) -> Result<Option<usize>> {
     loop {
         buf.clear();
-        let bytes = reader
-            .read_line(buf)
-            .map_err(|e| LibreSparseError::InvalidConfig(format!("Matrix Market I/O error: {e}")))?;
+        let bytes = reader.read_line(buf).map_err(|e| {
+            LibreSparseError::InvalidConfig(format!("Matrix Market I/O error: {e}"))
+        })?;
         if bytes == 0 {
             return Ok(None);
         }
@@ -162,7 +162,9 @@ fn cast_f64<F: Float + num_traits::Float>(v: f64, context: &str) -> Result<F> {
 fn parse_scalar_token(tok: &str, field: MmField) -> Result<f64> {
     match field {
         MmField::Real => tok.parse::<f64>().map_err(|e| {
-            LibreSparseError::InvalidConfig(format!("invalid Matrix Market real value `{tok}`: {e}"))
+            LibreSparseError::InvalidConfig(format!(
+                "invalid Matrix Market real value `{tok}`: {e}"
+            ))
         }),
         MmField::Integer => tok.parse::<i64>().map(|v| v as f64).map_err(|e| {
             LibreSparseError::InvalidConfig(format!(
@@ -187,12 +189,10 @@ fn parse_mm_dense_array<Rd: BufRead, F: Float + num_traits::Float>(
     }
     let total_entries = match banner.symmetry {
         MatrixMarketSymmetry::General => nrows.checked_mul(ncols),
-        MatrixMarketSymmetry::Symmetric => nrows
-            .checked_mul(nrows + 1)
-            .map(|x| x / 2),
-        MatrixMarketSymmetry::SkewSymmetric => nrows
-            .checked_mul(nrows.saturating_sub(1))
-            .map(|x| x / 2),
+        MatrixMarketSymmetry::Symmetric => nrows.checked_mul(nrows + 1).map(|x| x / 2),
+        MatrixMarketSymmetry::SkewSymmetric => {
+            nrows.checked_mul(nrows.saturating_sub(1)).map(|x| x / 2)
+        }
     }
     .ok_or_else(|| {
         LibreSparseError::InvalidConfig(format!(
@@ -401,9 +401,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CsrMatrix<R, F> {
         mut reader: Rd,
     ) -> Result<Self> {
         let mut header = String::new();
-        let n = reader
-            .read_line(&mut header)
-            .map_err(|e| LibreSparseError::InvalidConfig(format!("Matrix Market I/O error: {e}")))?;
+        let n = reader.read_line(&mut header).map_err(|e| {
+            LibreSparseError::InvalidConfig(format!("Matrix Market I/O error: {e}"))
+        })?;
         if n == 0 {
             return Err(LibreSparseError::EmptyInput(
                 "CsrMatrix::from_matrix_market_reader",
@@ -552,9 +552,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DenseMatrix<R, F> {
         mut reader: Rd,
     ) -> Result<Self> {
         let mut header = String::new();
-        let n = reader
-            .read_line(&mut header)
-            .map_err(|e| LibreSparseError::InvalidConfig(format!("Matrix Market I/O error: {e}")))?;
+        let n = reader.read_line(&mut header).map_err(|e| {
+            LibreSparseError::InvalidConfig(format!("Matrix Market I/O error: {e}"))
+        })?;
         if n == 0 {
             return Err(LibreSparseError::EmptyInput(
                 "DenseMatrix::from_matrix_market_reader",
@@ -725,7 +725,11 @@ impl<R: Runtime, F: Float + CubeElement + nalgebra::Scalar> DenseMatrix<R, F> {
     /// Returns [`LibreSparseError::DeviceError`] if reading back the GPU buffer fails.
     pub fn to_nalgebra(&self, client: &ComputeClient<R>) -> Result<nalgebra::DMatrix<F>> {
         let data = self.to_col_major_vec(client)?;
-        Ok(nalgebra::DMatrix::from_vec(self.nrows(), self.ncols(), data))
+        Ok(nalgebra::DMatrix::from_vec(
+            self.nrows(),
+            self.ncols(),
+            data,
+        ))
     }
 }
 
@@ -743,10 +747,7 @@ impl<R: Runtime, F: Float + CubeElement + nalgebra::Scalar> DeviceVec<R, F> {
     ///
     /// # Returns
     /// A [`DeviceVec`] of length `vec.len()` residing in device memory.
-    pub fn from_nalgebra<D, S>(
-        client: &ComputeClient<R>,
-        vec: &nalgebra::Vector<F, D, S>,
-    ) -> Self
+    pub fn from_nalgebra<D, S>(client: &ComputeClient<R>, vec: &nalgebra::Vector<F, D, S>) -> Self
     where
         D: nalgebra::Dim,
         S: nalgebra::Storage<F, D, nalgebra::U1>,

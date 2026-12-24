@@ -1226,7 +1226,7 @@ fn potrf_batched_small_kernel<F: Float>(
         let mut fail: i32 = 0;
 
         let mut j = 0usize;
-        while j < n {
+        while j < n && fail == 0 {
             // Left-looking dot product for diagonal (j, j): A[j, j] - sum_{k < j} L[j, k]^2.
             let mut sum_d = a[base + j + j * ld];
             let mut k = 0usize;
@@ -1238,25 +1238,25 @@ fn potrf_batched_small_kernel<F: Float>(
             let is_pos = sum_d > F::new(0.0);
             if !is_pos {
                 fail = (j + 1) as i32;
-                break;
-            }
-            let diag = F::sqrt(sum_d);
-            let inv = F::new(1.0) / diag;
-            a[base + j + j * ld] = diag;
+            } else {
+                let diag = F::sqrt(sum_d);
+                let inv = F::new(1.0) / diag;
+                a[base + j + j * ld] = diag;
 
-            // Update column j below diagonal: L[i, j] = (A[i, j] - sum_{k < j} L[i, k] * L[j, k]) / diag.
-            let mut i = j + 1;
-            while i < n {
-                let mut s = a[base + i + j * ld];
-                let mut k2 = 0usize;
-                while k2 < j {
-                    s -= a[base + i + k2 * ld] * a[base + j + k2 * ld];
-                    k2 += 1;
+                // Update column j below diagonal: L[i, j] = (A[i, j] - sum_{k < j} L[i, k] * L[j, k]) / diag.
+                let mut i = j + 1;
+                while i < n {
+                    let mut s = a[base + i + j * ld];
+                    let mut k2 = 0usize;
+                    while k2 < j {
+                        s -= a[base + i + k2 * ld] * a[base + j + k2 * ld];
+                        k2 += 1;
+                    }
+                    a[base + i + j * ld] = s * inv;
+                    i += 1;
                 }
-                a[base + i + j * ld] = s * inv;
-                i += 1;
+                j += 1;
             }
-            j += 1;
         }
 
         info[b] = fail;
@@ -2709,7 +2709,11 @@ pub fn potrs_vec_strided_batched<R: Runtime, F: Float + CubeElement>(
         return Err(LibreSparseError::DimensionMismatch {
             context: "potrs_vec_strided_batched vector length",
             expected,
-            actual: if r.len() != expected { r.len() } else { z.len() },
+            actual: if r.len() != expected {
+                r.len()
+            } else {
+                z.len()
+            },
         });
     }
     if expected == 0 {
@@ -3878,7 +3882,11 @@ pub fn getrs_vec_strided_batched<R: Runtime, F: Float + CubeElement>(
         return Err(LibreSparseError::DimensionMismatch {
             context: "getrs_vec_strided_batched vector length",
             expected,
-            actual: if r.len() != expected { r.len() } else { z.len() },
+            actual: if r.len() != expected {
+                r.len()
+            } else {
+                z.len()
+            },
         });
     }
     if expected == 0 {
@@ -4422,7 +4430,8 @@ pub fn ormqr_strided_batched<R: Runtime, F: Float + CubeElement>(
         return Ok(());
     }
 
-    let forward = (is_left && trans == Transpose::Trans) || (!is_left && trans == Transpose::NoTrans);
+    let forward =
+        (is_left && trans == Transpose::Trans) || (!is_left && trans == Transpose::NoTrans);
     let lines = batch * if is_left { c.ncols() } else { c.nrows() };
     let (cc, cd) = launch_config_1d(lines);
     unsafe {

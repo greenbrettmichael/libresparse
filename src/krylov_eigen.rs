@@ -316,11 +316,7 @@ pub fn lanczos_eig_b_inner<R: Runtime, F: Float + CubeElement + num_traits::Floa
     }
 
     let default_m = (2 * k + 8).max(24).min(n);
-    let m = config
-        .ncv
-        .unwrap_or(default_m)
-        .max((k + 2).min(n))
-        .min(n);
+    let m = config.ncv.unwrap_or(default_m).max((k + 2).min(n)).min(n);
 
     let eps = scalar_eps::<F>();
     let eff_tol = config.tol.max(eps * 4.0);
@@ -757,11 +753,7 @@ pub fn arnoldi_eig<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
 
     let default_m = (2 * k + 10).max(28).min(n);
-    let m = config
-        .ncv
-        .unwrap_or(default_m)
-        .max((k + 3).min(n))
-        .min(n);
+    let m = config.ncv.unwrap_or(default_m).max((k + 3).min(n)).min(n);
 
     let eps = scalar_eps::<F>();
     let eff_tol = config.tol.max(eps * 8.0);

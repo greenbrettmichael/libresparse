@@ -147,7 +147,11 @@ fn gtsv2_pcr_smem_kernel<F: Float + CubeElement>(
     let mut sx = SharedMemory::<F>::new(PCR_SMEM_MAX_N);
 
     if tid < n {
-        sa[tid] = if tid == 0 { F::new(0.0) } else { dl[base + tid] };
+        sa[tid] = if tid == 0 {
+            F::new(0.0)
+        } else {
+            dl[base + tid]
+        };
         sb[tid] = d[base + tid];
         sc[tid] = if tid + 1 == n {
             F::new(0.0)
@@ -365,11 +369,7 @@ fn gtsv2_nopivot_cta_wang_kernel<F: Float + CubeElement>(
         let vl_n = s_work[2 * p_u + t + 1];
         s_dl[t] = if t > 0 { -a_s * u_r } else { F::new(0.0) };
         s_d[t] = b_s - a_s * v_r - c_s * ul_n;
-        s_du[t] = if t + 1 < ns {
-            -c_s * vl_n
-        } else {
-            F::new(0.0)
-        };
+        s_du[t] = if t + 1 < ns { -c_s * vl_n } else { F::new(0.0) };
         s_x[t] = rhs_s - a_s * y_r - c_s * yl_n;
     } else {
         s_dl[t] = F::new(0.0);
@@ -643,7 +643,11 @@ fn gtsv2_sep_backsub_nopivot_smem_kernel<F: Float + CubeElement>(
     } else {
         F::new(0.0)
     };
-    let x_right = if k < ns { x_red[rbase + k] } else { F::new(0.0) };
+    let x_right = if k < ns {
+        x_red[rbase + k]
+    } else {
+        F::new(0.0)
+    };
     if k < ns {
         x[base + r_idx] = x_right;
     }
@@ -743,45 +747,42 @@ fn gtsv2_piv_sep_elim_reg_kernel<F: Float + CubeElement>(
         let b0 = d[base + l_idx];
         if F::abs(b0) <= piv_tol {
             fail_flag[0] = 1u32;
-            terminate!();
-        }
-        let inv = F::new(1.0) / b0;
-        let y0 = x[base + l_idx] * inv;
-        let u0 = if k > 0 {
-            dl[base + l_idx] * inv
         } else {
-            F::new(0.0)
-        };
-        let v0 = if k + 1 < np {
-            du[base + l_idx] * inv
-        } else {
-            F::new(0.0)
-        };
-        bounds[p_out] = y0;
-        bounds[p_out + 1] = u0;
-        bounds[p_out + 2] = v0;
-        bounds[p_out + 3] = y0;
-        bounds[p_out + 4] = u0;
-        bounds[p_out + 5] = v0;
-        if k + 1 < np {
-            let sep = r_idx;
-            bounds[p_out + 6] = dl[base + sep];
-            bounds[p_out + 7] = d[base + sep];
-            bounds[p_out + 8] = du[base + sep];
-            bounds[p_out + 9] = x[base + sep];
+            let inv = F::new(1.0) / b0;
+            let y0 = x[base + l_idx] * inv;
+            let u0 = if k > 0 {
+                dl[base + l_idx] * inv
+            } else {
+                F::new(0.0)
+            };
+            let v0 = if k + 1 < np {
+                du[base + l_idx] * inv
+            } else {
+                F::new(0.0)
+            };
+            bounds[p_out] = y0;
+            bounds[p_out + 1] = u0;
+            bounds[p_out + 2] = v0;
+            bounds[p_out + 3] = y0;
+            bounds[p_out + 4] = u0;
+            bounds[p_out + 5] = v0;
+            if k + 1 < np {
+                let sep = r_idx;
+                bounds[p_out + 6] = dl[base + sep];
+                bounds[p_out + 7] = d[base + sep];
+                bounds[p_out + 8] = du[base + sep];
+                bounds[p_out + 9] = x[base + sep];
+            }
         }
         terminate!();
     }
 
     // 1. Forward partial-pivoted sweep in registers -> exact right-edge (y_r, u_r, v_r).
+    let mut failed = false;
     let mut b_cur = d[base + l_idx];
     let mut c_cur = du[base + l_idx];
     let mut y_cur = x[base + l_idx];
-    let mut u_cur = if k > 0 {
-        dl[base + l_idx]
-    } else {
-        F::new(0.0)
-    };
+    let mut u_cur = if k > 0 { dl[base + l_idx] } else { F::new(0.0) };
     let mut v_cur = F::new(0.0);
 
     let mut j = 0usize;
@@ -789,11 +790,7 @@ fn gtsv2_piv_sep_elim_reg_kernel<F: Float + CubeElement>(
         let row_n = base + l_idx + j + 1;
         let a_next = dl[row_n];
         let b_next = d[row_n];
-        let c_next = if j + 2 < len {
-            du[row_n]
-        } else {
-            F::new(0.0)
-        };
+        let c_next = if j + 2 < len { du[row_n] } else { F::new(0.0) };
         let y_next = x[row_n];
         let v_next = if j + 2 == len && k + 1 < np {
             du[row_n]
@@ -804,19 +801,19 @@ fn gtsv2_piv_sep_elim_reg_kernel<F: Float + CubeElement>(
         if F::abs(b_cur) >= F::abs(a_next) {
             if F::abs(b_cur) <= piv_tol {
                 fail_flag[0] = 1u32;
-                terminate!();
+                failed = true;
+            } else {
+                let mult = a_next / b_cur;
+                b_cur = b_next - mult * c_cur;
+                c_cur = c_next;
+                y_cur = y_next - mult * y_cur;
+                u_cur = -mult * u_cur;
+                v_cur = v_next - mult * v_cur;
             }
-            let mult = a_next / b_cur;
-            b_cur = b_next - mult * c_cur;
-            c_cur = c_next;
-            y_cur = y_next - mult * y_cur;
-            u_cur = -mult * u_cur;
-            v_cur = v_next - mult * v_cur;
+        } else if F::abs(a_next) <= piv_tol {
+            fail_flag[0] = 1u32;
+            failed = true;
         } else {
-            if F::abs(a_next) <= piv_tol {
-                fail_flag[0] = 1u32;
-                terminate!();
-            }
             let mult = b_cur / a_next;
             let nb = c_cur - mult * b_next;
             let nc = -mult * c_next;
@@ -827,9 +824,13 @@ fn gtsv2_piv_sep_elim_reg_kernel<F: Float + CubeElement>(
             y_cur = ny;
             v_cur = nv;
         }
-        j += 1;
+        if !failed {
+            j += 1;
+        } else {
+            j = len;
+        }
     }
-    if F::abs(b_cur) <= piv_tol {
+    if failed || F::abs(b_cur) <= piv_tol {
         fail_flag[0] = 1u32;
         terminate!();
     }
@@ -859,34 +860,26 @@ fn gtsv2_piv_sep_elim_reg_kernel<F: Float + CubeElement>(
             let row_n = base + last - (p + 1);
             let a_next = du[row_n];
             let b_next = d[row_n];
-            let c_next = if p + 2 < len {
-                dl[row_n]
-            } else {
-                F::new(0.0)
-            };
+            let c_next = if p + 2 < len { dl[row_n] } else { F::new(0.0) };
             let y_next = x[row_n];
-            let u_next = if p + 2 == len {
-                dl[row_n]
-            } else {
-                F::new(0.0)
-            };
+            let u_next = if p + 2 == len { dl[row_n] } else { F::new(0.0) };
 
             if F::abs(b_cur) >= F::abs(a_next) {
                 if F::abs(b_cur) <= piv_tol {
                     fail_flag[0] = 1u32;
-                    terminate!();
+                    failed = true;
+                } else {
+                    let mult = a_next / b_cur;
+                    b_cur = b_next - mult * c_cur;
+                    c_cur = c_next;
+                    y_cur = y_next - mult * y_cur;
+                    u_cur = u_next - mult * u_cur;
+                    v_cur = -mult * v_cur;
                 }
-                let mult = a_next / b_cur;
-                b_cur = b_next - mult * c_cur;
-                c_cur = c_next;
-                y_cur = y_next - mult * y_cur;
-                u_cur = u_next - mult * u_cur;
-                v_cur = -mult * v_cur;
+            } else if F::abs(a_next) <= piv_tol {
+                fail_flag[0] = 1u32;
+                failed = true;
             } else {
-                if F::abs(a_next) <= piv_tol {
-                    fail_flag[0] = 1u32;
-                    terminate!();
-                }
                 let mult = b_cur / a_next;
                 let nb = c_cur - mult * b_next;
                 let nc = -mult * c_next;
@@ -897,30 +890,37 @@ fn gtsv2_piv_sep_elim_reg_kernel<F: Float + CubeElement>(
                 y_cur = ny;
                 u_cur = nu;
             }
-            p += 1;
+            if !failed {
+                p += 1;
+            } else {
+                p = len;
+            }
         }
-        if F::abs(b_cur) <= piv_tol {
+        if !failed && F::abs(b_cur) > piv_tol {
+            let inv_l = F::new(1.0) / b_cur;
+            y_l = y_cur * inv_l;
+            u_l = u_cur * inv_l;
+            v_l = v_cur * inv_l;
+        } else {
             fail_flag[0] = 1u32;
-            terminate!();
+            failed = true;
         }
-        let inv_l = F::new(1.0) / b_cur;
-        y_l = y_cur * inv_l;
-        u_l = u_cur * inv_l;
-        v_l = v_cur * inv_l;
     }
 
-    bounds[p_out] = y_l;
-    bounds[p_out + 1] = u_l;
-    bounds[p_out + 2] = v_l;
-    bounds[p_out + 3] = y_r;
-    bounds[p_out + 4] = u_r;
-    bounds[p_out + 5] = v_r;
-    if k + 1 < np {
-        let sep = r_idx;
-        bounds[p_out + 6] = dl[base + sep];
-        bounds[p_out + 7] = d[base + sep];
-        bounds[p_out + 8] = du[base + sep];
-        bounds[p_out + 9] = x[base + sep];
+    if !failed {
+        bounds[p_out] = y_l;
+        bounds[p_out + 1] = u_l;
+        bounds[p_out + 2] = v_l;
+        bounds[p_out + 3] = y_r;
+        bounds[p_out + 4] = u_r;
+        bounds[p_out + 5] = v_r;
+        if k + 1 < np {
+            let sep = r_idx;
+            bounds[p_out + 6] = dl[base + sep];
+            bounds[p_out + 7] = d[base + sep];
+            bounds[p_out + 8] = du[base + sep];
+            bounds[p_out + 9] = x[base + sep];
+        }
     }
 }
 
@@ -972,7 +972,11 @@ fn gtsv2_piv_sep_backsub_smem_kernel<F: Float + CubeElement>(
     } else {
         F::new(0.0)
     };
-    let x_right = if k < ns { x_red[rbase + k] } else { F::new(0.0) };
+    let x_right = if k < ns {
+        x_red[rbase + k]
+    } else {
+        F::new(0.0)
+    };
     if k < ns {
         x[base + r_idx] = x_right;
     }
@@ -1003,11 +1007,7 @@ fn gtsv2_piv_sep_backsub_smem_kernel<F: Float + CubeElement>(
         let row_n = base + l_idx + j + 1;
         let a_next = dl[row_n];
         let b_next = d[row_n];
-        let c_next = if j + 2 < len {
-            du[row_n]
-        } else {
-            F::new(0.0)
-        };
+        let c_next = if j + 2 < len { du[row_n] } else { F::new(0.0) };
         let mut y_next = x[row_n];
         if j + 2 == len && k < ns {
             y_next -= du[row_n] * x_right;
@@ -1189,11 +1189,7 @@ fn gtsv2_sep_assemble_bounds_kernel<F: Float + CubeElement>(
 
     dl_red[tid] = if k > 0 { -dl_s * u_r } else { F::new(0.0) };
     d_red[tid] = d_s - dl_s * v_r - du_s * u_l;
-    du_red[tid] = if k + 1 < ns {
-        -du_s * v_l
-    } else {
-        F::new(0.0)
-    };
+    du_red[tid] = if k + 1 < ns { -du_s * v_l } else { F::new(0.0) };
     x_red[tid] = rhs_s - dl_s * y_r - du_s * y_l;
 }
 

@@ -21,11 +21,11 @@ use libresparse::{
     ComplexIlu0Preconditioner, ComplexJacobiPreconditioner, ComplexOp, ComplexSparseCholesky,
     ComplexSparseLdlt, ComplexSparseLu, ComplexSparseQr, ComplexSymmetry, CsrTriangularAnalysis,
     Diag, EigJob, GenEigType, GmresConfig, IterativeConfig, LdltConfig, LibreSparseError, Ordering,
-    Side, SvdJob, Uplo, zaxpby, zaxpy, zbicgstab_solve, zcocg_solve, zconj,
-    zcsr_spmm, zcsr_spmv, zcsr_spmv_op, zcsr_sptrsv, zcsym_solve, zdotc, zdotu, zdscal, zgemm,
-    zgemv, zgeqrf, zgesvd, zgetrf, zgetrs, zgetrs_vec, zgmres_solve, zheevd, zhegvd, zherk, ziamax,
-    zlu_solve, zminres_solve, znrm2, zpcg_solve, zpotrf, zpotrs, zpotrs_vec, zqr_solve, zscal,
-    zsyrk, ztrsm, ztrsv, zunmqr,
+    Side, SvdJob, Uplo, zaxpby, zaxpy, zbicgstab_solve, zcocg_solve, zconj, zcsr_spmm, zcsr_spmv,
+    zcsr_spmv_op, zcsr_sptrsv, zcsym_solve, zdotc, zdotu, zdscal, zgemm, zgemv, zgeqrf, zgesvd,
+    zgetrf, zgetrs, zgetrs_vec, zgmres_solve, zheevd, zhegvd, zherk, ziamax, zlu_solve,
+    zminres_solve, znrm2, zpcg_solve, zpotrf, zpotrs, zpotrs_vec, zqr_solve, zscal, zsyrk, ztrsm,
+    ztrsv, zunmqr,
 };
 
 pub trait TestFloat: Float + CubeElement + num_traits::Float {
@@ -102,7 +102,14 @@ fn rel_err_vec<F: TestFloat>(got: &[Complex<F>], expected: &[Complex<f64>]) -> f
     }
 }
 
-fn host_mat_op(op: ComplexOp, m: usize, _n: usize, a: &[Complex<f64>], r: usize, c: usize) -> Complex<f64> {
+fn host_mat_op(
+    op: ComplexOp,
+    m: usize,
+    _n: usize,
+    a: &[Complex<f64>],
+    r: usize,
+    c: usize,
+) -> Complex<f64> {
     match op {
         ComplexOp::NoTrans => a[r + c * m],
         ComplexOp::Trans => a[c + r * m],
@@ -511,7 +518,18 @@ fn check_complex_blas_and_sparse<R: Runtime, F: TestFloat>(client: &ComputeClien
             &mut y_d,
         )
         .expect("zgemv");
-        let y_ref = host_zgemm(op, ComplexOp::NoTrans, rows, 1, cols, alpha, &a2_h, &xv, beta, &yv);
+        let y_ref = host_zgemm(
+            op,
+            ComplexOp::NoTrans,
+            rows,
+            1,
+            cols,
+            alpha,
+            &a2_h,
+            &xv,
+            beta,
+            &yv,
+        );
         assert!(
             rel_err_vec(&y_d.to_vec(client).unwrap(), &y_ref) < tol,
             "zgemv failed for {op:?}"
@@ -672,7 +690,8 @@ fn check_complex_blas_and_sparse<R: Runtime, F: TestFloat>(client: &ComputeClien
                         Uplo::Upper => r <= c,
                     };
                     if active {
-                        max_diff = max_diff.max((c_to64(got[r + c * nh]) - full_ref[r + c * nh]).norm());
+                        max_diff =
+                            max_diff.max((c_to64(got[r + c * nh]) - full_ref[r + c * nh]).norm());
                     }
                 }
             }
@@ -791,7 +810,8 @@ fn check_complex_blas_and_sparse<R: Runtime, F: TestFloat>(client: &ComputeClien
             };
         }
     }
-    let l_d = ComplexDenseMatrix::<R, F>::from_col_major(client, nt, nt, &to_scalar_vec(&l_h)).unwrap();
+    let l_d =
+        ComplexDenseMatrix::<R, F>::from_col_major(client, nt, nt, &to_scalar_vec(&l_h)).unwrap();
     let xv_true: Vec<Complex<f64>> = (0..nt).map(|i| det_c64(1950 + i as u64)).collect();
     let bv = host_zgemm(
         ComplexOp::ConjTrans,
@@ -806,7 +826,15 @@ fn check_complex_blas_and_sparse<R: Runtime, F: TestFloat>(client: &ComputeClien
         &vec![Complex::zero(); nt],
     );
     let mut x_d = ComplexDeviceVec::<R, F>::from_slice(client, &to_scalar_vec(&bv));
-    ztrsv(client, Uplo::Lower, ComplexOp::ConjTrans, Diag::NonUnit, &l_d, &mut x_d).expect("ztrsv");
+    ztrsv(
+        client,
+        Uplo::Lower,
+        ComplexOp::ConjTrans,
+        Diag::NonUnit,
+        &l_d,
+        &mut x_d,
+    )
+    .expect("ztrsv");
     assert!(rel_err_vec(&x_d.to_vec(client).unwrap(), &xv_true) < tol * 10.0);
 
     // 6. Complex Sparse Algebra: zcsr_spmv, zcsr_spmv_op, zcsr_spmm, zcsr_sptrsv
@@ -855,8 +883,12 @@ fn check_complex_blas_and_sparse<R: Runtime, F: TestFloat>(client: &ComputeClien
 
     // zcsr_spmm
     let nrhs_spmm = 6usize;
-    let bs: Vec<Complex<f64>> = (0..ns * nrhs_spmm).map(|i| det_c64(2300 + i as u64)).collect();
-    let cs: Vec<Complex<f64>> = (0..ns * nrhs_spmm).map(|i| det_c64(2400 + i as u64)).collect();
+    let bs: Vec<Complex<f64>> = (0..ns * nrhs_spmm)
+        .map(|i| det_c64(2300 + i as u64))
+        .collect();
+    let cs: Vec<Complex<f64>> = (0..ns * nrhs_spmm)
+        .map(|i| det_c64(2400 + i as u64))
+        .collect();
     let b_spmm =
         ComplexDenseMatrix::<R, F>::from_col_major(client, ns, nrhs_spmm, &to_scalar_vec(&bs))
             .unwrap();
@@ -884,15 +916,9 @@ fn check_complex_blas_and_sparse<R: Runtime, F: TestFloat>(client: &ComputeClien
     // zcsr_sptrsv (Lower & Upper, NoTrans & ConjTrans)
     for uplo in [Uplo::Lower, Uplo::Upper] {
         let (trp, tci, tvals) = extract_csr_triangle(ns, &rp, &ci, &vals, uplo);
-        let t_csr = ComplexCsrMatrix::<R, F>::from_host(
-            client,
-            ns,
-            ns,
-            &trp,
-            &tci,
-            &to_scalar_vec(&tvals),
-        )
-        .unwrap();
+        let t_csr =
+            ComplexCsrMatrix::<R, F>::from_host(client, ns, ns, &trp, &tci, &to_scalar_vec(&tvals))
+                .unwrap();
         let analysis = CsrTriangularAnalysis::analyze_complex_csr(client, &t_csr, uplo).unwrap();
         let b_true = host_csr_spmv(ns, &trp, &tci, &tvals, &xs);
         let b_d = ComplexDeviceVec::<R, F>::from_slice(client, &to_scalar_vec(&b_true));
@@ -965,9 +991,7 @@ fn check_complex_dense_direct<R: Runtime, F: TestFloat>(client: &ComputeClient<R
     ));
 
     // 2. Complex Dense LU (zgetrf / zgetrs / zgetrs_vec / zlu_solve / ComplexDenseLu)
-    let mut lu_h: Vec<Complex<f64>> = (0..n * n)
-        .map(|i| det_c64(3300 + i as u64) * 0.1)
-        .collect();
+    let mut lu_h: Vec<Complex<f64>> = (0..n * n).map(|i| det_c64(3300 + i as u64) * 0.1).collect();
     for i in 0..n {
         lu_h[i + i * n] += Complex::new(3.0, -0.5);
     }
@@ -1040,7 +1064,15 @@ fn check_complex_dense_direct<R: Runtime, F: TestFloat>(client: &ComputeClient<R
 
     // Form full Q = Q * I_m via zunmqr(Left, NoTrans) and verify Q^H Q = I
     let mut q_full = ComplexDenseMatrix::<R, F>::identity(client, mq);
-    zunmqr(client, Side::Left, ComplexOp::NoTrans, &qr_d, &tau, &mut q_full).expect("zunmqr");
+    zunmqr(
+        client,
+        Side::Left,
+        ComplexOp::NoTrans,
+        &qr_d,
+        &tau,
+        &mut q_full,
+    )
+    .expect("zunmqr");
     let mut qtq = ComplexDenseMatrix::<R, F>::zeros(client, mq, mq);
     zgemm(
         client,
@@ -1057,7 +1089,11 @@ fn check_complex_dense_direct<R: Runtime, F: TestFloat>(client: &ComputeClient<R
     let mut max_orth = 0.0f64;
     for c in 0..mq {
         for r in 0..mq {
-            let e = if r == c { Complex::one() } else { Complex::zero() };
+            let e = if r == c {
+                Complex::one()
+            } else {
+                Complex::zero()
+            };
             max_orth = max_orth.max((c_to64(qtq_h[r + c * mq]) - e).norm());
         }
     }
@@ -1067,7 +1103,12 @@ fn check_complex_dense_direct<R: Runtime, F: TestFloat>(client: &ComputeClient<R
     let bq_h: Vec<Complex<f64>> = (0..mq).map(|i| det_c64(3700 + i as u64)).collect();
     let bq_d = ComplexDeviceVec::<R, F>::from_slice(client, &to_scalar_vec(&bq_h));
     let x_ls_d = zqr_solve(client, &aq_d, &bq_d).expect("zqr_solve");
-    let x_ls_h: Vec<Complex<f64>> = x_ls_d.to_vec(client).unwrap().into_iter().map(c_to64).collect();
+    let x_ls_h: Vec<Complex<f64>> = x_ls_d
+        .to_vec(client)
+        .unwrap()
+        .into_iter()
+        .map(c_to64)
+        .collect();
     let ax = host_zgemm(
         ComplexOp::NoTrans,
         ComplexOp::NoTrans,
@@ -1106,7 +1147,10 @@ fn check_complex_dense_direct<R: Runtime, F: TestFloat>(client: &ComputeClient<R
         &vec![Complex::zero(); nq],
     );
     let normal_err = vec_norm64(&ah_r) / vec_norm64(&ah_b);
-    assert!(normal_err < tol * 10.0, "zqr_solve normal eq err={normal_err:.2e}");
+    assert!(
+        normal_err < tol * 10.0,
+        "zqr_solve normal eq err={normal_err:.2e}"
+    );
 
     // ComplexDenseQr reusable wrapper on square system
     let qr_obj = ComplexDenseQr::factorize(client, &a_lu).unwrap();
@@ -1170,13 +1214,9 @@ fn check_complex_dense_direct<R: Runtime, F: TestFloat>(client: &ComputeClient<R
         // Modest diagonal shift keeps condition number O(1) while forcing heavy partial pivoting
         lu_big_h[i + i * n_big] += Complex::new(0.4, -0.2);
     }
-    let lu_big_d = ComplexDenseMatrix::<R, F>::from_col_major(
-        client,
-        n_big,
-        n_big,
-        &to_scalar_vec(&lu_big_h),
-    )
-    .unwrap();
+    let lu_big_d =
+        ComplexDenseMatrix::<R, F>::from_col_major(client, n_big, n_big, &to_scalar_vec(&lu_big_h))
+            .unwrap();
     let mut fac_lu_big = lu_big_d.clone_device(client).unwrap();
     let ipiv_big = zgetrf(client, &mut fac_lu_big).expect("zgetrf 768");
     for op in [ComplexOp::NoTrans, ComplexOp::ConjTrans] {
@@ -1194,7 +1234,10 @@ fn check_complex_dense_direct<R: Runtime, F: TestFloat>(client: &ComputeClient<R
         .unwrap();
         zgetrs(client, op, &fac_lu_big, &ipiv_big, &mut rhs).expect("zgetrs 768");
         let err = rel_err_vec(&rhs.to_col_major(client).unwrap(), &x_big_h);
-        assert!(err < tol_big * 10.0, "zgetrf/zgetrs 768 ({op:?}) err={err:.2e}");
+        assert!(
+            err < tol_big * 10.0,
+            "zgetrf/zgetrs 768 ({op:?}) err={err:.2e}"
+        );
     }
 
     // 4c. Large zgeqrf (Multi-CTA TSQR + Householder reconstruction + 4-panel macro_nb=128) on 768x768
@@ -1234,8 +1277,15 @@ fn check_complex_dense_direct<R: Runtime, F: TestFloat>(client: &ComputeClient<R
         e_cols[j + j * mt] = Complex::one();
     }
     let mut q_thin = ComplexDenseMatrix::<R, F>::from_col_major(client, mt, nt, &e_cols).unwrap();
-    zunmqr(client, Side::Left, ComplexOp::NoTrans, &qr_t, &tau_t, &mut q_thin)
-        .expect("zunmqr 600x80");
+    zunmqr(
+        client,
+        Side::Left,
+        ComplexOp::NoTrans,
+        &qr_t,
+        &tau_t,
+        &mut q_thin,
+    )
+    .expect("zunmqr 600x80");
     let mut qtq_t = ComplexDenseMatrix::<R, F>::zeros(client, nt, nt);
     zgemm(
         client,
@@ -1252,7 +1302,11 @@ fn check_complex_dense_direct<R: Runtime, F: TestFloat>(client: &ComputeClient<R
     let mut max_orth_t = 0.0f64;
     for c in 0..nt {
         for r in 0..nt {
-            let e = if r == c { Complex::one() } else { Complex::zero() };
+            let e = if r == c {
+                Complex::one()
+            } else {
+                Complex::zero()
+            };
             max_orth_t = max_orth_t.max((c_to64(qtq_t_h[r + c * nt]) - e).norm());
         }
     }
@@ -1329,10 +1383,20 @@ fn check_complex_spectral<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
             .collect();
         assert_eq!(vals.len(), n);
         for w in vals.windows(2) {
-            assert!(w[0] <= w[1] + 1e-9, "eigenvalues not sorted: {} > {}", w[0], w[1]);
+            assert!(
+                w[0] <= w[1] + 1e-9,
+                "eigenvalues not sorted: {} > {}",
+                w[0],
+                w[1]
+            );
         }
         let q = res.eigenvectors.as_ref().unwrap();
-        let q_h: Vec<Complex<f64>> = q.to_col_major(client).unwrap().into_iter().map(c_to64).collect();
+        let q_h: Vec<Complex<f64>> = q
+            .to_col_major(client)
+            .unwrap()
+            .into_iter()
+            .map(c_to64)
+            .collect();
         let zero = vec![Complex::zero(); n * n];
 
         // Check Q^H Q = I
@@ -1351,7 +1415,11 @@ fn check_complex_spectral<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         let mut orth_err = 0.0f64;
         for c in 0..n {
             for r in 0..n {
-                let e = if r == c { Complex::one() } else { Complex::zero() };
+                let e = if r == c {
+                    Complex::one()
+                } else {
+                    Complex::zero()
+                };
                 orth_err = orth_err.max((qtq[r + c * n] - e).norm());
             }
         }
@@ -1376,10 +1444,12 @@ fn check_complex_spectral<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
                 ql[r + c * n] = q_h[r + c * n] * vals[c];
             }
         }
-        let res_err = vec_norm64(
-            &hq.iter().zip(&ql).map(|(&a, &b)| a - b).collect::<Vec<_>>(),
-        ) / vec_norm64(&h_h);
-        assert!(res_err < tol, "zheevd ({uplo:?}) ||HQ - QL||/||H||={res_err:.2e}");
+        let res_err = vec_norm64(&hq.iter().zip(&ql).map(|(&a, &b)| a - b).collect::<Vec<_>>())
+            / vec_norm64(&h_h);
+        assert!(
+            res_err < tol,
+            "zheevd ({uplo:?}) ||HQ - QL||/||H||={res_err:.2e}"
+        );
 
         // ValuesOnly must match
         let res_vo = zheevd(client, uplo, EigJob::ValuesOnly, &h_d).expect("zheevd ValuesOnly");
@@ -1396,7 +1466,10 @@ fn check_complex_spectral<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
             .zip(&vals_vo)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f64, f64::max);
-        assert!(max_vdiff < tol * 10.0, "zheevd ValuesOnly diff={max_vdiff:.2e}");
+        assert!(
+            max_vdiff < tol * 10.0,
+            "zheevd ValuesOnly diff={max_vdiff:.2e}"
+        );
     }
 
     // 2. zhegvd (all 3 GenEigType variants)
@@ -1414,8 +1487,15 @@ fn check_complex_spectral<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         GenEigType::AbxEqLambdaX,
         GenEigType::BaxEqLambdaX,
     ] {
-        let res = zhegvd(client, itype, Uplo::Lower, EigJob::ValuesAndVectors, &ag_d, &bg_d)
-            .expect("zhegvd");
+        let res = zhegvd(
+            client,
+            itype,
+            Uplo::Lower,
+            EigJob::ValuesAndVectors,
+            &ag_d,
+            &bg_d,
+        )
+        .expect("zhegvd");
         let vals: Vec<f64> = res
             .eigenvalues
             .to_vec(client)
@@ -1533,7 +1613,10 @@ fn check_complex_spectral<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
             }
         };
         let err = vec_norm64(
-            &lhs.iter().zip(&rhs).map(|(&a, &b)| a - b).collect::<Vec<_>>(),
+            &lhs.iter()
+                .zip(&rhs)
+                .map(|(&a, &b)| a - b)
+                .collect::<Vec<_>>(),
         ) / vec_norm64(&lhs).max(1.0);
         assert!(err < tol * 5.0, "zhegvd ({itype:?}) err={err:.2e}");
     }
@@ -1544,9 +1627,8 @@ fn check_complex_spectral<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         let a_h: Vec<Complex<f64>> = (0..ms * ns)
             .map(|i| det_c64(4500 + (ms * 100 + i) as u64))
             .collect();
-        let a_d =
-            ComplexDenseMatrix::<R, F>::from_col_major(client, ms, ns, &to_scalar_vec(&a_h))
-                .unwrap();
+        let a_d = ComplexDenseMatrix::<R, F>::from_col_major(client, ms, ns, &to_scalar_vec(&a_h))
+            .unwrap();
         let res = zgesvd(client, SvdJob::Thin, &a_d).expect("zgesvd");
         let s: Vec<f64> = res
             .s
@@ -1630,7 +1712,10 @@ fn check_complex_sparse_direct<R: Runtime, F: TestFloat>(client: &ComputeClient<
     let mut x_d = ComplexDeviceVec::<R, F>::zeros(client, n);
     chol.solve(client, &b_d, &mut x_d).expect("solve full");
     let err_full = rel_err_vec(&x_d.to_vec(client).unwrap(), &x_true);
-    assert!(err_full < tol, "ComplexSparseCholesky full err={err_full:.2e}");
+    assert!(
+        err_full < tol,
+        "ComplexSparseCholesky full err={err_full:.2e}"
+    );
 
     // Multi-RHS solve_mat
     let nrhs = 4usize;
@@ -1658,7 +1743,10 @@ fn check_complex_sparse_direct<R: Runtime, F: TestFloat>(client: &ComputeClient<
         let mut xt_d = ComplexDeviceVec::<R, F>::zeros(client, n);
         c_tri.solve(client, &b_d, &mut xt_d).expect("solve tri");
         let err = rel_err_vec(&xt_d.to_vec(client).unwrap(), &x_true);
-        assert!(err < tol, "ComplexSparseCholesky ({uplo:?}-only) err={err:.2e}");
+        assert!(
+            err < tol,
+            "ComplexSparseCholesky ({uplo:?}-only) err={err:.2e}"
+        );
     }
 
     // Symbolic reuse with updated diagonal shift
@@ -1689,14 +1777,21 @@ fn check_complex_sparse_direct<R: Runtime, F: TestFloat>(client: &ComputeClient<
         LdltConfig::default(),
     )
     .expect("ldlt hermitian analyze");
-    ldlt_h.factorize(client, &a_hind).expect("ldlt hermitian factorize");
+    ldlt_h
+        .factorize(client, &a_hind)
+        .expect("ldlt hermitian factorize");
     let inertia = ldlt_h.inertia().expect("hermitian inertia");
     assert_eq!(inertia.positive + inertia.negative + inertia.zero, ni);
     assert!(inertia.positive > 0 && inertia.negative > 0 && inertia.zero == 0);
     let mut xi_out = ComplexDeviceVec::<R, F>::zeros(client, ni);
-    ldlt_h.solve(client, &bi_d, &mut xi_out).expect("ldlt hermitian solve");
+    ldlt_h
+        .solve(client, &bi_d, &mut xi_out)
+        .expect("ldlt hermitian solve");
     let err_lh = rel_err_vec(&xi_out.to_vec(client).unwrap(), &xi_true);
-    assert!(err_lh < tol * 20.0, "ComplexSparseLdlt Hermitian err={err_lh:.2e}");
+    assert!(
+        err_lh < tol * 20.0,
+        "ComplexSparseLdlt Hermitian err={err_lh:.2e}"
+    );
 
     // (b) Complex-Symmetric Helmholtz (A = A^T != A^H -> L D L^T!)
     let (nh, hrp, hci, hvals) = make_2d_helmholtz_sym(10, 10, 1.85, 0.35);
@@ -1713,11 +1808,21 @@ fn check_complex_sparse_direct<R: Runtime, F: TestFloat>(client: &ComputeClient<
         LdltConfig::default(),
     )
     .expect("ldlt symmetric analyze");
-    ldlt_s.factorize(client, &a_helm).expect("ldlt symmetric factorize");
-    assert!(ldlt_s.inertia().is_none(), "Symmetric mode has no real inertia");
-    ldlt_s.solve(client, &bh_d, &mut xi_out).expect("ldlt symmetric solve");
+    ldlt_s
+        .factorize(client, &a_helm)
+        .expect("ldlt symmetric factorize");
+    assert!(
+        ldlt_s.inertia().is_none(),
+        "Symmetric mode has no real inertia"
+    );
+    ldlt_s
+        .solve(client, &bh_d, &mut xi_out)
+        .expect("ldlt symmetric solve");
     let err_ls = rel_err_vec(&xi_out.to_vec(client).unwrap(), &xi_true);
-    assert!(err_ls < tol * 20.0, "ComplexSparseLdlt Symmetric err={err_ls:.2e}");
+    assert!(
+        err_ls < tol * 20.0,
+        "ComplexSparseLdlt Symmetric err={err_ls:.2e}"
+    );
 
     // (c) Larger 24x24 (n=576) Hermitian indefinite + multi-RHS + refactorize (exercises large supernodes k_s > 16)
     let (nl2, rp2, ci2, vals2_h) = make_2d_magnetic_laplacian(24, 24, -1.75, 0.35);
@@ -1735,18 +1840,27 @@ fn check_complex_sparse_direct<R: Runtime, F: TestFloat>(client: &ComputeClient<
         LdltConfig::default(),
     )
     .expect("ldlt hermitian 24x24 analyze");
-    ldlt_h2.factorize(client, &a_lh2).expect("ldlt hermitian 24x24 factorize");
+    ldlt_h2
+        .factorize(client, &a_lh2)
+        .expect("ldlt hermitian 24x24 factorize");
     let in2 = ldlt_h2.inertia().expect("hermitian 24x24 inertia");
     assert_eq!(in2.positive + in2.negative + in2.zero, nl2);
     assert!(in2.positive > 0 && in2.negative > 0 && in2.zero == 0);
     let mut x2_out = ComplexDeviceVec::<R, F>::zeros(client, nl2);
-    ldlt_h2.solve(client, &b2h_d, &mut x2_out).expect("ldlt hermitian 24x24 solve");
+    ldlt_h2
+        .solve(client, &b2h_d, &mut x2_out)
+        .expect("ldlt hermitian 24x24 solve");
     let err_lh2 = rel_err_vec(&x2_out.to_vec(client).unwrap(), &x2_true);
-    assert!(err_lh2 < tol * 100.0, "ComplexSparseLdlt Hermitian 24x24 err={err_lh2:.2e}");
+    assert!(
+        err_lh2 < tol * 100.0,
+        "ComplexSparseLdlt Hermitian 24x24 err={err_lh2:.2e}"
+    );
 
     // Multi-RHS solve_mat on 24x24 Hermitian LDL^H
     let nrhs_l = 3usize;
-    let xm2_true: Vec<Complex<f64>> = (0..nl2 * nrhs_l).map(|i| det_c64(5300 + i as u64)).collect();
+    let xm2_true: Vec<Complex<f64>> = (0..nl2 * nrhs_l)
+        .map(|i| det_c64(5300 + i as u64))
+        .collect();
     let mut bm2_h = vec![Complex::zero(); nl2 * nrhs_l];
     for c in 0..nrhs_l {
         let cb = host_csr_spmv(nl2, &rp2, &ci2, &vals2_h, &xm2_true[c * nl2..(c + 1) * nl2]);
@@ -1756,15 +1870,26 @@ fn check_complex_sparse_direct<R: Runtime, F: TestFloat>(client: &ComputeClient<
         ComplexDenseMatrix::<R, F>::from_col_major(client, nl2, nrhs_l, &to_scalar_vec(&bm2_h))
             .unwrap();
     let mut xm2_d = ComplexDenseMatrix::<R, F>::zeros(client, nl2, nrhs_l);
-    ldlt_h2.solve_mat(client, &bm2_d, &mut xm2_d).expect("ldlt hermitian solve_mat");
+    ldlt_h2
+        .solve_mat(client, &bm2_d, &mut xm2_d)
+        .expect("ldlt hermitian solve_mat");
     let err_lh2_m = rel_err_vec(&xm2_d.to_col_major(client).unwrap(), &xm2_true);
-    assert!(err_lh2_m < tol * 100.0, "ComplexSparseLdlt Hermitian solve_mat err={err_lh2_m:.2e}");
+    assert!(
+        err_lh2_m < tol * 100.0,
+        "ComplexSparseLdlt Hermitian solve_mat err={err_lh2_m:.2e}"
+    );
 
     // (d) Larger 24x24 Complex-Symmetric Helmholtz (L D L^T with large supernodes + multi-RHS)
     let (_, rp2s, ci2s, vals2_s) = make_2d_helmholtz_sym(24, 24, 1.5, 0.4);
-    let a_ls2 =
-        ComplexCsrMatrix::<R, F>::from_host(client, nl2, nl2, &rp2s, &ci2s, &to_scalar_vec(&vals2_s))
-            .unwrap();
+    let a_ls2 = ComplexCsrMatrix::<R, F>::from_host(
+        client,
+        nl2,
+        nl2,
+        &rp2s,
+        &ci2s,
+        &to_scalar_vec(&vals2_s),
+    )
+    .unwrap();
     let b2s_h = host_csr_spmv(nl2, &rp2s, &ci2s, &vals2_s, &x2_true);
     let b2s_d = ComplexDeviceVec::<R, F>::from_slice(client, &to_scalar_vec(&b2s_h));
     let mut ldlt_s2 = ComplexSparseLdlt::<R, F>::analyze_csr(
@@ -1775,10 +1900,17 @@ fn check_complex_sparse_direct<R: Runtime, F: TestFloat>(client: &ComputeClient<
         LdltConfig::default(),
     )
     .expect("ldlt symmetric 24x24 analyze");
-    ldlt_s2.factorize(client, &a_ls2).expect("ldlt symmetric 24x24 factorize");
-    ldlt_s2.solve(client, &b2s_d, &mut x2_out).expect("ldlt symmetric 24x24 solve");
+    ldlt_s2
+        .factorize(client, &a_ls2)
+        .expect("ldlt symmetric 24x24 factorize");
+    ldlt_s2
+        .solve(client, &b2s_d, &mut x2_out)
+        .expect("ldlt symmetric 24x24 solve");
     let err_ls2 = rel_err_vec(&x2_out.to_vec(client).unwrap(), &x2_true);
-    assert!(err_ls2 < tol * 100.0, "ComplexSparseLdlt Symmetric 24x24 err={err_ls2:.2e}");
+    assert!(
+        err_ls2 < tol * 100.0,
+        "ComplexSparseLdlt Symmetric 24x24 err={err_ls2:.2e}"
+    );
 
     // (e) True 2x2 Bunch-Kaufman pivot stress tests:
     //     - Zero-diagonal dense blocks of size 12 (small kernel, k_s <= 16) and 24 (large kernel, k_s > 16)
@@ -1808,9 +1940,15 @@ fn check_complex_sparse_direct<R: Runtime, F: TestFloat>(client: &ComputeClient<
                 }
                 brp.push(bci.len() as i32);
             }
-            let a_blk =
-                ComplexCsrMatrix::<R, F>::from_host(client, nb, nb, &brp, &bci, &to_scalar_vec(&bvals))
-                    .unwrap();
+            let a_blk = ComplexCsrMatrix::<R, F>::from_host(
+                client,
+                nb,
+                nb,
+                &brp,
+                &bci,
+                &to_scalar_vec(&bvals),
+            )
+            .unwrap();
             let xb_true: Vec<Complex<f64>> = (0..nb).map(|i| det_c64(5500 + i as u64)).collect();
             let bb_h = host_csr_spmv(nb, &brp, &bci, &bvals, &xb_true);
             let bb_d = ComplexDeviceVec::<R, F>::from_slice(client, &to_scalar_vec(&bb_h));
@@ -1822,14 +1960,18 @@ fn check_complex_sparse_direct<R: Runtime, F: TestFloat>(client: &ComputeClient<
                 LdltConfig::default(),
             )
             .expect("ldlt 2x2 block analyze");
-            ldlt_blk.factorize(client, &a_blk).expect("ldlt 2x2 block factorize");
+            ldlt_blk
+                .factorize(client, &a_blk)
+                .expect("ldlt 2x2 block factorize");
             if sym == ComplexSymmetry::Hermitian {
                 let in_b = ldlt_blk.inertia().expect("2x2 block inertia");
                 assert_eq!(in_b.positive + in_b.negative + in_b.zero, nb);
                 assert_eq!(in_b.zero, 0);
             }
             let mut xb_out = ComplexDeviceVec::<R, F>::zeros(client, nb);
-            ldlt_blk.solve(client, &bb_d, &mut xb_out).expect("ldlt 2x2 block solve");
+            ldlt_blk
+                .solve(client, &bb_d, &mut xb_out)
+                .expect("ldlt 2x2 block solve");
             let err_b = rel_err_vec(&xb_out.to_vec(client).unwrap(), &xb_true);
             assert!(
                 err_b < tol * 200.0,
@@ -1911,7 +2053,9 @@ fn check_complex_sparse_direct<R: Runtime, F: TestFloat>(client: &ComputeClient<
         LdltConfig::default(),
     )
     .expect("ldlt kkt analyze");
-    ldlt_kkt.factorize(client, &a_kkt).expect("ldlt kkt factorize");
+    ldlt_kkt
+        .factorize(client, &a_kkt)
+        .expect("ldlt kkt factorize");
     let in_kkt = ldlt_kkt.inertia().expect("kkt inertia");
     assert_eq!(
         in_kkt,
@@ -1922,9 +2066,14 @@ fn check_complex_sparse_direct<R: Runtime, F: TestFloat>(client: &ComputeClient<
         }
     );
     let mut xk_out = ComplexDeviceVec::<R, F>::zeros(client, nkkt);
-    ldlt_kkt.solve(client, &bk_d, &mut xk_out).expect("ldlt kkt solve");
+    ldlt_kkt
+        .solve(client, &bk_d, &mut xk_out)
+        .expect("ldlt kkt solve");
     let err_kkt = rel_err_vec(&xk_out.to_vec(client).unwrap(), &xk_true);
-    assert!(err_kkt < tol * 200.0, "ComplexSparseLdlt KKT saddle err={err_kkt:.2e}");
+    assert!(
+        err_kkt < tol * 200.0,
+        "ComplexSparseLdlt KKT saddle err={err_kkt:.2e}"
+    );
 
     // 3. ComplexSparseLu (unsymmetric complex convection-diffusion, all 3 ops)
     let (nl, lrp, lci, lvals) = make_2d_complex_convdiff(12, 12);
@@ -1932,14 +2081,14 @@ fn check_complex_sparse_direct<R: Runtime, F: TestFloat>(client: &ComputeClient<
         ComplexCsrMatrix::<R, F>::from_host(client, nl, nl, &lrp, &lci, &to_scalar_vec(&lvals))
             .unwrap();
     let mut slu =
-        ComplexSparseLu::<R, F>::analyze_csr(client, &a_slu, Ordering::Amd)
-            .expect("slu analyze");
+        ComplexSparseLu::<R, F>::analyze_csr(client, &a_slu, Ordering::Amd).expect("slu analyze");
     slu.factorize(client, &a_slu).expect("slu factorize");
     for op in [ComplexOp::NoTrans, ComplexOp::Trans, ComplexOp::ConjTrans] {
         let b_op = host_csr_spmv_op(op, nl, nl, &lrp, &lci, &lvals, &x_true);
         let b_op_d = ComplexDeviceVec::<R, F>::from_slice(client, &to_scalar_vec(&b_op));
         let mut x_op_d = ComplexDeviceVec::<R, F>::zeros(client, nl);
-        slu.solve_op(client, op, &b_op_d, &mut x_op_d).expect("slu solve_op");
+        slu.solve_op(client, op, &b_op_d, &mut x_op_d)
+            .expect("slu solve_op");
         let err = rel_err_vec(&x_op_d.to_vec(client).unwrap(), &x_true);
         assert!(err < tol * 20.0, "ComplexSparseLu ({op:?}) err={err:.2e}");
     }
@@ -1957,7 +2106,10 @@ fn check_complex_sparse_direct<R: Runtime, F: TestFloat>(client: &ComputeClient<
     let mut x_qr_d = ComplexDeviceVec::<R, F>::zeros(client, nq);
     sqr.solve(client, &b_qr_d, &mut x_qr_d).expect("sqr solve");
     let err_qr = rel_err_vec(&x_qr_d.to_vec(client).unwrap(), &xi_true);
-    assert!(err_qr < tol * 20.0, "ComplexSparseQr square err={err_qr:.2e}");
+    assert!(
+        err_qr < tol * 20.0,
+        "ComplexSparseQr square err={err_qr:.2e}"
+    );
 
     // Rectangular overdetermined (140 x 80) sparse least-squares
     let (mr, nr) = (140usize, 80usize);
@@ -1992,18 +2144,30 @@ fn check_complex_sparse_direct<R: Runtime, F: TestFloat>(client: &ComputeClient<
             .unwrap();
     let mut sqr_rect = ComplexSparseQr::<R, F>::analyze_csr(client, &a_rect, Ordering::Colamd)
         .expect("sqr rect analyze");
-    sqr_rect.factorize(client, &a_rect).expect("sqr rect factorize");
+    sqr_rect
+        .factorize(client, &a_rect)
+        .expect("sqr rect factorize");
     let br_h: Vec<Complex<f64>> = (0..mr).map(|i| det_c64(5700 + i as u64)).collect();
     let br_d = ComplexDeviceVec::<R, F>::from_slice(client, &to_scalar_vec(&br_h));
     let mut xr_d = ComplexDeviceVec::<R, F>::zeros(client, nr);
-    sqr_rect.solve(client, &br_d, &mut xr_d).expect("sqr rect solve");
-    let xr_h: Vec<Complex<f64>> = xr_d.to_vec(client).unwrap().into_iter().map(c_to64).collect();
+    sqr_rect
+        .solve(client, &br_d, &mut xr_d)
+        .expect("sqr rect solve");
+    let xr_h: Vec<Complex<f64>> = xr_d
+        .to_vec(client)
+        .unwrap()
+        .into_iter()
+        .map(c_to64)
+        .collect();
     let ax_r = host_csr_spmv(mr, &r_rp, &r_ci, &r_vals, &xr_h);
     let resid: Vec<Complex<f64>> = ax_r.iter().zip(&br_h).map(|(&a, &b)| a - b).collect();
     let ah_r = host_csr_spmv_op(ComplexOp::ConjTrans, mr, nr, &r_rp, &r_ci, &r_vals, &resid);
     let ah_b = host_csr_spmv_op(ComplexOp::ConjTrans, mr, nr, &r_rp, &r_ci, &r_vals, &br_h);
     let nerr = vec_norm64(&ah_r) / vec_norm64(&ah_b);
-    assert!(nerr < tol * 20.0, "ComplexSparseQr rect normal eq err={nerr:.2e}");
+    assert!(
+        nerr < tol * 20.0,
+        "ComplexSparseQr rect normal eq err={nerr:.2e}"
+    );
 }
 
 // ============================================================================
@@ -2087,7 +2251,8 @@ fn check_complex_krylov<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     assert!(rel_err_vec(&x_gm.to_vec(client).unwrap(), &x_true) < rtol * 100.0);
 
     let mut x_bcg = ComplexDeviceVec::<R, F>::zeros(client, nc);
-    let rep_bcg = zbicgstab_solve(client, &a_ns, &ilu0, &bc_d, &mut x_bcg, &cfg).expect("zbicgstab");
+    let rep_bcg =
+        zbicgstab_solve(client, &a_ns, &ilu0, &bc_d, &mut x_bcg, &cfg).expect("zbicgstab");
     assert!(rep_bcg.converged, "zbicgstab did not converge: {rep_bcg:?}");
     assert!(rel_err_vec(&x_bcg.to_vec(client).unwrap(), &x_true) < rtol * 100.0);
 
@@ -2135,9 +2300,9 @@ fn check_complex_krylov<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
 macro_rules! complex_suite {
     ($mod_name:ident, $runtime:ty, $device:expr, $float:ty) => {
         mod $mod_name {
+            use super::*;
             #[allow(unused_imports)]
             use cubecl::Runtime;
-            use super::*;
 
             #[test]
             fn complex_blas_and_sparse() {

@@ -2230,7 +2230,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F
                 actual: self.ncols(),
             });
         }
-        gemv(client, Transpose::NoTrans, F::new(1.0), self, x, F::new(0.0), y)
+        gemv(
+            client,
+            Transpose::NoTrans,
+            F::new(1.0),
+            self,
+            x,
+            F::new(0.0),
+            y,
+        )
     }
 
     fn apply_mat(
@@ -2281,7 +2289,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator
         x: &DeviceVec<R, F>,
         y: &mut DeviceVec<R, F>,
     ) -> Result<()> {
-        gemv(client, Transpose::NoTrans, F::new(1.0), self, x, F::new(0.0), y)
+        gemv(
+            client,
+            Transpose::NoTrans,
+            F::new(1.0),
+            self,
+            x,
+            F::new(0.0),
+            y,
+        )
     }
 
     fn apply_transpose(
@@ -2290,7 +2306,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> RectangularOperator
         x: &DeviceVec<R, F>,
         y: &mut DeviceVec<R, F>,
     ) -> Result<()> {
-        gemv(client, Transpose::Trans, F::new(1.0), self, x, F::new(0.0), y)
+        gemv(
+            client,
+            Transpose::Trans,
+            F::new(1.0),
+            self,
+            x,
+            F::new(0.0),
+            y,
+        )
     }
 
     fn apply_mat(

@@ -19,12 +19,7 @@ use libresparse::{
     dist_csr_spmm, dist_csr_spmv, dist_gmres_solve, dist_pcg_solve, sync_device,
 };
 
-fn grid_2d(
-    nx: usize,
-    ny: usize,
-    diag: f64,
-    nonsym: bool,
-) -> (usize, Vec<i32>, Vec<i32>, Vec<f64>) {
+fn grid_2d(nx: usize, ny: usize, diag: f64, nonsym: bool) -> (usize, Vec<i32>, Vec<i32>, Vec<f64>) {
     let n = nx * ny;
     let mut row_ptr = Vec::with_capacity(n + 1);
     let mut col_ind = Vec::with_capacity(5 * n);
@@ -57,7 +52,12 @@ fn grid_2d(
     (n, row_ptr, col_ind, values)
 }
 
-fn grid_3d_spd(nx: usize, ny: usize, nz: usize, diag: f64) -> (usize, Vec<i32>, Vec<i32>, Vec<f64>) {
+fn grid_3d_spd(
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    diag: f64,
+) -> (usize, Vec<i32>, Vec<i32>, Vec<f64>) {
     let n = nx * ny * nz;
     let mut row_ptr = Vec::with_capacity(n + 1);
     let mut col_ind = Vec::with_capacity(7 * n);
@@ -123,11 +123,7 @@ fn rel_err<F: num_traits::Float>(got: &[F], ref_f64: &[f64]) -> f64 {
     (num / den.max(1e-30)).sqrt()
 }
 
-fn bench_for_context<R: Backend, F: Scalar>(
-    label: &str,
-    mg: &MultiGpuContext<R>,
-    run_large: bool,
-) {
+fn bench_for_context<R: Backend, F: Scalar>(label: &str, mg: &MultiGpuContext<R>, run_large: bool) {
     let p = mg.num_devices();
     println!("\n======================================================================");
     println!(
@@ -318,8 +314,7 @@ fn bench_for_context<R: Backend, F: Scalar>(
 
     // --- 2. Multi-GPU Multifrontal Cholesky on 2D 128x128 (N = 16,384) ---
     let ta = Instant::now();
-    let mut chol =
-        MultiGpuSparseCholesky::<R, F>::analyze(mg, n, &rp, &ci, Ordering::Amd).unwrap();
+    let mut chol = MultiGpuSparseCholesky::<R, F>::analyze(mg, n, &rp, &ci, Ordering::Amd).unwrap();
     let t_an = ta.elapsed().as_secs_f64() * 1e3;
     // Warmup JIT
     chol.factorize(mg, &vals).unwrap();
@@ -740,7 +735,10 @@ fn bench_for_context<R: Backend, F: Scalar>(
 
 fn main() {
     println!("libresparse Multi-GPU & Distributed Benchmark Suite");
-    println!("System MPI (libmpi.so) available: {}", MpiComm::is_available());
+    println!(
+        "System MPI (libmpi.so) available: {}",
+        MpiComm::is_available()
+    );
     let force_large = std::env::var("LIBRESPARSE_LARGE_BENCH")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
@@ -778,7 +776,7 @@ fn main() {
     #[cfg(all(not(feature = "cuda"), feature = "wgpu-spirv"))]
     {
         for p in [1usize, 2] {
-            let devs = vec![libresparse::WgpuDevice::DiscreteGpu(0); p];
+            let devs = vec![libresparse::WgpuDevice::DefaultDevice; p];
             let mg = MultiGpuContext::from_wgpu_devices(&devs).unwrap();
             bench_for_context::<libresparse::WgpuRuntime, f64>("WGPU-SPIRV f64", &mg, force_large);
         }
@@ -787,7 +785,7 @@ fn main() {
     #[cfg(all(not(feature = "cuda"), not(feature = "wgpu-spirv"), feature = "wgpu"))]
     {
         for p in [1usize, 2] {
-            let devs = vec![libresparse::WgpuDevice::DiscreteGpu(0); p];
+            let devs = vec![libresparse::WgpuDevice::DefaultDevice; p];
             let mg = MultiGpuContext::from_wgpu_devices(&devs).unwrap();
             bench_for_context::<libresparse::WgpuRuntime, f32>("WGPU WGSL f32", &mg, force_large);
         }

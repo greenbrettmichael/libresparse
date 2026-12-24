@@ -966,8 +966,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BiCgStabSolver<R, F
             });
         }
 
-        let b_norm =
-            dot_f64_scratch(client, b, b, &mut self.scalar_tmp, &mut self.scratch)?.sqrt();
+        let b_norm = dot_f64_scratch(client, b, b, &mut self.scalar_tmp, &mut self.scratch)?.sqrt();
         let tol = config.atol.max(config.rtol * b_norm);
 
         // r = b - A * x (reuse self.v for A * x, zero allocations).
@@ -985,7 +984,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BiCgStabSolver<R, F
         .sqrt();
         let initial_r_norm = r_norm;
         if r_norm <= tol {
-            let rel = if b_norm > 0.0 { r_norm / b_norm } else { r_norm };
+            let rel = if b_norm > 0.0 {
+                r_norm / b_norm
+            } else {
+                r_norm
+            };
             return Ok(SolveReport {
                 converged: true,
                 iterations: 0,
@@ -1082,7 +1085,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BiCgStabSolver<R, F
             .sqrt();
             if s_norm <= tol {
                 axpy(client, f_from_f64::<F>(alpha), &self.y, x)?;
-                let rel = if b_norm > 0.0 { s_norm / b_norm } else { s_norm };
+                let rel = if b_norm > 0.0 {
+                    s_norm / b_norm
+                } else {
+                    s_norm
+                };
                 return Ok(SolveReport {
                     converged: true,
                     iterations: iter,
@@ -1144,7 +1151,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BiCgStabSolver<R, F
             )?
             .sqrt();
             if r_norm <= tol {
-                let rel = if b_norm > 0.0 { r_norm / b_norm } else { r_norm };
+                let rel = if b_norm > 0.0 {
+                    r_norm / b_norm
+                } else {
+                    r_norm
+                };
                 return Ok(SolveReport {
                     converged: true,
                     iterations: iter,
@@ -1162,7 +1173,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BiCgStabSolver<R, F
             rho_prev = rho;
         }
 
-        let rel = if b_norm > 0.0 { r_norm / b_norm } else { r_norm };
+        let rel = if b_norm > 0.0 {
+            r_norm / b_norm
+        } else {
+            r_norm
+        };
         Ok(SolveReport {
             converged: false,
             iterations: config.max_iters,
@@ -1473,8 +1488,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> GmresSolver<R, F> {
         let m = config.restart.min(n).min(config.max_iters);
         self.ensure_restart_capacity(client, m);
 
-        let b_norm =
-            dot_f64_scratch(client, b, b, &mut self.scalar_tmp, &mut self.scratch)?.sqrt();
+        let b_norm = dot_f64_scratch(client, b, b, &mut self.scalar_tmp, &mut self.scratch)?.sqrt();
         let tol = config.atol.max(config.rtol * b_norm);
 
         let (cc_n, cd_n) = launch_config_1d(n);
@@ -1585,8 +1599,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> GmresSolver<R, F> {
                 )?;
 
                 if config.reorthogonalize {
-                    let mut dh_col =
-                        DeviceVec::<R, F>::from_handle(self.dh_handle.clone(), j + 1);
+                    let mut dh_col = DeviceVec::<R, F>::from_handle(self.dh_handle.clone(), j + 1);
                     gemv(
                         client,
                         Transpose::Trans,
@@ -1716,7 +1729,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> GmresSolver<R, F> {
                 .sqrt();
                 last_resid = true_r;
                 if true_r <= tol {
-                    let rel = if b_norm > 0.0 { true_r / b_norm } else { true_r };
+                    let rel = if b_norm > 0.0 {
+                        true_r / b_norm
+                    } else {
+                        true_r
+                    };
                     return Ok(SolveReport {
                         converged: true,
                         iterations: total_iters,
@@ -2010,8 +2027,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MinresSolver<R, F> 
             });
         }
 
-        let b_norm =
-            dot_f64_scratch(client, b, b, &mut self.scalar_tmp, &mut self.scratch)?.sqrt();
+        let b_norm = dot_f64_scratch(client, b, b, &mut self.scalar_tmp, &mut self.scratch)?.sqrt();
         let tol = config.atol.max(config.rtol * b_norm);
 
         // r0 = b - A * x
@@ -2053,9 +2069,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MinresSolver<R, F> 
         if !beta1_sq.is_finite() || beta1_sq <= 0.0 {
             return Err(LibreSparseError::NumericalBreakdown {
                 iteration: 0,
-                reason: format!(
-                    "MINRES preconditioner is not SPD (<r, M^-1 r> = {beta1_sq:e})"
-                ),
+                reason: format!("MINRES preconditioner is not SPD (<r, M^-1 r> = {beta1_sq:e})"),
             });
         }
         let beta1 = beta1_sq.sqrt();
@@ -2096,7 +2110,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MinresSolver<R, F> 
             // y = A * v
             op.apply(client, &self.v, &mut self.y)?;
             if iter > 1 {
-                axpy(client, f_from_f64::<F>(-(beta / oldb)), &self.r1, &mut self.y)?;
+                axpy(
+                    client,
+                    f_from_f64::<F>(-(beta / oldb)),
+                    &self.r1,
+                    &mut self.y,
+                )?;
             }
             let alfa = dot_f64_scratch(
                 client,
@@ -2105,7 +2124,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MinresSolver<R, F> 
                 &mut self.scalar_tmp,
                 &mut self.scratch,
             )?;
-            axpy(client, f_from_f64::<F>(-(alfa / beta)), &self.r2, &mut self.y)?;
+            axpy(
+                client,
+                f_from_f64::<F>(-(alfa / beta)),
+                &self.r2,
+                &mut self.y,
+            )?;
 
             // Rotate r1 <- r2, r2 <- y (swap buffers without extra copy).
             core::mem::swap(&mut self.r1, &mut self.r2);
@@ -2123,9 +2147,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MinresSolver<R, F> 
             if !beta_sq.is_finite() || beta_sq < 0.0 {
                 return Err(LibreSparseError::NumericalBreakdown {
                     iteration: iter,
-                    reason: format!(
-                        "MINRES preconditioner breakdown (<r, M^-1 r> = {beta_sq:e})"
-                    ),
+                    reason: format!("MINRES preconditioner breakdown (<r, M^-1 r> = {beta_sq:e})"),
                 });
             }
             beta = beta_sq.sqrt();
@@ -2187,7 +2209,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> MinresSolver<R, F> 
                 .sqrt();
                 last_resid = true_r;
                 if true_r <= tol || beta == 0.0 {
-                    let rel = if b_norm > 0.0 { true_r / b_norm } else { true_r };
+                    let rel = if b_norm > 0.0 {
+                        true_r / b_norm
+                    } else {
+                        true_r
+                    };
                     return Ok(SolveReport {
                         converged: true_r <= tol,
                         iterations: iter,

@@ -257,12 +257,7 @@ fn zero_below_subdiag_kernel<F: Float>(h: &mut Array<F>, n_u32: u32, ldh_u32: u3
 /// Extract tridiagonal entries of `H[0..n, 0..n]` (`ld = ldh`) into a flat `3 * n` buffer:
 /// `out[0..n]` = diag `H[i, i]`, `out[n..2n]` = subdiag `H[i, i-1]`, `out[2n..3n]` = superdiag `H[i-1, i]`.
 #[cube(launch_unchecked)]
-fn extract_tridiag_kernel<F: Float>(
-    h: &Array<F>,
-    out: &mut Array<F>,
-    n_u32: u32,
-    ldh_u32: u32,
-) {
+fn extract_tridiag_kernel<F: Float>(h: &Array<F>, out: &mut Array<F>, n_u32: u32, ldh_u32: u32) {
     let n = n_u32 as usize;
     let ldh = ldh_u32 as usize;
     let mut i = ABSOLUTE_POS;
@@ -1563,8 +1558,7 @@ fn dlahqr_range(
             m_start = m;
             if m > ilo {
                 let lhs = h[m + (m - 1) * n].abs() * (v1.abs() + v2.abs());
-                let rhs = v0.abs()
-                    * (h[(m - 1) + (m - 1) * n].abs() + hmm.abs() + h_mp1_mp1.abs());
+                let rhs = v0.abs() * (h[(m - 1) + (m - 1) * n].abs() + hmm.abs() + h_mp1_mp1.abs());
                 if lhs <= eps * rhs {
                     break;
                 }
@@ -1579,7 +1573,11 @@ fn dlahqr_range(
                 [
                     h[k + (k - 1) * n],
                     h[(k + 1) + (k - 1) * n],
-                    if nr == 3 { h[(k + 2) + (k - 1) * n] } else { 0.0 },
+                    if nr == 3 {
+                        h[(k + 2) + (k - 1) * n]
+                    } else {
+                        0.0
+                    },
                 ]
             };
             let (beta, w1, w2, tau) = householder_tiny(u, nr);
@@ -1619,7 +1617,14 @@ fn dlahqr_range(
 /// Re-Hessenbergize an `m x m` matrix `s` with an attached left spike vector `spike[0..m]`
 /// (zeroing `spike[1..m]` first, then reducing `s` to upper Hessenberg), accumulating the
 /// orthogonal updates from the right into `u[:, 0..m]` (`u` is `nw x nw`).
-fn re_hessenbergize_with_spike(m: usize, s: &mut [f64], lds: usize, spike: &mut [f64], u: &mut [f64], ldu: usize) {
+fn re_hessenbergize_with_spike(
+    m: usize,
+    s: &mut [f64],
+    lds: usize,
+    spike: &mut [f64],
+    u: &mut [f64],
+    ldu: usize,
+) {
     if m <= 1 {
         return;
     }
@@ -1997,7 +2002,11 @@ fn multishift_qr_sweep(
                     let u = [
                         h[k + (k - 1) * n],
                         h[(k + 1) + (k - 1) * n],
-                        if nr == 3 { h[(k + 2) + (k - 1) * n] } else { 0.0 },
+                        if nr == 3 {
+                            h[(k + 2) + (k - 1) * n]
+                        } else {
+                            0.0
+                        },
                     ];
                     let (beta, w1, w2, tau) = householder_tiny(u, nr);
                     if tau != 0.0 {
@@ -2701,19 +2710,7 @@ fn gpu_apply_orth_updates<R: Runtime, F: Float + CubeElement + num_traits::Float
                 n4,
             );
         } else {
-            gpu_copy_submatrix_pad(
-                client,
-                q_mat,
-                w_top * n4,
-                n4,
-                src_dev,
-                0,
-                n4,
-                n,
-                w,
-                n4,
-                w4,
-            );
+            gpu_copy_submatrix_pad(client, q_mat, w_top * n4, n4, src_dev, 0, n4, n, w, n4, w4);
             let src_buf = RawBuf::new(src_dev.handle(), src_dev.len());
             gemm_submatrix::<R, F>(
                 client,
@@ -2735,19 +2732,7 @@ fn gpu_apply_orth_updates<R: Runtime, F: Float + CubeElement + num_traits::Float
                 n4,
             );
         }
-        gpu_copy_submatrix_pad(
-            client,
-            work_dev,
-            0,
-            n4,
-            q_mat,
-            w_top * n4,
-            n4,
-            n,
-            w,
-            n,
-            w,
-        );
+        gpu_copy_submatrix_pad(client, work_dev, 0, n4, q_mat, w_top * n4, n4, n, w, n, w);
     }
 }
 
@@ -3295,8 +3280,7 @@ fn gpu_multishift_schur<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         if nh == 2 {
             let i1 = ilo;
             let i2 = ilo + 1;
-            let (a, b, c, d, _, _, _, _, cs, sn) =
-                cpu_dlanv2(diag[i1], sup[i2], sub[i2], diag[i2]);
+            let (a, b, c, d, _, _, _, _, cs, sn) = cpu_dlanv2(diag[i1], sup[i2], sub[i2], diag[i2]);
             let col_end = if want_t { n } else { ihi };
             let row_start = if want_t { 0 } else { ilo };
             let total_h = col_end.saturating_sub(i2 + 1) + i1.saturating_sub(row_start);
@@ -3348,7 +3332,16 @@ fn gpu_multishift_schur<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             for i in 0..nh {
                 u_loc[i + i * nh] = 1.0;
             }
-            let rem = dlahqr_range(nh, &mut h_sub, Some(&mut u_loc), 0, nh, true, eps_conv, None);
+            let rem = dlahqr_range(
+                nh,
+                &mut h_sub,
+                Some(&mut u_loc),
+                0,
+                nh,
+                true,
+                eps_conv,
+                None,
+            );
             if rem > 0 {
                 return Err(LibreSparseError::NonConvergence {
                     iterations: max_outer,
@@ -3412,8 +3405,7 @@ fn gpu_multishift_schur<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 let dat2 = -0.4375;
                 let s = sub[ihi - 1].abs() + sub[ihi - 2].abs();
                 let aa = dat1 * s + diag[ihi - 1];
-                let (_, _, _, _, wr1, wi1, wr2, wi2, _, _) =
-                    cpu_dlanv2(aa, dat2 * s, s, aa);
+                let (_, _, _, _, wr1, wi1, wr2, wi2, _, _) = cpu_dlanv2(aa, dat2 * s, s, aa);
                 gpu_multishift_qr_sweep(
                     client,
                     n,
@@ -5066,8 +5058,7 @@ pub fn geev<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         )?;
 
         if !want_q {
-            let (eigs_re_f64, eigs_im_f64) =
-                gpu_extract_schur_eigenvalues(client, &h_dev, n, n4)?;
+            let (eigs_re_f64, eigs_im_f64) = gpu_extract_schur_eigenvalues(client, &h_dev, n, n4)?;
             let eigs_re_t: Vec<F> = eigs_re_f64.into_iter().map(f64_to_scalar::<F>).collect();
             let eigs_im_t: Vec<F> = eigs_im_f64.into_iter().map(f64_to_scalar::<F>).collect();
             return Ok(GeevResult {

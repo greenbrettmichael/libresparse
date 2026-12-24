@@ -337,7 +337,10 @@ fn build_block_2d_nonsym<R: Runtime, F: BenchFloat>(
 }
 
 fn bench_bsr_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &str) {
-    println!("\n--- [1] BSR Algebra & Preconditioners ({backend} {}) ---", F::NAME);
+    println!(
+        "\n--- [1] BSR Algebra & Preconditioners ({backend} {}) ---",
+        F::NAME
+    );
     let tol = if F::is_f64() { 1e-8 } else { 1e-4 };
 
     for &b_sz in &[3usize, 4usize] {
@@ -529,7 +532,8 @@ fn bench_bsr_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
         let mut spg_times = Vec::with_capacity(7);
         for _ in 0..7 {
             let t0 = Instant::now();
-            plan.update_values(client, &a128, &a128, &mut c_bsr).unwrap();
+            plan.update_values(client, &a128, &a128, &mut c_bsr)
+                .unwrap();
             sync_device(client);
             spg_times.push(t0.elapsed().as_secs_f64());
         }
@@ -599,8 +603,14 @@ fn bench_smoothers_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, b
 
     for (name, p) in [
         ("L1Jacobi (1 sweep)      ", &l1 as &dyn Preconditioner<R, F>),
-        ("Chebyshev (deg 3)       ", &cheb as &dyn Preconditioner<R, F>),
-        ("MulticolorGs (sym sweep)", &mcgs as &dyn Preconditioner<R, F>),
+        (
+            "Chebyshev (deg 3)       ",
+            &cheb as &dyn Preconditioner<R, F>,
+        ),
+        (
+            "MulticolorGs (sym sweep)",
+            &mcgs as &dyn Preconditioner<R, F>,
+        ),
     ] {
         for _ in 0..3 {
             p.apply(client, &b, &mut x).unwrap();
@@ -705,9 +715,8 @@ fn bench_amg_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
         // Classical PMIS AMG on 256^2 and 512^2
         if g <= 512 {
             let t0 = Instant::now();
-            let cl =
-                AmgPreconditioner::from_csr_with_config(client, &a, AmgConfig::classical())
-                    .unwrap();
+            let cl = AmgPreconditioner::from_csr_with_config(client, &a, AmgConfig::classical())
+                .unwrap();
             sync_device(client);
             let cl_setup_ms = t0.elapsed().as_secs_f64() * 1e3;
 
@@ -757,10 +766,7 @@ fn bench_amg_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
                     lower_ratio: 0.08,
                 },
             ),
-            (
-                "SA-AMG(MCGS)",
-                AmgSmootherKind::MulticolorGs { omega: 1.0 },
-            ),
+            ("SA-AMG(MCGS)", AmgSmootherKind::MulticolorGs { omega: 1.0 }),
         ] {
             let cfg = AmgConfig {
                 smoother,

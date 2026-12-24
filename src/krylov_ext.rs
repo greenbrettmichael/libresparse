@@ -1073,9 +1073,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsqrSolver<R, F> {
             if !alpha1_sq.is_finite() || alpha1_sq < 0.0 {
                 return Err(LibreSparseError::NumericalBreakdown {
                     iteration: 0,
-                    reason: format!(
-                        "LSQR preconditioner is not SPD (<g, M^-1 g> = {alpha1_sq:e})"
-                    ),
+                    reason: format!("LSQR preconditioner is not SPD (<g, M^-1 g> = {alpha1_sq:e})"),
                 });
             }
             let a1 = alpha1_sq.sqrt();
@@ -1886,9 +1884,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LsmrSolver<R, F> {
             if !alpha1_sq.is_finite() || alpha1_sq < 0.0 {
                 return Err(LibreSparseError::NumericalBreakdown {
                     iteration: 0,
-                    reason: format!(
-                        "LSMR preconditioner is not SPD (<g, M^-1 g> = {alpha1_sq:e})"
-                    ),
+                    reason: format!("LSMR preconditioner is not SPD (<g, M^-1 g> = {alpha1_sq:e})"),
                 });
             }
             let a1 = alpha1_sq.sqrt();
@@ -2526,8 +2522,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> FgmresSolver<R, F> 
         let m = config.restart.min(n).min(config.max_iters);
         self.ensure_restart_capacity(client, m);
 
-        let b_norm =
-            dot_f64_scratch(client, b, b, &mut self.scalar_tmp, &mut self.scratch)?.sqrt();
+        let b_norm = dot_f64_scratch(client, b, b, &mut self.scalar_tmp, &mut self.scratch)?.sqrt();
         let tol = config.atol.max(config.rtol * b_norm);
         let (cc_n, cd_n) = launch_config_1d(n);
 
@@ -3070,8 +3065,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> FcgSolver<R, F> {
         let trunc = config.truncation.min(n).max(1);
         self.ensure_trunc_capacity(client, trunc);
 
-        let b_norm =
-            dot_f64_scratch(client, b, b, &mut self.scalar_tmp, &mut self.scratch)?.sqrt();
+        let b_norm = dot_f64_scratch(client, b, b, &mut self.scalar_tmp, &mut self.scratch)?.sqrt();
         let tol = config.atol.max(config.rtol * b_norm);
         let (cc_n, cd_n) = launch_config_1d(n);
 
@@ -3656,8 +3650,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IdrsSolver<R, F> {
         let s = config.s.min(n).max(1);
         self.ensure_s_capacity(client, s);
 
-        let b_norm =
-            dot_f64_scratch(client, b, b, &mut self.scalar_tmp, &mut self.scratch)?.sqrt();
+        let b_norm = dot_f64_scratch(client, b, b, &mut self.scalar_tmp, &mut self.scratch)?.sqrt();
         let tol = config.atol.max(config.rtol * b_norm);
         let (cc_n, cd_n) = launch_config_1d(n);
 
@@ -3813,7 +3806,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> IdrsSolver<R, F> {
                     F::new(0.0),
                     &mut pg_dev,
                 )?;
-                let mut pg_col: Vec<f64> = pg_dev.to_vec(client)?.into_iter().map(f_to_f64).collect();
+                let mut pg_col: Vec<f64> =
+                    pg_dev.to_vec(client)?.into_iter().map(f_to_f64).collect();
 
                 for i in 0..k {
                     let mii = m_mat[i + i * s];

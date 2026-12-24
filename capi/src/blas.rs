@@ -62,11 +62,7 @@ where
     Ok(())
 }
 
-fn dot_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
-    x: &LsVec,
-    y: &LsVec,
-) -> FfiResult<f64>
+fn dot_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext<R>, x: &LsVec, y: &LsVec) -> FfiResult<f64>
 where
     LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
 {
@@ -470,7 +466,14 @@ where
     let yv = y.borrow_typed_mut("ls_csr_spmv")?;
     match trans {
         Transpose::NoTrans => {
-            csr_spmv(ctx, F::from_f64_val(alpha), am, xv, F::from_f64_val(beta), yv)?;
+            csr_spmv(
+                ctx,
+                F::from_f64_val(alpha),
+                am,
+                xv,
+                F::from_f64_val(beta),
+                yv,
+            )?;
         }
         Transpose::Trans => {
             csr_spmv_op(
@@ -515,10 +518,7 @@ where
     Ok(())
 }
 
-fn csr_transpose_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
-    a: &LsCsr,
-) -> FfiResult<LsCsr>
+fn csr_transpose_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext<R>, a: &LsCsr) -> FfiResult<LsCsr>
 where
     LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
 {

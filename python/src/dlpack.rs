@@ -541,9 +541,7 @@ impl Drop for ConsumedCapsuleGuard {
 ///   `float32`/`float64`, `ndim` is not 1 or 2, pointer arithmetic overflows, a CUDA tensor is
 ///   non-contiguous, or `device_type` is unsupported.
 pub fn consume_dlpack(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<ImportedDlTensor> {
-    let capsule = if unsafe {
-        pyffi::PyCapsule_CheckExact(obj.as_ptr()) != 0
-    } {
+    let capsule = if unsafe { pyffi::PyCapsule_CheckExact(obj.as_ptr()) != 0 } {
         obj.clone()
     } else if obj.hasattr("__dlpack__")? {
         let dlpack_fn = obj.getattr("__dlpack__")?;
@@ -563,13 +561,13 @@ pub fn consume_dlpack(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Import
     let cap_ptr = capsule.as_ptr();
     let (dl_tensor_ref, guard) = unsafe {
         if pyffi::PyCapsule_IsValid(cap_ptr, DLPACK_VERSIONED_CAPSULE_NAME.as_ptr()) != 0 {
-            let managed = pyffi::PyCapsule_GetPointer(
-                cap_ptr,
-                DLPACK_VERSIONED_CAPSULE_NAME.as_ptr(),
-            )
-            .cast::<DLManagedTensorVersioned>();
+            let managed =
+                pyffi::PyCapsule_GetPointer(cap_ptr, DLPACK_VERSIONED_CAPSULE_NAME.as_ptr())
+                    .cast::<DLManagedTensorVersioned>();
             if managed.is_null() {
-                return Err(PyBufferError::new_err("null DLManagedTensorVersioned pointer"));
+                return Err(PyBufferError::new_err(
+                    "null DLManagedTensorVersioned pointer",
+                ));
             }
             // Mark capsule as consumed per DLPack v1.0 specification.
             pyffi::PyCapsule_SetName(cap_ptr, DLPACK_USED_VERSIONED_CAPSULE_NAME.as_ptr());
@@ -578,9 +576,8 @@ pub fn consume_dlpack(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Import
             };
             (&(*managed).dl_tensor, guard)
         } else if pyffi::PyCapsule_IsValid(cap_ptr, DLPACK_CAPSULE_NAME.as_ptr()) != 0 {
-            let managed =
-                pyffi::PyCapsule_GetPointer(cap_ptr, DLPACK_CAPSULE_NAME.as_ptr())
-                    .cast::<DLManagedTensor>();
+            let managed = pyffi::PyCapsule_GetPointer(cap_ptr, DLPACK_CAPSULE_NAME.as_ptr())
+                .cast::<DLManagedTensor>();
             if managed.is_null() {
                 return Err(PyBufferError::new_err("null DLManagedTensor pointer"));
             }
@@ -681,7 +678,9 @@ pub fn consume_dlpack(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Import
                         let mut out = Vec::with_capacity(nrows * ncols);
                         for c in 0..ncols {
                             for r in 0..nrows {
-                                out.push(unsafe { *base.offset((r as isize) * sr + (c as isize) * sc) });
+                                out.push(unsafe {
+                                    *base.offset((r as isize) * sr + (c as isize) * sc)
+                                });
                             }
                         }
                         drop(guard);
@@ -692,7 +691,9 @@ pub fn consume_dlpack(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Import
                         let mut out = Vec::with_capacity(nrows * ncols);
                         for c in 0..ncols {
                             for r in 0..nrows {
-                                out.push(unsafe { *base.offset((r as isize) * sr + (c as isize) * sc) });
+                                out.push(unsafe {
+                                    *base.offset((r as isize) * sr + (c as isize) * sc)
+                                });
                             }
                         }
                         drop(guard);
@@ -718,10 +719,10 @@ pub fn consume_dlpack(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Import
                 match &strides {
                     None => MatrixOrder::RowMajor,
                     Some(s) => {
-                        let is_col = (s[0] == 1 || nrows <= 1)
-                            && (s[1] == nrows as i64 || ncols <= 1);
-                        let is_row = (s[1] == 1 || ncols <= 1)
-                            && (s[0] == ncols as i64 || nrows <= 1);
+                        let is_col =
+                            (s[0] == 1 || nrows <= 1) && (s[1] == nrows as i64 || ncols <= 1);
+                        let is_row =
+                            (s[1] == 1 || ncols <= 1) && (s[0] == ncols as i64 || nrows <= 1);
                         if is_col {
                             MatrixOrder::ColMajor
                         } else if is_row {

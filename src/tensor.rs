@@ -808,11 +808,7 @@ impl<R: Runtime, F: Float + CubeElement> DenseTensor<R, F> {
         let ncols = i_before * i_after;
         if mode == 0 {
             let cloned = self.clone_device(client);
-            return Ok(DenseMatrix::from_handle_packed(
-                cloned.handle,
-                i_n,
-                ncols,
-            ));
+            return Ok(DenseMatrix::from_handle_packed(cloned.handle, i_n, ncols));
         }
         let out = DenseMatrix::<R, F>::uninit(client, i_n, ncols);
         if self.numel > 0 {
@@ -1359,9 +1355,7 @@ fn choose_truncation_rank(sv: &[f64], delta: f64, max_rank: usize) -> usize {
 fn invert_small_spd_host(v: &[f64], r: usize, reg: f64) -> Vec<f64> {
     // First attempt Cholesky factorization of V + reg * I
     let mut a = v.to_vec();
-    let max_diag = (0..r)
-        .map(|i| a[i + i * r].abs())
-        .fold(0.0f64, f64::max);
+    let max_diag = (0..r).map(|i| a[i + i * r].abs()).fold(0.0f64, f64::max);
     let eff_reg = reg.max(1e-15 * max_diag.max(1.0));
     for i in 0..r {
         a[i + i * r] += eff_reg;
@@ -1790,7 +1784,9 @@ pub fn hosvd_with_config<R: Runtime, F: Float + CubeElement + num_traits::Float>
                 rank: max_r,
                 oversampling: config.oversampling,
                 power_iters: config.power_iters,
-                seed: config.seed.wrapping_add((mode as u64).wrapping_mul(0x9E37_79B9)),
+                seed: config
+                    .seed
+                    .wrapping_add((mode as u64).wrapping_mul(0x9E37_79B9)),
             };
             let res = rsvd_dense(client, &unf, &rcfg)?;
             let g_unf = scale_top_rows(client, &res.vt, &res.singular_values, max_r);
@@ -2095,9 +2091,8 @@ pub fn mttkrp<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             &mut cur_mat,
         )?;
 
-        let mut active_dims: Vec<(usize, usize)> = (0..ndim - 1)
-            .map(|m| (m, tensor.shape()[m]))
-            .collect();
+        let mut active_dims: Vec<(usize, usize)> =
+            (0..ndim - 1).map(|m| (m, tensor.shape()[m])).collect();
         let mut cur_buf = cur_mat;
 
         for m in (0..ndim - 1).rev() {
@@ -2154,9 +2149,8 @@ pub fn mttkrp<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             &mut cur_mat,
         )?;
 
-        let mut active_dims: Vec<(usize, usize)> = (1..ndim)
-            .map(|m| (m, tensor.shape()[m]))
-            .collect();
+        let mut active_dims: Vec<(usize, usize)> =
+            (1..ndim).map(|m| (m, tensor.shape()[m])).collect();
         let mut cur_buf = cur_mat;
 
         for (m, factor_m) in factors.iter().enumerate().take(ndim - 1).skip(1) {
@@ -2391,12 +2385,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> CpDecomposition<R, 
         let w0 = scale_cols(client, &self.factors[0], &self.weights);
         if ndim == 1 {
             // Sum columns of w0 into 1D tensor
-            let ones = DenseMatrix::<R, F>::from_col_major(
-                client,
-                rank,
-                1,
-                &vec![F::new(1.0); rank],
-            )?;
+            let ones =
+                DenseMatrix::<R, F>::from_col_major(client, rank, 1, &vec![F::new(1.0); rank])?;
             let mut y = DenseMatrix::<R, F>::zeros(client, shape[0], 1);
             gemm(
                 client,
@@ -2605,8 +2595,7 @@ pub fn cp_als<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 } else {
                     let unf = tensor.unfold(client, mode)?;
                     let svd_r = rank.min(dim).min(unf.ncols());
-                    let (u, _) =
-                        left_singular_vectors(client, &unf, svd_r, false, 8, 1, seed_m)?;
+                    let (u, _) = left_singular_vectors(client, &unf, svd_r, false, 8, 1, seed_m)?;
                     if svd_r == rank {
                         u
                     } else {
@@ -3146,8 +3135,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> TtTensor<R, F> {
                 F::new(0.0),
                 &mut w_wide,
             )?;
-            let w_tall =
-                DenseMatrix::from_handle_packed(w_wide.handle().clone(), ry_k * ik, rx_k1);
+            let w_tall = DenseMatrix::from_handle_packed(w_wide.handle().clone(), ry_k * ik, rx_k1);
 
             // E_{k+1} = W^T * Gy_k_tall (rx_k1 x ry_k1)
             let gy_tall = other.cores[k].as_dense_view(ry_k * ik, ry_k1)?;
@@ -3213,7 +3201,9 @@ pub fn tt_svd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
     config.validate(ndim)?;
     if ndim == 1 {
-        let core0 = tensor.reshape_view(&[1, tensor.shape()[0], 1])?.clone_device(client);
+        let core0 = tensor
+            .reshape_view(&[1, tensor.shape()[0], 1])?
+            .clone_device(client);
         return Ok(TtTensor {
             cores: vec![core0],
             shape: tensor.shape().to_vec(),
@@ -3252,7 +3242,9 @@ pub fn tt_svd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                 rank: cap,
                 oversampling: config.oversampling,
                 power_iters: config.power_iters,
-                seed: config.seed.wrapping_add((k as u64).wrapping_mul(0x9E37_79B9)),
+                seed: config
+                    .seed
+                    .wrapping_add((k as u64).wrapping_mul(0x9E37_79B9)),
             };
             let res = rsvd_dense(client, &c_mat, &rcfg)?;
             let sv_host: Vec<f64> = res
@@ -3289,7 +3281,10 @@ pub fn tt_svd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             (u_sel, c_next, r_sel)
         };
 
-        cores.push(DenseTensor::from_packed_dense(&u_k, vec![r_prev, ik, r_next])?);
+        cores.push(DenseTensor::from_packed_dense(
+            &u_k,
+            vec![r_prev, ik, r_next],
+        )?);
         ranks.push(r_next);
         // Zero-copy reshape of c_next (r_next x cols) for the next mode!
         cur = DenseTensor::from_packed_dense(&next_mat, vec![r_next, cols])?;

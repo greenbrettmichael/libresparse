@@ -176,12 +176,7 @@ fn hash_u32(x_in: u32) -> u32 {
 /// Transcendentals (`ln`, `cos`, `sqrt`) execute in `f32` before casting to `F` because Vulkan
 /// SPIR-V `GLSL.std.450` restricts `Log`/`Cos` to 16/32-bit floats (not `f64`).
 #[cube(launch_unchecked)]
-fn fill_gaussian_1d_kernel<F: Float>(
-    out: &mut Array<F>,
-    len_u32: u32,
-    seed_lo: u32,
-    seed_hi: u32,
-) {
+fn fill_gaussian_1d_kernel<F: Float>(out: &mut Array<F>, len_u32: u32, seed_lo: u32, seed_hi: u32) {
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let len = len_u32 as usize;
@@ -1229,11 +1224,7 @@ fn gram_reduce_and_chol_inv_kernel<F: Float + CubeElement>(
         while widx < kk {
             let col = widx / k;
             let row = widx - col * k;
-            r_inv_out[widx] = if row == col {
-                F::new(1.0)
-            } else {
-                F::new(0.0)
-            };
+            r_inv_out[widx] = if row == col { F::new(1.0) } else { F::new(0.0) };
             widx += 256;
         }
     }
@@ -1285,11 +1276,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AsyncCholQrWorkspac
         let m = a.nrows();
         let k = self.k;
         let nb = k.div_ceil(16);
-        let blocks_2d = if same_ab {
-            nb * (nb + 1) / 2
-        } else {
-            nb * nb
-        };
+        let blocks_2d = if same_ab { nb * (nb + 1) / 2 } else { nb * nb };
         let slices = 128usize
             .div_ceil(blocks_2d.max(1))
             .clamp(1, (m / 128).clamp(1, self.max_slices));
@@ -1352,12 +1339,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AsyncCholQrWorkspac
         }
     }
 
-    fn trmm_upper(
-        &self,
-        client: &ComputeClient<R>,
-        y: &DenseMatrix<R, F>,
-        q: &DenseMatrix<R, F>,
-    ) {
+    fn trmm_upper(&self, client: &ComputeClient<R>, y: &DenseMatrix<R, F>, q: &DenseMatrix<R, F>) {
         let m = y.nrows();
         let k = self.k;
         unsafe {
@@ -1531,7 +1513,12 @@ pub(crate) fn compute_block_residual<R: Runtime, F: Float + CubeElement + num_tr
 ) -> Result<()> {
     let n = ax.nrows();
     let k = ax.ncols();
-    if lambdas.len() != k || bx.nrows() != n || bx.ncols() != k || r_out.nrows() != n || r_out.ncols() != k {
+    if lambdas.len() != k
+        || bx.nrows() != n
+        || bx.ncols() != k
+        || r_out.nrows() != n
+        || r_out.ncols() != k
+    {
         return Err(LibreSparseError::DimensionMismatch {
             context: "compute_block_residual",
             expected: n * k,
@@ -2173,10 +2160,7 @@ fn apply_givens_similarity(
 /// QR iteration (`dhseqr`).
 ///
 /// Returns `(s, q, eigs_re, eigs_im)`.
-pub(crate) fn cpu_real_schur(
-    n: usize,
-    h_in: &[f64],
-) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+pub(crate) fn cpu_real_schur(n: usize, h_in: &[f64]) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
     if n == 0 {
         return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     }
@@ -2301,8 +2285,7 @@ pub(crate) fn cpu_real_schur(
             m_start = m;
             if m > ilo {
                 let lhs = h[m + (m - 1) * n].abs() * (v1.abs() + v2.abs());
-                let rhs = v0.abs()
-                    * (h[(m - 1) + (m - 1) * n].abs() + hmm.abs() + h_mp1_mp1.abs());
+                let rhs = v0.abs() * (h[(m - 1) + (m - 1) * n].abs() + hmm.abs() + h_mp1_mp1.abs());
                 if lhs <= eps * rhs {
                     break;
                 }
@@ -3484,7 +3467,9 @@ mod tests {
         let mut x = 0x1234_5678_9abc_def0u64;
         for c in 0..n {
             for r in 0..n {
-                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
                 let v = ((x >> 11) as f64) / ((1u64 << 53) as f64) * 2.0 - 1.0;
                 a[r + c * n] = v + if r == c { 0.5 * (r as f64) } else { 0.0 };
             }
@@ -3508,7 +3493,11 @@ mod tests {
                 ortho_err += d * d;
             }
         }
-        assert!(ortho_err.sqrt() < 1e-12, "Q ortho err = {:.3e}", ortho_err.sqrt());
+        assert!(
+            ortho_err.sqrt() < 1e-12,
+            "Q ortho err = {:.3e}",
+            ortho_err.sqrt()
+        );
 
         let aq = matmul_col_major(n, &a, &q);
         let qs = matmul_col_major(n, &q, &s);

@@ -489,7 +489,11 @@ fn calu_local_lu_kernel<F: Float>(
         r_begin + base_rows
     };
 
-    let red_len = comptime!(if use_plane { num_warps } else { CALU_LOCAL_THREADS });
+    let red_len = comptime!(if use_plane {
+        num_warps
+    } else {
+        CALU_LOCAL_THREADS
+    });
     let mut s_urow = SharedMemory::<F>::new(ib);
     let mut s_win = SharedMemory::<u32>::new(ib);
     let mut s_max_v = SharedMemory::<F>::new(red_len);
@@ -596,8 +600,9 @@ fn calu_local_lu_kernel<F: Float>(
                     s_max_v[tid] = best_v;
                     s_max_i[tid] = best_i;
                     sync_cube();
-                    let mut stride = CALU_LOCAL_THREADS >> 1;
-                    while stride > 0 {
+                    #[unroll]
+                    for shift in 0..8usize {
+                        let stride = comptime!(CALU_LOCAL_THREADS >> (shift + 1));
                         if tid < stride {
                             let va = s_max_v[tid];
                             let ia = s_max_i[tid];
@@ -609,7 +614,6 @@ fn calu_local_lu_kernel<F: Float>(
                             }
                         }
                         sync_cube();
-                        stride >>= 1;
                     }
                     s_max_i[0] as usize
                 };
@@ -757,7 +761,11 @@ fn calu_reduce_lu_kernel<F: Float>(
                 let lane = tid & 31usize;
                 let warp = tid >> 5usize;
                 let wmax = plane_max(best_v);
-                let cand_r = if best_v == wmax { best_r } else { n_cand as u32 };
+                let cand_r = if best_v == wmax {
+                    best_r
+                } else {
+                    n_cand as u32
+                };
                 let widx = plane_min(cand_r);
                 if lane == 0 {
                     s_max_val[warp] = wmax;
@@ -781,8 +789,9 @@ fn calu_reduce_lu_kernel<F: Float>(
                 s_max_val[tid] = best_v;
                 s_max_idx[tid] = best_r;
                 sync_cube();
-                let mut stride = PANEL_THREADS >> 1;
-                while stride > 0 {
+                #[unroll]
+                for shift in 0..8usize {
+                    let stride = comptime!(PANEL_THREADS >> (shift + 1));
                     if tid < stride {
                         let va_s = s_max_val[tid];
                         let ia_s = s_max_idx[tid];
@@ -794,7 +803,6 @@ fn calu_reduce_lu_kernel<F: Float>(
                         }
                     }
                     sync_cube();
-                    stride >>= 1;
                 }
                 (s_max_val[0], s_max_idx[0] as usize)
             };
@@ -1421,9 +1429,7 @@ fn getrf_device_status_impl<R: Runtime, F: Float + CubeElement + num_traits::Flo
             if let Some((ref cand_vals, vals_len, ref cand_rows, rows_len)) = calu_scratch
                 && m_rem >= CALU_MIN_M
             {
-                let num_blocks = m_rem
-                    .div_ceil(CALU_LOCAL_THREADS)
-                    .clamp(2, calu_max_blocks);
+                let num_blocks = m_rem.div_ceil(CALU_LOCAL_THREADS).clamp(2, calu_max_blocks);
                 let n_cand = num_blocks * cb;
                 let cand_ld = n_cand | 1;
                 let two_rows = n_cand > PANEL_THREADS;
@@ -1568,91 +1574,92 @@ fn getrf_device_status_impl<R: Runtime, F: Float + CubeElement + num_traits::Flo
         }
     };
 
-    let update_cols = |c: &ComputeClient<R>, j0: usize, jb: usize, col_start: usize, ncols: usize| {
-        let (cc, cd) = launch_config_1d(ncols);
-        unsafe {
-            laswp_cols_kernel::launch_unchecked::<F, R>(
-                c,
-                cc,
-                cd,
-                a_buf.as_arg(),
-                ArrayArg::from_raw_parts(ipiv.handle().clone(), k_min),
-                lda as u32,
-                col_start as u32,
-                ncols as u32,
-                j0 as u32,
-                (j0 + jb) as u32,
-                false,
-            );
-        }
-
-        let a11_off = j0 + j0 * lda;
-        let a12_off = j0 + col_start * lda;
-        trsm_submatrix(
-            c,
-            Side::Left,
-            Uplo::Lower,
-            Transpose::NoTrans,
-            Diag::Unit,
-            jb,
-            ncols,
-            F::new(1.0),
-            a_buf,
-            a11_off,
-            lda,
-            a_buf,
-            a12_off,
-            lda,
-        );
-
-        let rem_rows = m - (j0 + jb);
-        if rem_rows > 0 {
-            let a21_off = (j0 + jb) + j0 * lda;
-            let a22_off = (j0 + jb) + col_start * lda;
-            if let Some(prec) = active_lowp {
-                gemm_submatrix_lowp(
+    let update_cols =
+        |c: &ComputeClient<R>, j0: usize, jb: usize, col_start: usize, ncols: usize| {
+            let (cc, cd) = launch_config_1d(ncols);
+            unsafe {
+                laswp_cols_kernel::launch_unchecked::<F, R>(
                     c,
-                    prec,
-                    Transpose::NoTrans,
-                    Transpose::NoTrans,
-                    rem_rows,
-                    ncols,
-                    jb,
-                    -1.0f32,
-                    a_buf,
-                    a21_off,
-                    lda,
-                    a_buf,
-                    a12_off,
-                    lda,
-                    1.0f32,
-                    a_buf,
-                    a22_off,
-                    lda,
-                );
-            } else {
-                gemm_submatrix(
-                    c,
-                    Transpose::NoTrans,
-                    Transpose::NoTrans,
-                    rem_rows,
-                    ncols,
-                    jb,
-                    F::new(-1.0),
-                    a_buf,
-                    a21_off,
-                    lda,
-                    a_buf,
-                    a12_off,
-                    lda,
-                    F::new(1.0),
-                    a_buf,
-                    a22_off,
-                    lda,
+                    cc,
+                    cd,
+                    a_buf.as_arg(),
+                    ArrayArg::from_raw_parts(ipiv.handle().clone(), k_min),
+                    lda as u32,
+                    col_start as u32,
+                    ncols as u32,
+                    j0 as u32,
+                    (j0 + jb) as u32,
+                    false,
                 );
             }
-        }
-    };
+
+            let a11_off = j0 + j0 * lda;
+            let a12_off = j0 + col_start * lda;
+            trsm_submatrix(
+                c,
+                Side::Left,
+                Uplo::Lower,
+                Transpose::NoTrans,
+                Diag::Unit,
+                jb,
+                ncols,
+                F::new(1.0),
+                a_buf,
+                a11_off,
+                lda,
+                a_buf,
+                a12_off,
+                lda,
+            );
+
+            let rem_rows = m - (j0 + jb);
+            if rem_rows > 0 {
+                let a21_off = (j0 + jb) + j0 * lda;
+                let a22_off = (j0 + jb) + col_start * lda;
+                if let Some(prec) = active_lowp {
+                    gemm_submatrix_lowp(
+                        c,
+                        prec,
+                        Transpose::NoTrans,
+                        Transpose::NoTrans,
+                        rem_rows,
+                        ncols,
+                        jb,
+                        -1.0f32,
+                        a_buf,
+                        a21_off,
+                        lda,
+                        a_buf,
+                        a12_off,
+                        lda,
+                        1.0f32,
+                        a_buf,
+                        a22_off,
+                        lda,
+                    );
+                } else {
+                    gemm_submatrix(
+                        c,
+                        Transpose::NoTrans,
+                        Transpose::NoTrans,
+                        rem_rows,
+                        ncols,
+                        jb,
+                        F::new(-1.0),
+                        a_buf,
+                        a21_off,
+                        lda,
+                        a_buf,
+                        a12_off,
+                        lda,
+                        F::new(1.0),
+                        a_buf,
+                        a22_off,
+                        lda,
+                    );
+                }
+            }
+        };
 
     if streams.is_multi_stream() {
         // 2-stream lookahead: overlap panel j1 (low-SM-count, latency-bound on `panel_client`)
@@ -2016,14 +2023,7 @@ pub fn getrs_vec<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             )?;
         }
         Transpose::Trans => {
-            trsv(
-                client,
-                Uplo::Upper,
-                Transpose::Trans,
-                Diag::NonUnit,
-                lu,
-                x,
-            )?;
+            trsv(client, Uplo::Upper, Transpose::Trans, Diag::NonUnit, lu, x)?;
             trsv(client, Uplo::Lower, Transpose::Trans, Diag::Unit, lu, x)?;
             unsafe {
                 laswp_vec_kernel::launch_unchecked::<F, R>(

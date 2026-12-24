@@ -276,8 +276,15 @@ fn test_dense_container<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         atol: 0.0,
         check_interval: 5,
     };
-    let report = pcg_solve(client, &a_dev, &IdentityPreconditioner, &b_dev, &mut x_dev, &cfg)
-        .unwrap();
+    let report = pcg_solve(
+        client,
+        &a_dev,
+        &IdentityPreconditioner,
+        &b_dev,
+        &mut x_dev,
+        &cfg,
+    )
+    .unwrap();
     assert!(report.converged);
     let tol = if F::is_f64() { 1e-9 } else { 1e-3 };
     assert!(rel_inf_err(&x_dev.to_vec(client).unwrap(), &x_true64) < tol);
@@ -964,7 +971,10 @@ fn test_qr<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         ormqr_vec(client, Transpose::Trans, &qr_dev, &tau, &mut v_dev).unwrap();
         ormqr_vec(client, Transpose::NoTrans, &qr_dev, &tau, &mut v_dev).unwrap();
         let vrt_err = rel_inf_err(&v_dev.to_vec(client).unwrap(), &v64);
-        assert!(vrt_err < tol, "ormqr_vec roundtrip ({m}x{n}) err={vrt_err:e}");
+        assert!(
+            vrt_err < tol,
+            "ormqr_vec roundtrip ({m}x{n}) err={vrt_err:e}"
+        );
     }
 
     // Least-squares solve: square (73x73) and overdetermined (160x73) with non-zero residual.
@@ -1001,7 +1011,10 @@ fn test_qr<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         let b_dev = DeviceVec::from_slice(client, &bf);
         let x_sol = qr_solve(client, &a_dev, &b_dev).unwrap();
         let sol_err = rel_inf_err(&x_sol.to_vec(client).unwrap(), &x_true64);
-        assert!(sol_err < tol, "qr_solve ({m}x{n}) consistent err={sol_err:e}");
+        assert!(
+            sol_err < tol,
+            "qr_solve ({m}x{n}) consistent err={sol_err:e}"
+        );
 
         // Overdetermined inconsistent RHS: verify normal equations A^T (A x - b) == 0.
         if m > n {
@@ -1132,7 +1145,10 @@ fn test_qr<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
                 max_orth = max_orth.max((qtq[row + col * n] - target).abs());
             }
         }
-        assert!(max_orth < tol, "tall TSQR orthogonality max_err={max_orth:e}");
+        assert!(
+            max_orth < tol,
+            "tall TSQR orthogonality max_err={max_orth:e}"
+        );
 
         let qr_host = qr_dev.to_col_major_vec(client).unwrap();
         let mut r64 = vec![0.0; n * n];
@@ -1469,317 +1485,338 @@ mod common;
 
 #[allow(dead_code, unused_imports)]
 mod upper_cholesky_sym_csr {
-use cubecl::prelude::*;
-use libresparse::low_level::nested_dissection_order;
-use libresparse::{
-    BsrMatrix, CsrGeamPlan, CsrMatrix, CsrMatrix64, CsrSpgemmPlan, DenseMatrix, DeviceVec, EigJob,
-    IdentityPreconditioner, Inertia, IterativeConfig, JacobiPreconditioner, LdltConfig, Ordering,
-    SparseCholesky, SparseLdlt, SvdJob, SymbolicCholesky, Transpose, Uplo, bsr_spmv, bsr_spmv_op,
-    bsr_transpose, csr_geam, csr_gram, csr_spgemm, csr_spmv, csr_spmv_i64, gemm, gesvd, getrf,
-    getrf_device_status, getrs, getrs_vec, lu_solve, lu_solve_mat, pcg_solve, potrf_uplo,
-    potrf_uplo_device_status, potrs_uplo, potrs_vec_uplo, syevd,
-};
+    use cubecl::prelude::*;
+    use libresparse::low_level::nested_dissection_order;
+    use libresparse::{
+        BsrMatrix, CsrGeamPlan, CsrMatrix, CsrMatrix64, CsrSpgemmPlan, DenseMatrix, DeviceVec,
+        EigJob, IdentityPreconditioner, Inertia, IterativeConfig, JacobiPreconditioner, LdltConfig,
+        Ordering, SparseCholesky, SparseLdlt, SvdJob, SymbolicCholesky, Transpose, Uplo, bsr_spmv,
+        bsr_spmv_op, bsr_transpose, csr_geam, csr_gram, csr_spgemm, csr_spmv, csr_spmv_i64, gemm,
+        gesvd, getrf, getrf_device_status, getrs, getrs_vec, lu_solve, lu_solve_mat, pcg_solve,
+        potrf_uplo, potrf_uplo_device_status, potrs_uplo, potrs_vec_uplo, syevd,
+    };
 
-pub trait TestFloat: Float + CubeElement + num_traits::Float {
-    fn from_f64_lossy(v: f64) -> Self;
-    fn to_f64_val(self) -> f64;
-    fn is_f64() -> bool;
-}
+    pub trait TestFloat: Float + CubeElement + num_traits::Float {
+        fn from_f64_lossy(v: f64) -> Self;
+        fn to_f64_val(self) -> f64;
+        fn is_f64() -> bool;
+    }
 
-impl TestFloat for f32 {
-    fn from_f64_lossy(v: f64) -> Self {
-        v as f32
-    }
-    fn to_f64_val(self) -> f64 {
-        self as f64
-    }
-    fn is_f64() -> bool {
-        false
-    }
-}
-
-impl TestFloat for f64 {
-    fn from_f64_lossy(v: f64) -> Self {
-        v
-    }
-    fn to_f64_val(self) -> f64 {
-        self
-    }
-    fn is_f64() -> bool {
-        true
-    }
-}
-
-fn splitmix64(seed: u64) -> u64 {
-    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
-
-fn det_val(seed: u64) -> f64 {
-    let u = ((splitmix64(seed) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
-    2.0 * u - 1.0
-}
-
-fn rel_err<F: TestFloat>(got: &[F], expected: &[F]) -> f64 {
-    let mut num = 0.0f64;
-    let mut den = 0.0f64;
-    for (a, b) in got.iter().zip(expected.iter()) {
-        let d = a.to_f64_val() - b.to_f64_val();
-        num += d * d;
-        let bv = b.to_f64_val();
-        den += bv * bv;
-    }
-    num.sqrt() / den.sqrt().max(1e-30)
-}
-
-fn build_poisson_2d<F: TestFloat>(
-    nx: usize,
-    ny: usize,
-    diag_shift: f64,
-) -> (usize, Vec<i32>, Vec<i32>, Vec<F>) {
-    let n = nx * ny;
-    let mut rp = Vec::with_capacity(n + 1);
-    let mut ci = Vec::new();
-    let mut vals = Vec::new();
-    rp.push(0);
-    for iy in 0..ny {
-        for ix in 0..nx {
-            let r = iy * nx + ix;
-            let mut entries = Vec::with_capacity(5);
-            if iy > 0 {
-                entries.push((r - nx, -1.0));
-            }
-            if ix > 0 {
-                entries.push((r - 1, -1.0));
-            }
-            entries.push((r, 4.0 + diag_shift));
-            if ix + 1 < nx {
-                entries.push((r + 1, -1.0));
-            }
-            if iy + 1 < ny {
-                entries.push((r + nx, -1.0));
-            }
-            entries.sort_by_key(|&(c, _)| c);
-            for (c, v) in entries {
-                ci.push(c as i32);
-                vals.push(F::from_f64_lossy(v));
-            }
-            rp.push(ci.len() as i32);
+    impl TestFloat for f32 {
+        fn from_f64_lossy(v: f64) -> Self {
+            v as f32
+        }
+        fn to_f64_val(self) -> f64 {
+            self as f64
+        }
+        fn is_f64() -> bool {
+            false
         }
     }
-    (n, rp, ci, vals)
-}
 
-fn build_grid_3d_pattern(nx: usize, ny: usize, nz: usize) -> (usize, Vec<i32>, Vec<i32>) {
-    let n = nx * ny * nz;
-    let mut rp = Vec::with_capacity(n + 1);
-    let mut ci = Vec::new();
-    rp.push(0);
-    for iz in 0..nz {
+    impl TestFloat for f64 {
+        fn from_f64_lossy(v: f64) -> Self {
+            v
+        }
+        fn to_f64_val(self) -> f64 {
+            self
+        }
+        fn is_f64() -> bool {
+            true
+        }
+    }
+
+    fn splitmix64(seed: u64) -> u64 {
+        let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn det_val(seed: u64) -> f64 {
+        let u = ((splitmix64(seed) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+        2.0 * u - 1.0
+    }
+
+    fn rel_err<F: TestFloat>(got: &[F], expected: &[F]) -> f64 {
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for (a, b) in got.iter().zip(expected.iter()) {
+            let d = a.to_f64_val() - b.to_f64_val();
+            num += d * d;
+            let bv = b.to_f64_val();
+            den += bv * bv;
+        }
+        num.sqrt() / den.sqrt().max(1e-30)
+    }
+
+    fn build_poisson_2d<F: TestFloat>(
+        nx: usize,
+        ny: usize,
+        diag_shift: f64,
+    ) -> (usize, Vec<i32>, Vec<i32>, Vec<F>) {
+        let n = nx * ny;
+        let mut rp = Vec::with_capacity(n + 1);
+        let mut ci = Vec::new();
+        let mut vals = Vec::new();
+        rp.push(0);
         for iy in 0..ny {
             for ix in 0..nx {
-                let r = (iz * ny + iy) * nx + ix;
-                let mut cols = vec![r];
-                if ix > 0 {
-                    cols.push(r - 1);
-                }
-                if ix + 1 < nx {
-                    cols.push(r + 1);
-                }
+                let r = iy * nx + ix;
+                let mut entries = Vec::with_capacity(5);
                 if iy > 0 {
-                    cols.push(r - nx);
+                    entries.push((r - nx, -1.0));
+                }
+                if ix > 0 {
+                    entries.push((r - 1, -1.0));
+                }
+                entries.push((r, 4.0 + diag_shift));
+                if ix + 1 < nx {
+                    entries.push((r + 1, -1.0));
                 }
                 if iy + 1 < ny {
-                    cols.push(r + nx);
+                    entries.push((r + nx, -1.0));
                 }
-                if iz > 0 {
-                    cols.push(r - nx * ny);
-                }
-                if iz + 1 < nz {
-                    cols.push(r + nx * ny);
-                }
-                cols.sort_unstable();
-                for c in cols {
+                entries.sort_by_key(|&(c, _)| c);
+                for (c, v) in entries {
                     ci.push(c as i32);
+                    vals.push(F::from_f64_lossy(v));
                 }
                 rp.push(ci.len() as i32);
             }
         }
+        (n, rp, ci, vals)
     }
-    (n, rp, ci)
-}
 
-
-// ------------------------------------------------------------------------------------------------
-// 1. Uplo::Upper Dense Cholesky + CsrMatrix::from_symmetric_triangle
-// ------------------------------------------------------------------------------------------------
-fn test_upper_cholesky_and_symmetric_csr<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
-    let tol = if F::is_f64() { 1e-11 } else { 5e-4 };
-
-    for &n in &[25usize, 129, 260] {
-        // Build SPD A = B^T B + 2*I, store upper triangle with poison NaN-free garbage in lower.
-        let mut a_full = vec![0.0f64; n * n];
-        for j in 0..n {
-            for i in 0..=j {
-                let mut sum = 0.0;
-                for k in 0..4 {
-                    sum += det_val((i * 31 + k * 7 + 1) as u64)
-                        * det_val((j * 31 + k * 7 + 1) as u64);
+    fn build_grid_3d_pattern(nx: usize, ny: usize, nz: usize) -> (usize, Vec<i32>, Vec<i32>) {
+        let n = nx * ny * nz;
+        let mut rp = Vec::with_capacity(n + 1);
+        let mut ci = Vec::new();
+        rp.push(0);
+        for iz in 0..nz {
+            for iy in 0..ny {
+                for ix in 0..nx {
+                    let r = (iz * ny + iy) * nx + ix;
+                    let mut cols = vec![r];
+                    if ix > 0 {
+                        cols.push(r - 1);
+                    }
+                    if ix + 1 < nx {
+                        cols.push(r + 1);
+                    }
+                    if iy > 0 {
+                        cols.push(r - nx);
+                    }
+                    if iy + 1 < ny {
+                        cols.push(r + nx);
+                    }
+                    if iz > 0 {
+                        cols.push(r - nx * ny);
+                    }
+                    if iz + 1 < nz {
+                        cols.push(r + nx * ny);
+                    }
+                    cols.sort_unstable();
+                    for c in cols {
+                        ci.push(c as i32);
+                    }
+                    rp.push(ci.len() as i32);
                 }
-                if i == j {
-                    sum += 3.0 + (i % 5) as f64 * 0.25;
-                }
-                a_full[i + j * n] = sum;
-                a_full[j + i * n] = sum;
             }
         }
-        let mut a_upper_only: Vec<F> = vec![F::from_f64_lossy(0.0); n * n];
-        for j in 0..n {
-            for i in 0..n {
-                a_upper_only[i + j * n] = if i <= j {
-                    F::from_f64_lossy(a_full[i + j * n])
-                } else {
-                    F::from_f64_lossy(-9999.0) // must not be read!
-                };
-            }
-        }
+        (n, rp, ci)
+    }
 
-        let mut a_dev = DenseMatrix::from_col_major(client, n, n, &a_upper_only).unwrap();
-        let status = potrf_uplo_device_status(client, Uplo::Upper, &mut a_dev).unwrap();
-        assert_eq!(status.read_info(client).unwrap(), 0);
+    // ------------------------------------------------------------------------------------------------
+    // 1. Uplo::Upper Dense Cholesky + CsrMatrix::from_symmetric_triangle
+    // ------------------------------------------------------------------------------------------------
+    fn test_upper_cholesky_and_symmetric_csr<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+        let tol = if F::is_f64() { 1e-11 } else { 5e-4 };
 
-        // Single RHS solve via potrs_vec_uplo
-        let x_true: Vec<F> = (0..n).map(|i| F::from_f64_lossy(det_val(i as u64 + 42))).collect();
-        let mut b_host = vec![0.0f64; n];
-        for j in 0..n {
-            for i in 0..n {
-                b_host[i] += a_full[i + j * n] * x_true[j].to_f64_val();
-            }
-        }
-        let b_f: Vec<F> = b_host.iter().map(|&v| F::from_f64_lossy(v)).collect();
-        let mut x_dev = DeviceVec::from_slice(client, &b_f);
-        potrs_vec_uplo(client, Uplo::Upper, &a_dev, &mut x_dev).unwrap();
-        let x_got = x_dev.to_vec(client).unwrap();
-        assert!(
-            rel_err(&x_got, &x_true) < tol,
-            "potrs_vec_uplo(Upper) n={n} rel_err={}",
-            rel_err(&x_got, &x_true)
-        );
-
-        // Multi-RHS solve via potrs_uplo
-        let nrhs = 5usize;
-        let x_mat_true: Vec<F> = (0..n * nrhs)
-            .map(|i| F::from_f64_lossy(det_val(i as u64 + 1000)))
-            .collect();
-        let mut b_mat = vec![F::from_f64_lossy(0.0); n * nrhs];
-        for col in 0..nrhs {
+        for &n in &[25usize, 129, 260] {
+            // Build SPD A = B^T B + 2*I, store upper triangle with poison NaN-free garbage in lower.
+            let mut a_full = vec![0.0f64; n * n];
             for j in 0..n {
-                let xj = x_mat_true[j + col * n].to_f64_val();
-                for i in 0..n {
-                    let prev = b_mat[i + col * n].to_f64_val();
-                    b_mat[i + col * n] = F::from_f64_lossy(prev + a_full[i + j * n] * xj);
+                for i in 0..=j {
+                    let mut sum = 0.0;
+                    for k in 0..4 {
+                        sum += det_val((i * 31 + k * 7 + 1) as u64)
+                            * det_val((j * 31 + k * 7 + 1) as u64);
+                    }
+                    if i == j {
+                        sum += 3.0 + (i % 5) as f64 * 0.25;
+                    }
+                    a_full[i + j * n] = sum;
+                    a_full[j + i * n] = sum;
                 }
             }
+            let mut a_upper_only: Vec<F> = vec![F::from_f64_lossy(0.0); n * n];
+            for j in 0..n {
+                for i in 0..n {
+                    a_upper_only[i + j * n] = if i <= j {
+                        F::from_f64_lossy(a_full[i + j * n])
+                    } else {
+                        F::from_f64_lossy(-9999.0) // must not be read!
+                    };
+                }
+            }
+
+            let mut a_dev = DenseMatrix::from_col_major(client, n, n, &a_upper_only).unwrap();
+            let status = potrf_uplo_device_status(client, Uplo::Upper, &mut a_dev).unwrap();
+            assert_eq!(status.read_info(client).unwrap(), 0);
+
+            // Single RHS solve via potrs_vec_uplo
+            let x_true: Vec<F> = (0..n)
+                .map(|i| F::from_f64_lossy(det_val(i as u64 + 42)))
+                .collect();
+            let mut b_host = vec![0.0f64; n];
+            for j in 0..n {
+                for i in 0..n {
+                    b_host[i] += a_full[i + j * n] * x_true[j].to_f64_val();
+                }
+            }
+            let b_f: Vec<F> = b_host.iter().map(|&v| F::from_f64_lossy(v)).collect();
+            let mut x_dev = DeviceVec::from_slice(client, &b_f);
+            potrs_vec_uplo(client, Uplo::Upper, &a_dev, &mut x_dev).unwrap();
+            let x_got = x_dev.to_vec(client).unwrap();
+            assert!(
+                rel_err(&x_got, &x_true) < tol,
+                "potrs_vec_uplo(Upper) n={n} rel_err={}",
+                rel_err(&x_got, &x_true)
+            );
+
+            // Multi-RHS solve via potrs_uplo
+            let nrhs = 5usize;
+            let x_mat_true: Vec<F> = (0..n * nrhs)
+                .map(|i| F::from_f64_lossy(det_val(i as u64 + 1000)))
+                .collect();
+            let mut b_mat = vec![F::from_f64_lossy(0.0); n * nrhs];
+            for col in 0..nrhs {
+                for j in 0..n {
+                    let xj = x_mat_true[j + col * n].to_f64_val();
+                    for i in 0..n {
+                        let prev = b_mat[i + col * n].to_f64_val();
+                        b_mat[i + col * n] = F::from_f64_lossy(prev + a_full[i + j * n] * xj);
+                    }
+                }
+            }
+            let mut x_mat_dev = DenseMatrix::from_col_major(client, n, nrhs, &b_mat).unwrap();
+            potrs_uplo(client, Uplo::Upper, &a_dev, &mut x_mat_dev).unwrap();
+            let x_mat_got = x_mat_dev.to_col_major_vec(client).unwrap();
+            assert!(
+                rel_err(&x_mat_got, &x_mat_true) < tol,
+                "potrs_uplo(Upper) n={n} rel_err={}",
+                rel_err(&x_mat_got, &x_mat_true)
+            );
         }
-        let mut x_mat_dev = DenseMatrix::from_col_major(client, n, nrhs, &b_mat).unwrap();
-        potrs_uplo(client, Uplo::Upper, &a_dev, &mut x_mat_dev).unwrap();
-        let x_mat_got = x_mat_dev.to_col_major_vec(client).unwrap();
+
+        // Non-SPD detection for Uplo::Upper
+        let bad = DenseMatrix::from_col_major(
+            client,
+            3,
+            3,
+            &[
+                F::from_f64_lossy(2.0),
+                F::from_f64_lossy(0.0),
+                F::from_f64_lossy(0.0),
+                F::from_f64_lossy(1.0),
+                F::from_f64_lossy(-1.0),
+                F::from_f64_lossy(0.0),
+                F::from_f64_lossy(0.0),
+                F::from_f64_lossy(0.0),
+                F::from_f64_lossy(4.0),
+            ],
+        )
+        .unwrap();
+        let mut bad_mut = bad.clone_device(client);
+        assert!(potrf_uplo(client, Uplo::Upper, &mut bad_mut).is_err());
+
+        // CsrMatrix::from_symmetric_triangle (both Lower and Upper)
+        let (n, full_rp, full_ci, full_vals) = build_poisson_2d::<F>(10, 10, 0.25);
+        let mut lo_rp = vec![0i32];
+        let mut lo_ci = Vec::new();
+        let mut lo_vals = Vec::new();
+        let mut up_rp = vec![0i32];
+        let mut up_ci = Vec::new();
+        let mut up_vals = Vec::new();
+        for r in 0..n {
+            for idx in full_rp[r] as usize..full_rp[r + 1] as usize {
+                let c = full_ci[idx] as usize;
+                let v = full_vals[idx];
+                if c <= r {
+                    lo_ci.push(c as i32);
+                    lo_vals.push(v);
+                }
+                if c >= r {
+                    up_ci.push(c as i32);
+                    up_vals.push(v);
+                }
+            }
+            lo_rp.push(lo_ci.len() as i32);
+            up_rp.push(up_ci.len() as i32);
+        }
+
+        let a_full = CsrMatrix::from_host(client, n, n, &full_rp, &full_ci, &full_vals).unwrap();
+        let a_from_lo =
+            CsrMatrix::from_symmetric_triangle(client, n, Uplo::Lower, &lo_rp, &lo_ci, &lo_vals)
+                .unwrap();
+        let a_from_up =
+            CsrMatrix::from_symmetric_triangle(client, n, Uplo::Upper, &up_rp, &up_ci, &up_vals)
+                .unwrap();
+        assert_eq!(a_from_lo.nnz(), a_full.nnz());
+        assert_eq!(a_from_up.nnz(), a_full.nnz());
+
+        let x_vec: Vec<F> = (0..n)
+            .map(|i| F::from_f64_lossy(det_val(i as u64 + 77)))
+            .collect();
+        let x_dev = DeviceVec::from_slice(client, &x_vec);
+        let mut y_ref = DeviceVec::zeros(client, n);
+        let mut y_lo = DeviceVec::zeros(client, n);
+        let mut y_up = DeviceVec::zeros(client, n);
+        csr_spmv(
+            client,
+            F::from_f64_lossy(1.0),
+            &a_full,
+            &x_dev,
+            F::from_f64_lossy(0.0),
+            &mut y_ref,
+        )
+        .unwrap();
+        csr_spmv(
+            client,
+            F::from_f64_lossy(1.0),
+            &a_from_lo,
+            &x_dev,
+            F::from_f64_lossy(0.0),
+            &mut y_lo,
+        )
+        .unwrap();
+        csr_spmv(
+            client,
+            F::from_f64_lossy(1.0),
+            &a_from_up,
+            &x_dev,
+            F::from_f64_lossy(0.0),
+            &mut y_up,
+        )
+        .unwrap();
         assert!(
-            rel_err(&x_mat_got, &x_mat_true) < tol,
-            "potrs_uplo(Upper) n={n} rel_err={}",
-            rel_err(&x_mat_got, &x_mat_true)
+            rel_err(
+                &y_lo.to_vec(client).unwrap(),
+                &y_ref.to_vec(client).unwrap()
+            ) < tol
+        );
+        assert!(
+            rel_err(
+                &y_up.to_vec(client).unwrap(),
+                &y_ref.to_vec(client).unwrap()
+            ) < tol
         );
     }
 
-    // Non-SPD detection for Uplo::Upper
-    let bad = DenseMatrix::from_col_major(
-        client,
-        3,
-        3,
-        &[
-            F::from_f64_lossy(2.0),
-            F::from_f64_lossy(0.0),
-            F::from_f64_lossy(0.0),
-            F::from_f64_lossy(1.0),
-            F::from_f64_lossy(-1.0),
-            F::from_f64_lossy(0.0),
-            F::from_f64_lossy(0.0),
-            F::from_f64_lossy(0.0),
-            F::from_f64_lossy(4.0),
-        ],
-    )
-    .unwrap();
-    let mut bad_mut = bad.clone_device(client);
-    assert!(potrf_uplo(client, Uplo::Upper, &mut bad_mut).is_err());
-
-    // CsrMatrix::from_symmetric_triangle (both Lower and Upper)
-    let (n, full_rp, full_ci, full_vals) = build_poisson_2d::<F>(10, 10, 0.25);
-    let mut lo_rp = vec![0i32];
-    let mut lo_ci = Vec::new();
-    let mut lo_vals = Vec::new();
-    let mut up_rp = vec![0i32];
-    let mut up_ci = Vec::new();
-    let mut up_vals = Vec::new();
-    for r in 0..n {
-        for idx in full_rp[r] as usize..full_rp[r + 1] as usize {
-            let c = full_ci[idx] as usize;
-            let v = full_vals[idx];
-            if c <= r {
-                lo_ci.push(c as i32);
-                lo_vals.push(v);
-            }
-            if c >= r {
-                up_ci.push(c as i32);
-                up_vals.push(v);
-            }
-        }
-        lo_rp.push(lo_ci.len() as i32);
-        up_rp.push(up_ci.len() as i32);
-    }
-
-    let a_full = CsrMatrix::from_host(client, n, n, &full_rp, &full_ci, &full_vals).unwrap();
-    let a_from_lo =
-        CsrMatrix::from_symmetric_triangle(client, n, Uplo::Lower, &lo_rp, &lo_ci, &lo_vals)
-            .unwrap();
-    let a_from_up =
-        CsrMatrix::from_symmetric_triangle(client, n, Uplo::Upper, &up_rp, &up_ci, &up_vals)
-            .unwrap();
-    assert_eq!(a_from_lo.nnz(), a_full.nnz());
-    assert_eq!(a_from_up.nnz(), a_full.nnz());
-
-    let x_vec: Vec<F> = (0..n).map(|i| F::from_f64_lossy(det_val(i as u64 + 77))).collect();
-    let x_dev = DeviceVec::from_slice(client, &x_vec);
-    let mut y_ref = DeviceVec::zeros(client, n);
-    let mut y_lo = DeviceVec::zeros(client, n);
-    let mut y_up = DeviceVec::zeros(client, n);
-    csr_spmv(client, F::from_f64_lossy(1.0), &a_full, &x_dev, F::from_f64_lossy(0.0), &mut y_ref)
-        .unwrap();
-    csr_spmv(
-        client,
-        F::from_f64_lossy(1.0),
-        &a_from_lo,
-        &x_dev,
-        F::from_f64_lossy(0.0),
-        &mut y_lo,
-    )
-    .unwrap();
-    csr_spmv(
-        client,
-        F::from_f64_lossy(1.0),
-        &a_from_up,
-        &x_dev,
-        F::from_f64_lossy(0.0),
-        &mut y_up,
-    )
-    .unwrap();
-    assert!(rel_err(&y_lo.to_vec(client).unwrap(), &y_ref.to_vec(client).unwrap()) < tol);
-    assert!(rel_err(&y_up.to_vec(client).unwrap(), &y_ref.to_vec(client).unwrap()) < tol);
-}
-
-
-    pub fn check_upper_cholesky_and_symmetric_csr<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
+    pub fn check_upper_cholesky_and_symmetric_csr<R: Runtime, F: TestFloat>(
+        client: &ComputeClient<R>,
+    ) {
         test_upper_cholesky_and_symmetric_csr::<R, F>(client);
     }
 }
@@ -1787,9 +1824,9 @@ fn test_upper_cholesky_and_symmetric_csr<R: Runtime, F: TestFloat>(client: &Comp
 macro_rules! backend_suite {
     ($mod_name:ident, $runtime:ty, $get_client:expr, $float:ty) => {
         mod $mod_name {
+            use super::*;
             #[allow(unused_imports)]
             use cubecl::Runtime;
-            use super::*;
 
             #[test]
             fn dense_blas_cholesky_qr() {
@@ -1800,7 +1837,9 @@ macro_rules! backend_suite {
             #[test]
             fn upper_cholesky_and_symmetric_csr() {
                 let client = $get_client;
-                upper_cholesky_sym_csr::check_upper_cholesky_and_symmetric_csr::<$runtime, $float>(&client);
+                upper_cholesky_sym_csr::check_upper_cholesky_and_symmetric_csr::<$runtime, $float>(
+                    &client,
+                );
             }
         }
     };

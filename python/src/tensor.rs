@@ -5,22 +5,24 @@
 //! Supports GPU-accelerated higher-order SVD (ST-HOSVD), Tucker HOOI, Canonical Polyadic
 //! Alternating Least Squares (CP-ALS), and Tensor-Train (TT / MPS) compression and rounding.
 
+#[cfg(feature = "cuda")]
+use libresparse::CudaRuntime;
+#[cfg(feature = "wgpu")]
+use libresparse::WgpuRuntime;
 use libresparse::{
     CpConfig, CpDecomposition, CpInit, DenseTensor, Transpose, TtConfig, TtTensor, TuckerConfig,
     TuckerDecomposition, cp_als as core_cp_als, hosvd_with_config, mttkrp as core_mttkrp,
     tt_round as core_tt_round, tt_svd as core_tt_svd, tucker_hooi as core_tucker_hooi,
 };
-#[cfg(feature = "cuda")]
-use libresparse::CudaRuntime;
-#[cfg(feature = "wgpu")]
-use libresparse::WgpuRuntime;
 
 use numpy::{PyArray1, PyArrayMethods, PyReadonlyArrayDyn, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
-use crate::{ClientHandle, DenseInner, Dtype, PyContext, PyDenseMatrix, PyDeviceVec, VecInner, map_err};
+use crate::{
+    ClientHandle, DenseInner, Dtype, PyContext, PyDenseMatrix, PyDeviceVec, VecInner, map_err,
+};
 
 // ============================================================================
 // Inner Enums
@@ -539,21 +541,29 @@ impl PyDenseTensor {
         };
         let inner = match (&self.inner, &mat.inner, &*self.ctx.handle) {
             #[cfg(feature = "cuda")]
-            (TensorInner::CudaF32(t), DenseInner::CudaF32(m), ClientHandle::Cuda { client, .. }) => {
-                TensorInner::CudaF32(t.ttm(client, mode, m, tr).map_err(map_err)?)
-            }
+            (
+                TensorInner::CudaF32(t),
+                DenseInner::CudaF32(m),
+                ClientHandle::Cuda { client, .. },
+            ) => TensorInner::CudaF32(t.ttm(client, mode, m, tr).map_err(map_err)?),
             #[cfg(feature = "cuda")]
-            (TensorInner::CudaF64(t), DenseInner::CudaF64(m), ClientHandle::Cuda { client, .. }) => {
-                TensorInner::CudaF64(t.ttm(client, mode, m, tr).map_err(map_err)?)
-            }
+            (
+                TensorInner::CudaF64(t),
+                DenseInner::CudaF64(m),
+                ClientHandle::Cuda { client, .. },
+            ) => TensorInner::CudaF64(t.ttm(client, mode, m, tr).map_err(map_err)?),
             #[cfg(feature = "wgpu")]
-            (TensorInner::WgpuF32(t), DenseInner::WgpuF32(m), ClientHandle::Wgpu { client, .. }) => {
-                TensorInner::WgpuF32(t.ttm(client, mode, m, tr).map_err(map_err)?)
-            }
+            (
+                TensorInner::WgpuF32(t),
+                DenseInner::WgpuF32(m),
+                ClientHandle::Wgpu { client, .. },
+            ) => TensorInner::WgpuF32(t.ttm(client, mode, m, tr).map_err(map_err)?),
             #[cfg(feature = "wgpu-spirv")]
-            (TensorInner::WgpuF64(t), DenseInner::WgpuF64(m), ClientHandle::Wgpu { client, .. }) => {
-                TensorInner::WgpuF64(t.ttm(client, mode, m, tr).map_err(map_err)?)
-            }
+            (
+                TensorInner::WgpuF64(t),
+                DenseInner::WgpuF64(m),
+                ClientHandle::Wgpu { client, .. },
+            ) => TensorInner::WgpuF64(t.ttm(client, mode, m, tr).map_err(map_err)?),
             _ => {
                 return Err(PyValueError::new_err(
                     "tensor and matrix must have matching backend and dtype",
@@ -624,21 +634,29 @@ impl PyDenseTensor {
     fn relative_error(&self, other: &Self) -> PyResult<f64> {
         match (&self.inner, &other.inner, &*self.ctx.handle) {
             #[cfg(feature = "cuda")]
-            (TensorInner::CudaF32(a), TensorInner::CudaF32(b), ClientHandle::Cuda { client, .. }) => {
-                a.relative_error(client, b).map_err(map_err)
-            }
+            (
+                TensorInner::CudaF32(a),
+                TensorInner::CudaF32(b),
+                ClientHandle::Cuda { client, .. },
+            ) => a.relative_error(client, b).map_err(map_err),
             #[cfg(feature = "cuda")]
-            (TensorInner::CudaF64(a), TensorInner::CudaF64(b), ClientHandle::Cuda { client, .. }) => {
-                a.relative_error(client, b).map_err(map_err)
-            }
+            (
+                TensorInner::CudaF64(a),
+                TensorInner::CudaF64(b),
+                ClientHandle::Cuda { client, .. },
+            ) => a.relative_error(client, b).map_err(map_err),
             #[cfg(feature = "wgpu")]
-            (TensorInner::WgpuF32(a), TensorInner::WgpuF32(b), ClientHandle::Wgpu { client, .. }) => {
-                a.relative_error(client, b).map_err(map_err)
-            }
+            (
+                TensorInner::WgpuF32(a),
+                TensorInner::WgpuF32(b),
+                ClientHandle::Wgpu { client, .. },
+            ) => a.relative_error(client, b).map_err(map_err),
             #[cfg(feature = "wgpu-spirv")]
-            (TensorInner::WgpuF64(a), TensorInner::WgpuF64(b), ClientHandle::Wgpu { client, .. }) => {
-                a.relative_error(client, b).map_err(map_err)
-            }
+            (
+                TensorInner::WgpuF64(a),
+                TensorInner::WgpuF64(b),
+                ClientHandle::Wgpu { client, .. },
+            ) => a.relative_error(client, b).map_err(map_err),
             _ => Err(PyValueError::new_err(
                 "tensors must have matching backend and dtype",
             )),

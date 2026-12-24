@@ -12,11 +12,11 @@ use libresparse_core::{
     Backend, Complex, ComplexCsrMatrix, ComplexDenseMatrix, ComplexDeviceVec,
     ComplexIc0Preconditioner, ComplexIdentityPreconditioner, ComplexIlu0Preconditioner,
     ComplexJacobiPreconditioner, ComplexOp, ComplexSparseCholesky, ComplexSparseLdlt,
-    ComplexSparseLu, ComplexSparseQr, ComplexSymmetry, DeviceVec, EigJob, GenEigType,
-    GmresConfig, GpuContext, IterativeConfig, LdltConfig, Ordering, SparseLuConfig, SvdJob, Uplo,
-    zaxpy, zbicgstab_solve, zcocg_solve, zcsr_spmm, zcsr_spmv_op, zcsym_solve, zdotc, zdotu, zgemm,
-    zgemv, zgesvd, zgmres_solve, zheevd, zhegvd, zlu_solve, zminres_solve, znrm2, zpcg_solve,
-    zpotrf, zpotrs, zpotrs_vec, zqr_solve, zscal,
+    ComplexSparseLu, ComplexSparseQr, ComplexSymmetry, DeviceVec, EigJob, GenEigType, GmresConfig,
+    GpuContext, IterativeConfig, LdltConfig, Ordering, SparseLuConfig, SvdJob, Uplo, zaxpy,
+    zbicgstab_solve, zcocg_solve, zcsr_spmm, zcsr_spmv_op, zcsym_solve, zdotc, zdotu, zgemm, zgemv,
+    zgesvd, zgmres_solve, zheevd, zhegvd, zlu_solve, zminres_solve, znrm2, zpcg_solve, zpotrf,
+    zpotrs, zpotrs_vec, zqr_solve, zscal,
 };
 
 use crate::error::{
@@ -44,7 +44,9 @@ fn cvec_zeros_impl<R: Backend, F: FfiScalar>(
 where
     LsComplexVec: TypedRef<R, F, Target = ComplexDeviceVec<R, F>>,
 {
-    Ok(LsComplexVec::from_typed(ComplexDeviceVec::<R, F>::zeros(ctx, len)))
+    Ok(LsComplexVec::from_typed(ComplexDeviceVec::<R, F>::zeros(
+        ctx, len,
+    )))
 }
 
 #[unsafe(no_mangle)]
@@ -174,9 +176,9 @@ fn cdense_zeros_impl<R: Backend, F: FfiScalar>(
 where
     LsComplexDense: TypedRef<R, F, Target = ComplexDenseMatrix<R, F>>,
 {
-    Ok(LsComplexDense::from_typed(ComplexDenseMatrix::<R, F>::zeros(
-        ctx, nrows, ncols,
-    )))
+    Ok(LsComplexDense::from_typed(
+        ComplexDenseMatrix::<R, F>::zeros(ctx, nrows, ncols),
+    ))
 }
 
 #[unsafe(no_mangle)]
@@ -220,7 +222,9 @@ pub unsafe extern "C" fn ls_complex_dense_create_f32(
 ) -> LsStatus {
     ffi_exec(|| {
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
-        let n = nrows.checked_mul(ncols).ok_or_else(|| FfiError::invalid("size overflow"))?;
+        let n = nrows
+            .checked_mul(ncols)
+            .ok_or_else(|| FfiError::invalid("size overflow"))?;
         let re_s = unsafe { slice_or_err(re_col_major, n, "re_col_major") }?;
         let im_s = unsafe { slice_or_err(im_col_major, n, "im_col_major") }?;
         let m = dispatch_ctx_fixed!(
@@ -248,7 +252,9 @@ pub unsafe extern "C" fn ls_complex_dense_create_f64(
 ) -> LsStatus {
     ffi_exec(|| {
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
-        let n = nrows.checked_mul(ncols).ok_or_else(|| FfiError::invalid("size overflow"))?;
+        let n = nrows
+            .checked_mul(ncols)
+            .ok_or_else(|| FfiError::invalid("size overflow"))?;
         let re_s = unsafe { slice_or_err(re_col_major, n, "re_col_major") }?;
         let im_s = unsafe { slice_or_err(im_col_major, n, "im_col_major") }?;
         let m = dispatch_ctx_fixed!(
@@ -635,7 +641,15 @@ where
     let am = a.borrow_typed("ls_zgemv")?;
     let xv = x.borrow_typed("ls_zgemv")?;
     let yv = y.borrow_typed_mut("ls_zgemv")?;
-    zgemv(ctx, op, alpha.to_core::<F>(), am, xv, beta.to_core::<F>(), yv)?;
+    zgemv(
+        ctx,
+        op,
+        alpha.to_core::<F>(),
+        am,
+        xv,
+        beta.to_core::<F>(),
+        yv,
+    )?;
     Ok(())
 }
 
@@ -676,7 +690,16 @@ where
     let am = a.borrow_typed("ls_zgemm")?;
     let bm = b.borrow_typed("ls_zgemm")?;
     let cm = c.borrow_typed_mut("ls_zgemm")?;
-    zgemm(ctx, op_a, op_b, alpha.to_core::<F>(), am, bm, beta.to_core::<F>(), cm)?;
+    zgemm(
+        ctx,
+        op_a,
+        op_b,
+        alpha.to_core::<F>(),
+        am,
+        bm,
+        beta.to_core::<F>(),
+        cm,
+    )?;
     Ok(())
 }
 
@@ -718,7 +741,15 @@ where
     let am = a.borrow_typed("ls_zcsr_spmv")?;
     let xv = x.borrow_typed("ls_zcsr_spmv")?;
     let yv = y.borrow_typed_mut("ls_zcsr_spmv")?;
-    zcsr_spmv_op(ctx, op, alpha.to_core::<F>(), am, xv, beta.to_core::<F>(), yv)?;
+    zcsr_spmv_op(
+        ctx,
+        op,
+        alpha.to_core::<F>(),
+        am,
+        xv,
+        beta.to_core::<F>(),
+        yv,
+    )?;
     Ok(())
 }
 
@@ -1564,9 +1595,9 @@ where
     LsComplexPrecond: TypedRef<R, F, Target = ComplexPrecondInner<R, F>>,
 {
     let am = a.borrow_typed("ls_complex_precond_ic0")?;
-    Ok(LsComplexPrecond::from_typed(ComplexPrecondInner::Ic0(Box::new(
-        ComplexIc0Preconditioner::<R, F>::from_csr(ctx, am)?,
-    ))))
+    Ok(LsComplexPrecond::from_typed(ComplexPrecondInner::Ic0(
+        Box::new(ComplexIc0Preconditioner::<R, F>::from_csr(ctx, am)?),
+    )))
 }
 
 #[unsafe(no_mangle)]
@@ -1592,9 +1623,9 @@ where
     LsComplexPrecond: TypedRef<R, F, Target = ComplexPrecondInner<R, F>>,
 {
     let am = a.borrow_typed("ls_complex_precond_ilu0")?;
-    Ok(LsComplexPrecond::from_typed(ComplexPrecondInner::Ilu0(Box::new(
-        ComplexIlu0Preconditioner::<R, F>::from_csr(ctx, am)?,
-    ))))
+    Ok(LsComplexPrecond::from_typed(ComplexPrecondInner::Ilu0(
+        Box::new(ComplexIlu0Preconditioner::<R, F>::from_csr(ctx, am)?),
+    )))
 }
 
 #[unsafe(no_mangle)]
@@ -1656,7 +1687,11 @@ macro_rules! impl_complex_krylov_iter {
             ffi_exec(|| {
                 let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
                 let a = unsafe { ref_or_err(a, "a") }?;
-                let p = if precond.is_null() { None } else { Some(unsafe { &*precond }) };
+                let p = if precond.is_null() {
+                    None
+                } else {
+                    Some(unsafe { &*precond })
+                };
                 let b = unsafe { ref_or_err(b, "b") }?;
                 let x = unsafe { mut_or_err(x, "x") }?;
                 let cfg = if config.is_null() {
@@ -1675,8 +1710,18 @@ macro_rules! impl_complex_krylov_iter {
 }
 
 impl_complex_krylov_iter!(ls_zpcg_solve, zpcg_impl, zpcg_solve, "ls_zpcg_solve");
-impl_complex_krylov_iter!(ls_zbicgstab_solve, zbicgstab_impl, zbicgstab_solve, "ls_zbicgstab_solve");
-impl_complex_krylov_iter!(ls_zminres_solve, zminres_impl, zminres_solve, "ls_zminres_solve");
+impl_complex_krylov_iter!(
+    ls_zbicgstab_solve,
+    zbicgstab_impl,
+    zbicgstab_solve,
+    "ls_zbicgstab_solve"
+);
+impl_complex_krylov_iter!(
+    ls_zminres_solve,
+    zminres_impl,
+    zminres_solve,
+    "ls_zminres_solve"
+);
 impl_complex_krylov_iter!(ls_zcocg_solve, zcocg_impl, zcocg_solve, "ls_zcocg_solve");
 
 fn zgmres_impl<R: Backend, F: FfiScalar>(
@@ -1717,7 +1762,11 @@ pub unsafe extern "C" fn ls_zgmres_solve(
     ffi_exec(|| {
         let ctx = unsafe { ref_or_err(ctx, "ctx") }?;
         let a = unsafe { ref_or_err(a, "a") }?;
-        let p = if precond.is_null() { None } else { Some(unsafe { &*precond }) };
+        let p = if precond.is_null() {
+            None
+        } else {
+            Some(unsafe { &*precond })
+        };
         let b = unsafe { ref_or_err(b, "b") }?;
         let x = unsafe { mut_or_err(x, "x") }?;
         let cfg = if config.is_null() {

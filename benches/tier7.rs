@@ -641,8 +641,15 @@ fn run_tier7_benchmarks<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, ba
         let mut x_c_out = DeviceVec::zeros(client, n_c);
         {
             let op = elim.as_linear_operator(client, &b_csr, &e);
-            let _ =
-                pcg_solve(client, &op, &IdentityPreconditioner, &rhs_s, &mut x_b_it, &cfg).unwrap();
+            let _ = pcg_solve(
+                client,
+                &op,
+                &IdentityPreconditioner,
+                &rhs_s,
+                &mut x_b_it,
+                &cfg,
+            )
+            .unwrap();
         }
         elim.back_substitute(client, &e, &x_b_it, &mut x_c_out)
             .unwrap();
@@ -1000,9 +1007,10 @@ fn run_mixed_precision_benchmarks<R: Runtime>(client: &ComputeClient<R>, backend
         {
             let a_f32 = cast_dense::<R, f64, f32>(client, &a_f64);
             lu32.factorize(client, &a_f32).unwrap();
-            let _ =
-                mixed_precision_gmres_ir_refine(client, &a_f64, &mut lu32, &b_f64, &mut x_gir, &rcfg)
-                    .unwrap();
+            let _ = mixed_precision_gmres_ir_refine(
+                client, &a_f64, &mut lu32, &b_f64, &mut x_gir, &rcfg,
+            )
+            .unwrap();
         }
         sync_device(client);
 
@@ -1028,9 +1036,10 @@ fn run_mixed_precision_benchmarks<R: Runtime>(client: &ComputeClient<R>, backend
             let t2 = Instant::now();
             let a_f32 = cast_dense::<R, f64, f32>(client, &a_f64);
             lu32.factorize(client, &a_f32).unwrap();
-            let r2 =
-                mixed_precision_gmres_ir_refine(client, &a_f64, &mut lu32, &b_f64, &mut x_gir, &rcfg)
-                    .unwrap();
+            let r2 = mixed_precision_gmres_ir_refine(
+                client, &a_f64, &mut lu32, &b_f64, &mut x_gir, &rcfg,
+            )
+            .unwrap();
             sync_device(client);
             s_gir.push(t2.elapsed().as_secs_f64());
             gir_it = r2.iterations;
@@ -1074,16 +1083,22 @@ fn run_mixed_precision_benchmarks<R: Runtime>(client: &ComputeClient<R>, backend
             LdltConfig::default(),
         )
         .unwrap();
-        let mut ldlt32 =
-            SparseLdlt::<R, f32>::analyze_with_config(client, ni, &rp, &ci, ord, LdltConfig::default())
-                .unwrap();
+        let mut ldlt32 = SparseLdlt::<R, f32>::analyze_with_config(
+            client,
+            ni,
+            &rp,
+            &ci,
+            ord,
+            LdltConfig::default(),
+        )
+        .unwrap();
         let mut x64 = DeviceVec::zeros(client, ni);
         let mut xmp = DeviceVec::zeros(client, ni);
         // Warmup
         ldlt64.factorize(client, &a).unwrap();
         ldlt64.solve(client, &b, &mut x64).unwrap();
-        let _ =
-            mixed_precision_sparse_ldlt_solve(client, &a, &mut ldlt32, &b, &mut xmp, &rcfg).unwrap();
+        let _ = mixed_precision_sparse_ldlt_solve(client, &a, &mut ldlt32, &b, &mut xmp, &rcfg)
+            .unwrap();
         sync_device(client);
 
         let mut s64 = Vec::new();
@@ -1135,8 +1150,10 @@ fn run_mixed_precision_benchmarks<R: Runtime>(client: &ComputeClient<R>, backend
             },
             ..Default::default()
         };
-        let mut slu64 = SparseLu::<R, f64>::analyze_with_config(client, nu, &rp, &ci, &cfg_lu).unwrap();
-        let mut slu32 = SparseLu::<R, f32>::analyze_with_config(client, nu, &rp, &ci, &cfg_lu).unwrap();
+        let mut slu64 =
+            SparseLu::<R, f64>::analyze_with_config(client, nu, &rp, &ci, &cfg_lu).unwrap();
+        let mut slu32 =
+            SparseLu::<R, f32>::analyze_with_config(client, nu, &rp, &ci, &cfg_lu).unwrap();
         let mut x64 = DeviceVec::zeros(client, nu);
         let mut xmp = DeviceVec::zeros(client, nu);
         let mut xgir = DeviceVec::zeros(client, nu);
@@ -1162,17 +1179,15 @@ fn run_mixed_precision_benchmarks<R: Runtime>(client: &ComputeClient<R>, backend
             s64.push(t0.elapsed().as_secs_f64());
 
             let t1 = Instant::now();
-            let rep =
-                mixed_precision_sparse_lu_solve(client, &a, &mut slu32, &b, &mut xmp, &rcfg)
-                    .unwrap();
+            let rep = mixed_precision_sparse_lu_solve(client, &a, &mut slu32, &b, &mut xmp, &rcfg)
+                .unwrap();
             sync_device(client);
             smp.push(t1.elapsed().as_secs_f64());
             iters = rep.iterations;
 
             let t2 = Instant::now();
-            let _ =
-                mixed_precision_gmres_ir_refine(client, &a, &mut slu32, &b, &mut xgir, &rcfg)
-                    .unwrap();
+            let _ = mixed_precision_gmres_ir_refine(client, &a, &mut slu32, &b, &mut xgir, &rcfg)
+                .unwrap();
             sync_device(client);
             sgir.push(t2.elapsed().as_secs_f64());
         }

@@ -328,9 +328,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
             let res = zexpmv(client, &zcsr, Complex::new(0.0, -0.05), &psi, &ecfg).unwrap();
             mv_z = res.matvecs;
         });
-        println!(
-            "  zexpmv (Schrodinger)  {gx}x{gy} (n={n:6}) : {ms_z:8.3} ms  (matvecs={mv_z})"
-        );
+        println!("  zexpmv (Schrodinger)  {gx}x{gy} (n={n:6}) : {ms_z:8.3} ms  (matvecs={mv_z})");
     }
 
     // ------------------------------------------------------------------------
@@ -376,10 +374,28 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
         let mut c_mat = DenseMatrix::<R, F>::zeros(client, n, k_rhs);
 
         let spmm64_ms = bench_op(client, 3, 7, || {
-            csr_spmm_i64(client, Transpose::NoTrans, one, &a64, &b_mat, zero, &mut c_mat).unwrap();
+            csr_spmm_i64(
+                client,
+                Transpose::NoTrans,
+                one,
+                &a64,
+                &b_mat,
+                zero,
+                &mut c_mat,
+            )
+            .unwrap();
         });
         let spmm32_ms = bench_op(client, 3, 7, || {
-            csr_spmm(client, Transpose::NoTrans, one, &a32, &b_mat, zero, &mut c_mat).unwrap();
+            csr_spmm(
+                client,
+                Transpose::NoTrans,
+                one,
+                &a32,
+                &b_mat,
+                zero,
+                &mut c_mat,
+            )
+            .unwrap();
         });
         println!(
             "  {gx}x{gy} (k=16)             SpMM   : i64 = {:7.3} us | i32 = {:7.3} us | ratio = {:.2}x",
@@ -455,7 +471,10 @@ fn run_cuda_interop_bench<F: BenchFloat>(client: &ComputeClient<cubecl::cuda::Cu
         vec_copy_to_cuda_ptr, vec_from_cuda_ptr,
     };
 
-    println!("\n[Pillar 3] CUDA Zero-Copy View & D2D Interop vs PCIe Host Round-Trip ({})", F::NAME);
+    println!(
+        "\n[Pillar 3] CUDA Zero-Copy View & D2D Interop vs PCIe Host Round-Trip ({})",
+        F::NAME
+    );
     for &n in &[1_000_000usize, 16_000_000usize] {
         let bytes = n * core::mem::size_of::<F>();
         let mb = bytes as f64 / (1024.0 * 1024.0);
@@ -510,7 +529,10 @@ fn run_wgpu_interop_bench<F: BenchFloat>(
 ) {
     use libresparse::{vec_as_wgpu_view, vec_copy_to_wgpu_buffer, vec_from_wgpu_buffer};
 
-    println!("\n[Pillar 3] {label} Zero-Copy View & D2D Interop vs Host Round-Trip ({})", F::NAME);
+    println!(
+        "\n[Pillar 3] {label} Zero-Copy View & D2D Interop vs Host Round-Trip ({})",
+        F::NAME
+    );
     for &n in &[1_000_000usize, 16_000_000usize] {
         let bytes = (n * core::mem::size_of::<F>()) as u64;
         let mb = bytes as f64 / (1024.0 * 1024.0);
@@ -518,7 +540,9 @@ fn run_wgpu_interop_bench<F: BenchFloat>(
         let ext_buf = setup.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("tier13_bench_ext_buf"),
             size: bytes,
-            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE,
+            usage: wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
         sync_device(client);

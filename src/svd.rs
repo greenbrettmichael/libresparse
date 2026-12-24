@@ -147,11 +147,7 @@ fn pad_top_rows_kernel<F: Float>(
     while idx < total {
         let r = idx % m;
         let c = idx / m;
-        dst[r + c * m] = if r < n {
-            src[r + c * n]
-        } else {
-            F::new(0.0)
-        };
+        dst[r + c * m] = if r < n { src[r + c * n] } else { F::new(0.0) };
         idx += stride;
     }
 }
@@ -325,7 +321,11 @@ fn labrd_col0_householder_kernel<F: Float>(
 ///
 /// Panel layout: `vx_panel = [V, X]` (`pm x 2*nb`), `yu_panel = [Y, U]` (`pn x 2*nb`).
 #[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments, clippy::manual_div_ceil, clippy::collapsible_if)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::manual_div_ceil,
+    clippy::collapsible_if
+)]
 fn labrd_finish_y_and_row_hh_kernel<F: Float>(
     a: &mut Array<F>,
     vx_panel: &Array<F>,
@@ -536,7 +536,11 @@ fn labrd_finish_y_and_row_hh_kernel<F: Float>(
 ///    `j_next..m` and compute left Householder reflector `(v_{c+1}, tauq[j_next], d[j_next])` into
 ///    `vx_panel[:, c + 1]`.
 #[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments, clippy::manual_div_ceil, clippy::collapsible_if)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::manual_div_ceil,
+    clippy::collapsible_if
+)]
 fn labrd_finish_x_and_next_col_hh_kernel<F: Float>(
     a: &mut Array<F>,
     vx_panel: &mut Array<F>,
@@ -943,7 +947,12 @@ fn gebrd_gpu<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 /// Complete columns `start_col..n` of an `n x n` column-major matrix `basis` to an orthonormal
 /// basis of $\mathbb{R}^n$ using 2-pass Modified Gram-Schmidt seeded from candidate columns
 /// followed by standard basis vectors.
-fn complete_orthonormal_basis(basis: &mut [f64], n: usize, start_col: usize, candidates: &[Vec<f64>]) {
+fn complete_orthonormal_basis(
+    basis: &mut [f64],
+    n: usize,
+    start_col: usize,
+    candidates: &[Vec<f64>],
+) {
     let mut cur = start_col;
     let mut cand_idx = 0usize;
     let mut std_idx = 0usize;
@@ -1128,11 +1137,7 @@ pub(crate) fn bidiag_svd<R: Runtime, F: Float + CubeElement + num_traits::Float>
                     u_mat[k * n + i] = -u_mat[k * n + i];
                 }
             }
-            sigma[k] = if s > 1e-15 * sigma_max {
-                s
-            } else {
-                u_bv.abs()
-            };
+            sigma[k] = if s > 1e-15 * sigma_max { s } else { u_bv.abs() };
         }
     }
 
@@ -1664,7 +1669,15 @@ pub fn gelsd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     // y = U^T * b (length k)
     let mut y = DeviceVec::<R, F>::zeros(client, k);
-    gemv(client, Transpose::Trans, F::new(1.0), &u, b, F::new(0.0), &mut y)?;
+    gemv(
+        client,
+        Transpose::Trans,
+        F::new(1.0),
+        &u,
+        b,
+        F::new(0.0),
+        &mut y,
+    )?;
 
     // y[i] *= inv_sigma[i]
     let inv_dev = DeviceVec::<R, F>::from_slice(client, &inv_host);
@@ -1682,7 +1695,15 @@ pub fn gelsd<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     // x = V * y = (Vt)^T * y (length n)
     let mut x = DeviceVec::<R, F>::zeros(client, n);
-    gemv(client, Transpose::Trans, F::new(1.0), &vt, &y, F::new(0.0), &mut x)?;
+    gemv(
+        client,
+        Transpose::Trans,
+        F::new(1.0),
+        &vt,
+        &y,
+        F::new(0.0),
+        &mut x,
+    )?;
 
     Ok(GelsdResult {
         x,
@@ -1810,4 +1831,3 @@ pub fn gelsd_mat<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         rank,
     })
 }
-

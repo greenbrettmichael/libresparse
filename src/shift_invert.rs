@@ -190,7 +190,8 @@ impl<'a, R: Runtime, F: Float + CubeElement + num_traits::Float> ShiftInvertSymO
         ldlt_config: LdltConfig,
     ) -> Result<Self> {
         let shifted = build_shifted_csr(client, a, b, sigma)?;
-        let mut solver = SparseLdlt::analyze_csr_with_config(client, &shifted, ordering, ldlt_config)?;
+        let mut solver =
+            SparseLdlt::analyze_csr_with_config(client, &shifted, ordering, ldlt_config)?;
         solver.factorize(client, &shifted)?;
         let inertia = solver.inertia();
         Ok(Self {
@@ -258,7 +259,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F
             .map_err(|_| LibreSparseError::InvalidConfig("SparseLdlt mutex poisoned".into()))?;
         if let Some(b_mat) = self.b {
             let mut tmp = DenseMatrix::<R, F>::zeros(client, self.n, x.ncols());
-            csr_spmm(client, Transpose::NoTrans, F::new(1.0), b_mat, x, F::new(0.0), &mut tmp)?;
+            csr_spmm(
+                client,
+                Transpose::NoTrans,
+                F::new(1.0),
+                b_mat,
+                x,
+                F::new(0.0),
+                &mut tmp,
+            )?;
             solver.solve_mat(client, &tmp, y)
         } else {
             solver.solve_mat(client, x, y)
@@ -362,7 +371,10 @@ pub fn shift_invert_sym_eig<R: Runtime, F: Float + CubeElement + num_traits::Flo
 /// - Ericsson, T., & Ruhe, A. (1980). The spectral transformation Lanczos method.
 ///   *Mathematics of Computation*, 35(152), 1251–1268.
 /// - Saad, Y. (2011). *Numerical Methods for Large Eigenvalue Problems* (2nd ed.), §8.3. SIAM.
-pub fn shift_invert_sym_eig_with_operator<R: Runtime, F: Float + CubeElement + num_traits::Float>(
+pub fn shift_invert_sym_eig_with_operator<
+    R: Runtime,
+    F: Float + CubeElement + num_traits::Float,
+>(
     client: &ComputeClient<R>,
     a: &CsrMatrix<R, F>,
     b: Option<&CsrMatrix<R, F>>,
@@ -611,7 +623,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> LinearOperator<R, F
             .map_err(|_| LibreSparseError::InvalidConfig("SparseLu mutex poisoned".into()))?;
         if let Some(b_mat) = self.b {
             let mut tmp = DenseMatrix::<R, F>::zeros(client, self.n, x.ncols());
-            csr_spmm(client, Transpose::NoTrans, F::new(1.0), b_mat, x, F::new(0.0), &mut tmp)?;
+            csr_spmm(
+                client,
+                Transpose::NoTrans,
+                F::new(1.0),
+                b_mat,
+                x,
+                F::new(0.0),
+                &mut tmp,
+            )?;
             solver.solve_mat(client, &tmp, y)
         } else {
             solver.solve_mat(client, x, y)
@@ -757,9 +777,11 @@ pub fn shift_invert_nonsym_eig_with_operator<
             lam_re[idx + 1] = lr;
             lam_im[idx + 1] = -li;
             // Negate imaginary column v_i so (v_r + i*(-v_i)) corresponds to lr + i*li.
-            res.eigenvectors.copy_col_to_vec(client, idx + 1, &mut tmp_col)?;
+            res.eigenvectors
+                .copy_col_to_vec(client, idx + 1, &mut tmp_col)?;
             scal(client, F::new(-1.0), &mut tmp_col)?;
-            res.eigenvectors.copy_vec_to_col(client, idx + 1, &tmp_col)?;
+            res.eigenvectors
+                .copy_vec_to_col(client, idx + 1, &tmp_col)?;
             idx += 2;
         } else {
             lam_re[idx] = if mr.abs() > 1.0e-300 {

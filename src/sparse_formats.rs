@@ -31,12 +31,12 @@ use std::collections::BTreeSet;
 
 use cubecl::prelude::*;
 
+use crate::bsr::BsrMatrix;
 use crate::dense::DenseMatrix;
 use crate::descriptors::Transpose;
 use crate::error::{LibreSparseError, Result};
 use crate::traits::LinearOperator;
 use crate::types::{CsrMatrix, DeviceVec, WORKGROUP_SIZE, launch_config_1d};
-use crate::bsr::BsrMatrix;
 
 const MAX_GRID_X: usize = 32_768;
 
@@ -565,9 +565,9 @@ pub fn csr_to_sellcs_with_config<R: Runtime, F: Float + CubeElement>(
                 max_w = len;
             }
         }
-        total_slots = total_slots
-            .checked_add(max_w * c)
-            .ok_or_else(|| LibreSparseError::InvalidConfig("SELL-C-sigma buffer overflow".into()))?;
+        total_slots = total_slots.checked_add(max_w * c).ok_or_else(|| {
+            LibreSparseError::InvalidConfig("SELL-C-sigma buffer overflow".into())
+        })?;
         slice_offsets_host.push(total_slots as i32);
     }
 
@@ -1197,12 +1197,11 @@ fn csr_to_blocked_ell_kernel<F: Float + CubeElement>(
         let mut lo = 0usize;
         let mut hi = mb;
         let mut found = mb;
-        while lo < hi {
+        while lo < hi && found == mb {
             let mid = (lo + hi) / 2;
             let v = ell_col_ind[ci_base + mid];
             if v == bc {
                 found = mid;
-                break;
             } else if v < 0i32 || v > bc {
                 hi = mid;
             } else {

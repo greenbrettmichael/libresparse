@@ -188,11 +188,23 @@ fn suite_device_containers<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) 
     let src_data: Vec<f64> = (0..1027).map(|i| (i as f64) * 0.25 - 10.0).collect();
     let src = DeviceVec::<R, F>::from_slice(client, &to_typed(&src_data));
     let cloned = src.clone_device(client);
-    assert_vec_close(&cloned.to_vec(client).unwrap(), &src_data, 1e-6, 1e-6, "clone_device");
+    assert_vec_close(
+        &cloned.to_vec(client).unwrap(),
+        &src_data,
+        1e-6,
+        1e-6,
+        "clone_device",
+    );
 
     let mut dst = DeviceVec::<R, F>::zeros(client, 1027);
     dst.copy_from(client, &src).unwrap();
-    assert_vec_close(&dst.to_vec(client).unwrap(), &src_data, 1e-6, 1e-6, "copy_from");
+    assert_vec_close(
+        &dst.to_vec(client).unwrap(),
+        &src_data,
+        1e-6,
+        1e-6,
+        "copy_from",
+    );
 
     // DeviceScalar operations.
     let mut s = DeviceScalar::<R, F>::from_value(client, F::from_f64_lossy(3.5));
@@ -342,12 +354,30 @@ fn suite_blas1<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     pcg_update_x_r(client, &alpha_s, &p_d, &ap_d, &mut x_d, &mut r_d).unwrap();
     let x_exp: Vec<f64> = (0..4).map(|i| x0[i] + 2.5 * p0[i]).collect();
     let r_exp: Vec<f64> = (0..4).map(|i| r0[i] - 2.5 * ap0[i]).collect();
-    assert_vec_close(&x_d.to_vec(client).unwrap(), &x_exp, atol, rtol, "pcg_update_x");
-    assert_vec_close(&r_d.to_vec(client).unwrap(), &r_exp, atol, rtol, "pcg_update_r");
+    assert_vec_close(
+        &x_d.to_vec(client).unwrap(),
+        &x_exp,
+        atol,
+        rtol,
+        "pcg_update_x",
+    );
+    assert_vec_close(
+        &r_d.to_vec(client).unwrap(),
+        &r_exp,
+        atol,
+        rtol,
+        "pcg_update_r",
+    );
 
     pcg_update_p(client, &beta_s, &z_d, &mut p_d).unwrap();
     let p_exp: Vec<f64> = (0..4).map(|i| z0[i] + 0.2 * p0[i]).collect();
-    assert_vec_close(&p_d.to_vec(client).unwrap(), &p_exp, atol, rtol, "pcg_update_p");
+    assert_vec_close(
+        &p_d.to_vec(client).unwrap(),
+        &p_exp,
+        atol,
+        rtol,
+        "pcg_update_p",
+    );
 }
 
 fn suite_csr_spmv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
@@ -367,15 +397,9 @@ fn suite_csr_spmv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     let x_host = vec![2.0, -1.0, 4.0, 0.5];
     let y_init = vec![10.0, 20.0, 30.0, 40.0, 50.0];
 
-    let a = CsrMatrix::<R, F>::from_host(
-        client,
-        nrows,
-        ncols,
-        &row_ptr,
-        &col_ind,
-        &to_typed(&values),
-    )
-    .unwrap();
+    let a =
+        CsrMatrix::<R, F>::from_host(client, nrows, ncols, &row_ptr, &col_ind, &to_typed(&values))
+            .unwrap();
     let x_dev = DeviceVec::<R, F>::from_slice(client, &to_typed(&x_host));
     let mut y_dev = DeviceVec::<R, F>::from_slice(client, &to_typed(&y_init));
 
@@ -391,8 +415,16 @@ fn suite_csr_spmv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     )
     .unwrap();
     let mut y_ref = y_init.clone();
-    cpu_csr_spmv(nrows, &row_ptr, &col_ind, &values, &x_host, alpha, beta, &mut y_ref);
-    assert_vec_close(&y_dev.to_vec(client).unwrap(), &y_ref, atol, rtol, "spmv rect+empty");
+    cpu_csr_spmv(
+        nrows, &row_ptr, &col_ind, &values, &x_host, alpha, beta, &mut y_ref,
+    );
+    assert_vec_close(
+        &y_dev.to_vec(client).unwrap(),
+        &y_ref,
+        atol,
+        rtol,
+        "spmv rect+empty",
+    );
 
     // 2. beta == 0 overwrites NaN values cleanly without propagating NaN.
     let mut y_nan = DeviceVec::<R, F>::from_slice(client, &vec![F::nan(); nrows]);
@@ -406,8 +438,23 @@ fn suite_csr_spmv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     )
     .unwrap();
     let mut y_ref0 = vec![0.0; nrows];
-    cpu_csr_spmv(nrows, &row_ptr, &col_ind, &values, &x_host, 1.0, 0.0, &mut y_ref0);
-    assert_vec_close(&y_nan.to_vec(client).unwrap(), &y_ref0, atol, rtol, "spmv beta=0 over NaN");
+    cpu_csr_spmv(
+        nrows,
+        &row_ptr,
+        &col_ind,
+        &values,
+        &x_host,
+        1.0,
+        0.0,
+        &mut y_ref0,
+    );
+    assert_vec_close(
+        &y_nan.to_vec(client).unwrap(),
+        &y_ref0,
+        atol,
+        rtol,
+        "spmv beta=0 over NaN",
+    );
 
     // 3. Single-row matrix (1 x 5).
     let a1 = CsrMatrix::<R, F>::from_host(
@@ -421,28 +468,65 @@ fn suite_csr_spmv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     .unwrap();
     let x1 = DeviceVec::<R, F>::from_slice(client, &to_typed(&[1.0, 2.0, 3.0, 4.0, 5.0]));
     let mut y1 = DeviceVec::<R, F>::zeros(client, 1);
-    csr_spmv(client, F::from_f64_lossy(1.0), &a1, &x1, F::from_f64_lossy(0.0), &mut y1).unwrap();
-    assert_vec_close(&y1.to_vec(client).unwrap(), &[18.0], atol, rtol, "spmv single-row");
+    csr_spmv(
+        client,
+        F::from_f64_lossy(1.0),
+        &a1,
+        &x1,
+        F::from_f64_lossy(0.0),
+        &mut y1,
+    )
+    .unwrap();
+    assert_vec_close(
+        &y1.to_vec(client).unwrap(),
+        &[18.0],
+        atol,
+        rtol,
+        "spmv single-row",
+    );
 
     // 4. All-zero sparse matrix (nnz == 0).
     let a_empty = CsrMatrix::<R, F>::from_host(client, 4, 3, &[0, 0, 0, 0, 0], &[], &[]).unwrap();
     let x_e = DeviceVec::<R, F>::from_slice(client, &to_typed(&[1.0, 2.0, 3.0]));
     let mut y_e = DeviceVec::<R, F>::from_slice(client, &to_typed(&[5.0, 6.0, 7.0, 8.0]));
-    csr_spmv(client, F::from_f64_lossy(1.0), &a_empty, &x_e, F::from_f64_lossy(2.0), &mut y_e).unwrap();
-    assert_vec_close(&y_e.to_vec(client).unwrap(), &[10.0, 12.0, 14.0, 16.0], atol, rtol, "spmv nnz=0");
+    csr_spmv(
+        client,
+        F::from_f64_lossy(1.0),
+        &a_empty,
+        &x_e,
+        F::from_f64_lossy(2.0),
+        &mut y_e,
+    )
+    .unwrap();
+    assert_vec_close(
+        &y_e.to_vec(client).unwrap(),
+        &[10.0, 12.0, 14.0, 16.0],
+        atol,
+        rtol,
+        "spmv nnz=0",
+    );
 
     // 5. 2D Laplacian (32 x 32 = 1024) accuracy + bit-for-bit determinism across repeated runs.
     let (lp_rp, lp_ci, lp_vals) = build_2d_poisson(32, 32, |_| 1.0);
     let n = 32 * 32;
     let x_lp: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.13).sin()).collect();
-    let a_lp = CsrMatrix::<R, F>::from_host(client, n, n, &lp_rp, &lp_ci, &to_typed(&lp_vals)).unwrap();
+    let a_lp =
+        CsrMatrix::<R, F>::from_host(client, n, n, &lp_rp, &lp_ci, &to_typed(&lp_vals)).unwrap();
     let x_lp_dev = DeviceVec::<R, F>::from_slice(client, &to_typed(&x_lp));
 
     let mut y_lp_ref = vec![0.0; n];
     cpu_csr_spmv(n, &lp_rp, &lp_ci, &lp_vals, &x_lp, 1.0, 0.0, &mut y_lp_ref);
 
     let mut y_lp_dev = DeviceVec::<R, F>::zeros(client, n);
-    csr_spmv(client, F::from_f64_lossy(1.0), &a_lp, &x_lp_dev, F::from_f64_lossy(0.0), &mut y_lp_dev).unwrap();
+    csr_spmv(
+        client,
+        F::from_f64_lossy(1.0),
+        &a_lp,
+        &x_lp_dev,
+        F::from_f64_lossy(0.0),
+        &mut y_lp_dev,
+    )
+    .unwrap();
     let baseline = y_lp_dev.to_vec(client).unwrap();
     assert_vec_close(&baseline, &y_lp_ref, atol, rtol, "spmv 2D Laplacian");
 
@@ -484,8 +568,9 @@ fn suite_csr_spmv<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
             rp.push(ci.len() as i32);
         }
         let x_w: Vec<f64> = (0..ncols_w).map(|i| ((i as f64) * 0.19).cos()).collect();
-        let a_w = CsrMatrix::<R, F>::from_host(client, nrows_w, ncols_w, &rp, &ci, &to_typed(&vals))
-            .unwrap();
+        let a_w =
+            CsrMatrix::<R, F>::from_host(client, nrows_w, ncols_w, &rp, &ci, &to_typed(&vals))
+                .unwrap();
         let x_w_dev = DeviceVec::<R, F>::from_slice(client, &to_typed(&x_w));
         let mut y_w_ref = vec![0.0; nrows_w];
         cpu_csr_spmv(nrows_w, &rp, &ci, &vals, &x_w, 1.25, 0.0, &mut y_w_ref);
@@ -565,7 +650,9 @@ fn suite_pcg<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
             (40usize, 1e-5, 1e-4)
         };
         let (rp, ci, vals) = build_1d_poisson(n);
-        let b_host: Vec<f64> = (0..n).map(|i| ((i + 1) as f64 * 0.07).sin() + 0.5).collect();
+        let b_host: Vec<f64> = (0..n)
+            .map(|i| ((i + 1) as f64 * 0.07).sin() + 0.5)
+            .collect();
         let a = CsrMatrix::<R, F>::from_host(client, n, n, &rp, &ci, &to_typed(&vals)).unwrap();
         let b = DeviceVec::<R, F>::from_slice(client, &to_typed(&b_host));
         let cfg = IterativeConfig {
@@ -577,7 +664,10 @@ fn suite_pcg<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
 
         let mut x_id = DeviceVec::<R, F>::zeros(client, n);
         let rep_id = pcg_solve(client, &a, &IdentityPreconditioner, &b, &mut x_id, &cfg).unwrap();
-        assert!(rep_id.converged, "1D Poisson Identity PCG failed: {rep_id:?}");
+        assert!(
+            rep_id.converged,
+            "1D Poisson Identity PCG failed: {rep_id:?}"
+        );
         let true_rel_id =
             verify_true_residual(n, &rp, &ci, &vals, &b_host, &x_id.to_vec(client).unwrap());
         assert!(
@@ -588,7 +678,10 @@ fn suite_pcg<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         let jacobi = JacobiPreconditioner::from_csr(client, &a).unwrap();
         let mut x_jac = DeviceVec::<R, F>::zeros(client, n);
         let rep_jac = pcg_solve(client, &a, &jacobi, &b, &mut x_jac, &cfg).unwrap();
-        assert!(rep_jac.converged, "1D Poisson Jacobi PCG failed: {rep_jac:?}");
+        assert!(
+            rep_jac.converged,
+            "1D Poisson Jacobi PCG failed: {rep_jac:?}"
+        );
         let true_rel_jac =
             verify_true_residual(n, &rp, &ci, &vals, &b_host, &x_jac.to_vec(client).unwrap());
         assert!(
@@ -745,30 +838,18 @@ fn suite_error_handling<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
     ));
 
     // Zero diagonal in JacobiPreconditioner.
-    let zero_diag = CsrMatrix::<R, F>::from_host(
-        client,
-        2,
-        2,
-        &[0, 1, 2],
-        &[0, 0],
-        &to_typed(&[2.0, 1.0]),
-    )
-    .unwrap();
+    let zero_diag =
+        CsrMatrix::<R, F>::from_host(client, 2, 2, &[0, 1, 2], &[0, 0], &to_typed(&[2.0, 1.0]))
+            .unwrap();
     assert!(matches!(
         JacobiPreconditioner::from_csr(client, &zero_diag),
         Err(LibreSparseError::NumericalBreakdown { .. })
     ));
 
     // Indefinite matrix causes NumericalBreakdown in pcg_solve.
-    let indef = CsrMatrix::<R, F>::from_host(
-        client,
-        2,
-        2,
-        &[0, 1, 2],
-        &[0, 1],
-        &to_typed(&[-2.0, -3.0]),
-    )
-    .unwrap();
+    let indef =
+        CsrMatrix::<R, F>::from_host(client, 2, 2, &[0, 1, 2], &[0, 1], &to_typed(&[-2.0, -3.0]))
+            .unwrap();
     let b = DeviceVec::<R, F>::from_slice(client, &to_typed(&[1.0, 1.0]));
     let mut x = DeviceVec::<R, F>::zeros(client, 2);
     let cfg = IterativeConfig {
@@ -788,7 +869,14 @@ fn suite_error_handling<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         ..Default::default()
     };
     assert!(matches!(
-        pcg_solve(client, &indef, &IdentityPreconditioner, &b, &mut x, &bad_cfg),
+        pcg_solve(
+            client,
+            &indef,
+            &IdentityPreconditioner,
+            &b,
+            &mut x,
+            &bad_cfg
+        ),
         Err(LibreSparseError::InvalidConfig(_))
     ));
 }
@@ -908,296 +996,295 @@ mod common;
 
 #[allow(dead_code, unused_imports)]
 mod blas1_lm_helpers {
-use cubecl::prelude::*;
-use libresparse::{
-    BatchedDenseMatrix, BlockJacobiPreconditioner, CsrMatrix, CsrTransposePair, CsrTransposePlan,
-    DenseMatrix, DeviceScalar, DeviceVec, Diag, GmresConfig, Ic0Preconditioner,
-    IdentityPreconditioner, Ilu0Preconditioner, IterativeConfig, JacobiPreconditioner,
-    LibreSparseError, Side, Transpose, Uplo, axpby, bicgstab_solve, cgnr_solve, csr_add_diagonal,
-    csr_row_norms_sq, csr_scale_cols, csr_spmm, csr_spmv_op, csr_transpose, dense_add_diagonal,
-    gemm_strided_batched, gmres_solve, minres_solve, nrm2, nrm2_into, pcg_solve,
-    potrf_strided_batched, potrs_strided_batched, potrs_vec_strided_batched, syrk_strided_batched,
-    trsm_strided_batched,
-};
+    use cubecl::prelude::*;
+    use libresparse::{
+        BatchedDenseMatrix, BlockJacobiPreconditioner, CsrMatrix, CsrTransposePair,
+        CsrTransposePlan, DenseMatrix, DeviceScalar, DeviceVec, Diag, GmresConfig,
+        Ic0Preconditioner, IdentityPreconditioner, Ilu0Preconditioner, IterativeConfig,
+        JacobiPreconditioner, LibreSparseError, Side, Transpose, Uplo, axpby, bicgstab_solve,
+        cgnr_solve, csr_add_diagonal, csr_row_norms_sq, csr_scale_cols, csr_spmm, csr_spmv_op,
+        csr_transpose, dense_add_diagonal, gemm_strided_batched, gmres_solve, minres_solve, nrm2,
+        nrm2_into, pcg_solve, potrf_strided_batched, potrs_strided_batched,
+        potrs_vec_strided_batched, syrk_strided_batched, trsm_strided_batched,
+    };
 
-pub trait TestFloat: Float + CubeElement + num_traits::Float {
-    fn from_f64_lossy(v: f64) -> Self;
-    fn to_f64_val(self) -> f64;
-    fn is_f64() -> bool;
-}
+    pub trait TestFloat: Float + CubeElement + num_traits::Float {
+        fn from_f64_lossy(v: f64) -> Self;
+        fn to_f64_val(self) -> f64;
+        fn is_f64() -> bool;
+    }
 
-impl TestFloat for f32 {
-    fn from_f64_lossy(v: f64) -> Self {
-        v as f32
+    impl TestFloat for f32 {
+        fn from_f64_lossy(v: f64) -> Self {
+            v as f32
+        }
+        fn to_f64_val(self) -> f64 {
+            self as f64
+        }
+        fn is_f64() -> bool {
+            false
+        }
     }
-    fn to_f64_val(self) -> f64 {
-        self as f64
-    }
-    fn is_f64() -> bool {
-        false
-    }
-}
 
-impl TestFloat for f64 {
-    fn from_f64_lossy(v: f64) -> Self {
-        v
+    impl TestFloat for f64 {
+        fn from_f64_lossy(v: f64) -> Self {
+            v
+        }
+        fn to_f64_val(self) -> f64 {
+            self
+        }
+        fn is_f64() -> bool {
+            true
+        }
     }
-    fn to_f64_val(self) -> f64 {
-        self
+
+    fn splitmix64(seed: u64) -> u64 {
+        let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
     }
-    fn is_f64() -> bool {
-        true
+
+    fn det_val(seed: u64) -> f64 {
+        let u = ((splitmix64(seed) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+        2.0 * u - 1.0
     }
-}
 
-fn splitmix64(seed: u64) -> u64 {
-    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
-
-fn det_val(seed: u64) -> f64 {
-    let u = ((splitmix64(seed) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
-    2.0 * u - 1.0
-}
-
-fn build_poisson_2d<F: TestFloat>(
-    nx: usize,
-    ny: usize,
-    diag_shift: f64,
-) -> (usize, Vec<i32>, Vec<i32>, Vec<F>) {
-    let n = nx * ny;
-    let mut rp = Vec::with_capacity(n + 1);
-    let mut ci = Vec::new();
-    let mut vals = Vec::new();
-    rp.push(0i32);
-    for y in 0..ny {
-        for x in 0..nx {
-            let r = y * nx + x;
-            if y > 0 {
-                ci.push((r - nx) as i32);
-                vals.push(F::from_f64_lossy(-1.0));
+    fn build_poisson_2d<F: TestFloat>(
+        nx: usize,
+        ny: usize,
+        diag_shift: f64,
+    ) -> (usize, Vec<i32>, Vec<i32>, Vec<F>) {
+        let n = nx * ny;
+        let mut rp = Vec::with_capacity(n + 1);
+        let mut ci = Vec::new();
+        let mut vals = Vec::new();
+        rp.push(0i32);
+        for y in 0..ny {
+            for x in 0..nx {
+                let r = y * nx + x;
+                if y > 0 {
+                    ci.push((r - nx) as i32);
+                    vals.push(F::from_f64_lossy(-1.0));
+                }
+                if x > 0 {
+                    ci.push((r - 1) as i32);
+                    vals.push(F::from_f64_lossy(-1.0));
+                }
+                ci.push(r as i32);
+                vals.push(F::from_f64_lossy(4.0 + diag_shift));
+                if x + 1 < nx {
+                    ci.push((r + 1) as i32);
+                    vals.push(F::from_f64_lossy(-1.0));
+                }
+                if y + 1 < ny {
+                    ci.push((r + nx) as i32);
+                    vals.push(F::from_f64_lossy(-1.0));
+                }
+                rp.push(ci.len() as i32);
             }
-            if x > 0 {
-                ci.push((r - 1) as i32);
-                vals.push(F::from_f64_lossy(-1.0));
+        }
+        (n, rp, ci, vals)
+    }
+
+    /// Non-symmetric 2D convection-diffusion CSR matrix (`diag = 4 + shift`, asymmetric off-diagonals).
+    fn build_conv_diff_2d<F: TestFloat>(
+        nx: usize,
+        ny: usize,
+        conv_x: f64,
+        conv_y: f64,
+        diag_shift: f64,
+    ) -> (usize, Vec<i32>, Vec<i32>, Vec<F>) {
+        let n = nx * ny;
+        let mut rp = Vec::with_capacity(n + 1);
+        let mut ci = Vec::new();
+        let mut vals = Vec::new();
+        rp.push(0i32);
+        for y in 0..ny {
+            for x in 0..nx {
+                let r = y * nx + x;
+                if y > 0 {
+                    ci.push((r - nx) as i32);
+                    vals.push(F::from_f64_lossy(-1.0 - conv_y));
+                }
+                if x > 0 {
+                    ci.push((r - 1) as i32);
+                    vals.push(F::from_f64_lossy(-1.0 - conv_x));
+                }
+                ci.push(r as i32);
+                vals.push(F::from_f64_lossy(4.0 + diag_shift));
+                if x + 1 < nx {
+                    ci.push((r + 1) as i32);
+                    vals.push(F::from_f64_lossy(-1.0 + conv_x));
+                }
+                if y + 1 < ny {
+                    ci.push((r + nx) as i32);
+                    vals.push(F::from_f64_lossy(-1.0 + conv_y));
+                }
+                rp.push(ci.len() as i32);
             }
-            ci.push(r as i32);
-            vals.push(F::from_f64_lossy(4.0 + diag_shift));
-            if x + 1 < nx {
-                ci.push((r + 1) as i32);
-                vals.push(F::from_f64_lossy(-1.0));
+        }
+        (n, rp, ci, vals)
+    }
+
+    /// Symmetric indefinite saddle-point / shifted 2D matrix: alternating positive & negative signs
+    /// with strong off-diagonal coupling so eigenvalues span both signs.
+    fn build_symmetric_indefinite<F: TestFloat>(n: usize) -> (Vec<i32>, Vec<i32>, Vec<F>) {
+        let mut rp = Vec::with_capacity(n + 1);
+        let mut ci = Vec::new();
+        let mut vals = Vec::new();
+        rp.push(0i32);
+        for i in 0..n {
+            if i >= 2 {
+                ci.push((i - 2) as i32);
+                vals.push(F::from_f64_lossy(0.35));
             }
-            if y + 1 < ny {
-                ci.push((r + nx) as i32);
-                vals.push(F::from_f64_lossy(-1.0));
+            if i >= 1 {
+                ci.push((i - 1) as i32);
+                vals.push(F::from_f64_lossy(-0.8));
+            }
+            let d = if i % 2 == 0 { 3.5 } else { -3.2 };
+            ci.push(i as i32);
+            vals.push(F::from_f64_lossy(d));
+            if i + 1 < n {
+                ci.push((i + 1) as i32);
+                vals.push(F::from_f64_lossy(-0.8));
+            }
+            if i + 2 < n {
+                ci.push((i + 2) as i32);
+                vals.push(F::from_f64_lossy(0.35));
             }
             rp.push(ci.len() as i32);
         }
+        (rp, ci, vals)
     }
-    (n, rp, ci, vals)
-}
 
-/// Non-symmetric 2D convection-diffusion CSR matrix (`diag = 4 + shift`, asymmetric off-diagonals).
-fn build_conv_diff_2d<F: TestFloat>(
-    nx: usize,
-    ny: usize,
-    conv_x: f64,
-    conv_y: f64,
-    diag_shift: f64,
-) -> (usize, Vec<i32>, Vec<i32>, Vec<F>) {
-    let n = nx * ny;
-    let mut rp = Vec::with_capacity(n + 1);
-    let mut ci = Vec::new();
-    let mut vals = Vec::new();
-    rp.push(0i32);
-    for y in 0..ny {
-        for x in 0..nx {
-            let r = y * nx + x;
-            if y > 0 {
-                ci.push((r - nx) as i32);
-                vals.push(F::from_f64_lossy(-1.0 - conv_y));
+    /// Build a rectangular overdetermined sparse Jacobian `J` (`m × n`, `m > n`) with full column rank.
+    fn build_rect_jacobian<F: TestFloat>(m: usize, n: usize) -> (Vec<i32>, Vec<i32>, Vec<F>) {
+        let mut rp = Vec::with_capacity(m + 1);
+        let mut ci = Vec::new();
+        let mut vals = Vec::new();
+        rp.push(0i32);
+        for r in 0..m {
+            let mut cols = Vec::new();
+            let c0 = r % n;
+            cols.push(c0);
+            let c1 = (r * 3 + 1) % n;
+            if !cols.contains(&c1) {
+                cols.push(c1);
             }
-            if x > 0 {
-                ci.push((r - 1) as i32);
-                vals.push(F::from_f64_lossy(-1.0 - conv_x));
+            let c2 = (r * 7 + 5) % n;
+            if !cols.contains(&c2) {
+                cols.push(c2);
             }
-            ci.push(r as i32);
-            vals.push(F::from_f64_lossy(4.0 + diag_shift));
-            if x + 1 < nx {
-                ci.push((r + 1) as i32);
-                vals.push(F::from_f64_lossy(-1.0 + conv_x));
-            }
-            if y + 1 < ny {
-                ci.push((r + nx) as i32);
-                vals.push(F::from_f64_lossy(-1.0 + conv_y));
+            cols.sort_unstable();
+            for &c in &cols {
+                let v = if c == c0 {
+                    2.5 + 0.3 * det_val((r * 31 + c) as u64)
+                } else {
+                    0.5 * det_val((r * 37 + c + 11) as u64)
+                };
+                ci.push(c as i32);
+                vals.push(F::from_f64_lossy(v));
             }
             rp.push(ci.len() as i32);
         }
+        (rp, ci, vals)
     }
-    (n, rp, ci, vals)
-}
 
-/// Symmetric indefinite saddle-point / shifted 2D matrix: alternating positive & negative signs
-/// with strong off-diagonal coupling so eigenvalues span both signs.
-fn build_symmetric_indefinite<F: TestFloat>(n: usize) -> (Vec<i32>, Vec<i32>, Vec<F>) {
-    let mut rp = Vec::with_capacity(n + 1);
-    let mut ci = Vec::new();
-    let mut vals = Vec::new();
-    rp.push(0i32);
-    for i in 0..n {
-        if i >= 2 {
-            ci.push((i - 2) as i32);
-            vals.push(F::from_f64_lossy(0.35));
+    fn rel_err(got: &[f64], expected: &[f64]) -> f64 {
+        assert_eq!(got.len(), expected.len());
+        let mut num = 0.0;
+        let mut den = 0.0;
+        for (&g, &e) in got.iter().zip(expected.iter()) {
+            let d = g - e;
+            num += d * d;
+            den += e * e;
         }
-        if i >= 1 {
-            ci.push((i - 1) as i32);
-            vals.push(F::from_f64_lossy(-0.8));
-        }
-        let d = if i % 2 == 0 { 3.5 } else { -3.2 };
-        ci.push(i as i32);
-        vals.push(F::from_f64_lossy(d));
-        if i + 1 < n {
-            ci.push((i + 1) as i32);
-            vals.push(F::from_f64_lossy(-0.8));
-        }
-        if i + 2 < n {
-            ci.push((i + 2) as i32);
-            vals.push(F::from_f64_lossy(0.35));
-        }
-        rp.push(ci.len() as i32);
+        num.sqrt() / den.sqrt().max(1e-30)
     }
-    (rp, ci, vals)
-}
-
-/// Build a rectangular overdetermined sparse Jacobian `J` (`m × n`, `m > n`) with full column rank.
-fn build_rect_jacobian<F: TestFloat>(m: usize, n: usize) -> (Vec<i32>, Vec<i32>, Vec<F>) {
-    let mut rp = Vec::with_capacity(m + 1);
-    let mut ci = Vec::new();
-    let mut vals = Vec::new();
-    rp.push(0i32);
-    for r in 0..m {
-        let mut cols = Vec::new();
-        let c0 = r % n;
-        cols.push(c0);
-        let c1 = (r * 3 + 1) % n;
-        if !cols.contains(&c1) {
-            cols.push(c1);
-        }
-        let c2 = (r * 7 + 5) % n;
-        if !cols.contains(&c2) {
-            cols.push(c2);
-        }
-        cols.sort_unstable();
-        for &c in &cols {
-            let v = if c == c0 {
-                2.5 + 0.3 * det_val((r * 31 + c) as u64)
-            } else {
-                0.5 * det_val((r * 37 + c + 11) as u64)
-            };
-            ci.push(c as i32);
-            vals.push(F::from_f64_lossy(v));
-        }
-        rp.push(ci.len() as i32);
-    }
-    (rp, ci, vals)
-}
-
-fn rel_err(got: &[f64], expected: &[f64]) -> f64 {
-    assert_eq!(got.len(), expected.len());
-    let mut num = 0.0;
-    let mut den = 0.0;
-    for (&g, &e) in got.iter().zip(expected.iter()) {
-        let d = g - e;
-        num += d * d;
-        den += e * e;
-    }
-    num.sqrt() / den.sqrt().max(1e-30)
-}
-
 
     pub fn check_blas1_and_lm_helpers<R: Runtime, F: TestFloat>(client: &ComputeClient<R>) {
         let tol = if F::is_f64() { 1e-10 } else { 1e-4 };
-    // ------------------------------------------------------------------------
-    // 6. BLAS-1 & LM Device Helpers (axpby, nrm2, nrm2_into, dense_add_diagonal)
-    // ------------------------------------------------------------------------
-    {
-        let n = 64;
-        let x_h: Vec<F> = (0..n).map(|i| F::from_f64_lossy((i + 1) as f64)).collect();
-        let y_h: Vec<F> = (0..n)
-            .map(|i| F::from_f64_lossy(-0.5 * (i as f64)))
-            .collect();
-        let x_d = DeviceVec::from_slice(client, &x_h);
-        let mut y_d = DeviceVec::from_slice(client, &y_h);
-        axpby(
-            client,
-            F::from_f64_lossy(2.0),
-            &x_d,
-            F::from_f64_lossy(3.0),
-            &mut y_d,
-        )
-        .unwrap();
-        let y_got: Vec<f64> = y_d
-            .to_vec(client)
-            .unwrap()
-            .into_iter()
-            .map(|v| v.to_f64_val())
-            .collect();
-        let y_exp: Vec<f64> = (0..n)
-            .map(|i| 2.0 * x_h[i].to_f64_val() + 3.0 * y_h[i].to_f64_val())
-            .collect();
-        assert!(rel_err(&y_got, &y_exp) < tol);
+        // ------------------------------------------------------------------------
+        // 6. BLAS-1 & LM Device Helpers (axpby, nrm2, nrm2_into, dense_add_diagonal)
+        // ------------------------------------------------------------------------
+        {
+            let n = 64;
+            let x_h: Vec<F> = (0..n).map(|i| F::from_f64_lossy((i + 1) as f64)).collect();
+            let y_h: Vec<F> = (0..n)
+                .map(|i| F::from_f64_lossy(-0.5 * (i as f64)))
+                .collect();
+            let x_d = DeviceVec::from_slice(client, &x_h);
+            let mut y_d = DeviceVec::from_slice(client, &y_h);
+            axpby(
+                client,
+                F::from_f64_lossy(2.0),
+                &x_d,
+                F::from_f64_lossy(3.0),
+                &mut y_d,
+            )
+            .unwrap();
+            let y_got: Vec<f64> = y_d
+                .to_vec(client)
+                .unwrap()
+                .into_iter()
+                .map(|v| v.to_f64_val())
+                .collect();
+            let y_exp: Vec<f64> = (0..n)
+                .map(|i| 2.0 * x_h[i].to_f64_val() + 3.0 * y_h[i].to_f64_val())
+                .collect();
+            assert!(rel_err(&y_got, &y_exp) < tol);
 
-        let nr = nrm2(client, &x_d).unwrap().to_f64_val();
-        let mut nr_s = DeviceScalar::zero(client);
-        nrm2_into(client, &x_d, &mut nr_s).unwrap();
-        let nr2 = nr_s.to_host(client).unwrap().to_f64_val();
-        let exp_nr: f64 = x_h
-            .iter()
-            .map(|v| v.to_f64_val() * v.to_f64_val())
-            .sum::<f64>()
-            .sqrt();
-        assert!((nr - exp_nr).abs() / exp_nr < tol);
-        assert!((nr2 - exp_nr).abs() / exp_nr < tol);
+            let nr = nrm2(client, &x_d).unwrap().to_f64_val();
+            let mut nr_s = DeviceScalar::zero(client);
+            nrm2_into(client, &x_d, &mut nr_s).unwrap();
+            let nr2 = nr_s.to_host(client).unwrap().to_f64_val();
+            let exp_nr: f64 = x_h
+                .iter()
+                .map(|v| v.to_f64_val() * v.to_f64_val())
+                .sum::<f64>()
+                .sqrt();
+            assert!((nr - exp_nr).abs() / exp_nr < tol);
+            assert!((nr2 - exp_nr).abs() / exp_nr < tol);
 
-        // dense_add_diagonal
-        let mut dm = DenseMatrix::<R, F>::identity(client, 8);
-        let d_vec = DeviceVec::from_slice(
-            client,
-            &(0..8)
-                .map(|i| F::from_f64_lossy((i + 1) as f64))
-                .collect::<Vec<_>>(),
-        );
-        dense_add_diagonal(client, &mut dm, F::from_f64_lossy(2.0), Some(&d_vec)).unwrap();
-        let dm_h = dm.to_col_major_vec(client).unwrap();
-        for i in 0..8 {
-            let expected_diag = 1.0 + 2.0 * (i + 1) as f64;
-            assert!((dm_h[i + i * 8].to_f64_val() - expected_diag).abs() < tol);
+            // dense_add_diagonal
+            let mut dm = DenseMatrix::<R, F>::identity(client, 8);
+            let d_vec = DeviceVec::from_slice(
+                client,
+                &(0..8)
+                    .map(|i| F::from_f64_lossy((i + 1) as f64))
+                    .collect::<Vec<_>>(),
+            );
+            dense_add_diagonal(client, &mut dm, F::from_f64_lossy(2.0), Some(&d_vec)).unwrap();
+            let dm_h = dm.to_col_major_vec(client).unwrap();
+            for i in 0..8 {
+                let expected_diag = 1.0 + 2.0 * (i + 1) as f64;
+                assert!((dm_h[i + i * 8].to_f64_val() - expected_diag).abs() < tol);
+            }
+
+            // Also test JacobiPreconditioner compatibility with GMRES
+            let (pn, prp, pci, pvals) = build_poisson_2d::<F>(10, 10, 0.1);
+            let pa = CsrMatrix::from_host(client, pn, pn, &prp, &pci, &pvals).unwrap();
+            let jac = JacobiPreconditioner::from_csr(client, &pa).unwrap();
+            let pb = DeviceVec::fill(client, pn, F::from_f64_lossy(1.0));
+            let mut px = DeviceVec::zeros(client, pn);
+            let g_cfg = GmresConfig {
+                rtol: if F::is_f64() { 1e-8 } else { 1e-4 },
+                ..GmresConfig::default()
+            };
+            let g_rep = gmres_solve(client, &pa, &jac, &pb, &mut px, &g_cfg).unwrap();
+            assert!(g_rep.converged);
         }
-
-        // Also test JacobiPreconditioner compatibility with GMRES
-        let (pn, prp, pci, pvals) = build_poisson_2d::<F>(10, 10, 0.1);
-        let pa = CsrMatrix::from_host(client, pn, pn, &prp, &pci, &pvals).unwrap();
-        let jac = JacobiPreconditioner::from_csr(client, &pa).unwrap();
-        let pb = DeviceVec::fill(client, pn, F::from_f64_lossy(1.0));
-        let mut px = DeviceVec::zeros(client, pn);
-        let g_cfg = GmresConfig {
-            rtol: if F::is_f64() { 1e-8 } else { 1e-4 },
-            ..GmresConfig::default()
-        };
-        let g_rep = gmres_solve(client, &pa, &jac, &pb, &mut px, &g_cfg).unwrap();
-        assert!(g_rep.converged);
-    }
     }
 }
 
 macro_rules! backend_suite {
     ($mod_name:ident, $runtime:ty, $get_client:expr, $float:ty) => {
         mod $mod_name {
+            use super::*;
             #[allow(unused_imports)]
             use cubecl::Runtime;
-            use super::*;
 
             #[test]
             fn blas1_and_lm_helpers() {

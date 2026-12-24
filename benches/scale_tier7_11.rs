@@ -521,7 +521,10 @@ fn make_dense_ls_host<F: BenchFloat>(m: usize, n: usize, seed_base: u64) -> Vec<
 }
 
 fn bench_tier7_scale<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
-    println!("\n=== [SCALE Tier 7] Out-of-L2 Bundle Adjustment & Rank-Revealing LS ({}) ===", F::NAME);
+    println!(
+        "\n=== [SCALE Tier 7] Out-of-L2 Bundle Adjustment & Rank-Revealing LS ({}) ===",
+        F::NAME
+    );
     let elem_bytes = size_of::<F>() as f64;
 
     // 1a. BA-2000x100K (15,000 x 300,000, 27.0M nnz)
@@ -578,18 +581,23 @@ fn bench_tier7_scale<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
         );
 
         let mut elim = BlockSchurEliminator::analyze(client, &e).unwrap();
-        let b_csr = CsrMatrix::from_host(client, n_b, n_b, &ba.b_rp, &ba.b_ci, &ba.b_csr_vals).unwrap();
+        let b_csr =
+            CsrMatrix::from_host(client, n_b, n_b, &ba.b_rp, &ba.b_ci, &ba.b_csr_vals).unwrap();
         let c_dev = DeviceVec::from_slice(client, &ba.c_flat);
         let g_b = make_rhs::<R, F>(client, n_b, 100);
         let g_c = make_rhs::<R, F>(client, n_c, 5000);
         let mut rhs_s = DeviceVec::zeros(client, n_b);
-        let csr_plan = elim.build_csr_plan(client, Some((&ba.b_rp, &ba.b_ci))).unwrap();
+        let csr_plan = elim
+            .build_csr_plan(client, Some((&ba.b_rp, &ba.b_ci)))
+            .unwrap();
         let mut s_csr = csr_plan.allocate_schur_csr::<F>(client).unwrap();
 
         // Warmup
         elim.factorize_c(client, &c_dev, &e).unwrap();
-        elim.eliminate_rhs(client, &e, &g_b, &g_c, &mut rhs_s).unwrap();
-        elim.eliminate_csr(client, &csr_plan, Some(&b_csr), &mut s_csr).unwrap();
+        elim.eliminate_rhs(client, &e, &g_b, &g_c, &mut rhs_s)
+            .unwrap();
+        elim.eliminate_csr(client, &csr_plan, Some(&b_csr), &mut s_csr)
+            .unwrap();
         sync_device(client);
 
         let mut s_fac = Vec::new();
@@ -597,12 +605,14 @@ fn bench_tier7_scale<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
         for _ in 0..5 {
             let t0 = Instant::now();
             elim.factorize_c(client, &c_dev, &e).unwrap();
-            elim.eliminate_rhs(client, &e, &g_b, &g_c, &mut rhs_s).unwrap();
+            elim.eliminate_rhs(client, &e, &g_b, &g_c, &mut rhs_s)
+                .unwrap();
             sync_device(client);
             s_fac.push(t0.elapsed().as_secs_f64() * 1e3);
 
             let t1 = Instant::now();
-            elim.eliminate_csr(client, &csr_plan, Some(&b_csr), &mut s_csr).unwrap();
+            elim.eliminate_csr(client, &csr_plan, Some(&b_csr), &mut s_csr)
+                .unwrap();
             sync_device(client);
             s_elim.push(t1.elapsed().as_secs_f64() * 1e3);
         }
@@ -678,8 +688,7 @@ fn bench_tier7_scale<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
             s_qp3.push(t0.elapsed().as_secs_f64() * 1e3);
         }
         let m_qp3 = median_ms(s_qp3);
-        let flops = 2.0 * (m as f64) * (n as f64) * (n as f64)
-            - (2.0 / 3.0) * (n as f64).powi(3);
+        let flops = 2.0 * (m as f64) * (n as f64) * (n as f64) - (2.0 / 3.0) * (n as f64).powi(3);
         println!(
             "[T7 geqp3 4096x4096 {}] {m_qp3:.2} ms ({:.1} GF/s)",
             F::NAME,
@@ -691,7 +700,9 @@ fn bench_tier7_scale<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
     {
         let (m, n) = (4096usize, 2048usize);
         let a_h = make_dense_ls_host::<F>(m, n, 77);
-        let b_h: Vec<F> = (0..m).map(|i| F::from_f64_lossy(det_val(900 + i as u64))).collect();
+        let b_h: Vec<F> = (0..m)
+            .map(|i| F::from_f64_lossy(det_val(900 + i as u64)))
+            .collect();
         let a_dev = DenseMatrix::from_col_major(client, m, n, &a_h).unwrap();
         let b_dev = DeviceVec::from_slice(client, &b_h);
         let _ = gelsd(client, &a_dev, &b_dev, Some(-1.0)).unwrap();
@@ -897,15 +908,21 @@ fn bench_tier7_ir_scale<R: Runtime>(client: &ComputeClient<R>) {
             LdltConfig::default(),
         )
         .unwrap();
-        let mut ldlt32 =
-            SparseLdlt::<R, f32>::analyze_with_config(client, ni, &rp, &ci, ord, LdltConfig::default())
-                .unwrap();
+        let mut ldlt32 = SparseLdlt::<R, f32>::analyze_with_config(
+            client,
+            ni,
+            &rp,
+            &ci,
+            ord,
+            LdltConfig::default(),
+        )
+        .unwrap();
         let mut x64 = DeviceVec::zeros(client, ni);
         let mut xmp = DeviceVec::zeros(client, ni);
         ldlt64.factorize(client, &a).unwrap();
         ldlt64.solve(client, &b, &mut x64).unwrap();
-        let _ =
-            mixed_precision_sparse_ldlt_solve(client, &a, &mut ldlt32, &b, &mut xmp, &rcfg).unwrap();
+        let _ = mixed_precision_sparse_ldlt_solve(client, &a, &mut ldlt32, &b, &mut xmp, &rcfg)
+            .unwrap();
         sync_device(client);
 
         let mut s64 = Vec::new();
@@ -955,8 +972,10 @@ fn bench_tier7_ir_scale<R: Runtime>(client: &ComputeClient<R>) {
             ordering: Ordering::NestedDissection,
             ..Default::default()
         };
-        let mut slu64 = SparseLu::<R, f64>::analyze_with_config(client, nu, &rp, &ci, &cfg_lu).unwrap();
-        let mut slu32 = SparseLu::<R, f32>::analyze_with_config(client, nu, &rp, &ci, &cfg_lu).unwrap();
+        let mut slu64 =
+            SparseLu::<R, f64>::analyze_with_config(client, nu, &rp, &ci, &cfg_lu).unwrap();
+        let mut slu32 =
+            SparseLu::<R, f32>::analyze_with_config(client, nu, &rp, &ci, &cfg_lu).unwrap();
         let mut x64 = DeviceVec::zeros(client, nu);
         let mut xmp = DeviceVec::zeros(client, nu);
         let mut xgir = DeviceVec::zeros(client, nu);
@@ -980,17 +999,15 @@ fn bench_tier7_ir_scale<R: Runtime>(client: &ComputeClient<R>) {
             s64.push(t0.elapsed().as_secs_f64() * 1e3);
 
             let t1 = Instant::now();
-            let rep =
-                mixed_precision_sparse_lu_solve(client, &a, &mut slu32, &b, &mut xmp, &rcfg)
-                    .unwrap();
+            let rep = mixed_precision_sparse_lu_solve(client, &a, &mut slu32, &b, &mut xmp, &rcfg)
+                .unwrap();
             sync_device(client);
             smp.push(t1.elapsed().as_secs_f64() * 1e3);
             iters = rep.iterations;
 
             let t2 = Instant::now();
-            let _ =
-                mixed_precision_gmres_ir_refine(client, &a, &mut slu32, &b, &mut xgir, &rcfg)
-                    .unwrap();
+            let _ = mixed_precision_gmres_ir_refine(client, &a, &mut slu32, &b, &mut xgir, &rcfg)
+                .unwrap();
             sync_device(client);
             sgir.push(t2.elapsed().as_secs_f64() * 1e3);
         }
@@ -1066,7 +1083,10 @@ fn build_block_2d_spd<R: Runtime, F: BenchFloat>(
 }
 
 fn bench_tier8_scale<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
-    println!("\n=== [SCALE Tier 8] Out-of-L2 BSR SpMM (512^2) & 1M-DOF SA-AMG ({}) ===", F::NAME);
+    println!(
+        "\n=== [SCALE Tier 8] Out-of-L2 BSR SpMM (512^2) & 1M-DOF SA-AMG ({}) ===",
+        F::NAME
+    );
 
     // 2a. BSR SpMM on 512x512 block grid (262,144 block rows, 1.31M blocks)
     let g_bsr = 512usize;
@@ -1212,7 +1232,9 @@ fn build_sparse_rsvd_matrix<R: Runtime, F: BenchFloat>(
     let mut row_cols = Vec::with_capacity(nnz_per_row);
     for i in 0..m {
         row_cols.clear();
-        let mut s = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(17);
+        let mut s = (i as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(17);
         while row_cols.len() < nnz_per_row {
             s = splitmix64(s);
             let c = (s as usize) % n;
@@ -1271,7 +1293,10 @@ fn build_dense_rsvd_matrix<R: Runtime, F: BenchFloat>(
 }
 
 fn bench_tier9_scale<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
-    println!("\n=== [SCALE Tier 9] Out-of-L2 LOBPCG+AMG & Large rSVD ({}) ===", F::NAME);
+    println!(
+        "\n=== [SCALE Tier 9] Out-of-L2 LOBPCG+AMG & Large rSVD ({}) ===",
+        F::NAME
+    );
 
     // 3a. LOBPCG + SA-AMG on 2D 1024^2 (1.05M) & 3D 64^3 (262K)
     let eig_tol = if F::is_f64() { 1.0e-8 } else { 1.0e-4 };
@@ -1286,7 +1311,8 @@ fn bench_tier9_scale<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
         };
         let n = a.nrows();
         let t_s = Instant::now();
-        let amg = AmgPreconditioner::from_csr_with_config(client, &a, AmgConfig::default()).unwrap();
+        let amg =
+            AmgPreconditioner::from_csr_with_config(client, &a, AmgConfig::default()).unwrap();
         sync_device(client);
         let setup_ms = t_s.elapsed().as_secs_f64() * 1e3;
 
@@ -1742,7 +1768,10 @@ fn bench_t10_ns_grid<R: Runtime, F: BenchFloat>(
 }
 
 fn bench_tier10_scale<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
-    println!("\n=== [SCALE Tier 10] Out-of-L2 Preconditioners, Equilibration & RCM ({}) ===", F::NAME);
+    println!(
+        "\n=== [SCALE Tier 10] Out-of-L2 Preconditioners, Equilibration & RCM ({}) ===",
+        F::NAME
+    );
 
     // 4a. SPD grids
     {
@@ -1944,7 +1973,10 @@ fn make_spd_host<F: BenchFloat>(n: usize, seed_base: u64) -> Vec<F> {
 }
 
 fn bench_tier11_scale<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
-    println!("\n=== [SCALE Tier 11] Out-of-L2 Dense Spectral, Bunch-Kaufman, Rank Updates & Batched ({}) ===", F::NAME);
+    println!(
+        "\n=== [SCALE Tier 11] Out-of-L2 Dense Spectral, Bunch-Kaufman, Rank Updates & Batched ({}) ===",
+        F::NAME
+    );
 
     // 5a. Non-Symmetric Eigensolver & Real Schur at n = 1024 and n = 2048
     for &(n, reps, do_vectors) in &[(1024usize, 2usize, true), (2048usize, 1usize, false)] {
@@ -2211,7 +2243,12 @@ fn bench_tier11_scale<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
     // 5d. Scaled Variable-Size Batched BLAS/LAPACK
     let vbat_configs: [(&str, usize, [usize; 8], usize); 2] = [
         ("10000x(4..64) ", 10_000, [4, 8, 12, 16, 24, 32, 48, 64], 16),
-        ("2000x(24..128)", 2_000, [24, 32, 48, 64, 80, 96, 112, 128], 32),
+        (
+            "2000x(24..128)",
+            2_000,
+            [24, 32, 48, 64, 80, 96, 112, 128],
+            32,
+        ),
     ];
     for &(label, batch, table, nrhs_trsm) in &vbat_configs {
         let mut a_spd_blocks: Vec<(usize, usize, Vec<F>)> = Vec::with_capacity(batch);
@@ -2244,10 +2281,14 @@ fn bench_tier11_scale<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
         fn as_refs<T>(v: &[(usize, usize, Vec<T>)]) -> Vec<(usize, usize, &[T])> {
             v.iter().map(|(r, c, d)| (*r, *c, d.as_slice())).collect()
         }
-        let a_spd_v = VariableBatchedMatrix::from_host_blocks(client, &as_refs(&a_spd_blocks)).unwrap();
-        let a_gen_v = VariableBatchedMatrix::from_host_blocks(client, &as_refs(&a_gen_blocks)).unwrap();
-        let b_sq_v = VariableBatchedMatrix::from_host_blocks(client, &as_refs(&b_sq_blocks)).unwrap();
-        let b_rhs_v = VariableBatchedMatrix::from_host_blocks(client, &as_refs(&b_rhs_blocks)).unwrap();
+        let a_spd_v =
+            VariableBatchedMatrix::from_host_blocks(client, &as_refs(&a_spd_blocks)).unwrap();
+        let a_gen_v =
+            VariableBatchedMatrix::from_host_blocks(client, &as_refs(&a_gen_blocks)).unwrap();
+        let b_sq_v =
+            VariableBatchedMatrix::from_host_blocks(client, &as_refs(&b_sq_blocks)).unwrap();
+        let b_rhs_v =
+            VariableBatchedMatrix::from_host_blocks(client, &as_refs(&b_rhs_blocks)).unwrap();
         let mut c_sq_v =
             VariableBatchedMatrix::from_host_blocks(client, &as_refs(&c_sq_blocks)).unwrap();
         drop(a_spd_blocks);
@@ -2394,8 +2435,8 @@ fn bench_tier11_scale<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>) {
         drop(sym_h);
         drop(gen_h);
 
-        let _ = syevd_strided_batched(client, Uplo::Lower, EigJob::ValuesAndVectors, &sym_dev)
-            .unwrap();
+        let _ =
+            syevd_strided_batched(client, Uplo::Lower, EigJob::ValuesAndVectors, &sym_dev).unwrap();
         let _ = gesvd_strided_batched(client, SvdJob::Thin, &gen_dev).unwrap();
         sync_device(client);
 
@@ -2432,7 +2473,10 @@ fn run_backend<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_nam
         return;
     }
     println!("\n======================================================================");
-    println!("  Scaled Tiers 7-11 Benchmark — {backend_name} ({})", F::NAME);
+    println!(
+        "  Scaled Tiers 7-11 Benchmark — {backend_name} ({})",
+        F::NAME
+    );
     println!("======================================================================");
 
     if want_section("tier7") {

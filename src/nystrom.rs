@@ -1210,10 +1210,7 @@ pub fn nystrom_approx<
 
     let (lambda_all, u_hat_k) = if l <= 128 {
         let (sigma_host, u_hat_host, _vt_hat) = cpu_small_svd(l, &r_z_host);
-        let lambda_all: Vec<f64> = sigma_host
-            .iter()
-            .map(|&s| (s * s - nu).max(0.0))
-            .collect();
+        let lambda_all: Vec<f64> = sigma_host.iter().map(|&s| (s * s - nu).max(0.0)).collect();
         let u_hat_k = f64_col_major_to_dense::<R, F>(client, l, k, &u_hat_host[..(l * k)])?;
         (lambda_all, u_hat_k)
     } else {

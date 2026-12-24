@@ -1617,7 +1617,10 @@ fn read_u32_at<R: Runtime>(client: &ComputeClient<R>, buf: &Handle, idx: usize) 
         .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
     let slice = u32::from_bytes(&bytes);
     slice.get(idx).copied().ok_or_else(|| {
-        LibreSparseError::DeviceError(format!("short u32 read at index {idx} (len {})", slice.len()))
+        LibreSparseError::DeviceError(format!(
+            "short u32 read at index {idx} (len {})",
+            slice.len()
+        ))
     })
 }
 
@@ -1936,12 +1939,7 @@ fn build_sa_prolongator<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         );
     }
     let p0 = CsrMatrix::<R, F>::from_raw_parts_unchecked(
-        n,
-        num_aggs,
-        p0_nnz,
-        p0_row_ptr,
-        p0_col_ind,
-        p0_values,
+        n, num_aggs, p0_nnz, p0_row_ptr, p0_col_ind, p0_values,
     );
 
     // Compute exact deterministic aggregate norms via P_0^T (zero float atomics).
@@ -2388,11 +2386,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AmgPreconditioner<R
                 AmgMethod::SmoothedAggregation => {
                     build_sa_prolongator(client, &cur_a, &s, &cur_b, config.smooth_prolongator)?
                 }
-                AmgMethod::Classical => build_classical_prolongator(client, &cur_a, &s)?
-                    .map(|p| {
-                        let nc = p.ncols();
-                        (p, DeviceVec::<R, F>::fill(client, nc, F::new(1.0)))
-                    }),
+                AmgMethod::Classical => build_classical_prolongator(client, &cur_a, &s)?.map(|p| {
+                    let nc = p.ncols();
+                    (p, DeviceVec::<R, F>::fill(client, nc, F::new(1.0)))
+                }),
             };
 
             let Some((p, next_b)) = prolong_opt else {
@@ -2677,8 +2674,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AmgPreconditioner<R
 
                     self.run_cycle(client, lvl_idx + 1, &b_c, &mut c1)?;
                     csr_spmv(client, F::new(1.0), a_next, &c1, F::new(0.0), &mut v1)?;
-                    let rho1 = dot(client, &c1, &v1)?.to_host(client)?.to_f64().unwrap_or(0.0);
-                    let alpha1 = dot(client, &c1, &b_c)?.to_host(client)?.to_f64().unwrap_or(0.0);
+                    let rho1 = dot(client, &c1, &v1)?
+                        .to_host(client)?
+                        .to_f64()
+                        .unwrap_or(0.0);
+                    let alpha1 = dot(client, &c1, &b_c)?
+                        .to_host(client)?
+                        .to_f64()
+                        .unwrap_or(0.0);
                     let norm_b = nrm2(client, &b_c)?.to_f64().unwrap_or(0.0);
 
                     if rho1 <= 1e-30 || !rho1.is_finite() {
@@ -2694,9 +2697,18 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> AmgPreconditioner<R
                         } else {
                             self.run_cycle(client, lvl_idx + 1, &t, &mut c2)?;
                             csr_spmv(client, F::new(1.0), a_next, &c2, F::new(0.0), &mut v2)?;
-                            let gamma = dot(client, &c2, &v1)?.to_host(client)?.to_f64().unwrap_or(0.0);
-                            let beta = dot(client, &c2, &v2)?.to_host(client)?.to_f64().unwrap_or(0.0);
-                            let alpha2 = dot(client, &c2, &t)?.to_host(client)?.to_f64().unwrap_or(0.0);
+                            let gamma = dot(client, &c2, &v1)?
+                                .to_host(client)?
+                                .to_f64()
+                                .unwrap_or(0.0);
+                            let beta = dot(client, &c2, &v2)?
+                                .to_host(client)?
+                                .to_f64()
+                                .unwrap_or(0.0);
+                            let alpha2 = dot(client, &c2, &t)?
+                                .to_host(client)?
+                                .to_f64()
+                                .unwrap_or(0.0);
                             let rho2 = beta - (gamma * gamma) / rho1;
                             if rho2 > 1e-30 && rho2.is_finite() {
                                 let w1 = s1 - (gamma * alpha2) / (rho1 * rho2);

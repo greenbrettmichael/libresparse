@@ -690,45 +690,46 @@ fn py_mp_dense_chol_lowp(
         atol,
     )?;
     let mut x = PyDeviceVec::zeros_typed(&a.ctx, n, dt)?;
-    let rep = match (&a.inner, &b.inner, &mut x.inner, a.ctx.handle.as_ref()) {
-        #[cfg(feature = "cuda")]
-        (
-            DenseInner::CudaF32(am),
-            VecInner::CudaF32(bv),
-            VecInner::CudaF32(xv),
-            ClientHandle::Cuda { client, .. },
-        ) => mixed_precision_dense_cholesky_lowp_solve(client, am, bv, xv, &cfg)
-            .map_err(map_err)?,
-        #[cfg(feature = "cuda")]
-        (
-            DenseInner::CudaF64(am),
-            VecInner::CudaF64(bv),
-            VecInner::CudaF64(xv),
-            ClientHandle::Cuda { client, .. },
-        ) => mixed_precision_dense_cholesky_lowp_solve(client, am, bv, xv, &cfg)
-            .map_err(map_err)?,
-        #[cfg(feature = "wgpu")]
-        (
-            DenseInner::WgpuF32(am),
-            VecInner::WgpuF32(bv),
-            VecInner::WgpuF32(xv),
-            ClientHandle::Wgpu { client, .. },
-        ) => mixed_precision_dense_cholesky_lowp_solve(client, am, bv, xv, &cfg)
-            .map_err(map_err)?,
-        #[cfg(feature = "wgpu-spirv")]
-        (
-            DenseInner::WgpuF64(am),
-            VecInner::WgpuF64(bv),
-            VecInner::WgpuF64(xv),
-            ClientHandle::Wgpu { client, .. },
-        ) => mixed_precision_dense_cholesky_lowp_solve(client, am, bv, xv, &cfg)
-            .map_err(map_err)?,
-        _ => {
-            return Err(PyTypeError::new_err(
-                "backend or dtype mismatch between A and b",
-            ));
-        }
-    };
+    let rep =
+        match (&a.inner, &b.inner, &mut x.inner, a.ctx.handle.as_ref()) {
+            #[cfg(feature = "cuda")]
+            (
+                DenseInner::CudaF32(am),
+                VecInner::CudaF32(bv),
+                VecInner::CudaF32(xv),
+                ClientHandle::Cuda { client, .. },
+            ) => mixed_precision_dense_cholesky_lowp_solve(client, am, bv, xv, &cfg)
+                .map_err(map_err)?,
+            #[cfg(feature = "cuda")]
+            (
+                DenseInner::CudaF64(am),
+                VecInner::CudaF64(bv),
+                VecInner::CudaF64(xv),
+                ClientHandle::Cuda { client, .. },
+            ) => mixed_precision_dense_cholesky_lowp_solve(client, am, bv, xv, &cfg)
+                .map_err(map_err)?,
+            #[cfg(feature = "wgpu")]
+            (
+                DenseInner::WgpuF32(am),
+                VecInner::WgpuF32(bv),
+                VecInner::WgpuF32(xv),
+                ClientHandle::Wgpu { client, .. },
+            ) => mixed_precision_dense_cholesky_lowp_solve(client, am, bv, xv, &cfg)
+                .map_err(map_err)?,
+            #[cfg(feature = "wgpu-spirv")]
+            (
+                DenseInner::WgpuF64(am),
+                VecInner::WgpuF64(bv),
+                VecInner::WgpuF64(xv),
+                ClientHandle::Wgpu { client, .. },
+            ) => mixed_precision_dense_cholesky_lowp_solve(client, am, bv, xv, &cfg)
+                .map_err(map_err)?,
+            _ => {
+                return Err(PyTypeError::new_err(
+                    "backend or dtype mismatch between A and b",
+                ));
+            }
+        };
     Ok((x, rep.into()))
 }
 
@@ -992,8 +993,8 @@ fn py_mp_sparse_chol_lowp(
                     }
                 }
             } else {
-                let mut sf = SparseCholesky::<_, f32>::analyze_csr(client, am, ord)
-                    .map_err(map_err)?;
+                let mut sf =
+                    SparseCholesky::<_, f32>::analyze_csr(client, am, ord).map_err(map_err)?;
                 mixed_precision_sparse_cholesky_lowp_solve(client, am, &mut sf, bv, xv, &cfg)
                     .map_err(map_err)?
             }
@@ -1018,8 +1019,8 @@ fn py_mp_sparse_chol_lowp(
                     }
                 }
             } else {
-                let mut sf = SparseCholesky::<_, f32>::analyze_csr(client, am, ord)
-                    .map_err(map_err)?;
+                let mut sf =
+                    SparseCholesky::<_, f32>::analyze_csr(client, am, ord).map_err(map_err)?;
                 mixed_precision_sparse_cholesky_lowp_solve(client, am, &mut sf, bv, xv, &cfg)
                     .map_err(map_err)?
             }
@@ -1044,8 +1045,8 @@ fn py_mp_sparse_chol_lowp(
                     }
                 }
             } else {
-                let mut sf = SparseCholesky::<_, f32>::analyze_csr(client, am, ord)
-                    .map_err(map_err)?;
+                let mut sf =
+                    SparseCholesky::<_, f32>::analyze_csr(client, am, ord).map_err(map_err)?;
                 mixed_precision_sparse_cholesky_lowp_solve(client, am, &mut sf, bv, xv, &cfg)
                     .map_err(map_err)?
             }
@@ -1070,8 +1071,8 @@ fn py_mp_sparse_chol_lowp(
                     }
                 }
             } else {
-                let mut sf = SparseCholesky::<_, f32>::analyze_csr(client, am, ord)
-                    .map_err(map_err)?;
+                let mut sf =
+                    SparseCholesky::<_, f32>::analyze_csr(client, am, ord).map_err(map_err)?;
                 mixed_precision_sparse_cholesky_lowp_solve(client, am, &mut sf, bv, xv, &cfg)
                     .map_err(map_err)?
             }

@@ -261,11 +261,7 @@ fn scatter_a_to_l_kernel<F: Float>(
 }
 
 #[cube(launch_unchecked)]
-fn batched_zero_chunks_kernel<F: Float>(
-    cb: &mut Array<F>,
-    chunks: &Array<u32>,
-    num_chunks: u32,
-) {
+fn batched_zero_chunks_kernel<F: Float>(cb: &mut Array<F>, chunks: &Array<u32>, num_chunks: u32) {
     let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
     if bidx >= num_chunks as usize {
         terminate!();
@@ -454,8 +450,8 @@ fn smem_sym_swap<F: Float>(
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn batched_snode_bk_small_kernel<F: Float + CubeElement>(
     l_values: &mut Array<F>,
-    d_data: &mut Array<F>,       // [2*col] = d_diag, [2*col + 1] = d_sub
-    p_meta: &mut Array<u32>,     // [2*col] = d_type (0=zero, 1=1x1, 2=2x2_first, 3=2x2_second), [2*col+1] = local_perm
+    d_data: &mut Array<F>,   // [2*col] = d_diag, [2*col + 1] = d_sub
+    p_meta: &mut Array<u32>, // [2*col] = d_type (0=zero, 1=1x1, 2=2x2_first, 3=2x2_second), [2*col+1] = local_perm
     inertia: &mut Array<Atomic<u32>>,
     snode_meta: &Array<u32>,
     snode_ids: &Array<u32>,
@@ -623,13 +619,15 @@ fn batched_snode_bk_small_kernel<F: Float + CubeElement>(
                 } else {
                     s_ctrl[4] += 1u32;
                 }
-                sm[j * SMALL_SMEM_STRIDE + j] = F::new(1.0);
             }
             if tid > j && tid < k {
                 let w_i = sm[j * SMALL_SMEM_STRIDE + tid];
                 sm[j * SMALL_SMEM_STRIDE + tid] = w_i * inv_d;
             }
             sync_cube();
+            if tid == 0 {
+                sm[j * SMALL_SMEM_STRIDE + j] = F::new(1.0);
+            }
 
             if tid > j && tid < k {
                 let l_r = sm[j * SMALL_SMEM_STRIDE + tid];
@@ -679,9 +677,6 @@ fn batched_snode_bk_small_kernel<F: Float + CubeElement>(
                 } else {
                     s_ctrl[5] += 2u32;
                 }
-                sm[j * SMALL_SMEM_STRIDE + j] = F::new(1.0);
-                sm[j * SMALL_SMEM_STRIDE + (j + 1)] = F::new(0.0);
-                sm[(j + 1) * SMALL_SMEM_STRIDE + (j + 1)] = F::new(1.0);
             }
 
             if tid > j + 1 && tid < k {
@@ -691,6 +686,11 @@ fn batched_snode_bk_small_kernel<F: Float + CubeElement>(
                 sm[(j + 1) * SMALL_SMEM_STRIDE + tid] = (a * w1 - b * w0) * inv_det;
             }
             sync_cube();
+            if tid == 0 {
+                sm[j * SMALL_SMEM_STRIDE + j] = F::new(1.0);
+                sm[j * SMALL_SMEM_STRIDE + (j + 1)] = F::new(0.0);
+                sm[(j + 1) * SMALL_SMEM_STRIDE + (j + 1)] = F::new(1.0);
+            }
 
             if tid > j + 1 && tid < k {
                 let l0 = sm[j * SMALL_SMEM_STRIDE + tid];
@@ -960,9 +960,11 @@ fn batched_snode_bk_medium_kernel<F: Float + CubeElement>(
                             let wv = if dt == 1u32 {
                                 lj * s_da[tid]
                             } else if dt == 2u32 {
-                                lj * s_da[tid] + s_l[(tid + 1) * BK_MEDIUM_MAX_COLS + next_j] * s_db[tid]
+                                lj * s_da[tid]
+                                    + s_l[(tid + 1) * BK_MEDIUM_MAX_COLS + next_j] * s_db[tid]
                             } else if dt == 3u32 {
-                                s_l[(tid - 1) * BK_MEDIUM_MAX_COLS + next_j] * s_db[tid - 1] + lj * s_da[tid]
+                                s_l[(tid - 1) * BK_MEDIUM_MAX_COLS + next_j] * s_db[tid - 1]
+                                    + lj * s_da[tid]
                             } else {
                                 F::new(0.0)
                             };
@@ -1205,7 +1207,11 @@ fn batched_snode_bk_medium_kernel<F: Float + CubeElement>(
                     sync_cube();
                     c += 1;
                 } else if mode == 1u32 {
-                    let d = if sw_a != sw_b { s_walt[sw_b] } else { s_wcur[j] };
+                    let d = if sw_a != sw_b {
+                        s_walt[sw_b]
+                    } else {
+                        s_wcur[j]
+                    };
                     let inv_d = s_inv_d[0];
                     if tid == 0 {
                         let gcol = col_start + j;
@@ -1285,7 +1291,11 @@ fn batched_snode_bk_medium_kernel<F: Float + CubeElement>(
                     let r2 = j + 2 + tid;
                     if r2 < k {
                         let w0 = s_wcur[r2];
-                        let w1 = if r2 == sw_b { s_walt[j + 1] } else { s_walt[r2] };
+                        let w1 = if r2 == sw_b {
+                            s_walt[j + 1]
+                        } else {
+                            s_walt[r2]
+                        };
                         let l0 = (c_val * w0 - b * w1) * inv_det;
                         let l1 = (a * w1 - b * w0) * inv_det;
                         l_values[val_off + r2 + j * nrows] = l0;
@@ -1306,9 +1316,11 @@ fn batched_snode_bk_medium_kernel<F: Float + CubeElement>(
                         let wv = if dt == 1u32 {
                             lj * s_da[tid]
                         } else if dt == 2u32 {
-                            lj * s_da[tid] + s_l[(tid + 1) * BK_MEDIUM_MAX_COLS + next_j] * s_db[tid]
+                            lj * s_da[tid]
+                                + s_l[(tid + 1) * BK_MEDIUM_MAX_COLS + next_j] * s_db[tid]
                         } else if dt == 3u32 {
-                            s_l[(tid - 1) * BK_MEDIUM_MAX_COLS + next_j] * s_db[tid - 1] + lj * s_da[tid]
+                            s_l[(tid - 1) * BK_MEDIUM_MAX_COLS + next_j] * s_db[tid - 1]
+                                + lj * s_da[tid]
                         } else {
                             F::new(0.0)
                         };
@@ -1337,7 +1349,8 @@ fn batched_snode_bk_medium_kernel<F: Float + CubeElement>(
                     } else if dt == 2u32 {
                         lc * s_da[lane] + s_l[(lane + 1) * BK_MEDIUM_MAX_COLS + col] * s_db[lane]
                     } else if dt == 3u32 {
-                        s_l[(lane - 1) * BK_MEDIUM_MAX_COLS + col] * s_db[lane - 1] + lc * s_da[lane]
+                        s_l[(lane - 1) * BK_MEDIUM_MAX_COLS + col] * s_db[lane - 1]
+                            + lc * s_da[lane]
                     } else {
                         F::new(0.0)
                     };
@@ -1375,7 +1388,8 @@ fn batched_snode_bk_medium_kernel<F: Float + CubeElement>(
                     } else if dt == 2u32 {
                         lc * s_da[lane] + s_l[(lane + 1) * BK_MEDIUM_MAX_COLS + col] * s_db[lane]
                     } else if dt == 3u32 {
-                        s_l[(lane - 1) * BK_MEDIUM_MAX_COLS + col] * s_db[lane - 1] + lc * s_da[lane]
+                        s_l[(lane - 1) * BK_MEDIUM_MAX_COLS + col] * s_db[lane - 1]
+                            + lc * s_da[lane]
                     } else {
                         F::new(0.0)
                     };
@@ -2430,8 +2444,7 @@ fn batched_snode_offdiag_tiled_kernel<F: Float>(
         // 4. Write solved W_10 strip into w_values and publish for subsequent panels.
         if tx < nr {
             if ty < jb {
-                w_values[w_off + (r0 + tx) + (j0 + ty) * m_off] =
-                    s_x[tx * SMALL_SMEM_STRIDE + ty];
+                w_values[w_off + (r0 + tx) + (j0 + ty) * m_off] = s_x[tx * SMALL_SMEM_STRIDE + ty];
             }
             if ty + 16 < jb {
                 w_values[w_off + (r0 + tx) + (j0 + ty + 16) * m_off] =
@@ -2854,12 +2867,7 @@ fn ldlt_schur_64_kernel<F: Float>(
 // ============================================================================
 
 #[cube(launch_unchecked)]
-fn permute_vec_kernel<F: Float>(
-    src: &Array<F>,
-    perm: &Array<u32>,
-    dst: &mut Array<F>,
-    n: u32,
-) {
+fn permute_vec_kernel<F: Float>(src: &Array<F>, perm: &Array<u32>, dst: &mut Array<F>, n: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let limit = n as usize;
@@ -3104,7 +3112,11 @@ fn ldlt_bwd_snode_small_kernel<F: Float>(
     let tid = UNIT_POS_X as usize;
     let mut s_x = SharedMemory::<F>::new(SMALL_SNODE_COLS);
 
-    let mut acc = if tid < k { w_buf[col_start + tid] } else { F::new(0.0) };
+    let mut acc = if tid < k {
+        w_buf[col_start + tid]
+    } else {
+        F::new(0.0)
+    };
 
     // Cooperative tiled gather of ancestor x_perm into s_x in chunks of 32.
     let mut r0 = 0usize;
@@ -3177,7 +3189,11 @@ fn ldlt_bwd_snode_small_kernel<F: Float>(
 ///
 /// Uses 6 storage buffers (`<= 8`) and `<= 12.5 KB` SMEM in `f64` (`<= 7.3 KB` in `f32`).
 #[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments, clippy::collapsible_if, clippy::manual_div_ceil)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::collapsible_if,
+    clippy::manual_div_ceil
+)]
 fn batched_ldlt_trsv_kernel<F: Float>(
     l_values: &Array<F>,
     p_meta: &Array<u32>,
@@ -3246,7 +3262,11 @@ fn batched_ldlt_trsv_kernel<F: Float>(
 
             if comptime!(use_plane) {
                 if warp == 0 {
-                    let mut xi = if lane < jb { sx[c0 + lane] } else { F::new(0.0) };
+                    let mut xi = if lane < jb {
+                        sx[c0 + lane]
+                    } else {
+                        F::new(0.0)
+                    };
                     let mut k = 0usize;
                     while k < jb {
                         let xk = plane_shuffle(xi, k as u32);
@@ -3373,7 +3393,11 @@ fn batched_ldlt_trsv_kernel<F: Float>(
 
             if comptime!(use_plane) {
                 if warp == 0 {
-                    let mut xi = if lane < jb { sx[c0 + lane] } else { F::new(0.0) };
+                    let mut xi = if lane < jb {
+                        sx[c0 + lane]
+                    } else {
+                        F::new(0.0)
+                    };
                     let mut step = 0usize;
                     while step < jb {
                         let k = jb - 1 - step;
@@ -4447,7 +4471,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
         let use_plane = use_plane_raw && num_warps == 8;
 
         let bk_red_len: usize = if use_plane { 8 } else { BK_MEDIUM_THREADS };
-        let large_red_len: usize = if use_plane { 8 } else { WORKGROUP_SIZE as usize };
+        let large_red_len: usize = if use_plane {
+            8
+        } else {
+            WORKGROUP_SIZE as usize
+        };
 
         // 0. Reset inertia and zero L panel buffer, then scatter A values into L.
         unsafe {
@@ -4856,9 +4884,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
             }
 
             // Off-diagonal panel: W_10 <- (F_10 * P_s^T) * L_s^{-T}, L_10 <- W_10 * D_s^{-1}.
-            if !offdiag_small_done
-                && let Some((ref ids, count)) = lvl.offdiag_small
-            {
+            if !offdiag_small_done && let Some((ref ids, count)) = lvl.offdiag_small {
                 unsafe {
                     batched_snode_offdiag_small_kernel::launch_unchecked::<F, R>(
                         client,
@@ -4896,9 +4922,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
 
             // Schur complement update: U <- U - L_10 * W_10^T.
             let has_schur_batched = lvl.schur_batched.is_some();
-            if !lvl.schur_large.is_empty()
-                && (lvl.schur_large.len() >= 2 || has_schur_batched)
-            {
+            if !lvl.schur_large.is_empty() && (lvl.schur_large.len() >= 2 || has_schur_batched) {
                 let total_jobs = lvl.schur_large.len() + usize::from(has_schur_batched);
                 streams.fork_join_indexed(total_jobs, |c, idx| {
                     if has_schur_batched && idx == lvl.schur_large.len() {
@@ -5032,11 +5056,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
     ///   match [`Self::dim`].
     /// - [`LibreSparseError::SingularMatrix`] if an unrecoverable singular pivot occurs (for
     ///   instance when `static_pivot_eps == 0.0` and a zero pivot is encountered).
-    pub fn factorize(
-        &mut self,
-        client: &ComputeClient<R>,
-        a: &CsrMatrix<R, F>,
-    ) -> Result<Inertia> {
+    pub fn factorize(&mut self, client: &ComputeClient<R>, a: &CsrMatrix<R, F>) -> Result<Inertia> {
         self.factorized = false;
         let status = self.factorize_device_status(client, a)?;
         let inertia = match status.read_inertia(client) {
@@ -5584,12 +5604,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> crate::traits::Dire
 }
 
 #[cube(launch_unchecked)]
-fn copy_col_out_kernel<F: Float>(
-    mat: &Array<F>,
-    vec: &mut Array<F>,
-    col_off: u32,
-    n: u32,
-) {
+fn copy_col_out_kernel<F: Float>(mat: &Array<F>, vec: &mut Array<F>, col_off: u32, n: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let off = col_off as usize;
@@ -5601,12 +5616,7 @@ fn copy_col_out_kernel<F: Float>(
 }
 
 #[cube(launch_unchecked)]
-fn copy_col_in_kernel<F: Float>(
-    vec: &Array<F>,
-    mat: &mut Array<F>,
-    col_off: u32,
-    n: u32,
-) {
+fn copy_col_in_kernel<F: Float>(vec: &Array<F>, mat: &mut Array<F>, col_off: u32, n: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let off = col_off as usize;

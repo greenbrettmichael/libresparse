@@ -184,11 +184,7 @@ fn flip_sym_triangle_kernel<F: Float>(
 /// WGSL-uniform block reduction returning the `(max_val, argmax_idx)` across `block_size` threads.
 /// Ties break toward the smaller index for deterministic pivoting.
 #[cube]
-fn block_reduce_argmax<F: Float>(
-    val: F,
-    idx: u32,
-    #[comptime] block_size: usize,
-) -> (F, u32) {
+fn block_reduce_argmax<F: Float>(val: F, idx: u32, #[comptime] block_size: usize) -> (F, u32) {
     let tid = UNIT_POS_X as usize;
     let mut s_val = SharedMemory::<F>::new(block_size);
     let mut s_idx = SharedMemory::<u32>::new(block_size);

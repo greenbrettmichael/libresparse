@@ -719,12 +719,7 @@ fn fill_identity_mat_kernel<F: Float>(out: &mut Array<F>, n_u32: u32, ld_u32: u3
 
 /// Extract diagonal entries `out[i] = mat[i + i * ld]` from a square `n x n` matrix.
 #[cube(launch_unchecked)]
-fn extract_diag_kernel<F: Float>(
-    mat: &Array<F>,
-    out: &mut Array<F>,
-    n_u32: u32,
-    ld_u32: u32,
-) {
+fn extract_diag_kernel<F: Float>(mat: &Array<F>, out: &mut Array<F>, n_u32: u32, ld_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let n = n_u32 as usize;
@@ -1483,7 +1478,11 @@ where
         );
     }
 
-    let norm_floor = f64_to_scalar::<F>(if size_of::<F>() <= 4 { 1.0e-30 } else { 1.0e-200 });
+    let norm_floor = f64_to_scalar::<F>(if size_of::<F>() <= 4 {
+        1.0e-30
+    } else {
+        1.0e-200
+    });
     let (cc_1d, cd_1d) = launch_config_1d(n * b);
 
     for step in 0..steps {
@@ -1717,7 +1716,11 @@ where
         );
     }
 
-    let norm_floor = f64_to_scalar::<F>(if size_of::<F>() <= 4 { 1.0e-30 } else { 1.0e-200 });
+    let norm_floor = f64_to_scalar::<F>(if size_of::<F>() <= 4 {
+        1.0e-30
+    } else {
+        1.0e-200
+    });
     let (cc_1d, cd_1d) = launch_config_1d(n * b);
 
     for step in 0..steps {
@@ -2472,7 +2475,10 @@ fn evaluate_xtrace_two_sided(
     }
 
     let tr_h: f64 = (0..r).map(|j| h_mat[j + j * r]).sum();
-    let use_rescale = matches!(dist, ProbeDistribution::Gaussian | ProbeDistribution::Sphere);
+    let use_rescale = matches!(
+        dist,
+        ProbeDistribution::Gaussian | ProbeDistribution::Sphere
+    );
 
     let mut samples = Vec::with_capacity(s);
     let mut low_sum = 0.0_f64;

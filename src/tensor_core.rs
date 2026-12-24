@@ -40,9 +40,9 @@ use core::any::TypeId;
 use core::cell::RefCell;
 
 use cubecl::ir::{ElemType, FloatKind, features::MmaConfig};
-use cubecl::prelude::*;
 /// Re-exported NVIDIA TensorFloat-32 (`tf32`) scalar element type from `cubecl`.
 pub use cubecl::prelude::tf32;
+use cubecl::prelude::*;
 /// Re-exported IEEE binary16 (`f16`) and brain floating-point (`bf16`) scalar types from `half`.
 pub use half::{bf16, f16};
 
@@ -1379,7 +1379,10 @@ fn decode_swizzled_block_tc(#[comptime] tri_mode: u32) -> (usize, usize) {
             actual_group_m = rem_m;
         }
         let in_group = linear - group_id * group_size;
-        (first_m + (in_group % actual_group_m), in_group / actual_group_m)
+        (
+            first_m + (in_group % actual_group_m),
+            in_group / actual_group_m,
+        )
     } else {
         decode_tri_block_tc(CUBE_POS_X as usize, comptime!(tri_mode == 1u32))
     }
@@ -2178,27 +2181,315 @@ fn gemm_wmma_128_vec4_kernel<
     if warp < 4usize {
         let w_base = warp * 256usize;
         let w_end = w_base + 256usize;
-        store_wmma_tile_epilogue::<Out>(&mut s_c, w_base, w_end, &acc00, c, c_off, ldc, row_base + wm0, col_base + wn0, m, n, alpha, beta, lane, plane_dim, beta_is_zero, tri_mode);
-        store_wmma_tile_epilogue::<Out>(&mut s_c, w_base, w_end, &acc01, c, c_off, ldc, row_base + wm0, col_base + wn1, m, n, alpha, beta, lane, plane_dim, beta_is_zero, tri_mode);
-        store_wmma_tile_epilogue::<Out>(&mut s_c, w_base, w_end, &acc02, c, c_off, ldc, row_base + wm0, col_base + wn2, m, n, alpha, beta, lane, plane_dim, beta_is_zero, tri_mode);
-        store_wmma_tile_epilogue::<Out>(&mut s_c, w_base, w_end, &acc03, c, c_off, ldc, row_base + wm0, col_base + wn3, m, n, alpha, beta, lane, plane_dim, beta_is_zero, tri_mode);
-        store_wmma_tile_epilogue::<Out>(&mut s_c, w_base, w_end, &acc10, c, c_off, ldc, row_base + wm1, col_base + wn0, m, n, alpha, beta, lane, plane_dim, beta_is_zero, tri_mode);
-        store_wmma_tile_epilogue::<Out>(&mut s_c, w_base, w_end, &acc11, c, c_off, ldc, row_base + wm1, col_base + wn1, m, n, alpha, beta, lane, plane_dim, beta_is_zero, tri_mode);
-        store_wmma_tile_epilogue::<Out>(&mut s_c, w_base, w_end, &acc12, c, c_off, ldc, row_base + wm1, col_base + wn2, m, n, alpha, beta, lane, plane_dim, beta_is_zero, tri_mode);
-        store_wmma_tile_epilogue::<Out>(&mut s_c, w_base, w_end, &acc13, c, c_off, ldc, row_base + wm1, col_base + wn3, m, n, alpha, beta, lane, plane_dim, beta_is_zero, tri_mode);
+        store_wmma_tile_epilogue::<Out>(
+            &mut s_c,
+            w_base,
+            w_end,
+            &acc00,
+            c,
+            c_off,
+            ldc,
+            row_base + wm0,
+            col_base + wn0,
+            m,
+            n,
+            alpha,
+            beta,
+            lane,
+            plane_dim,
+            beta_is_zero,
+            tri_mode,
+        );
+        store_wmma_tile_epilogue::<Out>(
+            &mut s_c,
+            w_base,
+            w_end,
+            &acc01,
+            c,
+            c_off,
+            ldc,
+            row_base + wm0,
+            col_base + wn1,
+            m,
+            n,
+            alpha,
+            beta,
+            lane,
+            plane_dim,
+            beta_is_zero,
+            tri_mode,
+        );
+        store_wmma_tile_epilogue::<Out>(
+            &mut s_c,
+            w_base,
+            w_end,
+            &acc02,
+            c,
+            c_off,
+            ldc,
+            row_base + wm0,
+            col_base + wn2,
+            m,
+            n,
+            alpha,
+            beta,
+            lane,
+            plane_dim,
+            beta_is_zero,
+            tri_mode,
+        );
+        store_wmma_tile_epilogue::<Out>(
+            &mut s_c,
+            w_base,
+            w_end,
+            &acc03,
+            c,
+            c_off,
+            ldc,
+            row_base + wm0,
+            col_base + wn3,
+            m,
+            n,
+            alpha,
+            beta,
+            lane,
+            plane_dim,
+            beta_is_zero,
+            tri_mode,
+        );
+        store_wmma_tile_epilogue::<Out>(
+            &mut s_c,
+            w_base,
+            w_end,
+            &acc10,
+            c,
+            c_off,
+            ldc,
+            row_base + wm1,
+            col_base + wn0,
+            m,
+            n,
+            alpha,
+            beta,
+            lane,
+            plane_dim,
+            beta_is_zero,
+            tri_mode,
+        );
+        store_wmma_tile_epilogue::<Out>(
+            &mut s_c,
+            w_base,
+            w_end,
+            &acc11,
+            c,
+            c_off,
+            ldc,
+            row_base + wm1,
+            col_base + wn1,
+            m,
+            n,
+            alpha,
+            beta,
+            lane,
+            plane_dim,
+            beta_is_zero,
+            tri_mode,
+        );
+        store_wmma_tile_epilogue::<Out>(
+            &mut s_c,
+            w_base,
+            w_end,
+            &acc12,
+            c,
+            c_off,
+            ldc,
+            row_base + wm1,
+            col_base + wn2,
+            m,
+            n,
+            alpha,
+            beta,
+            lane,
+            plane_dim,
+            beta_is_zero,
+            tri_mode,
+        );
+        store_wmma_tile_epilogue::<Out>(
+            &mut s_c,
+            w_base,
+            w_end,
+            &acc13,
+            c,
+            c_off,
+            ldc,
+            row_base + wm1,
+            col_base + wn3,
+            m,
+            n,
+            alpha,
+            beta,
+            lane,
+            plane_dim,
+            beta_is_zero,
+            tri_mode,
+        );
     }
     sync_cube();
     if warp >= 4usize {
         let w_base = (warp - 4usize) * 256usize;
         let w_end = w_base + 256usize;
-        store_wmma_tile_epilogue::<Out>(&mut s_c, w_base, w_end, &acc00, c, c_off, ldc, row_base + wm0, col_base + wn0, m, n, alpha, beta, lane, plane_dim, beta_is_zero, tri_mode);
-        store_wmma_tile_epilogue::<Out>(&mut s_c, w_base, w_end, &acc01, c, c_off, ldc, row_base + wm0, col_base + wn1, m, n, alpha, beta, lane, plane_dim, beta_is_zero, tri_mode);
-        store_wmma_tile_epilogue::<Out>(&mut s_c, w_base, w_end, &acc02, c, c_off, ldc, row_base + wm0, col_base + wn2, m, n, alpha, beta, lane, plane_dim, beta_is_zero, tri_mode);
-        store_wmma_tile_epilogue::<Out>(&mut s_c, w_base, w_end, &acc03, c, c_off, ldc, row_base + wm0, col_base + wn3, m, n, alpha, beta, lane, plane_dim, beta_is_zero, tri_mode);
-        store_wmma_tile_epilogue::<Out>(&mut s_c, w_base, w_end, &acc10, c, c_off, ldc, row_base + wm1, col_base + wn0, m, n, alpha, beta, lane, plane_dim, beta_is_zero, tri_mode);
-        store_wmma_tile_epilogue::<Out>(&mut s_c, w_base, w_end, &acc11, c, c_off, ldc, row_base + wm1, col_base + wn1, m, n, alpha, beta, lane, plane_dim, beta_is_zero, tri_mode);
-        store_wmma_tile_epilogue::<Out>(&mut s_c, w_base, w_end, &acc12, c, c_off, ldc, row_base + wm1, col_base + wn2, m, n, alpha, beta, lane, plane_dim, beta_is_zero, tri_mode);
-        store_wmma_tile_epilogue::<Out>(&mut s_c, w_base, w_end, &acc13, c, c_off, ldc, row_base + wm1, col_base + wn3, m, n, alpha, beta, lane, plane_dim, beta_is_zero, tri_mode);
+        store_wmma_tile_epilogue::<Out>(
+            &mut s_c,
+            w_base,
+            w_end,
+            &acc00,
+            c,
+            c_off,
+            ldc,
+            row_base + wm0,
+            col_base + wn0,
+            m,
+            n,
+            alpha,
+            beta,
+            lane,
+            plane_dim,
+            beta_is_zero,
+            tri_mode,
+        );
+        store_wmma_tile_epilogue::<Out>(
+            &mut s_c,
+            w_base,
+            w_end,
+            &acc01,
+            c,
+            c_off,
+            ldc,
+            row_base + wm0,
+            col_base + wn1,
+            m,
+            n,
+            alpha,
+            beta,
+            lane,
+            plane_dim,
+            beta_is_zero,
+            tri_mode,
+        );
+        store_wmma_tile_epilogue::<Out>(
+            &mut s_c,
+            w_base,
+            w_end,
+            &acc02,
+            c,
+            c_off,
+            ldc,
+            row_base + wm0,
+            col_base + wn2,
+            m,
+            n,
+            alpha,
+            beta,
+            lane,
+            plane_dim,
+            beta_is_zero,
+            tri_mode,
+        );
+        store_wmma_tile_epilogue::<Out>(
+            &mut s_c,
+            w_base,
+            w_end,
+            &acc03,
+            c,
+            c_off,
+            ldc,
+            row_base + wm0,
+            col_base + wn3,
+            m,
+            n,
+            alpha,
+            beta,
+            lane,
+            plane_dim,
+            beta_is_zero,
+            tri_mode,
+        );
+        store_wmma_tile_epilogue::<Out>(
+            &mut s_c,
+            w_base,
+            w_end,
+            &acc10,
+            c,
+            c_off,
+            ldc,
+            row_base + wm1,
+            col_base + wn0,
+            m,
+            n,
+            alpha,
+            beta,
+            lane,
+            plane_dim,
+            beta_is_zero,
+            tri_mode,
+        );
+        store_wmma_tile_epilogue::<Out>(
+            &mut s_c,
+            w_base,
+            w_end,
+            &acc11,
+            c,
+            c_off,
+            ldc,
+            row_base + wm1,
+            col_base + wn1,
+            m,
+            n,
+            alpha,
+            beta,
+            lane,
+            plane_dim,
+            beta_is_zero,
+            tri_mode,
+        );
+        store_wmma_tile_epilogue::<Out>(
+            &mut s_c,
+            w_base,
+            w_end,
+            &acc12,
+            c,
+            c_off,
+            ldc,
+            row_base + wm1,
+            col_base + wn2,
+            m,
+            n,
+            alpha,
+            beta,
+            lane,
+            plane_dim,
+            beta_is_zero,
+            tri_mode,
+        );
+        store_wmma_tile_epilogue::<Out>(
+            &mut s_c,
+            w_base,
+            w_end,
+            &acc13,
+            c,
+            c_off,
+            ldc,
+            row_base + wm1,
+            col_base + wn3,
+            m,
+            n,
+            alpha,
+            beta,
+            lane,
+            plane_dim,
+            beta_is_zero,
+            tri_mode,
+        );
     }
 }
 
@@ -2674,10 +2965,82 @@ fn gemm_wmma_64_vec4_kernel<
 
     let w_base = warp * 256usize;
     let w_end = w_base + 256usize;
-    store_wmma_tile_epilogue::<Out>(&mut s_c, w_base, w_end, &acc00, c, c_off, ldc, row_base + wm0, col_base + wn0, m, n, alpha, beta, lane, plane_dim, beta_is_zero, tri_mode);
-    store_wmma_tile_epilogue::<Out>(&mut s_c, w_base, w_end, &acc01, c, c_off, ldc, row_base + wm0, col_base + wn1, m, n, alpha, beta, lane, plane_dim, beta_is_zero, tri_mode);
-    store_wmma_tile_epilogue::<Out>(&mut s_c, w_base, w_end, &acc10, c, c_off, ldc, row_base + wm1, col_base + wn0, m, n, alpha, beta, lane, plane_dim, beta_is_zero, tri_mode);
-    store_wmma_tile_epilogue::<Out>(&mut s_c, w_base, w_end, &acc11, c, c_off, ldc, row_base + wm1, col_base + wn1, m, n, alpha, beta, lane, plane_dim, beta_is_zero, tri_mode);
+    store_wmma_tile_epilogue::<Out>(
+        &mut s_c,
+        w_base,
+        w_end,
+        &acc00,
+        c,
+        c_off,
+        ldc,
+        row_base + wm0,
+        col_base + wn0,
+        m,
+        n,
+        alpha,
+        beta,
+        lane,
+        plane_dim,
+        beta_is_zero,
+        tri_mode,
+    );
+    store_wmma_tile_epilogue::<Out>(
+        &mut s_c,
+        w_base,
+        w_end,
+        &acc01,
+        c,
+        c_off,
+        ldc,
+        row_base + wm0,
+        col_base + wn1,
+        m,
+        n,
+        alpha,
+        beta,
+        lane,
+        plane_dim,
+        beta_is_zero,
+        tri_mode,
+    );
+    store_wmma_tile_epilogue::<Out>(
+        &mut s_c,
+        w_base,
+        w_end,
+        &acc10,
+        c,
+        c_off,
+        ldc,
+        row_base + wm1,
+        col_base + wn0,
+        m,
+        n,
+        alpha,
+        beta,
+        lane,
+        plane_dim,
+        beta_is_zero,
+        tri_mode,
+    );
+    store_wmma_tile_epilogue::<Out>(
+        &mut s_c,
+        w_base,
+        w_end,
+        &acc11,
+        c,
+        c_off,
+        ldc,
+        row_base + wm1,
+        col_base + wn1,
+        m,
+        n,
+        alpha,
+        beta,
+        lane,
+        plane_dim,
+        beta_is_zero,
+        tri_mode,
+    );
 }
 
 /// Launch hardware Tensor Core GEMM (`tri_mode == 0`) or SYRK (`1` lower, `2` upper).
@@ -2718,10 +3081,18 @@ fn launch_wmma_gemm<
 
     let a_vec4 = a_offset.is_multiple_of(4)
         && lda.is_multiple_of(4)
-        && if ta { k.is_multiple_of(4) } else { m.is_multiple_of(4) };
+        && if ta {
+            k.is_multiple_of(4)
+        } else {
+            m.is_multiple_of(4)
+        };
     let b_vec4 = b_offset.is_multiple_of(4)
         && ldb.is_multiple_of(4)
-        && if tb { n.is_multiple_of(4) } else { k.is_multiple_of(4) };
+        && if tb {
+            n.is_multiple_of(4)
+        } else {
+            k.is_multiple_of(4)
+        };
     let use_vec4 = plane_dim == 32 && a_vec4 && b_vec4;
 
     let use_128 = if tri_mode == 0 {
@@ -4084,9 +4455,7 @@ pub fn csr_spmm_mixed<R: Runtime>(
         }
     };
 
-    if n >= 16
-        && plane_reduction_dim(client) == Some(32)
-        && supports_tensor_core(client, precision)
+    if n >= 16 && plane_reduction_dim(client) == Some(32) && supports_tensor_core(client, precision)
     {
         let launched = match precision {
             LowPrecision::F16 => {
@@ -5216,10 +5585,11 @@ fn csr_spd_inv_sqrt_diag_kernel<F: Float + CubeElement>(
         let end = row_ptr[i + 1usize] as usize;
         let mut diag = F::new(0.0);
         let mut p = start;
-        while p < end {
+        let mut found = false;
+        while p < end && !found {
             if (col_ind[p] as usize) == i {
                 diag = values[p];
-                break;
+                found = true;
             }
             p += 1usize;
         }
@@ -5341,7 +5711,11 @@ fn csr_scale_cast_f32_kernel<F: Float + CubeElement>(
     while r < n {
         let start = row_ptr[r] as usize;
         let end = row_ptr[r + 1usize] as usize;
-        let s_r = if comptime!(do_scale) { dr[r] } else { F::new(1.0) };
+        let s_r = if comptime!(do_scale) {
+            dr[r]
+        } else {
+            F::new(1.0)
+        };
         let mut p = start;
         while p < end {
             let c = col_ind[p] as usize;
@@ -5404,10 +5778,11 @@ fn csr_add_diag_shift_f32_kernel(
         let start = row_ptr[r] as usize;
         let end = row_ptr[r + 1usize] as usize;
         let mut p = start;
-        while p < end {
+        let mut found = false;
+        while p < end && !found {
             if (col_ind[p] as usize) == r {
                 values[p] += shift;
-                break;
+                found = true;
             }
             p += 1usize;
         }
@@ -5608,7 +5983,10 @@ where
             };
             let gmres_cfg = GmresConfig {
                 max_iters: config.max_iters.max(1),
-                restart: config.gmres_restart.clamp(1, config.max_iters.max(1)).min(n),
+                restart: config
+                    .gmres_restart
+                    .clamp(1, config.max_iters.max(1))
+                    .min(n),
                 rtol: eff_rtol,
                 atol: config.atol,
                 reorthogonalize: true,
@@ -5634,7 +6012,11 @@ where
                 let r_norm = nrm2(client, &r)?.to_f64().unwrap_or(f64::INFINITY);
                 last_resid = r_norm;
                 if r_norm <= tol || iter == config.max_iters {
-                    let rel = if b_norm > 0.0 { r_norm / b_norm } else { r_norm };
+                    let rel = if b_norm > 0.0 {
+                        r_norm / b_norm
+                    } else {
+                        r_norm
+                    };
                     return Ok(RefinementReport {
                         iterations: iter,
                         residual_norm: r_norm,

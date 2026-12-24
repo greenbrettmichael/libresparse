@@ -132,10 +132,7 @@ impl<F: num_traits::Float> Complex<F> {
     /// A [`Complex`] value with `im = 0`.
     #[inline]
     pub fn from_real(re: F) -> Self {
-        Self {
-            re,
-            im: F::zero(),
-        }
+        Self { re, im: F::zero() }
     }
 
     /// Additive identity `0 + 0i`.
@@ -2399,7 +2396,13 @@ pub fn zconj<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     }
     let (cube_count, cube_dim) = launch_config_1d(n);
     unsafe {
-        zconj_kernel::launch_unchecked::<F, R>(client, cube_count, cube_dim, x.im.as_arg(), n as u32);
+        zconj_kernel::launch_unchecked::<F, R>(
+            client,
+            cube_count,
+            cube_dim,
+            x.im.as_arg(),
+            n as u32,
+        );
     }
 }
 
@@ -2536,11 +2539,7 @@ pub struct ComplexDotScratch<R: Runtime, F: Float> {
 }
 
 #[cube(launch_unchecked)]
-fn zpack_scalar_pair_kernel<F: Float>(
-    re_in: &Array<F>,
-    im_in: &Array<F>,
-    out_pair: &mut Array<F>,
-) {
+fn zpack_scalar_pair_kernel<F: Float>(re_in: &Array<F>, im_in: &Array<F>, out_pair: &mut Array<F>) {
     if ABSOLUTE_POS == 0 {
         out_pair[0] = re_in[0];
         out_pair[1] = im_in[0];
@@ -3094,14 +3093,14 @@ fn zgemv_trans_kernel<F: Float + CubeElement>(
     s_im[s_base + tx] = sum_i;
     sync_cube();
 
-    let mut stride = 16usize;
-    while stride > 0usize {
+    #[unroll]
+    for shift in 0..5usize {
+        let stride = comptime!(16usize >> shift);
         if tx < stride {
             s_re[s_base + tx] = s_re[s_base + tx] + s_re[s_base + tx + stride];
             s_im[s_base + tx] = s_im[s_base + tx] + s_im[s_base + tx + stride];
         }
         sync_cube();
-        stride >>= 1usize;
     }
 
     if tx == 0 && col < n {
@@ -3443,10 +3442,7 @@ pub(crate) fn zgemm_submatrix<R: Runtime, F: Float + CubeElement + num_traits::F
     if alpha.im == zero {
         let ar = alpha.re;
         let use_3m = if core::mem::size_of::<F>() == 8 {
-            m >= 64
-                && n >= 64
-                && k >= 64
-                && (m as u64) * (n as u64) * (k as u64) >= 24_000_000u64
+            m >= 64 && n >= 64 && k >= 64 && (m as u64) * (n as u64) * (k as u64) >= 24_000_000u64
         } else {
             m >= 256 && n >= 256 && k >= 256
         };
@@ -4933,8 +4929,23 @@ fn ztrsm_recursive<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             let m2 = m - m1;
             if op_is_lower {
                 ztrsm_recursive::<R, F>(
-                    client, side, op, op_is_lower, is_trans, is_conj, is_unit, m1, n, a_re, a_im,
-                    a_offset, lda, b_re, b_im, b_offset, ldb,
+                    client,
+                    side,
+                    op,
+                    op_is_lower,
+                    is_trans,
+                    is_conj,
+                    is_unit,
+                    m1,
+                    n,
+                    a_re,
+                    a_im,
+                    a_offset,
+                    lda,
+                    b_re,
+                    b_im,
+                    b_offset,
+                    ldb,
                 );
                 let a21_off = if is_trans {
                     a_offset + m1 * lda
@@ -5030,8 +5041,23 @@ fn ztrsm_recursive<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     ldb,
                 );
                 ztrsm_recursive::<R, F>(
-                    client, side, op, op_is_lower, is_trans, is_conj, is_unit, m1, n, a_re, a_im,
-                    a_offset, lda, b_re, b_im, b_offset, ldb,
+                    client,
+                    side,
+                    op,
+                    op_is_lower,
+                    is_trans,
+                    is_conj,
+                    is_unit,
+                    m1,
+                    n,
+                    a_re,
+                    a_im,
+                    a_offset,
+                    lda,
+                    b_re,
+                    b_im,
+                    b_offset,
+                    ldb,
                 );
             }
         }
@@ -5066,8 +5092,23 @@ fn ztrsm_recursive<R: Runtime, F: Float + CubeElement + num_traits::Float>(
             if !op_is_lower {
                 // op(A) is Upper: solve left n1 cols, update right n2 cols, solve right n2 cols.
                 ztrsm_recursive::<R, F>(
-                    client, side, op, op_is_lower, is_trans, is_conj, is_unit, m, n1, a_re, a_im,
-                    a_offset, lda, b_re, b_im, b_offset, ldb,
+                    client,
+                    side,
+                    op,
+                    op_is_lower,
+                    is_trans,
+                    is_conj,
+                    is_unit,
+                    m,
+                    n1,
+                    a_re,
+                    a_im,
+                    a_offset,
+                    lda,
+                    b_re,
+                    b_im,
+                    b_offset,
+                    ldb,
                 );
                 let a12_off = if is_trans {
                     a_offset + n1
@@ -5164,8 +5205,23 @@ fn ztrsm_recursive<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     ldb,
                 );
                 ztrsm_recursive::<R, F>(
-                    client, side, op, op_is_lower, is_trans, is_conj, is_unit, m, n1, a_re, a_im,
-                    a_offset, lda, b_re, b_im, b_offset, ldb,
+                    client,
+                    side,
+                    op,
+                    op_is_lower,
+                    is_trans,
+                    is_conj,
+                    is_unit,
+                    m,
+                    n1,
+                    a_re,
+                    a_im,
+                    a_offset,
+                    lda,
+                    b_re,
+                    b_im,
+                    b_offset,
+                    ldb,
                 );
             }
         }

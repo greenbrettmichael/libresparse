@@ -17,9 +17,8 @@ use libresparse_core::{WgpuDevice, WgpuRuntime};
 
 use crate::error::{FfiError, FfiResult, LsStatus, ffi_exec, mut_or_err, ref_or_err};
 use crate::types::{
-    LS_DTYPE_F32, LS_DTYPE_F64, LsDtype, LsGmresConfig, LsInertia, LsIterativeConfig,
-    LsLdltConfig, LsOrdering, LsSolveReport, LsSparseLuConfig, LsTranspose, parse_ordering,
-    parse_transpose,
+    LS_DTYPE_F32, LS_DTYPE_F64, LsDtype, LsGmresConfig, LsInertia, LsIterativeConfig, LsLdltConfig,
+    LsOrdering, LsSolveReport, LsSparseLuConfig, LsTranspose, parse_ordering, parse_transpose,
 };
 
 // ============================================================================
@@ -166,9 +165,7 @@ pub unsafe extern "C" fn ls_mg_context_create_cuda(
 
 /// Create a multi-GPU CUDA context spanning all visible NVIDIA GPUs.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ls_mg_context_create_all_cuda(
-    out_ctx: *mut *mut LsMgContext,
-) -> LsStatus {
+pub unsafe extern "C" fn ls_mg_context_create_all_cuda(out_ctx: *mut *mut LsMgContext) -> LsStatus {
     ffi_exec(|| {
         let out = unsafe { mut_or_err(out_ctx, "out_ctx") }?;
         *out = core::ptr::null_mut();
@@ -189,7 +186,7 @@ pub unsafe extern "C" fn ls_mg_context_create_all_cuda(
     })
 }
 
-/// Create a multi-GPU WGPU/Vulkan context with `num_devices` ranks on `DiscreteGpu(0)`.
+/// Create a multi-GPU WGPU/Vulkan context with `num_devices` ranks on `DefaultDevice`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ls_mg_context_create_wgpu(
     num_devices: usize,
@@ -205,7 +202,7 @@ pub unsafe extern "C" fn ls_mg_context_create_wgpu(
         }
         #[cfg(feature = "wgpu")]
         {
-            let devs = vec![WgpuDevice::DiscreteGpu(0); num_devices];
+            let devs = vec![WgpuDevice::DefaultDevice; num_devices];
             let ctx = MultiGpuContext::from_wgpu_devices(&devs)?;
             *out = Box::into_raw(Box::new(LsMgContext {
                 inner: MgContextInner::Wgpu(ctx),
@@ -248,7 +245,7 @@ pub unsafe extern "C" fn ls_mg_context_create_auto(
         }
         #[cfg(all(not(feature = "cuda"), feature = "wgpu"))]
         {
-            let devs = vec![WgpuDevice::DiscreteGpu(0); num_devices];
+            let devs = vec![WgpuDevice::DefaultDevice; num_devices];
             let ctx = MultiGpuContext::from_wgpu_devices(&devs)?;
             *out = Box::into_raw(Box::new(LsMgContext {
                 inner: MgContextInner::Wgpu(ctx),
@@ -939,9 +936,33 @@ fn mg_krylov_typed<R: Backend, F: Scalar>(
 
         let report = match precond_kind {
             LS_DIST_PRECOND_IDENTITY => match method {
-                0 => dist_pcg_solve(client, comm, &a_d, &DistIdentityPreconditioner, &b_d, &mut x_d, iter_cfg)?,
-                1 => dist_gmres_solve(client, comm, &a_d, &DistIdentityPreconditioner, &b_d, &mut x_d, gmres_cfg)?,
-                _ => dist_bicgstab_solve(client, comm, &a_d, &DistIdentityPreconditioner, &b_d, &mut x_d, iter_cfg)?,
+                0 => dist_pcg_solve(
+                    client,
+                    comm,
+                    &a_d,
+                    &DistIdentityPreconditioner,
+                    &b_d,
+                    &mut x_d,
+                    iter_cfg,
+                )?,
+                1 => dist_gmres_solve(
+                    client,
+                    comm,
+                    &a_d,
+                    &DistIdentityPreconditioner,
+                    &b_d,
+                    &mut x_d,
+                    gmres_cfg,
+                )?,
+                _ => dist_bicgstab_solve(
+                    client,
+                    comm,
+                    &a_d,
+                    &DistIdentityPreconditioner,
+                    &b_d,
+                    &mut x_d,
+                    iter_cfg,
+                )?,
             },
             LS_DIST_PRECOND_JACOBI => {
                 let m = DistJacobiPreconditioner::from_distributed_csr(client, &a_d)?;

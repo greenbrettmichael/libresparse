@@ -366,7 +366,9 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
     // ------------------------------------------------------------------------
     // Pillar 3: Extended Matrix Functions & Fréchet Derivatives
     // ------------------------------------------------------------------------
-    println!("\n[Pillar 3] Extended Matrix Functions & Fréchet Derivatives (logm, powm, expm_frechet)");
+    println!(
+        "\n[Pillar 3] Extended Matrix Functions & Fréchet Derivatives (logm, powm, expm_frechet)"
+    );
     let lcfg = LogmConfig {
         max_sqrt_steps: 12,
         theta: 0.4,
@@ -473,8 +475,7 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_label
             let mut s_rank = 0usize;
             let mut s_res = 0.0f64;
             let ms_sylv = bench_op(client, 1, 3, || {
-                let res =
-                    sylvester_low_rank_eksm(client, &a, &b_mat, &b, &f_mat, &ecfg).unwrap();
+                let res = sylvester_low_rank_eksm(client, &a, &b_mat, &b, &f_mat, &ecfg).unwrap();
                 s_iters = res.iterations;
                 s_rank = res.rank;
                 s_res = res.residual_norm;

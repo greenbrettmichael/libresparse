@@ -356,10 +356,8 @@ fn zbicgstab_update_x_r_kernel<F: Float + CubeElement>(
         let phi = p_hat_im[i];
         let shr = s_hat_re[i];
         let shi = s_hat_im[i];
-        x_re[i] =
-            x_re[i] + (alpha_re * phr - alpha_im * phi) + (omega_re * shr - omega_im * shi);
-        x_im[i] =
-            x_im[i] + (alpha_re * phi + alpha_im * phr) + (omega_re * shi + omega_im * shr);
+        x_re[i] = x_re[i] + (alpha_re * phr - alpha_im * phi) + (omega_re * shr - omega_im * shi);
+        x_im[i] = x_im[i] + (alpha_re * phi + alpha_im * phr) + (omega_re * shi + omega_im * shr);
         let tr = t_re[i];
         let ti = t_im[i];
         r_re[i] = s_re[i] - (omega_re * tr - omega_im * ti);
@@ -796,8 +794,9 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexIc0Precondit
             Uplo::Upper,
             Diag::NonUnit,
         )?;
-        let l_to_lh =
-            ComplexLevelPackedTriangular::<R, F>::build_composed_perm(client, &l_packed, &lh_packed);
+        let l_to_lh = ComplexLevelPackedTriangular::<R, F>::build_composed_perm(
+            client, &l_packed, &lh_packed,
+        );
 
         Ok(Self {
             l_packed,
@@ -1107,7 +1106,11 @@ fn make_report(
     r0_norm: f64,
     b_norm: f64,
 ) -> SolveReport {
-    let rel = if b_norm > 0.0 { r_norm / b_norm } else { r_norm };
+    let rel = if b_norm > 0.0 {
+        r_norm / b_norm
+    } else {
+        r_norm
+    };
     SolveReport {
         converged,
         iterations,
@@ -1416,7 +1419,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexPcgSolver<R,
             core::mem::swap(&mut self.rho_re, &mut self.rho_new_re);
         }
 
-        Ok(make_report(false, config.max_iters, r_norm, r0_norm, b_norm))
+        Ok(make_report(
+            false,
+            config.max_iters,
+            r_norm,
+            r0_norm,
+            b_norm,
+        ))
     }
 }
 
@@ -2167,8 +2176,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexBiCgStabSolv
         let mut r_norm = r0_norm;
 
         for iter in 1..=config.max_iters {
-            let rho = zdot_with_scratch(client, &self.r_hat, &self.r, true, &mut self.scratch)?
-                .to_c64();
+            let rho =
+                zdot_with_scratch(client, &self.r_hat, &self.r, true, &mut self.scratch)?.to_c64();
             if !rho.is_finite() || rho.norm() == 0.0 {
                 return Err(LibreSparseError::NumericalBreakdown {
                     iteration: iter,
@@ -2341,7 +2350,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexBiCgStabSolv
             rho_prev = rho;
         }
 
-        Ok(make_report(false, config.max_iters, r_norm, r0_norm, b_norm))
+        Ok(make_report(
+            false,
+            config.max_iters,
+            r_norm,
+            r0_norm,
+            b_norm,
+        ))
     }
 }
 
@@ -3111,7 +3126,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCocgSolver<R
             core::mem::swap(&mut self.rho_im, &mut self.rho_new_im);
         }
 
-        Ok(make_report(false, config.max_iters, r_norm, r0_norm, b_norm))
+        Ok(make_report(
+            false,
+            config.max_iters,
+            r_norm,
+            r0_norm,
+            b_norm,
+        ))
     }
 }
 
@@ -3360,7 +3381,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCsymSolver<R
             // alpha_k = q_curr^H * v (complex!)
             let alpha_k =
                 zdot_with_scratch(client, &self.q_curr, &self.v, true, &mut self.scratch)?.to_c64();
-            zaxpy(client, Complex::from_c64(-alpha_k), &self.q_curr, &mut self.v)?;
+            zaxpy(
+                client,
+                Complex::from_c64(-alpha_k),
+                &self.q_curr,
+                &mut self.v,
+            )?;
             let beta_next = znrm2_with_scratch(client, &self.v, &mut self.scratch)?
                 .to_f64()
                 .unwrap_or(0.0);

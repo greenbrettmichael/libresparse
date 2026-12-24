@@ -779,7 +779,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedVec<R, F
             .map(|r| self.partition.rank_row_count(r) * elem_bytes)
             .collect();
         let mut global = vec![F::zero(); self.partition.global_nrows()];
-        comm.allgatherv_bytes(as_bytes(&local_host), &recv_counts, as_bytes_mut(&mut global))?;
+        comm.allgatherv_bytes(
+            as_bytes(&local_host),
+            &recv_counts,
+            as_bytes_mut(&mut global),
+        )?;
         Ok(global)
     }
 }
@@ -1557,8 +1561,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> DistributedCsrMatri
         }
 
         let local_ncols = col_partition.local_nrows();
-        let a_diag =
-            CsrMatrix::from_host(client, lm, local_ncols, &diag_rp, &diag_ci, &diag_vals)?;
+        let a_diag = CsrMatrix::from_host(client, lm, local_ncols, &diag_rp, &diag_ci, &diag_vals)?;
         let a_off =
             CsrMatrix::from_host(client, lm, total_recv.max(1), &off_rp, &off_ci, &off_vals)?;
 
@@ -1896,14 +1899,7 @@ pub fn dist_csr_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         )?;
         // 4. Accumulate off-diagonal contribution: y_local += alpha * A_off * x_halo.
         if a.local_nrows() > 0 && a.halo.total_recv > 0 && a.a_off.nnz() > 0 {
-            csr_spmv(
-                client,
-                alpha,
-                &a.a_off,
-                &recv_buf,
-                F::one(),
-                y.local_mut(),
-            )?;
+            csr_spmv(client, alpha, &a.a_off, &recv_buf, F::one(), y.local_mut())?;
         }
     }
 

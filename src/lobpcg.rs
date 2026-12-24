@@ -589,8 +589,7 @@ pub fn lobpcg_solve_generalized<R: Runtime, F: Float + CubeElement + num_traits:
             )?;
         }
     }
-    let (mut x, _, mut bx, _) =
-        svqb_b_orthonormalize_opt(client, &x, None, bx.as_ref(), tau_svqb)?;
+    let (mut x, _, mut bx, _) = svqb_b_orthonormalize_opt(client, &x, None, bx.as_ref(), tau_svqb)?;
     if x.ncols() < block_size {
         let deficit = block_size - x.ncols();
         let mut extra =
@@ -734,7 +733,11 @@ pub fn lobpcg_solve_generalized<R: Runtime, F: Float + CubeElement + num_traits:
     let mut r_mat = DenseMatrix::<R, F>::uninit(client, n, b_dim);
 
     // Conjugate search direction state (empty on iteration 0).
-    type SearchDirTriple<R, F> = (DenseMatrix<R, F>, DenseMatrix<R, F>, Option<DenseMatrix<R, F>>);
+    type SearchDirTriple<R, F> = (
+        DenseMatrix<R, F>,
+        DenseMatrix<R, F>,
+        Option<DenseMatrix<R, F>>,
+    );
     let mut p_opt: Option<SearchDirTriple<R, F>> = None;
 
     let mut iterations = 0usize;
@@ -787,7 +790,15 @@ pub fn lobpcg_solve_generalized<R: Runtime, F: Float + CubeElement + num_traits:
             if let Some(ref yo) = y_ortho {
                 let byo_view = by_ortho.as_ref().unwrap_or(yo).as_view();
                 let mut wv = w.as_view_mut();
-                project_out_b_ortho_views(client, yo.as_view(), None, byo_view, &mut wv, None, None)?;
+                project_out_b_ortho_views(
+                    client,
+                    yo.as_view(),
+                    None,
+                    byo_view,
+                    &mut wv,
+                    None,
+                    None,
+                )?;
             }
             let bx_view = bx.as_ref().unwrap_or(&x).as_view();
             let mut wv = w.as_view_mut();
@@ -1088,8 +1099,7 @@ pub fn lobpcg_solve_generalized<R: Runtime, F: Float + CubeElement + num_traits:
 
         // Periodically refresh AX and BX in f32 (every 25 iterations) to prevent recursive drift.
         if core::mem::size_of::<F>() <= 4 && (iter + 1).is_multiple_of(25) {
-            let (xo, _, _, _) =
-                svqb_b_orthonormalize_opt(client, &x, None, bx.as_ref(), tau_svqb)?;
+            let (xo, _, _, _) = svqb_b_orthonormalize_opt(client, &x, None, bx.as_ref(), tau_svqb)?;
             if xo.ncols() == b_dim {
                 x = xo;
                 bx = apply_b_block_opt(client, b_op, &x)?;

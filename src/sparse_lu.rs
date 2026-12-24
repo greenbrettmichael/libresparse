@@ -206,12 +206,7 @@ impl SymbolicLu {
     ///   square CSR pattern.
     /// - [`LibreSparseError::InvalidConfig`] if `ordering` is [`Ordering::Custom`] and does not
     ///   contain a valid permutation of `0..n`.
-    pub fn analyze(
-        n: usize,
-        row_ptr: &[i32],
-        col_ind: &[i32],
-        ordering: Ordering,
-    ) -> Result<Self> {
+    pub fn analyze(n: usize, row_ptr: &[i32], col_ind: &[i32], ordering: Ordering) -> Result<Self> {
         Self::analyze_with_config(
             n,
             row_ptr,
@@ -926,11 +921,11 @@ fn batched_snode_lu_small_panel_kernel<F: Float + CubeElement>(
                 let mut sum = l_values[l_off + row_idx + c * m_s];
                 let mut j = 0usize;
                 while j < c {
-                    sum -= l_values[l_off + row_idx + j * m_s] * s_f11[c * LU_SMALL_SMEM_STRIDE + j];
+                    sum -=
+                        l_values[l_off + row_idx + j * m_s] * s_f11[c * LU_SMALL_SMEM_STRIDE + j];
                     j += 1;
                 }
-                l_values[l_off + row_idx + c * m_s] =
-                    sum * s_f11[c * LU_SMALL_SMEM_STRIDE + c];
+                l_values[l_off + row_idx + c * m_s] = sum * s_f11[c * LU_SMALL_SMEM_STRIDE + c];
                 c += 1;
             }
             r += LU_SMALL_SNODE_COLS;
@@ -2131,7 +2126,10 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
 
         let l_buf = RawBuf::new(&self.l_values, self.symbolic.sym.l_total_elems.max(1));
         let u_buf = RawBuf::new(&self.u_values, self.symbolic.u_total_elems.max(1));
-        let cb_buf = RawBuf::new(&self.cb_workspace, self.symbolic.sym.cb_workspace_elems.max(1));
+        let cb_buf = RawBuf::new(
+            &self.cb_workspace,
+            self.symbolic.sym.cb_workspace_elems.max(1),
+        );
 
         // 1. Blocked right-looking LU on F_11 (k_s x k_s, ld = m_s).
         let mut j0 = 0usize;

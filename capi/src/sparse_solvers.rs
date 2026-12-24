@@ -56,9 +56,9 @@ fn spchol_analyze_impl<R: Backend, F: FfiScalar>(
 where
     LsSparseCholesky: TypedRef<R, F, Target = SparseCholesky<R, F>>,
 {
-    Ok(LsSparseCholesky::from_typed(SparseCholesky::<R, F>::analyze(
-        ctx, n, row_ptr, col_ind, ordering,
-    )?))
+    Ok(LsSparseCholesky::from_typed(
+        SparseCholesky::<R, F>::analyze(ctx, n, row_ptr, col_ind, ordering)?,
+    ))
 }
 
 fn spchol_analyze_csr_impl<R: Backend, Dst: FfiScalar>(
@@ -68,16 +68,18 @@ fn spchol_analyze_csr_impl<R: Backend, Dst: FfiScalar>(
 ) -> FfiResult<LsSparseCholesky>
 where
     LsSparseCholesky: TypedRef<R, Dst, Target = SparseCholesky<R, Dst>>,
-    LsCsr: TypedRef<R, f32, Target = CsrMatrix<R, f32>>
-        + TypedRef<R, f64, Target = CsrMatrix<R, f64>>,
+    LsCsr:
+        TypedRef<R, f32, Target = CsrMatrix<R, f32>> + TypedRef<R, f64, Target = CsrMatrix<R, f64>>,
 {
     let solver = match a.dtype() {
         LS_DTYPE_F32 => {
-            let am = <LsCsr as TypedRef<R, f32>>::borrow_typed(a, "ls_sparse_cholesky_analyze_csr")?;
+            let am =
+                <LsCsr as TypedRef<R, f32>>::borrow_typed(a, "ls_sparse_cholesky_analyze_csr")?;
             SparseCholesky::<R, Dst>::analyze_csr(ctx, am, ordering)?
         }
         LS_DTYPE_F64 => {
-            let am = <LsCsr as TypedRef<R, f64>>::borrow_typed(a, "ls_sparse_cholesky_analyze_csr")?;
+            let am =
+                <LsCsr as TypedRef<R, f64>>::borrow_typed(a, "ls_sparse_cholesky_analyze_csr")?;
             SparseCholesky::<R, Dst>::analyze_csr(ctx, am, ordering)?
         }
         dt => return Err(FfiError::invalid(format!("invalid CSR dtype: {dt}"))),
@@ -244,7 +246,9 @@ pub unsafe extern "C" fn ls_sparse_cholesky_dtype(solver: *const LsSparseCholesk
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ls_sparse_cholesky_is_factorized(solver: *const LsSparseCholesky) -> c_int {
+pub unsafe extern "C" fn ls_sparse_cholesky_is_factorized(
+    solver: *const LsSparseCholesky,
+) -> c_int {
     if solver.is_null() {
         return 0;
     }
@@ -315,8 +319,8 @@ fn spldlt_analyze_csr_impl<R: Backend, Dst: FfiScalar>(
 ) -> FfiResult<LsSparseLdlt>
 where
     LsSparseLdlt: TypedRef<R, Dst, Target = SparseLdlt<R, Dst>>,
-    LsCsr: TypedRef<R, f32, Target = CsrMatrix<R, f32>>
-        + TypedRef<R, f64, Target = CsrMatrix<R, f64>>,
+    LsCsr:
+        TypedRef<R, f32, Target = CsrMatrix<R, f32>> + TypedRef<R, f64, Target = CsrMatrix<R, f64>>,
 {
     let solver = match a.dtype() {
         LS_DTYPE_F32 => {

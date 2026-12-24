@@ -37,7 +37,6 @@
 //! - M. Naumov, "Parallel Solution of Sparse Triangular Linear Systems in the Preconditioned
 //!   Iterative Methods on the GPU," NVIDIA Technical Report NVR-2011-001, 2011.
 
-
 use core::marker::PhantomData;
 
 use cubecl::prelude::*;
@@ -1965,12 +1964,7 @@ pub fn bsr_spsm<R: Runtime, F: Float + CubeElement>(
 
 /// Expand CSR `row_ptr` into explicit `row_ind[0..nnz]` on GPU via lock-free binary search.
 #[cube(launch_unchecked)]
-fn csr_expand_row_ind_kernel(
-    row_ptr: &Array<i32>,
-    row_ind: &mut Array<i32>,
-    nrows: u32,
-    nnz: u32,
-) {
+fn csr_expand_row_ind_kernel(row_ptr: &Array<i32>, row_ind: &mut Array<i32>, nrows: u32, nnz: u32) {
     let tid = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
     if tid >= nnz as usize {
         terminate!();
@@ -3099,8 +3093,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCscMatrix<R,
         row_ind: &[i32],
         values: &[Complex<F>],
     ) -> Result<Self> {
-        let as_csr_t =
-            ComplexCsrMatrix::from_host(client, ncols, nrows, col_ptr, row_ind, values)?;
+        let as_csr_t = ComplexCsrMatrix::from_host(client, ncols, nrows, col_ptr, row_ind, values)?;
         Ok(Self { as_csr_t })
     }
 
@@ -3163,10 +3156,7 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> ComplexCscMatrix<R,
     ///
     /// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if GPU
     ///   transposition fails.
-    pub fn from_complex_csr(
-        client: &ComputeClient<R>,
-        a: &ComplexCsrMatrix<R, F>,
-    ) -> Result<Self> {
+    pub fn from_complex_csr(client: &ComputeClient<R>, a: &ComplexCsrMatrix<R, F>) -> Result<Self> {
         let at = zcsr_transpose(client, a, false)?;
         Ok(Self { as_csr_t: at })
     }
@@ -4451,7 +4441,14 @@ pub fn csr_sort_indices<R: Runtime, F: Float + CubeElement>(
 ) -> Result<CsrMatrix<R, F>> {
     let nnz = a.nnz();
     if nnz == 0 {
-        return CsrMatrix::from_host(client, a.nrows(), a.ncols(), &vec![0i32; a.nrows() + 1], &[], &[]);
+        return CsrMatrix::from_host(
+            client,
+            a.nrows(),
+            a.ncols(),
+            &vec![0i32; a.nrows() + 1],
+            &[],
+            &[],
+        );
     }
     let coo = csr_to_coo(client, a)?;
     coo.to_csr(client)
@@ -5115,9 +5112,25 @@ pub fn zcsr_spmv_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let a_im = a.im_csr64();
     let mut pr = DeviceVec::<R, F>::zeros(client, y.len());
     let mut pi = DeviceVec::<R, F>::zeros(client, y.len());
-    crate::csr64::csr_spmv_op_i64(client, trans, F::new(1.0), a_re, x.re(), F::new(0.0), &mut pr)?;
+    crate::csr64::csr_spmv_op_i64(
+        client,
+        trans,
+        F::new(1.0),
+        a_re,
+        x.re(),
+        F::new(0.0),
+        &mut pr,
+    )?;
     crate::csr64::csr_spmv_op_i64(client, trans, -sa, &a_im, x.im(), F::new(1.0), &mut pr)?;
-    crate::csr64::csr_spmv_op_i64(client, trans, F::new(1.0), a_re, x.im(), F::new(0.0), &mut pi)?;
+    crate::csr64::csr_spmv_op_i64(
+        client,
+        trans,
+        F::new(1.0),
+        a_re,
+        x.im(),
+        F::new(0.0),
+        &mut pi,
+    )?;
     crate::csr64::csr_spmv_op_i64(client, trans, sa, &a_im, x.re(), F::new(1.0), &mut pi)?;
 
     let (cnt, dim) = grid_2d_for_threads(y.len().max(1), WORKGROUP_SIZE);
@@ -5199,9 +5212,25 @@ pub fn zcsr_spmm_i64<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     let a_im = a.im_csr64();
     let mut pr = DenseMatrix::<R, F>::zeros(client, c.nrows(), c.ncols());
     let mut pi = DenseMatrix::<R, F>::zeros(client, c.nrows(), c.ncols());
-    crate::csr64::csr_spmm_i64(client, trans, F::new(1.0), a_re, b.re(), F::new(0.0), &mut pr)?;
+    crate::csr64::csr_spmm_i64(
+        client,
+        trans,
+        F::new(1.0),
+        a_re,
+        b.re(),
+        F::new(0.0),
+        &mut pr,
+    )?;
     crate::csr64::csr_spmm_i64(client, trans, -sa, &a_im, b.im(), F::new(1.0), &mut pr)?;
-    crate::csr64::csr_spmm_i64(client, trans, F::new(1.0), a_re, b.im(), F::new(0.0), &mut pi)?;
+    crate::csr64::csr_spmm_i64(
+        client,
+        trans,
+        F::new(1.0),
+        a_re,
+        b.im(),
+        F::new(0.0),
+        &mut pi,
+    )?;
     crate::csr64::csr_spmm_i64(client, trans, sa, &a_im, b.re(), F::new(1.0), &mut pi)?;
 
     let total = c.nrows() * c.ncols();
@@ -5567,9 +5596,25 @@ pub fn zbsr_spmv<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     };
     let mut pr = DeviceVec::<R, F>::zeros(client, y.len());
     let mut pi = DeviceVec::<R, F>::zeros(client, y.len());
-    crate::bsr::bsr_spmv_op(client, trans, F::new(1.0), &a.re_bsr, x.re(), F::new(0.0), &mut pr)?;
+    crate::bsr::bsr_spmv_op(
+        client,
+        trans,
+        F::new(1.0),
+        &a.re_bsr,
+        x.re(),
+        F::new(0.0),
+        &mut pr,
+    )?;
     crate::bsr::bsr_spmv_op(client, trans, -sa, &a.im_bsr, x.im(), F::new(1.0), &mut pr)?;
-    crate::bsr::bsr_spmv_op(client, trans, F::new(1.0), &a.re_bsr, x.im(), F::new(0.0), &mut pi)?;
+    crate::bsr::bsr_spmv_op(
+        client,
+        trans,
+        F::new(1.0),
+        &a.re_bsr,
+        x.im(),
+        F::new(0.0),
+        &mut pi,
+    )?;
     crate::bsr::bsr_spmv_op(client, trans, sa, &a.im_bsr, x.re(), F::new(1.0), &mut pi)?;
 
     if !y.is_empty() {
@@ -5650,9 +5695,25 @@ pub fn zbsr_spmm<R: Runtime, F: Float + CubeElement + num_traits::Float>(
     };
     let mut pr = DenseMatrix::<R, F>::zeros(client, c.nrows(), c.ncols());
     let mut pi = DenseMatrix::<R, F>::zeros(client, c.nrows(), c.ncols());
-    crate::bsr::bsr_spmm(client, trans, F::new(1.0), &a.re_bsr, b.re(), F::new(0.0), &mut pr)?;
+    crate::bsr::bsr_spmm(
+        client,
+        trans,
+        F::new(1.0),
+        &a.re_bsr,
+        b.re(),
+        F::new(0.0),
+        &mut pr,
+    )?;
     crate::bsr::bsr_spmm(client, trans, -sa, &a.im_bsr, b.im(), F::new(1.0), &mut pr)?;
-    crate::bsr::bsr_spmm(client, trans, F::new(1.0), &a.re_bsr, b.im(), F::new(0.0), &mut pi)?;
+    crate::bsr::bsr_spmm(
+        client,
+        trans,
+        F::new(1.0),
+        &a.re_bsr,
+        b.im(),
+        F::new(0.0),
+        &mut pi,
+    )?;
     crate::bsr::bsr_spmm(client, trans, sa, &a.im_bsr, b.re(), F::new(1.0), &mut pi)?;
 
     let total = c.nrows() * c.ncols();

@@ -3,17 +3,19 @@
 //! Frangella–Tropp–Udell Nyström-PCG preconditioner (`NystromPreconditioner`,
 //! `ShiftedOperator`, `nystrom_pcg_solve`).
 
+#![cfg(any(feature = "cuda", feature = "wgpu"))]
+
 mod common;
 
 use common::TestFloat;
 use cubecl::prelude::*;
+use libresparse::Transpose;
 use libresparse::{
     CsrMatrix, DenseMatrix, DeviceVec, EigJob, IdentityPreconditioner, IterativeConfig,
     LibreSparseError, LinearOperator, NystromConfig, NystromPreconditioner, NystromSketch,
     Preconditioner, Result as CoreResult, ShiftedOperator, axpy, gemv, nystrom_approx,
     nystrom_approx_csr, nystrom_approx_dense, nystrom_pcg_solve, pcg_solve, syevd,
 };
-use libresparse::Transpose;
 
 /// Deterministic host column-major low-rank SPSD matrix `A = V * diag(lambdas) * V^T`
 /// where `V` (`n x r`) has orthonormal columns built via Modified Gram–Schmidt.
@@ -21,7 +23,9 @@ fn make_low_rank_spsd_host(n: usize, lambdas: &[f64], seed: u64) -> Vec<f64> {
     let r = lambdas.len();
     let mut state = seed;
     let mut next_f64 = || -> f64 {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let bits = (state >> 11) as f64 / ((1u64 << 53) as f64);
         2.0 * bits - 1.0
     };
@@ -370,7 +374,12 @@ fn check_zero_shift_rank_deficient_fallback<R: Runtime, F: TestFloat>(client: &C
     )
     .unwrap();
 
-    assert!(approx.eigenvalues_host.iter().all(|v| v.is_finite() && *v >= 0.0));
+    assert!(
+        approx
+            .eigenvalues_host
+            .iter()
+            .all(|v| v.is_finite() && *v >= 0.0)
+    );
     let tol = if F::is_f64() { 1e-9 } else { 2e-3 };
     for (i, &want) in lambdas.iter().enumerate() {
         let rel = (approx.eigenvalues_host[i] - want).abs() / want;
@@ -597,7 +606,9 @@ fn check_matrix_free_operator_and_apply_mat<R: Runtime, F: TestFloat>(client: &C
     let approx = nystrom_approx(
         client,
         &op,
-        NystromConfig::new(14).with_sketch(NystromSketch::Srht).with_seed(55),
+        NystromConfig::new(14)
+            .with_sketch(NystromSketch::Srht)
+            .with_seed(55),
     )
     .unwrap();
     assert_eq!(approx.nrows(), n);
@@ -639,7 +650,9 @@ fn check_matrix_free_operator_and_apply_mat<R: Runtime, F: TestFloat>(client: &C
 
     // Solve (op + mu*I)x = b with matrix-free Nyström-PCG.
     let shifted = ShiftedOperator::new(&op, mu);
-    let x_true: Vec<F> = (0..n).map(|i| F::from_f64(((i as f64) * 0.07).cos())).collect();
+    let x_true: Vec<F> = (0..n)
+        .map(|i| F::from_f64(((i as f64) * 0.07).cos()))
+        .collect();
     let x_true_dev = DeviceVec::from_slice(client, &x_true);
     let mut b = DeviceVec::<R, F>::uninit(client, n);
     shifted.apply(client, &x_true_dev, &mut b).unwrap();

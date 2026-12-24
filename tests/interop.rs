@@ -23,7 +23,16 @@ fn run_nalgebra_interop<R: Backend>(ctx: &GpuContext<R>) {
     let x_gpu = DeviceVec::from_nalgebra(ctx, &x_na);
     let mut y_gpu = ctx.zeros::<f32>(3);
 
-    gemv(ctx, Transpose::NoTrans, 1.0f32, &a_gpu, &x_gpu, 0.0f32, &mut y_gpu).unwrap();
+    gemv(
+        ctx,
+        Transpose::NoTrans,
+        1.0f32,
+        &a_gpu,
+        &x_gpu,
+        0.0f32,
+        &mut y_gpu,
+    )
+    .unwrap();
     let y_na = y_gpu.to_nalgebra(ctx).unwrap();
     let expected = &a_na * &x_na;
     for i in 0..3 {
@@ -45,7 +54,10 @@ fn run_nalgebra_interop<R: Backend>(ctx: &GpuContext<R>) {
     let s_vec = SVector::<f32, 2>::new(10.0, 20.0);
     let s_mat_gpu = DenseMatrix::from_nalgebra(ctx, &s_mat);
     let s_vec_gpu = DeviceVec::from_nalgebra(ctx, &s_vec);
-    assert_eq!(s_mat_gpu.to_col_major_vec(ctx).unwrap(), vec![2.0, 4.0, 3.0, 5.0]);
+    assert_eq!(
+        s_mat_gpu.to_col_major_vec(ctx).unwrap(),
+        vec![2.0, 4.0, 3.0, 5.0]
+    );
     assert_eq!(s_vec_gpu.to_vec(ctx).unwrap(), vec![10.0, 20.0]);
 }
 
@@ -113,7 +125,16 @@ fn run_faer_interop<R: Backend>(ctx: &GpuContext<R>) {
     let a_gpu = DenseMatrix::from_faer(ctx, a_faer.as_ref());
     let x_gpu = DeviceVec::from_faer(ctx, x_faer.as_ref());
     let mut y_gpu = ctx.zeros::<f32>(3);
-    gemv(ctx, Transpose::NoTrans, 1.0f32, &a_gpu, &x_gpu, 0.0f32, &mut y_gpu).unwrap();
+    gemv(
+        ctx,
+        Transpose::NoTrans,
+        1.0f32,
+        &a_gpu,
+        &x_gpu,
+        0.0f32,
+        &mut y_gpu,
+    )
+    .unwrap();
 
     let y_faer = y_gpu.to_faer(ctx).unwrap();
     let expected = &a_faer * &x_faer;

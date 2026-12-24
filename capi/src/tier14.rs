@@ -338,7 +338,11 @@ where
 {
     let a = a.borrow_typed("ls_logm(a)")?;
     let res = logm(ctx.client(), a, cfg)?;
-    Ok((LsDense::from_typed(res.log), res.sqrt_steps, res.pade_degree))
+    Ok((
+        LsDense::from_typed(res.log),
+        res.sqrt_steps,
+        res.pade_degree,
+    ))
 }
 
 #[unsafe(no_mangle)]
@@ -498,8 +502,7 @@ pub unsafe extern "C" fn ls_zpowm(
                 LogmConfig::from(unsafe { *config })
             },
         };
-        let (pw, steps) =
-            dispatch_ctx_dtype!(ctx, complex_dense_dtype(a), zpowm_impl, a, p, &cfg)?;
+        let (pw, steps) = dispatch_ctx_dtype!(ctx, complex_dense_dtype(a), zpowm_impl, a, p, &cfg)?;
         unsafe {
             write_out_handle(out_pow, pw, "out_pow")?;
             if !out_sqrt_steps.is_null() {

@@ -389,7 +389,11 @@ fn sytrd_symv_u_kernel<F: Float>(
 ///    `d_out[j_next]`, and compute Householder reflector `v_{c+1}` into both `vw_panel[:, c + 1]`
 ///    and `wv_panel[:, nb + c + 1]` inside the same CTA.
 #[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments, clippy::manual_div_ceil, clippy::collapsible_if)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::manual_div_ceil,
+    clippy::collapsible_if
+)]
 fn latrd_finish_w_and_next_col_kernel<F: Float>(
     a: &mut Array<F>,
     vw_panel: &mut Array<F>,
@@ -1451,7 +1455,11 @@ fn solve_secular_root(d: &[f64], z2: &[f64], sigma: f64, i: usize) -> (usize, f6
             let qc = d0 * d1 * f;
             let disc = (qb * qb - 4.0 * c_rat * qc).max(0.0).sqrt();
             let eta = if c_rat == 0.0 {
-                if qb != 0.0 { qc / qb } else { -f / (dpsi + dphi) }
+                if qb != 0.0 {
+                    qc / qb
+                } else {
+                    -f / (dpsi + dphi)
+                }
             } else if qb >= 0.0 {
                 (2.0 * qc) / (qb + disc)
             } else {
@@ -2318,8 +2326,7 @@ fn cuppen_merge_cpu(
         for (col, &(val, is_first, src_col)) in combined.iter().enumerate() {
             d_out.push(val);
             if is_first {
-                q_out[col * n..col * n + n1]
-                    .copy_from_slice(&q1[src_col * n1..(src_col + 1) * n1]);
+                q_out[col * n..col * n + n1].copy_from_slice(&q1[src_col * n1..(src_col + 1) * n1]);
             } else {
                 q_out[col * n + n1..(col + 1) * n]
                     .copy_from_slice(&q2[src_col * n2..(src_col + 1) * n2]);
@@ -2665,7 +2672,10 @@ fn cuppen_merge_device<R: Runtime, F: Float + CubeElement + num_traits::Float>(
 
     let mut d_p: Vec<f64> = perm.iter().map(|&idx| d_all[idx]).collect();
     let mut z_p: Vec<f64> = perm.iter().map(|&idx| z_all[idx]).collect();
-    let mut col_type: Vec<u8> = perm.iter().map(|&orig| if orig < n1 { 0 } else { 1 }).collect();
+    let mut col_type: Vec<u8> = perm
+        .iter()
+        .map(|&orig| if orig < n1 { 0 } else { 1 })
+        .collect();
 
     let mut first_p = if need_boundary_rows {
         perm.iter()
@@ -3249,8 +3259,9 @@ fn run_cuppen_tree<R: Runtime, F: Float + CubeElement + num_traits::Float>(
         }
     }
 
-    let results: Vec<CuppenResultSlot> =
-        (0..nodes.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    let results: Vec<CuppenResultSlot> = (0..nodes.len())
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
 
     // Level 0: solve all leaf subproblems in parallel via implicit QL (`tql2`).
     {
@@ -3291,12 +3302,15 @@ fn run_cuppen_tree<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     let n2 = node.len - n1;
                     let left = res_ref[node.left].lock().unwrap().take().unwrap();
                     let right = res_ref[node.right].lock().unwrap().take().unwrap();
-                    let (SubtreeResult::Host { d: d1, q: q1 }, SubtreeResult::Host { d: d2, q: q2 }) =
-                        (left, right)
+                    let (
+                        SubtreeResult::Host { d: d1, q: q1 },
+                        SubtreeResult::Host { d: d2, q: q2 },
+                    ) = (left, right)
                     else {
                         unreachable!();
                     };
-                    let (d_out, q_out) = cuppen_merge_cpu(n1, n2, node.rho, &d1, &q1, &d2, &q2, None);
+                    let (d_out, q_out) =
+                        cuppen_merge_cpu(n1, n2, node.rho, &d1, &q1, &d2, &q2, None);
                     *res_ref[id].lock().unwrap() = Some(SubtreeResult::Host { d: d_out, q: q_out });
                 });
             } else {
@@ -3307,8 +3321,10 @@ fn run_cuppen_tree<R: Runtime, F: Float + CubeElement + num_traits::Float>(
                     let n2 = node.len - n1;
                     let left = results[node.left].lock().unwrap().take().unwrap();
                     let right = results[node.right].lock().unwrap().take().unwrap();
-                    let (SubtreeResult::Host { d: d1, q: q1 }, SubtreeResult::Host { d: d2, q: q2 }) =
-                        (left, right)
+                    let (
+                        SubtreeResult::Host { d: d1, q: q1 },
+                        SubtreeResult::Host { d: d2, q: q2 },
+                    ) = (left, right)
                     else {
                         unreachable!();
                     };

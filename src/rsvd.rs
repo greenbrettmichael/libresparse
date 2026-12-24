@@ -332,11 +332,7 @@ fn rsvd_tall_core<
         op.apply_transpose_mat(client, &q, &mut z)?;
         ws.orthonormalize_async(client, &z, &omega, &q_z, true, true, false);
         let (ok, r_b_host) = ws.finalize_r_and_check(client, &q_z, &z)?;
-        if ok {
-            Some((q, q_z, r_b_host))
-        } else {
-            None
-        }
+        if ok { Some((q, q_z, r_b_host)) } else { None }
     } else {
         None
     };

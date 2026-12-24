@@ -6,6 +6,10 @@
 //! Enables matrix-free estimation of `tr(A)`, `tr(f(A))` (e.g., log-determinant,
 //! von Neumann entropy, Schatten norms, Estrada index), and `diag(A)` on GPU.
 
+#[cfg(feature = "cuda")]
+use libresparse::CudaRuntime;
+#[cfg(feature = "wgpu")]
+use libresparse::WgpuRuntime;
 use libresparse::{
     Backend, ComputeClient, CsrTransposePair, DeviceVec, ExpmvConfig, HutchppConfig,
     LibreSparseError, LinearOperator, MatrixFunTraceConfig, MatrixFunction, ProbeDistribution,
@@ -15,10 +19,6 @@ use libresparse::{
     hutchpp_trace_fun_with as core_hutchpp_trace_fun_with, xtrace as core_xtrace,
     xtrace_diag as core_xtrace_diag, xtrace_diag_nonsym as core_xtrace_diag_nonsym,
 };
-#[cfg(feature = "cuda")]
-use libresparse::CudaRuntime;
-#[cfg(feature = "wgpu")]
-use libresparse::WgpuRuntime;
 
 use numpy::PyReadonlyArray1;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
@@ -461,11 +461,10 @@ impl<R: Backend, F: PyTraceScalar<R>> LinearOperator<R, F> for PyCallbackTraceOp
             let x_py = F::wrap_vec(self.ctx.clone(), x.clone_device(client));
             let py_x = Py::new(py, x_py)
                 .map_err(|e| LibreSparseError::DeviceError(format!("Python error: {e}")))?;
-            let res = self
-                .matvec
-                .bind(py)
-                .call1((py_x,))
-                .map_err(|e| LibreSparseError::DeviceError(format!("Python matvec error: {e}")))?;
+            let res =
+                self.matvec.bind(py).call1((py_x,)).map_err(|e| {
+                    LibreSparseError::DeviceError(format!("Python matvec error: {e}"))
+                })?;
             F::copy_py_vec_into(client, &res, y)
         })
     }
@@ -588,19 +587,27 @@ fn hutchpp_trace(
         return match (&csr.inner, csr.ctx.handle.as_ref()) {
             #[cfg(feature = "cuda")]
             (CsrInner::CudaF32(am), ClientHandle::Cuda { client, .. }) => {
-                Ok(core_hutchpp_trace(client, am, &cfg).map_err(map_err)?.into())
+                Ok(core_hutchpp_trace(client, am, &cfg)
+                    .map_err(map_err)?
+                    .into())
             }
             #[cfg(feature = "cuda")]
             (CsrInner::CudaF64(am), ClientHandle::Cuda { client, .. }) => {
-                Ok(core_hutchpp_trace(client, am, &cfg).map_err(map_err)?.into())
+                Ok(core_hutchpp_trace(client, am, &cfg)
+                    .map_err(map_err)?
+                    .into())
             }
             #[cfg(feature = "wgpu")]
             (CsrInner::WgpuF32(am), ClientHandle::Wgpu { client, .. }) => {
-                Ok(core_hutchpp_trace(client, am, &cfg).map_err(map_err)?.into())
+                Ok(core_hutchpp_trace(client, am, &cfg)
+                    .map_err(map_err)?
+                    .into())
             }
             #[cfg(feature = "wgpu-spirv")]
             (CsrInner::WgpuF64(am), ClientHandle::Wgpu { client, .. }) => {
-                Ok(core_hutchpp_trace(client, am, &cfg).map_err(map_err)?.into())
+                Ok(core_hutchpp_trace(client, am, &cfg)
+                    .map_err(map_err)?
+                    .into())
             }
             _ => unreachable!(),
         };
@@ -610,19 +617,27 @@ fn hutchpp_trace(
         return match (&dense.inner, dense.ctx.handle.as_ref()) {
             #[cfg(feature = "cuda")]
             (DenseInner::CudaF32(am), ClientHandle::Cuda { client, .. }) => {
-                Ok(core_hutchpp_trace(client, am, &cfg).map_err(map_err)?.into())
+                Ok(core_hutchpp_trace(client, am, &cfg)
+                    .map_err(map_err)?
+                    .into())
             }
             #[cfg(feature = "cuda")]
             (DenseInner::CudaF64(am), ClientHandle::Cuda { client, .. }) => {
-                Ok(core_hutchpp_trace(client, am, &cfg).map_err(map_err)?.into())
+                Ok(core_hutchpp_trace(client, am, &cfg)
+                    .map_err(map_err)?
+                    .into())
             }
             #[cfg(feature = "wgpu")]
             (DenseInner::WgpuF32(am), ClientHandle::Wgpu { client, .. }) => {
-                Ok(core_hutchpp_trace(client, am, &cfg).map_err(map_err)?.into())
+                Ok(core_hutchpp_trace(client, am, &cfg)
+                    .map_err(map_err)?
+                    .into())
             }
             #[cfg(feature = "wgpu-spirv")]
             (DenseInner::WgpuF64(am), ClientHandle::Wgpu { client, .. }) => {
-                Ok(core_hutchpp_trace(client, am, &cfg).map_err(map_err)?.into())
+                Ok(core_hutchpp_trace(client, am, &cfg)
+                    .map_err(map_err)?
+                    .into())
             }
             _ => unreachable!(),
         };
@@ -648,29 +663,29 @@ fn hutchpp_trace(
         };
         return match (ctx.handle.as_ref(), dt) {
             #[cfg(feature = "cuda")]
-            (ClientHandle::Cuda { client, .. }, Dtype::F32) => Ok(
-                core_hutchpp_trace::<CudaRuntime, f32, _>(client, &op, &cfg)
+            (ClientHandle::Cuda { client, .. }, Dtype::F32) => {
+                Ok(core_hutchpp_trace::<CudaRuntime, f32, _>(client, &op, &cfg)
                     .map_err(map_err)?
-                    .into(),
-            ),
+                    .into())
+            }
             #[cfg(feature = "cuda")]
-            (ClientHandle::Cuda { client, .. }, Dtype::F64) => Ok(
-                core_hutchpp_trace::<CudaRuntime, f64, _>(client, &op, &cfg)
+            (ClientHandle::Cuda { client, .. }, Dtype::F64) => {
+                Ok(core_hutchpp_trace::<CudaRuntime, f64, _>(client, &op, &cfg)
                     .map_err(map_err)?
-                    .into(),
-            ),
+                    .into())
+            }
             #[cfg(feature = "wgpu")]
-            (ClientHandle::Wgpu { client, .. }, Dtype::F32) => Ok(
-                core_hutchpp_trace::<WgpuRuntime, f32, _>(client, &op, &cfg)
+            (ClientHandle::Wgpu { client, .. }, Dtype::F32) => {
+                Ok(core_hutchpp_trace::<WgpuRuntime, f32, _>(client, &op, &cfg)
                     .map_err(map_err)?
-                    .into(),
-            ),
+                    .into())
+            }
             #[cfg(feature = "wgpu-spirv")]
-            (ClientHandle::Wgpu { client, .. }, Dtype::F64) => Ok(
-                core_hutchpp_trace::<WgpuRuntime, f64, _>(client, &op, &cfg)
+            (ClientHandle::Wgpu { client, .. }, Dtype::F64) => {
+                Ok(core_hutchpp_trace::<WgpuRuntime, f64, _>(client, &op, &cfg)
                     .map_err(map_err)?
-                    .into(),
-            ),
+                    .into())
+            }
             #[allow(unreachable_patterns)]
             _ => unreachable!(),
         };
@@ -805,19 +820,27 @@ fn hutchpp_trace_fun(
             return match (&csr.inner, csr.ctx.handle.as_ref()) {
                 #[cfg(feature = "cuda")]
                 (CsrInner::CudaF32(am), ClientHandle::Cuda { client, .. }) => {
-                    Ok(core_hutchpp_trace_fun(client, am, mf, &cfg).map_err(map_err)?.into())
+                    Ok(core_hutchpp_trace_fun(client, am, mf, &cfg)
+                        .map_err(map_err)?
+                        .into())
                 }
                 #[cfg(feature = "cuda")]
                 (CsrInner::CudaF64(am), ClientHandle::Cuda { client, .. }) => {
-                    Ok(core_hutchpp_trace_fun(client, am, mf, &cfg).map_err(map_err)?.into())
+                    Ok(core_hutchpp_trace_fun(client, am, mf, &cfg)
+                        .map_err(map_err)?
+                        .into())
                 }
                 #[cfg(feature = "wgpu")]
                 (CsrInner::WgpuF32(am), ClientHandle::Wgpu { client, .. }) => {
-                    Ok(core_hutchpp_trace_fun(client, am, mf, &cfg).map_err(map_err)?.into())
+                    Ok(core_hutchpp_trace_fun(client, am, mf, &cfg)
+                        .map_err(map_err)?
+                        .into())
                 }
                 #[cfg(feature = "wgpu-spirv")]
                 (CsrInner::WgpuF64(am), ClientHandle::Wgpu { client, .. }) => {
-                    Ok(core_hutchpp_trace_fun(client, am, mf, &cfg).map_err(map_err)?.into())
+                    Ok(core_hutchpp_trace_fun(client, am, mf, &cfg)
+                        .map_err(map_err)?
+                        .into())
                 }
                 _ => unreachable!(),
             };
@@ -826,19 +849,27 @@ fn hutchpp_trace_fun(
             return match (&dense.inner, dense.ctx.handle.as_ref()) {
                 #[cfg(feature = "cuda")]
                 (DenseInner::CudaF32(am), ClientHandle::Cuda { client, .. }) => {
-                    Ok(core_hutchpp_trace_fun(client, am, mf, &cfg).map_err(map_err)?.into())
+                    Ok(core_hutchpp_trace_fun(client, am, mf, &cfg)
+                        .map_err(map_err)?
+                        .into())
                 }
                 #[cfg(feature = "cuda")]
                 (DenseInner::CudaF64(am), ClientHandle::Cuda { client, .. }) => {
-                    Ok(core_hutchpp_trace_fun(client, am, mf, &cfg).map_err(map_err)?.into())
+                    Ok(core_hutchpp_trace_fun(client, am, mf, &cfg)
+                        .map_err(map_err)?
+                        .into())
                 }
                 #[cfg(feature = "wgpu")]
                 (DenseInner::WgpuF32(am), ClientHandle::Wgpu { client, .. }) => {
-                    Ok(core_hutchpp_trace_fun(client, am, mf, &cfg).map_err(map_err)?.into())
+                    Ok(core_hutchpp_trace_fun(client, am, mf, &cfg)
+                        .map_err(map_err)?
+                        .into())
                 }
                 #[cfg(feature = "wgpu-spirv")]
                 (DenseInner::WgpuF64(am), ClientHandle::Wgpu { client, .. }) => {
-                    Ok(core_hutchpp_trace_fun(client, am, mf, &cfg).map_err(map_err)?.into())
+                    Ok(core_hutchpp_trace_fun(client, am, mf, &cfg)
+                        .map_err(map_err)?
+                        .into())
                 }
                 _ => unreachable!(),
             };
@@ -862,58 +893,58 @@ fn hutchpp_trace_fun(
         if let Ok(csr) = a.extract::<PyRef<'_, PyCsrMatrix>>() {
             return match (&csr.inner, csr.ctx.handle.as_ref()) {
                 #[cfg(feature = "cuda")]
-                (CsrInner::CudaF32(am), ClientHandle::Cuda { client, .. }) => Ok(
-                    core_hutchpp_trace_fun_with(client, am, eval_fn, &cfg)
+                (CsrInner::CudaF32(am), ClientHandle::Cuda { client, .. }) => {
+                    Ok(core_hutchpp_trace_fun_with(client, am, eval_fn, &cfg)
                         .map_err(map_err)?
-                        .into(),
-                ),
+                        .into())
+                }
                 #[cfg(feature = "cuda")]
-                (CsrInner::CudaF64(am), ClientHandle::Cuda { client, .. }) => Ok(
-                    core_hutchpp_trace_fun_with(client, am, eval_fn, &cfg)
+                (CsrInner::CudaF64(am), ClientHandle::Cuda { client, .. }) => {
+                    Ok(core_hutchpp_trace_fun_with(client, am, eval_fn, &cfg)
                         .map_err(map_err)?
-                        .into(),
-                ),
+                        .into())
+                }
                 #[cfg(feature = "wgpu")]
-                (CsrInner::WgpuF32(am), ClientHandle::Wgpu { client, .. }) => Ok(
-                    core_hutchpp_trace_fun_with(client, am, eval_fn, &cfg)
+                (CsrInner::WgpuF32(am), ClientHandle::Wgpu { client, .. }) => {
+                    Ok(core_hutchpp_trace_fun_with(client, am, eval_fn, &cfg)
                         .map_err(map_err)?
-                        .into(),
-                ),
+                        .into())
+                }
                 #[cfg(feature = "wgpu-spirv")]
-                (CsrInner::WgpuF64(am), ClientHandle::Wgpu { client, .. }) => Ok(
-                    core_hutchpp_trace_fun_with(client, am, eval_fn, &cfg)
+                (CsrInner::WgpuF64(am), ClientHandle::Wgpu { client, .. }) => {
+                    Ok(core_hutchpp_trace_fun_with(client, am, eval_fn, &cfg)
                         .map_err(map_err)?
-                        .into(),
-                ),
+                        .into())
+                }
                 _ => unreachable!(),
             };
         }
         if let Ok(dense) = a.extract::<PyRef<'_, PyDenseMatrix>>() {
             return match (&dense.inner, dense.ctx.handle.as_ref()) {
                 #[cfg(feature = "cuda")]
-                (DenseInner::CudaF32(am), ClientHandle::Cuda { client, .. }) => Ok(
-                    core_hutchpp_trace_fun_with(client, am, eval_fn, &cfg)
+                (DenseInner::CudaF32(am), ClientHandle::Cuda { client, .. }) => {
+                    Ok(core_hutchpp_trace_fun_with(client, am, eval_fn, &cfg)
                         .map_err(map_err)?
-                        .into(),
-                ),
+                        .into())
+                }
                 #[cfg(feature = "cuda")]
-                (DenseInner::CudaF64(am), ClientHandle::Cuda { client, .. }) => Ok(
-                    core_hutchpp_trace_fun_with(client, am, eval_fn, &cfg)
+                (DenseInner::CudaF64(am), ClientHandle::Cuda { client, .. }) => {
+                    Ok(core_hutchpp_trace_fun_with(client, am, eval_fn, &cfg)
                         .map_err(map_err)?
-                        .into(),
-                ),
+                        .into())
+                }
                 #[cfg(feature = "wgpu")]
-                (DenseInner::WgpuF32(am), ClientHandle::Wgpu { client, .. }) => Ok(
-                    core_hutchpp_trace_fun_with(client, am, eval_fn, &cfg)
+                (DenseInner::WgpuF32(am), ClientHandle::Wgpu { client, .. }) => {
+                    Ok(core_hutchpp_trace_fun_with(client, am, eval_fn, &cfg)
                         .map_err(map_err)?
-                        .into(),
-                ),
+                        .into())
+                }
                 #[cfg(feature = "wgpu-spirv")]
-                (DenseInner::WgpuF64(am), ClientHandle::Wgpu { client, .. }) => Ok(
-                    core_hutchpp_trace_fun_with(client, am, eval_fn, &cfg)
+                (DenseInner::WgpuF64(am), ClientHandle::Wgpu { client, .. }) => {
+                    Ok(core_hutchpp_trace_fun_with(client, am, eval_fn, &cfg)
                         .map_err(map_err)?
-                        .into(),
-                ),
+                        .into())
+                }
                 _ => unreachable!(),
             };
         }
@@ -1250,29 +1281,29 @@ fn xtrace(
         };
         return match (ctx.handle.as_ref(), dt) {
             #[cfg(feature = "cuda")]
-            (ClientHandle::Cuda { client, .. }, Dtype::F32) => Ok(
-                core_xtrace::<CudaRuntime, f32, _>(client, &op, &cfg)
+            (ClientHandle::Cuda { client, .. }, Dtype::F32) => {
+                Ok(core_xtrace::<CudaRuntime, f32, _>(client, &op, &cfg)
                     .map_err(map_err)?
-                    .into(),
-            ),
+                    .into())
+            }
             #[cfg(feature = "cuda")]
-            (ClientHandle::Cuda { client, .. }, Dtype::F64) => Ok(
-                core_xtrace::<CudaRuntime, f64, _>(client, &op, &cfg)
+            (ClientHandle::Cuda { client, .. }, Dtype::F64) => {
+                Ok(core_xtrace::<CudaRuntime, f64, _>(client, &op, &cfg)
                     .map_err(map_err)?
-                    .into(),
-            ),
+                    .into())
+            }
             #[cfg(feature = "wgpu")]
-            (ClientHandle::Wgpu { client, .. }, Dtype::F32) => Ok(
-                core_xtrace::<WgpuRuntime, f32, _>(client, &op, &cfg)
+            (ClientHandle::Wgpu { client, .. }, Dtype::F32) => {
+                Ok(core_xtrace::<WgpuRuntime, f32, _>(client, &op, &cfg)
                     .map_err(map_err)?
-                    .into(),
-            ),
+                    .into())
+            }
             #[cfg(feature = "wgpu-spirv")]
-            (ClientHandle::Wgpu { client, .. }, Dtype::F64) => Ok(
-                core_xtrace::<WgpuRuntime, f64, _>(client, &op, &cfg)
+            (ClientHandle::Wgpu { client, .. }, Dtype::F64) => {
+                Ok(core_xtrace::<WgpuRuntime, f64, _>(client, &op, &cfg)
                     .map_err(map_err)?
-                    .into(),
-            ),
+                    .into())
+            }
             #[allow(unreachable_patterns)]
             _ => unreachable!(),
         };
@@ -1385,8 +1416,8 @@ fn xtrace_diag(
                 let res = if symmetric {
                     core_xtrace_diag(client, am, &cfg)
                 } else {
-                    let pair = CsrTransposePair::new(client, am.clone_device(client))
-                        .map_err(map_err)?;
+                    let pair =
+                        CsrTransposePair::new(client, am.clone_device(client)).map_err(map_err)?;
                     core_xtrace_diag_nonsym(client, &pair, &cfg)
                 }
                 .map_err(map_err)?;
@@ -1397,8 +1428,8 @@ fn xtrace_diag(
                 let res = if symmetric {
                     core_xtrace_diag(client, am, &cfg)
                 } else {
-                    let pair = CsrTransposePair::new(client, am.clone_device(client))
-                        .map_err(map_err)?;
+                    let pair =
+                        CsrTransposePair::new(client, am.clone_device(client)).map_err(map_err)?;
                     core_xtrace_diag_nonsym(client, &pair, &cfg)
                 }
                 .map_err(map_err)?;
@@ -1409,8 +1440,8 @@ fn xtrace_diag(
                 let res = if symmetric {
                     core_xtrace_diag(client, am, &cfg)
                 } else {
-                    let pair = CsrTransposePair::new(client, am.clone_device(client))
-                        .map_err(map_err)?;
+                    let pair =
+                        CsrTransposePair::new(client, am.clone_device(client)).map_err(map_err)?;
                     core_xtrace_diag_nonsym(client, &pair, &cfg)
                 }
                 .map_err(map_err)?;
@@ -1421,8 +1452,8 @@ fn xtrace_diag(
                 let res = if symmetric {
                     core_xtrace_diag(client, am, &cfg)
                 } else {
-                    let pair = CsrTransposePair::new(client, am.clone_device(client))
-                        .map_err(map_err)?;
+                    let pair =
+                        CsrTransposePair::new(client, am.clone_device(client)).map_err(map_err)?;
                     core_xtrace_diag_nonsym(client, &pair, &cfg)
                 }
                 .map_err(map_err)?;
@@ -1504,26 +1535,26 @@ fn xtrace_diag(
         return match (ctx.handle.as_ref(), dt) {
             #[cfg(feature = "cuda")]
             (ClientHandle::Cuda { client, .. }, Dtype::F32) => {
-                let res = core_xtrace_diag::<CudaRuntime, f32, _>(client, &op, &cfg)
-                    .map_err(map_err)?;
+                let res =
+                    core_xtrace_diag::<CudaRuntime, f32, _>(client, &op, &cfg).map_err(map_err)?;
                 wrap_xtrace_diag(py, ctx, res)
             }
             #[cfg(feature = "cuda")]
             (ClientHandle::Cuda { client, .. }, Dtype::F64) => {
-                let res = core_xtrace_diag::<CudaRuntime, f64, _>(client, &op, &cfg)
-                    .map_err(map_err)?;
+                let res =
+                    core_xtrace_diag::<CudaRuntime, f64, _>(client, &op, &cfg).map_err(map_err)?;
                 wrap_xtrace_diag(py, ctx, res)
             }
             #[cfg(feature = "wgpu")]
             (ClientHandle::Wgpu { client, .. }, Dtype::F32) => {
-                let res = core_xtrace_diag::<WgpuRuntime, f32, _>(client, &op, &cfg)
-                    .map_err(map_err)?;
+                let res =
+                    core_xtrace_diag::<WgpuRuntime, f32, _>(client, &op, &cfg).map_err(map_err)?;
                 wrap_xtrace_diag(py, ctx, res)
             }
             #[cfg(feature = "wgpu-spirv")]
             (ClientHandle::Wgpu { client, .. }, Dtype::F64) => {
-                let res = core_xtrace_diag::<WgpuRuntime, f64, _>(client, &op, &cfg)
-                    .map_err(map_err)?;
+                let res =
+                    core_xtrace_diag::<WgpuRuntime, f64, _>(client, &op, &cfg).map_err(map_err)?;
                 wrap_xtrace_diag(py, ctx, res)
             }
             #[allow(unreachable_patterns)]

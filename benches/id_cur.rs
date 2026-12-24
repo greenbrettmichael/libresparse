@@ -262,9 +262,15 @@ fn run_suite<R: Backend, F: BenchFloat>(backend_name: &str, client: &ComputeClie
         println!("  ID  (Rand q=0, Column)     : {ms_id_q0:8.3} ms | rel_err={err_id_q0:.3e}");
         println!("  ID  (Rand q=2, Column)     : {ms_id_q2:8.3} ms | rel_err={err_id_q2:.3e}");
         println!("  ID  (Rand q=2, Row)        : {ms_id_row:8.3} ms | rel_err={err_id_row:.3e}");
-        println!("  CUR (Direct, LeastSquares) : {ms_cur_dir_ls:8.3} ms | rel_err={err_cur_dir_ls:.3e}");
-        println!("  CUR (Rand q=2, LeastSq)    : {ms_cur_rand_ls:8.3} ms | rel_err={err_cur_rand_ls:.3e}");
-        println!("  CUR (Rand q=2, Intersect)  : {ms_cur_rand_ix:8.3} ms | rel_err={err_cur_rand_ix:.3e}");
+        println!(
+            "  CUR (Direct, LeastSquares) : {ms_cur_dir_ls:8.3} ms | rel_err={err_cur_dir_ls:.3e}"
+        );
+        println!(
+            "  CUR (Rand q=2, LeastSq)    : {ms_cur_rand_ls:8.3} ms | rel_err={err_cur_rand_ls:.3e}"
+        );
+        println!(
+            "  CUR (Rand q=2, Intersect)  : {ms_cur_rand_ix:8.3} ms | rel_err={err_cur_rand_ix:.3e}"
+        );
         println!("  RSVD (q=2, reference)      : {ms_rsvd:8.3} ms");
     }
 

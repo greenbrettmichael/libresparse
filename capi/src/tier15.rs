@@ -23,13 +23,13 @@ use libresparse_core::{
     ComplexOp, CooMatrix, CscMatrix, CsrMatrix, CsrTriangularAnalysis, DenseMatrix, DeviceVec,
     Diag, GpuContext, HybridSparseCholesky, IrConfig, LdltConfig, Ordering, SchurFactorKind,
     SparseCholesky, SparseLdlt, SparseLu, SparseLuConfig, SparseSchurSolver, SparseVec, Transpose,
-    Uplo, csc_spmm, csc_spmv_op, csc_to_csr, csr_prune, csr_sddmm, csr_sort_indices, csr_spsm_op,
-    csr_to_coo, csr_to_csc, csr_to_dense, dense_to_csr, gather_vec, gpsv_strided_batch, gtsv2,
-    gtsv2_nopivot, gtsv2_nopivot_strided_batch, gtsv2_strided_batch, scatter_vec, spvec_axpby,
-    spvec_rot, spvv, zbsr_spmm, zbsr_spmv, zcsc_spmm, zcsc_spmv, zcsr_geam, zcsr_sddmm,
-    zcsr_spgemm, zcsr_spmm_i64, zcsr_spmv_i64, zcsr_spsm, zcsr_to_dense, zcsr_transpose,
-    zdense_to_csr, zgpsv_strided_batch, zgtsv2, zgtsv2_nopivot, zgtsv2_nopivot_strided_batch,
-    zgtsv2_strided_batch, coo_spmv,
+    Uplo, coo_spmv, csc_spmm, csc_spmv_op, csc_to_csr, csr_prune, csr_sddmm, csr_sort_indices,
+    csr_spsm_op, csr_to_coo, csr_to_csc, csr_to_dense, dense_to_csr, gather_vec,
+    gpsv_strided_batch, gtsv2, gtsv2_nopivot, gtsv2_nopivot_strided_batch, gtsv2_strided_batch,
+    scatter_vec, spvec_axpby, spvec_rot, spvv, zbsr_spmm, zbsr_spmv, zcsc_spmm, zcsc_spmv,
+    zcsr_geam, zcsr_sddmm, zcsr_spgemm, zcsr_spmm_i64, zcsr_spmv_i64, zcsr_spsm, zcsr_to_dense,
+    zcsr_transpose, zdense_to_csr, zgpsv_strided_batch, zgtsv2, zgtsv2_nopivot,
+    zgtsv2_nopivot_strided_batch, zgtsv2_strided_batch,
 };
 
 use crate::error::{
@@ -82,7 +82,15 @@ pub unsafe extern "C" fn ls_sparse_vec_create_f32(
         let ctx = unsafe { ref_or_err(ctx, "ctx")? };
         let idx = unsafe { slice_or_err(indices, nnz, "indices")? };
         let val = unsafe { slice_or_err(values, nnz, "values")? };
-        let sv = dispatch_ctx_fixed!(ctx, LS_DTYPE_F32, f32, sparse_vec_create_impl, size, idx, val)?;
+        let sv = dispatch_ctx_fixed!(
+            ctx,
+            LS_DTYPE_F32,
+            f32,
+            sparse_vec_create_impl,
+            size,
+            idx,
+            val
+        )?;
         unsafe { write_out_handle(out_vec, sv, "out_vec") }
     })
 }
@@ -100,7 +108,15 @@ pub unsafe extern "C" fn ls_sparse_vec_create_f64(
         let ctx = unsafe { ref_or_err(ctx, "ctx")? };
         let idx = unsafe { slice_or_err(indices, nnz, "indices")? };
         let val = unsafe { slice_or_err(values, nnz, "values")? };
-        let sv = dispatch_ctx_fixed!(ctx, LS_DTYPE_F64, f64, sparse_vec_create_impl, size, idx, val)?;
+        let sv = dispatch_ctx_fixed!(
+            ctx,
+            LS_DTYPE_F64,
+            f64,
+            sparse_vec_create_impl,
+            size,
+            idx,
+            val
+        )?;
         unsafe { write_out_handle(out_vec, sv, "out_vec") }
     })
 }
@@ -213,7 +229,13 @@ where
 {
     let x = x.borrow_typed("ls_spvec_axpby(x)")?;
     let y = y.borrow_typed_mut("ls_spvec_axpby(y)")?;
-    spvec_axpby(ctx.client(), F::from_f64_val(alpha), x, F::from_f64_val(beta), y)?;
+    spvec_axpby(
+        ctx.client(),
+        F::from_f64_val(alpha),
+        x,
+        F::from_f64_val(beta),
+        y,
+    )?;
     Ok(())
 }
 
@@ -284,7 +306,16 @@ where
     let a = a.borrow_typed("ls_csr_spsm_op(a)")?;
     let b = b.borrow_typed("ls_csr_spsm_op(b)")?;
     let x = x.borrow_typed_mut("ls_csr_spsm_op(x)")?;
-    csr_spsm_op(ctx.client(), a, uplo, diag, trans, F::from_f64_val(alpha), b, x)?;
+    csr_spsm_op(
+        ctx.client(),
+        a,
+        uplo,
+        diag,
+        trans,
+        F::from_f64_val(alpha),
+        b,
+        x,
+    )?;
     Ok(())
 }
 
@@ -307,7 +338,18 @@ pub unsafe extern "C" fn ls_csr_spsm_op(
         let uplo = parse_uplo(uplo)?;
         let diag = parse_diag(diag)?;
         let trans = parse_transpose(trans)?;
-        dispatch_ctx_dtype!(ctx, a.dtype(), csr_spsm_op_impl, a, uplo, diag, trans, alpha, b, x)
+        dispatch_ctx_dtype!(
+            ctx,
+            a.dtype(),
+            csr_spsm_op_impl,
+            a,
+            uplo,
+            diag,
+            trans,
+            alpha,
+            b,
+            x
+        )
     })
 }
 
@@ -372,7 +414,16 @@ where
     let a = a.borrow_typed("ls_csr_sddmm(a)")?;
     let b = b.borrow_typed("ls_csr_sddmm(b)")?;
     let c = c.borrow_typed_mut("ls_csr_sddmm(c)")?;
-    csr_sddmm(ctx.client(), trans_a, trans_b, F::from_f64_val(alpha), a, b, F::from_f64_val(beta), c)?;
+    csr_sddmm(
+        ctx.client(),
+        trans_a,
+        trans_b,
+        F::from_f64_val(alpha),
+        a,
+        b,
+        F::from_f64_val(beta),
+        c,
+    )?;
     Ok(())
 }
 
@@ -447,7 +498,18 @@ pub unsafe extern "C" fn ls_zcsr_sddmm(
         let c = unsafe { mut_or_err(c, "c")? };
         let oa = parse_complex_op(op_a)?;
         let ob = parse_complex_op(op_b)?;
-        dispatch_ctx_dtype!(ctx, c.dtype(), zcsr_sddmm_impl, oa, ob, alpha, a, b, beta, c)
+        dispatch_ctx_dtype!(
+            ctx,
+            c.dtype(),
+            zcsr_sddmm_impl,
+            oa,
+            ob,
+            alpha,
+            a,
+            b,
+            beta,
+            c
+        )
     })
 }
 
@@ -522,7 +584,15 @@ where
     let a = a.borrow_typed("ls_csc_spmv(a)")?;
     let x = x.borrow_typed("ls_csc_spmv(x)")?;
     let y = y.borrow_typed_mut("ls_csc_spmv(y)")?;
-    csc_spmv_op(ctx.client(), trans, F::from_f64_val(alpha), a, x, F::from_f64_val(beta), y)?;
+    csc_spmv_op(
+        ctx.client(),
+        trans,
+        F::from_f64_val(alpha),
+        a,
+        x,
+        F::from_f64_val(beta),
+        y,
+    )?;
     Ok(())
 }
 
@@ -562,7 +632,15 @@ where
     let a = a.borrow_typed("ls_csc_spmm(a)")?;
     let b = b.borrow_typed("ls_csc_spmm(b)")?;
     let c = c.borrow_typed_mut("ls_csc_spmm(c)")?;
-    csc_spmm(ctx.client(), trans, F::from_f64_val(alpha), a, b, F::from_f64_val(beta), c)?;
+    csc_spmm(
+        ctx.client(),
+        trans,
+        F::from_f64_val(alpha),
+        a,
+        b,
+        F::from_f64_val(beta),
+        c,
+    )?;
     Ok(())
 }
 
@@ -652,7 +730,14 @@ where
     let a = a.borrow_typed("ls_coo_spmv(a)")?;
     let x = x.borrow_typed("ls_coo_spmv(x)")?;
     let y = y.borrow_typed_mut("ls_coo_spmv(y)")?;
-    coo_spmv(ctx.client(), F::from_f64_val(alpha), a, x, F::from_f64_val(beta), y)?;
+    coo_spmv(
+        ctx.client(),
+        F::from_f64_val(alpha),
+        a,
+        x,
+        F::from_f64_val(beta),
+        y,
+    )?;
     Ok(())
 }
 
@@ -674,10 +759,7 @@ pub unsafe extern "C" fn ls_coo_spmv(
     })
 }
 
-fn csr_to_dense_impl<R: Backend, F: FfiScalar>(
-    ctx: &GpuContext<R>,
-    a: &LsCsr,
-) -> FfiResult<LsDense>
+fn csr_to_dense_impl<R: Backend, F: FfiScalar>(ctx: &GpuContext<R>, a: &LsCsr) -> FfiResult<LsDense>
 where
     LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
     LsDense: TypedRef<R, F, Target = DenseMatrix<R, F>>,
@@ -710,7 +792,11 @@ where
     LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
 {
     let a = a.borrow_typed("ls_dense_to_csr")?;
-    Ok(LsCsr::from_typed(dense_to_csr(ctx.client(), a, F::from_f64_val(tol))?))
+    Ok(LsCsr::from_typed(dense_to_csr(
+        ctx.client(),
+        a,
+        F::from_f64_val(tol),
+    )?))
 }
 
 #[unsafe(no_mangle)]
@@ -795,7 +881,11 @@ where
     LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
 {
     let a = a.borrow_typed("ls_csr_prune")?;
-    Ok(LsCsr::from_typed(csr_prune(ctx.client(), a, F::from_f64_val(tol))?))
+    Ok(LsCsr::from_typed(csr_prune(
+        ctx.client(),
+        a,
+        F::from_f64_val(tol),
+    )?))
 }
 
 #[unsafe(no_mangle)]
@@ -847,7 +937,11 @@ where
     LsComplexCsr: TypedRef<R, F, Target = ComplexCsrMatrix<R, F>>,
 {
     let a = a.borrow_typed("ls_zcsr_transpose")?;
-    Ok(LsComplexCsr::from_typed(zcsr_transpose(ctx.client(), a, conj)?))
+    Ok(LsComplexCsr::from_typed(zcsr_transpose(
+        ctx.client(),
+        a,
+        conj,
+    )?))
 }
 
 #[unsafe(no_mangle)]
@@ -942,10 +1036,9 @@ where
     LsComplexCsc: TypedRef<R, F, Target = ComplexCscMatrix<R, F>>,
 {
     let a = a.borrow_typed("ls_complex_csc_from_csr")?;
-    Ok(LsComplexCsc::from_typed(ComplexCscMatrix::from_complex_csr(
-        ctx.client(),
-        a,
-    )?))
+    Ok(LsComplexCsc::from_typed(
+        ComplexCscMatrix::from_complex_csr(ctx.client(), a)?,
+    ))
 }
 
 #[unsafe(no_mangle)]
@@ -1497,7 +1590,18 @@ pub unsafe extern "C" fn ls_gtsv2_nopivot(
         let d = unsafe { ref_or_err(d, "d")? };
         let du = unsafe { ref_or_err(du, "du")? };
         let x = unsafe { mut_or_err(x, "x")? };
-        dispatch_ctx_dtype!(ctx, d.dtype(), gtsv2_nopivot_batch_impl, m, dl, d, du, x, 1, m)
+        dispatch_ctx_dtype!(
+            ctx,
+            d.dtype(),
+            gtsv2_nopivot_batch_impl,
+            m,
+            dl,
+            d,
+            du,
+            x,
+            1,
+            m
+        )
     })
 }
 
@@ -1651,7 +1755,18 @@ pub unsafe extern "C" fn ls_zgtsv2_nopivot(
         let d = unsafe { ref_or_err(d, "d")? };
         let du = unsafe { ref_or_err(du, "du")? };
         let x = unsafe { mut_or_err(x, "x")? };
-        dispatch_ctx_dtype!(ctx, d.dtype(), zgtsv2_nopivot_batch_impl, m, dl, d, du, x, 1, m)
+        dispatch_ctx_dtype!(
+            ctx,
+            d.dtype(),
+            zgtsv2_nopivot_batch_impl,
+            m,
+            dl,
+            d,
+            du,
+            x,
+            1,
+            m
+        )
     })
 }
 
@@ -1786,7 +1901,18 @@ where
     let du = du.borrow_typed("ls_gpsv(du)")?;
     let dw = dw.borrow_typed("ls_gpsv(dw)")?;
     let x = x.borrow_typed_mut("ls_gpsv(x)")?;
-    gpsv_strided_batch(ctx.client(), m, ds, dl, d, du, dw, x, batch_count, batch_stride)?;
+    gpsv_strided_batch(
+        ctx.client(),
+        m,
+        ds,
+        dl,
+        d,
+        du,
+        dw,
+        x,
+        batch_count,
+        batch_stride,
+    )?;
     Ok(())
 }
 
@@ -1850,7 +1976,18 @@ where
     let du = du.borrow_typed("ls_zgpsv(du)")?;
     let dw = dw.borrow_typed("ls_zgpsv(dw)")?;
     let x = x.borrow_typed_mut("ls_zgpsv(x)")?;
-    zgpsv_strided_batch(ctx.client(), m, ds, dl, d, du, dw, x, batch_count, batch_stride)?;
+    zgpsv_strided_batch(
+        ctx.client(),
+        m,
+        ds,
+        dl,
+        d,
+        du,
+        dw,
+        x,
+        batch_count,
+        batch_stride,
+    )?;
     Ok(())
 }
 
@@ -1905,7 +2042,10 @@ fn chol_mem_est_impl<R: Backend, F: FfiScalar>(
 where
     LsSparseCholesky: TypedRef<R, F, Target = SparseCholesky<R, F>>,
 {
-    Ok(solver.borrow_typed("ls_sparse_cholesky_memory_estimates")?.memory_estimates().into())
+    Ok(solver
+        .borrow_typed("ls_sparse_cholesky_memory_estimates")?
+        .memory_estimates()
+        .into())
 }
 
 #[unsafe(no_mangle)]
@@ -1930,7 +2070,9 @@ fn chol_factor_nnz_impl<R: Backend, F: FfiScalar>(
 where
     LsSparseCholesky: TypedRef<R, F, Target = SparseCholesky<R, F>>,
 {
-    Ok(solver.borrow_typed("ls_sparse_cholesky_factor_nnz")?.factor_nnz())
+    Ok(solver
+        .borrow_typed("ls_sparse_cholesky_factor_nnz")?
+        .factor_nnz())
 }
 
 #[unsafe(no_mangle)]
@@ -2053,7 +2195,14 @@ pub unsafe extern "C" fn ls_sparse_cholesky_factorize_shifted(
         let ctx = unsafe { ref_or_err(ctx, "ctx")? };
         let solver = unsafe { mut_or_err(solver, "solver")? };
         let a = unsafe { ref_or_err(a, "a")? };
-        dispatch_ctx_dtype!(ctx, a.dtype(), chol_factorize_shifted_impl, solver, a, sigma)
+        dispatch_ctx_dtype!(
+            ctx,
+            a.dtype(),
+            chol_factorize_shifted_impl,
+            solver,
+            a,
+            sigma
+        )
     })
 }
 
@@ -2087,7 +2236,14 @@ pub unsafe extern "C" fn ls_sparse_cholesky_factorize_shifted_diag(
         let solver = unsafe { mut_or_err(solver, "solver")? };
         let a = unsafe { ref_or_err(a, "a")? };
         let d = unsafe { ref_or_err(d_shift, "d_shift")? };
-        dispatch_ctx_dtype!(ctx, a.dtype(), chol_factorize_shifted_diag_impl, solver, a, d)
+        dispatch_ctx_dtype!(
+            ctx,
+            a.dtype(),
+            chol_factorize_shifted_diag_impl,
+            solver,
+            a,
+            d
+        )
     })
 }
 
@@ -2132,7 +2288,16 @@ pub unsafe extern "C" fn ls_sparse_cholesky_solve_refined(
         } else {
             unsafe { (*config).to_core() }
         };
-        let rep = dispatch_ctx_dtype!(ctx, a.dtype(), chol_solve_refined_impl, solver, a, b, x, &cfg)?;
+        let rep = dispatch_ctx_dtype!(
+            ctx,
+            a.dtype(),
+            chol_solve_refined_impl,
+            solver,
+            a,
+            b,
+            x,
+            &cfg
+        )?;
         if !out_report.is_null() {
             unsafe { *out_report = rep };
         }
@@ -2181,8 +2346,16 @@ pub unsafe extern "C" fn ls_sparse_cholesky_solve_mat_refined(
         } else {
             unsafe { (*config).to_core() }
         };
-        let rep =
-            dispatch_ctx_dtype!(ctx, a.dtype(), chol_solve_mat_refined_impl, solver, a, b, x, &cfg)?;
+        let rep = dispatch_ctx_dtype!(
+            ctx,
+            a.dtype(),
+            chol_solve_mat_refined_impl,
+            solver,
+            a,
+            b,
+            x,
+            &cfg
+        )?;
         if !out_report.is_null() {
             unsafe { *out_report = rep };
         }
@@ -2199,7 +2372,10 @@ fn ldlt_mem_est_impl<R: Backend, F: FfiScalar>(
 where
     LsSparseLdlt: TypedRef<R, F, Target = SparseLdlt<R, F>>,
 {
-    Ok(solver.borrow_typed("ls_sparse_ldlt_memory_estimates")?.memory_estimates().into())
+    Ok(solver
+        .borrow_typed("ls_sparse_ldlt_memory_estimates")?
+        .memory_estimates()
+        .into())
 }
 
 #[unsafe(no_mangle)]
@@ -2224,7 +2400,9 @@ fn ldlt_factor_nnz_impl<R: Backend, F: FfiScalar>(
 where
     LsSparseLdlt: TypedRef<R, F, Target = SparseLdlt<R, F>>,
 {
-    Ok(solver.borrow_typed("ls_sparse_ldlt_factor_nnz")?.factor_nnz())
+    Ok(solver
+        .borrow_typed("ls_sparse_ldlt_factor_nnz")?
+        .factor_nnz())
 }
 
 #[unsafe(no_mangle)]
@@ -2249,7 +2427,10 @@ fn ldlt_logdet_impl<R: Backend, F: FfiScalar>(
 where
     LsSparseLdlt: TypedRef<R, F, Target = SparseLdlt<R, F>>,
 {
-    Ok(solver.borrow_typed("ls_sparse_ldlt_logdet")?.logdet(ctx.client())?.into())
+    Ok(solver
+        .borrow_typed("ls_sparse_ldlt_logdet")?
+        .logdet(ctx.client())?
+        .into())
 }
 
 #[unsafe(no_mangle)]
@@ -2305,7 +2486,10 @@ where
 {
     let s = solver.borrow_typed_mut("ls_sparse_ldlt_factorize_shifted(solver)")?;
     let a = a.borrow_typed("ls_sparse_ldlt_factorize_shifted(a)")?;
-    Ok(s.factorize_shifted(ctx.client(), a, F::from_f64_val(sigma))?.into())
+    Ok(
+        s.factorize_shifted(ctx.client(), a, F::from_f64_val(sigma))?
+            .into(),
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -2320,8 +2504,14 @@ pub unsafe extern "C" fn ls_sparse_ldlt_factorize_shifted(
         let ctx = unsafe { ref_or_err(ctx, "ctx")? };
         let solver = unsafe { mut_or_err(solver, "solver")? };
         let a = unsafe { ref_or_err(a, "a")? };
-        let inertia =
-            dispatch_ctx_dtype!(ctx, a.dtype(), ldlt_factorize_shifted_impl, solver, a, sigma)?;
+        let inertia = dispatch_ctx_dtype!(
+            ctx,
+            a.dtype(),
+            ldlt_factorize_shifted_impl,
+            solver,
+            a,
+            sigma
+        )?;
         if !out_inertia.is_null() {
             unsafe { *out_inertia = inertia };
         }
@@ -2370,7 +2560,16 @@ pub unsafe extern "C" fn ls_sparse_ldlt_solve_refined(
         } else {
             unsafe { (*config).to_core() }
         };
-        let rep = dispatch_ctx_dtype!(ctx, a.dtype(), ldlt_solve_refined_impl, solver, a, b, x, &cfg)?;
+        let rep = dispatch_ctx_dtype!(
+            ctx,
+            a.dtype(),
+            ldlt_solve_refined_impl,
+            solver,
+            a,
+            b,
+            x,
+            &cfg
+        )?;
         if !out_report.is_null() {
             unsafe { *out_report = rep };
         }
@@ -2387,7 +2586,10 @@ fn lu_mem_est_impl<R: Backend, F: FfiScalar>(
 where
     LsSparseLu: TypedRef<R, F, Target = SparseLu<R, F>>,
 {
-    Ok(solver.borrow_typed("ls_sparse_lu_memory_estimates")?.memory_estimates().into())
+    Ok(solver
+        .borrow_typed("ls_sparse_lu_memory_estimates")?
+        .memory_estimates()
+        .into())
 }
 
 #[unsafe(no_mangle)]
@@ -2439,7 +2641,9 @@ where
     LsVec: TypedRef<R, F, Target = DeviceVec<R, F>>,
 {
     Ok(LsVec::from_typed(
-        solver.borrow_typed("ls_sparse_lu_extract_diag")?.extract_diag(ctx.client())?,
+        solver
+            .borrow_typed("ls_sparse_lu_extract_diag")?
+            .extract_diag(ctx.client())?,
     ))
 }
 
@@ -2464,7 +2668,10 @@ fn lu_logdet_impl<R: Backend, F: FfiScalar>(
 where
     LsSparseLu: TypedRef<R, F, Target = SparseLu<R, F>>,
 {
-    Ok(solver.borrow_typed("ls_sparse_lu_logdet")?.logdet(ctx.client())?.into())
+    Ok(solver
+        .borrow_typed("ls_sparse_lu_logdet")?
+        .logdet(ctx.client())?
+        .into())
 }
 
 #[unsafe(no_mangle)]
@@ -2554,7 +2761,8 @@ pub unsafe extern "C" fn ls_sparse_lu_solve_refined(
         } else {
             unsafe { (*config).to_core() }
         };
-        let rep = dispatch_ctx_dtype!(ctx, a.dtype(), lu_solve_refined_impl, solver, a, b, x, &cfg)?;
+        let rep =
+            dispatch_ctx_dtype!(ctx, a.dtype(), lu_solve_refined_impl, solver, a, b, x, &cfg)?;
         if !out_report.is_null() {
             unsafe { *out_report = rep };
         }
@@ -2673,9 +2881,10 @@ where
     LsCsr: TypedRef<R, F, Target = CsrMatrix<R, F>>,
 {
     let s = solver.borrow_typed("ls_sparse_schur_complement_csr")?;
-    Ok(LsCsr::from_typed(
-        s.schur_complement_csr(ctx.client(), F::from_f64_val(tol))?,
-    ))
+    Ok(LsCsr::from_typed(s.schur_complement_csr(
+        ctx.client(),
+        F::from_f64_val(tol),
+    )?))
 }
 
 #[unsafe(no_mangle)]
@@ -2828,7 +3037,12 @@ pub unsafe extern "C" fn ls_batched_sparse_cholesky_is_gpu_uniform(
         let ctx = unsafe { ref_or_err(ctx, "ctx")? };
         let solver = unsafe { ref_or_err(solver, "solver")? };
         let out = unsafe { mut_or_err(out_flag, "out_flag")? };
-        let f = dispatch_ctx_dtype!(ctx, solver.dtype(), batched_chol_is_gpu_uniform_impl, solver)?;
+        let f = dispatch_ctx_dtype!(
+            ctx,
+            solver.dtype(),
+            batched_chol_is_gpu_uniform_impl,
+            solver
+        )?;
         *out = c_int::from(f);
         Ok(())
     })
@@ -2941,7 +3155,14 @@ pub unsafe extern "C" fn ls_batched_sparse_cholesky_solve_packed(
         let solver = unsafe { mut_or_err(solver, "solver")? };
         let b = unsafe { ref_or_err(packed_b, "packed_b")? };
         let x = unsafe { mut_or_err(packed_x, "packed_x")? };
-        dispatch_ctx_dtype!(ctx, solver.dtype(), batched_chol_solve_packed_impl, solver, b, x)
+        dispatch_ctx_dtype!(
+            ctx,
+            solver.dtype(),
+            batched_chol_solve_packed_impl,
+            solver,
+            b,
+            x
+        )
     })
 }
 
@@ -3256,7 +3477,13 @@ pub unsafe extern "C" fn ls_batched_sparse_lu_factorize_batch(
         for &p in ptrs {
             refs.push(unsafe { ref_or_err(p, "matrices[i]")? });
         }
-        dispatch_ctx_dtype!(ctx, solver.dtype(), batched_lu_factorize_impl, solver, &refs)
+        dispatch_ctx_dtype!(
+            ctx,
+            solver.dtype(),
+            batched_lu_factorize_impl,
+            solver,
+            &refs
+        )
     })
 }
 

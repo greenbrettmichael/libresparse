@@ -1170,14 +1170,7 @@ impl<R: Runtime, F: Float + CubeElement> LevelPackedTriangular<R, F> {
             && let Some(id_h) = src_inv_diag
             && self.n > 0
         {
-            gather_perm_vec::<R, F>(
-                client,
-                id_h,
-                self.n,
-                &self.perm_dev,
-                &self.inv_diag,
-                self.n,
-            );
+            gather_perm_vec::<R, F>(client, id_h, self.n, &self.perm_dev, &self.inv_diag, self.n);
         }
     }
 
@@ -1263,4 +1256,3 @@ impl<R: Runtime, F: Float + CubeElement> LevelPackedTriangular<R, F> {
         }
     }
 }
-

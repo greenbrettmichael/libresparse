@@ -57,7 +57,6 @@ use cubecl::server::Handle;
 
 use crate::blas1::{axpy, inf_norm};
 use crate::cholesky::potrf;
-use crate::sparse_ops::dense_to_csr;
 use crate::dense::DenseMatrix;
 use crate::descriptors::Transpose;
 use crate::error::{LibreSparseError, Result};
@@ -65,6 +64,7 @@ use crate::ordering::Ordering;
 use crate::sparse_cholesky::SparseCholesky;
 use crate::sparse_ldlt::{Inertia, LdltConfig, SparseLdlt};
 use crate::sparse_lu::{SparseLu, SparseLuConfig, SymbolicLu};
+use crate::sparse_ops::dense_to_csr;
 use crate::spmm::{csr_spmm, csr_spmv_op};
 use crate::symbolic::{SupernodeConfig, SymbolicCholesky};
 use crate::types::{CsrMatrix, DeviceVec, WORKGROUP_SIZE, csr_add_diagonal};
@@ -287,8 +287,7 @@ impl SymbolicCholesky {
             + self.child_rel_maps_flat.len() * size_of::<u32>()
             + self.a_to_l_src.len() * size_of::<u32>() * 3;
         let factor_bytes = self.l_total_elems * f_sz;
-        let workspace_bytes =
-            (self.cb_workspace_elems + self.max_fwd_work_len + self.n * 2) * f_sz;
+        let workspace_bytes = (self.cb_workspace_elems + self.max_fwd_work_len + self.n * 2) * f_sz;
         let meta_dev_bytes = (self.snodes.len() * 8
             + self.snode_rows_flat.len()
             + self.child_rel_maps_flat.len()
@@ -725,7 +724,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
 
         // r = b - A*x
         r.copy_from(client, b)?;
-        csr_spmv_op(client, Transpose::NoTrans, F::new(-1.0), a, x, F::new(1.0), &mut r)?;
+        csr_spmv_op(
+            client,
+            Transpose::NoTrans,
+            F::new(-1.0),
+            a,
+            x,
+            F::new(1.0),
+            &mut r,
+        )?;
         let init_rel = f_to_f64(inf_norm(client, &r)?.to_host(client)?) / b_norm;
         let mut cur_rel = init_rel;
         let mut steps = 0usize;
@@ -735,7 +742,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
             axpy(client, F::new(1.0), &dx, x)?;
             steps += 1;
             r.copy_from(client, b)?;
-            csr_spmv_op(client, Transpose::NoTrans, F::new(-1.0), a, x, F::new(1.0), &mut r)?;
+            csr_spmv_op(
+                client,
+                Transpose::NoTrans,
+                F::new(-1.0),
+                a,
+                x,
+                F::new(1.0),
+                &mut r,
+            )?;
             cur_rel = f_to_f64(inf_norm(client, &r)?.to_host(client)?) / b_norm;
         }
         Ok(IrReport {
@@ -802,7 +817,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
         let mut dx = DenseMatrix::<R, F>::uninit(client, n, nrhs);
         let b_norm = dense_inf_norm_host(client, b)?.max(1e-30);
         r.copy_from(client, b)?;
-        csr_spmm(client, Transpose::NoTrans, F::new(-1.0), a, x, F::new(1.0), &mut r)?;
+        csr_spmm(
+            client,
+            Transpose::NoTrans,
+            F::new(-1.0),
+            a,
+            x,
+            F::new(1.0),
+            &mut r,
+        )?;
         let init_rel = dense_inf_norm_host(client, &r)? / b_norm;
         let mut cur_rel = init_rel;
         let mut steps = 0usize;
@@ -812,7 +835,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseCholesky<R, F
             dense_add_inplace(client, &dx, x)?;
             steps += 1;
             r.copy_from(client, b)?;
-            csr_spmm(client, Transpose::NoTrans, F::new(-1.0), a, x, F::new(1.0), &mut r)?;
+            csr_spmm(
+                client,
+                Transpose::NoTrans,
+                F::new(-1.0),
+                a,
+                x,
+                F::new(1.0),
+                &mut r,
+            )?;
             cur_rel = dense_inf_norm_host(client, &r)? / b_norm;
         }
         Ok(IrReport {
@@ -1389,7 +1420,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
         let mut r = DeviceVec::<R, F>::uninit(client, n);
         let mut dx = DeviceVec::<R, F>::uninit(client, n);
         r.copy_from(client, b)?;
-        csr_spmv_op(client, Transpose::NoTrans, F::new(-1.0), a, x, F::new(1.0), &mut r)?;
+        csr_spmv_op(
+            client,
+            Transpose::NoTrans,
+            F::new(-1.0),
+            a,
+            x,
+            F::new(1.0),
+            &mut r,
+        )?;
         let init_rel = f_to_f64(inf_norm(client, &r)?.to_host(client)?) / b_norm;
         let mut cur_rel = init_rel;
         let mut steps = 0usize;
@@ -1399,7 +1438,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
             axpy(client, F::new(1.0), &dx, x)?;
             steps += 1;
             r.copy_from(client, b)?;
-            csr_spmv_op(client, Transpose::NoTrans, F::new(-1.0), a, x, F::new(1.0), &mut r)?;
+            csr_spmv_op(
+                client,
+                Transpose::NoTrans,
+                F::new(-1.0),
+                a,
+                x,
+                F::new(1.0),
+                &mut r,
+            )?;
             cur_rel = f_to_f64(inf_norm(client, &r)?.to_host(client)?) / b_norm;
         }
         Ok(IrReport {
@@ -1465,7 +1512,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
         let mut dx = DenseMatrix::<R, F>::uninit(client, n, nrhs);
         let b_norm = dense_inf_norm_host(client, b)?.max(1e-30);
         r.copy_from(client, b)?;
-        csr_spmm(client, Transpose::NoTrans, F::new(-1.0), a, x, F::new(1.0), &mut r)?;
+        csr_spmm(
+            client,
+            Transpose::NoTrans,
+            F::new(-1.0),
+            a,
+            x,
+            F::new(1.0),
+            &mut r,
+        )?;
         let init_rel = dense_inf_norm_host(client, &r)? / b_norm;
         let mut cur_rel = init_rel;
         let mut steps = 0usize;
@@ -1475,7 +1530,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
             dense_add_inplace(client, &dx, x)?;
             steps += 1;
             r.copy_from(client, b)?;
-            csr_spmm(client, Transpose::NoTrans, F::new(-1.0), a, x, F::new(1.0), &mut r)?;
+            csr_spmm(
+                client,
+                Transpose::NoTrans,
+                F::new(-1.0),
+                a,
+                x,
+                F::new(1.0),
+                &mut r,
+            )?;
             cur_rel = dense_inf_norm_host(client, &r)? / b_norm;
         }
         Ok(IrReport {
@@ -1708,7 +1771,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLdlt<R, F> {
                 for local_i in 0..ks {
                     let orig_i = p_raw[(s.col_start + local_i) * 2 + 1] as usize;
                     if orig_i >= orig_j {
-                        let v = 0.5 * (z11_p[local_j * ks + local_i] + z11_p[local_i * ks + local_j]);
+                        let v =
+                            0.5 * (z11_p[local_j * ks + local_i] + z11_p[local_i * ks + local_j]);
                         z_vals[s.val_offset + orig_j * ms + orig_i] = v;
                     }
                 }
@@ -2069,7 +2133,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
         let mut r = DeviceVec::<R, F>::uninit(client, n);
         let mut dx = DeviceVec::<R, F>::uninit(client, n);
         r.copy_from(client, b)?;
-        csr_spmv_op(client, Transpose::NoTrans, F::new(-1.0), a, x, F::new(1.0), &mut r)?;
+        csr_spmv_op(
+            client,
+            Transpose::NoTrans,
+            F::new(-1.0),
+            a,
+            x,
+            F::new(1.0),
+            &mut r,
+        )?;
         let init_rel = f_to_f64(inf_norm(client, &r)?.to_host(client)?) / b_norm;
         let mut cur_rel = init_rel;
         let mut steps = 0usize;
@@ -2079,7 +2151,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
             axpy(client, F::new(1.0), &dx, x)?;
             steps += 1;
             r.copy_from(client, b)?;
-            csr_spmv_op(client, Transpose::NoTrans, F::new(-1.0), a, x, F::new(1.0), &mut r)?;
+            csr_spmv_op(
+                client,
+                Transpose::NoTrans,
+                F::new(-1.0),
+                a,
+                x,
+                F::new(1.0),
+                &mut r,
+            )?;
             cur_rel = f_to_f64(inf_norm(client, &r)?.to_host(client)?) / b_norm;
         }
         Ok(IrReport {
@@ -2145,7 +2225,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
         let mut dx = DenseMatrix::<R, F>::uninit(client, n, nrhs);
         let b_norm = dense_inf_norm_host(client, b)?.max(1e-30);
         r.copy_from(client, b)?;
-        csr_spmm(client, Transpose::NoTrans, F::new(-1.0), a, x, F::new(1.0), &mut r)?;
+        csr_spmm(
+            client,
+            Transpose::NoTrans,
+            F::new(-1.0),
+            a,
+            x,
+            F::new(1.0),
+            &mut r,
+        )?;
         let init_rel = dense_inf_norm_host(client, &r)? / b_norm;
         let mut cur_rel = init_rel;
         let mut steps = 0usize;
@@ -2155,7 +2243,15 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseLu<R, F> {
             dense_add_inplace(client, &dx, x)?;
             steps += 1;
             r.copy_from(client, b)?;
-            csr_spmm(client, Transpose::NoTrans, F::new(-1.0), a, x, F::new(1.0), &mut r)?;
+            csr_spmm(
+                client,
+                Transpose::NoTrans,
+                F::new(-1.0),
+                a,
+                x,
+                F::new(1.0),
+                &mut r,
+            )?;
             cur_rel = dense_inf_norm_host(client, &r)? / b_norm;
         }
         Ok(IrReport {
@@ -2518,10 +2614,14 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> SparseSchurSolver<R
             rp22[r2 + 1] = ci22.len() as i32;
         }
 
-        let a11 = CsrMatrix::from_host(client, n1, n1, &rp11, &ci11, &vec![F::new(0.0); ci11.len()])?;
-        let a12 = CsrMatrix::from_host(client, n1, n2, &rp12, &ci12, &vec![F::new(0.0); ci12.len()])?;
-        let a21 = CsrMatrix::from_host(client, n2, n1, &rp21, &ci21, &vec![F::new(0.0); ci21.len()])?;
-        let a22 = CsrMatrix::from_host(client, n2, n2, &rp22, &ci22, &vec![F::new(0.0); ci22.len()])?;
+        let a11 =
+            CsrMatrix::from_host(client, n1, n1, &rp11, &ci11, &vec![F::new(0.0); ci11.len()])?;
+        let a12 =
+            CsrMatrix::from_host(client, n1, n2, &rp12, &ci12, &vec![F::new(0.0); ci12.len()])?;
+        let a21 =
+            CsrMatrix::from_host(client, n2, n1, &rp21, &ci21, &vec![F::new(0.0); ci21.len()])?;
+        let a22 =
+            CsrMatrix::from_host(client, n2, n2, &rp22, &ci22, &vec![F::new(0.0); ci22.len()])?;
 
         let solver_11 = match kind {
             SchurFactorKind::Cholesky => {
@@ -3071,12 +3171,11 @@ fn batched_level_cholesky_kernel<F: Float + CubeElement>(
                 let mut sum = l_vals[val_off + j * nrows + ncols + r];
                 let mut p = 0usize;
                 while p < j {
-                    sum -= l_vals[val_off + p * nrows + ncols + r]
-                        * s_l11[p * BATCH_SMEM_STRIDE + j];
+                    sum -=
+                        l_vals[val_off + p * nrows + ncols + r] * s_l11[p * BATCH_SMEM_STRIDE + j];
                     p += 1;
                 }
-                l_vals[val_off + j * nrows + ncols + r] =
-                    sum / s_l11[j * BATCH_SMEM_STRIDE + j];
+                l_vals[val_off + j * nrows + ncols + r] = sum / s_l11[j * BATCH_SMEM_STRIDE + j];
                 j += 1;
             }
             r += stride;
@@ -3620,7 +3719,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseCholes
                         .map(|&s| symbolic.snodes[s].nrows - symbolic.snodes[s].ncols)
                         .max()
                         .unwrap_or(0);
-                    let wg: u32 = if !fits_smem || max_moff > 32 { 256 } else { 128 };
+                    let wg: u32 = if !fits_smem || max_moff > 32 {
+                        256
+                    } else {
+                        128
+                    };
                     (upload_u32_slice(client, &u), u.len(), fits_smem, wg)
                 })
                 .collect();
@@ -4004,7 +4107,12 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseCholes
 }
 
 #[cube(launch_unchecked)]
-fn copy_offset_kernel<F: Float + CubeElement>(src: &Array<F>, dst: &mut Array<F>, dst_off: u32, len: u32) {
+fn copy_offset_kernel<F: Float + CubeElement>(
+    src: &Array<F>,
+    dst: &mut Array<F>,
+    dst_off: u32,
+    len: u32,
+) {
     let tid = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
     if tid < len as usize {
         dst[(dst_off as usize) + tid] = src[tid];
@@ -4012,7 +4120,12 @@ fn copy_offset_kernel<F: Float + CubeElement>(src: &Array<F>, dst: &mut Array<F>
 }
 
 #[cube(launch_unchecked)]
-fn copy_from_offset_kernel<F: Float + CubeElement>(src: &Array<F>, dst: &mut Array<F>, src_off: u32, len: u32) {
+fn copy_from_offset_kernel<F: Float + CubeElement>(
+    src: &Array<F>,
+    dst: &mut Array<F>,
+    src_off: u32,
+    len: u32,
+) {
     let tid = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
     if tid < len as usize {
         dst[tid] = src[(src_off as usize) + tid];
@@ -4255,8 +4368,13 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> BatchedSparseLdlt<R
         config: LdltConfig,
     ) -> Result<Self> {
         let (rp, ci) = template.pattern_to_host(client)?;
-        let sym =
-            SymbolicCholesky::analyze_with_config(template.nrows(), &rp, &ci, ordering, config.supernode)?;
+        let sym = SymbolicCholesky::analyze_with_config(
+            template.nrows(),
+            &rp,
+            &ci,
+            ordering,
+            config.supernode,
+        )?;
         let mut solvers = Vec::with_capacity(batch_size);
         for _ in 0..batch_size {
             solvers.push(SparseLdlt::from_symbolic_with_config(
@@ -4963,7 +5081,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> HybridSparseCholesk
                                         sum -= f_to_f64(host_l_values[s.val_offset + p * ms + i])
                                             * f_to_f64(host_l_values[s.val_offset + p * ms + j]);
                                     }
-                                    host_l_values[s.val_offset + j * ms + i] = cast_f64(sum * inv_d);
+                                    host_l_values[s.val_offset + j * ms + i] =
+                                        cast_f64(sum * inv_d);
                                 }
                             }
                         }
@@ -4975,9 +5094,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> HybridSparseCholesk
                                     let mut sum =
                                         f_to_f64(host_l_values[s.val_offset + j * ms + ks + r]);
                                     for p in 0..j {
-                                        sum -= f_to_f64(
-                                            host_l_values[s.val_offset + p * ms + ks + r],
-                                        ) * f_to_f64(host_l_values[s.val_offset + p * ms + j]);
+                                        sum -=
+                                            f_to_f64(host_l_values[s.val_offset + p * ms + ks + r])
+                                                * f_to_f64(
+                                                    host_l_values[s.val_offset + p * ms + j],
+                                                );
                                     }
                                     let d = f_to_f64(host_l_values[s.val_offset + j * ms + j]);
                                     host_l_values[s.val_offset + j * ms + ks + r] =
@@ -4988,11 +5109,11 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> HybridSparseCholesk
                                 for i in j..m_off {
                                     let mut acc = 0.0;
                                     for p in 0..ks {
-                                        acc += f_to_f64(
-                                            host_l_values[s.val_offset + p * ms + ks + i],
-                                        ) * f_to_f64(
-                                            host_l_values[s.val_offset + p * ms + ks + j],
-                                        );
+                                        acc +=
+                                            f_to_f64(host_l_values[s.val_offset + p * ms + ks + i])
+                                                * f_to_f64(
+                                                    host_l_values[s.val_offset + p * ms + ks + j],
+                                                );
                                     }
                                     cb_self[j * m_off + i] += acc;
                                 }
@@ -5141,8 +5262,8 @@ impl<R: Runtime, F: Float + CubeElement + num_traits::Float> HybridSparseCholesk
                             let mut sum = y[s.col_start + j];
                             for r in ks..ms {
                                 let target = rows[r] as usize;
-                                sum -= f_to_f64(host_l_values[s.val_offset + j * ms + r])
-                                    * y[target];
+                                sum -=
+                                    f_to_f64(host_l_values[s.val_offset + j * ms + r]) * y[target];
                             }
                             for p in (j + 1)..ks {
                                 sum -= f_to_f64(host_l_values[s.val_offset + j * ms + p])

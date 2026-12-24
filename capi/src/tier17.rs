@@ -40,8 +40,15 @@ where
 {
     let loss = parse_robust_loss(loss_kind, loss_delta)?;
     let r = residual.borrow_typed("ls_eval_robust_loss_and_weights residual")?;
-    let w = out_sqrt_weights.borrow_typed_mut("ls_eval_robust_loss_and_weights out_sqrt_weights")?;
-    Ok(eval_robust_loss_and_weights(ctx.client(), r, block_size, loss, w)?)
+    let w =
+        out_sqrt_weights.borrow_typed_mut("ls_eval_robust_loss_and_weights out_sqrt_weights")?;
+    Ok(eval_robust_loss_and_weights(
+        ctx.client(),
+        r,
+        block_size,
+        loss,
+        w,
+    )?)
 }
 
 /// Evaluate per-block robust IRLS loss cost and per-element $\sqrt{\rho'(s_b)}$ weights on GPU.
@@ -894,8 +901,15 @@ pub unsafe extern "C" fn ls_anderson_solve(
         let eval_g = eval_g.ok_or_else(|| FfiError::null("eval_g"))?;
         let x = unsafe { mut_or_err(x, "x")? };
         let dtype = handle.dtype();
-        let report =
-            dispatch_ctx_dtype!(ctx, dtype, anderson_solve_impl, handle, eval_g, user_data, x)?;
+        let report = dispatch_ctx_dtype!(
+            ctx,
+            dtype,
+            anderson_solve_impl,
+            handle,
+            eval_g,
+            user_data,
+            x
+        )?;
         if !out_report.is_null() {
             unsafe { *out_report = report };
         }

@@ -1,6 +1,8 @@
 //! Multi-backend integration tests for low-precision Tensor Core mixed-precision
 //! (`f16` / `bf16` / `tf32`) GEMM, SpMM, SDDMM, and dense/sparse iterative refinement.
 
+#![cfg(any(feature = "cuda", feature = "wgpu"))]
+
 mod common;
 
 use common::TestFloat;
@@ -123,7 +125,11 @@ fn make_random_csr(
 }
 
 /// Build a 2D `nx x ny` 5-point SPD Poisson CSR matrix (with optional diagonal scaling).
-fn make_poisson_2d_csr(nx: usize, ny: usize, diag_scale: Option<&[f64]>) -> (Vec<i32>, Vec<i32>, Vec<f64>) {
+fn make_poisson_2d_csr(
+    nx: usize,
+    ny: usize,
+    diag_scale: Option<&[f64]>,
+) -> (Vec<i32>, Vec<i32>, Vec<f64>) {
     let n = nx * ny;
     let mut row_ptr = Vec::with_capacity(n + 1);
     let mut col_ind = Vec::new();
@@ -196,14 +202,32 @@ fn make_convdiff_2d_csr(nx: usize, ny: usize) -> (Vec<i32>, Vec<i32>, Vec<f64>) 
 
 fn check_capabilities<R: Runtime>(client: &ComputeClient<R>, expect_cuda_tc: bool) {
     let caps = tensor_core_capabilities(client);
-    assert_eq!(caps.f16_f32, supports_tensor_core(client, LowPrecision::F16));
-    assert_eq!(caps.bf16_f32, supports_tensor_core(client, LowPrecision::Bf16));
-    assert_eq!(caps.tf32_f32, supports_tensor_core(client, LowPrecision::Tf32));
+    assert_eq!(
+        caps.f16_f32,
+        supports_tensor_core(client, LowPrecision::F16)
+    );
+    assert_eq!(
+        caps.bf16_f32,
+        supports_tensor_core(client, LowPrecision::Bf16)
+    );
+    assert_eq!(
+        caps.tf32_f32,
+        supports_tensor_core(client, LowPrecision::Tf32)
+    );
     assert_eq!(caps.any(), caps.f16_f32 || caps.bf16_f32 || caps.tf32_f32);
     if expect_cuda_tc {
-        assert!(caps.f16_f32, "CUDA SM >= 8.0 should support f16 Tensor Cores");
-        assert!(caps.bf16_f32, "CUDA SM >= 8.0 should support bf16 Tensor Cores");
-        assert!(caps.tf32_f32, "CUDA SM >= 8.0 should support tf32 Tensor Cores");
+        assert!(
+            caps.f16_f32,
+            "CUDA SM >= 8.0 should support f16 Tensor Cores"
+        );
+        assert!(
+            caps.bf16_f32,
+            "CUDA SM >= 8.0 should support bf16 Tensor Cores"
+        );
+        assert!(
+            caps.tf32_f32,
+            "CUDA SM >= 8.0 should support tf32 Tensor Cores"
+        );
     }
 }
 
@@ -454,13 +478,13 @@ fn check_csr_spmm_mixed_and_native<R: Runtime>(client: &ComputeClient<R>, test_b
                     let a_h = CsrMatrix::from_host(client, m, k, &rp, &ci, &vals_h).unwrap();
                     let b_h_dev = DenseMatrix::from_col_major(client, in_k, n, &b_h).unwrap();
                     let mut c_dev = DenseMatrix::from_col_major(client, out_m, n, &c0_f32).unwrap();
-                    csr_spmm_f16(
-                        client, trans_a, alpha, &a_h, &b_h_dev, beta, &mut c_dev,
-                    )
-                    .unwrap();
+                    csr_spmm_f16(client, trans_a, alpha, &a_h, &b_h_dev, beta, &mut c_dev).unwrap();
                     let got = c_dev.to_col_major_vec(client).unwrap();
                     let err = rel_frob_err_f32(&got, &expected);
-                    assert!(err < 4.0e-3, "csr_spmm_f16(n={n}, beta={beta}) relerr={err:.3e}");
+                    assert!(
+                        err < 4.0e-3,
+                        "csr_spmm_f16(n={n}, beta={beta}) relerr={err:.3e}"
+                    );
 
                     if test_bf16 {
                         let vals_bf: Vec<bf16> =
@@ -470,10 +494,8 @@ fn check_csr_spmm_mixed_and_native<R: Runtime>(client: &ComputeClient<R>, test_b
                         let b_bf_dev = DenseMatrix::from_col_major(client, in_k, n, &b_bf).unwrap();
                         let mut c_dev =
                             DenseMatrix::from_col_major(client, out_m, n, &c0_f32).unwrap();
-                        csr_spmm_bf16(
-                            client, trans_a, alpha, &a_bf, &b_bf_dev, beta, &mut c_dev,
-                        )
-                        .unwrap();
+                        csr_spmm_bf16(client, trans_a, alpha, &a_bf, &b_bf_dev, beta, &mut c_dev)
+                            .unwrap();
                         let got = c_dev.to_col_major_vec(client).unwrap();
                         let err = rel_frob_err_f32(&got, &expected);
                         assert!(
@@ -561,10 +583,8 @@ fn check_csr_sddmm_mixed_and_native<R: Runtime>(client: &ComputeClient<R>, test_
                     let a_h_dev = DenseMatrix::from_col_major(client, ar, ac, &a_h).unwrap();
                     let b_h_dev = DenseMatrix::from_col_major(client, br, bc, &b_h).unwrap();
                     let mut c_dev = CsrMatrix::from_host(client, m, n, &rp, &ci, &c0_f32).unwrap();
-                    csr_sddmm_f16(
-                        client, ta, tb, alpha, &a_h_dev, &b_h_dev, beta, &mut c_dev,
-                    )
-                    .unwrap();
+                    csr_sddmm_f16(client, ta, tb, alpha, &a_h_dev, &b_h_dev, beta, &mut c_dev)
+                        .unwrap();
                     let (_, _, got) = c_dev.to_host(client).unwrap();
                     let err = rel_frob_err_f32(&got, &expected);
                     assert!(err < 4.0e-3, "csr_sddmm_f16 relerr={err:.3e}");
@@ -631,8 +651,10 @@ fn check_dense_lowp_refinement<R: Runtime, F: TestFloat>(client: &ComputeClient<
         &spd_f64.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>(),
     )
     .unwrap();
-    let b_spd_dev =
-        DeviceVec::from_slice(client, &b_spd.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>());
+    let b_spd_dev = DeviceVec::from_slice(
+        client,
+        &b_spd.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>(),
+    );
 
     let tol_check = if F::is_f64() { 1e-11f64 } else { 5e-5f64 };
 
@@ -700,8 +722,10 @@ fn check_dense_lowp_refinement<R: Runtime, F: TestFloat>(client: &ComputeClient<
         &lu_f64.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>(),
     )
     .unwrap();
-    let b_lu_dev =
-        DeviceVec::from_slice(client, &b_lu.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>());
+    let b_lu_dev = DeviceVec::from_slice(
+        client,
+        &b_lu.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>(),
+    );
 
     for &prec in &[LowPrecision::F16, LowPrecision::Bf16, LowPrecision::Tf32] {
         let cfg = if F::is_f64() {
@@ -749,9 +773,12 @@ fn check_sparse_lowp_refinement<R: Runtime, F: TestFloat>(client: &ComputeClient
         &vals.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>(),
     )
     .unwrap();
-    let b_dev =
-        DeviceVec::from_slice(client, &b_spd.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>());
-    let mut solver_f32 = SparseCholesky::<R, f32>::analyze_csr(client, &a_dev, Ordering::Amd).unwrap();
+    let b_dev = DeviceVec::from_slice(
+        client,
+        &b_spd.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>(),
+    );
+    let mut solver_f32 =
+        SparseCholesky::<R, f32>::analyze_csr(client, &a_dev, Ordering::Amd).unwrap();
 
     let tol_check = if F::is_f64() { 1e-11f64 } else { 5e-5f64 };
     for &prec in &[LowPrecision::F16, LowPrecision::Bf16, LowPrecision::Tf32] {
@@ -795,8 +822,10 @@ fn check_sparse_lowp_refinement<R: Runtime, F: TestFloat>(client: &ComputeClient
         &vals_lu.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>(),
     )
     .unwrap();
-    let b_lu_dev =
-        DeviceVec::from_slice(client, &b_lu.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>());
+    let b_lu_dev = DeviceVec::from_slice(
+        client,
+        &b_lu.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>(),
+    );
     let mut lu_solver_f32 =
         SparseLu::<R, f32>::analyze(client, n, &rp_lu, &ci_lu, Ordering::Amd).unwrap();
 

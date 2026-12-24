@@ -213,7 +213,10 @@ fn build_rect_grid_ls<F: BenchFloat>(
 }
 
 fn bench_sygvd<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &str) {
-    println!("\n=== 1. Generalized Symmetric Eigensolver sygvd ({backend}, {}) ===", F::NAME);
+    println!(
+        "\n=== 1. Generalized Symmetric Eigensolver sygvd ({backend}, {}) ===",
+        F::NAME
+    );
     for &n in &[512usize, 1024] {
         let mut a_host = vec![F::from_f64_lossy(0.0); n * n];
         let mut b_host = vec![F::from_f64_lossy(0.0); n * n];
@@ -269,7 +272,10 @@ fn bench_sygvd<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &s
 }
 
 fn bench_batched_lu<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &str) {
-    println!("\n=== 2. Strided-Batched Dense LU ({backend}, {}) ===", F::NAME);
+    println!(
+        "\n=== 2. Strided-Batched Dense LU ({backend}, {}) ===",
+        F::NAME
+    );
     for &(batch, n, nrhs) in &[
         (65536usize, 6usize, 1usize),
         (16384, 16, 4),
@@ -335,7 +341,10 @@ fn bench_batched_lu<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backen
 }
 
 fn bench_batched_qr<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &str) {
-    println!("\n=== 3. Strided-Batched Dense QR ({backend}, {}) ===", F::NAME);
+    println!(
+        "\n=== 3. Strided-Batched Dense QR ({backend}, {}) ===",
+        F::NAME
+    );
     for &(batch, m, n, nrhs) in &[
         (16384usize, 16usize, 8usize, 1usize),
         (4096, 32, 16, 1),
@@ -391,8 +400,8 @@ fn bench_batched_qr<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backen
         }
         let ms_qr = median_secs(t_qr) * 1e3;
         let ms_sv = median_secs(t_solve) * 1e3;
-        let flops_qr =
-            (batch as f64) * (2.0 * (m as f64) * (n as f64).powi(2) - (2.0 / 3.0) * (n as f64).powi(3));
+        let flops_qr = (batch as f64)
+            * (2.0 * (m as f64) * (n as f64).powi(2) - (2.0 / 3.0) * (n as f64).powi(3));
         let gflops_qr = flops_qr / (ms_qr * 1e6);
         println!(
             "  batched QR batch={batch:5} {m:2}x{n:2}: geqrf={ms_qr:7.3} ms ({gflops_qr:6.1} GFLOP/s) | qr_solve={ms_sv:7.3} ms"
@@ -409,7 +418,10 @@ fn bench_sparse_lu<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
         vals: Vec<F>,
         ord: Ordering,
     }
-    println!("\n=== 4. Sparse Direct Unsymmetric LU ({backend}, {}) ===", F::NAME);
+    println!(
+        "\n=== 4. Sparse Direct Unsymmetric LU ({backend}, {}) ===",
+        F::NAME
+    );
     let workloads = {
         let (n1, rp1, ci1, v1) = build_convdiff_2d::<F>(128, 0.6, -0.4);
         let (n2, rp2, ci2, v2) = build_convdiff_2d::<F>(256, 0.6, -0.4);
@@ -452,7 +464,9 @@ fn bench_sparse_lu<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
     } in workloads
     {
         let a = CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap();
-        let b_host: Vec<F> = (0..n).map(|i| F::from_f64_lossy(det_val(i as u64 * 17 + 3))).collect();
+        let b_host: Vec<F> = (0..n)
+            .map(|i| F::from_f64_lossy(det_val(i as u64 * 17 + 3)))
+            .collect();
         let b_vec = DeviceVec::from_slice(client, &b_host);
         let mut x_vec = DeviceVec::zeros(client, n);
         let b_mat = DenseMatrix::from_col_major(
@@ -509,7 +523,10 @@ fn bench_sparse_lu<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend
 }
 
 fn bench_sparse_qr<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend: &str) {
-    println!("\n=== 5. Sparse Direct Multifrontal QR ({backend}, {}) ===", F::NAME);
+    println!(
+        "\n=== 5. Sparse Direct Multifrontal QR ({backend}, {}) ===",
+        F::NAME
+    );
     for &(label, nx, ny, ord_idx) in &[
         ("2D LS 48x48 (COLAMD)", 48usize, 48usize, 0usize),
         ("2D LS 48x48 (ND)", 48, 48, 1),
@@ -616,6 +633,8 @@ fn main() {
 
     #[cfg(not(any(feature = "cuda", feature = "wgpu")))]
     {
-        eprintln!("Enable --features cuda, --features wgpu-spirv, or --features wgpu to run tier6 benchmarks.");
+        eprintln!(
+            "Enable --features cuda, --features wgpu-spirv, or --features wgpu to run tier6 benchmarks."
+        );
     }
 }

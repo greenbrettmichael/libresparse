@@ -86,12 +86,18 @@ fn bench_gpu<R: Runtime, F: FnMut()>(
 
 #[inline]
 fn lcg(st: &mut u64) -> f64 {
-    *st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    *st = st
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
     let u = ((*st >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
     u * 2.0 - 1.0
 }
 
-fn fem_3d_27pt_csr<F: BenchFloat>(nx: usize, ny: usize, nz: usize) -> (usize, Vec<i32>, Vec<i32>, Vec<F>) {
+fn fem_3d_27pt_csr<F: BenchFloat>(
+    nx: usize,
+    ny: usize,
+    nz: usize,
+) -> (usize, Vec<i32>, Vec<i32>, Vec<F>) {
     let n = nx * ny * nz;
     let mut rp = Vec::with_capacity(n + 1);
     let mut ci = Vec::with_capacity(n * 27);
@@ -288,22 +294,32 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
         let x = DeviceVec::from_slice(client, &vec![F::from_f64_lossy(1.0); n]);
         let mut y = DeviceVec::zeros(client, n);
         let csr_spmv_ms = bench_gpu(client, 3, 15, || {
-            csr_spmv(client, F::from_f64_lossy(1.0), &csr, &x, F::from_f64_lossy(0.0), &mut y)
-                .unwrap();
+            csr_spmv(
+                client,
+                F::from_f64_lossy(1.0),
+                &csr,
+                &x,
+                F::from_f64_lossy(0.0),
+                &mut y,
+            )
+            .unwrap();
         });
         let sell_spmv_ms = bench_gpu(client, 3, 15, || {
-            sellcs_spmv(client, &sell, &x, &mut y, F::from_f64_lossy(1.0), F::from_f64_lossy(0.0))
-                .unwrap();
+            sellcs_spmv(
+                client,
+                &sell,
+                &x,
+                &mut y,
+                F::from_f64_lossy(1.0),
+                F::from_f64_lossy(0.0),
+            )
+            .unwrap();
         });
 
         let k_rhs = 32;
-        let b_mat = DenseMatrix::from_col_major(
-            client,
-            n,
-            k_rhs,
-            &vec![F::from_f64_lossy(0.5); n * k_rhs],
-        )
-        .unwrap();
+        let b_mat =
+            DenseMatrix::from_col_major(client, n, k_rhs, &vec![F::from_f64_lossy(0.5); n * k_rhs])
+                .unwrap();
         let mut c_mat = DenseMatrix::zeros(client, n, k_rhs);
         let csr_spmm_ms = bench_gpu(client, 2, 10, || {
             csr_spmm(
@@ -366,8 +382,15 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
         let mut y = DeviceVec::zeros(client, n);
 
         let csr_ms = bench_gpu(client, 3, 15, || {
-            csr_spmv(client, F::from_f64_lossy(1.0), &csr, &x, F::from_f64_lossy(0.0), &mut y)
-                .unwrap();
+            csr_spmv(
+                client,
+                F::from_f64_lossy(1.0),
+                &csr,
+                &x,
+                F::from_f64_lossy(0.0),
+                &mut y,
+            )
+            .unwrap();
         });
         let s1_ms = bench_gpu(client, 3, 15, || {
             sellcs_spmv(
@@ -416,8 +439,15 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
         let x = DeviceVec::from_slice(client, &vec![F::from_f64_lossy(1.0); n]);
         let mut y = DeviceVec::zeros(client, n);
         let csr_spmv_ms = bench_gpu(client, 3, 15, || {
-            csr_spmv(client, F::from_f64_lossy(1.0), &csr, &x, F::from_f64_lossy(0.0), &mut y)
-                .unwrap();
+            csr_spmv(
+                client,
+                F::from_f64_lossy(1.0),
+                &csr,
+                &x,
+                F::from_f64_lossy(0.0),
+                &mut y,
+            )
+            .unwrap();
         });
         let bell_spmv_ms = bench_gpu(client, 3, 15, || {
             blocked_ell_spmv(
@@ -490,8 +520,15 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
             .collect();
         let x_true = DeviceVec::from_slice(client, &x_true_h);
         let mut b = DeviceVec::zeros(client, n);
-        csr_spmv(client, F::from_f64_lossy(1.0), &a, &x_true, F::from_f64_lossy(0.0), &mut b)
-            .unwrap();
+        csr_spmv(
+            client,
+            F::from_f64_lossy(1.0),
+            &a,
+            &x_true,
+            F::from_f64_lossy(0.0),
+            &mut b,
+        )
+        .unwrap();
         let _ = cubecl::future::block_on(client.sync());
 
         let pcg_cfg = IterativeConfig {
@@ -528,7 +565,8 @@ fn run_suite<R: Runtime, F: BenchFloat>(client: &ComputeClient<R>, backend_name:
         drop(amg_warm);
         let _ = cubecl::future::block_on(client.sync());
         let t0 = Instant::now();
-        let amg = AmgPreconditioner::from_csr_with_config(client, &a, AmgConfig::default()).unwrap();
+        let amg =
+            AmgPreconditioner::from_csr_with_config(client, &a, AmgConfig::default()).unwrap();
         let _ = cubecl::future::block_on(client.sync());
         let setup_amg = t0.elapsed().as_secs_f64() * 1e3;
         let mut x = DeviceVec::zeros(client, n);

@@ -4,15 +4,15 @@
 //! Provides interpretable, structure-preserving low-rank matrix approximations
 //! (`A ≈ C Z`, `A ≈ X R`, and `A ≈ C U R`) using actual columns and rows of the input matrix.
 
+#[cfg(feature = "cuda")]
+use libresparse::CudaRuntime;
+#[cfg(feature = "wgpu")]
+use libresparse::WgpuRuntime;
 use libresparse::{
     CurConfig, CurCoreMethod, CurDecomposition, DeviceVec, IdConfig, IdMethod, IdSide,
     InterpolativeDecomp, cur_decomp as core_cur_decomp,
     interpolative_decomp as core_interpolative_decomp,
 };
-#[cfg(feature = "cuda")]
-use libresparse::CudaRuntime;
-#[cfg(feature = "wgpu")]
-use libresparse::WgpuRuntime;
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;

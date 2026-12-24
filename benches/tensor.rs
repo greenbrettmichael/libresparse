@@ -16,8 +16,8 @@ use std::time::Instant;
 
 use cubecl::prelude::*;
 use libresparse::{
-    Backend, CpConfig, CpInit, DenseMatrix, DenseTensor, Scalar, Transpose, TtConfig,
-    TuckerConfig, cp_als, hosvd_with_config, mttkrp, tt_round, tt_svd, tucker_hooi,
+    Backend, CpConfig, CpInit, DenseMatrix, DenseTensor, Scalar, Transpose, TtConfig, TuckerConfig,
+    cp_als, hosvd_with_config, mttkrp, tt_round, tt_svd, tucker_hooi,
 };
 
 trait BenchFloat: Scalar {
@@ -157,7 +157,10 @@ fn build_smooth_4d<R: Backend, F: BenchFloat>(
 
 fn run_suite<R: Backend, F: BenchFloat>(backend_label: &str, client: &ComputeClient<R>) {
     println!("\n======================================================================");
-    println!("  Tensor Decomposition Benchmarks — {backend_label} ({})", F::NAME);
+    println!(
+        "  Tensor Decomposition Benchmarks — {backend_label} ({})",
+        F::NAME
+    );
     println!("======================================================================");
 
     // -----------------------------------------------------------------------

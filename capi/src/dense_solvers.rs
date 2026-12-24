@@ -804,7 +804,9 @@ where
     LsBatchedLuPivots: BackendRef<R, Target = BatchedLuPivots<R>>,
 {
     let am = a.borrow_typed_mut("ls_getrf_strided_batched")?;
-    Ok(LsBatchedLuPivots::from_backend(getrf_strided_batched(ctx, am)?))
+    Ok(LsBatchedLuPivots::from_backend(getrf_strided_batched(
+        ctx, am,
+    )?))
 }
 
 fn getrs_batched_impl<R: Backend, F: FfiScalar>(
@@ -887,7 +889,9 @@ where
 {
     let am = a.borrow_typed_mut("ls_qr_solve_strided_batched")?;
     let bm = b.borrow_typed("ls_qr_solve_strided_batched")?;
-    Ok(LsBatched::from_typed(qr_solve_strided_batched(ctx, am, bm)?))
+    Ok(LsBatched::from_typed(qr_solve_strided_batched(
+        ctx, am, bm,
+    )?))
 }
 
 #[unsafe(no_mangle)]
@@ -908,7 +912,18 @@ pub unsafe extern "C" fn ls_gemm_strided_batched(
         let a = unsafe { ref_or_err(a, "a") }?;
         let b = unsafe { ref_or_err(b, "b") }?;
         let c = unsafe { mut_or_err(c, "c") }?;
-        dispatch_ctx_dtype!(ctx, a.dtype(), gemm_batched_impl, ta, tb, alpha, a, b, beta, c)
+        dispatch_ctx_dtype!(
+            ctx,
+            a.dtype(),
+            gemm_batched_impl,
+            ta,
+            tb,
+            alpha,
+            a,
+            b,
+            beta,
+            c
+        )
     })
 }
 
@@ -1045,7 +1060,16 @@ pub unsafe extern "C" fn ls_getrs_vec_strided_batched(
         let pivots = unsafe { ref_or_err(pivots, "pivots") }?;
         let r = unsafe { ref_or_err(r, "r") }?;
         let z = unsafe { mut_or_err(z, "z") }?;
-        dispatch_ctx_dtype!(ctx, lu.dtype(), getrs_vec_batched_impl, tr, lu, pivots, r, z)
+        dispatch_ctx_dtype!(
+            ctx,
+            lu.dtype(),
+            getrs_vec_batched_impl,
+            tr,
+            lu,
+            pivots,
+            r,
+            z
+        )
     })
 }
 

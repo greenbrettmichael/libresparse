@@ -1009,13 +1009,8 @@ fn bench_direct_and_equilibration<R: Runtime, F: BenchFloat>(client: &ComputeCli
             equilibration: eq_m,
             ..Default::default()
         };
-        let mut ldlt = SparseLdlt::analyze_csr_with_config(
-            client,
-            &a_kkt,
-            Ordering::Amd,
-            ldlt_cfg,
-        )
-        .unwrap();
+        let mut ldlt =
+            SparseLdlt::analyze_csr_with_config(client, &a_kkt, Ordering::Amd, ldlt_cfg).unwrap();
         ldlt.factorize(client, &a_kkt).unwrap();
         ldlt.solve(client, &b_kkt, &mut x_kkt).unwrap();
         sync_device(client);
@@ -1025,13 +1020,9 @@ fn bench_direct_and_equilibration<R: Runtime, F: BenchFloat>(client: &ComputeCli
         let mut inertia_str = String::new();
         for _ in 0..3 {
             let t0 = Instant::now();
-            let mut l2 = SparseLdlt::analyze_csr_with_config(
-                client,
-                &a_kkt,
-                Ordering::Amd,
-                ldlt_cfg,
-            )
-            .unwrap();
+            let mut l2 =
+                SparseLdlt::analyze_csr_with_config(client, &a_kkt, Ordering::Amd, ldlt_cfg)
+                    .unwrap();
             sync_device(client);
             let t1 = Instant::now();
             l2.factorize(client, &a_kkt).unwrap();
@@ -1200,6 +1191,8 @@ fn main() {
 
     #[cfg(not(any(feature = "cuda", feature = "wgpu", feature = "wgpu-spirv")))]
     {
-        eprintln!("Enable --features cuda, --features wgpu-spirv, or --features wgpu to run tier10 benchmarks.");
+        eprintln!(
+            "Enable --features cuda, --features wgpu-spirv, or --features wgpu to run tier10 benchmarks."
+        );
     }
 }
