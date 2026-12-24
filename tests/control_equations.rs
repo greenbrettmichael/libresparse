@@ -546,7 +546,7 @@ mod suite {
             let eig = geev(client, &a_cl, GeevJob::None, GeevJob::None).unwrap();
             let eigs_re = eig.eigenvalues_re.to_vec(client).unwrap();
             let eigs_im = eig.eigenvalues_im.to_vec(client).unwrap();
-            for (re_f, im_f) in eigs_re.into_iter().zip(eigs_im.into_iter()) {
+            for (re_f, im_f) in eigs_re.into_iter().zip(eigs_im) {
                 let mag = re_f.to_f64_val().hypot(im_f.to_f64_val());
                 assert!(
                     mag < 1.0 - 1e-4,

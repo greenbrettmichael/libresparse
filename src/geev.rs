@@ -3664,8 +3664,7 @@ fn cpu_gebak_and_normalize(
         }
     }
     // 3. Undo row isolation swaps (`ihi` up to `n - 1`).
-    for i in bal.ihi..n {
-        let k = bal.perm[i];
+    for (i, &k) in bal.perm.iter().enumerate().take(n).skip(bal.ihi) {
         if k != i {
             for c in 0..n {
                 v.swap(i + c * n, k + c * n);

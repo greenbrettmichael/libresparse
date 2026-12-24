@@ -316,7 +316,7 @@ jobs:
       - name: Compile check (wgpu + all-interop) & unit tests
         run: |
           cargo test --release --features wgpu,all-interop --lib --test api_ergonomics --test interop
-          cargo test --release --features wgpu --no-run \
+          cargo test --release --features wgpu,all-interop --no-run \
             --test blas1_spmv_pcg \
             --test dense_blas_cholesky_qr \
             --test distributed
@@ -325,7 +325,7 @@ jobs:
         run: |
           if system_profiler SPDisplaysDataType 2>/dev/null | grep -qi "Metal"; then
             echo "Metal GPU detected — running WGPU f32 smoke tests"
-            cargo test --release --features wgpu \
+            cargo test --release --features wgpu,all-interop \
               --test blas1_spmv_pcg \
               --test dense_blas_cholesky_qr \
               --test distributed \

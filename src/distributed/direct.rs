@@ -147,14 +147,14 @@ fn allreduce_sum_slice<F: Float + CubeElement + num_traits::Float>(
         let loc_f64: Vec<f64> = local.iter().map(|v| v.to_f64().unwrap_or(0.0)).collect();
         let mut glb_f64 = vec![0.0f64; local.len()];
         comm.allreduce_sum_f64(&loc_f64, &mut glb_f64)?;
-        for (dst, src) in global.iter_mut().zip(glb_f64.into_iter()) {
+        for (dst, src) in global.iter_mut().zip(glb_f64) {
             *dst = f_from_f64(src);
         }
     } else {
         let loc_f32: Vec<f32> = local.iter().map(|v| v.to_f32().unwrap_or(0.0)).collect();
         let mut glb_f32 = vec![0.0f32; local.len()];
         comm.allreduce_sum_f32(&loc_f32, &mut glb_f32)?;
-        for (dst, src) in global.iter_mut().zip(glb_f32.into_iter()) {
+        for (dst, src) in global.iter_mut().zip(glb_f32) {
             *dst = f_from_f64(src as f64);
         }
     }

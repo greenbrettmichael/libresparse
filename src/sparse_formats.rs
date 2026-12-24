@@ -651,12 +651,11 @@ pub fn sellcs_to_csr<R: Runtime, F: Float + CubeElement>(
     let c = a.slice_size;
 
     let mut rows: Vec<Vec<(i32, F)>> = vec![Vec::new(); nrows];
-    for sorted_r in 0..nrows {
+    for (sorted_r, &orig_r) in a.row_perm_host.iter().enumerate().take(nrows) {
         let s = sorted_r / c;
         let lane = sorted_r % c;
         let base = slice_offsets[s] as usize;
         let width = (slice_offsets[s + 1] as usize - base) / c;
-        let orig_r = a.row_perm_host[sorted_r];
         for j in 0..width {
             let idx = base + j * c + lane;
             let col = sell_ci[idx];

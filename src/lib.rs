@@ -89,6 +89,11 @@
 //! - **Advanced / Low-Level Escape Hatches**: [`low_level`] (custom kernel scratch buffers,
 //!   symbolic ordering internals, multi-stream pool, and the raw `cubecl` crate).
 
+// CubeCL `#[cube]` kernels invoke `F::new(0.0)` (taking `f32`) throughout the crate.
+// Rust 1.100+ warns on untyped float literals falling back to `f32` (rust-lang/rust#154024).
+#![allow(unknown_lints)]
+#![allow(float_literal_f32_fallback)]
+
 mod admm_qp;
 mod amg;
 mod banded;

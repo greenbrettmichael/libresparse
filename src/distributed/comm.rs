@@ -1076,8 +1076,7 @@ impl Communicator for InProcessComm {
                 LibreSparseError::DeviceError("InProcessComm mutex poisoned".into())
             })?;
             global.fill(0.0);
-            for r in 0..self.shared.size {
-                let s = &slots.f64_slots[r];
+            for s in slots.f64_slots.iter().take(self.shared.size) {
                 for (g, &v) in global.iter_mut().zip(s.iter()) {
                     *g += v;
                 }
@@ -1108,8 +1107,7 @@ impl Communicator for InProcessComm {
                 LibreSparseError::DeviceError("InProcessComm mutex poisoned".into())
             })?;
             global.fill(0.0);
-            for r in 0..self.shared.size {
-                let s = &slots.f32_slots[r];
+            for s in slots.f32_slots.iter().take(self.shared.size) {
                 for (g, &v) in global.iter_mut().zip(s.iter()) {
                     *g += v;
                 }
@@ -1140,8 +1138,7 @@ impl Communicator for InProcessComm {
                 LibreSparseError::DeviceError("InProcessComm mutex poisoned".into())
             })?;
             global.fill(0);
-            for r in 0..self.shared.size {
-                let s = &slots.u64_slots[r];
+            for s in slots.u64_slots.iter().take(self.shared.size) {
                 for (g, &v) in global.iter_mut().zip(s.iter()) {
                     *g += v;
                 }
@@ -1172,8 +1169,7 @@ impl Communicator for InProcessComm {
                 LibreSparseError::DeviceError("InProcessComm mutex poisoned".into())
             })?;
             global.fill(f64::NEG_INFINITY);
-            for r in 0..self.shared.size {
-                let s = &slots.f64_slots[r];
+            for s in slots.f64_slots.iter().take(self.shared.size) {
                 for (g, &v) in global.iter_mut().zip(s.iter()) {
                     if v > *g {
                         *g = v;
@@ -1206,8 +1202,7 @@ impl Communicator for InProcessComm {
                 LibreSparseError::DeviceError("InProcessComm mutex poisoned".into())
             })?;
             global.fill(i32::MAX);
-            for r in 0..self.shared.size {
-                let s = &slots.i32_slots[r];
+            for s in slots.i32_slots.iter().take(self.shared.size) {
                 for (g, &v) in global.iter_mut().zip(s.iter()) {
                     if v < *g {
                         *g = v;

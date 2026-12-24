@@ -595,8 +595,7 @@ fn canonicalize_symmetric_p(p: &HostCsr) -> HostCsr {
     let mut has_strict_upper = false;
     let mut has_strict_lower = false;
     for r in 0..n {
-        for idx in p.row_ptr[r]..p.row_ptr[r + 1] {
-            let c = p.col_idx[idx];
+        for &c in &p.col_idx[p.row_ptr[r]..p.row_ptr[r + 1]] {
             if c > r {
                 has_strict_upper = true;
             } else if c < r {
