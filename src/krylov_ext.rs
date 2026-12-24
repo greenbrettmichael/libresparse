@@ -1,4 +1,4 @@
-//! Tier 7 Least-Squares & Flexible Krylov iterative solvers:
+//! Least-Squares & Flexible Krylov iterative solvers:
 //! - [`LsqrSolver`] / [`lsqr_solve`]: Preconditioned Paige–Saunders **LSQR** for damped rectangular
 //!   least squares $\min_x \|A x - b\|_2^2 + \|\operatorname{diag}(d) x\|_2^2$ via $M$-preconditioned
 //!   Golub–Kahan bidiagonalization (never forms $A^T A$ or squares $\kappa(A)$).

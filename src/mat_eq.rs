@@ -2,7 +2,7 @@
 //! Cholesky-factor continuous Lyapunov (Hammarling), and discrete (Stein) Lyapunov.
 //!
 //! Conventions follow SLICOT / MATLAB / control-theory standards:
-//! - [`sylvester`]: solves $A X + X B = C$ via Bartels–Stewart (Tier 11 real Schur [`gees`],
+//! - [`sylvester`]: solves $A X + X B = C$ via Bartels–Stewart (real Schur [`gees`],
 //!   quasi-triangular Sylvester solve, and GPU BLAS-3 back-transformation).
 //! - [`dsylvester`]: solves discrete Sylvester $A X B + X = C$ via real Schur decomposition,
 //!   $O(m^2 n + m n^2)$ quasi-triangular block recursion, and GPU BLAS-3 back-transformation.

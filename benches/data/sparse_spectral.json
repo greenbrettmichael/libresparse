@@ -7,15 +7,22 @@
     "shift_invert",
     "rsvd"
   ],
-  "source": "Extracted from historical ROADMAP.md notes; see benches/RESULTS.md for complete benchmark tables.",
+  "hardware": "NVIDIA GeForce RTX 4090 Laptop GPU (SM 8.9, 16 GB VRAM, CUDA 12.8, cuDSS 0.7.0, Vulkan SPIR-V, WebGPU WGSL)",
+  "source": "benches/RESULTS.md (CUDA, Vulkan SPIR-V, WebGPU WGSL vs native cuBLAS/cuSPARSE/cuSOLVER/cuDSS 12.8)",
   "benchmarks": [
     {
       "name": "lobpcg_with_amg",
       "module": "lobpcg",
       "workload": "2D 256^2, 2D 512^2 (262K), 3D 48^3",
       "metrics": {
-        "iters_f64_256_512": [17, 18],
-        "iters_f32_256_512": [7, 7],
+        "iters_f64_256_512": [
+          17,
+          18
+        ],
+        "iters_f32_256_512": [
+          7,
+          7
+        ],
         "2d_256_sq_f64_cuda_ms": 117.59,
         "2d_256_sq_f64_cusparse_ic0_ms": 5020.0,
         "2d_256_sq_f32_cuda_ms": 14.88,
@@ -41,8 +48,14 @@
       },
       "comparison": {
         "reference": "cuSPARSE+cuBLAS Lanczos",
-        "lanczos_f32_speedup_range": [1.19, 1.95],
-        "lanczos_f64_256_48_speedup_range": [1.15, 1.32]
+        "lanczos_f32_speedup_range": [
+          1.19,
+          1.95
+        ],
+        "lanczos_f64_256_48_speedup_range": [
+          1.15,
+          1.32
+        ]
       }
     },
     {
@@ -54,8 +67,14 @@
       },
       "comparison": {
         "reference": "cuDSS 0.7.0",
-        "factor_speedup_range": [1.78, 2.34],
-        "e2e_speedup_range": [1.17, 1.6]
+        "factor_speedup_range": [
+          1.78,
+          2.34
+        ],
+        "e2e_speedup_range": [
+          1.17,
+          1.6
+        ]
       }
     },
     {
@@ -63,17 +82,38 @@
       "module": "rsvd",
       "workload": "sparse 100Kx40K (1.6M nnz, q=2) and dense 4096x2048 (k=32)",
       "metrics": {
-        "sparse_f64_cuda_ms": [12.11, 19.54],
-        "sparse_f64_native_ms": [35.51, 65.64],
-        "sparse_f32_cuda_ms": [5.98, 10.37],
-        "sparse_f32_native_ms": [12.6, 21.75],
+        "sparse_f64_cuda_ms": [
+          12.11,
+          19.54
+        ],
+        "sparse_f64_native_ms": [
+          35.51,
+          65.64
+        ],
+        "sparse_f32_cuda_ms": [
+          5.98,
+          10.37
+        ],
+        "sparse_f32_native_ms": [
+          12.6,
+          21.75
+        ],
         "dense_4096x2048_k32_f64_cuda_ms": 13.65,
         "dense_4096x2048_k32_f64_gflops": 309.8
       },
       "comparison": {
-        "sparse_cuda_f64_speedup_range": [2.93, 3.36],
-        "sparse_cuda_f32_speedup_range": [2.1, 2.11],
-        "sparse_wgsl_f32_speedup_range": [1.74, 1.76],
+        "sparse_cuda_f64_speedup_range": [
+          2.93,
+          3.36
+        ],
+        "sparse_cuda_f32_speedup_range": [
+          2.1,
+          2.11
+        ],
+        "sparse_wgsl_f32_speedup_range": [
+          1.74,
+          1.76
+        ],
         "dense_vs_cublas_cusolver_rsvd_f64_speedup": 1.09,
         "dense_vs_full_cusolver_gesvd_f64_speedup": 102.0
       }

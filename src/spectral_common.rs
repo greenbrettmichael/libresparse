@@ -1,5 +1,5 @@
 //! Shared types, portable GPU helpers, and small-dimension `f64` dense spectral kernels used by
-//! Tier 9 sparse eigensolvers ([`crate::lobpcg`], [`crate::krylov_eigen`], [`crate::shift_invert`])
+//! Sparse iterative eigensolvers ([`crate::lobpcg`], [`crate::krylov_eigen`], [`crate::shift_invert`])
 //! and randomized SVD ([`crate::rsvd`]).
 //!
 //! All GPU kernels in this module are strictly portable across CUDA, Vulkan SPIR-V, and

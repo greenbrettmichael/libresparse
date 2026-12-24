@@ -1,4 +1,4 @@
-//! Tier 17 Pillar 3: GPU ADMM / Primal-Dual Quadratic Programming Solver (OSQP-style).
+//! GPU ADMM / Primal-Dual Quadratic Programming Solver (OSQP-style).
 //!
 //! Solves convex quadratic programs of the form:
 //! $$\min_{x \in \mathbb{R}^n} \frac{1}{2} x^T P x + q^T x \quad \text{subject to} \quad l \le A x \le u$$
@@ -9,7 +9,7 @@
 //! - **Modified Ruiz KKT equilibration** ($D, E, c$) improving convergence on ill-scaled QPs.
 //! - **Single SQD KKT [`SparseLdlt`] factorization** of
 //!   $\begin{bmatrix}\bar{P} + \sigma I & \bar{A}^T \\ \bar{A} & -R^{-1}\end{bmatrix}$
-//!   with Tier 15 zero-reanalysis [`SparseLdlt::factorize_shifted_diag`] on adaptive $\rho$ updates.
+//!   with zero-reanalysis [`SparseLdlt::factorize_shifted_diag`] on adaptive $\rho$ updates.
 //! - **Fused zero-SpMV over-relaxed ADMM GPU iterations** ($\tilde{z} = z + R^{-1}(\nu - y)$) with
 //!   **zero per-iteration host synchronization** (residuals checked every `check_interval` iterations).
 //! - **Primal & dual Farkas infeasibility certificates** ([`QpStatus::PrimalInfeasible`],

@@ -1,4 +1,4 @@
-//! Tier 17 Pillar 2: Jacobian-Free Newton–Krylov ([`JfnkSolver`]) and GPU-resident
+//! Jacobian-Free Newton–Krylov ([`JfnkSolver`]) and GPU-resident
 //! Anderson Acceleration ([`AndersonAccelerator`]).
 //!
 //! - [`JfnkSolver`]: Solves nonlinear systems $F(x) = 0$ on GPU without forming or storing

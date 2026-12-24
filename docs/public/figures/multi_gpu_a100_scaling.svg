@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" width="960" height="420" role="img" aria-label="Multi-GPU Scaling on 4× NVIDIA A100-SXM4-80GB (NV12 Full NVLink P2P Mesh)">
+  <title>Multi-GPU Scaling on 4× NVIDIA A100-SXM4-80GB (NV12 Full NVLink P2P Mesh)</title>
+  <style>
+    .title { font: 700 16px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+    .subtitle { font: 400 11.5px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #475569; }
+    .panel-title { font: 600 13px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+    .label { font: 500 11px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+    .label-muted { font: 400 10.5px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #475569; }
+    .tick { font: 400 10px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; fill: #64748b; }
+    .val { font: 600 10px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; fill: #0f172a; }
+    .legend { font: 500 11px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+    .footnote { font: 400 10px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #64748b; }
+  </style>
+  <rect x="0.5" y="0.5" width="959" height="419" rx="12" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="24" y="30" class="title">Multi-GPU Scaling on 4× NVIDIA A100-SXM4-80GB (NV12 Full NVLink P2P Mesh)</text>
+  <text x="24" y="48" class="subtitle">Left: 2D 512² Distributed PCG (BJ-IC0) strong scaling (P = 1, 2, 4) · Right: Async NVLink P2P + Forward-Only Schur speedup vs baseline</text>
+  <text x="72" y="86" class="panel-title">Distributed PCG (2D 512², N=262K, f64)</text>
+  <rect x="72.0" y="93.0" width="11" height="11" rx="2.5" fill="#cbd5e1"/>
+  <text x="88.0" y="102.0" class="legend">Baseline (ms)</text>
+  <rect x="182.5" y="93.0" width="11" height="11" rx="2.5" fill="#2563eb"/>
+  <text x="198.5" y="102.0" class="legend">Optimized Async P2P (ms)</text>
+  <line x1="72" y1="349.0" x2="457" y2="349.0" stroke="#e2e8f0"/>
+  <text x="64" y="352.5" text-anchor="end" class="tick">0 ms</text>
+  <line x1="72" y1="296.8" x2="457" y2="296.8" stroke="#e2e8f0"/>
+  <text x="64" y="300.3" text-anchor="end" class="tick">40 ms</text>
+  <line x1="72" y1="244.6" x2="457" y2="244.6" stroke="#e2e8f0"/>
+  <text x="64" y="248.1" text-anchor="end" class="tick">80 ms</text>
+  <line x1="72" y1="192.3" x2="457" y2="192.3" stroke="#e2e8f0"/>
+  <text x="64" y="195.8" text-anchor="end" class="tick">120 ms</text>
+  <line x1="72" y1="140.1" x2="457" y2="140.1" stroke="#e2e8f0"/>
+  <text x="64" y="143.6" text-anchor="end" class="tick">160 ms</text>
+  <text x="136.2" y="367" text-anchor="middle" class="label">P = 1 A100</text>
+  <text x="136.2" y="381" text-anchor="middle" class="label-muted">35 it · 1.00× (1.00×/it)</text>
+  <rect x="96.2" y="139.5" width="36" height="209.5" rx="3" fill="#cbd5e1"/>
+  <text x="114.2" y="134.5" text-anchor="middle" class="val">160.4</text>
+  <rect x="140.2" y="145.6" width="36" height="203.4" rx="3" fill="#2563eb"/>
+  <text x="158.2" y="140.6" text-anchor="middle" class="val">155.8</text>
+  <text x="264.5" y="367" text-anchor="middle" class="label">P = 2 A100s</text>
+  <text x="264.5" y="381" text-anchor="middle" class="label-muted">40 it · 1.38× (1.58×/it)</text>
+  <rect x="224.5" y="186.8" width="36" height="162.2" rx="3" fill="#cbd5e1"/>
+  <text x="242.5" y="181.8" text-anchor="middle" class="val">124.3</text>
+  <rect x="268.5" y="201.5" width="36" height="147.5" rx="3" fill="#2563eb"/>
+  <text x="286.5" y="196.5" text-anchor="middle" class="val">113.0</text>
+  <text x="392.8" y="367" text-anchor="middle" class="label">P = 4 A100s</text>
+  <text x="392.8" y="381" text-anchor="middle" class="label-muted">41 it · 1.90× (2.22×/it)</text>
+  <rect x="352.8" y="213.8" width="36" height="135.2" rx="3" fill="#cbd5e1"/>
+  <text x="370.8" y="208.8" text-anchor="middle" class="val">103.5</text>
+  <rect x="396.8" y="241.9" width="36" height="107.1" rx="3" fill="#2563eb"/>
+  <text x="414.8" y="236.9" text-anchor="middle" class="val">82.0</text>
+  <text x="504" y="86" class="panel-title">NVLink P2P &amp; Schur Opt Gains (Speedup)</text>
+  <rect x="504.0" y="93.0" width="11" height="11" rx="2.5" fill="#0891b2"/>
+  <text x="520.0" y="102.0" class="legend">Optimized vs Baseline (higher is better)</text>
+  <line x1="678.0" y1="114" x2="678.0" y2="349" stroke="#e2e8f0"/>
+  <text x="678.0" y="367" text-anchor="middle" class="tick">0×</text>
+  <line x1="725.1" y1="110" x2="725.1" y2="353" stroke="#94a3b8" stroke-width="1.3" stroke-dasharray="4 3"/>
+  <text x="725.1" y="367" text-anchor="middle" class="tick">1×</text>
+  <line x1="772.2" y1="114" x2="772.2" y2="349" stroke="#e2e8f0"/>
+  <text x="772.2" y="367" text-anchor="middle" class="tick">2×</text>
+  <line x1="819.3" y1="114" x2="819.3" y2="349" stroke="#e2e8f0"/>
+  <text x="819.3" y="367" text-anchor="middle" class="tick">3×</text>
+  <line x1="866.5" y1="114" x2="866.5" y2="349" stroke="#e2e8f0"/>
+  <text x="866.5" y="367" text-anchor="middle" class="tick">4×</text>
+  <line x1="913.6" y1="114" x2="913.6" y2="349" stroke="#e2e8f0"/>
+  <text x="913.6" y="367" text-anchor="middle" class="tick">5×</text>
+  <text x="670" y="137.6" text-anchor="end" class="label">2D 256² Chol Factor (P=2)</text>
+  <rect x="678.0" y="125.6" width="222.7" height="16" rx="3" fill="#0891b2"/>
+  <text x="905.7" y="137.6" class="val">4.73×</text>
+  <text x="670" y="176.8" text-anchor="end" class="label">3D 32³ Chol Factor (P=2)</text>
+  <rect x="678.0" y="164.8" width="83.5" height="16" rx="3" fill="#0891b2"/>
+  <text x="766.5" y="176.8" class="val">1.77×</text>
+  <text x="670" y="215.9" text-anchor="end" class="label">3D 32³ Chol Solve (P=4)</text>
+  <rect x="678.0" y="203.9" width="79.6" height="16" rx="3" fill="#0891b2"/>
+  <text x="762.6" y="215.9" class="val">1.69×</text>
+  <text x="670" y="255.1" text-anchor="end" class="label">2D 1024² SpMV (P=4)</text>
+  <rect x="678.0" y="243.1" width="75.5" height="16" rx="3" fill="#0891b2"/>
+  <text x="758.5" y="255.1" class="val">1.60×</text>
+  <text x="670" y="294.2" text-anchor="end" class="label">2D 512² PCG (P=4)</text>
+  <rect x="678.0" y="282.2" width="59.5" height="16" rx="3" fill="#0891b2"/>
+  <text x="742.5" y="294.2" class="val">1.26×</text>
+  <text x="670" y="333.4" text-anchor="end" class="label">2D 1024² SpMM K=16 (P=4)</text>
+  <rect x="678.0" y="321.4" width="58.2" height="16" rx="3" fill="#0891b2"/>
+  <text x="741.2" y="333.4" class="val">1.24×</text>
+  <text x="24" y="406" class="footnote">Source: benches/data/distributed.json · 4× NVIDIA A100-SXM4-80GB (NV12 P2P, CUDA 12.8.93) · Verified with mpirun -np 2 &amp; -np 4</text>
+</svg>

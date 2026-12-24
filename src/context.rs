@@ -217,7 +217,7 @@ impl<R: Runtime> GpuContext<R> {
         ComplexCsrMatrix::from_host(&self.client, nrows, ncols, row_ptr, col_ind, values)
     }
 
-    /// Validate and upload a host 0-based 64-bit CSR matrix into a [`CsrMatrix64<R, F>`].
+    /// Validate and upload a host 0-based 64-bit CSR matrix into a [`crate::CsrMatrix64`].
     #[inline]
     pub fn csr64_from_host<F: Float + CubeElement>(
         &self,
@@ -230,7 +230,7 @@ impl<R: Runtime> GpuContext<R> {
         crate::types::CsrMatrix64::from_host(&self.client, nrows, ncols, row_ptr, col_ind, values)
     }
 
-    /// Assemble a sorted, duplicate-summed 64-bit [`CsrMatrix64<R, F>`] from host 64-bit COO triplets.
+    /// Assemble a sorted, duplicate-summed 64-bit [`crate::CsrMatrix64`] from host 64-bit COO triplets.
     #[inline]
     pub fn csr64_from_coo<F: Scalar>(
         &self,
@@ -304,7 +304,7 @@ impl GpuContext<cubecl::wgpu::WgpuRuntime> {
         Self::wgpu()
     }
 
-    /// Initialize a WebGPU / Vulkan SPIR-V context on an explicit [`WgpuDevice`].
+    /// Initialize a WebGPU / Vulkan SPIR-V context on an explicit [`cubecl::wgpu::WgpuDevice`].
     pub fn wgpu_device(device: cubecl::wgpu::WgpuDevice) -> Self {
         Self::from_client(cubecl::wgpu::WgpuRuntime::client(&device))
     }

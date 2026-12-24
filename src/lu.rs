@@ -21,7 +21,7 @@ use crate::stream::StreamPool;
 use crate::tensor_core::{LowPrecision, gemm_submatrix_lowp};
 use crate::types::{DeviceVec, WORKGROUP_SIZE, launch_config_1d};
 
-/// Outer macro-panel width for two-level blocked right-looking LU (saturates Tier 2 BLAS-3
+/// Outer macro-panel width for two-level blocked right-looking LU (saturates blocked BLAS-3
 /// `trsm_submatrix` and `gemm_submatrix`).
 const GETRF_NB_F64: usize = 128;
 const GETRF_NB_F32: usize = 256;

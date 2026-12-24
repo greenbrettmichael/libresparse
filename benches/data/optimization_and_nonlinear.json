@@ -6,7 +6,8 @@
     "nonlinear",
     "admm_qp"
   ],
-  "source": "Extracted from historical ROADMAP.md notes; see benches/RESULTS.md for complete benchmark tables.",
+  "hardware": "NVIDIA GeForce RTX 4090 Laptop GPU (SM 8.9, 16 GB VRAM, CUDA 12.8, cuDSS 0.7.0, Vulkan SPIR-V, WebGPU WGSL)",
+  "source": "benches/RESULTS.md (CUDA, Vulkan SPIR-V, WebGPU WGSL vs native cuBLAS/cuSPARSE/cuSOLVER/cuDSS 12.8)",
   "benchmarks": [
     {
       "name": "irls_robust_loss_cauchy",
@@ -27,7 +28,10 @@
       },
       "comparison": {
         "reference": "native CUDA unpreconditioned JFNK",
-        "unprec_speedup_range": [3.35, 3.67],
+        "unprec_speedup_range": [
+          3.35,
+          3.67
+        ],
         "amg_speedup_max": 55.3
       }
     },
@@ -41,9 +45,18 @@
       },
       "comparison": {
         "reference": "native CUDA 12.8 cuDSS 0.7.0 ADMM",
-        "setup_speedup_range": [1.84, 2.18],
-        "cold_solve_speedup_range": [1.1, 1.7],
-        "warm_start_speedup_range": [1.21, 2.74]
+        "setup_speedup_range": [
+          1.84,
+          2.18
+        ],
+        "cold_solve_speedup_range": [
+          1.1,
+          1.7
+        ],
+        "warm_start_speedup_range": [
+          1.21,
+          2.74
+        ]
       }
     }
   ]

@@ -1,6 +1,6 @@
-//! Tier 15 C ABI bindings: Complete `cuSPARSE` 12.x & `cuDSS` 0.7.x Drop-In Parity.
+//! C ABI bindings for generic sparse ops, formats, banded & production direct solvers.
 //!
-//! Covers all 5 Tier 15 pillars:
+//! Covers five solver groups:
 //! 1. `cuSPARSE` SparseVec (`gather_vec`, `scatter_vec`, `spvv`, `spvec_axpby`, `spvec_rot`),
 //!    multi-RHS `SpSM` (`csr_spsm_op`, `zcsr_spsm`), and `SDDMM` (`csr_sddmm`, `zcsr_sddmm`).
 //! 2. Format ecosystem (`CSC`, `COO`, `Sparse<->Dense`, `csr_prune`, `csr_sort_indices`) and

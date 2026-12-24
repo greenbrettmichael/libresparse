@@ -589,7 +589,7 @@ struct InProcessShared {
 /// Thread-safe in-process multi-GPU communicator.
 ///
 /// Created via [`InProcessComm::new`] (portable across CUDA, Vulkan/WGPU, and simulated multi-rank
-/// testing) or [`InProcessComm::new_cuda_p2p`] (enabling direct NVLink / PCIe `cuMemcpyPeerAsync`
+/// testing) or `InProcessComm::new_cuda_p2p` (enabling direct NVLink / PCIe `cuMemcpyPeerAsync`
 /// transfers between distinct CUDA GPUs).
 #[derive(Clone)]
 pub struct InProcessComm {

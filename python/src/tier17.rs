@@ -1,4 +1,4 @@
-//! Tier 17 Python bindings: GPU Nonlinear Least-Squares (`nlls_lm_solve`, `nlls_dogleg_solve`,
+//! Python bindings for GPU Optimization & Nonlinear Solvers: Nonlinear Least-Squares (`nlls_lm_solve`, `nlls_dogleg_solve`,
 //! `eval_robust_loss_and_weights`), Jacobian-Free Newton–Krylov (`jfnk_solve`), GPU Anderson
 //! Acceleration (`AndersonAccelerator`), and GPU ADMM QP (`AdmmQpSolver`).
 
@@ -1509,7 +1509,7 @@ impl PyAdmmQpSolver {
     }
 }
 
-/// Register all Tier 17 classes and functions into the `_libresparse` Python module.
+/// Register all optimization and nonlinear solver classes and functions into the `_libresparse` Python module.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyNllsReport>()?;
     m.add_class::<PyJfnkReport>()?;

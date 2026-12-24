@@ -1,4 +1,4 @@
-//! Tier 15 — Complete `cuDSS` 0.7.x Production Direct-Solver Capabilities.
+//! Production GPU sparse direct-solver capabilities (`cuDSS` 0.7.x parity).
 //!
 //! Extends [`SparseCholesky`], [`SparseLdlt`], and [`SparseLu`] with:
 //! - **Memory & Factor Diagnostics (`CUDSS_DATA_*`)**: [`MemoryEstimate`], [`LogDetResult`],

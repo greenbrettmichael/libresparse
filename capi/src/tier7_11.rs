@@ -1,10 +1,10 @@
 //! C ABI bindings for Tiers 7–11:
-//! - Tier 7: BSR block-sparse (`ls_bsr_*`), rank-revealing `ls_geqp3` / `ls_gelsd`, mixed-precision IR
-//! - Tier 8: Algebraic Multigrid (`ls_precond_amg`), `ls_fgmres_solve`, `ls_fcg_solve`, `ls_idrs_solve`
-//! - Tier 9: Sparse eigensolvers (`ls_lobpcg_solve`, `ls_lanczos_eig`, `ls_arnoldi_eig`) & rSVD
-//! - Tier 10: Advanced preconditioners (`ls_precond_{iluk,ick,ilut,par_ilu0,par_ic0,spai,ainv}`),
+//! - Block-sparse & LSQ: BSR (`ls_bsr_*`), rank-revealing `ls_geqp3` / `ls_gelsd`, mixed-precision IR
+//! - Multigrid & Flexible Krylov: Algebraic Multigrid (`ls_precond_amg`), `ls_fgmres_solve`, `ls_fcg_solve`, `ls_idrs_solve`
+//! - Sparse Spectral: eigensolvers (`ls_lobpcg_solve`, `ls_lanczos_eig`, `ls_arnoldi_eig`) & rSVD
+//! - Advanced Preconditioners & Equilibration: (`ls_precond_{iluk,ick,ilut,par_ilu0,par_ic0,spai,ainv}`),
 //!   equilibration (`ls_equilibrate_csr`), RCM ordering (`ls_rcm_order_csr`)
-//! - Tier 11: Dense `ls_gehrd`, `ls_gees`, `ls_geev`, `ls_dense_ldlt_*`, `ls_cholupdate`,
+//! - Dense LAPACK, Rank Updates & Variable-Batched: `ls_gehrd`, `ls_gees`, `ls_geev`, `ls_dense_ldlt_*`, `ls_cholupdate`,
 //!   `ls_qrupdate_rank1`, strided-batched `ls_syevd_strided_batched` / `ls_gesvd_strided_batched`
 
 use core::ffi::c_int;

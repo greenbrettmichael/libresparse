@@ -1,4 +1,4 @@
-//! C/C++ ABI bindings for [`libresparse`](https://github.com/brettsrd/libresparse).
+//! C/C++ ABI bindings for [`libresparse`](https://github.com/greenbrettmichael/libresparse).
 //!
 //! Exports a stable, panic-safe C99 ABI (`liblibresparse.so` / `liblibresparse.a` +
 //! `include/libresparse.h`) designed for C and C++ consumers such as Ceres Solver, scientific

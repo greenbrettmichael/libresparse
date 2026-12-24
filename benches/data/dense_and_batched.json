@@ -11,14 +11,18 @@
     "vbatched",
     "batched"
   ],
-  "source": "Extracted from historical ROADMAP.md notes; see benches/RESULTS.md for complete benchmark tables.",
+  "hardware": "NVIDIA GeForce RTX 4090 Laptop GPU (SM 8.9, 16 GB VRAM, CUDA 12.8, cuDSS 0.7.0, Vulkan SPIR-V, WebGPU WGSL)",
+  "source": "benches/RESULTS.md (CUDA, Vulkan SPIR-V, WebGPU WGSL vs native cuBLAS/cuSPARSE/cuSOLVER/cuDSS 12.8)",
   "benchmarks": [
     {
       "name": "mixed_precision_cholesky_ir",
       "module": "refinement",
       "comparison": {
         "reference": "pure f64 factorization",
-        "speedup_range": [1.4, 3.5],
+        "speedup_range": [
+          1.4,
+          3.5
+        ],
         "residual": 1e-13
       }
     },
@@ -37,8 +41,14 @@
       "module": "geqp3",
       "comparison": {
         "reference": "initial implementation",
-        "cuda_speedup_range": [1.69, 4.57],
-        "wgpu_spirv_speedup_range": [10.8, 12.1]
+        "cuda_speedup_range": [
+          1.69,
+          4.57
+        ],
+        "wgpu_spirv_speedup_range": [
+          10.8,
+          12.1
+        ]
       }
     },
     {
@@ -47,7 +57,10 @@
       "precision": "f64",
       "comparison": {
         "reference": "cuSOLVER gesvd+gemv",
-        "cuda_speedup_range": [1.71, 1.96]
+        "cuda_speedup_range": [
+          1.71,
+          1.96
+        ]
       }
     },
     {
@@ -71,16 +84,41 @@
       "module": "sytrf",
       "workload": "n=512, 1024, 2048",
       "metrics": {
-        "cuda_f64_ms": [4.37, 13.18, 35.15],
-        "native_f64_ms": [10.02, 21.83, 49.01],
-        "cuda_f32_ms": [2.07, 6.99, 18.32],
-        "native_f32_ms": [9.27, 18.55, 37.28]
+        "cuda_f64_ms": [
+          4.37,
+          13.18,
+          35.15
+        ],
+        "native_f64_ms": [
+          10.02,
+          21.83,
+          49.01
+        ],
+        "cuda_f32_ms": [
+          2.07,
+          6.99,
+          18.32
+        ],
+        "native_f32_ms": [
+          9.27,
+          18.55,
+          37.28
+        ]
       },
       "comparison": {
         "reference": "cuSOLVER cusolverDn{D,S}sytrf",
-        "cuda_f64_speedup_range": [1.39, 2.29],
-        "cuda_f32_speedup_range": [2.03, 4.48],
-        "wgpu_wgsl_f32_speedup_range": [1.7, 3.71],
+        "cuda_f64_speedup_range": [
+          1.39,
+          2.29
+        ],
+        "cuda_f32_speedup_range": [
+          2.03,
+          4.48
+        ],
+        "wgpu_wgsl_f32_speedup_range": [
+          1.7,
+          3.71
+        ],
         "sytrs_cuda_f64_speedup_max": 1.89
       }
     },
@@ -138,9 +176,15 @@
       "module": "vbatched",
       "workload": "3x3..32x32",
       "comparison": {
-        "gesvd_vs_cusolver_gesvdjBatched_speedup_range": [1.12, 233.0],
+        "gesvd_vs_cusolver_gesvdjBatched_speedup_range": [
+          1.12,
+          233.0
+        ],
         "gesvd_configs_won": "7/8",
-        "syevd_vs_cusolver_syevjBatched_3x3_8x8_speedup_range": [1.4, 19.4]
+        "syevd_vs_cusolver_syevjBatched_3x3_8x8_speedup_range": [
+          1.4,
+          19.4
+        ]
       }
     }
   ]

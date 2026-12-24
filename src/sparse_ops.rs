@@ -1,4 +1,4 @@
-//! Tier 15 — Complete `cuSPARSE` 12.x generic sparse operations, format conversions,
+//! Generic GPU sparse operations (`cuSPARSE` 12.x parity), format conversions,
 //! pruning, and complex sparse parity.
 //!
 //! Provides portable GPU implementations across CUDA, Vulkan (`wgpu-spirv`), and WebGPU/WGSL

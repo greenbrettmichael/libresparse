@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 441" width="960" height="441" role="img" aria-label="Matrix Functions, Control &amp; Optimization Speedup vs Native CUDA 12.8 (f64)">
+  <title>Matrix Functions, Control &amp; Optimization Speedup vs Native CUDA 12.8 (f64)</title>
+  <style>
+    .title { font: 700 16px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+    .subtitle { font: 400 11.5px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #475569; }
+    .panel-title { font: 600 13px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+    .label { font: 500 11px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+    .label-muted { font: 400 10.5px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #475569; }
+    .tick { font: 400 10px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; fill: #64748b; }
+    .val { font: 600 10px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; fill: #0f172a; }
+    .legend { font: 500 11px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+    .footnote { font: 400 10px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #64748b; }
+  </style>
+  <rect x="0.5" y="0.5" width="959" height="440" rx="12" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="24" y="30" class="title">Matrix Functions, Control &amp; Optimization Speedup vs Native CUDA 12.8 (f64)</text>
+  <text x="24" y="48" class="subtitle">Higher is better (&gt;1.0× beats native cuBLAS / cuSOLVER / cuDSS 0.7.0; JFNK+AMG reaches 55.3× vs unpreconditioned native)</text>
+  <rect x="24.0" y="65.0" width="11" height="11" rx="2.5" fill="#2563eb"/>
+  <text x="40.0" y="74.0" class="legend">libresparse CUDA</text>
+  <rect x="154.0" y="65.0" width="11" height="11" rx="2.5" fill="#ea580c"/>
+  <text x="170.0" y="74.0" class="legend">libresparse Vulkan SPIR-V</text>
+  <line x1="232.0" y1="92" x2="232.0" y2="389" stroke="#e2e8f0"/>
+  <text x="232.0" y="405" text-anchor="middle" class="tick">0×</text>
+  <line x1="391.0" y1="86" x2="391.0" y2="393" stroke="#76b900" stroke-width="1.6" stroke-dasharray="4 3"/>
+  <text x="391.0" y="82" text-anchor="middle" class="tick" style="fill:#76b900;font-weight:700">1.0× parity</text>
+  <text x="391.0" y="405" text-anchor="middle" class="tick">1×</text>
+  <line x1="550.1" y1="92" x2="550.1" y2="389" stroke="#e2e8f0"/>
+  <text x="550.1" y="405" text-anchor="middle" class="tick">2×</text>
+  <line x1="709.1" y1="92" x2="709.1" y2="389" stroke="#e2e8f0"/>
+  <text x="709.1" y="405" text-anchor="middle" class="tick">3×</text>
+  <line x1="868.2" y1="92" x2="868.2" y2="389" stroke="#e2e8f0"/>
+  <text x="868.2" y="405" text-anchor="middle" class="tick">4×</text>
+  <text x="222" y="112" text-anchor="end" class="label">expm (n=512)</text>
+  <rect x="232.0" y="98.0" width="164.6" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="401.6" y="106.0" class="val">1.03×</text>
+  <rect x="232.0" y="109.0" width="144.4" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="381.4" y="117.0" class="val">0.91×</text>
+  <rect x="16" y="125" width="928" height="33" rx="4" fill="#f8fafc"/>
+  <text x="222" y="145" text-anchor="end" class="label">polar QDWH (256^2)</text>
+  <rect x="232.0" y="131.0" width="430.8" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="667.8" y="139.0" class="val">2.71×</text>
+  <rect x="232.0" y="142.0" width="358.7" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="595.7" y="150.0" class="val">2.26×</text>
+  <text x="222" y="178" text-anchor="end" class="label">expm_frechet (n=512)</text>
+  <rect x="232.0" y="164.0" width="173.3" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="410.3" y="172.0" class="val">1.09×</text>
+  <rect x="232.0" y="175.0" width="151.2" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="388.2" y="183.0" class="val">0.95×</text>
+  <rect x="16" y="191" width="928" height="33" rx="4" fill="#f8fafc"/>
+  <text x="222" y="211" text-anchor="end" class="label">care Sign (n=256)</text>
+  <rect x="232.0" y="197.0" width="146.1" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="383.1" y="205.0" class="val">0.92×</text>
+  <rect x="232.0" y="208.0" width="117.1" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="354.1" y="216.0" class="val">0.74×</text>
+  <text x="222" y="244" text-anchor="end" class="label">dare SDA (n=256)</text>
+  <rect x="232.0" y="230.0" width="149.5" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="386.5" y="238.0" class="val">0.94×</text>
+  <rect x="232.0" y="241.0" width="120.6" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="357.6" y="249.0" class="val">0.76×</text>
+  <rect x="16" y="257" width="928" height="33" rx="4" fill="#f8fafc"/>
+  <text x="222" y="277" text-anchor="end" class="label">Dense LM Cauchy (4096x256)</text>
+  <rect x="232.0" y="263.0" width="147.8" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="384.8" y="271.0" class="val">0.93×</text>
+  <rect x="232.0" y="274.0" width="86.8" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="323.8" y="282.0" class="val">0.55×</text>
+  <text x="222" y="310" text-anchor="end" class="label">JFNK Bratu (unprec 64^2)</text>
+  <rect x="232.0" y="296.0" width="583.4" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="820.4" y="304.0" class="val">3.67×</text>
+  <rect x="232.0" y="307.0" width="159.8" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="396.8" y="315.0" class="val">1.00×</text>
+  <rect x="16" y="323" width="928" height="33" rx="4" fill="#f8fafc"/>
+  <text x="222" y="343" text-anchor="end" class="label">ADMM QP 64^2 Warm-Start</text>
+  <rect x="232.0" y="329.0" width="436.4" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="673.4" y="337.0" class="val">2.74×</text>
+  <rect x="232.0" y="340.0" width="290.2" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="527.2" y="348.0" class="val">1.82×</text>
+  <text x="222" y="376" text-anchor="end" class="label">ADMM QP 128^2 Warm-Start</text>
+  <rect x="232.0" y="362.0" width="264.7" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="501.7" y="370.0" class="val">1.66×</text>
+  <rect x="232.0" y="373.0" width="226.6" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="463.6" y="381.0" class="val">1.42×</text>
+  <text x="24" y="427" class="footnote">Source: benches/data/backend_comparisons.json · NVIDIA GeForce RTX 4090 Laptop GPU (CUDA 12.8, cuDSS 0.7.0, Vulkan SPIR-V)</text>
+</svg>

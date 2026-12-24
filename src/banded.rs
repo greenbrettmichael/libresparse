@@ -1,4 +1,4 @@
-//! Tier 15 — GPU Tridiagonal (`gtsv2`) and Pentadiagonal (`gpsv`) Banded Linear Solvers.
+//! GPU tridiagonal (`gtsv2`) and pentadiagonal (`gpsv`) banded linear solvers.
 //!
 //! Portable drop-in replacements for NVIDIA `cuSPARSE` banded direct solvers across CUDA,
 //! Vulkan (`wgpu-spirv`), and WebGPU/WGSL (`wgpu`):

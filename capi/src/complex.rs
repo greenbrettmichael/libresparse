@@ -1,4 +1,4 @@
-//! C ABI bindings for Tier 12 Complex Arithmetic (`Complex<f32>` / `Complex<f64>`):
+//! C ABI bindings for Complex Arithmetic (`Complex<f32>` / `Complex<f64>`):
 //! - Containers: `ls_complex_vec_*`, `ls_complex_dense_*`, `ls_complex_csr_*`
 //! - Complex BLAS & SpMV/SpMM: `ls_zdotc`, `ls_zdotu`, `ls_znrm2`, `ls_zaxpy`, `ls_zscal`,
 //!   `ls_zgemv`, `ls_zgemm`, `ls_zcsr_spmv`, `ls_zcsr_spmm`

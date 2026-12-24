@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "category": "distributed_multi_gpu",
+  "modules": [
+    "distributed"
+  ],
+  "hardware": "4x NVIDIA A100-SXM4-80GB (NV12 full NVLink P2P mesh, CUDA 12.8.93, 64 vCPUs, 1001 GB RAM)",
+  "source": "cargo bench --bench distributed --features cuda (RunPod Secure Cloud 4x A100-SXM4-80GB)",
+  "topology": {
+    "gpu_count": 4,
+    "interconnect": "NV12 NVLink",
+    "cuda_p2p": true,
+    "mpi_verified": ["mpirun -np 2", "mpirun -np 4"]
+  },
+  "benchmarks": [
+    {
+      "name": "dist_csr_spmv_2d_1024",
+      "module": "distributed",
+      "workload": "2D 1024x1024 Poisson (N=1,048,576, nnz=5,238,784, f64)",
+      "scaling": [
+        { "ranks": 1, "baseline_ms": 0.066, "optimized_ms": 0.067, "bandwidth_gb_s": 1255.8, "rel_err": 1.20e-16 },
+        { "ranks": 2, "baseline_ms": 0.215, "optimized_ms": 0.179, "bandwidth_gb_s": 467.7, "rel_err": 1.20e-16 },
+        { "ranks": 4, "baseline_ms": 0.410, "optimized_ms": 0.256, "bandwidth_gb_s": 327.9, "rel_err": 1.20e-16 }
+      ]
+    },
+    {
+      "name": "dist_csr_spmm_2d_1024_k16",
+      "module": "distributed",
+      "workload": "2D 1024x1024 Poisson SpMM (N=1,048,576, K=16, f64)",
+      "scaling": [
+        { "ranks": 1, "baseline_ms": 0.309, "optimized_ms": 0.311, "gflops": 539.5 },
+        { "ranks": 2, "baseline_ms": 0.478, "optimized_ms": 0.420, "gflops": 398.7 },
+        { "ranks": 4, "baseline_ms": 0.525, "optimized_ms": 0.425, "gflops": 394.1 }
+      ]
+    },
+    {
+      "name": "dist_pcg_bj_ic0_2d_512",
+      "module": "distributed",
+      "workload": "2D 512x512 Poisson Distributed PCG with Block-Jacobi IC(0) (N=262,144, f64)",
+      "scaling": [
+        { "ranks": 1, "iters": 35, "baseline_ms": 160.43, "optimized_ms": 155.78, "speedup_vs_p1": 1.00, "per_iter_speedup": 1.00, "rel_err": 5.36e-9 },
+        { "ranks": 2, "iters": 40, "baseline_ms": 124.26, "optimized_ms": 113.00, "speedup_vs_p1": 1.38, "per_iter_speedup": 1.58, "rel_err": 4.81e-9 },
+        { "ranks": 4, "iters": 41, "baseline_ms": 103.53, "optimized_ms": 82.04, "speedup_vs_p1": 1.90, "per_iter_speedup": 2.22, "rel_err": 3.71e-9 }
+      ]
+    },
+    {
+      "name": "multi_gpu_cholesky_2d_256",
+      "module": "distributed",
+      "workload": "2D 256x256 SPD Poisson MultiGpuSparseCholesky (N=65,536, f64)",
+      "scaling": [
+        { "ranks": 1, "separator": 0, "baseline_factor_ms": 6.1, "optimized_factor_ms": 6.1, "baseline_solve_ms": 2.91, "optimized_solve_ms": 2.92, "rel_err": 3.54e-15 },
+        { "ranks": 2, "separator": 280, "baseline_factor_ms": 288.3, "optimized_factor_ms": 61.0, "baseline_solve_ms": 50.83, "optimized_solve_ms": 36.14, "rel_err": 3.89e-15 },
+        { "ranks": 4, "separator": 586, "baseline_factor_ms": 314.9, "optimized_factor_ms": 251.5, "baseline_solve_ms": 99.06, "optimized_solve_ms": 82.59, "rel_err": 4.29e-15 }
+      ]
+    },
+    {
+      "name": "multi_gpu_cholesky_3d_32",
+      "module": "distributed",
+      "workload": "3D 32^3 SPD Poisson MultiGpuSparseCholesky (N=32,768, f64)",
+      "scaling": [
+        { "ranks": 1, "separator": 0, "baseline_factor_ms": 11.6, "optimized_factor_ms": 11.7, "baseline_solve_ms": 4.37, "optimized_solve_ms": 4.53, "rel_err": 5.44e-16 },
+        { "ranks": 2, "separator": 1024, "baseline_factor_ms": 782.7, "optimized_factor_ms": 441.9, "baseline_solve_ms": 49.35, "optimized_solve_ms": 38.11, "rel_err": 6.20e-16 },
+        { "ranks": 4, "separator": 1977, "baseline_factor_ms": 1092.7, "optimized_factor_ms": 843.4, "baseline_solve_ms": 75.25, "optimized_solve_ms": 44.55, "rel_err": 6.01e-16 }
+      ]
+    },
+    {
+      "name": "multi_gpu_ldlt_and_lu_2d_160",
+      "module": "distributed",
+      "workload": "2D 160x160 Indefinite LDL^T (exact inertia +18763/-6837/0) & Non-Symmetric LU (N=25,600, f64)",
+      "scaling": [
+        { "solver": "LDLT", "ranks": 1, "factor_ms": 4.6, "solve_ms": 1.28, "rel_err": 2.37e-12 },
+        { "solver": "LDLT", "ranks": 2, "factor_ms": 238.1, "solve_ms": 35.74, "rel_err": 6.22e-12 },
+        { "solver": "LDLT", "ranks": 4, "factor_ms": 193.1, "solve_ms": 5.32, "rel_err": 8.83e-11 },
+        { "solver": "LU", "ranks": 1, "factor_ms": 10.3, "solve_ms": 2.82, "rel_err": 4.91e-16 },
+        { "solver": "LU", "ranks": 2, "factor_ms": 104.3, "solve_ms": 43.77, "rel_err": 5.12e-16 },
+        { "solver": "LU", "ranks": 4, "factor_ms": 108.9, "solve_ms": 5.94, "rel_err": 5.27e-16 }
+      ]
+    }
+  ]
+}

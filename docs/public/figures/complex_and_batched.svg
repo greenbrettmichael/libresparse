@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" width="960" height="420" role="img" aria-label="Complex Arithmetic (4096²) &amp; Strided-Batched (Bundle Adjustment) Speedup vs Native CUDA">
+  <title>Complex Arithmetic (4096²) &amp; Strided-Batched (Bundle Adjustment) Speedup vs Native CUDA</title>
+  <style>
+    .title { font: 700 16px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+    .subtitle { font: 400 11.5px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #475569; }
+    .panel-title { font: 600 13px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+    .label { font: 500 11px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+    .label-muted { font: 400 10.5px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #475569; }
+    .tick { font: 400 10px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; fill: #64748b; }
+    .val { font: 600 10px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; fill: #0f172a; }
+    .legend { font: 500 11px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+    .footnote { font: 400 10px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #64748b; }
+  </style>
+  <rect x="0.5" y="0.5" width="959" height="419" rx="12" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="24" y="30" class="title">Complex Arithmetic (4096²) &amp; Strided-Batched (Bundle Adjustment) Speedup vs Native CUDA</text>
+  <text x="24" y="48" class="subtitle">Left: Split-SoA Complex&lt;f64&gt; ops vs cuBLAS / cuSPARSE / cuSOLVER · Right: Strided-batched f64 ops vs cuBLAS / cuSOLVER</text>
+  <rect x="24.0" y="65.0" width="11" height="11" rx="2.5" fill="#2563eb"/>
+  <text x="40.0" y="74.0" class="legend">libresparse CUDA</text>
+  <rect x="154.0" y="65.0" width="11" height="11" rx="2.5" fill="#ea580c"/>
+  <text x="170.0" y="74.0" class="legend">libresparse Vulkan SPIR-V</text>
+  <text x="24" y="100" class="panel-title">Complex&lt;f64&gt; Speedup vs Native CUDA</text>
+  <line x1="166.0" y1="114" x2="166.0" y2="364" stroke="#e2e8f0"/>
+  <text x="166.0" y="380" text-anchor="middle" class="tick">0×</text>
+  <line x1="249.3" y1="110" x2="249.3" y2="368" stroke="#76b900" stroke-width="1.6" stroke-dasharray="4 3"/>
+  <text x="249.3" y="380" text-anchor="middle" class="tick">1×</text>
+  <line x1="332.7" y1="114" x2="332.7" y2="364" stroke="#e2e8f0"/>
+  <text x="332.7" y="380" text-anchor="middle" class="tick">2×</text>
+  <line x1="416.0" y1="114" x2="416.0" y2="364" stroke="#e2e8f0"/>
+  <text x="416.0" y="380" text-anchor="middle" class="tick">3×</text>
+  <text x="158" y="135.9" text-anchor="end" class="label">zgemm 4096^2</text>
+  <rect x="166.0" y="120.0" width="125.9" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="295.9" y="128.0" class="val">1.51×</text>
+  <rect x="166.0" y="131.0" width="125.8" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="295.8" y="139.0" class="val">1.51×</text>
+  <text x="158" y="171.6" text-anchor="end" class="label">zherk 4096^2</text>
+  <rect x="166.0" y="155.7" width="94.7" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="264.7" y="163.7" class="val">1.14×</text>
+  <rect x="166.0" y="166.7" width="94.6" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="264.6" y="174.7" class="val">1.13×</text>
+  <text x="158" y="207.3" text-anchor="end" class="label">ztrsm 2048^2</text>
+  <rect x="166.0" y="191.4" width="124.4" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="294.4" y="199.4" class="val">1.49×</text>
+  <rect x="166.0" y="202.4" width="119.6" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="289.6" y="210.4" class="val">1.43×</text>
+  <text x="158" y="243.0" text-anchor="end" class="label">zpotrf 4096^2</text>
+  <rect x="166.0" y="227.1" width="76.6" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="246.6" y="235.1" class="val">0.92×</text>
+  <rect x="166.0" y="238.1" width="74.6" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="244.6" y="246.1" class="val">0.90×</text>
+  <text x="158" y="278.7" text-anchor="end" class="label">zgetrf 4096^2</text>
+  <rect x="166.0" y="262.9" width="99.7" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="269.7" y="270.9" class="val">1.20×</text>
+  <rect x="166.0" y="273.9" width="98.0" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="268.0" y="281.9" class="val">1.18×</text>
+  <text x="158" y="314.4" text-anchor="end" class="label">zgesvd 1024^2</text>
+  <rect x="166.0" y="298.6" width="120.8" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="290.8" y="306.6" class="val">1.45×</text>
+  <rect x="166.0" y="309.6" width="119.5" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="289.5" y="317.6" class="val">1.43×</text>
+  <text x="158" y="350.1" text-anchor="end" class="label">zcsr_spmm 512^2 x 32</text>
+  <rect x="166.0" y="334.3" width="217.8" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="387.8" y="342.3" class="val">2.61×</text>
+  <rect x="166.0" y="345.3" width="220.1" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="390.1" y="353.3" class="val">2.64×</text>
+  <text x="492" y="100" class="panel-title">Strided-Batched f64 Speedup vs cuBLAS/cuSOLVER</text>
+  <line x1="640.0" y1="114" x2="640.0" y2="364" stroke="#e2e8f0"/>
+  <text x="640.0" y="380" text-anchor="middle" class="tick">0×</text>
+  <line x1="671.2" y1="110" x2="671.2" y2="368" stroke="#76b900" stroke-width="1.6" stroke-dasharray="4 3"/>
+  <text x="671.2" y="380" text-anchor="middle" class="tick">1×</text>
+  <line x1="702.4" y1="114" x2="702.4" y2="364" stroke="#e2e8f0"/>
+  <text x="702.4" y="380" text-anchor="middle" class="tick">2×</text>
+  <line x1="764.7" y1="114" x2="764.7" y2="364" stroke="#e2e8f0"/>
+  <text x="764.7" y="380" text-anchor="middle" class="tick">4×</text>
+  <line x1="827.1" y1="114" x2="827.1" y2="364" stroke="#e2e8f0"/>
+  <text x="827.1" y="380" text-anchor="middle" class="tick">6×</text>
+  <line x1="889.4" y1="114" x2="889.4" y2="364" stroke="#e2e8f0"/>
+  <text x="889.4" y="380" text-anchor="middle" class="tick">8×</text>
+  <text x="632" y="135.9" text-anchor="end" class="label">65K x 6x6 gemm</text>
+  <rect x="640.0" y="120.0" width="233.0" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="877.0" y="128.0" class="val">7.47×</text>
+  <rect x="640.0" y="131.0" width="126.2" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="770.2" y="139.0" class="val">4.05×</text>
+  <text x="632" y="171.6" text-anchor="end" class="label">65K x 6x6 potrf</text>
+  <rect x="640.0" y="155.7" width="234.3" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="878.3" y="163.7" class="val">7.52×</text>
+  <rect x="640.0" y="166.7" width="132.0" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="776.0" y="174.7" class="val">4.23×</text>
+  <text x="632" y="207.3" text-anchor="end" class="label">65K x 6x6 potrs</text>
+  <rect x="640.0" y="191.4" width="122.6" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="766.6" y="199.4" class="val">3.93×</text>
+  <rect x="640.0" y="202.4" width="62.9" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="706.9" y="210.4" class="val">2.02×</text>
+  <text x="632" y="243.0" text-anchor="end" class="label">32K x 9x9 gemm</text>
+  <rect x="640.0" y="227.1" width="158.2" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="802.2" y="235.1" class="val">5.07×</text>
+  <rect x="640.0" y="238.1" width="80.4" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="724.4" y="246.1" class="val">2.58×</text>
+  <text x="632" y="278.7" text-anchor="end" class="label">32K x 9x9 potrf</text>
+  <rect x="640.0" y="262.9" width="118.6" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="762.6" y="270.9" class="val">3.80×</text>
+  <rect x="640.0" y="273.9" width="73.0" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="717.0" y="281.9" class="val">2.34×</text>
+  <text x="632" y="314.4" text-anchor="end" class="label">32K x 9x9 potrs</text>
+  <rect x="640.0" y="298.6" width="110.5" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="754.5" y="306.6" class="val">3.55×</text>
+  <rect x="640.0" y="309.6" width="59.0" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="703.0" y="317.6" class="val">1.89×</text>
+  <text x="632" y="350.1" text-anchor="end" class="label">4K x 32x32 potrs</text>
+  <rect x="640.0" y="334.3" width="60.0" height="9" rx="2.5" fill="#2563eb"/>
+  <text x="704.0" y="342.3" class="val">1.92×</text>
+  <rect x="640.0" y="345.3" width="36.3" height="9" rx="2.5" fill="#ea580c"/>
+  <text x="680.3" y="353.3" class="val">1.17×</text>
+  <text x="24" y="406" class="footnote">Source: benches/data/ · Split-SoA Complex zgemm hits 967.5 GF/s (1.51× cuBLAS) on both CUDA and Vulkan SPIR-V</text>
+</svg>

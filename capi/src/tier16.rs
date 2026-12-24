@@ -1,4 +1,4 @@
-//! Tier 16 C ABI bindings: Specialized GPU Sparse Formats (`SELL-C-sigma`, `Blocked-ELL`) and
+//! C ABI bindings for Specialized GPU Sparse Formats (`SELL-C-sigma`, `Blocked-ELL`) and
 //! Overlapping Domain Decomposition (`AdditiveSchwarzPreconditioner` + `k_way_partition_csr`).
 
 use libresparse_core::{

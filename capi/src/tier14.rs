@@ -1,4 +1,4 @@
-//! Tier 14 C ABI bindings: Dense linear matrix equations (`sylvester`, `dsylvester`, `lyap`,
+//! C ABI bindings for Control Theory, Matrix Equations & Extended Matrix Functions: Dense linear matrix equations (`sylvester`, `dsylvester`, `lyap`,
 //! `lyap_chol`, `dlyap`), Algebraic Riccati Equations (`care`, `dare`), extended matrix functions
 //! & Fréchet derivatives (`logm`, `zlogm`, `powm`, `zpowm`, `expm_frechet`), and large-scale
 //! sparse low-rank Lyapunov/Sylvester solvers (`lyap_low_rank_eksm`, `lyap_low_rank_adi`,

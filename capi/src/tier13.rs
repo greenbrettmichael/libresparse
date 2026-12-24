@@ -1,4 +1,4 @@
-//! Tier 13 C ABI bindings: Matrix functions (`expm`, `zexpm`, `sqrtm`, `zsqrtm`, `polar`,
+//! C ABI bindings for Matrix Functions, 64-bit CSR & Zero-Copy GPU Interop: Matrix functions (`expm`, `zexpm`, `sqrtm`, `zsqrtm`, `polar`,
 //! `expmv`, `expmv_symmetric`, `zexpmv`), full 64-bit index (`i64`) CSR pipeline and direct
 //! solvers (`CsrMatrix64`, `csr_*_i64`, `Sparse*64`), and zero-copy external GPU buffer interop.
 

@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" width="960" height="420" role="img" aria-label="Dense GEMM Throughput Scaling &amp; Tensor Core Acceleration">
+  <title>Dense GEMM Throughput Scaling &amp; Tensor Core Acceleration</title>
+  <style>
+    .title { font: 700 16px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+    .subtitle { font: 400 11.5px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #475569; }
+    .panel-title { font: 600 13px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+    .label { font: 500 11px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+    .label-muted { font: 400 10.5px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #475569; }
+    .tick { font: 400 10px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; fill: #64748b; }
+    .val { font: 600 10px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; fill: #0f172a; }
+    .legend { font: 500 11px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+    .footnote { font: 400 10px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #64748b; }
+  </style>
+  <rect x="0.5" y="0.5" width="959" height="419" rx="12" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="24" y="30" class="title">Dense GEMM Throughput Scaling &amp; Tensor Core Acceleration</text>
+  <text x="24" y="48" class="subtitle">Left: f64 GEMM scaling vs native cuBLAS (256–8192) · Right: SM 8.9 CMMA Tensor Core GEMM (f32 vs TF32 / BF16 / F16)</text>
+  <text x="68" y="82" class="panel-title">f64 GEMM Scaling (GFLOP/s, higher is better)</text>
+  <rect x="68.0" y="89.0" width="11" height="11" rx="2.5" fill="#2563eb"/>
+  <text x="84.0" y="98.0" class="legend">CUDA</text>
+  <rect x="120.0" y="89.0" width="11" height="11" rx="2.5" fill="#ea580c"/>
+  <text x="136.0" y="98.0" class="legend">Vulkan SPIR-V</text>
+  <rect x="230.5" y="89.0" width="11" height="11" rx="2.5" fill="#76b900"/>
+  <text x="246.5" y="98.0" class="legend">Native cuBLAS</text>
+  <line x1="68" y1="348.0" x2="463" y2="348.0" stroke="#e2e8f0"/>
+  <text x="60" y="351.5" text-anchor="end" class="tick">0</text>
+  <line x1="68" y1="288.0" x2="463" y2="288.0" stroke="#e2e8f0"/>
+  <text x="60" y="291.5" text-anchor="end" class="tick">200</text>
+  <line x1="68" y1="228.0" x2="463" y2="228.0" stroke="#e2e8f0"/>
+  <text x="60" y="231.5" text-anchor="end" class="tick">400</text>
+  <line x1="68" y1="168.0" x2="463" y2="168.0" stroke="#e2e8f0"/>
+  <text x="60" y="171.5" text-anchor="end" class="tick">600</text>
+  <line x1="68" y1="108.0" x2="463" y2="108.0" stroke="#e2e8f0"/>
+  <text x="60" y="111.5" text-anchor="end" class="tick">800</text>
+  <text x="68.0" y="366" text-anchor="middle" class="tick">256</text>
+  <text x="147.0" y="366" text-anchor="middle" class="tick">512</text>
+  <text x="226.0" y="366" text-anchor="middle" class="tick">1024</text>
+  <text x="305.0" y="366" text-anchor="middle" class="tick">2048</text>
+  <text x="384.0" y="366" text-anchor="middle" class="tick">4096</text>
+  <text x="463.0" y="366" text-anchor="middle" class="tick">8192</text>
+  <text x="265.5" y="382" text-anchor="middle" class="label-muted">Matrix size N (N × N × N)</text>
+  <path d="M68.0,231.0 L147.0,226.9 L226.0,208.7 L305.0,156.6 L384.0,154.9 L463.0,155.9" fill="none" stroke="#76b900" stroke-width="2.4" stroke-dasharray="5 3"/>
+  <circle cx="68.0" cy="231.0" r="3.5" fill="#76b900" stroke="#fff" stroke-width="1"/>
+  <circle cx="147.0" cy="226.9" r="3.5" fill="#76b900" stroke="#fff" stroke-width="1"/>
+  <circle cx="226.0" cy="208.7" r="3.5" fill="#76b900" stroke="#fff" stroke-width="1"/>
+  <circle cx="305.0" cy="156.6" r="3.5" fill="#76b900" stroke="#fff" stroke-width="1"/>
+  <circle cx="384.0" cy="154.9" r="3.5" fill="#76b900" stroke="#fff" stroke-width="1"/>
+  <circle cx="463.0" cy="155.9" r="3.5" fill="#76b900" stroke="#fff" stroke-width="1"/>
+  <path d="M68.0,255.9 L147.0,222.8 L226.0,213.6 L305.0,139.0 L384.0,129.3 L463.0,129.5" fill="none" stroke="#ea580c" stroke-width="2.4"/>
+  <circle cx="68.0" cy="255.9" r="3.5" fill="#ea580c" stroke="#fff" stroke-width="1"/>
+  <circle cx="147.0" cy="222.8" r="3.5" fill="#ea580c" stroke="#fff" stroke-width="1"/>
+  <circle cx="226.0" cy="213.6" r="3.5" fill="#ea580c" stroke="#fff" stroke-width="1"/>
+  <circle cx="305.0" cy="139.0" r="3.5" fill="#ea580c" stroke="#fff" stroke-width="1"/>
+  <circle cx="384.0" cy="129.3" r="3.5" fill="#ea580c" stroke="#fff" stroke-width="1"/>
+  <circle cx="463.0" cy="129.5" r="3.5" fill="#ea580c" stroke="#fff" stroke-width="1"/>
+  <path d="M68.0,227.9 L147.0,215.9 L226.0,210.4 L305.0,137.0 L384.0,129.9 L463.0,129.8" fill="none" stroke="#2563eb" stroke-width="2.4"/>
+  <circle cx="68.0" cy="227.9" r="3.5" fill="#2563eb" stroke="#fff" stroke-width="1"/>
+  <circle cx="147.0" cy="215.9" r="3.5" fill="#2563eb" stroke="#fff" stroke-width="1"/>
+  <circle cx="226.0" cy="210.4" r="3.5" fill="#2563eb" stroke="#fff" stroke-width="1"/>
+  <circle cx="305.0" cy="137.0" r="3.5" fill="#2563eb" stroke="#fff" stroke-width="1"/>
+  <circle cx="384.0" cy="129.9" r="3.5" fill="#2563eb" stroke="#fff" stroke-width="1"/>
+  <circle cx="463.0" cy="129.8" r="3.5" fill="#2563eb" stroke="#fff" stroke-width="1"/>
+  <text x="459.0" y="120.8" text-anchor="end" class="val" style="fill:#2563eb">728 GF/s (1.14×)</text>
+  <text x="459.0" y="169.9" text-anchor="end" class="val" style="fill:#76b900">640 GF/s cuBLAS</text>
+  <text x="540" y="82" class="panel-title">Tensor Core GEMM Throughput (TFLOP/s, SM 8.9)</text>
+  <rect x="540.0" y="89.0" width="11" height="11" rx="2.5" fill="#2563eb"/>
+  <text x="556.0" y="98.0" class="legend">f32</text>
+  <rect x="585.5" y="89.0" width="11" height="11" rx="2.5" fill="#d97706"/>
+  <text x="601.5" y="98.0" class="legend">TF32</text>
+  <rect x="637.5" y="89.0" width="11" height="11" rx="2.5" fill="#db2777"/>
+  <text x="653.5" y="98.0" class="legend">BF16→f32</text>
+  <rect x="715.5" y="89.0" width="11" height="11" rx="2.5" fill="#0891b2"/>
+  <text x="731.5" y="98.0" class="legend">F16→f32</text>
+  <line x1="540" y1="348.0" x2="935" y2="348.0" stroke="#e2e8f0"/>
+  <text x="532" y="351.5" text-anchor="end" class="tick">0</text>
+  <line x1="540" y1="288.0" x2="935" y2="288.0" stroke="#e2e8f0"/>
+  <text x="532" y="291.5" text-anchor="end" class="tick">20</text>
+  <line x1="540" y1="228.0" x2="935" y2="228.0" stroke="#e2e8f0"/>
+  <text x="532" y="231.5" text-anchor="end" class="tick">40</text>
+  <line x1="540" y1="168.0" x2="935" y2="168.0" stroke="#e2e8f0"/>
+  <text x="532" y="171.5" text-anchor="end" class="tick">60</text>
+  <line x1="540" y1="108.0" x2="935" y2="108.0" stroke="#e2e8f0"/>
+  <text x="532" y="111.5" text-anchor="end" class="tick">80</text>
+  <text x="605.8" y="366" text-anchor="middle" class="tick">1024³</text>
+  <rect x="555.8" y="305.6" width="22" height="42.4" rx="3" fill="#2563eb"/>
+  <text x="566.8" y="301.6" text-anchor="middle" class="val">14.1</text>
+  <rect x="581.8" y="303.2" width="22" height="44.8" rx="3" fill="#d97706"/>
+  <text x="592.8" y="299.2" text-anchor="middle" class="val">14.9</text>
+  <rect x="607.8" y="270.8" width="22" height="77.2" rx="3" fill="#db2777"/>
+  <text x="618.8" y="266.8" text-anchor="middle" class="val">25.7</text>
+  <rect x="633.8" y="268.3" width="22" height="79.7" rx="3" fill="#0891b2"/>
+  <text x="644.8" y="264.3" text-anchor="middle" class="val">26.6</text>
+  <text x="737.5" y="366" text-anchor="middle" class="tick">2048³</text>
+  <rect x="687.5" y="297.2" width="22" height="50.8" rx="3" fill="#2563eb"/>
+  <text x="698.5" y="293.2" text-anchor="middle" class="val">16.9</text>
+  <rect x="713.5" y="287.6" width="22" height="60.4" rx="3" fill="#d97706"/>
+  <text x="724.5" y="283.6" text-anchor="middle" class="val">20.1</text>
+  <rect x="739.5" y="195.6" width="22" height="152.4" rx="3" fill="#db2777"/>
+  <text x="750.5" y="191.6" text-anchor="middle" class="val">50.8</text>
+  <rect x="765.5" y="166.7" width="22" height="181.3" rx="3" fill="#0891b2"/>
+  <text x="776.5" y="162.7" text-anchor="middle" class="val">60.4</text>
+  <text x="869.2" y="366" text-anchor="middle" class="tick">4096³</text>
+  <rect x="819.2" y="287.0" width="22" height="61.0" rx="3" fill="#2563eb"/>
+  <text x="830.2" y="283.0" text-anchor="middle" class="val">20.3</text>
+  <rect x="845.2" y="271.5" width="22" height="76.5" rx="3" fill="#d97706"/>
+  <text x="856.2" y="267.5" text-anchor="middle" class="val">25.5</text>
+  <rect x="871.2" y="169.4" width="22" height="178.6" rx="3" fill="#db2777"/>
+  <text x="882.2" y="165.4" text-anchor="middle" class="val">59.5</text>
+  <rect x="897.2" y="129.0" width="22" height="219.0" rx="3" fill="#0891b2"/>
+  <text x="908.2" y="125.0" text-anchor="middle" class="val">73.0</text>
+  <text x="737.5" y="382" text-anchor="middle" class="label-muted">Dense GEMM shape (3.59× speedup F16 vs F32 at 4096³)</text>
+  <text x="24" y="406" class="footnote">Source: benches/data/blas_and_dense.json &amp; benches/data/tensor_core.json · RTX 4090 Laptop GPU (CUDA 12.8)</text>
+</svg>

@@ -1225,7 +1225,7 @@ LS_API ls_status_t ls_syevd_strided_batched(const ls_context_t* ctx, ls_uplo_t u
 LS_API ls_status_t ls_gesvd_strided_batched(const ls_context_t* ctx, ls_svd_job_t job, const ls_batched_t* a, ls_batched_t** out_u, ls_batched_t** out_s, ls_batched_t** out_vt);
 
 /* ============================================================================
- * Tier 12: Complex Arithmetic, Dense/Spectral, Sparse Direct & Krylov Solvers
+ * Complex Arithmetic, Dense/Spectral, Sparse Direct & Krylov Solvers
  * ============================================================================ */
 
 LS_API ls_status_t ls_complex_vec_zeros(const ls_context_t* ctx, ls_dtype_t dtype, size_t len, ls_complex_vec_t** out_vec);
@@ -1301,7 +1301,7 @@ LS_API ls_status_t ls_zgmres_solve(const ls_context_t* ctx, const ls_complex_csr
 LS_API ls_status_t ls_zcsym_solve(const ls_context_t* ctx, const ls_complex_csr_t* a, const ls_complex_vec_t* b, ls_complex_vec_t* x, const ls_iterative_config_t* config, ls_solve_report_t* out_report);
 
 /* ============================================================================
- * Tier 13: Matrix Functions, 64-Bit Index CSR Pipeline & Zero-Copy GPU Interop
+ * Matrix Functions, 64-Bit Index CSR Pipeline & Zero-Copy GPU Interop
  * ============================================================================ */
 
 LS_API ls_status_t ls_expm(const ls_context_t* ctx, const ls_dense_t* a, ls_dense_t** out_exp);
@@ -1366,7 +1366,7 @@ LS_API ls_status_t ls_csr_update_values_from_cuda_ptr(const ls_context_t* ctx, l
 LS_API ls_status_t ls_csr64_update_values_from_cuda_ptr(const ls_context_t* ctx, ls_csr64_t* a, uint64_t src_cu_device_ptr);
 
 /* ============================================================================
- * Tier 14: Control Theory, Matrix Equations & Extended Matrix Functions
+ * Control Theory, Matrix Equations & Extended Matrix Functions
  * ============================================================================ */
 
 LS_API ls_status_t ls_sylvester(const ls_context_t* ctx, const ls_dense_t* a, const ls_dense_t* b, const ls_dense_t* c, ls_dense_t** out_x);
@@ -1389,7 +1389,7 @@ LS_API ls_status_t ls_lyap_low_rank_adi(const ls_context_t* ctx, const ls_csr_t*
 LS_API ls_status_t ls_sylvester_low_rank_eksm(const ls_context_t* ctx, const ls_csr_t* a, const ls_csr_t* b, const ls_dense_t* e, const ls_dense_t* f, const ls_eksm_config_t* config, ls_dense_t** out_za, ls_dense_t** out_y, ls_dense_t** out_zb, ls_low_rank_report_t* out_report);
 
 /* ============================================================================
- * Tier 15: Complete cuSPARSE 12.x & cuDSS 0.7.x Drop-In Parity
+ * Generic Sparse Operations, Banded & Production Direct Solvers
  * ============================================================================ */
 
 /* Pillar 1: SparseVec, Multi-RHS SpSM & SDDMM */
@@ -1518,7 +1518,7 @@ LS_API ls_status_t ls_hybrid_sparse_cholesky_stats(const ls_context_t* ctx, cons
 LS_API void        ls_hybrid_sparse_cholesky_destroy(ls_hybrid_sparse_cholesky_t* solver);
 
 /* ============================================================================
- * Tier 16: Specialized GPU Sparse Formats (SELL-C-sigma, Blocked-ELL) &
+ * Specialized GPU Sparse Formats (SELL-C-sigma, Blocked-ELL) &
  *          Overlapping Domain Decomposition (Additive Schwarz)
  * ============================================================================ */
 
@@ -1579,7 +1579,7 @@ LS_API ls_status_t ls_k_way_partition_csr(size_t n, const int32_t* row_ptr, cons
 LS_API ls_status_t ls_precond_schwarz(const ls_context_t* ctx, const ls_csr_t* a, const ls_schwarz_config_t* config, ls_precond_t** out_p);
 
 /* ============================================================================
- * Tier 17: GPU Optimization & Nonlinear Solvers
+ * GPU Optimization & Nonlinear Solvers
  *          (Levenberg-Marquardt, Dogleg, JFNK, Anderson Acceleration, ADMM QP)
  * ============================================================================ */
 

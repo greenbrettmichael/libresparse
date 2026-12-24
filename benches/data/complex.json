@@ -8,7 +8,8 @@
     "complex_sparse",
     "complex_krylov"
   ],
-  "source": "Extracted from historical ROADMAP.md notes; see benches/RESULTS.md for complete benchmark tables.",
+  "hardware": "NVIDIA GeForce RTX 4090 Laptop GPU (SM 8.9, 16 GB VRAM, CUDA 12.8, cuDSS 0.7.0, Vulkan SPIR-V, WebGPU WGSL)",
+  "source": "benches/RESULTS.md (CUDA, Vulkan SPIR-V, WebGPU WGSL vs native cuBLAS/cuSPARSE/cuSOLVER/cuDSS 12.8)",
   "benchmarks": [
     {
       "name": "zgemm",
@@ -22,7 +23,10 @@
       },
       "comparison": {
         "reference": "cuBLAS Zgemm",
-        "f64_speedup_range": [1.42, 1.43]
+        "f64_speedup_range": [
+          1.42,
+          1.43
+        ]
       }
     },
     {
@@ -58,7 +62,10 @@
       "workload": "4096x4096",
       "metrics": {
         "zpotrf_cuda_f64_gflops": 567.2,
-        "zpotrf_f32_tflops_range": [5.77, 6.9],
+        "zpotrf_f32_tflops_range": [
+          5.77,
+          6.9
+        ],
         "zgetrf_cuda_f64_ms": 275.5,
         "zgetrf_cuda_f64_gflops": 665.1,
         "zgetrf_spirv_f64_ms": 280.4,
@@ -96,15 +103,42 @@
       "name": "complex_sparse_direct",
       "module": "complex_sparse",
       "metrics": {
-        "cholesky_10k_factor_f64_f32_ms": [7.99, 3.89],
-        "cholesky_3d_24_cubed_factor_f64_f32_ms": [50.54, 18.48],
-        "ldlt_herm_4k_factor_f64_f32_ms": [7.12, 3.28],
-        "ldlt_herm_16k_factor_f64_f32_ms": [16.78, 7.27],
-        "ldlt_herm_3d_16_cubed_factor_f64_f32_ms": [18.2, 9.31],
-        "ldlt_sym_4k_factor_f64_f32_ms": [9.54, 3.94],
-        "ldlt_sym_16k_spirv_factor_f64_f32_ms": [20.84, 9.92],
-        "lu_10k_factor_f64_f32_ms": [13.55, 6.98],
-        "lu_3d_20_cubed_factor_f64_f32_ms": [48.74, 19.49]
+        "cholesky_10k_factor_f64_f32_ms": [
+          7.99,
+          3.89
+        ],
+        "cholesky_3d_24_cubed_factor_f64_f32_ms": [
+          50.54,
+          18.48
+        ],
+        "ldlt_herm_4k_factor_f64_f32_ms": [
+          7.12,
+          3.28
+        ],
+        "ldlt_herm_16k_factor_f64_f32_ms": [
+          16.78,
+          7.27
+        ],
+        "ldlt_herm_3d_16_cubed_factor_f64_f32_ms": [
+          18.2,
+          9.31
+        ],
+        "ldlt_sym_4k_factor_f64_f32_ms": [
+          9.54,
+          3.94
+        ],
+        "ldlt_sym_16k_spirv_factor_f64_f32_ms": [
+          20.84,
+          9.92
+        ],
+        "lu_10k_factor_f64_f32_ms": [
+          13.55,
+          6.98
+        ],
+        "lu_3d_20_cubed_factor_f64_f32_ms": [
+          48.74,
+          19.49
+        ]
       }
     }
   ]

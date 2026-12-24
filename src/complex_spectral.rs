@@ -35,10 +35,10 @@ pub struct ComplexEigenResult<R: Runtime, F: Float> {
 pub struct ComplexSvdResult<R: Runtime, F: Float> {
     /// Real non-negative singular values in descending order (length `min(m, n)`).
     pub s: DeviceVec<R, F>,
-    /// Left unitary singular vectors $U$ (`m x min(m, n)`), present when [`SvdJob::ThinVectors`].
+    /// Left unitary singular vectors $U$ (`m x min(m, n)`), present when [`SvdJob::Thin`].
     pub u: Option<ComplexDenseMatrix<R, F>>,
     /// Conjugate-transposed right unitary singular vectors $V^H$ (`min(m, n) x n`), present when
-    /// [`SvdJob::ThinVectors`].
+    /// [`SvdJob::Thin`].
     pub vt: Option<ComplexDenseMatrix<R, F>>,
 }
 

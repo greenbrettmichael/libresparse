@@ -12,7 +12,8 @@
     "csr64",
     "gpu_interop"
   ],
-  "source": "Extracted from historical ROADMAP.md notes; see benches/RESULTS.md for complete benchmark tables.",
+  "hardware": "NVIDIA GeForce RTX 4090 Laptop GPU (SM 8.9, 16 GB VRAM, CUDA 12.8, cuDSS 0.7.0, Vulkan SPIR-V, WebGPU WGSL)",
+  "source": "benches/RESULTS.md (CUDA, Vulkan SPIR-V, WebGPU WGSL vs native cuBLAS/cuSPARSE/cuSOLVER/cuDSS 12.8)",
   "benchmarks": [
     {
       "name": "csr_spmm",
@@ -42,8 +43,14 @@
       },
       "comparison": {
         "reference": "cuSPARSE bsrmm",
-        "cuda_f64_speedup_range": [1.05, 1.44],
-        "cuda_f32_speedup_range": [1.7, 2.47]
+        "cuda_f64_speedup_range": [
+          1.05,
+          1.44
+        ],
+        "cuda_f32_speedup_range": [
+          1.7,
+          2.47
+        ]
       }
     },
     {
@@ -61,7 +68,10 @@
       "workload": "BA-320x16K and BA-800x40K",
       "comparison": {
         "reference": "cuSPARSE CSR",
-        "cuda_speedup_range": [1.73, 3.52]
+        "cuda_speedup_range": [
+          1.73,
+          3.52
+        ]
       }
     },
     {
@@ -111,7 +121,10 @@
       "metrics": {
         "cuda_f64_meq_s": 3026,
         "cuda_f32_meq_s": 14988,
-        "wgpu_f32_meq_s_range": [9593, 10883]
+        "wgpu_f32_meq_s_range": [
+          9593,
+          10883
+        ]
       },
       "comparison": {
         "reference": "cuSPARSE gtsv2StridedBatch",
@@ -189,7 +202,10 @@
       },
       "comparison": {
         "reference": "cuSPARSE BLOCKED_ELL",
-        "cuda_f64_speedup_range": [1.65, 8.5],
+        "cuda_f64_speedup_range": [
+          1.65,
+          8.5
+        ],
         "wgpu_spirv_b16_k32_f64_speedup": 6.85,
         "cuda_b16_k32_f32_speedup": 2.0,
         "wgpu_wgsl_b16_k32_f32_speedup": 1.18,
@@ -201,7 +217,10 @@
       "module": "csr64",
       "comparison": {
         "reference": "cuSPARSE CUSPARSE_INDEX_64I",
-        "cuda_f64_speedup_range": [1.88, 3.38],
+        "cuda_f64_speedup_range": [
+          1.88,
+          3.38
+        ],
         "wgpu_spirv_f64_speedup": 1.16,
         "cuda_f32_speedup": 1.51
       }
@@ -212,7 +231,10 @@
       "precision": "f64",
       "comparison": {
         "reference": "cuSPARSE SpSV 64I",
-        "cuda_speedup_range": [1.09, 1.17]
+        "cuda_speedup_range": [
+          1.09,
+          1.17
+        ]
       }
     },
     {
@@ -228,14 +250,23 @@
       "module": "gpu_interop",
       "workload": "61-122 MB D2D and view export",
       "metrics": {
-        "view_export_ms_range": [0.016, 0.023],
-        "cuda_d2d_gb_s_range": [395.0, 509.0],
+        "view_export_ms_range": [
+          0.016,
+          0.023
+        ],
+        "cuda_d2d_gb_s_range": [
+          395.0,
+          509.0
+        ],
         "wgpu_spirv_d2d_gb_s": 390.0,
         "wgpu_wgsl_d2d_gb_s": 420.0
       },
       "comparison": {
         "reference": "PCIe host round-trip",
-        "speedup_range": [187.0, 391.0]
+        "speedup_range": [
+          187.0,
+          391.0
+        ]
       }
     }
   ]

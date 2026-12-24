@@ -12,7 +12,7 @@
 //! - **Hybrid batched + BLAS-3 execution**:
 //!   - Small supernodes (`ncols <= 32`) are factored and solved in parallel batched shared-memory
 //!     kernels (1 workgroup per supernode).
-//!   - Large supernodes (`ncols > 32` or large fronts) dispatch directly to Tier 2 blocked
+//!   - Large supernodes (`ncols > 32` or large fronts) dispatch directly to blocked
 //!     [`potrf_submatrix`](crate::cholesky::potrf_submatrix),
 //!     [`trsm_submatrix`](crate::blas3::trsm_submatrix),
 //!     [`syrk_submatrix`](crate::blas3::syrk_submatrix), and

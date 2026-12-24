@@ -1,0 +1,705 @@
+#!/usr/bin/env python3
+"""Generate publication-grade static SVG benchmark figures from benches/data/*.json.
+
+Zero external Python dependencies (stdlib only). Outputs crisp SVGs into
+docs/public/figures/ for embedding in README.md and the VitePress docs site.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import math
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = ROOT / "benches" / "data"
+OUT_DIR = ROOT / "docs" / "public" / "figures"
+
+FONT = 'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif'
+MONO = '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace'
+
+C_BG = "#ffffff"
+C_BORDER = "#e2e8f0"
+C_GRID = "#e2e8f0"
+C_AXIS = "#94a3b8"
+C_TEXT = "#0f172a"
+C_MUTED = "#475569"
+C_SUB = "#64748b"
+
+C_NATIVE = "#76b900"  # Native NVIDIA CUDA
+C_CUDA = "#2563eb"  # libresparse CUDA
+C_SPIRV = "#ea580c"  # libresparse Vulkan SPIR-V
+C_WGSL = "#9333ea"  # libresparse WebGPU (WGSL)
+C_CPU = "#64748b"  # CPU Reference
+C_TEAL = "#0891b2"  # Tensor Core f16 / optimized
+C_PINK = "#db2777"  # Tensor Core bf16
+C_AMBER = "#d97706"  # Tensor Core tf32
+C_GRAY_BAR = "#cbd5e1"  # Baseline pre-opt
+
+
+def esc(s: str) -> str:
+    return html.escape(str(s), quote=True)
+
+
+def load_json(name: str) -> dict:
+    with open(DATA_DIR / name, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def svg_header(w: int, h: int, title: str, subtitle: str) -> list[str]:
+    return [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="{esc(title)}">',
+        f"  <title>{esc(title)}</title>",
+        "  <style>",
+        f"    .title {{ font: 700 16px {FONT}; fill: {C_TEXT}; }}",
+        f"    .subtitle {{ font: 400 11.5px {FONT}; fill: {C_MUTED}; }}",
+        f"    .panel-title {{ font: 600 13px {FONT}; fill: {C_TEXT}; }}",
+        f"    .label {{ font: 500 11px {FONT}; fill: {C_TEXT}; }}",
+        f"    .label-muted {{ font: 400 10.5px {FONT}; fill: {C_MUTED}; }}",
+        f"    .tick {{ font: 400 10px {MONO}; fill: {C_SUB}; }}",
+        f"    .val {{ font: 600 10px {MONO}; fill: {C_TEXT}; }}",
+        f"    .legend {{ font: 500 11px {FONT}; fill: {C_TEXT}; }}",
+        f"    .footnote {{ font: 400 10px {FONT}; fill: {C_SUB}; }}",
+        "  </style>",
+        f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12" fill="{C_BG}" stroke="{C_BORDER}"/>',
+        f'  <text x="24" y="30" class="title">{esc(title)}</text>',
+        f'  <text x="24" y="48" class="subtitle">{esc(subtitle)}</text>',
+    ]
+
+
+def draw_legend(parts: list[str], x: float, y: float, items: list[tuple[str, str]]) -> None:
+    cx = x
+    for label, color in items:
+        parts.append(f'  <rect x="{cx:.1f}" y="{y - 9:.1f}" width="11" height="11" rx="2.5" fill="{color}"/>')
+        parts.append(f'  <text x="{cx + 16:.1f}" y="{y:.1f}" class="legend">{esc(label)}</text>')
+        cx += 26 + len(label) * 6.5
+
+
+def write_svg(name: str, parts: list[str]) -> None:
+    parts.append("</svg>")
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    out = OUT_DIR / name
+    out.write_text("\n".join(parts) + "\n", encoding="utf-8")
+    print(f"Wrote {out.relative_to(ROOT)} ({out.stat().st_size:,} bytes)")
+
+
+# ---------------------------------------------------------------------------
+# 1. Headline Speedup vs Native NVIDIA Libraries
+# ---------------------------------------------------------------------------
+def gen_headline_speedup(bc: dict) -> None:
+    rows = bc["headline_speedups"]
+    w = 960
+    row_h = 31
+    top = 92
+    bottom = 52
+    h = top + len(rows) * row_h + bottom
+    left = 250
+    right = 900
+    plot_w = right - left
+    max_val = 15.0
+
+    parts = svg_header(
+        w,
+        h,
+        "libresparse Speedup vs Native NVIDIA CUDA Libraries (RTX 4090 Laptop)",
+        "Higher is better (>1.0× beats native cuBLAS / cuSPARSE / cuSOLVER / cuDSS 0.7.0 on identical workloads)",
+    )
+    draw_legend(
+        parts,
+        24,
+        74,
+        [
+            ("libresparse CUDA", C_CUDA),
+            ("libresparse Vulkan SPIR-V", C_SPIRV),
+            ("libresparse WebGPU (WGSL)", C_WGSL),
+        ],
+    )
+
+    # Grid lines
+    for tick in [0, 1, 2, 4, 6, 8, 10, 12, 14]:
+        tx = left + (tick / max_val) * plot_w
+        if tick == 1:
+            parts.append(
+                f'  <line x1="{tx:.1f}" y1="{top - 6}" x2="{tx:.1f}" y2="{h - bottom + 4}" stroke="{C_NATIVE}" stroke-width="1.6" stroke-dasharray="4 3"/>'
+            )
+            parts.append(
+                f'  <text x="{tx:.1f}" y="{top - 10}" text-anchor="middle" class="tick" fill="{C_NATIVE}" style="fill:{C_NATIVE};font-weight:700">1.0× parity</text>'
+            )
+        else:
+            parts.append(
+                f'  <line x1="{tx:.1f}" y1="{top}" x2="{tx:.1f}" y2="{h - bottom}" stroke="{C_GRID}" stroke-width="1"/>'
+            )
+        parts.append(f'  <text x="{tx:.1f}" y="{h - bottom + 16}" text-anchor="middle" class="tick">{tick}×</text>')
+
+    for idx, r in enumerate(rows):
+        ry = top + idx * row_h
+        if idx % 2 == 1:
+            parts.append(f'  <rect x="16" y="{ry}" width="{w - 32}" height="{row_h}" rx="4" fill="#f8fafc"/>')
+        parts.append(f'  <text x="{left - 10}" y="{ry + 14}" text-anchor="end" class="label">{esc(r["label"])}</text>')
+        parts.append(
+            f'  <text x="{left - 10}" y="{ry + 25}" text-anchor="end" class="label-muted">{esc(r["precision"])} · vs {esc(r["native_ref"])}</text>'
+        )
+
+        series = [("cuda", C_CUDA)]
+        if r.get("wgpu_spirv") is not None:
+            series.append(("wgpu_spirv", C_SPIRV))
+        if r.get("wgpu_wgsl") is not None:
+            series.append(("wgpu_wgsl", C_WGSL))
+
+        bar_h = 8 if len(series) <= 2 else 6.5
+        gap = 2.0
+        total_bh = len(series) * bar_h + (len(series) - 1) * gap
+        y0 = ry + (row_h - total_bh) / 2.0
+        for s_idx, (key, color) in enumerate(series):
+            val = r[key]
+            bw = max(2.0, (min(val, max_val) / max_val) * plot_w)
+            by = y0 + s_idx * (bar_h + gap)
+            parts.append(f'  <rect x="{left:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bar_h:.1f}" rx="2.5" fill="{color}"/>')
+            parts.append(f'  <text x="{left + bw + 5:.1f}" y="{by + bar_h - 0.5:.1f}" class="val">{val:.2f}×</text>')
+
+    parts.append(
+        f'  <text x="24" y="{h - 14}" class="footnote">Source: benches/data/backend_comparisons.json · NVIDIA GeForce RTX 4090 Laptop GPU (CUDA 12.8, cuDSS 0.7.0, Vulkan SPIR-V, WebGPU WGSL)</text>'
+    )
+    write_svg("headline_speedup_vs_cuda.svg", parts)
+
+
+# ---------------------------------------------------------------------------
+# 2. Dense BLAS-3 Scaling (f64) & Tensor Core GEMM (f16 / bf16 / tf32)
+# ---------------------------------------------------------------------------
+def gen_dense_and_tensor_core(bd: dict, tc: dict) -> None:
+    w, h = 960, 420
+    parts = svg_header(
+        w,
+        h,
+        "Dense GEMM Throughput Scaling & Tensor Core Acceleration",
+        "Left: f64 GEMM scaling vs native cuBLAS (256–8192) · Right: SM 8.9 CMMA Tensor Core GEMM (f32 vs TF32 / BF16 / F16)",
+    )
+
+    # --- Left panel: f64 GEMM line chart ---
+    lx0, ly0, lw, lh = 68, 108, 395, 240
+    parts.append(f'  <text x="{lx0}" y="82" class="panel-title">f64 GEMM Scaling (GFLOP/s, higher is better)</text>')
+    draw_legend(
+        parts,
+        lx0,
+        98,
+        [("CUDA", C_CUDA), ("Vulkan SPIR-V", C_SPIRV), ("Native cuBLAS", C_NATIVE)],
+    )
+
+    gemm_f64 = next(b for b in bd["benchmarks"] if b["name"] == "gemm_scaling_f64")["series"]
+    ymax_l = 800.0
+    for tick in [0, 200, 400, 600, 800]:
+        ty = ly0 + lh - (tick / ymax_l) * lh
+        parts.append(f'  <line x1="{lx0}" y1="{ty:.1f}" x2="{lx0 + lw}" y2="{ty:.1f}" stroke="{C_GRID}"/>')
+        parts.append(f'  <text x="{lx0 - 8}" y="{ty + 3.5:.1f}" text-anchor="end" class="tick">{tick}</text>')
+
+    xs = [lx0 + (i / (len(gemm_f64) - 1)) * lw for i in range(len(gemm_f64))]
+    for i, row in enumerate(gemm_f64):
+        parts.append(f'  <text x="{xs[i]:.1f}" y="{ly0 + lh + 18}" text-anchor="middle" class="tick">{row["n"]}</text>')
+    parts.append(f'  <text x="{lx0 + lw / 2:.1f}" y="{ly0 + lh + 34}" text-anchor="middle" class="label-muted">Matrix size N (N × N × N)</text>')
+
+    for key, color, dash in [("native_cuda", C_NATIVE, "5 3"), ("wgpu_spirv", C_SPIRV, ""), ("cuda", C_CUDA, "")]:
+        pts = [(xs[i], ly0 + lh - (row[key] / ymax_l) * lh) for i, row in enumerate(gemm_f64)]
+        d_str = " ".join(f"{'M' if j == 0 else 'L'}{px:.1f},{py:.1f}" for j, (px, py) in enumerate(pts))
+        dash_attr = f' stroke-dasharray="{dash}"' if dash else ""
+        parts.append(f'  <path d="{d_str}" fill="none" stroke="{color}" stroke-width="2.4"{dash_attr}/>')
+        for px, py in pts:
+            parts.append(f'  <circle cx="{px:.1f}" cy="{py:.1f}" r="3.5" fill="{color}" stroke="#fff" stroke-width="1"/>')
+
+    # Endpoint callouts at N=8192
+    last = gemm_f64[-1]
+    parts.append(f'  <text x="{xs[-1] - 4:.1f}" y="{ly0 + lh - (last["cuda"] / ymax_l) * lh - 9:.1f}" text-anchor="end" class="val" style="fill:{C_CUDA}">728 GF/s (1.14×)</text>')
+    parts.append(f'  <text x="{xs[-1] - 4:.1f}" y="{ly0 + lh - (last["native_cuda"] / ymax_l) * lh + 14:.1f}" text-anchor="end" class="val" style="fill:{C_NATIVE}">640 GF/s cuBLAS</text>')
+
+    # --- Right panel: Tensor Core GEMM grouped bar chart ---
+    rx0, ry0, rw, rh = 540, 108, 395, 240
+    parts.append(f'  <text x="{rx0}" y="82" class="panel-title">Tensor Core GEMM Throughput (TFLOP/s, SM 8.9)</text>')
+    draw_legend(
+        parts,
+        rx0,
+        98,
+        [("f32", C_CUDA), ("TF32", C_AMBER), ("BF16→f32", C_PINK), ("F16→f32", C_TEAL)],
+    )
+
+    tc_names = [("dense_gemm_1024", "1024³"), ("dense_gemm_2048", "2048³"), ("dense_gemm_4096", "4096³")]
+    tc_map = {b["name"]: b["metrics"] for b in tc["benchmarks"]}
+    ymax_r = 80.0
+    for tick in [0, 20, 40, 60, 80]:
+        ty = ry0 + rh - (tick / ymax_r) * rh
+        parts.append(f'  <line x1="{rx0}" y1="{ty:.1f}" x2="{rx0 + rw}" y2="{ty:.1f}" stroke="{C_GRID}"/>')
+        parts.append(f'  <text x="{rx0 - 8}" y="{ty + 3.5:.1f}" text-anchor="end" class="tick">{tick}</text>')
+
+    grp_w = rw / len(tc_names)
+    bar_specs = [
+        ("cuda_f32_gemm_tflops", C_CUDA),
+        ("cuda_tf32_gemm_mixed_tflops", C_AMBER),
+        ("cuda_bf16_gemm_to_f32_tflops", C_PINK),
+        ("cuda_f16_gemm_to_f32_tflops", C_TEAL),
+    ]
+    bw = 22
+    gap = 4
+    total_gw = len(bar_specs) * bw + (len(bar_specs) - 1) * gap
+    for gi, (bname, label) in enumerate(tc_names):
+        m = tc_map[bname]
+        gx = rx0 + gi * grp_w + (grp_w - total_gw) / 2.0
+        parts.append(f'  <text x="{rx0 + (gi + 0.5) * grp_w:.1f}" y="{ry0 + rh + 18}" text-anchor="middle" class="tick">{label}</text>')
+        for bi, (mkey, color) in enumerate(bar_specs):
+            v = m[mkey]
+            bh = (v / ymax_r) * rh
+            bx = gx + bi * (bw + gap)
+            by = ry0 + rh - bh
+            parts.append(f'  <rect x="{bx:.1f}" y="{by:.1f}" width="{bw}" height="{bh:.1f}" rx="3" fill="{color}"/>')
+            parts.append(f'  <text x="{bx + bw / 2:.1f}" y="{by - 4:.1f}" text-anchor="middle" class="val">{v:.1f}</text>')
+    parts.append(f'  <text x="{rx0 + rw / 2:.1f}" y="{ry0 + rh + 34}" text-anchor="middle" class="label-muted">Dense GEMM shape (3.59× speedup F16 vs F32 at 4096³)</text>')
+
+    parts.append(
+        f'  <text x="24" y="{h - 14}" class="footnote">Source: benches/data/blas_and_dense.json &amp; benches/data/tensor_core.json · RTX 4090 Laptop GPU (CUDA 12.8)</text>'
+    )
+    write_svg("dense_blas_and_tensor_core.svg", parts)
+
+
+# ---------------------------------------------------------------------------
+# 3. Out-of-L2 Memory Bandwidth (BLAS-1 & Sparse SpMV)
+# ---------------------------------------------------------------------------
+def gen_memory_bandwidth(bd: dict, bc: dict) -> None:
+    w, h = 960, 420
+    parts = svg_header(
+        w,
+        h,
+        "Out-of-L2 Memory Bandwidth Across GPU Backends (GB/s)",
+        "Left: BLAS-1 (134 MB/vector, f32) across all 4 GPU backends · Right: Out-of-L2 Sparse SpMV (20M–38M nnz, f64)",
+    )
+    draw_legend(
+        parts,
+        24,
+        74,
+        [
+            ("Native CUDA", C_NATIVE),
+            ("libresparse CUDA", C_CUDA),
+            ("Vulkan SPIR-V", C_SPIRV),
+            ("WebGPU (WGSL)", C_WGSL),
+        ],
+    )
+
+    # Left panel: BLAS-1 f32 (has all 4 backends)
+    lx0, ly0, lw, lh = 64, 118, 400, 225
+    parts.append(f'  <text x="{lx0}" y="102" class="panel-title">Out-of-L2 BLAS-1 (33.55M f32, GB/s)</text>')
+    blas1_f32 = next(b for b in bd["benchmarks"] if b["name"] == "blas1_out_of_l2_bandwidth")["f32"]
+    ymax_l = 600.0
+    for tick in [0, 150, 300, 450, 600]:
+        ty = ly0 + lh - (tick / ymax_l) * lh
+        parts.append(f'  <line x1="{lx0}" y1="{ty:.1f}" x2="{lx0 + lw}" y2="{ty:.1f}" stroke="{C_GRID}"/>')
+        parts.append(f'  <text x="{lx0 - 8}" y="{ty + 3.5:.1f}" text-anchor="end" class="tick">{tick}</text>')
+
+    keys_l = [("native_cuda", C_NATIVE), ("cuda", C_CUDA), ("wgpu_spirv", C_SPIRV), ("wgpu_wgsl", C_WGSL)]
+    gw = lw / len(blas1_f32)
+    bw = 13
+    gap = 2.5
+    tot = len(keys_l) * bw + (len(keys_l) - 1) * gap
+    for i, row in enumerate(blas1_f32):
+        gx = lx0 + i * gw + (gw - tot) / 2.0
+        short = row["op"].split()[0]
+        parts.append(f'  <text x="{lx0 + (i + 0.5) * gw:.1f}" y="{ly0 + lh + 18}" text-anchor="middle" class="label">{esc(short)}</text>')
+        for j, (k, c) in enumerate(keys_l):
+            v = row[k]
+            bh = (v / ymax_l) * lh
+            bx = gx + j * (bw + gap)
+            parts.append(f'  <rect x="{bx:.1f}" y="{ly0 + lh - bh:.1f}" width="{bw}" height="{bh:.1f}" rx="2.5" fill="{c}"/>')
+            if j == 1:
+                parts.append(f'  <text x="{bx + bw / 2:.1f}" y="{ly0 + lh - bh - 4:.1f}" text-anchor="middle" class="val">{v:.0f}</text>')
+
+    # Right panel: Sparse SpMV f64 bandwidth
+    rx0, ry0, rw, rh = 536, 118, 400, 225
+    parts.append(f'  <text x="{rx0}" y="102" class="panel-title">Out-of-L2 Sparse SpMV (f64, GB/s)</text>')
+    spmv_f64 = bc["sparse_ops_and_formats"]["spmv_bandwidth_gb_s"]["f64"]
+    ymax_r = 900.0
+    for tick in [0, 200, 400, 600, 800]:
+        ty = ry0 + rh - (tick / ymax_r) * rh
+        parts.append(f'  <line x1="{rx0}" y1="{ty:.1f}" x2="{rx0 + rw}" y2="{ty:.1f}" stroke="{C_GRID}"/>')
+        parts.append(f'  <text x="{rx0 - 8}" y="{ty + 3.5:.1f}" text-anchor="end" class="tick">{tick}</text>')
+
+    keys_r = [("native_cuda", C_NATIVE), ("cuda", C_CUDA), ("wgpu_spirv", C_SPIRV)]
+    gw = rw / len(spmv_f64)
+    bw = 17
+    gap = 3
+    tot = len(keys_r) * bw + (len(keys_r) - 1) * gap
+    short_labels = ["CSR 2D\n20M", "CSR i64\n20M", "CSR 3D\n23.5M", "BSR b=3\n18.9M", "Complex\n512²"]
+    for i, row in enumerate(spmv_f64):
+        gx = rx0 + i * gw + (gw - tot) / 2.0
+        for li, ln in enumerate(short_labels[i].split("\n")):
+            parts.append(f'  <text x="{rx0 + (i + 0.5) * gw:.1f}" y="{ry0 + rh + 16 + li * 12}" text-anchor="middle" class="label-muted">{esc(ln)}</text>')
+        for j, (k, c) in enumerate(keys_r):
+            v = row[k]
+            bh = (v / ymax_r) * rh
+            bx = gx + j * (bw + gap)
+            parts.append(f'  <rect x="{bx:.1f}" y="{ry0 + rh - bh:.1f}" width="{bw}" height="{bh:.1f}" rx="2.5" fill="{c}"/>')
+            if j == 1:
+                parts.append(f'  <text x="{bx + bw / 2:.1f}" y="{ry0 + rh - bh - 4:.1f}" text-anchor="middle" class="val">{v:.0f}</text>')
+
+    parts.append(
+        f'  <text x="24" y="{h - 14}" class="footnote">Source: benches/data/ · RTX 4090 Laptop VRAM bandwidth ~576 GB/s (L2-cached Complex 512² hits 827 GB/s)</text>'
+    )
+    write_svg("memory_bandwidth_blas1_spmv.svg", parts)
+
+
+# ---------------------------------------------------------------------------
+# 4. Sparse Formats SpMM Speedup vs Native cuSPARSE
+# ---------------------------------------------------------------------------
+def gen_sparse_formats(bc: dict) -> None:
+    rows_f64 = bc["sparse_ops_and_formats"]["spmm_latency_ms"]["f64"]
+    rows_f32 = bc["sparse_ops_and_formats"]["spmm_latency_ms"]["f32"]
+    w, h = 960, 420
+    parts = svg_header(
+        w,
+        h,
+        "Sparse Matrix-Matrix Multiplication (SpMM) Speedup vs Native cuSPARSE 12.8",
+        "CSR, BSR, SELL-C-σ, and Blocked-ELL SpMM speedup (higher is better, >1.0× beats cuSPARSE)",
+    )
+    draw_legend(
+        parts,
+        24,
+        74,
+        [("libresparse CUDA", C_CUDA), ("Vulkan SPIR-V", C_SPIRV), ("WebGPU (WGSL)", C_WGSL)],
+    )
+
+    def draw_panel(x0: float, title: str, rows: list[dict], max_s: float, has_wgsl: bool) -> None:
+        y0, pw, ph = 112, 240, 250
+        parts.append(f'  <text x="{x0}" y="98" class="panel-title">{esc(title)}</text>')
+        bar_x = x0 + 160
+        rh = ph / len(rows)
+        for tick in ([0, 1, 2, 4, 6, 8] if max_s > 5 else [0, 1, 2, 3, 4]):
+            tx = bar_x + (tick / max_s) * pw
+            if tick == 1:
+                parts.append(
+                    f'  <line x1="{tx:.1f}" y1="{y0 - 4}" x2="{tx:.1f}" y2="{y0 + ph + 4}" stroke="{C_NATIVE}" stroke-width="1.5" stroke-dasharray="4 3"/>'
+                )
+            else:
+                parts.append(f'  <line x1="{tx:.1f}" y1="{y0}" x2="{tx:.1f}" y2="{y0 + ph}" stroke="{C_GRID}"/>')
+            parts.append(f'  <text x="{tx:.1f}" y="{y0 + ph + 16}" text-anchor="middle" class="tick">{tick}×</text>')
+
+        for i, r in enumerate(rows):
+            ry = y0 + i * rh
+            parts.append(f'  <text x="{bar_x - 8}" y="{ry + rh / 2 + 4:.1f}" text-anchor="end" class="label">{esc(r["op"])}</text>')
+            series = [("cuda", C_CUDA), ("wgpu_spirv", C_SPIRV)]
+            if has_wgsl and r.get("wgpu_wgsl") is not None:
+                series.append(("wgpu_wgsl", C_WGSL))
+            bh = 10 if len(series) == 2 else 7.5
+            gap = 2.0
+            tot = len(series) * bh + (len(series) - 1) * gap
+            sy0 = ry + (rh - tot) / 2.0
+            for j, (k, c) in enumerate(series):
+                sp = r["native_cuda"] / r[k]
+                bw = max(2.0, (min(sp, max_s) / max_s) * pw)
+                by = sy0 + j * (bh + gap)
+                parts.append(f'  <rect x="{bar_x:.1f}" y="{by:.1f}" width="{bw:.1f}" height="{bh:.1f}" rx="2.5" fill="{c}"/>')
+                parts.append(f'  <text x="{bar_x + bw + 4:.1f}" y="{by + bh - 0.5:.1f}" class="val">{sp:.2f}×</text>')
+
+    draw_panel(24, "Double Precision (f64)", rows_f64, 9.0, False)
+    draw_panel(496, "Single Precision (f32)", rows_f32, 4.2, True)
+
+    parts.append(
+        f'  <text x="24" y="{h - 14}" class="footnote">Source: benches/data/backend_comparisons.json · Blocked-ELL b=16 K=32 reaches 8.50× vs cuSPARSE BLOCKED_ELL (6.85× on Vulkan SPIR-V)</text>'
+    )
+    write_svg("sparse_formats_and_spmm.svg", parts)
+
+
+# ---------------------------------------------------------------------------
+# 5. Sparse Direct (vs cuDSS) & 1M-DOF SA-AMG / Preconditioners
+# ---------------------------------------------------------------------------
+def gen_sparse_direct_and_amg(bc: dict) -> None:
+    w, h = 960, 430
+    parts = svg_header(
+        w,
+        h,
+        "Sparse Direct Solvers (vs cuDSS 0.7.0) & 1M-DOF AMG / Preconditioned Solves",
+        "Left: SparseCholesky & SparseLdlt factorization speedup vs cuDSS · Right: Total iterative solve time (ms, log scale, lower is better)",
+    )
+    draw_legend(
+        parts,
+        24,
+        74,
+        [
+            ("Native cuDSS / cuSPARSE", C_NATIVE),
+            ("libresparse CUDA", C_CUDA),
+            ("Vulkan SPIR-V", C_SPIRV),
+            ("WebGPU (WGSL)", C_WGSL),
+        ],
+    )
+
+    # Left panel: f32 Sparse Direct speedup vs cuDSS 0.7.0
+    sd_f32 = bc["sparse_direct_and_preconditioners"]["sparse_direct_factor_ms"]["f32"]
+    lx0, ly0, lw, lh = 178, 114, 245, 250
+    parts.append(f'  <text x="24" y="100" class="panel-title">Sparse Direct Factor Speedup vs cuDSS (f32)</text>')
+    max_s = 1.75
+    for tick in [0.0, 0.5, 1.0, 1.5]:
+        tx = lx0 + (tick / max_s) * lw
+        if tick == 1.0:
+            parts.append(
+                f'  <line x1="{tx:.1f}" y1="{ly0 - 4}" x2="{tx:.1f}" y2="{ly0 + lh + 4}" stroke="{C_NATIVE}" stroke-width="1.6" stroke-dasharray="4 3"/>'
+            )
+        else:
+            parts.append(f'  <line x1="{tx:.1f}" y1="{ly0}" x2="{tx:.1f}" y2="{ly0 + lh}" stroke="{C_GRID}"/>')
+        parts.append(f'  <text x="{tx:.1f}" y="{ly0 + lh + 16}" text-anchor="middle" class="tick">{tick:.1f}×</text>')
+
+    rh = lh / len(sd_f32)
+    short_sd = ["Cholesky 2D 500²", "Cholesky 3D 32³", "Cholesky 3D 40³", "LDL^T 2D 200²", "LDL^T 3D 24³"]
+    for i, r in enumerate(sd_f32):
+        ry = ly0 + i * rh
+        parts.append(f'  <text x="{lx0 - 8}" y="{ry + rh / 2 + 4:.1f}" text-anchor="end" class="label">{short_sd[i]}</text>')
+        for j, (k, c) in enumerate([("cuda", C_CUDA), ("wgpu_spirv", C_SPIRV), ("wgpu_wgsl", C_WGSL)]):
+            sp = r["native_cuda"] / r[k]
+            bw = (min(sp, max_s) / max_s) * lw
+            by = ry + 6 + j * 11
+            parts.append(f'  <rect x="{lx0:.1f}" y="{by:.1f}" width="{bw:.1f}" height="9" rx="2.5" fill="{c}"/>')
+            parts.append(f'  <text x="{lx0 + bw + 4:.1f}" y="{by + 8:.1f}" class="val">{sp:.2f}×</text>')
+
+    # Right panel: 1M-DOF SA-AMG & Preconditioners (f64, log10 ms, lower is better)
+    amg_f64 = bc["sparse_direct_and_preconditioners"]["amg_and_precond_solve_ms"]["f64"]
+    rx0, ry0, rw, rh_tot = 656, 114, 260, 250
+    parts.append(f'  <text x="488" y="100" class="panel-title">Large-Scale Preconditioned Solve Time (f64, ms, log)</text>')
+    min_log, max_log = 1.0, 4.3  # 10 ms .. 20,000 ms
+    for val, lbl in [(10, "10"), (100, "100"), (1000, "1,000"), (10000, "10,000 ms")]:
+        t = (math.log10(val) - min_log) / (max_log - min_log)
+        tx = rx0 + t * rw
+        parts.append(f'  <line x1="{tx:.1f}" y1="{ry0}" x2="{tx:.1f}" y2="{ry0 + rh_tot}" stroke="{C_GRID}"/>')
+        parts.append(f'  <text x="{tx:.1f}" y="{ry0 + rh_tot + 16}" text-anchor="middle" class="tick">{lbl}</text>')
+
+    rh = rh_tot / len(amg_f64)
+    short_amg = ["SA-AMG 2D 1024²", "SA-AMG 3D 80³", "ParIC(0) 2D 512²", "SPAI 2D 1024²", "AINV 2D CD 512²"]
+    for i, r in enumerate(amg_f64):
+        ry = ry0 + i * rh
+        parts.append(f'  <text x="{rx0 - 8}" y="{ry + rh / 2 + 4:.1f}" text-anchor="end" class="label">{short_amg[i]}</text>')
+        entries = [
+            (r["native_cusparse_ic0_pcg"], C_NATIVE),
+            (r["cuda"], C_CUDA),
+            (r["wgpu_spirv"], C_SPIRV),
+        ]
+        for j, (ms, c) in enumerate(entries):
+            t = max(0.03, (math.log10(max(ms, 10.0)) - min_log) / (max_log - min_log))
+            bw = min(1.0, t) * rw
+            by = ry + 6 + j * 11
+            parts.append(f'  <rect x="{rx0:.1f}" y="{by:.1f}" width="{bw:.1f}" height="9" rx="2.5" fill="{c}"/>')
+            lbl = f"{ms:.0f} ms" if ms >= 100 else f"{ms:.1f} ms"
+            parts.append(f'  <text x="{rx0 + bw + 4:.1f}" y="{by + 8:.1f}" class="val">{lbl}</text>')
+
+    parts.append(
+        f'  <text x="24" y="{h - 14}" class="footnote">Source: benches/data/ · SA-AMG beats cuSPARSE IC(0)-PCG by 404× on 2D 1024² (1.05M DOFs) &amp; cuDSS by 60.9× on 3D 80³</text>'
+    )
+    write_svg("sparse_direct_and_amg.svg", parts)
+
+
+# ---------------------------------------------------------------------------
+# 6. Complex Arithmetic & Strided-Batched Speedup
+# ---------------------------------------------------------------------------
+def gen_complex_and_batched(bc: dict, bd: dict) -> None:
+    w, h = 960, 420
+    parts = svg_header(
+        w,
+        h,
+        "Complex Arithmetic (4096²) & Strided-Batched (Bundle Adjustment) Speedup vs Native CUDA",
+        "Left: Split-SoA Complex<f64> ops vs cuBLAS / cuSPARSE / cuSOLVER · Right: Strided-batched f64 ops vs cuBLAS / cuSOLVER",
+    )
+    draw_legend(parts, 24, 74, [("libresparse CUDA", C_CUDA), ("libresparse Vulkan SPIR-V", C_SPIRV)])
+
+    # Left panel: Complex f64
+    cx_rows = bc["complex_scaled_ms"]["f64"]
+    lx0, ly0, lw, lh = 166, 114, 250, 250
+    parts.append(f'  <text x="24" y="100" class="panel-title">Complex&lt;f64&gt; Speedup vs Native CUDA</text>')
+    max_l = 3.0
+    for tick in [0, 1, 2, 3]:
+        tx = lx0 + (tick / max_l) * lw
+        if tick == 1:
+            parts.append(f'  <line x1="{tx:.1f}" y1="{ly0 - 4}" x2="{tx:.1f}" y2="{ly0 + lh + 4}" stroke="{C_NATIVE}" stroke-width="1.6" stroke-dasharray="4 3"/>')
+        else:
+            parts.append(f'  <line x1="{tx:.1f}" y1="{ly0}" x2="{tx:.1f}" y2="{ly0 + lh}" stroke="{C_GRID}"/>')
+        parts.append(f'  <text x="{tx:.1f}" y="{ly0 + lh + 16}" text-anchor="middle" class="tick">{tick}×</text>')
+
+    rh = lh / len(cx_rows)
+    for i, r in enumerate(cx_rows):
+        ry = ly0 + i * rh
+        parts.append(f'  <text x="{lx0 - 8}" y="{ry + rh / 2 + 4:.1f}" text-anchor="end" class="label">{esc(r["op"])}</text>')
+        for j, (k, c) in enumerate([("cuda", C_CUDA), ("wgpu_spirv", C_SPIRV)]):
+            sp = r["native_cuda"] / r[k]
+            bw = (min(sp, max_l) / max_l) * lw
+            by = ry + 6 + j * 11
+            parts.append(f'  <rect x="{lx0:.1f}" y="{by:.1f}" width="{bw:.1f}" height="9" rx="2.5" fill="{c}"/>')
+            parts.append(f'  <text x="{lx0 + bw + 4:.1f}" y="{by + 8:.1f}" class="val">{sp:.2f}×</text>')
+
+    # Right panel: Strided-Batched f64
+    bat_rows = next(b for b in bd["benchmarks"] if b["name"] == "strided_batched_bundle_adjustment")["f64"]
+    rx0, ry0, rw, rh_tot = 640, 114, 265, 250
+    parts.append(f'  <text x="492" y="100" class="panel-title">Strided-Batched f64 Speedup vs cuBLAS/cuSOLVER</text>')
+    max_r = 8.5
+    for tick in [0, 1, 2, 4, 6, 8]:
+        tx = rx0 + (tick / max_r) * rw
+        if tick == 1:
+            parts.append(f'  <line x1="{tx:.1f}" y1="{ry0 - 4}" x2="{tx:.1f}" y2="{ry0 + rh_tot + 4}" stroke="{C_NATIVE}" stroke-width="1.6" stroke-dasharray="4 3"/>')
+        else:
+            parts.append(f'  <line x1="{tx:.1f}" y1="{ry0}" x2="{tx:.1f}" y2="{ry0 + rh_tot}" stroke="{C_GRID}"/>')
+        parts.append(f'  <text x="{tx:.1f}" y="{ry0 + rh_tot + 16}" text-anchor="middle" class="tick">{tick}×</text>')
+
+    rh = rh_tot / len(bat_rows)
+    for i, r in enumerate(bat_rows):
+        ry = ry0 + i * rh
+        parts.append(f'  <text x="{rx0 - 8}" y="{ry + rh / 2 + 4:.1f}" text-anchor="end" class="label">{esc(r["op"])}</text>')
+        for j, (k, c) in enumerate([("cuda", C_CUDA), ("wgpu_spirv", C_SPIRV)]):
+            sp = r["native_cuda"] / r[k]
+            bw = (min(sp, max_r) / max_r) * rw
+            by = ry + 6 + j * 11
+            parts.append(f'  <rect x="{rx0:.1f}" y="{by:.1f}" width="{bw:.1f}" height="9" rx="2.5" fill="{c}"/>')
+            parts.append(f'  <text x="{rx0 + bw + 4:.1f}" y="{by + 8:.1f}" class="val">{sp:.2f}×</text>')
+
+    parts.append(
+        f'  <text x="24" y="{h - 14}" class="footnote">Source: benches/data/ · Split-SoA Complex zgemm hits 967.5 GF/s (1.51× cuBLAS) on both CUDA and Vulkan SPIR-V</text>'
+    )
+    write_svg("complex_and_batched.svg", parts)
+
+
+# ---------------------------------------------------------------------------
+# 7. Multi-GPU 4× A100-SXM4-80GB NVLink Scaling
+# ---------------------------------------------------------------------------
+def gen_multi_gpu_a100(dist: dict) -> None:
+    w, h = 960, 420
+    parts = svg_header(
+        w,
+        h,
+        "Multi-GPU Scaling on 4× NVIDIA A100-SXM4-80GB (NV12 Full NVLink P2P Mesh)",
+        "Left: 2D 512² Distributed PCG (BJ-IC0) strong scaling (P = 1, 2, 4) · Right: Async NVLink P2P + Forward-Only Schur speedup vs baseline",
+    )
+
+    # Left panel: PCG wall-clock time & strong scaling speedup
+    pcg = next(b for b in dist["benchmarks"] if b["name"] == "dist_pcg_bj_ic0_2d_512")["scaling"]
+    lx0, ly0, lw, lh = 72, 114, 385, 235
+    parts.append(f'  <text x="{lx0}" y="86" class="panel-title">Distributed PCG (2D 512², N=262K, f64)</text>')
+    draw_legend(parts, lx0, 102, [("Baseline (ms)", C_GRAY_BAR), ("Optimized Async P2P (ms)", C_CUDA)])
+
+    ymax_l = 180.0
+    for tick in [0, 40, 80, 120, 160]:
+        ty = ly0 + lh - (tick / ymax_l) * lh
+        parts.append(f'  <line x1="{lx0}" y1="{ty:.1f}" x2="{lx0 + lw}" y2="{ty:.1f}" stroke="{C_GRID}"/>')
+        parts.append(f'  <text x="{lx0 - 8}" y="{ty + 3.5:.1f}" text-anchor="end" class="tick">{tick} ms</text>')
+
+    gw = lw / len(pcg)
+    bw = 36
+    gap = 8
+    tot = 2 * bw + gap
+    for i, r in enumerate(pcg):
+        gx = lx0 + i * gw + (gw - tot) / 2.0
+        parts.append(f'  <text x="{lx0 + (i + 0.5) * gw:.1f}" y="{ly0 + lh + 18}" text-anchor="middle" class="label">P = {r["ranks"]} A100{"s" if r["ranks"] > 1 else ""}</text>')
+        parts.append(f'  <text x="{lx0 + (i + 0.5) * gw:.1f}" y="{ly0 + lh + 32}" text-anchor="middle" class="label-muted">{r["iters"]} it · {r["speedup_vs_p1"]:.2f}× ({r["per_iter_speedup"]:.2f}×/it)</text>')
+        for j, (k, c) in enumerate([("baseline_ms", C_GRAY_BAR), ("optimized_ms", C_CUDA)]):
+            v = r[k]
+            bh = (v / ymax_l) * lh
+            bx = gx + j * (bw + gap)
+            parts.append(f'  <rect x="{bx:.1f}" y="{ly0 + lh - bh:.1f}" width="{bw}" height="{bh:.1f}" rx="3" fill="{c}"/>')
+            parts.append(f'  <text x="{bx + bw / 2:.1f}" y="{ly0 + lh - bh - 5:.1f}" text-anchor="middle" class="val">{v:.1f}</text>')
+
+    # Right panel: Optimization speedups on P=2 and P=4 workloads
+    rx0, ry0, rw, rh_tot = 678, 114, 245, 235
+    parts.append(f'  <text x="504" y="86" class="panel-title">NVLink P2P &amp; Schur Opt Gains (Speedup)</text>')
+    draw_legend(parts, 504, 102, [("Optimized vs Baseline (higher is better)", C_TEAL)])
+
+    opt_items = [
+        ("2D 256² Chol Factor (P=2)", 288.3 / 61.0),
+        ("3D 32³ Chol Factor (P=2)", 782.7 / 441.9),
+        ("3D 32³ Chol Solve (P=4)", 75.25 / 44.55),
+        ("2D 1024² SpMV (P=4)", 0.410 / 0.256),
+        ("2D 512² PCG (P=4)", 103.53 / 82.04),
+        ("2D 1024² SpMM K=16 (P=4)", 0.525 / 0.425),
+    ]
+    max_r = 5.2
+    for tick in [0, 1, 2, 3, 4, 5]:
+        tx = rx0 + (tick / max_r) * rw
+        if tick == 1:
+            parts.append(f'  <line x1="{tx:.1f}" y1="{ry0 - 4}" x2="{tx:.1f}" y2="{ry0 + rh_tot + 4}" stroke="{C_AXIS}" stroke-width="1.3" stroke-dasharray="4 3"/>')
+        else:
+            parts.append(f'  <line x1="{tx:.1f}" y1="{ry0}" x2="{tx:.1f}" y2="{ry0 + rh_tot}" stroke="{C_GRID}"/>')
+        parts.append(f'  <text x="{tx:.1f}" y="{ry0 + rh_tot + 18}" text-anchor="middle" class="tick">{tick}×</text>')
+
+    rh = rh_tot / len(opt_items)
+    for i, (lbl, sp) in enumerate(opt_items):
+        ry = ry0 + i * rh
+        parts.append(f'  <text x="{rx0 - 8}" y="{ry + rh / 2 + 4:.1f}" text-anchor="end" class="label">{esc(lbl)}</text>')
+        bw = (sp / max_r) * rw
+        by = ry + (rh - 16) / 2.0
+        parts.append(f'  <rect x="{rx0:.1f}" y="{by:.1f}" width="{bw:.1f}" height="16" rx="3" fill="{C_TEAL}"/>')
+        parts.append(f'  <text x="{rx0 + bw + 5:.1f}" y="{by + 12:.1f}" class="val">{sp:.2f}×</text>')
+
+    parts.append(
+        f'  <text x="24" y="{h - 14}" class="footnote">Source: benches/data/distributed.json · 4× NVIDIA A100-SXM4-80GB (NV12 P2P, CUDA 12.8.93) · Verified with mpirun -np 2 &amp; -np 4</text>'
+    )
+    write_svg("multi_gpu_a100_scaling.svg", parts)
+
+
+# ---------------------------------------------------------------------------
+# 8. Matrix Functions, Control & Optimization vs Native CUDA
+# ---------------------------------------------------------------------------
+def gen_matfun_and_opt(bc: dict) -> None:
+    rows = [r for r in bc["matfun_control_and_opt_ms"]["f64"] if "+AMG" not in r["op"]]
+    w = 960
+    row_h = 33
+    top = 92
+    bottom = 52
+    h = top + len(rows) * row_h + bottom
+    left = 232
+    right = 900
+    plot_w = right - left
+    max_val = 4.2
+
+    parts = svg_header(
+        w,
+        h,
+        "Matrix Functions, Control & Optimization Speedup vs Native CUDA 12.8 (f64)",
+        "Higher is better (>1.0× beats native cuBLAS / cuSOLVER / cuDSS 0.7.0; JFNK+AMG reaches 55.3× vs unpreconditioned native)",
+    )
+    draw_legend(parts, 24, 74, [("libresparse CUDA", C_CUDA), ("libresparse Vulkan SPIR-V", C_SPIRV)])
+
+    for tick in [0, 1, 2, 3, 4]:
+        tx = left + (tick / max_val) * plot_w
+        if tick == 1:
+            parts.append(
+                f'  <line x1="{tx:.1f}" y1="{top - 6}" x2="{tx:.1f}" y2="{h - bottom + 4}" stroke="{C_NATIVE}" stroke-width="1.6" stroke-dasharray="4 3"/>'
+            )
+            parts.append(
+                f'  <text x="{tx:.1f}" y="{top - 10}" text-anchor="middle" class="tick" style="fill:{C_NATIVE};font-weight:700">1.0× parity</text>'
+            )
+        else:
+            parts.append(f'  <line x1="{tx:.1f}" y1="{top}" x2="{tx:.1f}" y2="{h - bottom}" stroke="{C_GRID}"/>')
+        parts.append(f'  <text x="{tx:.1f}" y="{h - bottom + 16}" text-anchor="middle" class="tick">{tick}×</text>')
+
+    for idx, r in enumerate(rows):
+        ry = top + idx * row_h
+        if idx % 2 == 1:
+            parts.append(f'  <rect x="16" y="{ry}" width="{w - 32}" height="{row_h}" rx="4" fill="#f8fafc"/>')
+        parts.append(f'  <text x="{left - 10}" y="{ry + 20}" text-anchor="end" class="label">{esc(r["op"])}</text>')
+        for j, (k, c) in enumerate([("cuda", C_CUDA), ("wgpu_spirv", C_SPIRV)]):
+            sp = r["native_cuda"] / r[k]
+            bw = max(2.0, (min(sp, max_val) / max_val) * plot_w)
+            by = ry + 6 + j * 11
+            parts.append(f'  <rect x="{left:.1f}" y="{by:.1f}" width="{bw:.1f}" height="9" rx="2.5" fill="{c}"/>')
+            parts.append(f'  <text x="{left + bw + 5:.1f}" y="{by + 8:.1f}" class="val">{sp:.2f}×</text>')
+
+    parts.append(
+        f'  <text x="24" y="{h - 14}" class="footnote">Source: benches/data/backend_comparisons.json · NVIDIA GeForce RTX 4090 Laptop GPU (CUDA 12.8, cuDSS 0.7.0, Vulkan SPIR-V)</text>'
+    )
+    write_svg("matrix_functions_and_opt.svg", parts)
+
+
+def main() -> None:
+    bc = load_json("backend_comparisons.json")
+    bd = load_json("blas_and_dense.json")
+    tc = load_json("tensor_core.json")
+    dist = load_json("distributed.json")
+
+    gen_headline_speedup(bc)
+    gen_dense_and_tensor_core(bd, tc)
+    gen_memory_bandwidth(bd, bc)
+    gen_sparse_formats(bc)
+    gen_sparse_direct_and_amg(bc)
+    gen_complex_and_batched(bc, bd)
+    gen_multi_gpu_a100(dist)
+    gen_matfun_and_opt(bc)
+
+
+if __name__ == "__main__":
+    main()

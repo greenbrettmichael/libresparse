@@ -1,4 +1,8 @@
-//! `libresparse` — Portable GPU dense and sparse matrix linear solver library built on [CubeCL](https://github.com/tracel-ai/cubecl).
+//! `libresparse` — Portable GPU dense, sparse, spectral, complex, optimization, and distributed
+//! linear algebra library built on [CubeCL](https://github.com/tracel-ai/cubecl).
+//!
+//! Full user guide & interactive benchmark figures:
+//! <https://greenbrettmichael.github.io/libresparse/>
 //!
 //! ## Getting Started
 //! Start with [`GpuContext`] (no direct `cubecl` dependency required) or import [`prelude`]:
@@ -18,121 +22,66 @@
 //! }
 //! ```
 //!
-//! ## Public Surface Overview
-//! - **Context & Backend Ergonomics**: [`GpuContext`], [`sync_device`], [`Backend`], [`Scalar`],
-//!   [`ComputeClient`], and feature-gated `CudaDevice`/`CudaRuntime` (`cuda`),
+//! ## Module Domains
+//! - **Context, Backends & Zero-Copy Interop**: [`GpuContext`], [`sync_device`], [`Backend`],
+//!   [`Scalar`], [`ComputeClient`], [`GpuBufferDesc`], [`GpuMemoryKind`],
+//!   [`MatrixMarketSymmetry`], and feature-gated `CudaDevice`/`CudaRuntime` (`cuda`),
 //!   `WgpuDevice`/`WgpuRuntime` (`wgpu`).
-//! - **Containers, Views & Descriptors**: [`DeviceVec`], [`DeviceScalar`], [`CsrMatrix`],
-//!   [`CsrMatrix64`], [`BsrMatrix`], [`DenseMatrix`], [`DenseView`], [`DenseViewMut`],
-//!   [`BatchedDenseMatrix`], [`MatrixMarketSymmetry`], [`Transpose`], [`Uplo`], [`Diag`], [`Side`].
-//! - **BLAS L1/L2/L3 & Sparse Algebra**: [`scal`], [`axpy`], [`axpby`], [`dot`], [`nrm2`],
-//!   [`inf_norm`], [`iamax`], [`gemv`], [`trsv`], [`gemm`], [`syrk`], [`trsm`],
-//!   [`gemm_view`], [`syrk_view`], [`trsm_view`],
-//!   [`csr_spmv`], [`csr_spmv_op`], [`csr_spmv_i64`], [`bsr_spmv`], [`bsr_spmv_op`],
-//!   [`csr_spmm`], [`csr_transpose`], [`CsrTransposePlan`], [`bsr_transpose`],
-//!   [`csr_geam`], [`CsrGeamPlan`], [`csr_spgemm`], [`CsrSpgemmPlan`], [`csr_gram`],
-//!   [`CsrTriangularAnalysis`], [`csr_sptrsv`], [`coo_to_csr`], [`coo_to_csr_device`],
-//!   [`radix_sort_u32_pairs`], [`radix_sort_u32_pairs_device`].
-//! - **Iterative Solvers & Preconditioners**: [`LinearOperator`], [`RectangularOperator`],
-//!   [`Preconditioner`], [`IterativeConfig`], [`GmresConfig`], [`SolveReport`],
-//!   [`PcgSolver`], [`CgnrSolver`], [`BiCgStabSolver`], [`GmresSolver`], [`MinresSolver`],
-//!   [`pcg_solve`], [`cgnr_solve`], [`bicgstab_solve`], [`gmres_solve`], [`minres_solve`],
-//!   [`IdentityPreconditioner`], [`JacobiPreconditioner`], [`Ic0Preconditioner`],
-//!   [`Ilu0Preconditioner`], [`BlockJacobiPreconditioner`], [`CsrTransposePair`].
-//! - **Dense Direct Solvers, Eigensolvers, SVD & Strided-Batched**:
-//!   [`DirectSolver`], [`DenseCholesky`], [`DenseLu`],
-//!   [`potrf`], [`potrs`], [`potrs_vec`], [`potrf_uplo`], [`potrs_uplo`], [`potrs_vec_uplo`],
-//!   [`geqrf`], [`ormqr`], [`ormqr_vec`], [`qr_solve`], [`qr_solve_mat`],
-//!   [`getrf`], [`getrs`], [`getrs_vec`], [`lu_solve`], [`lu_solve_mat`],
-//!   [`syevd`], [`sygvd`], [`GenEigType`], [`gesvd`],
-//!   [`gemm_strided_batched`], [`syrk_strided_batched`],
-//!   [`potrf_strided_batched`], [`trsm_strided_batched`], [`potrs_strided_batched`],
-//!   [`potrs_vec_strided_batched`], [`getrf_strided_batched`], [`getrs_strided_batched`],
-//!   [`getrs_vec_strided_batched`], [`geqrf_strided_batched`], [`ormqr_strided_batched`],
-//!   [`qr_solve_strided_batched`].
-//! - **Sparse Direct Solvers & Mixed-Precision Refinement**:
-//!   [`Ordering`], [`SparseCholesky`], [`SparseLdlt`], [`LdltConfig`], [`Inertia`],
-//!   [`SparseLu`], [`SparseLuConfig`], [`SymbolicLu`], [`SparseQr`], [`SymbolicQr`],
-//!   [`RefinementConfig`], [`RefinementReport`],
-//!   [`mixed_precision_dense_cholesky_solve`], [`mixed_precision_sparse_cholesky_solve`],
-//!   [`mixed_precision_sparse_cholesky_refine`].
-//! - **Sparse Iterative Eigensolvers & Randomized / Truncated SVD**:
-//!   [`EigenTarget`], [`NonSymEigenTarget`], [`SparseEigenResult`], [`NonSymEigenResult`],
-//!   [`LobpcgConfig`], [`lobpcg_solve`], [`lobpcg_solve_generalized`],
-//!   [`LanczosConfig`], [`lanczos_eig`], [`lanczos_eig_b_inner`],
-//!   [`ArnoldiConfig`], [`arnoldi_eig`],
-//!   [`ShiftInvertSymConfig`], [`ShiftInvertSymOperator`], [`shift_invert_sym_eig`],
-//!   [`shift_invert_sym_eig_with_operator`],
-//!   [`ShiftInvertNonSymConfig`], [`ShiftInvertNonSymOperator`], [`shift_invert_nonsym_eig`],
-//!   [`shift_invert_nonsym_eig_with_operator`],
-//!   [`RsvdConfig`], [`TruncatedSvdResult`], [`rsvd_operator`], [`rsvd_csr`], [`rsvd_csr_pair`],
-//!   [`rsvd_dense`].
-//! - **Sparse Robustness, Equilibration & Asynchronous GPU Preconditioners (Tier 10)**:
-//!   [`EquilibrationMethod`], [`EquilibrationConfig`], [`EquilibrationResult`], [`Mc64Result`],
-//!   [`equilibrate_csr`], [`mc64_matching`], [`mc64_matching_csr`],
-//!   [`rcm_order`], [`rcm_order_csr`], [`multicolor_order`], [`csr_permute`], [`csr_permute_symmetric`],
-//!   [`ParIluApplyMode`], [`ParIluConfig`], [`ParIc0Preconditioner`], [`ParIlu0Preconditioner`],
-//!   [`IckConfig`], [`IckPreconditioner`], [`IlukConfig`], [`IlukPreconditioner`],
-//!   [`IlutConfig`], [`IlutPreconditioner`],
-//!   [`SpaiPattern`], [`SpaiConfig`], [`SpaiPreconditioner`], [`AinvConfig`], [`AinvPreconditioner`].
-//! - **Dense LAPACK, Rank Updates & Variable-Batched Completeness (Tier 11)**:
-//!   [`SchurJob`], [`GeevJob`], [`GehrdResult`], [`SchurResult`], [`GeevResult`],
-//!   [`gehrd`], [`orghr`], [`gees`], [`geev`],
-//!   [`SytrfPivots`], [`DenseLdlt`], [`sytrf`], [`sytrs`], [`sytrs_vec`],
-//!   [`sytrf_solve`], [`sytrf_solve_mat`],
-//!   [`UpdateSign`], [`cholupdate`], [`cholupdate_rank_k`],
-//!   [`qrupdate_rank1`], [`qr_insert_col`], [`qr_delete_col`], [`qr_append_row`], [`qr_delete_row`],
-//!   [`VariableBatchedMatrix`], [`VariableBatchedPivots`], [`VariableBatchedTau`],
-//!   [`VariableBatchedStatus`], [`BatchedEigenResult`], [`BatchedSvdResult`],
-//!   [`gemm_vbatched`], [`trsm_vbatched`],
-//!   [`potrf_vbatched`], [`potrf_vbatched_device_status`], [`potrs_vbatched`],
-//!   [`getrf_vbatched`], [`getrf_vbatched_device_status`], [`getrs_vbatched`],
-//!   [`geqrf_vbatched`], [`ormqr_vbatched`], [`qr_solve_vbatched`],
-//!   [`syevd_strided_batched`], [`gesvd_strided_batched`].
-//! - **Complex Arithmetic (`Complex<f32>` / `Complex<f64>`) (Tier 12)**:
-//!   [`Complex`], [`Complex32`], [`Complex64`], [`ComplexOp`], [`ComplexSymmetry`],
-//!   [`ComplexDeviceVec`], [`ComplexDenseMatrix`], [`ComplexCsrMatrix`],
-//!   [`ComplexLinearOperator`], [`ComplexPreconditioner`],
-//!   [`zscal`], [`zdscal`], [`zconj`], [`zaxpy`], [`zaxpby`], [`zdotc`], [`zdotu`],
-//!   [`znrm2`], [`ziamax`], [`zgemv`], [`ztrsv`], [`zgemm`], [`zherk`], [`zsyrk`], [`ztrsm`],
-//!   [`zcsr_spmv`], [`zcsr_spmv_op`], [`zcsr_spmm`], [`zcsr_sptrsv`],
-//!   [`zpotrf`], [`zpotrs`], [`zpotrs_vec`], [`ComplexDenseCholesky`],
-//!   [`zgetrf`], [`zgetrs`], [`zgetrs_vec`], [`zlu_solve`], [`zlu_solve_mat`], [`ComplexDenseLu`],
-//!   [`zgeqrf`], [`zunmqr`], [`zormqr`], [`zqr_solve`], [`zqr_solve_mat`], [`ComplexDenseQr`],
-//!   [`ComplexEigenResult`], [`ComplexSvdResult`], [`zheevd`], [`zhegvd`], [`zgesvd`],
-//!   [`ComplexSparseCholesky`], [`ComplexSparseLdlt`], [`ComplexSparseLu`], [`ComplexSparseQr`],
-//!   [`ComplexIdentityPreconditioner`], [`ComplexJacobiPreconditioner`],
-//!   [`ComplexIc0Preconditioner`], [`ComplexIlu0Preconditioner`],
-//!   [`ComplexPcgSolver`], [`zpcg_solve`], [`ComplexGmresSolver`], [`zgmres_solve`],
-//!   [`ComplexBiCgStabSolver`], [`zbicgstab_solve`], [`ComplexMinresSolver`], [`zminres_solve`],
-//!   [`ComplexCocgSolver`], [`zcocg_solve`], [`ComplexCsymSolver`], [`zcsym_solve`].
-//! - **Control Theory, Matrix Equations & Extended Matrix Functions (Tier 14)**:
-//!   [`sylvester`], [`dsylvester`], [`lyap`], [`lyap_chol`], [`dlyap`],
-//!   [`CareMethod`], [`RiccatiConfig`], [`RiccatiResult`], [`care`], [`dare`],
-//!   [`LogmConfig`], [`LogmResult`], [`ComplexLogmResult`], [`logm`], [`zlogm`],
-//!   [`PowmConfig`], [`PowmResult`], [`ComplexPowmResult`], [`powm`], [`zpowm`],
-//!   [`ExpmFrechetResult`], [`expm_frechet`],
-//!   [`EksmConfig`], [`LowRankAdiConfig`], [`LowRankLyapResult`], [`LowRankSylvesterResult`],
-//!   [`lyap_low_rank_eksm`], [`lyap_low_rank_adi`], [`sylvester_low_rank_eksm`].
-//! - **Complete `cuSPARSE` & `cuDSS` Drop-In Parity (Tier 15)**:
-//!   [`SparseVec`], [`gather_vec`], [`scatter_vec`], [`spvv`], [`spvec_axpby`], [`spvec_rot`],
-//!   [`csr_spsm`], [`csr_spsm_op`], [`csr_spsm_i64`], [`zcsr_spsm`], [`zcsr_spsm_i64`], [`bsr_spsm`],
-//!   [`csr_sddmm`], [`zcsr_sddmm`],
-//!   [`CscMatrix`], [`ComplexCscMatrix`], [`CooMatrix`], [`csr_to_csc`], [`csc_to_csr`],
-//!   [`csc_spmv`], [`csc_spmv_op`], [`csc_spmm`], [`zcsc_spmv`], [`zcsc_spmm`],
-//!   [`csr_to_coo`], [`coo_spmv`], [`coo_to_csr_i64`], [`zcoo_to_csr`],
-//!   [`csr_to_dense`], [`zcsr_to_dense`], [`dense_to_csr`], [`zdense_to_csr`],
-//!   [`csr_prune`], [`csr_sort_indices`],
-//!   [`zcsr_transpose`], [`zcsr_geam`], [`zcsr_spgemm`],
-//!   [`ComplexCsrMatrix64`], [`zcsr_spmv_i64`], [`zcsr_spmm_i64`], [`zcsr_sptrsv_i64`],
-//!   [`ComplexBsrMatrix`], [`zbsr_spmv`], [`zbsr_spmm`],
-//!   [`ComplexSparseCholesky64`], [`ComplexSparseLdlt64`], [`ComplexSparseLu64`], [`ComplexSparseQr64`],
-//!   [`gtsv2_nopivot`], [`gtsv2_nopivot_strided_batch`], [`gtsv2`], [`gtsv2_strided_batch`],
-//!   [`zgtsv2_nopivot`], [`zgtsv2_nopivot_strided_batch`], [`zgtsv2`], [`zgtsv2_strided_batch`],
-//!   [`gpsv_strided_batch`], [`zgpsv_strided_batch`],
-//!   [`MemoryEstimate`], [`LogDetResult`], [`IrConfig`], [`IrReport`], [`SchurFactorKind`],
-//!   [`SparseSchurSolver`], [`BatchedSparseCholesky`], [`BatchedSparseLdlt`], [`BatchedSparseLu`],
-//!   [`HybridMemoryConfig`], [`HybridStats`], [`HybridSparseCholesky`].
+//! - **Dense, Batched & Tensor Cores**: [`DenseMatrix`], [`DenseView`], [`DenseViewMut`],
+//!   [`BatchedDenseMatrix`], [`VariableBatchedMatrix`], BLAS L1/L2/L3 ([`scal`], [`axpy`],
+//!   [`dot`], [`nrm2`], [`gemv`], [`trsv`], [`gemm`], [`syrk`], [`trsm`]), dense direct
+//!   ([`DenseCholesky`], [`DenseLu`], [`DenseLdlt`], [`potrf`], [`getrf`], [`sytrf`], [`geqrf`],
+//!   [`geqp3`], [`gelsd`]), low-rank updates ([`cholupdate`], [`qrupdate_rank1`],
+//!   [`qr_insert_col`]), strided & variable-size batched kernels, mixed-precision refinement
+//!   ([`mixed_precision_dense_cholesky_solve`], [`mixed_precision_dense_lu_solve`]), and low-precision
+//!   Tensor Core acceleration ([`LowPrecision`], [`TensorCoreCapabilities`], [`gemm_mixed`],
+//!   [`gemm_f16`], [`gemm_bf16`], [`csr_spmm_mixed`], [`csr_sddmm_mixed`]).
+//! - **Sparse Formats, SpBLAS & Solvers**: [`CsrMatrix`], [`CsrMatrix64`], [`CscMatrix`],
+//!   [`CooMatrix`], [`BsrMatrix`], [`VbsrMatrix`], [`SellCsMatrix`], [`BlockedEllMatrix`],
+//!   [`SparseVec`], [`csr_spmv`], [`csr_spmm`], [`csr_spgemm`], [`csr_geam`], [`csr_sptrsv`],
+//!   [`csr_spsm`], [`csr_sddmm`], [`coo_to_csr`], [`radix_sort_u32_pairs`]; sparse direct
+//!   solvers ([`SparseCholesky`], [`SparseLdlt`], [`SparseLu`], [`SparseQr`], 64-bit `*64`,
+//!   [`BatchedSparseCholesky`], [`SparseSchurSolver`], [`HybridSparseCholesky`], banded
+//!   [`gtsv2`]/[`gpsv_strided_batch`]); and Krylov solvers ([`PcgSolver`], [`GmresSolver`],
+//!   [`FgmresSolver`], [`FcgSolver`], [`BiCgStabSolver`], [`MinresSolver`], [`CgnrSolver`],
+//!   [`LsqrSolver`], [`LsmrSolver`], [`IdrsSolver`]).
+//! - **Preconditioners, AMG & Ordering**: [`AmgPreconditioner`], [`AdditiveSchwarzPreconditioner`],
+//!   [`ParIc0Preconditioner`], [`ParIlu0Preconditioner`], [`Ic0Preconditioner`],
+//!   [`Ilu0Preconditioner`], [`IckPreconditioner`], [`IlukPreconditioner`], [`IlutPreconditioner`],
+//!   [`SpaiPreconditioner`], [`AinvPreconditioner`], [`BsrIc0Preconditioner`],
+//!   [`BsrIlu0Preconditioner`], [`BlockSchurEliminator`], [`NystromPreconditioner`],
+//!   [`Ordering`], [`rcm_order`], [`multicolor_order`], [`gpu_graph_coloring`],
+//!   [`equilibrate_csr`], [`mc64_matching`].
+//! - **Spectral, Randomized, Tensors & Stochastic Trace**: dense [`syevd`], [`sygvd`], [`gesvd`],
+//!   [`gehrd`], [`gees`], [`geev`], [`syevd_strided_batched`], [`gesvd_strided_batched`]; sparse
+//!   [`lobpcg_solve`], [`lanczos_eig`], [`arnoldi_eig`], [`shift_invert_sym_eig`],
+//!   [`shift_invert_nonsym_eig`]; randomized [`rsvd_csr`], [`rsvd_dense`], [`nystrom_approx`],
+//!   [`nystrom_pcg_solve`], [`interpolative_decomp`], [`cur_decomp`]; tensor decompositions
+//!   ([`DenseTensor`], [`hosvd`], [`tucker_hooi`], [`cp_als`], [`tt_svd`], [`tt_round`]); and
+//!   stochastic trace/diagonal estimators ([`hutchpp_trace`], [`hutchpp_trace_fun`],
+//!   [`hutchpp_trace_expmv`], [`xtrace`], [`xtrace_diag`], [`xtrace_diag_nonsym`]).
+//! - **Complex Arithmetic (`Complex<f32>` / `Complex<f64>`)**: [`Complex`], [`Complex32`],
+//!   [`Complex64`], [`ComplexDeviceVec`], [`ComplexDenseMatrix`], [`ComplexCsrMatrix`],
+//!   [`ComplexCsrMatrix64`], [`ComplexBsrMatrix`], [`ComplexCscMatrix`], complex BLAS/SpBLAS
+//!   ([`zgemm`], [`zherk`], [`ztrsm`], [`zcsr_spmv`], [`zcsr_spmm`], [`zcsr_spgemm`]), complex
+//!   dense direct & spectral ([`zpotrf`], [`zgetrf`], [`zgeqrf`], [`zheevd`], [`zhegvd`],
+//!   [`zgesvd`]), complex sparse direct ([`ComplexSparseCholesky`], [`ComplexSparseLdlt`],
+//!   [`ComplexSparseLu`], [`ComplexSparseQr`]), and complex Krylov ([`zpcg_solve`],
+//!   [`zgmres_solve`], [`zbicgstab_solve`], [`zminres_solve`], [`zcocg_solve`], [`zcsym_solve`]).
+//! - **Matrix Functions & Control Theory**: [`expm`], [`zexpm`], [`expm_frechet`], [`expmv`],
+//!   [`expmv_symmetric`], [`zexpmv`], [`sqrtm`], [`zsqrtm`], [`polar`], [`logm`], [`zlogm`],
+//!   [`powm`], [`zpowm`], [`sylvester`], [`dsylvester`], [`lyap`], [`lyap_chol`], [`dlyap`],
+//!   [`care`], [`dare`], [`lyap_low_rank_eksm`], [`lyap_low_rank_adi`],
+//!   [`sylvester_low_rank_eksm`].
+//! - **Optimization & Nonlinear Solvers**: [`LevenbergMarquardtSolver`], [`DoglegSolver`],
+//!   [`RobustLoss`], [`eval_robust_loss_and_weights`], [`JfnkSolver`], [`AndersonAccelerator`],
+//!   and [`AdmmQpSolver`].
+//! - **Multi-GPU & Distributed Linear Algebra**: [`distributed`] module, [`Communicator`],
+//!   [`SingleRankComm`], [`InProcessComm`], [`MpiComm`], [`MultiGpuContext`],
+//!   [`DistributedCsrMatrix`], [`dist_csr_spmv`], [`dist_csr_spmm`], [`dist_pcg_solve`],
+//!   [`dist_gmres_solve`], [`dist_bicgstab_solve`], [`DistributedSparseCholesky`],
+//!   [`DistributedSparseLdlt`], [`DistributedSparseLu`], [`MultiGpuSparseCholesky`],
+//!   [`MultiGpuSparseLdlt`], [`MultiGpuSparseLu`].
 //! - **Advanced / Low-Level Escape Hatches**: [`low_level`] (custom kernel scratch buffers,
 //!   symbolic ordering internals, multi-stream pool, and the raw `cubecl` crate).
 

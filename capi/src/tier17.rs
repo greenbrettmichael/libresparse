@@ -1,4 +1,4 @@
-//! Tier 17 C-ABI exports: GPU Nonlinear Least-Squares (`LevenbergMarquardtSolver`,
+//! C ABI bindings for GPU Optimization & Nonlinear Solvers: Nonlinear Least-Squares (`LevenbergMarquardtSolver`,
 //! `DoglegSolver`, `eval_robust_loss_and_weights`), Jacobian-Free Newton–Krylov (`JfnkSolver`),
 //! GPU Anderson Acceleration (`AndersonAccelerator`), and GPU ADMM QP (`AdmmQpSolver`).
 

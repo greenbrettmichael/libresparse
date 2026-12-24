@@ -11,4 +11,6 @@ python/Cargo.lock
 *.so
 *.egg-info/
 .pytest_cache/
-
+docs/node_modules/
+docs/.vitepress/cache/
+docs/.vitepress/dist/
