@@ -815,9 +815,24 @@ fn wgpu_two_rank_and_heterogeneous_two_device_suite() {
 
     // Real 2-distinct-Vulkan-device heterogeneous execution (Default GPU + Vulkan CPU lavapipe).
     // On CPU-only Lavapipe CI both ranks map to Lavapipe; on discrete/iGPU Linux hosts they span
-    // two distinct Vulkan adapters.
+    // two distinct Vulkan adapters. When VK_DRIVER_FILES / VK_ICD_FILENAMES isolates a single
+    // hardware ICD (e.g., self-hosted GPU runners), no CPU adapter is exposed, so skip cleanly.
     #[cfg(not(target_os = "macos"))]
     {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let has_cpu_adapter =
+            cubecl::future::block_on(instance.enumerate_adapters(wgpu::Backends::PRIMARY))
+                .iter()
+                .any(|a| a.get_info().device_type == wgpu::DeviceType::Cpu);
+        if !has_cpu_adapter {
+            eprintln!(
+                "Skipping heterogeneous GPU+CPU WGPU test: no WGPU CPU adapter (e.g. Lavapipe) exposed"
+            );
+            return;
+        }
         let mg_hetero = MultiGpuContext::from_wgpu_devices(&[
             WgpuDevice::default(),
             WgpuDevice::new(cubecl::wgpu::WgpuDeviceKind::Cpu),
