@@ -809,8 +809,28 @@ fn wgpu_two_rank_and_heterogeneous_two_device_suite() {
 
     #[cfg(feature = "wgpu-spirv")]
     {
-        run_distributed_spblas_and_krylov_f64(&mg_same);
-        run_distributed_direct_solvers_f64(&mg_same);
+        if mg_same.supports_f64() {
+            run_distributed_spblas_and_krylov_f64(&mg_same);
+            run_distributed_direct_solvers_f64(&mg_same);
+        } else {
+            let rp = [0i32, 1, 2];
+            let ci = [0i32, 1];
+            let res = MultiGpuSparseCholesky::<f64>::analyze(
+                &mg_same,
+                2,
+                &rp,
+                &ci,
+                libresparse::Ordering::Natural,
+            );
+            assert!(
+                matches!(
+                    res,
+                    Err(libresparse::LibreSparseError::UnsupportedPrecision(_))
+                ),
+                "expected UnsupportedPrecision, got {:?}",
+                res.err()
+            );
+        }
     }
 
     // Real 2-distinct-Vulkan-device heterogeneous execution (Default GPU + Vulkan CPU lavapipe).

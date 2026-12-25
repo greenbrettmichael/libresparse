@@ -675,6 +675,7 @@ impl<F: Float + CubeElement + num_traits::Float> SpaiPreconditioner<F> {
     /// - M. J. Grote and T. Huckle, *Parallel Preconditioning with Sparse Approximate Inverses*,
     ///   SIAM J. Sci. Comput., 18(3):838–853, 1997.
     pub fn from_csr(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr")?;
         Self::from_csr_with_config(client, a, &SpaiConfig::default())
     }
 
@@ -708,6 +709,7 @@ impl<F: Float + CubeElement + num_traits::Float> SpaiPreconditioner<F> {
         a: &CsrMatrix<F>,
         config: &SpaiConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr_with_config")?;
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "SpaiPreconditioner::from_csr (matrix must be square)",
@@ -847,6 +849,7 @@ impl<F: Float + CubeElement + num_traits::Float> SpaiPreconditioner<F> {
     /// - M. J. Grote and T. Huckle, *Parallel Preconditioning with Sparse Approximate Inverses*,
     ///   SIAM J. Sci. Comput., 18(3):838–853, 1997.
     pub fn refactorize(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "refactorize")?;
         let Some(ref mut plan) = self.static_plan else {
             return Err(LibreSparseError::InvalidConfig(
                 "SpaiPreconditioner::refactorize is only supported for static patterns (SparsityOfA / PowerOfA); rebuild Adaptive SPAI via from_csr_with_config".into(),
@@ -1035,6 +1038,7 @@ impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for SpaiPreco
     /// # Errors
     /// - [`LibreSparseError::DimensionMismatch`] if `r.len() != n` or `z.len() != n`.
     fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         if r.len() != self.n || z.len() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "SpaiPreconditioner::apply",
@@ -1068,6 +1072,7 @@ impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for SpaiPreco
     where
         F: CubeElement + num_traits::Float,
     {
+        crate::context::require_float_support::<F>(client, "apply_mat")?;
         if r.nrows() != self.n || z.nrows() != self.n || z.ncols() != r.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "SpaiPreconditioner::apply_mat",
@@ -1523,6 +1528,7 @@ impl<F: Float + CubeElement + num_traits::Float> AinvPreconditioner<F> {
     /// - M. Benzi, J. K. Cullum, and M. Tůma, *Robust Approximate Inverse Preconditioning for the
     ///   Conjugate Gradient Method*, SIAM J. Sci. Comput., 22(4):1318–1332, 2000.
     pub fn from_csr(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr")?;
         Self::from_csr_with_config(client, a, &AinvConfig::default())
     }
 
@@ -1568,6 +1574,7 @@ impl<F: Float + CubeElement + num_traits::Float> AinvPreconditioner<F> {
         a: &CsrMatrix<F>,
         config: &AinvConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr_with_config")?;
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "AinvPreconditioner::from_csr (matrix must be square)",
@@ -1938,6 +1945,7 @@ impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for AinvPreco
     /// # Errors
     /// - [`LibreSparseError::DimensionMismatch`] if `r.len() != n` or `z.len() != n`.
     fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         if r.len() != self.n || z.len() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "AinvPreconditioner::apply",
@@ -1981,6 +1989,7 @@ impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for AinvPreco
     where
         F: CubeElement + num_traits::Float,
     {
+        crate::context::require_float_support::<F>(client, "apply_mat")?;
         if r.nrows() != self.n || z.nrows() != self.n || z.ncols() != r.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "AinvPreconditioner::apply_mat",

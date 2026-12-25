@@ -665,6 +665,7 @@ pub fn eval_robust_loss_and_weights<F>(
 where
     F: Float + CubeElement + num_traits::Float,
 {
+    crate::context::require_float_support::<F>(client, "eval_robust_loss_and_weights")?;
     let m = residual.len();
     if m == 0 {
         return Ok(0.0);
@@ -1208,6 +1209,7 @@ impl<F: Float + CubeElement + num_traits::Float> RectangularOperator<F> for Weig
         self.inner.ncols()
     }
     fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         let mut tmp = self.tmp_m.borrow_mut();
         self.inner.apply(client, x, &mut tmp)?;
         elem_mul_gpu(client, &tmp, self.sqrt_w, y);
@@ -1219,6 +1221,7 @@ impl<F: Float + CubeElement + num_traits::Float> RectangularOperator<F> for Weig
         x: &DeviceVec<F>,
         y: &mut DeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply_transpose")?;
         let mut tmp = self.tmp_m.borrow_mut();
         elem_mul_gpu(client, x, self.sqrt_w, &mut tmp);
         self.inner.apply_transpose(client, &tmp, y)
@@ -1238,6 +1241,7 @@ impl<F: Float + CubeElement + num_traits::Float> RectangularOperator<F> for Weig
         self.a.ncols()
     }
     fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         csr_spmv(client, F::new(1.0), self.a, x, F::new(0.0), y)
     }
     fn apply_transpose(
@@ -1246,6 +1250,7 @@ impl<F: Float + CubeElement + num_traits::Float> RectangularOperator<F> for Weig
         x: &DeviceVec<F>,
         y: &mut DeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply_transpose")?;
         csr_spmv(client, F::new(1.0), self.at, x, F::new(0.0), y)
     }
 }
@@ -1262,6 +1267,7 @@ impl<F: Float + CubeElement + num_traits::Float> RectangularOperator<F> for Dens
         self.a.ncols()
     }
     fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         gemv(
             client,
             Transpose::NoTrans,
@@ -1278,6 +1284,7 @@ impl<F: Float + CubeElement + num_traits::Float> RectangularOperator<F> for Dens
         x: &DeviceVec<F>,
         y: &mut DeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply_transpose")?;
         gemv(
             client,
             Transpose::Trans,
@@ -2105,6 +2112,7 @@ impl LevenbergMarquardtSolver {
         F: Float + CubeElement + num_traits::Float,
         P: NllsProblem<F> + ?Sized,
     {
+        crate::context::require_float_support::<F>(client, "solve")?;
         let m = problem.num_residuals();
         let n = problem.num_params();
         let bs = problem.residual_block_size();
@@ -2380,6 +2388,7 @@ impl LevenbergMarquardtSolver {
         F: Float + CubeElement + num_traits::Float,
         P: BlockSchurProblem<F> + ?Sized,
     {
+        crate::context::require_float_support::<F>(client, "solve_block_schur")?;
         let n_b = problem.n_b();
         let n_c = problem.n_c();
         let n = n_b + n_c;
@@ -2773,6 +2782,7 @@ impl DoglegSolver {
         F: Float + CubeElement + num_traits::Float,
         P: NllsProblem<F> + ?Sized,
     {
+        crate::context::require_float_support::<F>(client, "solve")?;
         let m = problem.num_residuals();
         let n = problem.num_params();
         let bs = problem.residual_block_size();

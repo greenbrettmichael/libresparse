@@ -1841,6 +1841,7 @@ where
     F: Float + CubeElement + num_traits::Float,
     Op: LinearOperator<F> + ?Sized,
 {
+    crate::context::require_float_support::<F>(client, "hutchpp_trace")?;
     let n = op.nrows();
     config.validate(n, "hutchpp_trace")?;
 
@@ -1983,6 +1984,7 @@ where
     F: Float + CubeElement + num_traits::Float,
     Op: LinearOperator<F> + ?Sized,
 {
+    crate::context::require_float_support::<F>(client, "hutchpp_trace_fun")?;
     let mut cfg = *config;
     if cfg.sketch_function.is_none() {
         cfg.sketch_function = Some(func.prefers_function_sketch());
@@ -2037,6 +2039,7 @@ where
     Op: LinearOperator<F> + ?Sized,
     FnF: Fn(f64) -> f64,
 {
+    crate::context::require_float_support::<F>(client, "hutchpp_trace_fun_with")?;
     let n = op.nrows();
     config.validate(n, "hutchpp_trace_fun")?;
 
@@ -2249,6 +2252,7 @@ where
     F: Float + CubeElement + num_traits::Float,
     Op: LinearOperator<F> + ?Sized,
 {
+    crate::context::require_float_support::<F>(client, "hutchpp_trace_expmv")?;
     let n = op.nrows();
     hutchpp_config.validate(n, "hutchpp_trace_expmv")?;
     if !t.is_finite() {
@@ -2669,6 +2673,7 @@ where
     F: Float + CubeElement + num_traits::Float,
     Op: LinearOperator<F> + ?Sized,
 {
+    crate::context::require_float_support::<F>(client, "xtrace")?;
     let n = op.nrows();
     config.validate(n, "xtrace")?;
 
@@ -2820,6 +2825,7 @@ where
     F: Float + CubeElement + num_traits::Float,
     Op: LinearOperator<F> + ?Sized,
 {
+    crate::context::require_float_support::<F>(client, "xtrace_diag")?;
     let n = op.nrows();
     config.validate(n, "xtrace_diag")?;
 
@@ -2965,6 +2971,7 @@ where
     F: Float + CubeElement + num_traits::Float,
     Op: RectangularOperator<F> + ?Sized,
 {
+    crate::context::require_float_support::<F>(client, "xtrace_diag_nonsym")?;
     let n = op.nrows();
     if op.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {

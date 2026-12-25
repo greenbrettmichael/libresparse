@@ -832,6 +832,7 @@ impl JfnkSolver {
         S: NonlinearSystem<F>,
         P: Preconditioner<F>,
     {
+        crate::context::require_float_support::<F>(client, "solve")?;
         config.validate()?;
         let n = system.dim();
         if x.len() != n {
@@ -1148,6 +1149,7 @@ impl JfnkSolver {
         F: Float + CubeElement + num_traits::Float,
         S: NonlinearSystem<F>,
     {
+        crate::context::require_float_support::<F>(client, "solve_unpreconditioned")?;
         let id = IdentityPreconditioner;
         Self::solve(client, system, &id, x, config)
     }
@@ -1439,6 +1441,7 @@ impl<F: Float + CubeElement + num_traits::Float> AndersonAccelerator<F> {
     /// - H. F. Walker and P. Ni (2011), *Anderson Acceleration for Fixed-Point Iterations*,
     ///   SIAM Journal on Numerical Analysis 49(4), 1715–1735.
     pub fn new(client: &Client, n: usize, config: AndersonConfig) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "new")?;
         config.validate()?;
         let m = config.history.max(1);
         Ok(Self {
@@ -1537,6 +1540,7 @@ impl<F: Float + CubeElement + num_traits::Float> AndersonAccelerator<F> {
         g_x: &DeviceVec<F>,
         x_next: &mut DeviceVec<F>,
     ) -> Result<f64> {
+        crate::context::require_float_support::<F>(client, "step")?;
         if x.len() != self.n || g_x.len() != self.n || x_next.len() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "AndersonAccelerator::step",
@@ -1788,6 +1792,7 @@ impl<F: Float + CubeElement + num_traits::Float> AndersonAccelerator<F> {
     where
         G: FnMut(&Client, &DeviceVec<F>, &mut DeviceVec<F>) -> Result<()>,
     {
+        crate::context::require_float_support::<F>(client, "solve")?;
         if x.len() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "AndersonAccelerator::solve",

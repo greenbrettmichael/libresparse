@@ -112,6 +112,12 @@ pub enum LibreSparseError {
         pivot: usize,
     },
 
+    /// Requested scalar precision (such as `f64` or `Complex<f64>`) or hardware feature is not
+    /// supported by the active GPU device or backend (e.g., Vulkan adapters without
+    /// `shaderFloat64`, Apple Metal, or WebGPU/WGSL).
+    #[error("unsupported precision on device: {0}")]
+    UnsupportedPrecision(String),
+
     /// Underlying GPU runtime execution, synchronization, host-device transfer, or external
     /// CUDA/WGPU/Vulkan driver interoperability failure.
     #[error("device error: {0}")]

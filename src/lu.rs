@@ -1354,6 +1354,7 @@ pub fn getrf_device_status<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     a: &mut DenseMatrix<F>,
 ) -> Result<(LuPivots, LuStatus)> {
+    crate::context::require_float_support::<F>(client, "getrf_device_status")?;
     getrf_device_status_impl(client, a, None)
 }
 
@@ -1770,6 +1771,7 @@ pub fn getrf<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     a: &mut DenseMatrix<F>,
 ) -> Result<LuPivots> {
+    crate::context::require_float_support::<F>(client, "getrf")?;
     let (ipiv, status) = getrf_device_status(client, a)?;
     status.check(client)?;
     Ok(ipiv)
@@ -1814,6 +1816,7 @@ pub fn getrs<F: Float + CubeElement + num_traits::Float>(
     ipiv: &LuPivots,
     b: &mut DenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "getrs")?;
     let n = lu.nrows();
     if lu.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -1981,6 +1984,7 @@ pub fn getrs_vec<F: Float + CubeElement + num_traits::Float>(
     ipiv: &LuPivots,
     x: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "getrs_vec")?;
     let n = lu.nrows();
     if lu.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -2077,6 +2081,7 @@ pub fn lu_solve<F: Float + CubeElement + num_traits::Float>(
     a: &mut DenseMatrix<F>,
     x: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "lu_solve")?;
     let ipiv = getrf(client, a)?;
     getrs_vec(client, Transpose::NoTrans, a, &ipiv, x)
 }
@@ -2108,6 +2113,7 @@ pub fn lu_solve_mat<F: Float + CubeElement + num_traits::Float>(
     a: &mut DenseMatrix<F>,
     b: &mut DenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "lu_solve_mat")?;
     let ipiv = getrf(client, a)?;
     getrs(client, Transpose::NoTrans, a, &ipiv, b)
 }
@@ -2218,6 +2224,7 @@ impl<F: Float + CubeElement + num_traits::Float> DenseLu<F> {
     /// # References
     /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §3.4.
     pub fn factorize_new(client: &Client, a: &DenseMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "factorize_new")?;
         let mut solver = Self::new();
         solver.factorize(client, a)?;
         Ok(solver)
@@ -2244,6 +2251,7 @@ impl<F: Float + CubeElement + num_traits::Float> DenseLu<F> {
     /// # References
     /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §3.4.
     pub fn factorize(&mut self, client: &Client, a: &DenseMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize")?;
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "DenseLu::factorize (matrix must be square)",
@@ -2293,6 +2301,7 @@ impl<F: Float + CubeElement + num_traits::Float> DenseLu<F> {
     /// # References
     /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §3.4.
     pub fn factorize_in_place(&mut self, client: &Client, mut a: DenseMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize_in_place")?;
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "DenseLu::factorize_in_place (matrix must be square)",
@@ -2341,6 +2350,7 @@ impl<F: Float + CubeElement + num_traits::Float> DenseLu<F> {
         b: &DeviceVec<F>,
         x: &mut DeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_op")?;
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("DenseLu"));
         }
@@ -2395,6 +2405,7 @@ impl<F: Float + CubeElement + num_traits::Float> DenseLu<F> {
     /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
     ///   `xGETRS`. SIAM.
     pub fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         self.solve_op(client, Transpose::NoTrans, b, x)
     }
 
@@ -2429,6 +2440,7 @@ impl<F: Float + CubeElement + num_traits::Float> DenseLu<F> {
         b: &DenseMatrix<F>,
         x: &mut DenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_mat_op")?;
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("DenseLu"));
         }
@@ -2496,6 +2508,7 @@ impl<F: Float + CubeElement + num_traits::Float> DenseLu<F> {
         b: &DenseMatrix<F>,
         x: &mut DenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_mat")?;
         self.solve_mat_op(client, Transpose::NoTrans, b, x)
     }
 }
@@ -2512,6 +2525,7 @@ impl<F: Float + CubeElement + num_traits::Float> crate::traits::DirectSolver<F> 
     }
 
     fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         DenseLu::solve(self, client, b, x)
     }
 
@@ -2521,6 +2535,7 @@ impl<F: Float + CubeElement + num_traits::Float> crate::traits::DirectSolver<F> 
         b: &DenseMatrix<F>,
         x: &mut DenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_mat")?;
         DenseLu::solve_mat(self, client, b, x)
     }
 }

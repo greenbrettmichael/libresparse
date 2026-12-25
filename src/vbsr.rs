@@ -1425,6 +1425,7 @@ impl<F: Float + CubeElement> VbsrMatrix<F> {
         block_col_ind: &[i32],
         values: &[F],
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_host")?;
         let mb = row_block_sizes.len();
         let nb = col_block_sizes.len();
         if block_row_ptr.len() != mb + 1 {
@@ -1701,6 +1702,7 @@ impl<F: Float + CubeElement> VbsrMatrix<F> {
     /// # Errors
     /// - [`LibreSparseError::DimensionMismatch`] if `values.len() != self.nnz_values()`.
     pub fn update_values(&mut self, client: &Client, values: &[F]) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "update_values")?;
         if values.len() != self.nnz_values {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "VbsrMatrix::update_values",
@@ -1728,6 +1730,7 @@ impl<F: Float + CubeElement> VbsrMatrix<F> {
     /// # Errors
     /// - [`LibreSparseError::DimensionMismatch`] if `values.len() != self.nnz_values()`.
     pub fn update_values_device(&mut self, client: &Client, values: &DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "update_values_device")?;
         if values.len() != self.nnz_values {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "VbsrMatrix::update_values_device",
@@ -1754,6 +1757,7 @@ impl<F: Float + CubeElement> VbsrMatrix<F> {
     /// # Errors
     /// - [`LibreSparseError::DeviceError`] if reading the device buffer fails.
     pub fn values_to_host(&self, client: &Client) -> Result<Vec<F>> {
+        crate::context::require_float_support::<F>(client, "values_to_host")?;
         if self.nnz_values == 0 {
             return Ok(Vec::new());
         }
@@ -1777,6 +1781,7 @@ impl<F: Float + CubeElement> VbsrMatrix<F> {
     /// - [`LibreSparseError::InvalidCsr`] if constructing the resulting CSR matrix fails
     ///   validation.
     pub fn to_csr(&self, client: &Client) -> Result<CsrMatrix<F>> {
+        crate::context::require_float_support::<F>(client, "to_csr")?;
         let vals = self.values_to_host(client)?;
         let mut row_ptr = Vec::with_capacity(self.nrows + 1);
         let mut col_ind = Vec::with_capacity(self.nnz_values);
@@ -1989,6 +1994,7 @@ pub fn vbsr_spmv<F: Float + CubeElement>(
     beta: F,
     y: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "vbsr_spmv")?;
     a.spmv_with_values(client, Transpose::NoTrans, alpha, &a.values, x, beta, y)
 }
 
@@ -2025,6 +2031,7 @@ pub fn vbsr_spmv_op<F: Float + CubeElement>(
     beta: F,
     y: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "vbsr_spmv_op")?;
     a.spmv_with_values(client, trans, alpha, &a.values, x, beta, y)
 }
 
@@ -2036,6 +2043,7 @@ impl<F: Float + CubeElement + num_traits::Float> LinearOperator<F> for VbsrMatri
     }
 
     fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         if self.nrows != self.ncols {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "VbsrMatrix::apply requires a square matrix",
@@ -2103,6 +2111,7 @@ impl SchurCsrPlan {
         &self,
         client: &Client,
     ) -> Result<CsrMatrix<F>> {
+        crate::context::require_float_support::<F>(client, "allocate_schur_csr")?;
         let zeros = vec![F::new(0.0); self.nnz_s];
         CsrMatrix::from_host(
             client,
@@ -2229,6 +2238,7 @@ impl<F: Float + CubeElement + num_traits::Float> BlockSchurEliminator<F> {
     /// - B. Triggs et al. (2000), *Bundle Adjustment — A Modern Synthesis*, LNCS 1883,
     ///   pp. 298–372.
     pub fn analyze(client: &Client, e: &VbsrMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze")?;
         let n_b = e.nrows();
         let n_c = e.ncols();
         let num_b_blocks = e.num_block_rows();
@@ -2530,6 +2540,7 @@ impl<F: Float + CubeElement + num_traits::Float> BlockSchurEliminator<F> {
         c_diag_blocks: &DeviceVec<F>,
         e: &VbsrMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize_c")?;
         if c_diag_blocks.len() != self.c_total_vals {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "BlockSchurEliminator::factorize_c c_diag_blocks length",
@@ -2667,6 +2678,7 @@ impl<F: Float + CubeElement + num_traits::Float> BlockSchurEliminator<F> {
         g_c: &DeviceVec<F>,
         g_s: &mut DeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "eliminate_rhs")?;
         if g_b.len() != self.n_b || g_s.len() != self.n_b {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "BlockSchurEliminator::eliminate_rhs g_b / g_s length",
@@ -2760,6 +2772,7 @@ impl<F: Float + CubeElement + num_traits::Float> BlockSchurEliminator<F> {
         b_dense: Option<&DenseMatrix<F>>,
         s_dense: &mut DenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "eliminate_dense")?;
         if s_dense.nrows() != self.n_b || s_dense.ncols() != self.n_b {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "BlockSchurEliminator::eliminate_dense s_dense shape",
@@ -2906,6 +2919,7 @@ impl<F: Float + CubeElement + num_traits::Float> BlockSchurEliminator<F> {
         client: &Client,
         b_pattern: Option<(&[i32], &[i32])>,
     ) -> Result<SchurCsrPlan> {
+        crate::context::require_float_support::<F>(client, "build_csr_plan")?;
         let mut row_cols: Vec<Vec<(usize, Option<u32>)>> = vec![Vec::new(); self.n_b];
 
         // Seed with B's CSR pattern if provided.
@@ -3136,6 +3150,7 @@ impl<F: Float + CubeElement + num_traits::Float> BlockSchurEliminator<F> {
         b_csr: Option<&CsrMatrix<F>>,
         s_csr: &mut CsrMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "eliminate_csr")?;
         if s_csr.nrows() != plan.n_b || s_csr.ncols() != plan.n_b || s_csr.nnz() != plan.nnz_s {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "BlockSchurEliminator::eliminate_csr s_csr mismatch",
@@ -3282,6 +3297,7 @@ impl<F: Float + CubeElement + num_traits::Float> BlockSchurEliminator<F> {
         y: &mut DeviceVec<F>,
         u_scratch: &mut DeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply_schur")?;
         if x.len() != self.n_b || y.len() != self.n_b {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "BlockSchurEliminator::apply_schur x/y length",
@@ -3396,6 +3412,7 @@ impl<F: Float + CubeElement + num_traits::Float> BlockSchurEliminator<F> {
         dx_b: &DeviceVec<F>,
         dx_c: &mut DeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "back_substitute")?;
         if dx_b.len() != self.n_b {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "BlockSchurEliminator::back_substitute dx_b length",

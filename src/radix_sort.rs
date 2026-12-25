@@ -708,6 +708,7 @@ pub fn coo_to_csr_device<F: Float + CubeElement>(
     cols: &DeviceVec<i32>,
     values: &DeviceVec<F>,
 ) -> Result<CsrMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "coo_to_csr_device")?;
     let nnz_coo = rows.len();
     if cols.len() != nnz_coo || values.len() != nnz_coo {
         return Err(LibreSparseError::InvalidCsr(format!(
@@ -903,6 +904,7 @@ pub fn coo_to_csr<F: Float + CubeElement>(
     cols: &[i32],
     values: &[F],
 ) -> Result<CsrMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "coo_to_csr")?;
     if rows.len() != cols.len() || rows.len() != values.len() {
         return Err(LibreSparseError::InvalidCsr(format!(
             "COO array lengths mismatch: rows={}, cols={}, values={}",
@@ -989,6 +991,7 @@ impl<F: Float + CubeElement> CsrMatrix<F> {
     /// Returns [`LibreSparseError::DeviceError`] if reading back the unique-entry count from GPU
     /// fails during unsorted re-assembly.
     pub fn sort_indices(&self, client: &Client) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "sort_indices")?;
         let nrows = self.nrows();
         let ncols = self.ncols();
         let nnz = self.nnz();

@@ -1267,6 +1267,7 @@ pub(crate) fn finish_reduce_sum_dual<F: Float + CubeElement>(
 /// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
 ///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
 pub fn scal<F: Float + CubeElement>(client: &Client, alpha: F, x: &mut DeviceVec<F>) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "scal")?;
     if x.is_empty() {
         return Ok(());
     }
@@ -1311,6 +1312,7 @@ pub fn scal_device<F: Float + CubeElement>(
     alpha: &DeviceScalar<F>,
     x: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "scal_device")?;
     if x.is_empty() {
         return Ok(());
     }
@@ -1357,6 +1359,7 @@ pub fn axpy<F: Float + CubeElement>(
     x: &DeviceVec<F>,
     y: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "axpy")?;
     if x.len() != y.len() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "axpy",
@@ -1411,6 +1414,7 @@ pub fn axpy_device<F: Float + CubeElement>(
     x: &DeviceVec<F>,
     y: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "axpy_device")?;
     if x.len() != y.len() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "axpy_device",
@@ -1465,6 +1469,7 @@ pub fn hadamard_mul<F: Float + CubeElement>(
     b: &DeviceVec<F>,
     out: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "hadamard_mul")?;
     if a.len() != b.len() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "hadamard_mul (a vs b)",
@@ -1532,6 +1537,7 @@ pub fn dot_into_with_scratch<F: Float + CubeElement>(
     out: &mut DeviceScalar<F>,
     scratch: &mut DotScratch<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "dot_into_with_scratch")?;
     if x.len() != y.len() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "dot",
@@ -1619,6 +1625,7 @@ pub fn dot_into<F: Float + CubeElement>(
     y: &DeviceVec<F>,
     out: &mut DeviceScalar<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "dot_into")?;
     let mut scratch = DotScratch::new(client, x.len());
     dot_into_with_scratch(client, x, y, out, &mut scratch)
 }
@@ -1648,6 +1655,7 @@ pub fn dot<F: Float + CubeElement>(
     x: &DeviceVec<F>,
     y: &DeviceVec<F>,
 ) -> Result<DeviceScalar<F>> {
+    crate::context::require_float_support::<F>(client, "dot")?;
     let mut out = DeviceScalar::uninit(client);
     dot_into(client, x, y, &mut out)?;
     Ok(out)
@@ -1823,6 +1831,7 @@ pub fn inf_norm_into<F: Float + CubeElement>(
     x: &DeviceVec<F>,
     out: &mut DeviceScalar<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "inf_norm_into")?;
     let n = x.len();
     if n == 0 {
         out.set(client, F::new(0.0));
@@ -1960,6 +1969,7 @@ pub fn inf_norm<F: Float + CubeElement>(
     client: &Client,
     x: &DeviceVec<F>,
 ) -> Result<DeviceScalar<F>> {
+    crate::context::require_float_support::<F>(client, "inf_norm")?;
     let mut out = DeviceScalar::uninit(client);
     inf_norm_into(client, x, &mut out)?;
     Ok(out)
@@ -1988,6 +1998,7 @@ pub fn inf_norm<F: Float + CubeElement>(
 /// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
 ///   Subprograms for Fortran Usage*. ACM Trans. Math. Softw. 5(3), 308–323.
 pub fn iamax<F: Float + CubeElement>(client: &Client, x: &DeviceVec<F>) -> Result<(usize, F)> {
+    crate::context::require_float_support::<F>(client, "iamax")?;
     if x.is_empty() {
         return Err(LibreSparseError::EmptyInput("iamax"));
     }
@@ -2031,6 +2042,10 @@ pub fn compute_alpha<F: Float + CubeElement>(
     pap: &DeviceScalar<F>,
     alpha: &mut DeviceScalar<F>,
 ) {
+    assert!(
+        crate::context::client_supports_float::<F>(client),
+        "compute_alpha: f64 is not supported by the active GPU device (missing hardware shaderFloat64)"
+    );
     unsafe {
         compute_alpha_kernel::launch_unchecked::<F>(
             client,
@@ -2063,6 +2078,10 @@ pub fn compute_beta<F: Float + CubeElement>(
     rho_old: &DeviceScalar<F>,
     beta: &mut DeviceScalar<F>,
 ) {
+    assert!(
+        crate::context::client_supports_float::<F>(client),
+        "compute_beta: f64 is not supported by the active GPU device (missing hardware shaderFloat64)"
+    );
     unsafe {
         compute_beta_kernel::launch_unchecked::<F>(
             client,
@@ -2106,6 +2125,7 @@ pub fn pcg_update_x_r<F: Float + CubeElement>(
     x: &mut DeviceVec<F>,
     r: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "pcg_update_x_r")?;
     let n = x.len();
     if p.len() != n || ap.len() != n || r.len() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -2206,6 +2226,7 @@ pub fn pcg_update_p<F: Float + CubeElement>(
     z: &DeviceVec<F>,
     p: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "pcg_update_p")?;
     let n = p.len();
     if z.len() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -2538,6 +2559,7 @@ pub fn axpby<F: Float + CubeElement + num_traits::Float>(
     beta: F,
     y: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "axpby")?;
     if x.len() != y.len() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "axpby",
@@ -2594,6 +2616,7 @@ pub fn nrm2_into<F: Float + CubeElement>(
     x: &DeviceVec<F>,
     out: &mut DeviceScalar<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "nrm2_into")?;
     dot_into(client, x, x, out)?;
     unsafe {
         scalar_sqrt_kernel::launch_unchecked::<F>(
@@ -2628,6 +2651,7 @@ pub fn nrm2<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     x: &DeviceVec<F>,
 ) -> Result<F> {
+    crate::context::require_float_support::<F>(client, "nrm2")?;
     if x.is_empty() {
         return Ok(<F as num_traits::Zero>::zero());
     }
@@ -2660,6 +2684,8 @@ pub fn cast_vec_into<Src: Float + CubeElement, Dst: Float + CubeElement>(
     src: &DeviceVec<Src>,
     dst: &mut DeviceVec<Dst>,
 ) -> Result<()> {
+    crate::context::require_float_support::<Src>(client, "cast_vec_into")?;
+    crate::context::require_float_support::<Dst>(client, "cast_vec_into")?;
     if src.len() != dst.len() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "cast_vec_into",
@@ -2736,6 +2762,7 @@ pub fn add_diag_sq_mul<F: Float + CubeElement>(
     x: &DeviceVec<F>,
     y: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "add_diag_sq_mul")?;
     if d.len() != x.len() || x.len() != y.len() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "add_diag_sq_mul",

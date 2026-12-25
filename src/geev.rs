@@ -660,6 +660,7 @@ pub fn gehrd<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     a: &DenseMatrix<F>,
 ) -> Result<GehrdResult<F>> {
+    crate::context::require_float_support::<F>(client, "gehrd")?;
     let n = a.nrows();
     if n != a.ncols() {
         return Err(LibreSparseError::InvalidMatrix(format!(
@@ -919,6 +920,7 @@ pub fn orghr<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     gehrd_res: &GehrdResult<F>,
 ) -> Result<DenseMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "orghr")?;
     let n = gehrd_res.hessenberg.nrows();
     if n != gehrd_res.hessenberg.ncols() {
         return Err(LibreSparseError::InvalidMatrix(format!(
@@ -4797,6 +4799,7 @@ pub fn gees<F: Float + CubeElement + num_traits::Float>(
     a: &DenseMatrix<F>,
     job: SchurJob,
 ) -> Result<SchurResult<F>> {
+    crate::context::require_float_support::<F>(client, "gees")?;
     let n = a.nrows();
     if n != a.ncols() {
         return Err(LibreSparseError::InvalidMatrix(format!(
@@ -4951,6 +4954,7 @@ pub fn geev<F: Float + CubeElement + num_traits::Float>(
     job_vl: GeevJob,
     job_vr: GeevJob,
 ) -> Result<GeevResult<F>> {
+    crate::context::require_float_support::<F>(client, "geev")?;
     let n = a.nrows();
     if n != a.ncols() {
         return Err(LibreSparseError::InvalidMatrix(format!(

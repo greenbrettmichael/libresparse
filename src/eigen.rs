@@ -3476,6 +3476,7 @@ pub fn syevd<F: Float + CubeElement + num_traits::Float>(
     uplo: Uplo,
     a: &DenseMatrix<F>,
 ) -> Result<EigenResult<F>> {
+    crate::context::require_float_support::<F>(client, "syevd")?;
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::InvalidMatrix(format!(
@@ -3687,6 +3688,7 @@ pub fn sygvd<F: Float + CubeElement + num_traits::Float>(
     a: &DenseMatrix<F>,
     b: &DenseMatrix<F>,
 ) -> Result<EigenResult<F>> {
+    crate::context::require_float_support::<F>(client, "sygvd")?;
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::InvalidMatrix(format!(

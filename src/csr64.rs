@@ -192,6 +192,7 @@ pub fn csr_spmv_op_i64<F: Float + CubeElement + num_traits::Float>(
     beta: F,
     y: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "csr_spmv_op_i64")?;
     match trans {
         Transpose::NoTrans => {
             if x.len() != a.ncols() {
@@ -441,6 +442,7 @@ pub fn csr_spmm_i64<F: Float + CubeElement + num_traits::Float>(
     beta: F,
     y: &mut DenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "csr_spmm_i64")?;
     match trans {
         Transpose::NoTrans => {
             if x.nrows() != a.ncols() {
@@ -538,6 +540,7 @@ pub fn csr_transpose_i64<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     a: &CsrMatrix64<F>,
 ) -> Result<CsrMatrix64<F>> {
+    crate::context::require_float_support::<F>(client, "csr_transpose_i64")?;
     let nrows = a.nrows();
     let ncols = a.ncols();
     let nnz = a.nnz();
@@ -613,6 +616,7 @@ pub fn csr_geam_i64<F: Float + CubeElement + num_traits::Float>(
     beta: F,
     b: &CsrMatrix64<F>,
 ) -> Result<CsrMatrix64<F>> {
+    crate::context::require_float_support::<F>(client, "csr_geam_i64")?;
     if a.nrows() != b.nrows() || a.ncols() != b.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "csr_geam_i64 (A vs B shape)",
@@ -708,6 +712,7 @@ pub fn csr_spgemm_i64<F: Float + CubeElement + num_traits::Float>(
     a: &CsrMatrix64<F>,
     b: &CsrMatrix64<F>,
 ) -> Result<CsrMatrix64<F>> {
+    crate::context::require_float_support::<F>(client, "csr_spgemm_i64")?;
     if a.ncols() != b.nrows() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "csr_spgemm_i64 (A.ncols vs B.nrows)",
@@ -1003,6 +1008,7 @@ impl CsrTriangularAnalysis64 {
         a: &CsrMatrix64<F>,
         uplo: Uplo,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_csr64")?;
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "CsrTriangularAnalysis64::analyze_csr64 (matrix must be square)",
@@ -1244,6 +1250,7 @@ pub fn csr_sptrsv_i64<F: Float + CubeElement + num_traits::Float>(
     b: &DeviceVec<F>,
     x: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "csr_sptrsv_i64")?;
     let n = analysis.n;
     if a.nrows() != n || a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -1486,6 +1493,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky64<F> {
     /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square.
     /// - [`LibreSparseError::DeviceError`] if reading `a`'s sparsity pattern from the GPU fails.
     pub fn analyze_csr64(client: &Client, a: &CsrMatrix64<F>, ordering: Ordering) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_csr64")?;
         Self::analyze_csr64_with_config(client, a, ordering, SupernodeConfig::default())
     }
 
@@ -1527,6 +1535,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky64<F> {
         ordering: Ordering,
         config: SupernodeConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_csr64_with_config")?;
         let (bridge, rp32, ci32) =
             Csr64PatternBridge::from_csr64(client, a, "SparseCholesky64::analyze_csr64")?;
         let inner =
@@ -1566,6 +1575,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky64<F> {
     ///   during factorization.
     /// - [`LibreSparseError::DeviceError`] if a GPU execution or synchronization failure occurs.
     pub fn factorize(&mut self, client: &Client, a: &CsrMatrix64<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize")?;
         let view = self
             .bridge
             .borrow_values_as_csr32(a, "SparseCholesky64::factorize")?;
@@ -1596,6 +1606,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky64<F> {
     /// - [`LibreSparseError::DimensionMismatch`] if `b.len()` or `x.len()` does not equal
     ///   `self.dim()`.
     pub fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         self.inner.solve(client, b, x)
     }
 
@@ -1629,6 +1640,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky64<F> {
         b: &DenseMatrix<F>,
         x: &mut DenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_mat")?;
         self.inner.solve_mat(client, b, x)
     }
 
@@ -1657,6 +1669,7 @@ impl<F: Float + CubeElement + num_traits::Float> DirectSolver<F> for SparseChole
     }
 
     fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         self.inner.solve(client, b, x)
     }
 
@@ -1666,6 +1679,7 @@ impl<F: Float + CubeElement + num_traits::Float> DirectSolver<F> for SparseChole
         b: &DenseMatrix<F>,
         x: &mut DenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_mat")?;
         self.inner.solve_mat(client, b, x)
     }
 }
@@ -1732,6 +1746,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt64<F> {
     /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square.
     /// - [`LibreSparseError::DeviceError`] if downloading `a`'s sparsity pattern fails.
     pub fn analyze_csr64(client: &Client, a: &CsrMatrix64<F>, ordering: Ordering) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_csr64")?;
         Self::analyze_csr64_with_config(client, a, ordering, LdltConfig::default())
     }
 
@@ -1773,6 +1788,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt64<F> {
         ordering: Ordering,
         config: LdltConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_csr64_with_config")?;
         let (bridge, rp32, ci32) =
             Csr64PatternBridge::from_csr64(client, a, "SparseLdlt64::analyze_csr64")?;
         let inner =
@@ -1812,6 +1828,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt64<F> {
     ///   static regularization is disabled.
     /// - [`LibreSparseError::DeviceError`] if a GPU execution or readback failure occurs.
     pub fn factorize(&mut self, client: &Client, a: &CsrMatrix64<F>) -> Result<Inertia> {
+        crate::context::require_float_support::<F>(client, "factorize")?;
         let view = self
             .bridge
             .borrow_values_as_csr32(a, "SparseLdlt64::factorize")?;
@@ -1841,6 +1858,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt64<F> {
     /// - [`LibreSparseError::DimensionMismatch`] if `b.len()` or `x.len()` does not equal
     ///   `self.dim()`.
     pub fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         self.inner.solve(client, b, x)
     }
 
@@ -1874,6 +1892,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt64<F> {
         b: &DenseMatrix<F>,
         x: &mut DenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_mat")?;
         self.inner.solve_mat(client, b, x)
     }
 
@@ -1909,6 +1928,7 @@ impl<F: Float + CubeElement + num_traits::Float> DirectSolver<F> for SparseLdlt6
     }
 
     fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         self.inner.solve(client, b, x)
     }
 
@@ -1918,6 +1938,7 @@ impl<F: Float + CubeElement + num_traits::Float> DirectSolver<F> for SparseLdlt6
         b: &DenseMatrix<F>,
         x: &mut DenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_mat")?;
         self.inner.solve_mat(client, b, x)
     }
 }
@@ -1990,6 +2011,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLu64<F> {
         a: &CsrMatrix64<F>,
         config: SparseLuConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_csr64")?;
         let (bridge, rp32, ci32) =
             Csr64PatternBridge::from_csr64(client, a, "SparseLu64::analyze_csr64")?;
         let inner = SparseLu::analyze_with_config(client, a.nrows(), &rp32, &ci32, &config)?;
@@ -2025,6 +2047,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLu64<F> {
     /// - [`LibreSparseError::SingularMatrix`] if an exact zero pivot is encountered.
     /// - [`LibreSparseError::DeviceError`] if a GPU execution or synchronization failure occurs.
     pub fn factorize(&mut self, client: &Client, a: &CsrMatrix64<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize")?;
         let view = self
             .bridge
             .borrow_values_as_csr32(a, "SparseLu64::factorize")?;
@@ -2054,6 +2077,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLu64<F> {
     /// - [`LibreSparseError::DimensionMismatch`] if `b.len()` or `x.len()` differs from
     ///   `self.dim()`.
     pub fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         self.inner.solve(client, b, x)
     }
 
@@ -2089,6 +2113,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLu64<F> {
         b: &DeviceVec<F>,
         x: &mut DeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_op")?;
         self.inner.solve_op(client, trans, b, x)
     }
 
@@ -2121,6 +2146,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLu64<F> {
         b: &DenseMatrix<F>,
         x: &mut DenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_mat")?;
         self.inner.solve_mat(client, b, x)
     }
 
@@ -2149,6 +2175,7 @@ impl<F: Float + CubeElement + num_traits::Float> DirectSolver<F> for SparseLu64<
     }
 
     fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         self.inner.solve(client, b, x)
     }
 
@@ -2158,6 +2185,7 @@ impl<F: Float + CubeElement + num_traits::Float> DirectSolver<F> for SparseLu64<
         b: &DenseMatrix<F>,
         x: &mut DenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_mat")?;
         self.inner.solve_mat(client, b, x)
     }
 }
@@ -2225,6 +2253,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseQr64<F> {
     /// - [`LibreSparseError::DimensionMismatch`] if `a.nrows() < a.ncols()` (underdetermined).
     /// - [`LibreSparseError::DeviceError`] if reading `a`'s sparsity pattern from the GPU fails.
     pub fn analyze_csr64(client: &Client, a: &CsrMatrix64<F>, ordering: Ordering) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_csr64")?;
         let (bridge, rp32, ci32) =
             Csr64PatternBridge::from_csr64(client, a, "SparseQr64::analyze_csr64")?;
         let inner = SparseQr::analyze(client, a.nrows(), a.ncols(), &rp32, &ci32, ordering)?;
@@ -2262,6 +2291,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseQr64<F> {
     ///   in `R`).
     /// - [`LibreSparseError::DeviceError`] if a GPU execution or synchronization failure occurs.
     pub fn factorize(&mut self, client: &Client, a: &CsrMatrix64<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize")?;
         let view = self
             .bridge
             .borrow_values_as_csr32(a, "SparseQr64::factorize")?;
@@ -2293,6 +2323,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseQr64<F> {
     ///   `x.len() != self.ncols()`.
     /// - [`LibreSparseError::SingularMatrix`] if `R` has a zero diagonal entry.
     pub fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         self.inner.solve_ls(client, b, x)
     }
 
@@ -2326,6 +2357,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseQr64<F> {
         b: &DenseMatrix<F>,
         x: &mut DenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_mat")?;
         self.inner.solve_ls_mat(client, b, x)
     }
 

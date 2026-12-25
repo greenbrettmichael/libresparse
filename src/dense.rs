@@ -331,6 +331,7 @@ impl<F: Float + CubeElement> DenseMatrix<F> {
     /// - [`LibreSparseError::InvalidMatrix`] if `nrows * ncols` overflows `usize`.
     /// - [`LibreSparseError::DimensionMismatch`] if `data.len() != nrows * ncols`.
     pub fn from_col_major(client: &Client, nrows: usize, ncols: usize, data: &[F]) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_col_major")?;
         let expected = nrows.checked_mul(ncols).ok_or_else(|| {
             LibreSparseError::InvalidMatrix("matrix dimensions overflow usize".to_string())
         })?;
@@ -382,6 +383,7 @@ impl<F: Float + CubeElement> DenseMatrix<F> {
         ld: usize,
         data: &[F],
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_col_major_ld")?;
         if ld < nrows {
             return Err(LibreSparseError::InvalidMatrix(format!(
                 "leading dimension ld ({ld}) must be >= nrows ({nrows})"
@@ -428,6 +430,7 @@ impl<F: Float + CubeElement> DenseMatrix<F> {
     /// - [`LibreSparseError::InvalidMatrix`] if `nrows * ncols` overflows `usize`.
     /// - [`LibreSparseError::DimensionMismatch`] if `data.len() != nrows * ncols`.
     pub fn from_row_major(client: &Client, nrows: usize, ncols: usize, data: &[F]) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_row_major")?;
         let expected = nrows.checked_mul(ncols).ok_or_else(|| {
             LibreSparseError::InvalidMatrix("matrix dimensions overflow usize".to_string())
         })?;
@@ -496,8 +499,18 @@ impl<F: Float + CubeElement> DenseMatrix<F> {
     /// # Returns
     /// A [`DenseMatrix`] of shape `nrows × ncols` filled with `value`.
     pub fn fill(client: &Client, nrows: usize, ncols: usize, value: F) -> Self {
-        let mat = Self::uninit(client, nrows, ncols);
         let total = nrows * ncols;
+        if total > 0 && !crate::context::client_supports_float::<F>(client) {
+            let host = vec![value; total];
+            return Self {
+                handle: client.create_from_slice(F::as_bytes(&host)),
+                nrows,
+                ncols,
+                ld: nrows,
+                _marker: PhantomData,
+            };
+        }
+        let mat = Self::uninit(client, nrows, ncols);
         if total > 0 {
             let vec_size = best_vector_size::<F>(total);
             let n_vecs = total / vec_size;
@@ -528,6 +541,12 @@ impl<F: Float + CubeElement> DenseMatrix<F> {
     /// # Returns
     /// A zero-initialized [`DenseMatrix`] of shape `nrows × ncols`.
     pub fn zeros(client: &Client, nrows: usize, ncols: usize) -> Self {
+        let total = nrows * ncols;
+        if total > 0 && !crate::context::client_supports_float::<F>(client) {
+            let mat = Self::uninit(client, nrows, ncols);
+            crate::types::fill_zeros_raw(client, &mat.handle, total * size_of::<F>());
+            return mat;
+        }
         Self::fill(client, nrows, ncols, F::new(0.0))
     }
 
@@ -541,8 +560,21 @@ impl<F: Float + CubeElement> DenseMatrix<F> {
     /// A tightly packed `n × n` [`DenseMatrix`] with `1.0` on the main diagonal and `0.0`
     /// elsewhere.
     pub fn identity(client: &Client, n: usize) -> Self {
-        let mat = Self::uninit(client, n, n);
         let total = n * n;
+        if total > 0 && !crate::context::client_supports_float::<F>(client) {
+            let mut host = vec![F::new(0.0); total];
+            for i in 0..n {
+                host[i + i * n] = F::new(1.0);
+            }
+            return Self {
+                handle: client.create_from_slice(F::as_bytes(&host)),
+                nrows: n,
+                ncols: n,
+                ld: n,
+                _marker: PhantomData,
+            };
+        }
+        let mat = Self::uninit(client, n, n);
         if total > 0 {
             let (cube_count, cube_dim) = launch_config_1d(total);
             unsafe {
@@ -573,6 +605,7 @@ impl<F: Float + CubeElement> DenseMatrix<F> {
     /// Returns [`LibreSparseError::DeviceError`] if the backend read-back fails or returns
     /// fewer elements than `self.ld() * self.ncols()`.
     pub fn to_col_major_vec(&self, client: &Client) -> Result<Vec<F>> {
+        crate::context::require_float_support::<F>(client, "to_col_major_vec")?;
         if self.is_empty() {
             return Ok(Vec::new());
         }
@@ -614,6 +647,7 @@ impl<F: Float + CubeElement> DenseMatrix<F> {
     /// # Errors
     /// Returns [`LibreSparseError::DeviceError`] if the underlying GPU read-back fails.
     pub fn to_row_major_vec(&self, client: &Client) -> Result<Vec<F>> {
+        crate::context::require_float_support::<F>(client, "to_row_major_vec")?;
         let col_major = self.to_col_major_vec(client)?;
         if col_major.is_empty() {
             return Ok(col_major);
@@ -642,6 +676,7 @@ impl<F: Float + CubeElement> DenseMatrix<F> {
     /// Returns [`LibreSparseError::DimensionMismatch`] if `self.nrows() != src.nrows()` or
     /// `self.ncols() != src.ncols()`.
     pub fn copy_from(&mut self, client: &Client, src: &Self) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "copy_from")?;
         if self.nrows != src.nrows {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "DenseMatrix::copy_from (nrows)",
@@ -689,6 +724,15 @@ impl<F: Float + CubeElement> DenseMatrix<F> {
     pub fn clone_device(&self, client: &Client) -> Self {
         let mut out = Self::uninit(client, self.nrows, self.ncols);
         if !self.is_empty() {
+            if !crate::context::client_supports_float::<F>(client) && self.ld == self.nrows {
+                crate::types::copy_bytes_raw(
+                    client,
+                    &self.handle,
+                    &out.handle,
+                    self.nrows * self.ncols * size_of::<F>(),
+                );
+                return out;
+            }
             // Dimensions match by construction.
             let _ = out.copy_from(client, self);
         }
@@ -776,6 +820,11 @@ pub fn cast_dense<Src: Float + CubeElement, Dst: Float + CubeElement>(
     client: &Client,
     src: &DenseMatrix<Src>,
 ) -> DenseMatrix<Dst> {
+    assert!(
+        crate::context::client_supports_float::<Src>(client)
+            && crate::context::client_supports_float::<Dst>(client),
+        "cast_dense: f64 is not supported by the active GPU device (missing hardware shaderFloat64)"
+    );
     let dst = DenseMatrix::<Dst>::uninit(client, src.nrows(), src.ncols());
     let total = src.nrows() * src.ncols();
     if total > 0 {
@@ -1003,6 +1052,7 @@ pub fn dense_add_diagonal<F: Float + CubeElement>(
     lambda: F,
     diag: Option<&DeviceVec<F>>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "dense_add_diagonal")?;
     let n = a.nrows().min(a.ncols());
     if let Some(d) = diag {
         if d.len() != n {
@@ -1440,6 +1490,7 @@ impl<F: Float + CubeElement> DenseMatrix<F> {
     /// Returns [`LibreSparseError::DimensionMismatch`] if
     /// `data.len() != self.nrows() * self.ncols()`.
     pub fn write_col_major(&mut self, client: &Client, data: &[F]) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "write_col_major")?;
         let expected = self.nrows.saturating_mul(self.ncols);
         if data.len() != expected {
             return Err(LibreSparseError::DimensionMismatch {
@@ -1476,6 +1527,7 @@ impl<F: Float + CubeElement> DenseMatrix<F> {
     /// Returns [`LibreSparseError::DimensionMismatch`] if
     /// `data.len() != self.nrows() * self.ncols()`.
     pub fn write_row_major(&mut self, client: &Client, data: &[F]) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "write_row_major")?;
         let expected = self.nrows.saturating_mul(self.ncols);
         if data.len() != expected {
             return Err(LibreSparseError::DimensionMismatch {
@@ -1667,6 +1719,7 @@ impl<'a, F: Float + CubeElement> DenseView<'a, F> {
     /// Returns [`LibreSparseError::DimensionMismatch`] only if internal dimension validation fails
     /// (infallible for valid views).
     pub fn to_owned_matrix(&self, client: &Client) -> Result<DenseMatrix<F>> {
+        crate::context::require_float_support::<F>(client, "to_owned_matrix")?;
         let mut out = DenseMatrix::<F>::uninit(client, self.nrows, self.ncols);
         out.as_view_mut().copy_from(client, *self)?;
         Ok(out)
@@ -1688,6 +1741,7 @@ impl<'a, F: Float + CubeElement> DenseView<'a, F> {
     /// # Errors
     /// Returns [`LibreSparseError::DeviceError`] if the backend read-back fails.
     pub fn to_col_major_vec(&self, client: &Client) -> Result<Vec<F>> {
+        crate::context::require_float_support::<F>(client, "to_col_major_vec")?;
         if self.is_empty() {
             return Ok(Vec::new());
         }
@@ -1886,6 +1940,7 @@ impl<'a, F: Float + CubeElement> DenseViewMut<'a, F> {
     /// Returns [`LibreSparseError::DimensionMismatch`] if `self.nrows() != src.nrows()` or
     /// `self.ncols() != src.ncols()`.
     pub fn copy_from(&mut self, client: &Client, src: DenseView<'_, F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "copy_from")?;
         if self.nrows != src.nrows || self.ncols != src.ncols {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "DenseViewMut::copy_from",
@@ -1930,6 +1985,7 @@ impl<'a, F: Float + CubeElement> DenseViewMut<'a, F> {
     /// Delegates to [`DenseView::to_owned_matrix`].
     #[inline]
     pub fn to_owned_matrix(&self, client: &Client) -> Result<DenseMatrix<F>> {
+        crate::context::require_float_support::<F>(client, "to_owned_matrix")?;
         self.as_view().to_owned_matrix(client)
     }
 
@@ -1947,6 +2003,7 @@ impl<'a, F: Float + CubeElement> DenseViewMut<'a, F> {
     /// Returns [`LibreSparseError::DeviceError`] if the backend read-back fails.
     #[inline]
     pub fn to_col_major_vec(&self, client: &Client) -> Result<Vec<F>> {
+        crate::context::require_float_support::<F>(client, "to_col_major_vec")?;
         self.as_view().to_col_major_vec(client)
     }
 }

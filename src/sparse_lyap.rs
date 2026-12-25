@@ -1120,6 +1120,7 @@ pub fn lyap_low_rank_eksm<F: Float + CubeElement + num_traits::Float>(
     b: &DenseMatrix<F>,
     config: &EksmConfig,
 ) -> Result<LowRankLyapResult<F>> {
+    crate::context::require_float_support::<F>(client, "lyap_low_rank_eksm")?;
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -1495,6 +1496,7 @@ pub fn lyap_low_rank_adi<F: Float + CubeElement + num_traits::Float>(
     b: &DenseMatrix<F>,
     config: &LowRankAdiConfig,
 ) -> Result<LowRankLyapResult<F>> {
+    crate::context::require_float_support::<F>(client, "lyap_low_rank_adi")?;
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -1724,6 +1726,7 @@ pub fn sylvester_low_rank_eksm<F: Float + CubeElement + num_traits::Float>(
     f: &DenseMatrix<F>,
     config: &EksmConfig,
 ) -> Result<LowRankSylvesterResult<F>> {
+    crate::context::require_float_support::<F>(client, "sylvester_low_rank_eksm")?;
     let na = a.nrows();
     let nb = b.nrows();
     if a.ncols() != na {

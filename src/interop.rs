@@ -397,6 +397,7 @@ impl<F: Float + CubeElement + num_traits::Float> CsrMatrix<F> {
     /// - [`LibreSparseError::DeviceError`] if GPU COO-to-CSR assembly fails to read back the
     ///   unique entry count.
     pub fn from_matrix_market_reader<Rd: BufRead>(client: &Client, mut reader: Rd) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_matrix_market_reader")?;
         let mut header = String::new();
         let n = reader.read_line(&mut header).map_err(|e| {
             LibreSparseError::InvalidConfig(format!("Matrix Market I/O error: {e}"))
@@ -486,6 +487,7 @@ impl<F: Float + CubeElement + num_traits::Float> CsrMatrix<F> {
     /// # Errors
     /// Same errors as [`Self::from_matrix_market_reader`].
     pub fn from_matrix_market_str(client: &Client, input: &str) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_matrix_market_str")?;
         Self::from_matrix_market_reader(client, Cursor::new(input.as_bytes()))
     }
 
@@ -505,6 +507,7 @@ impl<F: Float + CubeElement + num_traits::Float> CsrMatrix<F> {
     /// Returns [`LibreSparseError::InvalidConfig`] if `path` cannot be opened, or any error
     /// returned by [`Self::from_matrix_market_reader`].
     pub fn from_matrix_market_file(client: &Client, path: impl AsRef<Path>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_matrix_market_file")?;
         let file = File::open(path.as_ref()).map_err(|e| {
             LibreSparseError::InvalidConfig(format!(
                 "failed to open Matrix Market file `{}`: {e}",
@@ -542,6 +545,7 @@ impl<F: Float + CubeElement + num_traits::Float> DenseMatrix<F> {
     ///   dimension overflow.
     /// - [`LibreSparseError::InvalidMatrix`] if dense upload dimension multiplication overflows.
     pub fn from_matrix_market_reader<Rd: BufRead>(client: &Client, mut reader: Rd) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_matrix_market_reader")?;
         let mut header = String::new();
         let n = reader.read_line(&mut header).map_err(|e| {
             LibreSparseError::InvalidConfig(format!("Matrix Market I/O error: {e}"))
@@ -623,6 +627,7 @@ impl<F: Float + CubeElement + num_traits::Float> DenseMatrix<F> {
     /// # Errors
     /// Same errors as [`Self::from_matrix_market_reader`].
     pub fn from_matrix_market_str(client: &Client, input: &str) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_matrix_market_str")?;
         Self::from_matrix_market_reader(client, Cursor::new(input.as_bytes()))
     }
 
@@ -642,6 +647,7 @@ impl<F: Float + CubeElement + num_traits::Float> DenseMatrix<F> {
     /// Returns [`LibreSparseError::InvalidConfig`] if `path` cannot be opened, or any error
     /// returned by [`Self::from_matrix_market_reader`].
     pub fn from_matrix_market_file(client: &Client, path: impl AsRef<Path>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_matrix_market_file")?;
         let file = File::open(path.as_ref()).map_err(|e| {
             LibreSparseError::InvalidConfig(format!(
                 "failed to open Matrix Market file `{}`: {e}",
@@ -712,6 +718,7 @@ impl<F: Float + CubeElement + nalgebra::Scalar> DenseMatrix<F> {
     /// # Errors
     /// Returns [`LibreSparseError::DeviceError`] if reading back the GPU buffer fails.
     pub fn to_nalgebra(&self, client: &Client) -> Result<nalgebra::DMatrix<F>> {
+        crate::context::require_float_support::<F>(client, "to_nalgebra")?;
         let data = self.to_col_major_vec(client)?;
         Ok(nalgebra::DMatrix::from_vec(
             self.nrows(),
@@ -762,6 +769,7 @@ impl<F: Float + CubeElement + nalgebra::Scalar> DeviceVec<F> {
     /// # Errors
     /// Returns [`LibreSparseError::DeviceError`] if reading back the GPU buffer fails.
     pub fn to_nalgebra(&self, client: &Client) -> Result<nalgebra::DVector<F>> {
+        crate::context::require_float_support::<F>(client, "to_nalgebra")?;
         Ok(nalgebra::DVector::from_vec(self.to_vec(client)?))
     }
 }
@@ -799,6 +807,7 @@ impl<F: Float + CubeElement> CsrMatrix<F> {
         IndS: core::ops::Deref<Target = [I]>,
         DataS: core::ops::Deref<Target = [F]>,
     {
+        crate::context::require_float_support::<F>(client, "from_sprs")?;
         let csr_owned;
         let view = if mat.is_csr() {
             mat.view()
@@ -837,6 +846,7 @@ impl<F: Float + CubeElement> CsrMatrix<F> {
     /// - [`LibreSparseError::InvalidConfig`] if `sprs::CsMat::try_new` rejects the downloaded
     ///   arrays (for example, if `self` has unsorted rows not accepted by `sprs`).
     pub fn to_sprs(&self, client: &Client) -> Result<sprs::CsMat<F>> {
+        crate::context::require_float_support::<F>(client, "to_sprs")?;
         let (row_ptr, col_ind, values) = self.to_host(client)?;
         let indptr: Vec<usize> = row_ptr.into_iter().map(|v| v as usize).collect();
         let indices: Vec<usize> = col_ind.into_iter().map(|v| v as usize).collect();
@@ -886,6 +896,7 @@ impl<F: Float + CubeElement> DenseMatrix<F> {
     /// # Errors
     /// Returns [`LibreSparseError::DeviceError`] if reading back the GPU buffer fails.
     pub fn to_faer(&self, client: &Client) -> Result<faer::Mat<F>> {
+        crate::context::require_float_support::<F>(client, "to_faer")?;
         let data = self.to_col_major_vec(client)?;
         let nrows = self.nrows();
         let ncols = self.ncols();
@@ -925,6 +936,7 @@ impl<F: Float + CubeElement> DeviceVec<F> {
     /// # Errors
     /// Returns [`LibreSparseError::DeviceError`] if reading back the GPU buffer fails.
     pub fn to_faer(&self, client: &Client) -> Result<faer::Col<F>> {
+        crate::context::require_float_support::<F>(client, "to_faer")?;
         let data = self.to_vec(client)?;
         let n = data.len();
         Ok(faer::Col::from_fn(n, |i| data[i]))
@@ -950,6 +962,7 @@ impl<F: Float + CubeElement> CsrMatrix<F> {
         client: &Client,
         mat: faer::sparse::SparseRowMatRef<'_, I, F>,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_faer")?;
         let nrows = mat.nrows();
         let ncols = mat.ncols();
         let sym = mat.symbolic();
@@ -981,6 +994,7 @@ impl<F: Float + CubeElement> CsrMatrix<F> {
     /// # Errors
     /// Returns [`LibreSparseError::DeviceError`] if reading back the GPU buffers fails.
     pub fn to_faer(&self, client: &Client) -> Result<faer::sparse::SparseRowMat<usize, F>> {
+        crate::context::require_float_support::<F>(client, "to_faer")?;
         let (row_ptr, col_ind, values) = self.to_host(client)?;
         let row_ptr_u: Vec<usize> = row_ptr.into_iter().map(|v| v as usize).collect();
         let col_ind_u: Vec<usize> = col_ind.into_iter().map(|v| v as usize).collect();

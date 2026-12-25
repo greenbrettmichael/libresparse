@@ -790,6 +790,7 @@ impl<F: Float + CubeElement + num_traits::Float> DistributedSparseCholesky<F> {
         col_idx: &[i32],
         ordering: Ordering,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze")?;
         validate_square_csr(n, row_ptr, col_idx)?;
         let adj = symmetric_adj_from_csr(n, row_ptr, col_idx);
         let plan = DomainDecompositionPlan::build(&adj, comm.size(), (0..n).collect())?;
@@ -904,6 +905,7 @@ impl<F: Float + CubeElement + num_traits::Float> DistributedSparseCholesky<F> {
         comm: &dyn Communicator,
         global_values: &[F],
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize")?;
         self.factorized = false;
         let s_total = self.plan.separator.len();
         let sp = self.map.active_sep.len();
@@ -1058,6 +1060,7 @@ impl<F: Float + CubeElement + num_traits::Float> DistributedSparseCholesky<F> {
         comm: &dyn Communicator,
         global_values: &[F],
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "refactorize")?;
         self.factorize(client, comm, global_values)
     }
 
@@ -1096,6 +1099,7 @@ impl<F: Float + CubeElement + num_traits::Float> DistributedSparseCholesky<F> {
         comm: &dyn Communicator,
         b_global: &[F],
     ) -> Result<Vec<F>> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("DistributedSparseCholesky"));
         }
@@ -1229,6 +1233,7 @@ impl<F: Float + CubeElement + num_traits::Float> DistributedSparseCholesky<F> {
         nrhs: usize,
         b_global_cm: &[F],
     ) -> Result<Vec<F>> {
+        crate::context::require_float_support::<F>(client, "solve_mat")?;
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("DistributedSparseCholesky"));
         }
@@ -1436,6 +1441,7 @@ impl<F: Float + CubeElement + num_traits::Float> DistributedSparseLdlt<F> {
         ordering: Ordering,
         config: LdltConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze")?;
         validate_square_csr(n, row_ptr, col_idx)?;
         let adj = symmetric_adj_from_csr(n, row_ptr, col_idx);
         let plan = DomainDecompositionPlan::build(&adj, comm.size(), (0..n).collect())?;
@@ -1546,6 +1552,7 @@ impl<F: Float + CubeElement + num_traits::Float> DistributedSparseLdlt<F> {
         comm: &dyn Communicator,
         global_values: &[F],
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize")?;
         self.factorized = false;
         let s_total = self.plan.separator.len();
         let sp = self.map.active_sep.len();
@@ -1681,6 +1688,7 @@ impl<F: Float + CubeElement + num_traits::Float> DistributedSparseLdlt<F> {
         comm: &dyn Communicator,
         global_values: &[F],
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "refactorize")?;
         self.factorize(client, comm, global_values)
     }
 
@@ -1717,6 +1725,7 @@ impl<F: Float + CubeElement + num_traits::Float> DistributedSparseLdlt<F> {
         comm: &dyn Communicator,
         b_global: &[F],
     ) -> Result<Vec<F>> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("DistributedSparseLdlt"));
         }
@@ -1850,6 +1859,7 @@ impl<F: Float + CubeElement + num_traits::Float> DistributedSparseLdlt<F> {
         nrhs: usize,
         b_global_cm: &[F],
     ) -> Result<Vec<F>> {
+        crate::context::require_float_support::<F>(client, "solve_mat")?;
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("DistributedSparseLdlt"));
         }
@@ -2054,6 +2064,7 @@ impl<F: Float + CubeElement + num_traits::Float> DistributedSparseLu<F> {
         ordering: Ordering,
         config: SparseLuConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze")?;
         validate_square_csr(n, row_ptr, col_idx)?;
 
         // Global Hopcroft–Karp maximum matching to place structurally nonzero pivots on the diagonal.
@@ -2167,6 +2178,7 @@ impl<F: Float + CubeElement + num_traits::Float> DistributedSparseLu<F> {
         comm: &dyn Communicator,
         global_values: &[F],
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize")?;
         self.factorized = false;
         let s_total = self.plan.separator.len();
         let sp = self.map.active_sep.len();
@@ -2274,6 +2286,7 @@ impl<F: Float + CubeElement + num_traits::Float> DistributedSparseLu<F> {
         comm: &dyn Communicator,
         global_values: &[F],
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "refactorize")?;
         self.factorize(client, comm, global_values)
     }
 
@@ -2305,6 +2318,7 @@ impl<F: Float + CubeElement + num_traits::Float> DistributedSparseLu<F> {
         comm: &dyn Communicator,
         b_global: &[F],
     ) -> Result<Vec<F>> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         self.solve_op(client, comm, Transpose::NoTrans, b_global)
     }
 
@@ -2339,6 +2353,7 @@ impl<F: Float + CubeElement + num_traits::Float> DistributedSparseLu<F> {
         trans: Transpose,
         b_global: &[F],
     ) -> Result<Vec<F>> {
+        crate::context::require_float_support::<F>(client, "solve_op")?;
         self.solve_mat_op(client, comm, trans, 1, b_global)
     }
 
@@ -2373,6 +2388,7 @@ impl<F: Float + CubeElement + num_traits::Float> DistributedSparseLu<F> {
         nrhs: usize,
         b_global_cm: &[F],
     ) -> Result<Vec<F>> {
+        crate::context::require_float_support::<F>(client, "solve_mat")?;
         self.solve_mat_op(client, comm, Transpose::NoTrans, nrhs, b_global_cm)
     }
 
@@ -2419,6 +2435,7 @@ impl<F: Float + CubeElement + num_traits::Float> DistributedSparseLu<F> {
         nrhs: usize,
         b_global_cm: &[F],
     ) -> Result<Vec<F>> {
+        crate::context::require_float_support::<F>(client, "solve_mat_op")?;
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("DistributedSparseLu"));
         }
@@ -2677,6 +2694,7 @@ impl<F: Float + CubeElement + num_traits::Float> MultiGpuSparseCholesky<F> {
         col_idx: &[i32],
         ordering: Ordering,
     ) -> Result<Self> {
+        crate::context::require_mg_float_support::<F>(mg, "analyze")?;
         let solvers = mg.run_spmd(|_rank, client, comm| {
             DistributedSparseCholesky::analyze(client, comm, n, row_ptr, col_idx, ordering.clone())
         })?;
@@ -2730,6 +2748,7 @@ impl<F: Float + CubeElement + num_traits::Float> MultiGpuSparseCholesky<F> {
     /// - B. F. Smith, P. E. Bjørstad, and W. D. Gropp, *Domain Decomposition: Parallel Multilevel
     ///   Methods for Elliptic Partial Differential Equations*, Cambridge University Press, 1996.
     pub fn factorize(&mut self, mg: &MultiGpuContext, global_values: &[F]) -> Result<()> {
+        crate::context::require_mg_float_support::<F>(mg, "factorize")?;
         run_spmd_mut(mg, &mut self.solvers, |_rank, client, comm, s| {
             s.factorize(client, comm, global_values)
         })?;
@@ -2756,6 +2775,7 @@ impl<F: Float + CubeElement + num_traits::Float> MultiGpuSparseCholesky<F> {
     /// # References
     /// - T. A. Davis, *Direct Methods for Sparse Linear Systems*, SIAM, 2006, Section 4.9.
     pub fn refactorize(&mut self, mg: &MultiGpuContext, global_values: &[F]) -> Result<()> {
+        crate::context::require_mg_float_support::<F>(mg, "refactorize")?;
         self.factorize(mg, global_values)
     }
 
@@ -2781,6 +2801,7 @@ impl<F: Float + CubeElement + num_traits::Float> MultiGpuSparseCholesky<F> {
     /// - B. F. Smith, P. E. Bjørstad, and W. D. Gropp, *Domain Decomposition: Parallel Multilevel
     ///   Methods for Elliptic Partial Differential Equations*, Cambridge University Press, 1996.
     pub fn solve(&mut self, mg: &MultiGpuContext, b_global: &[F]) -> Result<Vec<F>> {
+        crate::context::require_mg_float_support::<F>(mg, "solve")?;
         let mut outs = run_spmd_mut(mg, &mut self.solvers, |_rank, client, comm, s| {
             s.solve(client, comm, b_global)
         })?;
@@ -2815,6 +2836,7 @@ impl<F: Float + CubeElement + num_traits::Float> MultiGpuSparseCholesky<F> {
         nrhs: usize,
         b_global_cm: &[F],
     ) -> Result<Vec<F>> {
+        crate::context::require_mg_float_support::<F>(mg, "solve_mat")?;
         let mut outs = run_spmd_mut(mg, &mut self.solvers, |_rank, client, comm, s| {
             s.solve_mat(client, comm, nrhs, b_global_cm)
         })?;
@@ -2877,6 +2899,7 @@ impl<F: Float + CubeElement + num_traits::Float> MultiGpuSparseLdlt<F> {
         ordering: Ordering,
         config: LdltConfig,
     ) -> Result<Self> {
+        crate::context::require_mg_float_support::<F>(mg, "analyze")?;
         let solvers = mg.run_spmd(|_rank, client, comm| {
             DistributedSparseLdlt::analyze(
                 client,
@@ -2950,6 +2973,7 @@ impl<F: Float + CubeElement + num_traits::Float> MultiGpuSparseLdlt<F> {
     /// - J. R. Bunch and L. Kaufman, *Some Stable Methods for Calculating Inertia and Solving
     ///   Symmetric Linear Systems*, Math. Comp., 31(137):163–179, 1977.
     pub fn factorize(&mut self, mg: &MultiGpuContext, global_values: &[F]) -> Result<()> {
+        crate::context::require_mg_float_support::<F>(mg, "factorize")?;
         run_spmd_mut(mg, &mut self.solvers, |_rank, client, comm, s| {
             s.factorize(client, comm, global_values)
         })?;
@@ -2977,6 +3001,7 @@ impl<F: Float + CubeElement + num_traits::Float> MultiGpuSparseLdlt<F> {
     /// - I. S. Duff and J. K. Reid, *The Multifrontal Solution of Indefinite Sparse Symmetric
     ///   Linear Systems*, ACM Trans. Math. Softw., 9(3):302–325, 1983.
     pub fn refactorize(&mut self, mg: &MultiGpuContext, global_values: &[F]) -> Result<()> {
+        crate::context::require_mg_float_support::<F>(mg, "refactorize")?;
         self.factorize(mg, global_values)
     }
 
@@ -3003,6 +3028,7 @@ impl<F: Float + CubeElement + num_traits::Float> MultiGpuSparseLdlt<F> {
     /// - B. F. Smith, P. E. Bjørstad, and W. D. Gropp, *Domain Decomposition: Parallel Multilevel
     ///   Methods for Elliptic Partial Differential Equations*, Cambridge University Press, 1996.
     pub fn solve(&mut self, mg: &MultiGpuContext, b_global: &[F]) -> Result<Vec<F>> {
+        crate::context::require_mg_float_support::<F>(mg, "solve")?;
         let mut outs = run_spmd_mut(mg, &mut self.solvers, |_rank, client, comm, s| {
             s.solve(client, comm, b_global)
         })?;
@@ -3038,6 +3064,7 @@ impl<F: Float + CubeElement + num_traits::Float> MultiGpuSparseLdlt<F> {
         nrhs: usize,
         b_global_cm: &[F],
     ) -> Result<Vec<F>> {
+        crate::context::require_mg_float_support::<F>(mg, "solve_mat")?;
         let mut outs = run_spmd_mut(mg, &mut self.solvers, |_rank, client, comm, s| {
             s.solve_mat(client, comm, nrhs, b_global_cm)
         })?;
@@ -3101,6 +3128,7 @@ impl<F: Float + CubeElement + num_traits::Float> MultiGpuSparseLu<F> {
         ordering: Ordering,
         config: SparseLuConfig,
     ) -> Result<Self> {
+        crate::context::require_mg_float_support::<F>(mg, "analyze")?;
         let solvers = mg.run_spmd(|_rank, client, comm| {
             DistributedSparseLu::analyze(
                 client,
@@ -3162,6 +3190,7 @@ impl<F: Float + CubeElement + num_traits::Float> MultiGpuSparseLu<F> {
     /// - X. S. Li and J. W. Demmel, *SuperLU_DIST: A Scalable Distributed-Memory Sparse Direct
     ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
     pub fn factorize(&mut self, mg: &MultiGpuContext, global_values: &[F]) -> Result<()> {
+        crate::context::require_mg_float_support::<F>(mg, "factorize")?;
         run_spmd_mut(mg, &mut self.solvers, |_rank, client, comm, s| {
             s.factorize(client, comm, global_values)
         })?;
@@ -3189,6 +3218,7 @@ impl<F: Float + CubeElement + num_traits::Float> MultiGpuSparseLu<F> {
     /// - X. S. Li and J. W. Demmel, *SuperLU_DIST: A Scalable Distributed-Memory Sparse Direct
     ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
     pub fn refactorize(&mut self, mg: &MultiGpuContext, global_values: &[F]) -> Result<()> {
+        crate::context::require_mg_float_support::<F>(mg, "refactorize")?;
         self.factorize(mg, global_values)
     }
 
@@ -3214,6 +3244,7 @@ impl<F: Float + CubeElement + num_traits::Float> MultiGpuSparseLu<F> {
     /// - X. S. Li and J. W. Demmel, *SuperLU_DIST: A Scalable Distributed-Memory Sparse Direct
     ///   Solver for Unsymmetric Linear Systems*, ACM Trans. Math. Softw., 29(2):110–140, 2003.
     pub fn solve(&mut self, mg: &MultiGpuContext, b_global: &[F]) -> Result<Vec<F>> {
+        crate::context::require_mg_float_support::<F>(mg, "solve")?;
         self.solve_op(mg, Transpose::NoTrans, b_global)
     }
 
@@ -3247,6 +3278,7 @@ impl<F: Float + CubeElement + num_traits::Float> MultiGpuSparseLu<F> {
         trans: Transpose,
         b_global: &[F],
     ) -> Result<Vec<F>> {
+        crate::context::require_mg_float_support::<F>(mg, "solve_op")?;
         let mut outs = run_spmd_mut(mg, &mut self.solvers, |_rank, client, comm, s| {
             s.solve_op(client, comm, trans, b_global)
         })?;
@@ -3280,6 +3312,7 @@ impl<F: Float + CubeElement + num_traits::Float> MultiGpuSparseLu<F> {
         nrhs: usize,
         b_global_cm: &[F],
     ) -> Result<Vec<F>> {
+        crate::context::require_mg_float_support::<F>(mg, "solve_mat")?;
         self.solve_mat_op(mg, Transpose::NoTrans, nrhs, b_global_cm)
     }
 
@@ -3315,6 +3348,7 @@ impl<F: Float + CubeElement + num_traits::Float> MultiGpuSparseLu<F> {
         nrhs: usize,
         b_global_cm: &[F],
     ) -> Result<Vec<F>> {
+        crate::context::require_mg_float_support::<F>(mg, "solve_mat_op")?;
         let mut outs = run_spmd_mut(mg, &mut self.solvers, |_rank, client, comm, s| {
             s.solve_mat_op(client, comm, trans, nrhs, b_global_cm)
         })?;

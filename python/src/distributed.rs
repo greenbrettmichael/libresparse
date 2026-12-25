@@ -565,11 +565,12 @@ impl PyMultiGpuContext {
             } else {
                 "wgpu"
             };
+            let supports_f64 = ctx.supports_f64();
             Ok(Self {
                 inner: Arc::new(MgCtxInner {
                     ctx: Arc::new(ctx),
                     backend,
-                    supports_f64: spirv,
+                    supports_f64,
                 }),
             })
         }

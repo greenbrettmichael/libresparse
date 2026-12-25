@@ -376,6 +376,7 @@ impl CsrGeamPlan {
         a: &CsrMatrix<F>,
         b: &CsrMatrix<F>,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze")?;
         if a.nrows() != b.nrows() || a.ncols() != b.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "CsrGeamPlan::analyze",
@@ -510,6 +511,7 @@ impl CsrGeamPlan {
         beta: F,
         b: &CsrMatrix<F>,
     ) -> Result<CsrMatrix<F>> {
+        crate::context::require_float_support::<F>(client, "compute")?;
         if a.nrows() != self.nrows
             || a.ncols() != self.ncols
             || b.nrows() != self.nrows
@@ -584,6 +586,7 @@ impl CsrGeamPlan {
         b: &CsrMatrix<F>,
         c: &mut CsrMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "update_values")?;
         if c.nnz() != self.nnz_c || a.nnz() != self.nnz_a || b.nnz() != self.nnz_b {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "CsrGeamPlan::update_values",
@@ -654,6 +657,7 @@ pub fn csr_geam<F: Float + CubeElement>(
     beta: F,
     b: &CsrMatrix<F>,
 ) -> Result<CsrMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "csr_geam")?;
     if a.nrows() != b.nrows() || a.ncols() != b.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "csr_geam",
@@ -1585,6 +1589,7 @@ impl CsrSpgemmPlan {
         a: &CsrMatrix<F>,
         b: &CsrMatrix<F>,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze")?;
         if a.ncols() != b.nrows() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "CsrSpgemmPlan::analyze (A.ncols vs B.nrows)",
@@ -1792,6 +1797,7 @@ impl CsrSpgemmPlan {
         a: &CsrMatrix<F>,
         b: &CsrMatrix<F>,
     ) -> Result<CsrMatrix<F>> {
+        crate::context::require_float_support::<F>(client, "compute")?;
         if a.nrows() != self.nrows || a.ncols() != self.inner_dim || b.ncols() != self.ncols {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "CsrSpgemmPlan::compute",
@@ -1853,6 +1859,7 @@ impl CsrSpgemmPlan {
         b: &CsrMatrix<F>,
         c: &mut CsrMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "update_values")?;
         if a.nrows() != self.nrows
             || a.ncols() != self.inner_dim
             || b.nrows() != self.inner_dim
@@ -1965,6 +1972,7 @@ pub fn csr_spgemm<F: Float + CubeElement>(
     a: &CsrMatrix<F>,
     b: &CsrMatrix<F>,
 ) -> Result<CsrMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "csr_spgemm")?;
     let plan = CsrSpgemmPlan::analyze(client, a, b)?;
     plan.compute(client, a, b)
 }
@@ -1994,6 +2002,7 @@ pub fn csr_spgemm<F: Float + CubeElement>(
 /// - Dalton, Olson & Bell (2015), *Optimizing Sparse Matrix–Matrix Multiplication for the GPU*,
 ///   ACM Trans. Math. Softw. 41(4), Article 25.
 pub fn csr_gram<F: Float + CubeElement>(client: &Client, a: &CsrMatrix<F>) -> Result<CsrMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "csr_gram")?;
     let t_plan = CsrTransposePlan::analyze(client, a)?;
     let at = t_plan.transpose(client, a)?;
     csr_spgemm(client, &at, a)

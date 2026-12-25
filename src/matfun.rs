@@ -1154,6 +1154,7 @@ pub fn expm<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     a: &DenseMatrix<F>,
 ) -> Result<DenseMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "expm")?;
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -1597,6 +1598,7 @@ pub fn zexpm<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     a: &ComplexDenseMatrix<F>,
 ) -> Result<ComplexDenseMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "zexpm")?;
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -2191,6 +2193,7 @@ pub fn sqrtm<F: Float + CubeElement + num_traits::Float>(
     a: &DenseMatrix<F>,
     config: &SqrtmConfig,
 ) -> Result<SqrtmResult<F>> {
+    crate::context::require_float_support::<F>(client, "sqrtm")?;
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -2334,6 +2337,7 @@ pub fn zsqrtm<F: Float + CubeElement + num_traits::Float>(
     a: &ComplexDenseMatrix<F>,
     config: &SqrtmConfig,
 ) -> Result<ComplexSqrtmResult<F>> {
+    crate::context::require_float_support::<F>(client, "zsqrtm")?;
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -2533,6 +2537,7 @@ pub fn polar<F: Float + CubeElement + num_traits::Float>(
     a: &DenseMatrix<F>,
     config: &PolarConfig,
 ) -> Result<PolarResult<F>> {
+    crate::context::require_float_support::<F>(client, "polar")?;
     let m = a.nrows();
     let n = a.ncols();
     if m < n {
@@ -3558,6 +3563,7 @@ where
     F: Float + CubeElement + num_traits::Float,
     Op: LinearOperator<F> + ?Sized,
 {
+    crate::context::require_float_support::<F>(client, "expmv")?;
     expmv_core(client, op, t, v, config, false)
 }
 
@@ -3607,6 +3613,7 @@ where
     F: Float + CubeElement + num_traits::Float,
     Op: LinearOperator<F> + ?Sized,
 {
+    crate::context::require_float_support::<F>(client, "expmv_symmetric")?;
     expmv_core(client, op, t, v, config, true)
 }
 
@@ -3658,6 +3665,7 @@ where
     F: Float + CubeElement + num_traits::Float,
     Op: ComplexLinearOperator<F> + ?Sized,
 {
+    crate::context::require_float_support::<F>(client, "zexpmv")?;
     let n = op.nrows();
     if v.len() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -4121,6 +4129,7 @@ pub fn logm<F: Float + CubeElement + num_traits::Float>(
     a: &DenseMatrix<F>,
     config: &LogmConfig,
 ) -> Result<LogmResult<F>> {
+    crate::context::require_float_support::<F>(client, "logm")?;
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -4253,6 +4262,7 @@ pub fn zlogm<F: Float + CubeElement + num_traits::Float>(
     a: &ComplexDenseMatrix<F>,
     config: &LogmConfig,
 ) -> Result<ComplexLogmResult<F>> {
+    crate::context::require_float_support::<F>(client, "zlogm")?;
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -4555,6 +4565,7 @@ pub fn powm<F: Float + CubeElement + num_traits::Float>(
     p: f64,
     config: &PowmConfig,
 ) -> Result<PowmResult<F>> {
+    crate::context::require_float_support::<F>(client, "powm")?;
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -4671,6 +4682,7 @@ pub fn zpowm<F: Float + CubeElement + num_traits::Float>(
     p: f64,
     config: &PowmConfig,
 ) -> Result<ComplexPowmResult<F>> {
+    crate::context::require_float_support::<F>(client, "zpowm")?;
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -4804,6 +4816,7 @@ pub fn expm_frechet<F: Float + CubeElement + num_traits::Float>(
     a: &DenseMatrix<F>,
     e: &DenseMatrix<F>,
 ) -> Result<ExpmFrechetResult<F>> {
+    crate::context::require_float_support::<F>(client, "expm_frechet")?;
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {

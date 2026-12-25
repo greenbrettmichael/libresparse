@@ -367,6 +367,7 @@ impl<F: Float + CubeElement> VariableBatchedTau<F> {
     /// # Errors
     /// - [`LibreSparseError::DeviceError`]: if reading the device buffer fails.
     pub fn to_host_vecs(&self, client: &Client) -> Result<Vec<Vec<F>>> {
+        crate::context::require_float_support::<F>(client, "to_host_vecs")?;
         let raw = self.tau_dev.to_vec(client)?;
         let mut out = Vec::with_capacity(self.offsets.len());
         for (&off, &k) in self.offsets.iter().zip(self.min_dims.iter()) {
@@ -518,6 +519,14 @@ impl<F: Float + CubeElement> VariableBatchedMatrix<F> {
     pub fn zeros(client: &Client, dims: &[(usize, usize)]) -> Self {
         let mat = Self::uninit(client, dims);
         if mat.layout.total_elements > 0 {
+            if !crate::context::client_supports_float::<F>(client) {
+                crate::types::fill_zeros_raw(
+                    client,
+                    &mat.handle,
+                    mat.layout.total_elements * size_of::<F>(),
+                );
+                return mat;
+            }
             let (cc, cd) = launch_config_1d(mat.layout.total_elements);
             unsafe {
                 vbatch_fill_kernel::launch_unchecked::<F>(
@@ -550,6 +559,7 @@ impl<F: Float + CubeElement> VariableBatchedMatrix<F> {
     /// # Errors
     /// - [`LibreSparseError::InvalidMatrix`]: if any block `b` has `slice.len() != nrows * ncols`.
     pub fn from_host_blocks(client: &Client, blocks: &[(usize, usize, &[F])]) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_host_blocks")?;
         let mut dims = Vec::with_capacity(blocks.len());
         let mut total = 0usize;
         for (b, &(m, n, slice)) in blocks.iter().enumerate() {
@@ -597,6 +607,15 @@ impl<F: Float + CubeElement> VariableBatchedMatrix<F> {
             _marker: PhantomData,
         };
         if self.layout.total_elements > 0 {
+            if !crate::context::client_supports_float::<F>(client) {
+                crate::types::copy_bytes_raw(
+                    client,
+                    &self.handle,
+                    &dst.handle,
+                    self.layout.total_elements * size_of::<F>(),
+                );
+                return dst;
+            }
             let (cc, cd) = launch_config_1d(self.layout.total_elements);
             unsafe {
                 vbatch_copy_kernel::launch_unchecked::<F>(
@@ -629,6 +648,7 @@ impl<F: Float + CubeElement> VariableBatchedMatrix<F> {
     /// - [`LibreSparseError::DeviceError`]: if the device readback fails or returns fewer elements
     ///   than `self.total_elements()`.
     pub fn to_host_blocks(&self, client: &Client) -> Result<Vec<(usize, usize, Vec<F>)>> {
+        crate::context::require_float_support::<F>(client, "to_host_blocks")?;
         if self.layout.dims.is_empty() {
             return Ok(Vec::new());
         }
@@ -1604,6 +1624,7 @@ pub fn gemm_vbatched<F: Float + CubeElement + num_traits::Float>(
     beta: F,
     c: &mut VariableBatchedMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "gemm_vbatched")?;
     let nb = c.batch_count();
     if a.batch_count() != nb || b.batch_count() != nb {
         return Err(LibreSparseError::DimensionMismatch {
@@ -3400,6 +3421,7 @@ pub fn trsm_vbatched<F: Float + CubeElement + num_traits::Float>(
     a: &VariableBatchedMatrix<F>,
     b: &mut VariableBatchedMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "trsm_vbatched")?;
     let nb = b.batch_count();
     if a.batch_count() != nb {
         return Err(LibreSparseError::DimensionMismatch {
@@ -5198,6 +5220,7 @@ pub fn potrf_vbatched_device_status<F: Float + CubeElement + num_traits::Float>(
     uplo: Uplo,
     a: &mut VariableBatchedMatrix<F>,
 ) -> Result<VariableBatchedStatus> {
+    crate::context::require_float_support::<F>(client, "potrf_vbatched_device_status")?;
     let nb = a.batch_count();
     for idx in 0..nb {
         if a.nrows(idx) != a.ncols(idx) {
@@ -5372,6 +5395,7 @@ pub fn potrf_vbatched<F: Float + CubeElement + num_traits::Float>(
     uplo: Uplo,
     a: &mut VariableBatchedMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "potrf_vbatched")?;
     let status = potrf_vbatched_device_status(client, uplo, a)?;
     status.check_spd(client)
 }
@@ -5414,6 +5438,7 @@ pub fn potrs_vbatched<F: Float + CubeElement + num_traits::Float>(
     factor: &VariableBatchedMatrix<F>,
     b: &mut VariableBatchedMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "potrs_vbatched")?;
     let one = F::new(1.0);
     match uplo {
         Uplo::Lower => {
@@ -6658,6 +6683,7 @@ pub fn getrf_vbatched_device_status<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     a: &mut VariableBatchedMatrix<F>,
 ) -> Result<(VariableBatchedPivots, VariableBatchedStatus)> {
+    crate::context::require_float_support::<F>(client, "getrf_vbatched_device_status")?;
     let nb = a.batch_count();
     let schedule = get_or_build_lu_schedule(client, a);
 
@@ -6905,6 +6931,7 @@ pub fn getrf_vbatched<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     a: &mut VariableBatchedMatrix<F>,
 ) -> Result<VariableBatchedPivots> {
+    crate::context::require_float_support::<F>(client, "getrf_vbatched")?;
     let (piv, status) = getrf_vbatched_device_status(client, a)?;
     status.check_nonsingular(client)?;
     Ok(piv)
@@ -6956,6 +6983,7 @@ pub fn getrs_vbatched<F: Float + CubeElement + num_traits::Float>(
     pivots: &VariableBatchedPivots,
     b: &mut VariableBatchedMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "getrs_vbatched")?;
     let nb = b.batch_count();
     if factor.batch_count() != nb || pivots.batch_count() != nb {
         return Err(LibreSparseError::DimensionMismatch {
@@ -7381,6 +7409,7 @@ pub fn geqrf_vbatched<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     a: &mut VariableBatchedMatrix<F>,
 ) -> Result<VariableBatchedTau<F>> {
+    crate::context::require_float_support::<F>(client, "geqrf_vbatched")?;
     let nb = a.batch_count();
     let mut offsets = Vec::with_capacity(nb);
     let mut off_u32 = Vec::with_capacity(nb);
@@ -7488,6 +7517,7 @@ pub fn ormqr_vbatched<F: Float + CubeElement + num_traits::Float>(
     tau: &VariableBatchedTau<F>,
     c: &mut VariableBatchedMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "ormqr_vbatched")?;
     let nb = c.batch_count();
     if qr.batch_count() != nb || tau.batch_count() != nb {
         return Err(LibreSparseError::DimensionMismatch {
@@ -7626,6 +7656,7 @@ pub fn qr_solve_vbatched<F: Float + CubeElement + num_traits::Float>(
     a: &VariableBatchedMatrix<F>,
     b: &VariableBatchedMatrix<F>,
 ) -> Result<VariableBatchedMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "qr_solve_vbatched")?;
     let nb = a.batch_count();
     if b.batch_count() != nb {
         return Err(LibreSparseError::DimensionMismatch {
@@ -8224,6 +8255,7 @@ pub fn syevd_strided_batched<F: Float + CubeElement + num_traits::Float>(
     job: EigJob,
     a: &BatchedDenseMatrix<F>,
 ) -> Result<BatchedEigenResult<F>> {
+    crate::context::require_float_support::<F>(client, "syevd_strided_batched")?;
     let n = a.nrows();
     if n != a.ncols() {
         return Err(LibreSparseError::InvalidMatrix(format!(
@@ -9207,6 +9239,7 @@ pub fn gesvd_strided_batched<F: Float + CubeElement + num_traits::Float>(
     job: SvdJob,
     a: &BatchedDenseMatrix<F>,
 ) -> Result<BatchedSvdResult<F>> {
+    crate::context::require_float_support::<F>(client, "gesvd_strided_batched")?;
     let nb = a.batch_count();
     let m_orig = a.nrows();
     let n_orig = a.ncols();

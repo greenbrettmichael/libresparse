@@ -449,6 +449,7 @@ impl CsrTransposePlan {
     /// - Gustavson (1978), *Two Fast Algorithms for Sparse Matrices: Multiplication and Permuted
     ///   Transposition*, ACM Trans. Math. Softw. 4(3), 250–269.
     pub fn analyze<F: Float + CubeElement>(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze")?;
         let m = a.nrows();
         let n = a.ncols();
         let nnz = a.nnz();
@@ -557,6 +558,7 @@ impl CsrTransposePlan {
         client: &Client,
         a: &CsrMatrix<F>,
     ) -> Result<CsrMatrix<F>> {
+        crate::context::require_float_support::<F>(client, "transpose")?;
         if a.pattern_id() != self.src_pattern_id
             || a.nrows() != self.src_nrows
             || a.ncols() != self.src_ncols
@@ -627,6 +629,7 @@ impl CsrTransposePlan {
         a: &CsrMatrix<F>,
         a_t: &mut CsrMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "update_values")?;
         if a.pattern_id() != self.src_pattern_id
             || a.nrows() != self.src_nrows
             || a.ncols() != self.src_ncols
@@ -689,6 +692,7 @@ pub fn csr_transpose<F: Float + CubeElement>(
     client: &Client,
     a: &CsrMatrix<F>,
 ) -> Result<CsrMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "csr_transpose")?;
     let plan = CsrTransposePlan::analyze(client, a)?;
     plan.transpose(client, a)
 }
@@ -740,6 +744,7 @@ pub fn csr_spmv_op<F: Float + CubeElement + num_traits::Float>(
     beta: F,
     y: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "csr_spmv_op")?;
     match trans {
         Transpose::NoTrans => csr_spmv(client, alpha, a, x, beta, y),
         Transpose::Trans => {
@@ -1220,6 +1225,7 @@ pub fn csr_spmm<F: Float + CubeElement + num_traits::Float>(
     beta: F,
     c: &mut DenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "csr_spmm")?;
     let (m, k) = match trans_a {
         Transpose::NoTrans => (a.nrows(), a.ncols()),
         Transpose::Trans => (a.ncols(), a.nrows()),

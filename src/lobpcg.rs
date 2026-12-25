@@ -412,6 +412,7 @@ pub fn lobpcg_solve<F: Float + CubeElement + num_traits::Float>(
     x0: Option<&DenseMatrix<F>>,
     constraints: Option<&DenseMatrix<F>>,
 ) -> Result<SparseEigenResult<F>> {
+    crate::context::require_float_support::<F>(client, "lobpcg_solve")?;
     lobpcg_solve_generalized(client, a, None, precond, config, x0, constraints)
 }
 
@@ -480,6 +481,7 @@ pub fn lobpcg_solve_generalized<F: Float + CubeElement + num_traits::Float>(
     x0: Option<&DenseMatrix<F>>,
     constraints: Option<&DenseMatrix<F>>,
 ) -> Result<SparseEigenResult<F>> {
+    crate::context::require_float_support::<F>(client, "lobpcg_solve_generalized")?;
     let n = a.nrows();
     let k = config.num_eigenvalues;
     if n == 0 || k == 0 {

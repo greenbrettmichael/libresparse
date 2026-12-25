@@ -947,5 +947,17 @@ fn api_ergonomics_wgpu() {
     let ctx = GpuContext::wgpu();
     run_ergonomics_suite(&ctx);
     #[cfg(feature = "wgpu-spirv")]
-    run_refinement_report_check(&ctx);
+    if ctx.supports_f64() {
+        run_refinement_report_check(&ctx);
+    } else {
+        let res = ctx.dense_from_col_major(2, 2, &[4.0f64, 1.0, 1.0, 4.0]);
+        assert!(
+            matches!(
+                res,
+                Err(libresparse::LibreSparseError::UnsupportedPrecision(_))
+            ),
+            "expected UnsupportedPrecision, got {:?}",
+            res.err()
+        );
+    }
 }

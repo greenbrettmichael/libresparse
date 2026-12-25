@@ -6130,6 +6130,10 @@ pub fn mixed_precision_dense_cholesky_lowp_solve<F>(
 where
     F: Float + CubeElement + num_traits::Float,
 {
+    crate::context::require_float_support::<F>(
+        client,
+        "mixed_precision_dense_cholesky_lowp_solve",
+    )?;
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -6302,6 +6306,7 @@ pub fn mixed_precision_dense_lu_lowp_solve<F>(
 where
     F: Float + CubeElement + num_traits::Float,
 {
+    crate::context::require_float_support::<F>(client, "mixed_precision_dense_lu_lowp_solve")?;
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -6459,6 +6464,10 @@ pub fn mixed_precision_sparse_cholesky_lowp_solve<F>(
 where
     F: Float + CubeElement + num_traits::Float,
 {
+    crate::context::require_float_support::<F>(
+        client,
+        "mixed_precision_sparse_cholesky_lowp_solve",
+    )?;
     let n = a.nrows();
     if a.ncols() != n || solver_f32.dim() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -6655,6 +6664,7 @@ pub fn mixed_precision_sparse_lu_lowp_solve<F>(
 where
     F: Float + CubeElement + num_traits::Float,
 {
+    crate::context::require_float_support::<F>(client, "mixed_precision_sparse_lu_lowp_solve")?;
     let n = a.nrows();
     if a.ncols() != n || solver_f32.dim() != n {
         return Err(LibreSparseError::DimensionMismatch {

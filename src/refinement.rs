@@ -202,6 +202,7 @@ pub fn mixed_precision_dense_cholesky_solve(
     x: &mut DeviceVec<f64>,
     config: &RefinementConfig,
 ) -> Result<RefinementReport> {
+    crate::context::require_float_support::<f64>(client, "mixed_precision_dense_cholesky_solve")?;
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -349,6 +350,7 @@ pub fn mixed_precision_sparse_cholesky_refine(
     x: &mut DeviceVec<f64>,
     config: &RefinementConfig,
 ) -> Result<RefinementReport> {
+    crate::context::require_float_support::<f64>(client, "mixed_precision_sparse_cholesky_refine")?;
     let n = a.nrows();
     if a.ncols() != n || solver_f32.dim() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -485,6 +487,7 @@ pub fn mixed_precision_sparse_cholesky_solve(
     x: &mut DeviceVec<f64>,
     config: &RefinementConfig,
 ) -> Result<RefinementReport> {
+    crate::context::require_float_support::<f64>(client, "mixed_precision_sparse_cholesky_solve")?;
     let a_f32 = csr_cast_values::<f64, f32>(client, a);
     solver_f32.factorize(client, &a_f32)?;
     mixed_precision_sparse_cholesky_refine(client, a, solver_f32, b, x, config)
@@ -539,6 +542,7 @@ pub fn mixed_precision_dense_lu_solve(
     x: &mut DeviceVec<f64>,
     config: &RefinementConfig,
 ) -> Result<RefinementReport> {
+    crate::context::require_float_support::<f64>(client, "mixed_precision_dense_lu_solve")?;
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -772,6 +776,7 @@ pub fn mixed_precision_sparse_ldlt_refine(
     x: &mut DeviceVec<f64>,
     config: &RefinementConfig,
 ) -> Result<RefinementReport> {
+    crate::context::require_float_support::<f64>(client, "mixed_precision_sparse_ldlt_refine")?;
     refine_sparse_direct_f32(
         client,
         "mixed_precision_sparse_ldlt_refine",
@@ -834,6 +839,7 @@ pub fn mixed_precision_sparse_ldlt_solve(
     x: &mut DeviceVec<f64>,
     config: &RefinementConfig,
 ) -> Result<RefinementReport> {
+    crate::context::require_float_support::<f64>(client, "mixed_precision_sparse_ldlt_solve")?;
     let a_f32 = csr_cast_values::<f64, f32>(client, a);
     solver_f32.factorize(client, &a_f32)?;
     mixed_precision_sparse_ldlt_refine(client, a, solver_f32, b, x, config)
@@ -889,6 +895,7 @@ pub fn mixed_precision_sparse_lu_refine(
     x: &mut DeviceVec<f64>,
     config: &RefinementConfig,
 ) -> Result<RefinementReport> {
+    crate::context::require_float_support::<f64>(client, "mixed_precision_sparse_lu_refine")?;
     refine_sparse_direct_f32(
         client,
         "mixed_precision_sparse_lu_refine",
@@ -951,6 +958,7 @@ pub fn mixed_precision_sparse_lu_solve(
     x: &mut DeviceVec<f64>,
     config: &RefinementConfig,
 ) -> Result<RefinementReport> {
+    crate::context::require_float_support::<f64>(client, "mixed_precision_sparse_lu_solve")?;
     let a_f32 = csr_cast_values::<f64, f32>(client, a);
     solver_f32.factorize(client, &a_f32)?;
     mixed_precision_sparse_lu_refine(client, a, solver_f32, b, x, config)
@@ -966,6 +974,7 @@ struct F32DirectPreconditioner<'a, S: DirectSolver<f32> + ?Sized> {
 
 impl<S: DirectSolver<f32> + ?Sized> Preconditioner<f64> for F32DirectPreconditioner<'_, S> {
     fn apply(&self, client: &Client, r: &DeviceVec<f64>, z: &mut DeviceVec<f64>) -> Result<()> {
+        crate::context::require_float_support::<f64>(client, "apply")?;
         let mut r32 = self.r_f32.borrow_mut();
         let mut z32 = self.z_f32.borrow_mut();
         cast_vec_into(client, r, &mut r32)?;
@@ -1034,6 +1043,7 @@ where
     A: LinearOperator<f64> + ?Sized,
     S: DirectSolver<f32> + ?Sized,
 {
+    crate::context::require_float_support::<f64>(client, "mixed_precision_gmres_ir_refine")?;
     let n = op_f64.nrows();
     if solver_f32.dim() != n || b.len() != n || x.len() != n {
         return Err(LibreSparseError::DimensionMismatch {

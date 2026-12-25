@@ -363,6 +363,7 @@ impl<F: Float + CubeElement + num_traits::Float> InterpolativeDecomp<F> {
     /// # Errors
     /// Propagates any GPU BLAS-3 [`gemm`] error (such as [`LibreSparseError::DimensionMismatch`]).
     pub fn reconstruct(&self, client: &Client) -> Result<DenseMatrix<F>> {
+        crate::context::require_float_support::<F>(client, "reconstruct")?;
         let m = self.nrows();
         let n = self.ncols();
         let mut out = DenseMatrix::<F>::uninit(client, m, n);
@@ -398,6 +399,7 @@ impl<F: Float + CubeElement + num_traits::Float> InterpolativeDecomp<F> {
     /// - [`LibreSparseError::DimensionMismatch`] if `x.len() != self.ncols()` or
     ///   `y.len() != self.nrows()`.
     pub fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         let m = self.nrows();
         let n = self.ncols();
         let k = self.rank();
@@ -464,6 +466,7 @@ impl<F: Float + CubeElement + num_traits::Float> InterpolativeDecomp<F> {
         x: &DeviceVec<F>,
         y: &mut DeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply_transpose")?;
         let m = self.nrows();
         let n = self.ncols();
         let k = self.rank();
@@ -797,6 +800,7 @@ impl<F: Float + CubeElement + num_traits::Float> CurDecomposition<F> {
     /// # Errors
     /// Propagates any GPU BLAS-3 [`gemm`] error.
     pub fn reconstruct(&self, client: &Client) -> Result<DenseMatrix<F>> {
+        crate::context::require_float_support::<F>(client, "reconstruct")?;
         let m = self.nrows();
         let n = self.ncols();
         let kc = self.col_rank();
@@ -877,6 +881,7 @@ impl<F: Float + CubeElement + num_traits::Float> CurDecomposition<F> {
     /// - [`LibreSparseError::DimensionMismatch`] if `x.len() != self.ncols()` or
     ///   `y.len() != self.nrows()`.
     pub fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         let m = self.nrows();
         let n = self.ncols();
         let kc = self.col_rank();
@@ -950,6 +955,7 @@ impl<F: Float + CubeElement + num_traits::Float> CurDecomposition<F> {
         x: &DeviceVec<F>,
         y: &mut DeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply_transpose")?;
         let m = self.nrows();
         let n = self.ncols();
         let kc = self.col_rank();
@@ -1732,6 +1738,7 @@ pub fn interpolative_decomp<F: Float + CubeElement + num_traits::Float>(
     a: &DenseMatrix<F>,
     config: &IdConfig,
 ) -> Result<InterpolativeDecomp<F>> {
+    crate::context::require_float_support::<F>(client, "interpolative_decomp")?;
     let m = a.nrows();
     let n = a.ncols();
     config.validate(m, n)?;
@@ -1910,6 +1917,7 @@ pub fn cur_decomp<F: Float + CubeElement + num_traits::Float>(
     a: &DenseMatrix<F>,
     config: &CurConfig,
 ) -> Result<CurDecomposition<F>> {
+    crate::context::require_float_support::<F>(client, "cur_decomp")?;
     let m = a.nrows();
     let n = a.ncols();
     config.validate(m, n)?;

@@ -774,6 +774,7 @@ pub fn geqp3<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     a: &mut DenseMatrix<F>,
 ) -> Result<Geqp3Result<F>> {
+    crate::context::require_float_support::<F>(client, "geqp3")?;
     geqp3_partial(client, a, usize::MAX)
 }
 
@@ -1043,6 +1044,7 @@ pub fn qr_pivoted_solve<F: Float + CubeElement + num_traits::Float>(
     b: &DeviceVec<F>,
     rcond: Option<f64>,
 ) -> Result<QrPivotedSolveResult<F>> {
+    crate::context::require_float_support::<F>(client, "qr_pivoted_solve")?;
     let m = a.nrows();
     let n = a.ncols();
     if b.len() != m {
@@ -1179,6 +1181,7 @@ pub fn qr_pivoted_solve_mat<F: Float + CubeElement + num_traits::Float>(
     b: &DenseMatrix<F>,
     rcond: Option<f64>,
 ) -> Result<QrPivotedSolveMatResult<F>> {
+    crate::context::require_float_support::<F>(client, "qr_pivoted_solve_mat")?;
     let m = a.nrows();
     let n = a.ncols();
     let nrhs = b.ncols();

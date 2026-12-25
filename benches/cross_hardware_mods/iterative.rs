@@ -101,10 +101,13 @@ pub fn run<F: BenchFloat>(
     // 54. BiCGSTAB (2D 128^2 unsymmetric)
     if should_run("krylov_bicgstab_2d_128", filter) {
         let cell = run_guarded(|| {
-            let (n, rp, ci, vals) = build_unsym_2d::<F>(128, 0.05, 0.25);
+            let (n, rp, ci, vals) = build_unsym_2d::<F>(128, 0.15, 0.20);
             let a = CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap();
             let precond = JacobiPreconditioner::from_csr(client, &a).unwrap();
-            let b = DeviceVec::from_slice(client, &vec![one; n]);
+            let b_host: Vec<F> = (0..n)
+                .map(|i| F::from_f64_lossy(1.0 + 0.5 * super::det_val(i as u64 + 41)))
+                .collect();
+            let b = DeviceVec::from_slice(client, &b_host);
             let mut x = DeviceVec::<F>::zeros(client, n);
             let cfg = IterativeConfig {
                 max_iters: 300,

@@ -25,6 +25,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -518,14 +519,35 @@ def run_native_amd(
     cmd_rocm = [str(exe), "--mode", "rocm", "--json", str(out_rocm)]
     if only:
         cmd_rocm.extend(["--only", ",".join(only)])
-    print(f"\n>>> Running native_rocm: {' '.join(cmd_rocm)}", flush=True)
-    proc = subprocess.run(cmd_rocm, cwd=str(ROOT), env=env, check=False)
-    if proc.returncode == 0 and out_rocm.exists():
-        return [(rocm_meta, json.loads(out_rocm.read_text(encoding="utf-8"))["results"])]
+
+    last_rc = -1
+    last_results: dict[str, dict[str, dict[str, Any]]] | None = None
+    for attempt in range(2):
+        if out_rocm.exists():
+            out_rocm.unlink()
+        print(f"\n>>> Running native_rocm (attempt {attempt + 1}/2): {' '.join(cmd_rocm)}", flush=True)
+        proc = subprocess.run(cmd_rocm, cwd=str(ROOT), env=env, check=False)
+        last_rc = proc.returncode
+        if out_rocm.exists():
+            parsed = json.loads(out_rocm.read_text(encoding="utf-8"))["results"]
+            last_results = parsed
+            has_errors = any(
+                cell.get("status") == "error"
+                for precs in parsed.values()
+                for cell in precs.values()
+            )
+            if proc.returncode == 0 and not has_errors:
+                return [(rocm_meta, parsed)]
+        if attempt == 0:
+            print(">>> native_rocm encountered a runtime error; retrying once after 2s cooldown...", flush=True)
+            time.sleep(2.0)
+
+    if last_results is not None:
+        return [(rocm_meta, last_results)]
     return [
         (
             rocm_meta,
-            make_uniform_table(wids, "error", f"native_rocm exited with code {proc.returncode}"),
+            make_uniform_table(wids, "error", f"native_rocm exited with code {last_rc}"),
         )
     ]
 

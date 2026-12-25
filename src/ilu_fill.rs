@@ -1219,6 +1219,7 @@ impl<F: Float + CubeElement + num_traits::Float> IckPreconditioner<F> {
     /// # Errors
     /// Propagates all errors from [`Self::from_csr_with_config`].
     pub fn from_csr(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr")?;
         Self::from_csr_with_config(client, a, &IckConfig::default())
     }
 
@@ -1259,6 +1260,7 @@ impl<F: Float + CubeElement + num_traits::Float> IckPreconditioner<F> {
         a: &CsrMatrix<F>,
         config: &IckConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr_with_config")?;
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "IckPreconditioner::from_csr (matrix must be square)",
@@ -1329,6 +1331,7 @@ impl<F: Float + CubeElement + num_traits::Float> IckPreconditioner<F> {
     /// - [`LibreSparseError::NotPositiveDefinite`] if a non-positive pivot `d ≤ 0` is encountered.
     /// - [`LibreSparseError::DeviceError`] on GPU status readback failure.
     pub fn refactorize(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "refactorize")?;
         match &mut self.backend {
             IckBackend::Wavefront(inner) => inner.refactorize(client, a),
             IckBackend::ParIc(par) => par.refactorize(client, a),
@@ -1385,6 +1388,7 @@ impl<F: Float + CubeElement + num_traits::Float> IckPreconditioner<F> {
 
 impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for IckPreconditioner<F> {
     fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         match &self.backend {
             IckBackend::Wavefront(inner) => inner.apply(client, r, z),
             IckBackend::ParIc(par) => par.apply(client, r, z),
@@ -1811,6 +1815,7 @@ impl<F: Float + CubeElement + num_traits::Float> IlukPreconditioner<F> {
     /// # Errors
     /// Propagates all errors from [`Self::from_csr_with_config`].
     pub fn from_csr(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr")?;
         Self::from_csr_with_config(client, a, &IlukConfig::default())
     }
 
@@ -1850,6 +1855,7 @@ impl<F: Float + CubeElement + num_traits::Float> IlukPreconditioner<F> {
         a: &CsrMatrix<F>,
         config: &IlukConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr_with_config")?;
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "IlukPreconditioner::from_csr (matrix must be square)",
@@ -1919,6 +1925,7 @@ impl<F: Float + CubeElement + num_traits::Float> IlukPreconditioner<F> {
     /// - [`LibreSparseError::NumericalBreakdown`] if a zero pivot `u_{ii} == 0` is encountered.
     /// - [`LibreSparseError::DeviceError`] on GPU status readback failure.
     pub fn refactorize(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "refactorize")?;
         match &mut self.backend {
             IlukBackend::Wavefront(inner) => inner.refactorize(client, a),
             IlukBackend::ParIlu(par) => par.refactorize(client, a),
@@ -1974,6 +1981,7 @@ impl<F: Float + CubeElement + num_traits::Float> IlukPreconditioner<F> {
 
 impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for IlukPreconditioner<F> {
     fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         match &self.backend {
             IlukBackend::Wavefront(inner) => inner.apply(client, r, z),
             IlukBackend::ParIlu(par) => par.apply(client, r, z),
@@ -2044,6 +2052,7 @@ impl<F: Float + CubeElement + num_traits::Float> IlutPreconditioner<F> {
     /// # Errors
     /// Propagates all errors from [`Self::from_csr_with_config`].
     pub fn from_csr(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr")?;
         Self::from_csr_with_config(client, a, &IlutConfig::default())
     }
 
@@ -2086,6 +2095,7 @@ impl<F: Float + CubeElement + num_traits::Float> IlutPreconditioner<F> {
         a: &CsrMatrix<F>,
         config: &IlutConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr_with_config")?;
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "IlutPreconditioner::from_csr (matrix must be square)",
@@ -2438,6 +2448,7 @@ impl<F: Float + CubeElement + num_traits::Float> IlutPreconditioner<F> {
 
 impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for IlutPreconditioner<F> {
     fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         if r.len() != self.n || z.len() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "IlutPreconditioner::apply",

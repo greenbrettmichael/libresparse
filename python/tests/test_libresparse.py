@@ -953,6 +953,10 @@ def test_multi_gpu_distributed_spblas_and_krylov():
     # SpMV
     y = ls.mg_csr_spmv(mg, a, x_true)
     assert np.linalg.norm(y - b) / np.linalg.norm(b) < tol
+    if not mg.supports_f64:
+        a64 = _grid_2d_csr(4, 4, diag=4.5, nonsym=False, dtype=np.float64)
+        with pytest.raises(RuntimeError):
+            ls.mg_csr_spmv(mg, a64, np.ones(a64.shape[0], dtype=np.float64), dtype="float64")
 
     # SpMM (nrhs = 3)
     bmat = np.column_stack([x_true, 2.0 * x_true, -0.5 * x_true]).astype(dtype)

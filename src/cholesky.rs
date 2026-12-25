@@ -4104,6 +4104,7 @@ pub fn potrf_device_status<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     a: &mut DenseMatrix<F>,
 ) -> Result<CholeskyStatus> {
+    crate::context::require_float_support::<F>(client, "potrf_device_status")?;
     if a.nrows() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "potrf (matrix A must be square)",
@@ -4195,6 +4196,7 @@ pub fn potrf<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     a: &mut DenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "potrf")?;
     let status = potrf_device_status(client, a)?;
     status.check(client)
 }
@@ -6217,6 +6219,7 @@ pub fn potrf_uplo_device_status<F: Float + CubeElement + num_traits::Float>(
     uplo: Uplo,
     a: &mut DenseMatrix<F>,
 ) -> Result<CholeskyStatus> {
+    crate::context::require_float_support::<F>(client, "potrf_uplo_device_status")?;
     if a.nrows() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "potrf_uplo (matrix A must be square)",
@@ -6286,6 +6289,7 @@ pub fn potrf_uplo<F: Float + CubeElement + num_traits::Float>(
     uplo: Uplo,
     a: &mut DenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "potrf_uplo")?;
     let status = potrf_uplo_device_status(client, uplo, a)?;
     status.check(client)
 }
@@ -6768,6 +6772,7 @@ pub fn potrs_uplo<F: Float + CubeElement + num_traits::Float>(
     factor: &DenseMatrix<F>,
     b: &mut DenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "potrs_uplo")?;
     if factor.nrows() != factor.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "potrs_uplo (factor must be square)",
@@ -7053,6 +7058,7 @@ pub fn potrs_vec_uplo<F: Float + CubeElement + num_traits::Float>(
     factor: &DenseMatrix<F>,
     x: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "potrs_vec_uplo")?;
     if factor.nrows() != factor.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "potrs_vec_uplo (factor must be square)",
@@ -7102,6 +7108,7 @@ pub fn potrs<F: Float + CubeElement + num_traits::Float>(
     l: &DenseMatrix<F>,
     b: &mut DenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "potrs")?;
     potrs_uplo(client, Uplo::Lower, l, b)
 }
 
@@ -7129,6 +7136,7 @@ pub fn potrs_vec<F: Float + CubeElement + num_traits::Float>(
     l: &DenseMatrix<F>,
     x: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "potrs_vec")?;
     potrs_vec_uplo(client, Uplo::Lower, l, x)
 }
 
@@ -7233,6 +7241,7 @@ impl<F: Float + CubeElement + num_traits::Float> DenseCholesky<F> {
     /// # References
     /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §4.2.
     pub fn factorize_new(client: &Client, uplo: Uplo, a: &DenseMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "factorize_new")?;
         let mut solver = Self::new(uplo);
         solver.factorize(client, a)?;
         Ok(solver)
@@ -7259,6 +7268,7 @@ impl<F: Float + CubeElement + num_traits::Float> DenseCholesky<F> {
     /// # References
     /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §4.2.
     pub fn factorize(&mut self, client: &Client, a: &DenseMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize")?;
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "DenseCholesky::factorize (matrix must be square)",
@@ -7308,6 +7318,7 @@ impl<F: Float + CubeElement + num_traits::Float> DenseCholesky<F> {
     /// # References
     /// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §4.2.
     pub fn factorize_in_place(&mut self, client: &Client, mut a: DenseMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize_in_place")?;
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "DenseCholesky::factorize_in_place (matrix must be square)",
@@ -7345,6 +7356,7 @@ impl<F: Float + CubeElement + num_traits::Float> DenseCholesky<F> {
     /// - Anderson, E., Bai, Z., Bischof, C., et al. (1999). *LAPACK Users' Guide* (3rd ed.),
     ///   `xPOTRS`. SIAM.
     pub fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("DenseCholesky"));
         }
@@ -7401,6 +7413,7 @@ impl<F: Float + CubeElement + num_traits::Float> DenseCholesky<F> {
         b: &DenseMatrix<F>,
         x: &mut DenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_mat")?;
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("DenseCholesky"));
         }

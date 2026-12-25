@@ -3805,6 +3805,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
         col_ind: &[i32],
         ordering: Ordering,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze")?;
         Self::analyze_with_config(client, n, row_ptr, col_ind, ordering, LdltConfig::default())
     }
 
@@ -3845,6 +3846,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
         ordering: Ordering,
         config: LdltConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_with_config")?;
         let symbolic =
             SymbolicCholesky::analyze_with_config(n, row_ptr, col_ind, ordering, config.supernode)?;
         Ok(Self::from_symbolic_with_config(client, symbolic, config))
@@ -3883,6 +3885,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
         a: &CsrMatrix<Src>,
         ordering: Ordering,
     ) -> Result<Self> {
+        crate::context::require_float_support::<Src>(client, "analyze_csr")?;
         Self::analyze_csr_with_config(client, a, ordering, LdltConfig::default())
     }
 
@@ -3917,6 +3920,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
         ordering: Ordering,
         config: LdltConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<Src>(client, "analyze_csr_with_config")?;
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "SparseLdlt::analyze_csr (matrix must be square)",
@@ -4450,6 +4454,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
         client: &Client,
         a: &CsrMatrix<F>,
     ) -> Result<LdltInertiaStatus> {
+        crate::context::require_float_support::<F>(client, "factorize_device_status")?;
         let n = self.symbolic.n;
         if a.nrows() != n || a.ncols() != n {
             return Err(LibreSparseError::DimensionMismatch {
@@ -5080,6 +5085,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
     /// - [`LibreSparseError::SingularMatrix`] if an unrecoverable singular pivot occurs (for
     ///   instance when `static_pivot_eps == 0.0` and a zero pivot is encountered).
     pub fn factorize(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<Inertia> {
+        crate::context::require_float_support::<F>(client, "factorize")?;
         self.factorized = false;
         let status = self.factorize_device_status(client, a)?;
         let inertia = match status.read_inertia(client) {
@@ -5134,6 +5140,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
     /// - [`LibreSparseError::DimensionMismatch`] if `b.len()` or `x.len()` does not equal
     ///   [`Self::dim`].
     pub fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("SparseLdlt"));
         }
@@ -5447,6 +5454,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
         b: &DenseMatrix<F>,
         x: &mut DenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_mat")?;
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("SparseLdlt"));
         }
@@ -5536,6 +5544,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
     /// - [`LibreSparseError::NotFactorized`] if the solver has not been factorized yet.
     /// - [`LibreSparseError::DimensionMismatch`] if `b.nrows() != self.dim()`.
     pub fn solve_mat_in_place(&mut self, client: &Client, b: &mut DenseMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_mat_in_place")?;
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("SparseLdlt"));
         }
@@ -5597,6 +5606,7 @@ impl<F: Float + CubeElement + num_traits::Float> crate::traits::DirectSolver<F> 
     }
 
     fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         SparseLdlt::solve(self, client, b, x)
     }
 
@@ -5606,6 +5616,7 @@ impl<F: Float + CubeElement + num_traits::Float> crate::traits::DirectSolver<F> 
         b: &DenseMatrix<F>,
         x: &mut DenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_mat")?;
         SparseLdlt::solve_mat(self, client, b, x)
     }
 }

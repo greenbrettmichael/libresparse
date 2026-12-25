@@ -376,6 +376,7 @@ impl<F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<F> {
     ///   during numeric factorization.
     /// - [`LibreSparseError::DeviceError`] on GPU readback or transfer failure.
     pub fn from_csr(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr")?;
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "Ic0Preconditioner::from_csr (matrix must be square)",
@@ -578,6 +579,7 @@ impl<F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<F> {
     ///   the symbolic analysis from [`Self::from_csr`].
     /// - Propagates errors from updating the transposed factor `Lᵀ`.
     pub fn refactorize_unchecked(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "refactorize_unchecked")?;
         if a.nrows() != self.n || a.ncols() != self.n || a.nnz() != self.src_nnz {
             return Err(LibreSparseError::InvalidCsr(
                 "Ic0Preconditioner::refactorize: matrix dimensions/nnz do not match analysis"
@@ -689,6 +691,7 @@ impl<F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<F> {
     ///   any diagonal pivot satisfied `d ≤ 0`.
     /// - [`LibreSparseError::DeviceError`] if reading the device flag fails.
     pub fn check_status(&self, client: &Client) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "check_status")?;
         if self.n == 0 {
             return Ok(());
         }
@@ -728,6 +731,7 @@ impl<F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<F> {
     /// - [`LibreSparseError::NotPositiveDefinite`] if a non-positive pivot `d ≤ 0` is encountered.
     /// - [`LibreSparseError::DeviceError`] on GPU readback failure.
     pub fn refactorize(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "refactorize")?;
         self.refactorize_unchecked(client, a)?;
         self.check_status(client)
     }
@@ -753,6 +757,7 @@ impl<F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<F> {
 
 impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for Ic0Preconditioner<F> {
     fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         if self.n == 0 {
             return Ok(());
         }
@@ -984,6 +989,7 @@ impl<F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<F> {
     ///   during numeric factorization.
     /// - [`LibreSparseError::DeviceError`] on GPU readback or transfer failure.
     pub fn from_csr(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr")?;
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "Ilu0Preconditioner::from_csr (matrix must be square)",
@@ -1193,6 +1199,7 @@ impl<F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<F> {
     /// - [`LibreSparseError::InvalidCsr`] if `a`'s dimensions, `nnz`, or `pattern_id` do not match
     ///   the symbolic analysis from [`Self::from_csr`].
     pub fn refactorize_unchecked(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "refactorize_unchecked")?;
         if a.nrows() != self.n || a.ncols() != self.n || a.nnz() != self.src_nnz {
             return Err(LibreSparseError::InvalidCsr(
                 "Ilu0Preconditioner::refactorize: matrix dimensions/nnz do not match analysis"
@@ -1296,6 +1303,7 @@ impl<F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<F> {
     /// - [`LibreSparseError::NumericalBreakdown`] if a zero pivot `u_{ii} == 0` occurred.
     /// - [`LibreSparseError::DeviceError`] if reading the device flag fails.
     pub fn check_status(&self, client: &Client) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "check_status")?;
         if self.n == 0 {
             return Ok(());
         }
@@ -1336,6 +1344,7 @@ impl<F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<F> {
     /// - [`LibreSparseError::NumericalBreakdown`] if a zero pivot `u_{ii} == 0` is encountered.
     /// - [`LibreSparseError::DeviceError`] on GPU readback failure.
     pub fn refactorize(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "refactorize")?;
         self.refactorize_unchecked(client, a)?;
         self.check_status(client)
     }
@@ -1362,6 +1371,7 @@ impl<F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<F> {
 
 impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for Ilu0Preconditioner<F> {
     fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         if self.n == 0 {
             return Ok(());
         }
@@ -1589,6 +1599,7 @@ impl<F: Float + CubeElement> BlockJacobiPreconditioner<F> {
     ///   batched Cholesky factorization.
     /// - [`LibreSparseError::DeviceError`] if a device operation or status readback fails.
     pub fn from_csr(client: &Client, a: &CsrMatrix<F>, block_size: usize) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr")?;
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "BlockJacobiPreconditioner::from_csr (matrix must be square)",
@@ -1634,6 +1645,7 @@ impl<F: Float + CubeElement> BlockJacobiPreconditioner<F> {
     /// - [`LibreSparseError::NotPositiveDefinite`] if any updated diagonal block is not SPD.
     /// - [`LibreSparseError::DeviceError`] if a device operation fails.
     pub fn refactorize(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "refactorize")?;
         if a.nrows() != self.n || a.ncols() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "BlockJacobiPreconditioner::refactorize",
@@ -1696,6 +1708,7 @@ impl<F: Float + CubeElement> BlockJacobiPreconditioner<F> {
         n: usize,
         mut blocks: BatchedDenseMatrix<F>,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_blocks")?;
         if blocks.nrows() != blocks.ncols() || blocks.nrows() == 0 {
             return Err(LibreSparseError::InvalidConfig(
                 "BlockJacobiPreconditioner::from_blocks requires non-empty square blocks".into(),
@@ -1733,6 +1746,7 @@ impl<F: Float + CubeElement> BlockJacobiPreconditioner<F> {
 
 impl<F: Float + CubeElement> Preconditioner<F> for BlockJacobiPreconditioner<F> {
     fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         if r.len() != self.n || z.len() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "BlockJacobiPreconditioner::apply",

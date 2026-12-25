@@ -2360,6 +2360,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
         col_ind: &[i32],
         ordering: Ordering,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze")?;
         let symbolic = SymbolicCholesky::analyze(n, row_ptr, col_ind, ordering)?;
         Ok(Self::from_symbolic(client, symbolic))
     }
@@ -2401,6 +2402,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
         ordering: Ordering,
         config: SupernodeConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_with_config")?;
         let symbolic =
             SymbolicCholesky::analyze_with_config(n, row_ptr, col_ind, ordering, config)?;
         Ok(Self::from_symbolic(client, symbolic))
@@ -2440,6 +2442,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
         a: &CsrMatrix<Src>,
         ordering: Ordering,
     ) -> Result<Self> {
+        crate::context::require_float_support::<Src>(client, "analyze_csr")?;
         Self::analyze_csr_with_config(client, a, ordering, SupernodeConfig::default())
     }
 
@@ -2476,6 +2479,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
         ordering: Ordering,
         config: SupernodeConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<Src>(client, "analyze_csr_with_config")?;
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "SparseCholesky::analyze_csr (matrix must be square)",
@@ -3058,6 +3062,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
         client: &Client,
         a: &CsrMatrix<F>,
     ) -> Result<CholeskyStatus> {
+        crate::context::require_float_support::<F>(client, "factorize_device_status")?;
         let n = self.symbolic.dim();
         if a.nrows() != n || a.ncols() != n {
             return Err(LibreSparseError::DimensionMismatch {
@@ -3690,6 +3695,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
     /// - [`LibreSparseError::NotPositiveDefinite`] if a zero or negative diagonal pivot is
     ///   encountered during factorization.
     pub fn factorize(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize")?;
         self.factorized = false;
         let status = self.factorize_device_status(client, a)?;
         if let Err(err) = status.check(client) {
@@ -4070,6 +4076,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
     /// - [`LibreSparseError::DimensionMismatch`] if `b.len()` or `x.len()` does not equal
     ///   [`Self::dim`].
     pub fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("SparseCholesky"));
         }
@@ -4167,6 +4174,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
         b: &DenseMatrix<F>,
         x: &mut DenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_mat")?;
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("SparseCholesky"));
         }

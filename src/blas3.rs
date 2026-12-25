@@ -8378,6 +8378,7 @@ pub fn gemm<F: Float + CubeElement + num_traits::Float>(
     beta: F,
     c: &mut DenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "gemm")?;
     let (m, ka) = match trans_a {
         Transpose::NoTrans => (a.nrows(), a.ncols()),
         Transpose::Trans => (a.ncols(), a.nrows()),
@@ -8885,6 +8886,7 @@ pub fn syrk<F: Float + CubeElement + num_traits::Float>(
     beta: F,
     c: &mut DenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "syrk")?;
     if c.nrows() != c.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "syrk (C must be square)",
@@ -9455,6 +9457,7 @@ pub fn trsm<F: Float + CubeElement + num_traits::Float>(
     a: &DenseMatrix<F>,
     b: &mut DenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "trsm")?;
     if a.nrows() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "trsm (matrix A must be square)",
@@ -9532,6 +9535,7 @@ pub fn gemm_view<F: Float + CubeElement + num_traits::Float>(
     beta: F,
     c: &mut DenseViewMut<'_, F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "gemm_view")?;
     let (m, ka) = match trans_a {
         Transpose::NoTrans => (a.nrows(), a.ncols()),
         Transpose::Trans => (a.ncols(), a.nrows()),
@@ -9623,6 +9627,7 @@ pub fn syrk_view<F: Float + CubeElement + num_traits::Float>(
     beta: F,
     c: &mut DenseViewMut<'_, F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "syrk_view")?;
     if c.nrows() != c.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "syrk_view (C must be square)",
@@ -9704,6 +9709,7 @@ pub fn trsm_view<F: Float + CubeElement + num_traits::Float>(
     a: DenseView<'_, F>,
     b: &mut DenseViewMut<'_, F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "trsm_view")?;
     if a.nrows() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "trsm_view (matrix A must be square)",

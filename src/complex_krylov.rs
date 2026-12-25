@@ -558,6 +558,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexJacobiPreconditioner<F> 
     /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
     ///   Section 10.2.
     pub fn from_csr(client: &Client, a: &ComplexCsrMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr")?;
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "ComplexJacobiPreconditioner::from_csr (matrix must be square)",
@@ -691,6 +692,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexIc0Preconditioner<F> {
     /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
     ///   Section 10.3.2.
     pub fn from_csr(client: &Client, a: &ComplexCsrMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr")?;
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "ComplexIc0Preconditioner::from_csr (matrix must be square)",
@@ -919,6 +921,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexIlu0Preconditioner<F> {
     /// - Y. Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM,
     ///   Section 10.3.1.
     pub fn from_csr(client: &Client, a: &ComplexCsrMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr")?;
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "ComplexIlu0Preconditioner::from_csr (matrix must be square)",
@@ -1284,6 +1287,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexPcgSolver<F> {
         Op: ComplexLinearOperator<F> + ?Sized,
         P: ComplexPreconditioner<F> + ?Sized,
     {
+        crate::context::require_float_support::<F>(client, "solve")?;
         config.validate()?;
         let n = check_dims(op, b, x, "ComplexPcgSolver::solve")?;
         if n == 0 {
@@ -1499,6 +1503,7 @@ where
     Op: ComplexLinearOperator<F> + ?Sized,
     P: ComplexPreconditioner<F> + ?Sized,
 {
+    crate::context::require_float_support::<F>(client, "zpcg_solve")?;
     let mut solver = ComplexPcgSolver::new(client, op.nrows());
     solver.solve(client, op, precond, b, x, config)
 }
@@ -1661,6 +1666,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexGmresSolver<F> {
         Op: ComplexLinearOperator<F> + ?Sized,
         P: ComplexPreconditioner<F> + ?Sized,
     {
+        crate::context::require_float_support::<F>(client, "solve")?;
         let n = check_dims(op, b, x, "ComplexGmresSolver::solve")?;
         if n == 0 {
             return Ok(make_report(true, 0, 0.0, 0.0, 0.0));
@@ -2022,6 +2028,7 @@ where
     Op: ComplexLinearOperator<F> + ?Sized,
     P: ComplexPreconditioner<F> + ?Sized,
 {
+    crate::context::require_float_support::<F>(client, "zgmres_solve")?;
     let mut solver = ComplexGmresSolver::new(client, op.nrows(), config.restart);
     solver.solve(client, op, precond, b, x, config)
 }
@@ -2165,6 +2172,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexBiCgStabSolver<F> {
         Op: ComplexLinearOperator<F> + ?Sized,
         P: ComplexPreconditioner<F> + ?Sized,
     {
+        crate::context::require_float_support::<F>(client, "solve")?;
         config.validate()?;
         let n = check_dims(op, b, x, "ComplexBiCgStabSolver::solve")?;
         if n == 0 {
@@ -2434,6 +2442,7 @@ where
     Op: ComplexLinearOperator<F> + ?Sized,
     P: ComplexPreconditioner<F> + ?Sized,
 {
+    crate::context::require_float_support::<F>(client, "zbicgstab_solve")?;
     let mut solver = ComplexBiCgStabSolver::new(client, op.nrows());
     solver.solve(client, op, precond, b, x, config)
 }
@@ -2581,6 +2590,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexMinresSolver<F> {
         Op: ComplexLinearOperator<F> + ?Sized,
         P: ComplexPreconditioner<F> + ?Sized,
     {
+        crate::context::require_float_support::<F>(client, "solve")?;
         config.validate()?;
         let n = check_dims(op, b, x, "ComplexMinresSolver::solve")?;
         if n == 0 {
@@ -2827,6 +2837,7 @@ where
     Op: ComplexLinearOperator<F> + ?Sized,
     P: ComplexPreconditioner<F> + ?Sized,
 {
+    crate::context::require_float_support::<F>(client, "zminres_solve")?;
     let mut solver = ComplexMinresSolver::new(client, op.nrows());
     solver.solve(client, op, precond, b, x, config)
 }
@@ -2975,6 +2986,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexCocgSolver<F> {
         Op: ComplexLinearOperator<F> + ?Sized,
         P: ComplexPreconditioner<F> + ?Sized,
     {
+        crate::context::require_float_support::<F>(client, "solve")?;
         config.validate()?;
         let n = check_dims(op, b, x, "ComplexCocgSolver::solve")?;
         if n == 0 {
@@ -3211,6 +3223,7 @@ where
     Op: ComplexLinearOperator<F> + ?Sized,
     P: ComplexPreconditioner<F> + ?Sized,
 {
+    crate::context::require_float_support::<F>(client, "zcocg_solve")?;
     let mut solver = ComplexCocgSolver::new(client, op.nrows());
     solver.solve(client, op, precond, b, x, config)
 }
@@ -3351,6 +3364,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexCsymSolver<F> {
     where
         Op: ComplexLinearOperator<F> + ?Sized,
     {
+        crate::context::require_float_support::<F>(client, "solve")?;
         config.validate()?;
         let n = check_dims(op, b, x, "ComplexCsymSolver::solve")?;
         if n == 0 {
@@ -3569,6 +3583,7 @@ where
     F: Float + CubeElement + num_traits::Float,
     Op: ComplexLinearOperator<F> + ?Sized,
 {
+    crate::context::require_float_support::<F>(client, "zcsym_solve")?;
     let mut solver = ComplexCsymSolver::new(client, op.nrows());
     solver.solve(client, op, b, x, config)
 }

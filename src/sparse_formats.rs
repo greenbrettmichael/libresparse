@@ -196,6 +196,7 @@ impl<F: Float + CubeElement> SellCsMatrix<F> {
     /// - [`LibreSparseError::InvalidConfig`] if the padded `SELL-C-σ` buffer size overflows
     ///   `usize`.
     pub fn from_csr(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr")?;
         csr_to_sellcs_with_config(client, a, SellCsConfig::default())
     }
 
@@ -219,6 +220,7 @@ impl<F: Float + CubeElement> SellCsMatrix<F> {
         a: &CsrMatrix<F>,
         config: SellCsConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr_with_config")?;
         csr_to_sellcs_with_config(client, a, config)
     }
 
@@ -237,6 +239,7 @@ impl<F: Float + CubeElement> SellCsMatrix<F> {
     /// - [`LibreSparseError::InvalidCsr`] if reconstructing the resulting CSR matrix fails
     ///   validation.
     pub fn to_csr(&self, client: &Client) -> Result<CsrMatrix<F>> {
+        crate::context::require_float_support::<F>(client, "to_csr")?;
         sellcs_to_csr(client, self)
     }
 }
@@ -476,6 +479,7 @@ pub fn csr_to_sellcs<F: Float + CubeElement>(
     client: &Client,
     a: &CsrMatrix<F>,
 ) -> Result<SellCsMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "csr_to_sellcs")?;
     csr_to_sellcs_with_config(client, a, SellCsConfig::default())
 }
 
@@ -510,6 +514,7 @@ pub fn csr_to_sellcs_with_config<F: Float + CubeElement>(
     a: &CsrMatrix<F>,
     config: SellCsConfig,
 ) -> Result<SellCsMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "csr_to_sellcs_with_config")?;
     if config.slice_size == 0 {
         return Err(LibreSparseError::InvalidConfig(
             "SellCsConfig::slice_size must be >= 1".into(),
@@ -644,6 +649,7 @@ pub fn sellcs_to_csr<F: Float + CubeElement>(
     client: &Client,
     a: &SellCsMatrix<F>,
 ) -> Result<CsrMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "sellcs_to_csr")?;
     let nrows = a.nrows;
     let ncols = a.ncols;
     if nrows == 0 || a.sell_values_size == 0 {
@@ -718,6 +724,7 @@ pub fn sellcs_spmv<F: Float + CubeElement>(
     alpha: F,
     beta: F,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "sellcs_spmv")?;
     if x.len() != a.ncols {
         return Err(LibreSparseError::DimensionMismatch {
             context: "sellcs_spmv (x.len vs a.ncols)",
@@ -794,6 +801,7 @@ pub fn sellcs_spmv_op<F: Float + CubeElement + num_traits::Float>(
     alpha: F,
     beta: F,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "sellcs_spmv_op")?;
     match op {
         Transpose::NoTrans => sellcs_spmv(client, a, x, y, alpha, beta),
         Transpose::Trans => {
@@ -837,6 +845,7 @@ pub fn sellcs_spmm<F: Float + CubeElement>(
     alpha: F,
     beta: F,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "sellcs_spmm")?;
     if b.nrows() != a.ncols {
         return Err(LibreSparseError::DimensionMismatch {
             context: "sellcs_spmm (b.nrows vs a.ncols)",
@@ -886,10 +895,12 @@ impl<F: Float + CubeElement + num_traits::Float> LinearOperator<F> for SellCsMat
     }
 
     fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         sellcs_spmv(client, self, x, y, F::new(1.0), F::new(0.0))
     }
 
     fn apply_mat(&self, client: &Client, x: &DenseMatrix<F>, y: &mut DenseMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply_mat")?;
         sellcs_spmm(client, self, x, y, F::new(1.0), F::new(0.0))
     }
 }
@@ -968,6 +979,7 @@ impl<F: Float + CubeElement> BlockedEllMatrix<F> {
         ell_col_ind: &[i32],
         ell_values: &[F],
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_host")?;
         if block_size == 0 {
             return Err(LibreSparseError::InvalidConfig(
                 "BlockedEllMatrix: block_size must be >= 1".into(),
@@ -1037,6 +1049,7 @@ impl<F: Float + CubeElement> BlockedEllMatrix<F> {
     /// - [`LibreSparseError::InvalidConfig`] if `block_size == 0`.
     /// - [`LibreSparseError::DeviceError`] if reading the CSR pattern to the host fails.
     pub fn from_csr(client: &Client, a: &CsrMatrix<F>, block_size: usize) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr")?;
         csr_to_blocked_ell(client, a, block_size)
     }
 
@@ -1053,6 +1066,7 @@ impl<F: Float + CubeElement> BlockedEllMatrix<F> {
     /// # Errors
     /// - [`LibreSparseError::DeviceError`] if reading the BSR block pattern to the host fails.
     pub fn from_bsr(client: &Client, a: &BsrMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_bsr")?;
         bsr_to_blocked_ell(client, a)
     }
 
@@ -1119,6 +1133,7 @@ impl<F: Float + CubeElement> BlockedEllMatrix<F> {
     /// # Errors
     /// - [`LibreSparseError::DeviceError`] if reading the device buffers fails.
     pub fn to_host(&self, client: &Client) -> Result<(Vec<i32>, Vec<F>)> {
+        crate::context::require_float_support::<F>(client, "to_host")?;
         let mut ci = self.ell_col_ind.to_vec(client)?;
         let mut vals = self.ell_values.to_vec(client)?;
         ci.truncate(self.num_block_rows * self.max_blocks_per_row);
@@ -1143,6 +1158,7 @@ impl<F: Float + CubeElement> BlockedEllMatrix<F> {
     where
         F: num_traits::Float,
     {
+        crate::context::require_float_support::<F>(client, "to_csr")?;
         blocked_ell_to_csr(client, self)
     }
 }
@@ -1616,6 +1632,7 @@ pub fn csr_to_blocked_ell<F: Float + CubeElement>(
     a: &CsrMatrix<F>,
     block_size: usize,
 ) -> Result<BlockedEllMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "csr_to_blocked_ell")?;
     if block_size == 0 {
         return Err(LibreSparseError::InvalidConfig(
             "csr_to_blocked_ell: block_size must be >= 1".into(),
@@ -1725,6 +1742,7 @@ pub fn bsr_to_blocked_ell<F: Float + CubeElement>(
     client: &Client,
     a: &BsrMatrix<F>,
 ) -> Result<BlockedEllMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "bsr_to_blocked_ell")?;
     let bs = a.block_size();
     let num_block_rows = a.num_block_rows();
     let num_block_cols = a.num_block_cols();
@@ -1802,6 +1820,7 @@ pub fn blocked_ell_to_csr<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     a: &BlockedEllMatrix<F>,
 ) -> Result<CsrMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "blocked_ell_to_csr")?;
     let (ci, vals) = a.to_host(client)?;
     let bs = a.block_size;
     let mb = a.max_blocks_per_row;
@@ -1880,6 +1899,7 @@ pub fn blocked_ell_spmv<F: Float + CubeElement>(
     alpha: F,
     beta: F,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "blocked_ell_spmv")?;
     if x.len() != a.ncols {
         return Err(LibreSparseError::DimensionMismatch {
             context: "blocked_ell_spmv (x.len vs a.ncols)",
@@ -1977,6 +1997,7 @@ pub fn blocked_ell_spmv_op<F: Float + CubeElement + num_traits::Float>(
     alpha: F,
     beta: F,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "blocked_ell_spmv_op")?;
     match op {
         Transpose::NoTrans => blocked_ell_spmv(client, a, x, y, alpha, beta),
         Transpose::Trans => {
@@ -2021,6 +2042,7 @@ pub fn blocked_ell_spmm<F: Float + CubeElement>(
     alpha: F,
     beta: F,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "blocked_ell_spmm")?;
     if b.nrows() != a.ncols {
         return Err(LibreSparseError::DimensionMismatch {
             context: "blocked_ell_spmm (b.nrows vs a.ncols)",
@@ -2096,10 +2118,12 @@ impl<F: Float + CubeElement + num_traits::Float> LinearOperator<F> for BlockedEl
     }
 
     fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         blocked_ell_spmv(client, self, x, y, F::new(1.0), F::new(0.0))
     }
 
     fn apply_mat(&self, client: &Client, x: &DenseMatrix<F>, y: &mut DenseMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply_mat")?;
         blocked_ell_spmm(client, self, x, y, F::new(1.0), F::new(0.0))
     }
 }

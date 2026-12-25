@@ -797,6 +797,7 @@ pub fn zheevd<F: Float + CubeElement + num_traits::Float>(
     job: EigJob,
     a: &ComplexDenseMatrix<F>,
 ) -> Result<ComplexEigenResult<F>> {
+    crate::context::require_float_support::<F>(client, "zheevd")?;
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -979,6 +980,7 @@ pub fn zhegvd<F: Float + CubeElement + num_traits::Float>(
     a: &ComplexDenseMatrix<F>,
     b: &ComplexDenseMatrix<F>,
 ) -> Result<ComplexEigenResult<F>> {
+    crate::context::require_float_support::<F>(client, "zhegvd")?;
     let n = a.nrows();
     if a.ncols() != n || b.nrows() != n || b.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -2082,6 +2084,7 @@ pub fn zgesvd<F: Float + CubeElement + num_traits::Float>(
     job: SvdJob,
     a: &ComplexDenseMatrix<F>,
 ) -> Result<ComplexSvdResult<F>> {
+    crate::context::require_float_support::<F>(client, "zgesvd")?;
     let m = a.nrows();
     let n = a.ncols();
     if m >= n {

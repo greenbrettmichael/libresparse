@@ -504,6 +504,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
     ///
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_DATA_DIAG`.
     pub fn extract_diag(&self, client: &Client) -> Result<DeviceVec<F>> {
+        crate::context::require_float_support::<F>(client, "extract_diag")?;
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized(
                 "SparseCholesky::extract_diag",
@@ -554,6 +555,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
     ///
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn logdet(&self, client: &Client) -> Result<LogDetResult> {
+        crate::context::require_float_support::<F>(client, "logdet")?;
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("SparseCholesky::logdet"));
         }
@@ -618,6 +620,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
     /// - J. W. H. Liu (1992), *The Multifrontal Method for Sparse Matrix Solution: Theory and
     ///   Practice*, SIAM Review 34(1), 82–109.
     pub fn factorize_shifted(&mut self, client: &Client, a: &CsrMatrix<F>, sigma: F) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize_shifted")?;
         let shifted = csr_shifted_device_copy(client, a, sigma, None)?;
         self.factorize(client, &shifted)
     }
@@ -657,6 +660,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
         a: &CsrMatrix<F>,
         diag_shift: &DeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize_shifted_diag")?;
         let shifted = csr_shifted_device_copy(client, a, F::new(1.0), Some(diag_shift))?;
         self.factorize(client, &shifted)
     }
@@ -703,6 +707,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
         x: &mut DeviceVec<F>,
         config: &IrConfig,
     ) -> Result<IrReport> {
+        crate::context::require_float_support::<F>(client, "solve_refined")?;
         self.solve(client, b, x)?;
         let n = b.len();
         if n == 0 {
@@ -797,6 +802,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
         x: &mut DenseMatrix<F>,
         config: &IrConfig,
     ) -> Result<IrReport> {
+        crate::context::require_float_support::<F>(client, "solve_mat_refined")?;
         self.solve_mat(client, b, x)?;
         let n = b.nrows();
         let nrhs = b.ncols();
@@ -882,6 +888,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
     /// - L. Lin, C. Yang, J. C. Meza, J. Lu, L. Ying & W. E (2011), *SelInv — An Algorithm for
     ///   Selected Inversion of a Sparse Symmetric Matrix*, ACM Trans. Math. Softw. 37(4), 40.
     pub fn selected_diag_inv(&self, client: &Client) -> Result<DeviceVec<F>> {
+        crate::context::require_float_support::<F>(client, "selected_diag_inv")?;
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized(
                 "SparseCholesky::selected_diag_inv",
@@ -1159,6 +1166,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
     ///   Symmetric Linear Equations*, ACM Trans. Math. Softw. 9(3), 302–325.
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_DATA_DIAG`.
     pub fn extract_diag(&self, client: &Client) -> Result<DeviceVec<F>> {
+        crate::context::require_float_support::<F>(client, "extract_diag")?;
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("SparseLdlt::extract_diag"));
         }
@@ -1207,6 +1215,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
     ///   Symmetric Linear Equations*, ACM Trans. Math. Softw. 9(3), 302–325.
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn logdet(&self, client: &Client) -> Result<LogDetResult> {
+        crate::context::require_float_support::<F>(client, "logdet")?;
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("SparseLdlt::logdet"));
         }
@@ -1318,6 +1327,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
         a: &CsrMatrix<F>,
         sigma: F,
     ) -> Result<Inertia> {
+        crate::context::require_float_support::<F>(client, "factorize_shifted")?;
         let shifted = csr_shifted_device_copy(client, a, sigma, None)?;
         self.factorize(client, &shifted)
     }
@@ -1355,6 +1365,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
         a: &CsrMatrix<F>,
         diag_shift: &DeviceVec<F>,
     ) -> Result<Inertia> {
+        crate::context::require_float_support::<F>(client, "factorize_shifted_diag")?;
         let shifted = csr_shifted_device_copy(client, a, F::new(1.0), Some(diag_shift))?;
         self.factorize(client, &shifted)
     }
@@ -1401,6 +1412,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
         x: &mut DeviceVec<F>,
         config: &IrConfig,
     ) -> Result<IrReport> {
+        crate::context::require_float_support::<F>(client, "solve_refined")?;
         self.solve(client, b, x)?;
         let n = b.len();
         if n == 0 {
@@ -1492,6 +1504,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
         x: &mut DenseMatrix<F>,
         config: &IrConfig,
     ) -> Result<IrReport> {
+        crate::context::require_float_support::<F>(client, "solve_mat_refined")?;
         self.solve_mat(client, b, x)?;
         let n = b.nrows();
         let nrhs = b.ncols();
@@ -1577,6 +1590,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
     /// - L. Lin, C. Yang, J. C. Meza, J. Lu, L. Ying & W. E (2011), *SelInv — An Algorithm for
     ///   Selected Inversion of a Sparse Symmetric Matrix*, ACM Trans. Math. Softw. 37(4), 40.
     pub fn selected_diag_inv(&self, client: &Client) -> Result<DeviceVec<F>> {
+        crate::context::require_float_support::<F>(client, "selected_diag_inv")?;
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized(
                 "SparseLdlt::selected_diag_inv",
@@ -1888,6 +1902,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLu<F> {
     ///
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_DATA_DIAG`.
     pub fn extract_diag(&self, client: &Client) -> Result<DeviceVec<F>> {
+        crate::context::require_float_support::<F>(client, "extract_diag")?;
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("SparseLu::extract_diag"));
         }
@@ -1935,6 +1950,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLu<F> {
     ///
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn logdet(&self, client: &Client) -> Result<LogDetResult> {
+        crate::context::require_float_support::<F>(client, "logdet")?;
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized("SparseLu::logdet"));
         }
@@ -2030,6 +2046,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLu<F> {
     ///
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn factorize_shifted(&mut self, client: &Client, a: &CsrMatrix<F>, sigma: F) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize_shifted")?;
         let shifted = csr_shifted_device_copy(client, a, sigma, None)?;
         self.factorize(client, &shifted)
     }
@@ -2063,6 +2080,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLu<F> {
         a: &CsrMatrix<F>,
         diag_shift: &DeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize_shifted_diag")?;
         let shifted = csr_shifted_device_copy(client, a, F::new(1.0), Some(diag_shift))?;
         self.factorize(client, &shifted)
     }
@@ -2109,6 +2127,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLu<F> {
         x: &mut DeviceVec<F>,
         config: &IrConfig,
     ) -> Result<IrReport> {
+        crate::context::require_float_support::<F>(client, "solve_refined")?;
         self.solve(client, b, x)?;
         let n = b.len();
         if n == 0 {
@@ -2200,6 +2219,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLu<F> {
         x: &mut DenseMatrix<F>,
         config: &IrConfig,
     ) -> Result<IrReport> {
+        crate::context::require_float_support::<F>(client, "solve_mat_refined")?;
         self.solve_mat(client, b, x)?;
         let n = b.nrows();
         let nrhs = b.ncols();
@@ -2507,6 +2527,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseSchurSolver<F> {
         kind: SchurFactorKind,
         ordering: Ordering,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze")?;
         let n = a.nrows();
         if n != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
@@ -2698,6 +2719,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseSchurSolver<F> {
     /// - J. W. H. Liu (1992), *The Multifrontal Method for Sparse Matrix Solution: Theory and
     ///   Practice*, SIAM Review 34(1), 82–109.
     pub fn factorize(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize")?;
         if a.pattern_id() != self.expected_pattern_id {
             return Err(LibreSparseError::InvalidCsr(
                 "SparseSchurSolver::factorize: matrix pattern_id differs from analyzed pattern"
@@ -2801,6 +2823,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseSchurSolver<F> {
     ///
     /// - P. R. Amestoy et al. (2001), *MUMPS* Schur complement mode.
     pub fn schur_complement_csr(&self, client: &Client, tol: F) -> Result<CsrMatrix<F>> {
+        crate::context::require_float_support::<F>(client, "schur_complement_csr")?;
         let s = self.schur_complement_dense()?;
         dense_to_csr(client, s, tol)
     }
@@ -2834,6 +2857,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseSchurSolver<F> {
     /// - P. R. Amestoy et al. (2001), *MUMPS* Schur complement mode.
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn forward_eliminate(&mut self, client: &Client, b: &DeviceVec<F>) -> Result<DeviceVec<F>> {
+        crate::context::require_float_support::<F>(client, "forward_eliminate")?;
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized(
                 "SparseSchurSolver::forward_eliminate",
@@ -2922,6 +2946,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseSchurSolver<F> {
         x2: &DeviceVec<F>,
         x_full: &mut DeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "back_substitute")?;
         if !self.factorized {
             return Err(LibreSparseError::NotFactorized(
                 "SparseSchurSolver::back_substitute",
@@ -3727,6 +3752,7 @@ impl<F: Float + CubeElement + num_traits::Float> BatchedSparseCholesky<F> {
         batch_size: usize,
         ordering: Ordering,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_uniform")?;
         if batch_size == 0 {
             return Err(LibreSparseError::InvalidConfig(
                 "BatchedSparseCholesky: batch_size must be >= 1".into(),
@@ -3865,6 +3891,7 @@ impl<F: Float + CubeElement + num_traits::Float> BatchedSparseCholesky<F> {
         matrices: &[&CsrMatrix<F>],
         ordering: Ordering,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_non_uniform")?;
         let mut solvers = Vec::with_capacity(matrices.len());
         for a in matrices {
             solvers.push(SparseCholesky::analyze_csr(client, a, ordering.clone())?);
@@ -3931,6 +3958,7 @@ impl<F: Float + CubeElement + num_traits::Float> BatchedSparseCholesky<F> {
     ///   Practice*, SIAM Review 34(1), 82–109.
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH`.
     pub fn factorize_batch(&mut self, client: &Client, matrices: &[&CsrMatrix<F>]) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize_batch")?;
         if matrices.len() != self.batch_size() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "BatchedSparseCholesky::factorize_batch",
@@ -4011,6 +4039,7 @@ impl<F: Float + CubeElement + num_traits::Float> BatchedSparseCholesky<F> {
         client: &Client,
         packed_values: &DeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize_packed_values")?;
         match &mut self.inner {
             BatchedCholeskyInner::GpuUniform(g) => g.factorize_packed(client, packed_values),
             BatchedCholeskyInner::MultiSolver(_) => Err(LibreSparseError::InvalidConfig(
@@ -4055,6 +4084,7 @@ impl<F: Float + CubeElement + num_traits::Float> BatchedSparseCholesky<F> {
         rhs: &[&DeviceVec<F>],
         x: &mut [&mut DeviceVec<F>],
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_batch")?;
         let bs = self.batch_size();
         if rhs.len() != bs || x.len() != bs {
             return Err(LibreSparseError::DimensionMismatch {
@@ -4145,6 +4175,7 @@ impl<F: Float + CubeElement + num_traits::Float> BatchedSparseCholesky<F> {
         b_packed: &DeviceVec<F>,
         x_packed: &mut DeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_packed")?;
         match &mut self.inner {
             BatchedCholeskyInner::GpuUniform(g) => g.solve_packed(client, b_packed, x_packed),
             BatchedCholeskyInner::MultiSolver(_) => Err(LibreSparseError::InvalidConfig(
@@ -4406,6 +4437,7 @@ impl<F: Float + CubeElement + num_traits::Float> BatchedSparseLdlt<F> {
         ordering: Ordering,
         config: LdltConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_uniform")?;
         let (rp, ci) = template.pattern_to_host(client)?;
         let sym = SymbolicCholesky::analyze_with_config(
             template.nrows(),
@@ -4458,6 +4490,7 @@ impl<F: Float + CubeElement + num_traits::Float> BatchedSparseLdlt<F> {
         ordering: Ordering,
         config: LdltConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_non_uniform")?;
         let mut solvers = Vec::with_capacity(matrices.len());
         for a in matrices {
             solvers.push(SparseLdlt::analyze_csr_with_config(
@@ -4510,6 +4543,7 @@ impl<F: Float + CubeElement + num_traits::Float> BatchedSparseLdlt<F> {
         client: &Client,
         matrices: &[&CsrMatrix<F>],
     ) -> Result<Vec<Inertia>> {
+        crate::context::require_float_support::<F>(client, "factorize_batch")?;
         if matrices.len() != self.solvers.len() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "BatchedSparseLdlt::factorize_batch",
@@ -4554,6 +4588,7 @@ impl<F: Float + CubeElement + num_traits::Float> BatchedSparseLdlt<F> {
         rhs: &[&DeviceVec<F>],
         x: &mut [&mut DeviceVec<F>],
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_batch")?;
         if rhs.len() != self.solvers.len() || x.len() != self.solvers.len() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "BatchedSparseLdlt::solve_batch",
@@ -4624,6 +4659,7 @@ impl<F: Float + CubeElement + num_traits::Float> BatchedSparseLu<F> {
         batch_size: usize,
         config: &SparseLuConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_uniform")?;
         let (rp, ci) = template.pattern_to_host(client)?;
         let sym = SymbolicLu::analyze_with_config(template.nrows(), &rp, &ci, config)?;
         let mut solvers = Vec::with_capacity(batch_size);
@@ -4664,6 +4700,7 @@ impl<F: Float + CubeElement + num_traits::Float> BatchedSparseLu<F> {
         matrices: &[&CsrMatrix<F>],
         config: &SparseLuConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_non_uniform")?;
         let mut solvers = Vec::with_capacity(matrices.len());
         for a in matrices {
             solvers.push(SparseLu::analyze_csr_with_config(client, a, config)?);
@@ -4705,6 +4742,7 @@ impl<F: Float + CubeElement + num_traits::Float> BatchedSparseLu<F> {
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_BATCH`.
     pub fn factorize_batch(&mut self, client: &Client, matrices: &[&CsrMatrix<F>]) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize_batch")?;
         if matrices.len() != self.solvers.len() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "BatchedSparseLu::factorize_batch",
@@ -4747,6 +4785,7 @@ impl<F: Float + CubeElement + num_traits::Float> BatchedSparseLu<F> {
         rhs: &[&DeviceVec<F>],
         x: &mut [&mut DeviceVec<F>],
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_batch")?;
         if rhs.len() != self.solvers.len() || x.len() != self.solvers.len() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "BatchedSparseLu::solve_batch",
@@ -4913,6 +4952,7 @@ impl<F: Float + CubeElement + num_traits::Float> HybridSparseCholesky<F> {
         ordering: Ordering,
         config: HybridMemoryConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_csr")?;
         let (rp, ci) = a.pattern_to_host(client)?;
         let symbolic = SymbolicCholesky::analyze(a.nrows(), &rp, &ci, ordering)?;
         let est = symbolic.memory_estimates::<F>();
@@ -5041,6 +5081,7 @@ impl<F: Float + CubeElement + num_traits::Float> HybridSparseCholesky<F> {
     ///   23(1), 15–41.
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_CONFIG_HYBRID_MODE`.
     pub fn factorize(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize")?;
         match &mut self.mode {
             HybridCholeskyMode::InVram(solver) => solver.factorize(client, a),
             HybridCholeskyMode::OutOfCore {
@@ -5231,6 +5272,7 @@ impl<F: Float + CubeElement + num_traits::Float> HybridSparseCholesky<F> {
     ///   Practice*, SIAM Review 34(1), 82–109.
     /// - NVIDIA `cuDSS` Documentation, `CUDSS_CONFIG_HYBRID_MODE`.
     pub fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         match &mut self.mode {
             HybridCholeskyMode::InVram(solver) => solver.solve(client, b, x),
             HybridCholeskyMode::OutOfCore {

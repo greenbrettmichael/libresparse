@@ -178,6 +178,10 @@ impl<F: Float + CubeElement> BatchedDenseMatrix<F> {
         let mat = Self::uninit(client, batch_count, nrows, ncols);
         let total = batch_count * mat.stride;
         if total > 0 {
+            if !crate::context::client_supports_float::<F>(client) {
+                crate::types::fill_zeros_raw(client, &mat.handle, total * size_of::<F>());
+                return mat;
+            }
             let vec_size = best_vector_size::<F>(total);
             let n_vecs = total / vec_size;
             let (cc, cd) = launch_config_1d(n_vecs);
@@ -223,6 +227,7 @@ impl<F: Float + CubeElement> BatchedDenseMatrix<F> {
         ncols: usize,
         data: &[F],
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_col_major")?;
         let stride = nrows * ncols;
         let expected = batch_count * stride;
         if data.len() != expected {
@@ -314,6 +319,7 @@ impl<F: Float + CubeElement> BatchedDenseMatrix<F> {
     /// - [`LibreSparseError::DeviceError`]: if the device readback fails or returns fewer bytes
     ///   than `self.total_storage()`.
     pub fn to_col_major_vec(&self, client: &Client) -> Result<Vec<F>> {
+        crate::context::require_float_support::<F>(client, "to_col_major_vec")?;
         if self.is_empty() {
             return Ok(Vec::new());
         }
@@ -365,6 +371,15 @@ impl<F: Float + CubeElement> BatchedDenseMatrix<F> {
             _marker: PhantomData,
         };
         if total > 0 {
+            if !crate::context::client_supports_float::<F>(client) {
+                crate::types::copy_bytes_raw(
+                    client,
+                    &self.handle,
+                    &out.handle,
+                    total * size_of::<F>(),
+                );
+                return out;
+            }
             let vec_size = best_vector_size::<F>(total);
             let n_vecs = total / vec_size;
             let (cc, cd) = launch_config_1d(n_vecs);
@@ -398,6 +413,7 @@ impl<F: Float + CubeElement> BatchedDenseMatrix<F> {
     /// - [`LibreSparseError::DimensionMismatch`]: if any of `batch_count`, `nrows`, `ncols`, `ld`,
     ///   or `stride` differ between `self` and `src`.
     pub fn copy_from(&mut self, client: &Client, src: &Self) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "copy_from")?;
         if self.batch_count != src.batch_count
             || self.nrows != src.nrows
             || self.ncols != src.ncols
@@ -749,6 +765,7 @@ pub fn gemm_strided_batched<F: Float + CubeElement + num_traits::Float>(
     beta: F,
     c: &mut BatchedDenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "gemm_strided_batched")?;
     let batch = a.batch_count();
     if b.batch_count() != batch || c.batch_count() != batch {
         return Err(LibreSparseError::DimensionMismatch {
@@ -1095,6 +1112,7 @@ pub fn syrk_strided_batched<F: Float + CubeElement + num_traits::Float>(
     beta: F,
     c: &mut BatchedDenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "syrk_strided_batched")?;
     let batch = a.batch_count();
     if c.batch_count() != batch {
         return Err(LibreSparseError::DimensionMismatch {
@@ -1427,6 +1445,7 @@ pub fn potrf_strided_batched_device_status<F: Float + CubeElement>(
     client: &Client,
     a: &mut BatchedDenseMatrix<F>,
 ) -> Result<BatchedCholeskyStatus> {
+    crate::context::require_float_support::<F>(client, "potrf_strided_batched_device_status")?;
     if a.nrows() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "potrf_strided_batched (matrices must be square)",
@@ -1563,6 +1582,7 @@ pub fn potrf_strided_batched<F: Float + CubeElement>(
     client: &Client,
     a: &mut BatchedDenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "potrf_strided_batched")?;
     let status = potrf_strided_batched_device_status(client, a)?;
     status.check(client)
 }
@@ -2220,6 +2240,7 @@ pub fn trsm_strided_batched<F: Float + CubeElement>(
     a: &BatchedDenseMatrix<F>,
     b: &mut BatchedDenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "trsm_strided_batched")?;
     let batch = a.batch_count();
     if b.batch_count() != batch {
         return Err(LibreSparseError::DimensionMismatch {
@@ -2559,6 +2580,7 @@ pub fn potrs_strided_batched<F: Float + CubeElement>(
     l: &BatchedDenseMatrix<F>,
     b: &mut BatchedDenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "potrs_strided_batched")?;
     let batch = l.batch_count();
     if b.batch_count() != batch {
         return Err(LibreSparseError::DimensionMismatch {
@@ -2677,6 +2699,7 @@ pub fn potrs_vec_strided_batched<F: Float + CubeElement>(
     r: &DeviceVec<F>,
     z: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "potrs_vec_strided_batched")?;
     let batch = l.batch_count();
     let n = l.nrows();
     if l.ncols() != n {
@@ -3140,6 +3163,7 @@ pub fn getrf_strided_batched_device_status<F: Float + CubeElement>(
     client: &Client,
     a: &mut BatchedDenseMatrix<F>,
 ) -> Result<(BatchedLuPivots, BatchedLuStatus)> {
+    crate::context::require_float_support::<F>(client, "getrf_strided_batched_device_status")?;
     let batch = a.batch_count();
     let n = a.nrows();
     if a.ncols() != n {
@@ -3267,6 +3291,7 @@ pub fn getrf_strided_batched<F: Float + CubeElement>(
     client: &Client,
     a: &mut BatchedDenseMatrix<F>,
 ) -> Result<BatchedLuPivots> {
+    crate::context::require_float_support::<F>(client, "getrf_strided_batched")?;
     let (pivots, status) = getrf_strided_batched_device_status(client, a)?;
     status.check(client)?;
     Ok(pivots)
@@ -3642,6 +3667,7 @@ pub fn getrs_strided_batched<F: Float + CubeElement>(
     pivots: &BatchedLuPivots,
     b: &mut BatchedDenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "getrs_strided_batched")?;
     let batch = lu.batch_count();
     let n = lu.nrows();
     if lu.ncols() != n {
@@ -3843,6 +3869,7 @@ pub fn getrs_vec_strided_batched<F: Float + CubeElement>(
     r: &DeviceVec<F>,
     z: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "getrs_vec_strided_batched")?;
     let batch = lu.batch_count();
     let n = lu.nrows();
     if lu.ncols() != n {
@@ -4190,6 +4217,7 @@ pub fn geqrf_strided_batched<F: Float + CubeElement>(
     client: &Client,
     a: &mut BatchedDenseMatrix<F>,
 ) -> Result<DeviceVec<F>> {
+    crate::context::require_float_support::<F>(client, "geqrf_strided_batched")?;
     let batch = a.batch_count();
     let m = a.nrows();
     let n = a.ncols();
@@ -4390,6 +4418,7 @@ pub fn ormqr_strided_batched<F: Float + CubeElement>(
     tau: &DeviceVec<F>,
     c: &mut BatchedDenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "ormqr_strided_batched")?;
     let batch = qr.batch_count();
     if c.batch_count() != batch {
         return Err(LibreSparseError::DimensionMismatch {
@@ -4542,6 +4571,7 @@ pub fn qr_solve_strided_batched<F: Float + CubeElement>(
     a: &mut BatchedDenseMatrix<F>,
     b: &BatchedDenseMatrix<F>,
 ) -> Result<BatchedDenseMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "qr_solve_strided_batched")?;
     let batch = a.batch_count();
     let m = a.nrows();
     let n = a.ncols();

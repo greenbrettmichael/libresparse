@@ -100,6 +100,7 @@ impl<F: Float + CubeElement> BsrMatrix<F> {
         col_ind: &[i32],
         values: &[F],
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_host")?;
         if block_size == 0 {
             return Err(LibreSparseError::InvalidConfig(
                 "BsrMatrix block_size must be >= 1".to_string(),
@@ -278,6 +279,7 @@ impl<F: Float + CubeElement> BsrMatrix<F> {
     /// # Errors
     /// - [`LibreSparseError::DeviceError`] if any device-to-host read fails.
     pub fn to_host(&self, client: &Client) -> Result<(Vec<i32>, Vec<i32>, Vec<F>)> {
+        crate::context::require_float_support::<F>(client, "to_host")?;
         let rp_bytes = client
             .read_one(self.row_ptr.clone())
             .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
@@ -312,6 +314,7 @@ impl<F: Float + CubeElement> BsrMatrix<F> {
     /// # Errors
     /// - [`LibreSparseError::DeviceError`] if reading `row_ptr` or `col_ind` fails.
     pub fn pattern_to_host(&self, client: &Client) -> Result<(Vec<i32>, Vec<i32>)> {
+        crate::context::require_float_support::<F>(client, "pattern_to_host")?;
         let rp_bytes = client
             .read_one(self.row_ptr.clone())
             .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
@@ -344,6 +347,7 @@ impl<F: Float + CubeElement> BsrMatrix<F> {
     /// # Errors
     /// - [`LibreSparseError::InvalidCsr`] if `values.len() != self.nnz_stored()`.
     pub fn update_values(&mut self, client: &Client, values: &[F]) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "update_values")?;
         let expected = self.nnz_stored();
         if values.len() != expected {
             return Err(LibreSparseError::InvalidCsr(format!(
@@ -382,6 +386,7 @@ impl<F: Float + CubeElement + num_traits::Float> BsrMatrix<F> {
     /// - [`LibreSparseError::InvalidCsr`] if constructing the resulting BSR matrix fails
     ///   validation.
     pub fn from_csr(client: &Client, a: &CsrMatrix<F>, block_size: usize) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr")?;
         if block_size == 0 {
             return Err(LibreSparseError::InvalidConfig(
                 "BsrMatrix::from_csr block_size must be >= 1".to_string(),
@@ -445,6 +450,7 @@ impl<F: Float + CubeElement + num_traits::Float> BsrMatrix<F> {
     /// - [`LibreSparseError::InvalidCsr`] if reconstructing the resulting CSR matrix fails
     ///   validation.
     pub fn to_csr(&self, client: &Client) -> Result<CsrMatrix<F>> {
+        crate::context::require_float_support::<F>(client, "to_csr")?;
         let b = self.block_size;
         let mb = self.num_block_rows;
         let (b_rp, b_ci, b_vals) = self.to_host(client)?;
@@ -662,6 +668,7 @@ pub fn bsr_spmv<F: Float + CubeElement + num_traits::Float>(
     beta: F,
     y: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "bsr_spmv")?;
     if x.len() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "bsr_spmv (x vs A.ncols)",
@@ -760,6 +767,7 @@ pub fn bsr_transpose<F: Float + CubeElement>(
     client: &Client,
     a: &BsrMatrix<F>,
 ) -> Result<BsrMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "bsr_transpose")?;
     let mb = a.num_block_rows();
     let nb = a.num_block_cols();
     let b = a.block_size();
@@ -843,6 +851,7 @@ pub fn bsr_spmv_op<F: Float + CubeElement + num_traits::Float>(
     beta: F,
     y: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "bsr_spmv_op")?;
     match trans {
         Transpose::NoTrans => bsr_spmv(client, alpha, a, x, beta, y),
         Transpose::Trans => {
@@ -858,6 +867,7 @@ impl<F: Float + CubeElement + num_traits::Float> LinearOperator<F> for BsrMatrix
     }
 
     fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         bsr_spmv(client, F::new(1.0), self, x, F::new(0.0), y)
     }
 
@@ -865,6 +875,7 @@ impl<F: Float + CubeElement + num_traits::Float> LinearOperator<F> for BsrMatrix
     where
         F: CubeElement + num_traits::Float,
     {
+        crate::context::require_float_support::<F>(client, "apply_mat")?;
         bsr_spmm(
             client,
             Transpose::NoTrans,
@@ -1259,6 +1270,7 @@ pub fn bsr_spmm<F: Float + CubeElement + num_traits::Float>(
     beta: F,
     c: &mut DenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "bsr_spmm")?;
     let (m, k) = match trans_a {
         Transpose::NoTrans => (a.nrows(), a.ncols()),
         Transpose::Trans => (a.ncols(), a.nrows()),
@@ -1895,6 +1907,7 @@ impl BsrTriangularAnalysis {
         a: &BsrMatrix<F>,
         uplo: Uplo,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_bsr")?;
         if a.num_block_rows() != a.num_block_cols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "BsrTriangularAnalysis::analyze_bsr (matrix must be square)",
@@ -2031,6 +2044,7 @@ pub fn bsr_sptrsv<F: Float + CubeElement>(
     rhs: &DeviceVec<F>,
     x: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "bsr_sptrsv")?;
     if a.num_block_rows() != analysis.mb
         || a.num_block_cols() != analysis.mb
         || a.block_size() != analysis.block_size
@@ -2410,6 +2424,7 @@ impl<F: Float + CubeElement + num_traits::Float> BsrIc0Preconditioner<F> {
     /// - M. Naumov (2011), *Parallel Solution of Sparse Triangular Linear Systems in the
     ///   Preconditioned Iterative Methods on the GPU*, NVIDIA Technical Report NVR-2011-001.
     pub fn from_bsr(client: &Client, a: &BsrMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_bsr")?;
         if a.num_block_rows() != a.num_block_cols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "BsrIc0Preconditioner::from_bsr (matrix must be square)",
@@ -2586,6 +2601,7 @@ impl<F: Float + CubeElement + num_traits::Float> BsrIc0Preconditioner<F> {
     /// - [`LibreSparseError::DimensionMismatch`] if `a`'s block dimensions, block size, or
     ///   `nnzb` disagree with the analyzed matrix.
     pub fn refactorize_unchecked(&mut self, client: &Client, a: &BsrMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "refactorize_unchecked")?;
         if a.num_block_rows() != self.mb
             || a.num_block_cols() != self.mb
             || a.block_size() != self.b
@@ -2710,6 +2726,7 @@ impl<F: Float + CubeElement + num_traits::Float> BsrIc0Preconditioner<F> {
     /// - [`LibreSparseError::NotPositiveDefinite`] if any diagonal block encountered a
     ///   non-positive pivot (reporting its 1-based scalar pivot index).
     pub fn refactorize(&mut self, client: &Client, a: &BsrMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "refactorize")?;
         self.refactorize_unchecked(client, a)?;
         if self.mb == 0 {
             return Ok(());
@@ -2735,6 +2752,7 @@ impl<F: Float + CubeElement + num_traits::Float> BsrIc0Preconditioner<F> {
 
 impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for BsrIc0Preconditioner<F> {
     fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         let n = self.mb * self.b;
         if r.len() != n || z.len() != n {
             return Err(LibreSparseError::DimensionMismatch {
@@ -3007,6 +3025,7 @@ impl<F: Float + CubeElement + num_traits::Float> BsrIlu0Preconditioner<F> {
     /// - M. Naumov (2011), *Parallel Solution of Sparse Triangular Linear Systems in the
     ///   Preconditioned Iterative Methods on the GPU*, NVIDIA Technical Report NVR-2011-001.
     pub fn from_bsr(client: &Client, a: &BsrMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_bsr")?;
         if a.num_block_rows() != a.num_block_cols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "BsrIlu0Preconditioner::from_bsr (matrix must be square)",
@@ -3163,6 +3182,7 @@ impl<F: Float + CubeElement + num_traits::Float> BsrIlu0Preconditioner<F> {
     /// - [`LibreSparseError::DimensionMismatch`] if `a`'s block dimensions, block size, or
     ///   `nnzb` disagree with the analyzed matrix.
     pub fn refactorize_unchecked(&mut self, client: &Client, a: &BsrMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "refactorize_unchecked")?;
         if a.num_block_rows() != self.mb
             || a.num_block_cols() != self.mb
             || a.block_size() != self.b
@@ -3271,6 +3291,7 @@ impl<F: Float + CubeElement + num_traits::Float> BsrIlu0Preconditioner<F> {
     /// - [`LibreSparseError::NumericalBreakdown`] if a zero pivot was encountered during
     ///   diagonal-block factorization.
     pub fn refactorize(&mut self, client: &Client, a: &BsrMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "refactorize")?;
         self.refactorize_unchecked(client, a)?;
         if self.mb == 0 {
             return Ok(());
@@ -3300,6 +3321,7 @@ impl<F: Float + CubeElement + num_traits::Float> BsrIlu0Preconditioner<F> {
 
 impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for BsrIlu0Preconditioner<F> {
     fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         let n = self.mb * self.b;
         if r.len() != n || z.len() != n {
             return Err(LibreSparseError::DimensionMismatch {
@@ -3531,6 +3553,7 @@ impl BsrSpgemmPlan {
         a: &BsrMatrix<F>,
         b: &BsrMatrix<F>,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze")?;
         if a.block_size() != b.block_size() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "BsrSpgemmPlan::analyze (block_size mismatch)",
@@ -3671,6 +3694,7 @@ impl BsrSpgemmPlan {
         a: &BsrMatrix<F>,
         b: &BsrMatrix<F>,
     ) -> Result<BsrMatrix<F>> {
+        crate::context::require_float_support::<F>(client, "compute")?;
         let c_vals =
             client.empty((self.nnzb_c * self.block_size * self.block_size).max(1) * size_of::<F>());
         let mut c = BsrMatrix::from_raw_parts_unchecked(
@@ -3713,6 +3737,7 @@ impl BsrSpgemmPlan {
         b: &BsrMatrix<F>,
         c: &mut BsrMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "update_values")?;
         if a.num_block_rows() != self.mb
             || a.num_block_cols() != self.kb
             || b.num_block_rows() != self.kb
@@ -3806,6 +3831,7 @@ pub fn bsr_spgemm<F: Float + CubeElement>(
     a: &BsrMatrix<F>,
     b: &BsrMatrix<F>,
 ) -> Result<BsrMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "bsr_spgemm")?;
     let plan = BsrSpgemmPlan::analyze(client, a, b)?;
     plan.compute(client, a, b)
 }
@@ -3845,6 +3871,7 @@ pub fn bsr_spgemm<F: Float + CubeElement>(
 /// - Y. Saad, *Iterative Methods for Sparse Linear Systems*, 2nd ed., SIAM,
 ///   2003.
 pub fn bsr_gram<F: Float + CubeElement>(client: &Client, a: &BsrMatrix<F>) -> Result<BsrMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "bsr_gram")?;
     let at = bsr_transpose(client, a)?;
     bsr_spgemm(client, &at, a)
 }

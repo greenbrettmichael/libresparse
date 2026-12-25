@@ -422,6 +422,7 @@ pub fn dense_as_cuda_view<F: Float + CubeElement>(
     client: &Client,
     m: &DenseMatrix<F>,
 ) -> Result<CudaBufferView> {
+    crate::context::require_float_support::<F>(client, "dense_as_cuda_view")?;
     export_cuda_handle(
         client,
         m.handle(),
@@ -450,6 +451,7 @@ pub fn csr_values_as_cuda_view<F: Float + CubeElement>(
     client: &Client,
     a: &CsrMatrix<F>,
 ) -> Result<CudaBufferView> {
+    crate::context::require_float_support::<F>(client, "csr_values_as_cuda_view")?;
     export_cuda_handle(client, a.values_handle(), (a.nnz() * size_of::<F>()) as u64)
 }
 
@@ -473,6 +475,7 @@ pub fn csr64_values_as_cuda_view<F: Float + CubeElement>(
     client: &Client,
     a: &CsrMatrix64<F>,
 ) -> Result<CudaBufferView> {
+    crate::context::require_float_support::<F>(client, "csr64_values_as_cuda_view")?;
     export_cuda_handle(client, a.values_handle(), (a.nnz() * size_of::<F>()) as u64)
 }
 
@@ -495,6 +498,7 @@ pub fn complex_vec_as_cuda_views<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     v: &ComplexDeviceVec<F>,
 ) -> Result<(CudaBufferView, CudaBufferView)> {
+    crate::context::require_float_support::<F>(client, "complex_vec_as_cuda_views")?;
     Ok((
         vec_as_cuda_view(client, v.re())?,
         vec_as_cuda_view(client, v.im())?,
@@ -520,6 +524,7 @@ pub fn complex_dense_as_cuda_views<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     m: &ComplexDenseMatrix<F>,
 ) -> Result<(CudaBufferView, CudaBufferView)> {
+    crate::context::require_float_support::<F>(client, "complex_dense_as_cuda_views")?;
     Ok((
         dense_as_cuda_view(client, m.re())?,
         dense_as_cuda_view(client, m.im())?,
@@ -813,6 +818,7 @@ pub unsafe fn dense_from_cuda_ptr<F: Float + CubeElement>(
     ncols: usize,
     src_dev_ptr: u64,
 ) -> Result<DenseMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "dense_from_cuda_ptr")?;
     let mut dst = DenseMatrix::<F>::zeros(client, nrows, ncols);
     unsafe { dense_copy_from_cuda_ptr(client, src_dev_ptr, &mut dst)? };
     Ok(dst)
@@ -844,6 +850,7 @@ pub unsafe fn dense_copy_from_cuda_ptr<F: Float + CubeElement>(
     src_dev_ptr: u64,
     dst: &mut DenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "dense_copy_from_cuda_ptr")?;
     let bytes = dst.nrows() * dst.ncols() * size_of::<F>();
     if bytes == 0 {
         return Ok(());
@@ -878,6 +885,7 @@ pub unsafe fn dense_copy_to_cuda_ptr<F: Float + CubeElement>(
     src: &DenseMatrix<F>,
     dst_dev_ptr: u64,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "dense_copy_to_cuda_ptr")?;
     let bytes = src.nrows() * src.ncols() * size_of::<F>();
     if bytes == 0 {
         return Ok(());
@@ -914,6 +922,7 @@ pub unsafe fn csr_update_values_from_cuda_ptr<F: Float + CubeElement>(
     a: &mut CsrMatrix<F>,
     src_values_dev_ptr: u64,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "csr_update_values_from_cuda_ptr")?;
     let bytes = a.nnz() * size_of::<F>();
     if bytes == 0 {
         return Ok(());
@@ -946,6 +955,7 @@ pub unsafe fn csr64_update_values_from_cuda_ptr<F: Float + CubeElement>(
     a: &mut CsrMatrix64<F>,
     src_values_dev_ptr: u64,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "csr64_update_values_from_cuda_ptr")?;
     let bytes = a.nnz() * size_of::<F>();
     if bytes == 0 {
         return Ok(());
@@ -1138,6 +1148,7 @@ pub fn dense_as_wgpu_view<F: Float + CubeElement>(
     client: &Client,
     m: &DenseMatrix<F>,
 ) -> Result<WgpuBufferView> {
+    crate::context::require_float_support::<F>(client, "dense_as_wgpu_view")?;
     export_wgpu_handle(
         client,
         m.handle(),
@@ -1167,6 +1178,7 @@ pub fn csr_values_as_wgpu_view<F: Float + CubeElement>(
     client: &Client,
     a: &CsrMatrix<F>,
 ) -> Result<WgpuBufferView> {
+    crate::context::require_float_support::<F>(client, "csr_values_as_wgpu_view")?;
     export_wgpu_handle(client, a.values_handle(), (a.nnz() * size_of::<F>()) as u64)
 }
 
@@ -1191,6 +1203,7 @@ pub fn csr64_values_as_wgpu_view<F: Float + CubeElement>(
     client: &Client,
     a: &CsrMatrix64<F>,
 ) -> Result<WgpuBufferView> {
+    crate::context::require_float_support::<F>(client, "csr64_values_as_wgpu_view")?;
     export_wgpu_handle(client, a.values_handle(), (a.nnz() * size_of::<F>()) as u64)
 }
 
@@ -1362,6 +1375,7 @@ pub fn dense_from_wgpu_buffer<F: Float + CubeElement>(
     src: &wgpu::Buffer,
     src_offset: u64,
 ) -> Result<DenseMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "dense_from_wgpu_buffer")?;
     let dst = DenseMatrix::<F>::zeros(client, nrows, ncols);
     let bytes = (nrows * ncols * size_of::<F>()) as u64;
     if bytes == 0 {
@@ -1407,6 +1421,7 @@ pub fn dense_copy_to_wgpu_buffer<F: Float + CubeElement>(
     dst: &wgpu::Buffer,
     dst_offset: u64,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "dense_copy_to_wgpu_buffer")?;
     let bytes = (src.nrows() * src.ncols() * size_of::<F>()) as u64;
     if bytes == 0 {
         return Ok(());

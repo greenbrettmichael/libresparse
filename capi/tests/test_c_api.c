@@ -2791,8 +2791,22 @@ static void test_multi_gpu_distributed(void) {
     CHECK_TRUE(ls_mg_context_num_devices(mg) == 2);
     (void)ls_mg_context_cuda_p2p_enabled(mg);
 
-    /* Only run f64 checks when CUDA or WGPU-SPIRV is available */
-    if (ls_backend_is_available(LS_BACKEND_CUDA) || ls_backend_is_available(LS_BACKEND_WGPU_SPIRV)) {
+    ls_context_t* probe = NULL;
+    CHECK_OK(ls_context_create(LS_BACKEND_AUTO, 0, &probe));
+    const int has_f64 = ls_context_supports_f64(probe);
+    ls_context_destroy(probe);
+
+    if (!has_f64) {
+        const int32_t rp[3] = {0, 1, 2};
+        const int32_t ci[2] = {0, 1};
+        const double vals[2] = {2.0, 3.0};
+        const double x[2] = {1.0, 1.0};
+        double y[2] = {0.0, 0.0};
+        CHECK_STATUS(
+            ls_mg_csr_spmv(mg, LS_DTYPE_F64, 2, rp, ci, vals, 1.0, x, 0.0, y),
+            LS_ERR_UNSUPPORTED_PRECISION
+        );
+    } else {
         const size_t nx = 10, ny = 10, n = nx * ny;
         int32_t *rp = NULL, *ci = NULL;
         double *vals = NULL;

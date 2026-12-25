@@ -582,6 +582,51 @@ pub fn sync_device(client: &Client) -> Result<()> {
         .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))
 }
 
+/// Reports whether `client` supports native GPU compute kernels for scalar type `F`.
+///
+/// For `f32` (and non-`f64` element types), this constant-folds to `true` at compile time with
+/// zero runtime overhead. For `f64`, it queries the device's hardware `FloatKind::F64`
+/// (`shaderFloat64`) capability.
+#[inline]
+pub fn client_supports_float<F: 'static>(client: &Client) -> bool {
+    if core::any::TypeId::of::<F>() == core::any::TypeId::of::<f64>() {
+        client
+            .properties()
+            .features
+            .supports_type(cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::F64))
+    } else {
+        true
+    }
+}
+
+/// Validates that `client` supports native GPU compute kernels for scalar type `F`.
+///
+/// Returns [`LibreSparseError::UnsupportedPrecision`] when `F` is `f64` and the active GPU
+/// device lacks hardware FP64 (`shaderFloat64`) support. Zero-cost for `f32`.
+#[inline]
+pub(crate) fn require_float_support<F: 'static>(client: &Client, op: &'static str) -> Result<()> {
+    if !client_supports_float::<F>(client) {
+        return Err(LibreSparseError::UnsupportedPrecision(format!(
+            "{op}: f64 is not supported by the active GPU device (missing hardware shaderFloat64)"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates that every GPU rank in `ctx` supports native compute kernels for scalar type `F`.
+#[inline]
+pub(crate) fn require_mg_float_support<F: 'static>(
+    ctx: &crate::distributed::MultiGpuContext,
+    op: &'static str,
+) -> Result<()> {
+    if core::any::TypeId::of::<F>() == core::any::TypeId::of::<f64>() && !ctx.supports_f64() {
+        return Err(LibreSparseError::UnsupportedPrecision(format!(
+            "{op}: f64 is not supported by one or more GPU devices in MultiGpuContext (missing hardware shaderFloat64)"
+        )));
+    }
+    Ok(())
+}
+
 impl Deref for GpuContext {
     type Target = Client;
 

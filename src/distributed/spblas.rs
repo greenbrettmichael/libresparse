@@ -548,6 +548,7 @@ impl<F: Float + CubeElement + num_traits::Float> DistributedVec<F> {
         partition: RowPartition,
         global: &[F],
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_global_host")?;
         if global.len() != partition.global_nrows() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "DistributedVec::from_global_host",
@@ -588,6 +589,7 @@ impl<F: Float + CubeElement + num_traits::Float> DistributedVec<F> {
         partition: RowPartition,
         local_data: &[F],
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_local_host")?;
         if local_data.len() != partition.local_nrows() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "DistributedVec::from_local_host",
@@ -709,6 +711,7 @@ impl<F: Float + CubeElement + num_traits::Float> DistributedVec<F> {
     /// - [`LibreSparseError::InvalidConfig`] if `self.partition() != other.partition()`.
     /// - Propagates any device copy error from `DeviceVec::copy_from`.
     pub fn copy_from(&mut self, client: &Client, other: &Self) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "copy_from")?;
         if self.partition != other.partition {
             return Err(LibreSparseError::InvalidConfig(
                 "DistributedVec::copy_from: partition mismatch".into(),
@@ -741,6 +744,7 @@ impl<F: Float + CubeElement + num_traits::Float> DistributedVec<F> {
     /// - [`LibreSparseError::InvalidConfig`] or [`LibreSparseError::DimensionMismatch`] if
     ///   `comm.size()` does not match `self.partition().size()`.
     pub fn gather_global(&self, client: &Client, comm: &dyn Communicator) -> Result<Vec<F>> {
+        crate::context::require_float_support::<F>(client, "gather_global")?;
         let local_host = if self.local.is_empty() {
             Vec::new()
         } else {
@@ -804,6 +808,7 @@ impl<F: Float + CubeElement + num_traits::Float> DistributedDenseMatrix<F> {
         ncols: usize,
         global_col_major: &[F],
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_global_col_major")?;
         let gn = partition.global_nrows();
         if global_col_major.len() != gn * ncols {
             return Err(LibreSparseError::DimensionMismatch {
@@ -939,6 +944,7 @@ impl<F: Float + CubeElement + num_traits::Float> DistributedDenseMatrix<F> {
         client: &Client,
         comm: &dyn Communicator,
     ) -> Result<Vec<F>> {
+        crate::context::require_float_support::<F>(client, "gather_global_col_major")?;
         let lm = self.local_nrows();
         let k = self.ncols;
         let local_cm = if lm == 0 || k == 0 {
@@ -1116,6 +1122,7 @@ impl HaloExchangePlan {
         comm: &dyn Communicator,
         x_local: &DeviceVec<F>,
     ) -> Result<DeviceVec<F>> {
+        crate::context::require_float_support::<F>(client, "exchange_vec")?;
         let send_buf = self.pack_vec(client, x_local);
         let mut recv_buf = DeviceVec::<F>::uninit(client, self.total_recv);
         device_alltoallv_vec(
@@ -1163,6 +1170,7 @@ impl HaloExchangePlan {
         comm: &dyn Communicator,
         x_local: &DenseMatrix<F>,
     ) -> Result<DenseMatrix<F>> {
+        crate::context::require_float_support::<F>(client, "exchange_dense")?;
         let ncols = x_local.ncols();
         let send_rm = if self.total_send == 0 || ncols == 0 {
             DeviceVec::<F>::uninit(client, 0)
@@ -1288,6 +1296,7 @@ impl<F: Float + CubeElement + num_traits::Float> DistributedCsrMatrix<F> {
         col_idx: &[i32],
         values: &[F],
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_global_csr_host")?;
         let row_part = RowPartition::uniform(nrows, comm.rank(), comm.size())?;
         let col_part = RowPartition::uniform(ncols, comm.rank(), comm.size())?;
         Self::from_global_csr_with_partition(
@@ -1331,6 +1340,7 @@ impl<F: Float + CubeElement + num_traits::Float> DistributedCsrMatrix<F> {
         col_idx: &[i32],
         values: &[F],
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_global_csr_with_partition")?;
         if row_ptr.len() != row_partition.global_nrows() + 1 {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "DistributedCsrMatrix::from_global_csr_with_partition",
@@ -1406,6 +1416,7 @@ impl<F: Float + CubeElement + num_traits::Float> DistributedCsrMatrix<F> {
         local_col_idx: &[i32],
         local_values: &[F],
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_local_csr_host")?;
         let lm = row_partition.local_nrows();
         let p_size = comm.size();
         if local_row_ptr.len() != lm + 1 {
@@ -1687,6 +1698,7 @@ pub fn dist_dot<F: Float + CubeElement + num_traits::Float>(
     x: &DistributedVec<F>,
     y: &DistributedVec<F>,
 ) -> Result<f64> {
+    crate::context::require_float_support::<F>(client, "dist_dot")?;
     if x.partition() != y.partition() {
         return Err(LibreSparseError::InvalidConfig(
             "dist_dot: partition mismatch".into(),
@@ -1726,6 +1738,7 @@ pub fn dist_nrm2<F: Float + CubeElement + num_traits::Float>(
     comm: &dyn Communicator,
     x: &DistributedVec<F>,
 ) -> Result<f64> {
+    crate::context::require_float_support::<F>(client, "dist_nrm2")?;
     Ok(dist_dot(client, comm, x, x)?.max(0.0).sqrt())
 }
 
@@ -1755,6 +1768,7 @@ pub fn dist_axpy<F: Float + CubeElement + num_traits::Float>(
     x: &DistributedVec<F>,
     y: &mut DistributedVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "dist_axpy")?;
     if x.partition() != y.partition() {
         return Err(LibreSparseError::InvalidConfig(
             "dist_axpy: partition mismatch".into(),
@@ -1788,6 +1802,7 @@ pub fn dist_scal<F: Float + CubeElement + num_traits::Float>(
     alpha: F,
     x: &mut DistributedVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "dist_scal")?;
     if !x.local().is_empty() {
         scal(client, alpha, x.local_mut())?;
     }
@@ -1842,6 +1857,7 @@ pub fn dist_csr_spmv<F: Float + CubeElement + num_traits::Float>(
     beta: F,
     y: &mut DistributedVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "dist_csr_spmv")?;
     if x.partition() != a.col_partition() || y.partition() != a.row_partition() {
         return Err(LibreSparseError::InvalidConfig(
             "dist_csr_spmv: vector/matrix partition mismatch".into(),
@@ -1920,6 +1936,7 @@ pub fn dist_csr_spmm<F: Float + CubeElement + num_traits::Float>(
     beta: F,
     c: &mut DistributedDenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "dist_csr_spmm")?;
     if b.partition() != a.col_partition()
         || c.partition() != a.row_partition()
         || b.ncols() != c.ncols()
@@ -2130,6 +2147,7 @@ impl<F: Float + CubeElement + num_traits::Float> DistJacobiPreconditioner<F> {
     /// - Propagates any [`LibreSparseError`] returned by [`JacobiPreconditioner::from_csr`]
     ///   (e.g., invalid or non-square diagonal block).
     pub fn from_distributed_csr(client: &Client, a: &DistributedCsrMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_distributed_csr")?;
         let local = if a.local_nrows() == 0 {
             None
         } else {
@@ -2233,6 +2251,7 @@ impl<F: Float + CubeElement + num_traits::Float> DistBlockJacobiPreconditioner<F
         a: &DistributedCsrMatrix<F>,
         mode: BlockJacobiLocalSolver,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_distributed_csr")?;
         if a.local_nrows() == 0 {
             return Ok(Self {
                 solver: LocalSubdomainSolver::Empty,
@@ -2363,6 +2382,7 @@ impl<F: Float + CubeElement + num_traits::Float> DistRasPreconditioner<F> {
         comm: &dyn Communicator,
         a: &DistributedCsrMatrix<F>,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_distributed_csr")?;
         let p_size = comm.size();
         let lm = a.local_nrows();
         let nh = a.halo.num_halo();
@@ -2671,6 +2691,7 @@ where
     A: DistributedLinearOperator<F>,
     M: DistributedPreconditioner<F>,
 {
+    crate::context::require_float_support::<F>(client, "dist_pcg_solve")?;
     config.validate()?;
     let part = a.partition().clone();
     if b.partition() != &part || x.partition() != &part {
@@ -2826,6 +2847,7 @@ where
     A: DistributedLinearOperator<F>,
     M: DistributedPreconditioner<F>,
 {
+    crate::context::require_float_support::<F>(client, "dist_gmres_solve")?;
     let part = a.partition().clone();
     if b.partition() != &part || x.partition() != &part {
         return Err(LibreSparseError::InvalidConfig(
@@ -3068,6 +3090,7 @@ where
     A: DistributedLinearOperator<F>,
     M: DistributedPreconditioner<F>,
 {
+    crate::context::require_float_support::<F>(client, "dist_bicgstab_solve")?;
     config.validate()?;
     let part = a.partition().clone();
     if b.partition() != &part || x.partition() != &part {

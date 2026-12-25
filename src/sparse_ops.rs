@@ -125,6 +125,7 @@ impl<F: Float + CubeElement> SparseVec<F> {
     /// - [`LibreSparseError::DimensionMismatch`] if `indices.len() != values.len()`.
     /// - [`LibreSparseError::InvalidCsr`] if any index is negative or `≥ len`.
     pub fn from_host(client: &Client, len: usize, indices: &[i32], values: &[F]) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_host")?;
         if indices.len() != values.len() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "SparseVec::from_host (indices vs values)",
@@ -206,6 +207,7 @@ impl<F: Float + CubeElement> SparseVec<F> {
     ///
     /// - [`LibreSparseError::DeviceError`] if reading the device index or value buffer fails.
     pub fn to_host(&self, client: &Client) -> Result<(Vec<i32>, Vec<F>)> {
+        crate::context::require_float_support::<F>(client, "to_host")?;
         if self.nnz() == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -317,6 +319,7 @@ pub fn gather_vec<F: Float + CubeElement>(
     y_dense: &DeviceVec<F>,
     x_sparse: &mut SparseVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "gather_vec")?;
     if y_dense.len() != x_sparse.len() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "gather_vec (y_dense vs x_sparse)",
@@ -377,6 +380,7 @@ pub fn scatter_vec<F: Float + CubeElement>(
     x_sparse: &SparseVec<F>,
     y_dense: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "scatter_vec")?;
     if y_dense.len() != x_sparse.len() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "scatter_vec (x_sparse vs y_dense)",
@@ -505,6 +509,7 @@ pub fn spvv<F: Float + CubeElement + num_traits::Float>(
     x_sparse: &SparseVec<F>,
     y_dense: &DeviceVec<F>,
 ) -> Result<F> {
+    crate::context::require_float_support::<F>(client, "spvv")?;
     if y_dense.len() != x_sparse.len() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "spvv (x_sparse vs y_dense)",
@@ -582,6 +587,7 @@ pub fn spvec_axpby<F: Float + CubeElement + num_traits::Float>(
     beta: F,
     y_dense: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "spvec_axpby")?;
     if y_dense.len() != x_sparse.len() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "spvec_axpby (x_sparse vs y_dense)",
@@ -658,6 +664,7 @@ pub fn spvec_rot<F: Float + CubeElement>(
     c: F,
     s: F,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "spvec_rot")?;
     if y_dense.len() != x_sparse.len() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "spvec_rot (x_sparse vs y_dense)",
@@ -971,6 +978,7 @@ pub fn csr_spsm<F: Float + CubeElement>(
     b: &DenseMatrix<F>,
     x: &mut DenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "csr_spsm")?;
     let n = analysis.n;
     if a.nrows() != n || a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -1124,6 +1132,7 @@ pub fn csr_spsm_op<F: Float + CubeElement>(
     b: &DenseMatrix<F>,
     x: &mut DenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "csr_spsm_op")?;
     match trans {
         Transpose::NoTrans => {
             let analysis = CsrTriangularAnalysis::analyze_csr(client, a, uplo)?;
@@ -1391,6 +1400,7 @@ pub fn csr_spsm_i64<F: Float + CubeElement>(
     b: &DenseMatrix<F>,
     x: &mut DenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "csr_spsm_i64")?;
     let n = analysis.n;
     if a.nrows() != n || a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -1667,6 +1677,7 @@ pub fn zcsr_spsm<F: Float + CubeElement + num_traits::Float>(
     b: &ComplexDenseMatrix<F>,
     x: &mut ComplexDenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "zcsr_spsm")?;
     let n = analysis.n;
     if a.nrows() != n || a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -1894,6 +1905,7 @@ pub fn bsr_spsm<F: Float + CubeElement>(
     b: &DenseMatrix<F>,
     x: &mut DenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "bsr_spsm")?;
     let mb = analysis.mb;
     let bs = analysis.block_size;
     let n = mb * bs;
@@ -2408,6 +2420,7 @@ pub fn csr_sddmm<F: Float + CubeElement + num_traits::Float>(
     beta: F,
     c: &mut CsrMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "csr_sddmm")?;
     let (m, ka) = match trans_a {
         Transpose::NoTrans => (a.nrows(), a.ncols()),
         Transpose::Trans => (a.ncols(), a.nrows()),
@@ -2592,6 +2605,7 @@ pub fn zcsr_sddmm<F: Float + CubeElement + num_traits::Float>(
     beta: Complex<F>,
     c: &mut ComplexCsrMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "zcsr_sddmm")?;
     let trans_a = op_a.transpose();
     let trans_b = op_b.transpose();
     let (m, ka) = match trans_a {
@@ -2804,6 +2818,7 @@ impl<F: Float + CubeElement> CscMatrix<F> {
         row_ind: &[i32],
         values: &[F],
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_host")?;
         let as_csr_t = CsrMatrix::from_host(client, ncols, nrows, col_ptr, row_ind, values)?;
         Ok(Self { as_csr_t })
     }
@@ -2847,6 +2862,7 @@ impl<F: Float + CubeElement> CscMatrix<F> {
     ///
     /// - [`LibreSparseError::DeviceError`] if reading any GPU buffer fails.
     pub fn to_host(&self, client: &Client) -> Result<(Vec<i32>, Vec<i32>, Vec<F>)> {
+        crate::context::require_float_support::<F>(client, "to_host")?;
         self.as_csr_t.to_host(client)
     }
 
@@ -2868,6 +2884,7 @@ impl<F: Float + CubeElement> CscMatrix<F> {
     /// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if GPU
     ///   transposition fails.
     pub fn from_csr(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr")?;
         csr_to_csc(client, a)
     }
 
@@ -2888,6 +2905,7 @@ impl<F: Float + CubeElement> CscMatrix<F> {
     /// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if GPU
     ///   transposition fails.
     pub fn to_csr(&self, client: &Client) -> Result<CsrMatrix<F>> {
+        crate::context::require_float_support::<F>(client, "to_csr")?;
         csc_to_csr(client, self)
     }
 }
@@ -2923,6 +2941,7 @@ pub fn csr_to_csc<F: Float + CubeElement>(
     client: &Client,
     a: &CsrMatrix<F>,
 ) -> Result<CscMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "csr_to_csc")?;
     let at = csr_transpose(client, a)?;
     Ok(CscMatrix { as_csr_t: at })
 }
@@ -2955,6 +2974,7 @@ pub fn csc_to_csr<F: Float + CubeElement>(
     client: &Client,
     a: &CscMatrix<F>,
 ) -> Result<CsrMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "csc_to_csr")?;
     csr_transpose(client, &a.as_csr_t)
 }
 
@@ -2995,6 +3015,7 @@ pub fn csc_spmv<F: Float + CubeElement + num_traits::Float>(
     beta: F,
     y: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "csc_spmv")?;
     csr_spmv_op(client, Transpose::Trans, alpha, &a.as_csr_t, x, beta, y)
 }
 
@@ -3040,6 +3061,7 @@ pub fn csc_spmv_op<F: Float + CubeElement + num_traits::Float>(
     beta: F,
     y: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "csc_spmv_op")?;
     let csr_op = match trans {
         Transpose::NoTrans => Transpose::Trans,
         Transpose::Trans => Transpose::NoTrans,
@@ -3088,6 +3110,7 @@ pub fn csc_spmm<F: Float + CubeElement + num_traits::Float>(
     beta: F,
     c: &mut DenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "csc_spmm")?;
     let csr_op = match trans {
         Transpose::NoTrans => Transpose::Trans,
         Transpose::Trans => Transpose::NoTrans,
@@ -3148,6 +3171,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexCscMatrix<F> {
         row_ind: &[i32],
         values: &[Complex<F>],
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_host")?;
         let as_csr_t = ComplexCsrMatrix::from_host(client, ncols, nrows, col_ptr, row_ind, values)?;
         Ok(Self { as_csr_t })
     }
@@ -3184,6 +3208,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexCscMatrix<F> {
     ///
     /// - [`LibreSparseError::DeviceError`] if reading any GPU buffer fails.
     pub fn to_host(&self, client: &Client) -> Result<ComplexSparseHost<F>> {
+        crate::context::require_float_support::<F>(client, "to_host")?;
         self.as_csr_t.to_host(client)
     }
 
@@ -3208,6 +3233,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexCscMatrix<F> {
     /// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if GPU
     ///   transposition fails.
     pub fn from_complex_csr(client: &Client, a: &ComplexCsrMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_complex_csr")?;
         let at = zcsr_transpose(client, a, false)?;
         Ok(Self { as_csr_t: at })
     }
@@ -3231,6 +3257,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexCscMatrix<F> {
     /// - [`LibreSparseError::DeviceError`] or [`LibreSparseError::InvalidCsr`] if GPU
     ///   transposition fails.
     pub fn to_complex_csr(&self, client: &Client) -> Result<ComplexCsrMatrix<F>> {
+        crate::context::require_float_support::<F>(client, "to_complex_csr")?;
         zcsr_transpose(client, &self.as_csr_t, false)
     }
 }
@@ -3279,6 +3306,7 @@ pub fn zcsc_spmv<F: Float + CubeElement + num_traits::Float>(
     beta: Complex<F>,
     y: &mut ComplexDeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "zcsc_spmv")?;
     let csr_op = match op {
         ComplexOp::NoTrans => ComplexOp::Trans,
         ComplexOp::Trans => ComplexOp::NoTrans,
@@ -3335,6 +3363,7 @@ pub fn zcsc_spmm<F: Float + CubeElement + num_traits::Float>(
     beta: Complex<F>,
     c: &mut ComplexDenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "zcsc_spmm")?;
     match op {
         ComplexOp::NoTrans => {
             let a_csr = zcsr_transpose(client, &a.as_csr_t, false)?;
@@ -3407,6 +3436,7 @@ impl<F: Float + CubeElement> CooMatrix<F> {
         col_ind: &[i32],
         values: &[F],
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_host")?;
         let nnz = row_ind.len();
         if col_ind.len() != nnz || values.len() != nnz {
             return Err(LibreSparseError::DimensionMismatch {
@@ -3487,6 +3517,7 @@ impl<F: Float + CubeElement> CooMatrix<F> {
     ///
     /// - [`LibreSparseError::DeviceError`] if reading any device triplet buffer fails.
     pub fn to_host(&self, client: &Client) -> Result<(Vec<i32>, Vec<i32>, Vec<F>)> {
+        crate::context::require_float_support::<F>(client, "to_host")?;
         if self.nnz == 0 {
             return Ok((Vec::new(), Vec::new(), Vec::new()));
         }
@@ -3527,6 +3558,7 @@ impl<F: Float + CubeElement> CooMatrix<F> {
     /// - [`LibreSparseError::DeviceError`] if reading the device triplet buffers fails.
     /// - [`LibreSparseError::InvalidCsr`] if CSR assembly fails validation.
     pub fn to_csr(&self, client: &Client) -> Result<CsrMatrix<F>> {
+        crate::context::require_float_support::<F>(client, "to_csr")?;
         let (rows, cols, vals) = self.to_host(client)?;
         coo_to_csr(client, self.nrows, self.ncols, &rows, &cols, &vals)
     }
@@ -3564,6 +3596,7 @@ pub fn csr_to_coo<F: Float + CubeElement>(
     client: &Client,
     a: &CsrMatrix<F>,
 ) -> Result<CooMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "csr_to_coo")?;
     let nnz = a.nnz();
     if nnz == 0 {
         return Ok(CooMatrix {
@@ -3677,6 +3710,7 @@ pub fn coo_spmv<F: Float + CubeElement + num_traits::Float>(
     beta: F,
     y: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "coo_spmv")?;
     let csr = a.to_csr(client)?;
     csr_spmv_op(client, Transpose::NoTrans, alpha, &csr, x, beta, y)
 }
@@ -3721,6 +3755,7 @@ pub fn coo_to_csr_i64<F: Float + CubeElement + num_traits::Float>(
     col_ind: &[i64],
     values: &[F],
 ) -> Result<CsrMatrix64<F>> {
+    crate::context::require_float_support::<F>(client, "coo_to_csr_i64")?;
     CsrMatrix64::from_coo_i64(client, nrows, ncols, row_ind, col_ind, values)
 }
 
@@ -3766,6 +3801,7 @@ pub fn zcoo_to_csr<F: Float + CubeElement + num_traits::Float>(
     col_ind: &[i32],
     values: &[Complex<F>],
 ) -> Result<ComplexCsrMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "zcoo_to_csr")?;
     let nnz = row_ind.len();
     if col_ind.len() != nnz || values.len() != nnz {
         return Err(LibreSparseError::DimensionMismatch {
@@ -3846,6 +3882,7 @@ pub fn csr_to_dense<F: Float + CubeElement>(
     client: &Client,
     a: &CsrMatrix<F>,
 ) -> Result<DenseMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "csr_to_dense")?;
     let m = a.nrows();
     let n = a.ncols();
     let out = DenseMatrix::<F>::zeros(client, m, n);
@@ -3910,6 +3947,7 @@ pub fn zcsr_to_dense<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     a: &ComplexCsrMatrix<F>,
 ) -> Result<ComplexDenseMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "zcsr_to_dense")?;
     let m = a.nrows();
     let n = a.ncols();
     let out_re = DenseMatrix::<F>::zeros(client, m, n);
@@ -4052,6 +4090,7 @@ pub fn dense_to_csr<F: Float + CubeElement + num_traits::Float>(
     a: &DenseMatrix<F>,
     tol: F,
 ) -> Result<CsrMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "dense_to_csr")?;
     let m = a.nrows();
     let n = a.ncols();
     if m == 0 || n == 0 {
@@ -4229,6 +4268,7 @@ pub fn zdense_to_csr<F: Float + CubeElement + num_traits::Float>(
     a: &ComplexDenseMatrix<F>,
     tol: F,
 ) -> Result<ComplexCsrMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "zdense_to_csr")?;
     let m = a.nrows();
     let n = a.ncols();
     if m == 0 || n == 0 {
@@ -4391,6 +4431,7 @@ pub fn csr_prune<F: Float + CubeElement + num_traits::Float>(
     a: &CsrMatrix<F>,
     tol: F,
 ) -> Result<CsrMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "csr_prune")?;
     let m = a.nrows();
     let n = a.ncols();
     if m == 0 || a.nnz() == 0 {
@@ -4496,6 +4537,7 @@ pub fn csr_sort_indices<F: Float + CubeElement>(
     client: &Client,
     a: &CsrMatrix<F>,
 ) -> Result<CsrMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "csr_sort_indices")?;
     let nnz = a.nnz();
     if nnz == 0 {
         return CsrMatrix::from_host(
@@ -4586,6 +4628,7 @@ pub fn zcsr_transpose<F: Float + CubeElement + num_traits::Float>(
     a: &ComplexCsrMatrix<F>,
     conj: bool,
 ) -> Result<ComplexCsrMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "zcsr_transpose")?;
     let re_view = CsrMatrix::<F>::from_raw_parts_unchecked(
         a.nrows(),
         a.ncols(),
@@ -4678,6 +4721,7 @@ pub fn zcsr_geam<F: Float + CubeElement + num_traits::Float>(
     beta: Complex<F>,
     b: &ComplexCsrMatrix<F>,
 ) -> Result<ComplexCsrMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "zcsr_geam")?;
     if a.nrows() != b.nrows() || a.ncols() != b.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "zcsr_geam (A vs B)",
@@ -4789,6 +4833,7 @@ pub fn zcsr_spgemm<F: Float + CubeElement + num_traits::Float>(
     a: &ComplexCsrMatrix<F>,
     b: &ComplexCsrMatrix<F>,
 ) -> Result<ComplexCsrMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "zcsr_spgemm")?;
     if a.ncols() != b.nrows() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "zcsr_spgemm (A.ncols vs B.nrows)",
@@ -4928,6 +4973,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix64<F> {
         col_ind: &[i64],
         values: &[Complex<F>],
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_host")?;
         let vr: Vec<F> = values.iter().map(|z| z.re).collect();
         let vi: Vec<F> = values.iter().map(|z| z.im).collect();
         let re_csr = CsrMatrix64::from_host(client, nrows, ncols, row_ptr, col_ind, &vr)?;
@@ -4958,6 +5004,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix64<F> {
     /// - [`LibreSparseError::InvalidCsr`] if validation of the promoted CSR arrays fails.
     /// - [`LibreSparseError::DeviceError`] if reading back `a` from the device fails.
     pub fn from_complex_csr32(client: &Client, a: &ComplexCsrMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_complex_csr32")?;
         let (rp, ci, vals) = a.to_host(client)?;
         let rp64: Vec<i64> = rp.into_iter().map(i64::from).collect();
         let ci64: Vec<i64> = ci.into_iter().map(i64::from).collect();
@@ -4984,6 +5031,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix64<F> {
     ///   or column index exceeds `i32::MAX`.
     /// - [`LibreSparseError::DeviceError`] if device readback during index narrowing fails.
     pub fn to_complex_csr32(&self, client: &Client) -> Result<ComplexCsrMatrix<F>> {
+        crate::context::require_float_support::<F>(client, "to_complex_csr32")?;
         let re32 = self.re_csr.to_csr32(client)?;
         Ok(ComplexCsrMatrix::from_raw_parts_unchecked(
             re32.row_ptr_handle().clone(),
@@ -5088,6 +5136,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexCsrMatrix64<F> {
     /// - [`LibreSparseError::DeviceError`] if reading back the real or imaginary buffers from the
     ///   device fails.
     pub fn to_host(&self, client: &Client) -> Result<ComplexSparseHost<F, i64>> {
+        crate::context::require_float_support::<F>(client, "to_host")?;
         let (rp, ci, vr) = self.re_csr.to_host(client)?;
         let vi = if self.nnz() == 0 {
             Vec::new()
@@ -5152,6 +5201,7 @@ pub fn zcsr_spmv_i64<F: Float + CubeElement + num_traits::Float>(
     beta: Complex<F>,
     y: &mut ComplexDeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "zcsr_spmv_i64")?;
     let trans = op.transpose();
     let sa = if op.is_conj() {
         F::new(-1.0)
@@ -5252,6 +5302,7 @@ pub fn zcsr_spmm_i64<F: Float + CubeElement + num_traits::Float>(
     beta: Complex<F>,
     c: &mut ComplexDenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "zcsr_spmm_i64")?;
     let trans = op.transpose();
     let sa = if op.is_conj() {
         F::new(-1.0)
@@ -5397,6 +5448,7 @@ pub fn zcsr_sptrsv_i64<F: Float + CubeElement + num_traits::Float>(
     b: &ComplexDeviceVec<F>,
     x: &mut ComplexDeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "zcsr_sptrsv_i64")?;
     let a32 = a.to_complex_csr32(client)?;
     let a32_ana = CsrTriangularAnalysis::analyze_complex_csr(client, &a32, analysis.uplo)?;
     crate::complex::zcsr_sptrsv(client, &a32_ana, diag, &a32, b, x)
@@ -5449,6 +5501,7 @@ pub fn zcsr_spsm_i64<F: Float + CubeElement + num_traits::Float>(
     b: &ComplexDenseMatrix<F>,
     x: &mut ComplexDenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "zcsr_spsm_i64")?;
     let a32 = a.to_complex_csr32(client)?;
     let a32_ana = CsrTriangularAnalysis::analyze_complex_csr(client, &a32, analysis.uplo)?;
     zcsr_spsm(client, &a32_ana, &a32, diag, alpha, b, x)
@@ -5517,6 +5570,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexBsrMatrix<F> {
         col_ind: &[i32],
         values: &[Complex<F>],
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_host")?;
         let vr: Vec<F> = values.iter().map(|z| z.re).collect();
         let vi: Vec<F> = values.iter().map(|z| z.im).collect();
         let re_bsr = BsrMatrix::from_host(client, mb, nb, block_size, row_ptr, col_ind, &vr)?;
@@ -5583,6 +5637,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexBsrMatrix<F> {
     /// - [`LibreSparseError::DeviceError`] if reading back either the real or imaginary BSR
     ///   channel from the device fails.
     pub fn to_host(&self, client: &Client) -> Result<ComplexSparseHost<F>> {
+        crate::context::require_float_support::<F>(client, "to_host")?;
         let (rp, ci, vr) = self.re_bsr.to_host(client)?;
         let (_, _, vi) = self.im_bsr.to_host(client)?;
         let vals = vr
@@ -5638,6 +5693,7 @@ pub fn zbsr_spmv<F: Float + CubeElement + num_traits::Float>(
     beta: Complex<F>,
     y: &mut ComplexDeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "zbsr_spmv")?;
     let trans = op.transpose();
     let sa = if op.is_conj() {
         F::new(-1.0)
@@ -5737,6 +5793,7 @@ pub fn zbsr_spmm<F: Float + CubeElement + num_traits::Float>(
     beta: Complex<F>,
     c: &mut ComplexDenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "zbsr_spmm")?;
     let trans = op.transpose();
     let sa = if op.is_conj() {
         F::new(-1.0)
@@ -5856,6 +5913,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseCholesky64<F> {
         a: &ComplexCsrMatrix64<F>,
         ordering: Ordering,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_csr64")?;
         let a32 = a.to_complex_csr32(client)?;
         let inner = ComplexSparseCholesky::analyze_csr(client, &a32, ordering)?;
         Ok(Self {
@@ -5892,6 +5950,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseCholesky64<F> {
     ///   factorization.
     /// - [`LibreSparseError::DeviceError`] if GPU execution or memory transfer fails.
     pub fn factorize(&mut self, client: &Client, a: &ComplexCsrMatrix64<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize")?;
         if a.pattern_id() != self.pattern_id {
             return Err(LibreSparseError::InvalidCsr(
                 "ComplexSparseCholesky64: matrix pattern_id differs from analyzed pattern".into(),
@@ -5937,6 +5996,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseCholesky64<F> {
         b: &ComplexDeviceVec<F>,
         x: &mut ComplexDeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         self.inner.solve(client, b, x)
     }
 
@@ -5968,6 +6028,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseCholesky64<F> {
         b: &ComplexDenseMatrix<F>,
         x: &mut ComplexDenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_mat")?;
         self.inner.solve_mat(client, b, x)
     }
 }
@@ -6036,6 +6097,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt64<F> {
         ordering: Ordering,
         symmetry: ComplexSymmetry,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_csr64")?;
         let a32 = a.to_complex_csr32(client)?;
         let inner = ComplexSparseLdlt::analyze_csr(
             client,
@@ -6077,6 +6139,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt64<F> {
     ///   cannot be stably pivoted.
     /// - [`LibreSparseError::DeviceError`] if GPU execution or memory transfer fails.
     pub fn factorize(&mut self, client: &Client, a: &ComplexCsrMatrix64<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize")?;
         if a.pattern_id() != self.pattern_id {
             return Err(LibreSparseError::InvalidCsr(
                 "ComplexSparseLdlt64: matrix pattern_id differs from analyzed pattern".into(),
@@ -6137,6 +6200,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt64<F> {
         b: &ComplexDeviceVec<F>,
         x: &mut ComplexDeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         self.inner.solve(client, b, x)
     }
 }
@@ -6202,6 +6266,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLu64<F> {
         a: &ComplexCsrMatrix64<F>,
         ordering: Ordering,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_csr64")?;
         let a32 = a.to_complex_csr32(client)?;
         let inner = ComplexSparseLu::analyze_csr(client, &a32, ordering)?;
         Ok(Self {
@@ -6236,6 +6301,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLu64<F> {
     /// - [`LibreSparseError::SingularMatrix`] if a zero pivot is encountered during elimination.
     /// - [`LibreSparseError::DeviceError`] if GPU execution or memory transfer fails.
     pub fn factorize(&mut self, client: &Client, a: &ComplexCsrMatrix64<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize")?;
         if a.pattern_id() != self.pattern_id {
             return Err(LibreSparseError::InvalidCsr(
                 "ComplexSparseLu64: matrix pattern_id differs from analyzed pattern".into(),
@@ -6279,6 +6345,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLu64<F> {
         b: &ComplexDeviceVec<F>,
         x: &mut ComplexDeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         self.inner.solve(client, b, x)
     }
 
@@ -6312,6 +6379,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLu64<F> {
         b: &ComplexDeviceVec<F>,
         x: &mut ComplexDeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_op")?;
         self.inner.solve_op(client, op, b, x)
     }
 }
@@ -6378,6 +6446,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseQr64<F> {
         a: &ComplexCsrMatrix64<F>,
         ordering: Ordering,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_csr64")?;
         let a32 = a.to_complex_csr32(client)?;
         let inner = ComplexSparseQr::analyze_csr(client, &a32, ordering)?;
         Ok(Self {
@@ -6415,6 +6484,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseQr64<F> {
     ///   diagonal entry).
     /// - [`LibreSparseError::DeviceError`] if GPU execution or memory transfer fails.
     pub fn factorize(&mut self, client: &Client, a: &ComplexCsrMatrix64<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize")?;
         if a.pattern_id() != self.pattern_id {
             return Err(LibreSparseError::InvalidCsr(
                 "ComplexSparseQr64: matrix pattern_id differs from analyzed pattern".into(),
@@ -6462,6 +6532,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseQr64<F> {
         b: &ComplexDeviceVec<F>,
         x: &mut ComplexDeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         self.inner.solve(client, b, x)
     }
 }

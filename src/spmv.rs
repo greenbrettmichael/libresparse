@@ -242,6 +242,7 @@ pub fn csr_spmv<F: Float + CubeElement>(
     beta: F,
     y: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "csr_spmv")?;
     if x.len() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "csr_spmv (x vs A.ncols)",
@@ -507,6 +508,7 @@ pub fn csr_spmv_i64<F: Float + CubeElement + num_traits::Float>(
     beta: F,
     y: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "csr_spmv_i64")?;
     if x.len() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "csr_spmv_i64 (x vs A.ncols)",
@@ -555,6 +557,7 @@ impl<F: Float + CubeElement> LinearOperator<F> for CsrMatrix<F> {
     }
 
     fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         if self.nrows() != self.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "LinearOperator::apply (CsrMatrix must be square)",
@@ -574,6 +577,7 @@ impl<F: Float + CubeElement> LinearOperator<F> for CsrMatrix<F> {
     where
         F: CubeElement + num_traits::Float,
     {
+        crate::context::require_float_support::<F>(client, "apply_mat")?;
         if self.nrows() != self.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "LinearOperator::apply_mat (CsrMatrix must be square)",
@@ -604,6 +608,7 @@ impl<F: Float + CubeElement + num_traits::Float> LinearOperator<F> for CsrMatrix
     }
 
     fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         crate::csr64::csr_spmv_op_i64(
             client,
             crate::Transpose::NoTrans,

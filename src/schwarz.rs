@@ -421,6 +421,7 @@ impl<F: Float + CubeElement + num_traits::Float> AdditiveSchwarzPreconditioner<F
     ///   explicit [`LocalSolverKind::Cholesky`] fails on a non-SPD subdomain block, or if LU /
     ///   coarse-space factorization or GPU memory transfer fails.
     pub fn build(client: &Client, a: &CsrMatrix<F>, config: SchwarzConfig) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "build")?;
         let n = a.nrows();
         if a.ncols() != n {
             return Err(LibreSparseError::DimensionMismatch {

@@ -17,6 +17,11 @@ on:
           - amd
           - intel
           - apple
+      run_tests:
+        description: "Run Rust, C/C++ ABI, and Python hardware test suites"
+        required: false
+        default: true
+        type: boolean
       run_benchmarks:
         description: "Capture cross-hardware JSON benchmarks (feeds into GitHub Pages docs)"
         required: false
@@ -31,6 +36,11 @@ on:
           - all
           - core
           - deep
+      run_scale_benches:
+        description: "Also run legacy benches/scale.rs logs (disabled by default; large f64 sizes can reset iGPUs)"
+        required: false
+        default: false
+        type: boolean
       publish_to_pages:
         description: "Commit merged benchmark JSON + 4-device SVG graphics and trigger GitHub Pages deploy (requires run_benchmarks)"
         required: false
@@ -74,10 +84,12 @@ jobs:
           cargo --version
 
       - name: Rust tests — CUDA (f32 + f64 + complex + interop + distributed)
+        if: ${{ inputs.run_tests != false }}
         run: |
           cargo test --release --features cuda,all-interop
 
       - name: Rust tests — Vulkan SPIR-V (f32 + f64) & WebGPU WGSL (f32)
+        if: ${{ inputs.run_tests != false }}
         run: |
           NV_ICD=$(ls /usr/share/vulkan/icd.d/nvidia_icd*.json 2>/dev/null | head -n 1 || true)
           if [ -n "$NV_ICD" ]; then
@@ -88,6 +100,7 @@ jobs:
           cargo test --release --features wgpu
 
       - name: C / C++ ABI tests (CUDA + Vulkan SPIR-V)
+        if: ${{ inputs.run_tests != false }}
         run: |
           cmake -S capi -B capi/build-nvidia \
             -DLIBRESPARSE_FEATURES=cuda,wgpu-spirv \
@@ -97,6 +110,7 @@ jobs:
           ./capi/build-nvidia/ceres_style_lm
 
       - name: Python + DLPack v1.0 tests (CUDA + Vulkan SPIR-V)
+        if: ${{ inputs.run_tests != false }}
         run: |
           PYTHON_BIN=$(command -v python3.12 || command -v python3.13 || command -v python3.11 || command -v python3)
           "$PYTHON_BIN" -m venv .venv-hw-nvidia
@@ -115,11 +129,13 @@ jobs:
             --suite "${{ inputs.benchmark_suite || 'all' }}" \
             --output artifacts/nvidia/hw_nvidia.json \
             --deep-output artifacts/nvidia/hw_nvidia_deep.json
-          cargo bench --bench scale --features cuda 2>&1 | tee artifacts/nvidia/scale_cuda.log
-          cargo bench --bench scale --features wgpu-spirv 2>&1 | tee artifacts/nvidia/scale_wgpu_spirv.log
-          cargo bench --bench tensor_core --features cuda 2>&1 | tee artifacts/nvidia/tensor_core_cuda.log
-          if [ "$(nvidia-smi --list-gpus | wc -l)" -ge 2 ]; then
-            cargo bench --bench distributed --features cuda 2>&1 | tee artifacts/nvidia/distributed_cuda.log
+          if [ "${{ inputs.run_scale_benches }}" = "true" ]; then
+            timeout 900 cargo bench --bench scale --features cuda 2>&1 | tee artifacts/nvidia/scale_cuda.log || true
+            timeout 900 cargo bench --bench scale --features wgpu-spirv 2>&1 | tee artifacts/nvidia/scale_wgpu_spirv.log || true
+            timeout 900 cargo bench --bench tensor_core --features cuda 2>&1 | tee artifacts/nvidia/tensor_core_cuda.log || true
+            if [ "$(nvidia-smi --list-gpus | wc -l)" -ge 2 ]; then
+              timeout 900 cargo bench --bench distributed --features cuda 2>&1 | tee artifacts/nvidia/distributed_cuda.log || true
+            fi
           fi
           cp -r benches/data artifacts/nvidia/data || true
 
@@ -177,15 +193,18 @@ jobs:
           fi
 
       - name: Rust tests — Mesa RADV (wgpu-spirv f32/f64 + wgpu f32 + interop)
+        if: ${{ inputs.run_tests != false }}
         run: |
           cargo test --release --features wgpu-spirv,all-interop
           cargo test --release --features wgpu
 
       - name: Rust tests — ROCm / HIP (f32 + f64 + interop)
+        if: ${{ inputs.run_tests != false }}
         run: |
           cargo test --release --features hip,all-interop
 
       - name: C / C++ ABI tests (ROCm HIP + Mesa RADV Vulkan SPIR-V)
+        if: ${{ inputs.run_tests != false }}
         run: |
           cmake -S capi -B capi/build-amd \
             -DLIBRESPARSE_FEATURES=hip,spirv \
@@ -195,6 +214,7 @@ jobs:
           ./capi/build-amd/ceres_style_lm
 
       - name: Python + DLPack v1.0 tests (ROCm HIP + Mesa RADV Vulkan SPIR-V)
+        if: ${{ inputs.run_tests != false }}
         run: |
           PYTHON_BIN=$(command -v python3.12 || command -v python3.13 || command -v python3.11 || command -v python3)
           "$PYTHON_BIN" -m venv .venv-hw-amd
@@ -213,9 +233,11 @@ jobs:
             --suite "${{ inputs.benchmark_suite || 'all' }}" \
             --output artifacts/amd/hw_amd.json \
             --deep-output artifacts/amd/hw_amd_deep.json
-          cargo bench --bench scale --features hip 2>&1 | tee artifacts/amd/scale_hip.log
-          cargo bench --bench scale --features wgpu-spirv 2>&1 | tee artifacts/amd/scale_radv_spirv.log
-          cargo bench --bench scale --features wgpu 2>&1 | tee artifacts/amd/scale_radv_wgpu.log
+          if [ "${{ inputs.run_scale_benches }}" = "true" ]; then
+            timeout 900 cargo bench --bench scale --features hip 2>&1 | tee artifacts/amd/scale_hip.log || true
+            timeout 900 cargo bench --bench scale --features wgpu-spirv 2>&1 | tee artifacts/amd/scale_radv_spirv.log || true
+            timeout 900 cargo bench --bench scale --features wgpu 2>&1 | tee artifacts/amd/scale_radv_wgpu.log || true
+          fi
           cp -r benches/data artifacts/amd/data || true
 
       - name: Upload AMD benchmark artifacts
@@ -258,11 +280,17 @@ jobs:
           echo "VK_ICD_FILENAMES=$ANV_ICD" >> "$GITHUB_ENV"
 
       - name: Rust tests — Mesa ANV (wgpu-spirv f32/f64 + wgpu f32 + interop)
+        if: ${{ inputs.run_tests != false }}
         run: |
-          cargo test --release --features wgpu-spirv,all-interop
+          if [ "$fp64_workaround_enabled" = "true" ]; then
+            cargo test --release --features wgpu-spirv,all-interop
+          else
+            cargo test --release --features wgpu-spirv,all-interop -- --skip wgpu_spirv_f64
+          fi
           cargo test --release --features wgpu
 
       - name: C / C++ ABI tests (Mesa ANV wgpu-spirv)
+        if: ${{ inputs.run_tests != false }}
         run: |
           cmake -S capi -B capi/build-intel \
             -DLIBRESPARSE_FEATURES=wgpu-spirv \
@@ -272,6 +300,7 @@ jobs:
           ./capi/build-intel/ceres_style_lm
 
       - name: Python + DLPack v1.0 tests (Mesa ANV wgpu-spirv)
+        if: ${{ inputs.run_tests != false }}
         run: |
           PYTHON_BIN=$(command -v python3.12 || command -v python3.13 || command -v python3.11 || command -v python3)
           "$PYTHON_BIN" -m venv .venv-hw-intel
@@ -290,8 +319,10 @@ jobs:
             --suite "${{ inputs.benchmark_suite || 'all' }}" \
             --output artifacts/intel/hw_intel.json \
             --deep-output artifacts/intel/hw_intel_deep.json
-          cargo bench --bench scale --features wgpu-spirv 2>&1 | tee artifacts/intel/scale_anv_spirv.log
-          cargo bench --bench scale --features wgpu 2>&1 | tee artifacts/intel/scale_anv_wgpu.log
+          if [ "${{ inputs.run_scale_benches }}" = "true" ]; then
+            timeout 900 cargo bench --bench scale --features wgpu-spirv 2>&1 | tee artifacts/intel/scale_anv_spirv.log || true
+            timeout 900 cargo bench --bench scale --features wgpu 2>&1 | tee artifacts/intel/scale_anv_wgpu.log || true
+          fi
           cp -r benches/data artifacts/intel/data || true
 
       - name: Upload Intel benchmark artifacts
@@ -321,12 +352,14 @@ jobs:
           cargo --version
 
       - name: Rust tests — Apple Metal (wgpu-msl + metal-native + webgpu)
+        if: ${{ inputs.run_tests != false }}
         run: |
           cargo test --release --features metal,all-interop
           cargo test --release --features metal-native
           cargo test --release --features webgpu
 
       - name: C / C++ ABI tests (Apple Metal wgpu-msl + metal-native)
+        if: ${{ inputs.run_tests != false }}
         run: |
           cmake -S capi -B capi/build-apple \
             -DLIBRESPARSE_FEATURES=metal,metal-native \
@@ -336,6 +369,7 @@ jobs:
           DYLD_LIBRARY_PATH="$(pwd)/target/release" ./capi/build-apple/ceres_style_lm
 
       - name: Python + DLPack v1.0 tests (Apple Metal wgpu-msl + metal-native)
+        if: ${{ inputs.run_tests != false }}
         run: |
           PYTHON_BIN=$(command -v python3.12 || command -v python3.13 || command -v python3.11 || command -v python3)
           "$PYTHON_BIN" -m venv .venv-hw-apple
@@ -354,9 +388,11 @@ jobs:
             --suite "${{ inputs.benchmark_suite || 'all' }}" \
             --output artifacts/apple/hw_apple.json \
             --deep-output artifacts/apple/hw_apple_deep.json
-          cargo bench --bench scale --features metal 2>&1 | tee artifacts/apple/scale_metal_msl.log
-          cargo bench --bench scale --features metal-native 2>&1 | tee artifacts/apple/scale_metal_native.log
-          cargo bench --bench scale --features webgpu 2>&1 | tee artifacts/apple/scale_metal_webgpu.log
+          if [ "${{ inputs.run_scale_benches }}" = "true" ]; then
+            cargo bench --bench scale --features metal 2>&1 | tee artifacts/apple/scale_metal_msl.log || true
+            cargo bench --bench scale --features metal-native 2>&1 | tee artifacts/apple/scale_metal_native.log || true
+            cargo bench --bench scale --features webgpu 2>&1 | tee artifacts/apple/scale_metal_webgpu.log || true
+          fi
           cp -r benches/data artifacts/apple/data || true
 
       - name: Upload Apple Silicon benchmark artifacts

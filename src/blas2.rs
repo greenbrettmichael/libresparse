@@ -1847,6 +1847,7 @@ pub fn gemv<F: Float + CubeElement + num_traits::Float>(
     beta: F,
     y: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "gemv")?;
     let (expected_x, expected_y) = match trans {
         Transpose::NoTrans => (a.ncols(), a.nrows()),
         Transpose::Trans => (a.nrows(), a.ncols()),
@@ -2196,6 +2197,7 @@ pub fn trsv<F: Float + CubeElement + num_traits::Float>(
     a: &DenseMatrix<F>,
     x: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "trsv")?;
     if a.nrows() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "trsv (matrix A must be square)",
@@ -2232,6 +2234,7 @@ impl<F: Float + CubeElement + num_traits::Float> LinearOperator<F> for DenseMatr
     }
 
     fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         if self.nrows() != self.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "DenseMatrix::apply (matrix must be square)",
@@ -2254,6 +2257,7 @@ impl<F: Float + CubeElement + num_traits::Float> LinearOperator<F> for DenseMatr
     where
         F: CubeElement + num_traits::Float,
     {
+        crate::context::require_float_support::<F>(client, "apply_mat")?;
         if self.nrows() != self.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "DenseMatrix::apply_mat (matrix must be square)",
@@ -2286,6 +2290,7 @@ impl<F: Float + CubeElement + num_traits::Float> RectangularOperator<F> for Dens
     }
 
     fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         gemv(
             client,
             Transpose::NoTrans,
@@ -2303,6 +2308,7 @@ impl<F: Float + CubeElement + num_traits::Float> RectangularOperator<F> for Dens
         x: &DeviceVec<F>,
         y: &mut DeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply_transpose")?;
         gemv(
             client,
             Transpose::Trans,
@@ -2318,6 +2324,7 @@ impl<F: Float + CubeElement + num_traits::Float> RectangularOperator<F> for Dens
     where
         F: CubeElement + num_traits::Float,
     {
+        crate::context::require_float_support::<F>(client, "apply_mat")?;
         crate::blas3::gemm(
             client,
             Transpose::NoTrans,
@@ -2339,6 +2346,7 @@ impl<F: Float + CubeElement + num_traits::Float> RectangularOperator<F> for Dens
     where
         F: CubeElement + num_traits::Float,
     {
+        crate::context::require_float_support::<F>(client, "apply_transpose_mat")?;
         crate::blas3::gemm(
             client,
             Transpose::Trans,

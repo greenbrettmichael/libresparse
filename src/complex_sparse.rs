@@ -846,6 +846,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseCholesky<F> {
         col_ind: &[i32],
         ordering: Ordering,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze")?;
         let sym = SymbolicCholesky::analyze(n, row_ptr, col_ind, ordering)?;
         Ok(Self::from_symbolic(client, sym))
     }
@@ -883,6 +884,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseCholesky<F> {
         a: &ComplexCsrMatrix<F>,
         ordering: Ordering,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_csr")?;
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "ComplexSparseCholesky::analyze_csr (matrix must be square)",
@@ -1094,6 +1096,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseCholesky<F> {
         a: &ComplexCsrMatrix<F>,
         ordering: Ordering,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "factorize_csr")?;
         let mut solver = Self::analyze_csr(client, a, ordering)?;
         solver.factorize(client, a)?;
         Ok(solver)
@@ -1154,6 +1157,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseCholesky<F> {
     ///   ACM Trans. Math. Softw. 35(3), Article 22.
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn factorize(&mut self, client: &Client, a: &ComplexCsrMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize")?;
         if a.nrows() != self.symbolic.n || a.ncols() != self.symbolic.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "ComplexSparseCholesky::factorize",
@@ -1675,6 +1679,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseCholesky<F> {
         b: &ComplexDeviceVec<F>,
         x: &mut ComplexDeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         if b.len() != self.symbolic.n || x.len() != self.symbolic.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "ComplexSparseCholesky::solve",
@@ -1730,6 +1735,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseCholesky<F> {
         b: &ComplexDenseMatrix<F>,
         x: &mut ComplexDenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_mat")?;
         if b.nrows() != self.symbolic.n || x.nrows() != self.symbolic.n || x.ncols() != b.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "ComplexSparseCholesky::solve_mat",
@@ -3954,6 +3960,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<F> {
         ordering: Ordering,
         config: LdltConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_csr")?;
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "ComplexSparseLdlt::analyze_csr (matrix must be square)",
@@ -4037,6 +4044,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<F> {
         ordering: Ordering,
         config: LdltConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "factorize_csr")?;
         let mut solver = Self::analyze_csr(client, a, symmetry, ordering, config)?;
         solver.factorize(client, a)?;
         Ok(solver)
@@ -4115,6 +4123,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<F> {
     ///   practice*, SIAM Review 34(1), 82–109.
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn factorize(&mut self, client: &Client, a: &ComplexCsrMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize")?;
         let n = self.symbolic.n;
         if a.nrows() != n || a.ncols() != n {
             return Err(LibreSparseError::DimensionMismatch {
@@ -4854,6 +4863,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<F> {
         b: &ComplexDeviceVec<F>,
         x: &mut ComplexDeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         let n = self.symbolic.n;
         if b.len() != n || x.len() != n {
             return Err(LibreSparseError::DimensionMismatch {
@@ -4900,6 +4910,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<F> {
         b: &ComplexDenseMatrix<F>,
         x: &mut ComplexDenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_mat")?;
         let n = self.symbolic.n;
         if b.nrows() != n || x.nrows() != n || x.ncols() != b.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
@@ -5694,6 +5705,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLu<F> {
         col_ind: &[i32],
         ordering: Ordering,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze")?;
         let cfg = SparseLuConfig {
             ordering,
             ..Default::default()
@@ -5733,6 +5745,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLu<F> {
         a: &ComplexCsrMatrix<F>,
         ordering: Ordering,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_csr")?;
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "ComplexSparseLu::analyze_csr (matrix must be square)",
@@ -5957,6 +5970,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLu<F> {
         a: &ComplexCsrMatrix<F>,
         ordering: Ordering,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "factorize_csr")?;
         let mut solver = Self::analyze_csr(client, a, ordering)?;
         solver.factorize(client, a)?;
         Ok(solver)
@@ -6015,6 +6029,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLu<F> {
     ///   practice*, SIAM Review 34(1), 82–109.
     /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
     pub fn factorize(&mut self, client: &Client, a: &ComplexCsrMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize")?;
         let n = self.symbolic.sym.n;
         if a.nrows() != n || a.ncols() != n {
             return Err(LibreSparseError::DimensionMismatch {
@@ -6737,6 +6752,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLu<F> {
         b: &ComplexDeviceVec<F>,
         x: &mut ComplexDeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         self.solve_op(client, ComplexOp::NoTrans, b, x)
     }
 
@@ -6779,6 +6795,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLu<F> {
         b: &ComplexDeviceVec<F>,
         x: &mut ComplexDeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_op")?;
         let n = self.symbolic.sym.n;
         if b.len() != n || x.len() != n {
             return Err(LibreSparseError::DimensionMismatch {
@@ -6824,6 +6841,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLu<F> {
         b: &ComplexDenseMatrix<F>,
         x: &mut ComplexDenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_mat")?;
         self.solve_mat_op(client, ComplexOp::NoTrans, b, x)
     }
 
@@ -6865,6 +6883,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLu<F> {
         b: &ComplexDenseMatrix<F>,
         x: &mut ComplexDenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_mat_op")?;
         let n = self.symbolic.sym.n;
         if b.nrows() != n || x.nrows() != n || x.ncols() != b.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
@@ -7597,6 +7616,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseQr<F> {
         col_ind: &[i32],
         ordering: Ordering,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze")?;
         let sym = SymbolicQr::analyze(nrows, ncols, row_ptr, col_ind, ordering)?;
         Ok(Self::from_symbolic(client, sym))
     }
@@ -7647,6 +7667,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseQr<F> {
         ordering: Ordering,
         config: SupernodeConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_with_config")?;
         let sym =
             SymbolicQr::analyze_with_config(nrows, ncols, row_ptr, col_ind, ordering, config)?;
         Ok(Self::from_symbolic(client, sym))
@@ -7684,6 +7705,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseQr<F> {
         a: &ComplexCsrMatrix<F>,
         ordering: Ordering,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_csr")?;
         let (rp, ci) = a.pattern_to_host(client)?;
         Self::analyze(client, a.nrows(), a.ncols(), &rp, &ci, ordering)
     }
@@ -7941,6 +7963,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseQr<F> {
         a: &ComplexCsrMatrix<F>,
         ordering: Ordering,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "factorize_csr")?;
         let mut solver = Self::analyze_csr(client, a, ordering)?;
         solver.factorize(client, a)?;
         Ok(solver)
@@ -8003,6 +8026,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseQr<F> {
     /// - J. W. H. Liu, *The multifrontal method for sparse matrix solution:
     ///   Theory and practice*, SIAM Review 34(1), 82–109 (1992).
     pub fn factorize(&mut self, client: &Client, a: &ComplexCsrMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize")?;
         if a.nrows() != self.symbolic.nrows || a.ncols() != self.symbolic.ncols {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "ComplexSparseQr::factorize",
@@ -8478,6 +8502,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseQr<F> {
         b: &ComplexDeviceVec<F>,
         x: &mut ComplexDeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         if b.len() != self.symbolic.nrows {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "ComplexSparseQr::solve (b length)",
@@ -8547,6 +8572,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseQr<F> {
         b: &ComplexDenseMatrix<F>,
         x: &mut ComplexDenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_mat")?;
         if b.nrows() != self.symbolic.nrows {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "ComplexSparseQr::solve_mat (B.nrows)",

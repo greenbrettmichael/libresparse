@@ -1405,6 +1405,7 @@ pub fn gesvd<F: Float + CubeElement + num_traits::Float>(
     job: SvdJob,
     a: &DenseMatrix<F>,
 ) -> Result<SvdResult<F>> {
+    crate::context::require_float_support::<F>(client, "gesvd")?;
     let m = a.nrows();
     let n = a.ncols();
 
@@ -1633,6 +1634,7 @@ pub fn gelsd<F: Float + CubeElement + num_traits::Float>(
     b: &DeviceVec<F>,
     rcond: Option<f64>,
 ) -> Result<GelsdResult<F>> {
+    crate::context::require_float_support::<F>(client, "gelsd")?;
     let m = a.nrows();
     let n = a.ncols();
     if b.len() != m {
@@ -1749,6 +1751,7 @@ pub fn gelsd_mat<F: Float + CubeElement + num_traits::Float>(
     b: &DenseMatrix<F>,
     rcond: Option<f64>,
 ) -> Result<GelsdMatResult<F>> {
+    crate::context::require_float_support::<F>(client, "gelsd_mat")?;
     let m = a.nrows();
     let n = a.ncols();
     let nrhs = b.ncols();

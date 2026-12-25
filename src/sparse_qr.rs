@@ -1384,6 +1384,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseQr<F> {
         col_ind: &[i32],
         ordering: Ordering,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze")?;
         let symbolic = SymbolicQr::analyze(nrows, ncols, row_ptr, col_ind, ordering)?;
         Ok(Self::from_symbolic(client, symbolic))
     }
@@ -1425,6 +1426,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseQr<F> {
         ordering: Ordering,
         config: SupernodeConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_with_config")?;
         let symbolic =
             SymbolicQr::analyze_with_config(nrows, ncols, row_ptr, col_ind, ordering, config)?;
         Ok(Self::from_symbolic(client, symbolic))
@@ -1459,6 +1461,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseQr<F> {
     /// - [`LibreSparseError::InvalidConfig`] if `ordering` is an invalid [`Ordering::Custom`].
     /// - [`LibreSparseError::DeviceError`] if reading `a`'s CSR pattern from the GPU fails.
     pub fn analyze_csr(client: &Client, a: &CsrMatrix<F>, ordering: Ordering) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_csr")?;
         let (row_ptr, col_ind) = a.pattern_to_host(client)?;
         let mut solver = Self::analyze(client, a.nrows(), a.ncols(), &row_ptr, &col_ind, ordering)?;
         solver.pattern_id = Some(a.pattern_id());
@@ -1705,6 +1708,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseQr<F> {
     /// - [`LibreSparseError::InvalidCsr`] if `self` was created via [`Self::analyze_csr`] and
     ///   `a.pattern_id()` differs from the analyzed CSR pattern.
     pub fn factorize(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize")?;
         if a.nrows() != self.symbolic.nrows || a.ncols() != self.symbolic.ncols {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "SparseQr::factorize matrix dimensions",
@@ -2365,6 +2369,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseQr<F> {
     /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not been called yet.
     /// - [`LibreSparseError::DimensionMismatch`] if `b.len() != self.nrows()`.
     pub fn apply_qt(&mut self, client: &Client, b: &DeviceVec<F>) -> Result<DeviceVec<F>> {
+        crate::context::require_float_support::<F>(client, "apply_qt")?;
         if b.len() != self.symbolic.nrows {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "SparseQr::apply_qt vector length",
@@ -2412,6 +2417,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseQr<F> {
     /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not been called yet.
     /// - [`LibreSparseError::DimensionMismatch`] if `b.nrows() != self.nrows()`.
     pub fn apply_qt_mat(&mut self, client: &Client, b: &DenseMatrix<F>) -> Result<DenseMatrix<F>> {
+        crate::context::require_float_support::<F>(client, "apply_qt_mat")?;
         if b.nrows() != self.symbolic.nrows {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "SparseQr::apply_qt_mat row count",
@@ -2449,6 +2455,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseQr<F> {
     /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not been called yet.
     /// - [`LibreSparseError::DimensionMismatch`] if `y.len() != self.ncols()`.
     pub fn apply_q(&mut self, client: &Client, y: &DeviceVec<F>) -> Result<DeviceVec<F>> {
+        crate::context::require_float_support::<F>(client, "apply_q")?;
         if y.len() != self.symbolic.ncols {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "SparseQr::apply_q vector length",
@@ -2496,6 +2503,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseQr<F> {
     /// - [`LibreSparseError::NotFactorized`] if [`Self::factorize`] has not been called yet.
     /// - [`LibreSparseError::DimensionMismatch`] if `y.nrows() != self.ncols()`.
     pub fn apply_q_mat(&mut self, client: &Client, y: &DenseMatrix<F>) -> Result<DenseMatrix<F>> {
+        crate::context::require_float_support::<F>(client, "apply_q_mat")?;
         if y.nrows() != self.symbolic.ncols {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "SparseQr::apply_q_mat row count",
@@ -2546,6 +2554,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseQr<F> {
         c: &DeviceVec<F>,
         x: &mut DeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_r")?;
         let n = self.symbolic.ncols;
         if c.len() != n || x.len() != n {
             return Err(LibreSparseError::DimensionMismatch {
@@ -2595,6 +2604,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseQr<F> {
         c: &DenseMatrix<F>,
         x: &mut DenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_r_mat")?;
         let n = self.symbolic.ncols;
         if c.nrows() != n || x.nrows() != n || c.ncols() != x.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
@@ -2650,6 +2660,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseQr<F> {
         b: &DeviceVec<F>,
         x: &mut DeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_ls")?;
         if b.len() != self.symbolic.nrows {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "SparseQr::solve_ls RHS length",
@@ -2706,6 +2717,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseQr<F> {
         b: &DenseMatrix<F>,
         x: &mut DenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_ls_mat")?;
         if b.nrows() != self.symbolic.nrows
             || x.nrows() != self.symbolic.ncols
             || b.ncols() != x.ncols()
@@ -2731,6 +2743,7 @@ impl<F: Float + CubeElement + num_traits::Float> DirectSolver<F> for SparseQr<F>
     }
 
     fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         if self.nrows() != self.ncols() {
             return Err(LibreSparseError::InvalidMatrix(format!(
                 "DirectSolver::solve on SparseQr requires a square matrix, got {}x{} (use solve_ls)",
@@ -2747,6 +2760,7 @@ impl<F: Float + CubeElement + num_traits::Float> DirectSolver<F> for SparseQr<F>
         b: &DenseMatrix<F>,
         x: &mut DenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_mat")?;
         if self.nrows() != self.ncols() {
             return Err(LibreSparseError::InvalidMatrix(format!(
                 "DirectSolver::solve_mat on SparseQr requires a square matrix, got {}x{} (use solve_ls_mat)",

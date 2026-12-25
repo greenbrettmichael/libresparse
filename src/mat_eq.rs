@@ -1173,6 +1173,7 @@ pub fn sylvester<F: Float + CubeElement + num_traits::Float>(
     b: &DenseMatrix<F>,
     c: &DenseMatrix<F>,
 ) -> Result<DenseMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "sylvester")?;
     let m = a.nrows();
     let n = b.nrows();
     if a.ncols() != m {
@@ -1310,6 +1311,7 @@ pub fn dsylvester<F: Float + CubeElement + num_traits::Float>(
     b: &DenseMatrix<F>,
     c: &DenseMatrix<F>,
 ) -> Result<DenseMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "dsylvester")?;
     let m = a.nrows();
     let n = b.nrows();
     if a.ncols() != m {
@@ -1442,6 +1444,7 @@ pub fn lyap<F: Float + CubeElement + num_traits::Float>(
     a: &DenseMatrix<F>,
     q: &DenseMatrix<F>,
 ) -> Result<DenseMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "lyap")?;
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -1570,6 +1573,7 @@ pub fn lyap_chol<F: Float + CubeElement + num_traits::Float>(
     a: &DenseMatrix<F>,
     b: &DenseMatrix<F>,
 ) -> Result<DenseMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "lyap_chol")?;
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -1697,6 +1701,7 @@ pub fn dlyap<F: Float + CubeElement + num_traits::Float>(
     a: &DenseMatrix<F>,
     q: &DenseMatrix<F>,
 ) -> Result<DenseMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "dlyap")?;
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {

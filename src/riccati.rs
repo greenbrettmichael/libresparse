@@ -844,6 +844,7 @@ pub fn care<F: Float + CubeElement + num_traits::Float>(
     r_mat: &DenseMatrix<F>,
     config: &RiccatiConfig,
 ) -> Result<RiccatiResult<F>> {
+    crate::context::require_float_support::<F>(client, "care")?;
     let n = a.nrows();
     let m = b.ncols();
     if a.ncols() != n {
@@ -1095,6 +1096,7 @@ pub fn dare<F: Float + CubeElement + num_traits::Float>(
     r_mat: &DenseMatrix<F>,
     config: &RiccatiConfig,
 ) -> Result<RiccatiResult<F>> {
+    crate::context::require_float_support::<F>(client, "dare")?;
     let n = a.nrows();
     let m = b.ncols();
     if a.ncols() != n {

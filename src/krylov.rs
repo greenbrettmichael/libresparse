@@ -83,6 +83,7 @@ impl<F: Float + CubeElement> CsrTransposePair<F> {
     /// [`CsrTransposePlan::transpose`] (such as [`LibreSparseError::InvalidCsr`] or
     /// [`LibreSparseError::DeviceError`]).
     pub fn new(client: &Client, a: CsrMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "new")?;
         let plan = CsrTransposePlan::analyze(client, &a)?;
         let a_t = plan.transpose(client, &a)?;
         Ok(Self { a, a_t, plan })
@@ -103,6 +104,7 @@ impl<F: Float + CubeElement> CsrTransposePair<F> {
     /// Returns [`LibreSparseError::DimensionMismatch`] if `values.len() != A.nnz()`, or propagates
     /// device errors from [`CsrMatrix::update_values`] or [`CsrTransposePlan::update_values`].
     pub fn update_values(&mut self, client: &Client, values: &[F]) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "update_values")?;
         self.a.update_values(client, values)?;
         self.plan.update_values(client, &self.a, &mut self.a_t)
     }
@@ -122,6 +124,7 @@ impl<F: Float + CubeElement> CsrTransposePair<F> {
     /// Returns [`LibreSparseError::DimensionMismatch`] if `values.len() != A.nnz()`, or propagates
     /// errors from [`CsrMatrix::update_values_device`] or [`CsrTransposePlan::update_values`].
     pub fn update_values_device(&mut self, client: &Client, values: &DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "update_values_device")?;
         self.a.update_values_device(client, values)?;
         self.plan.update_values(client, &self.a, &mut self.a_t)
     }
@@ -157,6 +160,7 @@ impl<F: Float + CubeElement + num_traits::Float> RectangularOperator<F> for CsrT
     }
 
     fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         csr_spmv(client, F::new(1.0), &self.a, x, F::new(0.0), y)
     }
 
@@ -166,6 +170,7 @@ impl<F: Float + CubeElement + num_traits::Float> RectangularOperator<F> for CsrT
         x: &DeviceVec<F>,
         y: &mut DeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply_transpose")?;
         csr_spmv(client, F::new(1.0), &self.a_t, x, F::new(0.0), y)
     }
 
@@ -173,6 +178,7 @@ impl<F: Float + CubeElement + num_traits::Float> RectangularOperator<F> for CsrT
     where
         F: CubeElement + num_traits::Float,
     {
+        crate::context::require_float_support::<F>(client, "apply_mat")?;
         crate::spmm::csr_spmm(
             client,
             Transpose::NoTrans,
@@ -193,6 +199,7 @@ impl<F: Float + CubeElement + num_traits::Float> RectangularOperator<F> for CsrT
     where
         F: CubeElement + num_traits::Float,
     {
+        crate::context::require_float_support::<F>(client, "apply_transpose_mat")?;
         crate::spmm::csr_spmm(
             client,
             Transpose::NoTrans,
@@ -638,6 +645,7 @@ impl<F: Float + CubeElement + num_traits::Float> CgnrSolver<F> {
         O: RectangularOperator<F> + ?Sized,
         P: Preconditioner<F> + ?Sized,
     {
+        crate::context::require_float_support::<F>(client, "solve")?;
         config.validate()?;
         let m = self.nrows;
         let n = self.ncols;
@@ -748,6 +756,7 @@ where
     O: RectangularOperator<F> + ?Sized,
     P: Preconditioner<F> + ?Sized,
 {
+    crate::context::require_float_support::<F>(client, "cgnr_solve")?;
     config.validate()?;
     let m = op.nrows();
     let n = op.ncols();
@@ -920,6 +929,7 @@ impl<F: Float + CubeElement + num_traits::Float> BiCgStabSolver<F> {
         A: LinearOperator<F> + ?Sized,
         P: Preconditioner<F> + ?Sized,
     {
+        crate::context::require_float_support::<F>(client, "solve")?;
         config.validate()?;
         let n = self.dim;
         if n == 0 {
@@ -1228,6 +1238,7 @@ where
     A: LinearOperator<F> + ?Sized,
     P: Preconditioner<F> + ?Sized,
 {
+    crate::context::require_float_support::<F>(client, "bicgstab_solve")?;
     config.validate()?;
     let n = op.nrows();
     if n == 0 {
@@ -1438,6 +1449,7 @@ impl<F: Float + CubeElement + num_traits::Float> GmresSolver<F> {
         A: LinearOperator<F> + ?Sized,
         P: Preconditioner<F> + ?Sized,
     {
+        crate::context::require_float_support::<F>(client, "solve")?;
         config.validate()?;
         let n = self.dim;
         if n == 0 {
@@ -1807,6 +1819,7 @@ where
     A: LinearOperator<F> + ?Sized,
     P: Preconditioner<F> + ?Sized,
 {
+    crate::context::require_float_support::<F>(client, "gmres_solve")?;
     config.validate()?;
     let n = op.nrows();
     if n == 0 {
@@ -1979,6 +1992,7 @@ impl<F: Float + CubeElement + num_traits::Float> MinresSolver<F> {
         A: LinearOperator<F> + ?Sized,
         P: Preconditioner<F> + ?Sized,
     {
+        crate::context::require_float_support::<F>(client, "solve")?;
         config.validate()?;
         let n = self.dim;
         if n == 0 {
@@ -2275,6 +2289,7 @@ where
     A: LinearOperator<F> + ?Sized,
     P: Preconditioner<F> + ?Sized,
 {
+    crate::context::require_float_support::<F>(client, "minres_solve")?;
     config.validate()?;
     let n = op.nrows();
     if n == 0 {

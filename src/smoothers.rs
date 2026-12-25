@@ -641,6 +641,7 @@ pub fn estimate_spectral_radius<F: Float + CubeElement + num_traits::Float>(
     inv_diag: &DeviceVec<F>,
     num_steps: usize,
 ) -> Result<f64> {
+    crate::context::require_float_support::<F>(client, "estimate_spectral_radius")?;
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -899,6 +900,7 @@ pub fn gpu_graph_coloring<F: Float + CubeElement>(
     client: &Client,
     a: &CsrMatrix<F>,
 ) -> Result<GraphColoring> {
+    crate::context::require_float_support::<F>(client, "gpu_graph_coloring")?;
     let n = a.nrows();
     if a.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -1081,6 +1083,7 @@ impl<F: Float + CubeElement + num_traits::Float> L1JacobiSmoother<F> {
     ///
     /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
     pub fn from_csr(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr")?;
         Self::from_csr_with_damping(client, a, 1.0)
     }
 
@@ -1105,6 +1108,7 @@ impl<F: Float + CubeElement + num_traits::Float> L1JacobiSmoother<F> {
     /// - [`LibreSparseError::DimensionMismatch`] if `a` is not square (`a.nrows() != a.ncols()`).
     /// - [`LibreSparseError::InvalidConfig`] if `damping` is not finite or `damping <= 0.0`.
     pub fn from_csr_with_damping(client: &Client, a: &CsrMatrix<F>, damping: f64) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr_with_damping")?;
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "L1JacobiSmoother::from_csr (matrix must be square)",
@@ -1146,6 +1150,7 @@ impl<F: Float + CubeElement + num_traits::Float> L1JacobiSmoother<F> {
     ///
     /// - [`LibreSparseError::DimensionMismatch`] if `a.nrows() != n` or `a.ncols() != n`.
     pub fn update_values(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "update_values")?;
         if a.nrows() != self.n || a.ncols() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "L1JacobiSmoother::update_values",
@@ -1212,6 +1217,7 @@ impl<F: Float + CubeElement + num_traits::Float> Smoother<F> for L1JacobiSmoothe
         zero_initial: bool,
         _direction: SweepDirection,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "smooth")?;
         if a.nrows() != self.n || b.len() != self.n || x.len() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "L1JacobiSmoother::smooth",
@@ -1268,6 +1274,7 @@ impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for L1JacobiS
     ///
     /// - [`LibreSparseError::DimensionMismatch`] if `r.len() != n` or `z.len() != n`.
     fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         if r.len() != self.n || z.len() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "L1JacobiSmoother::apply",
@@ -1416,6 +1423,7 @@ impl<F: Float + CubeElement + num_traits::Float> ChebyshevSmoother<F> {
     /// - [`LibreSparseError::DeviceError`] if GPU readback during diagonal checking or Lanczos
     ///   spectral-radius estimation fails.
     pub fn from_csr(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr")?;
         Self::from_csr_with_config(client, a, ChebyshevConfig::default())
     }
 
@@ -1446,6 +1454,7 @@ impl<F: Float + CubeElement + num_traits::Float> ChebyshevSmoother<F> {
         a: &CsrMatrix<F>,
         config: ChebyshevConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr_with_config")?;
         Self::build_internal(client, a, config, true)
     }
 
@@ -1524,6 +1533,7 @@ impl<F: Float + CubeElement + num_traits::Float> ChebyshevSmoother<F> {
     /// - [`LibreSparseError::DeviceError`] if GPU readback fails during diagonal verification or
     ///   spectral-radius estimation.
     pub fn update_values(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "update_values")?;
         if a.nrows() != self.n || a.ncols() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "ChebyshevSmoother::update_values",
@@ -1721,6 +1731,7 @@ impl<F: Float + CubeElement + num_traits::Float> Smoother<F> for ChebyshevSmooth
         zero_initial: bool,
         _direction: SweepDirection,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "smooth")?;
         if a.nrows() != self.n || b.len() != self.n || x.len() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "ChebyshevSmoother::smooth",
@@ -1747,6 +1758,7 @@ impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for Chebyshev
     ///   retained handle to `A`.
     /// - [`LibreSparseError::DimensionMismatch`] if `r.len() != n` or `z.len() != n`.
     fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         let a = self.a_clone.as_ref().ok_or_else(|| {
             LibreSparseError::InvalidConfig(
                 "ChebyshevSmoother constructed without matrix reference cannot be used directly as Preconditioner".to_string(),
@@ -1860,6 +1872,7 @@ impl<F: Float + CubeElement + num_traits::Float> MulticolorGsSmoother<F> {
     /// - [`LibreSparseError::DeviceError`] if GPU readback fails during graph coloring or diagonal
     ///   extraction.
     pub fn from_csr(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr")?;
         Self::from_csr_with_config(client, a, MulticolorGsConfig::default())
     }
 
@@ -1890,6 +1903,7 @@ impl<F: Float + CubeElement + num_traits::Float> MulticolorGsSmoother<F> {
         a: &CsrMatrix<F>,
         config: MulticolorGsConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr_with_config")?;
         Self::build_internal(client, a, config, true)
     }
 
@@ -1962,6 +1976,7 @@ impl<F: Float + CubeElement + num_traits::Float> MulticolorGsSmoother<F> {
     /// - [`LibreSparseError::NumericalBreakdown`] if any diagonal entry of `a` is zero or missing.
     /// - [`LibreSparseError::DeviceError`] if reading back the zero-diagonal flag fails.
     pub fn update_values(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "update_values")?;
         if a.nrows() != self.n || a.ncols() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "MulticolorGsSmoother::update_values",
@@ -2090,6 +2105,7 @@ impl<F: Float + CubeElement + num_traits::Float> Smoother<F> for MulticolorGsSmo
         zero_initial: bool,
         direction: SweepDirection,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "smooth")?;
         if a.nrows() != self.n || b.len() != self.n || x.len() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "MulticolorGsSmoother::smooth",
@@ -2127,6 +2143,7 @@ impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for Multicolo
     ///   retained handle to `A`.
     /// - [`LibreSparseError::DimensionMismatch`] if `r.len() != n` or `z.len() != n`.
     fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         let a = self.a_clone.as_ref().ok_or_else(|| {
             LibreSparseError::InvalidConfig(
                 "MulticolorGsSmoother constructed without matrix reference cannot be used directly as Preconditioner".to_string(),

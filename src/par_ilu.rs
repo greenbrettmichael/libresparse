@@ -925,6 +925,7 @@ impl<F: Float + CubeElement + num_traits::Float> ParIc0Preconditioner<F> {
     /// - E. Chow and A. Patel, *Fine-Grained Parallel Incomplete LU Factorization*,
     ///   SIAM J. Sci. Comput., 37(2):C169–C193, 2015.
     pub fn from_csr(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr")?;
         Self::from_csr_with_config(client, a, &ParIluConfig::default())
     }
 
@@ -963,6 +964,7 @@ impl<F: Float + CubeElement + num_traits::Float> ParIc0Preconditioner<F> {
         a: &CsrMatrix<F>,
         config: &ParIluConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr_with_config")?;
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "ParIc0Preconditioner::from_csr (matrix must be square)",
@@ -1225,6 +1227,7 @@ impl<F: Float + CubeElement + num_traits::Float> ParIc0Preconditioner<F> {
     /// - E. Chow and A. Patel, *Fine-Grained Parallel Incomplete LU Factorization*,
     ///   SIAM J. Sci. Comput., 37(2):C169–C193, 2015.
     pub fn refactorize(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "refactorize")?;
         if a.nrows() != self.n || a.ncols() != self.n || a.nnz() != self.src_nnz {
             return Err(LibreSparseError::InvalidCsr(
                 "ParIc0Preconditioner::refactorize: matrix dimensions/nnz do not match analysis"
@@ -1349,6 +1352,7 @@ impl<F: Float + CubeElement + num_traits::Float> ParIc0Preconditioner<F> {
     /// - E. Chow and A. Patel, *Fine-Grained Parallel Incomplete LU Factorization*,
     ///   SIAM J. Sci. Comput., 37(2):C169–C193, 2015.
     pub fn nonlinear_residual(&self, client: &Client) -> Result<f64> {
+        crate::context::require_float_support::<F>(client, "nonlinear_residual")?;
         if self.l_nnz == 0 {
             return Ok(0.0);
         }
@@ -1416,6 +1420,7 @@ impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for ParIc0Pre
     /// # Errors
     /// - [`LibreSparseError::DimensionMismatch`] if `r.len() != n` or `z.len() != n`.
     fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         if r.len() != self.n || z.len() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "ParIc0Preconditioner::apply",
@@ -1608,6 +1613,7 @@ impl<F: Float + CubeElement + num_traits::Float> ParIlu0Preconditioner<F> {
     /// - E. Chow and A. Patel, *Fine-Grained Parallel Incomplete LU Factorization*,
     ///   SIAM J. Sci. Comput., 37(2):C169–C193, 2015.
     pub fn from_csr(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr")?;
         Self::from_csr_with_config(client, a, &ParIluConfig::default())
     }
 
@@ -1646,6 +1652,7 @@ impl<F: Float + CubeElement + num_traits::Float> ParIlu0Preconditioner<F> {
         a: &CsrMatrix<F>,
         config: &ParIluConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr_with_config")?;
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "ParIlu0Preconditioner::from_csr (matrix must be square)",
@@ -1940,6 +1947,7 @@ impl<F: Float + CubeElement + num_traits::Float> ParIlu0Preconditioner<F> {
     /// - E. Chow and A. Patel, *Fine-Grained Parallel Incomplete LU Factorization*,
     ///   SIAM J. Sci. Comput., 37(2):C169–C193, 2015.
     pub fn refactorize(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "refactorize")?;
         if a.nrows() != self.n || a.ncols() != self.n || a.nnz() != self.src_nnz {
             return Err(LibreSparseError::InvalidCsr(
                 "ParIlu0Preconditioner::refactorize: matrix dimensions/nnz do not match analysis"
@@ -2092,6 +2100,7 @@ impl<F: Float + CubeElement + num_traits::Float> ParIlu0Preconditioner<F> {
     /// - E. Chow and A. Patel, *Fine-Grained Parallel Incomplete LU Factorization*,
     ///   SIAM J. Sci. Comput., 37(2):C169–C193, 2015.
     pub fn nonlinear_residual(&self, client: &Client) -> Result<f64> {
+        crate::context::require_float_support::<F>(client, "nonlinear_residual")?;
         if self.u_nnz == 0 {
             return Ok(0.0);
         }
@@ -2191,6 +2200,7 @@ impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for ParIlu0Pr
     /// # Errors
     /// - [`LibreSparseError::DimensionMismatch`] if `r.len() != n` or `z.len() != n`.
     fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         if r.len() != self.n || z.len() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "ParIlu0Preconditioner::apply",

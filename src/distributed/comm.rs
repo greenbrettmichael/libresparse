@@ -2608,6 +2608,19 @@ impl MultiGpuContext {
         self.comms[0].cuda_p2p_enabled()
     }
 
+    /// Report whether every participating GPU rank supports native `f64` (FP64) compute kernels.
+    ///
+    /// # Returns
+    ///
+    /// `true` if all ranks expose hardware FP64 (`shaderFloat64` on Vulkan, or CUDA/HIP);
+    /// `false` if any rank lacks FP64 support.
+    #[inline]
+    pub fn supports_f64(&self) -> bool {
+        self.clients
+            .iter()
+            .all(crate::context::client_supports_float::<f64>)
+    }
+
     /// Execute an SPMD closure concurrently across all `P` GPUs using scoped OS threads.
     ///
     /// When `P == 1`, runs `f` inline on the calling thread with zero thread-spawning overhead.

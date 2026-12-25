@@ -1011,6 +1011,7 @@ impl<F: Float + CubeElement + num_traits::Float> AdmmQpSolver<F> {
         u: &DeviceVec<F>,
         config: AdmmQpConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "setup")?;
         config.validate()?;
         let n = p.nrows();
         let m = a.nrows();
@@ -1270,6 +1271,7 @@ impl<F: Float + CubeElement + num_traits::Float> AdmmQpSolver<F> {
         x0: Option<&DeviceVec<F>>,
         y0: Option<&DeviceVec<F>>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "warm_start")?;
         if let Some(x) = x0 {
             if x.len() != self.n {
                 return Err(LibreSparseError::DimensionMismatch {
@@ -1343,6 +1345,7 @@ impl<F: Float + CubeElement + num_traits::Float> AdmmQpSolver<F> {
     /// - [`LibreSparseError::DimensionMismatch`] if `new_q.len() != self.num_vars()`.
     /// - Propagates any GPU device-copy error.
     pub fn update_q(&mut self, client: &Client, new_q: &DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "update_q")?;
         if new_q.len() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "AdmmQpSolver::update_q",
@@ -1387,6 +1390,7 @@ impl<F: Float + CubeElement + num_traits::Float> AdmmQpSolver<F> {
         new_l: &DeviceVec<F>,
         new_u: &DeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "update_bounds")?;
         if new_l.len() != self.m || new_u.len() != self.m {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "AdmmQpSolver::update_bounds",
@@ -1491,6 +1495,7 @@ impl<F: Float + CubeElement + num_traits::Float> AdmmQpSolver<F> {
     ///   Alternating Direction Method of Multipliers for Convex Optimization*, Journal of
     ///   Optimization Theory and Applications 183, 490–519.
     pub fn solve(&mut self, client: &Client) -> Result<AdmmQpSolution<F>> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         if self.n == 0 {
             return Ok(AdmmQpSolution {
                 x: DeviceVec::zeros(client, 0),

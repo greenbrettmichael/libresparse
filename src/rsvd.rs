@@ -207,6 +207,7 @@ impl<F: Float + CubeElement + num_traits::Float> RectangularOperator<F> for Borr
     }
 
     fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         csr_spmv(client, F::new(1.0), self.a, x, F::new(0.0), y)
     }
 
@@ -216,10 +217,12 @@ impl<F: Float + CubeElement + num_traits::Float> RectangularOperator<F> for Borr
         x: &DeviceVec<F>,
         y: &mut DeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply_transpose")?;
         csr_spmv(client, F::new(1.0), &self.a_t, x, F::new(0.0), y)
     }
 
     fn apply_mat(&self, client: &Client, x: &DenseMatrix<F>, y: &mut DenseMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply_mat")?;
         csr_spmm(
             client,
             Transpose::NoTrans,
@@ -237,6 +240,7 @@ impl<F: Float + CubeElement + num_traits::Float> RectangularOperator<F> for Borr
         x: &DenseMatrix<F>,
         y: &mut DenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply_transpose_mat")?;
         csr_spmm(
             client,
             Transpose::NoTrans,
@@ -467,6 +471,7 @@ pub fn rsvd_operator<
     op: &O,
     config: &RsvdConfig,
 ) -> Result<TruncatedSvdResult<F>> {
+    crate::context::require_float_support::<F>(client, "rsvd_operator")?;
     let m = op.nrows();
     let n = op.ncols();
     let l = config.validate(m, n)?;
@@ -524,6 +529,7 @@ pub fn rsvd_csr<F: Float + CubeElement + num_traits::Float>(
     a: &CsrMatrix<F>,
     config: &RsvdConfig,
 ) -> Result<TruncatedSvdResult<F>> {
+    crate::context::require_float_support::<F>(client, "rsvd_csr")?;
     let _ = config.validate(a.nrows(), a.ncols())?;
     let a_t = csr_transpose(client, a)?;
     let pair = BorrowedCsrPair { a, a_t };
@@ -558,6 +564,7 @@ pub fn rsvd_csr_pair<F: Float + CubeElement + num_traits::Float>(
     pair: &CsrTransposePair<F>,
     config: &RsvdConfig,
 ) -> Result<TruncatedSvdResult<F>> {
+    crate::context::require_float_support::<F>(client, "rsvd_csr_pair")?;
     rsvd_operator(client, pair, config)
 }
 
@@ -589,5 +596,6 @@ pub fn rsvd_dense<F: Float + CubeElement + num_traits::Float>(
     a: &DenseMatrix<F>,
     config: &RsvdConfig,
 ) -> Result<TruncatedSvdResult<F>> {
+    crate::context::require_float_support::<F>(client, "rsvd_dense")?;
     rsvd_operator(client, a, config)
 }

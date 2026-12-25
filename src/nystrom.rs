@@ -303,6 +303,7 @@ impl<F: Float + CubeElement + num_traits::Float> NystromApprox<F> {
     /// - [`LibreSparseError::DimensionMismatch`] if `x.len() != self.nrows()` or
     ///   `y.len() != self.nrows()`.
     pub fn apply(&self, client: &Client, x: &DeviceVec<F>, y: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         let n = self.nrows();
         let k = self.rank();
         if x.len() != n {
@@ -360,6 +361,7 @@ impl<F: Float + CubeElement + num_traits::Float> NystromApprox<F> {
     /// # Errors
     /// Propagates GPU BLAS errors if `gemm` dispatch fails.
     pub fn reconstruct_dense(&self, client: &Client) -> Result<DenseMatrix<F>> {
+        crate::context::require_float_support::<F>(client, "reconstruct_dense")?;
         let n = self.nrows();
         let k = self.rank();
         let mut out = DenseMatrix::<F>::zeros(client, n, n);
@@ -397,6 +399,7 @@ impl<F: Float + CubeElement + num_traits::Float> NystromApprox<F> {
     /// - [`LibreSparseError::InvalidConfig`] if `mu` is negative or non-finite, or if
     ///   `self.tail_eigenvalue.max(0.0) + mu <= 0.0`.
     pub fn into_preconditioner(self, client: &Client, mu: f64) -> Result<NystromPreconditioner<F>> {
+        crate::context::require_float_support::<F>(client, "into_preconditioner")?;
         NystromPreconditioner::from_approx(client, self, mu)
     }
 }
@@ -991,6 +994,7 @@ pub fn nystrom_approx<F: Float + CubeElement + num_traits::Float, O: LinearOpera
     op: &O,
     config: NystromConfig,
 ) -> Result<NystromApprox<F>> {
+    crate::context::require_float_support::<F>(client, "nystrom_approx")?;
     let n = op.nrows();
     let l = config.validate(n)?;
     let k = config.rank;
@@ -1276,6 +1280,7 @@ pub fn nystrom_approx_csr<F: Float + CubeElement + num_traits::Float>(
     a: &CsrMatrix<F>,
     config: NystromConfig,
 ) -> Result<NystromApprox<F>> {
+    crate::context::require_float_support::<F>(client, "nystrom_approx_csr")?;
     if a.nrows() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "nystrom_approx_csr (matrix must be square)",
@@ -1314,6 +1319,7 @@ pub fn nystrom_approx_dense<F: Float + CubeElement + num_traits::Float>(
     a: &DenseMatrix<F>,
     config: NystromConfig,
 ) -> Result<NystromApprox<F>> {
+    crate::context::require_float_support::<F>(client, "nystrom_approx_dense")?;
     if a.nrows() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "nystrom_approx_dense (matrix must be square)",
@@ -1417,6 +1423,7 @@ impl<F: Float + CubeElement + num_traits::Float> NystromPreconditioner<F> {
     /// - Frangella, Z., Tropp, J. A., & Udell, M. (2023). Randomized Nyström preconditioning.
     ///   *SIAM J. Matrix Anal. Appl.*, 44(2), 718–752, Algorithm 2.2.
     pub fn from_approx(client: &Client, approx: NystromApprox<F>, mu: f64) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_approx")?;
         let n = approx.nrows();
         let rank = approx.rank();
         let d_host = compute_precond_diag(&approx.eigenvalues_host, approx.tail_eigenvalue, mu)?;
@@ -1467,6 +1474,7 @@ impl<F: Float + CubeElement + num_traits::Float> NystromPreconditioner<F> {
         mu: f64,
         config: NystromConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_operator")?;
         if !mu.is_finite() || mu < 0.0 {
             return Err(LibreSparseError::InvalidConfig(format!(
                 "NystromPreconditioner regularization mu ({mu}) must be finite and >= 0"
@@ -1501,6 +1509,7 @@ impl<F: Float + CubeElement + num_traits::Float> NystromPreconditioner<F> {
         mu: f64,
         config: NystromConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr")?;
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "NystromPreconditioner::from_csr (matrix must be square)",
@@ -1536,6 +1545,7 @@ impl<F: Float + CubeElement + num_traits::Float> NystromPreconditioner<F> {
         mu: f64,
         config: NystromConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_dense")?;
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "NystromPreconditioner::from_dense (matrix must be square)",
@@ -1571,6 +1581,7 @@ impl<F: Float + CubeElement + num_traits::Float> NystromPreconditioner<F> {
     /// - Frangella, Z., Tropp, J. A., & Udell, M. (2023). Randomized Nyström preconditioning.
     ///   *SIAM J. Matrix Anal. Appl.*, 44(2), 718–752.
     pub fn update_regularization(&mut self, client: &Client, new_mu: f64) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "update_regularization")?;
         let d_host = compute_precond_diag(&self.eigenvalues_host, self.tail_eigenvalue, new_mu)?;
         let d_f: Vec<F> = d_host.iter().map(|&v| f64_to_scalar::<F>(v)).collect();
         self.diag_d.write_slice(client, &d_f)?;
@@ -1656,6 +1667,7 @@ impl<F: Float + CubeElement + num_traits::Float> NystromPreconditioner<F> {
 
 impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for NystromPreconditioner<F> {
     fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         if r.len() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "NystromPreconditioner::apply (r)",
@@ -1695,6 +1707,7 @@ impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for NystromPr
     }
 
     fn apply_mat(&self, client: &Client, r: &DenseMatrix<F>, z: &mut DenseMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply_mat")?;
         if r.nrows() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "NystromPreconditioner::apply_mat (r.nrows)",
@@ -1868,6 +1881,7 @@ pub fn nystrom_pcg_solve<
     nystrom_config: NystromConfig,
     pcg_config: &IterativeConfig,
 ) -> Result<SolveReport> {
+    crate::context::require_float_support::<F>(client, "nystrom_pcg_solve")?;
     let precond = NystromPreconditioner::from_operator(client, op, mu, nystrom_config)?;
     if mu > 0.0 {
         let shifted = ShiftedOperator::new(op, mu);

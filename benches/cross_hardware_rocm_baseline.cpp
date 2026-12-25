@@ -1020,11 +1020,11 @@ int main(int argc, char** argv) {
     run_rocm_precision<float>(blas, sp, cli, table);
     run_rocm_precision<double>(blas, sp, cli, table);
 
-    rocsparse_destroy_handle(sp);
-    rocblas_destroy_handle(blas);
-
     cross_hw::write_json_result(cli.json_path, "native_rocm",
                                 "Native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER)", "native", "gpu",
                                 "rocm", table);
+
+    rocsparse_destroy_handle(sp);
+    rocblas_destroy_handle(blas);
     return 0;
 }

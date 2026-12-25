@@ -2815,6 +2815,7 @@ pub fn geqrf<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     a: &mut DenseMatrix<F>,
 ) -> Result<DeviceVec<F>> {
+    crate::context::require_float_support::<F>(client, "geqrf")?;
     let m = a.nrows();
     let n = a.ncols();
     let k = m.min(n);
@@ -3268,6 +3269,7 @@ pub fn ormqr<F: Float + CubeElement + num_traits::Float>(
     tau: &DeviceVec<F>,
     c: &mut DenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "ormqr")?;
     let m = qr.nrows();
     let k = m.min(qr.ncols());
     if tau.len() != k {
@@ -3348,6 +3350,7 @@ pub fn ormqr_vec<F: Float + CubeElement + num_traits::Float>(
     tau: &DeviceVec<F>,
     x: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "ormqr_vec")?;
     let m = qr.nrows();
     let k = m.min(qr.ncols());
     if tau.len() != k {
@@ -3476,6 +3479,7 @@ pub fn qr_solve<F: Float + CubeElement + num_traits::Float>(
     a: &DenseMatrix<F>,
     b: &DeviceVec<F>,
 ) -> Result<DeviceVec<F>> {
+    crate::context::require_float_support::<F>(client, "qr_solve")?;
     let m = a.nrows();
     let n = a.ncols();
     if m < n {
@@ -3567,6 +3571,7 @@ pub fn qr_solve_mat<F: Float + CubeElement + num_traits::Float>(
     a: &DenseMatrix<F>,
     b: &DenseMatrix<F>,
 ) -> Result<DenseMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "qr_solve_mat")?;
     let m = a.nrows();
     let n = a.ncols();
     let nrhs = b.ncols();

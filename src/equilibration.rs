@@ -592,6 +592,7 @@ pub fn mc64_matching_csr<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     a: &CsrMatrix<F>,
 ) -> Result<Mc64Result> {
+    crate::context::require_float_support::<F>(client, "mc64_matching_csr")?;
     if a.nrows() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "mc64_matching_csr (matrix must be square)",
@@ -907,6 +908,7 @@ impl<F: Float + CubeElement + num_traits::Float> EquilibrationResult<F> {
     /// - [`LibreSparseError::DimensionMismatch`] if `a.nrows() != self.row_scale.len()` or
     ///   `a.ncols() != self.col_scale.len()`.
     pub fn scale_csr_in_pattern(&self, client: &Client, a: &CsrMatrix<F>) -> Result<CsrMatrix<F>> {
+        crate::context::require_float_support::<F>(client, "scale_csr_in_pattern")?;
         let nrows = a.nrows();
         let ncols = a.ncols();
         if self.row_scale.len() != nrows || self.col_scale.len() != ncols {
@@ -981,6 +983,7 @@ impl<F: Float + CubeElement + num_traits::Float> EquilibrationResult<F> {
     /// - [`LibreSparseError::DeviceError`] if reading the CSR pattern to host for row permutation
     ///   fails.
     pub fn scale_csr(&self, client: &Client, a: &CsrMatrix<F>) -> Result<CsrMatrix<F>> {
+        crate::context::require_float_support::<F>(client, "scale_csr")?;
         let scaled = self.scale_csr_in_pattern(client, a)?;
         if let Some(ref rp) = self.row_perm {
             let id: Vec<usize> = (0..a.ncols()).collect();
@@ -1047,6 +1050,7 @@ impl<F: Float + CubeElement + num_traits::Float> EquilibrationResult<F> {
         b: &DeviceVec<F>,
         b_scaled: &mut DeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "scale_rhs")?;
         let n = self.row_scale.len();
         if b.len() != n || b_scaled.len() != n {
             return Err(LibreSparseError::DimensionMismatch {
@@ -1117,6 +1121,7 @@ impl<F: Float + CubeElement + num_traits::Float> EquilibrationResult<F> {
         b: &DeviceVec<F>,
         b_scaled: &mut DeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "scale_rhs_no_perm")?;
         scale_vec_with_device_factors(client, &self.row_scale, b, b_scaled)
     }
 
@@ -1141,6 +1146,7 @@ impl<F: Float + CubeElement + num_traits::Float> EquilibrationResult<F> {
         x_scaled: &DeviceVec<F>,
         x: &mut DeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "unscale_solution")?;
         scale_vec_with_device_factors(client, &self.col_scale, x_scaled, x)
     }
 }
@@ -1309,6 +1315,7 @@ pub fn equilibrate_csr<F: Float + CubeElement + num_traits::Float>(
     a: &CsrMatrix<F>,
     config: &EquilibrationConfig,
 ) -> Result<EquilibrationResult<F>> {
+    crate::context::require_float_support::<F>(client, "equilibrate_csr")?;
     let nrows = a.nrows();
     let ncols = a.ncols();
     if config.symmetric && nrows != ncols {

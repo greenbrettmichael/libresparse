@@ -1265,6 +1265,7 @@ pub fn sytrf<F: Float + CubeElement + num_traits::Float>(
     uplo: Uplo,
     a: &mut DenseMatrix<F>,
 ) -> Result<SytrfPivots> {
+    crate::context::require_float_support::<F>(client, "sytrf")?;
     let n = a.nrows();
     if n != a.ncols() {
         return Err(LibreSparseError::InvalidMatrix(format!(
@@ -1433,6 +1434,7 @@ pub fn sytrs<F: Float + CubeElement + num_traits::Float>(
     pivots: &SytrfPivots,
     b: &mut DenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "sytrs")?;
     let n = factor.nrows();
     if n != factor.ncols() {
         return Err(LibreSparseError::InvalidMatrix(format!(
@@ -1905,6 +1907,7 @@ pub fn sytrs_vec<F: Float + CubeElement + num_traits::Float>(
     pivots: &SytrfPivots,
     b: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "sytrs_vec")?;
     let n = b.len();
     let mut b_mat = DenseMatrix::from_raw_handle(b.handle().clone(), n, 1);
     sytrs(client, uplo, factor, pivots, &mut b_mat)
@@ -1942,6 +1945,7 @@ pub fn sytrf_solve<F: Float + CubeElement + num_traits::Float>(
     a: &DenseMatrix<F>,
     b: &DeviceVec<F>,
 ) -> Result<(DeviceVec<F>, Inertia)> {
+    crate::context::require_float_support::<F>(client, "sytrf_solve")?;
     let mut a_copy = a.clone_device(client);
     let piv = sytrf(client, uplo, &mut a_copy)?;
     let mut x = b.clone_device(client);
@@ -1982,6 +1986,7 @@ pub fn sytrf_solve_mat<F: Float + CubeElement + num_traits::Float>(
     a: &DenseMatrix<F>,
     b: &DenseMatrix<F>,
 ) -> Result<(DenseMatrix<F>, Inertia)> {
+    crate::context::require_float_support::<F>(client, "sytrf_solve_mat")?;
     let mut a_copy = a.clone_device(client);
     let piv = sytrf(client, uplo, &mut a_copy)?;
     let mut x = b.clone_device(client);
@@ -2040,6 +2045,7 @@ impl<F: Float + CubeElement + num_traits::Float> DenseLdlt<F> {
     /// - Bunch, J. R., & Kaufman, L. (1977). *Some Stable Methods for Calculating Inertia and
     ///   Solving Symmetric Linear Systems*. Mathematics of Computation 31(137), 163–179.
     pub fn factorize_new(client: &Client, uplo: Uplo, a: &DenseMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "factorize_new")?;
         let mut solver = Self::new(uplo);
         solver.factorize(client, a)?;
         Ok(solver)
@@ -2063,6 +2069,7 @@ impl<F: Float + CubeElement + num_traits::Float> DenseLdlt<F> {
     /// - Bunch, J. R., & Kaufman, L. (1977). *Some Stable Methods for Calculating Inertia and
     ///   Solving Symmetric Linear Systems*. Mathematics of Computation 31(137), 163–179.
     pub fn factorize(&mut self, client: &Client, a: &DenseMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize")?;
         let a_copy = a.clone_device(client);
         self.factorize_in_place(client, a_copy)
     }
@@ -2086,6 +2093,7 @@ impl<F: Float + CubeElement + num_traits::Float> DenseLdlt<F> {
     /// - Bunch, J. R., & Kaufman, L. (1977). *Some Stable Methods for Calculating Inertia and
     ///   Solving Symmetric Linear Systems*. Mathematics of Computation 31(137), 163–179.
     pub fn factorize_in_place(&mut self, client: &Client, mut a: DenseMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize_in_place")?;
         let piv = sytrf(client, self.uplo, &mut a)?;
         self.factor = Some(a);
         self.pivots = Some(piv);
@@ -2143,6 +2151,7 @@ impl<F: Float + CubeElement + num_traits::Float> DirectSolver<F> for DenseLdlt<F
     }
 
     fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         let (factor, pivots) = match (&self.factor, &self.pivots) {
             (Some(f), Some(p)) => (f, p),
             _ => return Err(LibreSparseError::NotFactorized("DenseLdlt::solve")),
@@ -2168,6 +2177,7 @@ impl<F: Float + CubeElement + num_traits::Float> DirectSolver<F> for DenseLdlt<F
         b: &DenseMatrix<F>,
         x: &mut DenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_mat")?;
         let (factor, pivots) = match (&self.factor, &self.pivots) {
             (Some(f), Some(p)) => (f, p),
             _ => return Err(LibreSparseError::NotFactorized("DenseLdlt::solve_mat")),

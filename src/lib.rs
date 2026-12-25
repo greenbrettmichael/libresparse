@@ -181,7 +181,7 @@ mod vbsr;
 // ----------------------------------------------------------------------------
 // Context, Backend & Scalar Ergonomics
 // ----------------------------------------------------------------------------
-pub use context::{Backend, GpuContext, Scalar, sync_device};
+pub use context::{Backend, GpuContext, Scalar, client_supports_float, sync_device};
 pub use cubecl::client::Client;
 #[cfg(feature = "cuda")]
 pub use cubecl::cuda::{CudaDevice, CudaRuntime};

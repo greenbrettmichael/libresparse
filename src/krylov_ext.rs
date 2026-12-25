@@ -840,6 +840,7 @@ impl<F: Float + CubeElement + num_traits::Float> LsqrSolver<F> {
         A: RectangularOperator<F> + ?Sized,
         P: Preconditioner<F> + ?Sized,
     {
+        crate::context::require_float_support::<F>(client, "solve")?;
         config.validate()?;
         let m = self.nrows;
         let n = self.ncols;
@@ -1504,6 +1505,7 @@ where
     A: RectangularOperator<F> + ?Sized,
     P: Preconditioner<F> + ?Sized,
 {
+    crate::context::require_float_support::<F>(client, "lsqr_solve")?;
     let mut solver = LsqrSolver::<F>::new(client, op.nrows(), op.ncols());
     solver.solve(client, op, precond, diag_damp, b, x, config)
 }
@@ -1662,6 +1664,7 @@ impl<F: Float + CubeElement + num_traits::Float> LsmrSolver<F> {
         A: RectangularOperator<F> + ?Sized,
         P: Preconditioner<F> + ?Sized,
     {
+        crate::context::require_float_support::<F>(client, "solve")?;
         config.validate()?;
         let m = self.nrows;
         let n = self.ncols;
@@ -2335,6 +2338,7 @@ where
     A: RectangularOperator<F> + ?Sized,
     P: Preconditioner<F> + ?Sized,
 {
+    crate::context::require_float_support::<F>(client, "lsmr_solve")?;
     let mut solver = LsmrSolver::<F>::new(client, op.nrows(), op.ncols());
     solver.solve(client, op, precond, diag_damp, b, x, config)
 }
@@ -2510,6 +2514,7 @@ impl<F: Float + CubeElement + num_traits::Float> FgmresSolver<F> {
         A: LinearOperator<F> + ?Sized,
         P: Preconditioner<F> + ?Sized,
     {
+        crate::context::require_float_support::<F>(client, "solve")?;
         if config.max_iters == 0 || config.restart == 0 {
             return Err(LibreSparseError::InvalidConfig(
                 "GmresConfig::max_iters and restart must be >= 1".into(),
@@ -2843,6 +2848,7 @@ where
     A: LinearOperator<F> + ?Sized,
     P: Preconditioner<F> + ?Sized,
 {
+    crate::context::require_float_support::<F>(client, "fgmres_solve")?;
     let n = op.nrows();
     if n == 0 {
         return Err(LibreSparseError::EmptyInput("fgmres_solve"));
@@ -3056,6 +3062,7 @@ impl<F: Float + CubeElement + num_traits::Float> FcgSolver<F> {
         A: LinearOperator<F> + ?Sized,
         P: Preconditioner<F> + ?Sized,
     {
+        crate::context::require_float_support::<F>(client, "solve")?;
         config.validate()?;
         let n = self.dim;
         if n == 0 {
@@ -3303,6 +3310,7 @@ where
     A: LinearOperator<F> + ?Sized,
     P: Preconditioner<F> + ?Sized,
 {
+    crate::context::require_float_support::<F>(client, "fcg_solve")?;
     let n = op.nrows();
     if n == 0 {
         return Err(LibreSparseError::EmptyInput("fcg_solve"));
@@ -3640,6 +3648,7 @@ impl<F: Float + CubeElement + num_traits::Float> IdrsSolver<F> {
         A: LinearOperator<F> + ?Sized,
         P: Preconditioner<F> + ?Sized,
     {
+        crate::context::require_float_support::<F>(client, "solve")?;
         config.validate()?;
         let n = self.dim;
         if n == 0 {
@@ -4047,6 +4056,7 @@ where
     A: LinearOperator<F> + ?Sized,
     P: Preconditioner<F> + ?Sized,
 {
+    crate::context::require_float_support::<F>(client, "idrs_solve")?;
     let n = op.nrows();
     if n == 0 {
         return Err(LibreSparseError::EmptyInput("idrs_solve"));

@@ -549,6 +549,7 @@ pub fn zpotrf<F: Float + CubeElement + num_traits::Float>(
     uplo: Uplo,
     a: &mut ComplexDenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "zpotrf")?;
     if a.nrows() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "zpotrf (A must be square)",
@@ -590,6 +591,7 @@ pub fn zpotrs<F: Float + CubeElement + num_traits::Float>(
     factor: &ComplexDenseMatrix<F>,
     b: &mut ComplexDenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "zpotrs")?;
     if factor.nrows() != factor.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "zpotrs (factor must be square)",
@@ -717,6 +719,7 @@ pub fn zpotrs_vec<F: Float + CubeElement + num_traits::Float>(
     factor: &ComplexDenseMatrix<F>,
     b: &mut ComplexDeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "zpotrs_vec")?;
     if factor.nrows() != factor.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "zpotrs_vec (factor must be square)",
@@ -849,6 +852,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexDenseCholesky<F> {
     /// - [`LibreSparseError::NotPositiveDefinite`] if `a` is not Hermitian positive definite.
     /// - [`LibreSparseError::DeviceError`] if reading the device status flag fails.
     pub fn factorize(client: &Client, uplo: Uplo, a: &ComplexDenseMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "factorize")?;
         let mut factor = a.clone_device(client)?;
         zpotrf(client, uplo, &mut factor)?;
         Ok(Self { uplo, factor })
@@ -873,6 +877,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexDenseCholesky<F> {
         uplo: Uplo,
         mut a: ComplexDenseMatrix<F>,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "factorize_in_place")?;
         zpotrf(client, uplo, &mut a)?;
         Ok(Self { uplo, factor: a })
     }
@@ -905,6 +910,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexDenseCholesky<F> {
         b: &ComplexDeviceVec<F>,
         x: &mut ComplexDeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         x.copy_from(client, b)?;
         zpotrs_vec(client, self.uplo, &self.factor, x)
     }
@@ -929,6 +935,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexDenseCholesky<F> {
         b: &ComplexDenseMatrix<F>,
         x: &mut ComplexDenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_mat")?;
         x.copy_from(client, b)?;
         zpotrs(client, self.uplo, &self.factor, x)
     }
@@ -2455,6 +2462,7 @@ pub fn zgetrf<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     a: &mut ComplexDenseMatrix<F>,
 ) -> Result<Vec<i32>> {
+    crate::context::require_float_support::<F>(client, "zgetrf")?;
     let (a_re, a_im) = a.raw_bufs();
     zgetrf_submatrix::<F>(client, a.nrows(), a.ncols(), a_re, a_im, 0, a.ld())
 }
@@ -2495,6 +2503,7 @@ pub fn zgetrs<F: Float + CubeElement + num_traits::Float>(
     pivots: &[i32],
     b: &mut ComplexDenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "zgetrs")?;
     let n = factor.nrows();
     if factor.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -2662,6 +2671,7 @@ pub fn zgetrs_vec<F: Float + CubeElement + num_traits::Float>(
     pivots: &[i32],
     b: &mut ComplexDeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "zgetrs_vec")?;
     let n = factor.nrows();
     if factor.ncols() != n {
         return Err(LibreSparseError::DimensionMismatch {
@@ -2801,6 +2811,7 @@ pub fn zlu_solve<F: Float + CubeElement + num_traits::Float>(
     a: &ComplexDenseMatrix<F>,
     b: &ComplexDeviceVec<F>,
 ) -> Result<ComplexDeviceVec<F>> {
+    crate::context::require_float_support::<F>(client, "zlu_solve")?;
     let lu = ComplexDenseLu::factorize(client, a)?;
     let mut x = b.clone_device(client)?;
     zgetrs_vec(client, ComplexOp::NoTrans, &lu.factor, &lu.pivots, &mut x)?;
@@ -2833,6 +2844,7 @@ pub fn zlu_solve_mat<F: Float + CubeElement + num_traits::Float>(
     a: &ComplexDenseMatrix<F>,
     b: &ComplexDenseMatrix<F>,
 ) -> Result<ComplexDenseMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "zlu_solve_mat")?;
     let lu = ComplexDenseLu::factorize(client, a)?;
     let mut x = b.clone_device(client)?;
     zgetrs(client, ComplexOp::NoTrans, &lu.factor, &lu.pivots, &mut x)?;
@@ -2873,6 +2885,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexDenseLu<F> {
     /// - [`LibreSparseError::SingularMatrix`] if a zero or non-finite pivot is encountered.
     /// - [`LibreSparseError::DeviceError`] if reading pivots or status from the device fails.
     pub fn factorize(client: &Client, a: &ComplexDenseMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "factorize")?;
         let mut factor = a.clone_device(client)?;
         let pivots = zgetrf(client, &mut factor)?;
         Ok(Self { factor, pivots })
@@ -2891,6 +2904,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexDenseLu<F> {
     /// - [`LibreSparseError::SingularMatrix`] if a zero or non-finite pivot is encountered.
     /// - [`LibreSparseError::DeviceError`] if reading pivots or status from the device fails.
     pub fn factorize_in_place(client: &Client, mut a: ComplexDenseMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "factorize_in_place")?;
         let pivots = zgetrf(client, &mut a)?;
         Ok(Self { factor: a, pivots })
     }
@@ -2934,6 +2948,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexDenseLu<F> {
         b: &ComplexDeviceVec<F>,
         x: &mut ComplexDeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_op")?;
         x.copy_from(client, b)?;
         zgetrs_vec(client, op, &self.factor, &self.pivots, x)
     }
@@ -2960,6 +2975,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexDenseLu<F> {
         b: &ComplexDeviceVec<F>,
         x: &mut ComplexDeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         self.solve_op(client, ComplexOp::NoTrans, b, x)
     }
 
@@ -2985,6 +3001,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexDenseLu<F> {
         b: &ComplexDenseMatrix<F>,
         x: &mut ComplexDenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_mat_op")?;
         x.copy_from(client, b)?;
         zgetrs(client, op, &self.factor, &self.pivots, x)
     }
@@ -3011,6 +3028,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexDenseLu<F> {
         b: &ComplexDenseMatrix<F>,
         x: &mut ComplexDenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_mat")?;
         self.solve_mat_op(client, ComplexOp::NoTrans, b, x)
     }
 }
@@ -5845,6 +5863,7 @@ pub fn zgeqrf<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     a: &mut ComplexDenseMatrix<F>,
 ) -> Result<ComplexDeviceVec<F>> {
+    crate::context::require_float_support::<F>(client, "zgeqrf")?;
     let k = a.nrows().min(a.ncols());
     let tau = ComplexDeviceVec::<F>::zeros(client, k);
     if k == 0 {
@@ -5911,6 +5930,7 @@ pub fn zunmqr<F: Float + CubeElement + num_traits::Float>(
     tau: &ComplexDeviceVec<F>,
     c: &mut ComplexDenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "zunmqr")?;
     if op == ComplexOp::Trans {
         return Err(LibreSparseError::InvalidConfig(
             "zunmqr requires ComplexOp::NoTrans or ComplexOp::ConjTrans".to_string(),
@@ -5988,6 +6008,7 @@ pub fn zormqr<F: Float + CubeElement + num_traits::Float>(
     tau: &ComplexDeviceVec<F>,
     c: &mut ComplexDenseMatrix<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "zormqr")?;
     zunmqr(client, side, op, a_qr, tau, c)
 }
 
@@ -6018,6 +6039,7 @@ pub fn zqr_solve<F: Float + CubeElement + num_traits::Float>(
     a: &ComplexDenseMatrix<F>,
     b: &ComplexDeviceVec<F>,
 ) -> Result<ComplexDeviceVec<F>> {
+    crate::context::require_float_support::<F>(client, "zqr_solve")?;
     let qr = ComplexDenseQr::factorize(client, a)?;
     qr.solve(client, b)
 }
@@ -6049,6 +6071,7 @@ pub fn zqr_solve_mat<F: Float + CubeElement + num_traits::Float>(
     a: &ComplexDenseMatrix<F>,
     b: &ComplexDenseMatrix<F>,
 ) -> Result<ComplexDenseMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "zqr_solve_mat")?;
     let qr = ComplexDenseQr::factorize(client, a)?;
     qr.solve_mat(client, b)
 }
@@ -6088,6 +6111,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexDenseQr<F> {
     /// # Returns
     /// A factorized [`ComplexDenseQr`] handle holding packed `(R, V)` and `τ`.
     pub fn factorize(client: &Client, a: &ComplexDenseMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "factorize")?;
         let mut a_qr = a.clone_device(client)?;
         let tau = zgeqrf(client, &mut a_qr)?;
         Ok(Self { a_qr, tau })
@@ -6103,6 +6127,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexDenseQr<F> {
     /// # Returns
     /// A factorized [`ComplexDenseQr`] handle owning the overwritten matrix.
     pub fn factorize_in_place(client: &Client, mut a: ComplexDenseMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "factorize_in_place")?;
         let tau = zgeqrf(client, &mut a)?;
         Ok(Self { a_qr: a, tau })
     }
@@ -6138,6 +6163,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexDenseQr<F> {
     /// Newly allocated `m × min(m, n)` column-major [`ComplexDenseMatrix`] containing the thin
     /// unitary factor `Q`.
     pub fn form_q(&self, client: &Client) -> Result<ComplexDenseMatrix<F>> {
+        crate::context::require_float_support::<F>(client, "form_q")?;
         let m = self.a_qr.nrows();
         let k = m.min(self.a_qr.ncols());
         let mut q = ComplexDenseMatrix::<F>::zeros(client, m, k);
@@ -6184,6 +6210,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexDenseQr<F> {
     /// - [`LibreSparseError::InvalidMatrix`] if `m < n` (underdetermined system).
     /// - [`LibreSparseError::DimensionMismatch`] if `b.len() != m`.
     pub fn solve(&self, client: &Client, b: &ComplexDeviceVec<F>) -> Result<ComplexDeviceVec<F>> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         let m = self.a_qr.nrows();
         let n = self.a_qr.ncols();
         if m < n {
@@ -6284,6 +6311,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexDenseQr<F> {
         client: &Client,
         b: &ComplexDenseMatrix<F>,
     ) -> Result<ComplexDenseMatrix<F>> {
+        crate::context::require_float_support::<F>(client, "solve_mat")?;
         let m = self.a_qr.nrows();
         let n = self.a_qr.ncols();
         if m < n {

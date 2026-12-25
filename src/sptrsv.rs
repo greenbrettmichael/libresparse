@@ -116,6 +116,7 @@ impl CsrTriangularAnalysis {
         a: &CsrMatrix<F>,
         uplo: Uplo,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_csr")?;
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "CsrTriangularAnalysis::analyze_csr (matrix must be square)",
@@ -564,6 +565,7 @@ pub fn csr_sptrsv<F: Float + CubeElement>(
     b: &DeviceVec<F>,
     x: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "csr_sptrsv")?;
     let n = analysis.dim();
     if let Some(expected_id) = analysis.expected_pattern_id
         && a.pattern_id() != expected_id

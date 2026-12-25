@@ -1265,6 +1265,19 @@ fn cuda_mixed_precision_refinement() {
 #[test]
 fn wgpu_spirv_mixed_precision_refinement() {
     let client = common::shared_wgpu_client();
+    if !libresparse::client_supports_float::<f64>(&client) {
+        let a = libresparse::DenseMatrix::<f64>::identity(&client, 2);
+        let b = libresparse::DeviceVec::<f64>::from_slice(&client, &[1.0, 2.0]);
+        let mut x = libresparse::DeviceVec::<f64>::zeros(&client, 2);
+        let cfg = libresparse::RefinementConfig::default();
+        let err = libresparse::mixed_precision_dense_cholesky_solve(&client, &a, &b, &mut x, &cfg)
+            .unwrap_err();
+        assert!(
+            matches!(err, libresparse::LibreSparseError::UnsupportedPrecision(_)),
+            "expected UnsupportedPrecision, got {err:?}"
+        );
+        return;
+    }
     krylov_core_suite::check_mixed_prec_cholesky(&client);
     krylov_ext_suite::check_mixed_prec_lu_ldlt_gmres_ir(&client);
 }

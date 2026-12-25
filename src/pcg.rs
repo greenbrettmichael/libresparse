@@ -55,6 +55,7 @@ pub struct IdentityPreconditioner;
 
 impl<F: Float + CubeElement> Preconditioner<F> for IdentityPreconditioner {
     fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         z.copy_from(client, r)
     }
 
@@ -67,6 +68,7 @@ impl<F: Float + CubeElement> Preconditioner<F> for IdentityPreconditioner {
     where
         F: CubeElement + num_traits::Float,
     {
+        crate::context::require_float_support::<F>(client, "apply_mat")?;
         z.copy_from(client, r)
     }
 
@@ -171,6 +173,7 @@ impl<F: Float + CubeElement> JacobiPreconditioner<F> {
     /// - [`LibreSparseError::NumericalBreakdown`] if any diagonal entry is zero (or missing).
     /// - [`LibreSparseError::DeviceError`] if reading back the zero-diagonal status flag fails.
     pub fn from_csr(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr")?;
         let diag = a.extract_diagonal(client)?;
         Self::from_diagonal(client, &diag)
     }
@@ -197,6 +200,7 @@ impl<F: Float + CubeElement> JacobiPreconditioner<F> {
     /// - [`LibreSparseError::NumericalBreakdown`] if any entry `diag[i] == 0`.
     /// - [`LibreSparseError::DeviceError`] if reading back the zero-diagonal status flag fails.
     pub fn from_diagonal(client: &Client, diag: &DeviceVec<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_diagonal")?;
         let n = diag.len();
         let inv_diag = DeviceVec::uninit(client, n);
         if n == 0 {
@@ -234,6 +238,7 @@ impl<F: Float + CubeElement> JacobiPreconditioner<F> {
 
 impl<F: Float + CubeElement> Preconditioner<F> for JacobiPreconditioner<F> {
     fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         hadamard_mul(client, &self.inv_diag, r, z)
     }
 
@@ -246,6 +251,7 @@ impl<F: Float + CubeElement> Preconditioner<F> for JacobiPreconditioner<F> {
     where
         F: CubeElement + num_traits::Float,
     {
+        crate::context::require_float_support::<F>(client, "apply_mat")?;
         crate::dense::dense_scale_rows_vec(client, &self.inv_diag, r, z)
     }
 
@@ -514,6 +520,7 @@ impl<F: Float + CubeElement + num_traits::Float> PcgSolver<F> {
         Op: LinearOperator<F> + ?Sized,
         P: Preconditioner<F> + ?Sized,
     {
+        crate::context::require_float_support::<F>(client, "solve")?;
         config.validate()?;
 
         let n = self.dim;
@@ -849,6 +856,7 @@ where
     Op: LinearOperator<F> + ?Sized,
     P: Preconditioner<F> + ?Sized,
 {
+    crate::context::require_float_support::<F>(client, "pcg_solve")?;
     config.validate()?;
     let n = op.nrows();
     if b.len() != n {

@@ -1688,6 +1688,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLu<F> {
         col_ind: &[i32],
         ordering: Ordering,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze")?;
         let cfg = SparseLuConfig {
             ordering,
             ..Default::default()
@@ -1724,6 +1725,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLu<F> {
     /// - [`LibreSparseError::InvalidConfig`] if `ordering` is an invalid [`Ordering::Custom`].
     /// - [`LibreSparseError::DeviceError`] if downloading `a`'s CSR pattern from the GPU fails.
     pub fn analyze_csr(client: &Client, a: &CsrMatrix<F>, ordering: Ordering) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_csr")?;
         let cfg = SparseLuConfig {
             ordering,
             ..Default::default()
@@ -1771,6 +1773,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLu<F> {
         a: &CsrMatrix<F>,
         config: &SparseLuConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_csr_with_config")?;
         if a.nrows() != a.ncols() {
             return Err(LibreSparseError::InvalidMatrix(format!(
                 "SparseLu requires a square matrix, got {}x{}",
@@ -1846,6 +1849,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLu<F> {
         col_ind: &[i32],
         config: &SparseLuConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "analyze_with_config")?;
         let symbolic = SymbolicLu::analyze_with_config(n, row_ptr, col_ind, config)?;
         Ok(Self::from_symbolic_with_options(
             client,
@@ -2445,6 +2449,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLu<F> {
         client: &Client,
         a: &CsrMatrix<F>,
     ) -> Result<LuStatus> {
+        crate::context::require_float_support::<F>(client, "factorize_device_status")?;
         let n = self.symbolic.dim();
         if a.nrows() != n || a.ncols() != n {
             return Err(LibreSparseError::DimensionMismatch {
@@ -2788,6 +2793,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLu<F> {
     /// - [`LibreSparseError::DeviceError`] if reading back the status flag or running device
     ///   equilibration fails.
     pub fn factorize(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize")?;
         let status = self.factorize_device_status(client, a)?;
         if let Err(err) = status.check(client) {
             self.factorized = false;
@@ -3233,6 +3239,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLu<F> {
     /// - [`LibreSparseError::DimensionMismatch`] if `b.len() != self.dim()` or
     ///   `x.len() != self.dim()`.
     pub fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         self.solve_op(client, Transpose::NoTrans, b, x)
     }
 
@@ -3279,6 +3286,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLu<F> {
         b: &DeviceVec<F>,
         x: &mut DeviceVec<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_op")?;
         let n = self.symbolic.dim();
         if b.len() != n || x.len() != n {
             return Err(LibreSparseError::DimensionMismatch {
@@ -3326,6 +3334,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLu<F> {
         b: &DenseMatrix<F>,
         x: &mut DenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_mat")?;
         self.solve_mat_op(client, Transpose::NoTrans, b, x)
     }
 
@@ -3369,6 +3378,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLu<F> {
         b: &DenseMatrix<F>,
         x: &mut DenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_mat_op")?;
         let n = self.symbolic.dim();
         if b.nrows() != n || x.nrows() != n || b.ncols() != x.ncols() {
             return Err(LibreSparseError::DimensionMismatch {
@@ -3405,6 +3415,7 @@ impl<F: Float + CubeElement + num_traits::Float> DirectSolver<F> for SparseLu<F>
     }
 
     fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve")?;
         SparseLu::solve(self, client, b, x)
     }
 
@@ -3414,6 +3425,7 @@ impl<F: Float + CubeElement + num_traits::Float> DirectSolver<F> for SparseLu<F>
         b: &DenseMatrix<F>,
         x: &mut DenseMatrix<F>,
     ) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "solve_mat")?;
         SparseLu::solve_mat(self, client, b, x)
     }
 }

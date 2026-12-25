@@ -186,6 +186,7 @@ impl<'a, F: Float + CubeElement + num_traits::Float> ShiftInvertSymOperator<'a, 
         ordering: Ordering,
         ldlt_config: LdltConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "new")?;
         let shifted = build_shifted_csr(client, a, b, sigma)?;
         let mut solver =
             SparseLdlt::analyze_csr_with_config(client, &shifted, ordering, ldlt_config)?;
@@ -310,6 +311,7 @@ pub fn shift_invert_sym_eig<F: Float + CubeElement + num_traits::Float>(
     b: Option<&CsrMatrix<F>>,
     config: &ShiftInvertSymConfig,
 ) -> Result<SparseEigenResult<F>> {
+    crate::context::require_float_support::<F>(client, "shift_invert_sym_eig")?;
     let op = ShiftInvertSymOperator::new(
         client,
         a,
@@ -365,6 +367,7 @@ pub fn shift_invert_sym_eig_with_operator<F: Float + CubeElement + num_traits::F
     op: &ShiftInvertSymOperator<'_, F>,
     config: &ShiftInvertSymConfig,
 ) -> Result<SparseEigenResult<F>> {
+    crate::context::require_float_support::<F>(client, "shift_invert_sym_eig_with_operator")?;
     let n = a.nrows();
     let k = config.num_eigenvalues;
     let sigma = op.sigma();
@@ -549,6 +552,7 @@ impl<'a, F: Float + CubeElement + num_traits::Float> ShiftInvertNonSymOperator<'
         sigma: f64,
         lu_config: &SparseLuConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "new")?;
         let shifted = build_shifted_csr(client, a, b, sigma)?;
         let mut solver = SparseLu::analyze_csr_with_config(client, &shifted, lu_config)?;
         solver.factorize(client, &shifted)?;
@@ -659,6 +663,7 @@ pub fn shift_invert_nonsym_eig<F: Float + CubeElement + num_traits::Float>(
     b: Option<&CsrMatrix<F>>,
     config: &ShiftInvertNonSymConfig,
 ) -> Result<NonSymEigenResult<F>> {
+    crate::context::require_float_support::<F>(client, "shift_invert_nonsym_eig")?;
     let op = ShiftInvertNonSymOperator::new(client, a, b, config.sigma, &config.lu_config)?;
     shift_invert_nonsym_eig_with_operator(client, a, b, &op, config)
 }
@@ -707,6 +712,7 @@ pub fn shift_invert_nonsym_eig_with_operator<F: Float + CubeElement + num_traits
     op: &ShiftInvertNonSymOperator<'_, F>,
     config: &ShiftInvertNonSymConfig,
 ) -> Result<NonSymEigenResult<F>> {
+    crate::context::require_float_support::<F>(client, "shift_invert_nonsym_eig_with_operator")?;
     let n = a.nrows();
     let sigma = op.sigma();
     let eps = scalar_eps::<F>();

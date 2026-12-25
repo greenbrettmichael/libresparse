@@ -178,6 +178,51 @@ fn copy_kernel<T: Numeric + CubeElement, N: Size>(
     }
 }
 
+/// Zero-fill `n_bytes` (must be a multiple of 4) using a pure `u32` GPU kernel so non-FP64
+/// devices never compile an `f64` shader for container zero-initialization.
+pub(crate) fn fill_zeros_raw(client: &Client, handle: &Handle, n_bytes: usize) {
+    let n_u32 = n_bytes / 4;
+    if n_u32 == 0 {
+        return;
+    }
+    let vec_size = best_vector_size::<u32>(n_u32);
+    let n_vecs = n_u32 / vec_size;
+    let (cube_count, cube_dim) = launch_config_1d(n_vecs);
+    unsafe {
+        fill_kernel::launch_unchecked::<u32>(
+            client,
+            cube_count,
+            cube_dim,
+            vec_size,
+            BufferArg::from_raw_parts(handle.clone(), n_u32),
+            InputScalar::new(0u32, u32::elem_type_native()),
+            n_vecs as u32,
+        );
+    }
+}
+
+/// Copy `n_bytes` (must be a multiple of 4) between device buffers using a pure `u32` GPU kernel.
+pub(crate) fn copy_bytes_raw(client: &Client, src: &Handle, dst: &Handle, n_bytes: usize) {
+    let n_u32 = n_bytes / 4;
+    if n_u32 == 0 {
+        return;
+    }
+    let vec_size = best_vector_size::<u32>(n_u32);
+    let n_vecs = n_u32 / vec_size;
+    let (cube_count, cube_dim) = launch_config_1d(n_vecs);
+    unsafe {
+        copy_kernel::launch_unchecked::<u32>(
+            client,
+            cube_count,
+            cube_dim,
+            vec_size,
+            BufferArg::from_raw_parts(src.clone(), n_u32),
+            BufferArg::from_raw_parts(dst.clone(), n_u32),
+            n_vecs as u32,
+        );
+    }
+}
+
 #[cube(launch_unchecked)]
 fn extract_diag_kernel<F: Float>(
     row_ptr: &[i32],
@@ -420,6 +465,10 @@ impl<T: Numeric + CubeElement> DeviceVec<T> {
     /// # Returns
     /// A [`DeviceVec`] of length `len` filled with `value`.
     pub fn fill(client: &Client, len: usize, value: T) -> Self {
+        if len > 0 && !crate::context::client_supports_float::<T>(client) {
+            let host = vec![value; len];
+            return Self::from_slice(client, &host);
+        }
         let vec = Self::uninit(client, len);
         if len > 0 {
             let vec_size = best_vector_size::<T>(len);
@@ -449,12 +498,21 @@ impl<T: Numeric + CubeElement> DeviceVec<T> {
     /// # Returns
     /// A zero-initialized [`DeviceVec`] of length `len`.
     pub fn zeros(client: &Client, len: usize) -> Self {
+        if len > 0 && !crate::context::client_supports_float::<T>(client) {
+            let vec = Self::uninit(client, len);
+            fill_zeros_raw(client, &vec.handle, len * size_of::<T>());
+            return vec;
+        }
         Self::fill(client, len, T::from_int(0))
     }
 
     /// Zero all elements of this device vector in-place without reallocating.
     pub(crate) fn fill_zero(&mut self, client: &Client) {
         if self.len > 0 {
+            if !crate::context::client_supports_float::<T>(client) {
+                fill_zeros_raw(client, &self.handle, self.len * size_of::<T>());
+                return;
+            }
             let vec_size = best_vector_size::<T>(self.len);
             let n_vecs = self.len / vec_size;
             let (cube_count, cube_dim) = launch_config_1d(n_vecs);
@@ -496,6 +554,10 @@ impl<T: Numeric + CubeElement> DeviceVec<T> {
         if self.len == 0 {
             return Ok(());
         }
+        if !crate::context::client_supports_float::<T>(client) {
+            copy_bytes_raw(client, &src.handle, &self.handle, self.len * size_of::<T>());
+            return Ok(());
+        }
         let vec_size = best_vector_size::<T>(self.len);
         let n_vecs = self.len / vec_size;
         let (cube_count, cube_dim) = launch_config_1d(n_vecs);
@@ -525,6 +587,10 @@ impl<T: Numeric + CubeElement> DeviceVec<T> {
     pub fn clone_device(&self, client: &Client) -> Self {
         let out = Self::uninit(client, self.len);
         if self.len > 0 {
+            if !crate::context::client_supports_float::<T>(client) {
+                copy_bytes_raw(client, &self.handle, &out.handle, self.len * size_of::<T>());
+                return out;
+            }
             let vec_size = best_vector_size::<T>(self.len);
             let n_vecs = self.len / vec_size;
             let (cube_count, cube_dim) = launch_config_1d(n_vecs);
@@ -638,6 +704,7 @@ impl<F: Float + CubeElement> DeviceScalar<F> {
     /// Returns [`LibreSparseError::DeviceError`] if the backend read-back fails or returns
     /// insufficient bytes.
     pub fn to_host(&self, client: &Client) -> Result<F> {
+        crate::context::require_float_support::<F>(client, "to_host")?;
         let bytes = client
             .read_one(self.handle.clone())
             .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
@@ -656,6 +723,10 @@ impl<F: Float + CubeElement> DeviceScalar<F> {
     /// - `client`: CubeCL [`Client`] used to enqueue the device write.
     /// - `value`: Scalar value to store on device.
     pub fn set(&mut self, client: &Client, value: F) {
+        if !crate::context::client_supports_float::<F>(client) {
+            self.handle = client.create_from_slice(F::as_bytes(&[value]));
+            return;
+        }
         unsafe {
             fill_kernel::launch_unchecked::<F>(
                 client,
@@ -676,6 +747,10 @@ impl<F: Float + CubeElement> DeviceScalar<F> {
     /// - `client`: CubeCL [`Client`] used to enqueue the 1-element device copy.
     /// - `src`: Source [`DeviceScalar`].
     pub fn copy_from(&mut self, client: &Client, src: &Self) {
+        if !crate::context::client_supports_float::<F>(client) {
+            copy_bytes_raw(client, &src.handle, &self.handle, size_of::<F>());
+            return;
+        }
         unsafe {
             copy_kernel::launch_unchecked::<F>(
                 client,
@@ -905,6 +980,7 @@ impl<F: Float> CsrMatrix<F> {
     /// # Errors
     /// Returns [`LibreSparseError::DeviceError`] if reading either device buffer fails.
     pub fn pattern_to_host(&self, client: &Client) -> Result<(Vec<i32>, Vec<i32>)> {
+        crate::context::require_float_support::<F>(client, "pattern_to_host")?;
         let rp_bytes = client
             .read_one(self.row_ptr.clone())
             .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
@@ -954,6 +1030,7 @@ impl<F: Float + CubeElement> CsrMatrix<F> {
         col_ind: &[i32],
         values: &[F],
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_host")?;
         if row_ptr.len() != nrows + 1 {
             return Err(LibreSparseError::InvalidCsr(format!(
                 "row_ptr length {} does not match nrows + 1 ({})",
@@ -1062,6 +1139,7 @@ impl<F: Float + CubeElement> CsrMatrix<F> {
         col_ind: &[usize],
         values: &[F],
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_host_usize")?;
         let mut rp_i32 = Vec::with_capacity(row_ptr.len());
         for (i, &v) in row_ptr.iter().enumerate() {
             let vi = i32::try_from(v).map_err(|_| {
@@ -1100,6 +1178,7 @@ impl<F: Float + CubeElement> CsrMatrix<F> {
     /// # Errors
     /// Returns [`LibreSparseError::DimensionMismatch`] if `self.nrows() != self.ncols()`.
     pub fn extract_diagonal(&self, client: &Client) -> Result<DeviceVec<F>> {
+        crate::context::require_float_support::<F>(client, "extract_diagonal")?;
         if self.nrows != self.ncols {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "CsrMatrix::extract_diagonal (matrix must be square)",
@@ -1140,6 +1219,7 @@ impl<F: Float + CubeElement> CsrMatrix<F> {
     /// # Errors
     /// Returns [`LibreSparseError::DeviceError`] if reading any device buffer fails.
     pub fn to_host(&self, client: &Client) -> Result<(Vec<i32>, Vec<i32>, Vec<F>)> {
+        crate::context::require_float_support::<F>(client, "to_host")?;
         let (row_ptr, col_ind) = self.pattern_to_host(client)?;
         if self.nnz == 0 {
             return Ok((row_ptr, col_ind, Vec::new()));
@@ -1169,6 +1249,7 @@ impl<F: Float + CubeElement> CsrMatrix<F> {
     /// # Errors
     /// Returns [`LibreSparseError::DimensionMismatch`] if `values.len() != self.nnz()`.
     pub fn update_values(&mut self, client: &Client, values: &[F]) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "update_values")?;
         if values.len() != self.nnz {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "CsrMatrix::update_values",
@@ -1199,6 +1280,7 @@ impl<F: Float + CubeElement> CsrMatrix<F> {
     /// # Errors
     /// Returns [`LibreSparseError::DimensionMismatch`] if `values.len() != self.nnz()`.
     pub fn update_values_device(&mut self, client: &Client, values: &DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "update_values_device")?;
         if values.len() != self.nnz {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "CsrMatrix::update_values_device",
@@ -1231,17 +1313,26 @@ impl<F: Float + CubeElement> CsrMatrix<F> {
     pub fn clone_device(&self, client: &Client) -> Self {
         let values = if self.nnz > 0 {
             let dst = client.empty(self.nnz * core::mem::size_of::<F>());
-            let (cc, cd) = launch_config_1d(self.nnz);
-            unsafe {
-                copy_kernel::launch_unchecked::<F>(
+            if !crate::context::client_supports_float::<F>(client) {
+                copy_bytes_raw(
                     client,
-                    cc,
-                    cd,
-                    1,
-                    self.values_arg(),
-                    BufferArg::from_raw_parts(dst.clone(), self.nnz),
-                    self.nnz as u32,
+                    &self.values,
+                    &dst,
+                    self.nnz * core::mem::size_of::<F>(),
                 );
+            } else {
+                let (cc, cd) = launch_config_1d(self.nnz);
+                unsafe {
+                    copy_kernel::launch_unchecked::<F>(
+                        client,
+                        cc,
+                        cd,
+                        1,
+                        self.values_arg(),
+                        BufferArg::from_raw_parts(dst.clone(), self.nnz),
+                        self.nnz as u32,
+                    );
+                }
             }
             dst
         } else {
@@ -1391,6 +1482,7 @@ pub fn csr_add_diagonal<F: Float + CubeElement>(
     lambda: F,
     diag: Option<&DeviceVec<F>>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "csr_add_diagonal")?;
     if a.nrows() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "csr_add_diagonal (matrix must be square)",
@@ -1464,6 +1556,7 @@ pub fn csr_scale_cols<F: Float + CubeElement>(
     a: &mut CsrMatrix<F>,
     scales: &DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "csr_scale_cols")?;
     if scales.len() != a.ncols() {
         return Err(LibreSparseError::DimensionMismatch {
             context: "csr_scale_cols",
@@ -1502,6 +1595,10 @@ pub fn csr_scale_cols<F: Float + CubeElement>(
 /// A [`DeviceVec`] of length `a.nrows()` where entry `i` equals the sum of squared non-zeros in
 /// row `i` (or `0.0` for empty rows).
 pub fn csr_row_norms_sq<F: Float + CubeElement>(client: &Client, a: &CsrMatrix<F>) -> DeviceVec<F> {
+    assert!(
+        crate::context::client_supports_float::<F>(client),
+        "csr_row_norms_sq: f64 is not supported by the active GPU device (missing hardware shaderFloat64)"
+    );
     let out = DeviceVec::<F>::uninit(client, a.nrows());
     if a.nrows() > 0 {
         let (cc, cd) = launch_config_1d(a.nrows());
@@ -1539,6 +1636,11 @@ pub fn csr_cast_values<Src: Float + CubeElement, Dst: Float + CubeElement>(
     client: &Client,
     a: &CsrMatrix<Src>,
 ) -> CsrMatrix<Dst> {
+    assert!(
+        crate::context::client_supports_float::<Src>(client)
+            && crate::context::client_supports_float::<Dst>(client),
+        "csr_cast_values: f64 is not supported by the active GPU device (missing hardware shaderFloat64)"
+    );
     let nnz = a.nnz();
     let dst_vals = client.empty(nnz.max(1) * size_of::<Dst>());
     if nnz > 0 {
@@ -1649,6 +1751,7 @@ impl<F: Float + CubeElement> CsrMatrix64<F> {
         col_ind: &[i64],
         values: &[F],
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_host")?;
         if row_ptr.len() != nrows + 1 {
             return Err(LibreSparseError::InvalidCsr(format!(
                 "row_ptr length {} does not match nrows + 1 ({})",
@@ -1768,6 +1871,7 @@ impl<F: Float + CubeElement> CsrMatrix64<F> {
     /// Returns [`LibreSparseError::DeviceError`] if downloading `a` fails, or
     /// [`LibreSparseError::InvalidCsr`] if validation of the promoted arrays fails.
     pub fn from_csr32(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr32")?;
         let (rp32, ci32, vals) = a.to_host(client)?;
         let rp64: Vec<i64> = rp32.into_iter().map(i64::from).collect();
         let ci64: Vec<i64> = ci32.into_iter().map(i64::from).collect();
@@ -1791,6 +1895,7 @@ impl<F: Float + CubeElement> CsrMatrix64<F> {
     ///   exceeds `i32::MAX`.
     /// - [`LibreSparseError::DeviceError`] if reading `self` from the device fails.
     pub fn to_csr32(&self, client: &Client) -> Result<CsrMatrix<F>> {
+        crate::context::require_float_support::<F>(client, "to_csr32")?;
         let max_i32 = i32::MAX as usize;
         if self.nrows > max_i32 || self.ncols > max_i32 || self.nnz > max_i32 {
             return Err(LibreSparseError::InvalidCsr(format!(
@@ -1836,6 +1941,7 @@ impl<F: Float + CubeElement> CsrMatrix64<F> {
     where
         F: num_traits::Float,
     {
+        crate::context::require_float_support::<F>(client, "from_coo_i64")?;
         if rows.len() != cols.len() || rows.len() != values.len() {
             return Err(LibreSparseError::InvalidCsr(format!(
                 "COO arrays must have equal length: rows={}, cols={}, values={}",
@@ -1915,6 +2021,7 @@ impl<F: Float + CubeElement> CsrMatrix64<F> {
     where
         F: num_traits::Float,
     {
+        crate::context::require_float_support::<F>(client, "from_symmetric_triangle_i64")?;
         if row_ptr.len() != n + 1 {
             return Err(LibreSparseError::InvalidCsr(format!(
                 "row_ptr length {} != n + 1 ({})",
@@ -1976,6 +2083,7 @@ impl<F: Float + CubeElement> CsrMatrix64<F> {
     /// # Errors
     /// Returns [`LibreSparseError::DimensionMismatch`] if `values.len() != self.nnz()`.
     pub fn update_values(&mut self, client: &Client, values: &[F]) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "update_values")?;
         if values.len() != self.nnz {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "CsrMatrix64::update_values",
@@ -2093,6 +2201,7 @@ impl<F: Float + CubeElement> CsrMatrix64<F> {
     /// # Errors
     /// Returns [`LibreSparseError::DeviceError`] if reading either device buffer fails.
     pub fn pattern_to_host(&self, client: &Client) -> Result<(Vec<i64>, Vec<i64>)> {
+        crate::context::require_float_support::<F>(client, "pattern_to_host")?;
         let rp_bytes = client
             .read_one(self.row_ptr.clone())
             .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
@@ -2121,6 +2230,7 @@ impl<F: Float + CubeElement> CsrMatrix64<F> {
     /// # Errors
     /// Returns [`LibreSparseError::DeviceError`] if reading any device buffer fails.
     pub fn to_host(&self, client: &Client) -> Result<(Vec<i64>, Vec<i64>, Vec<F>)> {
+        crate::context::require_float_support::<F>(client, "to_host")?;
         let (row_ptr, col_ind) = self.pattern_to_host(client)?;
         if self.nnz == 0 {
             return Ok((row_ptr, col_ind, Vec::new()));
@@ -2167,6 +2277,7 @@ impl<F: Float + CubeElement + num_traits::Float> CsrMatrix<F> {
         col_ind: &[i32],
         values: &[F],
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_symmetric_triangle")?;
         if row_ptr.len() != n + 1 {
             return Err(LibreSparseError::InvalidCsr(format!(
                 "from_symmetric_triangle: row_ptr length {} != n + 1 ({})",

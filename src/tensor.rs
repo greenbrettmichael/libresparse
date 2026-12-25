@@ -541,6 +541,7 @@ impl<F: Float + CubeElement> DenseTensor<F> {
     /// - [`LibreSparseError::InvalidConfig`] if `shape` is empty.
     /// - [`LibreSparseError::InvalidMatrix`] if `Π I_k` overflows `usize`.
     pub fn uninit(client: &Client, shape: &[usize]) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "uninit")?;
         let numel = checked_numel(shape)?;
         let handle = client.empty(numel.max(1) * size_of::<F>());
         Ok(Self {
@@ -564,6 +565,7 @@ impl<F: Float + CubeElement> DenseTensor<F> {
     /// - [`LibreSparseError::InvalidConfig`] if `shape` is empty.
     /// - [`LibreSparseError::InvalidMatrix`] if `Π I_k` overflows `usize`.
     pub fn zeros(client: &Client, shape: &[usize]) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "zeros")?;
         let numel = checked_numel(shape)?;
         let v = DeviceVec::<F>::zeros(client, numel);
         Ok(Self {
@@ -591,6 +593,7 @@ impl<F: Float + CubeElement> DenseTensor<F> {
     /// - [`LibreSparseError::InvalidMatrix`] if `Π I_k` overflows `usize`.
     /// - [`LibreSparseError::DimensionMismatch`] if `data.len() != Π I_k`.
     pub fn from_slice(client: &Client, shape: &[usize], data: &[F]) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_slice")?;
         let numel = checked_numel(shape)?;
         if data.len() != numel {
             return Err(LibreSparseError::DimensionMismatch {
@@ -630,6 +633,7 @@ impl<F: Float + CubeElement> DenseTensor<F> {
     /// - [`LibreSparseError::InvalidMatrix`] if `Π I_k` overflows `usize`.
     /// - [`LibreSparseError::DimensionMismatch`] if `data.len() != Π I_k`.
     pub fn from_row_major_slice(client: &Client, shape: &[usize], data: &[F]) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_row_major_slice")?;
         let numel = checked_numel(shape)?;
         if data.len() != numel {
             return Err(LibreSparseError::DimensionMismatch {
@@ -707,6 +711,7 @@ impl<F: Float + CubeElement> DenseTensor<F> {
     /// # Errors
     /// Propagates any device-to-host read error from [`DeviceVec::to_vec`].
     pub fn to_vec(&self, client: &Client) -> Result<Vec<F>> {
+        crate::context::require_float_support::<F>(client, "to_vec")?;
         self.as_vec_view().to_vec(client)
     }
 
@@ -721,6 +726,7 @@ impl<F: Float + CubeElement> DenseTensor<F> {
     /// # Errors
     /// Propagates any device-to-host read error from [`Self::to_vec`].
     pub fn to_row_major_vec(&self, client: &Client) -> Result<Vec<F>> {
+        crate::context::require_float_support::<F>(client, "to_row_major_vec")?;
         let col_data = self.to_vec(client)?;
         if self.numel == 0 || self.shape.len() <= 1 {
             return Ok(col_data);
@@ -785,6 +791,7 @@ impl<F: Float + CubeElement> DenseTensor<F> {
     /// - Kolda, T. G., & Bader, B. W. (2009). *Tensor Decompositions and Applications*.
     ///   SIAM Review, 51(3), 455–500.
     pub fn unfold(&self, client: &Client, mode: usize) -> Result<DenseMatrix<F>> {
+        crate::context::require_float_support::<F>(client, "unfold")?;
         if mode >= self.shape.len() {
             return Err(LibreSparseError::InvalidConfig(format!(
                 "unfold mode ({mode}) out of range for {}-way tensor",
@@ -845,6 +852,7 @@ impl<F: Float + CubeElement> DenseTensor<F> {
         mode: usize,
         shape: &[usize],
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "fold")?;
         let numel = checked_numel(shape)?;
         if mode >= shape.len() {
             return Err(LibreSparseError::InvalidConfig(format!(
@@ -905,6 +913,7 @@ impl<F: Float + CubeElement + num_traits::Float> DenseTensor<F> {
     /// # Errors
     /// Propagates any GPU BLAS-1 [`nrm2`] error.
     pub fn frobenius_norm(&self, client: &Client) -> Result<f64> {
+        crate::context::require_float_support::<F>(client, "frobenius_norm")?;
         if self.numel == 0 {
             return Ok(0.0);
         }
@@ -928,6 +937,7 @@ impl<F: Float + CubeElement + num_traits::Float> DenseTensor<F> {
     /// - [`LibreSparseError::InvalidConfig`] if `self.shape() != other.shape()`.
     /// - Propagates any GPU BLAS-1 (`axpy`, `nrm2`) error.
     pub fn relative_error(&self, client: &Client, other: &Self) -> Result<f64> {
+        crate::context::require_float_support::<F>(client, "relative_error")?;
         if self.shape != other.shape {
             return Err(LibreSparseError::InvalidConfig(format!(
                 "DenseTensor::relative_error shape mismatch: {:?} vs {:?}",
@@ -984,6 +994,7 @@ impl<F: Float + CubeElement + num_traits::Float> DenseTensor<F> {
         mat: &DenseMatrix<F>,
         trans: Transpose,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "ttm")?;
         let ndim = self.shape.len();
         if mode >= ndim {
             return Err(LibreSparseError::InvalidConfig(format!(
@@ -1096,6 +1107,7 @@ impl<F: Float + CubeElement + num_traits::Float> DenseTensor<F> {
         skip_mode: Option<usize>,
         trans: Transpose,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "ttm_chain")?;
         let ndim = self.shape.len();
         if factors.len() != ndim {
             return Err(LibreSparseError::DimensionMismatch {
@@ -1632,6 +1644,7 @@ impl<F: Float + CubeElement + num_traits::Float> TuckerDecomposition<F> {
     /// # Errors
     /// Propagates any error from [`DenseTensor::ttm_chain`].
     pub fn reconstruct(&self, client: &Client) -> Result<DenseTensor<F>> {
+        crate::context::require_float_support::<F>(client, "reconstruct")?;
         self.core
             .ttm_chain(client, &self.factors, None, Transpose::NoTrans)
     }
@@ -1670,6 +1683,7 @@ pub fn hosvd<F: Float + CubeElement + num_traits::Float>(
     tensor: &DenseTensor<F>,
     ranks: &[usize],
 ) -> Result<TuckerDecomposition<F>> {
+    crate::context::require_float_support::<F>(client, "hosvd")?;
     hosvd_with_config(client, tensor, &TuckerConfig::new(ranks.to_vec()))
 }
 
@@ -1716,6 +1730,7 @@ pub fn hosvd_with_config<F: Float + CubeElement + num_traits::Float>(
     tensor: &DenseTensor<F>,
     config: &TuckerConfig,
 ) -> Result<TuckerDecomposition<F>> {
+    crate::context::require_float_support::<F>(client, "hosvd_with_config")?;
     let ndim = tensor.ndim();
     if ndim == 0 || tensor.is_empty() {
         return Err(LibreSparseError::EmptyInput("hosvd"));
@@ -1870,6 +1885,7 @@ pub fn tucker_hooi<F: Float + CubeElement + num_traits::Float>(
     tensor: &DenseTensor<F>,
     config: &TuckerConfig,
 ) -> Result<TuckerDecomposition<F>> {
+    crate::context::require_float_support::<F>(client, "tucker_hooi")?;
     let ndim = tensor.ndim();
     if ndim == 0 || tensor.is_empty() {
         return Err(LibreSparseError::EmptyInput("tucker_hooi"));
@@ -1992,6 +2008,7 @@ pub fn mttkrp<F: Float + CubeElement + num_traits::Float>(
     factors: &[DenseMatrix<F>],
     mode: usize,
 ) -> Result<DenseMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "mttkrp")?;
     let ndim = tensor.ndim();
     if ndim < 2 {
         return Err(LibreSparseError::InvalidConfig(
@@ -2365,6 +2382,7 @@ impl<F: Float + CubeElement + num_traits::Float> CpDecomposition<F> {
     /// - [`LibreSparseError::EmptyInput`] if `self.factors` is empty.
     /// - Propagates any GPU BLAS-3 [`gemm`] or shape error.
     pub fn reconstruct(&self, client: &Client) -> Result<DenseTensor<F>> {
+        crate::context::require_float_support::<F>(client, "reconstruct")?;
         let ndim = self.factors.len();
         if ndim == 0 {
             return Err(LibreSparseError::EmptyInput("CpDecomposition::reconstruct"));
@@ -2552,6 +2570,7 @@ pub fn cp_als<F: Float + CubeElement + num_traits::Float>(
     tensor: &DenseTensor<F>,
     config: &CpConfig,
 ) -> Result<CpDecomposition<F>> {
+    crate::context::require_float_support::<F>(client, "cp_als")?;
     let ndim = tensor.ndim();
     if ndim < 2 || tensor.is_empty() {
         return Err(LibreSparseError::InvalidConfig(
@@ -2978,6 +2997,7 @@ impl<F: Float + CubeElement + num_traits::Float> TtTensor<F> {
     /// - [`LibreSparseError::EmptyInput`] if the TT tensor has zero cores (`ndim == 0`).
     /// - Propagates any internal view-reshaping or BLAS-3 GEMM errors.
     pub fn reconstruct(&self, client: &Client) -> Result<DenseTensor<F>> {
+        crate::context::require_float_support::<F>(client, "reconstruct")?;
         let ndim = self.cores.len();
         if ndim == 0 {
             return Err(LibreSparseError::EmptyInput("TtTensor::reconstruct"));
@@ -3032,6 +3052,7 @@ impl<F: Float + CubeElement + num_traits::Float> TtTensor<F> {
     /// - Oseledets, I. V. (2011). "Tensor-Train Decomposition." *SIAM Journal on Scientific
     ///   Computing*, 33(5), 2295–2317 (Section 4.2).
     pub fn frobenius_norm(&self, client: &Client) -> Result<f64> {
+        crate::context::require_float_support::<F>(client, "frobenius_norm")?;
         let ndim = self.cores.len();
         if ndim == 0 {
             return Ok(0.0);
@@ -3091,6 +3112,7 @@ impl<F: Float + CubeElement + num_traits::Float> TtTensor<F> {
     /// - Oseledets, I. V. (2011). "Tensor-Train Decomposition." *SIAM Journal on Scientific
     ///   Computing*, 33(5), 2295–2317 (Section 4.2).
     pub fn dot(&self, client: &Client, other: &Self) -> Result<f64> {
+        crate::context::require_float_support::<F>(client, "dot")?;
         if self.shape != other.shape {
             return Err(LibreSparseError::InvalidConfig(format!(
                 "TtTensor::dot shape mismatch: {:?} vs {:?}",
@@ -3183,6 +3205,7 @@ pub fn tt_svd<F: Float + CubeElement + num_traits::Float>(
     tensor: &DenseTensor<F>,
     config: &TtConfig,
 ) -> Result<TtTensor<F>> {
+    crate::context::require_float_support::<F>(client, "tt_svd")?;
     let ndim = tensor.ndim();
     if ndim == 0 || tensor.is_empty() {
         return Err(LibreSparseError::EmptyInput("tt_svd"));
@@ -3331,6 +3354,7 @@ pub fn tt_round<F: Float + CubeElement + num_traits::Float>(
     tt: &TtTensor<F>,
     config: &TtConfig,
 ) -> Result<TtTensor<F>> {
+    crate::context::require_float_support::<F>(client, "tt_round")?;
     let ndim = tt.ndim();
     if ndim == 0 {
         return Err(LibreSparseError::EmptyInput("tt_round"));

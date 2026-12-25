@@ -240,6 +240,7 @@ pub fn lanczos_eig<F: Float + CubeElement + num_traits::Float>(
     a: &dyn LinearOperator<F>,
     config: &LanczosConfig,
 ) -> Result<SparseEigenResult<F>> {
+    crate::context::require_float_support::<F>(client, "lanczos_eig")?;
     lanczos_eig_b_inner(client, a, None, config)
 }
 
@@ -293,6 +294,7 @@ pub fn lanczos_eig_b_inner<F: Float + CubeElement + num_traits::Float>(
     b_op: Option<&dyn LinearOperator<F>>,
     config: &LanczosConfig,
 ) -> Result<SparseEigenResult<F>> {
+    crate::context::require_float_support::<F>(client, "lanczos_eig_b_inner")?;
     let n = op.nrows();
     let k = config.num_eigenvalues;
     if n == 0 || k == 0 {
@@ -739,6 +741,7 @@ pub fn arnoldi_eig<F: Float + CubeElement + num_traits::Float>(
     a: &dyn LinearOperator<F>,
     config: &ArnoldiConfig,
 ) -> Result<NonSymEigenResult<F>> {
+    crate::context::require_float_support::<F>(client, "arnoldi_eig")?;
     let n = a.nrows();
     let k = config.num_eigenvalues;
     if n == 0 || k == 0 {

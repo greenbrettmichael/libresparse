@@ -1545,6 +1545,7 @@ pub fn gtsv2_nopivot_strided_batch<F: Float + CubeElement>(
     batch_count: usize,
     batch_stride: usize,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "gtsv2_nopivot_strided_batch")?;
     validate_tridiag_dims(
         "gtsv2_nopivot_strided_batch",
         m,
@@ -1754,6 +1755,7 @@ pub fn gtsv2_nopivot<F: Float + CubeElement>(
     du: &DeviceVec<F>,
     x: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "gtsv2_nopivot")?;
     gtsv2_nopivot_strided_batch(client, m, dl, d, du, x, 1, m)
 }
 
@@ -1927,6 +1929,7 @@ pub fn gtsv2_strided_batch<F: Float + CubeElement>(
     batch_count: usize,
     batch_stride: usize,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "gtsv2_strided_batch")?;
     validate_tridiag_dims(
         "gtsv2_strided_batch",
         m,
@@ -2026,6 +2029,7 @@ pub fn gtsv2<F: Float + CubeElement>(
     du: &DeviceVec<F>,
     x: &mut DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "gtsv2")?;
     gtsv2_strided_batch(client, m, dl, d, du, x, 1, m)
 }
 
@@ -2416,6 +2420,7 @@ pub fn zgtsv2_nopivot_strided_batch<F: Float + CubeElement + num_traits::Float>(
     batch_count: usize,
     batch_stride: usize,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "zgtsv2_nopivot_strided_batch")?;
     validate_tridiag_dims(
         "zgtsv2_nopivot_strided_batch",
         m,
@@ -2490,6 +2495,7 @@ pub fn zgtsv2_nopivot<F: Float + CubeElement + num_traits::Float>(
     du: &ComplexDeviceVec<F>,
     x: &mut ComplexDeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "zgtsv2_nopivot")?;
     zgtsv2_nopivot_strided_batch(client, m, dl, d, du, x, 1, m)
 }
 
@@ -2550,6 +2556,7 @@ pub fn zgtsv2_strided_batch<F: Float + CubeElement + num_traits::Float>(
     batch_count: usize,
     batch_stride: usize,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "zgtsv2_strided_batch")?;
     validate_tridiag_dims(
         "zgtsv2_strided_batch",
         m,
@@ -2625,6 +2632,7 @@ pub fn zgtsv2<F: Float + CubeElement + num_traits::Float>(
     du: &ComplexDeviceVec<F>,
     x: &mut ComplexDeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "zgtsv2")?;
     zgtsv2_strided_batch(client, m, dl, d, du, x, 1, m)
 }
 
@@ -2895,6 +2903,7 @@ pub fn gpsv_strided_batch<F: Float + CubeElement>(
     batch_count: usize,
     batch_stride: usize,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "gpsv_strided_batch")?;
     if m == 0 || batch_count == 0 {
         return Ok(());
     }
@@ -3157,6 +3166,7 @@ pub fn zgpsv_strided_batch<F: Float + CubeElement + num_traits::Float>(
     batch_count: usize,
     batch_stride: usize,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "zgpsv_strided_batch")?;
     if m == 0 || batch_count == 0 {
         return Ok(());
     }

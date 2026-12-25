@@ -2287,6 +2287,7 @@ impl<F: Float + CubeElement + num_traits::Float> AmgPreconditioner<F> {
     /// - [`LibreSparseError::DeviceError`] or factorization errors from the coarsest-level direct
     ///   solver if GPU setup or coarse factorization fails.
     pub fn from_csr(client: &Client, a: &CsrMatrix<F>) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr")?;
         Self::from_csr_with_config(client, a, AmgConfig::default())
     }
 
@@ -2324,6 +2325,7 @@ impl<F: Float + CubeElement + num_traits::Float> AmgPreconditioner<F> {
         a: &CsrMatrix<F>,
         config: AmgConfig,
     ) -> Result<Self> {
+        crate::context::require_float_support::<F>(client, "from_csr_with_config")?;
         config.validate()?;
         let n0 = a.nrows();
         if a.ncols() != n0 {
@@ -2481,6 +2483,7 @@ impl<F: Float + CubeElement + num_traits::Float> AmgPreconditioner<F> {
     /// - [`LibreSparseError::DeviceError`] or coarse-level factorization / smoother update errors
     ///   (such as [`LibreSparseError::NumericalBreakdown`]) if numerical updates fail.
     pub fn refactorize(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "refactorize")?;
         if a.nrows() != self.n || a.ncols() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "AmgPreconditioner::refactorize",
@@ -2738,6 +2741,7 @@ impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for AmgPrecon
     /// - [`LibreSparseError::DimensionMismatch`] if `r.len() != n` or `z.len() != n`.
     /// - Errors propagated from level smoothers, SpMV, or the coarsest-level direct solver.
     fn apply(&self, client: &Client, r: &DeviceVec<F>, z: &mut DeviceVec<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "apply")?;
         if r.len() != self.n || z.len() != self.n {
             return Err(LibreSparseError::DimensionMismatch {
                 context: "AmgPreconditioner::apply",

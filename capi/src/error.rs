@@ -94,6 +94,7 @@ impl From<LibreSparseError> for FfiError {
             LibreSparseError::NotPositiveDefinite { .. } => LS_ERR_NOT_POSITIVE_DEFINITE,
             LibreSparseError::BatchedNotPositiveDefinite { .. } => LS_ERR_NOT_POSITIVE_DEFINITE,
             LibreSparseError::SingularMatrix { .. } => LS_ERR_SINGULAR_MATRIX,
+            LibreSparseError::UnsupportedPrecision(_) => LS_ERR_UNSUPPORTED_PRECISION,
             LibreSparseError::DeviceError(msg) if msg.contains("callback failed") => {
                 LS_ERR_CALLBACK_FAILED
             }

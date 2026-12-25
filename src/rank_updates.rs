@@ -627,6 +627,7 @@ pub fn cholupdate<F: Float + CubeElement + num_traits::Float>(
     x: &DeviceVec<F>,
     sign: UpdateSign,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "cholupdate")?;
     let n = factor.nrows();
     if n != factor.ncols() {
         return Err(LibreSparseError::InvalidMatrix(format!(
@@ -715,6 +716,7 @@ pub fn cholupdate_rank_k<F: Float + CubeElement + num_traits::Float>(
     x: &DenseMatrix<F>,
     sign: UpdateSign,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "cholupdate_rank_k")?;
     let n = factor.nrows();
     if n != factor.ncols() {
         return Err(LibreSparseError::InvalidMatrix(format!(
@@ -1669,6 +1671,7 @@ pub fn qrupdate_rank1<F: Float + CubeElement + num_traits::Float>(
     u: &DeviceVec<F>,
     v: &DeviceVec<F>,
 ) -> Result<()> {
+    crate::context::require_float_support::<F>(client, "qrupdate_rank1")?;
     let m = q.nrows();
     let p = q.ncols();
     let n = r.ncols();
@@ -2067,6 +2070,7 @@ pub fn qr_insert_col<F: Float + CubeElement + num_traits::Float>(
     col_idx: usize,
     col: &DeviceVec<F>,
 ) -> Result<DenseMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "qr_insert_col")?;
     let m = q.nrows();
     let p = q.ncols();
     let n = r.ncols();
@@ -2332,6 +2336,7 @@ pub fn qr_delete_col<F: Float + CubeElement + num_traits::Float>(
     r: &DenseMatrix<F>,
     col_idx: usize,
 ) -> Result<DenseMatrix<F>> {
+    crate::context::require_float_support::<F>(client, "qr_delete_col")?;
     let m = q.nrows();
     let p = q.ncols();
     let n = r.ncols();
@@ -2460,6 +2465,7 @@ pub fn qr_append_row<F: Float + CubeElement + num_traits::Float>(
     r: &DenseMatrix<F>,
     row: &DeviceVec<F>,
 ) -> Result<(DenseMatrix<F>, DenseMatrix<F>)> {
+    crate::context::require_float_support::<F>(client, "qr_append_row")?;
     let m = q.nrows();
     let p = q.ncols();
     let n = r.ncols();
@@ -2652,6 +2658,7 @@ pub fn qr_delete_row<F: Float + CubeElement + num_traits::Float>(
     r: &DenseMatrix<F>,
     row_idx: usize,
 ) -> Result<(DenseMatrix<F>, DenseMatrix<F>)> {
+    crate::context::require_float_support::<F>(client, "qr_delete_row")?;
     let m = q.nrows();
     let n = r.ncols();
     if q.ncols() != m {
