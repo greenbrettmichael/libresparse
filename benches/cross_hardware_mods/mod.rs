@@ -196,8 +196,9 @@ pub fn sync_device(client: &Client) {
 }
 
 pub fn cleanup_pool(client: &Client) {
-    sync_device(client);
-    let _ = client.memory_cleanup();
+    if cubecl::future::block_on(client.sync()).is_ok() {
+        let _ = client.memory_cleanup();
+    }
 }
 
 #[inline]

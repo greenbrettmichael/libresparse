@@ -85,8 +85,9 @@ fn sync_device(client: &Client) {
 }
 
 fn cleanup_pool(client: &Client) {
-    sync_device(client);
-    let _ = client.memory_cleanup();
+    if cubecl::future::block_on(client.sync()).is_ok() {
+        let _ = client.memory_cleanup();
+    }
 }
 
 #[inline]
@@ -1041,12 +1042,29 @@ fn execute_backend(
 
     let mut results: BTreeMap<String, BTreeMap<String, CellResult>> = BTreeMap::new();
 
+    let flush_json = |results: &BTreeMap<String, BTreeMap<String, CellResult>>, final_log: bool| {
+        if let Some(path) = &cli.json_path {
+            let json = format_json(contender_id, label, backend_name, results);
+            if let Some(parent) = std::path::Path::new(path).parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).expect("failed to create output directory");
+            }
+            std::fs::write(path, json).expect("failed to write JSON benchmark output");
+            if final_log {
+                println!("Wrote JSON results to {path}");
+            }
+        }
+    };
+
     if cli.suite.run_core() {
         run_precision_suite::<f32>(&client, &cli.only, &mut results);
     }
     if cli.suite.run_deep() {
         run_deep_suite::<f32>(&client, &cli.only, &mut results);
     }
+    // Persist f32 results before launching heavier f64 workloads.
+    flush_json(&results, false);
 
     if supports_f64 {
         if cli.suite.run_core() {
@@ -1062,16 +1080,7 @@ fn execute_backend(
         mark_all_unsupported("f64", reason, cli.suite, &cli.only, &mut results);
     }
 
-    if let Some(path) = &cli.json_path {
-        let json = format_json(contender_id, label, backend_name, &results);
-        if let Some(parent) = std::path::Path::new(path).parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).expect("failed to create output directory");
-        }
-        std::fs::write(path, json).expect("failed to write JSON benchmark output");
-        println!("Wrote JSON results to {path}");
-    }
+    flush_json(&results, true);
 }
 
 fn main() {

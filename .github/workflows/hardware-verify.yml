@@ -137,7 +137,6 @@ jobs:
               timeout 900 cargo bench --bench distributed --features cuda 2>&1 | tee artifacts/nvidia/distributed_cuda.log || true
             fi
           fi
-          cp -r benches/data artifacts/nvidia/data || true
 
       - name: Upload NVIDIA benchmark artifacts
         if: ${{ inputs.run_benchmarks }}
@@ -238,7 +237,6 @@ jobs:
             timeout 900 cargo bench --bench scale --features wgpu-spirv 2>&1 | tee artifacts/amd/scale_radv_spirv.log || true
             timeout 900 cargo bench --bench scale --features wgpu 2>&1 | tee artifacts/amd/scale_radv_wgpu.log || true
           fi
-          cp -r benches/data artifacts/amd/data || true
 
       - name: Upload AMD benchmark artifacts
         if: ${{ inputs.run_benchmarks }}
@@ -323,7 +321,6 @@ jobs:
             timeout 900 cargo bench --bench scale --features wgpu-spirv 2>&1 | tee artifacts/intel/scale_anv_spirv.log || true
             timeout 900 cargo bench --bench scale --features wgpu 2>&1 | tee artifacts/intel/scale_anv_wgpu.log || true
           fi
-          cp -r benches/data artifacts/intel/data || true
 
       - name: Upload Intel benchmark artifacts
         if: ${{ inputs.run_benchmarks }}
@@ -393,7 +390,6 @@ jobs:
             cargo bench --bench scale --features metal-native 2>&1 | tee artifacts/apple/scale_metal_native.log || true
             cargo bench --bench scale --features webgpu 2>&1 | tee artifacts/apple/scale_metal_webgpu.log || true
           fi
-          cp -r benches/data artifacts/apple/data || true
 
       - name: Upload Apple Silicon benchmark artifacts
         if: ${{ inputs.run_benchmarks }}
@@ -430,14 +426,14 @@ jobs:
       - name: Merge into cross_hardware JSONs & regenerate all figures
         run: |
           mkdir -p merged-benchmarks
-          ALL_INPUTS=$(find downloaded-benchmarks -name 'hw_*.json' | sort || true)
+          ALL_INPUTS=$(find downloaded-benchmarks -maxdepth 2 -name 'hw_*.json' | sort || true)
           if [ -n "$ALL_INPUTS" ]; then
             for f in $ALL_INPUTS; do
               cp "$f" "benches/data/$(basename "$f")"
             done
           fi
 
-          CORE_INPUTS=$(find downloaded-benchmarks -name 'hw_*.json' ! -name '*_deep.json' | sort || true)
+          CORE_INPUTS=$(find downloaded-benchmarks -maxdepth 2 -name 'hw_*.json' ! -name '*_deep.json' | sort || true)
           if [ -n "$CORE_INPUTS" ]; then
             python3 -W error scripts/merge_hardware_benchmarks.py \
               --suite core \
@@ -454,7 +450,7 @@ jobs:
             echo "No core hw_*.json files produced in this run"
           fi
 
-          DEEP_INPUTS=$(find downloaded-benchmarks -name 'hw_*_deep.json' | sort || true)
+          DEEP_INPUTS=$(find downloaded-benchmarks -maxdepth 2 -name 'hw_*_deep.json' | sort || true)
           if [ -n "$DEEP_INPUTS" ]; then
             python3 -W error scripts/merge_hardware_benchmarks.py \
               --suite deep \

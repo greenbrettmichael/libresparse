@@ -37,11 +37,11 @@
   <rect x="46" y="153" width="118" height="15" rx="4" fill="#eff6ff"/>
   <text x="52" y="163.5" class="dir-hi">↑ GF/s · higher is better</text>
   <rect x="234.0" y="115.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="115.0" width="443.0" height="14" rx="3" fill="#ea580c"/>
-  <text x="700.0" y="125.5" class="val">212.5 GF/s</text>
+  <rect x="234.0" y="115.0" width="448.4" height="14" rx="3" fill="#ea580c"/>
+  <text x="700.0" y="125.5" class="val">214.0 GF/s</text>
   <rect x="234.0" y="135.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
   <rect x="234.0" y="135.0" width="456.0" height="14" rx="3" fill="#9333ea"/>
-  <text x="700.0" y="145.5" class="val-win">★ 218.7 GF/s</text>
+  <text x="700.0" y="145.5" class="val-win">★ 217.6 GF/s</text>
   <rect x="234.0" y="155.0" width="6" height="14" rx="2" fill="#0284c7"/>
   <rect x="244.0" y="154.5" width="446.0" height="15" rx="3.5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="0.8"/>
   <text x="251.0" y="165.2" class="pill-unavail">UNAVAILABLE — Intel oneAPI SYCL (icpx) not installed on host</text>
@@ -55,11 +55,11 @@
   <rect x="46" y="231" width="118" height="15" rx="4" fill="#eff6ff"/>
   <text x="52" y="241.5" class="dir-hi">↑ GF/s · higher is better</text>
   <rect x="234.0" y="193.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="193.0" width="433.9" height="14" rx="3" fill="#ea580c"/>
-  <text x="700.0" y="203.5" class="val">74.44 GF/s</text>
+  <rect x="234.0" y="193.0" width="434.7" height="14" rx="3" fill="#ea580c"/>
+  <text x="700.0" y="203.5" class="val">74.49 GF/s</text>
   <rect x="234.0" y="213.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
   <rect x="234.0" y="213.0" width="456.0" height="14" rx="3" fill="#9333ea"/>
-  <text x="700.0" y="223.5" class="val-win">★ 78.24 GF/s</text>
+  <text x="700.0" y="223.5" class="val-win">★ 78.15 GF/s</text>
   <rect x="234.0" y="233.0" width="6" height="14" rx="2" fill="#0284c7"/>
   <rect x="244.0" y="232.5" width="446.0" height="15" rx="3.5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="0.8"/>
   <text x="251.0" y="243.2" class="pill-unavail">UNAVAILABLE — Intel oneAPI SYCL (icpx) not installed on host</text>
@@ -72,11 +72,11 @@
   <rect x="46" y="309" width="118" height="15" rx="4" fill="#eff6ff"/>
   <text x="52" y="319.5" class="dir-hi">↑ GB/s · higher is better</text>
   <rect x="234.0" y="271.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="271.0" width="456.0" height="14" rx="3" fill="#ea580c"/>
-  <text x="700.0" y="281.5" class="val-win">★ 17.90 GB/s</text>
+  <rect x="234.0" y="271.0" width="408.7" height="14" rx="3" fill="#ea580c"/>
+  <text x="700.0" y="281.5" class="val">16.50 GB/s</text>
   <rect x="234.0" y="291.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="291.0" width="353.2" height="14" rx="3" fill="#9333ea"/>
-  <text x="700.0" y="301.5" class="val">13.86 GB/s</text>
+  <rect x="234.0" y="291.0" width="456.0" height="14" rx="3" fill="#9333ea"/>
+  <text x="700.0" y="301.5" class="val-win">★ 18.41 GB/s</text>
   <rect x="234.0" y="311.0" width="6" height="14" rx="2" fill="#0284c7"/>
   <rect x="244.0" y="310.5" width="446.0" height="15" rx="3.5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="0.8"/>
   <text x="251.0" y="321.2" class="pill-unavail">UNAVAILABLE — Intel oneAPI SYCL (icpx) not installed on host</text>
@@ -91,10 +91,10 @@
   <text x="52" y="397.5" class="dir-lo">↓ ms · lower is better</text>
   <rect x="234.0" y="349.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
   <rect x="234.0" y="349.0" width="456.0" height="14" rx="3" fill="#ea580c"/>
-  <text x="700.0" y="359.5" class="val">12.91 ms</text>
+  <text x="700.0" y="359.5" class="val">12.79 ms</text>
   <rect x="234.0" y="369.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="369.0" width="407.9" height="14" rx="3" fill="#9333ea"/>
-  <text x="700.0" y="379.5" class="val-win">★ 11.55 ms</text>
+  <rect x="234.0" y="369.0" width="410.4" height="14" rx="3" fill="#9333ea"/>
+  <text x="700.0" y="379.5" class="val-win">★ 11.51 ms</text>
   <rect x="234.0" y="389.0" width="6" height="14" rx="2" fill="#0284c7"/>
   <rect x="244.0" y="388.5" width="446.0" height="15" rx="3.5" fill="#fef3c7" stroke="#f59e0b" stroke-width="0.8"/>
   <text x="251.0" y="399.2" class="pill-unsup">UNSUPPORTED — oneMKL GPU has no sparse direct solver (CPU-only PARDISO)</text>
@@ -107,14 +107,14 @@
   <rect x="46" y="465" width="112" height="15" rx="4" fill="#ecfdf5"/>
   <text x="52" y="475.5" class="dir-lo">↓ ms · lower is better</text>
   <rect x="234.0" y="427.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="427.0" width="340.7" height="14" rx="3" fill="#ea580c"/>
-  <text x="700.0" y="437.5" class="val-win">★ 49.78 ms</text>
+  <rect x="234.0" y="427.0" width="323.3" height="14" rx="3" fill="#ea580c"/>
+  <text x="700.0" y="437.5" class="val-win">★ 49.83 ms</text>
   <rect x="234.0" y="447.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
   <rect x="234.0" y="447.0" width="456.0" height="14" rx="3" fill="#9333ea"/>
-  <text x="700.0" y="457.5" class="val">66.62 ms</text>
+  <text x="700.0" y="457.5" class="val">70.28 ms</text>
   <rect x="234.0" y="467.0" width="6" height="14" rx="2" fill="#0284c7"/>
   <rect x="244.0" y="466.5" width="446.0" height="15" rx="3.5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="0.8"/>
   <text x="251.0" y="477.2" class="pill-unavail">UNAVAILABLE — Intel oneAPI SYCL (icpx) not installed on host</text>
   <text x="700.0" y="477.2" class="pill-unavail">unavailable</text>
-  <text x="24" y="516" class="footnote">Source: benches/data/cross_hardware.json (intel) · Generated 2026-12-25T20:03:50Z · ★ = fastest measured option per workload</text>
+  <text x="24" y="516" class="footnote">Source: benches/data/cross_hardware.json (intel) · Generated 2026-12-25T22:21:03Z · ★ = fastest measured option per workload</text>
 </svg>

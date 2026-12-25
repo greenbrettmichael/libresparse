@@ -344,9 +344,6 @@ def run_rust_contender(
         env.pop("CROSS_HW_ONLY", None)
 
     cmd = ["cargo", "bench", "--bench", "cross_hardware", "--features", features]
-    print(f"\n>>> Running {label} (suite={suite}): {' '.join(cmd)}", flush=True)
-    proc = subprocess.run(cmd, cwd=str(ROOT), env=env, check=False)
-
     meta = {
         "id": contender_id,
         "label": label,
@@ -358,11 +355,66 @@ def run_rust_contender(
 
     default_wids = DEEP_WORKLOAD_IDS if suite == "deep" else WORKLOAD_IDS
     wids = only if only else default_wids
-    if proc.returncode == 0 and out_file.exists():
-        data = json.loads(out_file.read_text(encoding="utf-8"))
-        return meta, data["results"]
 
-    reason = f"cargo bench --features {features} (suite={suite}) exited with code {proc.returncode}"
+    best_results: dict[str, dict[str, dict[str, Any]]] | None = None
+    best_err_count = 10**9
+    last_rc = -1
+
+    for attempt in range(2):
+        run_env = env.copy()
+        if attempt == 1 and contender_id == "libresparse_hip" and "HSA_OVERRIDE_GFX_VERSION" in run_env:
+            # CubeCL HIP uses hiprtc and can target the native APU ISA (e.g. gfx1103) directly;
+            # HSA_OVERRIDE_GFX_VERSION=11.0.0 is only needed for prebuilt rocBLAS Tensile kernels.
+            print(
+                ">>> Retrying libresparse_hip without HSA_OVERRIDE_GFX_VERSION (native hiprtc target)...",
+                flush=True,
+            )
+            run_env.pop("HSA_OVERRIDE_GFX_VERSION", None)
+        if out_file.exists():
+            out_file.unlink()
+        print(
+            f"\n>>> Running {label} (suite={suite}, attempt {attempt + 1}/2): {' '.join(cmd)}",
+            flush=True,
+        )
+        proc = subprocess.run(cmd, cwd=str(ROOT), env=run_env, check=False)
+        last_rc = proc.returncode
+        if out_file.exists():
+            parsed = json.loads(out_file.read_text(encoding="utf-8"))["results"]
+            err_count = sum(
+                1
+                for precs in parsed.values()
+                for cell in precs.values()
+                if cell.get("status") == "error"
+            )
+            missing = sum(
+                1
+                for wid in wids
+                for prec in ("f32", "f64")
+                if prec not in parsed.get(wid, {})
+            )
+            score = err_count + missing
+            if score < best_err_count:
+                best_err_count = score
+                best_results = parsed
+            if proc.returncode == 0 and score == 0:
+                return meta, parsed
+        if attempt == 0:
+            print(
+                f">>> {contender_id} (suite={suite}) exited with code {proc.returncode} or errors; "
+                "retrying once after 2s cooldown...",
+                flush=True,
+            )
+            time.sleep(2.0)
+
+    if best_results is not None:
+        reason = f"cargo bench --features {features} (suite={suite}) exited with code {last_rc}"
+        for wid in wids:
+            row = best_results.setdefault(wid, {})
+            for prec in ("f32", "f64"):
+                row.setdefault(prec, {"status": "error", "reason": reason})
+        return meta, best_results
+
+    reason = f"cargo bench --features {features} (suite={suite}) exited with code {last_rc}"
     return meta, make_uniform_table(wids, "error", reason)
 
 
