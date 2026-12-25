@@ -108,7 +108,7 @@ pub fn run<F: BenchFloat>(
             let mut a = a_init.clone_device(client).unwrap();
             let ms = time_median_ms(client, 1, 3, || {
                 a.copy_from(client, &a_init).unwrap();
-                let _ = zpotrf(client, Uplo::Lower, &mut a).unwrap();
+                zpotrf(client, Uplo::Lower, &mut a).unwrap();
                 a.copy_from(client, &a_init).unwrap();
                 let _ = zgetrf(client, &mut a).unwrap();
                 a.copy_from(client, &a_init).unwrap();

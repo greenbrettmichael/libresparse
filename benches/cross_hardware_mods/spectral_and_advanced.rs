@@ -189,18 +189,22 @@ pub fn run<F: BenchFloat>(
             let a_sym = make_csr_2d::<F>(client, 48, 0.05);
             let (n, rp, ci, vals) = build_unsym_2d::<F>(48, 0.05, 0.15);
             let a_nonsym = CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap();
-            let mut scfg = ShiftInvertSymConfig::default();
-            scfg.sigma = 0.5;
-            scfg.num_eigenvalues = 3;
-            scfg.ncv = Some(14);
-            scfg.max_restarts = 10;
-            scfg.tol = tol;
-            let mut ncfg = ShiftInvertNonSymConfig::default();
-            ncfg.sigma = 0.5;
-            ncfg.num_eigenvalues = 3;
-            ncfg.ncv = Some(14);
-            ncfg.max_restarts = 10;
-            ncfg.tol = tol;
+            let scfg = ShiftInvertSymConfig {
+                sigma: 0.5,
+                num_eigenvalues: 3,
+                ncv: Some(14),
+                max_restarts: 10,
+                tol,
+                ..Default::default()
+            };
+            let ncfg = ShiftInvertNonSymConfig {
+                sigma: 0.5,
+                num_eigenvalues: 3,
+                ncv: Some(14),
+                max_restarts: 10,
+                tol,
+                ..Default::default()
+            };
             let ms = time_median_ms(client, 1, 3, || {
                 let _ = shift_invert_sym_eig(client, &a_sym, None, &scfg).unwrap();
                 let _ = shift_invert_nonsym_eig(client, &a_nonsym, None, &ncfg).unwrap();
@@ -250,8 +254,8 @@ pub fn run<F: BenchFloat>(
             let a_csr = make_csr_2d::<F>(client, 64, 0.1);
             let cfg = NystromConfig::new(32);
             let ms = time_median_ms(client, 1, 3, || {
-                let _ = nystrom_approx_dense(client, &a_dense, cfg.clone()).unwrap();
-                let _ = nystrom_approx_csr(client, &a_csr, cfg.clone()).unwrap();
+                let _ = nystrom_approx_dense(client, &a_dense, cfg).unwrap();
+                let _ = nystrom_approx_csr(client, &a_csr, cfg).unwrap();
             });
             CellResult::Ok {
                 time_ms: ms,
@@ -539,12 +543,16 @@ pub fn run<F: BenchFloat>(
             let e_mat =
                 DenseMatrix::from_col_major(client, n, 2, &make_nonsym_dense::<F>(n, 2, 162))
                     .unwrap();
-            let mut eksm = EksmConfig::default();
-            eksm.max_iters = 12;
-            eksm.tol = if F::IS_F64 { 1e-6 } else { 1e-3 };
-            let mut adi = LowRankAdiConfig::default();
-            adi.max_iters = 12;
-            adi.tol = if F::IS_F64 { 1e-6 } else { 1e-3 };
+            let eksm = EksmConfig {
+                max_iters: 12,
+                tol: if F::IS_F64 { 1e-6 } else { 1e-3 },
+                ..Default::default()
+            };
+            let adi = LowRankAdiConfig {
+                max_iters: 12,
+                tol: if F::IS_F64 { 1e-6 } else { 1e-3 },
+                ..Default::default()
+            };
             let ms = time_median_ms(client, 1, 3, || {
                 let _ = lyap_low_rank_eksm(client, &a, &b, &eksm).unwrap();
                 let _ = lyap_low_rank_adi(client, &a, &b, &adi).unwrap();
@@ -570,14 +578,18 @@ pub fn run<F: BenchFloat>(
                 .unwrap();
             let y = DeviceVec::from_slice(client, &make_nonsym_dense::<F>(m, 1, 172));
             let mut prob = DenseNllsBench { a, y, m, n };
-            let mut lm_cfg = LmConfig::default();
-            lm_cfg.max_iters = 15;
-            lm_cfg.grad_tol = tol;
-            lm_cfg.loss = RobustLoss::Huber(1.0);
+            let lm_cfg = LmConfig {
+                max_iters: 15,
+                grad_tol: tol,
+                loss: RobustLoss::Huber(1.0),
+                ..Default::default()
+            };
             let lm = LevenbergMarquardtSolver::new(lm_cfg);
-            let mut dl_cfg = DoglegConfig::default();
-            dl_cfg.max_iters = 15;
-            dl_cfg.grad_tol = tol;
+            let dl_cfg = DoglegConfig {
+                max_iters: 15,
+                grad_tol: tol,
+                ..Default::default()
+            };
             let dl = DoglegSolver::new(dl_cfg);
             let res_v = DeviceVec::from_slice(client, &make_nonsym_dense::<F>(m, 1, 173));
             let mut w_out = DeviceVec::<F>::zeros(client, m);
@@ -613,9 +625,11 @@ pub fn run<F: BenchFloat>(
             let n = a.nrows();
             let b = DeviceVec::from_slice(client, &vec![one; n]);
             let mut sys = SparseNonlinearBench { a, b };
-            let mut jcfg = JfnkConfig::default();
-            jcfg.max_iters = 10;
-            jcfg.rtol = tol;
+            let jcfg = JfnkConfig {
+                max_iters: 10,
+                rtol: tol,
+                ..Default::default()
+            };
             let acfg = AndersonConfig {
                 history: 5,
                 max_iters: 25,
@@ -670,10 +684,12 @@ pub fn run<F: BenchFloat>(
             let q_vec = DeviceVec::from_slice(client, &make_nonsym_dense::<F>(n, 1, 181));
             let l_vec = DeviceVec::from_slice(client, &vec![F::from_f64_lossy(-1.0); n]);
             let u_vec = DeviceVec::from_slice(client, &vec![one; n]);
-            let mut cfg = AdmmQpConfig::default();
-            cfg.max_iters = 200;
-            cfg.eps_abs = tol;
-            cfg.eps_rel = tol;
+            let cfg = AdmmQpConfig {
+                max_iters: 200,
+                eps_abs: tol,
+                eps_rel: tol,
+                ..Default::default()
+            };
             let mut solver =
                 AdmmQpSolver::setup(client, &p_mat, &q_vec, &a_mat, &l_vec, &u_vec, cfg).unwrap();
             let ms = time_median_ms(client, 1, 3, || {

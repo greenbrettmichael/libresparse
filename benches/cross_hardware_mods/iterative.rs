@@ -101,7 +101,7 @@ pub fn run<F: BenchFloat>(
     // 54. BiCGSTAB (2D 128^2 unsymmetric)
     if should_run("krylov_bicgstab_2d_128", filter) {
         let cell = run_guarded(|| {
-            let (n, rp, ci, vals) = build_unsym_2d::<F>(128, 0.15, 0.20);
+            let (n, rp, ci, vals) = build_unsym_2d::<F>(128, 0.5, 0.15);
             let a = CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap();
             let precond = JacobiPreconditioner::from_csr(client, &a).unwrap();
             let b_host: Vec<F> = (0..n)

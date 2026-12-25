@@ -264,8 +264,8 @@ fn wgpu_zero_copy_interop_f32() {
 #[test]
 fn wgpu_spirv_zero_copy_interop_f64() {
     let (client, setup) = shared_wgpu_client_and_setup();
-    if !libresparse::client_supports_float::<f64>(&client) {
-        let res = libresparse::DenseMatrix::<f64>::from_col_major(&client, 2, 2, &[1.0; 4]);
+    if !libresparse::client_supports_float::<f64>(client) {
+        let res = libresparse::DenseMatrix::<f64>::from_col_major(client, 2, 2, &[1.0; 4]);
         assert!(
             matches!(
                 res,

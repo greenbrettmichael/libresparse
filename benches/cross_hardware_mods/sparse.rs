@@ -202,7 +202,7 @@ pub fn run<F: BenchFloat>(
                 DenseMatrix::from_col_major(client, n, 8, &make_nonsym_dense::<F>(n, 8, 94))
                     .unwrap();
             let mut c_mat = DenseMatrix::<F>::zeros(client, n, 8);
-            let sp_idx: Vec<i32> = (0..4096).map(|i| (i * 15) as i32).collect();
+            let sp_idx: Vec<i32> = (0..4096).map(|i| i * 15).collect();
             let sp_val = vec![one; 4096];
             let sv = SparseVec::from_host(client, n, &sp_idx, &sp_val).unwrap();
             let ms = time_median_ms(client, 2, 5, || {
