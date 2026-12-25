@@ -116,5 +116,5 @@
   <rect x="244.0" y="466.5" width="446.0" height="15" rx="3.5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="0.8"/>
   <text x="251.0" y="477.2" class="pill-unavail">UNAVAILABLE — Intel oneAPI SYCL (icpx) not installed on host</text>
   <text x="700.0" y="477.2" class="pill-unavail">unavailable</text>
-  <text x="24" y="516" class="footnote">Source: benches/data/cross_hardware.json (intel) · Generated 2026-12-25T06:09:30Z · ★ = fastest measured option per workload</text>
+  <text x="24" y="516" class="footnote">Source: benches/data/cross_hardware.json (intel) · Generated 2026-12-25T18:47:30Z · ★ = fastest measured option per workload</text>
 </svg>

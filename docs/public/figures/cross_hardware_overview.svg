@@ -105,5 +105,5 @@
   <text x="631" y="285" class="label-muted">Unsupported</text>
   <rect x="625" y="293" width="285" height="12" rx="3" fill="#f1f5f9"/>
   <text x="631" y="303" class="label-muted">Unsupported</text>
-  <text x="24" y="356" class="footnote">Source: benches/data/cross_hardware.json · Generated 2026-12-25T06:09:30Z · Unsupported &amp; unavailable native options explicitly recorded</text>
+  <text x="24" y="356" class="footnote">Source: benches/data/cross_hardware.json · Generated 2026-12-25T18:47:30Z · Unsupported &amp; unavailable native options explicitly recorded</text>
 </svg>

@@ -143,5 +143,5 @@
   <rect x="234.0" y="567.0" width="456.0" height="14" rx="3" fill="#b91c1c"/>
   <text x="700.0" y="577.5" class="val">46.98 ms</text>
   <text x="757.2" y="577.2" class="val-f64">f64: 78.34 ms</text>
-  <text x="24" y="616" class="footnote">Source: benches/data/cross_hardware.json (amd) · Generated 2026-12-25T06:09:30Z · ★ = fastest measured option per workload</text>
+  <text x="24" y="616" class="footnote">Source: benches/data/cross_hardware.json (amd) · Generated 2026-12-25T18:47:30Z · ★ = fastest measured option per workload</text>
 </svg>
