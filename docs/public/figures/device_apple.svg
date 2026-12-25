@@ -153,5 +153,5 @@
   <rect x="234.0" y="685.0" width="456.0" height="14" rx="3" fill="#475569"/>
   <text x="700.0" y="695.5" class="val">105.7 ms</text>
   <text x="757.2" y="695.2" class="val-f64">f64: 132.3 ms</text>
-  <text x="24" y="734" class="footnote">Source: benches/data/cross_hardware.json (apple) · Generated 2026-12-25T18:47:30Z · ★ = fastest measured option per workload</text>
+  <text x="24" y="734" class="footnote">Source: benches/data/cross_hardware.json (apple) · Generated 2026-12-25T20:03:50Z · ★ = fastest measured option per workload</text>
 </svg>

@@ -22,7 +22,7 @@
   <rect x="0.5" y="0.5" width="959" height="627" rx="12" fill="#ffffff" stroke="#e2e8f0"/>
   <rect x="0" y="0" width="960" height="6" fill="#76b900" clip-path="url(#card-clip-nvidia)"/>
   <text x="24" y="32" class="title">NVIDIA CUDA: NVIDIA GeForce RTX 4090 — Top 5 Core Methods</text>
-  <text x="24" y="50" class="subtitle">NVIDIA 595.112.07 / CUDA 12.9 + cuDSS 1.0 · Linux 7.0.0-56-generic (x86_64) · host: kingfisher · Bars show f32 (with f64 values annotated where supported)</text>
+  <text x="24" y="50" class="subtitle">NVIDIA 595.112.07 · Linux 7.0.0-56-generic (x86_64) · host: kingfisher · Bars show f32 (with f64 values annotated where supported)</text>
   <rect x="24.0" y="63.0" width="10" height="10" rx="2.5" fill="#2563eb"/>
   <text x="38.0" y="72.0" class="legend">libresparse CUDA</text>
   <rect x="148.8" y="63.0" width="10" height="10" rx="2.5" fill="#ea580c"/>
@@ -39,19 +39,19 @@
   <rect x="46" y="153" width="118" height="15" rx="4" fill="#eff6ff"/>
   <text x="52" y="163.5" class="dir-hi">↑ GF/s · higher is better</text>
   <rect x="234.0" y="115.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="115.0" width="414.0" height="14" rx="3" fill="#2563eb"/>
-  <text x="700.0" y="125.5" class="val">49,537 GF/s</text>
+  <rect x="234.0" y="115.0" width="420.0" height="14" rx="3" fill="#2563eb"/>
+  <text x="700.0" y="125.5" class="val">49,889 GF/s</text>
   <text x="776.4" y="125.2" class="val-f64">f64: 1,279 GF/s</text>
   <rect x="234.0" y="135.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="135.0" width="261.4" height="14" rx="3" fill="#ea580c"/>
-  <text x="700.0" y="145.5" class="val">31,279 GF/s</text>
-  <text x="776.4" y="145.2" class="val-f64">f64: 581.4 GF/s</text>
+  <rect x="234.0" y="135.0" width="344.8" height="14" rx="3" fill="#ea580c"/>
+  <text x="700.0" y="145.5" class="val">40,958 GF/s</text>
+  <text x="776.4" y="145.2" class="val-f64">f64: 1,358 GF/s</text>
   <rect x="234.0" y="155.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="155.0" width="275.2" height="14" rx="3" fill="#9333ea"/>
-  <text x="700.0" y="165.5" class="val">32,929 GF/s</text>
+  <rect x="234.0" y="155.0" width="324.6" height="14" rx="3" fill="#9333ea"/>
+  <text x="700.0" y="165.5" class="val">38,560 GF/s</text>
   <rect x="234.0" y="175.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
   <rect x="234.0" y="175.0" width="456.0" height="14" rx="3" fill="#76b900"/>
-  <text x="700.0" y="185.5" class="val-win">★ 54,567 GF/s</text>
+  <text x="700.0" y="185.5" class="val-win">★ 54,168 GF/s</text>
   <text x="789.2" y="185.2" class="val-f64">f64: 1,211 GF/s</text>
   <rect x="12" y="202" width="936" height="98" rx="6" fill="#f8fafc"/>
   <line x1="16" y1="202" x2="944" y2="202" stroke="#eef2f6"/>
@@ -62,20 +62,20 @@
   <rect x="46" y="251" width="118" height="15" rx="4" fill="#eff6ff"/>
   <text x="52" y="261.5" class="dir-hi">↑ GF/s · higher is better</text>
   <rect x="234.0" y="213.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="213.0" width="397.4" height="14" rx="3" fill="#2563eb"/>
-  <text x="700.0" y="223.5" class="val">1,832 GF/s</text>
-  <text x="770.0" y="223.2" class="val-f64">f64: 480.0 GF/s</text>
+  <rect x="234.0" y="213.0" width="433.1" height="14" rx="3" fill="#2563eb"/>
+  <text x="700.0" y="223.5" class="val">2,434 GF/s</text>
+  <text x="770.0" y="223.2" class="val-f64">f64: 537.9 GF/s</text>
   <rect x="234.0" y="233.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="233.0" width="440.7" height="14" rx="3" fill="#ea580c"/>
-  <text x="700.0" y="243.5" class="val">2,031 GF/s</text>
-  <text x="770.0" y="243.2" class="val-f64">f64: 206.6 GF/s</text>
+  <rect x="234.0" y="233.0" width="456.0" height="14" rx="3" fill="#ea580c"/>
+  <text x="700.0" y="243.5" class="val-win">★ 2,563 GF/s</text>
+  <text x="782.8" y="243.2" class="val-f64">f64: 468.1 GF/s</text>
   <rect x="234.0" y="253.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="253.0" width="353.8" height="14" rx="3" fill="#9333ea"/>
-  <text x="700.0" y="263.5" class="val">1,631 GF/s</text>
+  <rect x="234.0" y="253.0" width="404.7" height="14" rx="3" fill="#9333ea"/>
+  <text x="700.0" y="263.5" class="val">2,275 GF/s</text>
   <rect x="234.0" y="273.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="273.0" width="456.0" height="14" rx="3" fill="#76b900"/>
-  <text x="700.0" y="283.5" class="val-win">★ 2,102 GF/s</text>
-  <text x="782.8" y="283.2" class="val-f64">f64: 290.9 GF/s</text>
+  <rect x="234.0" y="273.0" width="377.6" height="14" rx="3" fill="#76b900"/>
+  <text x="700.0" y="283.5" class="val">2,122 GF/s</text>
+  <text x="770.0" y="283.2" class="val-f64">f64: 291.1 GF/s</text>
   <line x1="16" y1="300" x2="944" y2="300" stroke="#eef2f6"/>
   <rect x="22" y="314" width="18" height="16" rx="4" fill="#76b900" opacity="0.14"/>
   <text x="31" y="326" text-anchor="middle" class="num-badge">3</text>
@@ -84,20 +84,20 @@
   <rect x="46" y="349" width="118" height="15" rx="4" fill="#eff6ff"/>
   <text x="52" y="359.5" class="dir-hi">↑ GB/s · higher is better</text>
   <rect x="234.0" y="311.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="311.0" width="401.1" height="14" rx="3" fill="#2563eb"/>
-  <text x="700.0" y="321.5" class="val">1,390 GB/s</text>
-  <text x="770.0" y="321.2" class="val-f64">f64: 1,077 GB/s</text>
+  <rect x="234.0" y="311.0" width="423.3" height="14" rx="3" fill="#2563eb"/>
+  <text x="700.0" y="321.5" class="val">1,451 GB/s</text>
+  <text x="770.0" y="321.2" class="val-f64">f64: 1,075 GB/s</text>
   <rect x="234.0" y="331.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="331.0" width="93.4" height="14" rx="3" fill="#ea580c"/>
-  <text x="700.0" y="341.5" class="val">323.6 GB/s</text>
-  <text x="770.0" y="341.2" class="val-f64">f64: 394.3 GB/s</text>
+  <rect x="234.0" y="331.0" width="120.5" height="14" rx="3" fill="#ea580c"/>
+  <text x="700.0" y="341.5" class="val">413.0 GB/s</text>
+  <text x="770.0" y="341.2" class="val-f64">f64: 491.5 GB/s</text>
   <rect x="234.0" y="351.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="351.0" width="93.6" height="14" rx="3" fill="#9333ea"/>
-  <text x="700.0" y="361.5" class="val">324.1 GB/s</text>
+  <rect x="234.0" y="351.0" width="99.0" height="14" rx="3" fill="#9333ea"/>
+  <text x="700.0" y="361.5" class="val">339.2 GB/s</text>
   <rect x="234.0" y="371.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
   <rect x="234.0" y="371.0" width="456.0" height="14" rx="3" fill="#76b900"/>
-  <text x="700.0" y="381.5" class="val-win">★ 1,580 GB/s</text>
-  <text x="782.8" y="381.2" class="val-f64">f64: 1,334 GB/s</text>
+  <text x="700.0" y="381.5" class="val-win">★ 1,563 GB/s</text>
+  <text x="782.8" y="381.2" class="val-f64">f64: 1,328 GB/s</text>
   <rect x="12" y="398" width="936" height="98" rx="6" fill="#f8fafc"/>
   <line x1="16" y1="398" x2="944" y2="398" stroke="#eef2f6"/>
   <rect x="22" y="412" width="18" height="16" rx="4" fill="#76b900" opacity="0.14"/>
@@ -107,19 +107,19 @@
   <rect x="46" y="447" width="112" height="15" rx="4" fill="#ecfdf5"/>
   <text x="52" y="457.5" class="dir-lo">↓ ms · lower is better</text>
   <rect x="234.0" y="409.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="409.0" width="237.5" height="14" rx="3" fill="#2563eb"/>
-  <text x="700.0" y="419.5" class="val">1.381 ms</text>
-  <text x="757.2" y="419.2" class="val-f64">f64: 3.159 ms</text>
+  <rect x="234.0" y="409.0" width="406.7" height="14" rx="3" fill="#2563eb"/>
+  <text x="700.0" y="419.5" class="val">1.411 ms</text>
+  <text x="757.2" y="419.2" class="val-f64">f64: 3.165 ms</text>
   <rect x="234.0" y="429.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="429.0" width="456.0" height="14" rx="3" fill="#ea580c"/>
-  <text x="700.0" y="439.5" class="val">2.651 ms</text>
-  <text x="757.2" y="439.2" class="val-f64">f64: 3.538 ms</text>
+  <rect x="234.0" y="429.0" width="418.2" height="14" rx="3" fill="#ea580c"/>
+  <text x="700.0" y="439.5" class="val">1.451 ms</text>
+  <text x="757.2" y="439.2" class="val-f64">f64: 3.605 ms</text>
   <rect x="234.0" y="449.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="449.0" width="284.3" height="14" rx="3" fill="#9333ea"/>
-  <text x="700.0" y="459.5" class="val">1.653 ms</text>
+  <rect x="234.0" y="449.0" width="456.0" height="14" rx="3" fill="#9333ea"/>
+  <text x="700.0" y="459.5" class="val">1.583 ms</text>
   <rect x="234.0" y="469.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="469.0" width="108.3" height="14" rx="3" fill="#76b900"/>
-  <text x="700.0" y="479.5" class="val-win">★ 0.630 ms</text>
+  <rect x="234.0" y="469.0" width="181.2" height="14" rx="3" fill="#76b900"/>
+  <text x="700.0" y="479.5" class="val-win">★ 0.629 ms</text>
   <text x="770.0" y="479.2" class="val-f64">f64: 1.015 ms</text>
   <line x1="16" y1="496" x2="944" y2="496" stroke="#eef2f6"/>
   <rect x="22" y="510" width="18" height="16" rx="4" fill="#76b900" opacity="0.14"/>
@@ -129,19 +129,19 @@
   <rect x="46" y="545" width="112" height="15" rx="4" fill="#ecfdf5"/>
   <text x="52" y="555.5" class="dir-lo">↓ ms · lower is better</text>
   <rect x="234.0" y="507.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="507.0" width="191.2" height="14" rx="3" fill="#2563eb"/>
-  <text x="700.0" y="517.5" class="val-win">★ 2.559 ms</text>
-  <text x="770.0" y="517.2" class="val-f64">f64: 3.639 ms</text>
+  <rect x="234.0" y="507.0" width="190.2" height="14" rx="3" fill="#2563eb"/>
+  <text x="700.0" y="517.5" class="val-win">★ 2.542 ms</text>
+  <text x="770.0" y="517.2" class="val-f64">f64: 3.656 ms</text>
   <rect x="234.0" y="527.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="527.0" width="422.3" height="14" rx="3" fill="#ea580c"/>
-  <text x="700.0" y="537.5" class="val">5.652 ms</text>
-  <text x="757.2" y="537.2" class="val-f64">f64: 9.436 ms</text>
+  <rect x="234.0" y="527.0" width="338.0" height="14" rx="3" fill="#ea580c"/>
+  <text x="700.0" y="537.5" class="val">4.517 ms</text>
+  <text x="757.2" y="537.2" class="val-f64">f64: 8.709 ms</text>
   <rect x="234.0" y="547.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="547.0" width="366.6" height="14" rx="3" fill="#9333ea"/>
-  <text x="700.0" y="557.5" class="val">4.907 ms</text>
+  <rect x="234.0" y="547.0" width="342.1" height="14" rx="3" fill="#9333ea"/>
+  <text x="700.0" y="557.5" class="val">4.572 ms</text>
   <rect x="234.0" y="567.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
   <rect x="234.0" y="567.0" width="456.0" height="14" rx="3" fill="#76b900"/>
-  <text x="700.0" y="577.5" class="val">6.103 ms</text>
-  <text x="757.2" y="577.2" class="val-f64">f64: 8.772 ms</text>
-  <text x="24" y="616" class="footnote">Source: benches/data/cross_hardware.json (nvidia) · Generated 2026-12-25T18:47:30Z · ★ = fastest measured option per workload</text>
+  <text x="700.0" y="577.5" class="val">6.094 ms</text>
+  <text x="757.2" y="577.2" class="val-f64">f64: 8.776 ms</text>
+  <text x="24" y="616" class="footnote">Source: benches/data/cross_hardware.json (nvidia) · Generated 2026-12-25T20:03:50Z · ★ = fastest measured option per workload</text>
 </svg>

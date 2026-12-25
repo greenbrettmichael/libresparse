@@ -1,0 +1,3996 @@
+{
+  "schema_version": 1,
+  "suite": "deep",
+  "platform": {
+    "id": "amd",
+    "label": "AMD Integrated (ROCm / Mesa RADV)",
+    "short_label": "AMD Integrated",
+    "gpu_class": "integrated"
+  },
+  "hardware": {
+    "host": "ibis",
+    "gpu": "AMD Radeon 760M Graphics (gfx1100)",
+    "os": "Linux 7.0.0-56-generic",
+    "arch": "x86_64",
+    "driver": "ROCm 7.1.0-0ubuntu2",
+    "timestamp": "2026-12-25T19:35:18Z",
+    "git_sha": "4890ad5"
+  },
+  "workloads": [
+    {
+      "id": "blas1_axpy_16m",
+      "label": "BLAS-1 AXPY (16M elems)",
+      "category": "Dense BLAS",
+      "metric": "gb_s",
+      "unit": "GB/s",
+      "higher_is_better": true,
+      "description": "y = \u03b1\u00b7x + y over 16,777,216 elements (read x, read/write y)"
+    },
+    {
+      "id": "blas1_nrm2_16m",
+      "label": "BLAS-1 NRM2 (16M elems)",
+      "category": "Dense BLAS",
+      "metric": "gb_s",
+      "unit": "GB/s",
+      "higher_is_better": true,
+      "description": "Euclidean 2-norm \u2016x\u2016\u2082 via nrm2_into over 16,777,216 elements"
+    },
+    {
+      "id": "blas2_gemv_4096",
+      "label": "BLAS-2 GEMV (4096\u00b2)",
+      "category": "Dense BLAS",
+      "metric": "gb_s",
+      "unit": "GB/s",
+      "higher_is_better": true,
+      "description": "y = A\u00b7x dense matrix-vector product (4096 \u00d7 4096)"
+    },
+    {
+      "id": "blas3_trsm_2048",
+      "label": "BLAS-3 TRSM (2048\u00b2)",
+      "category": "Dense BLAS",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "Left lower triangular solve L\u00b7X = B (2048 \u00d7 2048)"
+    },
+    {
+      "id": "blas3_gemm_view_1024",
+      "label": "BLAS-3 GEMM View (1024\u00b3)",
+      "category": "Dense BLAS",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "Strided submatrix gemm_view (1024\u00b3 inside 1536\u00b2 buffers)"
+    },
+    {
+      "id": "dense_ldlt_1024",
+      "label": "Dense Bunch-Kaufman LDL\u1d40 (1024\u00b2)",
+      "category": "Dense Direct",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Symmetric indefinite sytrf + sytrs (1024 \u00d7 1024, 16 RHS)"
+    },
+    {
+      "id": "dense_geqp3_512",
+      "label": "Dense Column-Pivoted QR (512\u00b2)",
+      "category": "Dense Direct",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Rank-revealing QR geqp3 with column pivoting (512 \u00d7 512)"
+    },
+    {
+      "id": "dense_gelsd_512",
+      "label": "Dense SVD Least Squares gelsd (512\u00d7256)",
+      "category": "Dense Direct",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Minimum-norm SVD least-squares solve gelsd (512 \u00d7 256, 8 RHS)"
+    },
+    {
+      "id": "rank_cholupdate_1024",
+      "label": "Cholesky Rank-1 Update/Downdate (1024\u00b2)",
+      "category": "Rank Updates",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "cholupdate (+1) + choldowndate (-1) on 1024 \u00d7 1024 Cholesky factor"
+    },
+    {
+      "id": "rank_qrupdate_512",
+      "label": "QR Rank-1 Update (512\u00b2)",
+      "category": "Rank Updates",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "qrupdate_rank1 Givens-rotation update on 512 \u00d7 512 QR factors"
+    },
+    {
+      "id": "rank_qr_insert_delete_col_512",
+      "label": "QR Insert & Delete Column (512\u00b2)",
+      "category": "Rank Updates",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "qr_insert_col + qr_delete_col column-space update on 512 \u00d7 512 QR"
+    },
+    {
+      "id": "rank_qr_append_delete_row_512",
+      "label": "QR Append & Delete Row (512\u00b2)",
+      "category": "Rank Updates",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "qr_append_row + qr_delete_row row-space update on 512 \u00d7 512 QR"
+    },
+    {
+      "id": "dense_syevd_512",
+      "label": "Dense Symmetric Eigensolver syevd (512\u00b2)",
+      "category": "Dense Spectral",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Full symmetric eigendecomposition syevd (512 \u00d7 512)"
+    },
+    {
+      "id": "dense_sygvd_512",
+      "label": "Dense Generalized Eigensolver sygvd (512\u00b2)",
+      "category": "Dense Spectral",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Symmetric-definite generalized eigensolver A\u00b7x = \u03bb\u00b7B\u00b7x (512 \u00d7 512)"
+    },
+    {
+      "id": "dense_gesvd_512",
+      "label": "Dense SVD gesvd (512\u00b2)",
+      "category": "Dense Spectral",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Singular value decomposition gesvd (512 \u00d7 512)"
+    },
+    {
+      "id": "dense_gees_256",
+      "label": "Dense Real Schur gees (256\u00b2)",
+      "category": "Dense Spectral",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Nonsymmetric real Schur decomposition gees (256 \u00d7 256)"
+    },
+    {
+      "id": "dense_geev_256",
+      "label": "Dense Nonsymmetric Eigen geev (256\u00b2)",
+      "category": "Dense Spectral",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Nonsymmetric eigenvalues & eigenvectors geev (256 \u00d7 256)"
+    },
+    {
+      "id": "batched_cholesky_4096x16",
+      "label": "Batched Cholesky (4096 \u00d7 16\u00b2)",
+      "category": "Batched & Mixed-IR",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Strided-batched potrf + potrs over 4096 \u00d7 (16 \u00d7 16) SPD systems"
+    },
+    {
+      "id": "batched_lu_4096x16",
+      "label": "Batched LU (4096 \u00d7 16\u00b2)",
+      "category": "Batched & Mixed-IR",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Strided-batched getrf + getrs over 4096 \u00d7 (16 \u00d7 16) systems"
+    },
+    {
+      "id": "batched_qr_1024x16",
+      "label": "Batched QR (1024 \u00d7 16\u00b2)",
+      "category": "Batched & Mixed-IR",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Strided-batched geqrf Householder QR over 1024 \u00d7 (16 \u00d7 16)"
+    },
+    {
+      "id": "batched_syevd_256x32",
+      "label": "Batched SYEVD (256 \u00d7 32\u00b2)",
+      "category": "Batched & Mixed-IR",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Strided-batched symmetric eigensolver over 256 \u00d7 (32 \u00d7 32)"
+    },
+    {
+      "id": "vbatched_gemm_256",
+      "label": "Variable-Size Batched GEMM (256 mats)",
+      "category": "Batched & Mixed-IR",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "gemm_vbatched over 256 variable-dimension matrices (16..48)"
+    },
+    {
+      "id": "mixed_ir_dense_cholesky_1024",
+      "label": "Mixed-Precision IR Dense Cholesky (1024\u00b2)",
+      "category": "Batched & Mixed-IR",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "FP32-factor / FP64-residual iterative refinement Cholesky (f64 only)"
+    },
+    {
+      "id": "mixed_ir_dense_lu_1024",
+      "label": "Mixed-Precision IR Dense LU (1024\u00b2)",
+      "category": "Batched & Mixed-IR",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "FP32-factor / FP64-residual iterative refinement LU (f64 only)"
+    },
+    {
+      "id": "tc_gemm_f16_2048",
+      "label": "Tensor Core GEMM f16\u2192f32 (2048\u00b3)",
+      "category": "Tensor Cores",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "Half-precision CMMA/cooperative GEMM gemm_f16 (2048\u00b3, f32 slot)"
+    },
+    {
+      "id": "tc_gemm_bf16_2048",
+      "label": "Tensor Core GEMM bf16\u2192bf16 (2048\u00b3)",
+      "category": "Tensor Cores",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "BFloat16 CMMA/cooperative GEMM gemm_bf16_out_bf16 (2048\u00b3, f32 slot)"
+    },
+    {
+      "id": "tc_spmm_sddmm_f16_2048",
+      "label": "Tensor Core Sparse SpMM + SDDMM f16",
+      "category": "Tensor Cores",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Mixed-precision csr_spmm_f16 + csr_sddmm_f16 (2D 64\u00b2, k=32)"
+    },
+    {
+      "id": "csr_geam_2d_256",
+      "label": "CSR GeAM A + B (2D 256\u00b2)",
+      "category": "Sparse Ops",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Sparse matrix addition csr_geam on 2D Poisson 256\u00b2 (n=65,536)"
+    },
+    {
+      "id": "csr_transpose_2d_256",
+      "label": "CSR Transpose A\u1d40 (2D 256\u00b2)",
+      "category": "Sparse Ops",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Parallel csr_transpose on 2D Poisson 256\u00b2 (n=65,536)"
+    },
+    {
+      "id": "csr_sptrsv_2d_128",
+      "label": "CSR Level-Scheduled SpTRSV (2D 128\u00b2)",
+      "category": "Sparse Ops",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Lower-triangular sparse solve csr_sptrsv (n=16,384)"
+    },
+    {
+      "id": "csr_spsm_2d_128_k16",
+      "label": "CSR Multi-RHS SpSM (2D 128\u00b2 \u00d7 16)",
+      "category": "Sparse Ops",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Multi-RHS triangular sparse solve csr_spsm (n=16,384, k=16)"
+    },
+    {
+      "id": "csr_sddmm_2d_128_k64",
+      "label": "CSR SDDMM (2D 128\u00b2, k=64)",
+      "category": "Sparse Ops",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Sampled dense-dense matrix multiply csr_sddmm (n=16,384, k=64)"
+    },
+    {
+      "id": "coo_to_csr_sort_2d_256",
+      "label": "COO\u2192CSR + GPU Radix Sort (2D 256\u00b2)",
+      "category": "Sparse Formats",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "coo_to_csr conversion with GPU radix sort (n=65,536, ~327k nnz)"
+    },
+    {
+      "id": "coo_csc_spmv_2d_256",
+      "label": "COO/CSC SpMV + CSC SpMM + SpVV (2D 256\u00b2)",
+      "category": "Sparse Formats",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "coo_spmv, csc_spmv, csc_spmm (k=8), and sparse-dense dot spvv"
+    },
+    {
+      "id": "csr_prune_sort_2d_256",
+      "label": "CSR Prune + Sort Indices (2D 256\u00b2)",
+      "category": "Sparse Formats",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "csr_prune threshold filtering + csr_sort_indices (n=65,536)"
+    },
+    {
+      "id": "bsr_spmv_spmm_b4",
+      "label": "BSR(4\u00d74) SpMV + SpMM",
+      "category": "Sparse Formats",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Block-sparse 4\u00d74 bsr_spmv + bsr_spmm (k=16) on 2D 64\u00b2 block grid"
+    },
+    {
+      "id": "bsr_spgemm_sptrsv_b4",
+      "label": "BSR(4\u00d74) SpGEMM + SpTRSV + SpSM",
+      "category": "Sparse Formats",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Block-sparse 4\u00d74 bsr_spgemm + bsr_sptrsv + bsr_spsm (k=8)"
+    },
+    {
+      "id": "vbsr_block_schur_256",
+      "label": "VBSR SpMV + Block Schur Eliminator",
+      "category": "Sparse Formats",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Variable-block vbsr_spmv + BlockSchurEliminator bundle-adjustment pass"
+    },
+    {
+      "id": "sellcs_spmv_spmm_2d_256",
+      "label": "SELL-C-\u03c3 SpMV + SpMM (2D 256\u00b2)",
+      "category": "Sparse Formats",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Sliced ELLPACK sellcs_spmv + sellcs_spmm (C=32, \u03c3=64, k=16)"
+    },
+    {
+      "id": "blocked_ell_spmv_spmm_b4",
+      "label": "Blocked-ELL(4\u00d74) SpMV + SpMM",
+      "category": "Sparse Formats",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "blocked_ell_spmv + blocked_ell_spmm (4\u00d74 blocks, k=16)"
+    },
+    {
+      "id": "csr64_spmv_spmm_2d_256",
+      "label": "CSR64 (i64) SpMV + SpMM (2D 256\u00b2)",
+      "category": "64-Bit Sparse",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "64-bit index csr_spmv_i64 + csr_spmm_i64 (k=16, n=65,536)"
+    },
+    {
+      "id": "csr64_spgemm_geam_2d_128",
+      "label": "CSR64 (i64) SpGEMM + GeAM + Transpose",
+      "category": "64-Bit Sparse",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "64-bit csr_spgemm_i64 + csr_geam_i64 + csr_transpose_i64 (2D 128\u00b2)"
+    },
+    {
+      "id": "csr64_sptrsv_spsm_2d_128",
+      "label": "CSR64 (i64) SpTRSV + SpSM + SDDMM",
+      "category": "64-Bit Sparse",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "64-bit csr_sptrsv_i64 + csr_spsm_i64 + csr_sddmm_i64 (2D 128\u00b2)"
+    },
+    {
+      "id": "csr64_sparse_direct_2d_64",
+      "label": "CSR64 (i64) Sparse Direct (Chol/LDLT/LU/QR)",
+      "category": "64-Bit Sparse",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "All 4 64-bit sparse direct solvers on 2D 64\u00b2 (n=4,096)"
+    },
+    {
+      "id": "sparse_ldlt_2d_96",
+      "label": "Sparse Direct LDL\u1d40 (2D 96\u00b2)",
+      "category": "Sparse Direct",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Symmetric indefinite supernodal SparseLdlt factorize + solve (n=9,216)"
+    },
+    {
+      "id": "sparse_lu_2d_96",
+      "label": "Sparse Direct LU (2D 96\u00b2)",
+      "category": "Sparse Direct",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Nonsymmetric left-looking/supernodal SparseLu factorize + solve (n=9,216)"
+    },
+    {
+      "id": "sparse_qr_2d_64",
+      "label": "Sparse Direct QR (2D 64\u00b2)",
+      "category": "Sparse Direct",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Multifrontal SparseQr factorize + least-squares solve (n=4,096)"
+    },
+    {
+      "id": "batched_sparse_direct_32x32",
+      "label": "Batched Sparse Direct (Chol/LDLT/LU, 16\u00d7)",
+      "category": "Sparse Direct",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "BatchedSparseCholesky + BatchedSparseLdlt + BatchedSparseLu (16\u00d7 2D 32\u00b2)"
+    },
+    {
+      "id": "sparse_schur_hybrid_2d_64",
+      "label": "Sparse Schur + Hybrid CPU/GPU Cholesky",
+      "category": "Sparse Direct",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "SparseSchurSolver + HybridSparseCholesky factorize + solve (2D 64\u00b2)"
+    },
+    {
+      "id": "mixed_ir_sparse_cholesky_2d_128",
+      "label": "Mixed-Precision IR Sparse Cholesky (2D 128\u00b2)",
+      "category": "Sparse Direct",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "FP32-factor / FP64-refinement MixedPrecisionSparseCholesky (f64 only)"
+    },
+    {
+      "id": "banded_gtsv2_gpsv_64k",
+      "label": "Banded Tridiagonal + Pentadiagonal (64k)",
+      "category": "Banded Solvers",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "gtsv2 (64k) + gtsv2_strided_batch (256\u00d7256) + gpsv_strided_batch (256\u00d7256)"
+    },
+    {
+      "id": "krylov_gmres_2d_128",
+      "label": "GMRES(30) (2D 128\u00b2)",
+      "category": "Iterative Krylov",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Restarted GMRES(30) on convection-diffusion 2D 128\u00b2 (n=16,384)"
+    },
+    {
+      "id": "krylov_fgmres_2d_128",
+      "label": "Flexible GMRES FGMRES(30) (2D 128\u00b2)",
+      "category": "Iterative Krylov",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "FgmresSolver with flexible right preconditioning (2D 128\u00b2)"
+    },
+    {
+      "id": "krylov_bicgstab_2d_128",
+      "label": "BiCGSTAB (2D 128\u00b2)",
+      "category": "Iterative Krylov",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Stabilized Bi-Conjugate Gradient on nonsymmetric 2D 128\u00b2"
+    },
+    {
+      "id": "krylov_minres_2d_128",
+      "label": "MINRES (2D 128\u00b2)",
+      "category": "Iterative Krylov",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Minimum Residual solver for symmetric indefinite 2D 128\u00b2"
+    },
+    {
+      "id": "krylov_fcg_2d_128",
+      "label": "Flexible CG FCG (2D 128\u00b2)",
+      "category": "Iterative Krylov",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "FcgSolver truncated flexible conjugate gradient on SPD 2D 128\u00b2"
+    },
+    {
+      "id": "krylov_lsqr_lsmr_2d_64",
+      "label": "LSQR + LSMR + CGNR (2D 64\u00b2)",
+      "category": "Iterative Krylov",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Normal-equations & Golub-Kahan least-squares Krylov solvers"
+    },
+    {
+      "id": "krylov_idrs_2d_128",
+      "label": "IDR(s=4) (2D 128\u00b2)",
+      "category": "Iterative Krylov",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Induced Dimension Reduction IdrsSolver(s=4) on nonsymmetric 2D 128\u00b2"
+    },
+    {
+      "id": "precond_amg_pcg_2d_256",
+      "label": "Algebraic Multigrid AMG-PCG (2D 256\u00b2)",
+      "category": "Preconditioners & AMG",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Smoothed-aggregation AmgPreconditioner V-cycle + PCG (n=65,536)"
+    },
+    {
+      "id": "precond_schwarz_ras_2d_128",
+      "label": "Additive Schwarz RAS + GMRES (2D 128\u00b2)",
+      "category": "Preconditioners & AMG",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Restricted Additive Schwarz domain-decomposition preconditioner"
+    },
+    {
+      "id": "precond_ic0_pcg_2d_128",
+      "label": "IC(0)-PCG (2D 128\u00b2)",
+      "category": "Preconditioners & AMG",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Zero-fill Incomplete Cholesky Ic0Preconditioner + PCG (n=16,384)"
+    },
+    {
+      "id": "precond_ilu0_gmres_2d_128",
+      "label": "ILU(0)-GMRES (2D 128\u00b2)",
+      "category": "Preconditioners & AMG",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Zero-fill Incomplete LU Ilu0Preconditioner + GMRES (n=16,384)"
+    },
+    {
+      "id": "precond_par_ic0_ilu0_2d_128",
+      "label": "Fine-Grained Parallel ParIC(0) + ParILU(0)",
+      "category": "Preconditioners & AMG",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Chow-Patel asynchronous GPU ParIc0 + ParIlu0 build & apply (2D 128\u00b2)"
+    },
+    {
+      "id": "precond_ick_iluk_ilut_2d_64",
+      "label": "Level/Threshold IC(k) + ILU(k) + ILUT",
+      "category": "Preconditioners & AMG",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "IckPreconditioner + IlukPreconditioner + IlutPreconditioner (2D 64\u00b2)"
+    },
+    {
+      "id": "precond_spai_ainv_2d_64",
+      "label": "Sparse Approximate Inverse SPAI + AINV",
+      "category": "Preconditioners & AMG",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "SpaiPreconditioner + AinvPreconditioner factorized inverse (2D 64\u00b2)"
+    },
+    {
+      "id": "precond_block_jacobi_bsr_2d_64",
+      "label": "Block-Jacobi + BSR IC(0) + BSR ILU(0)",
+      "category": "Preconditioners & AMG",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "BlockJacobiPreconditioner + BsrIc0 + BsrIlu0 (4\u00d74 blocks)"
+    },
+    {
+      "id": "smoothers_cheb_l1_mcgs_2d_128",
+      "label": "Smoothers: Chebyshev + L1-Jacobi + MC-GS",
+      "category": "Preconditioners & AMG",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "ChebyshevSmoother + L1JacobiSmoother + MulticolorGsSmoother + gpu_graph_coloring"
+    },
+    {
+      "id": "ordering_rcm_mc_kway_2d_128",
+      "label": "Graph Ordering: RCM + Multicolor + k-Way",
+      "category": "Ordering & Scaling",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "rcm_ordering + multicolor_ordering + k_way_partition (2D 128\u00b2)"
+    },
+    {
+      "id": "equilibration_ruiz_mc64_2d_64",
+      "label": "Matrix Scaling: Ruiz + MC64 Matching",
+      "category": "Ordering & Scaling",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "equilibrate_csr (Ruiz) + mc64_matching_csr bipartite matching (2D 64\u00b2)"
+    },
+    {
+      "id": "sparse_lobpcg_2d_64",
+      "label": "Sparse LOBPCG (2D 64\u00b2, k=6)",
+      "category": "Sparse Spectral",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Locally Optimal Block Preconditioned CG eigensolver (n=4,096, k=6)"
+    },
+    {
+      "id": "sparse_lanczos_2d_64",
+      "label": "Sparse Implicitly-Restarted Lanczos (2D 64\u00b2)",
+      "category": "Sparse Spectral",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "lanczos_eig symmetric extremal eigensolver (n=4,096, k=6)"
+    },
+    {
+      "id": "sparse_arnoldi_2d_64",
+      "label": "Sparse IRAM Arnoldi (2D 64\u00b2, k=6)",
+      "category": "Sparse Spectral",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "arnoldi_eig nonsymmetric eigensolver (n=4,096, k=6)"
+    },
+    {
+      "id": "sparse_shift_invert_2d_48",
+      "label": "Shift-Invert Sym & Nonsym Eigensolvers",
+      "category": "Sparse Spectral",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "shift_invert_sym_eig + shift_invert_nonsym_eig interior spectra (2D 48\u00b2)"
+    },
+    {
+      "id": "rand_rsvd_dense_csr_1024",
+      "label": "Randomized SVD (Dense 1024\u00b2 + CSR)",
+      "category": "Randomized & Tensors",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "rsvd_dense (1024\u00b2, rank=32) + rsvd_csr (2D 64\u00b2, rank=16)"
+    },
+    {
+      "id": "rand_nystrom_dense_csr_512",
+      "label": "Randomized Nystr\u00f6m Approx (Dense + CSR)",
+      "category": "Randomized & Tensors",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "nystrom_approx_dense (512\u00b2, rank=32) + nystrom_approx_csr"
+    },
+    {
+      "id": "rand_nystrom_pcg_512",
+      "label": "Randomized Nystr\u00f6m Preconditioned CG",
+      "category": "Randomized & Tensors",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "NystromPreconditioner build + PCG solve on SPD 512\u00b2"
+    },
+    {
+      "id": "rand_id_cur_512",
+      "label": "Interpolative (ID) + CUR Decomposition",
+      "category": "Randomized & Tensors",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "interpolative_decomp + cur_decomp low-rank skeleton factorizations (512\u00b2)"
+    },
+    {
+      "id": "tensor_hosvd_hooi_64",
+      "label": "Tensor HOSVD + Tucker HOOI (64\u00b3)",
+      "category": "Randomized & Tensors",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Higher-order SVD hosvd + alternating Tucker tucker_hooi (64\u00d764\u00d764)"
+    },
+    {
+      "id": "tensor_cp_als_tt_64",
+      "label": "Tensor CP-ALS + MTTKRP + TT-SVD/Round",
+      "category": "Randomized & Tensors",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "cp_als + mttkrp + tt_svd + tt_round tensor-train compression"
+    },
+    {
+      "id": "trace_hutchpp_slq_2d_64",
+      "label": "Stochastic Trace: Hutch++ + SLQ LogDet",
+      "category": "Randomized & Tensors",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "hutchpp_trace + slq_logdet + slq_trace_func (2D 64\u00b2)"
+    },
+    {
+      "id": "trace_xtrace_xdiag_2d_64",
+      "label": "Exchangeable Trace: XTrace + XDiag",
+      "category": "Randomized & Tensors",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "xtrace + xtrace_diag + xtrace_diag_nonsym diagonal/trace estimators"
+    },
+    {
+      "id": "matfun_expm_expmv_256",
+      "label": "Matrix Exponential: expm + Fr\u00e9chet + expmv",
+      "category": "Matrix Functions & Control",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Dense Pad\u00e9 expm (256\u00b2) + expm_frechet + sparse Krylov expmv"
+    },
+    {
+      "id": "matfun_sqrtm_polar_logm_powm_128",
+      "label": "Matrix Functions: sqrtm + polar + logm + powm",
+      "category": "Matrix Functions & Control",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "All 4 Schur/Newton matrix functions on 128 \u00d7 128 SPD/general matrices"
+    },
+    {
+      "id": "control_sylv_lyap_riccati_128",
+      "label": "Dense Control: Sylv + Lyap + CARE + DARE",
+      "category": "Matrix Functions & Control",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "sylvester, dsylvester, lyap, lyap_chol, dlyap, care, dare (64..128)"
+    },
+    {
+      "id": "control_sparse_lyap_2d_32",
+      "label": "Sparse Low-Rank Lyapunov & Sylvester (EKSM/ADI)",
+      "category": "Matrix Functions & Control",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "sparse_lyap_eksm + sparse_lyap_adi + sparse_sylvester_eksm (2D 32\u00b2)"
+    },
+    {
+      "id": "opt_lm_dogleg_nlls_256",
+      "label": "Nonlinear Least Squares: LM + Dogleg + Huber",
+      "category": "Optimization",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "LevenbergMarquardtSolver + DoglegSolver with robust Huber loss (256 vars)"
+    },
+    {
+      "id": "opt_jfnk_anderson_2d_32",
+      "label": "Nonlinear Systems: JFNK + Anderson Accel",
+      "category": "Optimization",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "JfnkSolver Newton-Krylov + AndersonAccelerator fixed-point (2D 32\u00b2)"
+    },
+    {
+      "id": "opt_admm_qp_256",
+      "label": "Convex Quadratic Programming: ADMM-QP (256)",
+      "category": "Optimization",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "AdmmQpSolver box-constrained quadratic program (n=256)"
+    },
+    {
+      "id": "complex_blas12_gemm_1024",
+      "label": "Complex BLAS-1/2/3 (zdotc/zgemv/zgemm/zherk/ztrsm)",
+      "category": "Complex & Distributed",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Full Hermitian/complex BLAS suite up to 1024 \u00d7 1024"
+    },
+    {
+      "id": "complex_dense_direct_1024",
+      "label": "Complex Dense Direct (zpotrf/zgetrf/zgeqrf)",
+      "category": "Complex & Distributed",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Complex Cholesky, LU, and Householder QR (512..1024)"
+    },
+    {
+      "id": "complex_dense_spectral_256",
+      "label": "Complex Spectral (zheevd/zhegvd/zgesvd)",
+      "category": "Complex & Distributed",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Hermitian eigensolvers zheevd/zhegvd + complex SVD zgesvd (256\u00b2)"
+    },
+    {
+      "id": "complex_csr_spmv_spmm_2d_128",
+      "label": "Complex CSR Ops (SpMV/SpMM/SpGEMM/GeAM/SpTRSV)",
+      "category": "Complex & Distributed",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Full complex CSR SpBLAS suite on 2D 128\u00b2 (n=16,384)"
+    },
+    {
+      "id": "complex_formats_bsr_csc_i64",
+      "label": "Complex Formats: BSR + CSC + CSR64(i64)",
+      "category": "Complex & Distributed",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "zbsr_spmv + zcsc_spmv + zcsr_spmv_i64 on 2D 64\u00b2"
+    },
+    {
+      "id": "complex_sparse_direct_2d_48",
+      "label": "Complex Sparse Direct (Chol/LDLT/LU/QR)",
+      "category": "Complex & Distributed",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "ComplexSparse{Cholesky,Ldlt,Lu,Qr} on 2D 48\u00b2 (n=2,304)"
+    },
+    {
+      "id": "complex_sparse_direct_64_2d_32",
+      "label": "Complex 64-Bit Sparse Direct (i64)",
+      "category": "Complex & Distributed",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "ComplexSparse{Cholesky,Ldlt,Lu,Qr}64 on 2D 32\u00b2 (n=1,024)"
+    },
+    {
+      "id": "complex_krylov_2d_64",
+      "label": "Complex Krylov (zPCG/zGMRES/zBiCGSTAB/zMINRES/zCOCG/zCSYM)",
+      "category": "Complex & Distributed",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "All 6 complex Krylov solvers on 2D 64\u00b2 (n=4,096)"
+    },
+    {
+      "id": "complex_banded_zgtsv2_zgpsv",
+      "label": "Complex Banded (zgtsv2 + zgpsv Strided Batch)",
+      "category": "Complex & Distributed",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Complex tridiagonal & pentadiagonal solvers (32k + 128\u00d7128 batch)"
+    },
+    {
+      "id": "complex_matfun_128",
+      "label": "Complex Matrix Functions (zexpm/zexpmv/zsqrtm/zlogm/zpowm)",
+      "category": "Complex & Distributed",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Full complex matrix function suite on 128 \u00d7 128"
+    },
+    {
+      "id": "distributed_single_rank_2d_128",
+      "label": "Distributed Single-Rank (SpMV + PCG + BiCGSTAB)",
+      "category": "Complex & Distributed",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "SingleRankComm dist_csr_spmv + dist_pcg_solve + dist_bicgstab_solve (2D 128\u00b2)"
+    }
+  ],
+  "contenders": [
+    {
+      "id": "libresparse_hip",
+      "label": "libresparse (ROCm / HIP)",
+      "kind": "libresparse",
+      "execution": "gpu",
+      "backend": "hip",
+      "color": "#dc2626"
+    },
+    {
+      "id": "libresparse_wgpu_spirv",
+      "label": "libresparse (Vulkan SPIR-V / RADV)",
+      "kind": "libresparse",
+      "execution": "gpu",
+      "backend": "wgpu-spirv",
+      "color": "#ea580c"
+    },
+    {
+      "id": "libresparse_wgpu_wgsl",
+      "label": "libresparse (WebGPU WGSL / RADV)",
+      "kind": "libresparse",
+      "execution": "gpu",
+      "backend": "wgpu",
+      "color": "#9333ea"
+    }
+  ],
+  "results": {
+    "blas1_axpy_16m": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 6.0025,
+          "gb_s": 33.541
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 6.4454,
+          "gb_s": 31.236
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 6.3784,
+          "gb_s": 31.564
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 11.9474,
+          "gb_s": 33.702
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 12.4818,
+          "gb_s": 32.259
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "blas1_nrm2_16m": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 1.8214,
+          "gb_s": 36.844
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 2.0048,
+          "gb_s": 33.474
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 2.0651,
+          "gb_s": 32.497
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 3.5862,
+          "gb_s": 37.426
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 4.0519,
+          "gb_s": 33.125
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "blas2_gemv_4096": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 1.8096,
+          "gb_s": 37.104
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 2.2099,
+          "gb_s": 30.382
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 2.0104,
+          "gb_s": 33.396
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 3.7946,
+          "gb_s": 35.388
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 4.0458,
+          "gb_s": 33.191
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "blas3_trsm_2048": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 18.8517,
+          "gflops": 455.659
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 42.2987,
+          "gflops": 203.078
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 42.5001,
+          "gflops": 202.116
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 116.4862,
+          "gflops": 73.742
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 134.2085,
+          "gflops": 64.004
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "blas3_gemm_view_1024": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 4.6401,
+          "gflops": 462.805
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 5.014,
+          "gflops": 428.295
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 4.8757,
+          "gflops": 440.446
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 26.2797,
+          "gflops": 81.716
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 26.8541,
+          "gflops": 79.969
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "dense_ldlt_1024": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 22.7789
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 34.7984
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 34.1671
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 33.7435
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 45.991
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "dense_geqp3_512": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 19.9449
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 28.9918
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 23.9375
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 28.3465
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 31.2729
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "dense_gelsd_512": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 30.6486
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 43.9361
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 42.5808
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 43.6365
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 54.7481
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "rank_cholupdate_1024": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 2.3675
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 2.4073
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 2.4695
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 4.832
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 3.0386
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "rank_qrupdate_512": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 2.6944
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 3.9954
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 3.8182
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 5.3194
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 3.6352
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "rank_qr_insert_delete_col_512": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 1.181
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 1.7487
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 1.5885
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 2.5943
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 1.7703
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "rank_qr_append_delete_row_512": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 1.9951
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 2.6503
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 2.4121
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 3.4882
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 2.8321
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "dense_syevd_512": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 21.7925
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 43.1054
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 45.4522
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 33.2898
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 59.1748
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "dense_sygvd_512": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 24.7329
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 39.6465
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 40.5716
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 42.1239
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 66.966
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "dense_gesvd_512": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 42.6181
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 59.7737
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 58.6641
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 71.0195
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 102.7565
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "dense_gees_256": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 30.198
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 30.9263
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 30.5548
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 46.0345
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 44.2536
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "dense_geev_256": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 31.9427
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 32.3498
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 31.3285
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 47.5813
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 45.6548
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "batched_cholesky_4096x16": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 1.6324
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 1.7817
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 1.7934
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 5.9424
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 5.8415
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "batched_lu_4096x16": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 1.5413
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 2.1874
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 2.2496
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 5.6493
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 6.0858
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "batched_qr_1024x16": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 0.8839
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 1.3193
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 1.3197
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 3.8278
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 4.0089
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "batched_syevd_256x32": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 8.3092
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 5.9842
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 5.9803
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 38.5753
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 35.7444
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "vbatched_gemm_256": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 0.1434
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 0.3922
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 0.3778
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 0.5388
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 0.9685
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "mixed_ir_dense_cholesky_1024": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "unsupported",
+          "reason": "Mixed-precision f32->f64 iterative refinement targets f64 precision only"
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "unsupported",
+          "reason": "Mixed-precision f32->f64 iterative refinement targets f64 precision only"
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "Mixed-precision f32->f64 iterative refinement targets f64 precision only"
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 5.3257
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 14.375
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "mixed_ir_dense_lu_1024": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "unsupported",
+          "reason": "Mixed-precision f32->f64 iterative refinement targets f64 precision only"
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "unsupported",
+          "reason": "Mixed-precision f32->f64 iterative refinement targets f64 precision only"
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "Mixed-precision f32->f64 iterative refinement targets f64 precision only"
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 15.4091
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 21.0706
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "tc_gemm_f16_2048": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 9.5725,
+          "gflops": 1794.707
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 19.0633,
+          "gflops": 901.2
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 19.0882,
+          "gflops": 900.023
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "unsupported",
+          "reason": "f16 Tensor Core / Cooperative Matrix GEMM is benchmarked in the f32 precision slot"
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "unsupported",
+          "reason": "f16 Tensor Core / Cooperative Matrix GEMM is benchmarked in the f32 precision slot"
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "tc_gemm_bf16_2048": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 9.7178,
+          "gflops": 1767.868
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 18.6061,
+          "gflops": 923.347
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 21.0065,
+          "gflops": 817.834
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "unsupported",
+          "reason": "bf16 Tensor Core / Cooperative Matrix GEMM is benchmarked in the f32 precision slot"
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "unsupported",
+          "reason": "bf16 Tensor Core / Cooperative Matrix GEMM is benchmarked in the f32 precision slot"
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "tc_spmm_sddmm_f16_2048": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 0.8423
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 0.3796
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 0.3924
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "unsupported",
+          "reason": "f16 Sparse SpMM/SDDMM is benchmarked in the f32 precision slot"
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "unsupported",
+          "reason": "f16 Sparse SpMM/SDDMM is benchmarked in the f32 precision slot"
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "csr_geam_2d_256": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 0.742
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 0.8641
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 0.889
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 0.9425
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 1.5335
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "csr_transpose_2d_256": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 1.0899
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 1.0355
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 1.0511
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 1.1778
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 0.8957
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "csr_sptrsv_2d_128": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 1.1073
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 0.9439
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 0.7595
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 1.2674
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 0.8585
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "csr_spsm_2d_128_k16": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 1.6876
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 2.1175
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 1.2344
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 2.0221
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 2.1221
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "csr_sddmm_2d_128_k64": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 0.8963
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 0.605
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 0.5364
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 1.5184
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 1.6336
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "coo_to_csr_sort_2d_256": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 14.4601
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 9.1624
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 7.4851
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 14.3775
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 9.1824
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "coo_csc_spmv_2d_256": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 13.793
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 11.211
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 10.9951
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 15.722
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 12.9918
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "csr_prune_sort_2d_256": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 12.8093
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 9.3846
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 10.3676
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 14.1441
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 11.3898
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "bsr_spmv_spmm_b4": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 0.2217
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 0.362
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 0.4593
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 0.6631
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 0.8406
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "bsr_spgemm_sptrsv_b4": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 2.7944
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 3.1327
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 3.6372
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 3.6262
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 4.1166
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "vbsr_block_schur_256": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 0.1278
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 0.3164
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 0.2905
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 0.2095
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 0.4523
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "sellcs_spmv_spmm_2d_256": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 0.8105
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 0.9244
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 0.8594
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 1.2942
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 1.4348
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "blocked_ell_spmv_spmm_b4": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 0.5296
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 0.6562
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 0.6427
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 1.0699
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 5.2844
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "csr64_spmv_spmm_2d_256": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 0.6234
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 0.8375
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 0.7884
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 1.1005
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 1.5559
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "csr64_spgemm_geam_2d_128": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 4.4521
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 4.7979
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 5.2962
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 5.3434
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 5.6214
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "csr64_sptrsv_spsm_2d_128": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 2.6587
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 3.3863
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 3.0841
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 3.0624
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 3.9332
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "csr64_sparse_direct_2d_64": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 106.1395
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 110.4678
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 111.9666
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 108.4941
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 146.569
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "sparse_ldlt_2d_96": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 7.4183
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 4.657
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 5.3879
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 11.1574
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 6.8562
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "sparse_lu_2d_96": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 18.3614
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 19.6897
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 20.1104
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 21.7247
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 23.8077
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "sparse_qr_2d_64": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 81.3837
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 101.1855
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 103.2549
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 78.6919
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 134.2512
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "batched_sparse_direct_32x32": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 24.9868
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 43.4425
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 50.0796
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 27.9369
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 47.7607
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "sparse_schur_hybrid_2d_64": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 11.7314
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 16.0323
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 18.1625
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 27.3397
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 24.1437
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "mixed_ir_sparse_cholesky_2d_128": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "unsupported",
+          "reason": "Mixed-precision f32->f64 sparse iterative refinement targets f64 precision only"
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "unsupported",
+          "reason": "Mixed-precision f32->f64 sparse iterative refinement targets f64 precision only"
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "Mixed-precision f32->f64 sparse iterative refinement targets f64 precision only"
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 12.7866
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 16.2286
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "banded_gtsv2_gpsv_64k": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 1.3527
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 2.29
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 2.406
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 2.6629
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 3.8837
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "krylov_gmres_2d_128": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 33.0324,
+          "iterations": 156
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 70.5392,
+          "iterations": 156
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 73.608,
+          "iterations": 156
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 73.9022,
+          "iterations": 200
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 126.8941,
+          "iterations": 200
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "krylov_fgmres_2d_128": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 32.7674,
+          "iterations": 156
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 72.3259,
+          "iterations": 156
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 76.3299,
+          "iterations": 156
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 72.5638,
+          "iterations": 200
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 128.1222,
+          "iterations": 200
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "krylov_bicgstab_2d_128": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 12.463,
+          "iterations": 31
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 22.5179,
+          "iterations": 31
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 23.6174,
+          "iterations": 31
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 23.5258,
+          "iterations": 47
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 41.0544,
+          "iterations": 47
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "krylov_minres_2d_128": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 10.741,
+          "iterations": 56
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 18.5708,
+          "iterations": 56
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 20.6875,
+          "iterations": 56
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 20.9675,
+          "iterations": 83
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 34.2338,
+          "iterations": 83
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "krylov_fcg_2d_128": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 20.6686,
+          "iterations": 60
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 32.7237,
+          "iterations": 60
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 36.4216,
+          "iterations": 60
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 31.2789,
+          "iterations": 85
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 59.3274,
+          "iterations": 85
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "krylov_lsqr_lsmr_2d_64": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 53.1027
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 114.7912
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 126.7408
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 61.8663
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 151.3894
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "krylov_idrs_2d_128": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 44.5471,
+          "iterations": 192
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 111.8054,
+          "iterations": 198
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 121.9796,
+          "iterations": 198
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 65.417,
+          "iterations": 247
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 174.5588,
+          "iterations": 247
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "precond_amg_pcg_2d_256": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 13.9826,
+          "iterations": 10
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 17.6453,
+          "iterations": 10
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 17.8185,
+          "iterations": 10
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 22.0883,
+          "iterations": 10
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 30.8083,
+          "iterations": 10
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "precond_schwarz_ras_2d_128": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 37.3427,
+          "iterations": 15
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 66.5237,
+          "iterations": 15
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 77.5131,
+          "iterations": 15
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 59.6608,
+          "iterations": 21
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 113.7876,
+          "iterations": 21
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "precond_ic0_pcg_2d_128": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 22.5202,
+          "iterations": 40
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 23.1247,
+          "iterations": 40
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 24.0361,
+          "iterations": 40
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 31.348,
+          "iterations": 50
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 34.4042,
+          "iterations": 50
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "precond_ilu0_gmres_2d_128": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 23.586,
+          "iterations": 29
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 25.7841,
+          "iterations": 29
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 27.6323,
+          "iterations": 29
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 35.5812,
+          "iterations": 43
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 47.0334,
+          "iterations": 43
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "precond_par_ic0_ilu0_2d_128": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 4.0884
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 4.7312
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 4.9611
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 5.5196
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 4.917
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "precond_ick_iluk_ilut_2d_64": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 7.769
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 8.1707
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 8.0978
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 8.5273
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 8.2714
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "precond_spai_ainv_2d_64": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 3.9492
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 4.8197
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 4.95
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 6.6735
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 7.1422
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "precond_block_jacobi_bsr_2d_64": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 17.0803
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 21.774
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 18.3816
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 18.9371
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 23.929
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "smoothers_cheb_l1_mcgs_2d_128": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 1.4553
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 2.7647
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 2.9721
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 1.6529
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 3.3999
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "ordering_rcm_mc_kway_2d_128": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 26.0368
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 28.6874
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 27.4604
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 26.6428
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 28.2973
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "equilibration_ruiz_mc64_2d_64": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 1.584
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 2.9264
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 2.9797
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 2.0257
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 3.1547
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "sparse_lobpcg_2d_64": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 48.8058
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 84.7712
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 91.0713
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 127.5307
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 163.4727
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "sparse_lanczos_2d_64": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 35.6635
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 55.8745
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 57.2053
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 44.1555
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 68.3555
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "sparse_arnoldi_2d_64": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 26.8879
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 41.7385
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 41.6327
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 36.4087
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 59.794
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "sparse_shift_invert_2d_48": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 52.55
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 102.4314
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 111.0023
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 51.7365
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 97.369
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "rand_rsvd_dense_csr_1024": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 19.535
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 19.9635
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 20.1138
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 46.0036
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 52.9506
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "rand_nystrom_dense_csr_512": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 2.0956
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 3.6494
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 4.0111
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 9.0107
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 5.2478
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "rand_nystrom_pcg_512": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 0.9094,
+          "iterations": 10
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 1.356,
+          "iterations": 10
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 1.5068,
+          "iterations": 10
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 1.7401,
+          "iterations": 10
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 1.5374,
+          "iterations": 10
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "rand_id_cur_512": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 5.8156
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 8.8223
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 9.155
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 17.3679
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 11.7275
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "tensor_hosvd_hooi_64": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 71.9312
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 135.5622
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 139.4103
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 89.4762
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 154.0759
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "tensor_cp_als_tt_64": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 36.3781
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 46.1206
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 43.9981
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 38.3847
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 47.0374
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "trace_hutchpp_slq_2d_64": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 7698.3755
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 1560.9442
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 1713.9744
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 7108.4866
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 1692.9134
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "trace_xtrace_xdiag_2d_64": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 2.5555
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 3.5757
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 3.9218
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 6.9349
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 9.1283
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "matfun_expm_expmv_256": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 172.6502
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 183.295
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 202.3421
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 202.0659
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 232.8704
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "matfun_sqrtm_polar_logm_powm_128": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 39.6562
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 110.0864
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 123.517
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 60.5043
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 154.6922
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "control_sylv_lyap_riccati_128": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 19.0931
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 29.756
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 31.9043
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 25.0261
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 41.2382
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "control_sparse_lyap_2d_32": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 60.4369
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 113.5244
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 125.6963
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 90.7736
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 235.2805
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "opt_lm_dogleg_nlls_256": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 9.087
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 22.2942
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 21.9066
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 10.8733
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 20.7679
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "opt_jfnk_anderson_2d_32": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 18.0425
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 32.6541
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 38.2185
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 26.6518
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 41.1515
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "opt_admm_qp_256": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 5.5616
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 6.1531
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 6.9455
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 6.1039
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 7.766
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "complex_blas12_gemm_1024": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 30.354
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 27.8959
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 28.091
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 196.2902
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 197.1584
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "complex_dense_direct_1024": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 26.7678
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 29.428
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 30.3767
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 41.9412
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 49.9103
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "complex_dense_spectral_256": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 54.3332
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 64.4441
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 63.6242
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 74.9325
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 98.0886
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "complex_csr_spmv_spmm_2d_128": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 6.5143
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 4.5208
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 4.4565
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 7.8611
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 5.3588
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "complex_formats_bsr_csc_i64": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 0.8667
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 0.7153
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 0.9153
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 0.6634
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 0.8871
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "complex_sparse_direct_2d_48": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 32.7528
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 36.328
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 35.7415
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 43.7963
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 46.1198
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "complex_sparse_direct_64_2d_32": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 10.7385
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 11.4946
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 12.9619
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 16.0493
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 16.2939
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "complex_krylov_2d_64": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 31.4618
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 48.3184
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 54.6484
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 49.6964
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 92.8488
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "complex_banded_zgtsv2_zgpsv": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 4.5199
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 5.6344
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 5.6892
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 15.8406
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 9.0084
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "complex_matfun_128": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 260.5826
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 243.7037
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 251.0653
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 332.1261
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 386.5897
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    },
+    "distributed_single_rank_2d_128": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 41.7559
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 57.51
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 62.5357
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 76.5871
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 109.5318
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        }
+      }
+    }
+  }
+}
