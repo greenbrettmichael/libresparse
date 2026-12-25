@@ -1,0 +1,2476 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-25T00:17:04Z",
+  "git_sha": "b09d4ab",
+  "platform_order": [
+    "nvidia",
+    "amd",
+    "intel",
+    "apple"
+  ],
+  "workloads": [
+    {
+      "id": "dense_gemm_2048",
+      "label": "Dense GEMM (2048\u00b3)",
+      "category": "Dense BLAS",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "C = A \u00b7 B (2048 \u00d7 2048 \u00d7 2048, column-major)"
+    },
+    {
+      "id": "dense_syrk_2048",
+      "label": "Dense SYRK (2048\u00b2)",
+      "category": "Dense BLAS",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "C = A \u00b7 A\u1d40 lower triangle (2048 \u00d7 2048)"
+    },
+    {
+      "id": "dense_cholesky_2048",
+      "label": "Dense Cholesky (2048\u00b2, 32 RHS)",
+      "category": "Dense Direct",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "potrf(L) + potrs(32 RHS) on SPD 2048 \u00d7 2048"
+    },
+    {
+      "id": "dense_lu_2048",
+      "label": "Dense LU (2048\u00b2, 32 RHS)",
+      "category": "Dense Direct",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "getrf + getrs(32 RHS) with partial pivoting on 2048 \u00d7 2048"
+    },
+    {
+      "id": "dense_qr_2048",
+      "label": "Dense Householder QR (2048\u00b2)",
+      "category": "Dense Direct",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "geqrf Householder QR factorization on 2048 \u00d7 2048"
+    },
+    {
+      "id": "blas1_dot_16m",
+      "label": "BLAS-1 Dot (16M elems)",
+      "category": "Bandwidth",
+      "metric": "gb_s",
+      "unit": "GB/s",
+      "higher_is_better": true,
+      "description": "Out-of-L2 dot(x, y) over 16,777,216 elements"
+    },
+    {
+      "id": "csr_spmv_3d_80",
+      "label": "CSR SpMV (3D 80\u00b3, 3.55M nnz)",
+      "category": "Sparse Ops",
+      "metric": "gb_s",
+      "unit": "GB/s",
+      "higher_is_better": true,
+      "description": "y = A \u00b7 x on 3D 7-point Poisson 80\u00b3 (n=512,000, nnz=3,545,600)"
+    },
+    {
+      "id": "csr_spmm_2d_256_k32",
+      "label": "CSR SpMM (2D 256\u00b2 \u00d7 32)",
+      "category": "Sparse Ops",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "C = A \u00b7 B on 2D 5-pt Poisson 256\u00b2 (n=65,536) \u00d7 32 RHS"
+    },
+    {
+      "id": "csr_spgemm_2d_128",
+      "label": "CSR SpGEMM (2D 128\u00b2, A\u00b7A)",
+      "category": "Sparse Ops",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "C = A \u00b7 A symbolic + numeric sparse matrix product (n=16,384)"
+    },
+    {
+      "id": "sparse_cholesky_2d_128",
+      "label": "Sparse Direct Cholesky (2D 128\u00b2)",
+      "category": "Sparse Direct",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Supernodal SPD Cholesky numeric factorize + solve (AMD ordering, n=16,384)"
+    },
+    {
+      "id": "pcg_jacobi_2d_256",
+      "label": "Jacobi-PCG (2D 256\u00b2)",
+      "category": "Iterative",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Jacobi-preconditioned Conjugate Gradient (n=65,536, shift=1e-2, tol=1e-5/1e-6)"
+    },
+    {
+      "id": "batched_gemm_4096x16",
+      "label": "Batched GEMM (4096 \u00d7 16\u00b2)",
+      "category": "Batched",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "Strided-batched 4096 \u00d7 (16 \u00d7 16 \u00d7 16) dense matrix multiply"
+    }
+  ],
+  "platforms": {
+    "nvidia": {
+      "id": "nvidia",
+      "label": "NVIDIA CUDA (Discrete GPU)",
+      "short_label": "NVIDIA CUDA",
+      "gpu_class": "discrete",
+      "hardware": {
+        "host": "kingfisher",
+        "gpu": "NVIDIA GeForce RTX 4090",
+        "os": "Linux 7.0.0-56-generic",
+        "arch": "x86_64",
+        "driver": "NVIDIA 595.112.07",
+        "timestamp": "2026-12-24T23:56:56Z",
+        "git_sha": "b09d4ab"
+      },
+      "contenders": [
+        {
+          "id": "libresparse_cuda",
+          "label": "libresparse (CUDA)",
+          "kind": "libresparse",
+          "execution": "gpu",
+          "backend": "cuda",
+          "color": "#2563eb"
+        },
+        {
+          "id": "libresparse_wgpu_spirv",
+          "label": "libresparse (Vulkan SPIR-V)",
+          "kind": "libresparse",
+          "execution": "gpu",
+          "backend": "wgpu-spirv",
+          "color": "#ea580c"
+        },
+        {
+          "id": "libresparse_wgpu_wgsl",
+          "label": "libresparse (WebGPU WGSL)",
+          "kind": "libresparse",
+          "execution": "gpu",
+          "backend": "wgpu",
+          "color": "#9333ea"
+        },
+        {
+          "id": "native_cuda",
+          "label": "Native NVIDIA CUDA (cuBLAS/cuSPARSE/cuSOLVER/cuDSS)",
+          "kind": "native",
+          "execution": "gpu",
+          "backend": "cuda",
+          "color": "#76b900"
+        }
+      ],
+      "results": {
+        "dense_gemm_2048": {
+          "f32": {
+            "libresparse_cuda": {
+              "status": "ok",
+              "time_ms": 0.3468,
+              "gflops": 49536.548
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 0.5493,
+              "gflops": 31278.551
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 0.5217,
+              "gflops": 32929.038
+            },
+            "native_cuda": {
+              "status": "unavailable",
+              "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+            }
+          },
+          "f64": {
+            "libresparse_cuda": {
+              "status": "ok",
+              "time_ms": 13.4322,
+              "gflops": 1279.003
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 29.5516,
+              "gflops": 581.351
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_cuda": {
+              "status": "unavailable",
+              "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+            }
+          }
+        },
+        "dense_syrk_2048": {
+          "f32": {
+            "libresparse_cuda": {
+              "status": "ok",
+              "time_ms": 0.3302,
+              "gflops": 26013.236
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 0.3976,
+              "gflops": 21606.474
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 0.4833,
+              "gflops": 17775.122
+            },
+            "native_cuda": {
+              "status": "unavailable",
+              "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+            }
+          },
+          "f64": {
+            "libresparse_cuda": {
+              "status": "ok",
+              "time_ms": 8.1083,
+              "gflops": 1059.395
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 17.1727,
+              "gflops": 500.21
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_cuda": {
+              "status": "unavailable",
+              "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+            }
+          }
+        },
+        "dense_cholesky_2048": {
+          "f32": {
+            "libresparse_cuda": {
+              "status": "ok",
+              "time_ms": 1.7096,
+              "gflops": 1831.883
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 1.5417,
+              "gflops": 2031.327
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 1.9204,
+              "gflops": 1630.812
+            },
+            "native_cuda": {
+              "status": "unavailable",
+              "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+            }
+          },
+          "f64": {
+            "libresparse_cuda": {
+              "status": "ok",
+              "time_ms": 6.5249,
+              "gflops": 479.971
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 15.1589,
+              "gflops": 206.595
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_cuda": {
+              "status": "unavailable",
+              "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+            }
+          }
+        },
+        "dense_lu_2048": {
+          "f32": {
+            "libresparse_cuda": {
+              "status": "ok",
+              "time_ms": 4.9787,
+              "gflops": 1204.132
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 5.1365,
+              "gflops": 1167.144
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 5.493,
+              "gflops": 1091.394
+            },
+            "native_cuda": {
+              "status": "unavailable",
+              "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+            }
+          },
+          "f64": {
+            "libresparse_cuda": {
+              "status": "ok",
+              "time_ms": 16.2708,
+              "gflops": 368.456
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 50.5132,
+              "gflops": 118.683
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_cuda": {
+              "status": "unavailable",
+              "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+            }
+          }
+        },
+        "dense_qr_2048": {
+          "f32": {
+            "libresparse_cuda": {
+              "status": "ok",
+              "time_ms": 15.5362,
+              "gflops": 737.198
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 14.3122,
+              "gflops": 800.246
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 16.3992,
+              "gflops": 698.404
+            },
+            "native_cuda": {
+              "status": "unavailable",
+              "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+            }
+          },
+          "f64": {
+            "libresparse_cuda": {
+              "status": "ok",
+              "time_ms": 49.1958,
+              "gflops": 232.809
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 47.536,
+              "gflops": 240.939
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_cuda": {
+              "status": "unavailable",
+              "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+            }
+          }
+        },
+        "blas1_dot_16m": {
+          "f32": {
+            "libresparse_cuda": {
+              "status": "ok",
+              "time_ms": 0.154,
+              "gb_s": 871.351
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 0.2945,
+              "gb_s": 455.731
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 0.3126,
+              "gb_s": 429.37
+            },
+            "native_cuda": {
+              "status": "unavailable",
+              "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+            }
+          },
+          "f64": {
+            "libresparse_cuda": {
+              "status": "ok",
+              "time_ms": 0.306,
+              "gb_s": 877.123
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 0.3583,
+              "gb_s": 749.29
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_cuda": {
+              "status": "unavailable",
+              "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+            }
+          }
+        },
+        "csr_spmv_3d_80": {
+          "f32": {
+            "libresparse_cuda": {
+              "status": "ok",
+              "time_ms": 0.0248,
+              "gb_s": 1389.523
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 0.1066,
+              "gb_s": 323.631
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 0.1065,
+              "gb_s": 324.06
+            },
+            "native_cuda": {
+              "status": "unavailable",
+              "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+            }
+          },
+          "f64": {
+            "libresparse_cuda": {
+              "status": "ok",
+              "time_ms": 0.049,
+              "gb_s": 1076.609
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 0.1339,
+              "gb_s": 394.293
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_cuda": {
+              "status": "unavailable",
+              "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+            }
+          }
+        },
+        "csr_spmm_2d_256_k32": {
+          "f32": {
+            "libresparse_cuda": {
+              "status": "ok",
+              "time_ms": 0.0211,
+              "gflops": 991.839
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 0.1021,
+              "gflops": 204.696
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 0.0594,
+              "gflops": 351.799
+            },
+            "native_cuda": {
+              "status": "unavailable",
+              "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+            }
+          },
+          "f64": {
+            "libresparse_cuda": {
+              "status": "ok",
+              "time_ms": 0.0431,
+              "gflops": 485.001
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 0.1216,
+              "gflops": 171.943
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_cuda": {
+              "status": "unavailable",
+              "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+            }
+          }
+        },
+        "csr_spgemm_2d_128": {
+          "f32": {
+            "libresparse_cuda": {
+              "status": "ok",
+              "time_ms": 0.1287
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 0.3386
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 0.3499
+            },
+            "native_cuda": {
+              "status": "unavailable",
+              "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+            }
+          },
+          "f64": {
+            "libresparse_cuda": {
+              "status": "ok",
+              "time_ms": 0.1425
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 0.2759
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_cuda": {
+              "status": "unavailable",
+              "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+            }
+          }
+        },
+        "sparse_cholesky_2d_128": {
+          "f32": {
+            "libresparse_cuda": {
+              "status": "ok",
+              "time_ms": 1.3808
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 2.6513
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 1.653
+            },
+            "native_cuda": {
+              "status": "unavailable",
+              "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+            }
+          },
+          "f64": {
+            "libresparse_cuda": {
+              "status": "ok",
+              "time_ms": 3.1587
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 3.5385
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_cuda": {
+              "status": "unavailable",
+              "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+            }
+          }
+        },
+        "pcg_jacobi_2d_256": {
+          "f32": {
+            "libresparse_cuda": {
+              "status": "ok",
+              "time_ms": 2.5594,
+              "iterations": 150
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 5.6519,
+              "iterations": 150
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 4.9067,
+              "iterations": 150
+            },
+            "native_cuda": {
+              "status": "unavailable",
+              "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+            }
+          },
+          "f64": {
+            "libresparse_cuda": {
+              "status": "ok",
+              "time_ms": 3.6393,
+              "iterations": 180
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 9.4361,
+              "iterations": 180
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_cuda": {
+              "status": "unavailable",
+              "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+            }
+          }
+        },
+        "batched_gemm_4096x16": {
+          "f32": {
+            "libresparse_cuda": {
+              "status": "ok",
+              "time_ms": 0.0188,
+              "gflops": 1780.643
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 0.1126,
+              "gflops": 298.052
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 0.0799,
+              "gflops": 420.071
+            },
+            "native_cuda": {
+              "status": "unavailable",
+              "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+            }
+          },
+          "f64": {
+            "libresparse_cuda": {
+              "status": "ok",
+              "time_ms": 0.039,
+              "gflops": 860.613
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 0.1749,
+              "gflops": 191.836
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_cuda": {
+              "status": "unavailable",
+              "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+            }
+          }
+        }
+      },
+      "summary": {
+        "ok": 60,
+        "unsupported": 12,
+        "unavailable": 24,
+        "error": 0
+      }
+    },
+    "amd": {
+      "id": "amd",
+      "label": "AMD Integrated (ROCm / Mesa RADV)",
+      "short_label": "AMD Integrated",
+      "gpu_class": "integrated",
+      "hardware": {
+        "host": "ibis",
+        "gpu": "AMD Radeon 760M Graphics (gfx1103)",
+        "os": "Linux 7.0.0-56-generic",
+        "arch": "x86_64",
+        "driver": "ROCm 7.1.0-0ubuntu2",
+        "timestamp": "2026-12-25T00:08:38Z",
+        "git_sha": "b09d4ab"
+      },
+      "contenders": [
+        {
+          "id": "libresparse_hip",
+          "label": "libresparse (ROCm / HIP)",
+          "kind": "libresparse",
+          "execution": "gpu",
+          "backend": "hip",
+          "color": "#dc2626"
+        },
+        {
+          "id": "libresparse_wgpu_spirv",
+          "label": "libresparse (Vulkan SPIR-V / RADV)",
+          "kind": "libresparse",
+          "execution": "gpu",
+          "backend": "wgpu-spirv",
+          "color": "#ea580c"
+        },
+        {
+          "id": "libresparse_wgpu_wgsl",
+          "label": "libresparse (WebGPU WGSL / RADV)",
+          "kind": "libresparse",
+          "execution": "gpu",
+          "backend": "wgpu",
+          "color": "#9333ea"
+        },
+        {
+          "id": "native_rocm",
+          "label": "Native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER)",
+          "kind": "native",
+          "execution": "gpu",
+          "backend": "rocm",
+          "color": "#b91c1c"
+        },
+        {
+          "id": "native_suitesparse_cpu",
+          "label": "Native SuiteSparse CHOLMOD (CPU Reference)",
+          "kind": "native",
+          "execution": "cpu",
+          "backend": "suitesparse",
+          "color": "#64748b"
+        }
+      ],
+      "results": {
+        "dense_gemm_2048": {
+          "f32": {
+            "libresparse_hip": {
+              "status": "ok",
+              "time_ms": 17.5627,
+              "gflops": 978.204
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 19.9434,
+              "gflops": 861.429
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 19.941,
+              "gflops": 861.534
+            },
+            "native_rocm": {
+              "status": "ok",
+              "time_ms": 17.1285,
+              "gflops": 1002.999
+            },
+            "native_suitesparse_cpu": {
+              "status": "unsupported",
+              "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+            }
+          },
+          "f64": {
+            "libresparse_hip": {
+              "status": "ok",
+              "time_ms": 211.296,
+              "gflops": 81.307
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 210.8278,
+              "gflops": 81.488
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_rocm": {
+              "status": "ok",
+              "time_ms": 211.2063,
+              "gflops": 81.342
+            },
+            "native_suitesparse_cpu": {
+              "status": "unsupported",
+              "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+            }
+          }
+        },
+        "dense_syrk_2048": {
+          "f32": {
+            "libresparse_hip": {
+              "status": "ok",
+              "time_ms": 11.4555,
+              "gflops": 749.85
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 12.4545,
+              "gflops": 689.705
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 12.4359,
+              "gflops": 690.738
+            },
+            "native_rocm": {
+              "status": "ok",
+              "time_ms": 12.1416,
+              "gflops": 707.48
+            },
+            "native_suitesparse_cpu": {
+              "status": "unsupported",
+              "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+            }
+          },
+          "f64": {
+            "libresparse_hip": {
+              "status": "ok",
+              "time_ms": 108.07,
+              "gflops": 79.485
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 108.513,
+              "gflops": 79.16
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_rocm": {
+              "status": "ok",
+              "time_ms": 107.6883,
+              "gflops": 79.767
+            },
+            "native_suitesparse_cpu": {
+              "status": "unsupported",
+              "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+            }
+          }
+        },
+        "dense_cholesky_2048": {
+          "f32": {
+            "libresparse_hip": {
+              "status": "ok",
+              "time_ms": 14.9688,
+              "gflops": 209.218
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 22.8872,
+              "gflops": 136.834
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 22.9047,
+              "gflops": 136.729
+            },
+            "native_rocm": {
+              "status": "ok",
+              "time_ms": 27.74,
+              "gflops": 112.897
+            },
+            "native_suitesparse_cpu": {
+              "status": "unsupported",
+              "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+            }
+          },
+          "f64": {
+            "libresparse_hip": {
+              "status": "ok",
+              "time_ms": 51.7151,
+              "gflops": 60.558
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 60.5487,
+              "gflops": 51.723
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_rocm": {
+              "status": "ok",
+              "time_ms": 110.1481,
+              "gflops": 28.432
+            },
+            "native_suitesparse_cpu": {
+              "status": "unsupported",
+              "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+            }
+          }
+        },
+        "dense_lu_2048": {
+          "f32": {
+            "libresparse_hip": {
+              "status": "ok",
+              "time_ms": 23.4683,
+              "gflops": 255.453
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 30.4558,
+              "gflops": 196.844
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 31.5579,
+              "gflops": 189.97
+            },
+            "native_rocm": {
+              "status": "ok",
+              "time_ms": 27.8637,
+              "gflops": 215.157
+            },
+            "native_suitesparse_cpu": {
+              "status": "unsupported",
+              "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+            }
+          },
+          "f64": {
+            "libresparse_hip": {
+              "status": "ok",
+              "time_ms": 89.3352,
+              "gflops": 67.107
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 102.9085,
+              "gflops": 58.256
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_rocm": {
+              "status": "ok",
+              "time_ms": 108.215,
+              "gflops": 55.4
+            },
+            "native_suitesparse_cpu": {
+              "status": "unsupported",
+              "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+            }
+          }
+        },
+        "dense_qr_2048": {
+          "f32": {
+            "libresparse_hip": {
+              "status": "ok",
+              "time_ms": 68.5701,
+              "gflops": 167.03
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 91.3377,
+              "gflops": 125.394
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 92.8835,
+              "gflops": 123.308
+            },
+            "native_rocm": {
+              "status": "ok",
+              "time_ms": 61.0801,
+              "gflops": 187.512
+            },
+            "native_suitesparse_cpu": {
+              "status": "unsupported",
+              "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+            }
+          },
+          "f64": {
+            "libresparse_hip": {
+              "status": "ok",
+              "time_ms": 215.732,
+              "gflops": 53.09
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 260.5982,
+              "gflops": 43.95
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_rocm": {
+              "status": "ok",
+              "time_ms": 241.6657,
+              "gflops": 47.393
+            },
+            "native_suitesparse_cpu": {
+              "status": "unsupported",
+              "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+            }
+          }
+        },
+        "blas1_dot_16m": {
+          "f32": {
+            "libresparse_hip": {
+              "status": "ok",
+              "time_ms": 3.5943,
+              "gb_s": 37.342
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 4.1211,
+              "gb_s": 32.568
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 4.0729,
+              "gb_s": 32.954
+            },
+            "native_rocm": {
+              "status": "ok",
+              "time_ms": 5.3238,
+              "gb_s": 25.211
+            },
+            "native_suitesparse_cpu": {
+              "status": "unsupported",
+              "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+            }
+          },
+          "f64": {
+            "libresparse_hip": {
+              "status": "ok",
+              "time_ms": 7.2153,
+              "gb_s": 37.204
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 7.9737,
+              "gb_s": 33.665
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_rocm": {
+              "status": "ok",
+              "time_ms": 9.91,
+              "gb_s": 27.087
+            },
+            "native_suitesparse_cpu": {
+              "status": "unsupported",
+              "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+            }
+          }
+        },
+        "csr_spmv_3d_80": {
+          "f32": {
+            "libresparse_hip": {
+              "status": "ok",
+              "time_ms": 1.1578,
+              "gb_s": 29.806
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 1.2422,
+              "gb_s": 27.78
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 1.1984,
+              "gb_s": 28.797
+            },
+            "native_rocm": {
+              "status": "ok",
+              "time_ms": 0.9913,
+              "gb_s": 34.813
+            },
+            "native_suitesparse_cpu": {
+              "status": "unsupported",
+              "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+            }
+          },
+          "f64": {
+            "libresparse_hip": {
+              "status": "ok",
+              "time_ms": 1.6599,
+              "gb_s": 31.802
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 1.9411,
+              "gb_s": 27.195
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_rocm": {
+              "status": "ok",
+              "time_ms": 1.6191,
+              "gb_s": 32.603
+            },
+            "native_suitesparse_cpu": {
+              "status": "unsupported",
+              "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+            }
+          }
+        },
+        "csr_spmm_2d_256_k32": {
+          "f32": {
+            "libresparse_hip": {
+              "status": "ok",
+              "time_ms": 0.9629,
+              "gflops": 21.712
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 1.2946,
+              "gflops": 16.149
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 1.1766,
+              "gflops": 17.769
+            },
+            "native_rocm": {
+              "status": "ok",
+              "time_ms": 1.3684,
+              "gflops": 15.277
+            },
+            "native_suitesparse_cpu": {
+              "status": "unsupported",
+              "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+            }
+          },
+          "f64": {
+            "libresparse_hip": {
+              "status": "ok",
+              "time_ms": 2.0087,
+              "gflops": 10.408
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 2.9361,
+              "gflops": 7.12
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_rocm": {
+              "status": "ok",
+              "time_ms": 2.3922,
+              "gflops": 8.739
+            },
+            "native_suitesparse_cpu": {
+              "status": "unsupported",
+              "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+            }
+          }
+        },
+        "csr_spgemm_2d_128": {
+          "f32": {
+            "libresparse_hip": {
+              "status": "ok",
+              "time_ms": 3.8863
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 3.185
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 2.9113
+            },
+            "native_rocm": {
+              "status": "ok",
+              "time_ms": 1.0178
+            },
+            "native_suitesparse_cpu": {
+              "status": "unsupported",
+              "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+            }
+          },
+          "f64": {
+            "libresparse_hip": {
+              "status": "ok",
+              "time_ms": 4.0483
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 3.7935
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_rocm": {
+              "status": "ok",
+              "time_ms": 0.9847
+            },
+            "native_suitesparse_cpu": {
+              "status": "unsupported",
+              "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+            }
+          }
+        },
+        "sparse_cholesky_2d_128": {
+          "f32": {
+            "libresparse_hip": {
+              "status": "ok",
+              "time_ms": 8.5224
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 12.1617
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 12.5144
+            },
+            "native_rocm": {
+              "status": "unsupported",
+              "reason": "AMD ROCm has no native GPU sparse direct Cholesky/LDLT solver (no cuDSS equivalent)"
+            },
+            "native_suitesparse_cpu": {
+              "status": "unsupported",
+              "reason": "SuiteSparse CHOLMOD supports f64 (double precision) only"
+            }
+          },
+          "f64": {
+            "libresparse_hip": {
+              "status": "ok",
+              "time_ms": 16.6876
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 19.7183
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_rocm": {
+              "status": "unsupported",
+              "reason": "AMD ROCm has no native GPU sparse direct Cholesky/LDLT solver (no cuDSS equivalent)"
+            },
+            "native_suitesparse_cpu": {
+              "status": "ok",
+              "time_ms": 13.1597,
+              "notes": "CPU AMD supernodal reference"
+            }
+          }
+        },
+        "pcg_jacobi_2d_256": {
+          "f32": {
+            "libresparse_hip": {
+              "status": "ok",
+              "time_ms": 29.5017,
+              "iterations": 150
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 40.965,
+              "iterations": 150
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 44.3292,
+              "iterations": 150
+            },
+            "native_rocm": {
+              "status": "ok",
+              "time_ms": 46.9756,
+              "iterations": 150
+            },
+            "native_suitesparse_cpu": {
+              "status": "unsupported",
+              "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+            }
+          },
+          "f64": {
+            "libresparse_hip": {
+              "status": "ok",
+              "time_ms": 61.8857,
+              "iterations": 180
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 73.4325,
+              "iterations": 180
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_rocm": {
+              "status": "ok",
+              "time_ms": 78.3412,
+              "iterations": 180
+            },
+            "native_suitesparse_cpu": {
+              "status": "unsupported",
+              "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+            }
+          }
+        },
+        "batched_gemm_4096x16": {
+          "f32": {
+            "libresparse_hip": {
+              "status": "ok",
+              "time_ms": 0.4742,
+              "gflops": 70.761
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 0.5788,
+              "gflops": 57.971
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 0.5743,
+              "gflops": 58.427
+            },
+            "native_rocm": {
+              "status": "ok",
+              "time_ms": 0.3969,
+              "gflops": 84.533
+            },
+            "native_suitesparse_cpu": {
+              "status": "unsupported",
+              "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+            }
+          },
+          "f64": {
+            "libresparse_hip": {
+              "status": "ok",
+              "time_ms": 1.6943,
+              "gflops": 19.805
+            },
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 1.0242,
+              "gflops": 32.763
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_rocm": {
+              "status": "ok",
+              "time_ms": 1.7614,
+              "gflops": 19.05
+            },
+            "native_suitesparse_cpu": {
+              "status": "unsupported",
+              "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+            }
+          }
+        }
+      },
+      "summary": {
+        "ok": 83,
+        "unsupported": 37,
+        "unavailable": 0,
+        "error": 0
+      }
+    },
+    "intel": {
+      "id": "intel",
+      "label": "Intel Integrated (Mesa ANV)",
+      "short_label": "Intel Integrated",
+      "gpu_class": "integrated",
+      "hardware": {
+        "host": "kingfisher",
+        "gpu": "Intel Corporation Alder Lake-S GT1 [UHD Graphics 770] (rev 0c)",
+        "os": "Linux 7.0.0-56-generic",
+        "arch": "x86_64",
+        "driver": "Mesa ANV 26.2.4-1ubuntu1~26.04.1",
+        "timestamp": "2026-12-25T00:06:04Z",
+        "git_sha": "b09d4ab"
+      },
+      "contenders": [
+        {
+          "id": "libresparse_wgpu_spirv",
+          "label": "libresparse (Vulkan SPIR-V / ANV)",
+          "kind": "libresparse",
+          "execution": "gpu",
+          "backend": "wgpu-spirv",
+          "color": "#ea580c"
+        },
+        {
+          "id": "libresparse_wgpu_wgsl",
+          "label": "libresparse (WebGPU WGSL / ANV)",
+          "kind": "libresparse",
+          "execution": "gpu",
+          "backend": "wgpu",
+          "color": "#9333ea"
+        },
+        {
+          "id": "native_onemkl_gpu",
+          "label": "Native Intel oneMKL (SYCL / Level-Zero GPU)",
+          "kind": "native",
+          "execution": "gpu",
+          "backend": "onemkl",
+          "color": "#0284c7"
+        }
+      ],
+      "results": {
+        "dense_gemm_2048": {
+          "f32": {
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 80.851,
+              "gflops": 212.488
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 78.5521,
+              "gflops": 218.707
+            },
+            "native_onemkl_gpu": {
+              "status": "unavailable",
+              "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+            }
+          },
+          "f64": {
+            "libresparse_wgpu_spirv": {
+              "status": "unsupported",
+              "reason": "Active GPU device/driver does not expose FP64 (shaderFloat64) support on this backend"
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_onemkl_gpu": {
+              "status": "unavailable",
+              "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+            }
+          }
+        },
+        "dense_syrk_2048": {
+          "f32": {
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 62.8517,
+              "gflops": 136.67
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 65.4833,
+              "gflops": 131.177
+            },
+            "native_onemkl_gpu": {
+              "status": "unavailable",
+              "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+            }
+          },
+          "f64": {
+            "libresparse_wgpu_spirv": {
+              "status": "unsupported",
+              "reason": "Active GPU device/driver does not expose FP64 (shaderFloat64) support on this backend"
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_onemkl_gpu": {
+              "status": "unavailable",
+              "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+            }
+          }
+        },
+        "dense_cholesky_2048": {
+          "f32": {
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 42.0694,
+              "gflops": 74.442
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 40.0265,
+              "gflops": 78.242
+            },
+            "native_onemkl_gpu": {
+              "status": "unavailable",
+              "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+            }
+          },
+          "f64": {
+            "libresparse_wgpu_spirv": {
+              "status": "unsupported",
+              "reason": "Active GPU device/driver does not expose FP64 (shaderFloat64) support on this backend"
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_onemkl_gpu": {
+              "status": "unavailable",
+              "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+            }
+          }
+        },
+        "dense_lu_2048": {
+          "f32": {
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 77.192,
+              "gflops": 77.664
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 73.7567,
+              "gflops": 81.282
+            },
+            "native_onemkl_gpu": {
+              "status": "unavailable",
+              "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+            }
+          },
+          "f64": {
+            "libresparse_wgpu_spirv": {
+              "status": "unsupported",
+              "reason": "Active GPU device/driver does not expose FP64 (shaderFloat64) support on this backend"
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_onemkl_gpu": {
+              "status": "unavailable",
+              "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+            }
+          }
+        },
+        "dense_qr_2048": {
+          "f32": {
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 237.0805,
+              "gflops": 48.31
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 219.5482,
+              "gflops": 52.167
+            },
+            "native_onemkl_gpu": {
+              "status": "unavailable",
+              "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+            }
+          },
+          "f64": {
+            "libresparse_wgpu_spirv": {
+              "status": "unsupported",
+              "reason": "Active GPU device/driver does not expose FP64 (shaderFloat64) support on this backend"
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_onemkl_gpu": {
+              "status": "unavailable",
+              "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+            }
+          }
+        },
+        "blas1_dot_16m": {
+          "f32": {
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 2.8833,
+              "gb_s": 46.549
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 3.1423,
+              "gb_s": 42.713
+            },
+            "native_onemkl_gpu": {
+              "status": "unavailable",
+              "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+            }
+          },
+          "f64": {
+            "libresparse_wgpu_spirv": {
+              "status": "unsupported",
+              "reason": "Active GPU device/driver does not expose FP64 (shaderFloat64) support on this backend"
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_onemkl_gpu": {
+              "status": "unavailable",
+              "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+            }
+          }
+        },
+        "csr_spmv_3d_80": {
+          "f32": {
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 1.9282,
+              "gb_s": 17.897
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 2.4896,
+              "gb_s": 13.861
+            },
+            "native_onemkl_gpu": {
+              "status": "unavailable",
+              "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+            }
+          },
+          "f64": {
+            "libresparse_wgpu_spirv": {
+              "status": "unsupported",
+              "reason": "Active GPU device/driver does not expose FP64 (shaderFloat64) support on this backend"
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_onemkl_gpu": {
+              "status": "unavailable",
+              "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+            }
+          }
+        },
+        "csr_spmm_2d_256_k32": {
+          "f32": {
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 1.307,
+              "gflops": 15.996
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 1.9226,
+              "gflops": 10.874
+            },
+            "native_onemkl_gpu": {
+              "status": "unavailable",
+              "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+            }
+          },
+          "f64": {
+            "libresparse_wgpu_spirv": {
+              "status": "unsupported",
+              "reason": "Active GPU device/driver does not expose FP64 (shaderFloat64) support on this backend"
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_onemkl_gpu": {
+              "status": "unavailable",
+              "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+            }
+          }
+        },
+        "csr_spgemm_2d_128": {
+          "f32": {
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 6.8407
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 9.3815
+            },
+            "native_onemkl_gpu": {
+              "status": "unavailable",
+              "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+            }
+          },
+          "f64": {
+            "libresparse_wgpu_spirv": {
+              "status": "unsupported",
+              "reason": "Active GPU device/driver does not expose FP64 (shaderFloat64) support on this backend"
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_onemkl_gpu": {
+              "status": "unavailable",
+              "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+            }
+          }
+        },
+        "sparse_cholesky_2d_128": {
+          "f32": {
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 12.9127
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 11.5499
+            },
+            "native_onemkl_gpu": {
+              "status": "unsupported",
+              "reason": "Intel oneMKL GPU (SYCL/Level-Zero) has no GPU sparse direct Cholesky/LDLT solver (PARDISO is CPU-only)"
+            }
+          },
+          "f64": {
+            "libresparse_wgpu_spirv": {
+              "status": "unsupported",
+              "reason": "Active GPU device/driver does not expose FP64 (shaderFloat64) support on this backend"
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_onemkl_gpu": {
+              "status": "unsupported",
+              "reason": "Intel oneMKL GPU (SYCL/Level-Zero) has no GPU sparse direct Cholesky/LDLT solver (PARDISO is CPU-only)"
+            }
+          }
+        },
+        "pcg_jacobi_2d_256": {
+          "f32": {
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 49.7783,
+              "iterations": 150
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 66.6218,
+              "iterations": 150
+            },
+            "native_onemkl_gpu": {
+              "status": "unavailable",
+              "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+            }
+          },
+          "f64": {
+            "libresparse_wgpu_spirv": {
+              "status": "unsupported",
+              "reason": "Active GPU device/driver does not expose FP64 (shaderFloat64) support on this backend"
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_onemkl_gpu": {
+              "status": "unavailable",
+              "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+            }
+          }
+        },
+        "batched_gemm_4096x16": {
+          "f32": {
+            "libresparse_wgpu_spirv": {
+              "status": "ok",
+              "time_ms": 1.4004,
+              "gflops": 23.96
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 1.829,
+              "gflops": 18.346
+            },
+            "native_onemkl_gpu": {
+              "status": "unavailable",
+              "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+            }
+          },
+          "f64": {
+            "libresparse_wgpu_spirv": {
+              "status": "unsupported",
+              "reason": "Active GPU device/driver does not expose FP64 (shaderFloat64) support on this backend"
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_onemkl_gpu": {
+              "status": "unavailable",
+              "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+            }
+          }
+        }
+      },
+      "summary": {
+        "ok": 24,
+        "unsupported": 26,
+        "unavailable": 22,
+        "error": 0
+      }
+    },
+    "apple": {
+      "id": "apple",
+      "label": "Apple Silicon (Metal / Accelerate)",
+      "short_label": "Apple Metal",
+      "gpu_class": "unified",
+      "hardware": {
+        "host": "barnowl.local",
+        "gpu": "Apple M4 Max (40-core GPU)",
+        "os": "Darwin 25.3.0",
+        "arch": "arm64",
+        "driver": "macOS 26.3.1 / Metal 4",
+        "timestamp": "2026-12-25T00:10:09Z",
+        "git_sha": "b09d4ab"
+      },
+      "contenders": [
+        {
+          "id": "libresparse_metal_native",
+          "label": "libresparse (Metal Native)",
+          "kind": "libresparse",
+          "execution": "gpu",
+          "backend": "metal-native",
+          "color": "#0f766e"
+        },
+        {
+          "id": "libresparse_wgpu_msl",
+          "label": "libresparse (Metal wgpu-msl)",
+          "kind": "libresparse",
+          "execution": "gpu",
+          "backend": "metal",
+          "color": "#0891b2"
+        },
+        {
+          "id": "libresparse_wgpu_wgsl",
+          "label": "libresparse (WebGPU WGSL)",
+          "kind": "libresparse",
+          "execution": "gpu",
+          "backend": "webgpu",
+          "color": "#9333ea"
+        },
+        {
+          "id": "native_mps",
+          "label": "Native Apple MPSMatrix (Metal GPU)",
+          "kind": "native",
+          "execution": "gpu",
+          "backend": "mps",
+          "color": "#16a34a"
+        },
+        {
+          "id": "native_accelerate",
+          "label": "Native Apple Accelerate (AMX/CPU BLAS/LAPACK/Sparse)",
+          "kind": "native",
+          "execution": "cpu",
+          "backend": "accelerate",
+          "color": "#475569"
+        }
+      ],
+      "results": {
+        "dense_gemm_2048": {
+          "f32": {
+            "libresparse_metal_native": {
+              "status": "ok",
+              "time_ms": 107.7381,
+              "gflops": 159.46
+            },
+            "libresparse_wgpu_msl": {
+              "status": "ok",
+              "time_ms": 3.7737,
+              "gflops": 4552.516
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 3.9147,
+              "gflops": 4388.497
+            },
+            "native_mps": {
+              "status": "ok",
+              "time_ms": 2.1804,
+              "gflops": 7879.319
+            },
+            "native_accelerate": {
+              "status": "ok",
+              "time_ms": 5.1837,
+              "gflops": 3314.178
+            }
+          },
+          "f64": {
+            "libresparse_metal_native": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+            },
+            "libresparse_wgpu_msl": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_mps": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
+            },
+            "native_accelerate": {
+              "status": "ok",
+              "time_ms": 21.3323,
+              "gflops": 805.344
+            }
+          }
+        },
+        "dense_syrk_2048": {
+          "f32": {
+            "libresparse_metal_native": {
+              "status": "ok",
+              "time_ms": 50.3904,
+              "gflops": 170.468
+            },
+            "libresparse_wgpu_msl": {
+              "status": "ok",
+              "time_ms": 1.9741,
+              "gflops": 4351.354
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 2.4347,
+              "gflops": 3528.056
+            },
+            "native_mps": {
+              "status": "ok",
+              "time_ms": 2.4407,
+              "gflops": 3519.503,
+              "notes": "via MPSMatrixMultiplication A*A^T (no dedicated SYRK)"
+            },
+            "native_accelerate": {
+              "status": "ok",
+              "time_ms": 5.9909,
+              "gflops": 1433.836
+            }
+          },
+          "f64": {
+            "libresparse_metal_native": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+            },
+            "libresparse_wgpu_msl": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_mps": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
+            },
+            "native_accelerate": {
+              "status": "ok",
+              "time_ms": 11.7892,
+              "gflops": 728.63
+            }
+          }
+        },
+        "dense_cholesky_2048": {
+          "f32": {
+            "libresparse_metal_native": {
+              "status": "ok",
+              "time_ms": 14.8881,
+              "gflops": 210.352
+            },
+            "libresparse_wgpu_msl": {
+              "status": "ok",
+              "time_ms": 4.532,
+              "gflops": 691.036
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 4.7922,
+              "gflops": 653.502
+            },
+            "native_mps": {
+              "status": "ok",
+              "time_ms": 154.4494,
+              "gflops": 20.277
+            },
+            "native_accelerate": {
+              "status": "ok",
+              "time_ms": 2.1002,
+              "gflops": 1491.19
+            }
+          },
+          "f64": {
+            "libresparse_metal_native": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+            },
+            "libresparse_wgpu_msl": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_mps": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
+            },
+            "native_accelerate": {
+              "status": "ok",
+              "time_ms": 8.5217,
+              "gflops": 367.5
+            }
+          }
+        },
+        "dense_lu_2048": {
+          "f32": {
+            "libresparse_metal_native": {
+              "status": "ok",
+              "time_ms": 33.8563,
+              "gflops": 177.073
+            },
+            "libresparse_wgpu_msl": {
+              "status": "ok",
+              "time_ms": 10.7675,
+              "gflops": 556.773
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 13.0787,
+              "gflops": 458.385
+            },
+            "native_mps": {
+              "status": "ok",
+              "time_ms": 41.0273,
+              "gflops": 146.124
+            },
+            "native_accelerate": {
+              "status": "ok",
+              "time_ms": 9.2492,
+              "gflops": 648.17
+            }
+          },
+          "f64": {
+            "libresparse_metal_native": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+            },
+            "libresparse_wgpu_msl": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_mps": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
+            },
+            "native_accelerate": {
+              "status": "ok",
+              "time_ms": 16.456,
+              "gflops": 364.307
+            }
+          }
+        },
+        "dense_qr_2048": {
+          "f32": {
+            "libresparse_metal_native": {
+              "status": "ok",
+              "time_ms": 39.1152,
+              "gflops": 292.808
+            },
+            "libresparse_wgpu_msl": {
+              "status": "ok",
+              "time_ms": 27.2643,
+              "gflops": 420.082
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 30.8947,
+              "gflops": 370.719
+            },
+            "native_mps": {
+              "status": "unsupported",
+              "reason": "Apple MPSMatrix provides Cholesky and LU decompositions, but has no QR factorization API"
+            },
+            "native_accelerate": {
+              "status": "ok",
+              "time_ms": 40.36,
+              "gflops": 283.777
+            }
+          },
+          "f64": {
+            "libresparse_metal_native": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+            },
+            "libresparse_wgpu_msl": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_mps": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
+            },
+            "native_accelerate": {
+              "status": "ok",
+              "time_ms": 103.2252,
+              "gflops": 110.954
+            }
+          }
+        },
+        "blas1_dot_16m": {
+          "f32": {
+            "libresparse_metal_native": {
+              "status": "ok",
+              "time_ms": 0.4296,
+              "gb_s": 312.437
+            },
+            "libresparse_wgpu_msl": {
+              "status": "ok",
+              "time_ms": 0.7228,
+              "gb_s": 185.683
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 0.4657,
+              "gb_s": 288.201
+            },
+            "native_mps": {
+              "status": "unsupported",
+              "reason": "Apple MPSMatrix has no standalone BLAS-1 vector dot product kernel"
+            },
+            "native_accelerate": {
+              "status": "ok",
+              "time_ms": 0.7395,
+              "gb_s": 181.508
+            }
+          },
+          "f64": {
+            "libresparse_metal_native": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+            },
+            "libresparse_wgpu_msl": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_mps": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
+            },
+            "native_accelerate": {
+              "status": "ok",
+              "time_ms": 1.5433,
+              "gb_s": 173.942
+            }
+          }
+        },
+        "csr_spmv_3d_80": {
+          "f32": {
+            "libresparse_metal_native": {
+              "status": "ok",
+              "time_ms": 0.2723,
+              "gb_s": 126.715
+            },
+            "libresparse_wgpu_msl": {
+              "status": "ok",
+              "time_ms": 0.2962,
+              "gb_s": 116.502
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 0.2955,
+              "gb_s": 116.781
+            },
+            "native_mps": {
+              "status": "unsupported",
+              "reason": "Apple Metal / MPSMatrix has no GPU sparse matrix (CSR/BSR) SpMV API"
+            },
+            "native_accelerate": {
+              "status": "ok",
+              "time_ms": 5.3341,
+              "gb_s": 6.469
+            }
+          },
+          "f64": {
+            "libresparse_metal_native": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+            },
+            "libresparse_wgpu_msl": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_mps": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
+            },
+            "native_accelerate": {
+              "status": "ok",
+              "time_ms": 5.2603,
+              "gb_s": 10.035
+            }
+          }
+        },
+        "csr_spmm_2d_256_k32": {
+          "f32": {
+            "libresparse_metal_native": {
+              "status": "ok",
+              "time_ms": 0.2757,
+              "gflops": 75.815
+            },
+            "libresparse_wgpu_msl": {
+              "status": "ok",
+              "time_ms": 0.2995,
+              "gflops": 69.813
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 0.3038,
+              "gflops": 68.807
+            },
+            "native_mps": {
+              "status": "unsupported",
+              "reason": "Apple Metal / MPSMatrix has no GPU sparse\u00d7dense SpMM API"
+            },
+            "native_accelerate": {
+              "status": "ok",
+              "time_ms": 50.058,
+              "gflops": 0.418
+            }
+          },
+          "f64": {
+            "libresparse_metal_native": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+            },
+            "libresparse_wgpu_msl": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_mps": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
+            },
+            "native_accelerate": {
+              "status": "ok",
+              "time_ms": 55.6367,
+              "gflops": 0.376
+            }
+          }
+        },
+        "csr_spgemm_2d_128": {
+          "f32": {
+            "libresparse_metal_native": {
+              "status": "ok",
+              "time_ms": 2.0729
+            },
+            "libresparse_wgpu_msl": {
+              "status": "ok",
+              "time_ms": 2.8912
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 3.1513
+            },
+            "native_mps": {
+              "status": "unsupported",
+              "reason": "Apple Metal / MPSMatrix has no GPU sparse\u00d7sparse SpGEMM API"
+            },
+            "native_accelerate": {
+              "status": "unsupported",
+              "reason": "Apple Accelerate Sparse Solvers framework does not provide a sparse\u00d7sparse SpGEMM API"
+            }
+          },
+          "f64": {
+            "libresparse_metal_native": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+            },
+            "libresparse_wgpu_msl": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_mps": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
+            },
+            "native_accelerate": {
+              "status": "unsupported",
+              "reason": "Apple Accelerate Sparse Solvers framework does not provide a sparse\u00d7sparse SpGEMM API"
+            }
+          }
+        },
+        "sparse_cholesky_2d_128": {
+          "f32": {
+            "libresparse_metal_native": {
+              "status": "ok",
+              "time_ms": 3.302
+            },
+            "libresparse_wgpu_msl": {
+              "status": "ok",
+              "time_ms": 3.71
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 4.0489
+            },
+            "native_mps": {
+              "status": "unsupported",
+              "reason": "Apple Metal / MPSMatrix has no GPU sparse direct solver (Accelerate Sparse is CPU-only)"
+            },
+            "native_accelerate": {
+              "status": "ok",
+              "time_ms": 4.2296
+            }
+          },
+          "f64": {
+            "libresparse_metal_native": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+            },
+            "libresparse_wgpu_msl": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_mps": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
+            },
+            "native_accelerate": {
+              "status": "ok",
+              "time_ms": 4.4014
+            }
+          }
+        },
+        "pcg_jacobi_2d_256": {
+          "f32": {
+            "libresparse_metal_native": {
+              "status": "ok",
+              "time_ms": 6.229,
+              "iterations": 150
+            },
+            "libresparse_wgpu_msl": {
+              "status": "ok",
+              "time_ms": 6.5199,
+              "iterations": 150
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 6.7592,
+              "iterations": 150
+            },
+            "native_mps": {
+              "status": "unsupported",
+              "reason": "Apple Metal / MPSMatrix has no GPU sparse iterative Krylov solver API"
+            },
+            "native_accelerate": {
+              "status": "ok",
+              "time_ms": 105.7825
+            }
+          },
+          "f64": {
+            "libresparse_metal_native": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+            },
+            "libresparse_wgpu_msl": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_mps": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
+            },
+            "native_accelerate": {
+              "status": "ok",
+              "time_ms": 132.3947
+            }
+          }
+        },
+        "batched_gemm_4096x16": {
+          "f32": {
+            "libresparse_metal_native": {
+              "status": "ok",
+              "time_ms": 0.1372,
+              "gflops": 244.625
+            },
+            "libresparse_wgpu_msl": {
+              "status": "ok",
+              "time_ms": 0.2916,
+              "gflops": 115.06
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "ok",
+              "time_ms": 0.188,
+              "gflops": 178.521
+            },
+            "native_mps": {
+              "status": "ok",
+              "time_ms": 0.2965,
+              "gflops": 113.168
+            },
+            "native_accelerate": {
+              "status": "ok",
+              "time_ms": 0.9094,
+              "gflops": 36.897,
+              "notes": "looped cblas_gemm (AMX/CPU)"
+            }
+          },
+          "f64": {
+            "libresparse_metal_native": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+            },
+            "libresparse_wgpu_msl": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+            },
+            "libresparse_wgpu_wgsl": {
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+            },
+            "native_mps": {
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
+            },
+            "native_accelerate": {
+              "status": "ok",
+              "time_ms": 0.982,
+              "gflops": 34.168,
+              "notes": "looped cblas_gemm (AMX/CPU)"
+            }
+          }
+        }
+      },
+      "summary": {
+        "ok": 63,
+        "unsupported": 57,
+        "unavailable": 0,
+        "error": 0
+      }
+    }
+  }
+}

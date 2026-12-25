@@ -796,6 +796,106 @@ def gen_deep_solvers_cross_backend(tc: dict, nys: dict, idc: dict, ten: dict, tr
     write_svg("deep_solvers_cross_backend.svg", parts)
 
 
+def gen_cross_hardware_overview() -> None:
+    chw_path = DATA_DIR / "cross_hardware.json"
+    if not chw_path.exists():
+        return
+    chw = load_json("cross_hardware.json")
+    platforms = chw.get("platforms", {})
+    order = [p for p in chw.get("platform_order", list(platforms.keys())) if p in platforms]
+    if not order:
+        return
+
+    workloads = chw.get("workloads", [])
+    total_w = max(1, len(workloads))
+
+    w = 960
+    h = 370
+    parts = svg_header(
+        w,
+        h,
+        "Cross-Hardware Workload Coverage & GPU Capability Matrix (12 Standardized Workloads)",
+        "Left: f32 GPU workload coverage (libresparse vs native vendor GPU libraries) · Right: f64 GPU coverage & explicit capability gaps",
+    )
+    draw_legend(
+        parts,
+        24,
+        74,
+        [
+            ("libresparse GPU (best backend)", C_CUDA),
+            ("Native Vendor GPU Library", C_NATIVE),
+            ("Unsupported / Unavailable gap", C_GRAY_BAR),
+        ],
+    )
+
+    def count_gpu_ok(pid: str, kind: str, prec: str) -> tuple[int, str]:
+        pdata = platforms[pid]
+        contenders = [
+            c for c in pdata.get("contenders", [])
+            if c.get("kind") == kind and c.get("execution") == "gpu"
+        ]
+        ok = 0
+        unavail = 0
+        for wd in workloads:
+            row = pdata.get("results", {}).get(wd["id"], {}).get(prec, {})
+            if any(row.get(c["id"], {}).get("status") == "ok" for c in contenders):
+                ok += 1
+            elif contenders and all(
+                row.get(c["id"], {}).get("status") == "unavailable" for c in contenders
+            ):
+                unavail += 1
+        if ok == 0 and unavail == total_w:
+            note = "SDK unavailable"
+        elif ok == 0:
+            note = "Unsupported"
+        else:
+            note = f"{ok}/{total_w}"
+        return ok, note
+
+    for panel_idx, (prec, x0) in enumerate((("f32", 165), ("f64", 625))):
+        pw = 285
+        y0 = 112
+        panel_title = (
+            "Single-Precision (f32) GPU Coverage"
+            if prec == "f32"
+            else "Double-Precision (f64) GPU Coverage"
+        )
+        parts.append(f'  <text x="{x0 - 135}" y="98" class="panel-title">{esc(panel_title)}</text>')
+        for tick in (0, 3, 6, 9, 12):
+            tx = x0 + (tick / total_w) * pw
+            parts.append(f'  <line x1="{tx:.1f}" y1="{y0}" x2="{tx:.1f}" y2="{y0 + len(order) * 52}" stroke="{C_GRID}"/>')
+            parts.append(f'  <text x="{tx:.1f}" y="{y0 + len(order) * 52 + 16}" text-anchor="middle" class="tick">{tick}/{total_w}</text>')
+
+        for i, pid in enumerate(order):
+            pdata = platforms[pid]
+            ry = y0 + i * 52
+            if i % 2 == 1:
+                parts.append(f'  <rect x="{x0 - 140}" y="{ry}" width="{pw + 175}" height="46" rx="4" fill="#f8fafc"/>')
+            parts.append(f'  <text x="{x0 - 8}" y="{ry + 18}" text-anchor="end" class="label">{esc(pdata.get("short_label", pid))}</text>')
+            gpu_short = pdata.get("hardware", {}).get("gpu", "")
+            if len(gpu_short) > 22:
+                gpu_short = gpu_short[:21] + "…"
+            parts.append(f'  <text x="{x0 - 8}" y="{ry + 32}" text-anchor="end" class="label-muted">{esc(gpu_short)}</text>')
+
+            l_ok, l_note = count_gpu_ok(pid, "libresparse", prec)
+            n_ok, n_note = count_gpu_ok(pid, "native", prec)
+
+            for bar_i, (cnt, note, col) in enumerate(((l_ok, l_note, C_CUDA), (n_ok, n_note, C_NATIVE))):
+                by = ry + 7 + bar_i * 18
+                parts.append(f'  <rect x="{x0}" y="{by}" width="{pw}" height="12" rx="3" fill="#f1f5f9"/>')
+                if cnt > 0:
+                    bw = max(4.0, (cnt / total_w) * pw)
+                    parts.append(f'  <rect x="{x0}" y="{by}" width="{bw:.1f}" height="12" rx="3" fill="{col}"/>')
+                    parts.append(f'  <text x="{x0 + bw + 5:.1f}" y="{by + 10}" class="val">{esc(note)}</text>')
+                else:
+                    parts.append(f'  <text x="{x0 + 6}" y="{by + 10}" class="label-muted">{esc(note)}</text>')
+
+    parts.append(
+        f'  <text x="24" y="{h - 14}" class="footnote">Source: benches/data/cross_hardware.json · Generated {esc(chw.get("generated_at", ""))} · Unsupported &amp; unavailable native options explicitly recorded</text>'
+    )
+    write_svg("cross_hardware_overview.svg", parts)
+
+
 def main() -> None:
     bc = load_json("backend_comparisons.json")
     bd = load_json("blas_and_dense.json")
@@ -815,6 +915,7 @@ def main() -> None:
     gen_multi_gpu_a100(dist)
     gen_matfun_and_opt(bc)
     gen_deep_solvers_cross_backend(tc, nys, idc, ten, trc)
+    gen_cross_hardware_overview()
 
 
 if __name__ == "__main__":

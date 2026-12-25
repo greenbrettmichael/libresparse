@@ -27,6 +27,7 @@ Click backend chips to toggle series, hover any bar for details, or open the **D
 
 ## Deep-Dive Benchmark Sections
 
+- [Cross-Hardware Matrix (NVIDIA CUDA · AMD Integrated · Intel Integrated · Apple Metal)](/benchmarks/cross-hardware) — Standardized 12-workload benchmark suite across 4 GPU vendors comparing `libresparse` backends against native `CUDA`, `ROCm`, `oneMKL`, `MPSMatrix`, `Accelerate`, and `SuiteSparse` with explicit support/capability reporting
 - [Dense, Batched & Tensor Cores](/benchmarks/dense) — BLAS-1/2/3 scaling, Dense Cholesky/LU/QR/SVD, Strided-Batched, Mixed-Precision IR & SM 8.9 Tensor Cores / Vulkan Cooperative Matrix (up to **80.29 TFLOP/s** CUDA / **49.27 TFLOP/s** Vulkan SPIR-V)
 - [Sparse, Formats, Direct & AMG](/benchmarks/sparse) — Out-of-L2 SpMV bandwidth, CSR/BSR/SELL-C-σ/Blocked-ELL SpMM, Sparse Direct vs `cuDSS 0.7.0`, 1M-DOF SA-AMG & async preconditioners
 - [Spectral, Complex, Matrix Functions, Tensors & Optimization](/benchmarks/advanced) — Scaled Complex `4096²`, Sparse/Dense rSVD, `expm`/`polar`/`care`/`dare`, `JFNK+AMG` & `ADMM QP`, plus cross-backend **Nyström-PCG**, **ID/CUR**, **Tensor Decompositions**, and **Stochastic Trace / SLQ**

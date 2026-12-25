@@ -14,6 +14,8 @@ categories = ["science", "mathematics", "algorithms"]
 exclude = [
     ".github/",
     "benches/*.cpp",
+    "benches/*.hpp",
+    "benches/*.mm",
     "benches/RESULTS.md",
     "benches/data/",
     "capi/",
@@ -168,4 +170,8 @@ harness = false
 
 [[bench]]
 name = "distributed"
+harness = false
+
+[[bench]]
+name = "cross_hardware"
 harness = false

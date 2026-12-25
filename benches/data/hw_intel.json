@@ -1,0 +1,536 @@
+{
+  "schema_version": 1,
+  "platform": {
+    "id": "intel",
+    "label": "Intel Integrated (Mesa ANV)",
+    "short_label": "Intel Integrated",
+    "gpu_class": "integrated"
+  },
+  "hardware": {
+    "host": "kingfisher",
+    "gpu": "Intel Corporation Alder Lake-S GT1 [UHD Graphics 770] (rev 0c)",
+    "os": "Linux 7.0.0-56-generic",
+    "arch": "x86_64",
+    "driver": "Mesa ANV 26.2.4-1ubuntu1~26.04.1",
+    "timestamp": "2026-12-25T00:06:04Z",
+    "git_sha": "b09d4ab"
+  },
+  "workloads": [
+    {
+      "id": "dense_gemm_2048",
+      "label": "Dense GEMM (2048\u00b3)",
+      "category": "Dense BLAS",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "C = A \u00b7 B (2048 \u00d7 2048 \u00d7 2048, column-major)"
+    },
+    {
+      "id": "dense_syrk_2048",
+      "label": "Dense SYRK (2048\u00b2)",
+      "category": "Dense BLAS",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "C = A \u00b7 A\u1d40 lower triangle (2048 \u00d7 2048)"
+    },
+    {
+      "id": "dense_cholesky_2048",
+      "label": "Dense Cholesky (2048\u00b2, 32 RHS)",
+      "category": "Dense Direct",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "potrf(L) + potrs(32 RHS) on SPD 2048 \u00d7 2048"
+    },
+    {
+      "id": "dense_lu_2048",
+      "label": "Dense LU (2048\u00b2, 32 RHS)",
+      "category": "Dense Direct",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "getrf + getrs(32 RHS) with partial pivoting on 2048 \u00d7 2048"
+    },
+    {
+      "id": "dense_qr_2048",
+      "label": "Dense Householder QR (2048\u00b2)",
+      "category": "Dense Direct",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "geqrf Householder QR factorization on 2048 \u00d7 2048"
+    },
+    {
+      "id": "blas1_dot_16m",
+      "label": "BLAS-1 Dot (16M elems)",
+      "category": "Bandwidth",
+      "metric": "gb_s",
+      "unit": "GB/s",
+      "higher_is_better": true,
+      "description": "Out-of-L2 dot(x, y) over 16,777,216 elements"
+    },
+    {
+      "id": "csr_spmv_3d_80",
+      "label": "CSR SpMV (3D 80\u00b3, 3.55M nnz)",
+      "category": "Sparse Ops",
+      "metric": "gb_s",
+      "unit": "GB/s",
+      "higher_is_better": true,
+      "description": "y = A \u00b7 x on 3D 7-point Poisson 80\u00b3 (n=512,000, nnz=3,545,600)"
+    },
+    {
+      "id": "csr_spmm_2d_256_k32",
+      "label": "CSR SpMM (2D 256\u00b2 \u00d7 32)",
+      "category": "Sparse Ops",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "C = A \u00b7 B on 2D 5-pt Poisson 256\u00b2 (n=65,536) \u00d7 32 RHS"
+    },
+    {
+      "id": "csr_spgemm_2d_128",
+      "label": "CSR SpGEMM (2D 128\u00b2, A\u00b7A)",
+      "category": "Sparse Ops",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "C = A \u00b7 A symbolic + numeric sparse matrix product (n=16,384)"
+    },
+    {
+      "id": "sparse_cholesky_2d_128",
+      "label": "Sparse Direct Cholesky (2D 128\u00b2)",
+      "category": "Sparse Direct",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Supernodal SPD Cholesky numeric factorize + solve (AMD ordering, n=16,384)"
+    },
+    {
+      "id": "pcg_jacobi_2d_256",
+      "label": "Jacobi-PCG (2D 256\u00b2)",
+      "category": "Iterative",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Jacobi-preconditioned Conjugate Gradient (n=65,536, shift=1e-2, tol=1e-5/1e-6)"
+    },
+    {
+      "id": "batched_gemm_4096x16",
+      "label": "Batched GEMM (4096 \u00d7 16\u00b2)",
+      "category": "Batched",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "Strided-batched 4096 \u00d7 (16 \u00d7 16 \u00d7 16) dense matrix multiply"
+    }
+  ],
+  "contenders": [
+    {
+      "id": "libresparse_wgpu_spirv",
+      "label": "libresparse (Vulkan SPIR-V / ANV)",
+      "kind": "libresparse",
+      "execution": "gpu",
+      "backend": "wgpu-spirv",
+      "color": "#ea580c"
+    },
+    {
+      "id": "libresparse_wgpu_wgsl",
+      "label": "libresparse (WebGPU WGSL / ANV)",
+      "kind": "libresparse",
+      "execution": "gpu",
+      "backend": "wgpu",
+      "color": "#9333ea"
+    },
+    {
+      "id": "native_onemkl_gpu",
+      "label": "Native Intel oneMKL (SYCL / Level-Zero GPU)",
+      "kind": "native",
+      "execution": "gpu",
+      "backend": "onemkl",
+      "color": "#0284c7"
+    }
+  ],
+  "results": {
+    "dense_gemm_2048": {
+      "f32": {
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 80.851,
+          "gflops": 212.488
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 78.5521,
+          "gflops": 218.707
+        },
+        "native_onemkl_gpu": {
+          "status": "unavailable",
+          "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+        }
+      },
+      "f64": {
+        "libresparse_wgpu_spirv": {
+          "status": "unsupported",
+          "reason": "Active GPU device/driver does not expose FP64 (shaderFloat64) support on this backend"
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_onemkl_gpu": {
+          "status": "unavailable",
+          "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+        }
+      }
+    },
+    "dense_syrk_2048": {
+      "f32": {
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 62.8517,
+          "gflops": 136.67
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 65.4833,
+          "gflops": 131.177
+        },
+        "native_onemkl_gpu": {
+          "status": "unavailable",
+          "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+        }
+      },
+      "f64": {
+        "libresparse_wgpu_spirv": {
+          "status": "unsupported",
+          "reason": "Active GPU device/driver does not expose FP64 (shaderFloat64) support on this backend"
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_onemkl_gpu": {
+          "status": "unavailable",
+          "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+        }
+      }
+    },
+    "dense_cholesky_2048": {
+      "f32": {
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 42.0694,
+          "gflops": 74.442
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 40.0265,
+          "gflops": 78.242
+        },
+        "native_onemkl_gpu": {
+          "status": "unavailable",
+          "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+        }
+      },
+      "f64": {
+        "libresparse_wgpu_spirv": {
+          "status": "unsupported",
+          "reason": "Active GPU device/driver does not expose FP64 (shaderFloat64) support on this backend"
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_onemkl_gpu": {
+          "status": "unavailable",
+          "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+        }
+      }
+    },
+    "dense_lu_2048": {
+      "f32": {
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 77.192,
+          "gflops": 77.664
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 73.7567,
+          "gflops": 81.282
+        },
+        "native_onemkl_gpu": {
+          "status": "unavailable",
+          "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+        }
+      },
+      "f64": {
+        "libresparse_wgpu_spirv": {
+          "status": "unsupported",
+          "reason": "Active GPU device/driver does not expose FP64 (shaderFloat64) support on this backend"
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_onemkl_gpu": {
+          "status": "unavailable",
+          "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+        }
+      }
+    },
+    "dense_qr_2048": {
+      "f32": {
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 237.0805,
+          "gflops": 48.31
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 219.5482,
+          "gflops": 52.167
+        },
+        "native_onemkl_gpu": {
+          "status": "unavailable",
+          "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+        }
+      },
+      "f64": {
+        "libresparse_wgpu_spirv": {
+          "status": "unsupported",
+          "reason": "Active GPU device/driver does not expose FP64 (shaderFloat64) support on this backend"
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_onemkl_gpu": {
+          "status": "unavailable",
+          "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+        }
+      }
+    },
+    "blas1_dot_16m": {
+      "f32": {
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 2.8833,
+          "gb_s": 46.549
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 3.1423,
+          "gb_s": 42.713
+        },
+        "native_onemkl_gpu": {
+          "status": "unavailable",
+          "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+        }
+      },
+      "f64": {
+        "libresparse_wgpu_spirv": {
+          "status": "unsupported",
+          "reason": "Active GPU device/driver does not expose FP64 (shaderFloat64) support on this backend"
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_onemkl_gpu": {
+          "status": "unavailable",
+          "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+        }
+      }
+    },
+    "csr_spmv_3d_80": {
+      "f32": {
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 1.9282,
+          "gb_s": 17.897
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 2.4896,
+          "gb_s": 13.861
+        },
+        "native_onemkl_gpu": {
+          "status": "unavailable",
+          "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+        }
+      },
+      "f64": {
+        "libresparse_wgpu_spirv": {
+          "status": "unsupported",
+          "reason": "Active GPU device/driver does not expose FP64 (shaderFloat64) support on this backend"
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_onemkl_gpu": {
+          "status": "unavailable",
+          "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+        }
+      }
+    },
+    "csr_spmm_2d_256_k32": {
+      "f32": {
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 1.307,
+          "gflops": 15.996
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 1.9226,
+          "gflops": 10.874
+        },
+        "native_onemkl_gpu": {
+          "status": "unavailable",
+          "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+        }
+      },
+      "f64": {
+        "libresparse_wgpu_spirv": {
+          "status": "unsupported",
+          "reason": "Active GPU device/driver does not expose FP64 (shaderFloat64) support on this backend"
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_onemkl_gpu": {
+          "status": "unavailable",
+          "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+        }
+      }
+    },
+    "csr_spgemm_2d_128": {
+      "f32": {
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 6.8407
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 9.3815
+        },
+        "native_onemkl_gpu": {
+          "status": "unavailable",
+          "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+        }
+      },
+      "f64": {
+        "libresparse_wgpu_spirv": {
+          "status": "unsupported",
+          "reason": "Active GPU device/driver does not expose FP64 (shaderFloat64) support on this backend"
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_onemkl_gpu": {
+          "status": "unavailable",
+          "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+        }
+      }
+    },
+    "sparse_cholesky_2d_128": {
+      "f32": {
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 12.9127
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 11.5499
+        },
+        "native_onemkl_gpu": {
+          "status": "unsupported",
+          "reason": "Intel oneMKL GPU (SYCL/Level-Zero) has no GPU sparse direct Cholesky/LDLT solver (PARDISO is CPU-only)"
+        }
+      },
+      "f64": {
+        "libresparse_wgpu_spirv": {
+          "status": "unsupported",
+          "reason": "Active GPU device/driver does not expose FP64 (shaderFloat64) support on this backend"
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_onemkl_gpu": {
+          "status": "unsupported",
+          "reason": "Intel oneMKL GPU (SYCL/Level-Zero) has no GPU sparse direct Cholesky/LDLT solver (PARDISO is CPU-only)"
+        }
+      }
+    },
+    "pcg_jacobi_2d_256": {
+      "f32": {
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 49.7783,
+          "iterations": 150
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 66.6218,
+          "iterations": 150
+        },
+        "native_onemkl_gpu": {
+          "status": "unavailable",
+          "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+        }
+      },
+      "f64": {
+        "libresparse_wgpu_spirv": {
+          "status": "unsupported",
+          "reason": "Active GPU device/driver does not expose FP64 (shaderFloat64) support on this backend"
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_onemkl_gpu": {
+          "status": "unavailable",
+          "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+        }
+      }
+    },
+    "batched_gemm_4096x16": {
+      "f32": {
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 1.4004,
+          "gflops": 23.96
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 1.829,
+          "gflops": 18.346
+        },
+        "native_onemkl_gpu": {
+          "status": "unavailable",
+          "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+        }
+      },
+      "f64": {
+        "libresparse_wgpu_spirv": {
+          "status": "unsupported",
+          "reason": "Active GPU device/driver does not expose FP64 (shaderFloat64) support on this backend"
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_onemkl_gpu": {
+          "status": "unavailable",
+          "reason": "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+        }
+      }
+    }
+  }
+}

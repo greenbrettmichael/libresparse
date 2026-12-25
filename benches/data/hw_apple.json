@@ -1,0 +1,780 @@
+{
+  "schema_version": 1,
+  "platform": {
+    "id": "apple",
+    "label": "Apple Silicon (Metal / Accelerate)",
+    "short_label": "Apple Metal",
+    "gpu_class": "unified"
+  },
+  "hardware": {
+    "host": "barnowl.local",
+    "gpu": "Apple M4 Max (40-core GPU)",
+    "os": "Darwin 25.3.0",
+    "arch": "arm64",
+    "driver": "macOS 26.3.1 / Metal 4",
+    "timestamp": "2026-12-25T00:10:09Z",
+    "git_sha": "b09d4ab"
+  },
+  "workloads": [
+    {
+      "id": "dense_gemm_2048",
+      "label": "Dense GEMM (2048\u00b3)",
+      "category": "Dense BLAS",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "C = A \u00b7 B (2048 \u00d7 2048 \u00d7 2048, column-major)"
+    },
+    {
+      "id": "dense_syrk_2048",
+      "label": "Dense SYRK (2048\u00b2)",
+      "category": "Dense BLAS",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "C = A \u00b7 A\u1d40 lower triangle (2048 \u00d7 2048)"
+    },
+    {
+      "id": "dense_cholesky_2048",
+      "label": "Dense Cholesky (2048\u00b2, 32 RHS)",
+      "category": "Dense Direct",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "potrf(L) + potrs(32 RHS) on SPD 2048 \u00d7 2048"
+    },
+    {
+      "id": "dense_lu_2048",
+      "label": "Dense LU (2048\u00b2, 32 RHS)",
+      "category": "Dense Direct",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "getrf + getrs(32 RHS) with partial pivoting on 2048 \u00d7 2048"
+    },
+    {
+      "id": "dense_qr_2048",
+      "label": "Dense Householder QR (2048\u00b2)",
+      "category": "Dense Direct",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "geqrf Householder QR factorization on 2048 \u00d7 2048"
+    },
+    {
+      "id": "blas1_dot_16m",
+      "label": "BLAS-1 Dot (16M elems)",
+      "category": "Bandwidth",
+      "metric": "gb_s",
+      "unit": "GB/s",
+      "higher_is_better": true,
+      "description": "Out-of-L2 dot(x, y) over 16,777,216 elements"
+    },
+    {
+      "id": "csr_spmv_3d_80",
+      "label": "CSR SpMV (3D 80\u00b3, 3.55M nnz)",
+      "category": "Sparse Ops",
+      "metric": "gb_s",
+      "unit": "GB/s",
+      "higher_is_better": true,
+      "description": "y = A \u00b7 x on 3D 7-point Poisson 80\u00b3 (n=512,000, nnz=3,545,600)"
+    },
+    {
+      "id": "csr_spmm_2d_256_k32",
+      "label": "CSR SpMM (2D 256\u00b2 \u00d7 32)",
+      "category": "Sparse Ops",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "C = A \u00b7 B on 2D 5-pt Poisson 256\u00b2 (n=65,536) \u00d7 32 RHS"
+    },
+    {
+      "id": "csr_spgemm_2d_128",
+      "label": "CSR SpGEMM (2D 128\u00b2, A\u00b7A)",
+      "category": "Sparse Ops",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "C = A \u00b7 A symbolic + numeric sparse matrix product (n=16,384)"
+    },
+    {
+      "id": "sparse_cholesky_2d_128",
+      "label": "Sparse Direct Cholesky (2D 128\u00b2)",
+      "category": "Sparse Direct",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Supernodal SPD Cholesky numeric factorize + solve (AMD ordering, n=16,384)"
+    },
+    {
+      "id": "pcg_jacobi_2d_256",
+      "label": "Jacobi-PCG (2D 256\u00b2)",
+      "category": "Iterative",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Jacobi-preconditioned Conjugate Gradient (n=65,536, shift=1e-2, tol=1e-5/1e-6)"
+    },
+    {
+      "id": "batched_gemm_4096x16",
+      "label": "Batched GEMM (4096 \u00d7 16\u00b2)",
+      "category": "Batched",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "Strided-batched 4096 \u00d7 (16 \u00d7 16 \u00d7 16) dense matrix multiply"
+    }
+  ],
+  "contenders": [
+    {
+      "id": "libresparse_metal_native",
+      "label": "libresparse (Metal Native)",
+      "kind": "libresparse",
+      "execution": "gpu",
+      "backend": "metal-native",
+      "color": "#0f766e"
+    },
+    {
+      "id": "libresparse_wgpu_msl",
+      "label": "libresparse (Metal wgpu-msl)",
+      "kind": "libresparse",
+      "execution": "gpu",
+      "backend": "metal",
+      "color": "#0891b2"
+    },
+    {
+      "id": "libresparse_wgpu_wgsl",
+      "label": "libresparse (WebGPU WGSL)",
+      "kind": "libresparse",
+      "execution": "gpu",
+      "backend": "webgpu",
+      "color": "#9333ea"
+    },
+    {
+      "id": "native_mps",
+      "label": "Native Apple MPSMatrix (Metal GPU)",
+      "kind": "native",
+      "execution": "gpu",
+      "backend": "mps",
+      "color": "#16a34a"
+    },
+    {
+      "id": "native_accelerate",
+      "label": "Native Apple Accelerate (AMX/CPU BLAS/LAPACK/Sparse)",
+      "kind": "native",
+      "execution": "cpu",
+      "backend": "accelerate",
+      "color": "#475569"
+    }
+  ],
+  "results": {
+    "dense_gemm_2048": {
+      "f32": {
+        "libresparse_metal_native": {
+          "status": "ok",
+          "time_ms": 107.7381,
+          "gflops": 159.46
+        },
+        "libresparse_wgpu_msl": {
+          "status": "ok",
+          "time_ms": 3.7737,
+          "gflops": 4552.516
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 3.9147,
+          "gflops": 4388.497
+        },
+        "native_mps": {
+          "status": "ok",
+          "time_ms": 2.1804,
+          "gflops": 7879.319
+        },
+        "native_accelerate": {
+          "status": "ok",
+          "time_ms": 5.1837,
+          "gflops": 3314.178
+        }
+      },
+      "f64": {
+        "libresparse_metal_native": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+        },
+        "libresparse_wgpu_msl": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_mps": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
+        },
+        "native_accelerate": {
+          "status": "ok",
+          "time_ms": 21.3323,
+          "gflops": 805.344
+        }
+      }
+    },
+    "dense_syrk_2048": {
+      "f32": {
+        "libresparse_metal_native": {
+          "status": "ok",
+          "time_ms": 50.3904,
+          "gflops": 170.468
+        },
+        "libresparse_wgpu_msl": {
+          "status": "ok",
+          "time_ms": 1.9741,
+          "gflops": 4351.354
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 2.4347,
+          "gflops": 3528.056
+        },
+        "native_mps": {
+          "status": "ok",
+          "time_ms": 2.4407,
+          "gflops": 3519.503,
+          "notes": "via MPSMatrixMultiplication A*A^T (no dedicated SYRK)"
+        },
+        "native_accelerate": {
+          "status": "ok",
+          "time_ms": 5.9909,
+          "gflops": 1433.836
+        }
+      },
+      "f64": {
+        "libresparse_metal_native": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+        },
+        "libresparse_wgpu_msl": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_mps": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
+        },
+        "native_accelerate": {
+          "status": "ok",
+          "time_ms": 11.7892,
+          "gflops": 728.63
+        }
+      }
+    },
+    "dense_cholesky_2048": {
+      "f32": {
+        "libresparse_metal_native": {
+          "status": "ok",
+          "time_ms": 14.8881,
+          "gflops": 210.352
+        },
+        "libresparse_wgpu_msl": {
+          "status": "ok",
+          "time_ms": 4.532,
+          "gflops": 691.036
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 4.7922,
+          "gflops": 653.502
+        },
+        "native_mps": {
+          "status": "ok",
+          "time_ms": 154.4494,
+          "gflops": 20.277
+        },
+        "native_accelerate": {
+          "status": "ok",
+          "time_ms": 2.1002,
+          "gflops": 1491.19
+        }
+      },
+      "f64": {
+        "libresparse_metal_native": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+        },
+        "libresparse_wgpu_msl": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_mps": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
+        },
+        "native_accelerate": {
+          "status": "ok",
+          "time_ms": 8.5217,
+          "gflops": 367.5
+        }
+      }
+    },
+    "dense_lu_2048": {
+      "f32": {
+        "libresparse_metal_native": {
+          "status": "ok",
+          "time_ms": 33.8563,
+          "gflops": 177.073
+        },
+        "libresparse_wgpu_msl": {
+          "status": "ok",
+          "time_ms": 10.7675,
+          "gflops": 556.773
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 13.0787,
+          "gflops": 458.385
+        },
+        "native_mps": {
+          "status": "ok",
+          "time_ms": 41.0273,
+          "gflops": 146.124
+        },
+        "native_accelerate": {
+          "status": "ok",
+          "time_ms": 9.2492,
+          "gflops": 648.17
+        }
+      },
+      "f64": {
+        "libresparse_metal_native": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+        },
+        "libresparse_wgpu_msl": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_mps": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
+        },
+        "native_accelerate": {
+          "status": "ok",
+          "time_ms": 16.456,
+          "gflops": 364.307
+        }
+      }
+    },
+    "dense_qr_2048": {
+      "f32": {
+        "libresparse_metal_native": {
+          "status": "ok",
+          "time_ms": 39.1152,
+          "gflops": 292.808
+        },
+        "libresparse_wgpu_msl": {
+          "status": "ok",
+          "time_ms": 27.2643,
+          "gflops": 420.082
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 30.8947,
+          "gflops": 370.719
+        },
+        "native_mps": {
+          "status": "unsupported",
+          "reason": "Apple MPSMatrix provides Cholesky and LU decompositions, but has no QR factorization API"
+        },
+        "native_accelerate": {
+          "status": "ok",
+          "time_ms": 40.36,
+          "gflops": 283.777
+        }
+      },
+      "f64": {
+        "libresparse_metal_native": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+        },
+        "libresparse_wgpu_msl": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_mps": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
+        },
+        "native_accelerate": {
+          "status": "ok",
+          "time_ms": 103.2252,
+          "gflops": 110.954
+        }
+      }
+    },
+    "blas1_dot_16m": {
+      "f32": {
+        "libresparse_metal_native": {
+          "status": "ok",
+          "time_ms": 0.4296,
+          "gb_s": 312.437
+        },
+        "libresparse_wgpu_msl": {
+          "status": "ok",
+          "time_ms": 0.7228,
+          "gb_s": 185.683
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 0.4657,
+          "gb_s": 288.201
+        },
+        "native_mps": {
+          "status": "unsupported",
+          "reason": "Apple MPSMatrix has no standalone BLAS-1 vector dot product kernel"
+        },
+        "native_accelerate": {
+          "status": "ok",
+          "time_ms": 0.7395,
+          "gb_s": 181.508
+        }
+      },
+      "f64": {
+        "libresparse_metal_native": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+        },
+        "libresparse_wgpu_msl": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_mps": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
+        },
+        "native_accelerate": {
+          "status": "ok",
+          "time_ms": 1.5433,
+          "gb_s": 173.942
+        }
+      }
+    },
+    "csr_spmv_3d_80": {
+      "f32": {
+        "libresparse_metal_native": {
+          "status": "ok",
+          "time_ms": 0.2723,
+          "gb_s": 126.715
+        },
+        "libresparse_wgpu_msl": {
+          "status": "ok",
+          "time_ms": 0.2962,
+          "gb_s": 116.502
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 0.2955,
+          "gb_s": 116.781
+        },
+        "native_mps": {
+          "status": "unsupported",
+          "reason": "Apple Metal / MPSMatrix has no GPU sparse matrix (CSR/BSR) SpMV API"
+        },
+        "native_accelerate": {
+          "status": "ok",
+          "time_ms": 5.3341,
+          "gb_s": 6.469
+        }
+      },
+      "f64": {
+        "libresparse_metal_native": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+        },
+        "libresparse_wgpu_msl": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_mps": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
+        },
+        "native_accelerate": {
+          "status": "ok",
+          "time_ms": 5.2603,
+          "gb_s": 10.035
+        }
+      }
+    },
+    "csr_spmm_2d_256_k32": {
+      "f32": {
+        "libresparse_metal_native": {
+          "status": "ok",
+          "time_ms": 0.2757,
+          "gflops": 75.815
+        },
+        "libresparse_wgpu_msl": {
+          "status": "ok",
+          "time_ms": 0.2995,
+          "gflops": 69.813
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 0.3038,
+          "gflops": 68.807
+        },
+        "native_mps": {
+          "status": "unsupported",
+          "reason": "Apple Metal / MPSMatrix has no GPU sparse\u00d7dense SpMM API"
+        },
+        "native_accelerate": {
+          "status": "ok",
+          "time_ms": 50.058,
+          "gflops": 0.418
+        }
+      },
+      "f64": {
+        "libresparse_metal_native": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+        },
+        "libresparse_wgpu_msl": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_mps": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
+        },
+        "native_accelerate": {
+          "status": "ok",
+          "time_ms": 55.6367,
+          "gflops": 0.376
+        }
+      }
+    },
+    "csr_spgemm_2d_128": {
+      "f32": {
+        "libresparse_metal_native": {
+          "status": "ok",
+          "time_ms": 2.0729
+        },
+        "libresparse_wgpu_msl": {
+          "status": "ok",
+          "time_ms": 2.8912
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 3.1513
+        },
+        "native_mps": {
+          "status": "unsupported",
+          "reason": "Apple Metal / MPSMatrix has no GPU sparse\u00d7sparse SpGEMM API"
+        },
+        "native_accelerate": {
+          "status": "unsupported",
+          "reason": "Apple Accelerate Sparse Solvers framework does not provide a sparse\u00d7sparse SpGEMM API"
+        }
+      },
+      "f64": {
+        "libresparse_metal_native": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+        },
+        "libresparse_wgpu_msl": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_mps": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
+        },
+        "native_accelerate": {
+          "status": "unsupported",
+          "reason": "Apple Accelerate Sparse Solvers framework does not provide a sparse\u00d7sparse SpGEMM API"
+        }
+      }
+    },
+    "sparse_cholesky_2d_128": {
+      "f32": {
+        "libresparse_metal_native": {
+          "status": "ok",
+          "time_ms": 3.302
+        },
+        "libresparse_wgpu_msl": {
+          "status": "ok",
+          "time_ms": 3.71
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 4.0489
+        },
+        "native_mps": {
+          "status": "unsupported",
+          "reason": "Apple Metal / MPSMatrix has no GPU sparse direct solver (Accelerate Sparse is CPU-only)"
+        },
+        "native_accelerate": {
+          "status": "ok",
+          "time_ms": 4.2296
+        }
+      },
+      "f64": {
+        "libresparse_metal_native": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+        },
+        "libresparse_wgpu_msl": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_mps": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
+        },
+        "native_accelerate": {
+          "status": "ok",
+          "time_ms": 4.4014
+        }
+      }
+    },
+    "pcg_jacobi_2d_256": {
+      "f32": {
+        "libresparse_metal_native": {
+          "status": "ok",
+          "time_ms": 6.229,
+          "iterations": 150
+        },
+        "libresparse_wgpu_msl": {
+          "status": "ok",
+          "time_ms": 6.5199,
+          "iterations": 150
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 6.7592,
+          "iterations": 150
+        },
+        "native_mps": {
+          "status": "unsupported",
+          "reason": "Apple Metal / MPSMatrix has no GPU sparse iterative Krylov solver API"
+        },
+        "native_accelerate": {
+          "status": "ok",
+          "time_ms": 105.7825
+        }
+      },
+      "f64": {
+        "libresparse_metal_native": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+        },
+        "libresparse_wgpu_msl": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_mps": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
+        },
+        "native_accelerate": {
+          "status": "ok",
+          "time_ms": 132.3947
+        }
+      }
+    },
+    "batched_gemm_4096x16": {
+      "f32": {
+        "libresparse_metal_native": {
+          "status": "ok",
+          "time_ms": 0.1372,
+          "gflops": 244.625
+        },
+        "libresparse_wgpu_msl": {
+          "status": "ok",
+          "time_ms": 0.2916,
+          "gflops": 115.06
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 0.188,
+          "gflops": 178.521
+        },
+        "native_mps": {
+          "status": "ok",
+          "time_ms": 0.2965,
+          "gflops": 113.168
+        },
+        "native_accelerate": {
+          "status": "ok",
+          "time_ms": 0.9094,
+          "gflops": 36.897,
+          "notes": "looped cblas_gemm (AMX/CPU)"
+        }
+      },
+      "f64": {
+        "libresparse_metal_native": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+        },
+        "libresparse_wgpu_msl": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_mps": {
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
+        },
+        "native_accelerate": {
+          "status": "ok",
+          "time_ms": 0.982,
+          "gflops": 34.168,
+          "notes": "looped cblas_gemm (AMX/CPU)"
+        }
+      }
+    }
+  }
+}

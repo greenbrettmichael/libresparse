@@ -96,6 +96,9 @@ jobs:
         if: ${{ inputs.run_benchmarks }}
         run: |
           mkdir -p artifacts/nvidia
+          python3 -W error scripts/run_hardware_benchmarks.py \
+            --platform nvidia \
+            --output artifacts/nvidia/hw_nvidia.json
           cargo bench --bench scale --features cuda 2>&1 | tee artifacts/nvidia/scale_cuda.log
           cargo bench --bench scale --features wgpu-spirv 2>&1 | tee artifacts/nvidia/scale_wgpu_spirv.log
           cargo bench --bench tensor_core --features cuda 2>&1 | tee artifacts/nvidia/tensor_core_cuda.log
@@ -173,6 +176,9 @@ jobs:
         if: ${{ inputs.run_benchmarks }}
         run: |
           mkdir -p artifacts/amd
+          python3 -W error scripts/run_hardware_benchmarks.py \
+            --platform amd \
+            --output artifacts/amd/hw_amd.json
           cargo bench --bench scale --features hip 2>&1 | tee artifacts/amd/scale_hip.log
           cargo bench --bench scale --features wgpu-spirv 2>&1 | tee artifacts/amd/scale_radv_spirv.log
           cargo bench --bench scale --features wgpu 2>&1 | tee artifacts/amd/scale_radv_wgpu.log
@@ -245,6 +251,9 @@ jobs:
         if: ${{ inputs.run_benchmarks }}
         run: |
           mkdir -p artifacts/intel
+          python3 -W error scripts/run_hardware_benchmarks.py \
+            --platform intel \
+            --output artifacts/intel/hw_intel.json
           cargo bench --bench scale --features wgpu-spirv 2>&1 | tee artifacts/intel/scale_anv_spirv.log
           cargo bench --bench scale --features wgpu 2>&1 | tee artifacts/intel/scale_anv_wgpu.log
           cp -r benches/data artifacts/intel/data || true
@@ -304,6 +313,9 @@ jobs:
         if: ${{ inputs.run_benchmarks }}
         run: |
           mkdir -p artifacts/apple
+          python3 -W error scripts/run_hardware_benchmarks.py \
+            --platform apple \
+            --output artifacts/apple/hw_apple.json
           cargo bench --bench scale --features metal 2>&1 | tee artifacts/apple/scale_metal_msl.log
           cargo bench --bench scale --features metal-native 2>&1 | tee artifacts/apple/scale_metal_native.log
           cargo bench --bench scale --features webgpu 2>&1 | tee artifacts/apple/scale_metal_webgpu.log
@@ -315,4 +327,46 @@ jobs:
         with:
           name: benchmarks-apple-${{ github.run_number }}
           path: artifacts/apple
+          retention-days: 30
+
+  merge-benchmarks:
+    name: Merge Cross-Hardware Benchmark JSON
+    needs: [nvidia-gpu, amd-gpu, intel-gpu, apple-gpu]
+    if: >-
+      always() &&
+      github.repository == 'greenbrettmichael/libresparse' &&
+      inputs.run_benchmarks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download platform benchmark artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: benchmarks-*-${{ github.run_number }}
+          path: downloaded-benchmarks
+          merge-multiple: false
+
+      - name: Merge into cross_hardware.json & regenerate charts
+        run: |
+          mkdir -p merged-benchmarks
+          INPUTS=$(find downloaded-benchmarks -name 'hw_*.json' | sort || true)
+          if [ -n "$INPUTS" ]; then
+            python3 -W error scripts/merge_hardware_benchmarks.py \
+              --preserve-existing \
+              --inputs $INPUTS \
+              --output benches/data/cross_hardware.json
+            python3 -W error scripts/generate_bench_charts.py
+            cp benches/data/cross_hardware.json merged-benchmarks/cross_hardware.json
+            cp -r docs/public/figures merged-benchmarks/figures
+          else
+            echo "No hw_*.json files produced in this run"
+          fi
+
+      - name: Upload merged cross-hardware JSON & figures
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmarks-cross-hardware-merged-${{ github.run_number }}
+          path: merged-benchmarks
           retention-days: 30

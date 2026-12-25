@@ -1,0 +1,670 @@
+{
+  "schema_version": 1,
+  "platform": {
+    "id": "nvidia",
+    "label": "NVIDIA CUDA (Discrete GPU)",
+    "short_label": "NVIDIA CUDA",
+    "gpu_class": "discrete"
+  },
+  "hardware": {
+    "host": "kingfisher",
+    "gpu": "NVIDIA GeForce RTX 4090",
+    "os": "Linux 7.0.0-56-generic",
+    "arch": "x86_64",
+    "driver": "NVIDIA 595.112.07",
+    "timestamp": "2026-12-24T23:56:56Z",
+    "git_sha": "b09d4ab"
+  },
+  "workloads": [
+    {
+      "id": "dense_gemm_2048",
+      "label": "Dense GEMM (2048\u00b3)",
+      "category": "Dense BLAS",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "C = A \u00b7 B (2048 \u00d7 2048 \u00d7 2048, column-major)"
+    },
+    {
+      "id": "dense_syrk_2048",
+      "label": "Dense SYRK (2048\u00b2)",
+      "category": "Dense BLAS",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "C = A \u00b7 A\u1d40 lower triangle (2048 \u00d7 2048)"
+    },
+    {
+      "id": "dense_cholesky_2048",
+      "label": "Dense Cholesky (2048\u00b2, 32 RHS)",
+      "category": "Dense Direct",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "potrf(L) + potrs(32 RHS) on SPD 2048 \u00d7 2048"
+    },
+    {
+      "id": "dense_lu_2048",
+      "label": "Dense LU (2048\u00b2, 32 RHS)",
+      "category": "Dense Direct",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "getrf + getrs(32 RHS) with partial pivoting on 2048 \u00d7 2048"
+    },
+    {
+      "id": "dense_qr_2048",
+      "label": "Dense Householder QR (2048\u00b2)",
+      "category": "Dense Direct",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "geqrf Householder QR factorization on 2048 \u00d7 2048"
+    },
+    {
+      "id": "blas1_dot_16m",
+      "label": "BLAS-1 Dot (16M elems)",
+      "category": "Bandwidth",
+      "metric": "gb_s",
+      "unit": "GB/s",
+      "higher_is_better": true,
+      "description": "Out-of-L2 dot(x, y) over 16,777,216 elements"
+    },
+    {
+      "id": "csr_spmv_3d_80",
+      "label": "CSR SpMV (3D 80\u00b3, 3.55M nnz)",
+      "category": "Sparse Ops",
+      "metric": "gb_s",
+      "unit": "GB/s",
+      "higher_is_better": true,
+      "description": "y = A \u00b7 x on 3D 7-point Poisson 80\u00b3 (n=512,000, nnz=3,545,600)"
+    },
+    {
+      "id": "csr_spmm_2d_256_k32",
+      "label": "CSR SpMM (2D 256\u00b2 \u00d7 32)",
+      "category": "Sparse Ops",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "C = A \u00b7 B on 2D 5-pt Poisson 256\u00b2 (n=65,536) \u00d7 32 RHS"
+    },
+    {
+      "id": "csr_spgemm_2d_128",
+      "label": "CSR SpGEMM (2D 128\u00b2, A\u00b7A)",
+      "category": "Sparse Ops",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "C = A \u00b7 A symbolic + numeric sparse matrix product (n=16,384)"
+    },
+    {
+      "id": "sparse_cholesky_2d_128",
+      "label": "Sparse Direct Cholesky (2D 128\u00b2)",
+      "category": "Sparse Direct",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Supernodal SPD Cholesky numeric factorize + solve (AMD ordering, n=16,384)"
+    },
+    {
+      "id": "pcg_jacobi_2d_256",
+      "label": "Jacobi-PCG (2D 256\u00b2)",
+      "category": "Iterative",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Jacobi-preconditioned Conjugate Gradient (n=65,536, shift=1e-2, tol=1e-5/1e-6)"
+    },
+    {
+      "id": "batched_gemm_4096x16",
+      "label": "Batched GEMM (4096 \u00d7 16\u00b2)",
+      "category": "Batched",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "Strided-batched 4096 \u00d7 (16 \u00d7 16 \u00d7 16) dense matrix multiply"
+    }
+  ],
+  "contenders": [
+    {
+      "id": "libresparse_cuda",
+      "label": "libresparse (CUDA)",
+      "kind": "libresparse",
+      "execution": "gpu",
+      "backend": "cuda",
+      "color": "#2563eb"
+    },
+    {
+      "id": "libresparse_wgpu_spirv",
+      "label": "libresparse (Vulkan SPIR-V)",
+      "kind": "libresparse",
+      "execution": "gpu",
+      "backend": "wgpu-spirv",
+      "color": "#ea580c"
+    },
+    {
+      "id": "libresparse_wgpu_wgsl",
+      "label": "libresparse (WebGPU WGSL)",
+      "kind": "libresparse",
+      "execution": "gpu",
+      "backend": "wgpu",
+      "color": "#9333ea"
+    },
+    {
+      "id": "native_cuda",
+      "label": "Native NVIDIA CUDA (cuBLAS/cuSPARSE/cuSOLVER/cuDSS)",
+      "kind": "native",
+      "execution": "gpu",
+      "backend": "cuda",
+      "color": "#76b900"
+    }
+  ],
+  "results": {
+    "dense_gemm_2048": {
+      "f32": {
+        "libresparse_cuda": {
+          "status": "ok",
+          "time_ms": 0.3468,
+          "gflops": 49536.548
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 0.5493,
+          "gflops": 31278.551
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 0.5217,
+          "gflops": 32929.038
+        },
+        "native_cuda": {
+          "status": "unavailable",
+          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+        }
+      },
+      "f64": {
+        "libresparse_cuda": {
+          "status": "ok",
+          "time_ms": 13.4322,
+          "gflops": 1279.003
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 29.5516,
+          "gflops": 581.351
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_cuda": {
+          "status": "unavailable",
+          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+        }
+      }
+    },
+    "dense_syrk_2048": {
+      "f32": {
+        "libresparse_cuda": {
+          "status": "ok",
+          "time_ms": 0.3302,
+          "gflops": 26013.236
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 0.3976,
+          "gflops": 21606.474
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 0.4833,
+          "gflops": 17775.122
+        },
+        "native_cuda": {
+          "status": "unavailable",
+          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+        }
+      },
+      "f64": {
+        "libresparse_cuda": {
+          "status": "ok",
+          "time_ms": 8.1083,
+          "gflops": 1059.395
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 17.1727,
+          "gflops": 500.21
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_cuda": {
+          "status": "unavailable",
+          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+        }
+      }
+    },
+    "dense_cholesky_2048": {
+      "f32": {
+        "libresparse_cuda": {
+          "status": "ok",
+          "time_ms": 1.7096,
+          "gflops": 1831.883
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 1.5417,
+          "gflops": 2031.327
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 1.9204,
+          "gflops": 1630.812
+        },
+        "native_cuda": {
+          "status": "unavailable",
+          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+        }
+      },
+      "f64": {
+        "libresparse_cuda": {
+          "status": "ok",
+          "time_ms": 6.5249,
+          "gflops": 479.971
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 15.1589,
+          "gflops": 206.595
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_cuda": {
+          "status": "unavailable",
+          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+        }
+      }
+    },
+    "dense_lu_2048": {
+      "f32": {
+        "libresparse_cuda": {
+          "status": "ok",
+          "time_ms": 4.9787,
+          "gflops": 1204.132
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 5.1365,
+          "gflops": 1167.144
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 5.493,
+          "gflops": 1091.394
+        },
+        "native_cuda": {
+          "status": "unavailable",
+          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+        }
+      },
+      "f64": {
+        "libresparse_cuda": {
+          "status": "ok",
+          "time_ms": 16.2708,
+          "gflops": 368.456
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 50.5132,
+          "gflops": 118.683
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_cuda": {
+          "status": "unavailable",
+          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+        }
+      }
+    },
+    "dense_qr_2048": {
+      "f32": {
+        "libresparse_cuda": {
+          "status": "ok",
+          "time_ms": 15.5362,
+          "gflops": 737.198
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 14.3122,
+          "gflops": 800.246
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 16.3992,
+          "gflops": 698.404
+        },
+        "native_cuda": {
+          "status": "unavailable",
+          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+        }
+      },
+      "f64": {
+        "libresparse_cuda": {
+          "status": "ok",
+          "time_ms": 49.1958,
+          "gflops": 232.809
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 47.536,
+          "gflops": 240.939
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_cuda": {
+          "status": "unavailable",
+          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+        }
+      }
+    },
+    "blas1_dot_16m": {
+      "f32": {
+        "libresparse_cuda": {
+          "status": "ok",
+          "time_ms": 0.154,
+          "gb_s": 871.351
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 0.2945,
+          "gb_s": 455.731
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 0.3126,
+          "gb_s": 429.37
+        },
+        "native_cuda": {
+          "status": "unavailable",
+          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+        }
+      },
+      "f64": {
+        "libresparse_cuda": {
+          "status": "ok",
+          "time_ms": 0.306,
+          "gb_s": 877.123
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 0.3583,
+          "gb_s": 749.29
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_cuda": {
+          "status": "unavailable",
+          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+        }
+      }
+    },
+    "csr_spmv_3d_80": {
+      "f32": {
+        "libresparse_cuda": {
+          "status": "ok",
+          "time_ms": 0.0248,
+          "gb_s": 1389.523
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 0.1066,
+          "gb_s": 323.631
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 0.1065,
+          "gb_s": 324.06
+        },
+        "native_cuda": {
+          "status": "unavailable",
+          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+        }
+      },
+      "f64": {
+        "libresparse_cuda": {
+          "status": "ok",
+          "time_ms": 0.049,
+          "gb_s": 1076.609
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 0.1339,
+          "gb_s": 394.293
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_cuda": {
+          "status": "unavailable",
+          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+        }
+      }
+    },
+    "csr_spmm_2d_256_k32": {
+      "f32": {
+        "libresparse_cuda": {
+          "status": "ok",
+          "time_ms": 0.0211,
+          "gflops": 991.839
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 0.1021,
+          "gflops": 204.696
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 0.0594,
+          "gflops": 351.799
+        },
+        "native_cuda": {
+          "status": "unavailable",
+          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+        }
+      },
+      "f64": {
+        "libresparse_cuda": {
+          "status": "ok",
+          "time_ms": 0.0431,
+          "gflops": 485.001
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 0.1216,
+          "gflops": 171.943
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_cuda": {
+          "status": "unavailable",
+          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+        }
+      }
+    },
+    "csr_spgemm_2d_128": {
+      "f32": {
+        "libresparse_cuda": {
+          "status": "ok",
+          "time_ms": 0.1287
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 0.3386
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 0.3499
+        },
+        "native_cuda": {
+          "status": "unavailable",
+          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+        }
+      },
+      "f64": {
+        "libresparse_cuda": {
+          "status": "ok",
+          "time_ms": 0.1425
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 0.2759
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_cuda": {
+          "status": "unavailable",
+          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+        }
+      }
+    },
+    "sparse_cholesky_2d_128": {
+      "f32": {
+        "libresparse_cuda": {
+          "status": "ok",
+          "time_ms": 1.3808
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 2.6513
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 1.653
+        },
+        "native_cuda": {
+          "status": "unavailable",
+          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+        }
+      },
+      "f64": {
+        "libresparse_cuda": {
+          "status": "ok",
+          "time_ms": 3.1587
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 3.5385
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_cuda": {
+          "status": "unavailable",
+          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+        }
+      }
+    },
+    "pcg_jacobi_2d_256": {
+      "f32": {
+        "libresparse_cuda": {
+          "status": "ok",
+          "time_ms": 2.5594,
+          "iterations": 150
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 5.6519,
+          "iterations": 150
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 4.9067,
+          "iterations": 150
+        },
+        "native_cuda": {
+          "status": "unavailable",
+          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+        }
+      },
+      "f64": {
+        "libresparse_cuda": {
+          "status": "ok",
+          "time_ms": 3.6393,
+          "iterations": 180
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 9.4361,
+          "iterations": 180
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_cuda": {
+          "status": "unavailable",
+          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+        }
+      }
+    },
+    "batched_gemm_4096x16": {
+      "f32": {
+        "libresparse_cuda": {
+          "status": "ok",
+          "time_ms": 0.0188,
+          "gflops": 1780.643
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 0.1126,
+          "gflops": 298.052
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 0.0799,
+          "gflops": 420.071
+        },
+        "native_cuda": {
+          "status": "unavailable",
+          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+        }
+      },
+      "f64": {
+        "libresparse_cuda": {
+          "status": "ok",
+          "time_ms": 0.039,
+          "gflops": 860.613
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 0.1749,
+          "gflops": 191.836
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_cuda": {
+          "status": "unavailable",
+          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+        }
+      }
+    }
+  }
+}

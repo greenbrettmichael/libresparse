@@ -24,7 +24,12 @@
 //! - `cargo bench --bench scale --features wgpu`
 
 #![cfg_attr(
-    not(any(feature = "cuda", feature = "wgpu")),
+    not(any(
+        feature = "cuda",
+        feature = "hip",
+        feature = "wgpu",
+        all(feature = "metal-native", target_vendor = "apple")
+    )),
     allow(dead_code, unused_imports)
 )]
 
@@ -47,7 +52,7 @@ use libresparse::{
     syrk, syrk_strided_batched, trsm, trsm_strided_batched, trsv,
 };
 
-#[cfg(any(feature = "cuda", feature = "wgpu-spirv"))]
+#[cfg(any(feature = "cuda", feature = "hip", feature = "wgpu-spirv"))]
 use libresparse::{
     RefinementConfig, mixed_precision_dense_cholesky_solve, mixed_precision_sparse_cholesky_solve,
 };
@@ -2443,7 +2448,7 @@ fn run_suite<F: BenchFloat>(client: &Client, backend_name: &str) {
     }
 }
 
-#[cfg(any(feature = "cuda", feature = "wgpu-spirv"))]
+#[cfg(any(feature = "cuda", feature = "hip", feature = "wgpu-spirv"))]
 fn run_mixed_precision(client: &Client, backend_name: &str) {
     if !should_run(11) {
         return;
@@ -2565,15 +2570,64 @@ fn main() {
         run_mixed_precision(&client, "cuda");
     }
 
-    #[cfg(all(feature = "wgpu-spirv", not(feature = "cuda")))]
+    #[cfg(all(feature = "hip", not(feature = "cuda")))]
     {
-        let client = libresparse::GpuContext::wgpu().into_client();
-        run_suite::<f64>(&client, "wgpu-spirv");
-        run_suite::<f32>(&client, "wgpu-spirv");
-        run_mixed_precision(&client, "wgpu-spirv");
+        let client = libresparse::GpuContext::hip_default().into_client();
+        run_suite::<f64>(&client, "hip");
+        run_suite::<f32>(&client, "hip");
+        run_mixed_precision(&client, "hip");
     }
 
-    #[cfg(all(feature = "wgpu", not(feature = "wgpu-spirv"), not(feature = "cuda")))]
+    #[cfg(all(
+        feature = "metal-native",
+        target_vendor = "apple",
+        not(feature = "cuda"),
+        not(feature = "hip")
+    ))]
+    {
+        let client = libresparse::GpuContext::metal_native_default().into_client();
+        run_suite::<f32>(&client, "metal-native");
+    }
+
+    #[cfg(all(
+        feature = "wgpu-msl",
+        not(feature = "cuda"),
+        not(feature = "hip"),
+        not(all(feature = "metal-native", target_vendor = "apple"))
+    ))]
+    {
+        let client = libresparse::GpuContext::wgpu().into_client();
+        run_suite::<f32>(&client, "wgpu-msl");
+    }
+
+    #[cfg(all(
+        feature = "wgpu-spirv",
+        not(feature = "cuda"),
+        not(feature = "hip"),
+        not(feature = "wgpu-msl"),
+        not(all(feature = "metal-native", target_vendor = "apple"))
+    ))]
+    {
+        let ctx = libresparse::GpuContext::wgpu();
+        let has_f64 = ctx.supports_f64();
+        let client = ctx.into_client();
+        if has_f64 {
+            run_suite::<f64>(&client, "wgpu-spirv");
+        }
+        run_suite::<f32>(&client, "wgpu-spirv");
+        if has_f64 {
+            run_mixed_precision(&client, "wgpu-spirv");
+        }
+    }
+
+    #[cfg(all(
+        feature = "wgpu",
+        not(feature = "wgpu-spirv"),
+        not(feature = "wgpu-msl"),
+        not(feature = "cuda"),
+        not(feature = "hip"),
+        not(all(feature = "metal-native", target_vendor = "apple"))
+    ))]
     {
         let client = libresparse::GpuContext::wgpu().into_client();
         run_suite::<f32>(&client, "wgpu");

@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 370" width="960" height="370" role="img" aria-label="Cross-Hardware Workload Coverage &amp; GPU Capability Matrix (12 Standardized Workloads)">
+  <title>Cross-Hardware Workload Coverage &amp; GPU Capability Matrix (12 Standardized Workloads)</title>
+  <style>
+    .title { font: 700 16px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+    .subtitle { font: 400 11.5px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #475569; }
+    .panel-title { font: 600 13px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+    .label { font: 500 11px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+    .label-muted { font: 400 10.5px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #475569; }
+    .tick { font: 400 10px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; fill: #64748b; }
+    .val { font: 600 10px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; fill: #0f172a; }
+    .legend { font: 500 11px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+    .footnote { font: 400 10px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #64748b; }
+  </style>
+  <rect x="0.5" y="0.5" width="959" height="369" rx="12" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="24" y="30" class="title">Cross-Hardware Workload Coverage &amp; GPU Capability Matrix (12 Standardized Workloads)</text>
+  <text x="24" y="48" class="subtitle">Left: f32 GPU workload coverage (libresparse vs native vendor GPU libraries) · Right: f64 GPU coverage &amp; explicit capability gaps</text>
+  <rect x="24.0" y="65.0" width="11" height="11" rx="2.5" fill="#2563eb"/>
+  <text x="40.0" y="74.0" class="legend">libresparse GPU (best backend)</text>
+  <rect x="245.0" y="65.0" width="11" height="11" rx="2.5" fill="#76b900"/>
+  <text x="261.0" y="74.0" class="legend">Native Vendor GPU Library</text>
+  <rect x="433.5" y="65.0" width="11" height="11" rx="2.5" fill="#cbd5e1"/>
+  <text x="449.5" y="74.0" class="legend">Unsupported / Unavailable gap</text>
+  <text x="30" y="98" class="panel-title">Single-Precision (f32) GPU Coverage</text>
+  <line x1="165.0" y1="112" x2="165.0" y2="320" stroke="#e2e8f0"/>
+  <text x="165.0" y="336" text-anchor="middle" class="tick">0/12</text>
+  <line x1="236.2" y1="112" x2="236.2" y2="320" stroke="#e2e8f0"/>
+  <text x="236.2" y="336" text-anchor="middle" class="tick">3/12</text>
+  <line x1="307.5" y1="112" x2="307.5" y2="320" stroke="#e2e8f0"/>
+  <text x="307.5" y="336" text-anchor="middle" class="tick">6/12</text>
+  <line x1="378.8" y1="112" x2="378.8" y2="320" stroke="#e2e8f0"/>
+  <text x="378.8" y="336" text-anchor="middle" class="tick">9/12</text>
+  <line x1="450.0" y1="112" x2="450.0" y2="320" stroke="#e2e8f0"/>
+  <text x="450.0" y="336" text-anchor="middle" class="tick">12/12</text>
+  <text x="157" y="130" text-anchor="end" class="label">NVIDIA CUDA</text>
+  <text x="157" y="144" text-anchor="end" class="label-muted">NVIDIA GeForce RTX 40…</text>
+  <rect x="165" y="119" width="285" height="12" rx="3" fill="#f1f5f9"/>
+  <rect x="165" y="119" width="285.0" height="12" rx="3" fill="#2563eb"/>
+  <text x="455.0" y="129" class="val">12/12</text>
+  <rect x="165" y="137" width="285" height="12" rx="3" fill="#f1f5f9"/>
+  <text x="171" y="147" class="label-muted">SDK unavailable</text>
+  <rect x="25" y="164" width="460" height="46" rx="4" fill="#f8fafc"/>
+  <text x="157" y="182" text-anchor="end" class="label">AMD Integrated</text>
+  <text x="157" y="196" text-anchor="end" class="label-muted">AMD Radeon 760M Graph…</text>
+  <rect x="165" y="171" width="285" height="12" rx="3" fill="#f1f5f9"/>
+  <rect x="165" y="171" width="285.0" height="12" rx="3" fill="#2563eb"/>
+  <text x="455.0" y="181" class="val">12/12</text>
+  <rect x="165" y="189" width="285" height="12" rx="3" fill="#f1f5f9"/>
+  <rect x="165" y="189" width="261.2" height="12" rx="3" fill="#76b900"/>
+  <text x="431.2" y="199" class="val">11/12</text>
+  <text x="157" y="234" text-anchor="end" class="label">Intel Integrated</text>
+  <text x="157" y="248" text-anchor="end" class="label-muted">Intel Corporation Ald…</text>
+  <rect x="165" y="223" width="285" height="12" rx="3" fill="#f1f5f9"/>
+  <rect x="165" y="223" width="285.0" height="12" rx="3" fill="#2563eb"/>
+  <text x="455.0" y="233" class="val">12/12</text>
+  <rect x="165" y="241" width="285" height="12" rx="3" fill="#f1f5f9"/>
+  <text x="171" y="251" class="label-muted">Unsupported</text>
+  <rect x="25" y="268" width="460" height="46" rx="4" fill="#f8fafc"/>
+  <text x="157" y="286" text-anchor="end" class="label">Apple Metal</text>
+  <text x="157" y="300" text-anchor="end" class="label-muted">Apple M4 Max (40-core…</text>
+  <rect x="165" y="275" width="285" height="12" rx="3" fill="#f1f5f9"/>
+  <rect x="165" y="275" width="285.0" height="12" rx="3" fill="#2563eb"/>
+  <text x="455.0" y="285" class="val">12/12</text>
+  <rect x="165" y="293" width="285" height="12" rx="3" fill="#f1f5f9"/>
+  <rect x="165" y="293" width="118.8" height="12" rx="3" fill="#76b900"/>
+  <text x="288.8" y="303" class="val">5/12</text>
+  <text x="490" y="98" class="panel-title">Double-Precision (f64) GPU Coverage</text>
+  <line x1="625.0" y1="112" x2="625.0" y2="320" stroke="#e2e8f0"/>
+  <text x="625.0" y="336" text-anchor="middle" class="tick">0/12</text>
+  <line x1="696.2" y1="112" x2="696.2" y2="320" stroke="#e2e8f0"/>
+  <text x="696.2" y="336" text-anchor="middle" class="tick">3/12</text>
+  <line x1="767.5" y1="112" x2="767.5" y2="320" stroke="#e2e8f0"/>
+  <text x="767.5" y="336" text-anchor="middle" class="tick">6/12</text>
+  <line x1="838.8" y1="112" x2="838.8" y2="320" stroke="#e2e8f0"/>
+  <text x="838.8" y="336" text-anchor="middle" class="tick">9/12</text>
+  <line x1="910.0" y1="112" x2="910.0" y2="320" stroke="#e2e8f0"/>
+  <text x="910.0" y="336" text-anchor="middle" class="tick">12/12</text>
+  <text x="617" y="130" text-anchor="end" class="label">NVIDIA CUDA</text>
+  <text x="617" y="144" text-anchor="end" class="label-muted">NVIDIA GeForce RTX 40…</text>
+  <rect x="625" y="119" width="285" height="12" rx="3" fill="#f1f5f9"/>
+  <rect x="625" y="119" width="285.0" height="12" rx="3" fill="#2563eb"/>
+  <text x="915.0" y="129" class="val">12/12</text>
+  <rect x="625" y="137" width="285" height="12" rx="3" fill="#f1f5f9"/>
+  <text x="631" y="147" class="label-muted">SDK unavailable</text>
+  <rect x="485" y="164" width="460" height="46" rx="4" fill="#f8fafc"/>
+  <text x="617" y="182" text-anchor="end" class="label">AMD Integrated</text>
+  <text x="617" y="196" text-anchor="end" class="label-muted">AMD Radeon 760M Graph…</text>
+  <rect x="625" y="171" width="285" height="12" rx="3" fill="#f1f5f9"/>
+  <rect x="625" y="171" width="285.0" height="12" rx="3" fill="#2563eb"/>
+  <text x="915.0" y="181" class="val">12/12</text>
+  <rect x="625" y="189" width="285" height="12" rx="3" fill="#f1f5f9"/>
+  <rect x="625" y="189" width="261.2" height="12" rx="3" fill="#76b900"/>
+  <text x="891.2" y="199" class="val">11/12</text>
+  <text x="617" y="234" text-anchor="end" class="label">Intel Integrated</text>
+  <text x="617" y="248" text-anchor="end" class="label-muted">Intel Corporation Ald…</text>
+  <rect x="625" y="223" width="285" height="12" rx="3" fill="#f1f5f9"/>
+  <text x="631" y="233" class="label-muted">Unsupported</text>
+  <rect x="625" y="241" width="285" height="12" rx="3" fill="#f1f5f9"/>
+  <text x="631" y="251" class="label-muted">Unsupported</text>
+  <rect x="485" y="268" width="460" height="46" rx="4" fill="#f8fafc"/>
+  <text x="617" y="286" text-anchor="end" class="label">Apple Metal</text>
+  <text x="617" y="300" text-anchor="end" class="label-muted">Apple M4 Max (40-core…</text>
+  <rect x="625" y="275" width="285" height="12" rx="3" fill="#f1f5f9"/>
+  <text x="631" y="285" class="label-muted">Unsupported</text>
+  <rect x="625" y="293" width="285" height="12" rx="3" fill="#f1f5f9"/>
+  <text x="631" y="303" class="label-muted">Unsupported</text>
+  <text x="24" y="356" class="footnote">Source: benches/data/cross_hardware.json · Generated 2026-12-25T00:17:04Z · Unsupported &amp; unavailable native options explicitly recorded</text>
+</svg>

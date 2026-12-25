@@ -1,0 +1,795 @@
+{
+  "schema_version": 1,
+  "platform": {
+    "id": "amd",
+    "label": "AMD Integrated (ROCm / Mesa RADV)",
+    "short_label": "AMD Integrated",
+    "gpu_class": "integrated"
+  },
+  "hardware": {
+    "host": "ibis",
+    "gpu": "AMD Radeon 760M Graphics (gfx1103)",
+    "os": "Linux 7.0.0-56-generic",
+    "arch": "x86_64",
+    "driver": "ROCm 7.1.0-0ubuntu2",
+    "timestamp": "2026-12-25T00:08:38Z",
+    "git_sha": "b09d4ab"
+  },
+  "workloads": [
+    {
+      "id": "dense_gemm_2048",
+      "label": "Dense GEMM (2048\u00b3)",
+      "category": "Dense BLAS",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "C = A \u00b7 B (2048 \u00d7 2048 \u00d7 2048, column-major)"
+    },
+    {
+      "id": "dense_syrk_2048",
+      "label": "Dense SYRK (2048\u00b2)",
+      "category": "Dense BLAS",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "C = A \u00b7 A\u1d40 lower triangle (2048 \u00d7 2048)"
+    },
+    {
+      "id": "dense_cholesky_2048",
+      "label": "Dense Cholesky (2048\u00b2, 32 RHS)",
+      "category": "Dense Direct",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "potrf(L) + potrs(32 RHS) on SPD 2048 \u00d7 2048"
+    },
+    {
+      "id": "dense_lu_2048",
+      "label": "Dense LU (2048\u00b2, 32 RHS)",
+      "category": "Dense Direct",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "getrf + getrs(32 RHS) with partial pivoting on 2048 \u00d7 2048"
+    },
+    {
+      "id": "dense_qr_2048",
+      "label": "Dense Householder QR (2048\u00b2)",
+      "category": "Dense Direct",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "geqrf Householder QR factorization on 2048 \u00d7 2048"
+    },
+    {
+      "id": "blas1_dot_16m",
+      "label": "BLAS-1 Dot (16M elems)",
+      "category": "Bandwidth",
+      "metric": "gb_s",
+      "unit": "GB/s",
+      "higher_is_better": true,
+      "description": "Out-of-L2 dot(x, y) over 16,777,216 elements"
+    },
+    {
+      "id": "csr_spmv_3d_80",
+      "label": "CSR SpMV (3D 80\u00b3, 3.55M nnz)",
+      "category": "Sparse Ops",
+      "metric": "gb_s",
+      "unit": "GB/s",
+      "higher_is_better": true,
+      "description": "y = A \u00b7 x on 3D 7-point Poisson 80\u00b3 (n=512,000, nnz=3,545,600)"
+    },
+    {
+      "id": "csr_spmm_2d_256_k32",
+      "label": "CSR SpMM (2D 256\u00b2 \u00d7 32)",
+      "category": "Sparse Ops",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "C = A \u00b7 B on 2D 5-pt Poisson 256\u00b2 (n=65,536) \u00d7 32 RHS"
+    },
+    {
+      "id": "csr_spgemm_2d_128",
+      "label": "CSR SpGEMM (2D 128\u00b2, A\u00b7A)",
+      "category": "Sparse Ops",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "C = A \u00b7 A symbolic + numeric sparse matrix product (n=16,384)"
+    },
+    {
+      "id": "sparse_cholesky_2d_128",
+      "label": "Sparse Direct Cholesky (2D 128\u00b2)",
+      "category": "Sparse Direct",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Supernodal SPD Cholesky numeric factorize + solve (AMD ordering, n=16,384)"
+    },
+    {
+      "id": "pcg_jacobi_2d_256",
+      "label": "Jacobi-PCG (2D 256\u00b2)",
+      "category": "Iterative",
+      "metric": "time_ms",
+      "unit": "ms",
+      "higher_is_better": false,
+      "description": "Jacobi-preconditioned Conjugate Gradient (n=65,536, shift=1e-2, tol=1e-5/1e-6)"
+    },
+    {
+      "id": "batched_gemm_4096x16",
+      "label": "Batched GEMM (4096 \u00d7 16\u00b2)",
+      "category": "Batched",
+      "metric": "gflops",
+      "unit": "GFLOP/s",
+      "higher_is_better": true,
+      "description": "Strided-batched 4096 \u00d7 (16 \u00d7 16 \u00d7 16) dense matrix multiply"
+    }
+  ],
+  "contenders": [
+    {
+      "id": "libresparse_hip",
+      "label": "libresparse (ROCm / HIP)",
+      "kind": "libresparse",
+      "execution": "gpu",
+      "backend": "hip",
+      "color": "#dc2626"
+    },
+    {
+      "id": "libresparse_wgpu_spirv",
+      "label": "libresparse (Vulkan SPIR-V / RADV)",
+      "kind": "libresparse",
+      "execution": "gpu",
+      "backend": "wgpu-spirv",
+      "color": "#ea580c"
+    },
+    {
+      "id": "libresparse_wgpu_wgsl",
+      "label": "libresparse (WebGPU WGSL / RADV)",
+      "kind": "libresparse",
+      "execution": "gpu",
+      "backend": "wgpu",
+      "color": "#9333ea"
+    },
+    {
+      "id": "native_rocm",
+      "label": "Native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER)",
+      "kind": "native",
+      "execution": "gpu",
+      "backend": "rocm",
+      "color": "#b91c1c"
+    },
+    {
+      "id": "native_suitesparse_cpu",
+      "label": "Native SuiteSparse CHOLMOD (CPU Reference)",
+      "kind": "native",
+      "execution": "cpu",
+      "backend": "suitesparse",
+      "color": "#64748b"
+    }
+  ],
+  "results": {
+    "dense_gemm_2048": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 17.5627,
+          "gflops": 978.204
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 19.9434,
+          "gflops": 861.429
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 19.941,
+          "gflops": 861.534
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 17.1285,
+          "gflops": 1002.999
+        },
+        "native_suitesparse_cpu": {
+          "status": "unsupported",
+          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 211.296,
+          "gflops": 81.307
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 210.8278,
+          "gflops": 81.488
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 211.2063,
+          "gflops": 81.342
+        },
+        "native_suitesparse_cpu": {
+          "status": "unsupported",
+          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+        }
+      }
+    },
+    "dense_syrk_2048": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 11.4555,
+          "gflops": 749.85
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 12.4545,
+          "gflops": 689.705
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 12.4359,
+          "gflops": 690.738
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 12.1416,
+          "gflops": 707.48
+        },
+        "native_suitesparse_cpu": {
+          "status": "unsupported",
+          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 108.07,
+          "gflops": 79.485
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 108.513,
+          "gflops": 79.16
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 107.6883,
+          "gflops": 79.767
+        },
+        "native_suitesparse_cpu": {
+          "status": "unsupported",
+          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+        }
+      }
+    },
+    "dense_cholesky_2048": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 14.9688,
+          "gflops": 209.218
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 22.8872,
+          "gflops": 136.834
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 22.9047,
+          "gflops": 136.729
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 27.74,
+          "gflops": 112.897
+        },
+        "native_suitesparse_cpu": {
+          "status": "unsupported",
+          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 51.7151,
+          "gflops": 60.558
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 60.5487,
+          "gflops": 51.723
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 110.1481,
+          "gflops": 28.432
+        },
+        "native_suitesparse_cpu": {
+          "status": "unsupported",
+          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+        }
+      }
+    },
+    "dense_lu_2048": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 23.4683,
+          "gflops": 255.453
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 30.4558,
+          "gflops": 196.844
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 31.5579,
+          "gflops": 189.97
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 27.8637,
+          "gflops": 215.157
+        },
+        "native_suitesparse_cpu": {
+          "status": "unsupported",
+          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 89.3352,
+          "gflops": 67.107
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 102.9085,
+          "gflops": 58.256
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 108.215,
+          "gflops": 55.4
+        },
+        "native_suitesparse_cpu": {
+          "status": "unsupported",
+          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+        }
+      }
+    },
+    "dense_qr_2048": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 68.5701,
+          "gflops": 167.03
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 91.3377,
+          "gflops": 125.394
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 92.8835,
+          "gflops": 123.308
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 61.0801,
+          "gflops": 187.512
+        },
+        "native_suitesparse_cpu": {
+          "status": "unsupported",
+          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 215.732,
+          "gflops": 53.09
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 260.5982,
+          "gflops": 43.95
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 241.6657,
+          "gflops": 47.393
+        },
+        "native_suitesparse_cpu": {
+          "status": "unsupported",
+          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+        }
+      }
+    },
+    "blas1_dot_16m": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 3.5943,
+          "gb_s": 37.342
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 4.1211,
+          "gb_s": 32.568
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 4.0729,
+          "gb_s": 32.954
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 5.3238,
+          "gb_s": 25.211
+        },
+        "native_suitesparse_cpu": {
+          "status": "unsupported",
+          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 7.2153,
+          "gb_s": 37.204
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 7.9737,
+          "gb_s": 33.665
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 9.91,
+          "gb_s": 27.087
+        },
+        "native_suitesparse_cpu": {
+          "status": "unsupported",
+          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+        }
+      }
+    },
+    "csr_spmv_3d_80": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 1.1578,
+          "gb_s": 29.806
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 1.2422,
+          "gb_s": 27.78
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 1.1984,
+          "gb_s": 28.797
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 0.9913,
+          "gb_s": 34.813
+        },
+        "native_suitesparse_cpu": {
+          "status": "unsupported",
+          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 1.6599,
+          "gb_s": 31.802
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 1.9411,
+          "gb_s": 27.195
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 1.6191,
+          "gb_s": 32.603
+        },
+        "native_suitesparse_cpu": {
+          "status": "unsupported",
+          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+        }
+      }
+    },
+    "csr_spmm_2d_256_k32": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 0.9629,
+          "gflops": 21.712
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 1.2946,
+          "gflops": 16.149
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 1.1766,
+          "gflops": 17.769
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 1.3684,
+          "gflops": 15.277
+        },
+        "native_suitesparse_cpu": {
+          "status": "unsupported",
+          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 2.0087,
+          "gflops": 10.408
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 2.9361,
+          "gflops": 7.12
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 2.3922,
+          "gflops": 8.739
+        },
+        "native_suitesparse_cpu": {
+          "status": "unsupported",
+          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+        }
+      }
+    },
+    "csr_spgemm_2d_128": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 3.8863
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 3.185
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 2.9113
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 1.0178
+        },
+        "native_suitesparse_cpu": {
+          "status": "unsupported",
+          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 4.0483
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 3.7935
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 0.9847
+        },
+        "native_suitesparse_cpu": {
+          "status": "unsupported",
+          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+        }
+      }
+    },
+    "sparse_cholesky_2d_128": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 8.5224
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 12.1617
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 12.5144
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm has no native GPU sparse direct Cholesky/LDLT solver (no cuDSS equivalent)"
+        },
+        "native_suitesparse_cpu": {
+          "status": "unsupported",
+          "reason": "SuiteSparse CHOLMOD supports f64 (double precision) only"
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 16.6876
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 19.7183
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm has no native GPU sparse direct Cholesky/LDLT solver (no cuDSS equivalent)"
+        },
+        "native_suitesparse_cpu": {
+          "status": "ok",
+          "time_ms": 13.1597,
+          "notes": "CPU AMD supernodal reference"
+        }
+      }
+    },
+    "pcg_jacobi_2d_256": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 29.5017,
+          "iterations": 150
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 40.965,
+          "iterations": 150
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 44.3292,
+          "iterations": 150
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 46.9756,
+          "iterations": 150
+        },
+        "native_suitesparse_cpu": {
+          "status": "unsupported",
+          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 61.8857,
+          "iterations": 180
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 73.4325,
+          "iterations": 180
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 78.3412,
+          "iterations": 180
+        },
+        "native_suitesparse_cpu": {
+          "status": "unsupported",
+          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+        }
+      }
+    },
+    "batched_gemm_4096x16": {
+      "f32": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 0.4742,
+          "gflops": 70.761
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 0.5788,
+          "gflops": 57.971
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "ok",
+          "time_ms": 0.5743,
+          "gflops": 58.427
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 0.3969,
+          "gflops": 84.533
+        },
+        "native_suitesparse_cpu": {
+          "status": "unsupported",
+          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+        }
+      },
+      "f64": {
+        "libresparse_hip": {
+          "status": "ok",
+          "time_ms": 1.6943,
+          "gflops": 19.805
+        },
+        "libresparse_wgpu_spirv": {
+          "status": "ok",
+          "time_ms": 1.0242,
+          "gflops": 32.763
+        },
+        "libresparse_wgpu_wgsl": {
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 1.7614,
+          "gflops": 19.05
+        },
+        "native_suitesparse_cpu": {
+          "status": "unsupported",
+          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
+        }
+      }
+    }
+  }
+}

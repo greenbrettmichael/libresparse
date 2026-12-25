@@ -1,0 +1,854 @@
+#!/usr/bin/env python3
+"""Run unified cross-hardware benchmarks (libresparse + native baselines) and emit JSON.
+
+Supports all four hardware platforms:
+  - nvidia : NVIDIA CUDA discrete GPU (libresparse CUDA / Vulkan SPIR-V / WebGPU + Native CUDA/cuDSS)
+  - amd    : AMD GPU / APU (libresparse ROCm HIP / Mesa RADV SPIR-V / WebGPU + Native ROCm + SuiteSparse CPU)
+  - intel  : Intel GPU / iGPU (libresparse Mesa ANV SPIR-V / WebGPU + Native oneMKL SYCL GPU if installed)
+  - apple  : Apple Silicon (libresparse Metal Native / wgpu-msl / WebGPU + Native MPSMatrix GPU + Accelerate AMX/CPU)
+
+Every workload x precision x contender cell is explicitly recorded in the output JSON
+with status "ok", "unsupported", "unavailable", or "error" (with a clear reason when
+not "ok"), so missing native libraries or hardware/API gaps are never silently omitted.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import glob
+import json
+import os
+import platform as py_platform
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+
+WORKLOADS: list[dict[str, Any]] = [
+    {
+        "id": "dense_gemm_2048",
+        "label": "Dense GEMM (2048³)",
+        "category": "Dense BLAS",
+        "metric": "gflops",
+        "unit": "GFLOP/s",
+        "higher_is_better": True,
+        "description": "C = A · B (2048 × 2048 × 2048, column-major)",
+    },
+    {
+        "id": "dense_syrk_2048",
+        "label": "Dense SYRK (2048²)",
+        "category": "Dense BLAS",
+        "metric": "gflops",
+        "unit": "GFLOP/s",
+        "higher_is_better": True,
+        "description": "C = A · Aᵀ lower triangle (2048 × 2048)",
+    },
+    {
+        "id": "dense_cholesky_2048",
+        "label": "Dense Cholesky (2048², 32 RHS)",
+        "category": "Dense Direct",
+        "metric": "gflops",
+        "unit": "GFLOP/s",
+        "higher_is_better": True,
+        "description": "potrf(L) + potrs(32 RHS) on SPD 2048 × 2048",
+    },
+    {
+        "id": "dense_lu_2048",
+        "label": "Dense LU (2048², 32 RHS)",
+        "category": "Dense Direct",
+        "metric": "gflops",
+        "unit": "GFLOP/s",
+        "higher_is_better": True,
+        "description": "getrf + getrs(32 RHS) with partial pivoting on 2048 × 2048",
+    },
+    {
+        "id": "dense_qr_2048",
+        "label": "Dense Householder QR (2048²)",
+        "category": "Dense Direct",
+        "metric": "gflops",
+        "unit": "GFLOP/s",
+        "higher_is_better": True,
+        "description": "geqrf Householder QR factorization on 2048 × 2048",
+    },
+    {
+        "id": "blas1_dot_16m",
+        "label": "BLAS-1 Dot (16M elems)",
+        "category": "Bandwidth",
+        "metric": "gb_s",
+        "unit": "GB/s",
+        "higher_is_better": True,
+        "description": "Out-of-L2 dot(x, y) over 16,777,216 elements",
+    },
+    {
+        "id": "csr_spmv_3d_80",
+        "label": "CSR SpMV (3D 80³, 3.55M nnz)",
+        "category": "Sparse Ops",
+        "metric": "gb_s",
+        "unit": "GB/s",
+        "higher_is_better": True,
+        "description": "y = A · x on 3D 7-point Poisson 80³ (n=512,000, nnz=3,545,600)",
+    },
+    {
+        "id": "csr_spmm_2d_256_k32",
+        "label": "CSR SpMM (2D 256² × 32)",
+        "category": "Sparse Ops",
+        "metric": "gflops",
+        "unit": "GFLOP/s",
+        "higher_is_better": True,
+        "description": "C = A · B on 2D 5-pt Poisson 256² (n=65,536) × 32 RHS",
+    },
+    {
+        "id": "csr_spgemm_2d_128",
+        "label": "CSR SpGEMM (2D 128², A·A)",
+        "category": "Sparse Ops",
+        "metric": "time_ms",
+        "unit": "ms",
+        "higher_is_better": False,
+        "description": "C = A · A symbolic + numeric sparse matrix product (n=16,384)",
+    },
+    {
+        "id": "sparse_cholesky_2d_128",
+        "label": "Sparse Direct Cholesky (2D 128²)",
+        "category": "Sparse Direct",
+        "metric": "time_ms",
+        "unit": "ms",
+        "higher_is_better": False,
+        "description": "Supernodal SPD Cholesky numeric factorize + solve (AMD ordering, n=16,384)",
+    },
+    {
+        "id": "pcg_jacobi_2d_256",
+        "label": "Jacobi-PCG (2D 256²)",
+        "category": "Iterative",
+        "metric": "time_ms",
+        "unit": "ms",
+        "higher_is_better": False,
+        "description": "Jacobi-preconditioned Conjugate Gradient (n=65,536, shift=1e-2, tol=1e-5/1e-6)",
+    },
+    {
+        "id": "batched_gemm_4096x16",
+        "label": "Batched GEMM (4096 × 16²)",
+        "category": "Batched",
+        "metric": "gflops",
+        "unit": "GFLOP/s",
+        "higher_is_better": True,
+        "description": "Strided-batched 4096 × (16 × 16 × 16) dense matrix multiply",
+    },
+]
+
+WORKLOAD_IDS = [w["id"] for w in WORKLOADS]
+
+PLATFORM_META: dict[str, dict[str, str]] = {
+    "nvidia": {
+        "id": "nvidia",
+        "label": "NVIDIA CUDA (Discrete GPU)",
+        "short_label": "NVIDIA CUDA",
+        "gpu_class": "discrete",
+    },
+    "amd": {
+        "id": "amd",
+        "label": "AMD Integrated (ROCm / Mesa RADV)",
+        "short_label": "AMD Integrated",
+        "gpu_class": "integrated",
+    },
+    "intel": {
+        "id": "intel",
+        "label": "Intel Integrated (Mesa ANV)",
+        "short_label": "Intel Integrated",
+        "gpu_class": "integrated",
+    },
+    "apple": {
+        "id": "apple",
+        "label": "Apple Silicon (Metal / Accelerate)",
+        "short_label": "Apple Metal",
+        "gpu_class": "unified",
+    },
+}
+
+CONTENDER_COLORS: dict[str, str] = {
+    "libresparse_cuda": "#2563eb",
+    "libresparse_hip": "#dc2626",
+    "libresparse_metal_native": "#0f766e",
+    "libresparse_wgpu_msl": "#0891b2",
+    "libresparse_wgpu_spirv": "#ea580c",
+    "libresparse_wgpu_wgsl": "#9333ea",
+    "native_cuda": "#76b900",
+    "native_rocm": "#b91c1c",
+    "native_suitesparse_cpu": "#64748b",
+    "native_onemkl_gpu": "#0284c7",
+    "native_mps": "#16a34a",
+    "native_accelerate": "#475569",
+}
+
+
+def run_capture(cmd: list[str], env: dict[str, str] | None = None) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(ROOT),
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except FileNotFoundError:
+        return -1, "", f"command not found: {cmd[0]}"
+
+
+def git_sha() -> str:
+    override = os.environ.get("LIBRESPARSE_GIT_SHA", "").strip()
+    if override:
+        return override
+    rc, out, _ = run_capture(["git", "rev-parse", "--short", "HEAD"])
+    return out.strip() if rc == 0 else "unknown"
+
+
+def find_vulkan_icd(pattern: str) -> str | None:
+    matches = sorted(glob.glob(f"/usr/share/vulkan/icd.d/{pattern}"))
+    return matches[0] if matches else None
+
+
+def detect_hardware(platform_id: str) -> dict[str, str]:
+    gpu = "unknown"
+    driver = "unknown"
+
+    if platform_id == "nvidia":
+        rc, out, _ = run_capture(
+            ["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"]
+        )
+        if rc == 0 and out.strip():
+            parts = [p.strip() for p in out.strip().splitlines()[0].split(",")]
+            if parts:
+                gpu = parts[0]
+            if len(parts) > 1:
+                driver = f"NVIDIA {parts[1]}"
+    elif platform_id == "amd":
+        rc, out, _ = run_capture(["rocminfo"])
+        if rc == 0:
+            marketing = None
+            gfx = None
+            for line in out.splitlines():
+                s = line.strip()
+                if s.startswith("Marketing Name:") and "Radeon" in s:
+                    marketing = s.split(":", 1)[1].strip()
+                elif s.startswith("Name:"):
+                    val = s.split(":", 1)[1].strip()
+                    if val.startswith("gfx") and gfx is None:
+                        gfx = val
+            if marketing and gfx:
+                gpu = f"{marketing} ({gfx})"
+            elif marketing or gfx:
+                gpu = marketing or gfx or "AMD GPU"
+        rc2, out2, _ = run_capture(["dpkg-query", "-W", "-f=${Version}", "libamdhip64-dev"])
+        if rc2 == 0 and out2.strip():
+            driver = f"ROCm {out2.strip()}"
+        else:
+            driver = "ROCm / Mesa RADV"
+    elif platform_id == "intel":
+        icd = find_vulkan_icd("intel_icd*.json")
+        env = os.environ.copy()
+        if icd:
+            env["VK_DRIVER_FILES"] = icd
+            env["VK_ICD_FILENAMES"] = icd
+        rc, out, _ = run_capture(["vulkaninfo", "--summary"], env=env)
+        if rc == 0:
+            for line in out.splitlines():
+                s = line.strip()
+                if s.startswith("deviceName") and "=" in s:
+                    gpu = s.split("=", 1)[1].strip()
+                elif s.startswith("driverInfo") and "=" in s:
+                    driver = s.split("=", 1)[1].strip()
+        if gpu == "unknown":
+            rc_pci, out_pci, _ = run_capture(["lspci"])
+            if rc_pci == 0:
+                for line in out_pci.splitlines():
+                    low = line.lower()
+                    if "intel" in low and any(k in low for k in ("vga", "display", "3d")):
+                        gpu = line.split(":", 2)[-1].strip()
+                        break
+        if gpu == "unknown":
+            gpu = "Intel Integrated Graphics"
+        if driver == "unknown":
+            rc_mesa, out_mesa, _ = run_capture(
+                ["dpkg-query", "-W", "-f=${Version}", "mesa-vulkan-drivers"]
+            )
+            driver = f"Mesa ANV {out_mesa.strip()}" if rc_mesa == 0 and out_mesa.strip() else "Mesa ANV"
+    elif platform_id == "apple":
+        rc, out, _ = run_capture(["system_profiler", "SPDisplaysDataType"])
+        if rc == 0:
+            chip = None
+            cores = None
+            metal_v = None
+            for line in out.splitlines():
+                s = line.strip()
+                if s.startswith("Chipset Model:"):
+                    chip = s.split(":", 1)[1].strip()
+                elif s.startswith("Total Number of Cores:"):
+                    cores = s.split(":", 1)[1].strip()
+                elif s.startswith("Metal Support:"):
+                    metal_v = s.split(":", 1)[1].strip()
+            if chip:
+                gpu = f"{chip} ({cores}-core GPU)" if cores else chip
+            if metal_v:
+                driver = f"macOS {py_platform.mac_ver()[0]} / {metal_v}"
+        if gpu == "unknown":
+            gpu = "Apple Silicon GPU"
+
+    return {
+        "host": socket.gethostname(),
+        "gpu": gpu,
+        "os": f"{py_platform.system()} {py_platform.release()}",
+        "arch": py_platform.machine(),
+        "driver": driver,
+        "timestamp": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "git_sha": git_sha(),
+    }
+
+
+def make_uniform_table(
+    workload_ids: list[str], status: str, reason: str, precisions: tuple[str, ...] = ("f32", "f64")
+) -> dict[str, dict[str, dict[str, Any]]]:
+    return {
+        wid: {prec: {"status": status, "reason": reason} for prec in precisions}
+        for wid in workload_ids
+    }
+
+
+def run_rust_contender(
+    contender_id: str,
+    label: str,
+    features: str,
+    extra_env: dict[str, str],
+    only: list[str] | None,
+    tmp_dir: Path,
+) -> tuple[dict[str, Any], dict[str, dict[str, dict[str, Any]]]]:
+    out_file = tmp_dir / f"{contender_id}.json"
+    env = os.environ.copy()
+    env.update(extra_env)
+    env["LIBRESPARSE_BENCH_JSON"] = str(out_file)
+    env["LIBRESPARSE_BENCH_CONTENDER"] = contender_id
+    if only:
+        env["CROSS_HW_ONLY"] = ",".join(only)
+
+    cmd = ["cargo", "bench", "--bench", "cross_hardware", "--features", features]
+    print(f"\n>>> Running {label}: {' '.join(cmd)}", flush=True)
+    proc = subprocess.run(cmd, cwd=str(ROOT), env=env, check=False)
+
+    meta = {
+        "id": contender_id,
+        "label": label,
+        "kind": "libresparse",
+        "execution": "gpu",
+        "backend": features,
+        "color": CONTENDER_COLORS.get(contender_id, "#2563eb"),
+    }
+
+    wids = only if only else WORKLOAD_IDS
+    if proc.returncode == 0 and out_file.exists():
+        data = json.loads(out_file.read_text(encoding="utf-8"))
+        return meta, data["results"]
+
+    reason = f"cargo bench --features {features} exited with code {proc.returncode}"
+    return meta, make_uniform_table(wids, "error", reason)
+
+
+def run_native_nvidia(
+    only: list[str] | None, tmp_dir: Path
+) -> list[tuple[dict[str, Any], dict[str, dict[str, dict[str, Any]]]]]:
+    wids = only if only else WORKLOAD_IDS
+    meta = {
+        "id": "native_cuda",
+        "label": "Native NVIDIA CUDA (cuBLAS/cuSPARSE/cuSOLVER/cuDSS)",
+        "kind": "native",
+        "execution": "gpu",
+        "backend": "cuda",
+        "color": CONTENDER_COLORS["native_cuda"],
+    }
+
+    cuda_roots = [
+        os.environ.get("CUDA_PATH", ""),
+        os.environ.get("CUDA_HOME", ""),
+        "/usr/local/cuda",
+        "/usr",
+    ]
+    inc_dir = None
+    lib_dir = None
+    for root in cuda_roots:
+        if not root:
+            continue
+        cand_inc = Path(root) / "include"
+        if (cand_inc / "cublas_v2.h").exists() and (cand_inc / "cusparse.h").exists():
+            inc_dir = str(cand_inc)
+            for ld in (Path(root) / "lib64", Path(root) / "lib", Path("/usr/lib/x86_64-linux-gnu")):
+                if (ld / "libcublas.so").exists() or (ld / "libcublas.so.12").exists():
+                    lib_dir = str(ld)
+                    break
+            break
+
+    cxx = shutil.which("g++") or shutil.which("clang++")
+    if not cxx or not inc_dir or not lib_dir:
+        reason = (
+            "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) "
+            "not installed on this host (driver-only runtime)"
+        )
+        print(f"\n>>> Skipping native_cuda: {reason}", flush=True)
+        return [(meta, make_uniform_table(wids, "unavailable", reason))]
+
+    has_cudss = Path("/usr/local/include/cudss.h").exists() or Path(f"{inc_dir}/cudss.h").exists()
+    exe = tmp_dir / "cross_hardware_cuda_baseline"
+    build_cmd = [
+        cxx,
+        "-O3",
+        "-std=c++17",
+        "-Wall",
+        "-Wextra",
+        f"-I{inc_dir}",
+        f"-L{lib_dir}",
+        str(ROOT / "benches" / "cross_hardware_cuda_baseline.cpp"),
+        "-lcudart",
+        "-lcublas",
+        "-lcusparse",
+        "-lcusolver",
+        "-o",
+        str(exe),
+    ]
+    if has_cudss:
+        build_cmd.extend(["-DHAVE_CUDSS", "-I/usr/local/include", "-L/usr/local/lib", "-lcudss"])
+
+    print(f"\n>>> Building native_cuda: {' '.join(build_cmd)}", flush=True)
+    rc, _, err = run_capture(build_cmd)
+    if rc != 0:
+        reason = f"Failed to compile native CUDA baseline: {err.strip().splitlines()[-1] if err.strip() else rc}"
+        return [(meta, make_uniform_table(wids, "error", reason))]
+
+    out_file = tmp_dir / "native_cuda.json"
+    run_cmd = [str(exe), "--json", str(out_file)]
+    if only:
+        run_cmd.extend(["--only", ",".join(only)])
+    env = os.environ.copy()
+    env["LD_LIBRARY_PATH"] = f"{lib_dir}:/usr/local/lib:{env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
+    proc = subprocess.run(run_cmd, cwd=str(ROOT), env=env, check=False)
+    if proc.returncode == 0 and out_file.exists():
+        data = json.loads(out_file.read_text(encoding="utf-8"))
+        return [(meta, data["results"])]
+    return [(meta, make_uniform_table(wids, "error", f"native_cuda exited with code {proc.returncode}"))]
+
+
+def run_native_amd(
+    only: list[str] | None, tmp_dir: Path, gpu_name: str
+) -> list[tuple[dict[str, Any], dict[str, dict[str, dict[str, Any]]]]]:
+    wids = only if only else WORKLOAD_IDS
+    rocm_meta = {
+        "id": "native_rocm",
+        "label": "Native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER)",
+        "kind": "native",
+        "execution": "gpu",
+        "backend": "rocm",
+        "color": CONTENDER_COLORS["native_rocm"],
+    }
+    ss_meta = {
+        "id": "native_suitesparse_cpu",
+        "label": "Native SuiteSparse CHOLMOD (CPU Reference)",
+        "kind": "native",
+        "execution": "cpu",
+        "backend": "suitesparse",
+        "color": CONTENDER_COLORS["native_suitesparse_cpu"],
+    }
+
+    cxx = shutil.which("g++") or shutil.which("clang++")
+    rocm_inc_candidates = [Path("/usr/include"), Path("/opt/rocm/include")]
+    rocm_inc = next(
+        (
+            p
+            for p in rocm_inc_candidates
+            if (p / "rocblas" / "rocblas.h").exists()
+            and (p / "rocsparse" / "rocsparse.h").exists()
+            and (p / "rocsolver" / "rocsolver.h").exists()
+        ),
+        None,
+    )
+    if not cxx or rocm_inc is None:
+        reason = "AMD ROCm C++ math dev libraries (rocBLAS, rocSPARSE, rocSOLVER) not installed on this host"
+        print(f"\n>>> Skipping native_rocm: {reason}", flush=True)
+        return [(rocm_meta, make_uniform_table(wids, "unavailable", reason))]
+
+    has_cholmod = Path("/usr/include/suitesparse/cholmod.h").exists()
+    exe = tmp_dir / "cross_hardware_rocm_baseline"
+    build_cmd = [
+        cxx,
+        "-O3",
+        "-std=c++17",
+        "-Wall",
+        "-Wextra",
+        "-D__HIP_PLATFORM_AMD__",
+        f"-I{rocm_inc}",
+        str(ROOT / "benches" / "cross_hardware_rocm_baseline.cpp"),
+        "-lamdhip64",
+        "-lrocblas",
+        "-lrocsparse",
+        "-lrocsolver",
+        "-o",
+        str(exe),
+    ]
+    if rocm_inc == Path("/opt/rocm/include"):
+        build_cmd.insert(-2, "-L/opt/rocm/lib")
+    if has_cholmod:
+        build_cmd.extend(["-DHAVE_CHOLMOD", "-I/usr/include/suitesparse", "-lcholmod"])
+
+    print(f"\n>>> Building native_rocm: {' '.join(build_cmd)}", flush=True)
+    rc, _, err = run_capture(build_cmd)
+    if rc != 0:
+        reason = f"Failed to compile native ROCm baseline: {err.strip().splitlines()[-1] if err.strip() else rc}"
+        return [(rocm_meta, make_uniform_table(wids, "error", reason))]
+
+    env = os.environ.copy()
+    # RDNA3 APUs (gfx1103: Radeon 760M/780M) use gfx1100 Tensile kernels in Ubuntu ROCm rocBLAS packages.
+    if (
+        any(tok in gpu_name for tok in ("gfx1103", "760M", "780M"))
+        and "HSA_OVERRIDE_GFX_VERSION" not in env
+    ):
+        env["HSA_OVERRIDE_GFX_VERSION"] = "11.0.0"
+
+    out_rocm = tmp_dir / "native_rocm.json"
+    cmd_rocm = [str(exe), "--mode", "rocm", "--json", str(out_rocm)]
+    if only:
+        cmd_rocm.extend(["--only", ",".join(only)])
+    print(f"\n>>> Running native_rocm: {' '.join(cmd_rocm)}", flush=True)
+    proc = subprocess.run(cmd_rocm, cwd=str(ROOT), env=env, check=False)
+    outputs: list[tuple[dict[str, Any], dict[str, dict[str, dict[str, Any]]]]] = []
+    if proc.returncode == 0 and out_rocm.exists():
+        outputs.append((rocm_meta, json.loads(out_rocm.read_text(encoding="utf-8"))["results"]))
+    else:
+        outputs.append(
+            (
+                rocm_meta,
+                make_uniform_table(wids, "error", f"native_rocm exited with code {proc.returncode}"),
+            )
+        )
+
+    out_ss = tmp_dir / "native_suitesparse.json"
+    cmd_ss = [str(exe), "--mode", "suitesparse", "--json", str(out_ss)]
+    if only:
+        cmd_ss.extend(["--only", ",".join(only)])
+    print(f"\n>>> Running native_suitesparse_cpu: {' '.join(cmd_ss)}", flush=True)
+    proc_ss = subprocess.run(cmd_ss, cwd=str(ROOT), env=env, check=False)
+    if proc_ss.returncode == 0 and out_ss.exists():
+        outputs.append((ss_meta, json.loads(out_ss.read_text(encoding="utf-8"))["results"]))
+    else:
+        outputs.append(
+            (
+                ss_meta,
+                make_uniform_table(
+                    wids, "unavailable", "SuiteSparse CHOLMOD (libsuitesparse-dev) not available"
+                ),
+            )
+        )
+    return outputs
+
+
+def run_native_intel(
+    only: list[str] | None, tmp_dir: Path
+) -> list[tuple[dict[str, Any], dict[str, dict[str, dict[str, Any]]]]]:
+    wids = only if only else WORKLOAD_IDS
+    meta = {
+        "id": "native_onemkl_gpu",
+        "label": "Native Intel oneMKL (SYCL / Level-Zero GPU)",
+        "kind": "native",
+        "execution": "gpu",
+        "backend": "onemkl",
+        "color": CONTENDER_COLORS["native_onemkl_gpu"],
+    }
+
+    icpx = shutil.which("icpx")
+    if not icpx:
+        reason = (
+            "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; "
+            "note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)"
+        )
+        print(f"\n>>> Skipping native_onemkl_gpu: {reason}", flush=True)
+        table = make_uniform_table(wids, "unavailable", reason)
+        if "sparse_cholesky_2d_128" in table:
+            for prec in ("f32", "f64"):
+                table["sparse_cholesky_2d_128"][prec] = {
+                    "status": "unsupported",
+                    "reason": "Intel oneMKL GPU (SYCL/Level-Zero) has no GPU sparse direct Cholesky/LDLT solver (PARDISO is CPU-only)",
+                }
+        return [(meta, table)]
+
+    exe = tmp_dir / "cross_hardware_intel_baseline"
+    build_cmd = [
+        icpx,
+        "-fsycl",
+        "-O3",
+        "-std=c++17",
+        "-Wall",
+        "-Wextra",
+        "-qmkl",
+        str(ROOT / "benches" / "cross_hardware_intel_baseline.cpp"),
+        "-o",
+        str(exe),
+    ]
+    print(f"\n>>> Building native_onemkl_gpu: {' '.join(build_cmd)}", flush=True)
+    rc, _, err = run_capture(build_cmd)
+    if rc != 0:
+        reason = f"Failed to compile Intel oneMKL SYCL baseline: {err.strip().splitlines()[-1] if err.strip() else rc}"
+        return [(meta, make_uniform_table(wids, "error", reason))]
+
+    out_file = tmp_dir / "native_onemkl.json"
+    run_cmd = [str(exe), "--json", str(out_file)]
+    if only:
+        run_cmd.extend(["--only", ",".join(only)])
+    proc = subprocess.run(run_cmd, cwd=str(ROOT), check=False)
+    if proc.returncode == 0 and out_file.exists():
+        return [(meta, json.loads(out_file.read_text(encoding="utf-8"))["results"])]
+    return [
+        (
+            meta,
+            make_uniform_table(wids, "error", f"native_onemkl_gpu exited with code {proc.returncode}"),
+        )
+    ]
+
+
+def run_native_apple(
+    only: list[str] | None, tmp_dir: Path
+) -> list[tuple[dict[str, Any], dict[str, dict[str, dict[str, Any]]]]]:
+    wids = only if only else WORKLOAD_IDS
+    mps_meta = {
+        "id": "native_mps",
+        "label": "Native Apple MPSMatrix (Metal GPU)",
+        "kind": "native",
+        "execution": "gpu",
+        "backend": "mps",
+        "color": CONTENDER_COLORS["native_mps"],
+    }
+    acc_meta = {
+        "id": "native_accelerate",
+        "label": "Native Apple Accelerate (AMX/CPU BLAS/LAPACK/Sparse)",
+        "kind": "native",
+        "execution": "cpu",
+        "backend": "accelerate",
+        "color": CONTENDER_COLORS["native_accelerate"],
+    }
+
+    clangxx = shutil.which("clang++")
+    if sys.platform != "darwin" or not clangxx:
+        reason = "Apple MetalPerformanceShaders and Accelerate frameworks are only available on macOS"
+        return [
+            (mps_meta, make_uniform_table(wids, "unavailable", reason)),
+            (acc_meta, make_uniform_table(wids, "unavailable", reason)),
+        ]
+
+    exe = tmp_dir / "cross_hardware_metal_baseline"
+    build_cmd = [
+        clangxx,
+        "-O3",
+        "-std=c++17",
+        "-Wall",
+        "-Wextra",
+        "-fobjc-arc",
+        "-framework",
+        "Metal",
+        "-framework",
+        "MetalPerformanceShaders",
+        "-framework",
+        "Foundation",
+        "-framework",
+        "Accelerate",
+        str(ROOT / "benches" / "cross_hardware_metal_baseline.mm"),
+        "-o",
+        str(exe),
+    ]
+    print(f"\n>>> Building Apple Metal/Accelerate baseline: {' '.join(build_cmd)}", flush=True)
+    rc, _, err = run_capture(build_cmd)
+    if rc != 0:
+        reason = f"Failed to compile Apple baseline: {err.strip().splitlines()[-1] if err.strip() else rc}"
+        return [
+            (mps_meta, make_uniform_table(wids, "error", reason)),
+            (acc_meta, make_uniform_table(wids, "error", reason)),
+        ]
+
+    outputs: list[tuple[dict[str, Any], dict[str, dict[str, dict[str, Any]]]]] = []
+    for mode, meta in (("mps", mps_meta), ("accelerate", acc_meta)):
+        out_file = tmp_dir / f"native_{mode}.json"
+        cmd = [str(exe), "--mode", mode, "--json", str(out_file)]
+        if only:
+            cmd.extend(["--only", ",".join(only)])
+        print(f"\n>>> Running {meta['id']}: {' '.join(cmd)}", flush=True)
+        proc = subprocess.run(cmd, cwd=str(ROOT), check=False)
+        if proc.returncode == 0 and out_file.exists():
+            outputs.append((meta, json.loads(out_file.read_text(encoding="utf-8"))["results"]))
+        else:
+            outputs.append(
+                (
+                    meta,
+                    make_uniform_table(wids, "error", f"{meta['id']} exited with code {proc.returncode}"),
+                )
+            )
+    return outputs
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--platform",
+        required=True,
+        choices=["nvidia", "amd", "intel", "apple"],
+        help="Target hardware platform profile to run",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Output platform JSON path (default: benches/data/hw_<platform>.json)",
+    )
+    parser.add_argument(
+        "--only",
+        type=str,
+        default=None,
+        help="Comma-separated subset of workload IDs to run",
+    )
+    parser.add_argument(
+        "--skip-rust",
+        action="store_true",
+        help="Skip libresparse Rust benchmarks (native baselines only)",
+    )
+    parser.add_argument(
+        "--skip-native",
+        action="store_true",
+        help="Skip native vendor baselines (libresparse only)",
+    )
+    args = parser.parse_args()
+
+    out_path = args.output or (ROOT / "benches" / "data" / f"hw_{args.platform}.json")
+    only = [x.strip() for x in args.only.split(",") if x.strip()] if args.only else None
+    wids = only if only else WORKLOAD_IDS
+
+    hw = detect_hardware(args.platform)
+    print(f"Platform: {PLATFORM_META[args.platform]['label']}")
+    print(f"Hardware: {hw['gpu']} | {hw['driver']} | {hw['os']} ({hw['arch']}) | host={hw['host']}")
+
+    contenders: list[dict[str, Any]] = []
+    combined_results: dict[str, dict[str, dict[str, Any]]] = {
+        wid: {"f32": {}, "f64": {}} for wid in wids
+    }
+
+    def merge_contender(meta: dict[str, Any], res: dict[str, dict[str, dict[str, Any]]]) -> None:
+        contenders.append(meta)
+        cid = meta["id"]
+        for wid in wids:
+            for prec in ("f32", "f64"):
+                cell = res.get(wid, {}).get(prec)
+                if cell is None:
+                    cell = {
+                        "status": "error",
+                        "reason": f"No result recorded for {cid} ({wid}, {prec})",
+                    }
+                combined_results[wid][prec][cid] = cell
+
+    with tempfile.TemporaryDirectory(prefix=f"libresparse_hw_{args.platform}_") as tmp:
+        tmp_dir = Path(tmp)
+
+        if not args.skip_rust:
+            if args.platform == "nvidia":
+                nv_icd = find_vulkan_icd("nvidia_icd*.json")
+                vk_env = {"VK_DRIVER_FILES": nv_icd, "VK_ICD_FILENAMES": nv_icd} if nv_icd else {}
+                for cid, lbl, feat, env_ext in (
+                    ("libresparse_cuda", "libresparse (CUDA)", "cuda", {}),
+                    ("libresparse_wgpu_spirv", "libresparse (Vulkan SPIR-V)", "wgpu-spirv", vk_env),
+                    ("libresparse_wgpu_wgsl", "libresparse (WebGPU WGSL)", "wgpu", vk_env),
+                ):
+                    merge_contender(*run_rust_contender(cid, lbl, feat, env_ext, only, tmp_dir))
+            elif args.platform == "amd":
+                radv_icd = find_vulkan_icd("radeon_icd*.json")
+                vk_env = (
+                    {"VK_DRIVER_FILES": radv_icd, "VK_ICD_FILENAMES": radv_icd}
+                    if radv_icd
+                    else {}
+                )
+                hip_env: dict[str, str] = {}
+                if "CUBECL_HIP_SYS_HIP_VERSION_OVERRIDE" not in os.environ:
+                    # cubecl-hip-sys 7.14 ships bindings up to hip_60850 (ABI-compatible with ROCm 7.x).
+                    rc_hc, out_hc, _ = run_capture(["hipconfig", "--version"])
+                    if rc_hc == 0 and out_hc.strip():
+                        patch = out_hc.strip().split("-")[0].split(".")[-1]
+                        supported_patches = {
+                            "41134",
+                            "42131",
+                            "42133",
+                            "42134",
+                            "43482",
+                            "43483",
+                            "43484",
+                            "51831",
+                            "52802",
+                            "53211",
+                            "60850",
+                        }
+                        if patch not in supported_patches:
+                            hip_env["CUBECL_HIP_SYS_HIP_VERSION_OVERRIDE"] = "60850"
+                if (
+                    any(tok in hw["gpu"] for tok in ("gfx1103", "760M", "780M"))
+                    and "HSA_OVERRIDE_GFX_VERSION" not in os.environ
+                ):
+                    hip_env["HSA_OVERRIDE_GFX_VERSION"] = "11.0.0"
+                for cid, lbl, feat, env_ext in (
+                    ("libresparse_hip", "libresparse (ROCm / HIP)", "hip", hip_env),
+                    ("libresparse_wgpu_spirv", "libresparse (Vulkan SPIR-V / RADV)", "wgpu-spirv", vk_env),
+                    ("libresparse_wgpu_wgsl", "libresparse (WebGPU WGSL / RADV)", "wgpu", vk_env),
+                ):
+                    merge_contender(*run_rust_contender(cid, lbl, feat, env_ext, only, tmp_dir))
+            elif args.platform == "intel":
+                anv_icd = find_vulkan_icd("intel_icd*.json")
+                vk_env = (
+                    {"VK_DRIVER_FILES": anv_icd, "VK_ICD_FILENAMES": anv_icd} if anv_icd else {}
+                )
+                for cid, lbl, feat, env_ext in (
+                    ("libresparse_wgpu_spirv", "libresparse (Vulkan SPIR-V / ANV)", "wgpu-spirv", vk_env),
+                    ("libresparse_wgpu_wgsl", "libresparse (WebGPU WGSL / ANV)", "wgpu", vk_env),
+                ):
+                    merge_contender(*run_rust_contender(cid, lbl, feat, env_ext, only, tmp_dir))
+            elif args.platform == "apple":
+                for cid, lbl, feat in (
+                    ("libresparse_metal_native", "libresparse (Metal Native)", "metal-native"),
+                    ("libresparse_wgpu_msl", "libresparse (Metal wgpu-msl)", "metal"),
+                    ("libresparse_wgpu_wgsl", "libresparse (WebGPU WGSL)", "webgpu"),
+                ):
+                    merge_contender(*run_rust_contender(cid, lbl, feat, {}, only, tmp_dir))
+
+        if not args.skip_native:
+            if args.platform == "nvidia":
+                for pair in run_native_nvidia(only, tmp_dir):
+                    merge_contender(*pair)
+            elif args.platform == "amd":
+                for pair in run_native_amd(only, tmp_dir, hw["gpu"]):
+                    merge_contender(*pair)
+            elif args.platform == "intel":
+                for pair in run_native_intel(only, tmp_dir):
+                    merge_contender(*pair)
+            elif args.platform == "apple":
+                for pair in run_native_apple(only, tmp_dir):
+                    merge_contender(*pair)
+
+    payload = {
+        "schema_version": 1,
+        "platform": PLATFORM_META[args.platform],
+        "hardware": hw,
+        "workloads": [w for w in WORKLOADS if w["id"] in wids],
+        "contenders": contenders,
+        "results": combined_results,
+    }
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    print(f"\nWrote platform benchmark JSON to {out_path}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
