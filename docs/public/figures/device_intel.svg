@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 528" width="960" height="528" role="img" aria-label="Intel Integrated: Intel Corporation Alder Lake-S GT1 [UHD Graphics 770] (rev 0c) — Top 5 Core Methods">
+  <title>Intel Integrated: Intel Corporation Alder Lake-S GT1 [UHD Graphics 770] (rev 0c) — Top 5 Core Methods</title>
+  <defs>
+    <clipPath id="card-clip-intel"><rect x="0.5" y="0.5" width="959" height="527" rx="12"/></clipPath>
+  </defs>
+  <style>
+    .title { font: 700 15.5px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+    .subtitle { font: 400 11px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #475569; }
+    .method { font: 700 12.5px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+    .num-badge { font: 700 10px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; fill: #0071c5; }
+    .spec { font: 400 10.5px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #475569; }
+    .dir-hi { font: 600 9.5px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #1d4ed8; }
+    .dir-lo { font: 600 9.5px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #047857; }
+    .val { font: 600 10.5px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; fill: #0f172a; }
+    .val-win { font: 700 10.5px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; fill: #047857; }
+    .val-f64 { font: 400 9.5px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; fill: #64748b; }
+    .pill-unsup { font: 600 9.5px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #92400e; }
+    .pill-unavail { font: 600 9.5px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #475569; }
+    .legend { font: 500 10.8px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #0f172a; }
+    .footnote { font: 400 10px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; fill: #64748b; }
+  </style>
+  <rect x="0.5" y="0.5" width="959" height="527" rx="12" fill="#ffffff" stroke="#e2e8f0"/>
+  <rect x="0" y="0" width="960" height="6" fill="#0071c5" clip-path="url(#card-clip-intel)"/>
+  <text x="24" y="32" class="title">Intel Integrated: Intel Corporation Alder Lake-S GT1 [UHD Graphics 770] (rev 0c) — Top 5 Core Methods</text>
+  <text x="24" y="50" class="subtitle">Mesa ANV 26.2.4-1ubuntu1~26.04.1 · Linux 7.0.0-56-generic (x86_64) · host: kingfisher · Bars show f32 (device/API has no native GPU f64 support)</text>
+  <rect x="24.0" y="63.0" width="10" height="10" rx="2.5" fill="#ea580c"/>
+  <text x="38.0" y="72.0" class="legend">libresparse Vulkan SPIR-V</text>
+  <rect x="205.5" y="63.0" width="10" height="10" rx="2.5" fill="#9333ea"/>
+  <text x="219.5" y="72.0" class="legend">libresparse WebGPU WGSL</text>
+  <rect x="374.4" y="63.0" width="10" height="10" rx="2.5" fill="#0284c7"/>
+  <text x="388.4" y="72.0" class="legend">Native Intel oneMKL (GPU)</text>
+  <line x1="16" y1="100" x2="944" y2="100" stroke="#e2e8f0"/>
+  <rect x="22" y="118" width="18" height="16" rx="4" fill="#0071c5" opacity="0.14"/>
+  <text x="31" y="130" text-anchor="middle" class="num-badge">1</text>
+  <text x="46" y="130" class="method">Dense GEMM</text>
+  <text x="46" y="146" class="spec">2048 × 2048 BLAS-3</text>
+  <rect x="46" y="153" width="118" height="15" rx="4" fill="#eff6ff"/>
+  <text x="52" y="163.5" class="dir-hi">↑ GF/s · higher is better</text>
+  <rect x="234.0" y="115.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
+  <rect x="234.0" y="115.0" width="443.0" height="14" rx="3" fill="#ea580c"/>
+  <text x="700.0" y="125.5" class="val">212.5 GF/s</text>
+  <rect x="234.0" y="135.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
+  <rect x="234.0" y="135.0" width="456.0" height="14" rx="3" fill="#9333ea"/>
+  <text x="700.0" y="145.5" class="val-win">★ 218.7 GF/s</text>
+  <rect x="234.0" y="155.0" width="6" height="14" rx="2" fill="#0284c7"/>
+  <rect x="244.0" y="154.5" width="446.0" height="15" rx="3.5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="0.8"/>
+  <text x="251.0" y="165.2" class="pill-unavail">UNAVAILABLE — Intel oneAPI SYCL (icpx) not installed on host</text>
+  <text x="700.0" y="165.2" class="pill-unavail">unavailable</text>
+  <rect x="12" y="182" width="936" height="78" rx="6" fill="#f8fafc"/>
+  <line x1="16" y1="182" x2="944" y2="182" stroke="#eef2f6"/>
+  <rect x="22" y="196" width="18" height="16" rx="4" fill="#0071c5" opacity="0.14"/>
+  <text x="31" y="208" text-anchor="middle" class="num-badge">2</text>
+  <text x="46" y="208" class="method">Dense Cholesky</text>
+  <text x="46" y="224" class="spec">2048 × 2048 SPD solve</text>
+  <rect x="46" y="231" width="118" height="15" rx="4" fill="#eff6ff"/>
+  <text x="52" y="241.5" class="dir-hi">↑ GF/s · higher is better</text>
+  <rect x="234.0" y="193.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
+  <rect x="234.0" y="193.0" width="433.9" height="14" rx="3" fill="#ea580c"/>
+  <text x="700.0" y="203.5" class="val">74.44 GF/s</text>
+  <rect x="234.0" y="213.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
+  <rect x="234.0" y="213.0" width="456.0" height="14" rx="3" fill="#9333ea"/>
+  <text x="700.0" y="223.5" class="val-win">★ 78.24 GF/s</text>
+  <rect x="234.0" y="233.0" width="6" height="14" rx="2" fill="#0284c7"/>
+  <rect x="244.0" y="232.5" width="446.0" height="15" rx="3.5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="0.8"/>
+  <text x="251.0" y="243.2" class="pill-unavail">UNAVAILABLE — Intel oneAPI SYCL (icpx) not installed on host</text>
+  <text x="700.0" y="243.2" class="pill-unavail">unavailable</text>
+  <line x1="16" y1="260" x2="944" y2="260" stroke="#eef2f6"/>
+  <rect x="22" y="274" width="18" height="16" rx="4" fill="#0071c5" opacity="0.14"/>
+  <text x="31" y="286" text-anchor="middle" class="num-badge">3</text>
+  <text x="46" y="286" class="method">Sparse CSR SpMV</text>
+  <text x="46" y="302" class="spec">3D 80³ Poisson (512k rows)</text>
+  <rect x="46" y="309" width="118" height="15" rx="4" fill="#eff6ff"/>
+  <text x="52" y="319.5" class="dir-hi">↑ GB/s · higher is better</text>
+  <rect x="234.0" y="271.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
+  <rect x="234.0" y="271.0" width="456.0" height="14" rx="3" fill="#ea580c"/>
+  <text x="700.0" y="281.5" class="val-win">★ 17.90 GB/s</text>
+  <rect x="234.0" y="291.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
+  <rect x="234.0" y="291.0" width="353.2" height="14" rx="3" fill="#9333ea"/>
+  <text x="700.0" y="301.5" class="val">13.86 GB/s</text>
+  <rect x="234.0" y="311.0" width="6" height="14" rx="2" fill="#0284c7"/>
+  <rect x="244.0" y="310.5" width="446.0" height="15" rx="3.5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="0.8"/>
+  <text x="251.0" y="321.2" class="pill-unavail">UNAVAILABLE — Intel oneAPI SYCL (icpx) not installed on host</text>
+  <text x="700.0" y="321.2" class="pill-unavail">unavailable</text>
+  <rect x="12" y="338" width="936" height="78" rx="6" fill="#f8fafc"/>
+  <line x1="16" y1="338" x2="944" y2="338" stroke="#eef2f6"/>
+  <rect x="22" y="352" width="18" height="16" rx="4" fill="#0071c5" opacity="0.14"/>
+  <text x="31" y="364" text-anchor="middle" class="num-badge">4</text>
+  <text x="46" y="364" class="method">Sparse Direct Cholesky</text>
+  <text x="46" y="380" class="spec">2D 128² SPD factor + solve</text>
+  <rect x="46" y="387" width="112" height="15" rx="4" fill="#ecfdf5"/>
+  <text x="52" y="397.5" class="dir-lo">↓ ms · lower is better</text>
+  <rect x="234.0" y="349.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
+  <rect x="234.0" y="349.0" width="456.0" height="14" rx="3" fill="#ea580c"/>
+  <text x="700.0" y="359.5" class="val">12.91 ms</text>
+  <rect x="234.0" y="369.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
+  <rect x="234.0" y="369.0" width="407.9" height="14" rx="3" fill="#9333ea"/>
+  <text x="700.0" y="379.5" class="val-win">★ 11.55 ms</text>
+  <rect x="234.0" y="389.0" width="6" height="14" rx="2" fill="#0284c7"/>
+  <rect x="244.0" y="388.5" width="446.0" height="15" rx="3.5" fill="#fef3c7" stroke="#f59e0b" stroke-width="0.8"/>
+  <text x="251.0" y="399.2" class="pill-unsup">UNSUPPORTED — oneMKL GPU has no sparse direct solver (CPU-only PARDISO)</text>
+  <text x="700.0" y="399.2" class="pill-unsup">unsupported</text>
+  <line x1="16" y1="416" x2="944" y2="416" stroke="#eef2f6"/>
+  <rect x="22" y="430" width="18" height="16" rx="4" fill="#0071c5" opacity="0.14"/>
+  <text x="31" y="442" text-anchor="middle" class="num-badge">5</text>
+  <text x="46" y="442" class="method">Iterative Jacobi-PCG</text>
+  <text x="46" y="458" class="spec">2D 256² Poisson (65.5k DOFs)</text>
+  <rect x="46" y="465" width="112" height="15" rx="4" fill="#ecfdf5"/>
+  <text x="52" y="475.5" class="dir-lo">↓ ms · lower is better</text>
+  <rect x="234.0" y="427.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
+  <rect x="234.0" y="427.0" width="340.7" height="14" rx="3" fill="#ea580c"/>
+  <text x="700.0" y="437.5" class="val-win">★ 49.78 ms</text>
+  <rect x="234.0" y="447.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
+  <rect x="234.0" y="447.0" width="456.0" height="14" rx="3" fill="#9333ea"/>
+  <text x="700.0" y="457.5" class="val">66.62 ms</text>
+  <rect x="234.0" y="467.0" width="6" height="14" rx="2" fill="#0284c7"/>
+  <rect x="244.0" y="466.5" width="446.0" height="15" rx="3.5" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="0.8"/>
+  <text x="251.0" y="477.2" class="pill-unavail">UNAVAILABLE — Intel oneAPI SYCL (icpx) not installed on host</text>
+  <text x="700.0" y="477.2" class="pill-unavail">unavailable</text>
+  <text x="24" y="516" class="footnote">Source: benches/data/cross_hardware.json (intel) · Generated 2026-12-25T00:17:04Z · ★ = fastest measured option per workload</text>
+</svg>

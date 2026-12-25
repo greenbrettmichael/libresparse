@@ -18,9 +18,14 @@ on:
           - intel
           - apple
       run_benchmarks:
-        description: "Also capture benchmark artifacts (feeds into docs/benchmarks)"
+        description: "Capture cross-hardware JSON benchmarks (feeds into GitHub Pages docs)"
         required: false
         default: false
+        type: boolean
+      publish_to_pages:
+        description: "Commit merged benchmark JSON + 4-device SVG graphics and trigger GitHub Pages deploy (requires run_benchmarks)"
+        required: false
+        default: true
         type: boolean
       intel_fp64_workaround:
         description: "Set fp64_workaround_enabled=true on Intel ANV (Xe-LP / Arc Alchemist fallback)"
@@ -133,7 +138,7 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Select Mesa RADV Vulkan ICD
+      - name: Select Mesa RADV Vulkan ICD & ROCm HIP environment
         run: |
           RADV_ICD=$(ls /usr/share/vulkan/icd.d/radeon_icd*.json 2>/dev/null | head -n 1 || true)
           if [ -z "$RADV_ICD" ]; then
@@ -143,6 +148,22 @@ jobs:
           echo "Using Mesa RADV ICD: $RADV_ICD"
           echo "VK_DRIVER_FILES=$RADV_ICD" >> "$GITHUB_ENV"
           echo "VK_ICD_FILENAMES=$RADV_ICD" >> "$GITHUB_ENV"
+
+          # cubecl-hip-sys 7.14 ships pre-generated bindings up to hip_60850 (ABI-compatible with ROCm 7.x).
+          if command -v hipconfig >/dev/null 2>&1; then
+            HIP_PATCH=$(hipconfig --version | cut -d- -f1 | awk -F. '{print $NF}')
+            case "$HIP_PATCH" in
+              41134|42131|42133|42134|43482|43483|43484|51831|52802|53211|60850) ;;
+              *)
+                echo "Setting CUBECL_HIP_SYS_HIP_VERSION_OVERRIDE=60850 for ROCm patch $HIP_PATCH"
+                echo "CUBECL_HIP_SYS_HIP_VERSION_OVERRIDE=60850" >> "$GITHUB_ENV"
+                ;;
+            esac
+          fi
+          if command -v rocminfo >/dev/null 2>&1 && rocminfo | grep -qE 'Name:[[:space:]]+gfx1103'; then
+            echo "Detected RDNA3 APU (gfx1103): setting HSA_OVERRIDE_GFX_VERSION=11.0.0"
+            echo "HSA_OVERRIDE_GFX_VERSION=11.0.0" >> "$GITHUB_ENV"
+          fi
 
       - name: Rust tests — Mesa RADV (wgpu-spirv f32/f64 + wgpu f32 + interop)
         run: |
@@ -330,29 +351,37 @@ jobs:
           retention-days: 30
 
   merge-benchmarks:
-    name: Merge Cross-Hardware Benchmark JSON
+    name: Merge Benchmarks & Update GitHub Pages
     needs: [nvidia-gpu, amd-gpu, intel-gpu, apple-gpu]
     if: >-
       always() &&
       github.repository == 'greenbrettmichael/libresparse' &&
       inputs.run_benchmarks
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Download platform benchmark artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v5
         with:
           pattern: benchmarks-*-${{ github.run_number }}
           path: downloaded-benchmarks
           merge-multiple: false
 
-      - name: Merge into cross_hardware.json & regenerate charts
+      - name: Merge into cross_hardware.json & regenerate all figures
         run: |
           mkdir -p merged-benchmarks
           INPUTS=$(find downloaded-benchmarks -name 'hw_*.json' | sort || true)
           if [ -n "$INPUTS" ]; then
+            for f in $INPUTS; do
+              cp "$f" "benches/data/$(basename "$f")"
+            done
             python3 -W error scripts/merge_hardware_benchmarks.py \
               --preserve-existing \
               --inputs $INPUTS \
@@ -370,3 +399,20 @@ jobs:
           name: benchmarks-cross-hardware-merged-${{ github.run_number }}
           path: merged-benchmarks
           retention-days: 30
+
+      - name: Commit updated benchmark data & trigger GitHub Pages deploy
+        if: ${{ inputs.publish_to_pages }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add benches/data/hw_*.json benches/data/cross_hardware.json docs/public/figures/*.svg
+          if git diff --cached --quiet; then
+            echo "No benchmark data or figure changes to commit."
+            exit 0
+          fi
+          git commit -m "chore(benchmarks): update cross-hardware JSON & figures (run #${{ github.run_number }})"
+          git push origin "HEAD:${{ github.ref_name }}"
+          # Pushes by GITHUB_TOKEN do not automatically trigger on:push workflows, so dispatch pages.yml explicitly.
+          gh workflow run pages.yml --ref "${{ github.ref_name }}"

@@ -15,13 +15,47 @@ Every workload × precision (`f32` / `f64`) × contender cell is explicitly reco
 - **Unavailable (`unavailable`)**: Vendor SDK/toolkit not installed on the benchmark host (for example, `cuDSS`, CUDA C++ dev headers, or Intel oneAPI `icpx`/oneMKL on driver-only runners).
 - **Error (`error`)**: Runtime failure captured and reported rather than silently omitted.
 
-## Interactive Cross-Hardware Explorer
+## Top 5 Core Methods Across All 4 Devices
+
+The five core methods below span `libresparse`'s primary dense, sparse, direct, and iterative solver pillars:
+
+1. **Dense GEMM (`dense_gemm_2048`)** — `2048 × 2048` BLAS-3 matrix multiply (`GFLOP/s`, higher is better)
+2. **Dense Cholesky (`dense_cholesky_2048`)** — `2048 × 2048` dense SPD factorization + solve (`GFLOP/s`, higher is better)
+3. **Sparse CSR SpMV (`csr_spmv_3d_80`)** — 3D `80³` Poisson sparse matrix-vector multiply, `512k` rows (`GB/s`, higher is better)
+4. **Sparse Direct Cholesky (`sparse_cholesky_2d_128`)** — 2D `128²` supernodal GPU sparse direct factorization + solve (`ms`, lower is better; unsupported in native AMD ROCm, Intel oneMKL GPU, and Apple `MPSMatrix`)
+5. **Iterative Jacobi-PCG (`pcg_jacobi_2d_256`)** — 2D `256²` Poisson Krylov solver, `65.5k` DOFs (`ms`, lower is better)
+
+### 1. NVIDIA CUDA — GeForce RTX 4090
+
+<div class="bench-figure">
+  <img src="/figures/device_nvidia.svg" alt="NVIDIA GeForce RTX 4090 benchmark results across top 5 core methods" />
+</div>
+
+### 2. AMD Integrated — Radeon 760M (`gfx1103`, ROCm 7.1 / Mesa RADV)
+
+<div class="bench-figure">
+  <img src="/figures/device_amd.svg" alt="AMD Radeon 760M benchmark results across top 5 core methods vs native ROCm and SuiteSparse" />
+</div>
+
+### 3. Intel Integrated — UHD Graphics 770 (Alder Lake-S, Mesa ANV)
+
+<div class="bench-figure">
+  <img src="/figures/device_intel.svg" alt="Intel UHD Graphics 770 benchmark results across top 5 core methods" />
+</div>
+
+### 4. Apple Metal — Apple M4 Max (40-core GPU, Metal 4)
+
+<div class="bench-figure">
+  <img src="/figures/device_apple.svg" alt="Apple M4 Max benchmark results across top 5 core methods vs native MPSMatrix and Accelerate" />
+</div>
+
+## Interactive 12-Workload Cross-Hardware Explorer
 
 Switch between the **All 4 Platforms Summary** and each individual platform deep dive, toggle `f32` / `f64`, filter by solver family, and inspect every measured or unsupported/unavailable cell:
 
 <CrossHardwareBench />
 
-## Static Cross-Hardware Coverage & Throughput Figure
+## Static Cross-Hardware Coverage Matrix
 
 <div class="bench-figure">
   <img src="/figures/cross_hardware_overview.svg" alt="Cross-hardware GPU benchmark coverage and performance overview" />
@@ -29,7 +63,9 @@ Switch between the **All 4 Platforms Summary** and each individual platform deep
 
 ## Reproducing & Updating Results
 
-Run the unified driver on any supported hardware host (or trigger the self-hosted [`hardware-verify.yml`](https://github.com/greenbrettmichael/libresparse/actions/workflows/hardware-verify.yml) workflow with `run_benchmarks=true`):
+Trigger the manual [`Hardware Verification (Self-Hosted Multi-GPU)`](https://github.com/greenbrettmichael/libresparse/actions/workflows/hardware-verify.yml) workflow with `run_benchmarks: true` and `publish_to_pages: true` to run all selected self-hosted GPU runners, merge `hw_*.json` into `benches/data/cross_hardware.json`, regenerate all 4 per-device SVG graphics, commit the updates, and automatically trigger a GitHub Pages deployment.
+
+You can also run the driver locally on any supported host:
 
 ```bash
 # Run on the matching host: nvidia | amd | intel | apple
@@ -38,7 +74,7 @@ python3 scripts/run_hardware_benchmarks.py --platform amd --output benches/data/
 # Merge per-platform JSON files into benches/data/cross_hardware.json
 python3 scripts/merge_hardware_benchmarks.py --preserve-existing
 
-# Regenerate static SVG figures for README and VitePress docs
+# Regenerate static SVG figures (including all 4 per-device graphics)
 python3 scripts/generate_bench_charts.py
 ```
 

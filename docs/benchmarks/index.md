@@ -9,6 +9,34 @@ All benchmark figures below are generated directly from structured JSON datasets
 - **Timing Protocol**: All GPU timings report steady-state median execution time after JIT kernel compilation and warmup, with explicit device synchronization.
 - **Strict IEEE Policy**: `f32` SIMT kernels preserve strict IEEE-754 single precision (no silent TF32 downcasting); Tensor Core (`f16`/`bf16`/`tf32`) kernels are opt-in and benchmarked separately.
 
+## Top 5 Core Methods Across All 4 GPU Platforms
+
+Across **NVIDIA CUDA**, **AMD Integrated**, **Intel Integrated**, and **Apple Metal**, these five core methods capture dense compute, dense factorizations, memory-bound sparse kernels, sparse direct solvers, and iterative Krylov solvers:
+
+1. **Dense GEMM** (`2048 × 2048` BLAS-3, `GFLOP/s`)
+2. **Dense Cholesky** (`2048 × 2048` SPD factorization + solve, `GFLOP/s`)
+3. **Sparse CSR SpMV** (`3D 80³` Poisson, 512k rows, `GB/s`)
+4. **Sparse Direct Cholesky** (`2D 128²` supernodal GPU factorization + solve, `ms`)
+5. **Iterative Jacobi-PCG** (`2D 256²` Poisson Krylov solve, `ms`)
+
+<div class="bench-figure">
+  <img src="/figures/device_nvidia.svg" alt="NVIDIA GeForce RTX 4090 benchmark results across top 5 core methods" />
+</div>
+
+<div class="bench-figure">
+  <img src="/figures/device_amd.svg" alt="AMD Radeon 760M benchmark results across top 5 core methods vs native ROCm and SuiteSparse" />
+</div>
+
+<div class="bench-figure">
+  <img src="/figures/device_intel.svg" alt="Intel UHD Graphics 770 benchmark results across top 5 core methods" />
+</div>
+
+<div class="bench-figure">
+  <img src="/figures/device_apple.svg" alt="Apple M4 Max benchmark results across top 5 core methods vs native MPSMatrix and Accelerate" />
+</div>
+
+See all 12 standardized workloads (both `f32` and `f64`) with interactive filtering in the [Cross-Hardware Benchmark Matrix](/benchmarks/cross-hardware).
+
 ## Interactive Headline Speedup vs Native NVIDIA Libraries
 
 Click backend chips to toggle series, hover any bar for details, or open the **Data Table**.

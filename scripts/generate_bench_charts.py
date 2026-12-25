@@ -77,10 +77,14 @@ def draw_legend(parts: list[str], x: float, y: float, items: list[tuple[str, str
 
 
 def write_svg(name: str, parts: list[str]) -> None:
+    import xml.etree.ElementTree as ET
+
     parts.append("</svg>")
+    content = "\n".join(parts) + "\n"
+    ET.fromstring(content)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     out = OUT_DIR / name
-    out.write_text("\n".join(parts) + "\n", encoding="utf-8")
+    out.write_text(content, encoding="utf-8")
     print(f"Wrote {out.relative_to(ROOT)} ({out.stat().st_size:,} bytes)")
 
 
@@ -896,6 +900,350 @@ def gen_cross_hardware_overview() -> None:
     write_svg("cross_hardware_overview.svg", parts)
 
 
+TOP5_METHODS: list[dict] = [
+    {
+        "id": "dense_gemm_2048",
+        "title": "Dense GEMM",
+        "spec": "2048 × 2048 BLAS-3",
+        "metric": "gflops",
+        "unit": "GF/s",
+        "higher_is_better": True,
+    },
+    {
+        "id": "dense_cholesky_2048",
+        "title": "Dense Cholesky",
+        "spec": "2048 × 2048 SPD solve",
+        "metric": "gflops",
+        "unit": "GF/s",
+        "higher_is_better": True,
+    },
+    {
+        "id": "csr_spmv_3d_80",
+        "title": "Sparse CSR SpMV",
+        "spec": "3D 80³ Poisson (512k rows)",
+        "metric": "gb_s",
+        "unit": "GB/s",
+        "higher_is_better": True,
+    },
+    {
+        "id": "sparse_cholesky_2d_128",
+        "title": "Sparse Direct Cholesky",
+        "spec": "2D 128² SPD factor + solve",
+        "metric": "time_ms",
+        "unit": "ms",
+        "higher_is_better": False,
+    },
+    {
+        "id": "pcg_jacobi_2d_256",
+        "title": "Iterative Jacobi-PCG",
+        "spec": "2D 256² Poisson (65.5k DOFs)",
+        "metric": "time_ms",
+        "unit": "ms",
+        "higher_is_better": False,
+    },
+]
+
+SHORT_CONTENDER_LABELS: dict[str, str] = {
+    "libresparse_cuda": "libresparse CUDA",
+    "libresparse_hip": "libresparse ROCm/HIP",
+    "libresparse_metal_native": "libresparse Metal Native",
+    "libresparse_wgpu_msl": "libresparse Metal (wgpu-msl)",
+    "libresparse_wgpu_spirv": "libresparse Vulkan SPIR-V",
+    "libresparse_wgpu_wgsl": "libresparse WebGPU WGSL",
+    "native_cuda": "Native CUDA",
+    "native_rocm": "Native ROCm",
+    "native_suitesparse_cpu": "SuiteSparse CHOLMOD (CPU)",
+    "native_onemkl_gpu": "Native Intel oneMKL (GPU)",
+    "native_mps": "Native Apple MPSMatrix (GPU)",
+    "native_accelerate": "Native Apple Accelerate (CPU)",
+}
+
+PLATFORM_ACCENT: dict[str, str] = {
+    "nvidia": "#76b900",
+    "amd": "#dc2626",
+    "intel": "#0071c5",
+    "apple": "#111827",
+}
+
+PLATFORM_FILE_NAMES: dict[str, str] = {
+    "nvidia": "device_nvidia.svg",
+    "amd": "device_amd.svg",
+    "intel": "device_intel.svg",
+    "apple": "device_apple.svg",
+}
+
+
+def _short_reason(reason: str, max_len: int = 58) -> str:
+    r = reason.strip()
+    replacements = [
+        ("NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)",
+         "CUDA C++ dev headers not installed (driver-only host)"),
+        ("Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; note also that Intel oneMKL GPU has no GPU sparse direct solver (PARDISO is CPU-only)",
+         "Intel oneAPI SYCL (icpx) not installed on host"),
+        ("Intel oneMKL GPU (SYCL/Level-Zero) has no GPU sparse direct Cholesky/LDLT solver (PARDISO is CPU-only)",
+         "oneMKL GPU has no sparse direct solver (CPU-only PARDISO)"),
+        ("AMD ROCm has no native GPU sparse direct Cholesky/LDLT solver (no cuDSS equivalent)",
+         "ROCm has no native GPU sparse direct Cholesky solver"),
+        ("SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only",
+         "SuiteSparse CHOLMOD is sparse Cholesky (CPU f64) only"),
+        ("Apple Metal / MPSMatrix has no GPU sparse matrix (CSR/BSR) SpMV API",
+         "MPSMatrix has no GPU sparse SpMV API"),
+        ("Apple Metal / MPSMatrix has no GPU sparse direct solver (Accelerate Sparse is CPU-only)",
+         "MPSMatrix has no GPU sparse direct solver (CPU-only)"),
+        ("Apple Metal / MPSMatrix has no GPU sparse iterative Krylov solver API",
+         "MPSMatrix has no GPU iterative Krylov solver API"),
+    ]
+    for src, dst in replacements:
+        if r == src:
+            r = dst
+            break
+    if len(r) > max_len:
+        return r[: max_len - 1].rstrip() + "…"
+    return r
+
+
+def _fmt_metric(val: float, unit: str) -> str:
+    if unit == "ms":
+        if val >= 100.0:
+            return f"{val:.1f} ms"
+        if val >= 10.0:
+            return f"{val:.2f} ms"
+        return f"{val:.3f} ms"
+    if val >= 1000.0:
+        return f"{val:,.0f} {unit}"
+    if val >= 100.0:
+        return f"{val:.1f} {unit}"
+    return f"{val:.2f} {unit}"
+
+
+def gen_per_device_top5_charts() -> None:
+    chw_path = DATA_DIR / "cross_hardware.json"
+    if not chw_path.exists():
+        return
+    chw = load_json("cross_hardware.json")
+    platforms = chw.get("platforms", {})
+    order = [p for p in chw.get("platform_order", list(platforms.keys())) if p in platforms]
+
+    for pid in order:
+        pdata = platforms[pid]
+        hw = pdata.get("hardware", {})
+        contenders = pdata.get("contenders", [])
+        results = pdata.get("results", {})
+        if not contenders:
+            continue
+
+        accent = PLATFORM_ACCENT.get(pid, C_CUDA)
+        gpu_name = hw.get("gpu", pdata.get("label", pid))
+        driver = hw.get("driver", "")
+        os_str = hw.get("os", "")
+        arch = hw.get("arch", "")
+        host = hw.get("host", "")
+
+        # Compute wrapped legend layout so long contender lists stay inside 960px.
+        legend_rows: list[list[tuple[str, str]]] = [[]]
+        cur_w = 0.0
+        max_leg_w = 910.0
+        for c in contenders:
+            lbl = SHORT_CONTENDER_LABELS.get(c["id"], c["label"])
+            item_w = 24.0 + len(lbl) * 6.3
+            if legend_rows[-1] and cur_w + item_w > max_leg_w:
+                legend_rows.append([])
+                cur_w = 0.0
+            legend_rows[-1].append((lbl, c.get("color", C_CUDA)))
+            cur_w += item_w
+
+        legend_h = len(legend_rows) * 18
+        header_h = 74 + legend_h + 12
+
+        lane_h = 20
+        n_c = len(contenders)
+        row_h = max(76, n_c * lane_h + 18)
+        footer_h = 34
+        w = 960
+        h = header_h + len(TOP5_METHODS) * row_h + footer_h
+
+        has_any_f64 = any(
+            results.get(m["id"], {}).get("f64", {}).get(c["id"], {}).get("status") == "ok"
+            for m in TOP5_METHODS
+            for c in contenders
+        )
+        prec_note = (
+            "Bars show f32 (with f64 values annotated where supported)"
+            if has_any_f64
+            else "Bars show f32 (device/API has no native GPU f64 support)"
+        )
+        title = f"{pdata.get('short_label', pid)}: {gpu_name} — Top 5 Core Methods"
+        subtitle = f"{driver} · {os_str} ({arch}) · host: {host} · {prec_note}"
+
+        parts = [
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="{esc(title)}">',
+            f"  <title>{esc(title)}</title>",
+            "  <defs>",
+            f'    <clipPath id="card-clip-{esc(pid)}"><rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12"/></clipPath>',
+            "  </defs>",
+            "  <style>",
+            f"    .title {{ font: 700 15.5px {FONT}; fill: {C_TEXT}; }}",
+            f"    .subtitle {{ font: 400 11px {FONT}; fill: {C_MUTED}; }}",
+            f"    .method {{ font: 700 12.5px {FONT}; fill: {C_TEXT}; }}",
+            f"    .num-badge {{ font: 700 10px {MONO}; fill: {accent}; }}",
+            f"    .spec {{ font: 400 10.5px {FONT}; fill: {C_MUTED}; }}",
+            f"    .dir-hi {{ font: 600 9.5px {FONT}; fill: #1d4ed8; }}",
+            f"    .dir-lo {{ font: 600 9.5px {FONT}; fill: #047857; }}",
+            f"    .val {{ font: 600 10.5px {MONO}; fill: {C_TEXT}; }}",
+            f"    .val-win {{ font: 700 10.5px {MONO}; fill: #047857; }}",
+            f"    .val-f64 {{ font: 400 9.5px {MONO}; fill: {C_SUB}; }}",
+            f"    .pill-unsup {{ font: 600 9.5px {FONT}; fill: #92400e; }}",
+            f"    .pill-unavail {{ font: 600 9.5px {FONT}; fill: #475569; }}",
+            f"    .legend {{ font: 500 10.8px {FONT}; fill: {C_TEXT}; }}",
+            f"    .footnote {{ font: 400 10px {FONT}; fill: {C_SUB}; }}",
+            "  </style>",
+            f'  <rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12" fill="{C_BG}" stroke="{C_BORDER}"/>',
+            f'  <rect x="0" y="0" width="{w}" height="6" fill="{accent}" clip-path="url(#card-clip-{esc(pid)})"/>',
+            f'  <text x="24" y="32" class="title">{esc(title)}</text>',
+            f'  <text x="24" y="50" class="subtitle">{esc(subtitle)}</text>',
+        ]
+
+        # Legend
+        for li, lrow in enumerate(legend_rows):
+            ly = 72 + li * 18
+            cx = 24.0
+            for lbl, col in lrow:
+                parts.append(
+                    f'  <rect x="{cx:.1f}" y="{ly - 9:.1f}" width="10" height="10" rx="2.5" fill="{col}"/>'
+                )
+                parts.append(f'  <text x="{cx + 14:.1f}" y="{ly:.1f}" class="legend">{esc(lbl)}</text>')
+                cx += 24.0 + len(lbl) * 6.3
+
+        parts.append(
+            f'  <line x1="16" y1="{header_h - 4}" x2="{w - 16}" y2="{header_h - 4}" stroke="{C_BORDER}"/>'
+        )
+
+        bar_x = 234.0
+        bar_w = 456.0
+        val_x = bar_x + bar_w + 10.0
+
+        for mi, m in enumerate(TOP5_METHODS):
+            ry = header_h + mi * row_h
+            if mi % 2 == 1:
+                parts.append(
+                    f'  <rect x="12" y="{ry}" width="{w - 24}" height="{row_h}" rx="6" fill="#f8fafc"/>'
+                )
+            if mi > 0:
+                parts.append(
+                    f'  <line x1="16" y1="{ry}" x2="{w - 16}" y2="{ry}" stroke="#eef2f6"/>'
+                )
+
+            # Left method label block
+            ty = ry + 26
+            parts.append(
+                f'  <rect x="22" y="{ty - 12}" width="18" height="16" rx="4" fill="{accent}" opacity="0.14"/>'
+            )
+            parts.append(
+                f'  <text x="31" y="{ty}" text-anchor="middle" class="num-badge">{mi + 1}</text>'
+            )
+            parts.append(f'  <text x="46" y="{ty}" class="method">{esc(m["title"])}</text>')
+            parts.append(f'  <text x="46" y="{ty + 16}" class="spec">{esc(m["spec"])}</text>')
+            if m["higher_is_better"]:
+                parts.append(
+                    f'  <rect x="46" y="{ty + 23}" width="118" height="15" rx="4" fill="#eff6ff"/>'
+                )
+                parts.append(
+                    f'  <text x="52" y="{ty + 33.5}" class="dir-hi">↑ {esc(m["unit"])} · higher is better</text>'
+                )
+            else:
+                parts.append(
+                    f'  <rect x="46" y="{ty + 23}" width="112" height="15" rx="4" fill="#ecfdf5"/>'
+                )
+                parts.append(
+                    f'  <text x="52" y="{ty + 33.5}" class="dir-lo">↓ {esc(m["unit"])} · lower is better</text>'
+                )
+
+            # Extract contender values for this method (primary f32, fallback to f64 if f32 unsupported & f64 ok)
+            f32_row = results.get(m["id"], {}).get("f32", {})
+            f64_row = results.get(m["id"], {}).get("f64", {})
+            metric_key = m["metric"]
+
+            entries: list[tuple[dict, str, float | None, float | None, bool, str]] = []
+            for c in contenders:
+                cid = c["id"]
+                c32 = f32_row.get(cid, {"status": "unavailable", "reason": "No data"})
+                c64 = f64_row.get(cid, {"status": "unavailable", "reason": "No data"})
+                v32 = c32.get(metric_key) if c32.get("status") == "ok" else None
+                v64 = c64.get(metric_key) if c64.get("status") == "ok" else None
+                if v32 is not None:
+                    entries.append((c, "ok", float(v32), float(v64) if v64 is not None else None, False, ""))
+                elif v64 is not None:
+                    # E.g. SuiteSparse CHOLMOD (f64-only CPU reference)
+                    entries.append((c, "ok", float(v64), None, True, ""))
+                else:
+                    st = c32.get("status", "unavailable")
+                    reason = c32.get("reason", "Not supported")
+                    entries.append((c, st, None, None, False, reason))
+
+            ok_vals = [v for _, st, v, _, _, _ in entries if st == "ok" and v is not None]
+            row_max = max(ok_vals) if ok_vals else 1.0
+            best_val = (
+                (max(ok_vals) if m["higher_is_better"] else min(ok_vals))
+                if len(ok_vals) >= 2
+                else None
+            )
+
+            lanes_top = ry + (row_h - n_c * lane_h) / 2.0
+            for ci, (c, st, prim_val, f64_val, is_f64_only, reason) in enumerate(entries):
+                ly = lanes_top + ci * lane_h
+                col = c.get("color", C_CUDA)
+                if st == "ok" and prim_val is not None:
+                    parts.append(
+                        f'  <rect x="{bar_x:.1f}" y="{ly + 2:.1f}" width="{bar_w:.1f}" height="14" rx="3" fill="#eef2f6"/>'
+                    )
+                    frac = max(0.0, min(1.0, prim_val / row_max)) if row_max > 0 else 0.0
+                    bw_px = max(7.0, frac * bar_w)
+                    parts.append(
+                        f'  <rect x="{bar_x:.1f}" y="{ly + 2:.1f}" width="{bw_px:.1f}" height="14" rx="3" fill="{col}"/>'
+                    )
+                    is_win = best_val is not None and abs(prim_val - best_val) <= 1e-9 * max(1.0, abs(best_val))
+                    val_cls = "val-win" if is_win else "val"
+                    prim_txt = _fmt_metric(prim_val, m["unit"])
+                    if is_win:
+                        prim_txt = "★ " + prim_txt
+                    if is_f64_only:
+                        prim_txt += " (f64)"
+                    parts.append(
+                        f'  <text x="{val_x:.1f}" y="{ly + 12.5:.1f}" class="{val_cls}">{esc(prim_txt)}</text>'
+                    )
+                    if f64_val is not None:
+                        f64_x = val_x + len(prim_txt) * 6.4 + 6.0
+                        f64_txt = f"f64: {_fmt_metric(f64_val, m['unit'])}"
+                        if f64_x + len(f64_txt) * 5.8 <= w - 14:
+                            parts.append(
+                                f'  <text x="{f64_x:.1f}" y="{ly + 12.2:.1f}" class="val-f64">{esc(f64_txt)}</text>'
+                            )
+                else:
+                    is_unsup = st == "unsupported"
+                    bg = "#fef3c7" if is_unsup else "#f1f5f9"
+                    bd = "#f59e0b" if is_unsup else "#cbd5e1"
+                    cls = "pill-unsup" if is_unsup else "pill-unavail"
+                    tag = "UNSUPPORTED" if is_unsup else "UNAVAILABLE" if st == "unavailable" else "ERROR"
+                    short_r = _short_reason(reason)
+                    parts.append(
+                        f'  <rect x="{bar_x:.1f}" y="{ly + 2:.1f}" width="6" height="14" rx="2" fill="{col}"/>'
+                    )
+                    parts.append(
+                        f'  <rect x="{bar_x + 10:.1f}" y="{ly + 1.5:.1f}" width="{bar_w - 10:.1f}" height="15" rx="3.5" fill="{bg}" stroke="{bd}" stroke-width="0.8"/>'
+                    )
+                    parts.append(
+                        f'  <text x="{bar_x + 17:.1f}" y="{ly + 12.2:.1f}" class="{cls}">{esc(tag)} — {esc(short_r)}</text>'
+                    )
+                    parts.append(
+                        f'  <text x="{val_x:.1f}" y="{ly + 12.2:.1f}" class="{cls}">{esc(tag.lower())}</text>'
+                    )
+
+        parts.append(
+            f'  <text x="24" y="{h - 12}" class="footnote">Source: benches/data/cross_hardware.json ({esc(pid)}) · Generated {esc(chw.get("generated_at", ""))} · ★ = fastest measured option per workload</text>'
+        )
+        write_svg(PLATFORM_FILE_NAMES.get(pid, f"device_{pid}.svg"), parts)
+
+
 def main() -> None:
     bc = load_json("backend_comparisons.json")
     bd = load_json("blas_and_dense.json")
@@ -916,6 +1264,7 @@ def main() -> None:
     gen_matfun_and_opt(bc)
     gen_deep_solvers_cross_backend(tc, nys, idc, ten, trc)
     gen_cross_hardware_overview()
+    gen_per_device_top5_charts()
 
 
 if __name__ == "__main__":
