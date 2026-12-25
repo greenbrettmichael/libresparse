@@ -157,14 +157,6 @@
       "execution": "gpu",
       "backend": "rocm",
       "color": "#b91c1c"
-    },
-    {
-      "id": "native_suitesparse_cpu",
-      "label": "Native SuiteSparse CHOLMOD (CPU Reference)",
-      "kind": "native",
-      "execution": "cpu",
-      "backend": "suitesparse",
-      "color": "#64748b"
     }
   ],
   "results": {
@@ -189,10 +181,6 @@
           "status": "ok",
           "time_ms": 17.1285,
           "gflops": 1002.999
-        },
-        "native_suitesparse_cpu": {
-          "status": "unsupported",
-          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
         }
       },
       "f64": {
@@ -214,10 +202,6 @@
           "status": "ok",
           "time_ms": 211.2063,
           "gflops": 81.342
-        },
-        "native_suitesparse_cpu": {
-          "status": "unsupported",
-          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
         }
       }
     },
@@ -242,10 +226,6 @@
           "status": "ok",
           "time_ms": 12.1416,
           "gflops": 707.48
-        },
-        "native_suitesparse_cpu": {
-          "status": "unsupported",
-          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
         }
       },
       "f64": {
@@ -267,10 +247,6 @@
           "status": "ok",
           "time_ms": 107.6883,
           "gflops": 79.767
-        },
-        "native_suitesparse_cpu": {
-          "status": "unsupported",
-          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
         }
       }
     },
@@ -295,10 +271,6 @@
           "status": "ok",
           "time_ms": 27.74,
           "gflops": 112.897
-        },
-        "native_suitesparse_cpu": {
-          "status": "unsupported",
-          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
         }
       },
       "f64": {
@@ -320,10 +292,6 @@
           "status": "ok",
           "time_ms": 110.1481,
           "gflops": 28.432
-        },
-        "native_suitesparse_cpu": {
-          "status": "unsupported",
-          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
         }
       }
     },
@@ -348,10 +316,6 @@
           "status": "ok",
           "time_ms": 27.8637,
           "gflops": 215.157
-        },
-        "native_suitesparse_cpu": {
-          "status": "unsupported",
-          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
         }
       },
       "f64": {
@@ -373,10 +337,6 @@
           "status": "ok",
           "time_ms": 108.215,
           "gflops": 55.4
-        },
-        "native_suitesparse_cpu": {
-          "status": "unsupported",
-          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
         }
       }
     },
@@ -401,10 +361,6 @@
           "status": "ok",
           "time_ms": 61.0801,
           "gflops": 187.512
-        },
-        "native_suitesparse_cpu": {
-          "status": "unsupported",
-          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
         }
       },
       "f64": {
@@ -426,10 +382,6 @@
           "status": "ok",
           "time_ms": 241.6657,
           "gflops": 47.393
-        },
-        "native_suitesparse_cpu": {
-          "status": "unsupported",
-          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
         }
       }
     },
@@ -454,10 +406,6 @@
           "status": "ok",
           "time_ms": 5.3238,
           "gb_s": 25.211
-        },
-        "native_suitesparse_cpu": {
-          "status": "unsupported",
-          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
         }
       },
       "f64": {
@@ -479,10 +427,6 @@
           "status": "ok",
           "time_ms": 9.91,
           "gb_s": 27.087
-        },
-        "native_suitesparse_cpu": {
-          "status": "unsupported",
-          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
         }
       }
     },
@@ -507,10 +451,6 @@
           "status": "ok",
           "time_ms": 0.9913,
           "gb_s": 34.813
-        },
-        "native_suitesparse_cpu": {
-          "status": "unsupported",
-          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
         }
       },
       "f64": {
@@ -532,10 +472,6 @@
           "status": "ok",
           "time_ms": 1.6191,
           "gb_s": 32.603
-        },
-        "native_suitesparse_cpu": {
-          "status": "unsupported",
-          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
         }
       }
     },
@@ -560,10 +496,6 @@
           "status": "ok",
           "time_ms": 1.3684,
           "gflops": 15.277
-        },
-        "native_suitesparse_cpu": {
-          "status": "unsupported",
-          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
         }
       },
       "f64": {
@@ -585,10 +517,6 @@
           "status": "ok",
           "time_ms": 2.3922,
           "gflops": 8.739
-        },
-        "native_suitesparse_cpu": {
-          "status": "unsupported",
-          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
         }
       }
     },
@@ -609,10 +537,6 @@
         "native_rocm": {
           "status": "ok",
           "time_ms": 1.0178
-        },
-        "native_suitesparse_cpu": {
-          "status": "unsupported",
-          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
         }
       },
       "f64": {
@@ -631,10 +555,6 @@
         "native_rocm": {
           "status": "ok",
           "time_ms": 0.9847
-        },
-        "native_suitesparse_cpu": {
-          "status": "unsupported",
-          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
         }
       }
     },
@@ -655,10 +575,6 @@
         "native_rocm": {
           "status": "unsupported",
           "reason": "AMD ROCm has no native GPU sparse direct Cholesky/LDLT solver (no cuDSS equivalent)"
-        },
-        "native_suitesparse_cpu": {
-          "status": "unsupported",
-          "reason": "SuiteSparse CHOLMOD supports f64 (double precision) only"
         }
       },
       "f64": {
@@ -677,11 +593,6 @@
         "native_rocm": {
           "status": "unsupported",
           "reason": "AMD ROCm has no native GPU sparse direct Cholesky/LDLT solver (no cuDSS equivalent)"
-        },
-        "native_suitesparse_cpu": {
-          "status": "ok",
-          "time_ms": 13.1597,
-          "notes": "CPU AMD supernodal reference"
         }
       }
     },
@@ -706,10 +617,6 @@
           "status": "ok",
           "time_ms": 46.9756,
           "iterations": 150
-        },
-        "native_suitesparse_cpu": {
-          "status": "unsupported",
-          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
         }
       },
       "f64": {
@@ -731,10 +638,6 @@
           "status": "ok",
           "time_ms": 78.3412,
           "iterations": 180
-        },
-        "native_suitesparse_cpu": {
-          "status": "unsupported",
-          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
         }
       }
     },
@@ -759,10 +662,6 @@
           "status": "ok",
           "time_ms": 0.3969,
           "gflops": 84.533
-        },
-        "native_suitesparse_cpu": {
-          "status": "unsupported",
-          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
         }
       },
       "f64": {
@@ -784,10 +683,6 @@
           "status": "ok",
           "time_ms": 1.7614,
           "gflops": 19.05
-        },
-        "native_suitesparse_cpu": {
-          "status": "unsupported",
-          "reason": "SuiteSparse CHOLMOD is a CPU sparse direct Cholesky solver only"
         }
       }
     }

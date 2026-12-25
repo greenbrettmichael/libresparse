@@ -374,6 +374,8 @@ def run_native_nvidia(
     cuda_roots = [
         os.environ.get("CUDA_PATH", ""),
         os.environ.get("CUDA_HOME", ""),
+        str(Path.home() / ".local" / "cuda-nvvm"),
+        str(Path.home() / ".local" / "cuda"),
         "/usr/local/cuda",
         "/usr",
     ]
@@ -410,6 +412,7 @@ def run_native_nvidia(
         "-Wextra",
         f"-I{inc_dir}",
         f"-L{lib_dir}",
+        f"-Wl,-rpath,{lib_dir}",
         str(ROOT / "benches" / "cross_hardware_cuda_baseline.cpp"),
         "-lcudart",
         "-lcublas",
@@ -419,7 +422,7 @@ def run_native_nvidia(
         str(exe),
     ]
     if has_cudss:
-        build_cmd.extend(["-DHAVE_CUDSS", "-I/usr/local/include", "-L/usr/local/lib", "-lcudss"])
+        build_cmd.extend(["-DHAVE_CUDSS", "-I/usr/local/include", "-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib", "-lcudss"])
 
     print(f"\n>>> Building native_cuda: {' '.join(build_cmd)}", flush=True)
     rc, _, err = run_capture(build_cmd)
@@ -452,14 +455,6 @@ def run_native_amd(
         "backend": "rocm",
         "color": CONTENDER_COLORS["native_rocm"],
     }
-    ss_meta = {
-        "id": "native_suitesparse_cpu",
-        "label": "Native SuiteSparse CHOLMOD (CPU Reference)",
-        "kind": "native",
-        "execution": "cpu",
-        "backend": "suitesparse",
-        "color": CONTENDER_COLORS["native_suitesparse_cpu"],
-    }
 
     cxx = shutil.which("g++") or shutil.which("clang++")
     rocm_inc_candidates = [Path("/usr/include"), Path("/opt/rocm/include")]
@@ -478,7 +473,6 @@ def run_native_amd(
         print(f"\n>>> Skipping native_rocm: {reason}", flush=True)
         return [(rocm_meta, make_uniform_table(wids, "unavailable", reason))]
 
-    has_cholmod = Path("/usr/include/suitesparse/cholmod.h").exists()
     exe = tmp_dir / "cross_hardware_rocm_baseline"
     build_cmd = [
         cxx,
@@ -498,8 +492,6 @@ def run_native_amd(
     ]
     if rocm_inc == Path("/opt/rocm/include"):
         build_cmd.insert(-2, "-L/opt/rocm/lib")
-    if has_cholmod:
-        build_cmd.extend(["-DHAVE_CHOLMOD", "-I/usr/include/suitesparse", "-lcholmod"])
 
     print(f"\n>>> Building native_rocm: {' '.join(build_cmd)}", flush=True)
     rc, _, err = run_capture(build_cmd)
@@ -521,35 +513,14 @@ def run_native_amd(
         cmd_rocm.extend(["--only", ",".join(only)])
     print(f"\n>>> Running native_rocm: {' '.join(cmd_rocm)}", flush=True)
     proc = subprocess.run(cmd_rocm, cwd=str(ROOT), env=env, check=False)
-    outputs: list[tuple[dict[str, Any], dict[str, dict[str, dict[str, Any]]]]] = []
     if proc.returncode == 0 and out_rocm.exists():
-        outputs.append((rocm_meta, json.loads(out_rocm.read_text(encoding="utf-8"))["results"]))
-    else:
-        outputs.append(
-            (
-                rocm_meta,
-                make_uniform_table(wids, "error", f"native_rocm exited with code {proc.returncode}"),
-            )
+        return [(rocm_meta, json.loads(out_rocm.read_text(encoding="utf-8"))["results"])]
+    return [
+        (
+            rocm_meta,
+            make_uniform_table(wids, "error", f"native_rocm exited with code {proc.returncode}"),
         )
-
-    out_ss = tmp_dir / "native_suitesparse.json"
-    cmd_ss = [str(exe), "--mode", "suitesparse", "--json", str(out_ss)]
-    if only:
-        cmd_ss.extend(["--only", ",".join(only)])
-    print(f"\n>>> Running native_suitesparse_cpu: {' '.join(cmd_ss)}", flush=True)
-    proc_ss = subprocess.run(cmd_ss, cwd=str(ROOT), env=env, check=False)
-    if proc_ss.returncode == 0 and out_ss.exists():
-        outputs.append((ss_meta, json.loads(out_ss.read_text(encoding="utf-8"))["results"]))
-    else:
-        outputs.append(
-            (
-                ss_meta,
-                make_uniform_table(
-                    wids, "unavailable", "SuiteSparse CHOLMOD (libsuitesparse-dev) not available"
-                ),
-            )
-        )
-    return outputs
+    ]
 
 
 def run_native_intel(

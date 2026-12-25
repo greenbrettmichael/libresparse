@@ -11,7 +11,7 @@
     "gpu": "NVIDIA GeForce RTX 4090",
     "os": "Linux 7.0.0-56-generic",
     "arch": "x86_64",
-    "driver": "NVIDIA 595.112.07",
+    "driver": "NVIDIA 595.112.07 / CUDA 12.9 + cuDSS 1.0",
     "timestamp": "2026-12-24T23:56:56Z",
     "git_sha": "b09d4ab"
   },
@@ -178,8 +178,9 @@
           "gflops": 32929.038
         },
         "native_cuda": {
-          "status": "unavailable",
-          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+          "status": "ok",
+          "time_ms": 0.3148,
+          "gflops": 54566.637
         }
       },
       "f64": {
@@ -198,8 +199,9 @@
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_cuda": {
-          "status": "unavailable",
-          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+          "status": "ok",
+          "time_ms": 14.1819,
+          "gflops": 1211.392
         }
       }
     },
@@ -221,8 +223,9 @@
           "gflops": 17775.122
         },
         "native_cuda": {
-          "status": "unavailable",
-          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+          "status": "ok",
+          "time_ms": 0.3458,
+          "gflops": 24839.682
         }
       },
       "f64": {
@@ -241,8 +244,9 @@
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_cuda": {
-          "status": "unavailable",
-          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+          "status": "ok",
+          "time_ms": 14.1362,
+          "gflops": 607.654
         }
       }
     },
@@ -264,8 +268,9 @@
           "gflops": 1630.812
         },
         "native_cuda": {
-          "status": "unavailable",
-          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+          "status": "ok",
+          "time_ms": 1.4899,
+          "gflops": 2101.921
         }
       },
       "f64": {
@@ -284,8 +289,9 @@
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_cuda": {
-          "status": "unavailable",
-          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+          "status": "ok",
+          "time_ms": 10.7653,
+          "gflops": 290.91
         }
       }
     },
@@ -307,8 +313,9 @@
           "gflops": 1091.394
         },
         "native_cuda": {
-          "status": "unavailable",
-          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+          "status": "ok",
+          "time_ms": 4.5243,
+          "gflops": 1325.08
         }
       },
       "f64": {
@@ -327,8 +334,9 @@
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_cuda": {
-          "status": "unavailable",
-          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+          "status": "ok",
+          "time_ms": 16.2749,
+          "gflops": 368.363
         }
       }
     },
@@ -350,8 +358,9 @@
           "gflops": 698.404
         },
         "native_cuda": {
-          "status": "unavailable",
-          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+          "status": "ok",
+          "time_ms": 7.226,
+          "gflops": 1585.015
         }
       },
       "f64": {
@@ -370,8 +379,9 @@
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_cuda": {
-          "status": "unavailable",
-          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+          "status": "ok",
+          "time_ms": 30.6431,
+          "gflops": 373.763
         }
       }
     },
@@ -393,8 +403,9 @@
           "gb_s": 429.37
         },
         "native_cuda": {
-          "status": "unavailable",
-          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+          "status": "ok",
+          "time_ms": 0.1552,
+          "gb_s": 864.76
         }
       },
       "f64": {
@@ -413,8 +424,9 @@
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_cuda": {
-          "status": "unavailable",
-          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+          "status": "ok",
+          "time_ms": 0.2947,
+          "gb_s": 910.945
         }
       }
     },
@@ -436,8 +448,9 @@
           "gb_s": 324.06
         },
         "native_cuda": {
-          "status": "unavailable",
-          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+          "status": "ok",
+          "time_ms": 0.0218,
+          "gb_s": 1579.567
         }
       },
       "f64": {
@@ -456,8 +469,9 @@
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_cuda": {
-          "status": "unavailable",
-          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+          "status": "ok",
+          "time_ms": 0.0396,
+          "gb_s": 1334.223
         }
       }
     },
@@ -479,8 +493,9 @@
           "gflops": 351.799
         },
         "native_cuda": {
-          "status": "unavailable",
-          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+          "status": "ok",
+          "time_ms": 0.0416,
+          "gflops": 502.318
         }
       },
       "f64": {
@@ -499,8 +514,9 @@
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_cuda": {
-          "status": "unavailable",
-          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+          "status": "ok",
+          "time_ms": 0.1592,
+          "gflops": 131.282
         }
       }
     },
@@ -519,8 +535,8 @@
           "time_ms": 0.3499
         },
         "native_cuda": {
-          "status": "unavailable",
-          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+          "status": "ok",
+          "time_ms": 0.4997
         }
       },
       "f64": {
@@ -537,8 +553,8 @@
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_cuda": {
-          "status": "unavailable",
-          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+          "status": "ok",
+          "time_ms": 0.5557
         }
       }
     },
@@ -557,8 +573,8 @@
           "time_ms": 1.653
         },
         "native_cuda": {
-          "status": "unavailable",
-          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+          "status": "ok",
+          "time_ms": 0.6299
         }
       },
       "f64": {
@@ -575,8 +591,8 @@
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_cuda": {
-          "status": "unavailable",
-          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+          "status": "ok",
+          "time_ms": 1.015
         }
       }
     },
@@ -598,8 +614,9 @@
           "iterations": 150
         },
         "native_cuda": {
-          "status": "unavailable",
-          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+          "status": "ok",
+          "time_ms": 6.1026,
+          "iterations": 150
         }
       },
       "f64": {
@@ -618,8 +635,9 @@
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_cuda": {
-          "status": "unavailable",
-          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+          "status": "ok",
+          "time_ms": 8.7721,
+          "iterations": 180
         }
       }
     },
@@ -641,8 +659,9 @@
           "gflops": 420.071
         },
         "native_cuda": {
-          "status": "unavailable",
-          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+          "status": "ok",
+          "time_ms": 0.0238,
+          "gflops": 1409.021
         }
       },
       "f64": {
@@ -661,8 +680,9 @@
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_cuda": {
-          "status": "unavailable",
-          "reason": "NVIDIA CUDA toolkit C++ dev headers/libraries (cublas_v2.h, cusparse.h, cusolverDn.h) not installed on this host (driver-only runtime)"
+          "status": "ok",
+          "time_ms": 0.1344,
+          "gflops": 249.67
         }
       }
     }

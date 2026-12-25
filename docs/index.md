@@ -64,7 +64,7 @@ features:
 </div>
 
 <div class="bench-figure">
-  <img src="/figures/device_amd.svg" alt="AMD Radeon 760M benchmark results across top 5 core methods vs native ROCm and SuiteSparse" />
+  <img src="/figures/device_amd.svg" alt="AMD Radeon 760M benchmark results across top 5 core methods vs native ROCm" />
 </div>
 
 <div class="bench-figure">

@@ -9,10 +9,10 @@ Every workload × precision (`f32` / `f64`) × contender cell is explicitly reco
 - **Measured (`ok`)**: Steady-state median latency after warmup and explicit device synchronization.
 - **Unsupported (`unsupported`)**: Architectural, hardware, or vendor API limitation — e.g.:
   - **Apple Metal / `MPSMatrix`**: No `f64` hardware support; `MPSMatrix` provides dense GEMM, Cholesky, LU, and batched GEMM only (no QR, no BLAS-1 dot, and no GPU sparse matrix / direct / Krylov APIs).
-  - **AMD ROCm (`rocBLAS`/`rocSPARSE`/`rocSOLVER`)**: Full GPU dense & sparse ops, but **no native GPU sparse direct Cholesky/LDLᵀ solver** (no `cuDSS` equivalent; CPU `SuiteSparse CHOLMOD` is included as a reference).
+  - **AMD ROCm (`rocBLAS`/`rocSPARSE`/`rocSOLVER`)**: Full GPU dense & sparse ops, but **no native GPU sparse direct Cholesky/LDLᵀ solver** (no `cuDSS` equivalent).
   - **Intel oneMKL GPU (SYCL / Level-Zero)**: No GPU sparse direct solver (`PARDISO` is CPU-only) and Xe-LP / UHD Graphics 770 lacks native hardware FP64 without Mesa `fp64_workaround_enabled=true`.
   - **WebGPU WGSL**: WebGPU specification does not support `f64`.
-- **Unavailable (`unavailable`)**: Vendor SDK/toolkit not installed on the benchmark host (for example, `cuDSS`, CUDA C++ dev headers, or Intel oneAPI `icpx`/oneMKL on driver-only runners).
+- **Unavailable (`unavailable`)**: Vendor SDK/toolkit not installed on the benchmark host (for example, Intel oneAPI `icpx`/oneMKL on driver-only runners).
 - **Error (`error`)**: Runtime failure captured and reported rather than silently omitted.
 
 ## Top 5 Core Methods Across All 4 Devices
@@ -34,7 +34,7 @@ The five core methods below span `libresparse`'s primary dense, sparse, direct, 
 ### 2. AMD Integrated — Radeon 760M (`gfx1103`, ROCm 7.1 / Mesa RADV)
 
 <div class="bench-figure">
-  <img src="/figures/device_amd.svg" alt="AMD Radeon 760M benchmark results across top 5 core methods vs native ROCm and SuiteSparse" />
+  <img src="/figures/device_amd.svg" alt="AMD Radeon 760M benchmark results across top 5 core methods vs native ROCm" />
 </div>
 
 ### 3. Intel Integrated — UHD Graphics 770 (Alder Lake-S, Mesa ANV)

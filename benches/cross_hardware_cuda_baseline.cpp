@@ -743,9 +743,15 @@ static void run_cuda_precision(cublasHandle_t blas, cusparseHandle_t sp, cusolve
             CHECK_CUDSS(cudssDataCreate(handle, &data));
 
             cudssMatrix_t A, B, X;
+#if defined(CUDSS_VERSION_MAJOR) && CUDSS_VERSION_MAJOR >= 1
+            CHECK_CUDSS(cudssMatrixCreateCsr(&A, n, n, nnz, d_rp, nullptr, d_ci, d_vals,
+                                             CUDA_R_32I, CUDA_R_32I, Tr::dtype, CUDSS_MTYPE_SPD,
+                                             CUDSS_MVIEW_FULL, CUDSS_BASE_ZERO));
+#else
             CHECK_CUDSS(cudssMatrixCreateCsr(&A, n, n, nnz, d_rp, nullptr, d_ci, d_vals,
                                              CUDA_R_32I, Tr::dtype, CUDSS_MTYPE_SPD,
                                              CUDSS_MVIEW_FULL, CUDSS_BASE_ZERO));
+#endif
             CHECK_CUDSS(cudssMatrixCreateDn(&B, n, 1, n, d_b, Tr::dtype, CUDSS_LAYOUT_COL_MAJOR));
             CHECK_CUDSS(cudssMatrixCreateDn(&X, n, 1, n, d_x, Tr::dtype, CUDSS_LAYOUT_COL_MAJOR));
 
