@@ -1,6 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import crossHwRaw from '@bench-data/cross_hardware.json'
+import crossHwDeepRaw from '@bench-data/cross_hardware_deep.json'
+
+const props = withDefaults(defineProps<{ dataset?: 'core' | 'deep' }>(), {
+  dataset: 'core',
+})
 
 interface WorkloadDef {
   id: string
@@ -52,6 +57,7 @@ interface PlatformData {
 
 interface CrossHwDataset {
   schema_version: number
+  suite?: string
   generated_at: string
   git_sha: string
   platform_order: string[]
@@ -59,17 +65,28 @@ interface CrossHwDataset {
   platforms: Record<string, PlatformData>
 }
 
-const data = crossHwRaw as unknown as CrossHwDataset
+const isDeep = computed(() => props.dataset === 'deep')
+const data = computed(
+  () => (isDeep.value ? crossHwDeepRaw : crossHwRaw) as unknown as CrossHwDataset,
+)
 
-const platformOrder = computed(() => data.platform_order || Object.keys(data.platforms))
+const platformOrder = computed(() => data.value.platform_order || Object.keys(data.value.platforms))
+const hasAnyNative = computed(() =>
+  platformOrder.value.some((pid) =>
+    (data.value.platforms[pid]?.contenders ?? []).some(
+      (c) => c.kind === 'native' && c.execution === 'gpu',
+    ),
+  ),
+)
 const selectedTab = ref<string>('overview')
 const precision = ref<'f32' | 'f64'>('f32')
 const selectedCategory = ref<string>('All')
+const searchQuery = ref<string>('')
 const enabledContenders = ref<Record<string, boolean>>({})
 
 const activePlatform = computed<PlatformData | null>(() => {
   if (selectedTab.value === 'overview') return null
-  return data.platforms[selectedTab.value] ?? null
+  return data.value.platforms[selectedTab.value] ?? null
 })
 
 watch(
@@ -87,13 +104,22 @@ watch(
 
 const categories = computed(() => {
   const seen = new Set<string>()
-  for (const w of data.workloads) seen.add(w.category)
+  for (const w of data.value.workloads) seen.add(w.category)
   return ['All', ...Array.from(seen)]
 })
 
 const filteredWorkloads = computed(() => {
-  if (selectedCategory.value === 'All') return data.workloads
-  return data.workloads.filter((w) => w.category === selectedCategory.value)
+  const q = searchQuery.value.trim().toLowerCase()
+  return data.value.workloads.filter((w) => {
+    if (selectedCategory.value !== 'All' && w.category !== selectedCategory.value) return false
+    if (!q) return true
+    return (
+      w.label.toLowerCase().includes(q) ||
+      w.id.toLowerCase().includes(q) ||
+      w.category.toLowerCase().includes(q) ||
+      w.description.toLowerCase().includes(q)
+    )
+  })
 })
 
 function primaryMetric(w: WorkloadDef, cell: CellResult | undefined): number | null {
@@ -162,17 +188,20 @@ function toggleContender(id: string) {
 
 interface OverviewCell {
   bestLibre: { label: string; value: string; raw: number | null; timeMs?: number } | null
+  libreFallback: { status: string; label: string; reason?: string }
   bestNative: { label: string; value: string; raw: number | null; status: string; reason?: string } | null
   speedup: string | null
 }
 
 function overviewFor(pid: string, w: WorkloadDef): OverviewCell {
-  const plat = data.platforms[pid]
-  if (!plat) return { bestLibre: null, bestNative: null, speedup: null }
+  const plat = data.value.platforms[pid]
+  const defaultFallback = { status: 'unavailable', label: 'Unavailable', reason: 'Not captured yet' }
+  if (!plat) return { bestLibre: null, libreFallback: defaultFallback, bestNative: null, speedup: null }
   const row = plat.results[w.id]?.[precision.value] ?? {}
 
   let bestLibre: OverviewCell['bestLibre'] = null
   let bestNative: OverviewCell['bestNative'] = null
+  let fallbackCell: CellResult | undefined
 
   for (const c of plat.contenders) {
     const cell = row[c.id]
@@ -192,6 +221,8 @@ function overviewFor(pid: string, w: WorkloadDef): OverviewCell {
             timeMs: cell.time_ms,
           }
         }
+      } else if (!fallbackCell || (fallbackCell.status === 'unavailable' && cell.status !== 'unavailable')) {
+        fallbackCell = cell
       }
     } else if (c.kind === 'native' && c.execution === 'gpu') {
       const v = primaryMetric(w, cell)
@@ -228,14 +259,22 @@ function overviewFor(pid: string, w: WorkloadDef): OverviewCell {
     speedup = `${ratio.toFixed(2)}×`
   }
 
-  return { bestLibre, bestNative, speedup }
+  const libreFallback = fallbackCell
+    ? {
+        status: fallbackCell.status,
+        label: statusBadgeText(fallbackCell),
+        reason: fallbackCell.reason,
+      }
+    : defaultFallback
+
+  return { bestLibre, libreFallback, bestNative, speedup }
 }
 
 function coverageCounts(pid: string, kind: 'libresparse' | 'native', execution: 'gpu' | 'cpu' | 'any') {
-  const plat = data.platforms[pid]
-  if (!plat) return { supported: 0, total: data.workloads.length }
+  const plat = data.value.platforms[pid]
+  if (!plat) return { supported: 0, total: data.value.workloads.length }
   let supported = 0
-  for (const w of data.workloads) {
+  for (const w of data.value.workloads) {
     const row = plat.results[w.id]?.[precision.value] ?? {}
     const anyOk = plat.contenders.some(
       (c) =>
@@ -245,7 +284,7 @@ function coverageCounts(pid: string, kind: 'libresparse' | 'native', execution: 
     )
     if (anyOk) supported += 1
   }
-  return { supported, total: data.workloads.length }
+  return { supported, total: data.value.workloads.length }
 }
 </script>
 
@@ -253,12 +292,31 @@ function coverageCounts(pid: string, kind: 'libresparse' | 'native', execution: 
   <div class="chw-card">
     <div class="chw-header">
       <div>
-        <div class="chw-title">Cross-Hardware Benchmark Matrix (CUDA · AMD · Intel · Apple Metal)</div>
+        <div class="chw-title">
+          {{
+            isDeep
+              ? 'Deep All-Methods Cross-Hardware Matrix (CUDA · AMD · Intel · Apple Metal)'
+              : 'Cross-Hardware Benchmark Matrix (CUDA · AMD · Intel · Apple Metal)'
+          }}
+        </div>
         <div class="chw-subtitle">
-          12 standardized workloads · Every unsupported or unavailable backend / native library is explicitly reported with its reason.
+          {{ data.workloads.length }} standardized workloads ·
+          {{
+            isDeep
+              ? 'Every libresparse GPU backend across all 4 hardware platforms (uncaptured or unsupported backends are explicitly reported).'
+              : 'Every unsupported or unavailable backend / native library is explicitly reported with its reason.'
+          }}
         </div>
       </div>
       <div class="chw-controls">
+        <input
+          v-if="isDeep"
+          v-model="searchQuery"
+          type="search"
+          class="chw-search"
+          placeholder="Filter methods (e.g. ldlt, amg, svd, complex)…"
+          aria-label="Filter benchmark workloads"
+        />
         <div class="chw-seg">
           <button :class="{ active: precision === 'f32' }" @click="precision = 'f32'">f32</button>
           <button :class="{ active: precision === 'f64' }" @click="precision = 'f64'">f64</button>
@@ -295,6 +353,9 @@ function coverageCounts(pid: string, kind: 'libresparse' | 'native', execution: 
       >
         {{ cat }}
       </button>
+      <span v-if="isDeep" class="chw-count-pill">
+        Showing {{ filteredWorkloads.length }} / {{ data.workloads.length }}
+      </span>
     </div>
 
     <!-- ALL PLATFORMS SUMMARY VIEW -->
@@ -314,7 +375,7 @@ function coverageCounts(pid: string, kind: 'libresparse' | 'native', execution: 
               libresparse GPU ({{ precision }}):
               <strong>{{ coverageCounts(pid, 'libresparse', 'gpu').supported }}/{{ coverageCounts(pid, 'libresparse', 'gpu').total }}</strong>
             </span>
-            <span>
+            <span v-if="hasAnyNative">
               Native GPU ({{ precision }}):
               <strong>{{ coverageCounts(pid, 'native', 'gpu').supported }}/{{ coverageCounts(pid, 'native', 'gpu').total }}</strong>
             </span>
@@ -329,7 +390,9 @@ function coverageCounts(pid: string, kind: 'libresparse' | 'native', execution: 
               <th>Workload</th>
               <th v-for="pid in platformOrder" :key="pid">
                 {{ data.platforms[pid].short_label }}
-                <div class="chw-th-sub">Best libresparse GPU / Native GPU</div>
+                <div class="chw-th-sub">
+                  {{ hasAnyNative ? 'Best libresparse GPU / Native GPU' : 'Best libresparse GPU backend' }}
+                </div>
               </th>
             </tr>
           </thead>
@@ -346,9 +409,17 @@ function coverageCounts(pid: string, kind: 'libresparse' | 'native', execution: 
                     <span v-if="overviewFor(pid, w).speedup" class="chw-speedup">
                       {{ overviewFor(pid, w).speedup }}
                     </span>
+                    <div v-if="!hasAnyNative" class="chw-ov-backend">
+                      {{ overviewFor(pid, w).bestLibre!.label }}
+                    </div>
                   </div>
-                  <div v-else class="chw-badge chw-badge-unsupported">
-                    libresparse: Unsupported ({{ precision }})
+                  <div
+                    v-else
+                    class="chw-badge"
+                    :class="`chw-badge-${overviewFor(pid, w).libreFallback.status}`"
+                    :title="overviewFor(pid, w).libreFallback.reason"
+                  >
+                    {{ overviewFor(pid, w).libreFallback.label }} ({{ precision }})
                   </div>
                   <div v-if="overviewFor(pid, w).bestNative" class="chw-ov-native">
                     <template v-if="overviewFor(pid, w).bestNative!.status === 'ok'">
@@ -452,7 +523,7 @@ function coverageCounts(pid: string, kind: 'libresparse' | 'native', execution: 
         </div>
       </div>
 
-      <details class="chw-details" open>
+      <details class="chw-details" :open="!isDeep">
         <summary>Full Data & Capability Matrix ({{ activePlatform.short_label }}, {{ precision }})</summary>
         <div class="chw-table-wrap">
           <table class="chw-table">
@@ -496,7 +567,7 @@ function coverageCounts(pid: string, kind: 'libresparse' | 'native', execution: 
     </div>
 
     <div class="chw-footer">
-      Dataset: <code>benches/data/cross_hardware.json</code> · Generated {{ data.generated_at }} (commit <code>{{ data.git_sha }}</code>)
+      Dataset: <code>{{ isDeep ? 'benches/data/cross_hardware_deep.json' : 'benches/data/cross_hardware.json' }}</code> · Generated {{ data.generated_at }} (commit <code>{{ data.git_sha }}</code>)
     </div>
   </div>
 </template>
@@ -852,6 +923,37 @@ function coverageCounts(pid: string, kind: 'libresparse' | 'native', execution: 
 .chw-ov-native {
   font-size: 0.75rem;
   color: var(--vp-c-text-2);
+}
+.chw-ov-backend {
+  font-family: var(--vp-font-family-base);
+  font-size: 0.72rem;
+  color: var(--vp-c-text-3);
+  margin-top: 2px;
+}
+.chw-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.chw-search {
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--vp-c-divider);
+  background: var(--vp-c-bg);
+  color: var(--vp-c-text-1);
+  font-size: 0.82rem;
+  min-width: 240px;
+}
+.chw-search:focus {
+  outline: none;
+  border-color: var(--vp-c-brand-1);
+}
+.chw-count-pill {
+  margin-left: auto;
+  font-size: 0.76rem;
+  color: var(--vp-c-text-3);
+  align-self: center;
 }
 .chw-footer {
   margin-top: 14px;

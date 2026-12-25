@@ -42,58 +42,33 @@ use libresparse::{
     potrf_device_status, potrs, syrk,
 };
 
-trait BenchFloat: Float + CubeElement + num_traits::Float {
-    const NAME: &'static str;
-    const IS_F64: bool;
-    fn from_f64_lossy(v: f64) -> Self;
+#[path = "cross_hardware_mods/mod.rs"]
+mod mods;
+
+use mods::{BenchFloat, CORE_WORKLOAD_IDS, CellResult, DEEP_WORKLOAD_IDS, run_deep_suite};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SuiteMode {
+    Core,
+    Deep,
+    All,
 }
 
-impl BenchFloat for f32 {
-    const NAME: &'static str = "f32";
-    const IS_F64: bool = false;
-    fn from_f64_lossy(v: f64) -> Self {
-        v as f32
+impl SuiteMode {
+    fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "deep" => Self::Deep,
+            "all" => Self::All,
+            _ => Self::Core,
+        }
+    }
+    fn run_core(self) -> bool {
+        matches!(self, Self::Core | Self::All)
+    }
+    fn run_deep(self) -> bool {
+        matches!(self, Self::Deep | Self::All)
     }
 }
-
-impl BenchFloat for f64 {
-    const NAME: &'static str = "f64";
-    const IS_F64: bool = true;
-    fn from_f64_lossy(v: f64) -> Self {
-        v
-    }
-}
-
-#[derive(Clone, Debug)]
-enum CellResult {
-    Ok {
-        time_ms: f64,
-        gflops: Option<f64>,
-        gb_s: Option<f64>,
-        iterations: Option<usize>,
-    },
-    Unsupported {
-        reason: String,
-    },
-    Error {
-        reason: String,
-    },
-}
-
-const WORKLOAD_IDS: &[&str] = &[
-    "dense_gemm_2048",
-    "dense_syrk_2048",
-    "dense_cholesky_2048",
-    "dense_lu_2048",
-    "dense_qr_2048",
-    "blas1_dot_16m",
-    "csr_spmv_3d_80",
-    "csr_spmm_2d_256_k32",
-    "csr_spgemm_2d_128",
-    "sparse_cholesky_2d_128",
-    "pcg_jacobi_2d_256",
-    "batched_gemm_4096x16",
-];
 
 fn median_secs(mut samples: Vec<f64>) -> f64 {
     samples.sort_by(|a, b| a.total_cmp(b));
@@ -133,7 +108,8 @@ fn make_nonsym_dense<F: BenchFloat>(m: usize, n: usize, seed_offset: u64) -> Vec
     for j in 0..n {
         for i in 0..m {
             let idx = j * m + i;
-            out[idx] = F::from_f64_lossy(det_val((idx as u64).wrapping_add(seed_offset * 1_000_003)));
+            out[idx] =
+                F::from_f64_lossy(det_val((idx as u64).wrapping_add(seed_offset * 1_000_003)));
         }
     }
     out
@@ -329,6 +305,7 @@ fn run_precision_suite<F: BenchFloat>(
     results: &mut BTreeMap<String, BTreeMap<String, CellResult>>,
 ) {
     let prec = F::NAME;
+    let warmup_heavy = 5usize;
     let iters_heavy = 5usize;
     let iters_fast = 7usize;
 
@@ -342,18 +319,20 @@ fn run_precision_suite<F: BenchFloat>(
             let a = DenseMatrix::from_col_major(client, n, n, &a_h).unwrap();
             let b = DenseMatrix::from_col_major(client, n, n, &b_h).unwrap();
             let mut c = DenseMatrix::<F>::zeros(client, n, n);
-            gemm(
-                client,
-                Transpose::NoTrans,
-                Transpose::NoTrans,
-                F::from_f64_lossy(1.0),
-                &a,
-                &b,
-                F::from_f64_lossy(0.0),
-                &mut c,
-            )
-            .unwrap();
-            sync_device(client);
+            for _ in 0..warmup_heavy {
+                gemm(
+                    client,
+                    Transpose::NoTrans,
+                    Transpose::NoTrans,
+                    F::from_f64_lossy(1.0),
+                    &a,
+                    &b,
+                    F::from_f64_lossy(0.0),
+                    &mut c,
+                )
+                .unwrap();
+                sync_device(client);
+            }
             let mut times = Vec::with_capacity(iters_heavy);
             for _ in 0..iters_heavy {
                 let t0 = Instant::now();
@@ -391,17 +370,19 @@ fn run_precision_suite<F: BenchFloat>(
             let a_h = make_nonsym_dense::<F>(n, n, 11);
             let a = DenseMatrix::from_col_major(client, n, n, &a_h).unwrap();
             let mut c = DenseMatrix::<F>::zeros(client, n, n);
-            syrk(
-                client,
-                Uplo::Lower,
-                Transpose::NoTrans,
-                F::from_f64_lossy(1.0),
-                &a,
-                F::from_f64_lossy(0.0),
-                &mut c,
-            )
-            .unwrap();
-            sync_device(client);
+            for _ in 0..warmup_heavy {
+                syrk(
+                    client,
+                    Uplo::Lower,
+                    Transpose::NoTrans,
+                    F::from_f64_lossy(1.0),
+                    &a,
+                    F::from_f64_lossy(0.0),
+                    &mut c,
+                )
+                .unwrap();
+                sync_device(client);
+            }
             let mut times = Vec::with_capacity(iters_heavy);
             for _ in 0..iters_heavy {
                 let t0 = Instant::now();
@@ -443,11 +424,13 @@ fn run_precision_suite<F: BenchFloat>(
             let mut a_work = DenseMatrix::<F>::uninit(client, n, n);
             let mut b_work = DenseMatrix::<F>::uninit(client, n, nrhs);
 
-            a_work.copy_from(client, &a_src).unwrap();
-            b_work.copy_from(client, &b_src).unwrap();
-            let _ = potrf_device_status(client, &mut a_work).unwrap();
-            potrs(client, &a_work, &mut b_work).unwrap();
-            sync_device(client);
+            for _ in 0..warmup_heavy {
+                a_work.copy_from(client, &a_src).unwrap();
+                b_work.copy_from(client, &b_src).unwrap();
+                let _ = potrf_device_status(client, &mut a_work).unwrap();
+                potrs(client, &a_work, &mut b_work).unwrap();
+                sync_device(client);
+            }
 
             let mut times = Vec::with_capacity(iters_heavy);
             for _ in 0..iters_heavy {
@@ -485,11 +468,13 @@ fn run_precision_suite<F: BenchFloat>(
             let mut a_work = DenseMatrix::<F>::uninit(client, n, n);
             let mut b_work = DenseMatrix::<F>::uninit(client, n, nrhs);
 
-            a_work.copy_from(client, &a_src).unwrap();
-            b_work.copy_from(client, &b_src).unwrap();
-            let (piv, _) = getrf_device_status(client, &mut a_work).unwrap();
-            getrs(client, Transpose::NoTrans, &a_work, &piv, &mut b_work).unwrap();
-            sync_device(client);
+            for _ in 0..warmup_heavy {
+                a_work.copy_from(client, &a_src).unwrap();
+                b_work.copy_from(client, &b_src).unwrap();
+                let (piv, _) = getrf_device_status(client, &mut a_work).unwrap();
+                getrs(client, Transpose::NoTrans, &a_work, &piv, &mut b_work).unwrap();
+                sync_device(client);
+            }
 
             let mut times = Vec::with_capacity(iters_heavy);
             for _ in 0..iters_heavy {
@@ -523,9 +508,11 @@ fn run_precision_suite<F: BenchFloat>(
             let a_src = DenseMatrix::from_col_major(client, n, n, &a_h).unwrap();
             let mut a_work = DenseMatrix::<F>::uninit(client, n, n);
 
-            a_work.copy_from(client, &a_src).unwrap();
-            let _ = geqrf(client, &mut a_work).unwrap();
-            sync_device(client);
+            for _ in 0..warmup_heavy {
+                a_work.copy_from(client, &a_src).unwrap();
+                let _ = geqrf(client, &mut a_work).unwrap();
+                sync_device(client);
+            }
 
             let mut times = Vec::with_capacity(iters_heavy);
             for _ in 0..iters_heavy {
@@ -855,19 +842,36 @@ fn run_precision_suite<F: BenchFloat>(
 fn mark_all_unsupported(
     precision: &str,
     reason: &str,
+    suite: SuiteMode,
     filter: &Option<Vec<String>>,
     results: &mut BTreeMap<String, BTreeMap<String, CellResult>>,
 ) {
-    for &wid in WORKLOAD_IDS {
-        if should_run(wid, filter) {
-            record_and_print(
-                results,
-                wid,
-                precision,
-                CellResult::Unsupported {
-                    reason: reason.to_string(),
-                },
-            );
+    if suite.run_core() {
+        for &wid in CORE_WORKLOAD_IDS {
+            if should_run(wid, filter) {
+                record_and_print(
+                    results,
+                    wid,
+                    precision,
+                    CellResult::Unsupported {
+                        reason: reason.to_string(),
+                    },
+                );
+            }
+        }
+    }
+    if suite.run_deep() {
+        for &wid in DEEP_WORKLOAD_IDS {
+            if should_run(wid, filter) {
+                record_and_print(
+                    results,
+                    wid,
+                    precision,
+                    CellResult::Unsupported {
+                        reason: reason.to_string(),
+                    },
+                );
+            }
         }
     }
 }
@@ -968,6 +972,7 @@ struct CliArgs {
     json_path: Option<String>,
     contender_override: Option<String>,
     only: Option<Vec<String>>,
+    suite: SuiteMode,
 }
 
 fn parse_args() -> CliArgs {
@@ -978,6 +983,10 @@ fn parse_args() -> CliArgs {
         .ok()
         .filter(|s| !s.is_empty())
         .map(|s| s.split(',').map(|x| x.trim().to_string()).collect());
+    let mut suite = std::env::var("CROSS_HW_SUITE")
+        .ok()
+        .map(|s| SuiteMode::from_str_lossy(&s))
+        .unwrap_or(SuiteMode::Core);
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -996,6 +1005,11 @@ fn parse_args() -> CliArgs {
                     only = Some(v.split(',').map(|x| x.trim().to_string()).collect());
                 }
             }
+            "--suite" => {
+                if let Some(v) = args.next() {
+                    suite = SuiteMode::from_str_lossy(&v);
+                }
+            }
             _ => {}
         }
     }
@@ -1003,6 +1017,7 @@ fn parse_args() -> CliArgs {
         json_path,
         contender_override,
         only,
+        suite,
     }
 }
 
@@ -1018,20 +1033,33 @@ fn execute_backend(
     let supports_f64 = static_f64_unsupported_reason.is_none() && ctx.supports_f64();
     let client = ctx.into_client();
 
-    println!("=== libresparse cross-hardware benchmark: {label} ({backend_name}) ===");
+    println!(
+        "=== libresparse cross-hardware benchmark: {label} ({backend_name}, suite={:?}) ===",
+        cli.suite
+    );
     println!("  f64 supported: {supports_f64}");
 
     let mut results: BTreeMap<String, BTreeMap<String, CellResult>> = BTreeMap::new();
 
-    run_precision_suite::<f32>(&client, &cli.only, &mut results);
+    if cli.suite.run_core() {
+        run_precision_suite::<f32>(&client, &cli.only, &mut results);
+    }
+    if cli.suite.run_deep() {
+        run_deep_suite::<f32>(&client, &cli.only, &mut results);
+    }
 
     if supports_f64 {
-        run_precision_suite::<f64>(&client, &cli.only, &mut results);
+        if cli.suite.run_core() {
+            run_precision_suite::<f64>(&client, &cli.only, &mut results);
+        }
+        if cli.suite.run_deep() {
+            run_deep_suite::<f64>(&client, &cli.only, &mut results);
+        }
     } else {
         let reason = static_f64_unsupported_reason.unwrap_or(
             "Active GPU device/driver does not expose FP64 (shaderFloat64) support on this backend",
         );
-        mark_all_unsupported("f64", reason, &cli.only, &mut results);
+        mark_all_unsupported("f64", reason, cli.suite, &cli.only, &mut results);
     }
 
     if let Some(path) = &cli.json_path {

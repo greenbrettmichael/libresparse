@@ -63,16 +63,23 @@ Switch between the **All 4 Platforms Summary** and each individual platform deep
 
 ## Reproducing & Updating Results
 
-Trigger the manual [`Hardware Verification (Self-Hosted Multi-GPU)`](https://github.com/greenbrettmichael/libresparse/actions/workflows/hardware-verify.yml) workflow with `run_benchmarks: true` and `publish_to_pages: true` to run all selected self-hosted GPU runners, merge `hw_*.json` into `benches/data/cross_hardware.json`, regenerate all 4 per-device SVG graphics, commit the updates, and automatically trigger a GitHub Pages deployment.
+Trigger the manual [`Hardware Verification (Self-Hosted Multi-GPU)`](https://github.com/greenbrettmichael/libresparse/actions/workflows/hardware-verify.yml) workflow with `run_benchmarks: true`, `benchmark_suite: all` (or `core` / `deep`), and `publish_to_pages: true` to run all selected self-hosted GPU runners, merge `hw_*.json` into `benches/data/cross_hardware.json` (and `hw_*_deep.json` into `benches/data/cross_hardware_deep.json`), regenerate all 4 per-device SVG graphics, commit the updates, and automatically trigger a GitHub Pages deployment.
+
+For full cross-platform coverage across all solver domains (BLAS-1/2/3, decompositions, batched, sparse formats, sparse direct/banded, preconditioners, Krylov, spectral/randomized, matrix functions, tensors, optimization, and complex arithmetic), see the [Deep All-Methods Cross-Hardware Matrix (99 Workloads)](/benchmarks/cross-hardware-deep).
 
 You can also run the driver locally on any supported host:
 
 ```bash
-# Run on the matching host: nvidia | amd | intel | apple
-python3 scripts/run_hardware_benchmarks.py --platform amd --output benches/data/hw_amd.json
+# Run core + deep suites on the matching host: nvidia | amd | intel | apple
+python3 scripts/run_hardware_benchmarks.py \
+  --platform amd \
+  --suite all \
+  --output benches/data/hw_amd.json \
+  --deep-output benches/data/hw_amd_deep.json
 
-# Merge per-platform JSON files into benches/data/cross_hardware.json
-python3 scripts/merge_hardware_benchmarks.py --preserve-existing
+# Merge per-platform JSON files into benches/data/cross_hardware.json & cross_hardware_deep.json
+python3 scripts/merge_hardware_benchmarks.py --suite core --preserve-existing
+python3 scripts/merge_hardware_benchmarks.py --suite deep --preserve-existing --seed-pending
 
 # Regenerate static SVG figures (including all 4 per-device graphics)
 python3 scripts/generate_bench_charts.py
@@ -83,6 +90,6 @@ python3 scripts/generate_bench_charts.py
 - Unified Rust suite (all 6 backends): [`benches/cross_hardware.rs`](https://github.com/greenbrettmichael/libresparse/blob/main/benches/cross_hardware.rs)
 - Shared deterministic generators & JSON schema: [`benches/cross_hardware_common.hpp`](https://github.com/greenbrettmichael/libresparse/blob/main/benches/cross_hardware_common.hpp)
 - Native NVIDIA CUDA (`cuBLAS`/`cuSPARSE`/`cuSOLVER`/`cuDSS`): [`benches/cross_hardware_cuda_baseline.cpp`](https://github.com/greenbrettmichael/libresparse/blob/main/benches/cross_hardware_cuda_baseline.cpp)
-- Native AMD ROCm (`rocBLAS`/`rocSPARSE`/`rocSOLVER`) + `SuiteSparse CHOLMOD`: [`benches/cross_hardware_rocm_baseline.cpp`](https://github.com/greenbrettmichael/libresparse/blob/main/benches/cross_hardware_rocm_baseline.cpp)
+- Native AMD ROCm (`rocBLAS`/`rocSPARSE`/`rocSOLVER`): [`benches/cross_hardware_rocm_baseline.cpp`](https://github.com/greenbrettmichael/libresparse/blob/main/benches/cross_hardware_rocm_baseline.cpp)
 - Native Apple `MPSMatrix` (GPU) + `Accelerate` (AMX/CPU): [`benches/cross_hardware_metal_baseline.mm`](https://github.com/greenbrettmichael/libresparse/blob/main/benches/cross_hardware_metal_baseline.mm)
 - Native Intel oneMKL (SYCL / Level-Zero GPU): [`benches/cross_hardware_intel_baseline.cpp`](https://github.com/greenbrettmichael/libresparse/blob/main/benches/cross_hardware_intel_baseline.cpp)

@@ -41,6 +41,9 @@ jobs:
       - name: Generate benchmark SVG figures & binding API docs
         run: |
           python3 -W error scripts/generate_bench_charts.py
+          for dev in nvidia amd intel apple; do
+            test -s "docs/public/figures/device_${dev}.svg"
+          done
           python3 -W error scripts/generate_binding_api_docs.py
 
       - name: Install VitePress dependencies

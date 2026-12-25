@@ -22,6 +22,15 @@ on:
         required: false
         default: false
         type: boolean
+      benchmark_suite:
+        description: "Cross-hardware benchmark suite: all (12 core + 99 deep), core (12 + native baselines), or deep (99 all-methods)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - core
+          - deep
       publish_to_pages:
         description: "Commit merged benchmark JSON + 4-device SVG graphics and trigger GitHub Pages deploy (requires run_benchmarks)"
         required: false
@@ -51,7 +60,7 @@ jobs:
       github.repository == 'greenbrettmichael/libresparse' &&
       (inputs.backends == 'all' || inputs.backends == 'nvidia')
     runs-on: [self-hosted, linux, gpu-nvidia]
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -103,7 +112,9 @@ jobs:
           mkdir -p artifacts/nvidia
           python3 -W error scripts/run_hardware_benchmarks.py \
             --platform nvidia \
-            --output artifacts/nvidia/hw_nvidia.json
+            --suite "${{ inputs.benchmark_suite || 'all' }}" \
+            --output artifacts/nvidia/hw_nvidia.json \
+            --deep-output artifacts/nvidia/hw_nvidia_deep.json
           cargo bench --bench scale --features cuda 2>&1 | tee artifacts/nvidia/scale_cuda.log
           cargo bench --bench scale --features wgpu-spirv 2>&1 | tee artifacts/nvidia/scale_wgpu_spirv.log
           cargo bench --bench tensor_core --features cuda 2>&1 | tee artifacts/nvidia/tensor_core_cuda.log
@@ -126,7 +137,7 @@ jobs:
       github.repository == 'greenbrettmichael/libresparse' &&
       (inputs.backends == 'all' || inputs.backends == 'amd')
     runs-on: [self-hosted, linux, gpu-amd]
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -199,7 +210,9 @@ jobs:
           mkdir -p artifacts/amd
           python3 -W error scripts/run_hardware_benchmarks.py \
             --platform amd \
-            --output artifacts/amd/hw_amd.json
+            --suite "${{ inputs.benchmark_suite || 'all' }}" \
+            --output artifacts/amd/hw_amd.json \
+            --deep-output artifacts/amd/hw_amd_deep.json
           cargo bench --bench scale --features hip 2>&1 | tee artifacts/amd/scale_hip.log
           cargo bench --bench scale --features wgpu-spirv 2>&1 | tee artifacts/amd/scale_radv_spirv.log
           cargo bench --bench scale --features wgpu 2>&1 | tee artifacts/amd/scale_radv_wgpu.log
@@ -219,7 +232,7 @@ jobs:
       github.repository == 'greenbrettmichael/libresparse' &&
       (inputs.backends == 'all' || inputs.backends == 'intel')
     runs-on: [self-hosted, linux, gpu-intel]
-    timeout-minutes: 90
+    timeout-minutes: 150
     env:
       fp64_workaround_enabled: ${{ inputs.intel_fp64_workaround && 'true' || 'false' }}
     steps:
@@ -274,7 +287,9 @@ jobs:
           mkdir -p artifacts/intel
           python3 -W error scripts/run_hardware_benchmarks.py \
             --platform intel \
-            --output artifacts/intel/hw_intel.json
+            --suite "${{ inputs.benchmark_suite || 'all' }}" \
+            --output artifacts/intel/hw_intel.json \
+            --deep-output artifacts/intel/hw_intel_deep.json
           cargo bench --bench scale --features wgpu-spirv 2>&1 | tee artifacts/intel/scale_anv_spirv.log
           cargo bench --bench scale --features wgpu 2>&1 | tee artifacts/intel/scale_anv_wgpu.log
           cp -r benches/data artifacts/intel/data || true
@@ -293,7 +308,7 @@ jobs:
       github.repository == 'greenbrettmichael/libresparse' &&
       (inputs.backends == 'all' || inputs.backends == 'apple')
     runs-on: [self-hosted, macos, gpu-apple]
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -336,7 +351,9 @@ jobs:
           mkdir -p artifacts/apple
           python3 -W error scripts/run_hardware_benchmarks.py \
             --platform apple \
-            --output artifacts/apple/hw_apple.json
+            --suite "${{ inputs.benchmark_suite || 'all' }}" \
+            --output artifacts/apple/hw_apple.json \
+            --deep-output artifacts/apple/hw_apple_deep.json
           cargo bench --bench scale --features metal 2>&1 | tee artifacts/apple/scale_metal_msl.log
           cargo bench --bench scale --features metal-native 2>&1 | tee artifacts/apple/scale_metal_native.log
           cargo bench --bench scale --features webgpu 2>&1 | tee artifacts/apple/scale_metal_webgpu.log
@@ -374,23 +391,44 @@ jobs:
           path: downloaded-benchmarks
           merge-multiple: false
 
-      - name: Merge into cross_hardware.json & regenerate all figures
+      - name: Merge into cross_hardware JSONs & regenerate all figures
         run: |
           mkdir -p merged-benchmarks
-          INPUTS=$(find downloaded-benchmarks -name 'hw_*.json' | sort || true)
-          if [ -n "$INPUTS" ]; then
-            for f in $INPUTS; do
+          ALL_INPUTS=$(find downloaded-benchmarks -name 'hw_*.json' | sort || true)
+          if [ -n "$ALL_INPUTS" ]; then
+            for f in $ALL_INPUTS; do
               cp "$f" "benches/data/$(basename "$f")"
             done
+          fi
+
+          CORE_INPUTS=$(find downloaded-benchmarks -name 'hw_*.json' ! -name '*_deep.json' | sort || true)
+          if [ -n "$CORE_INPUTS" ]; then
             python3 -W error scripts/merge_hardware_benchmarks.py \
+              --suite core \
               --preserve-existing \
-              --inputs $INPUTS \
+              --inputs $CORE_INPUTS \
               --output benches/data/cross_hardware.json
             python3 -W error scripts/generate_bench_charts.py
+            for dev in nvidia amd intel apple; do
+              test -s "docs/public/figures/device_${dev}.svg"
+            done
             cp benches/data/cross_hardware.json merged-benchmarks/cross_hardware.json
             cp -r docs/public/figures merged-benchmarks/figures
           else
-            echo "No hw_*.json files produced in this run"
+            echo "No core hw_*.json files produced in this run"
+          fi
+
+          DEEP_INPUTS=$(find downloaded-benchmarks -name 'hw_*_deep.json' | sort || true)
+          if [ -n "$DEEP_INPUTS" ]; then
+            python3 -W error scripts/merge_hardware_benchmarks.py \
+              --suite deep \
+              --preserve-existing \
+              --seed-pending \
+              --inputs $DEEP_INPUTS \
+              --output benches/data/cross_hardware_deep.json
+            cp benches/data/cross_hardware_deep.json merged-benchmarks/cross_hardware_deep.json
+          else
+            echo "No deep hw_*_deep.json files produced in this run"
           fi
 
       - name: Upload merged cross-hardware JSON & figures
@@ -407,7 +445,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add benches/data/hw_*.json benches/data/cross_hardware.json docs/public/figures/*.svg
+          git add benches/data/hw_*.json benches/data/cross_hardware.json benches/data/cross_hardware_deep.json docs/public/figures/*.svg
           if git diff --cached --quiet; then
             echo "No benchmark data or figure changes to commit."
             exit 0

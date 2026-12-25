@@ -191,6 +191,7 @@ export default defineConfig({
           items: [
             { text: 'Overview & Headline Speedups', link: '/benchmarks/' },
             { text: 'Cross-Hardware (CUDA · AMD · Intel · Metal)', link: '/benchmarks/cross-hardware' },
+            { text: 'Deep All-Methods Matrix (99 Workloads)', link: '/benchmarks/cross-hardware-deep' },
             { text: 'Dense, Batched & Tensor Cores', link: '/benchmarks/dense' },
             { text: 'Sparse, Formats, Direct & AMG', link: '/benchmarks/sparse' },
             { text: 'Spectral, Complex, MatFun & Opt', link: '/benchmarks/advanced' },

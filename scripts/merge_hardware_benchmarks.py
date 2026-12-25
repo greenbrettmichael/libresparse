@@ -15,11 +15,13 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from deep_workloads import DEEP_WORKLOADS
 from run_hardware_benchmarks import PLATFORM_META, WORKLOADS
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_DIR = ROOT / "benches" / "data"
 DEFAULT_OUT = DEFAULT_DATA_DIR / "cross_hardware.json"
+DEFAULT_DEEP_OUT = DEFAULT_DATA_DIR / "cross_hardware_deep.json"
 PLATFORM_ORDER = ("nvidia", "amd", "intel", "apple")
 
 
@@ -44,38 +46,81 @@ def summarize_platform(pdata: dict[str, Any]) -> dict[str, Any]:
     return counts
 
 
+def seed_pending_deep_platform(pid: str, core_plat: dict[str, Any]) -> dict[str, Any]:
+    libre_contenders = [c for c in core_plat.get("contenders", []) if c.get("kind") == "libresparse"]
+    reason = "Pending deep suite run (trigger hardware-verify.yml with run_benchmarks=true, benchmark_suite=deep or all)"
+    results: dict[str, dict[str, dict[str, Any]]] = {}
+    for w in DEEP_WORKLOADS:
+        wid = w["id"]
+        results[wid] = {
+            prec: {
+                c["id"]: {"status": "unavailable", "reason": reason}
+                for c in libre_contenders
+            }
+            for prec in ("f32", "f64")
+        }
+    entry = {
+        "id": pid,
+        "label": core_plat["label"],
+        "short_label": core_plat.get("short_label", PLATFORM_META[pid]["short_label"]),
+        "gpu_class": core_plat.get("gpu_class", PLATFORM_META[pid]["gpu_class"]),
+        "hardware": core_plat["hardware"],
+        "contenders": libre_contenders,
+        "results": results,
+    }
+    entry["summary"] = summarize_platform(entry)
+    return entry
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--suite",
+        choices=["core", "deep"],
+        default="core",
+        help="Suite to merge: core (12 workloads) or deep (99 workloads)",
+    )
     parser.add_argument(
         "--inputs",
         nargs="*",
         type=Path,
         default=None,
-        help="Input hw_<platform>.json files (default: benches/data/hw_*.json)",
+        help="Input hw_<platform>[_deep].json files",
     )
     parser.add_argument(
         "--output",
         type=Path,
-        default=DEFAULT_OUT,
-        help="Merged JSON output path (default: benches/data/cross_hardware.json)",
+        default=None,
+        help="Merged JSON output path (default: benches/data/cross_hardware[_deep].json)",
     )
     parser.add_argument(
         "--preserve-existing",
         action="store_true",
         help="Keep existing platform entries in --output that are not overwritten by --inputs",
     )
+    parser.add_argument(
+        "--seed-pending",
+        action="store_true",
+        help="For deep suite, seed missing platforms from cross_hardware.json metadata with status=unavailable",
+    )
     args = parser.parse_args()
 
+    workloads = DEEP_WORKLOADS if args.suite == "deep" else WORKLOADS
+    out_path = args.output or (DEFAULT_DEEP_OUT if args.suite == "deep" else DEFAULT_OUT)
+
     platforms: dict[str, Any] = {}
-    if args.preserve_existing and args.output.exists():
-        existing = json.loads(args.output.read_text(encoding="utf-8"))
+    if args.preserve_existing and out_path.exists():
+        existing = json.loads(out_path.read_text(encoding="utf-8"))
         platforms.update(existing.get("platforms", {}))
 
-    input_paths = (
-        args.inputs
-        if args.inputs
-        else sorted(DEFAULT_DATA_DIR.glob("hw_*.json"))
-    )
+    if args.inputs is not None:
+        input_paths = args.inputs
+    elif args.suite == "deep":
+        input_paths = sorted(DEFAULT_DATA_DIR.glob("hw_*_deep.json"))
+    else:
+        input_paths = sorted(
+            p for p in DEFAULT_DATA_DIR.glob("hw_*.json") if not p.stem.endswith("_deep")
+        )
 
     for path in input_paths:
         if not path.exists():
@@ -94,6 +139,12 @@ def main() -> int:
             "summary": summarize_platform(data),
         }
 
+    if args.suite == "deep" and args.seed_pending and DEFAULT_OUT.exists():
+        core_data = json.loads(DEFAULT_OUT.read_text(encoding="utf-8"))
+        for pid, core_plat in core_data.get("platforms", {}).items():
+            if pid not in platforms:
+                platforms[pid] = seed_pending_deep_platform(pid, core_plat)
+
     ordered_platforms = {
         pid: platforms[pid] for pid in PLATFORM_ORDER if pid in platforms
     }
@@ -103,16 +154,20 @@ def main() -> int:
 
     merged = {
         "schema_version": 1,
+        "suite": args.suite,
         "generated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "git_sha": git_sha(),
         "platform_order": list(ordered_platforms.keys()),
-        "workloads": WORKLOADS,
+        "workloads": workloads,
         "platforms": ordered_platforms,
     }
 
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
-    print(f"Wrote merged cross-hardware JSON ({len(ordered_platforms)} platforms) to {args.output}")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
+    print(
+        f"Wrote merged {args.suite} cross-hardware JSON ({len(ordered_platforms)} platforms, "
+        f"{len(workloads)} workloads) to {out_path}"
+    )
     for pid, pdata in ordered_platforms.items():
         s = pdata["summary"]
         print(

@@ -28,6 +28,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from deep_workloads import DEEP_WORKLOADS, DEEP_WORKLOAD_IDS
+
 ROOT = Path(__file__).resolve().parent.parent
 
 WORKLOADS: list[dict[str, Any]] = [
@@ -327,17 +329,21 @@ def run_rust_contender(
     extra_env: dict[str, str],
     only: list[str] | None,
     tmp_dir: Path,
+    suite: str = "core",
 ) -> tuple[dict[str, Any], dict[str, dict[str, dict[str, Any]]]]:
-    out_file = tmp_dir / f"{contender_id}.json"
+    out_file = tmp_dir / f"{contender_id}_{suite}.json"
     env = os.environ.copy()
     env.update(extra_env)
     env["LIBRESPARSE_BENCH_JSON"] = str(out_file)
     env["LIBRESPARSE_BENCH_CONTENDER"] = contender_id
+    env["CROSS_HW_SUITE"] = suite
     if only:
         env["CROSS_HW_ONLY"] = ",".join(only)
+    else:
+        env.pop("CROSS_HW_ONLY", None)
 
     cmd = ["cargo", "bench", "--bench", "cross_hardware", "--features", features]
-    print(f"\n>>> Running {label}: {' '.join(cmd)}", flush=True)
+    print(f"\n>>> Running {label} (suite={suite}): {' '.join(cmd)}", flush=True)
     proc = subprocess.run(cmd, cwd=str(ROOT), env=env, check=False)
 
     meta = {
@@ -349,12 +355,13 @@ def run_rust_contender(
         "color": CONTENDER_COLORS.get(contender_id, "#2563eb"),
     }
 
-    wids = only if only else WORKLOAD_IDS
+    default_wids = DEEP_WORKLOAD_IDS if suite == "deep" else WORKLOAD_IDS
+    wids = only if only else default_wids
     if proc.returncode == 0 and out_file.exists():
         data = json.loads(out_file.read_text(encoding="utf-8"))
         return meta, data["results"]
 
-    reason = f"cargo bench --features {features} exited with code {proc.returncode}"
+    reason = f"cargo bench --features {features} (suite={suite}) exited with code {proc.returncode}"
     return meta, make_uniform_table(wids, "error", reason)
 
 
@@ -664,45 +671,21 @@ def run_native_apple(
     return outputs
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--platform",
-        required=True,
-        choices=["nvidia", "amd", "intel", "apple"],
-        help="Target hardware platform profile to run",
-    )
-    parser.add_argument(
-        "--output",
-        type=Path,
-        default=None,
-        help="Output platform JSON path (default: benches/data/hw_<platform>.json)",
-    )
-    parser.add_argument(
-        "--only",
-        type=str,
-        default=None,
-        help="Comma-separated subset of workload IDs to run",
-    )
-    parser.add_argument(
-        "--skip-rust",
-        action="store_true",
-        help="Skip libresparse Rust benchmarks (native baselines only)",
-    )
-    parser.add_argument(
-        "--skip-native",
-        action="store_true",
-        help="Skip native vendor baselines (libresparse only)",
-    )
-    args = parser.parse_args()
-
-    out_path = args.output or (ROOT / "benches" / "data" / f"hw_{args.platform}.json")
-    only = [x.strip() for x in args.only.split(",") if x.strip()] if args.only else None
-    wids = only if only else WORKLOAD_IDS
-
-    hw = detect_hardware(args.platform)
-    print(f"Platform: {PLATFORM_META[args.platform]['label']}")
-    print(f"Hardware: {hw['gpu']} | {hw['driver']} | {hw['os']} ({hw['arch']}) | host={hw['host']}")
+def run_suite_capture(
+    platform_id: str,
+    suite_name: str,
+    out_path: Path,
+    hw: dict[str, str],
+    only: list[str] | None,
+    skip_rust: bool,
+    skip_native: bool,
+) -> None:
+    catalog = DEEP_WORKLOADS if suite_name == "deep" else WORKLOADS
+    catalog_ids = DEEP_WORKLOAD_IDS if suite_name == "deep" else WORKLOAD_IDS
+    wids = [w for w in only if w in catalog_ids] if only else list(catalog_ids)
+    if not wids:
+        print(f"Skipping suite={suite_name}: no matching workloads in --only filter", flush=True)
+        return
 
     contenders: list[dict[str, Any]] = []
     combined_results: dict[str, dict[str, dict[str, Any]]] = {
@@ -722,11 +705,11 @@ def main() -> int:
                     }
                 combined_results[wid][prec][cid] = cell
 
-    with tempfile.TemporaryDirectory(prefix=f"libresparse_hw_{args.platform}_") as tmp:
+    with tempfile.TemporaryDirectory(prefix=f"libresparse_hw_{platform_id}_{suite_name}_") as tmp:
         tmp_dir = Path(tmp)
 
-        if not args.skip_rust:
-            if args.platform == "nvidia":
+        if not skip_rust:
+            if platform_id == "nvidia":
                 nv_icd = find_vulkan_icd("nvidia_icd*.json")
                 vk_env = {"VK_DRIVER_FILES": nv_icd, "VK_ICD_FILENAMES": nv_icd} if nv_icd else {}
                 for cid, lbl, feat, env_ext in (
@@ -734,8 +717,10 @@ def main() -> int:
                     ("libresparse_wgpu_spirv", "libresparse (Vulkan SPIR-V)", "wgpu-spirv", vk_env),
                     ("libresparse_wgpu_wgsl", "libresparse (WebGPU WGSL)", "wgpu", vk_env),
                 ):
-                    merge_contender(*run_rust_contender(cid, lbl, feat, env_ext, only, tmp_dir))
-            elif args.platform == "amd":
+                    merge_contender(
+                        *run_rust_contender(cid, lbl, feat, env_ext, wids if only else None, tmp_dir, suite=suite_name)
+                    )
+            elif platform_id == "amd":
                 radv_icd = find_vulkan_icd("radeon_icd*.json")
                 vk_env = (
                     {"VK_DRIVER_FILES": radv_icd, "VK_ICD_FILENAMES": radv_icd}
@@ -773,8 +758,10 @@ def main() -> int:
                     ("libresparse_wgpu_spirv", "libresparse (Vulkan SPIR-V / RADV)", "wgpu-spirv", vk_env),
                     ("libresparse_wgpu_wgsl", "libresparse (WebGPU WGSL / RADV)", "wgpu", vk_env),
                 ):
-                    merge_contender(*run_rust_contender(cid, lbl, feat, env_ext, only, tmp_dir))
-            elif args.platform == "intel":
+                    merge_contender(
+                        *run_rust_contender(cid, lbl, feat, env_ext, wids if only else None, tmp_dir, suite=suite_name)
+                    )
+            elif platform_id == "intel":
                 anv_icd = find_vulkan_icd("intel_icd*.json")
                 vk_env = (
                     {"VK_DRIVER_FILES": anv_icd, "VK_ICD_FILENAMES": anv_icd} if anv_icd else {}
@@ -783,41 +770,122 @@ def main() -> int:
                     ("libresparse_wgpu_spirv", "libresparse (Vulkan SPIR-V / ANV)", "wgpu-spirv", vk_env),
                     ("libresparse_wgpu_wgsl", "libresparse (WebGPU WGSL / ANV)", "wgpu", vk_env),
                 ):
-                    merge_contender(*run_rust_contender(cid, lbl, feat, env_ext, only, tmp_dir))
-            elif args.platform == "apple":
+                    merge_contender(
+                        *run_rust_contender(cid, lbl, feat, env_ext, wids if only else None, tmp_dir, suite=suite_name)
+                    )
+            elif platform_id == "apple":
                 for cid, lbl, feat in (
                     ("libresparse_metal_native", "libresparse (Metal Native)", "metal-native"),
                     ("libresparse_wgpu_msl", "libresparse (Metal wgpu-msl)", "metal"),
                     ("libresparse_wgpu_wgsl", "libresparse (WebGPU WGSL)", "webgpu"),
                 ):
-                    merge_contender(*run_rust_contender(cid, lbl, feat, {}, only, tmp_dir))
+                    merge_contender(
+                        *run_rust_contender(cid, lbl, feat, {}, wids if only else None, tmp_dir, suite=suite_name)
+                    )
 
-        if not args.skip_native:
-            if args.platform == "nvidia":
-                for pair in run_native_nvidia(only, tmp_dir):
+        # Native vendor baselines (cuBLAS/cuSPARSE/cuSOLVER, rocBLAS/rocSOLVER, oneMKL, MPS/Accelerate)
+        # cover the 12 core workloads; deep suite measures all 99 libresparse solver domains across all 4 GPUs.
+        if suite_name == "core" and not skip_native:
+            if platform_id == "nvidia":
+                for pair in run_native_nvidia(wids if only else None, tmp_dir):
                     merge_contender(*pair)
-            elif args.platform == "amd":
-                for pair in run_native_amd(only, tmp_dir, hw["gpu"]):
+            elif platform_id == "amd":
+                for pair in run_native_amd(wids if only else None, tmp_dir, hw["gpu"]):
                     merge_contender(*pair)
-            elif args.platform == "intel":
-                for pair in run_native_intel(only, tmp_dir):
+            elif platform_id == "intel":
+                for pair in run_native_intel(wids if only else None, tmp_dir):
                     merge_contender(*pair)
-            elif args.platform == "apple":
-                for pair in run_native_apple(only, tmp_dir):
+            elif platform_id == "apple":
+                for pair in run_native_apple(wids if only else None, tmp_dir):
                     merge_contender(*pair)
 
     payload = {
         "schema_version": 1,
-        "platform": PLATFORM_META[args.platform],
+        "suite": suite_name,
+        "platform": PLATFORM_META[platform_id],
         "hardware": hw,
-        "workloads": [w for w in WORKLOADS if w["id"] in wids],
+        "workloads": [w for w in catalog if w["id"] in wids],
         "contenders": contenders,
         "results": combined_results,
     }
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    print(f"\nWrote platform benchmark JSON to {out_path}", flush=True)
+    print(f"\nWrote {suite_name} platform benchmark JSON to {out_path}", flush=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--platform",
+        required=True,
+        choices=["nvidia", "amd", "intel", "apple"],
+        help="Target hardware platform profile to run",
+    )
+    parser.add_argument(
+        "--suite",
+        choices=["core", "deep", "all"],
+        default="core",
+        help="Benchmark suite to run: core (12 workloads + native baselines), deep (99 workloads), or all",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Output JSON path (for core or deep; default: benches/data/hw_<platform>[_deep].json)",
+    )
+    parser.add_argument(
+        "--deep-output",
+        type=Path,
+        default=None,
+        help="Output JSON path for deep suite when --suite all (default: <output_stem>_deep.json or benches/data/hw_<platform>_deep.json)",
+    )
+    parser.add_argument(
+        "--only",
+        type=str,
+        default=None,
+        help="Comma-separated subset of workload IDs to run",
+    )
+    parser.add_argument(
+        "--skip-rust",
+        action="store_true",
+        help="Skip libresparse Rust benchmarks (native baselines only)",
+    )
+    parser.add_argument(
+        "--skip-native",
+        action="store_true",
+        help="Skip native vendor baselines (libresparse only)",
+    )
+    args = parser.parse_args()
+
+    only = [x.strip() for x in args.only.split(",") if x.strip()] if args.only else None
+
+    hw = detect_hardware(args.platform)
+    print(f"Platform: {PLATFORM_META[args.platform]['label']} (suite={args.suite})")
+    print(f"Hardware: {hw['gpu']} | {hw['driver']} | {hw['os']} ({hw['arch']}) | host={hw['host']}")
+
+    if args.suite in ("core", "all"):
+        core_out = args.output or (ROOT / "benches" / "data" / f"hw_{args.platform}.json")
+        run_suite_capture(
+            args.platform, "core", core_out, hw, only, args.skip_rust, args.skip_native
+        )
+
+    if args.suite in ("deep", "all"):
+        if args.suite == "deep":
+            deep_out = args.deep_output or args.output or (
+                ROOT / "benches" / "data" / f"hw_{args.platform}_deep.json"
+            )
+        else:
+            if args.deep_output is not None:
+                deep_out = args.deep_output
+            elif args.output is not None:
+                deep_out = args.output.with_name(f"{args.output.stem}_deep{args.output.suffix}")
+            else:
+                deep_out = ROOT / "benches" / "data" / f"hw_{args.platform}_deep.json"
+        run_suite_capture(
+            args.platform, "deep", deep_out, hw, only, args.skip_rust, skip_native=True
+        )
+
     return 0
 
 
