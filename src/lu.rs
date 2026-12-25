@@ -636,10 +636,10 @@ fn calu_local_lu_kernel<F: Float>(
 
                 let inv_piv = s_inv_piv[0];
                 if alive && inv_piv != F::new(0.0_f32) {
-                    let l_rk = v[k] * inv_piv;
+                    let neg_l_rk = -(v[k] * inv_piv);
                     #[unroll]
                     for c in (k + 1)..ib {
-                        v[c] -= l_rk * s_urow[c];
+                        v[c] = fma(neg_l_rk, s_urow[c], v[c]);
                     }
                 }
             }
@@ -857,18 +857,20 @@ fn calu_reduce_lu_kernel<F: Float>(
                 if alive0 {
                     let l0 = va[k] * inv_piv;
                     va[k] = l0;
+                    let neg_l0 = -l0;
                     #[unroll]
                     for c in (k + 1)..ib {
-                        va[c] -= l0 * s_urow[c];
+                        va[c] = fma(neg_l0, s_urow[c], va[c]);
                     }
                 }
                 if comptime!(two_rows) {
                     if alive1 {
                         let l1 = vb[k] * inv_piv;
                         vb[k] = l1;
+                        let neg_l1 = -l1;
                         #[unroll]
                         for c in (k + 1)..ib {
-                            vb[c] -= l1 * s_urow[c];
+                            vb[c] = fma(neg_l1, s_urow[c], vb[c]);
                         }
                     }
                 }
@@ -1029,7 +1031,11 @@ fn calu_trsm_and_laswp_kernel<F: Float>(
                 let mut val = a[row + (col_q + c) * lda];
                 let mut p = 0usize;
                 while p < c {
-                    val -= s_row[p * CALU_CHUNK_STRIDE + tid] * s_lu[c * ib_stride + p];
+                    val = fma(
+                        -s_row[p * CALU_CHUNK_STRIDE + tid],
+                        s_lu[c * ib_stride + p],
+                        val,
+                    );
                     p += 1;
                 }
                 let l_val = val * s_inv_u[c];
@@ -1084,7 +1090,7 @@ fn calu_trsm_and_laswp_kernel<F: Float>(
                         let mut val = a[col_off + col_q + r];
                         #[unroll]
                         for p in 0..r {
-                            val -= s_lu[p * ib_stride + r] * x[p];
+                            val = fma(-s_lu[p * ib_stride + r], x[p], val);
                         }
                         x[r] = val;
                         if comptime!(r > 0) {

@@ -271,6 +271,1153 @@ fn write_syrk_vec4<F: Float + CubeElement>(
     }
 }
 
+/// Returns `true` when the active device natively supports `8×8×8` `f32 × f32 + f32 → f32`
+/// cooperative matrix multiply-accumulate with 32-lane planes (Apple Silicon Metal
+/// `simdgroup_float8x8` on both `metal-native` and `wgpu-msl`).
+#[inline]
+pub(crate) fn supports_f32_cmma8(client: &Client) -> bool {
+    let hw = &client.properties().hardware;
+    if hw.plane_size_min != 32 || hw.plane_size_max != 32 {
+        return false;
+    }
+    client
+        .features()
+        .matmul
+        .cmma
+        .contains(&cubecl::ir::features::MmaConfig {
+            a_type: cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::F32),
+            b_type: cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::F32),
+            cd_type: cubecl::ir::ElemType::Float(cubecl::ir::FloatKind::F32),
+            m: 8,
+            n: 8,
+            k: 8,
+        })
+}
+
+/// Flush one `32 × 8` vertical strip (`4` stacked `8×8` accumulators) of a warp's `32 × 32`
+/// `cmma` output tile through a 256-float warp-private staging slice into column-major `C`.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn flush_cmma8_strip(
+    s_stage: &mut Shared<[f32]>,
+    w_base: usize,
+    t0: &cmma::Matrix<f32>,
+    t1: &cmma::Matrix<f32>,
+    t2: &cmma::Matrix<f32>,
+    t3: &cmma::Matrix<f32>,
+    c: &mut [f32],
+    c_off: usize,
+    ldc: usize,
+    row0: usize,
+    col0: usize,
+    m: usize,
+    n: usize,
+    alpha: f32,
+    beta: f32,
+    lane: usize,
+    #[comptime] beta_is_zero: bool,
+    #[comptime] tri_mode: u32,
+) {
+    cmma::store(
+        &mut s_stage.slice_mut(w_base, w_base + 64usize),
+        t0,
+        8u32,
+        cmma::MatrixLayout::RowMajor,
+    );
+    cmma::store(
+        &mut s_stage.slice_mut(w_base + 64usize, w_base + 128usize),
+        t1,
+        8u32,
+        cmma::MatrixLayout::RowMajor,
+    );
+    cmma::store(
+        &mut s_stage.slice_mut(w_base + 128usize, w_base + 192usize),
+        t2,
+        8u32,
+        cmma::MatrixLayout::RowMajor,
+    );
+    cmma::store(
+        &mut s_stage.slice_mut(w_base + 192usize, w_base + 256usize),
+        t3,
+        8u32,
+        cmma::MatrixLayout::RowMajor,
+    );
+    sync_plane();
+
+    let gr = row0 + lane;
+    if gr < m {
+        let s_row = w_base + lane * 8usize;
+        #[unroll]
+        for dc in 0..8usize {
+            let gc = col0 + dc;
+            let mut ok = gc < n;
+            if comptime!(tri_mode == 1u32) {
+                ok = ok && gr >= gc;
+            } else if comptime!(tri_mode == 2u32) {
+                ok = ok && gr <= gc;
+            }
+            if ok {
+                let v = s_stage[s_row + dc];
+                let gidx = c_off + gr + gc * ldc;
+                c[gidx] = if comptime!(beta_is_zero) {
+                    alpha * v
+                } else {
+                    fma(alpha, v, beta * c[gidx])
+                };
+            }
+        }
+    }
+    sync_plane();
+}
+
+/// Hardware `8×8×8` FP32 cooperative matrix GEMM / SYRK kernel (`64×64×16` tile, `4` simdgroups =
+/// `128` threads, `8 KB` shared memory for up to `4` resident CTAs/core on 32 KB Apple Silicon).
+///
+/// Each simdgroup owns a `32×32` output tile (`4×4 = 16` scalarized `8×8` `cmma::Matrix<f32>`
+/// accumulators). Both `s_a` and `s_b` are stored in their natural coalesced memory orientation
+/// (`ColMajor` for `NoTrans`, `RowMajor` for `Trans`) and `s_a` (`4 KB`) is reused as the
+/// warp-private epilogue staging buffer so zero extra threadgroup memory is needed.
+///
+/// `tri_mode`: `0` = full GEMM, `1` = lower triangular (`gr >= gc`), `2` = upper (`gr <= gc`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn gemm_cmma8_f32_kernel(
+    a: &[f32],
+    b: &[f32],
+    c: &mut [f32],
+    alpha: f32,
+    beta: f32,
+    m_u32: u32,
+    n_u32: u32,
+    k_u32: u32,
+    a_off_u32: u32,
+    lda_u32: u32,
+    b_off_u32: u32,
+    ldb_u32: u32,
+    c_off_u32: u32,
+    ldc_u32: u32,
+    #[comptime] trans_a: bool,
+    #[comptime] trans_b: bool,
+    #[comptime] beta_is_zero: bool,
+    #[comptime] tri_mode: u32,
+) {
+    let (block_m, block_n) = if comptime!(tri_mode == 0u32) {
+        (CUBE_POS_X as usize, CUBE_POS_Y as usize)
+    } else {
+        decode_tri_block(CUBE_POS_X as usize, comptime!(tri_mode == 1u32))
+    };
+
+    let lane = UNIT_POS_X as usize; // 0..31
+    let warp = UNIT_POS_Y as usize; // 0..3
+    let tid = warp * 32usize + lane; // 0..127
+
+    let wm = (warp >> 1usize) * 32usize; // 0 or 32
+    let wn = (warp & 1usize) * 32usize; // 0 or 32
+
+    let m = m_u32 as usize;
+    let n = n_u32 as usize;
+    let k = k_u32 as usize;
+    let a_off = a_off_u32 as usize;
+    let lda = lda_u32 as usize;
+    let b_off = b_off_u32 as usize;
+    let ldb = ldb_u32 as usize;
+    let c_off = c_off_u32 as usize;
+    let ldc = ldc_u32 as usize;
+
+    let row_base = block_m * 64usize;
+    let col_base = block_n * 64usize;
+
+    // 4 KB s_a (64×16) + 4 KB s_b (16×64) = 8 KB total threadgroup memory.
+    let mut s_a = Shared::<[f32]>::new_aligned_slice(1024usize, 16usize);
+    let mut s_b = Shared::<[f32]>::new_aligned_slice(1024usize, 16usize);
+
+    let c00 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c01 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c02 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c03 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c10 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c11 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c12 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c13 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c20 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c21 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c22 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c23 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c30 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c31 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c32 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c33 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+
+    let layout_a = comptime!(if trans_a {
+        cmma::MatrixLayout::RowMajor
+    } else {
+        cmma::MatrixLayout::ColMajor
+    });
+    let layout_b = comptime!(if trans_b {
+        cmma::MatrixLayout::RowMajor
+    } else {
+        cmma::MatrixLayout::ColMajor
+    });
+    let ld_sa = comptime!(if trans_a { 16u32 } else { 64u32 });
+    let ld_sb = comptime!(if trans_b { 64u32 } else { 16u32 });
+
+    let mut k0 = 0usize;
+    while k0 < k {
+        // 1. Coalesced load of A tile (64 × 16) into s_a.
+        if comptime!(!trans_a) {
+            let r = tid & 63usize;
+            let gr = row_base + r;
+            let dk0 = tid >> 6usize; // 0 or 1
+            #[unroll]
+            for s in 0..8usize {
+                let dk = dk0 + s * 2usize;
+                let gk = k0 + dk;
+                s_a[dk * 64usize + r] = if gr < m && gk < k {
+                    a[a_off + gr + gk * lda]
+                } else {
+                    0.0f32
+                };
+            }
+        } else {
+            let dk = tid & 15usize;
+            let gk = k0 + dk;
+            let r0 = tid >> 4usize; // 0..7
+            #[unroll]
+            for s in 0..8usize {
+                let r = r0 + s * 8usize;
+                let gr = row_base + r;
+                s_a[r * 16usize + dk] = if gr < m && gk < k {
+                    a[a_off + gk + gr * lda]
+                } else {
+                    0.0f32
+                };
+            }
+        }
+
+        // 2. Coalesced load of B tile (16 × 64) into s_b.
+        if comptime!(!trans_b) {
+            let dk = tid & 15usize;
+            let gk = k0 + dk;
+            let col0 = tid >> 4usize; // 0..7
+            #[unroll]
+            for s in 0..8usize {
+                let col = col0 + s * 8usize;
+                let gc = col_base + col;
+                s_b[col * 16usize + dk] = if gk < k && gc < n {
+                    b[b_off + gk + gc * ldb]
+                } else {
+                    0.0f32
+                };
+            }
+        } else {
+            let col = tid & 63usize;
+            let gc = col_base + col;
+            let dk0 = tid >> 6usize; // 0 or 1
+            #[unroll]
+            for s in 0..8usize {
+                let dk = dk0 + s * 2usize;
+                let gk = k0 + dk;
+                s_b[dk * 64usize + col] = if gk < k && gc < n {
+                    b[b_off + gc + gk * ldb]
+                } else {
+                    0.0f32
+                };
+            }
+        }
+
+        sync_cube();
+
+        // 3. Two 8×8×8 hardware MMA K-steps per tile.
+        #[unroll]
+        for ks in 0..2usize {
+            let k_off = ks * 8usize;
+            let a0_off = if comptime!(trans_a) {
+                wm * 16usize + k_off
+            } else {
+                k_off * 64usize + wm
+            };
+            let a1_off = if comptime!(trans_a) {
+                (wm + 8usize) * 16usize + k_off
+            } else {
+                k_off * 64usize + wm + 8usize
+            };
+            let a2_off = if comptime!(trans_a) {
+                (wm + 16usize) * 16usize + k_off
+            } else {
+                k_off * 64usize + wm + 16usize
+            };
+            let a3_off = if comptime!(trans_a) {
+                (wm + 24usize) * 16usize + k_off
+            } else {
+                k_off * 64usize + wm + 24usize
+            };
+
+            let b0_off = if comptime!(trans_b) {
+                k_off * 64usize + wn
+            } else {
+                wn * 16usize + k_off
+            };
+            let b1_off = if comptime!(trans_b) {
+                k_off * 64usize + wn + 8usize
+            } else {
+                (wn + 8usize) * 16usize + k_off
+            };
+            let b2_off = if comptime!(trans_b) {
+                k_off * 64usize + wn + 16usize
+            } else {
+                (wn + 16usize) * 16usize + k_off
+            };
+            let b3_off = if comptime!(trans_b) {
+                k_off * 64usize + wn + 24usize
+            } else {
+                (wn + 24usize) * 16usize + k_off
+            };
+
+            let fa0 = cmma::Matrix::<f32>::from_slice(
+                cmma::MatrixIdent::A,
+                8usize,
+                8usize,
+                8usize,
+                layout_a,
+                &s_a.slice(a0_off, 1024usize),
+                ld_sa,
+            );
+            let fa1 = cmma::Matrix::<f32>::from_slice(
+                cmma::MatrixIdent::A,
+                8usize,
+                8usize,
+                8usize,
+                layout_a,
+                &s_a.slice(a1_off, 1024usize),
+                ld_sa,
+            );
+            let fa2 = cmma::Matrix::<f32>::from_slice(
+                cmma::MatrixIdent::A,
+                8usize,
+                8usize,
+                8usize,
+                layout_a,
+                &s_a.slice(a2_off, 1024usize),
+                ld_sa,
+            );
+            let fa3 = cmma::Matrix::<f32>::from_slice(
+                cmma::MatrixIdent::A,
+                8usize,
+                8usize,
+                8usize,
+                layout_a,
+                &s_a.slice(a3_off, 1024usize),
+                ld_sa,
+            );
+
+            let fb0 = cmma::Matrix::<f32>::from_slice(
+                cmma::MatrixIdent::B,
+                8usize,
+                8usize,
+                8usize,
+                layout_b,
+                &s_b.slice(b0_off, 1024usize),
+                ld_sb,
+            );
+            let fb1 = cmma::Matrix::<f32>::from_slice(
+                cmma::MatrixIdent::B,
+                8usize,
+                8usize,
+                8usize,
+                layout_b,
+                &s_b.slice(b1_off, 1024usize),
+                ld_sb,
+            );
+            let fb2 = cmma::Matrix::<f32>::from_slice(
+                cmma::MatrixIdent::B,
+                8usize,
+                8usize,
+                8usize,
+                layout_b,
+                &s_b.slice(b2_off, 1024usize),
+                ld_sb,
+            );
+            let fb3 = cmma::Matrix::<f32>::from_slice(
+                cmma::MatrixIdent::B,
+                8usize,
+                8usize,
+                8usize,
+                layout_b,
+                &s_b.slice(b3_off, 1024usize),
+                ld_sb,
+            );
+
+            cmma::execute(&fa0, &fb0, &c00, &c00);
+            cmma::execute(&fa0, &fb1, &c01, &c01);
+            cmma::execute(&fa0, &fb2, &c02, &c02);
+            cmma::execute(&fa0, &fb3, &c03, &c03);
+
+            cmma::execute(&fa1, &fb0, &c10, &c10);
+            cmma::execute(&fa1, &fb1, &c11, &c11);
+            cmma::execute(&fa1, &fb2, &c12, &c12);
+            cmma::execute(&fa1, &fb3, &c13, &c13);
+
+            cmma::execute(&fa2, &fb0, &c20, &c20);
+            cmma::execute(&fa2, &fb1, &c21, &c21);
+            cmma::execute(&fa2, &fb2, &c22, &c22);
+            cmma::execute(&fa2, &fb3, &c23, &c23);
+
+            cmma::execute(&fa3, &fb0, &c30, &c30);
+            cmma::execute(&fa3, &fb1, &c31, &c31);
+            cmma::execute(&fa3, &fb2, &c32, &c32);
+            cmma::execute(&fa3, &fb3, &c33, &c33);
+        }
+
+        sync_cube();
+        k0 += 16usize;
+    }
+
+    // 4. Coalesced epilogue reusing s_a[warp * 256 .. (warp + 1) * 256] (zero extra SMEM).
+    let w_base = warp * 256usize;
+    let r0 = row_base + wm;
+    let c0 = col_base + wn;
+    flush_cmma8_strip(
+        &mut s_a,
+        w_base,
+        &c00,
+        &c10,
+        &c20,
+        &c30,
+        c,
+        c_off,
+        ldc,
+        r0,
+        c0,
+        m,
+        n,
+        alpha,
+        beta,
+        lane,
+        beta_is_zero,
+        tri_mode,
+    );
+    flush_cmma8_strip(
+        &mut s_a,
+        w_base,
+        &c01,
+        &c11,
+        &c21,
+        &c31,
+        c,
+        c_off,
+        ldc,
+        r0,
+        c0 + 8usize,
+        m,
+        n,
+        alpha,
+        beta,
+        lane,
+        beta_is_zero,
+        tri_mode,
+    );
+    flush_cmma8_strip(
+        &mut s_a,
+        w_base,
+        &c02,
+        &c12,
+        &c22,
+        &c32,
+        c,
+        c_off,
+        ldc,
+        r0,
+        c0 + 16usize,
+        m,
+        n,
+        alpha,
+        beta,
+        lane,
+        beta_is_zero,
+        tri_mode,
+    );
+    flush_cmma8_strip(
+        &mut s_a,
+        w_base,
+        &c03,
+        &c13,
+        &c23,
+        &c33,
+        c,
+        c_off,
+        ldc,
+        r0,
+        c0 + 24usize,
+        m,
+        n,
+        alpha,
+        beta,
+        lane,
+        beta_is_zero,
+        tri_mode,
+    );
+}
+
+/// 128-bit `vec4`-loaded variant of [`gemm_cmma8_f32_kernel`] (`64×64×16` tile, `4` simdgroups =
+/// `128` threads, `8 KB` shared memory).
+///
+/// Uses `2` `float4` global loads per thread for `A` and `2` `float4` global loads for `B`
+/// (with a branch-free fast path on interior tiles), lifting Apple M4 Max FP32 GEMM from ~5 TF/s
+/// (scalar loads) to >10 TF/s (beating `MPSMatrixMultiplication`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn gemm_cmma8_f32_vec4_kernel(
+    a: &[Vector<f32, Const<4>>],
+    b: &[Vector<f32, Const<4>>],
+    c: &mut [f32],
+    alpha: f32,
+    beta: f32,
+    m_u32: u32,
+    n_u32: u32,
+    k_u32: u32,
+    a_off4_u32: u32,
+    lda4_u32: u32,
+    b_off4_u32: u32,
+    ldb4_u32: u32,
+    c_off_u32: u32,
+    ldc_u32: u32,
+    #[comptime] trans_a: bool,
+    #[comptime] trans_b: bool,
+    #[comptime] beta_is_zero: bool,
+    #[comptime] tri_mode: u32,
+) {
+    let (block_m, block_n) = if comptime!(tri_mode == 0u32) {
+        (CUBE_POS_X as usize, CUBE_POS_Y as usize)
+    } else {
+        decode_tri_block(CUBE_POS_X as usize, comptime!(tri_mode == 1u32))
+    };
+
+    let lane = UNIT_POS_X as usize;
+    let warp = UNIT_POS_Y as usize;
+    let tid = warp * 32usize + lane;
+
+    let wm = (warp >> 1usize) * 32usize;
+    let wn = (warp & 1usize) * 32usize;
+
+    let m = m_u32 as usize;
+    let n = n_u32 as usize;
+    let k = k_u32 as usize;
+    let m4 = m >> 2usize;
+    let n4 = n >> 2usize;
+    let k4_tot = k >> 2usize;
+    let a_off4 = a_off4_u32 as usize;
+    let lda4 = lda4_u32 as usize;
+    let b_off4 = b_off4_u32 as usize;
+    let ldb4 = ldb4_u32 as usize;
+    let c_off = c_off_u32 as usize;
+    let ldc = ldc_u32 as usize;
+
+    let row_base = block_m * 64usize;
+    let col_base = block_n * 64usize;
+    let full_mn = row_base + 64usize <= m && col_base + 64usize <= n;
+    let zero4 = Vector::<f32, Const<4>>::new(0.0f32);
+
+    let mut s_a = Shared::<[f32]>::new_aligned_slice(1024usize, 16usize);
+    let mut s_b = Shared::<[f32]>::new_aligned_slice(1024usize, 16usize);
+
+    let c00 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c01 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c02 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c03 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c10 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c11 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c12 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c13 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c20 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c21 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c22 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c23 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c30 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c31 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c32 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+    let c33 = cmma::Matrix::<f32>::from_value(
+        cmma::MatrixIdent::Accumulator,
+        8usize,
+        8usize,
+        8usize,
+        cmma::MatrixLayout::Undefined,
+        0.0f32,
+    );
+
+    let layout_a = comptime!(if trans_a {
+        cmma::MatrixLayout::RowMajor
+    } else {
+        cmma::MatrixLayout::ColMajor
+    });
+    let layout_b = comptime!(if trans_b {
+        cmma::MatrixLayout::RowMajor
+    } else {
+        cmma::MatrixLayout::ColMajor
+    });
+    let ld_sa = comptime!(if trans_a { 16u32 } else { 64u32 });
+    let ld_sb = comptime!(if trans_b { 64u32 } else { 16u32 });
+
+    let r4_a = tid & 15usize;
+    let dk_a = tid >> 4usize; // 0..7
+    let k4_t = tid & 3usize;
+    let rc_t = tid >> 2usize; // 0..31
+
+    let mut k0 = 0usize;
+    while k0 < k {
+        let full_step = full_mn && (k0 + 16usize <= k);
+
+        // 1. 128-bit coalesced load of A tile (64 × 16) into s_a (2 float4 loads/thread).
+        if comptime!(!trans_a) {
+            let gr4 = (row_base >> 2usize) + r4_a;
+            let gk0 = k0 + dk_a;
+            let gk1 = gk0 + 8usize;
+            let va0 = if full_step || (gr4 < m4 && gk0 < k) {
+                a[a_off4 + gk0 * lda4 + gr4]
+            } else {
+                zero4
+            };
+            let va1 = if full_step || (gr4 < m4 && gk1 < k) {
+                a[a_off4 + gk1 * lda4 + gr4]
+            } else {
+                zero4
+            };
+            let dst0 = dk_a * 64usize + r4_a * 4usize;
+            s_a[dst0] = va0.extract(0usize);
+            s_a[dst0 + 1usize] = va0.extract(1usize);
+            s_a[dst0 + 2usize] = va0.extract(2usize);
+            s_a[dst0 + 3usize] = va0.extract(3usize);
+            let dst1 = (dk_a + 8usize) * 64usize + r4_a * 4usize;
+            s_a[dst1] = va1.extract(0usize);
+            s_a[dst1 + 1usize] = va1.extract(1usize);
+            s_a[dst1 + 2usize] = va1.extract(2usize);
+            s_a[dst1 + 3usize] = va1.extract(3usize);
+        } else {
+            let gk4 = (k0 >> 2usize) + k4_t;
+            let gr0 = row_base + rc_t;
+            let gr1 = gr0 + 32usize;
+            let va0 = if full_step || (gk4 < k4_tot && gr0 < m) {
+                a[a_off4 + gr0 * lda4 + gk4]
+            } else {
+                zero4
+            };
+            let va1 = if full_step || (gk4 < k4_tot && gr1 < m) {
+                a[a_off4 + gr1 * lda4 + gk4]
+            } else {
+                zero4
+            };
+            let dst0 = rc_t * 16usize + k4_t * 4usize;
+            s_a[dst0] = va0.extract(0usize);
+            s_a[dst0 + 1usize] = va0.extract(1usize);
+            s_a[dst0 + 2usize] = va0.extract(2usize);
+            s_a[dst0 + 3usize] = va0.extract(3usize);
+            let dst1 = (rc_t + 32usize) * 16usize + k4_t * 4usize;
+            s_a[dst1] = va1.extract(0usize);
+            s_a[dst1 + 1usize] = va1.extract(1usize);
+            s_a[dst1 + 2usize] = va1.extract(2usize);
+            s_a[dst1 + 3usize] = va1.extract(3usize);
+        }
+
+        // 2. 128-bit coalesced load of B tile (16 × 64) into s_b (2 float4 loads/thread).
+        if comptime!(!trans_b) {
+            let gk4 = (k0 >> 2usize) + k4_t;
+            let gc0 = col_base + rc_t;
+            let gc1 = gc0 + 32usize;
+            let vb0 = if full_step || (gk4 < k4_tot && gc0 < n) {
+                b[b_off4 + gc0 * ldb4 + gk4]
+            } else {
+                zero4
+            };
+            let vb1 = if full_step || (gk4 < k4_tot && gc1 < n) {
+                b[b_off4 + gc1 * ldb4 + gk4]
+            } else {
+                zero4
+            };
+            let dst0 = rc_t * 16usize + k4_t * 4usize;
+            s_b[dst0] = vb0.extract(0usize);
+            s_b[dst0 + 1usize] = vb0.extract(1usize);
+            s_b[dst0 + 2usize] = vb0.extract(2usize);
+            s_b[dst0 + 3usize] = vb0.extract(3usize);
+            let dst1 = (rc_t + 32usize) * 16usize + k4_t * 4usize;
+            s_b[dst1] = vb1.extract(0usize);
+            s_b[dst1 + 1usize] = vb1.extract(1usize);
+            s_b[dst1 + 2usize] = vb1.extract(2usize);
+            s_b[dst1 + 3usize] = vb1.extract(3usize);
+        } else {
+            let gc4 = (col_base >> 2usize) + r4_a;
+            let gk0 = k0 + dk_a;
+            let gk1 = gk0 + 8usize;
+            let vb0 = if full_step || (gc4 < n4 && gk0 < k) {
+                b[b_off4 + gk0 * ldb4 + gc4]
+            } else {
+                zero4
+            };
+            let vb1 = if full_step || (gc4 < n4 && gk1 < k) {
+                b[b_off4 + gk1 * ldb4 + gc4]
+            } else {
+                zero4
+            };
+            let dst0 = dk_a * 64usize + r4_a * 4usize;
+            s_b[dst0] = vb0.extract(0usize);
+            s_b[dst0 + 1usize] = vb0.extract(1usize);
+            s_b[dst0 + 2usize] = vb0.extract(2usize);
+            s_b[dst0 + 3usize] = vb0.extract(3usize);
+            let dst1 = (dk_a + 8usize) * 64usize + r4_a * 4usize;
+            s_b[dst1] = vb1.extract(0usize);
+            s_b[dst1 + 1usize] = vb1.extract(1usize);
+            s_b[dst1 + 2usize] = vb1.extract(2usize);
+            s_b[dst1 + 3usize] = vb1.extract(3usize);
+        }
+
+        sync_cube();
+
+        // 3. Two 8×8×8 hardware MMA K-steps per tile.
+        #[unroll]
+        for ks in 0..2usize {
+            let k_off = ks * 8usize;
+            let a0_off = if comptime!(trans_a) {
+                wm * 16usize + k_off
+            } else {
+                k_off * 64usize + wm
+            };
+            let a1_off = if comptime!(trans_a) {
+                (wm + 8usize) * 16usize + k_off
+            } else {
+                k_off * 64usize + wm + 8usize
+            };
+            let a2_off = if comptime!(trans_a) {
+                (wm + 16usize) * 16usize + k_off
+            } else {
+                k_off * 64usize + wm + 16usize
+            };
+            let a3_off = if comptime!(trans_a) {
+                (wm + 24usize) * 16usize + k_off
+            } else {
+                k_off * 64usize + wm + 24usize
+            };
+
+            let b0_off = if comptime!(trans_b) {
+                k_off * 64usize + wn
+            } else {
+                wn * 16usize + k_off
+            };
+            let b1_off = if comptime!(trans_b) {
+                k_off * 64usize + wn + 8usize
+            } else {
+                (wn + 8usize) * 16usize + k_off
+            };
+            let b2_off = if comptime!(trans_b) {
+                k_off * 64usize + wn + 16usize
+            } else {
+                (wn + 16usize) * 16usize + k_off
+            };
+            let b3_off = if comptime!(trans_b) {
+                k_off * 64usize + wn + 24usize
+            } else {
+                (wn + 24usize) * 16usize + k_off
+            };
+
+            let fa0 = cmma::Matrix::<f32>::from_slice(
+                cmma::MatrixIdent::A,
+                8usize,
+                8usize,
+                8usize,
+                layout_a,
+                &s_a.slice(a0_off, 1024usize),
+                ld_sa,
+            );
+            let fa1 = cmma::Matrix::<f32>::from_slice(
+                cmma::MatrixIdent::A,
+                8usize,
+                8usize,
+                8usize,
+                layout_a,
+                &s_a.slice(a1_off, 1024usize),
+                ld_sa,
+            );
+            let fa2 = cmma::Matrix::<f32>::from_slice(
+                cmma::MatrixIdent::A,
+                8usize,
+                8usize,
+                8usize,
+                layout_a,
+                &s_a.slice(a2_off, 1024usize),
+                ld_sa,
+            );
+            let fa3 = cmma::Matrix::<f32>::from_slice(
+                cmma::MatrixIdent::A,
+                8usize,
+                8usize,
+                8usize,
+                layout_a,
+                &s_a.slice(a3_off, 1024usize),
+                ld_sa,
+            );
+
+            let fb0 = cmma::Matrix::<f32>::from_slice(
+                cmma::MatrixIdent::B,
+                8usize,
+                8usize,
+                8usize,
+                layout_b,
+                &s_b.slice(b0_off, 1024usize),
+                ld_sb,
+            );
+            let fb1 = cmma::Matrix::<f32>::from_slice(
+                cmma::MatrixIdent::B,
+                8usize,
+                8usize,
+                8usize,
+                layout_b,
+                &s_b.slice(b1_off, 1024usize),
+                ld_sb,
+            );
+            let fb2 = cmma::Matrix::<f32>::from_slice(
+                cmma::MatrixIdent::B,
+                8usize,
+                8usize,
+                8usize,
+                layout_b,
+                &s_b.slice(b2_off, 1024usize),
+                ld_sb,
+            );
+            let fb3 = cmma::Matrix::<f32>::from_slice(
+                cmma::MatrixIdent::B,
+                8usize,
+                8usize,
+                8usize,
+                layout_b,
+                &s_b.slice(b3_off, 1024usize),
+                ld_sb,
+            );
+
+            cmma::execute(&fa0, &fb0, &c00, &c00);
+            cmma::execute(&fa0, &fb1, &c01, &c01);
+            cmma::execute(&fa0, &fb2, &c02, &c02);
+            cmma::execute(&fa0, &fb3, &c03, &c03);
+
+            cmma::execute(&fa1, &fb0, &c10, &c10);
+            cmma::execute(&fa1, &fb1, &c11, &c11);
+            cmma::execute(&fa1, &fb2, &c12, &c12);
+            cmma::execute(&fa1, &fb3, &c13, &c13);
+
+            cmma::execute(&fa2, &fb0, &c20, &c20);
+            cmma::execute(&fa2, &fb1, &c21, &c21);
+            cmma::execute(&fa2, &fb2, &c22, &c22);
+            cmma::execute(&fa2, &fb3, &c23, &c23);
+
+            cmma::execute(&fa3, &fb0, &c30, &c30);
+            cmma::execute(&fa3, &fb1, &c31, &c31);
+            cmma::execute(&fa3, &fb2, &c32, &c32);
+            cmma::execute(&fa3, &fb3, &c33, &c33);
+        }
+
+        sync_cube();
+        k0 += 16usize;
+    }
+
+    // 4. Coalesced epilogue reusing s_a[warp * 256 .. (warp + 1) * 256].
+    let w_base = warp * 256usize;
+    let r0 = row_base + wm;
+    let c0 = col_base + wn;
+    flush_cmma8_strip(
+        &mut s_a,
+        w_base,
+        &c00,
+        &c10,
+        &c20,
+        &c30,
+        c,
+        c_off,
+        ldc,
+        r0,
+        c0,
+        m,
+        n,
+        alpha,
+        beta,
+        lane,
+        beta_is_zero,
+        tri_mode,
+    );
+    flush_cmma8_strip(
+        &mut s_a,
+        w_base,
+        &c01,
+        &c11,
+        &c21,
+        &c31,
+        c,
+        c_off,
+        ldc,
+        r0,
+        c0 + 8usize,
+        m,
+        n,
+        alpha,
+        beta,
+        lane,
+        beta_is_zero,
+        tri_mode,
+    );
+    flush_cmma8_strip(
+        &mut s_a,
+        w_base,
+        &c02,
+        &c12,
+        &c22,
+        &c32,
+        c,
+        c_off,
+        ldc,
+        r0,
+        c0 + 16usize,
+        m,
+        n,
+        alpha,
+        beta,
+        lane,
+        beta_is_zero,
+        tri_mode,
+    );
+    flush_cmma8_strip(
+        &mut s_a,
+        w_base,
+        &c03,
+        &c13,
+        &c23,
+        &c33,
+        c,
+        c_off,
+        ldc,
+        r0,
+        c0 + 24usize,
+        m,
+        n,
+        alpha,
+        beta,
+        lane,
+        beta_is_zero,
+        tri_mode,
+    );
+}
+
 /// Double-buffered 128-bit vectorized `128×128×8` (`8×8`/thread) GEMM kernel.
 ///
 /// Uses `Vector<F, Const<4>>` for `LDG.128` / `STS.128` / `LDS.128` / `STG.128`, XOR-swizzled
@@ -467,23 +1614,23 @@ fn gemm_tile128_vec4_kernel<F: Float + CubeElement>(
                 let nb0 = bs_tile[base_n + (ty ^ kn)];
                 let nb1 = bs_tile[base_n + ((ty + 16) ^ kn)];
 
-                c00 += a0 * Vector::<F, Const<4>>::new(b0.extract(0usize));
-                c01 += a0 * Vector::<F, Const<4>>::new(b0.extract(1usize));
-                c02 += a0 * Vector::<F, Const<4>>::new(b0.extract(2usize));
-                c03 += a0 * Vector::<F, Const<4>>::new(b0.extract(3usize));
-                c04 += a0 * Vector::<F, Const<4>>::new(b1.extract(0usize));
-                c05 += a0 * Vector::<F, Const<4>>::new(b1.extract(1usize));
-                c06 += a0 * Vector::<F, Const<4>>::new(b1.extract(2usize));
-                c07 += a0 * Vector::<F, Const<4>>::new(b1.extract(3usize));
+                c00 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(0usize)), c00);
+                c01 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(1usize)), c01);
+                c02 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(2usize)), c02);
+                c03 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(3usize)), c03);
+                c04 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(0usize)), c04);
+                c05 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(1usize)), c05);
+                c06 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(2usize)), c06);
+                c07 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(3usize)), c07);
 
-                c10 += a1 * Vector::<F, Const<4>>::new(b0.extract(0usize));
-                c11 += a1 * Vector::<F, Const<4>>::new(b0.extract(1usize));
-                c12 += a1 * Vector::<F, Const<4>>::new(b0.extract(2usize));
-                c13 += a1 * Vector::<F, Const<4>>::new(b0.extract(3usize));
-                c14 += a1 * Vector::<F, Const<4>>::new(b1.extract(0usize));
-                c15 += a1 * Vector::<F, Const<4>>::new(b1.extract(1usize));
-                c16 += a1 * Vector::<F, Const<4>>::new(b1.extract(2usize));
-                c17 += a1 * Vector::<F, Const<4>>::new(b1.extract(3usize));
+                c10 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(0usize)), c10);
+                c11 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(1usize)), c11);
+                c12 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(2usize)), c12);
+                c13 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(3usize)), c13);
+                c14 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(0usize)), c14);
+                c15 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(1usize)), c15);
+                c16 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(2usize)), c16);
+                c17 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(3usize)), c17);
 
                 a0 = na0;
                 a1 = na1;
@@ -508,23 +1655,23 @@ fn gemm_tile128_vec4_kernel<F: Float + CubeElement>(
             }
 
             // Final kk = 7 FMAs from registers
-            c00 += a0 * Vector::<F, Const<4>>::new(b0.extract(0usize));
-            c01 += a0 * Vector::<F, Const<4>>::new(b0.extract(1usize));
-            c02 += a0 * Vector::<F, Const<4>>::new(b0.extract(2usize));
-            c03 += a0 * Vector::<F, Const<4>>::new(b0.extract(3usize));
-            c04 += a0 * Vector::<F, Const<4>>::new(b1.extract(0usize));
-            c05 += a0 * Vector::<F, Const<4>>::new(b1.extract(1usize));
-            c06 += a0 * Vector::<F, Const<4>>::new(b1.extract(2usize));
-            c07 += a0 * Vector::<F, Const<4>>::new(b1.extract(3usize));
+            c00 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(0usize)), c00);
+            c01 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(1usize)), c01);
+            c02 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(2usize)), c02);
+            c03 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(3usize)), c03);
+            c04 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(0usize)), c04);
+            c05 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(1usize)), c05);
+            c06 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(2usize)), c06);
+            c07 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(3usize)), c07);
 
-            c10 += a1 * Vector::<F, Const<4>>::new(b0.extract(0usize));
-            c11 += a1 * Vector::<F, Const<4>>::new(b0.extract(1usize));
-            c12 += a1 * Vector::<F, Const<4>>::new(b0.extract(2usize));
-            c13 += a1 * Vector::<F, Const<4>>::new(b0.extract(3usize));
-            c14 += a1 * Vector::<F, Const<4>>::new(b1.extract(0usize));
-            c15 += a1 * Vector::<F, Const<4>>::new(b1.extract(1usize));
-            c16 += a1 * Vector::<F, Const<4>>::new(b1.extract(2usize));
-            c17 += a1 * Vector::<F, Const<4>>::new(b1.extract(3usize));
+            c10 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(0usize)), c10);
+            c11 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(1usize)), c11);
+            c12 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(2usize)), c12);
+            c13 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(3usize)), c13);
+            c14 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(0usize)), c14);
+            c15 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(1usize)), c15);
+            c16 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(2usize)), c16);
+            c17 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(3usize)), c17);
 
             sync_cube();
             stage = next_stage;
@@ -547,23 +1694,23 @@ fn gemm_tile128_vec4_kernel<F: Float + CubeElement>(
             let nb0 = bs_tile[base_n + (ty ^ kn)];
             let nb1 = bs_tile[base_n + ((ty + 16) ^ kn)];
 
-            c00 += a0 * Vector::<F, Const<4>>::new(b0.extract(0usize));
-            c01 += a0 * Vector::<F, Const<4>>::new(b0.extract(1usize));
-            c02 += a0 * Vector::<F, Const<4>>::new(b0.extract(2usize));
-            c03 += a0 * Vector::<F, Const<4>>::new(b0.extract(3usize));
-            c04 += a0 * Vector::<F, Const<4>>::new(b1.extract(0usize));
-            c05 += a0 * Vector::<F, Const<4>>::new(b1.extract(1usize));
-            c06 += a0 * Vector::<F, Const<4>>::new(b1.extract(2usize));
-            c07 += a0 * Vector::<F, Const<4>>::new(b1.extract(3usize));
+            c00 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(0usize)), c00);
+            c01 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(1usize)), c01);
+            c02 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(2usize)), c02);
+            c03 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(3usize)), c03);
+            c04 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(0usize)), c04);
+            c05 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(1usize)), c05);
+            c06 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(2usize)), c06);
+            c07 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(3usize)), c07);
 
-            c10 += a1 * Vector::<F, Const<4>>::new(b0.extract(0usize));
-            c11 += a1 * Vector::<F, Const<4>>::new(b0.extract(1usize));
-            c12 += a1 * Vector::<F, Const<4>>::new(b0.extract(2usize));
-            c13 += a1 * Vector::<F, Const<4>>::new(b0.extract(3usize));
-            c14 += a1 * Vector::<F, Const<4>>::new(b1.extract(0usize));
-            c15 += a1 * Vector::<F, Const<4>>::new(b1.extract(1usize));
-            c16 += a1 * Vector::<F, Const<4>>::new(b1.extract(2usize));
-            c17 += a1 * Vector::<F, Const<4>>::new(b1.extract(3usize));
+            c10 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(0usize)), c10);
+            c11 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(1usize)), c11);
+            c12 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(2usize)), c12);
+            c13 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(3usize)), c13);
+            c14 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(0usize)), c14);
+            c15 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(1usize)), c15);
+            c16 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(2usize)), c16);
+            c17 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(3usize)), c17);
 
             a0 = na0;
             a1 = na1;
@@ -571,23 +1718,23 @@ fn gemm_tile128_vec4_kernel<F: Float + CubeElement>(
             b1 = nb1;
         }
 
-        c00 += a0 * Vector::<F, Const<4>>::new(b0.extract(0usize));
-        c01 += a0 * Vector::<F, Const<4>>::new(b0.extract(1usize));
-        c02 += a0 * Vector::<F, Const<4>>::new(b0.extract(2usize));
-        c03 += a0 * Vector::<F, Const<4>>::new(b0.extract(3usize));
-        c04 += a0 * Vector::<F, Const<4>>::new(b1.extract(0usize));
-        c05 += a0 * Vector::<F, Const<4>>::new(b1.extract(1usize));
-        c06 += a0 * Vector::<F, Const<4>>::new(b1.extract(2usize));
-        c07 += a0 * Vector::<F, Const<4>>::new(b1.extract(3usize));
+        c00 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(0usize)), c00);
+        c01 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(1usize)), c01);
+        c02 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(2usize)), c02);
+        c03 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(3usize)), c03);
+        c04 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(0usize)), c04);
+        c05 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(1usize)), c05);
+        c06 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(2usize)), c06);
+        c07 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(3usize)), c07);
 
-        c10 += a1 * Vector::<F, Const<4>>::new(b0.extract(0usize));
-        c11 += a1 * Vector::<F, Const<4>>::new(b0.extract(1usize));
-        c12 += a1 * Vector::<F, Const<4>>::new(b0.extract(2usize));
-        c13 += a1 * Vector::<F, Const<4>>::new(b0.extract(3usize));
-        c14 += a1 * Vector::<F, Const<4>>::new(b1.extract(0usize));
-        c15 += a1 * Vector::<F, Const<4>>::new(b1.extract(1usize));
-        c16 += a1 * Vector::<F, Const<4>>::new(b1.extract(2usize));
-        c17 += a1 * Vector::<F, Const<4>>::new(b1.extract(3usize));
+        c10 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(0usize)), c10);
+        c11 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(1usize)), c11);
+        c12 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(2usize)), c12);
+        c13 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(3usize)), c13);
+        c14 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(0usize)), c14);
+        c15 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(1usize)), c15);
+        c16 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(2usize)), c16);
+        c17 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(3usize)), c17);
     }
 
     let r4_0 = row_start4 + tx;
@@ -1005,10 +2152,10 @@ fn gemm_tile64_vec4_kernel<F: Float + CubeElement>(
                 let base = src_base + kk * 16;
                 let a0 = as_tile[base + (tx ^ kk)];
                 let b0 = bs_tile[base + (ty ^ kk)];
-                c0 += a0 * Vector::<F, Const<4>>::new(b0.extract(0usize));
-                c1 += a0 * Vector::<F, Const<4>>::new(b0.extract(1usize));
-                c2 += a0 * Vector::<F, Const<4>>::new(b0.extract(2usize));
-                c3 += a0 * Vector::<F, Const<4>>::new(b0.extract(3usize));
+                c0 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(0usize)), c0);
+                c1 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(1usize)), c1);
+                c2 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(2usize)), c2);
+                c3 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(3usize)), c3);
             }
 
             let next_stage = 1usize - stage;
@@ -1037,10 +2184,10 @@ fn gemm_tile64_vec4_kernel<F: Float + CubeElement>(
             let base = src_base + kk * 16;
             let a0 = as_tile[base + (tx ^ kk)];
             let b0 = bs_tile[base + (ty ^ kk)];
-            c0 += a0 * Vector::<F, Const<4>>::new(b0.extract(0usize));
-            c1 += a0 * Vector::<F, Const<4>>::new(b0.extract(1usize));
-            c2 += a0 * Vector::<F, Const<4>>::new(b0.extract(2usize));
-            c3 += a0 * Vector::<F, Const<4>>::new(b0.extract(3usize));
+            c0 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(0usize)), c0);
+            c1 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(1usize)), c1);
+            c2 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(2usize)), c2);
+            c3 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(3usize)), c3);
         }
     }
 
@@ -1320,10 +2467,10 @@ fn gemm_tile64x32_vec4_kernel<F: Float + CubeElement>(
             for kk in 0..16usize {
                 let a0 = as_tile[src_a + kk * 16 + (tx ^ kk)];
                 let b0 = bs_tile[src_b + kk * 8 + (ty ^ (kk & 7))];
-                c0 += a0 * Vector::<F, Const<4>>::new(b0.extract(0usize));
-                c1 += a0 * Vector::<F, Const<4>>::new(b0.extract(1usize));
-                c2 += a0 * Vector::<F, Const<4>>::new(b0.extract(2usize));
-                c3 += a0 * Vector::<F, Const<4>>::new(b0.extract(3usize));
+                c0 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(0usize)), c0);
+                c1 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(1usize)), c1);
+                c2 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(2usize)), c2);
+                c3 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(3usize)), c3);
             }
 
             let next_stage = 1usize - stage;
@@ -1356,10 +2503,10 @@ fn gemm_tile64x32_vec4_kernel<F: Float + CubeElement>(
         for kk in 0..16usize {
             let a0 = as_tile[src_a + kk * 16 + (tx ^ kk)];
             let b0 = bs_tile[src_b + kk * 8 + (ty ^ (kk & 7))];
-            c0 += a0 * Vector::<F, Const<4>>::new(b0.extract(0usize));
-            c1 += a0 * Vector::<F, Const<4>>::new(b0.extract(1usize));
-            c2 += a0 * Vector::<F, Const<4>>::new(b0.extract(2usize));
-            c3 += a0 * Vector::<F, Const<4>>::new(b0.extract(3usize));
+            c0 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(0usize)), c0);
+            c1 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(1usize)), c1);
+            c2 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(2usize)), c2);
+            c3 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(3usize)), c3);
         }
     }
 
@@ -1610,23 +2757,23 @@ fn syrk_tile128_vec4_kernel<F: Float + CubeElement>(
                 let nb0 = bs_tile[base_n + (ty ^ kn)];
                 let nb1 = bs_tile[base_n + ((ty + 16) ^ kn)];
 
-                c00 += a0 * Vector::<F, Const<4>>::new(b0.extract(0usize));
-                c01 += a0 * Vector::<F, Const<4>>::new(b0.extract(1usize));
-                c02 += a0 * Vector::<F, Const<4>>::new(b0.extract(2usize));
-                c03 += a0 * Vector::<F, Const<4>>::new(b0.extract(3usize));
-                c04 += a0 * Vector::<F, Const<4>>::new(b1.extract(0usize));
-                c05 += a0 * Vector::<F, Const<4>>::new(b1.extract(1usize));
-                c06 += a0 * Vector::<F, Const<4>>::new(b1.extract(2usize));
-                c07 += a0 * Vector::<F, Const<4>>::new(b1.extract(3usize));
+                c00 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(0usize)), c00);
+                c01 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(1usize)), c01);
+                c02 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(2usize)), c02);
+                c03 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(3usize)), c03);
+                c04 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(0usize)), c04);
+                c05 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(1usize)), c05);
+                c06 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(2usize)), c06);
+                c07 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(3usize)), c07);
 
-                c10 += a1 * Vector::<F, Const<4>>::new(b0.extract(0usize));
-                c11 += a1 * Vector::<F, Const<4>>::new(b0.extract(1usize));
-                c12 += a1 * Vector::<F, Const<4>>::new(b0.extract(2usize));
-                c13 += a1 * Vector::<F, Const<4>>::new(b0.extract(3usize));
-                c14 += a1 * Vector::<F, Const<4>>::new(b1.extract(0usize));
-                c15 += a1 * Vector::<F, Const<4>>::new(b1.extract(1usize));
-                c16 += a1 * Vector::<F, Const<4>>::new(b1.extract(2usize));
-                c17 += a1 * Vector::<F, Const<4>>::new(b1.extract(3usize));
+                c10 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(0usize)), c10);
+                c11 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(1usize)), c11);
+                c12 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(2usize)), c12);
+                c13 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(3usize)), c13);
+                c14 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(0usize)), c14);
+                c15 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(1usize)), c15);
+                c16 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(2usize)), c16);
+                c17 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(3usize)), c17);
 
                 a0 = na0;
                 a1 = na1;
@@ -1646,23 +2793,23 @@ fn syrk_tile128_vec4_kernel<F: Float + CubeElement>(
                 bs_tile[idx] = transpose_4x4_plane::<F>(pref_b, lane, 1u32);
             }
 
-            c00 += a0 * Vector::<F, Const<4>>::new(b0.extract(0usize));
-            c01 += a0 * Vector::<F, Const<4>>::new(b0.extract(1usize));
-            c02 += a0 * Vector::<F, Const<4>>::new(b0.extract(2usize));
-            c03 += a0 * Vector::<F, Const<4>>::new(b0.extract(3usize));
-            c04 += a0 * Vector::<F, Const<4>>::new(b1.extract(0usize));
-            c05 += a0 * Vector::<F, Const<4>>::new(b1.extract(1usize));
-            c06 += a0 * Vector::<F, Const<4>>::new(b1.extract(2usize));
-            c07 += a0 * Vector::<F, Const<4>>::new(b1.extract(3usize));
+            c00 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(0usize)), c00);
+            c01 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(1usize)), c01);
+            c02 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(2usize)), c02);
+            c03 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(3usize)), c03);
+            c04 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(0usize)), c04);
+            c05 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(1usize)), c05);
+            c06 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(2usize)), c06);
+            c07 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(3usize)), c07);
 
-            c10 += a1 * Vector::<F, Const<4>>::new(b0.extract(0usize));
-            c11 += a1 * Vector::<F, Const<4>>::new(b0.extract(1usize));
-            c12 += a1 * Vector::<F, Const<4>>::new(b0.extract(2usize));
-            c13 += a1 * Vector::<F, Const<4>>::new(b0.extract(3usize));
-            c14 += a1 * Vector::<F, Const<4>>::new(b1.extract(0usize));
-            c15 += a1 * Vector::<F, Const<4>>::new(b1.extract(1usize));
-            c16 += a1 * Vector::<F, Const<4>>::new(b1.extract(2usize));
-            c17 += a1 * Vector::<F, Const<4>>::new(b1.extract(3usize));
+            c10 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(0usize)), c10);
+            c11 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(1usize)), c11);
+            c12 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(2usize)), c12);
+            c13 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(3usize)), c13);
+            c14 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(0usize)), c14);
+            c15 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(1usize)), c15);
+            c16 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(2usize)), c16);
+            c17 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(3usize)), c17);
 
             sync_cube();
             stage = next_stage;
@@ -1684,23 +2831,23 @@ fn syrk_tile128_vec4_kernel<F: Float + CubeElement>(
             let nb0 = bs_tile[base_n + (ty ^ kn)];
             let nb1 = bs_tile[base_n + ((ty + 16) ^ kn)];
 
-            c00 += a0 * Vector::<F, Const<4>>::new(b0.extract(0usize));
-            c01 += a0 * Vector::<F, Const<4>>::new(b0.extract(1usize));
-            c02 += a0 * Vector::<F, Const<4>>::new(b0.extract(2usize));
-            c03 += a0 * Vector::<F, Const<4>>::new(b0.extract(3usize));
-            c04 += a0 * Vector::<F, Const<4>>::new(b1.extract(0usize));
-            c05 += a0 * Vector::<F, Const<4>>::new(b1.extract(1usize));
-            c06 += a0 * Vector::<F, Const<4>>::new(b1.extract(2usize));
-            c07 += a0 * Vector::<F, Const<4>>::new(b1.extract(3usize));
+            c00 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(0usize)), c00);
+            c01 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(1usize)), c01);
+            c02 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(2usize)), c02);
+            c03 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(3usize)), c03);
+            c04 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(0usize)), c04);
+            c05 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(1usize)), c05);
+            c06 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(2usize)), c06);
+            c07 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(3usize)), c07);
 
-            c10 += a1 * Vector::<F, Const<4>>::new(b0.extract(0usize));
-            c11 += a1 * Vector::<F, Const<4>>::new(b0.extract(1usize));
-            c12 += a1 * Vector::<F, Const<4>>::new(b0.extract(2usize));
-            c13 += a1 * Vector::<F, Const<4>>::new(b0.extract(3usize));
-            c14 += a1 * Vector::<F, Const<4>>::new(b1.extract(0usize));
-            c15 += a1 * Vector::<F, Const<4>>::new(b1.extract(1usize));
-            c16 += a1 * Vector::<F, Const<4>>::new(b1.extract(2usize));
-            c17 += a1 * Vector::<F, Const<4>>::new(b1.extract(3usize));
+            c10 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(0usize)), c10);
+            c11 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(1usize)), c11);
+            c12 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(2usize)), c12);
+            c13 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(3usize)), c13);
+            c14 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(0usize)), c14);
+            c15 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(1usize)), c15);
+            c16 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(2usize)), c16);
+            c17 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(3usize)), c17);
 
             a0 = na0;
             a1 = na1;
@@ -1708,23 +2855,23 @@ fn syrk_tile128_vec4_kernel<F: Float + CubeElement>(
             b1 = nb1;
         }
 
-        c00 += a0 * Vector::<F, Const<4>>::new(b0.extract(0usize));
-        c01 += a0 * Vector::<F, Const<4>>::new(b0.extract(1usize));
-        c02 += a0 * Vector::<F, Const<4>>::new(b0.extract(2usize));
-        c03 += a0 * Vector::<F, Const<4>>::new(b0.extract(3usize));
-        c04 += a0 * Vector::<F, Const<4>>::new(b1.extract(0usize));
-        c05 += a0 * Vector::<F, Const<4>>::new(b1.extract(1usize));
-        c06 += a0 * Vector::<F, Const<4>>::new(b1.extract(2usize));
-        c07 += a0 * Vector::<F, Const<4>>::new(b1.extract(3usize));
+        c00 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(0usize)), c00);
+        c01 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(1usize)), c01);
+        c02 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(2usize)), c02);
+        c03 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(3usize)), c03);
+        c04 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(0usize)), c04);
+        c05 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(1usize)), c05);
+        c06 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(2usize)), c06);
+        c07 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(3usize)), c07);
 
-        c10 += a1 * Vector::<F, Const<4>>::new(b0.extract(0usize));
-        c11 += a1 * Vector::<F, Const<4>>::new(b0.extract(1usize));
-        c12 += a1 * Vector::<F, Const<4>>::new(b0.extract(2usize));
-        c13 += a1 * Vector::<F, Const<4>>::new(b0.extract(3usize));
-        c14 += a1 * Vector::<F, Const<4>>::new(b1.extract(0usize));
-        c15 += a1 * Vector::<F, Const<4>>::new(b1.extract(1usize));
-        c16 += a1 * Vector::<F, Const<4>>::new(b1.extract(2usize));
-        c17 += a1 * Vector::<F, Const<4>>::new(b1.extract(3usize));
+        c10 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(0usize)), c10);
+        c11 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(1usize)), c11);
+        c12 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(2usize)), c12);
+        c13 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(3usize)), c13);
+        c14 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(0usize)), c14);
+        c15 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(1usize)), c15);
+        c16 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(2usize)), c16);
+        c17 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(3usize)), c17);
     }
 
     let r4_0 = row_start4 + tx;
@@ -2178,10 +3325,10 @@ fn syrk_tile64_vec4_kernel<F: Float + CubeElement>(
                 let base = src_base + kk * 16;
                 let a0 = as_tile[base + (tx ^ kk)];
                 let b0 = bs_tile[base + (ty ^ kk)];
-                c0 += a0 * Vector::<F, Const<4>>::new(b0.extract(0usize));
-                c1 += a0 * Vector::<F, Const<4>>::new(b0.extract(1usize));
-                c2 += a0 * Vector::<F, Const<4>>::new(b0.extract(2usize));
-                c3 += a0 * Vector::<F, Const<4>>::new(b0.extract(3usize));
+                c0 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(0usize)), c0);
+                c1 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(1usize)), c1);
+                c2 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(2usize)), c2);
+                c3 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(3usize)), c3);
             }
 
             let next_stage = 1usize - stage;
@@ -2207,10 +3354,10 @@ fn syrk_tile64_vec4_kernel<F: Float + CubeElement>(
             let base = src_base + kk * 16;
             let a0 = as_tile[base + (tx ^ kk)];
             let b0 = bs_tile[base + (ty ^ kk)];
-            c0 += a0 * Vector::<F, Const<4>>::new(b0.extract(0usize));
-            c1 += a0 * Vector::<F, Const<4>>::new(b0.extract(1usize));
-            c2 += a0 * Vector::<F, Const<4>>::new(b0.extract(2usize));
-            c3 += a0 * Vector::<F, Const<4>>::new(b0.extract(3usize));
+            c0 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(0usize)), c0);
+            c1 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(1usize)), c1);
+            c2 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(2usize)), c2);
+            c3 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(3usize)), c3);
         }
     }
 
@@ -2535,22 +3682,22 @@ fn gemm_submatrix_kernel<F: Float + CubeElement>(
             let b2 = bs_tile[b_base + ty + 32];
             let b3 = bs_tile[b_base + ty + 48];
 
-            c00 += a0 * b0;
-            c01 += a0 * b1;
-            c02 += a0 * b2;
-            c03 += a0 * b3;
-            c10 += a1 * b0;
-            c11 += a1 * b1;
-            c12 += a1 * b2;
-            c13 += a1 * b3;
-            c20 += a2 * b0;
-            c21 += a2 * b1;
-            c22 += a2 * b2;
-            c23 += a2 * b3;
-            c30 += a3 * b0;
-            c31 += a3 * b1;
-            c32 += a3 * b2;
-            c33 += a3 * b3;
+            c00 = fma(a0, b0, c00);
+            c01 = fma(a0, b1, c01);
+            c02 = fma(a0, b2, c02);
+            c03 = fma(a0, b3, c03);
+            c10 = fma(a1, b0, c10);
+            c11 = fma(a1, b1, c11);
+            c12 = fma(a1, b2, c12);
+            c13 = fma(a1, b3, c13);
+            c20 = fma(a2, b0, c20);
+            c21 = fma(a2, b1, c21);
+            c22 = fma(a2, b2, c22);
+            c23 = fma(a2, b3, c23);
+            c30 = fma(a3, b0, c30);
+            c31 = fma(a3, b1, c31);
+            c32 = fma(a3, b2, c32);
+            c33 = fma(a3, b3, c33);
         }
 
         sync_cube();
@@ -2704,10 +3851,10 @@ fn gemm_tile32_kernel<F: Float + CubeElement>(
             let b0 = bs_tile[base + ty];
             let b1 = bs_tile[base + ty + 16];
 
-            c00 += a0 * b0;
-            c01 += a0 * b1;
-            c10 += a1 * b0;
-            c11 += a1 * b1;
+            c00 = fma(a0, b0, c00);
+            c01 = fma(a0, b1, c01);
+            c10 = fma(a1, b0, c10);
+            c11 = fma(a1, b1, c11);
         }
 
         sync_cube();
@@ -2811,7 +3958,7 @@ fn gemm_splitk_kernel<F: Float + CubeElement>(
         #[unroll]
         for kk in 0..TILE_K {
             let base = kk * TILE16_PAD;
-            acc += as_tile[base + tx] * bs_tile[base + ty];
+            acc = fma(as_tile[base + tx], bs_tile[base + ty], acc);
         }
 
         sync_cube();
@@ -2966,10 +4113,10 @@ fn syrk_tile32_kernel<F: Float + CubeElement>(
             let b0 = bs_tile[base + ty];
             let b1 = bs_tile[base + ty + 16];
 
-            c00 += a0 * b0;
-            c01 += a0 * b1;
-            c10 += a1 * b0;
-            c11 += a1 * b1;
+            c00 = fma(a0, b0, c00);
+            c01 = fma(a0, b1, c01);
+            c10 = fma(a1, b0, c10);
+            c11 = fma(a1, b1, c11);
         }
 
         sync_cube();
@@ -3228,70 +4375,70 @@ fn gemm_tile128_kernel<F: Float + CubeElement>(
             let b6 = bs_tile[base + ty + 96];
             let b7 = bs_tile[base + ty + 112];
 
-            c00 += a0 * b0;
-            c01 += a0 * b1;
-            c02 += a0 * b2;
-            c03 += a0 * b3;
-            c04 += a0 * b4;
-            c05 += a0 * b5;
-            c06 += a0 * b6;
-            c07 += a0 * b7;
-            c10 += a1 * b0;
-            c11 += a1 * b1;
-            c12 += a1 * b2;
-            c13 += a1 * b3;
-            c14 += a1 * b4;
-            c15 += a1 * b5;
-            c16 += a1 * b6;
-            c17 += a1 * b7;
-            c20 += a2 * b0;
-            c21 += a2 * b1;
-            c22 += a2 * b2;
-            c23 += a2 * b3;
-            c24 += a2 * b4;
-            c25 += a2 * b5;
-            c26 += a2 * b6;
-            c27 += a2 * b7;
-            c30 += a3 * b0;
-            c31 += a3 * b1;
-            c32 += a3 * b2;
-            c33 += a3 * b3;
-            c34 += a3 * b4;
-            c35 += a3 * b5;
-            c36 += a3 * b6;
-            c37 += a3 * b7;
-            c40 += a4 * b0;
-            c41 += a4 * b1;
-            c42 += a4 * b2;
-            c43 += a4 * b3;
-            c44 += a4 * b4;
-            c45 += a4 * b5;
-            c46 += a4 * b6;
-            c47 += a4 * b7;
-            c50 += a5 * b0;
-            c51 += a5 * b1;
-            c52 += a5 * b2;
-            c53 += a5 * b3;
-            c54 += a5 * b4;
-            c55 += a5 * b5;
-            c56 += a5 * b6;
-            c57 += a5 * b7;
-            c60 += a6 * b0;
-            c61 += a6 * b1;
-            c62 += a6 * b2;
-            c63 += a6 * b3;
-            c64 += a6 * b4;
-            c65 += a6 * b5;
-            c66 += a6 * b6;
-            c67 += a6 * b7;
-            c70 += a7 * b0;
-            c71 += a7 * b1;
-            c72 += a7 * b2;
-            c73 += a7 * b3;
-            c74 += a7 * b4;
-            c75 += a7 * b5;
-            c76 += a7 * b6;
-            c77 += a7 * b7;
+            c00 = fma(a0, b0, c00);
+            c01 = fma(a0, b1, c01);
+            c02 = fma(a0, b2, c02);
+            c03 = fma(a0, b3, c03);
+            c04 = fma(a0, b4, c04);
+            c05 = fma(a0, b5, c05);
+            c06 = fma(a0, b6, c06);
+            c07 = fma(a0, b7, c07);
+            c10 = fma(a1, b0, c10);
+            c11 = fma(a1, b1, c11);
+            c12 = fma(a1, b2, c12);
+            c13 = fma(a1, b3, c13);
+            c14 = fma(a1, b4, c14);
+            c15 = fma(a1, b5, c15);
+            c16 = fma(a1, b6, c16);
+            c17 = fma(a1, b7, c17);
+            c20 = fma(a2, b0, c20);
+            c21 = fma(a2, b1, c21);
+            c22 = fma(a2, b2, c22);
+            c23 = fma(a2, b3, c23);
+            c24 = fma(a2, b4, c24);
+            c25 = fma(a2, b5, c25);
+            c26 = fma(a2, b6, c26);
+            c27 = fma(a2, b7, c27);
+            c30 = fma(a3, b0, c30);
+            c31 = fma(a3, b1, c31);
+            c32 = fma(a3, b2, c32);
+            c33 = fma(a3, b3, c33);
+            c34 = fma(a3, b4, c34);
+            c35 = fma(a3, b5, c35);
+            c36 = fma(a3, b6, c36);
+            c37 = fma(a3, b7, c37);
+            c40 = fma(a4, b0, c40);
+            c41 = fma(a4, b1, c41);
+            c42 = fma(a4, b2, c42);
+            c43 = fma(a4, b3, c43);
+            c44 = fma(a4, b4, c44);
+            c45 = fma(a4, b5, c45);
+            c46 = fma(a4, b6, c46);
+            c47 = fma(a4, b7, c47);
+            c50 = fma(a5, b0, c50);
+            c51 = fma(a5, b1, c51);
+            c52 = fma(a5, b2, c52);
+            c53 = fma(a5, b3, c53);
+            c54 = fma(a5, b4, c54);
+            c55 = fma(a5, b5, c55);
+            c56 = fma(a5, b6, c56);
+            c57 = fma(a5, b7, c57);
+            c60 = fma(a6, b0, c60);
+            c61 = fma(a6, b1, c61);
+            c62 = fma(a6, b2, c62);
+            c63 = fma(a6, b3, c63);
+            c64 = fma(a6, b4, c64);
+            c65 = fma(a6, b5, c65);
+            c66 = fma(a6, b6, c66);
+            c67 = fma(a6, b7, c67);
+            c70 = fma(a7, b0, c70);
+            c71 = fma(a7, b1, c71);
+            c72 = fma(a7, b2, c72);
+            c73 = fma(a7, b3, c73);
+            c74 = fma(a7, b4, c74);
+            c75 = fma(a7, b5, c75);
+            c76 = fma(a7, b6, c76);
+            c77 = fma(a7, b7, c77);
         }
 
         sync_cube();
@@ -3556,70 +4703,70 @@ fn syrk_tile128_kernel<F: Float + CubeElement>(
             let b6 = bs_tile[base + ty + 96];
             let b7 = bs_tile[base + ty + 112];
 
-            c00 += a0 * b0;
-            c01 += a0 * b1;
-            c02 += a0 * b2;
-            c03 += a0 * b3;
-            c04 += a0 * b4;
-            c05 += a0 * b5;
-            c06 += a0 * b6;
-            c07 += a0 * b7;
-            c10 += a1 * b0;
-            c11 += a1 * b1;
-            c12 += a1 * b2;
-            c13 += a1 * b3;
-            c14 += a1 * b4;
-            c15 += a1 * b5;
-            c16 += a1 * b6;
-            c17 += a1 * b7;
-            c20 += a2 * b0;
-            c21 += a2 * b1;
-            c22 += a2 * b2;
-            c23 += a2 * b3;
-            c24 += a2 * b4;
-            c25 += a2 * b5;
-            c26 += a2 * b6;
-            c27 += a2 * b7;
-            c30 += a3 * b0;
-            c31 += a3 * b1;
-            c32 += a3 * b2;
-            c33 += a3 * b3;
-            c34 += a3 * b4;
-            c35 += a3 * b5;
-            c36 += a3 * b6;
-            c37 += a3 * b7;
-            c40 += a4 * b0;
-            c41 += a4 * b1;
-            c42 += a4 * b2;
-            c43 += a4 * b3;
-            c44 += a4 * b4;
-            c45 += a4 * b5;
-            c46 += a4 * b6;
-            c47 += a4 * b7;
-            c50 += a5 * b0;
-            c51 += a5 * b1;
-            c52 += a5 * b2;
-            c53 += a5 * b3;
-            c54 += a5 * b4;
-            c55 += a5 * b5;
-            c56 += a5 * b6;
-            c57 += a5 * b7;
-            c60 += a6 * b0;
-            c61 += a6 * b1;
-            c62 += a6 * b2;
-            c63 += a6 * b3;
-            c64 += a6 * b4;
-            c65 += a6 * b5;
-            c66 += a6 * b6;
-            c67 += a6 * b7;
-            c70 += a7 * b0;
-            c71 += a7 * b1;
-            c72 += a7 * b2;
-            c73 += a7 * b3;
-            c74 += a7 * b4;
-            c75 += a7 * b5;
-            c76 += a7 * b6;
-            c77 += a7 * b7;
+            c00 = fma(a0, b0, c00);
+            c01 = fma(a0, b1, c01);
+            c02 = fma(a0, b2, c02);
+            c03 = fma(a0, b3, c03);
+            c04 = fma(a0, b4, c04);
+            c05 = fma(a0, b5, c05);
+            c06 = fma(a0, b6, c06);
+            c07 = fma(a0, b7, c07);
+            c10 = fma(a1, b0, c10);
+            c11 = fma(a1, b1, c11);
+            c12 = fma(a1, b2, c12);
+            c13 = fma(a1, b3, c13);
+            c14 = fma(a1, b4, c14);
+            c15 = fma(a1, b5, c15);
+            c16 = fma(a1, b6, c16);
+            c17 = fma(a1, b7, c17);
+            c20 = fma(a2, b0, c20);
+            c21 = fma(a2, b1, c21);
+            c22 = fma(a2, b2, c22);
+            c23 = fma(a2, b3, c23);
+            c24 = fma(a2, b4, c24);
+            c25 = fma(a2, b5, c25);
+            c26 = fma(a2, b6, c26);
+            c27 = fma(a2, b7, c27);
+            c30 = fma(a3, b0, c30);
+            c31 = fma(a3, b1, c31);
+            c32 = fma(a3, b2, c32);
+            c33 = fma(a3, b3, c33);
+            c34 = fma(a3, b4, c34);
+            c35 = fma(a3, b5, c35);
+            c36 = fma(a3, b6, c36);
+            c37 = fma(a3, b7, c37);
+            c40 = fma(a4, b0, c40);
+            c41 = fma(a4, b1, c41);
+            c42 = fma(a4, b2, c42);
+            c43 = fma(a4, b3, c43);
+            c44 = fma(a4, b4, c44);
+            c45 = fma(a4, b5, c45);
+            c46 = fma(a4, b6, c46);
+            c47 = fma(a4, b7, c47);
+            c50 = fma(a5, b0, c50);
+            c51 = fma(a5, b1, c51);
+            c52 = fma(a5, b2, c52);
+            c53 = fma(a5, b3, c53);
+            c54 = fma(a5, b4, c54);
+            c55 = fma(a5, b5, c55);
+            c56 = fma(a5, b6, c56);
+            c57 = fma(a5, b7, c57);
+            c60 = fma(a6, b0, c60);
+            c61 = fma(a6, b1, c61);
+            c62 = fma(a6, b2, c62);
+            c63 = fma(a6, b3, c63);
+            c64 = fma(a6, b4, c64);
+            c65 = fma(a6, b5, c65);
+            c66 = fma(a6, b6, c66);
+            c67 = fma(a6, b7, c67);
+            c70 = fma(a7, b0, c70);
+            c71 = fma(a7, b1, c71);
+            c72 = fma(a7, b2, c72);
+            c73 = fma(a7, b3, c73);
+            c74 = fma(a7, b4, c74);
+            c75 = fma(a7, b5, c75);
+            c76 = fma(a7, b6, c76);
+            c77 = fma(a7, b7, c77);
         }
 
         sync_cube();
@@ -4599,22 +5746,22 @@ fn syrk_submatrix_kernel<F: Float + CubeElement>(
             let b2 = bs_tile[b_base + ty + 32];
             let b3 = bs_tile[b_base + ty + 48];
 
-            c00 += a0 * b0;
-            c01 += a0 * b1;
-            c02 += a0 * b2;
-            c03 += a0 * b3;
-            c10 += a1 * b0;
-            c11 += a1 * b1;
-            c12 += a1 * b2;
-            c13 += a1 * b3;
-            c20 += a2 * b0;
-            c21 += a2 * b1;
-            c22 += a2 * b2;
-            c23 += a2 * b3;
-            c30 += a3 * b0;
-            c31 += a3 * b1;
-            c32 += a3 * b2;
-            c33 += a3 * b3;
+            c00 = fma(a0, b0, c00);
+            c01 = fma(a0, b1, c01);
+            c02 = fma(a0, b2, c02);
+            c03 = fma(a0, b3, c03);
+            c10 = fma(a1, b0, c10);
+            c11 = fma(a1, b1, c11);
+            c12 = fma(a1, b2, c12);
+            c13 = fma(a1, b3, c13);
+            c20 = fma(a2, b0, c20);
+            c21 = fma(a2, b1, c21);
+            c22 = fma(a2, b2, c22);
+            c23 = fma(a2, b3, c23);
+            c30 = fma(a3, b0, c30);
+            c31 = fma(a3, b1, c31);
+            c32 = fma(a3, b2, c32);
+            c33 = fma(a3, b3, c33);
         }
 
         sync_cube();
@@ -5134,11 +6281,11 @@ fn trsm_left_solve4_warp<F: Float>(
             let xk2 = plane_shuffle(x2, k as u32);
             let xk3 = plane_shuffle(x3, k as u32);
             if lane > k && lane < pb {
-                let a_kl = sa[k * TRSM_SMEM_STRIDE + lane];
-                x0 -= a_kl * xk0;
-                x1 -= a_kl * xk1;
-                x2 -= a_kl * xk2;
-                x3 -= a_kl * xk3;
+                let neg_a_kl = -sa[k * TRSM_SMEM_STRIDE + lane];
+                x0 = fma(neg_a_kl, xk0, x0);
+                x1 = fma(neg_a_kl, xk1, x1);
+                x2 = fma(neg_a_kl, xk2, x2);
+                x3 = fma(neg_a_kl, xk3, x3);
             }
             k += 1;
         }
@@ -5159,11 +6306,11 @@ fn trsm_left_solve4_warp<F: Float>(
             let xk2 = plane_shuffle(x2, k as u32);
             let xk3 = plane_shuffle(x3, k as u32);
             if lane < k {
-                let a_kl = sa[k * TRSM_SMEM_STRIDE + lane];
-                x0 -= a_kl * xk0;
-                x1 -= a_kl * xk1;
-                x2 -= a_kl * xk2;
-                x3 -= a_kl * xk3;
+                let neg_a_kl = -sa[k * TRSM_SMEM_STRIDE + lane];
+                x0 = fma(neg_a_kl, xk0, x0);
+                x1 = fma(neg_a_kl, xk1, x1);
+                x2 = fma(neg_a_kl, xk2, x2);
+                x3 = fma(neg_a_kl, xk3, x3);
             }
             step += 1;
         }
@@ -5211,12 +6358,12 @@ fn trsm_left_gemm_update_warp<F: Float>(
                 if pb == TRSM_BLOCK_SIZE {
                     #[unroll]
                     for k in 0..TRSM_BLOCK_SIZE {
-                        acc -= sa[k * TRSM_SMEM_STRIDE + lane] * sb[x_base + k];
+                        acc = fma(-sa[k * TRSM_SMEM_STRIDE + lane], sb[x_base + k], acc);
                     }
                 } else {
                     let mut k = 0usize;
                     while k < pb {
-                        acc -= sa[k * TRSM_SMEM_STRIDE + lane] * sb[x_base + k];
+                        acc = fma(-sa[k * TRSM_SMEM_STRIDE + lane], sb[x_base + k], acc);
                         k += 1;
                     }
                 }
@@ -5234,20 +6381,20 @@ fn trsm_left_gemm_update_warp<F: Float>(
             if pb == TRSM_BLOCK_SIZE {
                 #[unroll]
                 for k in 0..TRSM_BLOCK_SIZE {
-                    let v = sa[k * TRSM_SMEM_STRIDE + lane];
-                    a0 -= v * sb[c0 + p0 + k];
-                    a1 -= v * sb[c1 + p0 + k];
-                    a2 -= v * sb[c2 + p0 + k];
-                    a3 -= v * sb[c3 + p0 + k];
+                    let neg_v = -sa[k * TRSM_SMEM_STRIDE + lane];
+                    a0 = fma(neg_v, sb[c0 + p0 + k], a0);
+                    a1 = fma(neg_v, sb[c1 + p0 + k], a1);
+                    a2 = fma(neg_v, sb[c2 + p0 + k], a2);
+                    a3 = fma(neg_v, sb[c3 + p0 + k], a3);
                 }
             } else {
                 let mut k = 0usize;
                 while k < pb {
-                    let v = sa[k * TRSM_SMEM_STRIDE + lane];
-                    a0 -= v * sb[c0 + p0 + k];
-                    a1 -= v * sb[c1 + p0 + k];
-                    a2 -= v * sb[c2 + p0 + k];
-                    a3 -= v * sb[c3 + p0 + k];
+                    let neg_v = -sa[k * TRSM_SMEM_STRIDE + lane];
+                    a0 = fma(neg_v, sb[c0 + p0 + k], a0);
+                    a1 = fma(neg_v, sb[c1 + p0 + k], a1);
+                    a2 = fma(neg_v, sb[c2 + p0 + k], a2);
+                    a3 = fma(neg_v, sb[c3 + p0 + k], a3);
                     k += 1;
                 }
             }
@@ -5283,15 +6430,15 @@ fn trsm_left_gemm_update_warp<F: Float>(
             let mut a7 = sb[c7 + r0 + lane];
             let mut k = 0usize;
             while k < pb {
-                let v = sa[k * TRSM_SMEM_STRIDE + lane];
-                a0 -= v * sb[c0 + p0 + k];
-                a1 -= v * sb[c1 + p0 + k];
-                a2 -= v * sb[c2 + p0 + k];
-                a3 -= v * sb[c3 + p0 + k];
-                a4 -= v * sb[c4 + p0 + k];
-                a5 -= v * sb[c5 + p0 + k];
-                a6 -= v * sb[c6 + p0 + k];
-                a7 -= v * sb[c7 + p0 + k];
+                let neg_v = -sa[k * TRSM_SMEM_STRIDE + lane];
+                a0 = fma(neg_v, sb[c0 + p0 + k], a0);
+                a1 = fma(neg_v, sb[c1 + p0 + k], a1);
+                a2 = fma(neg_v, sb[c2 + p0 + k], a2);
+                a3 = fma(neg_v, sb[c3 + p0 + k], a3);
+                a4 = fma(neg_v, sb[c4 + p0 + k], a4);
+                a5 = fma(neg_v, sb[c5 + p0 + k], a5);
+                a6 = fma(neg_v, sb[c6 + p0 + k], a6);
+                a7 = fma(neg_v, sb[c7 + p0 + k], a7);
                 k += 1;
             }
             if col_base < n {
@@ -5444,7 +6591,7 @@ fn trsm_left_fused_panel_kernel<F: Float>(
                         }
                         let xk = plane_shuffle(xr, k as u32);
                         if lane > k && lane < pb {
-                            xr -= sa[k * TRSM_SMEM_STRIDE + lane] * xk;
+                            xr = fma(-sa[k * TRSM_SMEM_STRIDE + lane], xk, xr);
                         }
                         k += 1;
                     }
@@ -5588,7 +6735,7 @@ fn trsm_left_fused_panel_kernel<F: Float>(
                         }
                         let xk = plane_shuffle(xr, k as u32);
                         if lane < k {
-                            xr -= sa[k * TRSM_SMEM_STRIDE + lane] * xk;
+                            xr = fma(-sa[k * TRSM_SMEM_STRIDE + lane], xk, xr);
                         }
                         step += 1;
                     }
@@ -5948,11 +7095,11 @@ fn trsm_right_solve4_warp<F: Float>(
             let xk2 = plane_shuffle(x2, k as u32);
             let xk3 = plane_shuffle(x3, k as u32);
             if lane > k && lane < pb {
-                let a_kl = sa[k * TRSM_SMEM_STRIDE + lane];
-                x0 -= a_kl * xk0;
-                x1 -= a_kl * xk1;
-                x2 -= a_kl * xk2;
-                x3 -= a_kl * xk3;
+                let neg_a_kl = -sa[k * TRSM_SMEM_STRIDE + lane];
+                x0 = fma(neg_a_kl, xk0, x0);
+                x1 = fma(neg_a_kl, xk1, x1);
+                x2 = fma(neg_a_kl, xk2, x2);
+                x3 = fma(neg_a_kl, xk3, x3);
             }
             k += 1;
         }
@@ -5973,11 +7120,11 @@ fn trsm_right_solve4_warp<F: Float>(
             let xk2 = plane_shuffle(x2, k as u32);
             let xk3 = plane_shuffle(x3, k as u32);
             if lane < k {
-                let a_kl = sa[k * TRSM_SMEM_STRIDE + lane];
-                x0 -= a_kl * xk0;
-                x1 -= a_kl * xk1;
-                x2 -= a_kl * xk2;
-                x3 -= a_kl * xk3;
+                let neg_a_kl = -sa[k * TRSM_SMEM_STRIDE + lane];
+                x0 = fma(neg_a_kl, xk0, x0);
+                x1 = fma(neg_a_kl, xk1, x1);
+                x2 = fma(neg_a_kl, xk2, x2);
+                x3 = fma(neg_a_kl, xk3, x3);
             }
             step += 1;
         }
@@ -6025,12 +7172,12 @@ fn trsm_right_gemm_update_warp<F: Float>(
                 if pb == TRSM_BLOCK_SIZE {
                     #[unroll]
                     for k in 0..TRSM_BLOCK_SIZE {
-                        acc -= sb[x0 + k] * sa[k * TRSM_SMEM_STRIDE + lane];
+                        acc = fma(-sb[x0 + k], sa[k * TRSM_SMEM_STRIDE + lane], acc);
                     }
                 } else {
                     let mut k = 0usize;
                     while k < pb {
-                        acc -= sb[x0 + k] * sa[k * TRSM_SMEM_STRIDE + lane];
+                        acc = fma(-sb[x0 + k], sa[k * TRSM_SMEM_STRIDE + lane], acc);
                         k += 1;
                     }
                 }
@@ -6046,16 +7193,16 @@ fn trsm_right_gemm_update_warp<F: Float>(
             if pb == TRSM_BLOCK_SIZE {
                 #[unroll]
                 for k in 0..TRSM_BLOCK_SIZE {
-                    let v = sa[k * TRSM_SMEM_STRIDE + lane];
-                    a0 -= sb[x0 + k] * v;
-                    a1 -= sb[x1 + k] * v;
+                    let neg_v = -sa[k * TRSM_SMEM_STRIDE + lane];
+                    a0 = fma(sb[x0 + k], neg_v, a0);
+                    a1 = fma(sb[x1 + k], neg_v, a1);
                 }
             } else {
                 let mut k = 0usize;
                 while k < pb {
-                    let v = sa[k * TRSM_SMEM_STRIDE + lane];
-                    a0 -= sb[x0 + k] * v;
-                    a1 -= sb[x1 + k] * v;
+                    let neg_v = -sa[k * TRSM_SMEM_STRIDE + lane];
+                    a0 = fma(sb[x0 + k], neg_v, a0);
+                    a1 = fma(sb[x1 + k], neg_v, a1);
                     k += 1;
                 }
             }
@@ -6081,20 +7228,20 @@ fn trsm_right_gemm_update_warp<F: Float>(
             if pb == TRSM_BLOCK_SIZE {
                 #[unroll]
                 for k in 0..TRSM_BLOCK_SIZE {
-                    let v = sa[k * TRSM_SMEM_STRIDE + lane];
-                    a0 -= sb[x0 + k] * v;
-                    a1 -= sb[x1 + k] * v;
-                    a2 -= sb[x2 + k] * v;
-                    a3 -= sb[x3 + k] * v;
+                    let neg_v = -sa[k * TRSM_SMEM_STRIDE + lane];
+                    a0 = fma(sb[x0 + k], neg_v, a0);
+                    a1 = fma(sb[x1 + k], neg_v, a1);
+                    a2 = fma(sb[x2 + k], neg_v, a2);
+                    a3 = fma(sb[x3 + k], neg_v, a3);
                 }
             } else {
                 let mut k = 0usize;
                 while k < pb {
-                    let v = sa[k * TRSM_SMEM_STRIDE + lane];
-                    a0 -= sb[x0 + k] * v;
-                    a1 -= sb[x1 + k] * v;
-                    a2 -= sb[x2 + k] * v;
-                    a3 -= sb[x3 + k] * v;
+                    let neg_v = -sa[k * TRSM_SMEM_STRIDE + lane];
+                    a0 = fma(sb[x0 + k], neg_v, a0);
+                    a1 = fma(sb[x1 + k], neg_v, a1);
+                    a2 = fma(sb[x2 + k], neg_v, a2);
+                    a3 = fma(sb[x3 + k], neg_v, a3);
                     k += 1;
                 }
             }
@@ -6139,28 +7286,28 @@ fn trsm_right_gemm_update_warp<F: Float>(
             if pb == TRSM_BLOCK_SIZE {
                 #[unroll]
                 for k in 0..TRSM_BLOCK_SIZE {
-                    let v = sa[k * TRSM_SMEM_STRIDE + lane];
-                    a0 -= sb[x0 + k] * v;
-                    a1 -= sb[x1 + k] * v;
-                    a2 -= sb[x2 + k] * v;
-                    a3 -= sb[x3 + k] * v;
-                    a4 -= sb[x4 + k] * v;
-                    a5 -= sb[x5 + k] * v;
-                    a6 -= sb[x6 + k] * v;
-                    a7 -= sb[x7 + k] * v;
+                    let neg_v = -sa[k * TRSM_SMEM_STRIDE + lane];
+                    a0 = fma(sb[x0 + k], neg_v, a0);
+                    a1 = fma(sb[x1 + k], neg_v, a1);
+                    a2 = fma(sb[x2 + k], neg_v, a2);
+                    a3 = fma(sb[x3 + k], neg_v, a3);
+                    a4 = fma(sb[x4 + k], neg_v, a4);
+                    a5 = fma(sb[x5 + k], neg_v, a5);
+                    a6 = fma(sb[x6 + k], neg_v, a6);
+                    a7 = fma(sb[x7 + k], neg_v, a7);
                 }
             } else {
                 let mut k = 0usize;
                 while k < pb {
-                    let v = sa[k * TRSM_SMEM_STRIDE + lane];
-                    a0 -= sb[x0 + k] * v;
-                    a1 -= sb[x1 + k] * v;
-                    a2 -= sb[x2 + k] * v;
-                    a3 -= sb[x3 + k] * v;
-                    a4 -= sb[x4 + k] * v;
-                    a5 -= sb[x5 + k] * v;
-                    a6 -= sb[x6 + k] * v;
-                    a7 -= sb[x7 + k] * v;
+                    let neg_v = -sa[k * TRSM_SMEM_STRIDE + lane];
+                    a0 = fma(sb[x0 + k], neg_v, a0);
+                    a1 = fma(sb[x1 + k], neg_v, a1);
+                    a2 = fma(sb[x2 + k], neg_v, a2);
+                    a3 = fma(sb[x3 + k], neg_v, a3);
+                    a4 = fma(sb[x4 + k], neg_v, a4);
+                    a5 = fma(sb[x5 + k], neg_v, a5);
+                    a6 = fma(sb[x6 + k], neg_v, a6);
+                    a7 = fma(sb[x7 + k], neg_v, a7);
                     k += 1;
                 }
             }
@@ -6674,6 +7821,92 @@ pub(crate) fn gemm_submatrix<F: Float + CubeElement + num_traits::Float>(
     let blocks64 = m.div_ceil(TILE_M) * n.div_ceil(TILE_N);
     let blocks32 = m.div_ceil(TILE32) * n.div_ceil(TILE32);
     let beta_is_zero = beta == F::new(0.0);
+
+    // Hardware 8×8×8 FP32 cooperative matrix GEMM (Apple Silicon `simdgroup_float8x8` on both
+    // `metal-native` and `wgpu-msl`).
+    if core::any::TypeId::of::<F>() == core::any::TypeId::of::<f32>()
+        && supports_f32_cmma8(client)
+        && m >= 32
+        && n > 32
+        && k >= 16
+    {
+        let alpha_f32 = alpha.to_f32().unwrap();
+        let beta_f32 = beta.to_f32().unwrap();
+        let gx = m.div_ceil(64);
+        let gy = n.div_ceil(64);
+        let a_packed_ok = if trans_a == Transpose::Trans {
+            (k & 3) == 0
+        } else {
+            (m & 3) == 0
+        };
+        let b_packed_ok = if trans_b == Transpose::Trans {
+            (n & 3) == 0
+        } else {
+            (k & 3) == 0
+        };
+        let vec4_ok = a_packed_ok
+            && b_packed_ok
+            && (a_offset & 3) == 0
+            && (lda & 3) == 0
+            && (b_offset & 3) == 0
+            && (ldb & 3) == 0
+            && (a.len & 3) == 0
+            && (b.len & 3) == 0;
+        if vec4_ok {
+            unsafe {
+                gemm_cmma8_f32_vec4_kernel::launch_unchecked(
+                    client,
+                    CubeCount::Static(gx as u32, gy as u32, 1),
+                    CubeDim::new_2d(32, 4),
+                    a.as_vec4_arg(),
+                    b.as_vec4_arg(),
+                    c.as_arg(),
+                    alpha_f32,
+                    beta_f32,
+                    m as u32,
+                    n as u32,
+                    k as u32,
+                    (a_offset >> 2) as u32,
+                    (lda >> 2) as u32,
+                    (b_offset >> 2) as u32,
+                    (ldb >> 2) as u32,
+                    c_offset as u32,
+                    ldc as u32,
+                    trans_a == Transpose::Trans,
+                    trans_b == Transpose::Trans,
+                    beta_is_zero,
+                    0u32,
+                );
+            }
+        } else {
+            unsafe {
+                gemm_cmma8_f32_kernel::launch_unchecked(
+                    client,
+                    CubeCount::Static(gx as u32, gy as u32, 1),
+                    CubeDim::new_2d(32, 4),
+                    a.as_arg(),
+                    b.as_arg(),
+                    c.as_arg(),
+                    alpha_f32,
+                    beta_f32,
+                    m as u32,
+                    n as u32,
+                    k as u32,
+                    a_offset as u32,
+                    lda as u32,
+                    b_offset as u32,
+                    ldb as u32,
+                    c_offset as u32,
+                    ldc as u32,
+                    trans_a == Transpose::Trans,
+                    trans_b == Transpose::Trans,
+                    beta_is_zero,
+                    0u32,
+                );
+            }
+        }
+        return;
+    }
 
     // Vectorized double-buffered `f32` path (`LDG.128` / `LDS.128` / `STG.128`, 16 KB XOR-swizzled smem).
     // Column-major `vec4` packs along `m` (for `C` and `NoTrans A`), along `n` ONLY when
@@ -7226,6 +8459,84 @@ pub(crate) fn gemm_tri_submatrix<F: Float + CubeElement + num_traits::Float>(
         return;
     }
     let beta_is_zero = beta == F::new(0.0);
+
+    // Hardware 8×8×8 FP32 cooperative matrix triangular GEMM / SYRK (compact 1D triangular
+    // dispatch, Apple Silicon `simdgroup_float8x8` on both `metal-native` and `wgpu-msl`).
+    if core::any::TypeId::of::<F>() == core::any::TypeId::of::<f32>()
+        && supports_f32_cmma8(client)
+        && n >= 32
+        && k >= 16
+    {
+        let alpha_f32 = alpha.to_f32().unwrap();
+        let beta_f32 = beta.to_f32().unwrap();
+        let tiles = n.div_ceil(64);
+        let tri = tiles * (tiles + 1) / 2;
+        let tri_mode = if uplo == Uplo::Lower { 1u32 } else { 2u32 };
+        let ta = trans == Transpose::Trans;
+        let tb = trans == Transpose::NoTrans;
+        let packed_ok = if ta { (k & 3) == 0 } else { (n & 3) == 0 };
+        let vec4_ok = packed_ok
+            && (a_offset & 3) == 0
+            && (lda & 3) == 0
+            && (b_offset & 3) == 0
+            && (ldb & 3) == 0
+            && (a.len & 3) == 0
+            && (b.len & 3) == 0;
+        if vec4_ok {
+            unsafe {
+                gemm_cmma8_f32_vec4_kernel::launch_unchecked(
+                    client,
+                    CubeCount::Static(tri as u32, 1, 1),
+                    CubeDim::new_2d(32, 4),
+                    a.as_vec4_arg(),
+                    b.as_vec4_arg(),
+                    c.as_arg(),
+                    alpha_f32,
+                    beta_f32,
+                    n as u32,
+                    n as u32,
+                    k as u32,
+                    (a_offset >> 2) as u32,
+                    (lda >> 2) as u32,
+                    (b_offset >> 2) as u32,
+                    (ldb >> 2) as u32,
+                    c_offset as u32,
+                    ldc as u32,
+                    ta,
+                    tb,
+                    beta_is_zero,
+                    tri_mode,
+                );
+            }
+        } else {
+            unsafe {
+                gemm_cmma8_f32_kernel::launch_unchecked(
+                    client,
+                    CubeCount::Static(tri as u32, 1, 1),
+                    CubeDim::new_2d(32, 4),
+                    a.as_arg(),
+                    b.as_arg(),
+                    c.as_arg(),
+                    alpha_f32,
+                    beta_f32,
+                    n as u32,
+                    n as u32,
+                    k as u32,
+                    a_offset as u32,
+                    lda as u32,
+                    b_offset as u32,
+                    ldb as u32,
+                    c_offset as u32,
+                    ldc as u32,
+                    ta,
+                    tb,
+                    beta_is_zero,
+                    tri_mode,
+                );
+            }
+        }
+        return;
+    }
 
     // Vectorized double-buffered `f32` triangular GEMM / SYRK with compact 1D dispatch and Split-K.
     // Note: `!trans` loads scalar `k` columns with `vec4` along `n`, so arbitrary `k` (e.g. `kb = 63`

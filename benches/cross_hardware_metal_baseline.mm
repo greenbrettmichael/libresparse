@@ -60,6 +60,7 @@ static void run_mps_gpu(const CliArgs& cli, ResultTable& table) {
                     device.name.UTF8String);
         id<MTLCommandQueue> queue = [device newCommandQueue];
 
+        const int warmup_heavy = 5;
         const int iters_heavy = 5;
         const int iters_fast = 7;
 
@@ -116,7 +117,7 @@ static void run_mps_gpu(const CliArgs& cli, ResultTable& table) {
                     [cb commit];
                     [cb waitUntilCompleted];
                 };
-                run_once();
+                for (int w = 0; w < warmup_heavy; ++w) run_once();
                 std::vector<double> times;
                 for (int it = 0; it < iters_heavy; ++it) {
                     auto t0 = Clock::now();
@@ -161,7 +162,7 @@ static void run_mps_gpu(const CliArgs& cli, ResultTable& table) {
                     [cb commit];
                     [cb waitUntilCompleted];
                 };
-                run_once();
+                for (int w = 0; w < warmup_heavy; ++w) run_once();
                 std::vector<double> times;
                 for (int it = 0; it < iters_heavy; ++it) {
                     auto t0 = Clock::now();
@@ -222,7 +223,7 @@ static void run_mps_gpu(const CliArgs& cli, ResultTable& table) {
                     [cb commit];
                     [cb waitUntilCompleted];
                 };
-                run_once();
+                for (int w = 0; w < warmup_heavy; ++w) run_once();
                 std::vector<double> times;
                 for (int it = 0; it < iters_heavy; ++it) {
                     auto t0 = Clock::now();
@@ -295,7 +296,7 @@ static void run_mps_gpu(const CliArgs& cli, ResultTable& table) {
                     [cb commit];
                     [cb waitUntilCompleted];
                 };
-                run_once();
+                for (int w = 0; w < warmup_heavy; ++w) run_once();
                 std::vector<double> times;
                 for (int it = 0; it < iters_heavy; ++it) {
                     auto t0 = Clock::now();

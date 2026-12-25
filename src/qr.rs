@@ -1764,17 +1764,17 @@ fn larfb_zt_kernel<F: Float>(
             while r < pm {
                 let cv0 = c[c0_base + r];
                 if has_i0 {
-                    a0 += y[y0_base + r] * cv0;
+                    a0 = fma(y[y0_base + r], cv0, a0);
                 }
                 if has_i1 {
-                    a1 += y[y1_base + r] * cv0;
+                    a1 = fma(y[y1_base + r], cv0, a1);
                 }
                 if comptime!(max_jb > 16) {
                     if has_i2 {
-                        a2 += y[y2_base + r] * cv0;
+                        a2 = fma(y[y2_base + r], cv0, a2);
                     }
                     if has_i3 {
-                        a3 += y[y3_base + r] * cv0;
+                        a3 = fma(y[y3_base + r], cv0, a3);
                     }
                 }
                 r += 32;
@@ -1832,24 +1832,24 @@ fn larfb_zt_kernel<F: Float>(
             };
             if has_i0 {
                 let yv = y[y0_base + r];
-                a00 += yv * cv0;
-                a01 += yv * cv1;
+                a00 = fma(yv, cv0, a00);
+                a01 = fma(yv, cv1, a01);
             }
             if has_i1 {
                 let yv = y[y1_base + r];
-                a10 += yv * cv0;
-                a11 += yv * cv1;
+                a10 = fma(yv, cv0, a10);
+                a11 = fma(yv, cv1, a11);
             }
             if comptime!(max_jb > 16) {
                 if has_i2 {
                     let yv = y[y2_base + r];
-                    a20 += yv * cv0;
-                    a21 += yv * cv1;
+                    a20 = fma(yv, cv0, a20);
+                    a21 = fma(yv, cv1, a21);
                 }
                 if has_i3 {
                     let yv = y[y3_base + r];
-                    a30 += yv * cv0;
-                    a31 += yv * cv1;
+                    a30 = fma(yv, cv0, a30);
+                    a31 = fma(yv, cv1, a31);
                 }
             }
             r += 32;
@@ -1909,13 +1909,13 @@ fn larfb_zt_kernel<F: Float>(
             if comptime!(t_trans) {
                 let mut q = 0usize;
                 while q <= row {
-                    sum += st[row * st_stride + q] * sw[sw_base + q];
+                    sum = fma(st[row * st_stride + q], sw[sw_base + q], sum);
                     q += 1;
                 }
             } else {
                 let mut q = row;
                 while q < jb {
-                    sum += st[q * st_stride + row] * sw[sw_base + q];
+                    sum = fma(st[q * st_stride + row], sw[sw_base + q], sum);
                     q += 1;
                 }
             }
@@ -1933,7 +1933,7 @@ fn larfb_zt_kernel<F: Float>(
                 let mut acc0 = c[c0_base + r];
                 let mut k = 0usize;
                 while k < jb {
-                    acc0 -= y[y_off + r + k * y_ld] * sz[k];
+                    acc0 = fma(-y[y_off + r + k * y_ld], sz[k], acc0);
                     k += 1;
                 }
                 c[c0_base + r] = acc0;
@@ -1951,9 +1951,9 @@ fn larfb_zt_kernel<F: Float>(
             let mut acc1 = if v1 { c[c1_base + r] } else { F::new(0.0_f32) };
             let mut k = 0usize;
             while k < jb {
-                let yv = y[y_off + r + k * y_ld];
-                acc0 -= yv * sz[k];
-                acc1 -= yv * sz[max_jb + k];
+                let neg_yv = -y[y_off + r + k * y_ld];
+                acc0 = fma(neg_yv, sz[k], acc0);
+                acc1 = fma(neg_yv, sz[max_jb + k], acc1);
                 k += 1;
             }
             if v0 {
@@ -2013,13 +2013,13 @@ fn larfb_t_mul_inplace_kernel<F: Float>(
         if comptime!(t_trans) {
             let mut q = 0usize;
             while q <= row {
-                sum += st[row * st_stride + q] * sw[sw_base + q];
+                sum = fma(st[row * st_stride + q], sw[sw_base + q], sum);
                 q += 1;
             }
         } else {
             let mut q = row;
             while q < jb {
-                sum += st[q * st_stride + row] * sw[sw_base + q];
+                sum = fma(st[q * st_stride + row], sw[sw_base + q], sum);
                 q += 1;
             }
         }

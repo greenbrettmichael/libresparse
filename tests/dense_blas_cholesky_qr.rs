@@ -5,7 +5,11 @@
 //! - WGPU (`f32`) when `--features wgpu` is enabled
 //! - WGPU Vulkan SPIR-V (`f32` and `f64`) when `--features wgpu-spirv` is enabled
 
-#![cfg(any(feature = "cuda", feature = "wgpu"))]
+#![cfg(any(
+    feature = "cuda",
+    feature = "wgpu",
+    all(feature = "metal-native", target_vendor = "apple")
+))]
 
 use cubecl::prelude::*;
 use libresparse::{
@@ -828,6 +832,46 @@ fn test_cholesky<F: TestFloat>(client: &Client) {
         assert!(mat_err < tol, "potrs n={n} err={mat_err:e}");
     }
 
+    // Exercise batched-trtri + ping-pong GEMM potrs fast path (both macro_blk=256 and 512)
+    // with non-multiple-of-64 sizes and non-multiple-of-4 RHS counts.
+    for &(n, nrhs) in &[(300usize, 17usize), (1040usize, 17usize)] {
+        let mut a_host = vec![F::from_f64_lossy(0.0); n * n];
+        for c in 0..n {
+            for r in 0..n {
+                let val = if r == c {
+                    (n as f64) * 0.25 + 8.0 + ((r % 7) as f64) * 0.5
+                } else {
+                    let diff = (r as f64 - c as f64).abs();
+                    0.5 / (1.0 + diff * diff)
+                };
+                a_host[r + c * n] = F::from_f64_lossy(val);
+            }
+        }
+        let a_dev = DenseMatrix::from_col_major(client, n, n, &a_host).unwrap();
+        let (x_true64, x_true_f) = gen_col_major::<F>(n, nrhs, 1350 + n as u64);
+        let x_true_dev = DenseMatrix::from_col_major(client, n, nrhs, &x_true_f).unwrap();
+        let mut b_dev = DenseMatrix::zeros(client, n, nrhs);
+        gemm(
+            client,
+            Transpose::NoTrans,
+            Transpose::NoTrans,
+            F::from_f64_lossy(1.0),
+            &a_dev,
+            &x_true_dev,
+            F::from_f64_lossy(0.0),
+            &mut b_dev,
+        )
+        .unwrap();
+        let mut l_dev = DenseMatrix::from_col_major(client, n, n, &a_host).unwrap();
+        potrf(client, &mut l_dev).unwrap();
+        potrs(client, &l_dev, &mut b_dev).unwrap();
+        let mat_err = rel_inf_err(&b_dev.to_col_major_vec(client).unwrap(), &x_true64);
+        assert!(
+            mat_err < tol,
+            "potrs(Lower) n={n} nrhs={nrhs} err={mat_err:e}"
+        );
+    }
+
     // Non-SPD pivot detection across panels (1-based pivots: 1, 17, 33, 75)
     let n_bad = 96;
     for &bad_pivot in &[1usize, 17, 33, 75] {
@@ -1641,28 +1685,74 @@ mod upper_cholesky_sym_csr {
                 rel_err(&x_got, &x_true)
             );
 
-            // Multi-RHS solve via potrs_uplo
-            let nrhs = 5usize;
-            let x_mat_true: Vec<F> = (0..n * nrhs)
-                .map(|i| F::from_f64_lossy(det_val(i as u64 + 1000)))
-                .collect();
-            let mut b_mat = vec![F::from_f64_lossy(0.0); n * nrhs];
-            for col in 0..nrhs {
-                for j in 0..n {
-                    let xj = x_mat_true[j + col * n].to_f64_val();
-                    for i in 0..n {
-                        let prev = b_mat[i + col * n].to_f64_val();
-                        b_mat[i + col * n] = F::from_f64_lossy(prev + a_full[i + j * n] * xj);
+            // Multi-RHS solve via potrs_uplo (both small nrhs=5 and batched-trtri nrhs=17)
+            for &nrhs in &[5usize, 17usize] {
+                let x_mat_true: Vec<F> = (0..n * nrhs)
+                    .map(|i| F::from_f64_lossy(det_val(i as u64 + 1000 + nrhs as u64)))
+                    .collect();
+                let mut b_mat = vec![F::from_f64_lossy(0.0); n * nrhs];
+                for col in 0..nrhs {
+                    for j in 0..n {
+                        let xj = x_mat_true[j + col * n].to_f64_val();
+                        for i in 0..n {
+                            let prev = b_mat[i + col * n].to_f64_val();
+                            b_mat[i + col * n] = F::from_f64_lossy(prev + a_full[i + j * n] * xj);
+                        }
                     }
                 }
+                let mut x_mat_dev = DenseMatrix::from_col_major(client, n, nrhs, &b_mat).unwrap();
+                potrs_uplo(client, Uplo::Upper, &a_dev, &mut x_mat_dev).unwrap();
+                let x_mat_got = x_mat_dev.to_col_major_vec(client).unwrap();
+                assert!(
+                    rel_err(&x_mat_got, &x_mat_true) < tol,
+                    "potrs_uplo(Upper) n={n} nrhs={nrhs} rel_err={}",
+                    rel_err(&x_mat_got, &x_mat_true)
+                );
             }
-            let mut x_mat_dev = DenseMatrix::from_col_major(client, n, nrhs, &b_mat).unwrap();
-            potrs_uplo(client, Uplo::Upper, &a_dev, &mut x_mat_dev).unwrap();
-            let x_mat_got = x_mat_dev.to_col_major_vec(client).unwrap();
+        }
+
+        // Large non-multiple-of-64/512 Uplo::Upper potrs_uplo (exercises macro_blk=512 in f32).
+        {
+            let n = 1040usize;
+            let nrhs = 17usize;
+            let mut a_host = vec![F::from_f64_lossy(0.0); n * n];
+            for j in 0..n {
+                for i in 0..n {
+                    let val = if i == j {
+                        (n as f64) * 0.25 + 8.0 + ((i % 7) as f64) * 0.5
+                    } else {
+                        let diff = (i as f64 - j as f64).abs();
+                        0.5 / (1.0 + diff * diff)
+                    };
+                    a_host[i + j * n] = F::from_f64_lossy(val);
+                }
+            }
+            let a_dev_full = DenseMatrix::from_col_major(client, n, n, &a_host).unwrap();
+            let x_true: Vec<F> = (0..n * nrhs)
+                .map(|i| F::from_f64_lossy(det_val(i as u64 + 2000)))
+                .collect();
+            let x_true_dev = DenseMatrix::from_col_major(client, n, nrhs, &x_true).unwrap();
+            let mut b_dev = DenseMatrix::zeros(client, n, nrhs);
+            libresparse::gemm(
+                client,
+                libresparse::Transpose::NoTrans,
+                libresparse::Transpose::NoTrans,
+                F::from_f64_lossy(1.0),
+                &a_dev_full,
+                &x_true_dev,
+                F::from_f64_lossy(0.0),
+                &mut b_dev,
+            )
+            .unwrap();
+            let mut u_dev = DenseMatrix::from_col_major(client, n, n, &a_host).unwrap();
+            let status = potrf_uplo_device_status(client, Uplo::Upper, &mut u_dev).unwrap();
+            assert_eq!(status.read_info(client).unwrap(), 0);
+            potrs_uplo(client, Uplo::Upper, &u_dev, &mut b_dev).unwrap();
+            let x_got = b_dev.to_col_major_vec(client).unwrap();
             assert!(
-                rel_err(&x_mat_got, &x_mat_true) < tol,
-                "potrs_uplo(Upper) n={n} rel_err={}",
-                rel_err(&x_mat_got, &x_mat_true)
+                rel_err(&x_got, &x_true) < tol,
+                "potrs_uplo(Upper) n={n} nrhs={nrhs} rel_err={}",
+                rel_err(&x_got, &x_true)
             );
         }
 
@@ -1824,5 +1914,13 @@ backend_suite!(
     wgpu_f32,
     cubecl::wgpu::WgpuRuntime,
     common::shared_wgpu_client(),
+    f32
+);
+
+#[cfg(all(feature = "metal-native", target_vendor = "apple"))]
+backend_suite!(
+    metal_native_f32,
+    cubecl::metal::MetalRuntime,
+    libresparse::GpuContext::metal_native_default().into_client(),
     f32
 );

@@ -41,21 +41,21 @@
   <rect x="46" y="171" width="118" height="15" rx="4" fill="#eff6ff"/>
   <text x="52" y="181.5" class="dir-hi">↑ GF/s · higher is better</text>
   <rect x="234.0" y="133.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="133.0" width="9.2" height="14" rx="3" fill="#0f766e"/>
-  <text x="700.0" y="143.5" class="val">159.5 GF/s</text>
+  <rect x="234.0" y="133.0" width="435.2" height="14" rx="3" fill="#0f766e"/>
+  <text x="700.0" y="143.5" class="val">10,845 GF/s</text>
   <rect x="234.0" y="153.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="153.0" width="263.5" height="14" rx="3" fill="#0891b2"/>
-  <text x="700.0" y="163.5" class="val">4,553 GF/s</text>
+  <rect x="234.0" y="153.0" width="423.4" height="14" rx="3" fill="#0891b2"/>
+  <text x="700.0" y="163.5" class="val">10,551 GF/s</text>
   <rect x="234.0" y="173.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="173.0" width="254.0" height="14" rx="3" fill="#9333ea"/>
-  <text x="700.0" y="183.5" class="val">4,388 GF/s</text>
+  <rect x="234.0" y="173.0" width="176.7" height="14" rx="3" fill="#9333ea"/>
+  <text x="700.0" y="183.5" class="val">4,402 GF/s</text>
   <rect x="234.0" y="193.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
   <rect x="234.0" y="193.0" width="456.0" height="14" rx="3" fill="#16a34a"/>
-  <text x="700.0" y="203.5" class="val-win">★ 7,879 GF/s</text>
+  <text x="700.0" y="203.5" class="val-win">★ 11,363 GF/s</text>
   <rect x="234.0" y="213.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="213.0" width="191.8" height="14" rx="3" fill="#475569"/>
-  <text x="700.0" y="223.5" class="val">3,314 GF/s</text>
-  <text x="770.0" y="223.2" class="val-f64">f64: 805.3 GF/s</text>
+  <rect x="234.0" y="213.0" width="130.7" height="14" rx="3" fill="#475569"/>
+  <text x="700.0" y="223.5" class="val">3,256 GF/s</text>
+  <text x="770.0" y="223.2" class="val-f64">f64: 806.3 GF/s</text>
   <rect x="12" y="240" width="936" height="118" rx="6" fill="#f8fafc"/>
   <line x1="16" y1="240" x2="944" y2="240" stroke="#eef2f6"/>
   <rect x="22" y="254" width="18" height="16" rx="4" fill="#111827" opacity="0.14"/>
@@ -65,21 +65,21 @@
   <rect x="46" y="289" width="118" height="15" rx="4" fill="#eff6ff"/>
   <text x="52" y="299.5" class="dir-hi">↑ GF/s · higher is better</text>
   <rect x="234.0" y="251.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="251.0" width="64.3" height="14" rx="3" fill="#0f766e"/>
-  <text x="700.0" y="261.5" class="val">210.4 GF/s</text>
+  <rect x="234.0" y="251.0" width="295.9" height="14" rx="3" fill="#0f766e"/>
+  <text x="700.0" y="261.5" class="val">933.2 GF/s</text>
   <rect x="234.0" y="271.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="271.0" width="211.3" height="14" rx="3" fill="#0891b2"/>
-  <text x="700.0" y="281.5" class="val">691.0 GF/s</text>
+  <rect x="234.0" y="271.0" width="384.6" height="14" rx="3" fill="#0891b2"/>
+  <text x="700.0" y="281.5" class="val">1,213 GF/s</text>
   <rect x="234.0" y="291.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="291.0" width="199.8" height="14" rx="3" fill="#9333ea"/>
-  <text x="700.0" y="301.5" class="val">653.5 GF/s</text>
+  <rect x="234.0" y="291.0" width="316.1" height="14" rx="3" fill="#9333ea"/>
+  <text x="700.0" y="301.5" class="val">997.0 GF/s</text>
   <rect x="234.0" y="311.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
   <rect x="234.0" y="311.0" width="7.0" height="14" rx="3" fill="#16a34a"/>
-  <text x="700.0" y="321.5" class="val">20.28 GF/s</text>
+  <text x="700.0" y="321.5" class="val">20.06 GF/s</text>
   <rect x="234.0" y="331.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
   <rect x="234.0" y="331.0" width="456.0" height="14" rx="3" fill="#475569"/>
-  <text x="700.0" y="341.5" class="val-win">★ 1,491 GF/s</text>
-  <text x="782.8" y="341.2" class="val-f64">f64: 367.5 GF/s</text>
+  <text x="700.0" y="341.5" class="val-win">★ 1,438 GF/s</text>
+  <text x="782.8" y="341.2" class="val-f64">f64: 365.4 GF/s</text>
   <line x1="16" y1="358" x2="944" y2="358" stroke="#eef2f6"/>
   <rect x="22" y="372" width="18" height="16" rx="4" fill="#111827" opacity="0.14"/>
   <text x="31" y="384" text-anchor="middle" class="num-badge">3</text>
@@ -89,21 +89,21 @@
   <text x="52" y="417.5" class="dir-hi">↑ GB/s · higher is better</text>
   <rect x="234.0" y="369.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
   <rect x="234.0" y="369.0" width="456.0" height="14" rx="3" fill="#0f766e"/>
-  <text x="700.0" y="379.5" class="val-win">★ 126.7 GB/s</text>
+  <text x="700.0" y="379.5" class="val-win">★ 127.1 GB/s</text>
   <rect x="234.0" y="389.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="389.0" width="419.2" height="14" rx="3" fill="#0891b2"/>
-  <text x="700.0" y="399.5" class="val">116.5 GB/s</text>
+  <rect x="234.0" y="389.0" width="416.2" height="14" rx="3" fill="#0891b2"/>
+  <text x="700.0" y="399.5" class="val">116.0 GB/s</text>
   <rect x="234.0" y="409.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="409.0" width="420.3" height="14" rx="3" fill="#9333ea"/>
-  <text x="700.0" y="419.5" class="val">116.8 GB/s</text>
+  <rect x="234.0" y="409.0" width="421.7" height="14" rx="3" fill="#9333ea"/>
+  <text x="700.0" y="419.5" class="val">117.5 GB/s</text>
   <rect x="234.0" y="429.0" width="6" height="14" rx="2" fill="#16a34a"/>
   <rect x="244.0" y="428.5" width="446.0" height="15" rx="3.5" fill="#fef3c7" stroke="#f59e0b" stroke-width="0.8"/>
   <text x="251.0" y="439.2" class="pill-unsup">UNSUPPORTED — MPSMatrix has no GPU sparse SpMV API</text>
   <text x="700.0" y="439.2" class="pill-unsup">unsupported</text>
   <rect x="234.0" y="449.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="449.0" width="23.3" height="14" rx="3" fill="#475569"/>
+  <rect x="234.0" y="449.0" width="23.2" height="14" rx="3" fill="#475569"/>
   <text x="700.0" y="459.5" class="val">6.47 GB/s</text>
-  <text x="763.6" y="459.2" class="val-f64">f64: 10.04 GB/s</text>
+  <text x="763.6" y="459.2" class="val-f64">f64: 10.03 GB/s</text>
   <rect x="12" y="476" width="936" height="118" rx="6" fill="#f8fafc"/>
   <line x1="16" y1="476" x2="944" y2="476" stroke="#eef2f6"/>
   <rect x="22" y="490" width="18" height="16" rx="4" fill="#111827" opacity="0.14"/>
@@ -113,22 +113,22 @@
   <rect x="46" y="525" width="112" height="15" rx="4" fill="#ecfdf5"/>
   <text x="52" y="535.5" class="dir-lo">↓ ms · lower is better</text>
   <rect x="234.0" y="487.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="487.0" width="356.0" height="14" rx="3" fill="#0f766e"/>
-  <text x="700.0" y="497.5" class="val-win">★ 3.302 ms</text>
+  <rect x="234.0" y="487.0" width="411.6" height="14" rx="3" fill="#0f766e"/>
+  <text x="700.0" y="497.5" class="val">3.759 ms</text>
   <rect x="234.0" y="507.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="507.0" width="400.0" height="14" rx="3" fill="#0891b2"/>
-  <text x="700.0" y="517.5" class="val">3.710 ms</text>
+  <rect x="234.0" y="507.0" width="387.7" height="14" rx="3" fill="#0891b2"/>
+  <text x="700.0" y="517.5" class="val-win">★ 3.540 ms</text>
   <rect x="234.0" y="527.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="527.0" width="436.5" height="14" rx="3" fill="#9333ea"/>
-  <text x="700.0" y="537.5" class="val">4.049 ms</text>
+  <rect x="234.0" y="527.0" width="456.0" height="14" rx="3" fill="#9333ea"/>
+  <text x="700.0" y="537.5" class="val">4.164 ms</text>
   <rect x="234.0" y="547.0" width="6" height="14" rx="2" fill="#16a34a"/>
   <rect x="244.0" y="546.5" width="446.0" height="15" rx="3.5" fill="#fef3c7" stroke="#f59e0b" stroke-width="0.8"/>
   <text x="251.0" y="557.2" class="pill-unsup">UNSUPPORTED — MPSMatrix has no GPU sparse direct solver (CPU-only)</text>
   <text x="700.0" y="557.2" class="pill-unsup">unsupported</text>
   <rect x="234.0" y="567.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="567.0" width="456.0" height="14" rx="3" fill="#475569"/>
-  <text x="700.0" y="577.5" class="val">4.230 ms</text>
-  <text x="757.2" y="577.2" class="val-f64">f64: 4.401 ms</text>
+  <rect x="234.0" y="567.0" width="441.7" height="14" rx="3" fill="#475569"/>
+  <text x="700.0" y="577.5" class="val">4.033 ms</text>
+  <text x="757.2" y="577.2" class="val-f64">f64: 4.347 ms</text>
   <line x1="16" y1="594" x2="944" y2="594" stroke="#eef2f6"/>
   <rect x="22" y="608" width="18" height="16" rx="4" fill="#111827" opacity="0.14"/>
   <text x="31" y="620" text-anchor="middle" class="num-badge">5</text>
@@ -137,21 +137,21 @@
   <rect x="46" y="643" width="112" height="15" rx="4" fill="#ecfdf5"/>
   <text x="52" y="653.5" class="dir-lo">↓ ms · lower is better</text>
   <rect x="234.0" y="605.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="605.0" width="26.9" height="14" rx="3" fill="#0f766e"/>
-  <text x="700.0" y="615.5" class="val-win">★ 6.229 ms</text>
+  <rect x="234.0" y="605.0" width="27.2" height="14" rx="3" fill="#0f766e"/>
+  <text x="700.0" y="615.5" class="val-win">★ 6.333 ms</text>
   <rect x="234.0" y="625.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="625.0" width="28.1" height="14" rx="3" fill="#0891b2"/>
-  <text x="700.0" y="635.5" class="val">6.520 ms</text>
+  <rect x="234.0" y="625.0" width="29.1" height="14" rx="3" fill="#0891b2"/>
+  <text x="700.0" y="635.5" class="val">6.772 ms</text>
   <rect x="234.0" y="645.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="645.0" width="29.1" height="14" rx="3" fill="#9333ea"/>
-  <text x="700.0" y="655.5" class="val">6.759 ms</text>
+  <rect x="234.0" y="645.0" width="28.7" height="14" rx="3" fill="#9333ea"/>
+  <text x="700.0" y="655.5" class="val">6.672 ms</text>
   <rect x="234.0" y="665.0" width="6" height="14" rx="2" fill="#16a34a"/>
   <rect x="244.0" y="664.5" width="446.0" height="15" rx="3.5" fill="#fef3c7" stroke="#f59e0b" stroke-width="0.8"/>
   <text x="251.0" y="675.2" class="pill-unsup">UNSUPPORTED — MPSMatrix has no GPU iterative Krylov solver API</text>
   <text x="700.0" y="675.2" class="pill-unsup">unsupported</text>
   <rect x="234.0" y="685.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
   <rect x="234.0" y="685.0" width="456.0" height="14" rx="3" fill="#475569"/>
-  <text x="700.0" y="695.5" class="val">105.8 ms</text>
-  <text x="757.2" y="695.2" class="val-f64">f64: 132.4 ms</text>
-  <text x="24" y="734" class="footnote">Source: benches/data/cross_hardware.json (apple) · Generated 2026-12-25T00:32:51Z · ★ = fastest measured option per workload</text>
+  <text x="700.0" y="695.5" class="val">106.0 ms</text>
+  <text x="757.2" y="695.2" class="val-f64">f64: 132.3 ms</text>
+  <text x="24" y="734" class="footnote">Source: benches/data/cross_hardware.json (apple) · Generated 2026-12-25T06:09:30Z · ★ = fastest measured option per workload</text>
 </svg>

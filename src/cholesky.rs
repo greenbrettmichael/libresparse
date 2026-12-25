@@ -429,10 +429,10 @@ pub(crate) fn potrf_cta_impl<F: Float>(
                             let a1 = s[a_col + tx + 16];
                             let b0 = s[b_col + ty];
                             let b1 = s[b_col + ty + 16];
-                            c00 += a0 * b0;
-                            c10 += a1 * b0;
-                            c01 += a0 * b1;
-                            c11 += a1 * b1;
+                            c00 = fma(a0, b0, c00);
+                            c10 = fma(a1, b0, c10);
+                            c01 = fma(a0, b1, c01);
+                            c11 = fma(a1, b1, c11);
                         }
                         sync_cube();
 
@@ -714,10 +714,10 @@ pub(crate) fn potrf_64_smem_impl<F: Float>(
                     let xk3 = plane_shuffle(x3, k_u32);
                     if lane > kk {
                         let l_ck = s[kk * POTRF_SMEM_STRIDE + lane];
-                        x0 -= l_ck * xk0;
-                        x1 -= l_ck * xk1;
-                        x2 -= l_ck * xk2;
-                        x3 -= l_ck * xk3;
+                        x0 = fma(-l_ck, xk0, x0);
+                        x1 = fma(-l_ck, xk1, x1);
+                        x2 = fma(-l_ck, xk2, x2);
+                        x3 = fma(-l_ck, xk3, x3);
                     }
                     kk += 1;
                 }
@@ -747,10 +747,10 @@ pub(crate) fn potrf_64_smem_impl<F: Float>(
                         let a1 = s[a_row1 + k];
                         let b0 = s[b_row0 + k];
                         let b1 = s[b_row1 + k];
-                        c00 += a0 * b0;
-                        c10 += a1 * b0;
-                        c01 += a0 * b1;
-                        c11 += a1 * b1;
+                        c00 = fma(a0, b0, c00);
+                        c10 = fma(a1, b0, c10);
+                        c01 = fma(a0, b1, c01);
+                        c11 = fma(a1, b1, c11);
                     }
                     kk += 4;
                 }
@@ -929,10 +929,10 @@ pub(crate) fn potrf_64_smem_impl<F: Float>(
                 let a1 = s10[(tx + 16) * POTRF_SMEM_STRIDE + kk];
                 let b0 = s10[ty * POTRF_SMEM_STRIDE + kk];
                 let b1 = s10[(ty + 16) * POTRF_SMEM_STRIDE + kk];
-                c00 += a0 * b0;
-                c10 += a1 * b0;
-                c01 += a0 * b1;
-                c11 += a1 * b1;
+                c00 = fma(a0, b0, c00);
+                c10 = fma(a1, b0, c10);
+                c01 = fma(a0, b1, c01);
+                c11 = fma(a1, b1, c11);
             }
             if tx < n1 && ty <= tx {
                 s11[ty * POTRF_SMEM_STRIDE + tx] -= c00;
@@ -991,6 +991,518 @@ fn potrf_64_smem_kernel<F: Float>(
         use_plane,
         is_f32,
     );
+}
+
+/// Fused all-in-SMEM `64×64` lower Cholesky factorization ($A_{11} = L_{11} L_{11}^T$) plus
+/// explicit in-SMEM lower-triangular inversion ($X = L_{11}^{-1}$) in `12.7 KB` shared memory
+/// (`3 * 32 * 33 * 4` bytes, fitting 2+ CTAs/core on 32 KB threadgroup-memory GPUs such as Apple
+/// Silicon).
+///
+/// Writes `L_{11}` back to `a` and writes `inv_out` as column-major `64×64` `vec4` (`ld4 = 16`)
+/// with exact zeros in the strict upper triangle for immediate single-launch
+/// [`trmm_right_64_vec4_kernel`].
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn potrf_64_smem_inv_kernel<F: Float + CubeElement>(
+    a: &mut [F],
+    info: &mut [i32],
+    inv_out: &mut [Vector<F, Const<4>>],
+    a_offset: u32,
+    global_col_base: u32,
+    lda_u32: u32,
+) {
+    let lane = UNIT_POS_X as usize;
+    let warp = UNIT_POS_Y as usize;
+    let tid = warp * POTRF_BLOCK_SIZE + lane;
+    let a_off = a_offset as usize;
+    let g_base = global_col_base as usize;
+    let lda = lda_u32 as usize;
+
+    let mut s_flag = Shared::<[i32]>::new_slice(1usize);
+    if tid == 0 {
+        s_flag[0] = info[0];
+    }
+    sync_cube();
+    if s_flag[0] != 0 {
+        terminate!();
+    }
+
+    let blk_elems = comptime!(POTRF_BLOCK_SIZE * POTRF_SMEM_STRIDE);
+    let dst11 = 2usize * blk_elems;
+    let mut s = Shared::<[F]>::new_slice(3usize * blk_elems);
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
+
+    // 1. Coalesced load of A_00, A_10, A_11 into s[0..], s[blk_elems..], s[dst11..].
+    let mut c = warp;
+    while c < POTRF_BLOCK_SIZE {
+        if lane >= c {
+            s[c * POTRF_SMEM_STRIDE + lane] = a[a_off + lane + c * lda];
+            s[dst11 + c * POTRF_SMEM_STRIDE + lane] =
+                a[a_off + (POTRF_BLOCK_SIZE + lane) + (POTRF_BLOCK_SIZE + c) * lda];
+        }
+        s[blk_elems + lane * POTRF_SMEM_STRIDE + c] =
+            a[a_off + (POTRF_BLOCK_SIZE + lane) + c * lda];
+        c += 8usize;
+    }
+    sync_cube();
+
+    let tx = tid & 15usize;
+    let ty = tid >> 4usize;
+    let tx_row0 = tx * POTRF_SMEM_STRIDE;
+    let tx_row1 = (tx + 16usize) * POTRF_SMEM_STRIDE;
+    let ty_row0 = ty * POTRF_SMEM_STRIDE;
+    let ty_row1 = (ty + 16usize) * POTRF_SMEM_STRIDE;
+    let lane_stride = lane * POTRF_SMEM_STRIDE;
+
+    // 2. Two-block right-looking Cholesky with single `potrf_32_warp0_lower_reg` call site.
+    // During `b == 1`, warps 1..4 invert L_00 and warps 5..7 store L_00 & L_10 to global memory
+    // simultaneously while warp 0 factors L_11.
+    let mut b = 0usize;
+    while b < 2usize {
+        let diag_base = b * dst11;
+        let mut x0 = zero;
+        let mut x1 = zero;
+        let mut x2 = zero;
+        let mut x3 = zero;
+        let mut x4 = zero;
+        let mut x5 = zero;
+        let mut x6 = zero;
+        let mut x7 = zero;
+
+        if warp == 0 {
+            potrf_32_warp0_lower_reg(
+                &mut s,
+                diag_base,
+                info,
+                0usize,
+                &mut s_flag,
+                g_base + b * POTRF_BLOCK_SIZE,
+                32usize,
+                true,
+            );
+        } else if b == 1usize {
+            if warp <= 4usize {
+                // Warps 1..4: invert L_00 into private registers x0..x7 while warp 0 factors L_11.
+                let w_loc = warp - 1usize;
+                let inv_self = s[lane_stride + POTRF_BLOCK_SIZE];
+                let r_a = w_loc * 8usize;
+                let k_a = r_a + 8usize;
+                x0 = select(lane == r_a, one, zero);
+                x1 = select(lane == r_a + 1usize, one, zero);
+                x2 = select(lane == r_a + 2usize, one, zero);
+                x3 = select(lane == r_a + 3usize, one, zero);
+                x4 = select(lane == r_a + 4usize, one, zero);
+                x5 = select(lane == r_a + 5usize, one, zero);
+                x6 = select(lane == r_a + 6usize, one, zero);
+                x7 = select(lane == r_a + 7usize, one, zero);
+                let mut step = 0usize;
+                while step < k_a {
+                    let k = k_a - 1usize - step;
+                    if lane == k {
+                        x0 *= inv_self;
+                        x1 *= inv_self;
+                        x2 *= inv_self;
+                        x3 *= inv_self;
+                        x4 *= inv_self;
+                        x5 *= inv_self;
+                        x6 *= inv_self;
+                        x7 *= inv_self;
+                    }
+                    let k_u32 = k as u32;
+                    let xk0 = plane_shuffle(x0, k_u32);
+                    let xk1 = plane_shuffle(x1, k_u32);
+                    let xk2 = plane_shuffle(x2, k_u32);
+                    let xk3 = plane_shuffle(x3, k_u32);
+                    let xk4 = plane_shuffle(x4, k_u32);
+                    let xk5 = plane_shuffle(x5, k_u32);
+                    let xk6 = plane_shuffle(x6, k_u32);
+                    let xk7 = plane_shuffle(x7, k_u32);
+                    if lane < k {
+                        let l_kc = s[lane_stride + k];
+                        x0 = fma(-l_kc, xk0, x0);
+                        x1 = fma(-l_kc, xk1, x1);
+                        x2 = fma(-l_kc, xk2, x2);
+                        x3 = fma(-l_kc, xk3, x3);
+                        x4 = fma(-l_kc, xk4, x4);
+                        x5 = fma(-l_kc, xk5, x5);
+                        x6 = fma(-l_kc, xk6, x6);
+                        x7 = fma(-l_kc, xk7, x7);
+                    }
+                    step += 1usize;
+                }
+            } else {
+                // Warps 5..7: coalesced global store of finalized L_00 and L_10 behind warp 0.
+                let mut cw = warp - 5usize;
+                while cw < POTRF_BLOCK_SIZE {
+                    if lane >= cw {
+                        a[a_off + lane + cw * lda] = s[cw * POTRF_SMEM_STRIDE + lane];
+                    }
+                    a[a_off + (POTRF_BLOCK_SIZE + lane) + cw * lda] =
+                        s[blk_elems + lane * POTRF_SMEM_STRIDE + cw];
+                    cw += 3usize;
+                }
+            }
+        }
+        sync_cube();
+        if s_flag[0] != 0 {
+            terminate!();
+        }
+
+        if b == 0usize {
+            // 2b. Solve L_10 = A_10 * L_00^{-T} in-SMEM via plane shuffles.
+            let inv_self0 = s[lane_stride + POTRF_BLOCK_SIZE];
+            let r0 = warp;
+            let r1 = warp + 8usize;
+            let r2 = warp + 16usize;
+            let r3 = warp + 24usize;
+            let o0 = blk_elems + r0 * POTRF_SMEM_STRIDE + lane;
+            let o1 = blk_elems + r1 * POTRF_SMEM_STRIDE + lane;
+            let o2 = blk_elems + r2 * POTRF_SMEM_STRIDE + lane;
+            let o3 = blk_elems + r3 * POTRF_SMEM_STRIDE + lane;
+            let mut t0 = s[o0];
+            let mut t1 = s[o1];
+            let mut t2 = s[o2];
+            let mut t3 = s[o3];
+
+            let mut kk = 0usize;
+            while kk < POTRF_BLOCK_SIZE {
+                if lane == kk {
+                    t0 *= inv_self0;
+                    t1 *= inv_self0;
+                    t2 *= inv_self0;
+                    t3 *= inv_self0;
+                }
+                let k_u32 = kk as u32;
+                let xk0 = plane_shuffle(t0, k_u32);
+                let xk1 = plane_shuffle(t1, k_u32);
+                let xk2 = plane_shuffle(t2, k_u32);
+                let xk3 = plane_shuffle(t3, k_u32);
+                if lane > kk {
+                    let l_ck = s[kk * POTRF_SMEM_STRIDE + lane];
+                    t0 = fma(-l_ck, xk0, t0);
+                    t1 = fma(-l_ck, xk1, t1);
+                    t2 = fma(-l_ck, xk2, t2);
+                    t3 = fma(-l_ck, xk3, t3);
+                }
+                kk += 1usize;
+            }
+            s[o0] = t0;
+            s[o1] = t1;
+            s[o2] = t2;
+            s[o3] = t3;
+            sync_cube();
+
+            // 2c. In-SMEM SYRK: A_11 <- A_11 - L_10 * L_10^T.
+            let mut c00 = zero;
+            let mut c10 = zero;
+            let mut c01 = zero;
+            let mut c11 = zero;
+            kk = 0usize;
+            while kk < 32usize {
+                #[unroll]
+                for u in 0..4usize {
+                    let k = kk + u;
+                    let a0 = s[blk_elems + tx_row0 + k];
+                    let a1 = s[blk_elems + tx_row1 + k];
+                    let b0 = s[blk_elems + ty_row0 + k];
+                    let b1 = s[blk_elems + ty_row1 + k];
+                    c00 = fma(a0, b0, c00);
+                    c10 = fma(a1, b0, c10);
+                    c01 = fma(a0, b1, c01);
+                    c11 = fma(a1, b1, c11);
+                }
+                kk += 4usize;
+            }
+            s[dst11 + ty_row0 + tx] -= c00;
+            s[dst11 + ty_row0 + (tx + 16usize)] -= c10;
+            s[dst11 + ty_row1 + tx] -= c01;
+            s[dst11 + ty_row1 + (tx + 16usize)] -= c11;
+            sync_cube();
+        } else {
+            // Commit X_00 (warps 1..4) into s[0..] and store finalized L_11 (warps 5..7) to A.
+            if warp != 0usize && warp <= 4usize {
+                let r_a = (warp - 1usize) * 8usize;
+                s[lane + r_a * POTRF_SMEM_STRIDE] = x0;
+                s[lane + (r_a + 1usize) * POTRF_SMEM_STRIDE] = x1;
+                s[lane + (r_a + 2usize) * POTRF_SMEM_STRIDE] = x2;
+                s[lane + (r_a + 3usize) * POTRF_SMEM_STRIDE] = x3;
+                s[lane + (r_a + 4usize) * POTRF_SMEM_STRIDE] = x4;
+                s[lane + (r_a + 5usize) * POTRF_SMEM_STRIDE] = x5;
+                s[lane + (r_a + 6usize) * POTRF_SMEM_STRIDE] = x6;
+                s[lane + (r_a + 7usize) * POTRF_SMEM_STRIDE] = x7;
+            } else if warp >= 5usize {
+                let mut cw = warp - 5usize;
+                while cw < POTRF_BLOCK_SIZE {
+                    if lane >= cw {
+                        a[a_off + (POTRF_BLOCK_SIZE + lane) + (POTRF_BLOCK_SIZE + cw) * lda] =
+                            s[dst11 + cw * POTRF_SMEM_STRIDE + lane];
+                    }
+                    cw += 3usize;
+                }
+            }
+            sync_cube();
+        }
+        b += 1usize;
+    }
+
+    // 3. Simultaneously invert L_11 (warps 0..3) and compute T_10 = L_10 * X_00 (warps 4..7).
+    let mut y0 = zero;
+    let mut y1 = zero;
+    let mut y2 = zero;
+    let mut y3 = zero;
+    let mut y4 = zero;
+    let mut y5 = zero;
+    let mut y6 = zero;
+    let mut y7 = zero;
+    if warp < 4usize {
+        let db_col = dst11 + lane_stride;
+        let inv_self = s[db_col + POTRF_BLOCK_SIZE];
+        let r_a = warp * 8usize;
+        let k_a = r_a + 8usize;
+        y0 = select(lane == r_a, one, zero);
+        y1 = select(lane == r_a + 1usize, one, zero);
+        y2 = select(lane == r_a + 2usize, one, zero);
+        y3 = select(lane == r_a + 3usize, one, zero);
+        y4 = select(lane == r_a + 4usize, one, zero);
+        y5 = select(lane == r_a + 5usize, one, zero);
+        y6 = select(lane == r_a + 6usize, one, zero);
+        y7 = select(lane == r_a + 7usize, one, zero);
+        let mut step = 0usize;
+        while step < k_a {
+            let k = k_a - 1usize - step;
+            if lane == k {
+                y0 *= inv_self;
+                y1 *= inv_self;
+                y2 *= inv_self;
+                y3 *= inv_self;
+                y4 *= inv_self;
+                y5 *= inv_self;
+                y6 *= inv_self;
+                y7 *= inv_self;
+            }
+            let k_u32 = k as u32;
+            let xk0 = plane_shuffle(y0, k_u32);
+            let xk1 = plane_shuffle(y1, k_u32);
+            let xk2 = plane_shuffle(y2, k_u32);
+            let xk3 = plane_shuffle(y3, k_u32);
+            let xk4 = plane_shuffle(y4, k_u32);
+            let xk5 = plane_shuffle(y5, k_u32);
+            let xk6 = plane_shuffle(y6, k_u32);
+            let xk7 = plane_shuffle(y7, k_u32);
+            if lane < k {
+                let l_kc = s[db_col + k];
+                y0 = fma(-l_kc, xk0, y0);
+                y1 = fma(-l_kc, xk1, y1);
+                y2 = fma(-l_kc, xk2, y2);
+                y3 = fma(-l_kc, xk3, y3);
+                y4 = fma(-l_kc, xk4, y4);
+                y5 = fma(-l_kc, xk5, y5);
+                y6 = fma(-l_kc, xk6, y6);
+                y7 = fma(-l_kc, xk7, y7);
+            }
+            step += 1usize;
+        }
+    } else {
+        let tid_hi = (warp - 4usize) * POTRF_BLOCK_SIZE + lane;
+        let hx = tid_hi & 15usize;
+        let hy = tid_hi >> 4usize;
+        let hx_r0 = hx * POTRF_SMEM_STRIDE;
+        let hx_r1 = (hx + 16usize) * POTRF_SMEM_STRIDE;
+        let mut kk = 0usize;
+        while kk < 32usize {
+            #[unroll]
+            for u in 0..4usize {
+                let k = kk + u;
+                let a0 = s[blk_elems + hx_r0 + k];
+                let a1 = s[blk_elems + hx_r1 + k];
+                let kb = k * POTRF_SMEM_STRIDE;
+                let b0 = s[kb + hy];
+                let b1 = s[kb + hy + 8usize];
+                let b2 = s[kb + hy + 16usize];
+                let b3 = s[kb + hy + 24usize];
+                y0 = fma(a0, b0, y0);
+                y1 = fma(a1, b0, y1);
+                y2 = fma(a0, b1, y2);
+                y3 = fma(a1, b1, y3);
+                y4 = fma(a0, b2, y4);
+                y5 = fma(a1, b2, y5);
+                y6 = fma(a0, b3, y6);
+                y7 = fma(a1, b3, y7);
+            }
+            kk += 4usize;
+        }
+    }
+    sync_cube();
+    if warp < 4usize {
+        let r_a = warp * 8usize;
+        let db_row = dst11 + lane;
+        s[db_row + r_a * POTRF_SMEM_STRIDE] = y0;
+        s[db_row + (r_a + 1usize) * POTRF_SMEM_STRIDE] = y1;
+        s[db_row + (r_a + 2usize) * POTRF_SMEM_STRIDE] = y2;
+        s[db_row + (r_a + 3usize) * POTRF_SMEM_STRIDE] = y3;
+        s[db_row + (r_a + 4usize) * POTRF_SMEM_STRIDE] = y4;
+        s[db_row + (r_a + 5usize) * POTRF_SMEM_STRIDE] = y5;
+        s[db_row + (r_a + 6usize) * POTRF_SMEM_STRIDE] = y6;
+        s[db_row + (r_a + 7usize) * POTRF_SMEM_STRIDE] = y7;
+    } else {
+        let tid_hi = (warp - 4usize) * POTRF_BLOCK_SIZE + lane;
+        let hx = tid_hi & 15usize;
+        let hy = tid_hi >> 4usize;
+        let hx_r0 = blk_elems + hx * POTRF_SMEM_STRIDE;
+        let hx_r1 = blk_elems + (hx + 16usize) * POTRF_SMEM_STRIDE;
+        s[hx_r0 + hy] = y0;
+        s[hx_r1 + hy] = y1;
+        s[hx_r0 + hy + 8usize] = y2;
+        s[hx_r1 + hy + 8usize] = y3;
+        s[hx_r0 + hy + 16usize] = y4;
+        s[hx_r1 + hy + 16usize] = y5;
+        s[hx_r0 + hy + 24usize] = y6;
+        s[hx_r1 + hy + 24usize] = y7;
+    }
+    sync_cube();
+
+    // 4. X_10 = -X_11 * T_10 (all 8 warps, 4 outputs/thread).
+    let mut c00 = zero;
+    let mut c10 = zero;
+    let mut c01 = zero;
+    let mut c11 = zero;
+    let mut kk = 0usize;
+    while kk < 32usize {
+        #[unroll]
+        for u in 0..4usize {
+            let k = kk + u;
+            let a0 = s[dst11 + tx_row0 + k];
+            let a1 = s[dst11 + tx_row1 + k];
+            let b0 = s[blk_elems + k * POTRF_SMEM_STRIDE + ty];
+            let b1 = s[blk_elems + k * POTRF_SMEM_STRIDE + (ty + 16usize)];
+            c00 = fma(a0, b0, c00);
+            c10 = fma(a1, b0, c10);
+            c01 = fma(a0, b1, c01);
+            c11 = fma(a1, b1, c11);
+        }
+        kk += 4usize;
+    }
+    sync_cube();
+    s[blk_elems + tx_row0 + ty] = -c00;
+    s[blk_elems + tx_row1 + ty] = -c10;
+    s[blk_elems + tx_row0 + (ty + 16usize)] = -c01;
+    s[blk_elems + tx_row1 + (ty + 16usize)] = -c11;
+    sync_cube();
+
+    // 5. Coalesced vec4 store of 64×64 col-major inv_out (`ld4 = 16`, exact upper zeros).
+    let zero4 = Vector::<F, Const<4>>::new(zero);
+    let r4 = tid & 15;
+    let c_init = tid >> 4;
+    let sr = r4 >> 3;
+    let lr = (r4 & 7) * 4;
+    let lr_s0 = lr * POTRF_SMEM_STRIDE;
+    let lr_s1 = (lr + 1) * POTRF_SMEM_STRIDE;
+    let lr_s2 = (lr + 2) * POTRF_SMEM_STRIDE;
+    let lr_s3 = (lr + 3) * POTRF_SMEM_STRIDE;
+    let mut co = c_init;
+    while co < 64usize {
+        let sc = co >> 5;
+        let lc_out = co & 31;
+        if sc <= sr {
+            let base = (sr + sc) * blk_elems + lc_out;
+            let mut v = Vector::<F, Const<4>>::empty();
+            v.insert(0usize, s[base + lr_s0]);
+            v.insert(1usize, s[base + lr_s1]);
+            v.insert(2usize, s[base + lr_s2]);
+            v.insert(3usize, s[base + lr_s3]);
+            inv_out[co * 16 + r4] = v;
+        } else {
+            inv_out[co * 16 + r4] = zero4;
+        }
+        co += 16;
+    }
+}
+
+/// In-place `vec4` right triangular panel multiply `B <- B * inv_l^T` (`B` is `m × 64`, `inv_l`
+/// is `64 × 64` lower-triangular col-major with exact zeros in the strict upper triangle).
+///
+/// Each 128-thread CTA owns a `32 × 64` slice of `B` in `8 KB` SMEM + `4 KB` `inv_l` staging
+/// (`12 KB` total -> 2 CTAs/core on 32 KB Apple Silicon), computing pure `vec4` parallel FMAs.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn trmm_right_64_vec4_kernel<F: Float + CubeElement>(
+    inv_l: &[Vector<F, Const<4>>],
+    b: &mut [Vector<F, Const<4>>],
+    b_off4_u32: u32,
+    ldb4_u32: u32,
+    m4_u32: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let m4 = m4_u32 as usize;
+    let b_off4 = b_off4_u32 as usize;
+    let ldb4 = ldb4_u32 as usize;
+    let row0_4 = (CUBE_POS_X as usize) * 8;
+    if row0_4 >= m4 {
+        terminate!();
+    }
+
+    let zero4 = Vector::<F, Const<4>>::new(F::new(0.0_f32));
+    let mut sb = Shared::<[Vector<F, Const<4>>]>::new_slice(512usize); // 64 cols x 8 vec4 rows (8 KB)
+    let mut s_inv = Shared::<[Vector<F, Const<4>>]>::new_slice(256usize); // 16 k-cols x 16 vec4 rows (4 KB)
+
+    // Coalesced vec4 load of B[row0..row0+32, 0..64] into sb[c * 8 + r4].
+    let r4 = tid & 7;
+    let c_init = tid >> 3; // 0..15
+    let g_r4 = row0_4 + r4;
+    if g_r4 < m4 {
+        let mut c = c_init;
+        while c < 64usize {
+            sb[c * 8 + r4] = b[b_off4 + c * ldb4 + g_r4];
+            c += 16;
+        }
+    } else {
+        let mut c = c_init;
+        while c < 64usize {
+            sb[c * 8 + r4] = zero4;
+            c += 16;
+        }
+    }
+    sync_cube();
+
+    let tx = tid & 7; // 0..7 -> vec4 row (4 rows)
+    let ty = tid >> 3; // 0..15 -> 4 output columns (ty*4..ty*4+3)
+    let c4_ld = tid & 15;
+    let kk_ld = tid >> 4; // 0..7
+
+    let mut acc0 = zero4;
+    let mut acc1 = zero4;
+    let mut acc2 = zero4;
+    let mut acc3 = zero4;
+
+    let mut k0 = 0usize;
+    while k0 < 64usize {
+        s_inv[kk_ld * 16 + c4_ld] = inv_l[(k0 + kk_ld) * 16 + c4_ld];
+        s_inv[(kk_ld + 8) * 16 + c4_ld] = inv_l[(k0 + kk_ld + 8) * 16 + c4_ld];
+        sync_cube();
+
+        if ty * 4 + 3 >= k0 {
+            #[unroll]
+            for kk in 0..16usize {
+                let b_vec = sb[(k0 + kk) * 8 + tx];
+                let iv = s_inv[kk * 16 + ty];
+                acc0 = fma(b_vec, Vector::<F, Const<4>>::new(iv.extract(0usize)), acc0);
+                acc1 = fma(b_vec, Vector::<F, Const<4>>::new(iv.extract(1usize)), acc1);
+                acc2 = fma(b_vec, Vector::<F, Const<4>>::new(iv.extract(2usize)), acc2);
+                acc3 = fma(b_vec, Vector::<F, Const<4>>::new(iv.extract(3usize)), acc3);
+            }
+        }
+        sync_cube();
+        k0 += 16;
+    }
+
+    if g_r4 < m4 {
+        let c0 = ty * 4;
+        b[b_off4 + c0 * ldb4 + g_r4] = acc0;
+        b[b_off4 + (c0 + 1) * ldb4 + g_r4] = acc1;
+        b[b_off4 + (c0 + 2) * ldb4 + g_r4] = acc2;
+        b[b_off4 + (c0 + 3) * ldb4 + g_r4] = acc3;
+    }
 }
 
 /// Single-warp (`32` threads) register-resident right-looking `32x32` lower Cholesky factorization
@@ -1054,7 +1566,7 @@ fn potrf_32_warp0_lower_reg<F: Float>(
         for c in (k + 1)..32usize {
             let l_ck = plane_shuffle(l_rk, c as u32);
             let cur = r.index(c).read();
-            r.index(c).store(cur - l_rk * l_ck);
+            r.index(c).store(fma(-l_rk, l_ck, cur));
         }
     }
 
@@ -1637,10 +2149,10 @@ fn trmm_right_128_vec4_kernel<F: Float + CubeElement>(
             for kk in 0..16usize {
                 let b_vec = sb[(k0 + kk) * 8 + tx];
                 let iv = s_inv[kk * 32 + ty];
-                acc0 += b_vec * Vector::<F, Const<4>>::new(iv.extract(0usize));
-                acc1 += b_vec * Vector::<F, Const<4>>::new(iv.extract(1usize));
-                acc2 += b_vec * Vector::<F, Const<4>>::new(iv.extract(2usize));
-                acc3 += b_vec * Vector::<F, Const<4>>::new(iv.extract(3usize));
+                acc0 = fma(b_vec, Vector::<F, Const<4>>::new(iv.extract(0usize)), acc0);
+                acc1 = fma(b_vec, Vector::<F, Const<4>>::new(iv.extract(1usize)), acc1);
+                acc2 = fma(b_vec, Vector::<F, Const<4>>::new(iv.extract(2usize)), acc2);
+                acc3 = fma(b_vec, Vector::<F, Const<4>>::new(iv.extract(3usize)), acc3);
             }
         }
         sync_cube();
@@ -1725,25 +2237,25 @@ fn trmm_left_128_vec4_kernel<F: Float + CubeElement>(
                 let a1 = s_inv[(kk4 * 4 + 1) * 32 + tx];
                 let a2 = s_inv[(kk4 * 4 + 2) * 32 + tx];
                 let a3 = s_inv[(kk4 * 4 + 3) * 32 + tx];
-                acc0 += a0 * Vector::<F, Const<4>>::new(b0.extract(0usize));
-                acc0 += a1 * Vector::<F, Const<4>>::new(b0.extract(1usize));
-                acc0 += a2 * Vector::<F, Const<4>>::new(b0.extract(2usize));
-                acc0 += a3 * Vector::<F, Const<4>>::new(b0.extract(3usize));
+                acc0 = fma(a0, Vector::<F, Const<4>>::new(b0.extract(0usize)), acc0);
+                acc0 = fma(a1, Vector::<F, Const<4>>::new(b0.extract(1usize)), acc0);
+                acc0 = fma(a2, Vector::<F, Const<4>>::new(b0.extract(2usize)), acc0);
+                acc0 = fma(a3, Vector::<F, Const<4>>::new(b0.extract(3usize)), acc0);
 
-                acc1 += a0 * Vector::<F, Const<4>>::new(b1.extract(0usize));
-                acc1 += a1 * Vector::<F, Const<4>>::new(b1.extract(1usize));
-                acc1 += a2 * Vector::<F, Const<4>>::new(b1.extract(2usize));
-                acc1 += a3 * Vector::<F, Const<4>>::new(b1.extract(3usize));
+                acc1 = fma(a0, Vector::<F, Const<4>>::new(b1.extract(0usize)), acc1);
+                acc1 = fma(a1, Vector::<F, Const<4>>::new(b1.extract(1usize)), acc1);
+                acc1 = fma(a2, Vector::<F, Const<4>>::new(b1.extract(2usize)), acc1);
+                acc1 = fma(a3, Vector::<F, Const<4>>::new(b1.extract(3usize)), acc1);
 
-                acc2 += a0 * Vector::<F, Const<4>>::new(b2.extract(0usize));
-                acc2 += a1 * Vector::<F, Const<4>>::new(b2.extract(1usize));
-                acc2 += a2 * Vector::<F, Const<4>>::new(b2.extract(2usize));
-                acc2 += a3 * Vector::<F, Const<4>>::new(b2.extract(3usize));
+                acc2 = fma(a0, Vector::<F, Const<4>>::new(b2.extract(0usize)), acc2);
+                acc2 = fma(a1, Vector::<F, Const<4>>::new(b2.extract(1usize)), acc2);
+                acc2 = fma(a2, Vector::<F, Const<4>>::new(b2.extract(2usize)), acc2);
+                acc2 = fma(a3, Vector::<F, Const<4>>::new(b2.extract(3usize)), acc2);
 
-                acc3 += a0 * Vector::<F, Const<4>>::new(b3.extract(0usize));
-                acc3 += a1 * Vector::<F, Const<4>>::new(b3.extract(1usize));
-                acc3 += a2 * Vector::<F, Const<4>>::new(b3.extract(2usize));
-                acc3 += a3 * Vector::<F, Const<4>>::new(b3.extract(3usize));
+                acc3 = fma(a0, Vector::<F, Const<4>>::new(b3.extract(0usize)), acc3);
+                acc3 = fma(a1, Vector::<F, Const<4>>::new(b3.extract(1usize)), acc3);
+                acc3 = fma(a2, Vector::<F, Const<4>>::new(b3.extract(2usize)), acc3);
+                acc3 = fma(a3, Vector::<F, Const<4>>::new(b3.extract(3usize)), acc3);
             }
         }
         sync_cube();
@@ -2849,6 +3361,7 @@ fn choose_potrf_jb(
     rem_all: usize,
     single_cta_max: usize,
     use_smem128: bool,
+    use_smem64_fast128: bool,
     base_macro_blk: usize,
 ) -> usize {
     if rem_all <= single_cta_max {
@@ -2863,6 +3376,11 @@ fn choose_potrf_jb(
             // launches and critical-path latency for both medium dense matrices and BA/PDE fronts.
             128
         }
+    } else if use_smem64_fast128 && rem_all >= 4096 {
+        // Once the trailing triangle exceeds L2 on 32 KB threadgroup-memory GPUs (e.g. Apple
+        // Silicon), 2-stage jb=128 (2x potrf_64+inv + 2x vec4 TRMM + 1x k=128 SYRK) halves DRAM
+        // sweeps; below 4096, single-stage jb=64 avoids extra 1-CTA 64x64 SYRK/GEMM launches.
+        128
     } else {
         base_macro_blk
     }
@@ -2913,6 +3431,10 @@ pub(crate) fn potrf_submatrix_with_lowp<F: Float + CubeElement + num_traits::Flo
     let hw = &client.properties().hardware;
     let use_smem64 = is_f32 || hw.max_shared_memory_size >= 28 * 1024;
     let use_smem128 = is_f32 && use_plane && hw.max_shared_memory_size >= 44 * 1024;
+    let use_smem64_inv =
+        !use_smem128 && is_f32 && use_plane && hw.max_shared_memory_size >= 16 * 1024;
+    let use_smem64_fast128 =
+        use_smem64_inv && (a_offset & 3) == 0 && (lda & 3) == 0 && (n & 3) == 0;
     let single_cta_max = if use_smem128 {
         128
     } else if is_f32 {
@@ -2928,8 +3450,8 @@ pub(crate) fn potrf_submatrix_with_lowp<F: Float + CubeElement + num_traits::Flo
         POTRF_MACRO_F64
     };
 
-    let inv_len = 128 * 128;
-    let inv_buf = if use_smem128 && n > 128 {
+    let inv_len = if use_smem128 { 128 * 128 } else { 64 * 64 };
+    let inv_buf = if (use_smem128 && n > 128) || (use_smem64_inv && n > 64) {
         Some(client.empty(inv_len * 4))
     } else {
         None
@@ -2938,7 +3460,13 @@ pub(crate) fn potrf_submatrix_with_lowp<F: Float + CubeElement + num_traits::Flo
     let mut j0 = 0usize;
     while j0 < n {
         let rem_all = n - j0;
-        let jb = choose_potrf_jb(rem_all, single_cta_max, use_smem128, base_macro_blk);
+        let jb = choose_potrf_jb(
+            rem_all,
+            single_cta_max,
+            use_smem128,
+            use_smem64_fast128,
+            base_macro_blk,
+        );
         let panel_off = a_offset + j0 + j0 * lda;
         let j1 = j0 + jb;
         let rem = n - j1;
@@ -3138,8 +3666,220 @@ pub(crate) fn potrf_submatrix_with_lowp<F: Float + CubeElement + num_traits::Flo
             continue;
         }
 
+        // Fast 2-stage jb=128 macro-panel for 32 KB threadgroup-memory GPUs (e.g. Apple Silicon):
+        // factor & invert two 64×64 diagonal blocks (12.7 KB SMEM each), apply two coalesced
+        // vec4 TRMM panels (12 KB SMEM each), and issue ONE monolithic k=128 SYRK on the trailing
+        // triangle.
+        let use_fast_128 = use_smem64_fast128
+            && jb == 128
+            && (sub_panel_off & 3) == 0
+            && (lda & 3) == 0
+            && (rem & 3) == 0;
+        if use_fast_128 {
+            let j_mid = j0 + 64;
+            let rem1 = rem + 64;
+            let a10_full_off = a_offset + j_mid + j0 * lda;
+            let a11_off = a_offset + j_mid + j_mid * lda;
+            let a21_off = a_offset + j1 + j_mid * lda;
+            let a22_off = a_offset + j1 + j1 * lda;
+            let inv_raw = RawBuf::new(inv_buf.as_ref().unwrap(), inv_len);
+
+            // Stage 1: L00 = chol(A00) + inv(L00), then [L10; L20] = [A10; A20] * inv(L00)^T.
+            unsafe {
+                potrf_64_smem_inv_kernel::launch_unchecked::<F>(
+                    client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_2d(POTRF_BLOCK_SIZE as u32, 8),
+                    a_buf.as_arg(),
+                    info_buf.as_arg(),
+                    inv_raw.as_vec4_arg(),
+                    panel_off as u32,
+                    (global_col_base + j0) as u32,
+                    lda as u32,
+                );
+                trmm_right_64_vec4_kernel::launch_unchecked::<F>(
+                    client,
+                    CubeCount::Static(rem1.div_ceil(32) as u32, 1, 1),
+                    CubeDim::new_1d(128),
+                    inv_raw.as_vec4_arg(),
+                    a_buf.as_vec4_arg(),
+                    (a10_full_off / 4) as u32,
+                    (lda / 4) as u32,
+                    (rem1 / 4) as u32,
+                );
+            }
+
+            // Stage 2: A11 -= L10 * L10^T (lower only), A21 -= L20 * L10^T.
+            if let Some(prec) = active_lowp {
+                syrk_submatrix_lowp(
+                    client,
+                    prec,
+                    Uplo::Lower,
+                    Transpose::NoTrans,
+                    64,
+                    64,
+                    -1.0f32,
+                    a_buf,
+                    a10_full_off,
+                    lda,
+                    1.0f32,
+                    a_buf,
+                    a11_off,
+                    lda,
+                );
+            } else {
+                syrk_submatrix(
+                    client,
+                    Uplo::Lower,
+                    Transpose::NoTrans,
+                    64,
+                    64,
+                    F::new(-1.0),
+                    a_buf,
+                    a10_full_off,
+                    lda,
+                    F::new(1.0),
+                    a_buf,
+                    a11_off,
+                    lda,
+                );
+            }
+            if rem > 0 {
+                if let Some(prec) = active_lowp {
+                    gemm_submatrix_lowp(
+                        client,
+                        prec,
+                        Transpose::NoTrans,
+                        Transpose::Trans,
+                        rem,
+                        64,
+                        64,
+                        -1.0f32,
+                        a_buf,
+                        sub_panel_off,
+                        lda,
+                        a_buf,
+                        a10_full_off,
+                        lda,
+                        1.0f32,
+                        a_buf,
+                        a21_off,
+                        lda,
+                    );
+                } else {
+                    gemm_submatrix(
+                        client,
+                        Transpose::NoTrans,
+                        Transpose::Trans,
+                        rem,
+                        64,
+                        64,
+                        F::new(-1.0),
+                        a_buf,
+                        sub_panel_off,
+                        lda,
+                        a_buf,
+                        a10_full_off,
+                        lda,
+                        F::new(1.0),
+                        a_buf,
+                        a21_off,
+                        lda,
+                    );
+                }
+            }
+
+            // Stage 3: L11 = chol(A11) + inv(L11), then L21 = A21 * inv(L11)^T.
+            if rem > 0 {
+                unsafe {
+                    potrf_64_smem_inv_kernel::launch_unchecked::<F>(
+                        client,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_2d(POTRF_BLOCK_SIZE as u32, 8),
+                        a_buf.as_arg(),
+                        info_buf.as_arg(),
+                        inv_raw.as_vec4_arg(),
+                        a11_off as u32,
+                        (global_col_base + j_mid) as u32,
+                        lda as u32,
+                    );
+                    trmm_right_64_vec4_kernel::launch_unchecked::<F>(
+                        client,
+                        CubeCount::Static(rem.div_ceil(32) as u32, 1, 1),
+                        CubeDim::new_1d(128),
+                        inv_raw.as_vec4_arg(),
+                        a_buf.as_vec4_arg(),
+                        (a21_off / 4) as u32,
+                        (lda / 4) as u32,
+                        (rem / 4) as u32,
+                    );
+                }
+
+                // Stage 4: Monolithic k=128 trailing Schur complement: A22 -= [L20 L21] * [L20 L21]^T.
+                if let Some(prec) = active_lowp {
+                    syrk_submatrix_lowp(
+                        client,
+                        prec,
+                        Uplo::Lower,
+                        Transpose::NoTrans,
+                        rem,
+                        128,
+                        -1.0f32,
+                        a_buf,
+                        sub_panel_off,
+                        lda,
+                        1.0f32,
+                        a_buf,
+                        a22_off,
+                        lda,
+                    );
+                } else {
+                    syrk_submatrix(
+                        client,
+                        Uplo::Lower,
+                        Transpose::NoTrans,
+                        rem,
+                        128,
+                        F::new(-1.0),
+                        a_buf,
+                        sub_panel_off,
+                        lda,
+                        F::new(1.0),
+                        a_buf,
+                        a22_off,
+                        lda,
+                    );
+                }
+            } else {
+                unsafe {
+                    potrf_64_smem_kernel::launch_unchecked::<F>(
+                        client,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_2d(POTRF_BLOCK_SIZE as u32, 8),
+                        a_buf.as_arg(),
+                        info_buf.as_arg(),
+                        a11_off as u32,
+                        (global_col_base + j_mid) as u32,
+                        64u32,
+                        lda as u32,
+                        use_plane,
+                        is_f32,
+                    );
+                }
+            }
+
+            j0 = j1;
+            continue;
+        }
+
         let use_trmm128 = use_smem128
             && jb == 128
+            && rem > 0
+            && (rem & 3) == 0
+            && (sub_panel_off & 3) == 0
+            && (lda & 3) == 0;
+        let use_trmm64 = use_smem64_inv
+            && jb == 64
             && rem > 0
             && (rem & 3) == 0
             && (sub_panel_off & 3) == 0
@@ -3157,6 +3897,21 @@ pub(crate) fn potrf_submatrix_with_lowp<F: Float + CubeElement + num_traits::Flo
                 info_buf,
                 active_lowp,
             );
+        } else if use_trmm64 {
+            let inv_raw = RawBuf::new(inv_buf.as_ref().unwrap(), inv_len);
+            unsafe {
+                potrf_64_smem_inv_kernel::launch_unchecked::<F>(
+                    client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_2d(POTRF_BLOCK_SIZE as u32, 8),
+                    a_buf.as_arg(),
+                    info_buf.as_arg(),
+                    inv_raw.as_vec4_arg(),
+                    panel_off as u32,
+                    (global_col_base + j0) as u32,
+                    lda as u32,
+                );
+            }
         } else if use_smem64 && jb <= 64 {
             unsafe {
                 potrf_64_smem_kernel::launch_unchecked::<F>(
@@ -3234,6 +3989,20 @@ pub(crate) fn potrf_submatrix_with_lowp<F: Float + CubeElement + num_traits::Flo
                         client,
                         CubeCount::Static(rem.div_ceil(32) as u32, 1, 1),
                         CubeDim::new_1d(256),
+                        inv_raw.as_vec4_arg(),
+                        a_buf.as_vec4_arg(),
+                        (sub_panel_off / 4) as u32,
+                        (lda / 4) as u32,
+                        (rem / 4) as u32,
+                    );
+                }
+            } else if use_trmm64 {
+                let inv_raw = RawBuf::new(inv_buf.as_ref().unwrap(), inv_len);
+                unsafe {
+                    trmm_right_64_vec4_kernel::launch_unchecked::<F>(
+                        client,
+                        CubeCount::Static(rem.div_ceil(32) as u32, 1, 1),
+                        CubeDim::new_1d(128),
                         inv_raw.as_vec4_arg(),
                         a_buf.as_vec4_arg(),
                         (sub_panel_off / 4) as u32,
@@ -4152,10 +4921,10 @@ fn potrf_64_upper_smem_kernel<F: Float>(
                 let a1 = s01[(tx + 16) * POTRF_SMEM_STRIDE + kk];
                 let b0 = s01[ty * POTRF_SMEM_STRIDE + kk];
                 let b1 = s01[(ty + 16) * POTRF_SMEM_STRIDE + kk];
-                c00 += a0 * b0;
-                c10 += a1 * b0;
-                c01 += a0 * b1;
-                c11 += a1 * b1;
+                c00 = fma(a0, b0, c00);
+                c10 = fma(a1, b0, c10);
+                c01 = fma(a0, b1, c01);
+                c11 = fma(a1, b1, c11);
             }
             if ty < n1 && tx <= ty {
                 s11[ty * POTRF_SMEM_STRIDE + tx] -= c00;
@@ -5156,7 +5925,7 @@ pub(crate) fn potrf_upper_submatrix<F: Float + CubeElement + num_traits::Float>(
     let mut j0 = 0usize;
     while j0 < n {
         let rem_all = n - j0;
-        let jb = choose_potrf_jb(rem_all, single_cta_max, use_smem128, base_macro_blk);
+        let jb = choose_potrf_jb(rem_all, single_cta_max, use_smem128, false, base_macro_blk);
         let panel_off = a_offset + j0 + j0 * lda;
         let j1 = j0 + jb;
         let rem = n - j1;
@@ -5521,6 +6290,451 @@ pub fn potrf_uplo<F: Float + CubeElement + num_traits::Float>(
     status.check(client)
 }
 
+/// Parallel batched `64x64` triangular diagonal-block inversion (`trtri`) for [`potrs_uplo`].
+///
+/// Each CTA (`CubeCount::Static(num_blocks_64, 1, 1)`, `CubeDim::new_2d(32, 8)`) inverts one
+/// `64x64` diagonal block of `a` (padding past `m` with the identity matrix) in `3 * 32 * 33`
+/// shared memory (`12.7 KB` in `f32`, `25.3 KB` in `f64`) and writes the full `64x64` slot
+/// (active triangle = inverse, strict opposite triangle = `0`) into `inv_out`.
+/// For `is_lower == false` (`Uplo::Upper`), `U` is transposed on load and store so the exact
+/// same lower-triangular inversion path handles both triangles.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn trtri_64_batched_kernel<F: Float>(
+    a: &[F],
+    inv_out: &mut [F],
+    m_u32: u32,
+    lda_u32: u32,
+    macro_blk_u32: u32,
+    #[comptime] is_lower: bool,
+) {
+    let lane = UNIT_POS_X as usize;
+    let warp = UNIT_POS_Y as usize;
+    let tid = warp * POTRF_BLOCK_SIZE + lane;
+    let bid = CUBE_POS_X as usize;
+    let m = m_u32 as usize;
+    let lda = lda_u32 as usize;
+    let macro_blk = macro_blk_u32 as usize;
+    let blocks_per_macro = macro_blk >> 6usize;
+    let mb = bid / blocks_per_macro;
+    let sub = bid - mb * blocks_per_macro;
+    let j0 = mb * macro_blk + sub * 64usize;
+    let inv_base = mb * macro_blk * macro_blk + sub * 64usize + sub * 64usize * macro_blk;
+
+    let blk_elems = comptime!(POTRF_BLOCK_SIZE * POTRF_SMEM_STRIDE);
+    let dst11 = 2usize * blk_elems;
+    let mut s = Shared::<[F]>::new_slice(3usize * blk_elems);
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
+
+    // 1. Coalesced load of L_00, L_10, L_11 (or U_00^T, U_01^T, U_11^T) with identity tail padding.
+    let mut c = warp;
+    while c < POTRF_BLOCK_SIZE {
+        let r0 = j0 + lane;
+        let c0 = j0 + c;
+        let r1 = r0 + POTRF_BLOCK_SIZE;
+        let c1 = c0 + POTRF_BLOCK_SIZE;
+        if lane >= c {
+            s[c * POTRF_SMEM_STRIDE + lane] = if r0 < m && c0 < m {
+                if comptime!(is_lower) {
+                    a[r0 + c0 * lda]
+                } else {
+                    a[c0 + r0 * lda]
+                }
+            } else if lane == c {
+                one
+            } else {
+                zero
+            };
+            s[dst11 + c * POTRF_SMEM_STRIDE + lane] = if r1 < m && c1 < m {
+                if comptime!(is_lower) {
+                    a[r1 + c1 * lda]
+                } else {
+                    a[c1 + r1 * lda]
+                }
+            } else if lane == c {
+                one
+            } else {
+                zero
+            };
+        }
+        s[blk_elems + lane * POTRF_SMEM_STRIDE + c] = if r1 < m && c0 < m {
+            if comptime!(is_lower) {
+                a[r1 + c0 * lda]
+            } else {
+                a[c0 + r1 * lda]
+            }
+        } else {
+            zero
+        };
+        c += 8usize;
+    }
+    sync_cube();
+
+    // 2. Invert L_00 (warps 0..3) and L_11 (warps 4..7) simultaneously into row-major X_00, X_11.
+    let blk_idx = warp >> 2usize;
+    let db = blk_idx * dst11;
+    let w_loc = warp & 3usize;
+    let lane_stride = lane * POTRF_SMEM_STRIDE;
+    let db_col = db + lane_stride;
+    let d_self = s[db_col + lane];
+    let inv_self = if d_self != zero { one / d_self } else { zero };
+    let r_a = w_loc * 8usize;
+    let k_a = r_a + 8usize;
+    let mut x0 = select(lane == r_a, one, zero);
+    let mut x1 = select(lane == r_a + 1usize, one, zero);
+    let mut x2 = select(lane == r_a + 2usize, one, zero);
+    let mut x3 = select(lane == r_a + 3usize, one, zero);
+    let mut x4 = select(lane == r_a + 4usize, one, zero);
+    let mut x5 = select(lane == r_a + 5usize, one, zero);
+    let mut x6 = select(lane == r_a + 6usize, one, zero);
+    let mut x7 = select(lane == r_a + 7usize, one, zero);
+
+    let mut step = 0usize;
+    while step < k_a {
+        let k = k_a - 1usize - step;
+        if lane == k {
+            x0 *= inv_self;
+            x1 *= inv_self;
+            x2 *= inv_self;
+            x3 *= inv_self;
+            x4 *= inv_self;
+            x5 *= inv_self;
+            x6 *= inv_self;
+            x7 *= inv_self;
+        }
+        let k_u32 = k as u32;
+        let xk0 = plane_shuffle(x0, k_u32);
+        let xk1 = plane_shuffle(x1, k_u32);
+        let xk2 = plane_shuffle(x2, k_u32);
+        let xk3 = plane_shuffle(x3, k_u32);
+        let xk4 = plane_shuffle(x4, k_u32);
+        let xk5 = plane_shuffle(x5, k_u32);
+        let xk6 = plane_shuffle(x6, k_u32);
+        let xk7 = plane_shuffle(x7, k_u32);
+        if lane < k {
+            let l_kc = s[db_col + k];
+            x0 = fma(-l_kc, xk0, x0);
+            x1 = fma(-l_kc, xk1, x1);
+            x2 = fma(-l_kc, xk2, x2);
+            x3 = fma(-l_kc, xk3, x3);
+            x4 = fma(-l_kc, xk4, x4);
+            x5 = fma(-l_kc, xk5, x5);
+            x6 = fma(-l_kc, xk6, x6);
+            x7 = fma(-l_kc, xk7, x7);
+        }
+        step += 1usize;
+    }
+    sync_cube();
+    let db_row = db + lane;
+    s[db_row + r_a * POTRF_SMEM_STRIDE] = x0;
+    s[db_row + (r_a + 1usize) * POTRF_SMEM_STRIDE] = x1;
+    s[db_row + (r_a + 2usize) * POTRF_SMEM_STRIDE] = x2;
+    s[db_row + (r_a + 3usize) * POTRF_SMEM_STRIDE] = x3;
+    s[db_row + (r_a + 4usize) * POTRF_SMEM_STRIDE] = x4;
+    s[db_row + (r_a + 5usize) * POTRF_SMEM_STRIDE] = x5;
+    s[db_row + (r_a + 6usize) * POTRF_SMEM_STRIDE] = x6;
+    s[db_row + (r_a + 7usize) * POTRF_SMEM_STRIDE] = x7;
+    sync_cube();
+
+    // 3. T_10 = L_10 * X_00 (all 8 warps, 4 outputs/thread).
+    let tx = tid & 15usize;
+    let ty = tid >> 4usize;
+    let tx_row0 = tx * POTRF_SMEM_STRIDE;
+    let tx_row1 = (tx + 16usize) * POTRF_SMEM_STRIDE;
+    let mut c00 = zero;
+    let mut c10 = zero;
+    let mut c01 = zero;
+    let mut c11 = zero;
+    let mut kk = 0usize;
+    while kk < 32usize {
+        #[unroll]
+        for u in 0..4usize {
+            let k = kk + u;
+            let a0 = s[blk_elems + tx_row0 + k];
+            let a1 = s[blk_elems + tx_row1 + k];
+            let b0 = s[k * POTRF_SMEM_STRIDE + ty];
+            let b1 = s[k * POTRF_SMEM_STRIDE + (ty + 16usize)];
+            c00 = fma(a0, b0, c00);
+            c10 = fma(a1, b0, c10);
+            c01 = fma(a0, b1, c01);
+            c11 = fma(a1, b1, c11);
+        }
+        kk += 4usize;
+    }
+    sync_cube();
+    s[blk_elems + tx_row0 + ty] = c00;
+    s[blk_elems + tx_row1 + ty] = c10;
+    s[blk_elems + tx_row0 + (ty + 16usize)] = c01;
+    s[blk_elems + tx_row1 + (ty + 16usize)] = c11;
+    sync_cube();
+
+    // 4. X_10 = -X_11 * T_10 (all 8 warps, 4 outputs/thread).
+    c00 = zero;
+    c10 = zero;
+    c01 = zero;
+    c11 = zero;
+    kk = 0usize;
+    while kk < 32usize {
+        #[unroll]
+        for u in 0..4usize {
+            let k = kk + u;
+            let a0 = s[dst11 + tx_row0 + k];
+            let a1 = s[dst11 + tx_row1 + k];
+            let b0 = s[blk_elems + k * POTRF_SMEM_STRIDE + ty];
+            let b1 = s[blk_elems + k * POTRF_SMEM_STRIDE + (ty + 16usize)];
+            c00 = fma(a0, b0, c00);
+            c10 = fma(a1, b0, c10);
+            c01 = fma(a0, b1, c01);
+            c11 = fma(a1, b1, c11);
+        }
+        kk += 4usize;
+    }
+    sync_cube();
+    s[blk_elems + tx_row0 + ty] = -c00;
+    s[blk_elems + tx_row1 + ty] = -c10;
+    s[blk_elems + tx_row0 + (ty + 16usize)] = -c01;
+    s[blk_elems + tx_row1 + (ty + 16usize)] = -c11;
+    sync_cube();
+
+    // 5. Coalesced store of full 64x64 slot (exact inverse + zero opposite triangle) to inv_out.
+    let mut cw = warp;
+    while cw < POTRF_BLOCK_SIZE {
+        if comptime!(is_lower) {
+            inv_out[inv_base + lane + cw * macro_blk] = if lane >= cw {
+                s[lane * POTRF_SMEM_STRIDE + cw]
+            } else {
+                zero
+            };
+            inv_out[inv_base + (POTRF_BLOCK_SIZE + lane) + cw * macro_blk] =
+                s[blk_elems + lane * POTRF_SMEM_STRIDE + cw];
+            inv_out[inv_base + lane + (POTRF_BLOCK_SIZE + cw) * macro_blk] = zero;
+            inv_out[inv_base + (POTRF_BLOCK_SIZE + lane) + (POTRF_BLOCK_SIZE + cw) * macro_blk] =
+                if lane >= cw {
+                    s[dst11 + lane * POTRF_SMEM_STRIDE + cw]
+                } else {
+                    zero
+                };
+        } else {
+            inv_out[inv_base + lane + cw * macro_blk] = if lane <= cw {
+                s[cw * POTRF_SMEM_STRIDE + lane]
+            } else {
+                zero
+            };
+            inv_out[inv_base + (POTRF_BLOCK_SIZE + lane) + cw * macro_blk] = zero;
+            inv_out[inv_base + lane + (POTRF_BLOCK_SIZE + cw) * macro_blk] =
+                s[blk_elems + cw * POTRF_SMEM_STRIDE + lane];
+            inv_out[inv_base + (POTRF_BLOCK_SIZE + lane) + (POTRF_BLOCK_SIZE + cw) * macro_blk] =
+                if lane <= cw {
+                    s[dst11 + cw * POTRF_SMEM_STRIDE + lane]
+                } else {
+                    zero
+                };
+        }
+        cw += 8usize;
+    }
+}
+
+/// Recursive-doubling `trtri` combine step 1: `T_b = A_offdiag_b * D_first_b` (`cur x cur x cur`)
+/// across all diagonal pairs in parallel using a `32x32` register-tiled (`2x2`/thread) SMEM GEMM.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn trtri_combine_step1_kernel<F: Float>(
+    a: &[F],
+    inv: &[F],
+    tmp: &mut [F],
+    m_u32: u32,
+    lda_u32: u32,
+    cur_u32: u32,
+    macro_blk_u32: u32,
+    #[comptime] is_lower: bool,
+) {
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let row0 = (CUBE_POS_X as usize) * 32usize;
+    let col0 = (CUBE_POS_Y as usize) * 32usize;
+    let pair = CUBE_POS_Z as usize;
+
+    let m = m_u32 as usize;
+    let lda = lda_u32 as usize;
+    let cur = cur_u32 as usize;
+    let macro_blk = macro_blk_u32 as usize;
+    let pairs_per_macro = macro_blk / (2usize * cur);
+    let mb = pair / pairs_per_macro;
+    let sub_pair = pair - mb * pairs_per_macro;
+    let sub0 = sub_pair * (2usize * cur);
+    let mb_g = mb * macro_blk;
+    let mb_inv = mb * macro_blk * macro_blk;
+
+    let a_r_base = if comptime!(is_lower) {
+        mb_g + sub0 + cur
+    } else {
+        mb_g + sub0
+    };
+    let a_c_base = if comptime!(is_lower) {
+        mb_g + sub0
+    } else {
+        mb_g + sub0 + cur
+    };
+    let d_base = if comptime!(is_lower) {
+        mb_inv + sub0 + sub0 * macro_blk
+    } else {
+        mb_inv + (sub0 + cur) + (sub0 + cur) * macro_blk
+    };
+
+    let mut sa = Shared::<[F]>::new_slice(16usize * 33usize);
+    let mut sb = Shared::<[F]>::new_slice(32usize * 17usize);
+    let zero = F::new(0.0_f32);
+
+    let mut c00 = zero;
+    let mut c10 = zero;
+    let mut c01 = zero;
+    let mut c11 = zero;
+
+    let mut k0 = 0usize;
+    while k0 < cur {
+        let ar0 = a_r_base + row0 + tx;
+        let ar1 = ar0 + 16usize;
+        let ac = a_c_base + k0 + ty;
+        sa[ty * 33usize + tx] = if ar0 < m && ac < m {
+            a[ar0 + ac * lda]
+        } else {
+            zero
+        };
+        sa[ty * 33usize + tx + 16usize] = if ar1 < m && ac < m {
+            a[ar1 + ac * lda]
+        } else {
+            zero
+        };
+
+        let br = k0 + tx;
+        let bc0 = col0 + ty;
+        let bc1 = bc0 + 16usize;
+        sb[ty * 17usize + tx] = inv[d_base + br + bc0 * macro_blk];
+        sb[(ty + 16usize) * 17usize + tx] = inv[d_base + br + bc1 * macro_blk];
+
+        sync_cube();
+        #[unroll]
+        for p in 0..16usize {
+            let a0 = sa[p * 33usize + tx];
+            let a1 = sa[p * 33usize + tx + 16usize];
+            let b0 = sb[ty * 17usize + p];
+            let b1 = sb[(ty + 16usize) * 17usize + p];
+            c00 = fma(a0, b0, c00);
+            c10 = fma(a1, b0, c10);
+            c01 = fma(a0, b1, c01);
+            c11 = fma(a1, b1, c11);
+        }
+        sync_cube();
+        k0 += 16usize;
+    }
+
+    let t_base = pair * cur * cur;
+    let r0 = row0 + tx;
+    let r1 = r0 + 16usize;
+    let c0 = col0 + ty;
+    let c1 = c0 + 16usize;
+    tmp[t_base + r0 + c0 * cur] = c00;
+    tmp[t_base + r1 + c0 * cur] = c10;
+    tmp[t_base + r0 + c1 * cur] = c01;
+    tmp[t_base + r1 + c1 * cur] = c11;
+}
+
+/// Recursive-doubling `trtri` combine step 2: `D_offdiag_b = -D_second_b * T_b` (`cur x cur x cur`)
+/// and zeroes the symmetric opposite off-diagonal block of `inv` in the same launch.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn trtri_combine_step2_kernel<F: Float>(
+    inv: &mut [F],
+    tmp: &[F],
+    cur_u32: u32,
+    macro_blk_u32: u32,
+    #[comptime] is_lower: bool,
+) {
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let row0 = (CUBE_POS_X as usize) * 32usize;
+    let col0 = (CUBE_POS_Y as usize) * 32usize;
+    let pair = CUBE_POS_Z as usize;
+
+    let cur = cur_u32 as usize;
+    let macro_blk = macro_blk_u32 as usize;
+    let pairs_per_macro = macro_blk / (2usize * cur);
+    let mb = pair / pairs_per_macro;
+    let sub_pair = pair - mb * pairs_per_macro;
+    let sub0 = sub_pair * (2usize * cur);
+    let mb_inv = mb * macro_blk * macro_blk;
+
+    let d_base = if comptime!(is_lower) {
+        mb_inv + (sub0 + cur) + (sub0 + cur) * macro_blk
+    } else {
+        mb_inv + sub0 + sub0 * macro_blk
+    };
+    let out_base = if comptime!(is_lower) {
+        mb_inv + (sub0 + cur) + sub0 * macro_blk
+    } else {
+        mb_inv + sub0 + (sub0 + cur) * macro_blk
+    };
+    let zero_base = if comptime!(is_lower) {
+        mb_inv + sub0 + (sub0 + cur) * macro_blk
+    } else {
+        mb_inv + (sub0 + cur) + sub0 * macro_blk
+    };
+    let t_base = pair * cur * cur;
+
+    let mut sa = Shared::<[F]>::new_slice(16usize * 33usize);
+    let mut sb = Shared::<[F]>::new_slice(32usize * 17usize);
+    let zero = F::new(0.0_f32);
+
+    let mut c00 = zero;
+    let mut c10 = zero;
+    let mut c01 = zero;
+    let mut c11 = zero;
+
+    let mut k0 = 0usize;
+    while k0 < cur {
+        let ar0 = row0 + tx;
+        let ar1 = ar0 + 16usize;
+        let ac = k0 + ty;
+        sa[ty * 33usize + tx] = inv[d_base + ar0 + ac * macro_blk];
+        sa[ty * 33usize + tx + 16usize] = inv[d_base + ar1 + ac * macro_blk];
+
+        let br = k0 + tx;
+        let bc0 = col0 + ty;
+        let bc1 = bc0 + 16usize;
+        sb[ty * 17usize + tx] = tmp[t_base + br + bc0 * cur];
+        sb[(ty + 16usize) * 17usize + tx] = tmp[t_base + br + bc1 * cur];
+
+        sync_cube();
+        #[unroll]
+        for p in 0..16usize {
+            let a0 = sa[p * 33usize + tx];
+            let a1 = sa[p * 33usize + tx + 16usize];
+            let b0 = sb[ty * 17usize + p];
+            let b1 = sb[(ty + 16usize) * 17usize + p];
+            c00 = fma(a0, b0, c00);
+            c10 = fma(a1, b0, c10);
+            c01 = fma(a0, b1, c01);
+            c11 = fma(a1, b1, c11);
+        }
+        sync_cube();
+        k0 += 16usize;
+    }
+
+    let r0 = row0 + tx;
+    let r1 = r0 + 16usize;
+    let c0 = col0 + ty;
+    let c1 = c0 + 16usize;
+    inv[out_base + r0 + c0 * macro_blk] = -c00;
+    inv[out_base + r1 + c0 * macro_blk] = -c10;
+    inv[out_base + r0 + c1 * macro_blk] = -c01;
+    inv[out_base + r1 + c1 * macro_blk] = -c11;
+    inv[zero_base + r0 + c0 * macro_blk] = zero;
+    inv[zero_base + r1 + c0 * macro_blk] = zero;
+    inv[zero_base + r0 + c1 * macro_blk] = zero;
+    inv[zero_base + r1 + c1 * macro_blk] = zero;
+}
+
 /// Solve `A X = B` in place for multiple column-major right-hand sides `b` given a Cholesky
 /// factor produced by [`potrf_uplo`] (LAPACK `POTRS`).
 ///
@@ -5569,11 +6783,210 @@ pub fn potrs_uplo<F: Float + CubeElement + num_traits::Float>(
         });
     }
 
+    let m = b.nrows();
+    let n = b.ncols();
+    if m == 0 || n == 0 {
+        return Ok(());
+    }
+
     let one = F::new(1.0);
+    let zero = F::new(0.0);
+    let neg_one = F::new(-1.0);
     let (t1, t2) = match uplo {
         Uplo::Lower => (Transpose::NoTrans, Transpose::Trans),
         Uplo::Upper => (Transpose::Trans, Transpose::NoTrans),
     };
+
+    // Fast parallel batched diagonal-block inversion + ping-pong GEMM solve (MAGMA/cuSOLVER
+    // `potrs` strategy): invert all `macro_blk x macro_blk` diagonal blocks of `factor` once in
+    // parallel, then reuse those inverses across both the forward (`L`/`U^T`) and backward
+    // (`L^T`/`U`) solves using pure GEMM dispatches with zero serial TRSM panel barriers.
+    let (use_plane_raw, num_warps) = plane_reduce_params(client);
+    let use_plane = use_plane_raw && num_warps == 8;
+    let elem_bytes = core::mem::size_of::<F>();
+    let trtri_smem = 3 * POTRF_BLOCK_SIZE * POTRF_SMEM_STRIDE * elem_bytes;
+    let max_smem = client.properties().hardware.max_shared_memory_size;
+    if use_plane && max_smem >= trtri_smem && m >= 256 && n >= 8 {
+        let is_lower = uplo == Uplo::Lower;
+        let macro_blk = if elem_bytes == 4 && m >= 1024 {
+            512usize
+        } else {
+            256usize
+        };
+        let num_macro = m.div_ceil(macro_blk);
+        let blocks_per_macro = macro_blk / 64;
+        let num_blocks_64 = num_macro * blocks_per_macro;
+
+        let inv_elems = num_macro * macro_blk * macro_blk;
+        let inv_handle = client.empty(inv_elems * elem_bytes);
+        let inv_raw = RawBuf::new(&inv_handle, inv_elems);
+
+        let max_cur = macro_blk / 2;
+        let tmp_elems = num_macro * max_cur * max_cur;
+        let tmp_handle = client.empty(tmp_elems * elem_bytes);
+        let tmp_raw = RawBuf::new(&tmp_handle, tmp_elems);
+
+        let ldy = (m + 3) & !3;
+        let y_elems = ldy * n;
+        let y_handle = client.empty(y_elems * elem_bytes);
+        let y_raw = RawBuf::new(&y_handle, y_elems);
+
+        let a_raw = factor.raw_buf();
+        let lda = factor.ld();
+        let b_raw = b.raw_buf();
+        let ldb = b.ld();
+
+        // 1. Invert all 64x64 diagonal sub-blocks in parallel, then recursively double to macro_blk.
+        unsafe {
+            trtri_64_batched_kernel::launch_unchecked::<F>(
+                client,
+                CubeCount::Static(num_blocks_64 as u32, 1, 1),
+                CubeDim::new_2d(POTRF_BLOCK_SIZE as u32, 8),
+                a_raw.as_arg(),
+                inv_raw.as_arg(),
+                m as u32,
+                lda as u32,
+                macro_blk as u32,
+                is_lower,
+            );
+        }
+        let mut cur = 64usize;
+        while cur < macro_blk {
+            let num_pairs = num_macro * (macro_blk / (2 * cur));
+            let tiles = (cur / 32) as u32;
+            unsafe {
+                trtri_combine_step1_kernel::launch_unchecked::<F>(
+                    client,
+                    CubeCount::Static(tiles, tiles, num_pairs as u32),
+                    CubeDim::new_2d(16, 16),
+                    a_raw.as_arg(),
+                    inv_raw.as_arg(),
+                    tmp_raw.as_arg(),
+                    m as u32,
+                    lda as u32,
+                    cur as u32,
+                    macro_blk as u32,
+                    is_lower,
+                );
+                trtri_combine_step2_kernel::launch_unchecked::<F>(
+                    client,
+                    CubeCount::Static(tiles, tiles, num_pairs as u32),
+                    CubeDim::new_2d(16, 16),
+                    inv_raw.as_arg(),
+                    tmp_raw.as_arg(),
+                    cur as u32,
+                    macro_blk as u32,
+                    is_lower,
+                );
+            }
+            cur *= 2;
+        }
+
+        // 2. Forward solve: op1(factor) * Y = B (writes Y into y_raw, updates remaining rows of B).
+        for b_idx in 0..num_macro {
+            let k = b_idx * macro_blk;
+            let jb = macro_blk.min(m - k);
+            let inv_off = b_idx * macro_blk * macro_blk;
+            gemm_submatrix(
+                client,
+                t1,
+                Transpose::NoTrans,
+                jb,
+                n,
+                jb,
+                one,
+                inv_raw,
+                inv_off,
+                macro_blk,
+                b_raw,
+                k,
+                ldb,
+                zero,
+                y_raw,
+                k,
+                ldy,
+            );
+            let rem = m - (k + jb);
+            if rem > 0 {
+                let a_sub_off = match t1 {
+                    Transpose::NoTrans => (k + jb) + k * lda,
+                    Transpose::Trans => k + (k + jb) * lda,
+                };
+                gemm_submatrix(
+                    client,
+                    t1,
+                    Transpose::NoTrans,
+                    rem,
+                    n,
+                    jb,
+                    neg_one,
+                    a_raw,
+                    a_sub_off,
+                    lda,
+                    y_raw,
+                    k,
+                    ldy,
+                    one,
+                    b_raw,
+                    k + jb,
+                    ldb,
+                );
+            }
+        }
+
+        // 3. Backward solve: op2(factor) * X = Y (writes X back into b_raw, updates above rows of Y).
+        for b_idx in (0..num_macro).rev() {
+            let k = b_idx * macro_blk;
+            let jb = macro_blk.min(m - k);
+            let inv_off = b_idx * macro_blk * macro_blk;
+            gemm_submatrix(
+                client,
+                t2,
+                Transpose::NoTrans,
+                jb,
+                n,
+                jb,
+                one,
+                inv_raw,
+                inv_off,
+                macro_blk,
+                y_raw,
+                k,
+                ldy,
+                zero,
+                b_raw,
+                k,
+                ldb,
+            );
+            if k > 0 {
+                let a_sub_off = match t2 {
+                    Transpose::NoTrans => k * lda,
+                    Transpose::Trans => k,
+                };
+                gemm_submatrix(
+                    client,
+                    t2,
+                    Transpose::NoTrans,
+                    k,
+                    n,
+                    jb,
+                    neg_one,
+                    a_raw,
+                    a_sub_off,
+                    lda,
+                    b_raw,
+                    k,
+                    ldb,
+                    one,
+                    y_raw,
+                    0,
+                    ldy,
+                );
+            }
+        }
+
+        return Ok(());
+    }
 
     trsm_submatrix(
         client,
@@ -5581,8 +6994,8 @@ pub fn potrs_uplo<F: Float + CubeElement + num_traits::Float>(
         uplo,
         t1,
         Diag::NonUnit,
-        b.nrows(),
-        b.ncols(),
+        m,
+        n,
         one,
         factor.raw_buf(),
         0,
@@ -5597,8 +7010,8 @@ pub fn potrs_uplo<F: Float + CubeElement + num_traits::Float>(
         uplo,
         t2,
         Diag::NonUnit,
-        b.nrows(),
-        b.ncols(),
+        m,
+        n,
         one,
         factor.raw_buf(),
         0,

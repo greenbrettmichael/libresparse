@@ -4,7 +4,11 @@
 //!
 //! Runs across CUDA (`f32`/`f64`), WGPU-SPIRV (`f32`/`f64`), and WGPU (`f32`).
 
-#![cfg(any(feature = "cuda", feature = "wgpu"))]
+#![cfg(any(
+    feature = "cuda",
+    feature = "wgpu",
+    all(feature = "metal-native", target_vendor = "apple")
+))]
 
 mod common;
 
@@ -1214,5 +1218,13 @@ backend_suite!(
     wgpu_f32,
     cubecl::wgpu::WgpuRuntime,
     common::shared_wgpu_client(),
+    f32
+);
+
+#[cfg(all(feature = "metal-native", target_vendor = "apple"))]
+backend_suite!(
+    metal_native_f32,
+    cubecl::metal::MetalRuntime,
+    libresparse::GpuContext::metal_native_default().into_client(),
     f32
 );
