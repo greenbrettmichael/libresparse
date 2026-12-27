@@ -1498,9 +1498,22 @@ fn gemm_tile128_vec4_kernel<F: Float + CubeElement>(
     let c_off4 = c_off4_u32 as usize;
     let ldc4 = ldc4_u32 as usize;
 
-    let row_start4 = (CUBE_POS_X as usize) * 32;
+    // L2-friendly CTA swizzling: group 8 M-blocks across N-strips for simultaneous A & B L2 reuse.
+    let gx = CUBE_COUNT_X as usize;
+    let gy = CUBE_COUNT_Y as usize;
+    let linear = (CUBE_POS_Y as usize) * gx + (CUBE_POS_X as usize);
+    let group_size = 8usize * gy;
+    let group_id = linear / group_size;
+    let first_m = group_id * 8usize;
+    let rem_m = gx - first_m;
+    let group_m = if rem_m < 8usize { rem_m } else { 8usize };
+    let rem = linear - group_id * group_size;
+    let bm = first_m + (rem % group_m);
+    let bn = rem / group_m;
+
+    let row_start4 = bm * 32;
     let row_start = row_start4 * 4;
-    let col_start4 = (CUBE_POS_Y as usize) * 32;
+    let col_start4 = bn * 32;
     let col_start = col_start4 * 4;
 
     let mut slice = 0usize;
@@ -8811,11 +8824,34 @@ pub(crate) fn gemm_submatrix<F: Float + CubeElement + num_traits::Float>(
         && (c.len & 3) == 0
     {
         let can_smem_vec4_cast = matches!(client.name(), "cuda" | "hip" | "wgpu<msl>" | "metal");
-        let max_smem = client.properties().hardware.max_shared_memory_size;
+        let hw = &client.properties().hardware;
+        let max_smem = hw.max_shared_memory_size;
         let gx128 = m.div_ceil(TILE128);
         let gy128 = n.div_ceil(TILE128);
         let blocks128 = gx128 * gy128;
-        if max_smem >= 18 * 1024 && blocks128 >= 512 && k >= 128 {
+        let use_tile128 = if max_smem >= 18 * 1024 && k >= 128 {
+            if let Some(sms) = hw.num_streaming_multiprocessors {
+                // 256-thread 128×128 tile runs at 2 CTAs/SM and has 1.5× higher arithmetic
+                // intensity than 64×128 (32 vs 21.3 FLOP/B). Prefer it whenever it fills at least
+                // one full wave without severe tail-wave quantization (e.g., 256 CTAs on 128-SM
+                // RTX 4090 = 100%, or 64..256 CTAs on 8..16-CU AMD APUs = 100%; falls back to
+                // 64×128 on 76-SM mobile GPUs at N=2048 or on 128-SM GPUs at N=1024).
+                let cap = (sms as usize).max(1) * 2;
+                let waves = blocks128.div_ceil(cap);
+                blocks128 >= cap && blocks128 * 100 >= waves * cap * 88
+            } else if hw.plane_size_min <= 16 {
+                // Narrow-subgroup / bandwidth-bound iGPUs (e.g., Intel UHD/Xe Mesa ANV):
+                // 128×128 cuts global memory traffic by 1.5× and saturates all EUs at >= 64 CTAs.
+                blocks128 >= 64
+            } else {
+                // Discrete/APU Vulkan/WGSL backends with >= 18 KB SMEM: 128×128 at N >= 2048,
+                // 64×128 for 1024..1536 where higher CTA count avoids split-K.
+                blocks128 >= 256
+            }
+        } else {
+            false
+        };
+        if use_tile128 {
             unsafe {
                 gemm_tile128_vec4_kernel::launch_unchecked::<F>(
                     client,
