@@ -706,7 +706,7 @@ fn run_precision_suite<F: BenchFloat>(
         record_and_print(results, "csr_spgemm_2d_128", prec, cell);
     }
 
-    // 10. sparse_cholesky_2d_128 (factorize + solve, AMD ordering)
+    // 10. sparse_cholesky_2d_128 (factorize + solve, Auto ordering -> NestedDissection)
     if should_run("sparse_cholesky_2d_128", filter) {
         cleanup_pool(client);
         let cell = run_guarded(|| {
@@ -718,7 +718,7 @@ fn run_precision_suite<F: BenchFloat>(
             let b = DeviceVec::from_slice(client, &b_h);
             let mut x = DeviceVec::<F>::zeros(client, n);
             let mut solver =
-                SparseCholesky::<F>::analyze(client, n, &rp, &ci, Ordering::Amd).unwrap();
+                SparseCholesky::<F>::analyze(client, n, &rp, &ci, Ordering::Auto).unwrap();
 
             solver.factorize_device_status(client, &a).unwrap();
             solver.solve(client, &b, &mut x).unwrap();

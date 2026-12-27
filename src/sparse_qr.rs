@@ -308,6 +308,22 @@ impl SymbolicQr {
 
         // 1. Compute fill-reducing column permutation.
         let perm_initial = match ordering {
+            Ordering::Auto => {
+                let max_row_nnz = (0..nrows)
+                    .map(|r| (row_ptr[r + 1] - row_ptr[r]) as usize)
+                    .max()
+                    .unwrap_or(0);
+                if ncols >= 8_000 && max_row_nnz <= 64 {
+                    let adj = build_ata_adjacency(nrows, ncols, row_ptr, col_ind);
+                    if crate::ordering::should_use_nested_dissection(ncols, &adj) {
+                        nested_dissection_order(ncols, &adj)
+                    } else {
+                        colamd_order(nrows, ncols, row_ptr, col_ind)
+                    }
+                } else {
+                    colamd_order(nrows, ncols, row_ptr, col_ind)
+                }
+            }
             Ordering::Natural => (0..ncols).collect(),
             Ordering::Colamd => colamd_order(nrows, ncols, row_ptr, col_ind),
             Ordering::Amd => {

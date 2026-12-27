@@ -288,17 +288,17 @@ pub fn run<F: BenchFloat>(
             let b =
                 ComplexDeviceVec::from_real_imag(client, &vec![one; n], &vec![zero; n]).unwrap();
             let mut x = ComplexDeviceVec::<F>::zeros(client, n);
-            let mut chol = ComplexSparseCholesky::analyze_csr(client, &a, Ordering::Amd).unwrap();
+            let mut chol = ComplexSparseCholesky::analyze_csr(client, &a, Ordering::Auto).unwrap();
             let mut ldlt = ComplexSparseLdlt::analyze_csr(
                 client,
                 &a,
                 ComplexSymmetry::Hermitian,
-                Ordering::Amd,
+                Ordering::Auto,
                 LdltConfig::default(),
             )
             .unwrap();
-            let mut lu = ComplexSparseLu::analyze_csr(client, &a, Ordering::Colamd).unwrap();
-            let mut qr = ComplexSparseQr::analyze_csr(client, &a, Ordering::Colamd).unwrap();
+            let mut lu = ComplexSparseLu::analyze_csr(client, &a, Ordering::Auto).unwrap();
+            let mut qr = ComplexSparseQr::analyze_csr(client, &a, Ordering::Auto).unwrap();
             let ms = time_median_ms(client, 1, 3, || {
                 chol.factorize(client, &a).unwrap();
                 chol.solve(client, &b, &mut x).unwrap();
@@ -330,16 +330,16 @@ pub fn run<F: BenchFloat>(
                 ComplexDeviceVec::from_real_imag(client, &vec![one; n], &vec![zero; n]).unwrap();
             let mut x = ComplexDeviceVec::<F>::zeros(client, n);
             let mut chol =
-                ComplexSparseCholesky64::analyze_csr64(client, &a, Ordering::Amd).unwrap();
+                ComplexSparseCholesky64::analyze_csr64(client, &a, Ordering::Auto).unwrap();
             let mut ldlt = ComplexSparseLdlt64::analyze_csr64(
                 client,
                 &a,
-                Ordering::Amd,
+                Ordering::Auto,
                 ComplexSymmetry::Hermitian,
             )
             .unwrap();
-            let mut lu = ComplexSparseLu64::analyze_csr64(client, &a, Ordering::Colamd).unwrap();
-            let mut qr = ComplexSparseQr64::analyze_csr64(client, &a, Ordering::Colamd).unwrap();
+            let mut lu = ComplexSparseLu64::analyze_csr64(client, &a, Ordering::Auto).unwrap();
+            let mut qr = ComplexSparseQr64::analyze_csr64(client, &a, Ordering::Auto).unwrap();
             let ms = time_median_ms(client, 1, 3, || {
                 chol.factorize(client, &a).unwrap();
                 chol.solve(client, &b, &mut x).unwrap();

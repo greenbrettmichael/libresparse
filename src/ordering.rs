@@ -45,12 +45,18 @@ const NONE: usize = usize::MAX;
 /// factorization.
 ///
 /// # Choosing an Ordering
-/// - **[`Ordering::Amd`]**: best general-purpose default for symmetric positive definite (SPD) and
-///   symmetric indefinite systems up to medium-large scale (fast analysis, low fill on irregular
-///   graphs and 2D problems).
-/// - **[`Ordering::NestedDissection`]**: preferred for large 3D meshes, finite-element stiffness
-///   matrices, and large bundle-adjustment / SLAM graphs where global vertex separators yield
-///   asymptotically lower fill and shallower, wider elimination trees for GPU parallelism.
+/// - **[`Ordering::Auto`]** *(default)*: automatically selects [`Ordering::NestedDissection`] on
+///   large 2D/general sparse meshes (`n ≥ 16,384`, average off-diagonal degree `≥ 3`) and
+///   medium-to-large 3D / high-order FEM graphs (`n ≥ 8,000`, average off-diagonal degree `≥ 5.5`,
+///   without a global dense hub), and falls back to [`Ordering::Amd`] (or [`Ordering::Colamd`] for
+///   rectangular QR) below those thresholds so small problems avoid multilevel dissection overhead.
+/// - **[`Ordering::Amd`]**: fast general-purpose ordering for symmetric positive definite (SPD)
+///   and symmetric indefinite systems up to medium scale (fast analysis, low fill on irregular
+///   graphs, 1D/banded systems, and small 2D problems).
+/// - **[`Ordering::NestedDissection`]**: explicitly forces multilevel nested dissection, preferred
+///   for large 2D/3D meshes, finite-element stiffness matrices, and large bundle-adjustment / SLAM
+///   graphs where global vertex separators yield asymptotically lower fill and shallower, wider
+///   elimination trees for GPU parallelism.
 /// - **[`Ordering::Colamd`]**: preferred for nonsymmetric sparse LU (`P_r D_r A D_c P_c = L U`)
 ///   and rectangular sparse QR (`A P = Q R`) because it bounds fill in `Aᵀ A` directly from the
 ///   nonsymmetric/rectangular sparsity pattern.
@@ -61,8 +67,18 @@ const NONE: usize = usize::MAX;
 ///   ordered externally or for benchmarking fill reduction.
 /// - **[`Ordering::Custom`]**: injects a user-computed permutation (e.g., from [`multicolor_order`]
 ///   or an external partitioner such as METIS/SCOTCH).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Ordering {
+    /// Automatic heuristic selection between [`Ordering::Amd`] / [`Ordering::Colamd`] and
+    /// [`Ordering::NestedDissection`] based on graph size and connectivity.
+    ///
+    /// Uses [`Ordering::NestedDissection`] when `n ≥ 16,384` (with average off-diagonal degree
+    /// `≥ 3`) or `n ≥ 8,000` (with average off-diagonal degree `≥ 5.5`, e.g., `20³`+ 3D meshes and
+    /// higher-order FEM) and no single vertex acts as a global dense hub (`max_deg < n / 4`).
+    /// Otherwise uses [`Ordering::Amd`] for symmetric/envelope factorizations and
+    /// [`Ordering::Colamd`] for rectangular QR.
+    #[default]
+    Auto,
     /// Identity permutation (`P = I`), preserving the caller's original row/column numbering.
     Natural,
     /// Approximate Minimum Degree (AMD) fill-reducing ordering (Amestoy, Davis & Duff 1996, 2004).
@@ -2560,6 +2576,49 @@ pub fn csr_bandwidth_and_profile(
     (max_bw, profile)
 }
 
+/// Heuristic selector for [`Ordering::Auto`] on an undirected symmetric adjacency graph `adj`
+/// (`n` vertices, no self-loops).
+///
+/// Returns `true` when multilevel [`Ordering::NestedDissection`] is expected to outperform
+/// [`Ordering::Amd`] on GPU supernodal factorization:
+/// - large 2D / general sparse meshes (`n ≥ 16,384` and average off-diagonal degree `≥ 3.0`), or
+/// - medium-to-large 3D / higher-order FEM graphs (`n ≥ 8,000` and average off-diagonal degree
+///   `≥ 5.5`).
+///
+/// Graphs dominated by a global dense hub (`max_deg * 4 ≥ n`) or ultra-sparse 1D/tree structures
+/// (`avg_deg < 3.0`) always select [`Ordering::Amd`].
+pub(crate) fn should_use_nested_dissection(n: usize, adj: &[Vec<usize>]) -> bool {
+    if n < 8_000 {
+        return false;
+    }
+    let mut two_e = 0usize;
+    let mut max_deg = 0usize;
+    for nbrs in adj {
+        let d = nbrs.len();
+        two_e += d;
+        if d > max_deg {
+            max_deg = d;
+        }
+    }
+    if max_deg.saturating_mul(4) >= n {
+        return false;
+    }
+    if two_e.saturating_mul(2) >= n.saturating_mul(11) {
+        return true;
+    }
+    n >= 16_384 && two_e >= n.saturating_mul(3)
+}
+
+/// Compute a fill-reducing permutation on an undirected adjacency graph using the
+/// [`Ordering::Auto`] heuristic ([`should_use_nested_dissection`]).
+pub(crate) fn auto_symmetric_order(n: usize, adj: &[Vec<usize>]) -> Vec<usize> {
+    if should_use_nested_dissection(n, adj) {
+        nested_dissection_order(n, adj)
+    } else {
+        amd_order(n, adj)
+    }
+}
+
 /// Resolve any [`Ordering`] into a concrete permutation vector `perm` (`new_idx -> orig_idx`) for
 /// a square CSR pattern `(n, row_ptr, col_ind)`.
 pub(crate) fn resolve_square_ordering(
@@ -2569,6 +2628,10 @@ pub(crate) fn resolve_square_ordering(
     ordering: &Ordering,
 ) -> crate::error::Result<Vec<usize>> {
     match ordering {
+        Ordering::Auto => {
+            let adj = symmetric_adj_from_csr(n, row_ptr, col_ind);
+            Ok(auto_symmetric_order(n, &adj))
+        }
         Ordering::Natural => Ok((0..n).collect()),
         Ordering::Amd => {
             let adj = symmetric_adj_from_csr(n, row_ptr, col_ind);
@@ -2785,4 +2848,104 @@ pub fn csr_permute_symmetric<F: cubecl::prelude::Float + cubecl::prelude::CubeEl
         });
     }
     csr_permute(client, a, perm, perm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn grid_2d_adj(g: usize) -> Vec<Vec<usize>> {
+        let n = g * g;
+        let mut adj = vec![Vec::new(); n];
+        for r in 0..g {
+            for c in 0..g {
+                let u = r * g + c;
+                if r > 0 {
+                    adj[u].push((r - 1) * g + c);
+                }
+                if r + 1 < g {
+                    adj[u].push((r + 1) * g + c);
+                }
+                if c > 0 {
+                    adj[u].push(r * g + c - 1);
+                }
+                if c + 1 < g {
+                    adj[u].push(r * g + c + 1);
+                }
+            }
+        }
+        adj
+    }
+
+    fn grid_3d_adj(g: usize) -> Vec<Vec<usize>> {
+        let n = g * g * g;
+        let mut adj = vec![Vec::new(); n];
+        for z in 0..g {
+            for y in 0..g {
+                for x in 0..g {
+                    let u = (z * g + y) * g + x;
+                    if x > 0 {
+                        adj[u].push(u - 1);
+                    }
+                    if x + 1 < g {
+                        adj[u].push(u + 1);
+                    }
+                    if y > 0 {
+                        adj[u].push(u - g);
+                    }
+                    if y + 1 < g {
+                        adj[u].push(u + g);
+                    }
+                    if z > 0 {
+                        adj[u].push(u - g * g);
+                    }
+                    if z + 1 < g {
+                        adj[u].push(u + g * g);
+                    }
+                }
+            }
+        }
+        adj
+    }
+
+    #[test]
+    fn auto_ordering_heuristic_selection() {
+        assert_eq!(Ordering::default(), Ordering::Auto);
+
+        // Small 2D (64^2 = 4,096) and small 3D (16^3 = 4,096) -> AMD.
+        let adj_2d_64 = grid_2d_adj(64);
+        assert!(!should_use_nested_dissection(adj_2d_64.len(), &adj_2d_64));
+        let adj_3d_16 = grid_3d_adj(16);
+        assert!(!should_use_nested_dissection(adj_3d_16.len(), &adj_3d_16));
+
+        // Large 2D (128^2 = 16,384) and medium 3D (24^3 = 13,824) -> NestedDissection.
+        let adj_2d_128 = grid_2d_adj(128);
+        assert!(should_use_nested_dissection(adj_2d_128.len(), &adj_2d_128));
+        let adj_3d_24 = grid_3d_adj(24);
+        assert!(should_use_nested_dissection(adj_3d_24.len(), &adj_3d_24));
+
+        // Large 1D path (n = 20,000, avg_deg ~ 2) -> AMD.
+        let n_path = 20_000usize;
+        let mut adj_path = vec![Vec::new(); n_path];
+        for i in 0..n_path {
+            if i > 0 {
+                adj_path[i].push(i - 1);
+            }
+            if i + 1 < n_path {
+                adj_path[i].push(i + 1);
+            }
+        }
+        assert!(!should_use_nested_dissection(n_path, &adj_path));
+
+        // Large 2D mesh plus a global dense hub vertex -> AMD.
+        let mut adj_hub = grid_2d_adj(128);
+        let hub = adj_hub.len() - 1;
+        for u in 0..hub {
+            if !adj_hub[u].contains(&hub) {
+                adj_hub[u].push(hub);
+                adj_hub[hub].push(u);
+            }
+        }
+        assert!(!should_use_nested_dissection(adj_hub.len(), &adj_hub));
+    }
 }

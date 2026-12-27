@@ -520,10 +520,10 @@ pub fn run<F: BenchFloat>(
             let n = a.nrows();
             let b = DeviceVec::from_slice(client, &vec![one; n]);
             let mut x = DeviceVec::<F>::zeros(client, n);
-            let mut chol = SparseCholesky64::analyze_csr64(client, &a, Ordering::Amd).unwrap();
-            let mut ldlt = SparseLdlt64::analyze_csr64(client, &a, Ordering::Amd).unwrap();
+            let mut chol = SparseCholesky64::analyze_csr64(client, &a, Ordering::Auto).unwrap();
+            let mut ldlt = SparseLdlt64::analyze_csr64(client, &a, Ordering::Auto).unwrap();
             let mut lu = SparseLu64::analyze_csr64(client, &a, SparseLuConfig::default()).unwrap();
-            let mut qr = SparseQr64::analyze_csr64(client, &a, Ordering::Colamd).unwrap();
+            let mut qr = SparseQr64::analyze_csr64(client, &a, Ordering::Auto).unwrap();
             let ms = time_median_ms(client, 1, 3, || {
                 chol.factorize(client, &a).unwrap();
                 chol.solve(client, &b, &mut x).unwrap();
@@ -552,7 +552,7 @@ pub fn run<F: BenchFloat>(
             let n = a.nrows();
             let b = DeviceVec::from_slice(client, &vec![one; n]);
             let mut x = DeviceVec::<F>::zeros(client, n);
-            let mut solver = SparseLdlt::analyze_csr(client, &a, Ordering::Amd).unwrap();
+            let mut solver = SparseLdlt::analyze_csr(client, &a, Ordering::Auto).unwrap();
             let ms = time_median_ms(client, 1, 5, || {
                 solver.factorize(client, &a).unwrap();
                 solver.solve(client, &b, &mut x).unwrap();
@@ -575,7 +575,7 @@ pub fn run<F: BenchFloat>(
             let a = CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap();
             let b = DeviceVec::from_slice(client, &vec![one; n]);
             let mut x = DeviceVec::<F>::zeros(client, n);
-            let mut solver = SparseLu::analyze_csr(client, &a, Ordering::Colamd).unwrap();
+            let mut solver = SparseLu::analyze_csr(client, &a, Ordering::Auto).unwrap();
             let ms = time_median_ms(client, 1, 5, || {
                 solver.factorize(client, &a).unwrap();
                 solver.solve(client, &b, &mut x).unwrap();
@@ -598,7 +598,7 @@ pub fn run<F: BenchFloat>(
             let n = a.nrows();
             let b = DeviceVec::from_slice(client, &vec![one; n]);
             let mut x = DeviceVec::<F>::zeros(client, n);
-            let mut solver = SparseQr::analyze_csr(client, &a, Ordering::Colamd).unwrap();
+            let mut solver = SparseQr::analyze_csr(client, &a, Ordering::Auto).unwrap();
             let ms = time_median_ms(client, 1, 3, || {
                 solver.factorize(client, &a).unwrap();
                 solver.solve(client, &b, &mut x).unwrap();
@@ -631,13 +631,13 @@ pub fn run<F: BenchFloat>(
                 .map(|_| DeviceVec::<F>::zeros(client, n))
                 .collect();
             let mut bchol =
-                BatchedSparseCholesky::analyze_uniform(client, &mats[0], batch, Ordering::Amd)
+                BatchedSparseCholesky::analyze_uniform(client, &mats[0], batch, Ordering::Auto)
                     .unwrap();
             let mut bldlt = BatchedSparseLdlt::analyze_uniform(
                 client,
                 &mats[0],
                 batch,
-                Ordering::Amd,
+                Ordering::Auto,
                 LdltConfig::default(),
             )
             .unwrap();
@@ -679,13 +679,13 @@ pub fn run<F: BenchFloat>(
                 &a,
                 &schur_idx,
                 SchurFactorKind::Cholesky,
-                Ordering::Amd,
+                Ordering::Auto,
             )
             .unwrap();
             let mut hybrid = HybridSparseCholesky::analyze_csr(
                 client,
                 &a,
-                Ordering::Amd,
+                Ordering::Auto,
                 HybridMemoryConfig::default(),
             )
             .unwrap();
@@ -722,7 +722,7 @@ pub fn run<F: BenchFloat>(
                 let b = DeviceVec::from_slice(client, &vec![1.0_f64; n]);
                 let mut x = DeviceVec::<f64>::zeros(client, n);
                 let mut solver32 =
-                    SparseCholesky::analyze_csr(client, &a32, Ordering::Amd).unwrap();
+                    SparseCholesky::analyze_csr(client, &a32, Ordering::Auto).unwrap();
                 let cfg = RefinementConfig::default();
                 let ms = time_median_ms(client, 1, 3, || {
                     let _ = mixed_precision_sparse_cholesky_solve(

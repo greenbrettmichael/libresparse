@@ -267,6 +267,7 @@ impl SymbolicCholesky {
 
         // 2. Compute fill-reducing ordering.
         let perm_initial = match ordering {
+            Ordering::Auto => crate::ordering::auto_symmetric_order(n, &adj),
             Ordering::Natural => (0..n).collect(),
             Ordering::Amd | Ordering::Colamd => amd_order(n, &adj),
             Ordering::NestedDissection => crate::ordering::nested_dissection_order(n, &adj),

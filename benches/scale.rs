@@ -2516,9 +2516,7 @@ fn run_mixed_precision(client: &Client, backend_name: &str) {
         let b_h: Vec<f64> = (0..n).map(|i| det_val(i as u64 + 999)).collect();
         let b64 = DeviceVec::from_slice(client, &b_h);
 
-        let mut sp64 =
-            SparseCholesky::<f64>::analyze(client, n, &rp, &ci, Ordering::NestedDissection)
-                .unwrap();
+        let mut sp64 = SparseCholesky::<f64>::analyze(client, n, &rp, &ci, Ordering::Auto).unwrap();
         let mut sp32 = SparseCholesky::<f32>::from_symbolic(client, sp64.symbolic().clone());
         let mut x64 = DeviceVec::<f64>::zeros(client, n);
 

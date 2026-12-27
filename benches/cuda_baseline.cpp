@@ -1,4 +1,4 @@
-// Native NVIDIA cuBLAS + cuSPARSE Tier 1 reference benchmark for `libresparse`.
+// Native NVIDIA cuBLAS + cuSPARSE reference benchmark for `libresparse`.
 //
 // Uses standard C++17 + NVRTC for the 5 tiny fused PCG update kernels so it compiles
 // cleanly with any host g++/clang++ version (including GCC 15+) without nvcc host-compiler issues.

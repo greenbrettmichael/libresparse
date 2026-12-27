@@ -903,8 +903,14 @@ mod nested_dissection_suite {
             sym_nd.nnz_l(),
             sym_amd.nnz_l()
         );
+        let sym_auto_3d = SymbolicCholesky::analyze(n3d, &rp3d, &ci3d, Ordering::Auto).unwrap();
+        assert_eq!(
+            sym_auto_3d.nnz_l(),
+            sym_nd.nnz_l(),
+            "Ordering::Auto should select NestedDissection on 20x20x20 3D grid"
+        );
 
-        // 5c. End-to-end SparseCholesky solve with Ordering::NestedDissection
+        // 5c. End-to-end SparseCholesky solve with Ordering::NestedDissection & Ordering::Auto
         let (n, rp, ci, vals) = build_poisson_2d::<F>(20, 20, 0.1);
         let a = CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap();
         let mut chol =
@@ -927,6 +933,13 @@ mod nested_dissection_suite {
         let mut x_sol = DeviceVec::zeros(client, n);
         chol.solve(client, &b_dev, &mut x_sol).unwrap();
         assert!(rel_err(&x_sol.to_vec(client).unwrap(), &x_true) < tol);
+
+        let mut chol_auto =
+            SparseCholesky::<F>::analyze(client, n, &rp, &ci, Ordering::Auto).unwrap();
+        chol_auto.factorize(client, &a).unwrap();
+        let mut x_auto = DeviceVec::zeros(client, n);
+        chol_auto.solve(client, &b_dev, &mut x_auto).unwrap();
+        assert!(rel_err(&x_auto.to_vec(client).unwrap(), &x_true) < tol);
     }
 
     pub fn check_nested_dissection<F: TestFloat>(client: &Client) {

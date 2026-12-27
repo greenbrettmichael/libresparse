@@ -69,23 +69,23 @@ sprs = { version = "0.11", optional = true }
 faer = { version = "0.24", optional = true }
 
 [[bench]]
-name = "tier1"
+name = "blas1_spmv_pcg"
 harness = false
 
 [[bench]]
-name = "tier2"
+name = "dense_blas_cholesky_qr"
 harness = false
 
 [[bench]]
-name = "tier3"
+name = "sparse_cholesky"
 harness = false
 
 [[bench]]
-name = "tier4"
+name = "krylov_and_refinement"
 harness = false
 
 [[bench]]
-name = "tier5"
+name = "sparse_ops_and_ldlt"
 harness = false
 
 [[bench]]
@@ -93,59 +93,59 @@ name = "scale"
 harness = false
 
 [[bench]]
-name = "tier6"
+name = "sparse_lu_qr_and_batched"
 harness = false
 
 [[bench]]
-name = "tier7"
+name = "vbsr_schur_and_ls"
 harness = false
 
 [[bench]]
-name = "tier8"
+name = "bsr_and_amg"
 harness = false
 
 [[bench]]
-name = "tier9"
+name = "sparse_spectral"
 harness = false
 
 [[bench]]
-name = "tier10"
+name = "preconditioners"
 harness = false
 
 [[bench]]
-name = "tier11"
+name = "dense_spectral_and_rank"
 harness = false
 
 [[bench]]
-name = "scale_tier7_11"
+name = "scale_solvers"
 harness = false
 
 [[bench]]
-name = "tier12"
+name = "complex"
 harness = false
 
 [[bench]]
-name = "scale_tier12"
+name = "scale_complex"
 harness = false
 
 [[bench]]
-name = "tier13"
+name = "matfun_and_csr64"
 harness = false
 
 [[bench]]
-name = "tier14"
+name = "control_equations"
 harness = false
 
 [[bench]]
-name = "tier15"
+name = "sparse_direct_extended"
 harness = false
 
 [[bench]]
-name = "tier16"
+name = "sparse_formats_and_schwarz"
 harness = false
 
 [[bench]]
-name = "tier17"
+name = "optimization_and_nonlinear"
 harness = false
 
 [[bench]]

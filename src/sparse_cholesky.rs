@@ -322,12 +322,14 @@ fn batched_large_extend_add_kernel<F: Float>(
 /// One 32-thread workgroup handles one supernode while keeping `L_11` (with pre-inverted diagonal)
 /// resident in shared memory (`32 * 33 * sizeof(F) <= 8.4 KB`).
 #[cube(launch_unchecked)]
+#[allow(clippy::collapsible_if)]
 fn batched_snode_potrf_trsm_kernel<F: Float>(
     l_values: &mut [F],
     status: &mut [i32],
     snode_meta: &[u32],
     snode_ids: &[u32],
     num_snodes: u32,
+    #[comptime] use_plane: bool,
 ) {
     let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
     if bidx >= num_snodes as usize {
@@ -352,9 +354,9 @@ fn batched_snode_potrf_trsm_kernel<F: Float>(
     let val_off = snode_meta[base + 3] as usize;
 
     let mut smem = Shared::<[F]>::new_slice(SMALL_SNODE_COLS * SMALL_SMEM_STRIDE);
-    let mut s_inv = Shared::<[F]>::new_slice(1usize);
 
     // Load lower triangle of L_11 into smem[col * SMALL_SMEM_STRIDE + row].
+    // Lane `tid` owns row `tid` exclusively throughout `potrf` in the `use_plane` path.
     if tid < ncols {
         let mut c = 0usize;
         while c <= tid {
@@ -362,86 +364,303 @@ fn batched_snode_potrf_trsm_kernel<F: Float>(
             c += 1;
         }
     }
-    sync_cube();
 
-    // Unblocked shared-memory Cholesky factorization of L_11.
-    let mut k = 0usize;
-    while k < ncols {
-        if tid == 0 {
-            let diag = smem[k * SMALL_SMEM_STRIDE + k];
-            if diag > F::new(0.0_f32) {
-                let r = F::sqrt(diag);
-                smem[k * SMALL_SMEM_STRIDE + k] = r;
-                s_inv[0] = F::new(1.0_f32) / r;
+    if comptime!(use_plane) {
+        let mut s_x = Shared::<[F]>::new_slice(8 * SMALL_SMEM_STRIDE);
+        let zero = F::new(0.0_f32);
+        let one = F::new(1.0_f32);
+
+        // Zero-barrier single-warp SMEM Cholesky: each lane `tid` exclusively reads/writes row
+        // `tid` (`smem[c * 33 + tid]`) and exchanges pivot column entries via `plane_shuffle`.
+        let mut broken = false;
+        let mut k = 0usize;
+        while k < ncols && !broken {
+            let mut ok_local = 0u32;
+            let mut inv_local = zero;
+            if tid == k {
+                let diag = smem[k * SMALL_SMEM_STRIDE + k];
+                if diag > zero {
+                    let r = F::sqrt(diag);
+                    smem[k * SMALL_SMEM_STRIDE + k] = r;
+                    inv_local = one / r;
+                    ok_local = 1u32;
+                } else {
+                    status[0] = (col_start + k + 1) as i32;
+                }
+            }
+            let k_u32 = k as u32;
+            let ok = plane_shuffle(ok_local, k_u32);
+            let inv = plane_shuffle(inv_local, k_u32);
+            if ok == 0u32 {
+                broken = true;
             } else {
-                status[0] = (col_start + k + 1) as i32;
-                s_flag[0] = 1;
+                let l_rk = if tid > k && tid < ncols {
+                    let v = smem[k * SMALL_SMEM_STRIDE + tid] * inv;
+                    smem[k * SMALL_SMEM_STRIDE + tid] = v;
+                    v
+                } else {
+                    zero
+                };
+                let mut c = k + 1;
+                while c < ncols {
+                    let l_ck = plane_shuffle(l_rk, c as u32);
+                    if tid >= c && tid < ncols {
+                        let idx = c * SMALL_SMEM_STRIDE + tid;
+                        smem[idx] = fma(-l_rk, l_ck, smem[idx]);
+                    }
+                    c += 1;
+                }
+                k += 1;
             }
         }
-        sync_cube();
-
-        if s_flag[0] != 0 {
-            break;
+        if broken {
+            terminate!();
         }
 
-        let inv = s_inv[0];
-        if tid > k && tid < ncols {
-            smem[k * SMALL_SMEM_STRIDE + tid] *= inv;
-        }
-        sync_cube();
-
-        if tid > k && tid < ncols {
-            let l_rk = smem[k * SMALL_SMEM_STRIDE + tid];
-            let mut c = k + 1;
+        // Write factored L_11 back to global memory and cache 1 / L[tid, tid] in a register.
+        let mut inv_self = zero;
+        if tid < ncols {
+            let mut c = 0usize;
             while c <= tid {
-                let l_ck = smem[k * SMALL_SMEM_STRIDE + c];
-                let idx = c * SMALL_SMEM_STRIDE + tid;
-                let cur = smem[idx];
-                smem[idx] = cur - l_rk * l_ck;
+                let val = smem[c * SMALL_SMEM_STRIDE + tid];
+                l_values[val_off + tid + c * nrows] = val;
+                if c == tid {
+                    inv_self = one / val;
+                }
                 c += 1;
             }
         }
         sync_cube();
 
-        k += 1;
-    }
-
-    if s_flag[0] != 0 {
-        terminate!();
-    }
-
-    // Write factored L_11 back to global memory and pre-invert diagonal in SMEM for TRSM.
-    if tid < ncols {
-        let mut c = 0usize;
-        while c <= tid {
-            let val = smem[c * SMALL_SMEM_STRIDE + tid];
-            l_values[val_off + tid + c * nrows] = val;
-            if c == tid {
-                smem[c * SMALL_SMEM_STRIDE + c] = F::new(1.0_f32) / val;
+        // Coalesced 8-row strip-staged warp-shuffle TRSM: L_21 <- L_21 * L_11^{-T}.
+        // Reads and writes each element of L_21 from global memory exactly once.
+        let m_off = nrows - ncols;
+        let r_l = tid & 7;
+        let c_l = tid >> 3usize;
+        let mut r0 = 0usize;
+        while r0 < m_off {
+            let rem_r = m_off - r0;
+            let mut nr = rem_r;
+            if nr > 8 {
+                nr = 8;
             }
-            c += 1;
-        }
-    }
-    sync_cube();
 
-    // Solve L_21 * L_11^T = A_21 in-place while L_11 remains in shared memory.
-    // Rows of L_21 are independent and accessed with unit stride across the 32 threads.
-    let m_off = nrows - ncols;
-    let mut i = tid;
-    while i < m_off {
-        let row_pos = val_off + ncols + i;
-        let mut col = 0usize;
-        while col < ncols {
-            let mut sum = l_values[row_pos + col * nrows];
-            let mut j = 0usize;
-            while j < col {
-                sum -= l_values[row_pos + j * nrows] * smem[j * SMALL_SMEM_STRIDE + col];
-                j += 1;
+            if r_l < nr {
+                let mut c = c_l;
+                while c < ncols {
+                    s_x[r_l * SMALL_SMEM_STRIDE + c] =
+                        l_values[val_off + ncols + r0 + r_l + c * nrows];
+                    c += 4;
+                }
             }
-            l_values[row_pos + col * nrows] = sum * smem[col * SMALL_SMEM_STRIDE + col];
-            col += 1;
+            sync_cube();
+
+            // Rows 0..min(4, nr) in registers.
+            let mut x0 = if tid < ncols { s_x[tid] } else { zero };
+            let mut x1 = if 1 < nr && tid < ncols {
+                s_x[SMALL_SMEM_STRIDE + tid]
+            } else {
+                zero
+            };
+            let mut x2 = if 2 < nr && tid < ncols {
+                s_x[2 * SMALL_SMEM_STRIDE + tid]
+            } else {
+                zero
+            };
+            let mut x3 = if 3 < nr && tid < ncols {
+                s_x[3 * SMALL_SMEM_STRIDE + tid]
+            } else {
+                zero
+            };
+            let mut kk = 0usize;
+            while kk < ncols {
+                if tid == kk {
+                    x0 *= inv_self;
+                    x1 *= inv_self;
+                    x2 *= inv_self;
+                    x3 *= inv_self;
+                }
+                let kk_u32 = kk as u32;
+                let xk0 = plane_shuffle(x0, kk_u32);
+                let xk1 = plane_shuffle(x1, kk_u32);
+                let xk2 = plane_shuffle(x2, kk_u32);
+                let xk3 = plane_shuffle(x3, kk_u32);
+                if tid > kk && tid < ncols {
+                    let l_ck = smem[kk * SMALL_SMEM_STRIDE + tid];
+                    x0 = fma(-l_ck, xk0, x0);
+                    x1 = fma(-l_ck, xk1, x1);
+                    x2 = fma(-l_ck, xk2, x2);
+                    x3 = fma(-l_ck, xk3, x3);
+                }
+                kk += 1;
+            }
+            if tid < ncols {
+                s_x[tid] = x0;
+                if 1 < nr {
+                    s_x[SMALL_SMEM_STRIDE + tid] = x1;
+                }
+                if 2 < nr {
+                    s_x[2 * SMALL_SMEM_STRIDE + tid] = x2;
+                }
+                if 3 < nr {
+                    s_x[3 * SMALL_SMEM_STRIDE + tid] = x3;
+                }
+            }
+
+            // Rows 4..nr (uniform across warp).
+            if nr > 4 {
+                let mut y0 = if tid < ncols {
+                    s_x[4 * SMALL_SMEM_STRIDE + tid]
+                } else {
+                    zero
+                };
+                let mut y1 = if 5 < nr && tid < ncols {
+                    s_x[5 * SMALL_SMEM_STRIDE + tid]
+                } else {
+                    zero
+                };
+                let mut y2 = if 6 < nr && tid < ncols {
+                    s_x[6 * SMALL_SMEM_STRIDE + tid]
+                } else {
+                    zero
+                };
+                let mut y3 = if 7 < nr && tid < ncols {
+                    s_x[7 * SMALL_SMEM_STRIDE + tid]
+                } else {
+                    zero
+                };
+                let mut kk2 = 0usize;
+                while kk2 < ncols {
+                    if tid == kk2 {
+                        y0 *= inv_self;
+                        y1 *= inv_self;
+                        y2 *= inv_self;
+                        y3 *= inv_self;
+                    }
+                    let kk_u32 = kk2 as u32;
+                    let yk0 = plane_shuffle(y0, kk_u32);
+                    let yk1 = plane_shuffle(y1, kk_u32);
+                    let yk2 = plane_shuffle(y2, kk_u32);
+                    let yk3 = plane_shuffle(y3, kk_u32);
+                    if tid > kk2 && tid < ncols {
+                        let l_ck = smem[kk2 * SMALL_SMEM_STRIDE + tid];
+                        y0 = fma(-l_ck, yk0, y0);
+                        y1 = fma(-l_ck, yk1, y1);
+                        y2 = fma(-l_ck, yk2, y2);
+                        y3 = fma(-l_ck, yk3, y3);
+                    }
+                    kk2 += 1;
+                }
+                if tid < ncols {
+                    s_x[4 * SMALL_SMEM_STRIDE + tid] = y0;
+                    if 5 < nr {
+                        s_x[5 * SMALL_SMEM_STRIDE + tid] = y1;
+                    }
+                    if 6 < nr {
+                        s_x[6 * SMALL_SMEM_STRIDE + tid] = y2;
+                    }
+                    if 7 < nr {
+                        s_x[7 * SMALL_SMEM_STRIDE + tid] = y3;
+                    }
+                }
+            }
+            sync_cube();
+
+            if r_l < nr {
+                let mut c = c_l;
+                while c < ncols {
+                    l_values[val_off + ncols + r0 + r_l + c * nrows] =
+                        s_x[r_l * SMALL_SMEM_STRIDE + c];
+                    c += 4;
+                }
+            }
+            if r0 + 8 < m_off {
+                sync_cube();
+            }
+            r0 += 8;
         }
-        i += 32;
+    } else {
+        let mut s_inv = Shared::<[F]>::new_slice(1usize);
+        sync_cube();
+
+        // Unblocked shared-memory Cholesky factorization of L_11 (portable WGSL path).
+        let mut k = 0usize;
+        while k < ncols {
+            if tid == 0 {
+                let diag = smem[k * SMALL_SMEM_STRIDE + k];
+                if diag > F::new(0.0_f32) {
+                    let r = F::sqrt(diag);
+                    smem[k * SMALL_SMEM_STRIDE + k] = r;
+                    s_inv[0] = F::new(1.0_f32) / r;
+                } else {
+                    status[0] = (col_start + k + 1) as i32;
+                    s_flag[0] = 1;
+                }
+            }
+            sync_cube();
+
+            if s_flag[0] != 0 {
+                break;
+            }
+
+            let inv = s_inv[0];
+            if tid > k && tid < ncols {
+                smem[k * SMALL_SMEM_STRIDE + tid] *= inv;
+            }
+            sync_cube();
+
+            if tid > k && tid < ncols {
+                let l_rk = smem[k * SMALL_SMEM_STRIDE + tid];
+                let mut c = k + 1;
+                while c <= tid {
+                    let l_ck = smem[k * SMALL_SMEM_STRIDE + c];
+                    let idx = c * SMALL_SMEM_STRIDE + tid;
+                    let cur = smem[idx];
+                    smem[idx] = cur - l_rk * l_ck;
+                    c += 1;
+                }
+            }
+            sync_cube();
+
+            k += 1;
+        }
+
+        if s_flag[0] != 0 {
+            terminate!();
+        }
+
+        // Write factored L_11 back to global memory and pre-invert diagonal in SMEM for TRSM.
+        if tid < ncols {
+            let mut c = 0usize;
+            while c <= tid {
+                let val = smem[c * SMALL_SMEM_STRIDE + tid];
+                l_values[val_off + tid + c * nrows] = val;
+                if c == tid {
+                    smem[c * SMALL_SMEM_STRIDE + c] = F::new(1.0_f32) / val;
+                }
+                c += 1;
+            }
+        }
+        sync_cube();
+
+        // Solve L_21 * L_11^T = A_21 in-place while L_11 remains in shared memory.
+        let m_off = nrows - ncols;
+        let mut i = tid;
+        while i < m_off {
+            let row_pos = val_off + ncols + i;
+            let mut col = 0usize;
+            while col < ncols {
+                let mut sum = l_values[row_pos + col * nrows];
+                let mut j = 0usize;
+                while j < col {
+                    sum -= l_values[row_pos + j * nrows] * smem[j * SMALL_SMEM_STRIDE + col];
+                    j += 1;
+                }
+                l_values[row_pos + col * nrows] = sum * smem[col * SMALL_SMEM_STRIDE + col];
+                col += 1;
+            }
+            i += 32;
+        }
     }
 }
 
@@ -737,6 +956,7 @@ fn batched_snode_syrk_tiled_kernel<F: Float>(
     snode_meta: &[u32],
     tiles: &[u32],
     num_tiles: u32,
+    #[comptime] overwrite_cb: bool,
 ) {
     let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
     if bidx >= num_tiles as usize {
@@ -839,17 +1059,32 @@ fn batched_snode_syrk_tiled_kernel<F: Float>(
     let r_b = r_a + 16;
     let c_a = col_base + ty;
     let c_b = c_a + 16;
-    if r_a < m_off && c_a <= r_a {
-        cb[cb_off + r_a + c_a * m_off] -= c00;
-    }
-    if r_b < m_off && c_a <= r_b {
-        cb[cb_off + r_b + c_a * m_off] -= c10;
-    }
-    if r_a < m_off && c_b <= r_a {
-        cb[cb_off + r_a + c_b * m_off] -= c01;
-    }
-    if r_b < m_off && c_b <= r_b {
-        cb[cb_off + r_b + c_b * m_off] -= c11;
+    if comptime!(overwrite_cb) {
+        if r_a < m_off && c_a <= r_a {
+            cb[cb_off + r_a + c_a * m_off] = -c00;
+        }
+        if r_b < m_off && c_a <= r_b {
+            cb[cb_off + r_b + c_a * m_off] = -c10;
+        }
+        if r_a < m_off && c_b <= r_a {
+            cb[cb_off + r_a + c_b * m_off] = -c01;
+        }
+        if r_b < m_off && c_b <= r_b {
+            cb[cb_off + r_b + c_b * m_off] = -c11;
+        }
+    } else {
+        if r_a < m_off && c_a <= r_a {
+            cb[cb_off + r_a + c_a * m_off] -= c00;
+        }
+        if r_b < m_off && c_a <= r_b {
+            cb[cb_off + r_b + c_a * m_off] -= c10;
+        }
+        if r_a < m_off && c_b <= r_a {
+            cb[cb_off + r_a + c_b * m_off] -= c01;
+        }
+        if r_b < m_off && c_b <= r_b {
+            cb[cb_off + r_b + c_b * m_off] -= c11;
+        }
     }
 }
 
@@ -1121,6 +1356,7 @@ fn batched_snode_syrk_64_kernel<F: Float>(
     snode_meta: &[u32],
     tiles: &[u32],
     num_tiles: u32,
+    #[comptime] overwrite_cb: bool,
 ) {
     let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
     if bidx >= num_tiles as usize {
@@ -1309,60 +1545,119 @@ fn batched_snode_syrk_64_kernel<F: Float>(
     let c2 = c0 + 32;
     let c3 = c0 + 48;
 
-    if r0 < m_off {
-        if c0 <= r0 {
-            cb[cb_off + r0 + c0 * m_off] -= c00;
+    if comptime!(overwrite_cb) {
+        if r0 < m_off {
+            if c0 <= r0 {
+                cb[cb_off + r0 + c0 * m_off] = -c00;
+            }
+            if c1 <= r0 {
+                cb[cb_off + r0 + c1 * m_off] = -c01;
+            }
+            if c2 <= r0 {
+                cb[cb_off + r0 + c2 * m_off] = -c02;
+            }
+            if c3 <= r0 {
+                cb[cb_off + r0 + c3 * m_off] = -c03;
+            }
         }
-        if c1 <= r0 {
-            cb[cb_off + r0 + c1 * m_off] -= c01;
+        if r1 < m_off {
+            if c0 <= r1 {
+                cb[cb_off + r1 + c0 * m_off] = -c10;
+            }
+            if c1 <= r1 {
+                cb[cb_off + r1 + c1 * m_off] = -c11;
+            }
+            if c2 <= r1 {
+                cb[cb_off + r1 + c2 * m_off] = -c12;
+            }
+            if c3 <= r1 {
+                cb[cb_off + r1 + c3 * m_off] = -c13;
+            }
         }
-        if c2 <= r0 {
-            cb[cb_off + r0 + c2 * m_off] -= c02;
+        if r2 < m_off {
+            if c0 <= r2 {
+                cb[cb_off + r2 + c0 * m_off] = -c20;
+            }
+            if c1 <= r2 {
+                cb[cb_off + r2 + c1 * m_off] = -c21;
+            }
+            if c2 <= r2 {
+                cb[cb_off + r2 + c2 * m_off] = -c22;
+            }
+            if c3 <= r2 {
+                cb[cb_off + r2 + c3 * m_off] = -c23;
+            }
         }
-        if c3 <= r0 {
-            cb[cb_off + r0 + c3 * m_off] -= c03;
+        if r3 < m_off {
+            if c0 <= r3 {
+                cb[cb_off + r3 + c0 * m_off] = -c30;
+            }
+            if c1 <= r3 {
+                cb[cb_off + r3 + c1 * m_off] = -c31;
+            }
+            if c2 <= r3 {
+                cb[cb_off + r3 + c2 * m_off] = -c32;
+            }
+            if c3 <= r3 {
+                cb[cb_off + r3 + c3 * m_off] = -c33;
+            }
         }
-    }
-    if r1 < m_off {
-        if c0 <= r1 {
-            cb[cb_off + r1 + c0 * m_off] -= c10;
+    } else {
+        if r0 < m_off {
+            if c0 <= r0 {
+                cb[cb_off + r0 + c0 * m_off] -= c00;
+            }
+            if c1 <= r0 {
+                cb[cb_off + r0 + c1 * m_off] -= c01;
+            }
+            if c2 <= r0 {
+                cb[cb_off + r0 + c2 * m_off] -= c02;
+            }
+            if c3 <= r0 {
+                cb[cb_off + r0 + c3 * m_off] -= c03;
+            }
         }
-        if c1 <= r1 {
-            cb[cb_off + r1 + c1 * m_off] -= c11;
+        if r1 < m_off {
+            if c0 <= r1 {
+                cb[cb_off + r1 + c0 * m_off] -= c10;
+            }
+            if c1 <= r1 {
+                cb[cb_off + r1 + c1 * m_off] -= c11;
+            }
+            if c2 <= r1 {
+                cb[cb_off + r1 + c2 * m_off] -= c12;
+            }
+            if c3 <= r1 {
+                cb[cb_off + r1 + c3 * m_off] -= c13;
+            }
         }
-        if c2 <= r1 {
-            cb[cb_off + r1 + c2 * m_off] -= c12;
+        if r2 < m_off {
+            if c0 <= r2 {
+                cb[cb_off + r2 + c0 * m_off] -= c20;
+            }
+            if c1 <= r2 {
+                cb[cb_off + r2 + c1 * m_off] -= c21;
+            }
+            if c2 <= r2 {
+                cb[cb_off + r2 + c2 * m_off] -= c22;
+            }
+            if c3 <= r2 {
+                cb[cb_off + r2 + c3 * m_off] -= c23;
+            }
         }
-        if c3 <= r1 {
-            cb[cb_off + r1 + c3 * m_off] -= c13;
-        }
-    }
-    if r2 < m_off {
-        if c0 <= r2 {
-            cb[cb_off + r2 + c0 * m_off] -= c20;
-        }
-        if c1 <= r2 {
-            cb[cb_off + r2 + c1 * m_off] -= c21;
-        }
-        if c2 <= r2 {
-            cb[cb_off + r2 + c2 * m_off] -= c22;
-        }
-        if c3 <= r2 {
-            cb[cb_off + r2 + c3 * m_off] -= c23;
-        }
-    }
-    if r3 < m_off {
-        if c0 <= r3 {
-            cb[cb_off + r3 + c0 * m_off] -= c30;
-        }
-        if c1 <= r3 {
-            cb[cb_off + r3 + c1 * m_off] -= c31;
-        }
-        if c2 <= r3 {
-            cb[cb_off + r3 + c2 * m_off] -= c32;
-        }
-        if c3 <= r3 {
-            cb[cb_off + r3 + c3 * m_off] -= c33;
+        if r3 < m_off {
+            if c0 <= r3 {
+                cb[cb_off + r3 + c0 * m_off] -= c30;
+            }
+            if c1 <= r3 {
+                cb[cb_off + r3 + c1 * m_off] -= c31;
+            }
+            if c2 <= r3 {
+                cb[cb_off + r3 + c2 * m_off] -= c32;
+            }
+            if c3 <= r3 {
+                cb[cb_off + r3 + c3 * m_off] -= c33;
+            }
         }
     }
 }
@@ -1584,21 +1879,63 @@ fn batched_bwd_snode_kernel<F: Float>(
         };
 
         // 1. z_1 -= L_21^T * z[U_s] (zero SMEM, zero sync_cube).
+        // Gather each 128-row strip of z[U_s] once into registers and reuse across all ncols.
         if m_off > 0 {
-            let mut col = 0usize;
-            while col < ncols {
-                let mut partial = F::new(0.0_f32);
-                let mut i = tid;
-                while i < m_off {
-                    let r = snode_rows[row_off + ncols + i] as usize;
-                    partial += l_values[val_off + (ncols + i) + col * nrows] * z[z_base + r];
-                    i += 32;
+            let zero = F::new(0.0_f32);
+            let mut i0 = 0usize;
+            while i0 < m_off {
+                let i_0 = i0 + tid;
+                let i_1 = i_0 + 32;
+                let i_2 = i_0 + 64;
+                let i_3 = i_0 + 96;
+                let has1 = i0 + 32 < m_off;
+                let has2 = i0 + 64 < m_off;
+                let has3 = i0 + 96 < m_off;
+                let zr0 = if i_0 < m_off {
+                    z[z_base + (snode_rows[row_off + ncols + i_0] as usize)]
+                } else {
+                    zero
+                };
+                let zr1 = if has1 && i_1 < m_off {
+                    z[z_base + (snode_rows[row_off + ncols + i_1] as usize)]
+                } else {
+                    zero
+                };
+                let zr2 = if has2 && i_2 < m_off {
+                    z[z_base + (snode_rows[row_off + ncols + i_2] as usize)]
+                } else {
+                    zero
+                };
+                let zr3 = if has3 && i_3 < m_off {
+                    z[z_base + (snode_rows[row_off + ncols + i_3] as usize)]
+                } else {
+                    zero
+                };
+
+                let mut col = 0usize;
+                while col < ncols {
+                    let col_off = val_off + ncols + col * nrows;
+                    let mut partial = if i_0 < m_off {
+                        l_values[col_off + i_0] * zr0
+                    } else {
+                        zero
+                    };
+                    if has1 && i_1 < m_off {
+                        partial = fma(l_values[col_off + i_1], zr1, partial);
+                    }
+                    if has2 && i_2 < m_off {
+                        partial = fma(l_values[col_off + i_2], zr2, partial);
+                    }
+                    if has3 && i_3 < m_off {
+                        partial = fma(l_values[col_off + i_3], zr3, partial);
+                    }
+                    let dot = plane_sum(partial);
+                    if tid == col {
+                        zi -= dot;
+                    }
+                    col += 1;
                 }
-                let dot = plane_sum(partial);
-                if tid == col {
-                    zi -= dot;
-                }
-                col += 1;
+                i0 += 128;
             }
         }
 
@@ -2252,6 +2589,7 @@ struct DeviceFwdGather {
 
 struct DeviceLevelSchedule {
     zero_chunks: Option<(Handle, usize)>,
+    cb_overwrite: bool,
     extend_small: Option<DeviceSmallExtend>,
     extend_large_batches: Vec<(Handle, usize)>,
     panel_small: Option<(Handle, usize)>,
@@ -2578,6 +2916,11 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
             };
             let use_syrk64_lvl = use_syrk64 && level_syrk64_tiles >= 64;
 
+            let fused_trsm_max_moff = if is_f32 && symbolic.level_snodes[lvl].len() < 64 {
+                64usize
+            } else {
+                FUSED_TRSM_MAX_MOFF
+            };
             for &s in &symbolic.level_snodes[lvl] {
                 let sm = &symbolic.snodes[s];
                 let m_off = sm.nrows - sm.ncols;
@@ -2610,7 +2953,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
                     }
                 }
 
-                if sm.ncols <= SMALL_SNODE_COLS && m_off <= FUSED_TRSM_MAX_MOFF {
+                if sm.ncols <= SMALL_SNODE_COLS && m_off <= fused_trsm_max_moff {
                     panel_small.push(s as u32);
                 } else {
                     panel_large.push(s);
@@ -2692,8 +3035,6 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
                 } else {
                     64usize
                 }
-            } else if panel_large.len() >= 2 {
-                192usize
             } else {
                 64usize
             };
@@ -2769,6 +3110,13 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
                         trsm_fallback.push(s);
                     }
                 }
+            }
+            if use_smem128
+                && !potrf_batched_128_ids.is_empty()
+                && !potrf_batched_64_ids.is_empty()
+                && potrf_batched_64_ids.len() <= 16
+            {
+                potrf_batched_128_ids.append(&mut potrf_batched_64_ids);
             }
             if !full_fallback.is_empty() {
                 syrk_fallback.retain(|s| !full_fallback.contains(s));
@@ -2899,8 +3247,10 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
                 Some((upload_u32_slice(client, &solve_bwd_gemv_flat), count))
             };
 
+            let cb_overwrite = extend_small.is_none() && extend_large_batches.is_empty();
             levels.push(DeviceLevelSchedule {
-                zero_chunks,
+                zero_chunks: if cb_overwrite { None } else { zero_chunks },
+                cb_overwrite,
                 extend_small,
                 extend_large_batches,
                 panel_small: opt_u32(panel_small),
@@ -3174,7 +3524,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
             None
         };
 
-        let run_full_supernode = |c: &Client, s: usize| {
+        let run_full_supernode = |c: &Client, s: usize, cb_overwrite: bool| {
             let sm = &self.symbolic.snodes[s];
             potrf_submatrix_with_lowp::<F>(
                 c,
@@ -3204,6 +3554,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
                     sm.val_offset + sm.ncols,
                     sm.nrows,
                 );
+                let syrk_beta_f32 = if cb_overwrite { 0.0f32 } else { 1.0f32 };
                 if let Some(prec) = active_lowp {
                     syrk_submatrix_lowp(
                         c,
@@ -3216,7 +3567,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
                         l_buf,
                         sm.val_offset + sm.ncols,
                         sm.nrows,
-                        1.0f32,
+                        syrk_beta_f32,
                         cb_buf,
                         sm.cb_offset,
                         m_off,
@@ -3232,7 +3583,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
                         l_buf,
                         sm.val_offset + sm.ncols,
                         sm.nrows,
-                        F::new(1.0),
+                        F::new(syrk_beta_f32),
                         cb_buf,
                         sm.cb_offset,
                         m_off,
@@ -3253,6 +3604,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
                         BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
                         BufferArg::from_raw_parts(ids.clone(), count),
                         count as u32,
+                        use_plane && core::mem::size_of::<F>() == 4,
                     );
                 }
             }
@@ -3347,6 +3699,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
                         BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
                         BufferArg::from_raw_parts(tiles.clone(), num_tiles * 3),
                         num_tiles as u32,
+                        lvl.cb_overwrite,
                     );
                 }
             }
@@ -3361,6 +3714,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
                         BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
                         BufferArg::from_raw_parts(tiles.clone(), num_tiles * 3),
                         num_tiles as u32,
+                        lvl.cb_overwrite,
                     );
                 }
             }
@@ -3436,7 +3790,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
             // workers directly; otherwise launch on workers concurrently with `primary`.
             if !lvl.full_fallback.is_empty() && !has_other_work {
                 streams.fork_join_indexed(lvl.full_fallback.len(), |c, idx| {
-                    run_full_supernode(c, lvl.full_fallback[idx]);
+                    run_full_supernode(c, lvl.full_fallback[idx], lvl.cb_overwrite);
                 });
                 continue;
             }
@@ -3447,12 +3801,12 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
                     streams.wait_worker_on_primary(w);
                 }
                 for (i, &s) in lvl.full_fallback.iter().enumerate() {
-                    run_full_supernode(streams.worker(i % nw), s);
+                    run_full_supernode(streams.worker(i % nw), s, lvl.cb_overwrite);
                 }
                 nw
             } else {
                 for &s in &lvl.full_fallback {
-                    run_full_supernode(client, s);
+                    run_full_supernode(client, s, lvl.cb_overwrite);
                 }
                 0
             };
@@ -3554,6 +3908,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
             }
 
             // 2d. Schur complement update: C_s <- C_s - L_21 * L_21^T (lower triangle).
+            let syrk_beta_f32 = if lvl.cb_overwrite { 0.0f32 } else { 1.0f32 };
             if can_fan_subphases
                 && !lvl.syrk_fallback.is_empty()
                 && (lvl.syrk_fallback.len() >= 2 || has_batched_syrk)
@@ -3578,7 +3933,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
                                 l_buf,
                                 sm.val_offset + sm.ncols,
                                 sm.nrows,
-                                1.0f32,
+                                syrk_beta_f32,
                                 cb_buf,
                                 sm.cb_offset,
                                 m_off,
@@ -3594,7 +3949,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
                                 l_buf,
                                 sm.val_offset + sm.ncols,
                                 sm.nrows,
-                                F::new(1.0),
+                                F::new(syrk_beta_f32),
                                 cb_buf,
                                 sm.cb_offset,
                                 m_off,
@@ -3619,7 +3974,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
                             l_buf,
                             sm.val_offset + sm.ncols,
                             sm.nrows,
-                            1.0f32,
+                            syrk_beta_f32,
                             cb_buf,
                             sm.cb_offset,
                             m_off,
@@ -3635,7 +3990,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
                             l_buf,
                             sm.val_offset + sm.ncols,
                             sm.nrows,
-                            F::new(1.0),
+                            F::new(syrk_beta_f32),
                             cb_buf,
                             sm.cb_offset,
                             m_off,

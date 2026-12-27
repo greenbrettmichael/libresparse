@@ -752,10 +752,8 @@ fn run_refinement_benchmarks_f64(client: &Client) {
     let bs = DeviceVec::<f64>::from_slice(client, &bs_host);
     let mut xs = DeviceVec::<f64>::zeros(client, ns);
 
-    let mut chol64 =
-        SparseCholesky::<f64>::analyze_csr(client, &a_sp, Ordering::NestedDissection).unwrap();
-    let mut chol32 =
-        SparseCholesky::<f32>::analyze_csr(client, &a_sp, Ordering::NestedDissection).unwrap();
+    let mut chol64 = SparseCholesky::<f64>::analyze_csr(client, &a_sp, Ordering::Auto).unwrap();
+    let mut chol32 = SparseCholesky::<f32>::analyze_csr(client, &a_sp, Ordering::Auto).unwrap();
 
     let sp_f64_ms = bench_gpu(client, 1, 5, || {
         chol64.factorize(client, &a_sp).unwrap();
@@ -843,7 +841,7 @@ fn run_refinement_benchmarks_f64(client: &Client) {
     let mut xl = DeviceVec::<f64>::zeros(client, nl);
 
     let lu_cfg = SparseLuConfig {
-        ordering: Ordering::NestedDissection,
+        ordering: Ordering::Auto,
         ..SparseLuConfig::default()
     };
     let mut lu64 = SparseLu::<f64>::analyze_csr_with_config(client, &al_sp, &lu_cfg).unwrap();

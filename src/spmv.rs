@@ -174,6 +174,105 @@ fn csr_spmv_and_dot_kernel<F: Float + CubeElement>(
     }
 }
 
+/// Workgroup size and shared-memory capacity for CSR-Stream SpMV (`128` rows/CTA, `4 KB` f32 /
+/// `8 KB` f64 SMEM — well within WebGPU's 16 KB limit while maximizing GPU occupancy).
+const STREAM_WG: usize = 128;
+const STREAM_CAP: usize = 1024;
+
+/// Deterministic CSR-Stream SpMV (Greathouse & Daga, SC14): one 128-thread workgroup cooperatively
+/// streams `col_ind` and `values` for 128 consecutive rows using 100% unit-stride coalesced global
+/// loads into shared memory, then reduces each row strictly left-to-right (zero atomics,
+/// bit-reproducible). Automatically falls back per-block if a block exceeds `STREAM_CAP` nonzeros.
+#[cube(launch_unchecked)]
+fn csr_spmv_stream_kernel<F: Float + CubeElement>(
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    x: &[F],
+    y: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
+    nrows: u32,
+    #[comptime] beta_is_zero: bool,
+) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
+    let tid = UNIT_POS_X as usize;
+    let limit = nrows as usize;
+    let row_stride = (CUBE_COUNT_X as usize) * STREAM_WG;
+
+    let mut s_rp = Shared::<[u32]>::new_slice(STREAM_WG + 1);
+    let mut s_prods = Shared::<[F]>::new_slice(STREAM_CAP);
+
+    let mut block_row = (CUBE_POS_X as usize) * STREAM_WG;
+    while block_row < limit {
+        let rem = limit - block_row;
+        let rows_in_blk = if rem < STREAM_WG { rem } else { STREAM_WG };
+
+        if tid < rows_in_blk {
+            s_rp[tid] = row_ptr[block_row + tid] as u32;
+        }
+        if tid == 0 {
+            s_rp[rows_in_blk] = row_ptr[block_row + rows_in_blk] as u32;
+        }
+        sync_cube();
+
+        let base_nnz = s_rp[0] as usize;
+        let end_nnz = s_rp[rows_in_blk] as usize;
+        let blk_nnz = end_nnz - base_nnz;
+
+        if blk_nnz <= STREAM_CAP {
+            let mut k = tid;
+            while k < blk_nnz {
+                let g = base_nnz + k;
+                let col = col_ind[g] as usize;
+                s_prods[k] = values[g] * x[col];
+                k += STREAM_WG;
+            }
+            sync_cube();
+
+            if tid < rows_in_blk {
+                let r_start = (s_rp[tid] as usize) - base_nnz;
+                let r_end = (s_rp[tid + 1] as usize) - base_nnz;
+                let mut acc = F::new(0.0_f32);
+                let mut j = r_start;
+                while j < r_end {
+                    acc += s_prods[j];
+                    j += 1;
+                }
+                let row = block_row + tid;
+                if comptime!(beta_is_zero) {
+                    y[row] = alpha * acc;
+                } else {
+                    y[row] = alpha * acc + beta * y[row];
+                }
+            }
+        } else if tid < rows_in_blk {
+            let r_start = s_rp[tid] as usize;
+            let r_end = s_rp[tid + 1] as usize;
+            let mut acc = F::new(0.0_f32);
+            let mut j = r_start;
+            while j < r_end {
+                let col = col_ind[j] as usize;
+                acc = fma(values[j], x[col], acc);
+                j += 1;
+            }
+            let row = block_row + tid;
+            if comptime!(beta_is_zero) {
+                y[row] = alpha * acc;
+            } else {
+                y[row] = alpha * acc + beta * y[row];
+            }
+        }
+
+        let next_block_row = block_row + row_stride;
+        if next_block_row < limit {
+            sync_cube();
+        }
+        block_row = next_block_row;
+    }
+}
+
 /// Choose sub-warp lane count for CSR-Vector SpMV, or `None` to use the 1-thread-per-row kernel.
 #[inline]
 fn choose_spmv_subwarp_lanes(client: &Client, nrows: usize, nnz: usize) -> Option<u32> {
@@ -203,9 +302,11 @@ fn choose_spmv_subwarp_lanes(client: &Client, nrows: usize, nnz: usize) -> Optio
 /// # Algorithm
 /// The kernel dispatcher inspects the mean nonzeros per row (`avg_nnz = nnz / nrows`) and the
 /// device's subgroup (warp/wavefront) shuffle width:
-/// - **CSR-Scalar** (`avg_nnz < 8` or backends without wide subgroup shuffles): assigns 1 thread
-///   per row with strict left-to-right sequential accumulation, minimizing synchronization
-///   overhead on short-row or L2-resident matrices.
+/// - **CSR-Scalar** (`avg_nnz < 2` or small matrices): assigns 1 thread per row with strict
+///   left-to-right sequential accumulation.
+/// - **CSR-Stream** (`2 ≤ avg_nnz < 8`): streams `col_ind` and `values` for 128 consecutive rows
+///   with unit-stride coalesced loads into shared memory and performs deterministic left-to-right
+///   row reductions.
 /// - **Sub-warp CSR-Vector** (`avg_nnz ≥ 8` with subgroup width ≥ 8): assigns `lanes ∈ {8, 16, 32}`
 ///   consecutive threads per row to stream `col_ind` and `values` with unit-stride coalesced loads
 ///   and combines partial sums using a fixed-order butterfly `plane_shuffle_xor` reduction.
@@ -285,6 +386,30 @@ pub fn csr_spmv<F: Float + CubeElement>(
                 nrows as u32,
                 padded_nrows as u32,
                 lanes,
+                beta_is_zero,
+            );
+        }
+        return Ok(());
+    }
+
+    let avg_nnz = a.nnz() / nrows;
+    if nrows >= STREAM_WG && (2..=8).contains(&avg_nnz) {
+        let blocks = (nrows as u64)
+            .div_ceil(STREAM_WG as u64)
+            .clamp(1, MAX_GRID_BLOCKS as u64) as u32;
+        unsafe {
+            csr_spmv_stream_kernel::launch_unchecked::<F>(
+                client,
+                CubeCount::Static(blocks, 1, 1),
+                CubeDim::new_1d(STREAM_WG as u32),
+                a.row_ptr_arg(),
+                a.col_ind_arg(),
+                a.values_arg(),
+                x.as_array_arg(),
+                y.as_array_arg(),
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
+                nrows as u32,
                 beta_is_zero,
             );
         }
