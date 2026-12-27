@@ -8808,7 +8808,9 @@ pub(crate) fn gemm_submatrix<F: Float + CubeElement + num_traits::Float>(
     // `trans_b == Trans`, and along `k` ONLY when `trans_a == Trans || trans_b == NoTrans`.
     let n_vec4_ok = trans_b == Transpose::NoTrans || (n & 3) == 0;
     let k_vec4_ok = (trans_a == Transpose::NoTrans && trans_b == Transpose::Trans) || (k & 3) == 0;
+    let hw = &client.properties().hardware;
     if core::mem::size_of::<F>() == 4
+        && hw.plane_size_min >= 32
         && k >= 16
         && (m & 3) == 0
         && n_vec4_ok
@@ -8824,12 +8826,14 @@ pub(crate) fn gemm_submatrix<F: Float + CubeElement + num_traits::Float>(
         && (c.len & 3) == 0
     {
         let can_smem_vec4_cast = matches!(client.name(), "cuda" | "hip" | "wgpu<msl>" | "metal");
-        let hw = &client.properties().hardware;
         let max_smem = hw.max_shared_memory_size;
         let gx128 = m.div_ceil(TILE128);
         let gy128 = n.div_ceil(TILE128);
         let blocks128 = gx128 * gy128;
-        let use_tile128 = if max_smem >= 18 * 1024 && k >= 128 {
+        // Require >= 40 KB SMEM so 2 CTAs of the 16.9 KB 128×128 tile fit concurrently per SM/CU
+        // (NVIDIA 48 KB, AMD 64 KB); 32 KB SMEM devices (e.g. Apple WGSL) stay on the 12.8 KB
+        // 64×128 tile to preserve 2-CTA/core occupancy.
+        let use_tile128 = if max_smem >= 40 * 1024 && k >= 128 {
             if let Some(sms) = hw.num_streaming_multiprocessors {
                 // 256-thread 128×128 tile runs at 2 CTAs/SM and has 1.5× higher arithmetic
                 // intensity than 64×128 (32 vs 21.3 FLOP/B). Prefer it whenever it fills at least
@@ -8839,12 +8843,8 @@ pub(crate) fn gemm_submatrix<F: Float + CubeElement + num_traits::Float>(
                 let cap = (sms as usize).max(1) * 2;
                 let waves = blocks128.div_ceil(cap);
                 blocks128 >= cap && blocks128 * 100 >= waves * cap * 88
-            } else if hw.plane_size_min <= 16 {
-                // Narrow-subgroup / bandwidth-bound iGPUs (e.g., Intel UHD/Xe Mesa ANV):
-                // 128×128 cuts global memory traffic by 1.5× and saturates all EUs at >= 64 CTAs.
-                blocks128 >= 64
             } else {
-                // Discrete/APU Vulkan/WGSL backends with >= 18 KB SMEM: 128×128 at N >= 2048,
+                // Discrete/APU Vulkan/WGSL backends with >= 40 KB SMEM: 128×128 at N >= 2048,
                 // 64×128 for 1024..1536 where higher CTA count avoids split-K.
                 blocks128 >= 256
             }
