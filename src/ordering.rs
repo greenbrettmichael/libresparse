@@ -32,7 +32,7 @@
 //! - **GPU CSR Permutation ([`csr_permute`], [`csr_permute_symmetric`])**: computes `P_r A P_cᵀ`
 //!   or `P A Pᵀ` with sorted column indices and single-kernel value gathering on the device.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 
 const NONE: usize = usize::MAX;
 
@@ -137,13 +137,15 @@ impl WeightedGraph {
     }
 }
 
-/// Coarsen a weighted graph via deterministic Heavy-Edge Matching (HEM).
+/// Coarsen a weighted graph via deterministic Heavy-Edge Matching (HEM) with a maximum coarse
+/// vertex weight cap (`max_vwgt`) to keep coarse vertex weights balanced across levels.
 /// Returns `(coarse_graph, fine_to_coarse_map)`.
-fn coarsen_hem(g: &WeightedGraph, seed: usize) -> (WeightedGraph, Vec<usize>) {
+fn coarsen_hem(g: &WeightedGraph, seed: usize, max_vwgt: usize) -> (WeightedGraph, Vec<usize>) {
     let n = g.n;
     let mut matched = vec![false; n];
     let mut map = vec![0usize; n];
     let mut c_vwgt = Vec::with_capacity(n / 2 + 1);
+    let mut c_pairs: Vec<(usize, usize)> = Vec::with_capacity(n / 2 + 1);
 
     let stride = if n > 1 {
         let mut s = (seed * 2 + 1) % n;
@@ -170,14 +172,21 @@ fn coarsen_hem(g: &WeightedGraph, seed: usize) -> (WeightedGraph, Vec<usize>) {
         }
         matched[u] = true;
 
+        let wu = g.vwgt[u];
         let mut best_v = usize::MAX;
         let mut best_w = 0usize;
         let mut best_vw = usize::MAX;
-        for &(v, w) in &g.adj[u] {
-            if !matched[v] && (w > best_w || (w == best_w && g.vwgt[v] < best_vw)) {
-                best_w = w;
-                best_vw = g.vwgt[v];
-                best_v = v;
+        if wu < max_vwgt {
+            for &(v, w) in &g.adj[u] {
+                let wv = g.vwgt[v];
+                if !matched[v]
+                    && wu + wv <= max_vwgt
+                    && (w > best_w || (w == best_w && wv < best_vw))
+                {
+                    best_w = w;
+                    best_vw = wv;
+                    best_v = v;
+                }
             }
         }
 
@@ -186,32 +195,51 @@ fn coarsen_hem(g: &WeightedGraph, seed: usize) -> (WeightedGraph, Vec<usize>) {
         if best_v != usize::MAX {
             matched[best_v] = true;
             map[best_v] = cid;
-            c_vwgt.push(g.vwgt[u] + g.vwgt[best_v]);
+            c_vwgt.push(wu + g.vwgt[best_v]);
+            c_pairs.push((u, best_v));
         } else {
-            c_vwgt.push(g.vwgt[u]);
+            c_vwgt.push(wu);
+            c_pairs.push((u, NONE));
         }
     }
 
     let cn = c_vwgt.len();
-    let mut c_adj_maps: Vec<HashMap<usize, usize>> = vec![HashMap::new(); cn];
-    for u in 0..n {
-        let cu = map[u];
-        for &(v, w) in &g.adj[u] {
+    let mut stamp = vec![0usize; cn];
+    let mut pos_in_row = vec![0usize; cn];
+    let mut c_adj: Vec<Vec<(usize, usize)>> = Vec::with_capacity(cn);
+
+    for (cu, &(u1, u2)) in c_pairs.iter().enumerate() {
+        let cur_stamp = cu + 1;
+        let mut row: Vec<(usize, usize)> = Vec::new();
+        for &(v, w) in &g.adj[u1] {
             let cv = map[v];
-            if cu != cv {
-                *c_adj_maps[cu].entry(cv).or_insert(0) += w;
+            if cv != cu {
+                if stamp[cv] == cur_stamp {
+                    row[pos_in_row[cv]].1 += w;
+                } else {
+                    stamp[cv] = cur_stamp;
+                    pos_in_row[cv] = row.len();
+                    row.push((cv, w));
+                }
             }
         }
+        if u2 != NONE {
+            for &(v, w) in &g.adj[u2] {
+                let cv = map[v];
+                if cv != cu {
+                    if stamp[cv] == cur_stamp {
+                        row[pos_in_row[cv]].1 += w;
+                    } else {
+                        stamp[cv] = cur_stamp;
+                        pos_in_row[cv] = row.len();
+                        row.push((cv, w));
+                    }
+                }
+            }
+        }
+        row.sort_unstable_by_key(|&(nbr, _)| nbr);
+        c_adj.push(row);
     }
-
-    let c_adj = c_adj_maps
-        .into_iter()
-        .map(|m| {
-            let mut v: Vec<(usize, usize)> = m.into_iter().collect();
-            v.sort_unstable_by_key(|&(nbr, _)| nbr);
-            v
-        })
-        .collect();
 
     (
         WeightedGraph {
@@ -591,10 +619,12 @@ fn hk_dfs(
     false
 }
 
-/// METIS-style Weighted 2-Way Node-FM vertex-separator refinement (`FM_2WayNodeRefine`).
+/// METIS-style Weighted 2-Way Node-FM vertex-separator refinement (`FM_2WayNodeRefine2Sided`).
 ///
 /// Directly minimizes separator vertex weight `w_s = sum_{u in S} vwgt[u]` while maintaining the
 /// invariant that no edge connects A (`0`) directly to B (`1`) and keeping `w_a` and `w_b` balanced.
+/// Uses two max-heaps (`S -> A` and `S -> B`) with lazy invalidation for `O(|S| log |S|)` passes
+/// without an artificial move cap, so large projected separators on 2D/3D meshes refine completely.
 fn refine_node_separator_fm(g: &WeightedGraph, side: &mut [u8], max_passes: usize) {
     let n = g.n;
     if n <= 3 {
@@ -634,8 +664,8 @@ fn refine_node_separator_fm(g: &WeightedGraph, side: &mut [u8], max_passes: usiz
     }
 
     let mut locked = vec![false; n];
-    let mut in_sep_list = vec![false; n];
-    let mut sep_list: Vec<usize> = Vec::new();
+    let mut heap_a: BinaryHeap<(isize, usize)> = BinaryHeap::new();
+    let mut heap_b: BinaryHeap<(isize, usize)> = BinaryHeap::new();
 
     struct NodeMove {
         u: usize,
@@ -643,86 +673,136 @@ fn refine_node_separator_fm(g: &WeightedGraph, side: &mut [u8], max_passes: usiz
         pulled: Vec<usize>,
     }
 
+    let pop_valid = |heap: &mut BinaryHeap<(isize, usize)>,
+                     side: &[u8],
+                     locked: &[bool],
+                     pull_other: &[usize]|
+     -> Option<(isize, usize)> {
+        while let Some(&(gain, u)) = heap.peek() {
+            if locked[u] || side[u] != 2 {
+                heap.pop();
+                continue;
+            }
+            let cur_gain = (g.vwgt[u] as isize) - (pull_other[u] as isize);
+            if cur_gain != gain {
+                heap.pop();
+                continue;
+            }
+            return Some((gain, u));
+        }
+        None
+    };
+
     for _pass in 0..max_passes {
         locked.fill(false);
-        in_sep_list.fill(false);
-        sep_list.clear();
+        heap_a.clear();
+        heap_b.clear();
+        let mut sep_count = 0usize;
         for u in 0..n {
             if side[u] == 2 {
-                sep_list.push(u);
-                in_sep_list[u] = true;
+                sep_count += 1;
+                let wu = g.vwgt[u] as isize;
+                heap_a.push((wu - pull_b[u] as isize, u));
+                heap_b.push((wu - pull_a[u] as isize, u));
             }
         }
-        if sep_list.is_empty() {
+        if sep_count == 0 {
             break;
         }
 
-        let max_moves = (sep_list.len() * 2).min(n).min(512);
-        let mut moves: Vec<NodeMove> = Vec::with_capacity(max_moves);
+        let max_vwgt = g.vwgt.iter().copied().max().unwrap_or(1);
+        let start_imbal = w_a.abs_diff(w_b);
+        let max_moves = (sep_count * 2).min(n);
+        let stale_limit = (sep_count / 2).clamp(32, 100);
+        let mut moves: Vec<NodeMove> = Vec::with_capacity(max_moves.min(2048));
         let mut cum_gain = 0isize;
         let mut best_cum_gain = 0isize;
-        let mut best_imbal = w_a.abs_diff(w_b);
+        let mut best_imbal = start_imbal;
         let mut best_step = 0usize;
         let mut stale = 0usize;
 
         for _step in 0..max_moves {
             let cur_imbal = w_a.abs_diff(w_b);
+            let cur_ab = w_a + w_b;
 
-            let mut best_u = usize::MAX;
-            let mut best_to = 0u8;
-            let mut best_gain = isize::MIN;
-            let mut best_move_imbal = usize::MAX;
-
-            for &u in &sep_list {
-                if locked[u] || side[u] != 2 {
-                    continue;
-                }
-                let wu = g.vwgt[u];
-
-                // Candidate 1: move u from S -> A (0), pulling B-neighbors into S.
-                let pb = pull_b[u];
-                let new_wa = w_a + wu;
-                let new_wb = w_b.saturating_sub(pb);
-                if new_wb > 0 {
-                    let ab = new_wa + new_wb;
-                    let imbal = new_wa.abs_diff(new_wb);
-                    let bal_ok =
-                        (new_wa * 100 <= ab * 62 && new_wb * 100 <= ab * 62) || imbal < cur_imbal;
-                    if bal_ok {
-                        let gain = (wu as isize) - (pb as isize);
-                        if gain > best_gain || (gain == best_gain && imbal < best_move_imbal) {
-                            best_gain = gain;
-                            best_u = u;
-                            best_to = 0;
-                            best_move_imbal = imbal;
+            // Evaluate top valid candidate from each direction (`S -> A` and `S -> B`).
+            let cand_a = loop {
+                match pop_valid(&mut heap_a, side, &locked, &pull_b) {
+                    Some((gain, u)) => {
+                        let wu = g.vwgt[u];
+                        let pb = pull_b[u];
+                        let new_wa = w_a + wu;
+                        let new_wb = w_b.saturating_sub(pb);
+                        if new_wb == 0 {
+                            heap_a.pop();
+                            continue;
                         }
+                        let ab = new_wa + new_wb;
+                        let max_side = (ab * 58) / 100 + max_vwgt;
+                        let imbal = new_wa.abs_diff(new_wb);
+                        let bal_ok =
+                            (new_wa <= max_side && new_wb <= max_side) || imbal < cur_imbal;
+                        if bal_ok {
+                            break Some((gain, imbal, u));
+                        }
+                        if w_a * 100 <= cur_ab * 58 {
+                            heap_a.pop();
+                            continue;
+                        }
+                        break None;
+                    }
+                    None => break None,
+                }
+            };
+            let cand_b = loop {
+                match pop_valid(&mut heap_b, side, &locked, &pull_a) {
+                    Some((gain, u)) => {
+                        let wu = g.vwgt[u];
+                        let pa = pull_a[u];
+                        let new_wa = w_a.saturating_sub(pa);
+                        let new_wb = w_b + wu;
+                        if new_wa == 0 {
+                            heap_b.pop();
+                            continue;
+                        }
+                        let ab = new_wa + new_wb;
+                        let max_side = (ab * 58) / 100 + max_vwgt;
+                        let imbal = new_wa.abs_diff(new_wb);
+                        let bal_ok =
+                            (new_wa <= max_side && new_wb <= max_side) || imbal < cur_imbal;
+                        if bal_ok {
+                            break Some((gain, imbal, u));
+                        }
+                        if w_b * 100 <= cur_ab * 58 {
+                            heap_b.pop();
+                            continue;
+                        }
+                        break None;
+                    }
+                    None => break None,
+                }
+            };
+
+            let (best_gain, best_u, best_to) = match (cand_a, cand_b) {
+                (Some((ga, ia, ua)), Some((gb, ib, ub))) => {
+                    if ga > gb || (ga == gb && ia <= ib) {
+                        heap_a.pop();
+                        (ga, ua, 0u8)
+                    } else {
+                        heap_b.pop();
+                        (gb, ub, 1u8)
                     }
                 }
-
-                // Candidate 2: move u from S -> B (1), pulling A-neighbors into S.
-                let pa = pull_a[u];
-                let new_wa = w_a.saturating_sub(pa);
-                let new_wb = w_b + wu;
-                if new_wa > 0 {
-                    let ab = new_wa + new_wb;
-                    let imbal = new_wa.abs_diff(new_wb);
-                    let bal_ok =
-                        (new_wa * 100 <= ab * 62 && new_wb * 100 <= ab * 62) || imbal < cur_imbal;
-                    if bal_ok {
-                        let gain = (wu as isize) - (pa as isize);
-                        if gain > best_gain || (gain == best_gain && imbal < best_move_imbal) {
-                            best_gain = gain;
-                            best_u = u;
-                            best_to = 1;
-                            best_move_imbal = imbal;
-                        }
-                    }
+                (Some((ga, _, ua)), None) => {
+                    heap_a.pop();
+                    (ga, ua, 0u8)
                 }
-            }
-
-            if best_u == usize::MAX {
-                break;
-            }
+                (None, Some((gb, _, ub))) => {
+                    heap_b.pop();
+                    (gb, ub, 1u8)
+                }
+                (None, None) => break,
+            };
 
             let u = best_u;
             let wu = g.vwgt[u];
@@ -745,9 +825,24 @@ fn refine_node_separator_fm(g: &WeightedGraph, side: &mut [u8], max_passes: usiz
                         for &(z, _) in &g.adj[v] {
                             pull_b[z] -= wv;
                         }
-                        if !in_sep_list[v] {
-                            in_sep_list[v] = true;
-                            sep_list.push(v);
+                    }
+                }
+                // Push updated gains for affected separator vertices.
+                for &(v, _) in &g.adj[u] {
+                    if side[v] == 2 && !locked[v] {
+                        let wv = g.vwgt[v] as isize;
+                        heap_b.push((wv - pull_a[v] as isize, v));
+                    }
+                }
+                for &v in &pulled {
+                    if !locked[v] {
+                        let wv = g.vwgt[v] as isize;
+                        heap_a.push((wv - pull_b[v] as isize, v));
+                    }
+                    for &(z, _) in &g.adj[v] {
+                        if side[z] == 2 && !locked[z] {
+                            let wz = g.vwgt[z] as isize;
+                            heap_a.push((wz - pull_b[z] as isize, z));
                         }
                     }
                 }
@@ -767,9 +862,23 @@ fn refine_node_separator_fm(g: &WeightedGraph, side: &mut [u8], max_passes: usiz
                         for &(z, _) in &g.adj[v] {
                             pull_a[z] -= wv;
                         }
-                        if !in_sep_list[v] {
-                            in_sep_list[v] = true;
-                            sep_list.push(v);
+                    }
+                }
+                for &(v, _) in &g.adj[u] {
+                    if side[v] == 2 && !locked[v] {
+                        let wv = g.vwgt[v] as isize;
+                        heap_a.push((wv - pull_b[v] as isize, v));
+                    }
+                }
+                for &v in &pulled {
+                    if !locked[v] {
+                        let wv = g.vwgt[v] as isize;
+                        heap_b.push((wv - pull_a[v] as isize, v));
+                    }
+                    for &(z, _) in &g.adj[v] {
+                        if side[z] == 2 && !locked[z] {
+                            let wz = g.vwgt[z] as isize;
+                            heap_b.push((wz - pull_a[z] as isize, z));
                         }
                     }
                 }
@@ -790,7 +899,7 @@ fn refine_node_separator_fm(g: &WeightedGraph, side: &mut [u8], max_passes: usiz
                 stale = 0;
             } else {
                 stale += 1;
-                if stale >= 24 {
+                if stale >= stale_limit {
                     break;
                 }
             }
@@ -836,51 +945,556 @@ fn refine_node_separator_fm(g: &WeightedGraph, side: &mut [u8], max_passes: usiz
             }
         }
 
-        if best_cum_gain <= 0 && (best_step == 0 || best_imbal >= w_a.abs_diff(w_b)) {
+        if best_cum_gain <= 0 && (best_step == 0 || best_imbal >= start_imbal) {
             break;
         }
     }
 }
 
-/// Evaluate separator quality: smaller separator weight wins, breaking ties by better balance.
-fn separator_score(g: &WeightedGraph, side: &[u8]) -> (usize, usize) {
+/// METIS-style 1-Sided Weighted Node-FM vertex-separator refinement (`FM_2WayNodeRefine1Sided`).
+///
+/// Each pass sweeps separator vertices in a single direction (`S -> A` or `S -> B`, starting with
+/// the lighter side and alternating), thinning projected coarse separator bands into clean,
+/// straight 1-vertex-wide cuts without the sawtooth artifacts of simultaneous 2-sided moves.
+fn refine_node_separator_1sided(g: &WeightedGraph, side: &mut [u8], max_passes: usize) {
+    let n = g.n;
+    if n <= 3 || max_passes == 0 {
+        return;
+    }
+
     let mut w_a = 0usize;
     let mut w_b = 0usize;
     let mut w_s = 0usize;
-    for (u, &s) in side.iter().enumerate() {
+    for (&s, &w) in side.iter().zip(g.vwgt.iter()) {
         match s {
-            0 => w_a += g.vwgt[u],
-            1 => w_b += g.vwgt[u],
-            _ => w_s += g.vwgt[u],
+            0 => w_a += w,
+            1 => w_b += w,
+            _ => w_s += w,
+        }
+    }
+    if w_s == 0 || w_a == 0 || w_b == 0 {
+        return;
+    }
+
+    let mut pull_a = vec![0usize; n];
+    let mut pull_b = vec![0usize; n];
+    for u in 0..n {
+        let mut pa = 0usize;
+        let mut pb = 0usize;
+        for &(v, _) in &g.adj[u] {
+            match side[v] {
+                0 => pa += g.vwgt[v],
+                1 => pb += g.vwgt[v],
+                _ => {}
+            }
+        }
+        pull_a[u] = pa;
+        pull_b[u] = pb;
+    }
+
+    let max_vwgt = g.vwgt.iter().copied().max().unwrap_or(1);
+    let mut locked = vec![false; n];
+    let mut heap: BinaryHeap<(isize, usize)> = BinaryHeap::new();
+    let mut to_side: u8 = if w_a <= w_b { 0 } else { 1 };
+    let mut no_improve_streak = 0usize;
+
+    for pass in 0..max_passes {
+        if pass > 0 {
+            to_side = 1 - to_side;
+        }
+        let other_side = 1 - to_side;
+
+        locked.fill(false);
+        heap.clear();
+        let mut sep_count = 0usize;
+        for u in 0..n {
+            if side[u] == 2 {
+                sep_count += 1;
+                let pull_other = if to_side == 0 { pull_b[u] } else { pull_a[u] };
+                heap.push((g.vwgt[u] as isize - pull_other as isize, u));
+            }
+        }
+        if sep_count == 0 {
+            break;
+        }
+
+        let start_imbal = w_a.abs_diff(w_b);
+        let max_moves = (sep_count * 2).min(n);
+        let stale_limit = (sep_count / 2).clamp(32, 100);
+        let mut moves: Vec<(usize, Vec<usize>)> = Vec::with_capacity(max_moves.min(2048));
+        let mut cum_gain = 0isize;
+        let mut best_cum_gain = 0isize;
+        let mut best_imbal = start_imbal;
+        let mut best_step = 0usize;
+        let mut stale = 0usize;
+
+        for _step in 0..max_moves {
+            let cur_imbal = w_a.abs_diff(w_b);
+            let cur_ab = w_a + w_b;
+
+            let chosen = loop {
+                match heap.pop() {
+                    Some((gain, u)) => {
+                        if locked[u] || side[u] != 2 {
+                            continue;
+                        }
+                        let pull_other = if to_side == 0 { pull_b[u] } else { pull_a[u] };
+                        let cur_gain = (g.vwgt[u] as isize) - (pull_other as isize);
+                        if cur_gain != gain {
+                            continue;
+                        }
+                        let wu = g.vwgt[u];
+                        let (new_w_to, new_w_other) = if to_side == 0 {
+                            (w_a + wu, w_b.saturating_sub(pull_other))
+                        } else {
+                            (w_b + wu, w_a.saturating_sub(pull_other))
+                        };
+                        if new_w_other == 0 {
+                            continue;
+                        }
+                        let ab = new_w_to + new_w_other;
+                        let max_side = (ab * 58) / 100 + max_vwgt;
+                        let imbal = new_w_to.abs_diff(new_w_other);
+                        if (new_w_to <= max_side && new_w_other <= max_side) || imbal < cur_imbal {
+                            break Some((gain, u));
+                        }
+                        let cur_w_to = if to_side == 0 { w_a } else { w_b };
+                        if cur_w_to * 100 <= cur_ab * 58 {
+                            continue;
+                        }
+                        break None;
+                    }
+                    None => break None,
+                }
+            };
+
+            let Some((best_gain, u)) = chosen else {
+                break;
+            };
+
+            let wu = g.vwgt[u];
+            locked[u] = true;
+            side[u] = to_side;
+            let mut pulled = Vec::new();
+
+            if to_side == 0 {
+                w_a += wu;
+                for &(v, _) in &g.adj[u] {
+                    pull_a[v] += wu;
+                }
+                for &(v, _) in &g.adj[u] {
+                    if side[v] == other_side {
+                        let wv = g.vwgt[v];
+                        side[v] = 2;
+                        w_b -= wv;
+                        pulled.push(v);
+                        for &(z, _) in &g.adj[v] {
+                            pull_b[z] -= wv;
+                        }
+                    }
+                }
+                for &v in &pulled {
+                    if !locked[v] {
+                        heap.push((g.vwgt[v] as isize - pull_b[v] as isize, v));
+                    }
+                    for &(z, _) in &g.adj[v] {
+                        if side[z] == 2 && !locked[z] {
+                            heap.push((g.vwgt[z] as isize - pull_b[z] as isize, z));
+                        }
+                    }
+                }
+            } else {
+                w_b += wu;
+                for &(v, _) in &g.adj[u] {
+                    pull_b[v] += wu;
+                }
+                for &(v, _) in &g.adj[u] {
+                    if side[v] == other_side {
+                        let wv = g.vwgt[v];
+                        side[v] = 2;
+                        w_a -= wv;
+                        pulled.push(v);
+                        for &(z, _) in &g.adj[v] {
+                            pull_a[z] -= wv;
+                        }
+                    }
+                }
+                for &v in &pulled {
+                    if !locked[v] {
+                        heap.push((g.vwgt[v] as isize - pull_a[v] as isize, v));
+                    }
+                    for &(z, _) in &g.adj[v] {
+                        if side[z] == 2 && !locked[z] {
+                            heap.push((g.vwgt[z] as isize - pull_a[z] as isize, z));
+                        }
+                    }
+                }
+            }
+
+            cum_gain += best_gain;
+            moves.push((u, pulled));
+
+            let new_imbal = w_a.abs_diff(w_b);
+            if cum_gain > best_cum_gain || (cum_gain == best_cum_gain && new_imbal < best_imbal) {
+                best_cum_gain = cum_gain;
+                best_imbal = new_imbal;
+                best_step = moves.len();
+                stale = 0;
+            } else {
+                stale += 1;
+                if stale >= stale_limit {
+                    break;
+                }
+            }
+        }
+
+        // Roll back moves after `best_step`.
+        while moves.len() > best_step {
+            let (u, pulled) = moves.pop().unwrap();
+            let wu = g.vwgt[u];
+            if to_side == 0 {
+                for &v in &pulled {
+                    let wv = g.vwgt[v];
+                    side[v] = 1;
+                    w_b += wv;
+                    for &(z, _) in &g.adj[v] {
+                        pull_b[z] += wv;
+                    }
+                }
+                side[u] = 2;
+                w_a -= wu;
+                for &(v, _) in &g.adj[u] {
+                    pull_a[v] -= wu;
+                }
+            } else {
+                for &v in &pulled {
+                    let wv = g.vwgt[v];
+                    side[v] = 0;
+                    w_a += wv;
+                    for &(z, _) in &g.adj[v] {
+                        pull_a[z] += wv;
+                    }
+                }
+                side[u] = 2;
+                w_b -= wu;
+                for &(v, _) in &g.adj[u] {
+                    pull_b[v] -= wu;
+                }
+            }
+        }
+
+        if best_cum_gain > 0 || (best_step > 0 && best_imbal < start_imbal) {
+            no_improve_streak = 0;
+        } else {
+            no_improve_streak += 1;
+            if no_improve_streak >= 2 {
+                break;
+            }
+        }
+    }
+}
+
+/// Evaluate separator quality: balanced cuts beat severely imbalanced cuts, then smaller separator
+/// weight wins, breaking ties by better balance.
+fn separator_score(g: &WeightedGraph, side: &[u8]) -> (u8, usize, usize) {
+    let mut w_a = 0usize;
+    let mut w_b = 0usize;
+    let mut w_s = 0usize;
+    let mut max_vwgt = 1usize;
+    for (u, &s) in side.iter().enumerate() {
+        let w = g.vwgt[u];
+        if w > max_vwgt {
+            max_vwgt = w;
+        }
+        match s {
+            0 => w_a += w,
+            1 => w_b += w,
+            _ => w_s += w,
         }
     }
     if w_a == 0 || w_b == 0 {
-        return (usize::MAX, usize::MAX);
+        return (2, usize::MAX, usize::MAX);
     }
-    (w_s, w_a.abs_diff(w_b))
+    let ab = w_a + w_b;
+    let max_side = w_a.max(w_b);
+    let tier = if max_side <= (ab * 60) / 100 + max_vwgt {
+        0
+    } else {
+        1
+    };
+    (tier, w_s, w_a.abs_diff(w_b))
 }
 
-/// Initial 3-way vertex separator on the coarsest graph via multi-start GGGP + BFS + FM + König
-/// + Weighted Node-FM.
-fn initial_vertex_separator(g: &WeightedGraph) -> Vec<u8> {
+/// Compute an initial 2-way edge bisection on a small coarsest graph using the Fiedler vector
+/// (smallest non-trivial generalized eigenvector of `L x = λ M x`, `M = diag(vwgt)`) via
+/// full-reorthogonalized Lanczos + cyclic Jacobi on the tiny projected tridiagonal matrix.
+fn spectral_bisection_part(g: &WeightedGraph) -> Option<Vec<u8>> {
+    let n = g.n;
+    if n < 4 {
+        return None;
+    }
+    let total_w = g.total_weight();
+    if total_w == 0 {
+        return None;
+    }
+
+    let inv_sqrt_m: Vec<f64> = g
+        .vwgt
+        .iter()
+        .map(|&w| 1.0 / (w.max(1) as f64).sqrt())
+        .collect();
+    let total_wf = total_w as f64;
+    let q0: Vec<f64> = g
+        .vwgt
+        .iter()
+        .map(|&w| (w as f64 / total_wf).sqrt())
+        .collect();
+    let deg_w: Vec<f64> = g
+        .adj
+        .iter()
+        .map(|nbrs| nbrs.iter().map(|&(_, w)| w as f64).sum::<f64>())
+        .collect();
+
+    // Deterministic starting vector orthogonal to q0 = M^{1/2} 1 / ||M^{1/2} 1||.
+    let mut v: Vec<f64> = (0..n)
+        .map(|i| {
+            let h = (i.wrapping_mul(2_654_435_761) ^ (i >> 3)) & 0xffff;
+            (h as f64) * (2.0 / 65535.0) - 1.0
+        })
+        .collect();
+    let d0: f64 = v.iter().zip(q0.iter()).map(|(&a, &b)| a * b).sum();
+    for i in 0..n {
+        v[i] -= d0 * q0[i];
+    }
+    let mut nrm = v.iter().map(|&a| a * a).sum::<f64>().sqrt();
+    if nrm < 1e-12 {
+        return None;
+    }
+    for x in &mut v {
+        *x /= nrm;
+    }
+
+    let max_m = 36usize.min(n - 1);
+    let mut q_basis: Vec<Vec<f64>> = Vec::with_capacity(max_m + 1);
+    q_basis.push(v);
+    let mut alpha = Vec::with_capacity(max_m);
+    let mut beta = Vec::with_capacity(max_m);
+    let mut z = vec![0.0f64; n];
+
+    for k in 0..max_m {
+        let qk = &q_basis[k];
+        // z = M^{-1/2} L M^{-1/2} qk
+        for u in 0..n {
+            let su = inv_sqrt_m[u];
+            let mut acc = deg_w[u] * (su * qk[u]);
+            for &(nbr, w) in &g.adj[u] {
+                acc -= (w as f64) * (inv_sqrt_m[nbr] * qk[nbr]);
+            }
+            z[u] = su * acc;
+        }
+        let ak: f64 = qk.iter().zip(z.iter()).map(|(&a, &b)| a * b).sum();
+        alpha.push(ak);
+
+        // Full double Gram-Schmidt against q0 and q_basis[0..=k].
+        for _ in 0..2 {
+            let h0: f64 = q0.iter().zip(z.iter()).map(|(&a, &b)| a * b).sum();
+            for i in 0..n {
+                z[i] -= h0 * q0[i];
+            }
+            for qj in &q_basis {
+                let hj: f64 = qj.iter().zip(z.iter()).map(|(&a, &b)| a * b).sum();
+                for i in 0..n {
+                    z[i] -= hj * qj[i];
+                }
+            }
+        }
+        nrm = z.iter().map(|&a| a * a).sum::<f64>().sqrt();
+        if nrm < 1e-11 || k + 1 == max_m {
+            break;
+        }
+        beta.push(nrm);
+        let mut qnext = vec![0.0f64; n];
+        for i in 0..n {
+            qnext[i] = z[i] / nrm;
+        }
+        q_basis.push(qnext);
+    }
+
+    let m = alpha.len();
+    if m == 0 {
+        return None;
+    }
+
+    // Build symmetric m x m tridiagonal matrix T and diagonalize via cyclic Jacobi.
+    let mut t = vec![0.0f64; m * m];
+    let mut eigvec = vec![0.0f64; m * m];
+    for i in 0..m {
+        t[i * m + i] = alpha[i];
+        eigvec[i * m + i] = 1.0;
+        if i + 1 < m && i < beta.len() {
+            t[i * m + (i + 1)] = beta[i];
+            t[(i + 1) * m + i] = beta[i];
+        }
+    }
+    for _sweep in 0..12 {
+        let mut max_off = 0.0f64;
+        for p in 0..m {
+            for q in (p + 1)..m {
+                let apq = t[p * m + q];
+                let abs_apq = apq.abs();
+                if abs_apq > max_off {
+                    max_off = abs_apq;
+                }
+                if abs_apq < 1e-13 {
+                    continue;
+                }
+                let app = t[p * m + p];
+                let aqq = t[q * m + q];
+                let tau = (aqq - app) / (2.0 * apq);
+                let tt = if tau >= 0.0 {
+                    1.0 / (tau + (1.0 + tau * tau).sqrt())
+                } else {
+                    -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+                };
+                let c = 1.0 / (1.0 + tt * tt).sqrt();
+                let s = tt * c;
+
+                t[p * m + p] = app - tt * apq;
+                t[q * m + q] = aqq + tt * apq;
+                t[p * m + q] = 0.0;
+                t[q * m + p] = 0.0;
+                for r in 0..m {
+                    if r != p && r != q {
+                        let arp = t[r * m + p];
+                        let arq = t[r * m + q];
+                        t[r * m + p] = c * arp - s * arq;
+                        t[p * m + r] = t[r * m + p];
+                        t[r * m + q] = s * arp + c * arq;
+                        t[q * m + r] = t[r * m + q];
+                    }
+                }
+                for r in 0..m {
+                    let vp = eigvec[r * m + p];
+                    let vq = eigvec[r * m + q];
+                    eigvec[r * m + p] = c * vp - s * vq;
+                    eigvec[r * m + q] = s * vp + c * vq;
+                }
+            }
+        }
+        if max_off < 1e-12 {
+            break;
+        }
+    }
+
+    // Pick eigenvector corresponding to the smallest Ritz eigenvalue.
+    let mut best_col = 0usize;
+    let mut best_ev = t[0];
+    for j in 1..m {
+        if t[j * m + j] < best_ev {
+            best_ev = t[j * m + j];
+            best_col = j;
+        }
+    }
+
+    // Reconstruct x = M^{-1/2} sum_k eigvec[k, best_col] * q_basis[k].
+    let mut x = vec![0.0f64; n];
+    for k in 0..m {
+        let ck = eigvec[k * m + best_col];
+        let qk = &q_basis[k];
+        for i in 0..n {
+            x[i] += ck * qk[i];
+        }
+    }
+    for i in 0..n {
+        x[i] *= inv_sqrt_m[i];
+    }
+
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_unstable_by(|&a, &b| x[a].total_cmp(&x[b]).then_with(|| a.cmp(&b)));
+
+    // Sweep along sorted Fiedler order to find the minimum weighted edge-cut split within [45%, 55%].
+    let min_w = (total_w * 45) / 100;
+    let max_w = total_w - min_w;
+    let mut in_a = vec![false; n];
+    let mut w_a = 0usize;
+    let mut cut_w = 0usize;
+    let mut best_pos = usize::MAX;
+    let mut best_key = (usize::MAX, usize::MAX);
+    let mut fallback_pos = 0usize;
+    let mut fallback_imbal = usize::MAX;
+
+    for (pos, &u) in order.iter().enumerate() {
+        if pos + 1 == n {
+            break;
+        }
+        in_a[u] = true;
+        w_a += g.vwgt[u];
+        for &(nbr, w) in &g.adj[u] {
+            if in_a[nbr] {
+                cut_w -= w;
+            } else {
+                cut_w += w;
+            }
+        }
+        let imbal = w_a.abs_diff(total_w - w_a);
+        if imbal < fallback_imbal {
+            fallback_imbal = imbal;
+            fallback_pos = pos;
+        }
+        if w_a >= min_w && w_a <= max_w {
+            let key = (cut_w, imbal);
+            if key < best_key {
+                best_key = key;
+                best_pos = pos;
+            }
+        }
+    }
+
+    let split_pos = if best_pos != usize::MAX {
+        best_pos
+    } else {
+        fallback_pos
+    };
+    let mut part = vec![1u8; n];
+    for &u in &order[..=split_pos] {
+        part[u] = 0;
+    }
+    Some(part)
+}
+
+/// Initial 3-way vertex separator on the coarsest graph via Spectral (Fiedler) + multi-start GGGP
+/// + BFS + FM + König + Weighted Node-FM.
+fn initial_vertex_separator(g: &WeightedGraph, use_spectral: bool) -> Vec<u8> {
     let n = g.n;
     let total_w = g.total_weight();
     let target_w = total_w / 2;
 
-    // 8 diverse seeds: 4 pseudo-peripheral + 4 spread-out direct vertices (helps catch axis-aligned
-    // planar cuts on regular 2D/3D meshes instead of only corner-to-corner diagonal cuts).
-    let mut seeds = Vec::with_capacity(8);
-    for k in 0..4 {
-        let s0 = (k * n) / 4;
+    // 4 diverse seeds (2 pseudo-peripheral + 2 spread-out) complementing the global Fiedler cut.
+    let mut seeds = Vec::with_capacity(4);
+    for k in 0..2 {
+        let s0 = (k * n) / 2;
         seeds.push(pseudo_peripheral(g, s0.min(n - 1)));
     }
-    for k in 0..4 {
-        let s0 = ((2 * k + 1) * n) / 8;
+    for k in 0..2 {
+        let s0 = ((2 * k + 1) * n) / 4;
         seeds.push(s0.min(n - 1));
     }
 
     let mut best_side = vec![0u8; n];
-    let mut best_score = (usize::MAX, usize::MAX);
+    let mut best_score = (u8::MAX, usize::MAX, usize::MAX);
+
+    // Strategy 0: Spectral (Fiedler) initial bisection on the coarsest graph.
+    if use_spectral && let Some(mut part) = spectral_bisection_part(g) {
+        refine_bisection_fm(g, &mut part, 8);
+        let mut side = konig_separator_weighted(g, &part);
+        refine_node_separator_1sided(g, &mut side, 6);
+        refine_node_separator_fm(g, &mut side, 4);
+        let sc = separator_score(g, &side);
+        if sc < best_score {
+            best_score = sc;
+            best_side = side;
+        }
+    }
 
     let mut gain = vec![0isize; n];
     let mut in_a = vec![false; n];
@@ -931,7 +1545,8 @@ fn initial_vertex_separator(g: &WeightedGraph) -> Vec<u8> {
 
             refine_bisection_fm(g, &mut part, 6);
             let mut side = konig_separator_weighted(g, &part);
-            refine_node_separator_fm(g, &mut side, 6);
+            refine_node_separator_1sided(g, &mut side, 6);
+            refine_node_separator_fm(g, &mut side, 4);
             let sc = separator_score(g, &side);
             if sc < best_score {
                 best_score = sc;
@@ -970,7 +1585,8 @@ fn initial_vertex_separator(g: &WeightedGraph) -> Vec<u8> {
 
             refine_bisection_fm(g, &mut part, 6);
             let mut side = konig_separator_weighted(g, &part);
-            refine_node_separator_fm(g, &mut side, 6);
+            refine_node_separator_1sided(g, &mut side, 6);
+            refine_node_separator_fm(g, &mut side, 4);
             let sc = separator_score(g, &side);
             if sc < best_score {
                 best_score = sc;
@@ -985,36 +1601,69 @@ fn initial_vertex_separator(g: &WeightedGraph) -> Vec<u8> {
 /// Multilevel 2-way vertex separator (`0 = A, 1 = B, 2 = S`) via HEM coarsening + direct
 /// multilevel Weighted Node-FM uncoarsening (METIS `MlevelNodeBisection`).
 pub(crate) fn multilevel_vertex_separator(adj: &[Vec<usize>]) -> Vec<u8> {
-    let mut graphs: Vec<WeightedGraph> = Vec::new();
-    let mut maps: Vec<Vec<usize>> = Vec::new();
-    graphs.push(WeightedGraph::from_unweighted(adj));
+    let base_graph = WeightedGraph::from_unweighted(adj);
+    let coarse_stop = if adj.len() >= 4096 {
+        120
+    } else {
+        COARSE_STOP_SIZE
+    };
+    let max_vwgt = ((base_graph.n * 3) / (2 * coarse_stop)).max(2);
+    let num_trials = if adj.len() >= 16_384 { 2 } else { 1 };
+    let use_spectral = adj.len() >= 2048;
 
-    let mut level = 0usize;
-    while graphs.last().unwrap().n > COARSE_STOP_SIZE {
-        let cur = graphs.last().unwrap();
-        let (coarse, map) = coarsen_hem(cur, level + 1);
-        if coarse.n * 10 >= cur.n * 9 {
-            break;
+    let mut best_side: Vec<u8> = Vec::new();
+    let mut best_score = (u8::MAX, usize::MAX, usize::MAX);
+
+    for trial in 0..num_trials {
+        let mut graphs: Vec<WeightedGraph> = Vec::new();
+        let mut maps: Vec<Vec<usize>> = Vec::new();
+
+        let seed_base = trial * 37 + 1;
+        if base_graph.n > coarse_stop {
+            let (coarse, map) = coarsen_hem(&base_graph, seed_base, max_vwgt);
+            if coarse.n * 10 < base_graph.n * 9 {
+                maps.push(map);
+                graphs.push(coarse);
+                let mut level = 1usize;
+                while graphs.last().unwrap().n > coarse_stop {
+                    let cur = graphs.last().unwrap();
+                    let (c2, m2) = coarsen_hem(cur, seed_base + level * 5, max_vwgt);
+                    if c2.n * 10 >= cur.n * 9 {
+                        break;
+                    }
+                    maps.push(m2);
+                    graphs.push(c2);
+                    level += 1;
+                }
+            }
         }
-        maps.push(map);
-        graphs.push(coarse);
-        level += 1;
+
+        let mut side = if let Some(coarsest) = graphs.last() {
+            initial_vertex_separator(coarsest, use_spectral)
+        } else {
+            initial_vertex_separator(&base_graph, use_spectral)
+        };
+
+        while let Some(map) = maps.pop() {
+            graphs.pop();
+            let fine = graphs.last().unwrap_or(&base_graph);
+            let mut fine_side = vec![0u8; fine.n];
+            for (u, &cu) in map.iter().enumerate() {
+                fine_side[u] = side[cu];
+            }
+            refine_node_separator_1sided(fine, &mut fine_side, 6);
+            side = fine_side;
+        }
+        refine_node_separator_fm(&base_graph, &mut side, 2);
+
+        let sc = separator_score(&base_graph, &side);
+        if sc < best_score {
+            best_score = sc;
+            best_side = side;
+        }
     }
 
-    let mut side = initial_vertex_separator(graphs.last().unwrap());
-
-    while let Some(map) = maps.pop() {
-        graphs.pop();
-        let fine = graphs.last().unwrap();
-        let mut fine_side = vec![0u8; fine.n];
-        for (u, &cu) in map.iter().enumerate() {
-            fine_side[u] = side[cu];
-        }
-        refine_node_separator_fm(fine, &mut fine_side, 6);
-        side = fine_side;
-    }
-
-    side
+    best_side
 }
 
 /// Extract induced subgraph on `nodes` with local indices `0..nodes.len()`.
@@ -1263,10 +1912,11 @@ fn multilevel_edge_bisection(adj: &[Vec<usize>]) -> Vec<u8> {
     let mut maps: Vec<Vec<usize>> = Vec::new();
     graphs.push(WeightedGraph::from_unweighted(adj));
 
+    let max_vwgt = ((n * 3) / (2 * COARSE_STOP_SIZE)).max(2);
     let mut level = 0usize;
     while graphs.last().unwrap().n > COARSE_STOP_SIZE {
         let cur = graphs.last().unwrap();
-        let (coarse, map) = coarsen_hem(cur, level + 1);
+        let (coarse, map) = coarsen_hem(cur, level + 1, max_vwgt);
         if coarse.n * 10 >= cur.n * 9 {
             break;
         }

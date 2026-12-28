@@ -787,3 +787,25 @@ impl GpuContext {
         (ctx, setup)
     }
 }
+
+/// Returns `true` when `client` is backed by CUDA or HIP (where workgroup barriers already order
+/// CTA-local global memory writes without a device-wide `sync_storage()` / `__threadfence()`).
+pub(crate) fn is_cuda_or_hip(client: &Client) -> bool {
+    let service = client.service_id().service;
+    #[cfg(feature = "cuda")]
+    if service
+        == core::any::TypeId::of::<<cubecl::cuda::CudaRuntime as cubecl::__private::Runtime>::Server>(
+        )
+    {
+        return true;
+    }
+    #[cfg(feature = "hip")]
+    if service
+        == core::any::TypeId::of::<<cubecl::hip::HipRuntime as cubecl::__private::Runtime>::Server>(
+        )
+    {
+        return true;
+    }
+    let _ = service;
+    false
+}

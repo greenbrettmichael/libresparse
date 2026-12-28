@@ -80,20 +80,28 @@ fn gemv_notrans_kernel<F: Float + CubeElement>(
 
     while block_row < m {
         let row = block_row + tx;
-        let mut acc = F::new(0.0_f32);
+        let mut acc0 = F::new(0.0_f32);
+        let mut acc1 = F::new(0.0_f32);
 
         if row < m {
             let mut col = ty;
             let mut a_idx = a_off + row + ty * ldu;
             let col_step = GEMV_NT_KSLICES * ldu;
+            let col_step2 = 2 * col_step;
+            while col + GEMV_NT_KSLICES < n {
+                acc0 += a[a_idx] * x[x_off + col];
+                acc1 += a[a_idx + col_step] * x[x_off + col + GEMV_NT_KSLICES];
+                a_idx += col_step2;
+                col += 2 * GEMV_NT_KSLICES;
+            }
             while col < n {
-                acc += a[a_idx] * x[x_off + col];
+                acc0 += a[a_idx] * x[x_off + col];
                 a_idx += col_step;
                 col += GEMV_NT_KSLICES;
             }
         }
 
-        partials[ty * GEMV_NT_STRIDE + tx] = acc;
+        partials[ty * GEMV_NT_STRIDE + tx] = acc0 + acc1;
         sync_cube();
 
         if ty == 0 && row < m {
@@ -482,26 +490,27 @@ fn gemv_notrans_small_kernel<F: Float + CubeElement>(
     let mut partials = Shared::<[F]>::new_slice(GEMV_NT_SM_KSLICES * GEMV_NT_SM_STRIDE);
 
     let row = (CUBE_POS_X as usize) * GEMV_NT_SM_ROWS + tx;
-    let mut acc = F::new(0.0_f32);
+    let mut acc0 = F::new(0.0_f32);
+    let mut acc1 = F::new(0.0_f32);
 
     if row < m {
         let mut col = ty;
         let mut a_idx = a_off + row + ty * ldu;
         let col_step = GEMV_NT_SM_KSLICES * ldu;
         while col + GEMV_NT_SM_KSLICES < n {
-            acc += a[a_idx] * x[x_off + col];
-            acc += a[a_idx + col_step] * x[x_off + col + GEMV_NT_SM_KSLICES];
+            acc0 += a[a_idx] * x[x_off + col];
+            acc1 += a[a_idx + col_step] * x[x_off + col + GEMV_NT_SM_KSLICES];
             a_idx += 2 * col_step;
             col += 2 * GEMV_NT_SM_KSLICES;
         }
         while col < n {
-            acc += a[a_idx] * x[x_off + col];
+            acc0 += a[a_idx] * x[x_off + col];
             a_idx += col_step;
             col += GEMV_NT_SM_KSLICES;
         }
     }
 
-    partials[ty * GEMV_NT_SM_STRIDE + tx] = acc;
+    partials[ty * GEMV_NT_SM_STRIDE + tx] = acc0 + acc1;
     sync_cube();
 
     if ty == 0 && row < m {
@@ -515,6 +524,104 @@ fn gemv_notrans_small_kernel<F: Float + CubeElement>(
             y[yi] = alpha * sum;
         } else {
             y[yi] = alpha * sum + beta * y[yi];
+        }
+    }
+}
+
+/// Scalar 4-column-per-warp `gemv` (Trans) for 32-lane plane backends when matrix stride/offset
+/// is not 128-bit aligned (e.g., odd `lda` in supernodal Cholesky): reuses `x[row]` 4x in
+/// registers across 4 columns with 4 independent FMA accumulators and zero shared memory.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemv_trans_warp4_kernel<F: Float + CubeElement>(
+    a: &[F],
+    x: &[F],
+    y: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
+    a_offset: u32,
+    x_offset: u32,
+    y_offset: u32,
+    nrows: u32,
+    ncols: u32,
+    lda: u32,
+    #[comptime] warps_per_cta: usize,
+    #[comptime] beta_is_zero: bool,
+) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
+    let lane = UNIT_POS_X as usize;
+    let warp = UNIT_POS_Y as usize;
+    let m = nrows as usize;
+    let n = ncols as usize;
+    let ldu = lda as usize;
+    let a_off = a_offset as usize;
+    let x_off = x_offset as usize;
+    let y_off = y_offset as usize;
+
+    let col0 = ((CUBE_POS_X as usize) * warps_per_cta + warp) * 4;
+    if col0 + 4 <= n {
+        let b0 = a_off + col0 * ldu;
+        let b1 = b0 + ldu;
+        let b2 = b1 + ldu;
+        let b3 = b2 + ldu;
+        let mut acc0 = F::new(0.0_f32);
+        let mut acc1 = F::new(0.0_f32);
+        let mut acc2 = F::new(0.0_f32);
+        let mut acc3 = F::new(0.0_f32);
+        let mut row = lane;
+        while row < m {
+            let xr = x[x_off + row];
+            acc0 += a[b0 + row] * xr;
+            acc1 += a[b1 + row] * xr;
+            acc2 += a[b2 + row] * xr;
+            acc3 += a[b3 + row] * xr;
+            row += 32;
+        }
+        let r0 = plane_sum(acc0);
+        let r1 = plane_sum(acc1);
+        let r2 = plane_sum(acc2);
+        let r3 = plane_sum(acc3);
+        if lane == 0 {
+            let yi = y_off + col0;
+            if comptime!(beta_is_zero) {
+                y[yi] = alpha * r0;
+                y[yi + 1] = alpha * r1;
+                y[yi + 2] = alpha * r2;
+                y[yi + 3] = alpha * r3;
+            } else {
+                y[yi] = alpha * r0 + beta * y[yi];
+                y[yi + 1] = alpha * r1 + beta * y[yi + 1];
+                y[yi + 2] = alpha * r2 + beta * y[yi + 2];
+                y[yi + 3] = alpha * r3 + beta * y[yi + 3];
+            }
+        }
+    } else if col0 < n {
+        let mut c = col0;
+        while c < n {
+            let col_base = a_off + c * ldu;
+            let mut acc0 = F::new(0.0_f32);
+            let mut acc1 = F::new(0.0_f32);
+            let mut row = lane;
+            while row + 32 < m {
+                acc0 += a[col_base + row] * x[x_off + row];
+                acc1 += a[col_base + row + 32] * x[x_off + row + 32];
+                row += 64;
+            }
+            while row < m {
+                acc0 += a[col_base + row] * x[x_off + row];
+                row += 32;
+            }
+            let r = plane_sum(acc0 + acc1);
+            if lane == 0 {
+                let yi = y_off + c;
+                if comptime!(beta_is_zero) {
+                    y[yi] = alpha * r;
+                } else {
+                    y[yi] = alpha * r + beta * y[yi];
+                }
+            }
+            c += 1;
         }
     }
 }
@@ -550,18 +657,19 @@ fn gemv_trans_warp_kernel<F: Float + CubeElement>(
     let col = (CUBE_POS_X as usize) * GEMV_T_WARPS + warp;
     if col < n {
         let col_base = a_off + col * ldu;
-        let mut acc = F::new(0.0_f32);
+        let mut acc0 = F::new(0.0_f32);
+        let mut acc1 = F::new(0.0_f32);
         let mut row = lane;
         while row + 32 < m {
-            acc += a[col_base + row] * x[x_off + row];
-            acc += a[col_base + row + 32] * x[x_off + row + 32];
+            acc0 += a[col_base + row] * x[x_off + row];
+            acc1 += a[col_base + row + 32] * x[x_off + row + 32];
             row += 64;
         }
         while row < m {
-            acc += a[col_base + row] * x[x_off + row];
+            acc0 += a[col_base + row] * x[x_off + row];
             row += 32;
         }
-        let sum = plane_sum(acc);
+        let sum = plane_sum(acc0 + acc1);
         if lane == 0 {
             let yi = y_off + col;
             if comptime!(beta_is_zero) {
@@ -680,39 +788,102 @@ fn trsv_fused_panel_kernel<F: Float>(
                 jb = TRSV_PANEL;
             }
 
-            // For U^T * x = b, apply prior solved x[0..c0] to sx[c0..c0+jb] before diagonal solve.
+            // For U^T * x = b, apply prior solved x[0..c0] to sx[c0..c0+jb] before diagonal solve
+            // (2- or 4-column multi-accumulator warp updates reusing sx[r] in registers).
             if comptime!(is_trans) {
                 if c0 > 0 {
-                    let mut k = warp_id;
-                    while k < jb {
-                        let col = c0 + k;
+                    let jb_rem_start = if comptime!(num_warps >= 16) {
+                        let jb2 = jb - (jb & 1usize);
+                        let mut k = warp_id * 2;
+                        while k < jb2 {
+                            let col0 = c0 + k;
+                            let b0 = a_off + col0 * ldu;
+                            let b1 = b0 + ldu;
+                            let mut acc0 = F::new(0.0_f32);
+                            let mut acc1 = F::new(0.0_f32);
+                            let mut r = lane;
+                            while r < c0 {
+                                let xr = sx[r];
+                                acc0 += a[b0 + r] * xr;
+                                acc1 += a[b1 + r] * xr;
+                                r += 32;
+                            }
+                            let d0 = plane_sum(acc0);
+                            let d1 = plane_sum(acc1);
+                            if lane == 0 {
+                                sx[col0] -= d0;
+                                sx[col0 + 1] -= d1;
+                            }
+                            k += num_warps * 2;
+                        }
+                        jb2
+                    } else {
+                        let jb4 = jb - (jb & 3usize);
+                        let mut k = warp_id * 4;
+                        while k < jb4 {
+                            let col0 = c0 + k;
+                            let b0 = a_off + col0 * ldu;
+                            let b1 = b0 + ldu;
+                            let b2 = b1 + ldu;
+                            let b3 = b2 + ldu;
+                            let mut acc0 = F::new(0.0_f32);
+                            let mut acc1 = F::new(0.0_f32);
+                            let mut acc2 = F::new(0.0_f32);
+                            let mut acc3 = F::new(0.0_f32);
+                            let mut r = lane;
+                            while r < c0 {
+                                let xr = sx[r];
+                                acc0 += a[b0 + r] * xr;
+                                acc1 += a[b1 + r] * xr;
+                                acc2 += a[b2 + r] * xr;
+                                acc3 += a[b3 + r] * xr;
+                                r += 32;
+                            }
+                            let d0 = plane_sum(acc0);
+                            let d1 = plane_sum(acc1);
+                            let d2 = plane_sum(acc2);
+                            let d3 = plane_sum(acc3);
+                            if lane == 0 {
+                                sx[col0] -= d0;
+                                sx[col0 + 1] -= d1;
+                                sx[col0 + 2] -= d2;
+                                sx[col0 + 3] -= d3;
+                            }
+                            k += num_warps * 4;
+                        }
+                        jb4
+                    };
+                    let mut kr = jb_rem_start + warp_id;
+                    while kr < jb {
+                        let col = c0 + kr;
                         let col_base = a_off + col * ldu;
-                        let mut acc = F::new(0.0_f32);
+                        let mut acc0 = F::new(0.0_f32);
+                        let mut acc1 = F::new(0.0_f32);
                         let mut r = lane;
                         while r + 32 < c0 {
-                            acc += a[col_base + r] * sx[r];
-                            acc += a[col_base + r + 32] * sx[r + 32];
+                            acc0 += a[col_base + r] * sx[r];
+                            acc1 += a[col_base + r + 32] * sx[r + 32];
                             r += 64;
                         }
                         while r < c0 {
-                            acc += a[col_base + r] * sx[r];
+                            acc0 += a[col_base + r] * sx[r];
                             r += 32;
                         }
-                        let dot = plane_sum(acc);
+                        let dot = plane_sum(acc0 + acc1);
                         if lane == 0 {
                             sx[col] -= dot;
                         }
-                        k += num_warps;
+                        kr += num_warps;
                     }
-                    sync_cube();
                 }
             }
 
-            // Cooperatively load op(A_panel)[r, c] into sa[c * stride + r] (branchless, no divs).
+            // Cooperatively load only the active triangle of op(A_panel)[r, c] into sa[c * stride + r].
+            // Disjoint from sx, so one sync_cube() synchronizes both prior sx updates and sa.
             if comptime!(!is_trans) {
                 if lane < jb {
                     let mut c = warp_id;
-                    while c < jb {
+                    while c <= lane {
                         sa[c * TRSV_SMEM_STRIDE + lane] = a[a_off + (c0 + lane) + (c0 + c) * ldu];
                         c += num_warps;
                     }
@@ -720,7 +891,9 @@ fn trsv_fused_panel_kernel<F: Float>(
             } else if lane < jb {
                 let mut r = warp_id;
                 while r < jb {
-                    sa[lane * TRSV_SMEM_STRIDE + r] = a[a_off + (c0 + lane) + (c0 + r) * ldu];
+                    if lane <= r {
+                        sa[lane * TRSV_SMEM_STRIDE + r] = a[a_off + (c0 + lane) + (c0 + r) * ldu];
+                    }
                     r += num_warps;
                 }
             }
@@ -766,28 +939,37 @@ fn trsv_fused_panel_kernel<F: Float>(
             }
             sync_cube();
 
-            // For L * x = b, update remaining rows sx[c0+jb..n] in 1 barrier with unrolled k-loop.
+            // For L * x = b, update remaining rows sx[c0+jb..n] with 4 independent accumulators.
+            // Next panel's sa load is disjoint from sx, synced by next panel's post-sa sync_cube().
             if comptime!(!is_trans) {
                 let mut r = c0 + jb + tid;
                 while r < n {
-                    let mut acc = sx[r];
                     let base = a_off + r + c0 * ldu;
                     if jb == TRSV_PANEL {
+                        let mut a0 = F::new(0.0_f32);
+                        let mut a1 = F::new(0.0_f32);
+                        let mut a2 = F::new(0.0_f32);
+                        let mut a3 = F::new(0.0_f32);
                         #[unroll]
-                        for k in 0..TRSV_PANEL {
-                            acc -= a[base + k * ldu] * sx[c0 + k];
+                        for j in 0..8usize {
+                            let k = j * 4;
+                            a0 += a[base + k * ldu] * sx[c0 + k];
+                            a1 += a[base + (k + 1) * ldu] * sx[c0 + k + 1];
+                            a2 += a[base + (k + 2) * ldu] * sx[c0 + k + 2];
+                            a3 += a[base + (k + 3) * ldu] * sx[c0 + k + 3];
                         }
+                        sx[r] -= (a0 + a1) + (a2 + a3);
                     } else {
+                        let mut acc = sx[r];
                         let mut k = 0usize;
                         while k < jb {
                             acc -= a[base + k * ldu] * sx[c0 + k];
                             k += 1;
                         }
+                        sx[r] = acc;
                     }
-                    sx[r] = acc;
                     r += block_size;
                 }
-                sync_cube();
             }
 
             c0 += jb;
@@ -806,45 +988,86 @@ fn trsv_fused_panel_kernel<F: Float>(
             }
 
             // For L^T * x = b, apply already-solved x[c0+jb..n] to sx[c0..c0+jb].
+            // Whenever c0 + jb < n, jb == TRSV_PANEL == 32; accumulate 2 or 4 cols/warp in 1 pass.
             if comptime!(is_trans) {
-                if c0 + jb < n {
-                    let mut k = warp_id;
-                    while k < jb {
-                        let col = c0 + k;
-                        let col_base = a_off + col * ldu;
-                        let mut acc = F::new(0.0_f32);
-                        let mut r = c0 + jb + lane;
-                        while r + 32 < n {
-                            acc += a[col_base + r] * sx[r];
-                            acc += a[col_base + r + 32] * sx[r + 32];
-                            r += 64;
+                let tail_start = c0 + jb;
+                if tail_start < n {
+                    if comptime!(num_warps >= 16) {
+                        let mut k = warp_id * 2;
+                        while k < TRSV_PANEL {
+                            let col0 = c0 + k;
+                            let b0 = a_off + col0 * ldu;
+                            let b1 = b0 + ldu;
+                            let mut acc0 = F::new(0.0_f32);
+                            let mut acc1 = F::new(0.0_f32);
+                            let mut r = tail_start + lane;
+                            while r < n {
+                                let xr = sx[r];
+                                acc0 += a[b0 + r] * xr;
+                                acc1 += a[b1 + r] * xr;
+                                r += 32;
+                            }
+                            let d0 = plane_sum(acc0);
+                            let d1 = plane_sum(acc1);
+                            if lane == 0 {
+                                sx[col0] -= d0;
+                                sx[col0 + 1] -= d1;
+                            }
+                            k += num_warps * 2;
                         }
-                        while r < n {
-                            acc += a[col_base + r] * sx[r];
-                            r += 32;
+                    } else {
+                        let mut k = warp_id * 4;
+                        while k < TRSV_PANEL {
+                            let col0 = c0 + k;
+                            let b0 = a_off + col0 * ldu;
+                            let b1 = b0 + ldu;
+                            let b2 = b1 + ldu;
+                            let b3 = b2 + ldu;
+                            let mut acc0 = F::new(0.0_f32);
+                            let mut acc1 = F::new(0.0_f32);
+                            let mut acc2 = F::new(0.0_f32);
+                            let mut acc3 = F::new(0.0_f32);
+                            let mut r = tail_start + lane;
+                            while r < n {
+                                let xr = sx[r];
+                                acc0 += a[b0 + r] * xr;
+                                acc1 += a[b1 + r] * xr;
+                                acc2 += a[b2 + r] * xr;
+                                acc3 += a[b3 + r] * xr;
+                                r += 32;
+                            }
+                            let d0 = plane_sum(acc0);
+                            let d1 = plane_sum(acc1);
+                            let d2 = plane_sum(acc2);
+                            let d3 = plane_sum(acc3);
+                            if lane == 0 {
+                                sx[col0] -= d0;
+                                sx[col0 + 1] -= d1;
+                                sx[col0 + 2] -= d2;
+                                sx[col0 + 3] -= d3;
+                            }
+                            k += num_warps * 4;
                         }
-                        let dot = plane_sum(acc);
-                        if lane == 0 {
-                            sx[col] -= dot;
-                        }
-                        k += num_warps;
                     }
-                    sync_cube();
                 }
             }
 
-            // Cooperatively load op(A_panel)[r, c] into sa[c * stride + r] with pre-inverted diag.
+            // Cooperatively load only the active triangle of op(A_panel)[r, c] into sa[c * stride + r].
+            // Disjoint from sx, so one sync_cube() synchronizes both prior sx updates and sa.
             if comptime!(!is_trans) {
                 if lane < jb {
                     let mut c = warp_id;
                     while c < jb {
-                        sa[c * TRSV_SMEM_STRIDE + lane] = a[a_off + (c0 + lane) + (c0 + c) * ldu];
+                        if lane <= c {
+                            sa[c * TRSV_SMEM_STRIDE + lane] =
+                                a[a_off + (c0 + lane) + (c0 + c) * ldu];
+                        }
                         c += num_warps;
                     }
                 }
             } else if lane < jb {
                 let mut r = warp_id;
-                while r < jb {
+                while r <= lane {
                     sa[lane * TRSV_SMEM_STRIDE + r] = a[a_off + (c0 + lane) + (c0 + r) * ldu];
                     r += num_warps;
                 }
@@ -892,28 +1115,37 @@ fn trsv_fused_panel_kernel<F: Float>(
             }
             sync_cube();
 
-            // For U * x = b, update remaining rows sx[0..c0] in 1 barrier with unrolled k-loop.
+            // For U * x = b, update remaining rows sx[0..c0] with 4 independent accumulators.
+            // Next panel's sa load is disjoint from sx, synced by next panel's post-sa sync_cube().
             if comptime!(!is_trans) {
                 let mut r = tid;
                 while r < c0 {
-                    let mut acc = sx[r];
                     let base = a_off + r + c0 * ldu;
                     if jb == TRSV_PANEL {
+                        let mut a0 = F::new(0.0_f32);
+                        let mut a1 = F::new(0.0_f32);
+                        let mut a2 = F::new(0.0_f32);
+                        let mut a3 = F::new(0.0_f32);
                         #[unroll]
-                        for k in 0..TRSV_PANEL {
-                            acc -= a[base + k * ldu] * sx[c0 + k];
+                        for j in 0..8usize {
+                            let k = j * 4;
+                            a0 += a[base + k * ldu] * sx[c0 + k];
+                            a1 += a[base + (k + 1) * ldu] * sx[c0 + k + 1];
+                            a2 += a[base + (k + 2) * ldu] * sx[c0 + k + 2];
+                            a3 += a[base + (k + 3) * ldu] * sx[c0 + k + 3];
                         }
+                        sx[r] -= (a0 + a1) + (a2 + a3);
                     } else {
+                        let mut acc = sx[r];
                         let mut k = 0usize;
                         while k < jb {
                             acc -= a[base + k * ldu] * sx[c0 + k];
                             k += 1;
                         }
+                        sx[r] = acc;
                     }
-                    sx[r] = acc;
                     r += block_size;
                 }
-                sync_cube();
             }
 
             p_step += 1;
@@ -1746,6 +1978,34 @@ pub(crate) fn gemv_submatrix<F: Float + CubeElement + num_traits::Float>(
             } else if use_plane
                 && num_warps == 8
                 && nrows <= 2048
+                && ncols >= 256
+                && ncols <= (MAX_GRID_BLOCKS as usize) * 16
+            {
+                let warps_per_cta = 4usize;
+                let blocks = ncols.div_ceil(warps_per_cta * 4) as u32;
+                unsafe {
+                    gemv_trans_warp4_kernel::launch_unchecked::<F>(
+                        client,
+                        CubeCount::Static(blocks, 1, 1),
+                        CubeDim::new_2d(32, warps_per_cta as u32),
+                        a.as_arg(),
+                        x.as_arg(),
+                        y.as_arg(),
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(beta, F::elem_type_native()),
+                        a_offset as u32,
+                        x_offset as u32,
+                        y_offset as u32,
+                        nrows as u32,
+                        ncols as u32,
+                        lda as u32,
+                        warps_per_cta,
+                        beta_is_zero,
+                    );
+                }
+            } else if use_plane
+                && num_warps == 8
+                && nrows <= 2048
                 && ncols <= (MAX_GRID_BLOCKS as usize) * GEMV_T_WARPS
             {
                 let blocks = ncols.div_ceil(GEMV_T_WARPS) as u32;
@@ -1922,8 +2182,10 @@ pub(crate) fn trsv_submatrix<F: Float + CubeElement + num_traits::Float>(
             } else {
                 512
             }
-        } else {
+        } else if n <= TRSV_FUSED_BLOCK_F64 {
             TRSV_FUSED_BLOCK_F64
+        } else {
+            128
         }
     } else {
         TRSV_BLOCK_SIZE

@@ -108,7 +108,7 @@ impl StreamPool {
     /// # Returns
     /// A configured [`StreamPool`] ready to dispatch concurrent work and device-side fences.
     pub fn new(primary: &Client, num_workers: usize) -> Self {
-        let enabled = num_workers > 0 && multi_stream_supported(primary);
+        let enabled = num_workers > 0 && multi_stream_supported(primary) && !primary.is_capturing();
         if !enabled {
             return Self {
                 primary: primary.clone(),

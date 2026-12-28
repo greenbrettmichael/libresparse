@@ -1374,6 +1374,8 @@ fn potrf_batched_cta_kernel<F: Float>(
     grid_x_u32: u32,
     #[comptime] use_plane: bool,
     #[comptime] is_f32: bool,
+    #[comptime] use_tile64: bool,
+    #[comptime] need_storage_sync: bool,
 ) {
     let bid = (CUBE_POS_X + CUBE_POS_Y * grid_x_u32) as usize;
     if bid >= batch_u32 as usize {
@@ -1390,6 +1392,8 @@ fn potrf_batched_cta_kernel<F: Float>(
         ld_u32 as usize,
         use_plane,
         is_f32,
+        use_tile64,
+        need_storage_sync,
     );
 }
 
@@ -1521,6 +1525,8 @@ pub fn potrf_strided_batched_device_status<F: Float + CubeElement>(
         }
         let use_plane = plane_reduction_dim(client) == Some(POTRF_BLOCK_SIZE as u32);
         let is_f32 = core::mem::size_of::<F>() == 4;
+        let use_tile64 = is_f32;
+        let need_storage_sync = !crate::context::is_cuda_or_hip(client);
         let (cc, gx) = grid_2d_blocks(batch);
         unsafe {
             potrf_batched_cta_kernel::launch_unchecked::<F>(
@@ -1536,6 +1542,8 @@ pub fn potrf_strided_batched_device_status<F: Float + CubeElement>(
                 gx,
                 use_plane,
                 is_f32,
+                use_tile64,
+                need_storage_sync,
             );
         }
     }

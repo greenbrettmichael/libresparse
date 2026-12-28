@@ -10168,6 +10168,20 @@ pub(crate) fn trsm_submatrix<F: Float + CubeElement + num_traits::Float>(
                         };
                         (TRSM_RIGHT_FUSED_F32, rpc)
                     }
+                } else if n <= 64 {
+                    let rpc = if m >= 2048 && max_smem >= 28 * 1024 {
+                        32usize
+                    } else if m >= 512 && max_smem >= 20 * 1024 {
+                        16usize
+                    } else {
+                        8usize
+                    };
+                    (TRSM_RIGHT_FUSED_F64, rpc)
+                } else if max_smem >= 28 * 1024 {
+                    let rpc = if m >= 512 { 16usize } else { 8usize };
+                    (128usize, rpc)
+                } else if max_smem >= 20 * 1024 {
+                    (128usize, 8usize)
                 } else {
                     (TRSM_RIGHT_FUSED_F64, 8usize)
                 }

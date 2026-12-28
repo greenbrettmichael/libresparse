@@ -721,6 +721,56 @@ fn test_sparse_cholesky_refactorize_and_non_spd<F: TestFloat>(client: &Client) {
     ));
 }
 
+fn test_sparse_cholesky_graph_capture_api<F: TestFloat>(client: &Client) {
+    let tol = if F::is_f64() { 1e-10 } else { 1e-3 };
+    let (n, rp, ci, vals) = build_poisson_2d_csr::<F>(16, 16, 0.25, 0);
+    let mut a = CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap();
+    let mut solver = SparseCholesky::<F>::analyze(client, n, &rp, &ci, Ordering::Amd).unwrap();
+
+    let default_enabled = solver.graph_capture();
+    let b_host: Vec<F> = (0..n)
+        .map(|i| F::from_f64_lossy(det_val(5000 + i as u64)))
+        .collect();
+    let b_dev = DeviceVec::from_slice(client, &b_host);
+    let mut x_dev = DeviceVec::zeros(client, n);
+
+    // Disable explicitly and verify factorize + solve.
+    solver.set_graph_capture(false);
+    assert!(!solver.graph_capture());
+    solver.factorize(client, &a).unwrap();
+    solver.solve(client, &b_dev, &mut x_dev).unwrap();
+    let x0 = x_dev.to_vec(client).unwrap();
+    assert!(relative_residual_host(n, &rp, &ci, &vals, &x0, &b_host) < tol);
+
+    // Restore backend default (true on WGPU; true on CUDA when LIBRESPARSE_CUDA_GRAPHS=1) and
+    // run 4 consecutive factorize + solve cycles (Cold -> Warmed -> Capture -> Replay).
+    solver.set_graph_capture(default_enabled);
+    assert_eq!(solver.graph_capture(), default_enabled);
+    for _ in 0..4 {
+        solver.factorize(client, &a).unwrap();
+        solver.solve(client, &b_dev, &mut x_dev).unwrap();
+    }
+    let x1 = x_dev.to_vec(client).unwrap();
+    assert!(relative_residual_host(n, &rp, &ci, &vals, &x1, &b_host) < tol);
+
+    // Update matrix values in-place and re-factorize/re-solve through the cached graph.
+    let mut vals2 = vals.clone();
+    for i in 0..n {
+        for k in (rp[i] as usize)..(rp[i + 1] as usize) {
+            if ci[k] as usize == i {
+                vals2[k] = F::from_f64_lossy(vals2[k].to_f64_val() + 1.5);
+            }
+        }
+    }
+    a.update_values(client, &vals2).unwrap();
+    for _ in 0..2 {
+        solver.factorize(client, &a).unwrap();
+        solver.solve(client, &b_dev, &mut x_dev).unwrap();
+    }
+    let x2 = x_dev.to_vec(client).unwrap();
+    assert!(relative_residual_host(n, &rp, &ci, &vals2, &x2, &b_host) < tol);
+}
+
 fn run_sparse_cholesky_suite<F: TestFloat>(client: &Client) {
     test_radix_sort(client);
     test_coo_to_csr::<F>(client);
@@ -729,6 +779,7 @@ fn run_sparse_cholesky_suite<F: TestFloat>(client: &Client) {
     test_sparse_cholesky_2d_poisson_and_arrow::<F>(client);
     test_sparse_cholesky_multi_rhs::<F>(client);
     test_sparse_cholesky_refactorize_and_non_spd::<F>(client);
+    test_sparse_cholesky_graph_capture_api::<F>(client);
 }
 
 mod common;

@@ -41,9 +41,9 @@ const NONE: usize = usize::MAX;
 #[derive(Debug, Clone, Copy)]
 pub struct SupernodeConfig {
     /// Unconditionally merge contiguous child supernode `s` into its parent `p` if the merge
-    /// introduces at most this many new explicit zeros (default: `32`).
+    /// introduces at most this many new explicit zeros (default: `8`).
     pub max_amalg_zeros: usize,
-    /// Target minimum supernode column width (default: `16`). Contiguous child-parent pairs whose
+    /// Target minimum supernode column width (default: `8`). Contiguous child-parent pairs whose
     /// combined column count is at most `relax_cols` are merged to improve GPU BLAS-3 panel
     /// efficiency.
     pub relax_cols: usize,
@@ -51,17 +51,17 @@ pub struct SupernodeConfig {
     /// `256`). Keeps frontal panels cache-resident and preserves inter-supernode parallelism.
     pub max_snode_cols: usize,
     /// Maximum allowed cumulative ratio of explicit zeros to total lower-triangular panel entries
-    /// after merging (default: `0.25`). Bounds cumulative zero bloat across chained merges.
+    /// after merging (default: `0.05`). Bounds cumulative zero bloat across chained merges.
     pub max_fill_ratio: f64,
 }
 
 impl Default for SupernodeConfig {
     fn default() -> Self {
         Self {
-            max_amalg_zeros: 32,
-            relax_cols: 16,
+            max_amalg_zeros: 8,
+            relax_cols: 8,
             max_snode_cols: 256,
-            max_fill_ratio: 0.25,
+            max_fill_ratio: 0.05,
         }
     }
 }
