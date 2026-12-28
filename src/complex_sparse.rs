@@ -31,25 +31,30 @@
 //!   `min_x ‖A x − b‖₂` and rank-robust square systems with unconditional backward stability.
 
 use core::marker::PhantomData;
+use std::sync::Mutex;
 
 use cubecl::prelude::*;
 
+use crate::blas1::plane_reduce_params;
 use crate::complex::{
     Complex, ComplexCsrMatrix, ComplexDenseMatrix, ComplexDeviceVec, ComplexOp, ComplexSymmetry,
     zgemm_submatrix, zherk_submatrix, ztrsm_submatrix,
 };
 use crate::complex_dense::{
-    ZgeqrfWorkspace, zgeqrf_submatrix_with_ws, zgetrf_submatrix_device_status,
-    zlaswp_submatrix_raw, zpotrf_submatrix_device_status, zunmqr_submatrix,
+    ZgeqrfWorkspace, zgeqrf_submatrix_with_ws, zgetf2_reg_panel_impl, zgetf2_smem_panel_impl,
+    zgetrf_smem_impl, zgetrf_submatrix_device_status, zlaswp_submatrix_raw,
+    zpotrf_64_smem_lower_impl, zpotrf_submatrix_device_status, zunmqr_submatrix,
 };
 use crate::dense::RawBuf;
 use crate::descriptors::{Diag, Side, Uplo};
 use crate::error::{LibreSparseError, Result};
 use crate::ordering::Ordering;
+use crate::sparse_cholesky::{CachedGraph, default_graph_capture};
 use crate::sparse_ldlt::{Inertia, LdltConfig};
 use crate::sparse_lu::{SparseLuConfig, SymbolicLu};
 use crate::sparse_qr::SymbolicQr;
 use crate::spectral_common::f64_to_scalar;
+use crate::stream::StreamPool;
 use crate::symbolic::{SupernodeConfig, SymbolicCholesky};
 use crate::types::{DeviceVec, WORKGROUP_SIZE, launch_config_1d};
 
@@ -215,11 +220,40 @@ fn gather_snode_rows_complex_kernel<F: Float>(
 // ============================================================================
 
 const CHOL_META_STRIDE: usize = 8;
-const SMALL_CHOL_FACTOR_K: usize = 24;
-const SMALL_CHOL_FACTOR_MOFF: usize = 48;
+const SMALL_CHOL_FACTOR_K: usize = 32;
 const SMALL_CHOL_SMEM_STRIDE: usize = SMALL_CHOL_FACTOR_K + 1;
+const MED_CHOL_FACTOR_K: usize = 64;
+const ZCHOL_FUSED_CB_MAX_MOFF: usize = 32;
+const ZCHOL_FUSED_TRSM_MAX_MOFF: usize = 64;
+const ZCHOL_BATCHED_HERK_MAX_MOFF: usize = 640;
+const ZCHOL_HERK64_MIN_MOFF: usize = 97;
+const ZCHOL_HERK_TILE: usize = 32;
+const ZCHOL_HERK_BK: usize = 16;
+const ZCHOL_HERK_SMEM_STRIDE: usize = ZCHOL_HERK_TILE + 1;
+const ZCHOL_HERK64_TILE: usize = 64;
+const ZCHOL_HERK64_BK: usize = 8;
+const ZCHOL_HERK64_SMEM_STRIDE: usize = ZCHOL_HERK64_TILE + 1;
+const Z_ZERO_CHUNK_ELEMS: usize = 4096;
+const Z_EXTEND_CHUNK_ELEMS: usize = 4096;
 const SMALL_SOLVE_K: usize = 256;
+const ZSOLVE_SMALL_K: usize = 32;
+const ZSOLVE_SMALL_MOFF: usize = 64;
+const ZSOLVE_MED_K: usize = 512;
+const ZSOLVE_TRSV_PANEL: usize = 16;
+const ZSOLVE_TRSV_SMEM_STRIDE: usize = ZSOLVE_TRSV_PANEL + 1;
+const ZSOLVE_BATCHED_MAX_NRHS: usize = 4;
+const ZSOLVE_GEMV_ROWS: usize = 32;
+const ZSOLVE_GEMV_KSLICES: usize = 8;
+const ZSOLVE_GEMV_STRIDE: usize = 33;
 const MAX_BATCH_GRID_X: usize = 65535;
+const COMPLEX_MAX_GRID_X: usize = 32_768;
+
+#[inline]
+fn grid_2d_for_blocks(num_blocks: usize, z: usize) -> CubeCount {
+    let gx = num_blocks.clamp(1, COMPLEX_MAX_GRID_X);
+    let gy = num_blocks.div_ceil(gx).max(1);
+    CubeCount::Static(gx as u32, gy as u32, z.max(1) as u32)
+}
 
 /// Smith-safe real part of `1 / (ar + i ai)`.
 #[cube]
@@ -345,12 +379,108 @@ fn batched_extend_add_hermitian_cb_kernel<F: Float>(
     }
 }
 
-/// Batched small-supernode Hermitian Cholesky factorization (`k_s <= 24`, `1 CTA of 64 threads / snode`):
-/// Runs `zpotrf(L_11)` in SMEM (`4.9 KB f32 / 9.8 KB f64`), `L_21 = F_21 * L_11^{-H}`,
-/// and `CB_s += L_21 * L_21^H` in a single launch with zero host synchronization.
+/// Chunked multi-CTA zeroing of complex contribution blocks (`[cb_off, len]` pairs).
+#[cube(launch_unchecked)]
+fn batched_zero_complex_cb_chunks_kernel<F: Float>(
+    cb_re: &mut [F],
+    cb_im: &mut [F],
+    chunks: &[u32],
+    num_chunks: u32,
+) {
+    let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bidx >= num_chunks as usize {
+        terminate!();
+    }
+    let base = chunks[bidx * 2usize] as usize;
+    let len = chunks[bidx * 2usize + 1usize] as usize;
+    let mut i = UNIT_POS_X as usize;
+    let stride = CUBE_DIM_X as usize;
+    while i < len {
+        cb_re[base + i] = F::new(0.0_f32);
+        cb_im[base + i] = F::new(0.0_f32);
+        i += stride;
+    }
+}
+
+/// Multi-CTA chunked conflict-free Hermitian / Complex-Symmetric extend-add
+/// (`[c_id, p_id, elem_start, elem_end]` tasks, `4096` elements per CTA).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn batched_zchol_small_snode_kernel<F: Float>(
+fn batched_extend_add_hermitian_cb_chunks_kernel<F: Float>(
+    cb_re: &mut [F],
+    cb_im: &mut [F],
+    l_re: &mut [F],
+    l_im: &mut [F],
+    rel_maps: &[u32],
+    snode_meta: &[u32],
+    tasks: &[u32],
+    num_tasks: u32,
+    #[comptime] is_herm: bool,
+) {
+    let tidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if tidx >= num_tasks as usize {
+        terminate!();
+    }
+    let c_id = tasks[tidx * 4usize] as usize;
+    let p_id = tasks[tidx * 4usize + 1usize] as usize;
+    let elem_start = tasks[tidx * 4usize + 2usize] as usize;
+    let elem_end = tasks[tidx * 4usize + 3usize] as usize;
+    let cm = c_id * 8usize;
+    let pm = p_id * 8usize;
+
+    let c_k = snode_meta[cm + 1usize] as usize;
+    let c_nrows = snode_meta[cm + 2usize] as usize;
+    let m_off = c_nrows - c_k;
+    let c_cb_off = snode_meta[cm + 4usize] as usize;
+    let c_rel_off = snode_meta[cm + 6usize] as usize;
+
+    let p_ncols = snode_meta[pm + 1usize] as usize;
+    let p_nrows = snode_meta[pm + 2usize] as usize;
+    let p_l_off = snode_meta[pm + 3usize] as usize;
+    let p_cb_off = snode_meta[pm + 4usize] as usize;
+    let p_m_off = p_nrows - p_ncols;
+
+    let mut idx = elem_start + UNIT_POS_X as usize;
+    let stride = CUBE_DIM_X as usize;
+    while idx < elem_end {
+        let r = idx % m_off;
+        let c = idx / m_off;
+        if r >= c {
+            let pr = rel_maps[c_rel_off + r] as usize;
+            let pc = rel_maps[c_rel_off + c] as usize;
+            let c_idx = c_cb_off + r + c * m_off;
+            let vr = cb_re[c_idx];
+            let vi = cb_im[c_idx];
+            if pc < p_ncols {
+                let l_idx = p_l_off + pr + pc * p_nrows;
+                l_re[l_idx] = l_re[l_idx] - vr;
+                if comptime!(is_herm) && pr == pc {
+                    l_im[l_idx] = F::new(0.0_f32);
+                } else {
+                    l_im[l_idx] = l_im[l_idx] - vi;
+                }
+            } else {
+                let cb_idx = p_cb_off + (pr - p_ncols) + (pc - p_ncols) * p_m_off;
+                cb_re[cb_idx] = cb_re[cb_idx] + vr;
+                if comptime!(is_herm) && pr == pc {
+                    cb_im[cb_idx] = F::new(0.0_f32);
+                } else {
+                    cb_im[cb_idx] = cb_im[cb_idx] + vi;
+                }
+            }
+        }
+        idx += stride;
+    }
+}
+
+/// Batched small-supernode Hermitian Cholesky panel (`k_s <= 32`, `64` threads/CTA).
+/// Runs `zpotrf(L_11)` in `32x33` SMEM (`17.1 KB f64 / 8.6 KB f32`), fuses `L_21` TRSM when
+/// `m_off <= 64`, and fuses `CB_s += L_21 * L_21^H` when `m_off <= 32`.
+/// Larger `m_off` values are handled by multi-CTA `batched_zchol_trsm_right_kernel` and
+/// `batched_zchol_herk_tiled_kernel` / `zherk_submatrix`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn batched_zchol_small_panel_kernel<F: Float>(
     l_re: &mut [F],
     l_im: &mut [F],
     cb_re: &mut [F],
@@ -358,9 +488,13 @@ fn batched_zchol_small_snode_kernel<F: Float>(
     info: &mut [u32],
     snode_meta: &[u32],
     snode_ids: &[u32],
-    base_idx_u32: u32,
+    num_snodes: u32,
 ) {
-    let s = snode_ids[base_idx_u32 as usize + CUBE_POS_X as usize] as usize;
+    let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bidx >= num_snodes as usize {
+        terminate!();
+    }
+    let s = snode_ids[bidx] as usize;
     let m = s * 8usize;
     let col_start = snode_meta[m] as usize;
     let k_s = snode_meta[m + 1usize] as usize;
@@ -372,10 +506,11 @@ fn batched_zchol_small_snode_kernel<F: Float>(
     let tid = UNIT_POS_X as usize;
     let stride = CUBE_DIM_X as usize;
 
-    // Padded 24x25 SMEM for L_11 + reciprocal real diagonal.
-    let mut s_re = Shared::<[F]>::new_slice(SMALL_CHOL_FACTOR_K * SMALL_CHOL_SMEM_STRIDE);
-    let mut s_im = Shared::<[F]>::new_slice(SMALL_CHOL_FACTOR_K * SMALL_CHOL_SMEM_STRIDE);
-    let mut inv_d = Shared::<[F]>::new_slice(SMALL_CHOL_FACTOR_K);
+    let mut s_re =
+        Shared::<[F]>::new_slice(comptime!(SMALL_CHOL_FACTOR_K * SMALL_CHOL_SMEM_STRIDE));
+    let mut s_im =
+        Shared::<[F]>::new_slice(comptime!(SMALL_CHOL_FACTOR_K * SMALL_CHOL_SMEM_STRIDE));
+    let mut inv_d = Shared::<[F]>::new_slice(comptime!(SMALL_CHOL_FACTOR_K));
 
     // 1. Load lower triangle of L_11 into SMEM.
     let kk = k_s * k_s;
@@ -434,7 +569,6 @@ fn batched_zchol_small_snode_kernel<F: Float>(
                 let cr = s_re[c + j * SMALL_CHOL_SMEM_STRIDE];
                 let ci = s_im[c + j * SMALL_CHOL_SMEM_STRIDE];
                 let dst = r + c * SMALL_CHOL_SMEM_STRIDE;
-                // L[r, c] -= L[r, j] * conj(L[c, j])
                 s_re[dst] = s_re[dst] - (lr * cr + li * ci);
                 if r == c {
                     s_im[dst] = F::new(0.0_f32);
@@ -461,11 +595,10 @@ fn batched_zchol_small_snode_kernel<F: Float>(
         widx += stride;
     }
 
-    // 4. Panel TRSM: L_21 = F_21 * L_11^{-H} (coalesced across rows r = tid).
-    if m_off > 0usize {
-        let mut r = tid;
-        while r < m_off {
-            let row_g = val_off + k_s + r;
+    // 4. Fused L_21 TRSM for m_off <= 64 (and fused HERK for m_off <= 32).
+    if m_off > 0usize && m_off <= ZCHOL_FUSED_TRSM_MAX_MOFF {
+        if tid < m_off {
+            let row_g = val_off + k_s + tid;
             let mut c = 0usize;
             while c < k_s {
                 let mut sum_r = l_re[row_g + c * nrows];
@@ -474,7 +607,6 @@ fn batched_zchol_small_snode_kernel<F: Float>(
                 while p < c {
                     let xr = l_re[row_g + p * nrows];
                     let xi = l_im[row_g + p * nrows];
-                    // conj(L_11[c, p])
                     let lr = s_re[c + p * SMALL_CHOL_SMEM_STRIDE];
                     let li = s_im[c + p * SMALL_CHOL_SMEM_STRIDE];
                     sum_r -= xr * lr + xi * li;
@@ -486,40 +618,2149 @@ fn batched_zchol_small_snode_kernel<F: Float>(
                 l_im[row_g + c * nrows] = sum_i * inv_cc;
                 c += 1usize;
             }
-            r += stride;
+        }
+        if m_off <= ZCHOL_FUSED_CB_MAX_MOFF {
+            sync_cube();
+            let cb_total = m_off * m_off;
+            let mut cidx = tid;
+            while cidx < cb_total {
+                let r = cidx % m_off;
+                let c = cidx / m_off;
+                if r >= c {
+                    let mut acc_r = F::new(0.0_f32);
+                    let mut acc_i = F::new(0.0_f32);
+                    let mut p = 0usize;
+                    while p < k_s {
+                        let base = val_off + k_s + p * nrows;
+                        let ar = l_re[base + r];
+                        let ai = l_im[base + r];
+                        let br = l_re[base + c];
+                        let bi = l_im[base + c];
+                        acc_r += ar * br + ai * bi;
+                        acc_i += ai * br - ar * bi;
+                        p += 1usize;
+                    }
+                    let dst = cb_off + r + c * m_off;
+                    cb_re[dst] = cb_re[dst] + acc_r;
+                    if r == c {
+                        cb_im[dst] = F::new(0.0_f32);
+                    } else {
+                        cb_im[dst] = cb_im[dst] + acc_i;
+                    }
+                }
+                cidx += stride;
+            }
+        }
+    }
+}
+
+/// Batched medium-supernode Hermitian Cholesky diagonal factorization (`32 < k_s <= 64`,
+/// `64` threads/CTA). Uses 2x2 blocked `32x33` SMEM (`17.1 KB f64 / 8.6 KB f32`) so it runs
+/// portably on every GPU backend including 32 KB WGSL/Metal.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn batched_zchol_med_panel_kernel<F: Float>(
+    l_re: &mut [F],
+    l_im: &mut [F],
+    info: &mut [u32],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
+    num_snodes: u32,
+) {
+    let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bidx >= num_snodes as usize {
+        terminate!();
+    }
+    let s = snode_ids[bidx] as usize;
+    let m = s * 8usize;
+    let col_start = snode_meta[m] as usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let k2 = k_s - 32usize;
+
+    let tid = UNIT_POS_X as usize;
+    let stride = CUBE_DIM_X as usize;
+
+    let mut s_re =
+        Shared::<[F]>::new_slice(comptime!(SMALL_CHOL_FACTOR_K * SMALL_CHOL_SMEM_STRIDE));
+    let mut s_im =
+        Shared::<[F]>::new_slice(comptime!(SMALL_CHOL_FACTOR_K * SMALL_CHOL_SMEM_STRIDE));
+    let mut inv_d = Shared::<[F]>::new_slice(comptime!(SMALL_CHOL_FACTOR_K));
+
+    // A. Factor top-left 32x32 block L_00 in SMEM.
+    let mut idx = tid;
+    while idx < 1024usize {
+        let r = idx % 32usize;
+        let c = idx / 32usize;
+        if r >= c {
+            let g = val_off + r + c * nrows;
+            s_re[r + c * SMALL_CHOL_SMEM_STRIDE] = l_re[g];
+            s_im[r + c * SMALL_CHOL_SMEM_STRIDE] = l_im[g];
+        }
+        idx += stride;
+    }
+    sync_cube();
+
+    let mut j = 0usize;
+    while j < 32usize {
+        if tid == 0 {
+            let d = s_re[j + j * SMALL_CHOL_SMEM_STRIDE];
+            if d > F::new(0.0_f32) {
+                let sq = F::sqrt(d);
+                s_re[j + j * SMALL_CHOL_SMEM_STRIDE] = sq;
+                s_im[j + j * SMALL_CHOL_SMEM_STRIDE] = F::new(0.0_f32);
+                inv_d[j] = F::new(1.0_f32) / sq;
+            } else {
+                info[0] = (col_start + j + 1usize) as u32;
+                s_re[j + j * SMALL_CHOL_SMEM_STRIDE] = F::new(1.0_f32);
+                s_im[j + j * SMALL_CHOL_SMEM_STRIDE] = F::new(0.0_f32);
+                inv_d[j] = F::new(1.0_f32);
+            }
+        }
+        sync_cube();
+        let inv_jj = inv_d[j];
+        let rem = 32usize - (j + 1usize);
+        if tid < rem {
+            let r = j + 1usize + tid;
+            let pos = r + j * SMALL_CHOL_SMEM_STRIDE;
+            s_re[pos] = s_re[pos] * inv_jj;
+            s_im[pos] = s_im[pos] * inv_jj;
+        }
+        sync_cube();
+        let rem2 = rem * rem;
+        let mut t = tid;
+        while t < rem2 {
+            let dr = t % rem;
+            let dc = t / rem;
+            if dr >= dc {
+                let r = j + 1usize + dr;
+                let c = j + 1usize + dc;
+                let lr = s_re[r + j * SMALL_CHOL_SMEM_STRIDE];
+                let li = s_im[r + j * SMALL_CHOL_SMEM_STRIDE];
+                let cr = s_re[c + j * SMALL_CHOL_SMEM_STRIDE];
+                let ci = s_im[c + j * SMALL_CHOL_SMEM_STRIDE];
+                let dst = r + c * SMALL_CHOL_SMEM_STRIDE;
+                s_re[dst] = s_re[dst] - (lr * cr + li * ci);
+                if r == c {
+                    s_im[dst] = F::new(0.0_f32);
+                } else {
+                    s_im[dst] = s_im[dst] - (li * cr - lr * ci);
+                }
+            }
+            t += stride;
+        }
+        sync_cube();
+        j += 1usize;
+    }
+
+    // Write L_00 back.
+    let mut w0 = tid;
+    while w0 < 1024usize {
+        let r = w0 % 32usize;
+        let c = w0 / 32usize;
+        if r >= c {
+            let g = val_off + r + c * nrows;
+            l_re[g] = s_re[r + c * SMALL_CHOL_SMEM_STRIDE];
+            l_im[g] = s_im[r + c * SMALL_CHOL_SMEM_STRIDE];
+        }
+        w0 += stride;
+    }
+
+    // B. Solve L_10 (k2 x 32) = F_10 * L_00^{-H} directly against SMEM L_00.
+    if tid < k2 {
+        let row_g = val_off + 32usize + tid;
+        let mut c = 0usize;
+        while c < 32usize {
+            let mut sum_r = l_re[row_g + c * nrows];
+            let mut sum_i = l_im[row_g + c * nrows];
+            let mut p = 0usize;
+            while p < c {
+                let xr = l_re[row_g + p * nrows];
+                let xi = l_im[row_g + p * nrows];
+                let lr = s_re[c + p * SMALL_CHOL_SMEM_STRIDE];
+                let li = s_im[c + p * SMALL_CHOL_SMEM_STRIDE];
+                sum_r -= xr * lr + xi * li;
+                sum_i -= xi * lr - xr * li;
+                p += 1usize;
+            }
+            let inv_cc = inv_d[c];
+            l_re[row_g + c * nrows] = sum_r * inv_cc;
+            l_im[row_g + c * nrows] = sum_i * inv_cc;
+            c += 1usize;
+        }
+    }
+    sync_cube();
+
+    // C. Load L_10 (k2 x 32) into SMEM and update L_11 -= L_10 * L_10^H.
+    let mut l10_idx = tid;
+    let l10_total = k2 * 32usize;
+    while l10_idx < l10_total {
+        let dr = l10_idx % k2;
+        let c = l10_idx / k2;
+        let g = val_off + (32usize + dr) + c * nrows;
+        s_re[dr + c * SMALL_CHOL_SMEM_STRIDE] = l_re[g];
+        s_im[dr + c * SMALL_CHOL_SMEM_STRIDE] = l_im[g];
+        l10_idx += stride;
+    }
+    sync_cube();
+
+    let k2_sq = k2 * k2;
+    let mut u11_idx = tid;
+    while u11_idx < k2_sq {
+        let dr = u11_idx % k2;
+        let dc = u11_idx / k2;
+        if dr >= dc {
+            let mut acc_r = F::new(0.0_f32);
+            let mut acc_i = F::new(0.0_f32);
+            let mut p = 0usize;
+            while p < 32usize {
+                let ar = s_re[dr + p * SMALL_CHOL_SMEM_STRIDE];
+                let ai = s_im[dr + p * SMALL_CHOL_SMEM_STRIDE];
+                let br = s_re[dc + p * SMALL_CHOL_SMEM_STRIDE];
+                let bi = s_im[dc + p * SMALL_CHOL_SMEM_STRIDE];
+                acc_r += ar * br + ai * bi;
+                acc_i += ai * br - ar * bi;
+                p += 1usize;
+            }
+            let g = val_off + (32usize + dr) + (32usize + dc) * nrows;
+            l_re[g] = l_re[g] - acc_r;
+            if dr == dc {
+                l_im[g] = F::new(0.0_f32);
+            } else {
+                l_im[g] = l_im[g] - acc_i;
+            }
+        }
+        u11_idx += stride;
+    }
+    sync_cube();
+
+    // D. Load updated lower triangle of L_11 (k2 x k2) into SMEM and run zpotrf.
+    let mut ld11 = tid;
+    while ld11 < k2_sq {
+        let dr = ld11 % k2;
+        let dc = ld11 / k2;
+        if dr >= dc {
+            let g = val_off + (32usize + dr) + (32usize + dc) * nrows;
+            s_re[dr + dc * SMALL_CHOL_SMEM_STRIDE] = l_re[g];
+            s_im[dr + dc * SMALL_CHOL_SMEM_STRIDE] = l_im[g];
+        }
+        ld11 += stride;
+    }
+    sync_cube();
+
+    let mut j2 = 0usize;
+    while j2 < k2 {
+        if tid == 0 {
+            let d = s_re[j2 + j2 * SMALL_CHOL_SMEM_STRIDE];
+            if d > F::new(0.0_f32) {
+                let sq = F::sqrt(d);
+                s_re[j2 + j2 * SMALL_CHOL_SMEM_STRIDE] = sq;
+                s_im[j2 + j2 * SMALL_CHOL_SMEM_STRIDE] = F::new(0.0_f32);
+                inv_d[j2] = F::new(1.0_f32) / sq;
+            } else {
+                info[0] = (col_start + 32usize + j2 + 1usize) as u32;
+                s_re[j2 + j2 * SMALL_CHOL_SMEM_STRIDE] = F::new(1.0_f32);
+                s_im[j2 + j2 * SMALL_CHOL_SMEM_STRIDE] = F::new(0.0_f32);
+                inv_d[j2] = F::new(1.0_f32);
+            }
+        }
+        sync_cube();
+        let inv_jj = inv_d[j2];
+        let rem = k2 - (j2 + 1usize);
+        if tid < rem {
+            let r = j2 + 1usize + tid;
+            let pos = r + j2 * SMALL_CHOL_SMEM_STRIDE;
+            s_re[pos] = s_re[pos] * inv_jj;
+            s_im[pos] = s_im[pos] * inv_jj;
+        }
+        sync_cube();
+        let rem2 = rem * rem;
+        let mut t = tid;
+        while t < rem2 {
+            let dr = t % rem;
+            let dc = t / rem;
+            if dr >= dc {
+                let r = j2 + 1usize + dr;
+                let c = j2 + 1usize + dc;
+                let lr = s_re[r + j2 * SMALL_CHOL_SMEM_STRIDE];
+                let li = s_im[r + j2 * SMALL_CHOL_SMEM_STRIDE];
+                let cr = s_re[c + j2 * SMALL_CHOL_SMEM_STRIDE];
+                let ci = s_im[c + j2 * SMALL_CHOL_SMEM_STRIDE];
+                let dst = r + c * SMALL_CHOL_SMEM_STRIDE;
+                s_re[dst] = s_re[dst] - (lr * cr + li * ci);
+                if r == c {
+                    s_im[dst] = F::new(0.0_f32);
+                } else {
+                    s_im[dst] = s_im[dst] - (li * cr - lr * ci);
+                }
+            }
+            t += stride;
+        }
+        sync_cube();
+        j2 += 1usize;
+    }
+
+    // Write L_11 back.
+    let mut w11 = tid;
+    while w11 < k2_sq {
+        let dr = w11 % k2;
+        let dc = w11 / k2;
+        if dr >= dc {
+            let g = val_off + (32usize + dr) + (32usize + dc) * nrows;
+            l_re[g] = s_re[dr + dc * SMALL_CHOL_SMEM_STRIDE];
+            l_im[g] = s_im[dr + dc * SMALL_CHOL_SMEM_STRIDE];
+        }
+        w11 += stride;
+    }
+}
+
+/// Batched all-in-SMEM `64x64` Hermitian Cholesky diagonal panel (`32 < k_s <= 64`, `f32`,
+/// `33.3 KB` SMEM, `CubeDim::new_2d(32, 8)`). Delegates to [`zpotrf_64_smem_lower_impl`].
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn batched_zchol_med_64_smem_kernel<F: Float>(
+    l_re: &mut [F],
+    l_im: &mut [F],
+    info: &mut [u32],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
+    num_snodes: u32,
+) {
+    let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bidx >= num_snodes as usize {
+        terminate!();
+    }
+    let s = snode_ids[bidx] as usize;
+    let m = s * 8usize;
+    let col_start = snode_meta[m] as usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+
+    zpotrf_64_smem_lower_impl::<F>(l_re, l_im, info, val_off, nrows, k_s, col_start);
+}
+
+/// All-in-SMEM 2-stage `32x2` Hermitian Cholesky diagonal panel for any `1 <= n <= 64`
+/// (`CubeDim::new_2d(32, 8)`, `34.1 KB f64 / 17.1 KB f32` SMEM).
+///
+/// Uses 1-barrier/column warp-0 pipelining for `L_00` and `L_11`, zero-barrier warp-shuffle
+/// right-TRSM for `L_10`, and unrolled SMEM trailing HERK into `L_11` with zero intermediate
+/// global memory round-trips.
+#[cube]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::collapsible_if,
+    clippy::implicit_saturating_sub
+)]
+fn zpotrf_64_32x2_smem_lower_impl<F: Float>(
+    l_re: &mut [F],
+    l_im: &mut [F],
+    info: &mut [u32],
+    diag_off: usize,
+    nrows: usize,
+    n: usize,
+    col_base: usize,
+) {
+    let b0 = if n < 32usize { n } else { 32usize };
+    let k2 = if n > 32usize { n - 32usize } else { 0usize };
+
+    let lane = UNIT_POS_X as usize;
+    let warp = UNIT_POS_Y as usize;
+    let tid = warp * 32usize + lane;
+
+    let mut s_re =
+        Shared::<[F]>::new_slice(comptime!(SMALL_CHOL_FACTOR_K * SMALL_CHOL_SMEM_STRIDE));
+    let mut s_im =
+        Shared::<[F]>::new_slice(comptime!(SMALL_CHOL_FACTOR_K * SMALL_CHOL_SMEM_STRIDE));
+    let mut x_re =
+        Shared::<[F]>::new_slice(comptime!(SMALL_CHOL_FACTOR_K * SMALL_CHOL_SMEM_STRIDE));
+    let mut x_im =
+        Shared::<[F]>::new_slice(comptime!(SMALL_CHOL_FACTOR_K * SMALL_CHOL_SMEM_STRIDE));
+    let mut inv_d = Shared::<[F]>::new_slice(comptime!(SMALL_CHOL_FACTOR_K));
+    let mut s_fail = Shared::<[u32]>::new_slice(1usize);
+
+    if tid == 0 {
+        s_fail[0] = 0u32;
+    }
+
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
+
+    // Phase A: Load L_00 (b0 x b0 lower) into s_re/s_im and (if k2 > 0) F_10 (k2 x 32) into x_re/x_im.
+    let mut c_ld = warp;
+    while c_ld < b0 {
+        if lane >= c_ld && lane < b0 {
+            let g = diag_off + lane + c_ld * nrows;
+            s_re[c_ld * SMALL_CHOL_SMEM_STRIDE + lane] = l_re[g];
+            s_im[c_ld * SMALL_CHOL_SMEM_STRIDE + lane] = if lane == c_ld { zero } else { l_im[g] };
+        }
+        if k2 > 0usize && lane < k2 {
+            let g10 = diag_off + (32usize + lane) + c_ld * nrows;
+            x_re[lane * SMALL_CHOL_SMEM_STRIDE + c_ld] = l_re[g10];
+            x_im[lane * SMALL_CHOL_SMEM_STRIDE + c_ld] = l_im[g10];
+        }
+        c_ld += 8usize;
+    }
+    sync_cube();
+
+    // Factor L_00 (b0 x b0) with 1-barrier/column warp-0 pipelining.
+    if warp == 0 {
+        let mut inv0 = zero;
+        if lane == 0 {
+            let d = s_re[0];
+            if d > zero {
+                let sq = F::sqrt(d);
+                s_re[0] = sq;
+                s_im[0] = zero;
+                inv0 = one / sq;
+                inv_d[0] = inv0;
+            } else {
+                if s_fail[0] == 0u32 {
+                    s_fail[0] = (col_base + 1usize) as u32;
+                }
+                s_re[0] = one;
+                s_im[0] = zero;
+                inv0 = one;
+                inv_d[0] = one;
+            }
+        }
+        let inv_b = plane_shuffle(inv0, 0u32);
+        if lane > 0usize && lane < b0 {
+            s_re[lane] *= inv_b;
+            s_im[lane] *= inv_b;
+        }
+    }
+    sync_cube();
+
+    let mut j = 0usize;
+    while j + 1usize < b0 {
+        let lj_re = if lane < b0 {
+            s_re[j * SMALL_CHOL_SMEM_STRIDE + lane]
+        } else {
+            zero
+        };
+        let lj_im = if lane < b0 {
+            s_im[j * SMALL_CHOL_SMEM_STRIDE + lane]
+        } else {
+            zero
+        };
+        let mut c = j + 1usize + warp;
+        while c < b0 {
+            if lane >= c && lane < b0 {
+                let cj_re = s_re[j * SMALL_CHOL_SMEM_STRIDE + c];
+                let cj_im = s_im[j * SMALL_CHOL_SMEM_STRIDE + c];
+                let dst = c * SMALL_CHOL_SMEM_STRIDE + lane;
+                s_re[dst] = fma(-lj_re, cj_re, fma(-lj_im, cj_im, s_re[dst]));
+                if lane == c {
+                    s_im[dst] = zero;
+                } else {
+                    s_im[dst] = fma(-lj_im, cj_re, fma(lj_re, cj_im, s_im[dst]));
+                }
+            }
+            if warp == 0 && c == j + 1usize {
+                let mut inv_next = zero;
+                if lane == c {
+                    let d = s_re[c * SMALL_CHOL_SMEM_STRIDE + c];
+                    if d > zero {
+                        let sq = F::sqrt(d);
+                        s_re[c * SMALL_CHOL_SMEM_STRIDE + c] = sq;
+                        s_im[c * SMALL_CHOL_SMEM_STRIDE + c] = zero;
+                        inv_next = one / sq;
+                        inv_d[c] = inv_next;
+                    } else {
+                        if s_fail[0] == 0u32 {
+                            s_fail[0] = (col_base + c + 1usize) as u32;
+                        }
+                        s_re[c * SMALL_CHOL_SMEM_STRIDE + c] = one;
+                        s_im[c * SMALL_CHOL_SMEM_STRIDE + c] = zero;
+                        inv_next = one;
+                        inv_d[c] = one;
+                    }
+                }
+                let inv_b = plane_shuffle(inv_next, c as u32);
+                if lane > c && lane < b0 {
+                    s_re[c * SMALL_CHOL_SMEM_STRIDE + lane] *= inv_b;
+                    s_im[c * SMALL_CHOL_SMEM_STRIDE + lane] *= inv_b;
+                }
+            }
+            c += 8usize;
+        }
+        sync_cube();
+        j += 1usize;
+    }
+
+    // Write L_00 back to global memory.
+    let mut c_st = warp;
+    while c_st < b0 {
+        if lane >= c_st && lane < b0 {
+            let g = diag_off + lane + c_st * nrows;
+            l_re[g] = s_re[c_st * SMALL_CHOL_SMEM_STRIDE + lane];
+            l_im[g] = s_im[c_st * SMALL_CHOL_SMEM_STRIDE + lane];
+        }
+        c_st += 8usize;
+    }
+
+    if k2 > 0usize {
+        // Phase B: Zero-barrier warp-shuffle right-TRSM L_10 = F_10 * L_00^{-H} in x_re/x_im.
+        let mut base_r = 0usize;
+        while base_r < k2 {
+            let ra = base_r + warp;
+            let rb = base_r + 8usize + warp;
+            let mut xar = if ra < k2 {
+                x_re[ra * SMALL_CHOL_SMEM_STRIDE + lane]
+            } else {
+                zero
+            };
+            let mut xai = if ra < k2 {
+                x_im[ra * SMALL_CHOL_SMEM_STRIDE + lane]
+            } else {
+                zero
+            };
+            let mut xbr = if rb < k2 {
+                x_re[rb * SMALL_CHOL_SMEM_STRIDE + lane]
+            } else {
+                zero
+            };
+            let mut xbi = if rb < k2 {
+                x_im[rb * SMALL_CHOL_SMEM_STRIDE + lane]
+            } else {
+                zero
+            };
+
+            let mut kk = 0usize;
+            while kk < 32usize {
+                if lane == kk {
+                    let inv_kk = inv_d[kk];
+                    xar *= inv_kk;
+                    xai *= inv_kk;
+                    xbr *= inv_kk;
+                    xbi *= inv_kk;
+                }
+                let xkar = plane_shuffle(xar, kk as u32);
+                let xkai = plane_shuffle(xai, kk as u32);
+                let xkbr = plane_shuffle(xbr, kk as u32);
+                let xkbi = plane_shuffle(xbi, kk as u32);
+                if lane > kk {
+                    let lr = s_re[kk * SMALL_CHOL_SMEM_STRIDE + lane];
+                    let li = s_im[kk * SMALL_CHOL_SMEM_STRIDE + lane];
+                    xar = fma(-xkar, lr, fma(-xkai, li, xar));
+                    xai = fma(-xkai, lr, fma(xkar, li, xai));
+                    xbr = fma(-xkbr, lr, fma(-xkbi, li, xbr));
+                    xbi = fma(-xkbi, lr, fma(xkbr, li, xbi));
+                }
+                kk += 1usize;
+            }
+            if ra < k2 {
+                x_re[ra * SMALL_CHOL_SMEM_STRIDE + lane] = xar;
+                x_im[ra * SMALL_CHOL_SMEM_STRIDE + lane] = xai;
+            }
+            if rb < k2 {
+                x_re[rb * SMALL_CHOL_SMEM_STRIDE + lane] = xbr;
+                x_im[rb * SMALL_CHOL_SMEM_STRIDE + lane] = xbi;
+            }
+            base_r += 16usize;
         }
         sync_cube();
 
-        // 5. HERK into CB_s: CB_s += L_21 * L_21^H (lower triangle r >= c).
-        let cb_total = m_off * m_off;
-        let mut cidx = tid;
-        while cidx < cb_total {
-            let r = cidx % m_off;
-            let c = cidx / m_off;
-            if r >= c {
-                let mut acc_r = F::new(0.0_f32);
-                let mut acc_i = F::new(0.0_f32);
-                let mut p = 0usize;
-                while p < k_s {
-                    let base = val_off + k_s + p * nrows;
-                    let ar = l_re[base + r];
-                    let ai = l_im[base + r];
-                    let br = l_re[base + c];
-                    let bi = l_im[base + c];
-                    // a * conj(b)
-                    acc_r += ar * br + ai * bi;
-                    acc_i += ai * br - ar * bi;
-                    p += 1usize;
+        // Write solved L_10 coalesced back to global memory while x_re/x_im stays resident.
+        let mut c_w10 = warp;
+        while c_w10 < 32usize {
+            if lane < k2 {
+                let g10 = diag_off + (32usize + lane) + c_w10 * nrows;
+                l_re[g10] = x_re[lane * SMALL_CHOL_SMEM_STRIDE + c_w10];
+                l_im[g10] = x_im[lane * SMALL_CHOL_SMEM_STRIDE + c_w10];
+            }
+            c_w10 += 8usize;
+        }
+
+        // Phase C: Load L_11, subtract L_10 * L_10^H from SMEM x_re/x_im, write directly into s_re/s_im.
+        let mut c_u = warp;
+        while c_u < k2 {
+            if lane >= c_u && lane < k2 {
+                let g11 = diag_off + (32usize + lane) + (32usize + c_u) * nrows;
+                let mut acc_r = l_re[g11];
+                let mut acc_i = if lane == c_u { zero } else { l_im[g11] };
+                let r_off = lane * SMALL_CHOL_SMEM_STRIDE;
+                let c_off = c_u * SMALL_CHOL_SMEM_STRIDE;
+                #[unroll]
+                for p in 0..32usize {
+                    let ar = x_re[r_off + p];
+                    let ai = x_im[r_off + p];
+                    let br = x_re[c_off + p];
+                    let bi = x_im[c_off + p];
+                    acc_r = fma(-ar, br, fma(-ai, bi, acc_r));
+                    acc_i = fma(-ai, br, fma(ar, bi, acc_i));
                 }
-                let dst = cb_off + r + c * m_off;
-                cb_re[dst] = cb_re[dst] + acc_r;
-                if r == c {
-                    cb_im[dst] = F::new(0.0_f32);
+                s_re[c_u * SMALL_CHOL_SMEM_STRIDE + lane] = acc_r;
+                s_im[c_u * SMALL_CHOL_SMEM_STRIDE + lane] = if lane == c_u { zero } else { acc_i };
+            }
+            c_u += 8usize;
+        }
+        sync_cube();
+
+        // Phase D: Factor L_11 (k2 x k2) in s_re/s_im with 1-barrier/column warp-0 pipelining.
+        if warp == 0 {
+            let mut inv0 = zero;
+            if lane == 0 {
+                let d = s_re[0];
+                if d > zero {
+                    let sq = F::sqrt(d);
+                    s_re[0] = sq;
+                    s_im[0] = zero;
+                    inv0 = one / sq;
                 } else {
-                    cb_im[dst] = cb_im[dst] + acc_i;
+                    if s_fail[0] == 0u32 {
+                        s_fail[0] = (col_base + 33usize) as u32;
+                    }
+                    s_re[0] = one;
+                    s_im[0] = zero;
+                    inv0 = one;
                 }
             }
-            cidx += stride;
+            let inv_b = plane_shuffle(inv0, 0u32);
+            if lane > 0usize && lane < k2 {
+                s_re[lane] *= inv_b;
+                s_im[lane] *= inv_b;
+            }
+        }
+        sync_cube();
+
+        let mut j2 = 0usize;
+        while j2 + 1usize < k2 {
+            let lj_re = if lane < k2 {
+                s_re[j2 * SMALL_CHOL_SMEM_STRIDE + lane]
+            } else {
+                zero
+            };
+            let lj_im = if lane < k2 {
+                s_im[j2 * SMALL_CHOL_SMEM_STRIDE + lane]
+            } else {
+                zero
+            };
+            let mut c = j2 + 1usize + warp;
+            while c < k2 {
+                if lane >= c && lane < k2 {
+                    let cj_re = s_re[j2 * SMALL_CHOL_SMEM_STRIDE + c];
+                    let cj_im = s_im[j2 * SMALL_CHOL_SMEM_STRIDE + c];
+                    let dst = c * SMALL_CHOL_SMEM_STRIDE + lane;
+                    s_re[dst] = fma(-lj_re, cj_re, fma(-lj_im, cj_im, s_re[dst]));
+                    if lane == c {
+                        s_im[dst] = zero;
+                    } else {
+                        s_im[dst] = fma(-lj_im, cj_re, fma(lj_re, cj_im, s_im[dst]));
+                    }
+                }
+                if warp == 0 && c == j2 + 1usize {
+                    let mut inv_next = zero;
+                    if lane == c {
+                        let d = s_re[c * SMALL_CHOL_SMEM_STRIDE + c];
+                        if d > zero {
+                            let sq = F::sqrt(d);
+                            s_re[c * SMALL_CHOL_SMEM_STRIDE + c] = sq;
+                            s_im[c * SMALL_CHOL_SMEM_STRIDE + c] = zero;
+                            inv_next = one / sq;
+                        } else {
+                            if s_fail[0] == 0u32 {
+                                s_fail[0] = (col_base + 32usize + c + 1usize) as u32;
+                            }
+                            s_re[c * SMALL_CHOL_SMEM_STRIDE + c] = one;
+                            s_im[c * SMALL_CHOL_SMEM_STRIDE + c] = zero;
+                            inv_next = one;
+                        }
+                    }
+                    let inv_b = plane_shuffle(inv_next, c as u32);
+                    if lane > c && lane < k2 {
+                        s_re[c * SMALL_CHOL_SMEM_STRIDE + lane] *= inv_b;
+                        s_im[c * SMALL_CHOL_SMEM_STRIDE + lane] *= inv_b;
+                    }
+                }
+                c += 8usize;
+            }
+            sync_cube();
+            j2 += 1usize;
+        }
+
+        // Write L_11 back to global memory.
+        let mut c_w11 = warp;
+        while c_w11 < k2 {
+            if lane >= c_w11 && lane < k2 {
+                let g11 = diag_off + (32usize + lane) + (32usize + c_w11) * nrows;
+                l_re[g11] = s_re[c_w11 * SMALL_CHOL_SMEM_STRIDE + lane];
+                l_im[g11] = s_im[c_w11 * SMALL_CHOL_SMEM_STRIDE + lane];
+            }
+            c_w11 += 8usize;
+        }
+    }
+
+    if tid == 0 && s_fail[0] != 0u32 {
+        info[0] = s_fail[0];
+    }
+}
+
+/// Batched all-in-SMEM 2-stage `32x2` Hermitian Cholesky diagonal panel (`32 < k_s <= 64`,
+/// `CubeDim::new_2d(32, 8)`, `34.1 KB f64 / 17.1 KB f32` SMEM).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn batched_zchol_med_32x2_smem_kernel<F: Float>(
+    l_re: &mut [F],
+    l_im: &mut [F],
+    info: &mut [u32],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
+    num_snodes: u32,
+) {
+    let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bidx >= num_snodes as usize {
+        terminate!();
+    }
+    let s = snode_ids[bidx] as usize;
+    let m = s * 8usize;
+    let col_start = snode_meta[m] as usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+
+    zpotrf_64_32x2_smem_lower_impl::<F>(l_re, l_im, info, val_off, nrows, k_s, col_start);
+}
+
+/// Batched `f32` diagonal panel step (`L[j0..j1, j0..j1]`, `jb = min(k_s - j0, 64)`) for
+/// level-batched large Cholesky supernodes (`k_s > 64`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn batched_zchol_potrf_step_64_kernel<F: Float>(
+    l_re: &mut [F],
+    l_im: &mut [F],
+    info: &mut [u32],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
+    num_snodes: u32,
+    j0: u32,
+) {
+    let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bidx >= num_snodes as usize {
+        terminate!();
+    }
+    let s = snode_ids[bidx] as usize;
+    let m = s * 8usize;
+    let col_start = snode_meta[m] as usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let j0_u = j0 as usize;
+    let rem = k_s - j0_u;
+    let jb = if rem < 64usize { rem } else { 64usize };
+
+    zpotrf_64_smem_lower_impl::<F>(
+        l_re,
+        l_im,
+        info,
+        val_off + j0_u + j0_u * nrows,
+        nrows,
+        jb,
+        col_start + j0_u,
+    );
+}
+
+/// Batched `f64` diagonal panel step (`L[j0..j1, j0..j1]`, `jb = min(k_s - j0, 64)`) for
+/// level-batched large Cholesky supernodes (`k_s > 64`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn batched_zchol_potrf_step_32x2_kernel<F: Float>(
+    l_re: &mut [F],
+    l_im: &mut [F],
+    info: &mut [u32],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
+    num_snodes: u32,
+    j0: u32,
+) {
+    let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bidx >= num_snodes as usize {
+        terminate!();
+    }
+    let s = snode_ids[bidx] as usize;
+    let m = s * 8usize;
+    let col_start = snode_meta[m] as usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let j0_u = j0 as usize;
+    let rem = k_s - j0_u;
+    let jb = if rem < 64usize { rem } else { 64usize };
+
+    zpotrf_64_32x2_smem_lower_impl::<F>(
+        l_re,
+        l_im,
+        info,
+        val_off + j0_u + j0_u * nrows,
+        nrows,
+        jb,
+        col_start + j0_u,
+    );
+}
+
+/// Batched multi-CTA right-TRSM `L_21 = F_21 * L_11^{-H}` for any `k_s <= 64` (`64` coalesced
+/// rows per CTA, `17.1 KB f64 / 8.6 KB f32` SMEM).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn batched_zchol_trsm_right_kernel<F: Float>(
+    l_re: &mut [F],
+    l_im: &mut [F],
+    snode_meta: &[u32],
+    tiles: &[u32],
+    num_tiles: u32,
+) {
+    let tidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if tidx >= num_tiles as usize {
+        terminate!();
+    }
+    let s = tiles[tidx * 2usize] as usize;
+    let row0 = tiles[tidx * 2usize + 1usize] as usize;
+    let m = s * 8usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let m_off = nrows - k_s;
+
+    let tid = UNIT_POS_X as usize;
+    let stride = CUBE_DIM_X as usize;
+    let r = row0 + tid;
+    let row_g = val_off + k_s + r;
+
+    let mut s_re =
+        Shared::<[F]>::new_slice(comptime!(SMALL_CHOL_FACTOR_K * SMALL_CHOL_SMEM_STRIDE));
+    let mut s_im =
+        Shared::<[F]>::new_slice(comptime!(SMALL_CHOL_FACTOR_K * SMALL_CHOL_SMEM_STRIDE));
+    let mut inv_d = Shared::<[F]>::new_slice(comptime!(SMALL_CHOL_FACTOR_K));
+
+    // Block 0: columns 0..b0 (b0 = min(k_s, 32)).
+    let b0 = if k_s < 32usize { k_s } else { 32usize };
+    let b0_sq = b0 * b0;
+    let mut idx = tid;
+    while idx < b0_sq {
+        let lr = idx % b0;
+        let lc = idx / b0;
+        if lr >= lc {
+            let g = val_off + lr + lc * nrows;
+            s_re[lr + lc * SMALL_CHOL_SMEM_STRIDE] = l_re[g];
+            s_im[lr + lc * SMALL_CHOL_SMEM_STRIDE] = l_im[g];
+            if lr == lc {
+                inv_d[lc] = F::new(1.0_f32) / l_re[g];
+            }
+        }
+        idx += stride;
+    }
+    sync_cube();
+
+    if r < m_off {
+        let mut c = 0usize;
+        while c < b0 {
+            let mut sum_r = l_re[row_g + c * nrows];
+            let mut sum_i = l_im[row_g + c * nrows];
+            let mut p = 0usize;
+            while p < c {
+                let xr = l_re[row_g + p * nrows];
+                let xi = l_im[row_g + p * nrows];
+                let lr = s_re[c + p * SMALL_CHOL_SMEM_STRIDE];
+                let li = s_im[c + p * SMALL_CHOL_SMEM_STRIDE];
+                sum_r -= xr * lr + xi * li;
+                sum_i -= xi * lr - xr * li;
+                p += 1usize;
+            }
+            let inv_cc = inv_d[c];
+            l_re[row_g + c * nrows] = sum_r * inv_cc;
+            l_im[row_g + c * nrows] = sum_i * inv_cc;
+            c += 1usize;
+        }
+    }
+
+    // Block 1 (uniform across workgroup when k_s > 32): columns 32..k_s.
+    if k_s > 32usize {
+        let b1 = k_s - 32usize;
+        sync_cube();
+        // Load L_10 (b1 x 32) into SMEM.
+        let l10_total = b1 * 32usize;
+        let mut l10_idx = tid;
+        while l10_idx < l10_total {
+            let dr = l10_idx % b1;
+            let p = l10_idx / b1;
+            let g = val_off + (32usize + dr) + p * nrows;
+            s_re[dr + p * SMALL_CHOL_SMEM_STRIDE] = l_re[g];
+            s_im[dr + p * SMALL_CHOL_SMEM_STRIDE] = l_im[g];
+            l10_idx += stride;
+        }
+        sync_cube();
+
+        if r < m_off {
+            let mut dc = 0usize;
+            while dc < b1 {
+                let mut sum_r = l_re[row_g + (32usize + dc) * nrows];
+                let mut sum_i = l_im[row_g + (32usize + dc) * nrows];
+                let mut p = 0usize;
+                while p < 32usize {
+                    let xr = l_re[row_g + p * nrows];
+                    let xi = l_im[row_g + p * nrows];
+                    let lr = s_re[dc + p * SMALL_CHOL_SMEM_STRIDE];
+                    let li = s_im[dc + p * SMALL_CHOL_SMEM_STRIDE];
+                    sum_r -= xr * lr + xi * li;
+                    sum_i -= xi * lr - xr * li;
+                    p += 1usize;
+                }
+                l_re[row_g + (32usize + dc) * nrows] = sum_r;
+                l_im[row_g + (32usize + dc) * nrows] = sum_i;
+                dc += 1usize;
+            }
+        }
+        sync_cube();
+
+        // Load lower triangle of L_11 (b1 x b1) into SMEM.
+        let b1_sq = b1 * b1;
+        let mut l11_idx = tid;
+        while l11_idx < b1_sq {
+            let lr = l11_idx % b1;
+            let lc = l11_idx / b1;
+            if lr >= lc {
+                let g = val_off + (32usize + lr) + (32usize + lc) * nrows;
+                s_re[lr + lc * SMALL_CHOL_SMEM_STRIDE] = l_re[g];
+                s_im[lr + lc * SMALL_CHOL_SMEM_STRIDE] = l_im[g];
+                if lr == lc {
+                    inv_d[lc] = F::new(1.0_f32) / l_re[g];
+                }
+            }
+            l11_idx += stride;
+        }
+        sync_cube();
+
+        if r < m_off {
+            let mut c = 0usize;
+            while c < b1 {
+                let mut sum_r = l_re[row_g + (32usize + c) * nrows];
+                let mut sum_i = l_im[row_g + (32usize + c) * nrows];
+                let mut p = 0usize;
+                while p < c {
+                    let xr = l_re[row_g + (32usize + p) * nrows];
+                    let xi = l_im[row_g + (32usize + p) * nrows];
+                    let lr = s_re[c + p * SMALL_CHOL_SMEM_STRIDE];
+                    let li = s_im[c + p * SMALL_CHOL_SMEM_STRIDE];
+                    sum_r -= xr * lr + xi * li;
+                    sum_i -= xi * lr - xr * li;
+                    p += 1usize;
+                }
+                let inv_cc = inv_d[c];
+                l_re[row_g + (32usize + c) * nrows] = sum_r * inv_cc;
+                l_im[row_g + (32usize + c) * nrows] = sum_i * inv_cc;
+                c += 1usize;
+            }
+        }
+    }
+}
+
+/// Zero-barrier warp-shuffle right-TRSM `X = F * L^{-H}` for any `1 <= jb <= 64`
+/// (`16` coalesced rows per `32x8` CTA, `12.7 KB f32 / 25.3 KB f64` SMEM).
+///
+/// Keeps solved `X[:, 0..32]` resident in shared memory across the `32x32` trailing GEMM into
+/// `X[:, 32..jb]`, achieving 1 coalesced global read + 1 coalesced global write per element
+/// with zero barriers inside the triangular solves.
+#[cube]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn zchol_trsm_right_warp_impl<F: Float>(
+    l_re: &mut [F],
+    l_im: &mut [F],
+    diag_off: usize,
+    row_base: usize,
+    nrows: usize,
+    nr: usize,
+    jb: usize,
+) {
+    let lane = UNIT_POS_X as usize;
+    let warp = UNIT_POS_Y as usize;
+    let tid = warp * 32usize + lane;
+    let tx = tid & 15usize;
+    let ty = tid >> 4usize;
+
+    let mut sl_re =
+        Shared::<[F]>::new_slice(comptime!(SMALL_CHOL_FACTOR_K * SMALL_CHOL_SMEM_STRIDE));
+    let mut sl_im =
+        Shared::<[F]>::new_slice(comptime!(SMALL_CHOL_FACTOR_K * SMALL_CHOL_SMEM_STRIDE));
+    let mut sx_re = Shared::<[F]>::new_slice(comptime!(16usize * SMALL_CHOL_SMEM_STRIDE));
+    let mut sx_im = Shared::<[F]>::new_slice(comptime!(16usize * SMALL_CHOL_SMEM_STRIDE));
+
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
+
+    // Phase A: Solve X[:, 0..b0] = F[:, 0..b0] * L_00^{-H} (b0 = min(jb, 32)).
+    let b0 = if jb < 32usize { jb } else { 32usize };
+    if tx < nr {
+        if ty < b0 {
+            let g0 = row_base + tx + ty * nrows;
+            sx_re[tx * SMALL_CHOL_SMEM_STRIDE + ty] = l_re[g0];
+            sx_im[tx * SMALL_CHOL_SMEM_STRIDE + ty] = l_im[g0];
+        }
+        if ty + 16usize < b0 {
+            let g1 = row_base + tx + (ty + 16usize) * nrows;
+            sx_re[tx * SMALL_CHOL_SMEM_STRIDE + ty + 16usize] = l_re[g1];
+            sx_im[tx * SMALL_CHOL_SMEM_STRIDE + ty + 16usize] = l_im[g1];
+        }
+    }
+    let mut c0 = warp;
+    while c0 < b0 {
+        if lane >= c0 && lane < b0 {
+            let g = diag_off + lane + c0 * nrows;
+            if lane == c0 {
+                sl_re[c0 * SMALL_CHOL_SMEM_STRIDE + c0] = one / l_re[g];
+                sl_im[c0 * SMALL_CHOL_SMEM_STRIDE + c0] = zero;
+            } else {
+                sl_re[c0 * SMALL_CHOL_SMEM_STRIDE + lane] = l_re[g];
+                sl_im[c0 * SMALL_CHOL_SMEM_STRIDE + lane] = l_im[g];
+            }
+        }
+        c0 += 8usize;
+    }
+    sync_cube();
+
+    let ra = warp;
+    let rb = warp + 8usize;
+    let mut xar = if ra < nr && lane < b0 {
+        sx_re[ra * SMALL_CHOL_SMEM_STRIDE + lane]
+    } else {
+        zero
+    };
+    let mut xai = if ra < nr && lane < b0 {
+        sx_im[ra * SMALL_CHOL_SMEM_STRIDE + lane]
+    } else {
+        zero
+    };
+    let mut xbr = if rb < nr && lane < b0 {
+        sx_re[rb * SMALL_CHOL_SMEM_STRIDE + lane]
+    } else {
+        zero
+    };
+    let mut xbi = if rb < nr && lane < b0 {
+        sx_im[rb * SMALL_CHOL_SMEM_STRIDE + lane]
+    } else {
+        zero
+    };
+
+    let mut kk = 0usize;
+    while kk < b0 {
+        if lane == kk {
+            let inv_d = sl_re[kk * SMALL_CHOL_SMEM_STRIDE + kk];
+            xar *= inv_d;
+            xai *= inv_d;
+            xbr *= inv_d;
+            xbi *= inv_d;
+        }
+        let xkar = plane_shuffle(xar, kk as u32);
+        let xkai = plane_shuffle(xai, kk as u32);
+        let xkbr = plane_shuffle(xbr, kk as u32);
+        let xkbi = plane_shuffle(xbi, kk as u32);
+        if lane > kk && lane < b0 {
+            let lr = sl_re[kk * SMALL_CHOL_SMEM_STRIDE + lane];
+            let li = sl_im[kk * SMALL_CHOL_SMEM_STRIDE + lane];
+            xar = fma(-xkar, lr, fma(-xkai, li, xar));
+            xai = fma(-xkai, lr, fma(xkar, li, xai));
+            xbr = fma(-xkbr, lr, fma(-xkbi, li, xbr));
+            xbi = fma(-xkbi, lr, fma(xkbr, li, xbi));
+        }
+        kk += 1usize;
+    }
+    if ra < nr && lane < b0 {
+        sx_re[ra * SMALL_CHOL_SMEM_STRIDE + lane] = xar;
+        sx_im[ra * SMALL_CHOL_SMEM_STRIDE + lane] = xai;
+    }
+    if rb < nr && lane < b0 {
+        sx_re[rb * SMALL_CHOL_SMEM_STRIDE + lane] = xbr;
+        sx_im[rb * SMALL_CHOL_SMEM_STRIDE + lane] = xbi;
+    }
+    sync_cube();
+
+    // Coalesced writeback of X[:, 0..b0] while keeping sx_re/sx_im resident for Phase B.
+    if tx < nr {
+        if ty < b0 {
+            let g0 = row_base + tx + ty * nrows;
+            l_re[g0] = sx_re[tx * SMALL_CHOL_SMEM_STRIDE + ty];
+            l_im[g0] = sx_im[tx * SMALL_CHOL_SMEM_STRIDE + ty];
+        }
+        if ty + 16usize < b0 {
+            let g1 = row_base + tx + (ty + 16usize) * nrows;
+            l_re[g1] = sx_re[tx * SMALL_CHOL_SMEM_STRIDE + ty + 16usize];
+            l_im[g1] = sx_im[tx * SMALL_CHOL_SMEM_STRIDE + ty + 16usize];
+        }
+    }
+
+    if jb > 32usize {
+        let b1 = jb - 32usize;
+        // Phase B: Trailing GEMM X[:, 32..jb] -= X[:, 0..32] * L_10^H.
+        let mut acc0r = if tx < nr && ty < b1 {
+            l_re[row_base + tx + (32usize + ty) * nrows]
+        } else {
+            zero
+        };
+        let mut acc0i = if tx < nr && ty < b1 {
+            l_im[row_base + tx + (32usize + ty) * nrows]
+        } else {
+            zero
+        };
+        let mut acc1r = if tx < nr && ty + 16usize < b1 {
+            l_re[row_base + tx + (48usize + ty) * nrows]
+        } else {
+            zero
+        };
+        let mut acc1i = if tx < nr && ty + 16usize < b1 {
+            l_im[row_base + tx + (48usize + ty) * nrows]
+        } else {
+            zero
+        };
+
+        let mut c10 = warp;
+        while c10 < 32usize {
+            if lane < b1 {
+                let g = diag_off + (32usize + lane) + c10 * nrows;
+                sl_re[c10 * SMALL_CHOL_SMEM_STRIDE + lane] = l_re[g];
+                sl_im[c10 * SMALL_CHOL_SMEM_STRIDE + lane] = l_im[g];
+            } else {
+                sl_re[c10 * SMALL_CHOL_SMEM_STRIDE + lane] = zero;
+                sl_im[c10 * SMALL_CHOL_SMEM_STRIDE + lane] = zero;
+            }
+            c10 += 8usize;
+        }
+        sync_cube();
+
+        let x_row = tx * SMALL_CHOL_SMEM_STRIDE;
+        #[unroll]
+        for p in 0..32usize {
+            let xr = sx_re[x_row + p];
+            let xi = sx_im[x_row + p];
+            let l0r = sl_re[p * SMALL_CHOL_SMEM_STRIDE + ty];
+            let l0i = sl_im[p * SMALL_CHOL_SMEM_STRIDE + ty];
+            let l1r = sl_re[p * SMALL_CHOL_SMEM_STRIDE + ty + 16usize];
+            let l1i = sl_im[p * SMALL_CHOL_SMEM_STRIDE + ty + 16usize];
+            acc0r = fma(-xr, l0r, fma(-xi, l0i, acc0r));
+            acc0i = fma(-xi, l0r, fma(xr, l0i, acc0i));
+            acc1r = fma(-xr, l1r, fma(-xi, l1i, acc1r));
+            acc1i = fma(-xi, l1r, fma(xr, l1i, acc1i));
+        }
+        sync_cube();
+
+        // Phase C: Solve X[:, 32..jb] = X[:, 32..jb] * L_11^{-H}.
+        if tx < nr {
+            if ty < b1 {
+                sx_re[x_row + ty] = acc0r;
+                sx_im[x_row + ty] = acc0i;
+            }
+            if ty + 16usize < b1 {
+                sx_re[x_row + ty + 16usize] = acc1r;
+                sx_im[x_row + ty + 16usize] = acc1i;
+            }
+        }
+        let mut c1 = warp;
+        while c1 < b1 {
+            if lane >= c1 && lane < b1 {
+                let g = diag_off + (32usize + lane) + (32usize + c1) * nrows;
+                if lane == c1 {
+                    sl_re[c1 * SMALL_CHOL_SMEM_STRIDE + c1] = one / l_re[g];
+                    sl_im[c1 * SMALL_CHOL_SMEM_STRIDE + c1] = zero;
+                } else {
+                    sl_re[c1 * SMALL_CHOL_SMEM_STRIDE + lane] = l_re[g];
+                    sl_im[c1 * SMALL_CHOL_SMEM_STRIDE + lane] = l_im[g];
+                }
+            }
+            c1 += 8usize;
+        }
+        sync_cube();
+
+        let mut yar = if ra < nr && lane < b1 {
+            sx_re[ra * SMALL_CHOL_SMEM_STRIDE + lane]
+        } else {
+            zero
+        };
+        let mut yai = if ra < nr && lane < b1 {
+            sx_im[ra * SMALL_CHOL_SMEM_STRIDE + lane]
+        } else {
+            zero
+        };
+        let mut ybr = if rb < nr && lane < b1 {
+            sx_re[rb * SMALL_CHOL_SMEM_STRIDE + lane]
+        } else {
+            zero
+        };
+        let mut ybi = if rb < nr && lane < b1 {
+            sx_im[rb * SMALL_CHOL_SMEM_STRIDE + lane]
+        } else {
+            zero
+        };
+
+        let mut kk2 = 0usize;
+        while kk2 < b1 {
+            if lane == kk2 {
+                let inv_d = sl_re[kk2 * SMALL_CHOL_SMEM_STRIDE + kk2];
+                yar *= inv_d;
+                yai *= inv_d;
+                ybr *= inv_d;
+                ybi *= inv_d;
+            }
+            let ykar = plane_shuffle(yar, kk2 as u32);
+            let ykai = plane_shuffle(yai, kk2 as u32);
+            let ykbr = plane_shuffle(ybr, kk2 as u32);
+            let ykbi = plane_shuffle(ybi, kk2 as u32);
+            if lane > kk2 && lane < b1 {
+                let lr = sl_re[kk2 * SMALL_CHOL_SMEM_STRIDE + lane];
+                let li = sl_im[kk2 * SMALL_CHOL_SMEM_STRIDE + lane];
+                yar = fma(-ykar, lr, fma(-ykai, li, yar));
+                yai = fma(-ykai, lr, fma(ykar, li, yai));
+                ybr = fma(-ykbr, lr, fma(-ykbi, li, ybr));
+                ybi = fma(-ykbi, lr, fma(ykbr, li, ybi));
+            }
+            kk2 += 1usize;
+        }
+        if ra < nr && lane < b1 {
+            sx_re[ra * SMALL_CHOL_SMEM_STRIDE + lane] = yar;
+            sx_im[ra * SMALL_CHOL_SMEM_STRIDE + lane] = yai;
+        }
+        if rb < nr && lane < b1 {
+            sx_re[rb * SMALL_CHOL_SMEM_STRIDE + lane] = ybr;
+            sx_im[rb * SMALL_CHOL_SMEM_STRIDE + lane] = ybi;
+        }
+        sync_cube();
+
+        if tx < nr {
+            if ty < b1 {
+                let g0 = row_base + tx + (32usize + ty) * nrows;
+                l_re[g0] = sx_re[x_row + ty];
+                l_im[g0] = sx_im[x_row + ty];
+            }
+            if ty + 16usize < b1 {
+                let g1 = row_base + tx + (48usize + ty) * nrows;
+                l_re[g1] = sx_re[x_row + ty + 16usize];
+                l_im[g1] = sx_im[x_row + ty + 16usize];
+            }
+        }
+    }
+}
+
+/// Batched zero-barrier warp-shuffle right-TRSM `L_21 = F_21 * L_11^{-H}` for any `k_s <= 64`
+/// (`16` coalesced rows per `32x8` CTA, `12.7 KB f32 / 25.3 KB f64` SMEM).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn batched_zchol_trsm_right_warp_kernel<F: Float>(
+    l_re: &mut [F],
+    l_im: &mut [F],
+    snode_meta: &[u32],
+    tiles: &[u32],
+    num_tiles: u32,
+) {
+    let tidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if tidx >= num_tiles as usize {
+        terminate!();
+    }
+    let s = tiles[tidx * 2usize] as usize;
+    let row0 = tiles[tidx * 2usize + 1usize] as usize;
+    let m = s * 8usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let m_off = nrows - k_s;
+
+    let mut nr = m_off - row0;
+    if nr > 16usize {
+        nr = 16usize;
+    }
+    let row_base = val_off + k_s + row0;
+
+    zchol_trsm_right_warp_impl::<F>(l_re, l_im, val_off, row_base, nrows, nr, k_s);
+}
+
+/// Batched unified panel right-TRSM `L[j1..nrows, j0..j1] *= L[j0..j1, j0..j1]^{-H}` for
+/// level-batched large Cholesky supernodes (`k_s > 64`), solving both remaining `L_11` rows
+/// and all `L_21` rows in one launch (`16` rows per `32x8` CTA).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn batched_zchol_trsm_step_warp_kernel<F: Float>(
+    l_re: &mut [F],
+    l_im: &mut [F],
+    snode_meta: &[u32],
+    tiles: &[u32],
+    num_tiles: u32,
+    j0: u32,
+) {
+    let tidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if tidx >= num_tiles as usize {
+        terminate!();
+    }
+    let s = tiles[tidx * 2usize] as usize;
+    let row0 = tiles[tidx * 2usize + 1usize] as usize;
+    let m = s * 8usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let j0_u = j0 as usize;
+    let rem = k_s - j0_u;
+    let jb = if rem < 64usize { rem } else { 64usize };
+    let j1 = j0_u + jb;
+    let m_rem = nrows - j1;
+
+    let mut nr = m_rem - row0;
+    if nr > 16usize {
+        nr = 16usize;
+    }
+    let diag_off = val_off + j0_u + j0_u * nrows;
+    let row_base = val_off + j1 + row0 + j0_u * nrows;
+
+    zchol_trsm_right_warp_impl::<F>(l_re, l_im, diag_off, row_base, nrows, nr, jb);
+}
+
+/// Batched tiled `32x32` Hermitian rank-k update (`CB_s += L_21 * L_21^H`, lower triangle) for
+/// small and medium supernodes (`k_s <= 64`, `m_off <= 128`).
+/// `16x16` CTA (`2x2` complex elements/thread, `BK = 16`, SMEM `16.9 KB f64 / 8.4 KB f32`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn batched_zchol_herk_tiled_kernel<F: Float>(
+    l_re: &[F],
+    l_im: &[F],
+    cb_re: &mut [F],
+    cb_im: &mut [F],
+    snode_meta: &[u32],
+    tasks: &[u32],
+    num_tasks: u32,
+) {
+    let tidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if tidx >= num_tasks as usize {
+        terminate!();
+    }
+    let s = tasks[tidx * 3usize] as usize;
+    let r0 = (tasks[tidx * 3usize + 1usize] as usize) * ZCHOL_HERK_TILE;
+    let c0 = (tasks[tidx * 3usize + 2usize] as usize) * ZCHOL_HERK_TILE;
+    let m = s * 8usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let cb_off = snode_meta[m + 4usize] as usize;
+    let m_off = nrows - k_s;
+
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let gr0 = r0 + tx;
+    let gr1 = r0 + tx + 16usize;
+    let gc0 = c0 + ty;
+    let gc1 = c0 + ty + 16usize;
+
+    let mut sa_re = Shared::<[F]>::new_slice(comptime!(ZCHOL_HERK_SMEM_STRIDE * ZCHOL_HERK_BK));
+    let mut sa_im = Shared::<[F]>::new_slice(comptime!(ZCHOL_HERK_SMEM_STRIDE * ZCHOL_HERK_BK));
+    let mut sb_re = Shared::<[F]>::new_slice(comptime!(ZCHOL_HERK_SMEM_STRIDE * ZCHOL_HERK_BK));
+    let mut sb_im = Shared::<[F]>::new_slice(comptime!(ZCHOL_HERK_SMEM_STRIDE * ZCHOL_HERK_BK));
+
+    let zero = F::new(0.0_f32);
+    let mut r00 = zero;
+    let mut i00 = zero;
+    let mut r10 = zero;
+    let mut i10 = zero;
+    let mut r01 = zero;
+    let mut i01 = zero;
+    let mut r11 = zero;
+    let mut i11 = zero;
+
+    let mut kb = 0usize;
+    while kb < k_s {
+        let k = kb + ty;
+        let k_valid = k < k_s;
+        let col_base = val_off + k_s + k * nrows;
+
+        if k_valid && gr0 < m_off {
+            sa_re[tx + ty * ZCHOL_HERK_SMEM_STRIDE] = l_re[col_base + gr0];
+            sa_im[tx + ty * ZCHOL_HERK_SMEM_STRIDE] = l_im[col_base + gr0];
+        } else {
+            sa_re[tx + ty * ZCHOL_HERK_SMEM_STRIDE] = zero;
+            sa_im[tx + ty * ZCHOL_HERK_SMEM_STRIDE] = zero;
+        }
+        if k_valid && gr1 < m_off {
+            sa_re[tx + 16usize + ty * ZCHOL_HERK_SMEM_STRIDE] = l_re[col_base + gr1];
+            sa_im[tx + 16usize + ty * ZCHOL_HERK_SMEM_STRIDE] = l_im[col_base + gr1];
+        } else {
+            sa_re[tx + 16usize + ty * ZCHOL_HERK_SMEM_STRIDE] = zero;
+            sa_im[tx + 16usize + ty * ZCHOL_HERK_SMEM_STRIDE] = zero;
+        }
+
+        let br0 = c0 + tx;
+        let br1 = c0 + tx + 16usize;
+        if k_valid && br0 < m_off {
+            sb_re[tx + ty * ZCHOL_HERK_SMEM_STRIDE] = l_re[col_base + br0];
+            sb_im[tx + ty * ZCHOL_HERK_SMEM_STRIDE] = l_im[col_base + br0];
+        } else {
+            sb_re[tx + ty * ZCHOL_HERK_SMEM_STRIDE] = zero;
+            sb_im[tx + ty * ZCHOL_HERK_SMEM_STRIDE] = zero;
+        }
+        if k_valid && br1 < m_off {
+            sb_re[tx + 16usize + ty * ZCHOL_HERK_SMEM_STRIDE] = l_re[col_base + br1];
+            sb_im[tx + 16usize + ty * ZCHOL_HERK_SMEM_STRIDE] = l_im[col_base + br1];
+        } else {
+            sb_re[tx + 16usize + ty * ZCHOL_HERK_SMEM_STRIDE] = zero;
+            sb_im[tx + 16usize + ty * ZCHOL_HERK_SMEM_STRIDE] = zero;
+        }
+        sync_cube();
+
+        #[unroll]
+        for kk in 0..ZCHOL_HERK_BK {
+            let k_off = kk * ZCHOL_HERK_SMEM_STRIDE;
+            let a0r = sa_re[tx + k_off];
+            let a0i = sa_im[tx + k_off];
+            let a1r = sa_re[tx + 16usize + k_off];
+            let a1i = sa_im[tx + 16usize + k_off];
+            let b0r = sb_re[ty + k_off];
+            let b0i = sb_im[ty + k_off];
+            let b1r = sb_re[ty + 16usize + k_off];
+            let b1i = sb_im[ty + 16usize + k_off];
+
+            // a * conj(b) = (ar*br + ai*bi) + i*(ai*br - ar*bi)
+            r00 = fma(a0r, b0r, fma(a0i, b0i, r00));
+            i00 = fma(a0i, b0r, fma(-a0r, b0i, i00));
+            r10 = fma(a1r, b0r, fma(a1i, b0i, r10));
+            i10 = fma(a1i, b0r, fma(-a1r, b0i, i10));
+            r01 = fma(a0r, b1r, fma(a0i, b1i, r01));
+            i01 = fma(a0i, b1r, fma(-a0r, b1i, i01));
+            r11 = fma(a1r, b1r, fma(a1i, b1i, r11));
+            i11 = fma(a1i, b1r, fma(-a1r, b1i, i11));
+        }
+        sync_cube();
+        kb += ZCHOL_HERK_BK;
+    }
+
+    if gr0 < m_off && gc0 < m_off && gr0 >= gc0 {
+        let d = cb_off + gr0 + gc0 * m_off;
+        cb_re[d] = cb_re[d] + r00;
+        if gr0 == gc0 {
+            cb_im[d] = zero;
+        } else {
+            cb_im[d] = cb_im[d] + i00;
+        }
+    }
+    if gr1 < m_off && gc0 < m_off && gr1 >= gc0 {
+        let d = cb_off + gr1 + gc0 * m_off;
+        cb_re[d] = cb_re[d] + r10;
+        if gr1 == gc0 {
+            cb_im[d] = zero;
+        } else {
+            cb_im[d] = cb_im[d] + i10;
+        }
+    }
+    if gr0 < m_off && gc1 < m_off && gr0 >= gc1 {
+        let d = cb_off + gr0 + gc1 * m_off;
+        cb_re[d] = cb_re[d] + r01;
+        if gr0 == gc1 {
+            cb_im[d] = zero;
+        } else {
+            cb_im[d] = cb_im[d] + i01;
+        }
+    }
+    if gr1 < m_off && gc1 < m_off && gr1 >= gc1 {
+        let d = cb_off + gr1 + gc1 * m_off;
+        cb_re[d] = cb_re[d] + r11;
+        if gr1 == gc1 {
+            cb_im[d] = zero;
+        } else {
+            cb_im[d] = cb_im[d] + i11;
+        }
+    }
+}
+
+/// Batched tiled `64x64` Hermitian rank-k update (`CB_s += L_21 * L_21^H`, lower triangle)
+/// for larger fronts (`96 < m_off <= 640`).
+/// `16x16` CTA (`4x4` complex elements/thread, `BK = 8`, SMEM `16.6 KB f64 / 8.3 KB f32`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn batched_zchol_herk_tiled64_kernel<F: Float>(
+    l_re: &[F],
+    l_im: &[F],
+    cb_re: &mut [F],
+    cb_im: &mut [F],
+    snode_meta: &[u32],
+    tasks: &[u32],
+    num_tasks: u32,
+) {
+    let tidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if tidx >= num_tasks as usize {
+        terminate!();
+    }
+    let s = tasks[tidx * 3usize] as usize;
+    let r0 = (tasks[tidx * 3usize + 1usize] as usize) * ZCHOL_HERK64_TILE;
+    let c0 = (tasks[tidx * 3usize + 2usize] as usize) * ZCHOL_HERK64_TILE;
+    let m = s * 8usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let cb_off = snode_meta[m + 4usize] as usize;
+    let m_off = nrows - k_s;
+
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let tid = ty * 16usize + tx;
+    let ld_row = tid & 31usize;
+    let ld_kk = tid >> 5usize;
+
+    let mut sa_re = Shared::<[F]>::new_slice(comptime!(ZCHOL_HERK64_SMEM_STRIDE * ZCHOL_HERK64_BK));
+    let mut sa_im = Shared::<[F]>::new_slice(comptime!(ZCHOL_HERK64_SMEM_STRIDE * ZCHOL_HERK64_BK));
+    let mut sb_re = Shared::<[F]>::new_slice(comptime!(ZCHOL_HERK64_SMEM_STRIDE * ZCHOL_HERK64_BK));
+    let mut sb_im = Shared::<[F]>::new_slice(comptime!(ZCHOL_HERK64_SMEM_STRIDE * ZCHOL_HERK64_BK));
+
+    let zero = F::new(0.0_f32);
+    let mut r00 = zero;
+    let mut i00 = zero;
+    let mut r10 = zero;
+    let mut i10 = zero;
+    let mut r20 = zero;
+    let mut i20 = zero;
+    let mut r30 = zero;
+    let mut i30 = zero;
+    let mut r01 = zero;
+    let mut i01 = zero;
+    let mut r11 = zero;
+    let mut i11 = zero;
+    let mut r21 = zero;
+    let mut i21 = zero;
+    let mut r31 = zero;
+    let mut i31 = zero;
+    let mut r02 = zero;
+    let mut i02 = zero;
+    let mut r12 = zero;
+    let mut i12 = zero;
+    let mut r22 = zero;
+    let mut i22 = zero;
+    let mut r32 = zero;
+    let mut i32 = zero;
+    let mut r03 = zero;
+    let mut i03 = zero;
+    let mut r13 = zero;
+    let mut i13 = zero;
+    let mut r23 = zero;
+    let mut i23 = zero;
+    let mut r33 = zero;
+    let mut i33 = zero;
+
+    let mut kb = 0usize;
+    while kb < k_s {
+        let k = kb + ld_kk;
+        let k_valid = k < k_s;
+        let col_base = val_off + k_s + k * nrows;
+        let s_off = ld_kk * ZCHOL_HERK64_SMEM_STRIDE + ld_row;
+
+        let ar0 = r0 + ld_row;
+        let ar1 = ar0 + 32usize;
+        if k_valid && ar0 < m_off {
+            sa_re[s_off] = l_re[col_base + ar0];
+            sa_im[s_off] = l_im[col_base + ar0];
+        } else {
+            sa_re[s_off] = zero;
+            sa_im[s_off] = zero;
+        }
+        if k_valid && ar1 < m_off {
+            sa_re[s_off + 32usize] = l_re[col_base + ar1];
+            sa_im[s_off + 32usize] = l_im[col_base + ar1];
+        } else {
+            sa_re[s_off + 32usize] = zero;
+            sa_im[s_off + 32usize] = zero;
+        }
+
+        let br0 = c0 + ld_row;
+        let br1 = br0 + 32usize;
+        if k_valid && br0 < m_off {
+            sb_re[s_off] = l_re[col_base + br0];
+            sb_im[s_off] = l_im[col_base + br0];
+        } else {
+            sb_re[s_off] = zero;
+            sb_im[s_off] = zero;
+        }
+        if k_valid && br1 < m_off {
+            sb_re[s_off + 32usize] = l_re[col_base + br1];
+            sb_im[s_off + 32usize] = l_im[col_base + br1];
+        } else {
+            sb_re[s_off + 32usize] = zero;
+            sb_im[s_off + 32usize] = zero;
+        }
+        sync_cube();
+
+        #[unroll]
+        for kk in 0..ZCHOL_HERK64_BK {
+            let k_off = kk * ZCHOL_HERK64_SMEM_STRIDE;
+            let a0r = sa_re[k_off + tx];
+            let a0i = sa_im[k_off + tx];
+            let a1r = sa_re[k_off + tx + 16usize];
+            let a1i = sa_im[k_off + tx + 16usize];
+            let a2r = sa_re[k_off + tx + 32usize];
+            let a2i = sa_im[k_off + tx + 32usize];
+            let a3r = sa_re[k_off + tx + 48usize];
+            let a3i = sa_im[k_off + tx + 48usize];
+
+            let b0r = sb_re[k_off + ty];
+            let b0i = sb_im[k_off + ty];
+            r00 = fma(a0r, b0r, fma(a0i, b0i, r00));
+            i00 = fma(a0i, b0r, fma(-a0r, b0i, i00));
+            r10 = fma(a1r, b0r, fma(a1i, b0i, r10));
+            i10 = fma(a1i, b0r, fma(-a1r, b0i, i10));
+            r20 = fma(a2r, b0r, fma(a2i, b0i, r20));
+            i20 = fma(a2i, b0r, fma(-a2r, b0i, i20));
+            r30 = fma(a3r, b0r, fma(a3i, b0i, r30));
+            i30 = fma(a3i, b0r, fma(-a3r, b0i, i30));
+
+            let b1r = sb_re[k_off + ty + 16usize];
+            let b1i = sb_im[k_off + ty + 16usize];
+            r01 = fma(a0r, b1r, fma(a0i, b1i, r01));
+            i01 = fma(a0i, b1r, fma(-a0r, b1i, i01));
+            r11 = fma(a1r, b1r, fma(a1i, b1i, r11));
+            i11 = fma(a1i, b1r, fma(-a1r, b1i, i11));
+            r21 = fma(a2r, b1r, fma(a2i, b1i, r21));
+            i21 = fma(a2i, b1r, fma(-a2r, b1i, i21));
+            r31 = fma(a3r, b1r, fma(a3i, b1i, r31));
+            i31 = fma(a3i, b1r, fma(-a3r, b1i, i31));
+
+            let b2r = sb_re[k_off + ty + 32usize];
+            let b2i = sb_im[k_off + ty + 32usize];
+            r02 = fma(a0r, b2r, fma(a0i, b2i, r02));
+            i02 = fma(a0i, b2r, fma(-a0r, b2i, i02));
+            r12 = fma(a1r, b2r, fma(a1i, b2i, r12));
+            i12 = fma(a1i, b2r, fma(-a1r, b2i, i12));
+            r22 = fma(a2r, b2r, fma(a2i, b2i, r22));
+            i22 = fma(a2i, b2r, fma(-a2r, b2i, i22));
+            r32 = fma(a3r, b2r, fma(a3i, b2i, r32));
+            i32 = fma(a3i, b2r, fma(-a3r, b2i, i32));
+
+            let b3r = sb_re[k_off + ty + 48usize];
+            let b3i = sb_im[k_off + ty + 48usize];
+            r03 = fma(a0r, b3r, fma(a0i, b3i, r03));
+            i03 = fma(a0i, b3r, fma(-a0r, b3i, i03));
+            r13 = fma(a1r, b3r, fma(a1i, b3i, r13));
+            i13 = fma(a1i, b3r, fma(-a1r, b3i, i13));
+            r23 = fma(a2r, b3r, fma(a2i, b3i, r23));
+            i23 = fma(a2i, b3r, fma(-a2r, b3i, i23));
+            r33 = fma(a3r, b3r, fma(a3i, b3i, r33));
+            i33 = fma(a3i, b3r, fma(-a3r, b3i, i33));
+        }
+        sync_cube();
+        kb += ZCHOL_HERK64_BK;
+    }
+
+    let gr0 = r0 + tx;
+    let gr1 = gr0 + 16usize;
+    let gr2 = gr0 + 32usize;
+    let gr3 = gr0 + 48usize;
+    let gc0 = c0 + ty;
+    let gc1 = gc0 + 16usize;
+    let gc2 = gc0 + 32usize;
+    let gc3 = gc0 + 48usize;
+
+    if gc0 < m_off {
+        let cbase = cb_off + gc0 * m_off;
+        if gr0 < m_off && gr0 >= gc0 {
+            let d = cbase + gr0;
+            cb_re[d] = cb_re[d] + r00;
+            cb_im[d] = if gr0 == gc0 { zero } else { cb_im[d] + i00 };
+        }
+        if gr1 < m_off && gr1 >= gc0 {
+            let d = cbase + gr1;
+            cb_re[d] = cb_re[d] + r10;
+            cb_im[d] = if gr1 == gc0 { zero } else { cb_im[d] + i10 };
+        }
+        if gr2 < m_off && gr2 >= gc0 {
+            let d = cbase + gr2;
+            cb_re[d] = cb_re[d] + r20;
+            cb_im[d] = if gr2 == gc0 { zero } else { cb_im[d] + i20 };
+        }
+        if gr3 < m_off && gr3 >= gc0 {
+            let d = cbase + gr3;
+            cb_re[d] = cb_re[d] + r30;
+            cb_im[d] = if gr3 == gc0 { zero } else { cb_im[d] + i30 };
+        }
+    }
+    if gc1 < m_off {
+        let cbase = cb_off + gc1 * m_off;
+        if gr0 < m_off && gr0 >= gc1 {
+            let d = cbase + gr0;
+            cb_re[d] = cb_re[d] + r01;
+            cb_im[d] = if gr0 == gc1 { zero } else { cb_im[d] + i01 };
+        }
+        if gr1 < m_off && gr1 >= gc1 {
+            let d = cbase + gr1;
+            cb_re[d] = cb_re[d] + r11;
+            cb_im[d] = if gr1 == gc1 { zero } else { cb_im[d] + i11 };
+        }
+        if gr2 < m_off && gr2 >= gc1 {
+            let d = cbase + gr2;
+            cb_re[d] = cb_re[d] + r21;
+            cb_im[d] = if gr2 == gc1 { zero } else { cb_im[d] + i21 };
+        }
+        if gr3 < m_off && gr3 >= gc1 {
+            let d = cbase + gr3;
+            cb_re[d] = cb_re[d] + r31;
+            cb_im[d] = if gr3 == gc1 { zero } else { cb_im[d] + i31 };
+        }
+    }
+    if gc2 < m_off {
+        let cbase = cb_off + gc2 * m_off;
+        if gr0 < m_off && gr0 >= gc2 {
+            let d = cbase + gr0;
+            cb_re[d] = cb_re[d] + r02;
+            cb_im[d] = if gr0 == gc2 { zero } else { cb_im[d] + i02 };
+        }
+        if gr1 < m_off && gr1 >= gc2 {
+            let d = cbase + gr1;
+            cb_re[d] = cb_re[d] + r12;
+            cb_im[d] = if gr1 == gc2 { zero } else { cb_im[d] + i12 };
+        }
+        if gr2 < m_off && gr2 >= gc2 {
+            let d = cbase + gr2;
+            cb_re[d] = cb_re[d] + r22;
+            cb_im[d] = if gr2 == gc2 { zero } else { cb_im[d] + i22 };
+        }
+        if gr3 < m_off && gr3 >= gc2 {
+            let d = cbase + gr3;
+            cb_re[d] = cb_re[d] + r32;
+            cb_im[d] = if gr3 == gc2 { zero } else { cb_im[d] + i32 };
+        }
+    }
+    if gc3 < m_off {
+        let cbase = cb_off + gc3 * m_off;
+        if gr0 < m_off && gr0 >= gc3 {
+            let d = cbase + gr0;
+            cb_re[d] = cb_re[d] + r03;
+            cb_im[d] = if gr0 == gc3 { zero } else { cb_im[d] + i03 };
+        }
+        if gr1 < m_off && gr1 >= gc3 {
+            let d = cbase + gr1;
+            cb_re[d] = cb_re[d] + r13;
+            cb_im[d] = if gr1 == gc3 { zero } else { cb_im[d] + i13 };
+        }
+        if gr2 < m_off && gr2 >= gc3 {
+            let d = cbase + gr2;
+            cb_re[d] = cb_re[d] + r23;
+            cb_im[d] = if gr2 == gc3 { zero } else { cb_im[d] + i23 };
+        }
+        if gr3 < m_off && gr3 >= gc3 {
+            let d = cbase + gr3;
+            cb_re[d] = cb_re[d] + r33;
+            cb_im[d] = if gr3 == gc3 { zero } else { cb_im[d] + i33 };
+        }
+    }
+}
+
+/// Batched unified lower-trapezoid trailing update for level-batched large Cholesky supernodes
+/// (`k_s > j0 + 64`): updates BOTH trailing `L_11` and trailing `L_21` in one launch:
+/// `L[j1 + r, j1 + c] -= sum_{p=j0..j1} L[j1 + r, p] * conj(L[j1 + c, p])` for `r >= c`.
+/// `64x64` output tile (`16x16` CTA, `4x4`/thread, `BK = 8`, fixed `K = 64`, `16.6 KB f64`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn batched_zchol_trap_update_64_kernel<F: Float>(
+    l_re: &mut [F],
+    l_im: &mut [F],
+    snode_meta: &[u32],
+    tasks: &[u32],
+    num_tasks: u32,
+    j0: u32,
+) {
+    let tidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if tidx >= num_tasks as usize {
+        terminate!();
+    }
+    let s = tasks[tidx * 3usize] as usize;
+    let r0 = (tasks[tidx * 3usize + 1usize] as usize) * ZCHOL_HERK64_TILE;
+    let c0 = (tasks[tidx * 3usize + 2usize] as usize) * ZCHOL_HERK64_TILE;
+    let m = s * 8usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let j0_u = j0 as usize;
+    let j1 = j0_u + 64usize;
+    let m_rem = nrows - j1;
+    let k_rem = k_s - j1;
+
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let tid = ty * 16usize + tx;
+    let ld_row = tid & 31usize;
+    let ld_kk = tid >> 5usize;
+
+    let mut sa_re = Shared::<[F]>::new_slice(comptime!(ZCHOL_HERK64_SMEM_STRIDE * ZCHOL_HERK64_BK));
+    let mut sa_im = Shared::<[F]>::new_slice(comptime!(ZCHOL_HERK64_SMEM_STRIDE * ZCHOL_HERK64_BK));
+    let mut sb_re = Shared::<[F]>::new_slice(comptime!(ZCHOL_HERK64_SMEM_STRIDE * ZCHOL_HERK64_BK));
+    let mut sb_im = Shared::<[F]>::new_slice(comptime!(ZCHOL_HERK64_SMEM_STRIDE * ZCHOL_HERK64_BK));
+
+    let zero = F::new(0.0_f32);
+    let mut r00 = zero;
+    let mut i00 = zero;
+    let mut r10 = zero;
+    let mut i10 = zero;
+    let mut r20 = zero;
+    let mut i20 = zero;
+    let mut r30 = zero;
+    let mut i30 = zero;
+    let mut r01 = zero;
+    let mut i01 = zero;
+    let mut r11 = zero;
+    let mut i11 = zero;
+    let mut r21 = zero;
+    let mut i21 = zero;
+    let mut r31 = zero;
+    let mut i31 = zero;
+    let mut r02 = zero;
+    let mut i02 = zero;
+    let mut r12 = zero;
+    let mut i12 = zero;
+    let mut r22 = zero;
+    let mut i22 = zero;
+    let mut r32 = zero;
+    let mut i32 = zero;
+    let mut r03 = zero;
+    let mut i03 = zero;
+    let mut r13 = zero;
+    let mut i13 = zero;
+    let mut r23 = zero;
+    let mut i23 = zero;
+    let mut r33 = zero;
+    let mut i33 = zero;
+
+    let mut kb = 0usize;
+    while kb < 64usize {
+        let k = j0_u + kb + ld_kk;
+        let col_base = val_off + j1 + k * nrows;
+        let s_off = ld_kk * ZCHOL_HERK64_SMEM_STRIDE + ld_row;
+
+        let ar0 = r0 + ld_row;
+        let ar1 = ar0 + 32usize;
+        if ar0 < m_rem {
+            sa_re[s_off] = l_re[col_base + ar0];
+            sa_im[s_off] = l_im[col_base + ar0];
+        } else {
+            sa_re[s_off] = zero;
+            sa_im[s_off] = zero;
+        }
+        if ar1 < m_rem {
+            sa_re[s_off + 32usize] = l_re[col_base + ar1];
+            sa_im[s_off + 32usize] = l_im[col_base + ar1];
+        } else {
+            sa_re[s_off + 32usize] = zero;
+            sa_im[s_off + 32usize] = zero;
+        }
+
+        let br0 = c0 + ld_row;
+        let br1 = br0 + 32usize;
+        if br0 < k_rem {
+            sb_re[s_off] = l_re[col_base + br0];
+            sb_im[s_off] = l_im[col_base + br0];
+        } else {
+            sb_re[s_off] = zero;
+            sb_im[s_off] = zero;
+        }
+        if br1 < k_rem {
+            sb_re[s_off + 32usize] = l_re[col_base + br1];
+            sb_im[s_off + 32usize] = l_im[col_base + br1];
+        } else {
+            sb_re[s_off + 32usize] = zero;
+            sb_im[s_off + 32usize] = zero;
+        }
+        sync_cube();
+
+        #[unroll]
+        for kk in 0..ZCHOL_HERK64_BK {
+            let k_off = kk * ZCHOL_HERK64_SMEM_STRIDE;
+            let a0r = sa_re[k_off + tx];
+            let a0i = sa_im[k_off + tx];
+            let a1r = sa_re[k_off + tx + 16usize];
+            let a1i = sa_im[k_off + tx + 16usize];
+            let a2r = sa_re[k_off + tx + 32usize];
+            let a2i = sa_im[k_off + tx + 32usize];
+            let a3r = sa_re[k_off + tx + 48usize];
+            let a3i = sa_im[k_off + tx + 48usize];
+
+            let b0r = sb_re[k_off + ty];
+            let b0i = sb_im[k_off + ty];
+            r00 = fma(a0r, b0r, fma(a0i, b0i, r00));
+            i00 = fma(a0i, b0r, fma(-a0r, b0i, i00));
+            r10 = fma(a1r, b0r, fma(a1i, b0i, r10));
+            i10 = fma(a1i, b0r, fma(-a1r, b0i, i10));
+            r20 = fma(a2r, b0r, fma(a2i, b0i, r20));
+            i20 = fma(a2i, b0r, fma(-a2r, b0i, i20));
+            r30 = fma(a3r, b0r, fma(a3i, b0i, r30));
+            i30 = fma(a3i, b0r, fma(-a3r, b0i, i30));
+
+            let b1r = sb_re[k_off + ty + 16usize];
+            let b1i = sb_im[k_off + ty + 16usize];
+            r01 = fma(a0r, b1r, fma(a0i, b1i, r01));
+            i01 = fma(a0i, b1r, fma(-a0r, b1i, i01));
+            r11 = fma(a1r, b1r, fma(a1i, b1i, r11));
+            i11 = fma(a1i, b1r, fma(-a1r, b1i, i11));
+            r21 = fma(a2r, b1r, fma(a2i, b1i, r21));
+            i21 = fma(a2i, b1r, fma(-a2r, b1i, i21));
+            r31 = fma(a3r, b1r, fma(a3i, b1i, r31));
+            i31 = fma(a3i, b1r, fma(-a3r, b1i, i31));
+
+            let b2r = sb_re[k_off + ty + 32usize];
+            let b2i = sb_im[k_off + ty + 32usize];
+            r02 = fma(a0r, b2r, fma(a0i, b2i, r02));
+            i02 = fma(a0i, b2r, fma(-a0r, b2i, i02));
+            r12 = fma(a1r, b2r, fma(a1i, b2i, r12));
+            i12 = fma(a1i, b2r, fma(-a1r, b2i, i12));
+            r22 = fma(a2r, b2r, fma(a2i, b2i, r22));
+            i22 = fma(a2i, b2r, fma(-a2r, b2i, i22));
+            r32 = fma(a3r, b2r, fma(a3i, b2i, r32));
+            i32 = fma(a3i, b2r, fma(-a3r, b2i, i32));
+
+            let b3r = sb_re[k_off + ty + 48usize];
+            let b3i = sb_im[k_off + ty + 48usize];
+            r03 = fma(a0r, b3r, fma(a0i, b3i, r03));
+            i03 = fma(a0i, b3r, fma(-a0r, b3i, i03));
+            r13 = fma(a1r, b3r, fma(a1i, b3i, r13));
+            i13 = fma(a1i, b3r, fma(-a1r, b3i, i13));
+            r23 = fma(a2r, b3r, fma(a2i, b3i, r23));
+            i23 = fma(a2i, b3r, fma(-a2r, b3i, i23));
+            r33 = fma(a3r, b3r, fma(a3i, b3i, r33));
+            i33 = fma(a3i, b3r, fma(-a3r, b3i, i33));
+        }
+        sync_cube();
+        kb += ZCHOL_HERK64_BK;
+    }
+
+    let gr0 = r0 + tx;
+    let gr1 = gr0 + 16usize;
+    let gr2 = gr0 + 32usize;
+    let gr3 = gr0 + 48usize;
+    let gc0 = c0 + ty;
+    let gc1 = gc0 + 16usize;
+    let gc2 = gc0 + 32usize;
+    let gc3 = gc0 + 48usize;
+
+    if gc0 < k_rem {
+        let cbase = val_off + j1 + (j1 + gc0) * nrows;
+        if gr0 < m_rem && gr0 >= gc0 {
+            let d = cbase + gr0;
+            l_re[d] -= r00;
+            l_im[d] = if gr0 == gc0 { zero } else { l_im[d] - i00 };
+        }
+        if gr1 < m_rem && gr1 >= gc0 {
+            let d = cbase + gr1;
+            l_re[d] -= r10;
+            l_im[d] = if gr1 == gc0 { zero } else { l_im[d] - i10 };
+        }
+        if gr2 < m_rem && gr2 >= gc0 {
+            let d = cbase + gr2;
+            l_re[d] -= r20;
+            l_im[d] = if gr2 == gc0 { zero } else { l_im[d] - i20 };
+        }
+        if gr3 < m_rem && gr3 >= gc0 {
+            let d = cbase + gr3;
+            l_re[d] -= r30;
+            l_im[d] = if gr3 == gc0 { zero } else { l_im[d] - i30 };
+        }
+    }
+    if gc1 < k_rem {
+        let cbase = val_off + j1 + (j1 + gc1) * nrows;
+        if gr0 < m_rem && gr0 >= gc1 {
+            let d = cbase + gr0;
+            l_re[d] -= r01;
+            l_im[d] = if gr0 == gc1 { zero } else { l_im[d] - i01 };
+        }
+        if gr1 < m_rem && gr1 >= gc1 {
+            let d = cbase + gr1;
+            l_re[d] -= r11;
+            l_im[d] = if gr1 == gc1 { zero } else { l_im[d] - i11 };
+        }
+        if gr2 < m_rem && gr2 >= gc1 {
+            let d = cbase + gr2;
+            l_re[d] -= r21;
+            l_im[d] = if gr2 == gc1 { zero } else { l_im[d] - i21 };
+        }
+        if gr3 < m_rem && gr3 >= gc1 {
+            let d = cbase + gr3;
+            l_re[d] -= r31;
+            l_im[d] = if gr3 == gc1 { zero } else { l_im[d] - i31 };
+        }
+    }
+    if gc2 < k_rem {
+        let cbase = val_off + j1 + (j1 + gc2) * nrows;
+        if gr0 < m_rem && gr0 >= gc2 {
+            let d = cbase + gr0;
+            l_re[d] -= r02;
+            l_im[d] = if gr0 == gc2 { zero } else { l_im[d] - i02 };
+        }
+        if gr1 < m_rem && gr1 >= gc2 {
+            let d = cbase + gr1;
+            l_re[d] -= r12;
+            l_im[d] = if gr1 == gc2 { zero } else { l_im[d] - i12 };
+        }
+        if gr2 < m_rem && gr2 >= gc2 {
+            let d = cbase + gr2;
+            l_re[d] -= r22;
+            l_im[d] = if gr2 == gc2 { zero } else { l_im[d] - i22 };
+        }
+        if gr3 < m_rem && gr3 >= gc2 {
+            let d = cbase + gr3;
+            l_re[d] -= r32;
+            l_im[d] = if gr3 == gc2 { zero } else { l_im[d] - i32 };
+        }
+    }
+    if gc3 < k_rem {
+        let cbase = val_off + j1 + (j1 + gc3) * nrows;
+        if gr0 < m_rem && gr0 >= gc3 {
+            let d = cbase + gr0;
+            l_re[d] -= r03;
+            l_im[d] = if gr0 == gc3 { zero } else { l_im[d] - i03 };
+        }
+        if gr1 < m_rem && gr1 >= gc3 {
+            let d = cbase + gr1;
+            l_re[d] -= r13;
+            l_im[d] = if gr1 == gc3 { zero } else { l_im[d] - i13 };
+        }
+        if gr2 < m_rem && gr2 >= gc3 {
+            let d = cbase + gr2;
+            l_re[d] -= r23;
+            l_im[d] = if gr2 == gc3 { zero } else { l_im[d] - i23 };
+        }
+        if gr3 < m_rem && gr3 >= gc3 {
+            let d = cbase + gr3;
+            l_re[d] -= r33;
+            l_im[d] = if gr3 == gc3 { zero } else { l_im[d] - i33 };
+        }
+    }
+}
+
+/// Batched unified lower-trapezoid trailing update (`32x32` tile, `16x16` CTA, `2x2`/thread,
+/// `BK = 16`, fixed `K = 64`, `16.9 KB f64`) for high SM occupancy when fewer `64x64` tiles exist.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn batched_zchol_trap_update_32_kernel<F: Float>(
+    l_re: &mut [F],
+    l_im: &mut [F],
+    snode_meta: &[u32],
+    tasks: &[u32],
+    num_tasks: u32,
+    j0: u32,
+) {
+    let tidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if tidx >= num_tasks as usize {
+        terminate!();
+    }
+    let s = tasks[tidx * 3usize] as usize;
+    let r0 = (tasks[tidx * 3usize + 1usize] as usize) * ZCHOL_HERK_TILE;
+    let c0 = (tasks[tidx * 3usize + 2usize] as usize) * ZCHOL_HERK_TILE;
+    let m = s * 8usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let j0_u = j0 as usize;
+    let j1 = j0_u + 64usize;
+    let m_rem = nrows - j1;
+    let k_rem = k_s - j1;
+
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+
+    let mut sa_re = Shared::<[F]>::new_slice(comptime!(ZCHOL_HERK_SMEM_STRIDE * ZCHOL_HERK_BK));
+    let mut sa_im = Shared::<[F]>::new_slice(comptime!(ZCHOL_HERK_SMEM_STRIDE * ZCHOL_HERK_BK));
+    let mut sb_re = Shared::<[F]>::new_slice(comptime!(ZCHOL_HERK_SMEM_STRIDE * ZCHOL_HERK_BK));
+    let mut sb_im = Shared::<[F]>::new_slice(comptime!(ZCHOL_HERK_SMEM_STRIDE * ZCHOL_HERK_BK));
+
+    let zero = F::new(0.0_f32);
+    let mut r00 = zero;
+    let mut i00 = zero;
+    let mut r10 = zero;
+    let mut i10 = zero;
+    let mut r01 = zero;
+    let mut i01 = zero;
+    let mut r11 = zero;
+    let mut i11 = zero;
+
+    let mut kb = 0usize;
+    while kb < 64usize {
+        let k = j0_u + kb + ty;
+        let col_base = val_off + j1 + k * nrows;
+        let s_off = ty * ZCHOL_HERK_SMEM_STRIDE + tx;
+
+        let ar0 = r0 + tx;
+        let ar1 = ar0 + 16usize;
+        if ar0 < m_rem {
+            sa_re[s_off] = l_re[col_base + ar0];
+            sa_im[s_off] = l_im[col_base + ar0];
+        } else {
+            sa_re[s_off] = zero;
+            sa_im[s_off] = zero;
+        }
+        if ar1 < m_rem {
+            sa_re[s_off + 16usize] = l_re[col_base + ar1];
+            sa_im[s_off + 16usize] = l_im[col_base + ar1];
+        } else {
+            sa_re[s_off + 16usize] = zero;
+            sa_im[s_off + 16usize] = zero;
+        }
+
+        let br0 = c0 + tx;
+        let br1 = br0 + 16usize;
+        if br0 < k_rem {
+            sb_re[s_off] = l_re[col_base + br0];
+            sb_im[s_off] = l_im[col_base + br0];
+        } else {
+            sb_re[s_off] = zero;
+            sb_im[s_off] = zero;
+        }
+        if br1 < k_rem {
+            sb_re[s_off + 16usize] = l_re[col_base + br1];
+            sb_im[s_off + 16usize] = l_im[col_base + br1];
+        } else {
+            sb_re[s_off + 16usize] = zero;
+            sb_im[s_off + 16usize] = zero;
+        }
+        sync_cube();
+
+        #[unroll]
+        for kk in 0..ZCHOL_HERK_BK {
+            let k_off = kk * ZCHOL_HERK_SMEM_STRIDE;
+            let a0r = sa_re[k_off + tx];
+            let a0i = sa_im[k_off + tx];
+            let a1r = sa_re[k_off + tx + 16usize];
+            let a1i = sa_im[k_off + tx + 16usize];
+            let b0r = sb_re[k_off + ty];
+            let b0i = sb_im[k_off + ty];
+            let b1r = sb_re[k_off + ty + 16usize];
+            let b1i = sb_im[k_off + ty + 16usize];
+
+            r00 = fma(a0r, b0r, fma(a0i, b0i, r00));
+            i00 = fma(a0i, b0r, fma(-a0r, b0i, i00));
+            r10 = fma(a1r, b0r, fma(a1i, b0i, r10));
+            i10 = fma(a1i, b0r, fma(-a1r, b0i, i10));
+            r01 = fma(a0r, b1r, fma(a0i, b1i, r01));
+            i01 = fma(a0i, b1r, fma(-a0r, b1i, i01));
+            r11 = fma(a1r, b1r, fma(a1i, b1i, r11));
+            i11 = fma(a1i, b1r, fma(-a1r, b1i, i11));
+        }
+        sync_cube();
+        kb += ZCHOL_HERK_BK;
+    }
+
+    let gr0 = r0 + tx;
+    let gr1 = gr0 + 16usize;
+    let gc0 = c0 + ty;
+    let gc1 = gc0 + 16usize;
+
+    if gc0 < k_rem {
+        let cbase = val_off + j1 + (j1 + gc0) * nrows;
+        if gr0 < m_rem && gr0 >= gc0 {
+            let d = cbase + gr0;
+            l_re[d] -= r00;
+            l_im[d] = if gr0 == gc0 { zero } else { l_im[d] - i00 };
+        }
+        if gr1 < m_rem && gr1 >= gc0 {
+            let d = cbase + gr1;
+            l_re[d] -= r10;
+            l_im[d] = if gr1 == gc0 { zero } else { l_im[d] - i10 };
+        }
+    }
+    if gc1 < k_rem {
+        let cbase = val_off + j1 + (j1 + gc1) * nrows;
+        if gr0 < m_rem && gr0 >= gc1 {
+            let d = cbase + gr0;
+            l_re[d] -= r01;
+            l_im[d] = if gr0 == gc1 { zero } else { l_im[d] - i01 };
+        }
+        if gr1 < m_rem && gr1 >= gc1 {
+            let d = cbase + gr1;
+            l_re[d] -= r11;
+            l_im[d] = if gr1 == gc1 { zero } else { l_im[d] - i11 };
         }
     }
 }
@@ -730,6 +2971,806 @@ fn batched_zchol_bwd_snode_kernel<F: Float>(
     }
 }
 
+/// Fused small-supernode Hermitian Cholesky forward solve (`k_s <= 32`, `m_off <= 64`, `nrhs <= 4`):
+/// 1 warp (32 threads) solves `L_11 * y_1 = y_1` in SMEM and computes `fwd_work = L_21 * y_1`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn batched_zchol_fwd_small_kernel<F: Float>(
+    l_re: &[F],
+    l_im: &[F],
+    y_re: &mut [F],
+    y_im: &mut [F],
+    fw_re: &mut [F],
+    fw_im: &mut [F],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
+    num_snodes: u32,
+    n_u32: u32,
+    work_ld_u32: u32,
+) {
+    let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bidx >= num_snodes as usize {
+        terminate!();
+    }
+    let rhs = CUBE_POS_Z as usize;
+    let s = snode_ids[bidx] as usize;
+    let m = s * 8usize;
+    let col_start = snode_meta[m] as usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let fwd_off = snode_meta[m + 7usize] as usize;
+    let m_off = nrows - k_s;
+
+    let tid = UNIT_POS_X as usize;
+    let y_base = col_start + rhs * (n_u32 as usize);
+
+    let mut sy_re = Shared::<[F]>::new_slice(comptime!(ZSOLVE_SMALL_K));
+    let mut sy_im = Shared::<[F]>::new_slice(comptime!(ZSOLVE_SMALL_K));
+
+    if tid < k_s {
+        sy_re[tid] = y_re[y_base + tid];
+        sy_im[tid] = y_im[y_base + tid];
+    }
+    sync_cube();
+
+    let mut c = 0usize;
+    while c < k_s {
+        if tid == 0 {
+            let d = l_re[val_off + c + c * nrows];
+            sy_re[c] = sy_re[c] / d;
+            sy_im[c] = sy_im[c] / d;
+        }
+        sync_cube();
+        let xcr = sy_re[c];
+        let xci = sy_im[c];
+        if tid > c && tid < k_s {
+            let g = val_off + tid + c * nrows;
+            let lr = l_re[g];
+            let li = l_im[g];
+            sy_re[tid] = sy_re[tid] - (lr * xcr - li * xci);
+            sy_im[tid] = sy_im[tid] - (lr * xci + li * xcr);
+        }
+        sync_cube();
+        c += 1usize;
+    }
+
+    if tid < k_s {
+        y_re[y_base + tid] = sy_re[tid];
+        y_im[y_base + tid] = sy_im[tid];
+    }
+
+    if m_off > 0usize {
+        let fw_base = fwd_off + rhs * (work_ld_u32 as usize);
+        let mut r = tid;
+        while r < m_off {
+            let mut acc_r = F::new(0.0_f32);
+            let mut acc_i = F::new(0.0_f32);
+            let mut p = 0usize;
+            while p < k_s {
+                let g = val_off + k_s + r + p * nrows;
+                let lr = l_re[g];
+                let li = l_im[g];
+                let xr = sy_re[p];
+                let xi = sy_im[p];
+                acc_r += lr * xr - li * xi;
+                acc_i += lr * xi + li * xr;
+                p += 1usize;
+            }
+            fw_re[fw_base + r] = acc_r;
+            fw_im[fw_base + r] = acc_i;
+            r += ZSOLVE_SMALL_K;
+        }
+    }
+}
+
+/// Fused small-supernode Hermitian Cholesky backward solve (`k_s <= 32`, `m_off <= 64`, `nrhs <= 4`):
+/// 1 warp (32 threads) gathers `y_off` into SMEM, subtracts `L_21^H * y_off`, and solves `L_11^H * z = y_1`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn batched_zchol_bwd_small_kernel<F: Float>(
+    l_re: &[F],
+    l_im: &[F],
+    snode_rows: &[u32],
+    y_re: &mut [F],
+    y_im: &mut [F],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
+    num_snodes: u32,
+    n_u32: u32,
+) {
+    let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bidx >= num_snodes as usize {
+        terminate!();
+    }
+    let rhs = CUBE_POS_Z as usize;
+    let s = snode_ids[bidx] as usize;
+    let m = s * 8usize;
+    let col_start = snode_meta[m] as usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let row_off = snode_meta[m + 5usize] as usize;
+    let m_off = nrows - k_s;
+
+    let tid = UNIT_POS_X as usize;
+    let y_col = rhs * (n_u32 as usize);
+    let y_base = col_start + y_col;
+
+    let mut sy_re = Shared::<[F]>::new_slice(comptime!(ZSOLVE_SMALL_K));
+    let mut sy_im = Shared::<[F]>::new_slice(comptime!(ZSOLVE_SMALL_K));
+    let mut syo_re = Shared::<[F]>::new_slice(comptime!(ZSOLVE_SMALL_MOFF));
+    let mut syo_im = Shared::<[F]>::new_slice(comptime!(ZSOLVE_SMALL_MOFF));
+
+    if tid < k_s {
+        sy_re[tid] = y_re[y_base + tid];
+        sy_im[tid] = y_im[y_base + tid];
+    }
+    let mut gr = tid;
+    while gr < m_off {
+        let glob_r = snode_rows[row_off + k_s + gr] as usize;
+        syo_re[gr] = y_re[y_col + glob_r];
+        syo_im[gr] = y_im[y_col + glob_r];
+        gr += ZSOLVE_SMALL_K;
+    }
+    sync_cube();
+
+    if m_off > 0usize && tid < k_s {
+        let l_col = val_off + k_s + tid * nrows;
+        let mut acc_r = F::new(0.0_f32);
+        let mut acc_i = F::new(0.0_f32);
+        let mut r = 0usize;
+        while r < m_off {
+            let lr = l_re[l_col + r];
+            let li = l_im[l_col + r];
+            let yr = syo_re[r];
+            let yi = syo_im[r];
+            // conj(L) * y = (lr*yr + li*yi) + i*(lr*yi - li*yr)
+            acc_r += lr * yr + li * yi;
+            acc_i += lr * yi - li * yr;
+            r += 1usize;
+        }
+        sy_re[tid] = sy_re[tid] - acc_r;
+        sy_im[tid] = sy_im[tid] - acc_i;
+    }
+    sync_cube();
+
+    let mut step = 0usize;
+    while step < k_s {
+        let col = k_s - 1usize - step;
+        if tid == 0 {
+            let d = l_re[val_off + col + col * nrows];
+            sy_re[col] = sy_re[col] / d;
+            sy_im[col] = sy_im[col] / d;
+        }
+        sync_cube();
+        let xcr = sy_re[col];
+        let xci = sy_im[col];
+        if tid < col {
+            let g = val_off + col + tid * nrows;
+            let lr = l_re[g];
+            let li = l_im[g];
+            sy_re[tid] = sy_re[tid] - (lr * xcr + li * xci);
+            sy_im[tid] = sy_im[tid] - (lr * xci - li * xcr);
+        }
+        sync_cube();
+        step += 1usize;
+    }
+
+    if tid < k_s {
+        y_re[y_base + tid] = sy_re[tid];
+        y_im[y_base + tid] = sy_im[tid];
+    }
+}
+
+/// Batched medium-supernode Hermitian Cholesky diagonal TRSV (`k_s <= 512`, `nrhs <= 4`):
+/// One 256-thread CTA per `(snode, rhs)` solves `L_11 * y_1 = y_1` (`is_fwd = true`) or
+/// `L_11^H * z_1 = y_1` (`is_fwd = false`) in 16-column panels with 100% coalesced loads,
+/// warp-shuffle (`plane_shuffle`/`plane_sum`) on 32-wide plane backends, and a portable SMEM
+/// fallback (`<= 16.3 KB` SMEM in `f64`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::manual_div_ceil)]
+fn batched_zchol_med_trsv_kernel<F: Float>(
+    l_re: &[F],
+    l_im: &[F],
+    y_re: &mut [F],
+    y_im: &mut [F],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
+    num_snodes: u32,
+    n_u32: u32,
+    #[comptime] is_fwd: bool,
+    #[comptime] use_plane: bool,
+    #[comptime] sred_len: usize,
+) {
+    let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bidx >= num_snodes as usize {
+        terminate!();
+    }
+    let rhs = CUBE_POS_Z as usize;
+    let s = snode_ids[bidx] as usize;
+    let m = s * 8usize;
+    let col_start = snode_meta[m] as usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let y_base = col_start + rhs * (n_u32 as usize);
+
+    let tid = UNIT_POS_X as usize;
+    let lane = tid & 31usize;
+    let warp = tid >> 5usize;
+
+    let mut sy_re = Shared::<[F]>::new_slice(comptime!(ZSOLVE_MED_K));
+    let mut sy_im = Shared::<[F]>::new_slice(comptime!(ZSOLVE_MED_K));
+    let mut sa_re =
+        Shared::<[F]>::new_slice(comptime!(ZSOLVE_TRSV_PANEL * ZSOLVE_TRSV_SMEM_STRIDE));
+    let mut sa_im =
+        Shared::<[F]>::new_slice(comptime!(ZSOLVE_TRSV_PANEL * ZSOLVE_TRSV_SMEM_STRIDE));
+    let mut sred_re = Shared::<[F]>::new_slice(sred_len);
+    let mut sred_im = Shared::<[F]>::new_slice(sred_len);
+
+    let mut idx = tid;
+    while idx < k_s {
+        sy_re[idx] = y_re[y_base + idx];
+        sy_im[idx] = y_im[y_base + idx];
+        idx += 256usize;
+    }
+    sync_cube();
+
+    if comptime!(is_fwd) {
+        // Forward sweep: L_11 * x = y in 16-column panels (2 barriers per panel).
+        let mut c0 = 0usize;
+        while c0 < k_s {
+            let rem = k_s - c0;
+            let mut jb = rem;
+            if jb > ZSOLVE_TRSV_PANEL {
+                jb = ZSOLVE_TRSV_PANEL;
+            }
+
+            // Load lower triangle of jb x jb diagonal block: sa[c * 17 + lane] = L[c0+lane, c0+c].
+            if lane < jb {
+                let mut c = warp;
+                while c <= lane {
+                    let g = val_off + (c0 + lane) + (c0 + c) * nrows;
+                    sa_re[c * ZSOLVE_TRSV_SMEM_STRIDE + lane] = l_re[g];
+                    sa_im[c * ZSOLVE_TRSV_SMEM_STRIDE + lane] = l_im[g];
+                    c += 8usize;
+                }
+            }
+            sync_cube();
+
+            if comptime!(use_plane) {
+                if warp == 0 {
+                    let mut xr = if lane < jb {
+                        sy_re[c0 + lane]
+                    } else {
+                        F::new(0.0_f32)
+                    };
+                    let mut xi = if lane < jb {
+                        sy_im[c0 + lane]
+                    } else {
+                        F::new(0.0_f32)
+                    };
+                    let inv_d = if lane < jb {
+                        F::new(1.0_f32) / sa_re[lane * ZSOLVE_TRSV_SMEM_STRIDE + lane]
+                    } else {
+                        F::new(0.0_f32)
+                    };
+                    let mut k = 0usize;
+                    while k < jb {
+                        if lane == k {
+                            xr *= inv_d;
+                            xi *= inv_d;
+                        }
+                        let xkr = plane_shuffle(xr, k as u32);
+                        let xki = plane_shuffle(xi, k as u32);
+                        if lane > k && lane < jb {
+                            let lr = sa_re[k * ZSOLVE_TRSV_SMEM_STRIDE + lane];
+                            let li = sa_im[k * ZSOLVE_TRSV_SMEM_STRIDE + lane];
+                            xr -= lr * xkr - li * xki;
+                            xi -= lr * xki + li * xkr;
+                        }
+                        k += 1usize;
+                    }
+                    if lane < jb {
+                        sy_re[c0 + lane] = xr;
+                        sy_im[c0 + lane] = xi;
+                    }
+                }
+                sync_cube();
+            } else {
+                let mut k = 0usize;
+                while k < jb {
+                    if tid == k {
+                        let d = sa_re[k * ZSOLVE_TRSV_SMEM_STRIDE + k];
+                        sy_re[c0 + k] = sy_re[c0 + k] / d;
+                        sy_im[c0 + k] = sy_im[c0 + k] / d;
+                    }
+                    sync_cube();
+                    let xkr = sy_re[c0 + k];
+                    let xki = sy_im[c0 + k];
+                    if tid > k && tid < jb {
+                        let lr = sa_re[k * ZSOLVE_TRSV_SMEM_STRIDE + tid];
+                        let li = sa_im[k * ZSOLVE_TRSV_SMEM_STRIDE + tid];
+                        sy_re[c0 + tid] -= lr * xkr - li * xki;
+                        sy_im[c0 + tid] -= lr * xki + li * xkr;
+                    }
+                    sync_cube();
+                    k += 1usize;
+                }
+            }
+
+            // Update remaining rows sy[c0+jb..k_s] with coalesced column reads.
+            let mut r = c0 + jb + tid;
+            while r < k_s {
+                let col_base = val_off + r + c0 * nrows;
+                let mut acc_r = F::new(0.0_f32);
+                let mut acc_i = F::new(0.0_f32);
+                let mut k = 0usize;
+                while k < jb {
+                    let g = col_base + k * nrows;
+                    let lr = l_re[g];
+                    let li = l_im[g];
+                    let xkr = sy_re[c0 + k];
+                    let xki = sy_im[c0 + k];
+                    acc_r += lr * xkr - li * xki;
+                    acc_i += lr * xki + li * xkr;
+                    k += 1usize;
+                }
+                sy_re[r] -= acc_r;
+                sy_im[r] -= acc_i;
+                r += 256usize;
+            }
+
+            c0 += jb;
+        }
+    } else {
+        // Backward sweep: L_11^H * x = y in 16-column panels from bottom to top (2 barriers/panel).
+        let num_panels = (k_s + ZSOLVE_TRSV_PANEL - 1usize) / ZSOLVE_TRSV_PANEL;
+        let mut p_step = 0usize;
+        while p_step < num_panels {
+            let p = num_panels - 1usize - p_step;
+            let c0 = p * ZSOLVE_TRSV_PANEL;
+            let rem = k_s - c0;
+            let mut jb = rem;
+            if jb > ZSOLVE_TRSV_PANEL {
+                jb = ZSOLVE_TRSV_PANEL;
+            }
+
+            // 1. Subtract already-solved sy[c0+jb..k_s] into sy[c0..c0+jb] via coalesced column dots.
+            let tail_start = c0 + jb;
+            if tail_start < k_s {
+                if comptime!(use_plane) {
+                    // tail_start < k_s implies jb == 16; each of the 8 warps handles 2 columns.
+                    let k0 = warp * 2usize;
+                    let b0 = val_off + (c0 + k0) * nrows;
+                    let b1 = b0 + nrows;
+                    let mut ar0 = F::new(0.0_f32);
+                    let mut ai0 = F::new(0.0_f32);
+                    let mut ar1 = F::new(0.0_f32);
+                    let mut ai1 = F::new(0.0_f32);
+                    let mut r = tail_start + lane;
+                    while r < k_s {
+                        let xr = sy_re[r];
+                        let xi = sy_im[r];
+                        let l0r = l_re[b0 + r];
+                        let l0i = l_im[b0 + r];
+                        ar0 += l0r * xr + l0i * xi;
+                        ai0 += l0r * xi - l0i * xr;
+                        let l1r = l_re[b1 + r];
+                        let l1i = l_im[b1 + r];
+                        ar1 += l1r * xr + l1i * xi;
+                        ai1 += l1r * xi - l1i * xr;
+                        r += 32usize;
+                    }
+                    let d0r = plane_sum(ar0);
+                    let d0i = plane_sum(ai0);
+                    let d1r = plane_sum(ar1);
+                    let d1i = plane_sum(ai1);
+                    if lane == 0 {
+                        sy_re[c0 + k0] -= d0r;
+                        sy_im[c0 + k0] -= d0i;
+                        sy_re[c0 + k0 + 1usize] -= d1r;
+                        sy_im[c0 + k0 + 1usize] -= d1i;
+                    }
+                } else {
+                    let mut step = 0usize;
+                    while step < 2usize {
+                        let k = warp + step * 8usize;
+                        let mut acc_r = F::new(0.0_f32);
+                        let mut acc_i = F::new(0.0_f32);
+                        if k < jb {
+                            let col_base = val_off + (c0 + k) * nrows;
+                            let mut r = tail_start + lane;
+                            while r < k_s {
+                                let lr = l_re[col_base + r];
+                                let li = l_im[col_base + r];
+                                let xr = sy_re[r];
+                                let xi = sy_im[r];
+                                acc_r += lr * xr + li * xi;
+                                acc_i += lr * xi - li * xr;
+                                r += 32usize;
+                            }
+                        }
+                        let wbase = warp * 32usize;
+                        sred_re[wbase + lane] = acc_r;
+                        sred_im[wbase + lane] = acc_i;
+                        sync_cube();
+                        if lane < 16usize {
+                            sred_re[wbase + lane] =
+                                sred_re[wbase + lane] + sred_re[wbase + lane + 16usize];
+                            sred_im[wbase + lane] =
+                                sred_im[wbase + lane] + sred_im[wbase + lane + 16usize];
+                        }
+                        sync_cube();
+                        if lane < 8usize {
+                            sred_re[wbase + lane] =
+                                sred_re[wbase + lane] + sred_re[wbase + lane + 8usize];
+                            sred_im[wbase + lane] =
+                                sred_im[wbase + lane] + sred_im[wbase + lane + 8usize];
+                        }
+                        sync_cube();
+                        if lane < 4usize {
+                            sred_re[wbase + lane] =
+                                sred_re[wbase + lane] + sred_re[wbase + lane + 4usize];
+                            sred_im[wbase + lane] =
+                                sred_im[wbase + lane] + sred_im[wbase + lane + 4usize];
+                        }
+                        sync_cube();
+                        if lane < 2usize {
+                            sred_re[wbase + lane] =
+                                sred_re[wbase + lane] + sred_re[wbase + lane + 2usize];
+                            sred_im[wbase + lane] =
+                                sred_im[wbase + lane] + sred_im[wbase + lane + 2usize];
+                        }
+                        sync_cube();
+                        if k < jb && lane == 0 {
+                            sy_re[c0 + k] -= sred_re[wbase] + sred_re[wbase + 1usize];
+                            sy_im[c0 + k] -= sred_im[wbase] + sred_im[wbase + 1usize];
+                        }
+                        sync_cube();
+                        step += 1usize;
+                    }
+                }
+            }
+
+            // 2. Load lower triangle L_11[c0+lane, c0+r] (r <= lane) into sa[lane * 17 + r].
+            if lane < jb {
+                let mut r = warp;
+                while r <= lane {
+                    let g = val_off + (c0 + lane) + (c0 + r) * nrows;
+                    sa_re[lane * ZSOLVE_TRSV_SMEM_STRIDE + r] = l_re[g];
+                    sa_im[lane * ZSOLVE_TRSV_SMEM_STRIDE + r] = l_im[g];
+                    r += 8usize;
+                }
+            }
+            sync_cube();
+
+            // 3. Solve jb x jb upper-triangular L_11^H panel.
+            if comptime!(use_plane) {
+                if warp == 0 {
+                    let mut xr = if lane < jb {
+                        sy_re[c0 + lane]
+                    } else {
+                        F::new(0.0_f32)
+                    };
+                    let mut xi = if lane < jb {
+                        sy_im[c0 + lane]
+                    } else {
+                        F::new(0.0_f32)
+                    };
+                    let inv_d = if lane < jb {
+                        F::new(1.0_f32) / sa_re[lane * ZSOLVE_TRSV_SMEM_STRIDE + lane]
+                    } else {
+                        F::new(0.0_f32)
+                    };
+                    let mut step = 0usize;
+                    while step < jb {
+                        let k = jb - 1usize - step;
+                        if lane == k {
+                            xr *= inv_d;
+                            xi *= inv_d;
+                        }
+                        let xkr = plane_shuffle(xr, k as u32);
+                        let xki = plane_shuffle(xi, k as u32);
+                        if lane < k {
+                            let lr = sa_re[k * ZSOLVE_TRSV_SMEM_STRIDE + lane];
+                            let li = sa_im[k * ZSOLVE_TRSV_SMEM_STRIDE + lane];
+                            xr -= lr * xkr + li * xki;
+                            xi -= lr * xki - li * xkr;
+                        }
+                        step += 1usize;
+                    }
+                    if lane < jb {
+                        sy_re[c0 + lane] = xr;
+                        sy_im[c0 + lane] = xi;
+                    }
+                }
+                sync_cube();
+            } else {
+                let mut step = 0usize;
+                while step < jb {
+                    let k = jb - 1usize - step;
+                    if tid == k {
+                        let d = sa_re[k * ZSOLVE_TRSV_SMEM_STRIDE + k];
+                        sy_re[c0 + k] = sy_re[c0 + k] / d;
+                        sy_im[c0 + k] = sy_im[c0 + k] / d;
+                    }
+                    sync_cube();
+                    let xkr = sy_re[c0 + k];
+                    let xki = sy_im[c0 + k];
+                    if tid < k {
+                        let lr = sa_re[k * ZSOLVE_TRSV_SMEM_STRIDE + tid];
+                        let li = sa_im[k * ZSOLVE_TRSV_SMEM_STRIDE + tid];
+                        sy_re[c0 + tid] -= lr * xkr + li * xki;
+                        sy_im[c0 + tid] -= lr * xki - li * xkr;
+                    }
+                    sync_cube();
+                    step += 1usize;
+                }
+            }
+
+            p_step += 1usize;
+        }
+    }
+
+    let mut out = tid;
+    while out < k_s {
+        y_re[y_base + out] = sy_re[out];
+        y_im[y_base + out] = sy_im[out];
+        out += 256usize;
+    }
+}
+
+/// Level-batched tiled forward off-diagonal GEMV (`fwd_work = L_21 * y_1`, `nrhs <= 4`).
+/// `32 x 8 = 256` threads per CTA compute `32` coalesced rows across `8` parallel K-slices.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn batched_zchol_fwd_gemv_kernel<F: Float>(
+    l_re: &[F],
+    l_im: &[F],
+    y_re: &[F],
+    y_im: &[F],
+    fw_re: &mut [F],
+    fw_im: &mut [F],
+    snode_meta: &[u32],
+    tiles: &[u32],
+    num_tiles: u32,
+    ld_y: u32,
+    ld_work: u32,
+) {
+    let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bidx >= num_tiles as usize {
+        terminate!();
+    }
+    let rhs = CUBE_POS_Z as usize;
+    let y_base = rhs * (ld_y as usize);
+    let w_base = rhs * (ld_work as usize);
+
+    let s = tiles[bidx * 2usize] as usize;
+    let r0 = tiles[bidx * 2usize + 1usize] as usize;
+
+    let m = s * 8usize;
+    let col_start = snode_meta[m] as usize;
+    let ncols = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let fwd_off = snode_meta[m + 7usize] as usize;
+    let m_off = nrows - ncols;
+
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let row = r0 + tx;
+    let valid_row = row < m_off;
+
+    let mut p_re = Shared::<[F]>::new_slice(comptime!(ZSOLVE_GEMV_KSLICES * ZSOLVE_GEMV_STRIDE));
+    let mut p_im = Shared::<[F]>::new_slice(comptime!(ZSOLVE_GEMV_KSLICES * ZSOLVE_GEMV_STRIDE));
+    let zero = F::new(0.0_f32);
+    let mut acc_r = zero;
+    let mut acc_i = zero;
+
+    if valid_row {
+        let mut col = ty;
+        let mut a_idx = val_off + (ncols + row) + ty * nrows;
+        let col_step = ZSOLVE_GEMV_KSLICES * nrows;
+        let y_off = y_base + col_start;
+        while col < ncols {
+            let lr = l_re[a_idx];
+            let li = l_im[a_idx];
+            let yr = y_re[y_off + col];
+            let yi = y_im[y_off + col];
+            acc_r += lr * yr - li * yi;
+            acc_i += lr * yi + li * yr;
+            a_idx += col_step;
+            col += ZSOLVE_GEMV_KSLICES;
+        }
+    }
+
+    p_re[ty * ZSOLVE_GEMV_STRIDE + tx] = acc_r;
+    p_im[ty * ZSOLVE_GEMV_STRIDE + tx] = acc_i;
+    sync_cube();
+
+    if ty == 0 && valid_row {
+        let sum_r = p_re[tx]
+            + p_re[ZSOLVE_GEMV_STRIDE + tx]
+            + p_re[2usize * ZSOLVE_GEMV_STRIDE + tx]
+            + p_re[3usize * ZSOLVE_GEMV_STRIDE + tx]
+            + p_re[4usize * ZSOLVE_GEMV_STRIDE + tx]
+            + p_re[5usize * ZSOLVE_GEMV_STRIDE + tx]
+            + p_re[6usize * ZSOLVE_GEMV_STRIDE + tx]
+            + p_re[7usize * ZSOLVE_GEMV_STRIDE + tx];
+        let sum_i = p_im[tx]
+            + p_im[ZSOLVE_GEMV_STRIDE + tx]
+            + p_im[2usize * ZSOLVE_GEMV_STRIDE + tx]
+            + p_im[3usize * ZSOLVE_GEMV_STRIDE + tx]
+            + p_im[4usize * ZSOLVE_GEMV_STRIDE + tx]
+            + p_im[5usize * ZSOLVE_GEMV_STRIDE + tx]
+            + p_im[6usize * ZSOLVE_GEMV_STRIDE + tx]
+            + p_im[7usize * ZSOLVE_GEMV_STRIDE + tx];
+        fw_re[w_base + fwd_off + row] = sum_r;
+        fw_im[w_base + fwd_off + row] = sum_i;
+    }
+}
+
+/// Level-batched tiled backward off-diagonal GEMV (`y_1 -= L_21^H * y_off`, `nrhs <= 4`).
+/// `256` threads (`8` warps x `2` cols = `16` cols/CTA) cooperatively gather `256`-element
+/// chunks of `y_off` into SMEM and stream `L_21` with 100% coalesced column reads.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn batched_zchol_bwd_gemv_kernel<F: Float>(
+    l_re: &[F],
+    l_im: &[F],
+    snode_rows: &[u32],
+    y_re: &mut [F],
+    y_im: &mut [F],
+    snode_meta: &[u32],
+    tiles: &[u32],
+    num_tiles: u32,
+    ld_y: u32,
+    #[comptime] use_plane: bool,
+    #[comptime] sred_len: usize,
+) {
+    let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bidx >= num_tiles as usize {
+        terminate!();
+    }
+    let rhs = CUBE_POS_Z as usize;
+    let y_col = rhs * (ld_y as usize);
+
+    let s = tiles[bidx * 2usize] as usize;
+    let c0 = tiles[bidx * 2usize + 1usize] as usize;
+
+    let m = s * 8usize;
+    let col_start = snode_meta[m] as usize;
+    let ncols = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let row_off = snode_meta[m + 5usize] as usize;
+    let m_off = nrows - ncols;
+
+    let tid = UNIT_POS_X as usize;
+    let warp = tid >> 5usize;
+    let lane = tid & 31usize;
+    let col0 = c0 + warp * 2usize;
+    let col1 = col0 + 1usize;
+    let valid0 = col0 < ncols;
+    let valid1 = col1 < ncols;
+
+    let mut sy_re = Shared::<[F]>::new_slice(256usize);
+    let mut sy_im = Shared::<[F]>::new_slice(256usize);
+    let mut sr_re = Shared::<[F]>::new_slice(comptime!(sred_len));
+    let mut sr_im = Shared::<[F]>::new_slice(comptime!(sred_len));
+
+    let zero = F::new(0.0_f32);
+    let mut acc0_r = zero;
+    let mut acc0_i = zero;
+    let mut acc1_r = zero;
+    let mut acc1_i = zero;
+
+    let l_col0 = val_off + ncols + col0 * nrows;
+    let l_col1 = val_off + ncols + col1 * nrows;
+
+    let mut r_base = 0usize;
+    while r_base < m_off {
+        let gr = r_base + tid;
+        if gr < m_off {
+            let glob_r = snode_rows[row_off + ncols + gr] as usize;
+            sy_re[tid] = y_re[y_col + glob_r];
+            sy_im[tid] = y_im[y_col + glob_r];
+        } else {
+            sy_re[tid] = zero;
+            sy_im[tid] = zero;
+        }
+        sync_cube();
+
+        let rem = m_off - r_base;
+        let mut chunk = 256usize;
+        if rem < 256usize {
+            chunk = rem;
+        }
+        let mut j = lane;
+        while j < chunk {
+            let yr = sy_re[j];
+            let yi = sy_im[j];
+            if valid0 {
+                let lr = l_re[l_col0 + r_base + j];
+                let li = l_im[l_col0 + r_base + j];
+                acc0_r += lr * yr + li * yi;
+                acc0_i += lr * yi - li * yr;
+            }
+            if valid1 {
+                let lr = l_re[l_col1 + r_base + j];
+                let li = l_im[l_col1 + r_base + j];
+                acc1_r += lr * yr + li * yi;
+                acc1_i += lr * yi - li * yr;
+            }
+            j += 32usize;
+        }
+        sync_cube();
+        r_base += 256usize;
+    }
+
+    if comptime!(use_plane) {
+        let sum0_r = plane_sum(acc0_r);
+        let sum0_i = plane_sum(acc0_i);
+        let sum1_r = plane_sum(acc1_r);
+        let sum1_i = plane_sum(acc1_i);
+        if lane == 0 {
+            if valid0 {
+                let dst = y_col + col_start + col0;
+                y_re[dst] = y_re[dst] - sum0_r;
+                y_im[dst] = y_im[dst] - sum0_i;
+            }
+            if valid1 {
+                let dst = y_col + col_start + col1;
+                y_re[dst] = y_re[dst] - sum1_r;
+                y_im[dst] = y_im[dst] - sum1_i;
+            }
+        }
+    } else {
+        sr_re[tid] = acc0_r;
+        sr_im[tid] = acc0_i;
+        sync_cube();
+        let mut stride = 16usize;
+        while stride >= 1usize {
+            if lane < stride {
+                let or = sr_re[tid + stride];
+                let oi = sr_im[tid + stride];
+                sr_re[tid] = sr_re[tid] + or;
+                sr_im[tid] = sr_im[tid] + oi;
+            }
+            sync_cube();
+            stride >>= 1usize;
+        }
+        if lane == 0 && valid0 {
+            let dst = y_col + col_start + col0;
+            y_re[dst] = y_re[dst] - sr_re[tid];
+            y_im[dst] = y_im[dst] - sr_im[tid];
+        }
+        sync_cube();
+
+        sr_re[tid] = acc1_r;
+        sr_im[tid] = acc1_i;
+        sync_cube();
+        let mut stride2 = 16usize;
+        while stride2 >= 1usize {
+            if lane < stride2 {
+                let or = sr_re[tid + stride2];
+                let oi = sr_im[tid + stride2];
+                sr_re[tid] = sr_re[tid] + or;
+                sr_im[tid] = sr_im[tid] + oi;
+            }
+            sync_cube();
+            stride2 >>= 1usize;
+        }
+        if lane == 0 && valid1 {
+            let dst = y_col + col_start + col1;
+            y_re[dst] = y_re[dst] - sr_re[tid];
+            y_im[dst] = y_im[dst] - sr_im[tid];
+        }
+    }
+}
+
 // ============================================================================
 // 1. ComplexSparseCholesky (Hermitian SPD: P A P^T = L L^H)
 // ============================================================================
@@ -770,6 +3811,11 @@ pub struct ComplexSparseCholesky<F: Float> {
     symbolic: SymbolicCholesky,
     pattern_id: Option<u64>,
     factorized: bool,
+    graph_capture: bool,
+    // Declare cached graphs BEFORE all device buffers so graphs drop before buffers.
+    factorize_graph: CachedGraph,
+    solve_graph: Mutex<CachedGraph>,
+    streams: StreamPool,
 
     // Numeric factor & contribution-block workspaces (SoA).
     l_re: DeviceVec<F>,
@@ -787,10 +3833,25 @@ pub struct ComplexSparseCholesky<F: Float> {
     a_to_l_dst_dev: DeviceVec<u32>,
     a_to_l_conj_dev: DeviceVec<u32>,
     level_gathers_dev: Vec<GatherTriple>,
-    level_zero_cb_dev: Vec<(DeviceVec<u32>, usize)>,
-    level_extend_dev: LevelExtendBatches,
+    level_zero_chunks_dev: Vec<(DeviceVec<u32>, usize)>,
+    level_extend_chunks_dev: Vec<Vec<(DeviceVec<u32>, usize)>>,
     level_small_factor_dev: Vec<(DeviceVec<u32>, usize)>,
+    level_med_factor_dev: Vec<(DeviceVec<u32>, usize)>,
+    level_trsm_tiles_dev: Vec<(DeviceVec<u32>, usize)>,
+    level_herk_tasks_dev: Vec<(DeviceVec<u32>, usize)>,
+    level_herk64_tasks_dev: Vec<(DeviceVec<u32>, usize)>,
+    level_large_herk: Vec<Vec<usize>>,
     level_large_factor: Vec<Vec<usize>>,
+    level_large_plans: Vec<ZcholLargeLevelPlan>,
+    use_warp_trsm: bool,
+    use_med_smem: bool,
+    // Multi-CTA coalesced solve tables (used for nrhs <= ZSOLVE_BATCHED_MAX_NRHS).
+    level_solve_small_dev: Vec<(DeviceVec<u32>, usize)>,
+    level_solve_med_trsv_dev: Vec<(DeviceVec<u32>, usize)>,
+    level_solve_huge_trsv: Vec<Vec<usize>>,
+    level_solve_fwd_gemv_tiles_dev: Vec<(DeviceVec<u32>, usize)>,
+    level_solve_bwd_gemv_tiles_dev: Vec<(DeviceVec<u32>, usize)>,
+    // Fallback solve tables (used for nrhs > ZSOLVE_BATCHED_MAX_NRHS).
     level_small_solve_dev: Vec<(DeviceVec<u32>, usize)>,
     level_large_solve: Vec<Vec<usize>>,
 
@@ -799,6 +3860,22 @@ pub struct ComplexSparseCholesky<F: Float> {
     solve_y_im: DeviceVec<F>,
     solve_fw_re: DeviceVec<F>,
     solve_fw_im: DeviceVec<F>,
+}
+
+struct ZcholLargeStepPlan {
+    j0: usize,
+    potrf_snodes: DeviceVec<u32>,
+    potrf_count: usize,
+    trsm_tiles: Option<(DeviceVec<u32>, usize)>,
+    trap_tasks: Option<(DeviceVec<u32>, usize)>,
+    trap_use_64: bool,
+}
+
+struct ZcholLargeLevelPlan {
+    steps: Vec<ZcholLargeStepPlan>,
+    cb_herk_tasks: Option<(DeviceVec<u32>, usize)>,
+    cb_herk_use_64: bool,
+    cb_herk_fallback: Vec<usize>,
 }
 
 type GatherTriple = (DeviceVec<u32>, DeviceVec<u32>, DeviceVec<u32>);
@@ -898,6 +3975,23 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseCholesky<F> {
         Ok(solver)
     }
 
+    /// Enable or disable GPU graph capture/replay for repeated [`factorize`](Self::factorize) and
+    /// single-RHS [`solve`](Self::solve) calls.
+    pub fn set_graph_capture(&mut self, enable: bool) {
+        self.graph_capture = enable;
+        if !enable {
+            self.factorize_graph.invalidate();
+            if let Ok(mut g) = self.solve_graph.lock() {
+                g.invalidate();
+            }
+        }
+    }
+
+    /// Return whether GPU graph capture/replay is currently enabled on this solver.
+    pub fn graph_capture(&self) -> bool {
+        self.graph_capture
+    }
+
     /// Construct a [`ComplexSparseCholesky`] solver from a precomputed [`SymbolicCholesky`]
     /// plan, allocating all numeric factor, contribution-block, and single-RHS solve workspaces
     /// on the GPU.
@@ -959,68 +4053,369 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseCholesky<F> {
             .collect();
 
         let num_levels = symbolic.level_snodes.len();
-        let mut level_zero_cb_dev = Vec::with_capacity(num_levels);
-        let mut level_extend_dev = Vec::with_capacity(num_levels);
+        let mut level_zero_chunks_dev = Vec::with_capacity(num_levels);
+        let mut level_extend_chunks_dev = Vec::with_capacity(num_levels);
         let mut level_small_factor_dev = Vec::with_capacity(num_levels);
+        let mut level_med_factor_dev = Vec::with_capacity(num_levels);
+        let (use_plane_raw, num_warps) = plane_reduce_params(client);
+        let use_plane = use_plane_raw && num_warps == 8;
+        let max_smem = client.properties().hardware.max_shared_memory_size;
+        let is_f32 = core::mem::size_of::<F>() == 4;
+        let use_warp_trsm = use_plane && (is_f32 || max_smem >= 28_672);
+        let use_med_smem = use_plane && max_smem >= 36_864;
+        let trsm_tile_rows = if use_warp_trsm { 16usize } else { 64usize };
+
+        let mut level_trsm_tiles_dev = Vec::with_capacity(num_levels);
+        let mut level_herk_tasks_dev = Vec::with_capacity(num_levels);
+        let mut level_herk64_tasks_dev = Vec::with_capacity(num_levels);
+        let mut level_large_herk = Vec::with_capacity(num_levels);
         let mut level_large_factor = Vec::with_capacity(num_levels);
+        let mut level_large_plans = Vec::with_capacity(num_levels);
+        let mut level_solve_small_dev = Vec::with_capacity(num_levels);
+        let mut level_solve_med_trsv_dev = Vec::with_capacity(num_levels);
+        let mut level_solve_huge_trsv = Vec::with_capacity(num_levels);
+        let mut level_solve_fwd_gemv_tiles_dev = Vec::with_capacity(num_levels);
+        let mut level_solve_bwd_gemv_tiles_dev = Vec::with_capacity(num_levels);
         let mut level_small_solve_dev = Vec::with_capacity(num_levels);
         let mut level_large_solve = Vec::with_capacity(num_levels);
+        let mut has_parallel_large = false;
 
         for (lvl, snodes_in_lvl) in symbolic.level_snodes.iter().enumerate() {
-            let mut zcb = Vec::new();
+            let mut zchunks = Vec::new();
             let mut sf = Vec::new();
+            let mut mf = Vec::new();
+            let mut trsm_tiles = Vec::new();
+            let mut herk_tasks = Vec::new();
+            let mut herk64_tasks = Vec::new();
+            let mut lherk = Vec::new();
             let mut lf = Vec::new();
+            let mut solve_small = Vec::new();
+            let mut solve_med_trsv = Vec::new();
+            let mut solve_huge_trsv = Vec::new();
+            let mut fwd_gemv_tiles = Vec::new();
+            let mut bwd_gemv_tiles = Vec::new();
             let mut ss = Vec::new();
             let mut ls = Vec::new();
+
             for &s in snodes_in_lvl {
                 let meta = &symbolic.snodes[s];
-                if meta.nrows > meta.ncols {
-                    zcb.push(s as u32);
+                let k_s = meta.ncols;
+                let m_off = meta.nrows - k_s;
+
+                if m_off > 0 {
+                    let total = m_off * m_off;
+                    let mut off = 0usize;
+                    while off < total {
+                        let len = (total - off).min(Z_ZERO_CHUNK_ELEMS);
+                        zchunks.push((meta.cb_offset + off) as u32);
+                        zchunks.push(len as u32);
+                        off += len;
+                    }
                 }
-                if meta.ncols <= SMALL_CHOL_FACTOR_K
-                    && meta.nrows - meta.ncols <= SMALL_CHOL_FACTOR_MOFF
-                {
+
+                if k_s <= SMALL_CHOL_FACTOR_K {
                     sf.push(s as u32);
+                    if m_off > ZCHOL_FUSED_TRSM_MAX_MOFF {
+                        let mut r0 = 0usize;
+                        while r0 < m_off {
+                            trsm_tiles.push(s as u32);
+                            trsm_tiles.push(r0 as u32);
+                            r0 += trsm_tile_rows;
+                        }
+                    }
+                    if m_off > ZCHOL_FUSED_CB_MAX_MOFF {
+                        if m_off < ZCHOL_HERK64_MIN_MOFF {
+                            let ntiles = m_off.div_ceil(ZCHOL_HERK_TILE);
+                            for bi in 0..ntiles {
+                                for bj in 0..=bi {
+                                    herk_tasks.push(s as u32);
+                                    herk_tasks.push(bi as u32);
+                                    herk_tasks.push(bj as u32);
+                                }
+                            }
+                        } else if m_off <= ZCHOL_BATCHED_HERK_MAX_MOFF {
+                            let ntiles = m_off.div_ceil(ZCHOL_HERK64_TILE);
+                            for bi in 0..ntiles {
+                                for bj in 0..=bi {
+                                    herk64_tasks.push(s as u32);
+                                    herk64_tasks.push(bi as u32);
+                                    herk64_tasks.push(bj as u32);
+                                }
+                            }
+                        } else {
+                            lherk.push(s);
+                        }
+                    }
+                } else if k_s <= MED_CHOL_FACTOR_K {
+                    mf.push(s as u32);
+                    if m_off > 0 {
+                        let mut r0 = 0usize;
+                        while r0 < m_off {
+                            trsm_tiles.push(s as u32);
+                            trsm_tiles.push(r0 as u32);
+                            r0 += trsm_tile_rows;
+                        }
+                        if m_off < ZCHOL_HERK64_MIN_MOFF {
+                            let ntiles = m_off.div_ceil(ZCHOL_HERK_TILE);
+                            for bi in 0..ntiles {
+                                for bj in 0..=bi {
+                                    herk_tasks.push(s as u32);
+                                    herk_tasks.push(bi as u32);
+                                    herk_tasks.push(bj as u32);
+                                }
+                            }
+                        } else if m_off <= ZCHOL_BATCHED_HERK_MAX_MOFF {
+                            let ntiles = m_off.div_ceil(ZCHOL_HERK64_TILE);
+                            for bi in 0..ntiles {
+                                for bj in 0..=bi {
+                                    herk64_tasks.push(s as u32);
+                                    herk64_tasks.push(bi as u32);
+                                    herk64_tasks.push(bj as u32);
+                                }
+                            }
+                        } else {
+                            lherk.push(s);
+                        }
+                    }
                 } else {
                     lf.push(s);
                 }
-                if meta.ncols <= SMALL_SOLVE_K {
+
+                // Multi-CTA coalesced solve bucketing (for nrhs <= ZSOLVE_BATCHED_MAX_NRHS).
+                if k_s <= ZSOLVE_SMALL_K && m_off <= ZSOLVE_SMALL_MOFF {
+                    solve_small.push(s as u32);
+                } else {
+                    if k_s <= ZSOLVE_MED_K {
+                        solve_med_trsv.push(s as u32);
+                    } else {
+                        solve_huge_trsv.push(s);
+                    }
+                    if m_off > 0 {
+                        let mut r0 = 0usize;
+                        while r0 < m_off {
+                            fwd_gemv_tiles.push(s as u32);
+                            fwd_gemv_tiles.push(r0 as u32);
+                            r0 += ZSOLVE_GEMV_ROWS;
+                        }
+                        let mut c0 = 0usize;
+                        while c0 < k_s {
+                            bwd_gemv_tiles.push(s as u32);
+                            bwd_gemv_tiles.push(c0 as u32);
+                            c0 += 16;
+                        }
+                    }
+                }
+
+                // Fallback solve bucketing (for nrhs > ZSOLVE_BATCHED_MAX_NRHS).
+                if k_s <= SMALL_SOLVE_K {
                     ss.push(s as u32);
                 } else {
                     ls.push(s);
                 }
             }
-            let zcb_n = zcb.len();
-            level_zero_cb_dev.push((DeviceVec::from_slice(client, &zcb), zcb_n));
+
+            if lf.len() >= 2 || lherk.len() >= 2 {
+                has_parallel_large = true;
+            }
+
+            let zc_n = zchunks.len() / 2;
+            level_zero_chunks_dev.push((DeviceVec::from_slice(client, &zchunks), zc_n));
             let sf_n = sf.len();
             level_small_factor_dev.push((DeviceVec::from_slice(client, &sf), sf_n));
+            let mf_n = mf.len();
+            level_med_factor_dev.push((DeviceVec::from_slice(client, &mf), mf_n));
+            let tt_n = trsm_tiles.len() / 2;
+            level_trsm_tiles_dev.push((DeviceVec::from_slice(client, &trsm_tiles), tt_n));
+            let ht_n = herk_tasks.len() / 3;
+            level_herk_tasks_dev.push((DeviceVec::from_slice(client, &herk_tasks), ht_n));
+            let ht64_n = herk64_tasks.len() / 3;
+            level_herk64_tasks_dev.push((DeviceVec::from_slice(client, &herk64_tasks), ht64_n));
+            let mut large_plan = ZcholLargeLevelPlan {
+                steps: Vec::new(),
+                cb_herk_tasks: None,
+                cb_herk_use_64: false,
+                cb_herk_fallback: Vec::new(),
+            };
+            if use_med_smem && use_warp_trsm && !lf.is_empty() {
+                const ZCHOL_LARGE_TILE64_MIN_CTAS: usize = 48;
+                let max_k = lf
+                    .iter()
+                    .map(|&s| symbolic.snodes[s].ncols)
+                    .max()
+                    .unwrap_or(0);
+                let mut j0 = 0usize;
+                while j0 < max_k {
+                    let mut potrf_ids = Vec::new();
+                    let mut trsm_t = Vec::new();
+                    let mut total_trap64 = 0usize;
+                    for &s in &lf {
+                        let meta = &symbolic.snodes[s];
+                        let k_s = meta.ncols;
+                        if k_s <= j0 {
+                            continue;
+                        }
+                        potrf_ids.push(s as u32);
+                        let jb = (k_s - j0).min(64);
+                        let j1 = j0 + jb;
+                        let m_rem = meta.nrows - j1;
+                        let mut r0 = 0usize;
+                        while r0 < m_rem {
+                            trsm_t.push(s as u32);
+                            trsm_t.push(r0 as u32);
+                            r0 += 16;
+                        }
+                        if k_s > j0 + 64 {
+                            let j1_full = j0 + 64;
+                            let m_r = meta.nrows - j1_full;
+                            let k_r = k_s - j1_full;
+                            let nr64 = m_r.div_ceil(ZCHOL_HERK64_TILE);
+                            let nc64 = k_r.div_ceil(ZCHOL_HERK64_TILE);
+                            total_trap64 += nc64 * nr64 - nc64 * (nc64 - 1) / 2;
+                        }
+                    }
+                    let trap_use_64 = total_trap64 >= ZCHOL_LARGE_TILE64_MIN_CTAS;
+                    let t_sz = if trap_use_64 {
+                        ZCHOL_HERK64_TILE
+                    } else {
+                        ZCHOL_HERK_TILE
+                    };
+                    let mut trap_t = Vec::new();
+                    if total_trap64 > 0 {
+                        let j1_full = j0 + 64;
+                        for &s in &lf {
+                            let meta = &symbolic.snodes[s];
+                            let k_s = meta.ncols;
+                            if k_s <= j1_full {
+                                continue;
+                            }
+                            let m_r = meta.nrows - j1_full;
+                            let k_r = k_s - j1_full;
+                            let nr = m_r.div_ceil(t_sz);
+                            let nc = k_r.div_ceil(t_sz);
+                            for tj in 0..nc {
+                                for ti in tj..nr {
+                                    trap_t.push(s as u32);
+                                    trap_t.push(ti as u32);
+                                    trap_t.push(tj as u32);
+                                }
+                            }
+                        }
+                    }
+                    let potrf_count = potrf_ids.len();
+                    let trsm_count = trsm_t.len() / 2;
+                    let trap_count = trap_t.len() / 3;
+                    large_plan.steps.push(ZcholLargeStepPlan {
+                        j0,
+                        potrf_snodes: DeviceVec::from_slice(client, &potrf_ids),
+                        potrf_count,
+                        trsm_tiles: if trsm_count > 0 {
+                            Some((DeviceVec::from_slice(client, &trsm_t), trsm_count))
+                        } else {
+                            None
+                        },
+                        trap_tasks: if trap_count > 0 {
+                            Some((DeviceVec::from_slice(client, &trap_t), trap_count))
+                        } else {
+                            None
+                        },
+                        trap_use_64,
+                    });
+                    j0 += 64;
+                }
+
+                let mut total_cb64 = 0usize;
+                for &s in &lf {
+                    let meta = &symbolic.snodes[s];
+                    let m_off = meta.nrows - meta.ncols;
+                    if m_off == 0 {
+                        continue;
+                    }
+                    if m_off <= ZCHOL_BATCHED_HERK_MAX_MOFF {
+                        let nt = m_off.div_ceil(ZCHOL_HERK64_TILE);
+                        total_cb64 += nt * (nt + 1) / 2;
+                    } else {
+                        large_plan.cb_herk_fallback.push(s);
+                    }
+                }
+                if total_cb64 > 0 {
+                    let cb_use_64 = total_cb64 >= ZCHOL_LARGE_TILE64_MIN_CTAS;
+                    let t_sz = if cb_use_64 {
+                        ZCHOL_HERK64_TILE
+                    } else {
+                        ZCHOL_HERK_TILE
+                    };
+                    let mut cb_t = Vec::new();
+                    for &s in &lf {
+                        let meta = &symbolic.snodes[s];
+                        let m_off = meta.nrows - meta.ncols;
+                        if m_off > 0 && m_off <= ZCHOL_BATCHED_HERK_MAX_MOFF {
+                            let nt = m_off.div_ceil(t_sz);
+                            for tj in 0..nt {
+                                for ti in tj..nt {
+                                    cb_t.push(s as u32);
+                                    cb_t.push(ti as u32);
+                                    cb_t.push(tj as u32);
+                                }
+                            }
+                        }
+                    }
+                    let cb_cnt = cb_t.len() / 3;
+                    large_plan.cb_herk_tasks = Some((DeviceVec::from_slice(client, &cb_t), cb_cnt));
+                    large_plan.cb_herk_use_64 = cb_use_64;
+                }
+            }
+            level_large_herk.push(lherk);
             level_large_factor.push(lf);
+            level_large_plans.push(large_plan);
+
+            let ssm_n = solve_small.len();
+            level_solve_small_dev.push((DeviceVec::from_slice(client, &solve_small), ssm_n));
+            let smt_n = solve_med_trsv.len();
+            level_solve_med_trsv_dev.push((DeviceVec::from_slice(client, &solve_med_trsv), smt_n));
+            level_solve_huge_trsv.push(solve_huge_trsv);
+            let fg_n = fwd_gemv_tiles.len() / 2;
+            level_solve_fwd_gemv_tiles_dev
+                .push((DeviceVec::from_slice(client, &fwd_gemv_tiles), fg_n));
+            let bg_n = bwd_gemv_tiles.len() / 2;
+            level_solve_bwd_gemv_tiles_dev
+                .push((DeviceVec::from_slice(client, &bwd_gemv_tiles), bg_n));
+
             let ss_n = ss.len();
             level_small_solve_dev.push((DeviceVec::from_slice(client, &ss), ss_n));
             level_large_solve.push(ls);
 
             let mut ext_batches = Vec::new();
             for batch in &symbolic.level_extend_batches[lvl] {
-                let mut cs = Vec::new();
-                let mut ps = Vec::new();
+                let mut tasks = Vec::new();
                 for (&c_u32, &p_u32) in batch.children.iter().zip(batch.parents.iter()) {
                     let c_meta = &symbolic.snodes[c_u32 as usize];
-                    if c_meta.nrows > c_meta.ncols {
-                        cs.push(c_u32);
-                        ps.push(p_u32);
+                    let m_off = c_meta.nrows - c_meta.ncols;
+                    if m_off > 0 {
+                        let total = m_off * m_off;
+                        let mut s_off = 0usize;
+                        while s_off < total {
+                            let e_off = (s_off + Z_EXTEND_CHUNK_ELEMS).min(total);
+                            tasks.push(c_u32);
+                            tasks.push(p_u32);
+                            tasks.push(s_off as u32);
+                            tasks.push(e_off as u32);
+                            s_off = e_off;
+                        }
                     }
                 }
-                let cnt = cs.len();
+                let cnt = tasks.len() / 4;
                 if cnt > 0 {
-                    ext_batches.push((
-                        DeviceVec::from_slice(client, &cs),
-                        DeviceVec::from_slice(client, &ps),
-                        cnt,
-                    ));
+                    ext_batches.push((DeviceVec::from_slice(client, &tasks), cnt));
                 }
             }
-            level_extend_dev.push(ext_batches);
+            level_extend_chunks_dev.push(ext_batches);
         }
+
+        let streams = if has_parallel_large {
+            StreamPool::new(client, 7)
+        } else {
+            StreamPool::new(client, 0)
+        };
 
         let n_len = symbolic.n.max(1);
         let fw_len = symbolic.max_fwd_work_len.max(1);
@@ -1033,6 +4428,10 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseCholesky<F> {
             symbolic,
             pattern_id: None,
             factorized: false,
+            graph_capture: default_graph_capture(client),
+            factorize_graph: CachedGraph::Cold,
+            solve_graph: Mutex::new(CachedGraph::Cold),
+            streams,
             l_re,
             l_im,
             cb_re,
@@ -1046,10 +4445,23 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseCholesky<F> {
             a_to_l_dst_dev,
             a_to_l_conj_dev,
             level_gathers_dev,
-            level_zero_cb_dev,
-            level_extend_dev,
+            level_zero_chunks_dev,
+            level_extend_chunks_dev,
             level_small_factor_dev,
+            level_med_factor_dev,
+            level_trsm_tiles_dev,
+            level_herk_tasks_dev,
+            level_herk64_tasks_dev,
+            level_large_herk,
             level_large_factor,
+            level_large_plans,
+            use_warp_trsm,
+            use_med_smem,
+            level_solve_small_dev,
+            level_solve_med_trsv_dev,
+            level_solve_huge_trsv,
+            level_solve_fwd_gemv_tiles_dev,
+            level_solve_bwd_gemv_tiles_dev,
             level_small_solve_dev,
             level_large_solve,
             solve_y_re,
@@ -1113,6 +4525,466 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseCholesky<F> {
         &self.symbolic
     }
 
+    fn stage_a_into_l(&mut self, client: &Client, a: &ComplexCsrMatrix<F>) {
+        self.l_re.fill_zero(client);
+        self.l_im.fill_zero(client);
+        self.info_dev.fill_zero(client);
+        let map_len = self.symbolic.a_to_l_src.len();
+        if map_len > 0 {
+            let (cc, cd) = launch_config_1d(map_len);
+            unsafe {
+                scatter_complex_a_to_l_kernel::launch_unchecked::<F>(
+                    client,
+                    cc,
+                    cd,
+                    a.val_re_arg(),
+                    a.val_im_arg(),
+                    self.a_to_l_src_dev.as_arg(),
+                    self.a_to_l_dst_dev.as_arg(),
+                    self.a_to_l_conj_dev.as_arg(),
+                    self.l_re.as_arg(),
+                    self.l_im.as_arg(),
+                    map_len as u32,
+                    true,
+                );
+            }
+        }
+    }
+
+    fn factorize_interior(&self, client: &Client) {
+        let (l_re_buf, l_im_buf) = (
+            RawBuf::new(self.l_re.handle(), self.l_re.len()),
+            RawBuf::new(self.l_im.handle(), self.l_im.len()),
+        );
+        let (cb_re_buf, cb_im_buf) = (
+            RawBuf::new(self.cb_re.handle(), self.cb_re.len()),
+            RawBuf::new(self.cb_im.handle(), self.cb_im.len()),
+        );
+        let info_buf = RawBuf::new(self.info_dev.handle(), 1);
+        let one = F::one();
+        let c_one = Complex::<F>::one();
+        let can_stream = self.streams.is_multi_stream() && !client.is_capturing();
+
+        for lvl in 0..self.symbolic.level_snodes.len() {
+            // 2a. Multi-CTA chunked CB zeroing for all supernodes in this level.
+            let (ref zc_dev, zc_n) = self.level_zero_chunks_dev[lvl];
+            if zc_n > 0 {
+                let cc = grid_2d_for_blocks(zc_n, 1);
+                unsafe {
+                    batched_zero_complex_cb_chunks_kernel::launch_unchecked::<F>(
+                        client,
+                        cc,
+                        CubeDim::new_1d(WORKGROUP_SIZE),
+                        self.cb_re.as_arg(),
+                        self.cb_im.as_arg(),
+                        zc_dev.as_arg(),
+                        zc_n as u32,
+                    );
+                }
+            }
+
+            // 2b. Multi-CTA chunked conflict-free extend-add of child contribution blocks.
+            for &(ref tasks_dev, cnt) in &self.level_extend_chunks_dev[lvl] {
+                if cnt > 0 {
+                    let cc = grid_2d_for_blocks(cnt, 1);
+                    unsafe {
+                        batched_extend_add_hermitian_cb_chunks_kernel::launch_unchecked::<F>(
+                            client,
+                            cc,
+                            CubeDim::new_1d(WORKGROUP_SIZE),
+                            self.cb_re.as_arg(),
+                            self.cb_im.as_arg(),
+                            self.l_re.as_arg(),
+                            self.l_im.as_arg(),
+                            self.rel_maps_dev.as_arg(),
+                            self.snode_meta_dev.as_arg(),
+                            tasks_dev.as_arg(),
+                            cnt as u32,
+                            true,
+                        );
+                    }
+                }
+            }
+
+            // 2c. Batched small-supernode panel factorization (k_s <= 32; fuses L_21 for m_off <= 64
+            //     and CB for m_off <= 32).
+            let (ref sf_dev, sf_n) = self.level_small_factor_dev[lvl];
+            if sf_n > 0 {
+                let cc = grid_2d_for_blocks(sf_n, 1);
+                unsafe {
+                    batched_zchol_small_panel_kernel::launch_unchecked::<F>(
+                        client,
+                        cc,
+                        CubeDim::new_1d(64),
+                        self.l_re.as_arg(),
+                        self.l_im.as_arg(),
+                        self.cb_re.as_arg(),
+                        self.cb_im.as_arg(),
+                        self.info_dev.as_arg(),
+                        self.snode_meta_dev.as_arg(),
+                        sf_dev.as_arg(),
+                        sf_n as u32,
+                    );
+                }
+            }
+
+            // 2d. Batched medium-supernode panel factorization (32 < k_s <= 64).
+            let (ref mf_dev, mf_n) = self.level_med_factor_dev[lvl];
+            if mf_n > 0 {
+                let cc = grid_2d_for_blocks(mf_n, 1);
+                if self.use_med_smem {
+                    if core::mem::size_of::<F>() == 4 {
+                        unsafe {
+                            batched_zchol_med_64_smem_kernel::launch_unchecked::<F>(
+                                client,
+                                cc,
+                                CubeDim::new_2d(32, 8),
+                                self.l_re.as_arg(),
+                                self.l_im.as_arg(),
+                                self.info_dev.as_arg(),
+                                self.snode_meta_dev.as_arg(),
+                                mf_dev.as_arg(),
+                                mf_n as u32,
+                            );
+                        }
+                    } else {
+                        unsafe {
+                            batched_zchol_med_32x2_smem_kernel::launch_unchecked::<F>(
+                                client,
+                                cc,
+                                CubeDim::new_2d(32, 8),
+                                self.l_re.as_arg(),
+                                self.l_im.as_arg(),
+                                self.info_dev.as_arg(),
+                                self.snode_meta_dev.as_arg(),
+                                mf_dev.as_arg(),
+                                mf_n as u32,
+                            );
+                        }
+                    }
+                } else {
+                    unsafe {
+                        batched_zchol_med_panel_kernel::launch_unchecked::<F>(
+                            client,
+                            cc,
+                            CubeDim::new_1d(64),
+                            self.l_re.as_arg(),
+                            self.l_im.as_arg(),
+                            self.info_dev.as_arg(),
+                            self.snode_meta_dev.as_arg(),
+                            mf_dev.as_arg(),
+                            mf_n as u32,
+                        );
+                    }
+                }
+            }
+
+            // 2e. Batched coalesced right TRSM (L_21 = F_21 L_11^{-H}) for k_s <= 64 tiles.
+            let (ref tt_dev, tt_n) = self.level_trsm_tiles_dev[lvl];
+            if tt_n > 0 {
+                let cc = grid_2d_for_blocks(tt_n, 1);
+                if self.use_warp_trsm {
+                    unsafe {
+                        batched_zchol_trsm_right_warp_kernel::launch_unchecked::<F>(
+                            client,
+                            cc,
+                            CubeDim::new_2d(32, 8),
+                            self.l_re.as_arg(),
+                            self.l_im.as_arg(),
+                            self.snode_meta_dev.as_arg(),
+                            tt_dev.as_arg(),
+                            tt_n as u32,
+                        );
+                    }
+                } else {
+                    unsafe {
+                        batched_zchol_trsm_right_kernel::launch_unchecked::<F>(
+                            client,
+                            cc,
+                            CubeDim::new_1d(64),
+                            self.l_re.as_arg(),
+                            self.l_im.as_arg(),
+                            self.snode_meta_dev.as_arg(),
+                            tt_dev.as_arg(),
+                            tt_n as u32,
+                        );
+                    }
+                }
+            }
+
+            // 2f. Batched tiled 32x32 and 64x64 HERK (CB += L_21 * L_21^H) for m_off <= 640.
+            let (ref ht_dev, ht_n) = self.level_herk_tasks_dev[lvl];
+            if ht_n > 0 {
+                let cc = grid_2d_for_blocks(ht_n, 1);
+                unsafe {
+                    batched_zchol_herk_tiled_kernel::launch_unchecked::<F>(
+                        client,
+                        cc,
+                        CubeDim::new_2d(16, 16),
+                        self.l_re.as_arg(),
+                        self.l_im.as_arg(),
+                        self.cb_re.as_arg(),
+                        self.cb_im.as_arg(),
+                        self.snode_meta_dev.as_arg(),
+                        ht_dev.as_arg(),
+                        ht_n as u32,
+                    );
+                }
+            }
+            let (ref ht64_dev, ht64_n) = self.level_herk64_tasks_dev[lvl];
+            if ht64_n > 0 {
+                let cc = grid_2d_for_blocks(ht64_n, 1);
+                unsafe {
+                    batched_zchol_herk_tiled64_kernel::launch_unchecked::<F>(
+                        client,
+                        cc,
+                        CubeDim::new_2d(16, 16),
+                        self.l_re.as_arg(),
+                        self.l_im.as_arg(),
+                        self.cb_re.as_arg(),
+                        self.cb_im.as_arg(),
+                        self.snode_meta_dev.as_arg(),
+                        ht64_dev.as_arg(),
+                        ht64_n as u32,
+                    );
+                }
+            }
+
+            // 2g. Tier-2 zherk for k_s <= 64 fronts with m_off > 640.
+            let large_herks = &self.level_large_herk[lvl];
+            let run_herk = |c: &Client, s: usize| {
+                let meta = &self.symbolic.snodes[s];
+                let k_s = meta.ncols;
+                let nrows = meta.nrows;
+                let m_off = nrows - k_s;
+                zherk_submatrix(
+                    c,
+                    Uplo::Lower,
+                    ComplexOp::NoTrans,
+                    m_off,
+                    k_s,
+                    one,
+                    l_re_buf,
+                    l_im_buf,
+                    meta.val_offset + k_s,
+                    nrows,
+                    one,
+                    cb_re_buf,
+                    cb_im_buf,
+                    meta.cb_offset,
+                    m_off,
+                );
+            };
+            if large_herks.len() >= 2 && can_stream {
+                self.streams.fork_join_indexed(large_herks.len(), |c, idx| {
+                    run_herk(c, large_herks[idx]);
+                });
+            } else {
+                for &s in large_herks {
+                    run_herk(client, s);
+                }
+            }
+
+            // 2h. Large supernodes (k_s > 64): unified trapezoid level-batched path when
+            //     plane ops + SMEM support it, else fallback to per-supernode BLAS-3 path.
+            let large_snodes = &self.level_large_factor[lvl];
+            let large_plan = &self.level_large_plans[lvl];
+            if !large_plan.steps.is_empty() {
+                let is_f32 = core::mem::size_of::<F>() == 4;
+                for step in &large_plan.steps {
+                    let cc_p = grid_2d_for_blocks(step.potrf_count, 1);
+                    unsafe {
+                        if is_f32 {
+                            batched_zchol_potrf_step_64_kernel::launch_unchecked::<F>(
+                                client,
+                                cc_p,
+                                CubeDim::new_2d(32, 8),
+                                self.l_re.as_arg(),
+                                self.l_im.as_arg(),
+                                self.info_dev.as_arg(),
+                                self.snode_meta_dev.as_arg(),
+                                step.potrf_snodes.as_arg(),
+                                step.potrf_count as u32,
+                                step.j0 as u32,
+                            );
+                        } else {
+                            batched_zchol_potrf_step_32x2_kernel::launch_unchecked::<F>(
+                                client,
+                                cc_p,
+                                CubeDim::new_2d(32, 8),
+                                self.l_re.as_arg(),
+                                self.l_im.as_arg(),
+                                self.info_dev.as_arg(),
+                                self.snode_meta_dev.as_arg(),
+                                step.potrf_snodes.as_arg(),
+                                step.potrf_count as u32,
+                                step.j0 as u32,
+                            );
+                        }
+                    }
+                    if let Some((ref trsm_dev, trsm_n)) = step.trsm_tiles {
+                        let cc_t = grid_2d_for_blocks(trsm_n, 1);
+                        unsafe {
+                            batched_zchol_trsm_step_warp_kernel::launch_unchecked::<F>(
+                                client,
+                                cc_t,
+                                CubeDim::new_2d(32, 8),
+                                self.l_re.as_arg(),
+                                self.l_im.as_arg(),
+                                self.snode_meta_dev.as_arg(),
+                                trsm_dev.as_arg(),
+                                trsm_n as u32,
+                                step.j0 as u32,
+                            );
+                        }
+                    }
+                    if let Some((ref trap_dev, trap_n)) = step.trap_tasks {
+                        let cc_u = grid_2d_for_blocks(trap_n, 1);
+                        unsafe {
+                            if step.trap_use_64 {
+                                batched_zchol_trap_update_64_kernel::launch_unchecked::<F>(
+                                    client,
+                                    cc_u,
+                                    CubeDim::new_2d(16, 16),
+                                    self.l_re.as_arg(),
+                                    self.l_im.as_arg(),
+                                    self.snode_meta_dev.as_arg(),
+                                    trap_dev.as_arg(),
+                                    trap_n as u32,
+                                    step.j0 as u32,
+                                );
+                            } else {
+                                batched_zchol_trap_update_32_kernel::launch_unchecked::<F>(
+                                    client,
+                                    cc_u,
+                                    CubeDim::new_2d(16, 16),
+                                    self.l_re.as_arg(),
+                                    self.l_im.as_arg(),
+                                    self.snode_meta_dev.as_arg(),
+                                    trap_dev.as_arg(),
+                                    trap_n as u32,
+                                    step.j0 as u32,
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some((ref cb_dev, cb_n)) = large_plan.cb_herk_tasks {
+                    let cc_cb = grid_2d_for_blocks(cb_n, 1);
+                    unsafe {
+                        if large_plan.cb_herk_use_64 {
+                            batched_zchol_herk_tiled64_kernel::launch_unchecked::<F>(
+                                client,
+                                cc_cb,
+                                CubeDim::new_2d(16, 16),
+                                self.l_re.as_arg(),
+                                self.l_im.as_arg(),
+                                self.cb_re.as_arg(),
+                                self.cb_im.as_arg(),
+                                self.snode_meta_dev.as_arg(),
+                                cb_dev.as_arg(),
+                                cb_n as u32,
+                            );
+                        } else {
+                            batched_zchol_herk_tiled_kernel::launch_unchecked::<F>(
+                                client,
+                                cc_cb,
+                                CubeDim::new_2d(16, 16),
+                                self.l_re.as_arg(),
+                                self.l_im.as_arg(),
+                                self.cb_re.as_arg(),
+                                self.cb_im.as_arg(),
+                                self.snode_meta_dev.as_arg(),
+                                cb_dev.as_arg(),
+                                cb_n as u32,
+                            );
+                        }
+                    }
+                }
+                if !large_plan.cb_herk_fallback.is_empty() {
+                    if large_plan.cb_herk_fallback.len() >= 2 && can_stream {
+                        self.streams.fork_join_indexed(
+                            large_plan.cb_herk_fallback.len(),
+                            |c, idx| {
+                                run_herk(c, large_plan.cb_herk_fallback[idx]);
+                            },
+                        );
+                    } else {
+                        for &s in &large_plan.cb_herk_fallback {
+                            run_herk(client, s);
+                        }
+                    }
+                }
+            } else if !large_snodes.is_empty() {
+                let run_large = |c: &Client, s: usize| {
+                    let meta = &self.symbolic.snodes[s];
+                    let k_s = meta.ncols;
+                    let nrows = meta.nrows;
+                    let m_off = nrows - k_s;
+
+                    zpotrf_submatrix_device_status::<F>(
+                        c,
+                        Uplo::Lower,
+                        k_s,
+                        l_re_buf,
+                        l_im_buf,
+                        meta.val_offset,
+                        nrows,
+                        info_buf,
+                        meta.col_start,
+                    );
+                    if m_off > 0 {
+                        ztrsm_submatrix(
+                            c,
+                            Side::Right,
+                            Uplo::Lower,
+                            ComplexOp::ConjTrans,
+                            Diag::NonUnit,
+                            m_off,
+                            k_s,
+                            c_one,
+                            l_re_buf,
+                            l_im_buf,
+                            meta.val_offset,
+                            nrows,
+                            l_re_buf,
+                            l_im_buf,
+                            meta.val_offset + k_s,
+                            nrows,
+                        );
+                        zherk_submatrix(
+                            c,
+                            Uplo::Lower,
+                            ComplexOp::NoTrans,
+                            m_off,
+                            k_s,
+                            one,
+                            l_re_buf,
+                            l_im_buf,
+                            meta.val_offset + k_s,
+                            nrows,
+                            one,
+                            cb_re_buf,
+                            cb_im_buf,
+                            meta.cb_offset,
+                            m_off,
+                        );
+                    }
+                };
+                if large_snodes.len() >= 2 && can_stream {
+                    self.streams
+                        .fork_join_indexed(large_snodes.len(), |c, idx| {
+                            run_large(c, large_snodes[idx]);
+                        });
+                } else {
+                    for &s in large_snodes {
+                        run_large(client, s);
+                    }
+                }
+            }
+        }
+    }
+
     /// Run GPU numeric supernodal multifrontal Hermitian Cholesky factorization
     /// (`P A Pᵀ = L Lᴴ`) for a matrix matching the analyzed sparsity pattern.
     ///
@@ -1122,13 +4994,13 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseCholesky<F> {
     ///    entries reflected from the upper triangle into the lower triangle.
     /// 2. Sweeps bottom-up through elimination-tree levels with zero per-supernode host
     ///    synchronizations:
-    ///    - Zeroes contribution blocks (`CB`) in a batched launch.
-    ///    - Runs conflict-free batched child-to-parent extend-add kernels.
-    ///    - Factors small supernodes (`k_s ≤ 24`, `m_off ≤ 48`) in a single shared-memory
-    ///      batched kernel (`zpotrf(L₁₁)`, `L₂₁ = F₂₁ L₁₁⁻ᴴ`, `CB += L₂₁ L₂₁ᴴ`).
-    ///    - Factors large supernodes via blocked GPU BLAS-3 (`zpotrf`, `ztrsm`, `zherk`).
-    /// 3. Reads back a single 1-`u32` device status flag at the very end to detect any
-    ///    non-positive pivot.
+    ///    - Zeroes contribution blocks (`CB`) in multi-CTA chunked launches.
+    ///    - Runs conflict-free multi-CTA batched child-to-parent extend-add kernels.
+    ///    - Factors small (`k_s ≤ 32`) and medium (`32 < k_s ≤ 64`) supernodes via decoupled
+    ///      batched panel, coalesced right-TRSM, and `32 × 32` tiled HERK kernels.
+    ///    - Factors large supernodes (`k_s > 64`) via blocked GPU BLAS-3 (`zpotrf`, `ztrsm`,
+    ///      `zherk`) with multi-stream concurrency across independent fronts.
+    /// 3. Reads back a single 1-`u32` device status flag at the very end to check SPD status.
     ///
     /// # Parameters
     ///
@@ -1177,173 +5049,16 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseCholesky<F> {
             return Ok(());
         }
 
-        // 1. Zero L & status, and scatter CSR values of A into L (conjugating reflected upper entries).
-        self.l_re.fill_zero(client);
-        self.l_im.fill_zero(client);
-        self.info_dev.fill_zero(client);
-        let map_len = self.symbolic.a_to_l_src.len();
-        if map_len > 0 {
-            let (cc, cd) = launch_config_1d(map_len);
-            unsafe {
-                scatter_complex_a_to_l_kernel::launch_unchecked::<F>(
-                    client,
-                    cc,
-                    cd,
-                    a.val_re_arg(),
-                    a.val_im_arg(),
-                    self.a_to_l_src_dev.as_arg(),
-                    self.a_to_l_dst_dev.as_arg(),
-                    self.a_to_l_conj_dev.as_arg(),
-                    self.l_re.as_arg(),
-                    self.l_im.as_arg(),
-                    map_len as u32,
-                    true,
-                );
-            }
-        }
+        self.stage_a_into_l(client, a);
 
-        let (l_re_buf, l_im_buf) = (
-            RawBuf::new(self.l_re.handle(), self.l_re.len()),
-            RawBuf::new(self.l_im.handle(), self.l_im.len()),
-        );
-        let (cb_re_buf, cb_im_buf) = (
-            RawBuf::new(self.cb_re.handle(), self.cb_re.len()),
-            RawBuf::new(self.cb_im.handle(), self.cb_im.len()),
-        );
-        let info_buf = RawBuf::new(self.info_dev.handle(), 1);
-        let one = F::one();
-        let c_one = Complex::<F>::one();
-
-        // 2. Bottom-up level-by-level supernodal multifrontal factorization (zero per-supernode syncs).
-        for lvl in 0..self.symbolic.level_snodes.len() {
-            // 2a. Batched CB zeroing for all supernodes in this level.
-            let (ref zcb_dev, zcb_n) = self.level_zero_cb_dev[lvl];
-            let mut base = 0usize;
-            while base < zcb_n {
-                let chunk = (zcb_n - base).min(MAX_BATCH_GRID_X);
-                unsafe {
-                    batched_zero_complex_cb_kernel::launch_unchecked::<F>(
-                        client,
-                        CubeCount::Static(chunk as u32, 1, 1),
-                        CubeDim::new_1d(WORKGROUP_SIZE),
-                        self.cb_re.as_arg(),
-                        self.cb_im.as_arg(),
-                        self.snode_meta_dev.as_arg(),
-                        zcb_dev.as_arg(),
-                        base as u32,
-                        CHOL_META_STRIDE,
-                        4usize,
-                    );
-                }
-                base += chunk;
-            }
-
-            // 2b. Batched conflict-free extend-add of child contribution blocks.
-            for &(ref cs_dev, ref ps_dev, cnt) in &self.level_extend_dev[lvl] {
-                let mut eb = 0usize;
-                while eb < cnt {
-                    let chunk = (cnt - eb).min(MAX_BATCH_GRID_X);
-                    unsafe {
-                        batched_extend_add_hermitian_cb_kernel::launch_unchecked::<F>(
-                            client,
-                            CubeCount::Static(chunk as u32, 1, 1),
-                            CubeDim::new_1d(WORKGROUP_SIZE),
-                            self.cb_re.as_arg(),
-                            self.cb_im.as_arg(),
-                            self.l_re.as_arg(),
-                            self.l_im.as_arg(),
-                            self.rel_maps_dev.as_arg(),
-                            self.snode_meta_dev.as_arg(),
-                            cs_dev.as_arg(),
-                            ps_dev.as_arg(),
-                            eb as u32,
-                            true,
-                        );
-                    }
-                    eb += chunk;
-                }
-            }
-
-            // 2c. Batched small-supernode factorization (k_s <= 24): 1 launch for entire level.
-            let (ref sf_dev, sf_n) = self.level_small_factor_dev[lvl];
-            let mut sb = 0usize;
-            while sb < sf_n {
-                let chunk = (sf_n - sb).min(MAX_BATCH_GRID_X);
-                unsafe {
-                    batched_zchol_small_snode_kernel::launch_unchecked::<F>(
-                        client,
-                        CubeCount::Static(chunk as u32, 1, 1),
-                        CubeDim::new_1d(64),
-                        self.l_re.as_arg(),
-                        self.l_im.as_arg(),
-                        self.cb_re.as_arg(),
-                        self.cb_im.as_arg(),
-                        self.info_dev.as_arg(),
-                        self.snode_meta_dev.as_arg(),
-                        sf_dev.as_arg(),
-                        sb as u32,
-                    );
-                }
-                sb += chunk;
-            }
-
-            // 2d. Large supernodes (k_s > 24): zero-sync BLAS-3 path.
-            for &s in &self.level_large_factor[lvl] {
-                let meta = &self.symbolic.snodes[s];
-                let k_s = meta.ncols;
-                let nrows = meta.nrows;
-                let m_off = nrows - k_s;
-
-                zpotrf_submatrix_device_status::<F>(
-                    client,
-                    Uplo::Lower,
-                    k_s,
-                    l_re_buf,
-                    l_im_buf,
-                    meta.val_offset,
-                    nrows,
-                    info_buf,
-                    meta.col_start,
-                );
-
-                if m_off > 0 {
-                    ztrsm_submatrix(
-                        client,
-                        Side::Right,
-                        Uplo::Lower,
-                        ComplexOp::ConjTrans,
-                        Diag::NonUnit,
-                        m_off,
-                        k_s,
-                        c_one,
-                        l_re_buf,
-                        l_im_buf,
-                        meta.val_offset,
-                        nrows,
-                        l_re_buf,
-                        l_im_buf,
-                        meta.val_offset + k_s,
-                        nrows,
-                    );
-                    zherk_submatrix(
-                        client,
-                        Uplo::Lower,
-                        ComplexOp::NoTrans,
-                        m_off,
-                        k_s,
-                        one,
-                        l_re_buf,
-                        l_im_buf,
-                        meta.val_offset + k_s,
-                        nrows,
-                        one,
-                        cb_re_buf,
-                        cb_im_buf,
-                        meta.cb_offset,
-                        m_off,
-                    );
-                }
-            }
+        let mut graph = core::mem::replace(&mut self.factorize_graph, CachedGraph::Cold);
+        let needs_retry = graph.execute_or_replay(client, self.graph_capture, || {
+            self.factorize_interior(client);
+        });
+        self.factorize_graph = graph;
+        if needs_retry {
+            self.stage_a_into_l(client, a);
+            self.factorize_interior(client);
         }
 
         // Single host sync at the very end to check SPD status across all supernodes.
@@ -1357,52 +5072,17 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseCholesky<F> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn solve_raw(
+    fn solve_interior(
         &self,
         client: &Client,
         nrhs: usize,
-        b_re: RawBuf<'_>,
-        b_im: RawBuf<'_>,
-        ldb: usize,
-        x_re: RawBuf<'_>,
-        x_im: RawBuf<'_>,
-        ldx: usize,
-    ) -> Result<()> {
-        if !self.factorized {
-            return Err(LibreSparseError::NotFactorized(
-                "ComplexSparseCholesky::solve",
-            ));
-        }
+        y_re: RawBuf<'_>,
+        y_im: RawBuf<'_>,
+        fw_re: RawBuf<'_>,
+        fw_im: RawBuf<'_>,
+    ) {
         let n = self.symbolic.n;
-        if n == 0 || nrhs == 0 {
-            return Ok(());
-        }
-
         let work_ld = self.symbolic.max_fwd_work_len.max(1);
-        let y_multi = if nrhs > 1 {
-            Some(ComplexDenseMatrix::<F>::uninit(client, n, nrhs))
-        } else {
-            None
-        };
-        let fw_multi = if nrhs > 1 {
-            Some(ComplexDenseMatrix::<F>::uninit(client, work_ld, nrhs))
-        } else {
-            None
-        };
-        let (y_re, y_im) = match y_multi.as_ref() {
-            Some(m) => m.raw_bufs(),
-            None => (
-                RawBuf::new(self.solve_y_re.handle(), self.solve_y_re.len()),
-                RawBuf::new(self.solve_y_im.handle(), self.solve_y_im.len()),
-            ),
-        };
-        let (fw_re, fw_im) = match fw_multi.as_ref() {
-            Some(m) => m.raw_bufs(),
-            None => (
-                RawBuf::new(self.solve_fw_re.handle(), self.solve_fw_re.len()),
-                RawBuf::new(self.solve_fw_im.handle(), self.solve_fw_im.len()),
-            ),
-        };
         let (l_re_buf, l_im_buf) = (
             RawBuf::new(self.l_re.handle(), self.l_re.len()),
             RawBuf::new(self.l_im.handle(), self.l_im.len()),
@@ -1411,27 +5091,224 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseCholesky<F> {
         let c_zero = Complex::zero();
         let c_neg_one = Complex::from_real(-F::one());
 
-        // 1. Permute y = P b.
-        let (cc_p, cd_p) = launch_config_1d(n * nrhs);
-        unsafe {
-            permute_complex_rows_kernel::launch_unchecked::<F>(
-                client,
-                cc_p.clone(),
-                cd_p,
-                b_re.as_arg(),
-                b_im.as_arg(),
-                y_re.as_arg(),
-                y_im.as_arg(),
-                self.perm_dev.as_arg(),
-                n as u32,
-                nrhs as u32,
-                ldb as u32,
-                n as u32,
-                false,
-            );
+        if nrhs <= ZSOLVE_BATCHED_MAX_NRHS {
+            let (use_plane_raw, num_warps) = plane_reduce_params(client);
+            let use_plane = use_plane_raw && num_warps == 8;
+            let sred_len = if use_plane { 1usize } else { 256usize };
+
+            // 2. Forward solve L y = P b (bottom-up).
+            for lvl in 0..self.symbolic.level_snodes.len() {
+                let (ref ss_dev, ss_n) = self.level_solve_small_dev[lvl];
+                if ss_n > 0 {
+                    let cc = grid_2d_for_blocks(ss_n, nrhs);
+                    unsafe {
+                        batched_zchol_fwd_small_kernel::launch_unchecked::<F>(
+                            client,
+                            cc,
+                            CubeDim::new_1d(ZSOLVE_SMALL_K as u32),
+                            self.l_re.as_arg(),
+                            self.l_im.as_arg(),
+                            y_re.as_arg(),
+                            y_im.as_arg(),
+                            fw_re.as_arg(),
+                            fw_im.as_arg(),
+                            self.snode_meta_dev.as_arg(),
+                            ss_dev.as_arg(),
+                            ss_n as u32,
+                            n as u32,
+                            work_ld as u32,
+                        );
+                    }
+                }
+
+                let (ref mt_dev, mt_n) = self.level_solve_med_trsv_dev[lvl];
+                if mt_n > 0 {
+                    let cc = grid_2d_for_blocks(mt_n, nrhs);
+                    unsafe {
+                        batched_zchol_med_trsv_kernel::launch_unchecked::<F>(
+                            client,
+                            cc,
+                            CubeDim::new_1d(WORKGROUP_SIZE),
+                            self.l_re.as_arg(),
+                            self.l_im.as_arg(),
+                            y_re.as_arg(),
+                            y_im.as_arg(),
+                            self.snode_meta_dev.as_arg(),
+                            mt_dev.as_arg(),
+                            mt_n as u32,
+                            n as u32,
+                            true,
+                            use_plane,
+                            sred_len,
+                        );
+                    }
+                }
+
+                for &s in &self.level_solve_huge_trsv[lvl] {
+                    let meta = &self.symbolic.snodes[s];
+                    ztrsm_submatrix(
+                        client,
+                        Side::Left,
+                        Uplo::Lower,
+                        ComplexOp::NoTrans,
+                        Diag::NonUnit,
+                        meta.ncols,
+                        nrhs,
+                        c_one,
+                        l_re_buf,
+                        l_im_buf,
+                        meta.val_offset,
+                        meta.nrows,
+                        y_re,
+                        y_im,
+                        meta.col_start,
+                        n,
+                    );
+                }
+
+                let (ref fg_dev, fg_n) = self.level_solve_fwd_gemv_tiles_dev[lvl];
+                if fg_n > 0 {
+                    let cc = grid_2d_for_blocks(fg_n, nrhs);
+                    unsafe {
+                        batched_zchol_fwd_gemv_kernel::launch_unchecked::<F>(
+                            client,
+                            cc,
+                            CubeDim::new_2d(ZSOLVE_GEMV_ROWS as u32, ZSOLVE_GEMV_KSLICES as u32),
+                            self.l_re.as_arg(),
+                            self.l_im.as_arg(),
+                            y_re.as_arg(),
+                            y_im.as_arg(),
+                            fw_re.as_arg(),
+                            fw_im.as_arg(),
+                            self.snode_meta_dev.as_arg(),
+                            fg_dev.as_arg(),
+                            fg_n as u32,
+                            n as u32,
+                            work_ld as u32,
+                        );
+                    }
+                }
+
+                let nt = self.symbolic.level_fwd_gathers[lvl].target_rows.len();
+                if nt > 0 {
+                    let (ref t_dev, ref rp_dev, ref src_dev) = self.level_gathers_dev[lvl];
+                    let (cc, cd) = launch_config_1d(nt * nrhs);
+                    unsafe {
+                        level_fwd_gather_sub_complex_kernel::launch_unchecked::<F>(
+                            client,
+                            cc,
+                            cd,
+                            t_dev.as_arg(),
+                            rp_dev.as_arg(),
+                            src_dev.as_arg(),
+                            fw_re.as_arg(),
+                            fw_im.as_arg(),
+                            y_re.as_arg(),
+                            y_im.as_arg(),
+                            nt as u32,
+                            nrhs as u32,
+                            work_ld as u32,
+                            n as u32,
+                        );
+                    }
+                }
+            }
+
+            // 3. Backward solve L^H z = y (top-down).
+            for lvl in (0..self.symbolic.level_snodes.len()).rev() {
+                let (ref ss_dev, ss_n) = self.level_solve_small_dev[lvl];
+                if ss_n > 0 {
+                    let cc = grid_2d_for_blocks(ss_n, nrhs);
+                    unsafe {
+                        batched_zchol_bwd_small_kernel::launch_unchecked::<F>(
+                            client,
+                            cc,
+                            CubeDim::new_1d(ZSOLVE_SMALL_K as u32),
+                            self.l_re.as_arg(),
+                            self.l_im.as_arg(),
+                            self.snode_rows_dev.as_arg(),
+                            y_re.as_arg(),
+                            y_im.as_arg(),
+                            self.snode_meta_dev.as_arg(),
+                            ss_dev.as_arg(),
+                            ss_n as u32,
+                            n as u32,
+                        );
+                    }
+                }
+
+                let (ref bg_dev, bg_n) = self.level_solve_bwd_gemv_tiles_dev[lvl];
+                if bg_n > 0 {
+                    let cc = grid_2d_for_blocks(bg_n, nrhs);
+                    unsafe {
+                        batched_zchol_bwd_gemv_kernel::launch_unchecked::<F>(
+                            client,
+                            cc,
+                            CubeDim::new_1d(WORKGROUP_SIZE),
+                            self.l_re.as_arg(),
+                            self.l_im.as_arg(),
+                            self.snode_rows_dev.as_arg(),
+                            y_re.as_arg(),
+                            y_im.as_arg(),
+                            self.snode_meta_dev.as_arg(),
+                            bg_dev.as_arg(),
+                            bg_n as u32,
+                            n as u32,
+                            use_plane,
+                            sred_len,
+                        );
+                    }
+                }
+
+                let (ref mt_dev, mt_n) = self.level_solve_med_trsv_dev[lvl];
+                if mt_n > 0 {
+                    let cc = grid_2d_for_blocks(mt_n, nrhs);
+                    unsafe {
+                        batched_zchol_med_trsv_kernel::launch_unchecked::<F>(
+                            client,
+                            cc,
+                            CubeDim::new_1d(WORKGROUP_SIZE),
+                            self.l_re.as_arg(),
+                            self.l_im.as_arg(),
+                            y_re.as_arg(),
+                            y_im.as_arg(),
+                            self.snode_meta_dev.as_arg(),
+                            mt_dev.as_arg(),
+                            mt_n as u32,
+                            n as u32,
+                            false,
+                            use_plane,
+                            sred_len,
+                        );
+                    }
+                }
+
+                for &s in &self.level_solve_huge_trsv[lvl] {
+                    let meta = &self.symbolic.snodes[s];
+                    ztrsm_submatrix(
+                        client,
+                        Side::Left,
+                        Uplo::Lower,
+                        ComplexOp::ConjTrans,
+                        Diag::NonUnit,
+                        meta.ncols,
+                        nrhs,
+                        c_one,
+                        l_re_buf,
+                        l_im_buf,
+                        meta.val_offset,
+                        meta.nrows,
+                        y_re,
+                        y_im,
+                        meta.col_start,
+                        n,
+                    );
+                }
+            }
+            return;
         }
 
-        // 2. Forward solve L y = P b (bottom-up, batched small supernodes + BLAS-3 large).
+        // Multi-RHS fallback (nrhs > ZSOLVE_BATCHED_MAX_NRHS): BLAS-3 path for large supernodes.
         for lvl in 0..self.symbolic.level_snodes.len() {
             let (ref ss_dev, ss_n) = self.level_small_solve_dev[lvl];
             let mut sb = 0usize;
@@ -1530,7 +5407,6 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseCholesky<F> {
             }
         }
 
-        // 3. Backward solve L^H z = y (top-down, batched small supernodes + BLAS-3 large).
         for lvl in (0..self.symbolic.level_snodes.len()).rev() {
             let (ref ss_dev, ss_n) = self.level_small_solve_dev[lvl];
             let mut sb = 0usize;
@@ -1621,6 +5497,93 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseCholesky<F> {
                     n,
                 );
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_raw(
+        &self,
+        client: &Client,
+        nrhs: usize,
+        b_re: RawBuf<'_>,
+        b_im: RawBuf<'_>,
+        ldb: usize,
+        x_re: RawBuf<'_>,
+        x_im: RawBuf<'_>,
+        ldx: usize,
+    ) -> Result<()> {
+        if !self.factorized {
+            return Err(LibreSparseError::NotFactorized(
+                "ComplexSparseCholesky::solve",
+            ));
+        }
+        let n = self.symbolic.n;
+        if n == 0 || nrhs == 0 {
+            return Ok(());
+        }
+
+        let work_ld = self.symbolic.max_fwd_work_len.max(1);
+        let y_multi = if nrhs > 1 {
+            Some(ComplexDenseMatrix::<F>::uninit(client, n, nrhs))
+        } else {
+            None
+        };
+        let fw_multi = if nrhs > 1 {
+            Some(ComplexDenseMatrix::<F>::uninit(client, work_ld, nrhs))
+        } else {
+            None
+        };
+        let (y_re, y_im) = match y_multi.as_ref() {
+            Some(m) => m.raw_bufs(),
+            None => (
+                RawBuf::new(self.solve_y_re.handle(), self.solve_y_re.len()),
+                RawBuf::new(self.solve_y_im.handle(), self.solve_y_im.len()),
+            ),
+        };
+        let (fw_re, fw_im) = match fw_multi.as_ref() {
+            Some(m) => m.raw_bufs(),
+            None => (
+                RawBuf::new(self.solve_fw_re.handle(), self.solve_fw_re.len()),
+                RawBuf::new(self.solve_fw_im.handle(), self.solve_fw_im.len()),
+            ),
+        };
+
+        // 1. Permute y = P b.
+        let (cc_p, cd_p) = launch_config_1d(n * nrhs);
+        let permute_in = || unsafe {
+            permute_complex_rows_kernel::launch_unchecked::<F>(
+                client,
+                cc_p.clone(),
+                cd_p,
+                b_re.as_arg(),
+                b_im.as_arg(),
+                y_re.as_arg(),
+                y_im.as_arg(),
+                self.perm_dev.as_arg(),
+                n as u32,
+                nrhs as u32,
+                ldb as u32,
+                n as u32,
+                false,
+            );
+        };
+        permute_in();
+
+        // 2 & 3. Forward and backward solve sweeps (with lazy graph capture for nrhs == 1).
+        if nrhs == 1 && self.graph_capture {
+            if let Ok(mut g) = self.solve_graph.lock() {
+                let needs_retry = g.execute_or_replay(client, self.graph_capture, || {
+                    self.solve_interior(client, 1, y_re, y_im, fw_re, fw_im);
+                });
+                if needs_retry {
+                    permute_in();
+                    self.solve_interior(client, 1, y_re, y_im, fw_re, fw_im);
+                }
+            } else {
+                self.solve_interior(client, 1, y_re, y_im, fw_re, fw_im);
+            }
+        } else {
+            self.solve_interior(client, nrhs, y_re, y_im, fw_re, fw_im);
         }
 
         // 4. Unpermute x = P^T z.
@@ -4930,15 +8893,28 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLdlt<F> {
 // ============================================================================
 
 const LU_META_STRIDE: usize = 9;
-const SMALL_LU_FACTOR_K: usize = 24;
-const SMALL_LU_FACTOR_MOFF: usize = 48;
+const SMALL_LU_FACTOR_K: usize = 32;
+const MED_LU_FACTOR_K: usize = 64;
 const SMALL_LU_SMEM_STRIDE: usize = SMALL_LU_FACTOR_K + 1;
+const ZLU_FUSED_CB_MAX_MOFF: usize = 32;
+const ZLU_FUSED_TRSM_MAX_MOFF: usize = 64;
+const ZLU_BATCHED_SCHUR_MAX_MOFF: usize = 640;
+const ZLU_SCHUR64_MIN_MOFF: usize = 97;
+const ZLU_SCHUR_TILE: usize = 32;
+const ZLU_SCHUR_BK: usize = 16;
+const ZLU_SCHUR_SMEM_STRIDE: usize = 33;
+const ZLU_SCHUR_SMEM_A_STRIDE: usize = 33;
+const ZLU_SCHUR_SMEM_B_STRIDE: usize = 17;
+const ZLU_SCHUR64_TILE: usize = 64;
+const ZLU_SCHUR64_BK: usize = 8;
+const ZLU_SCHUR64_SMEM_STRIDE: usize = 65;
 
-/// Batched conflict-free LU extend-add (`1 CTA / (child, parent)` pair).
+/// Multi-CTA chunked conflict-free LU extend-add (`[c_id, p_id, elem_start, elem_end]`,
+/// `4096` elements per CTA).
 /// `snode_meta` stride 9: `[col_start, ncols, nrows, val_offset, u_offset, cb_offset, row_offset, rel_map_offset, fwd_work_offset]`.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn batched_extend_add_lu_cb_kernel<F: Float>(
+fn batched_extend_add_lu_cb_chunks_kernel<F: Float>(
     cb_re: &mut [F],
     cb_im: &mut [F],
     l_re: &mut [F],
@@ -4947,13 +8923,17 @@ fn batched_extend_add_lu_cb_kernel<F: Float>(
     u_im: &mut [F],
     rel_maps: &[u32],
     snode_meta: &[u32],
-    children: &[u32],
-    parents: &[u32],
-    base_idx_u32: u32,
+    tasks: &[u32],
+    num_tasks: u32,
 ) {
-    let pair = base_idx_u32 as usize + CUBE_POS_X as usize;
-    let c_id = children[pair] as usize;
-    let p_id = parents[pair] as usize;
+    let tidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if tidx >= num_tasks as usize {
+        terminate!();
+    }
+    let c_id = tasks[tidx * 4usize] as usize;
+    let p_id = tasks[tidx * 4usize + 1usize] as usize;
+    let elem_start = tasks[tidx * 4usize + 2usize] as usize;
+    let elem_end = tasks[tidx * 4usize + 3usize] as usize;
     let cm = c_id * 9usize;
     let pm = p_id * 9usize;
 
@@ -4970,10 +8950,9 @@ fn batched_extend_add_lu_cb_kernel<F: Float>(
     let p_cb_off = snode_meta[pm + 5usize] as usize;
     let p_m_off = p_nrows - p_ncols;
 
-    let total = m_off * m_off;
-    let mut idx = UNIT_POS_X as usize;
+    let mut idx = elem_start + (UNIT_POS_X as usize);
     let stride = CUBE_DIM_X as usize;
-    while idx < total {
+    while idx < elem_end {
         let r = idx % m_off;
         let c = idx / m_off;
         let pr = rel_maps[c_rel_off + r] as usize;
@@ -4998,13 +8977,12 @@ fn batched_extend_add_lu_cb_kernel<F: Float>(
     }
 }
 
-/// Batched small-supernode complex LU factorization (`k_s <= 24`, `1 CTA of 64 threads / snode`):
-/// Runs partial-pivoting `zgetrf(LU_11)` in SMEM (`10.1 KB f64` / `5.1 KB f32`), applies row
-/// pivots & solves `L_11 * U_12 = P_s * F_12` and `L_21 * U_11 = F_21`, and accumulates
-/// `CB_s += L_21 * U_12`.
+/// Batched small-supernode complex LU factorization (`k_s <= 32`, `64` threads/CTA, `17.5 KB f64`).
+/// Always factors `LU_11` in SMEM; fuses `U_12` & `L_21` when `m_off <= 64`, and fuses
+/// `CB_s += L_21 * U_12` when `m_off <= 32`. Larger `m_off` dispatches to tiled TRSM & Schur.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn batched_zlu_small_snode_kernel<F: Float>(
+fn batched_zlu_small_panel_kernel<F: Float>(
     l_re: &mut [F],
     l_im: &mut [F],
     u_re: &mut [F],
@@ -5015,9 +8993,13 @@ fn batched_zlu_small_snode_kernel<F: Float>(
     info: &mut [u32],
     snode_meta: &[u32],
     snode_ids: &[u32],
-    base_idx_u32: u32,
+    num_snodes: u32,
 ) {
-    let s = snode_ids[base_idx_u32 as usize + CUBE_POS_X as usize] as usize;
+    let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bidx >= num_snodes as usize {
+        terminate!();
+    }
+    let s = snode_ids[bidx] as usize;
     let m = s * 9usize;
     let col_start = snode_meta[m] as usize;
     let k_s = snode_meta[m + 1usize] as usize;
@@ -5030,11 +9012,11 @@ fn batched_zlu_small_snode_kernel<F: Float>(
     let tid = UNIT_POS_X as usize;
     let stride = CUBE_DIM_X as usize;
 
-    let mut s_re = Shared::<[F]>::new_slice(SMALL_LU_FACTOR_K * SMALL_LU_SMEM_STRIDE);
-    let mut s_im = Shared::<[F]>::new_slice(SMALL_LU_FACTOR_K * SMALL_LU_SMEM_STRIDE);
-    let mut inv_re = Shared::<[F]>::new_slice(SMALL_LU_FACTOR_K);
-    let mut inv_im = Shared::<[F]>::new_slice(SMALL_LU_FACTOR_K);
-    let mut spiv = Shared::<[u32]>::new_slice(SMALL_LU_FACTOR_K);
+    let mut s_re = Shared::<[F]>::new_slice(comptime!(SMALL_LU_FACTOR_K * SMALL_LU_SMEM_STRIDE));
+    let mut s_im = Shared::<[F]>::new_slice(comptime!(SMALL_LU_FACTOR_K * SMALL_LU_SMEM_STRIDE));
+    let mut inv_re = Shared::<[F]>::new_slice(comptime!(SMALL_LU_FACTOR_K));
+    let mut inv_im = Shared::<[F]>::new_slice(comptime!(SMALL_LU_FACTOR_K));
+    let mut spiv = Shared::<[u32]>::new_slice(comptime!(SMALL_LU_FACTOR_K));
 
     // 1. Load diagonal block A_11 (k_s x k_s) into padded SMEM.
     let kk = k_s * k_s;
@@ -5138,7 +9120,7 @@ fn batched_zlu_small_snode_kernel<F: Float>(
         store_idx += stride;
     }
 
-    if m_off > 0usize {
+    if m_off > 0usize && m_off <= ZLU_FUSED_TRSM_MAX_MOFF {
         // 4. Apply row pivots & solve L_11 * U_12 = P_s * F_12 (parallel across columns c of U_12).
         let mut c = tid;
         while c < m_off {
@@ -5199,33 +9181,3104 @@ fn batched_zlu_small_snode_kernel<F: Float>(
             }
             r += stride;
         }
+        sync_cube();
+
+        if m_off <= ZLU_FUSED_CB_MAX_MOFF {
+            // 6. Accumulate CB_s += L_21 * U_12.
+            let cb_total = m_off * m_off;
+            let mut idx = tid;
+            while idx < cb_total {
+                let row = idx % m_off;
+                let col = idx / m_off;
+                let col_u = u_off + col * k_s;
+                let mut acc_r = F::new(0.0_f32);
+                let mut acc_i = F::new(0.0_f32);
+                let mut p = 0usize;
+                while p < k_s {
+                    let ar = l_re[val_off + k_s + row + p * nrows];
+                    let ai = l_im[val_off + k_s + row + p * nrows];
+                    let br = u_re[col_u + p];
+                    let bi = u_im[col_u + p];
+                    acc_r += ar * br - ai * bi;
+                    acc_i += ar * bi + ai * br;
+                    p += 1usize;
+                }
+                let dst = cb_off + row + col * m_off;
+                cb_re[dst] = cb_re[dst] + acc_r;
+                cb_im[dst] = cb_im[dst] + acc_i;
+                idx += stride;
+            }
+        }
+    }
+}
+
+/// Batched medium-supernode complex LU diagonal factorization (`32 < k_s <= 64`, `64` threads/CTA).
+/// Uses L1-hot in-place row-coalesced rank-1 updates with only `2.1 KB f64 / 1.1 KB f32` SMEM
+/// (portable to every GPU backend including 32 KB WGSL/Metal).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn batched_zlu_med_panel_kernel<F: Float>(
+    l_re: &mut [F],
+    l_im: &mut [F],
+    pivots: &mut [i32],
+    info: &mut [u32],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
+    num_snodes: u32,
+) {
+    let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bidx >= num_snodes as usize {
+        terminate!();
+    }
+    let s = snode_ids[bidx] as usize;
+    let m = s * 9usize;
+    let col_start = snode_meta[m] as usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let tid = UNIT_POS_X as usize;
+
+    let mut col_re = Shared::<[F]>::new_slice(comptime!(MED_LU_FACTOR_K));
+    let mut col_im = Shared::<[F]>::new_slice(comptime!(MED_LU_FACTOR_K));
+    let mut row_re = Shared::<[F]>::new_slice(comptime!(MED_LU_FACTOR_K));
+    let mut row_im = Shared::<[F]>::new_slice(comptime!(MED_LU_FACTOR_K));
+    let mut spiv = Shared::<[u32]>::new_slice(1usize);
+    let mut sinv_re = Shared::<[F]>::new_slice(1usize);
+    let mut sinv_im = Shared::<[F]>::new_slice(1usize);
+
+    let mut j = 0usize;
+    while j < k_s {
+        let rem_all = k_s - j;
+        if tid < rem_all {
+            let g = val_off + (j + tid) + j * nrows;
+            col_re[tid] = l_re[g];
+            col_im[tid] = l_im[g];
+        }
+        sync_cube();
+
+        if tid == 0 {
+            let mut best_d = 0usize;
+            let mut best_v = F::abs(col_re[0]) + F::abs(col_im[0]);
+            let mut d = 1usize;
+            while d < rem_all {
+                let v = F::abs(col_re[d]) + F::abs(col_im[d]);
+                if v > best_v {
+                    best_v = v;
+                    best_d = d;
+                }
+                d += 1usize;
+            }
+            let best_r = j + best_d;
+            spiv[0] = best_r as u32;
+            pivots[col_start + j] = best_r as i32;
+            if best_v == F::new(0.0_f32) {
+                info[0] = (col_start + j + 1usize) as u32;
+                sinv_re[0] = F::new(1.0_f32);
+                sinv_im[0] = F::new(0.0_f32);
+            } else {
+                let pr = col_re[best_d];
+                let pi = col_im[best_d];
+                sinv_re[0] = zinv_re::<F>(pr, pi);
+                sinv_im[0] = zinv_im::<F>(pr, pi);
+            }
+        }
+        sync_cube();
+
+        let p = spiv[0] as usize;
+        if p != j && tid < k_s {
+            let g1 = val_off + j + tid * nrows;
+            let g2 = val_off + p + tid * nrows;
+            let tr = l_re[g1];
+            let ti = l_im[g1];
+            l_re[g1] = l_re[g2];
+            l_im[g1] = l_im[g2];
+            l_re[g2] = tr;
+            l_im[g2] = ti;
+        }
+        sync_cube();
+
+        let rem = rem_all - 1usize;
+        let ir = sinv_re[0];
+        let ii = sinv_im[0];
+        if tid < rem {
+            let r = j + 1usize + tid;
+            let g = val_off + r + j * nrows;
+            let ar = l_re[g];
+            let ai = l_im[g];
+            let lr = ar * ir - ai * ii;
+            let li = ar * ii + ai * ir;
+            l_re[g] = lr;
+            l_im[g] = li;
+            col_re[tid] = lr;
+            col_im[tid] = li;
+
+            let ug = val_off + j + r * nrows;
+            row_re[tid] = l_re[ug];
+            row_im[tid] = l_im[ug];
+        }
+        sync_cube();
+
+        if tid < rem {
+            let r = j + 1usize + tid;
+            let lr = col_re[tid];
+            let li = col_im[tid];
+            let mut dc = 0usize;
+            while dc < rem {
+                let ur = row_re[dc];
+                let ui = row_im[dc];
+                let dst = val_off + r + (j + 1usize + dc) * nrows;
+                l_re[dst] = l_re[dst] - (lr * ur - li * ui);
+                l_im[dst] = l_im[dst] - (lr * ui + li * ur);
+                dc += 1usize;
+            }
+        }
+        sync_cube();
+        j += 1usize;
+    }
+}
+
+/// Batched all-in-SMEM `64x64` complex LU diagonal panel (`32 < k_s <= 64`, `f32`,
+/// `33.3 KB` SMEM, `CubeDim::new_2d(64, 4)`). Delegates to [`zgetrf_smem_impl`].
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn batched_zlu_med_64_smem_kernel<F: Float>(
+    l_re: &mut [F],
+    l_im: &mut [F],
+    pivots: &mut [i32],
+    info: &mut [u32],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
+    num_snodes: u32,
+) {
+    let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bidx >= num_snodes as usize {
+        terminate!();
+    }
+    let s = snode_ids[bidx] as usize;
+    let m = s * 9usize;
+    let col_start = snode_meta[m] as usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+
+    zgetrf_smem_impl::<F>(
+        l_re, l_im, pivots, info, val_off, nrows, col_start, k_s, k_s, 0usize, col_start, 64usize,
+    );
+}
+
+/// Batched all-in-SMEM 2-stage `64x32` complex LU diagonal panel (`32 < k_s <= 64`,
+/// `CubeDim::new_2d(64, 4)`, `41.9 KB f64 / 21.0 KB f32` SMEM).
+///
+/// Replaces global rank-1 sweeps with 2-stage SMEM-resident partial-pivoting LU (`plane_max`/
+/// `plane_min` pivot search, parallel SMEM row swaps, fused 256-thread scale+rank-1 updates,
+/// and 8-column buffered left-TRSM/Schur update of the right half).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn batched_zlu_med_32x2_smem_kernel<F: Float>(
+    l_re: &mut [F],
+    l_im: &mut [F],
+    pivots: &mut [i32],
+    info: &mut [u32],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
+    num_snodes: u32,
+) {
+    let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bidx >= num_snodes as usize {
+        terminate!();
+    }
+    let s = snode_ids[bidx] as usize;
+    let m = s * 9usize;
+    let col_start = snode_meta[m] as usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let k2 = k_s - 32usize;
+
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let row_warp = tx >> 5usize;
+    let lane = tx & 31usize;
+
+    // 32 cols x 65 rows (33.3 KB f64) + 8 cols x 65 rows (8.3 KB f64) = 41.6 KB f64 <= 48 KB.
+    let mut s_re = Shared::<[F]>::new_slice(comptime!(32usize * 65usize));
+    let mut s_im = Shared::<[F]>::new_slice(comptime!(32usize * 65usize));
+    let mut lt_re = Shared::<[F]>::new_slice(comptime!(8usize * 65usize));
+    let mut lt_im = Shared::<[F]>::new_slice(comptime!(8usize * 65usize));
+    let mut spiv = Shared::<[u32]>::new_slice(comptime!(MED_LU_FACTOR_K));
+    let mut s_v = Shared::<[F]>::new_slice(2usize);
+    let mut s_i = Shared::<[u32]>::new_slice(2usize);
+    let mut s_inv_r = Shared::<[F]>::new_slice(1usize);
+    let mut s_inv_i = Shared::<[F]>::new_slice(1usize);
+    let mut s_fail = Shared::<[u32]>::new_slice(1usize);
+
+    if tx == 0 && ty == 0 {
+        s_fail[0] = 0u32;
+    }
+
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
+    let neg_one = F::new(-1.0_f32);
+
+    // Stage 1: Load left panel A[0..k_s, 0..32] into s_re/s_im and factor 32 columns in SMEM.
+    let mut c_ld = ty;
+    while c_ld < 32usize {
+        if tx < k_s {
+            let g = val_off + tx + c_ld * nrows;
+            s_re[c_ld * 65usize + tx] = l_re[g];
+            s_im[c_ld * 65usize + tx] = l_im[g];
+        }
+        c_ld += 4usize;
     }
     sync_cube();
 
-    if m_off > 0usize {
-        // 6. Accumulate CB_s += L_21 * U_12.
-        let cb_total = m_off * m_off;
-        let mut idx = tid;
-        while idx < cb_total {
-            let row = idx % m_off;
-            let col = idx / m_off;
-            let col_u = u_off + col * k_s;
-            let mut acc_r = F::new(0.0_f32);
-            let mut acc_i = F::new(0.0_f32);
+    let mut j = 0usize;
+    while j < 32usize {
+        if ty == 0 {
+            let v = if tx >= j && tx < k_s {
+                F::abs(s_re[j * 65usize + tx]) + F::abs(s_im[j * 65usize + tx])
+            } else {
+                neg_one
+            };
+            let wmax = plane_max(v);
+            let cand = if tx >= j && tx < k_s && v == wmax {
+                tx as u32
+            } else {
+                9999u32
+            };
+            let widx = plane_min(cand);
+            if lane == 0 {
+                s_v[row_warp] = wmax;
+                s_i[row_warp] = widx;
+            }
+        }
+        sync_cube();
+
+        if tx == 0 && ty == 0 {
+            let mut best_v = s_v[0];
+            let mut best_r = s_i[0] as usize;
+            if s_v[1] > best_v {
+                best_v = s_v[1];
+                best_r = s_i[1] as usize;
+            }
+            if best_r >= k_s {
+                best_r = j;
+            }
+            spiv[j] = best_r as u32;
+            pivots[col_start + j] = best_r as i32;
+            let pr = s_re[j * 65usize + best_r];
+            let pi = s_im[j * 65usize + best_r];
+            if best_v <= zero {
+                if s_fail[0] == 0u32 {
+                    s_fail[0] = (col_start + j + 1usize) as u32;
+                }
+                s_inv_r[0] = one;
+                s_inv_i[0] = zero;
+            } else {
+                s_inv_r[0] = zinv_re::<F>(pr, pi);
+                s_inv_i[0] = zinv_im::<F>(pr, pi);
+            }
+        }
+        sync_cube();
+
+        let p = spiv[j] as usize;
+        if p != j && ty == 0 && tx < 32usize {
+            let i1 = tx * 65usize + j;
+            let i2 = tx * 65usize + p;
+            let tr = s_re[i1];
+            let ti = s_im[i1];
+            s_re[i1] = s_re[i2];
+            s_im[i1] = s_im[i2];
+            s_re[i2] = tr;
+            s_im[i2] = ti;
+        }
+        sync_cube();
+
+        let ir = s_inv_r[0];
+        let ii = s_inv_i[0];
+        if tx > j && tx < k_s {
+            let ar = s_re[j * 65usize + tx];
+            let ai = s_im[j * 65usize + tx];
+            let lr = ar * ir - ai * ii;
+            let li = ar * ii + ai * ir;
+            if ty == 0 {
+                s_re[j * 65usize + tx] = lr;
+                s_im[j * 65usize + tx] = li;
+            }
+            let mut c = j + 1usize + ty;
+            while c < 32usize {
+                let ur = s_re[c * 65usize + j];
+                let ui = s_im[c * 65usize + j];
+                let dst = c * 65usize + tx;
+                s_re[dst] = fma(-lr, ur, fma(li, ui, s_re[dst]));
+                s_im[dst] = fma(-lr, ui, fma(-li, ur, s_im[dst]));
+                c += 4usize;
+            }
+        }
+        sync_cube();
+        j += 1usize;
+    }
+
+    // Write factored left panel L[:, 0..32] / U[0..32, 0..32] back to global memory.
+    let mut c_st = ty;
+    while c_st < 32usize {
+        if tx < k_s {
+            let g = val_off + tx + c_st * nrows;
+            l_re[g] = s_re[c_st * 65usize + tx];
+            l_im[g] = s_im[c_st * 65usize + tx];
+        }
+        c_st += 4usize;
+    }
+    sync_cube();
+
+    // Stage 2: Load right panel A[0..k_s, 32..k_s] into s_re/s_im, apply Stage-1 pivots,
+    // and run 8-column buffered left-TRSM + Schur complement against L[:, 0..32].
+    let mut dc_ld = ty;
+    while dc_ld < k2 {
+        if tx < k_s {
+            let g = val_off + tx + (32usize + dc_ld) * nrows;
+            s_re[dc_ld * 65usize + tx] = l_re[g];
+            s_im[dc_ld * 65usize + tx] = l_im[g];
+        }
+        dc_ld += 4usize;
+    }
+    sync_cube();
+
+    if ty == 0 && tx < k2 {
+        let col_off = tx * 65usize;
+        let mut step = 0usize;
+        while step < 32usize {
+            let p = spiv[step] as usize;
+            if p != step {
+                let i1 = col_off + step;
+                let i2 = col_off + p;
+                let tr = s_re[i1];
+                let ti = s_im[i1];
+                s_re[i1] = s_re[i2];
+                s_im[i1] = s_im[i2];
+                s_re[i2] = tr;
+                s_im[i2] = ti;
+            }
+            step += 1usize;
+        }
+    }
+    sync_cube();
+
+    let mut j0 = 0usize;
+    while j0 < 32usize {
+        // Load 8 columns of L[0..k_s, j0..j0+8] into lt_re/lt_im.
+        if tx < k_s {
+            let g0 = val_off + tx + (j0 + ty) * nrows;
+            lt_re[ty * 65usize + tx] = l_re[g0];
+            lt_im[ty * 65usize + tx] = l_im[g0];
+            let g1 = val_off + tx + (j0 + ty + 4usize) * nrows;
+            lt_re[(ty + 4usize) * 65usize + tx] = l_re[g1];
+            lt_im[(ty + 4usize) * 65usize + tx] = l_im[g1];
+        }
+        sync_cube();
+
+        let mut jj = 0usize;
+        while jj < 8usize {
+            let col_j = j0 + jj;
+            if tx > col_j && tx < k_s {
+                let lr = lt_re[jj * 65usize + tx];
+                let li = lt_im[jj * 65usize + tx];
+                let mut dc = ty;
+                while dc < k2 {
+                    let ur = s_re[dc * 65usize + col_j];
+                    let ui = s_im[dc * 65usize + col_j];
+                    let dst = dc * 65usize + tx;
+                    s_re[dst] = fma(-lr, ur, fma(li, ui, s_re[dst]));
+                    s_im[dst] = fma(-lr, ui, fma(-li, ur, s_im[dst]));
+                    dc += 4usize;
+                }
+            }
+            sync_cube();
+            jj += 1usize;
+        }
+        j0 += 8usize;
+    }
+
+    // Stage 3: Factor bottom-right k2 x k2 block (rows 32..k_s, cols 0..k2 of s_re/s_im) in SMEM.
+    let mut dj = 0usize;
+    while dj < k2 {
+        let row_j = 32usize + dj;
+        if ty == 0 {
+            let v = if tx >= row_j && tx < k_s {
+                F::abs(s_re[dj * 65usize + tx]) + F::abs(s_im[dj * 65usize + tx])
+            } else {
+                neg_one
+            };
+            let wmax = plane_max(v);
+            let cand = if tx >= row_j && tx < k_s && v == wmax {
+                tx as u32
+            } else {
+                9999u32
+            };
+            let widx = plane_min(cand);
+            if lane == 0 {
+                s_v[row_warp] = wmax;
+                s_i[row_warp] = widx;
+            }
+        }
+        sync_cube();
+
+        if tx == 0 && ty == 0 {
+            let mut best_v = s_v[0];
+            let mut best_r = s_i[0] as usize;
+            if s_v[1] > best_v {
+                best_v = s_v[1];
+                best_r = s_i[1] as usize;
+            }
+            if best_r < row_j || best_r >= k_s {
+                best_r = row_j;
+            }
+            spiv[row_j] = best_r as u32;
+            pivots[col_start + row_j] = best_r as i32;
+            let pr = s_re[dj * 65usize + best_r];
+            let pi = s_im[dj * 65usize + best_r];
+            if best_v <= zero {
+                if s_fail[0] == 0u32 {
+                    s_fail[0] = (col_start + row_j + 1usize) as u32;
+                }
+                s_inv_r[0] = one;
+                s_inv_i[0] = zero;
+            } else {
+                s_inv_r[0] = zinv_re::<F>(pr, pi);
+                s_inv_i[0] = zinv_im::<F>(pr, pi);
+            }
+        }
+        sync_cube();
+
+        let p = spiv[row_j] as usize;
+        if p != row_j && ty == 0 && tx < k2 {
+            let i1 = tx * 65usize + row_j;
+            let i2 = tx * 65usize + p;
+            let tr = s_re[i1];
+            let ti = s_im[i1];
+            s_re[i1] = s_re[i2];
+            s_im[i1] = s_im[i2];
+            s_re[i2] = tr;
+            s_im[i2] = ti;
+        }
+        sync_cube();
+
+        let ir = s_inv_r[0];
+        let ii = s_inv_i[0];
+        if tx > row_j && tx < k_s {
+            let ar = s_re[dj * 65usize + tx];
+            let ai = s_im[dj * 65usize + tx];
+            let lr = ar * ir - ai * ii;
+            let li = ar * ii + ai * ir;
+            if ty == 0 {
+                s_re[dj * 65usize + tx] = lr;
+                s_im[dj * 65usize + tx] = li;
+            }
+            let mut dc = dj + 1usize + ty;
+            while dc < k2 {
+                let ur = s_re[dc * 65usize + row_j];
+                let ui = s_im[dc * 65usize + row_j];
+                let dst = dc * 65usize + tx;
+                s_re[dst] = fma(-lr, ur, fma(li, ui, s_re[dst]));
+                s_im[dst] = fma(-lr, ui, fma(-li, ur, s_im[dst]));
+                dc += 4usize;
+            }
+        }
+        sync_cube();
+        dj += 1usize;
+    }
+
+    // Write factored right panel back to global memory.
+    let mut dc_st = ty;
+    while dc_st < k2 {
+        if tx < k_s {
+            let g = val_off + tx + (32usize + dc_st) * nrows;
+            l_re[g] = s_re[dc_st * 65usize + tx];
+            l_im[g] = s_im[dc_st * 65usize + tx];
+        }
+        dc_st += 4usize;
+    }
+
+    // Apply Stage-3 pivots (rows 32..k_s) to the already-written left panel L[:, 0..32].
+    if ty == 0 && tx < 32usize {
+        let mut step = 32usize;
+        while step < k_s {
+            let p = spiv[step] as usize;
+            if p != step {
+                let g1 = val_off + step + tx * nrows;
+                let g2 = val_off + p + tx * nrows;
+                let tr = l_re[g1];
+                let ti = l_im[g1];
+                l_re[g1] = l_re[g2];
+                l_im[g1] = l_im[g2];
+                l_re[g2] = tr;
+                l_im[g2] = ti;
+            }
+            step += 1usize;
+        }
+    }
+
+    if tx == 0 && ty == 0 && s_fail[0] != 0u32 {
+        info[0] = s_fail[0];
+    }
+}
+
+/// Batched tiled `U_12 = L_11^{-1} (P_s F_12)` for small and medium supernodes (`k_s <= 64`).
+/// Each `64`-thread CTA processes `64` columns of `U_12` using 2x2 blocked `32x33` SMEM
+/// (`17.3 KB f64 / 8.7 KB f32`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn batched_zlu_trsm_u12_kernel<F: Float>(
+    l_re: &[F],
+    l_im: &[F],
+    u_re: &mut [F],
+    u_im: &mut [F],
+    pivots: &[i32],
+    snode_meta: &[u32],
+    tiles: &[u32],
+    num_tiles: u32,
+) {
+    let tidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if tidx >= num_tiles as usize {
+        terminate!();
+    }
+    let s = tiles[tidx * 2usize] as usize;
+    let col0 = tiles[tidx * 2usize + 1usize] as usize;
+    let m = s * 9usize;
+    let col_start = snode_meta[m] as usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let u_off = snode_meta[m + 4usize] as usize;
+    let m_off = nrows - k_s;
+
+    let tid = UNIT_POS_X as usize;
+    let stride = CUBE_DIM_X as usize;
+    let col = col0 + tid;
+    let valid_col = col < m_off;
+    let col_u = u_off + col * k_s;
+
+    let mut s_re = Shared::<[F]>::new_slice(comptime!(SMALL_LU_FACTOR_K * SMALL_LU_SMEM_STRIDE));
+    let mut s_im = Shared::<[F]>::new_slice(comptime!(SMALL_LU_FACTOR_K * SMALL_LU_SMEM_STRIDE));
+    let mut spiv = Shared::<[u32]>::new_slice(comptime!(MED_LU_FACTOR_K));
+
+    if tid < k_s {
+        spiv[tid] = pivots[col_start + tid] as u32;
+    }
+
+    let k0 = if k_s < 32usize { k_s } else { 32usize };
+    // Load L_00 (strictly lower triangle of top-left k0 x k0 block).
+    let mut idx = tid;
+    let k0_sq = k0 * k0;
+    while idx < k0_sq {
+        let r = idx % k0;
+        let c = idx / k0;
+        if r > c {
+            let g = val_off + r + c * nrows;
+            s_re[r + c * SMALL_LU_SMEM_STRIDE] = l_re[g];
+            s_im[r + c * SMALL_LU_SMEM_STRIDE] = l_im[g];
+        }
+        idx += stride;
+    }
+    sync_cube();
+
+    if valid_col {
+        // Apply all k_s row swaps P_s.
+        let mut step = 0usize;
+        while step < k_s {
+            let p = spiv[step] as usize;
+            if p != step {
+                let tr = u_re[col_u + step];
+                let ti = u_im[col_u + step];
+                u_re[col_u + step] = u_re[col_u + p];
+                u_im[col_u + step] = u_im[col_u + p];
+                u_re[col_u + p] = tr;
+                u_im[col_u + p] = ti;
+            }
+            step += 1usize;
+        }
+        // Solve L_00 * U_12[0..k0, col] = U_12[0..k0, col].
+        let mut r = 0usize;
+        while r < k0 {
+            let mut sum_r = u_re[col_u + r];
+            let mut sum_i = u_im[col_u + r];
+            let mut j = 0usize;
+            while j < r {
+                let lr = s_re[r + j * SMALL_LU_SMEM_STRIDE];
+                let li = s_im[r + j * SMALL_LU_SMEM_STRIDE];
+                let ur = u_re[col_u + j];
+                let ui = u_im[col_u + j];
+                sum_r -= lr * ur - li * ui;
+                sum_i -= lr * ui + li * ur;
+                j += 1usize;
+            }
+            u_re[col_u + r] = sum_r;
+            u_im[col_u + r] = sum_i;
+            r += 1usize;
+        }
+    }
+
+    if k_s > 32usize {
+        let k2 = k_s - 32usize;
+        sync_cube();
+        // Load L_20 (k2 x 32) into SMEM.
+        let mut idx2 = tid;
+        let tot20 = k2 * 32usize;
+        while idx2 < tot20 {
+            let dr = idx2 % k2;
+            let c = idx2 / k2;
+            let g = val_off + (32usize + dr) + c * nrows;
+            s_re[dr + c * SMALL_LU_SMEM_STRIDE] = l_re[g];
+            s_im[dr + c * SMALL_LU_SMEM_STRIDE] = l_im[g];
+            idx2 += stride;
+        }
+        sync_cube();
+
+        if valid_col {
+            let mut dr = 0usize;
+            while dr < k2 {
+                let mut sum_r = u_re[col_u + 32usize + dr];
+                let mut sum_i = u_im[col_u + 32usize + dr];
+                let mut j = 0usize;
+                while j < 32usize {
+                    let lr = s_re[dr + j * SMALL_LU_SMEM_STRIDE];
+                    let li = s_im[dr + j * SMALL_LU_SMEM_STRIDE];
+                    let ur = u_re[col_u + j];
+                    let ui = u_im[col_u + j];
+                    sum_r -= lr * ur - li * ui;
+                    sum_i -= lr * ui + li * ur;
+                    j += 1usize;
+                }
+                u_re[col_u + 32usize + dr] = sum_r;
+                u_im[col_u + 32usize + dr] = sum_i;
+                dr += 1usize;
+            }
+        }
+        sync_cube();
+
+        // Load L_22 (strictly lower triangle of k2 x k2) into SMEM.
+        let mut idx3 = tid;
+        let k2_sq = k2 * k2;
+        while idx3 < k2_sq {
+            let dr = idx3 % k2;
+            let dc = idx3 / k2;
+            if dr > dc {
+                let g = val_off + (32usize + dr) + (32usize + dc) * nrows;
+                s_re[dr + dc * SMALL_LU_SMEM_STRIDE] = l_re[g];
+                s_im[dr + dc * SMALL_LU_SMEM_STRIDE] = l_im[g];
+            }
+            idx3 += stride;
+        }
+        sync_cube();
+
+        if valid_col {
+            let mut dr = 0usize;
+            while dr < k2 {
+                let mut sum_r = u_re[col_u + 32usize + dr];
+                let mut sum_i = u_im[col_u + 32usize + dr];
+                let mut j = 0usize;
+                while j < dr {
+                    let lr = s_re[dr + j * SMALL_LU_SMEM_STRIDE];
+                    let li = s_im[dr + j * SMALL_LU_SMEM_STRIDE];
+                    let ur = u_re[col_u + 32usize + j];
+                    let ui = u_im[col_u + 32usize + j];
+                    sum_r -= lr * ur - li * ui;
+                    sum_i -= lr * ui + li * ur;
+                    j += 1usize;
+                }
+                u_re[col_u + 32usize + dr] = sum_r;
+                u_im[col_u + 32usize + dr] = sum_i;
+                dr += 1usize;
+            }
+        }
+    }
+}
+
+/// Batched coalesced zero-barrier warp-shuffle left unit-lower TRSM `U_12 = L_11^{-1} (P_s F_12)`
+/// for `k_s <= 64` (`16` columns per `32x8` CTA, `17.0 KB f32 / 33.8 KB f64` SMEM).
+///
+/// Loads `k_s x nc` contiguous elements linearly into shared memory, applies all row pivots `P_s`
+/// in SMEM, runs zero-barrier warp-shuffle triangular solves + unrolled SMEM trailing GEMM, and
+/// stores the result in one coalesced linear pass.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn batched_zlu_trsm_u12_warp_kernel<F: Float>(
+    l_re: &[F],
+    l_im: &[F],
+    u_re: &mut [F],
+    u_im: &mut [F],
+    pivots: &[i32],
+    snode_meta: &[u32],
+    tiles: &[u32],
+    num_tiles: u32,
+) {
+    let tidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if tidx >= num_tiles as usize {
+        terminate!();
+    }
+    let s = tiles[tidx * 2usize] as usize;
+    let col0 = tiles[tidx * 2usize + 1usize] as usize;
+    let m = s * 9usize;
+    let col_start = snode_meta[m] as usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let u_off = snode_meta[m + 4usize] as usize;
+    let m_off = nrows - k_s;
+
+    let mut nc = m_off - col0;
+    if nc > 16usize {
+        nc = 16usize;
+    }
+
+    let lane = UNIT_POS_X as usize;
+    let warp = UNIT_POS_Y as usize;
+    let tid = warp * 32usize + lane;
+    let tx = tid & 15usize;
+    let ty = tid >> 4usize;
+
+    let mut su_re = Shared::<[F]>::new_slice(comptime!(16usize * 65usize));
+    let mut su_im = Shared::<[F]>::new_slice(comptime!(16usize * 65usize));
+    let mut sl_re = Shared::<[F]>::new_slice(comptime!(SMALL_LU_FACTOR_K * SMALL_LU_SMEM_STRIDE));
+    let mut sl_im = Shared::<[F]>::new_slice(comptime!(SMALL_LU_FACTOR_K * SMALL_LU_SMEM_STRIDE));
+    let mut spiv = Shared::<[u32]>::new_slice(comptime!(MED_LU_FACTOR_K));
+
+    let zero = F::new(0.0_f32);
+
+    // 1. Coalesced linear load of U_12[0..k_s, col0..col0+nc] into su_re/su_im.
+    let base_u = u_off + col0 * k_s;
+    let total_u = k_s * nc;
+    let mut idx = tid;
+    while idx < total_u {
+        let r = idx % k_s;
+        let c = idx / k_s;
+        su_re[c * 65usize + r] = u_re[base_u + idx];
+        su_im[c * 65usize + r] = u_im[base_u + idx];
+        idx += 256usize;
+    }
+    if tid < k_s {
+        spiv[tid] = pivots[col_start + tid] as u32;
+    }
+
+    // Load strictly lower triangle of L_00 (k0 x k0).
+    let k0 = if k_s < 32usize { k_s } else { 32usize };
+    let mut c0 = warp;
+    while c0 < k0 {
+        if lane > c0 && lane < k0 {
+            let g = val_off + lane + c0 * nrows;
+            sl_re[c0 * SMALL_LU_SMEM_STRIDE + lane] = l_re[g];
+            sl_im[c0 * SMALL_LU_SMEM_STRIDE + lane] = l_im[g];
+        }
+        c0 += 8usize;
+    }
+    sync_cube();
+
+    // 2. Apply all k_s row swaps P_s completely in SMEM (16 columns in parallel).
+    if tid < nc {
+        let col_s = tid * 65usize;
+        let mut step = 0usize;
+        while step < k_s {
+            let p = spiv[step] as usize;
+            if p != step {
+                let tr = su_re[col_s + step];
+                let ti = su_im[col_s + step];
+                su_re[col_s + step] = su_re[col_s + p];
+                su_im[col_s + step] = su_im[col_s + p];
+                su_re[col_s + p] = tr;
+                su_im[col_s + p] = ti;
+            }
+            step += 1usize;
+        }
+    }
+    sync_cube();
+
+    // 3. Phase A: Zero-barrier warp-shuffle unit-lower TRSM L_00 * U[0..k0, 0..nc].
+    let ca = warp;
+    let cb = warp + 8usize;
+    let mut uar = if ca < nc && lane < k0 {
+        su_re[ca * 65usize + lane]
+    } else {
+        zero
+    };
+    let mut uai = if ca < nc && lane < k0 {
+        su_im[ca * 65usize + lane]
+    } else {
+        zero
+    };
+    let mut ubr = if cb < nc && lane < k0 {
+        su_re[cb * 65usize + lane]
+    } else {
+        zero
+    };
+    let mut ubi = if cb < nc && lane < k0 {
+        su_im[cb * 65usize + lane]
+    } else {
+        zero
+    };
+
+    let mut kk = 0usize;
+    while kk < k0 {
+        let ukar = plane_shuffle(uar, kk as u32);
+        let ukai = plane_shuffle(uai, kk as u32);
+        let ukbr = plane_shuffle(ubr, kk as u32);
+        let ukbi = plane_shuffle(ubi, kk as u32);
+        if lane > kk && lane < k0 {
+            let lr = sl_re[kk * SMALL_LU_SMEM_STRIDE + lane];
+            let li = sl_im[kk * SMALL_LU_SMEM_STRIDE + lane];
+            uar = fma(-lr, ukar, fma(li, ukai, uar));
+            uai = fma(-lr, ukai, fma(-li, ukar, uai));
+            ubr = fma(-lr, ukbr, fma(li, ukbi, ubr));
+            ubi = fma(-lr, ukbi, fma(-li, ukbr, ubi));
+        }
+        kk += 1usize;
+    }
+    if ca < nc && lane < k0 {
+        su_re[ca * 65usize + lane] = uar;
+        su_im[ca * 65usize + lane] = uai;
+    }
+    if cb < nc && lane < k0 {
+        su_re[cb * 65usize + lane] = ubr;
+        su_im[cb * 65usize + lane] = ubi;
+    }
+    sync_cube();
+
+    if k_s > 32usize {
+        let k2 = k_s - 32usize;
+        // Phase B: Load L_20 (k2 x 32) into sl_re/sl_im and update U[32..k_s, 0..nc] -= L_20 * U[0..32, 0..nc].
+        let mut c20 = warp;
+        while c20 < 32usize {
+            if lane < k2 {
+                let g = val_off + (32usize + lane) + c20 * nrows;
+                sl_re[c20 * SMALL_LU_SMEM_STRIDE + lane] = l_re[g];
+                sl_im[c20 * SMALL_LU_SMEM_STRIDE + lane] = l_im[g];
+            } else {
+                sl_re[c20 * SMALL_LU_SMEM_STRIDE + lane] = zero;
+                sl_im[c20 * SMALL_LU_SMEM_STRIDE + lane] = zero;
+            }
+            c20 += 8usize;
+        }
+        sync_cube();
+
+        // tx = col (0..15), ty = row (0..15) and ty + 16.
+        let u_col = tx * 65usize;
+        let mut acc0r = if tx < nc && ty < k2 {
+            su_re[u_col + 32usize + ty]
+        } else {
+            zero
+        };
+        let mut acc0i = if tx < nc && ty < k2 {
+            su_im[u_col + 32usize + ty]
+        } else {
+            zero
+        };
+        let mut acc1r = if tx < nc && ty + 16usize < k2 {
+            su_re[u_col + 48usize + ty]
+        } else {
+            zero
+        };
+        let mut acc1i = if tx < nc && ty + 16usize < k2 {
+            su_im[u_col + 48usize + ty]
+        } else {
+            zero
+        };
+
+        #[unroll]
+        for p in 0..32usize {
+            let ur = su_re[u_col + p];
+            let ui = su_im[u_col + p];
+            let l0r = sl_re[p * SMALL_LU_SMEM_STRIDE + ty];
+            let l0i = sl_im[p * SMALL_LU_SMEM_STRIDE + ty];
+            let l1r = sl_re[p * SMALL_LU_SMEM_STRIDE + ty + 16usize];
+            let l1i = sl_im[p * SMALL_LU_SMEM_STRIDE + ty + 16usize];
+            acc0r = fma(-l0r, ur, fma(l0i, ui, acc0r));
+            acc0i = fma(-l0r, ui, fma(-l0i, ur, acc0i));
+            acc1r = fma(-l1r, ur, fma(l1i, ui, acc1r));
+            acc1i = fma(-l1r, ui, fma(-l1i, ur, acc1i));
+        }
+        sync_cube();
+
+        if tx < nc {
+            if ty < k2 {
+                su_re[u_col + 32usize + ty] = acc0r;
+                su_im[u_col + 32usize + ty] = acc0i;
+            }
+            if ty + 16usize < k2 {
+                su_re[u_col + 48usize + ty] = acc1r;
+                su_im[u_col + 48usize + ty] = acc1i;
+            }
+        }
+
+        // Phase C: Load strictly lower L_22 (k2 x k2) and solve L_22 * U[32..k_s, 0..nc].
+        let mut c22 = warp;
+        while c22 < k2 {
+            if lane > c22 && lane < k2 {
+                let g = val_off + (32usize + lane) + (32usize + c22) * nrows;
+                sl_re[c22 * SMALL_LU_SMEM_STRIDE + lane] = l_re[g];
+                sl_im[c22 * SMALL_LU_SMEM_STRIDE + lane] = l_im[g];
+            }
+            c22 += 8usize;
+        }
+        sync_cube();
+
+        let mut var = if ca < nc && lane < k2 {
+            su_re[ca * 65usize + 32usize + lane]
+        } else {
+            zero
+        };
+        let mut vai = if ca < nc && lane < k2 {
+            su_im[ca * 65usize + 32usize + lane]
+        } else {
+            zero
+        };
+        let mut vbr = if cb < nc && lane < k2 {
+            su_re[cb * 65usize + 32usize + lane]
+        } else {
+            zero
+        };
+        let mut vbi = if cb < nc && lane < k2 {
+            su_im[cb * 65usize + 32usize + lane]
+        } else {
+            zero
+        };
+
+        let mut kk2 = 0usize;
+        while kk2 < k2 {
+            let vkar = plane_shuffle(var, kk2 as u32);
+            let vkai = plane_shuffle(vai, kk2 as u32);
+            let vkbr = plane_shuffle(vbr, kk2 as u32);
+            let vkbi = plane_shuffle(vbi, kk2 as u32);
+            if lane > kk2 && lane < k2 {
+                let lr = sl_re[kk2 * SMALL_LU_SMEM_STRIDE + lane];
+                let li = sl_im[kk2 * SMALL_LU_SMEM_STRIDE + lane];
+                var = fma(-lr, vkar, fma(li, vkai, var));
+                vai = fma(-lr, vkai, fma(-li, vkar, vai));
+                vbr = fma(-lr, vkbr, fma(li, vkbi, vbr));
+                vbi = fma(-lr, vkbi, fma(-li, vkbr, vbi));
+            }
+            kk2 += 1usize;
+        }
+        if ca < nc && lane < k2 {
+            su_re[ca * 65usize + 32usize + lane] = var;
+            su_im[ca * 65usize + 32usize + lane] = vai;
+        }
+        if cb < nc && lane < k2 {
+            su_re[cb * 65usize + 32usize + lane] = vbr;
+            su_im[cb * 65usize + 32usize + lane] = vbi;
+        }
+        sync_cube();
+    }
+
+    // 4. Coalesced linear store of solved U_12[0..k_s, col0..col0+nc].
+    let mut widx = tid;
+    while widx < total_u {
+        let r = widx % k_s;
+        let c = widx / k_s;
+        u_re[base_u + widx] = su_re[c * 65usize + r];
+        u_im[base_u + widx] = su_im[c * 65usize + r];
+        widx += 256usize;
+    }
+}
+
+/// Batched row permutation `U_12 <- P_s * U_12` for level-batched large LU supernodes (`k_s > 64`),
+/// `32` columns per 1-warp CTA with SMEM-cached pivot chunks.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn batched_zlu_laswp_u12_kernel<F: Float>(
+    u_re: &mut [F],
+    u_im: &mut [F],
+    pivots: &[i32],
+    snode_meta: &[u32],
+    tiles: &[u32],
+    num_tiles: u32,
+) {
+    let tidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if tidx >= num_tiles as usize {
+        terminate!();
+    }
+    let s = tiles[tidx * 2usize] as usize;
+    let col0 = tiles[tidx * 2usize + 1usize] as usize;
+    let m = s * 9usize;
+    let col_start = snode_meta[m] as usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let u_off = snode_meta[m + 4usize] as usize;
+    let m_off = nrows - k_s;
+
+    let mut nc = m_off - col0;
+    if nc > 32usize {
+        nc = 32usize;
+    }
+    let tid = UNIT_POS_X as usize;
+    let c_base = u_off + (col0 + tid) * k_s;
+
+    let mut spiv = Shared::<[u32]>::new_slice(256usize);
+    let mut base = 0usize;
+    while base < k_s {
+        let rem = k_s - base;
+        let chunk = if rem < 256usize { rem } else { 256usize };
+        let mut i = tid;
+        while i < chunk {
+            spiv[i] = pivots[col_start + base + i] as u32;
+            i += 32usize;
+        }
+        sync_cube();
+        if tid < nc {
+            let mut k = 0usize;
+            while k < chunk {
+                let step = base + k;
+                let p = spiv[k] as usize;
+                if p != step {
+                    let g0 = c_base + step;
+                    let g1 = c_base + p;
+                    let tr = u_re[g0];
+                    let ti = u_im[g0];
+                    u_re[g0] = u_re[g1];
+                    u_im[g0] = u_im[g1];
+                    u_re[g1] = tr;
+                    u_im[g1] = ti;
+                }
+                k += 1usize;
+            }
+        }
+        sync_cube();
+        base += 256usize;
+    }
+}
+
+/// Batched zero-barrier warp-shuffle unit-lower TRSM step
+/// `U_12[j0..j1, :] = L_11[j0..j1, j0..j1]^{-1} * U_12[j0..j1, :]` (`jb = min(k_s - j0, 64)`)
+/// for level-batched large LU supernodes (`16` columns per `32x8` CTA, `33.5 KB f64 / 16.8 KB f32`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn batched_zlu_trsm_u12_step_warp_kernel<F: Float>(
+    l_re: &[F],
+    l_im: &[F],
+    u_re: &mut [F],
+    u_im: &mut [F],
+    snode_meta: &[u32],
+    tiles: &[u32],
+    num_tiles: u32,
+    j0: u32,
+) {
+    let tidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if tidx >= num_tiles as usize {
+        terminate!();
+    }
+    let s = tiles[tidx * 2usize] as usize;
+    let col0 = tiles[tidx * 2usize + 1usize] as usize;
+    let m = s * 9usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let u_off = snode_meta[m + 4usize] as usize;
+    let m_off = nrows - k_s;
+
+    let j0_u = j0 as usize;
+    let rem = k_s - j0_u;
+    let jb = if rem < 64usize { rem } else { 64usize };
+    let mut nc = m_off - col0;
+    if nc > 16usize {
+        nc = 16usize;
+    }
+
+    let lane = UNIT_POS_X as usize;
+    let warp = UNIT_POS_Y as usize;
+    let tid = warp * 32usize + lane;
+    let tx = tid & 15usize;
+    let ty = tid >> 4usize;
+
+    let mut su_re = Shared::<[F]>::new_slice(comptime!(16usize * 65usize));
+    let mut su_im = Shared::<[F]>::new_slice(comptime!(16usize * 65usize));
+    let mut sl_re = Shared::<[F]>::new_slice(comptime!(SMALL_LU_FACTOR_K * SMALL_LU_SMEM_STRIDE));
+    let mut sl_im = Shared::<[F]>::new_slice(comptime!(SMALL_LU_FACTOR_K * SMALL_LU_SMEM_STRIDE));
+
+    let zero = F::new(0.0_f32);
+    let diag_off = val_off + j0_u + j0_u * nrows;
+
+    // Coalesced load of U_12[j0..j0+jb, col0..col0+nc] along rows (lane).
+    let mut c_ld = warp;
+    while c_ld < nc {
+        let gbase = u_off + j0_u + (col0 + c_ld) * k_s;
+        if lane < jb {
+            su_re[c_ld * 65usize + lane] = u_re[gbase + lane];
+            su_im[c_ld * 65usize + lane] = u_im[gbase + lane];
+        }
+        if lane + 32usize < jb {
+            su_re[c_ld * 65usize + 32usize + lane] = u_re[gbase + 32usize + lane];
+            su_im[c_ld * 65usize + 32usize + lane] = u_im[gbase + 32usize + lane];
+        }
+        c_ld += 8usize;
+    }
+
+    let k0 = if jb < 32usize { jb } else { 32usize };
+    let mut c0 = warp;
+    while c0 < k0 {
+        if lane > c0 && lane < k0 {
+            let g = diag_off + lane + c0 * nrows;
+            sl_re[c0 * SMALL_LU_SMEM_STRIDE + lane] = l_re[g];
+            sl_im[c0 * SMALL_LU_SMEM_STRIDE + lane] = l_im[g];
+        }
+        c0 += 8usize;
+    }
+    sync_cube();
+
+    // Phase A: Zero-barrier warp-shuffle unit-lower TRSM L_00 * U[0..k0, 0..nc].
+    let ca = warp;
+    let cb = warp + 8usize;
+    let mut uar = if ca < nc && lane < k0 {
+        su_re[ca * 65usize + lane]
+    } else {
+        zero
+    };
+    let mut uai = if ca < nc && lane < k0 {
+        su_im[ca * 65usize + lane]
+    } else {
+        zero
+    };
+    let mut ubr = if cb < nc && lane < k0 {
+        su_re[cb * 65usize + lane]
+    } else {
+        zero
+    };
+    let mut ubi = if cb < nc && lane < k0 {
+        su_im[cb * 65usize + lane]
+    } else {
+        zero
+    };
+
+    let mut kk = 0usize;
+    while kk < k0 {
+        let ukar = plane_shuffle(uar, kk as u32);
+        let ukai = plane_shuffle(uai, kk as u32);
+        let ukbr = plane_shuffle(ubr, kk as u32);
+        let ukbi = plane_shuffle(ubi, kk as u32);
+        if lane > kk && lane < k0 {
+            let lr = sl_re[kk * SMALL_LU_SMEM_STRIDE + lane];
+            let li = sl_im[kk * SMALL_LU_SMEM_STRIDE + lane];
+            uar = fma(-lr, ukar, fma(li, ukai, uar));
+            uai = fma(-lr, ukai, fma(-li, ukar, uai));
+            ubr = fma(-lr, ukbr, fma(li, ukbi, ubr));
+            ubi = fma(-lr, ukbi, fma(-li, ukbr, ubi));
+        }
+        kk += 1usize;
+    }
+    if ca < nc && lane < k0 {
+        su_re[ca * 65usize + lane] = uar;
+        su_im[ca * 65usize + lane] = uai;
+    }
+    if cb < nc && lane < k0 {
+        su_re[cb * 65usize + lane] = ubr;
+        su_im[cb * 65usize + lane] = ubi;
+    }
+    sync_cube();
+
+    if jb > 32usize {
+        let k2 = jb - 32usize;
+        let mut c20 = warp;
+        while c20 < 32usize {
+            if lane < k2 {
+                let g = diag_off + (32usize + lane) + c20 * nrows;
+                sl_re[c20 * SMALL_LU_SMEM_STRIDE + lane] = l_re[g];
+                sl_im[c20 * SMALL_LU_SMEM_STRIDE + lane] = l_im[g];
+            } else {
+                sl_re[c20 * SMALL_LU_SMEM_STRIDE + lane] = zero;
+                sl_im[c20 * SMALL_LU_SMEM_STRIDE + lane] = zero;
+            }
+            c20 += 8usize;
+        }
+        sync_cube();
+
+        let u_col = tx * 65usize;
+        let mut acc0r = if tx < nc && ty < k2 {
+            su_re[u_col + 32usize + ty]
+        } else {
+            zero
+        };
+        let mut acc0i = if tx < nc && ty < k2 {
+            su_im[u_col + 32usize + ty]
+        } else {
+            zero
+        };
+        let mut acc1r = if tx < nc && ty + 16usize < k2 {
+            su_re[u_col + 48usize + ty]
+        } else {
+            zero
+        };
+        let mut acc1i = if tx < nc && ty + 16usize < k2 {
+            su_im[u_col + 48usize + ty]
+        } else {
+            zero
+        };
+
+        #[unroll]
+        for p in 0..32usize {
+            let ur = su_re[u_col + p];
+            let ui = su_im[u_col + p];
+            let l0r = sl_re[p * SMALL_LU_SMEM_STRIDE + ty];
+            let l0i = sl_im[p * SMALL_LU_SMEM_STRIDE + ty];
+            let l1r = sl_re[p * SMALL_LU_SMEM_STRIDE + ty + 16usize];
+            let l1i = sl_im[p * SMALL_LU_SMEM_STRIDE + ty + 16usize];
+            acc0r = fma(-l0r, ur, fma(l0i, ui, acc0r));
+            acc0i = fma(-l0r, ui, fma(-l0i, ur, acc0i));
+            acc1r = fma(-l1r, ur, fma(l1i, ui, acc1r));
+            acc1i = fma(-l1r, ui, fma(-l1i, ur, acc1i));
+        }
+        sync_cube();
+
+        if tx < nc {
+            if ty < k2 {
+                su_re[u_col + 32usize + ty] = acc0r;
+                su_im[u_col + 32usize + ty] = acc0i;
+            }
+            if ty + 16usize < k2 {
+                su_re[u_col + 48usize + ty] = acc1r;
+                su_im[u_col + 48usize + ty] = acc1i;
+            }
+        }
+
+        let mut c22 = warp;
+        while c22 < k2 {
+            if lane > c22 && lane < k2 {
+                let g = diag_off + (32usize + lane) + (32usize + c22) * nrows;
+                sl_re[c22 * SMALL_LU_SMEM_STRIDE + lane] = l_re[g];
+                sl_im[c22 * SMALL_LU_SMEM_STRIDE + lane] = l_im[g];
+            }
+            c22 += 8usize;
+        }
+        sync_cube();
+
+        let mut var = if ca < nc && lane < k2 {
+            su_re[ca * 65usize + 32usize + lane]
+        } else {
+            zero
+        };
+        let mut vai = if ca < nc && lane < k2 {
+            su_im[ca * 65usize + 32usize + lane]
+        } else {
+            zero
+        };
+        let mut vbr = if cb < nc && lane < k2 {
+            su_re[cb * 65usize + 32usize + lane]
+        } else {
+            zero
+        };
+        let mut vbi = if cb < nc && lane < k2 {
+            su_im[cb * 65usize + 32usize + lane]
+        } else {
+            zero
+        };
+
+        let mut kk2 = 0usize;
+        while kk2 < k2 {
+            let vkar = plane_shuffle(var, kk2 as u32);
+            let vkai = plane_shuffle(vai, kk2 as u32);
+            let vkbr = plane_shuffle(vbr, kk2 as u32);
+            let vkbi = plane_shuffle(vbi, kk2 as u32);
+            if lane > kk2 && lane < k2 {
+                let lr = sl_re[kk2 * SMALL_LU_SMEM_STRIDE + lane];
+                let li = sl_im[kk2 * SMALL_LU_SMEM_STRIDE + lane];
+                var = fma(-lr, vkar, fma(li, vkai, var));
+                vai = fma(-lr, vkai, fma(-li, vkar, vai));
+                vbr = fma(-lr, vkbr, fma(li, vkbi, vbr));
+                vbi = fma(-lr, vkbi, fma(-li, vkbr, vbi));
+            }
+            kk2 += 1usize;
+        }
+        if ca < nc && lane < k2 {
+            su_re[ca * 65usize + 32usize + lane] = var;
+            su_im[ca * 65usize + 32usize + lane] = vai;
+        }
+        if cb < nc && lane < k2 {
+            su_re[cb * 65usize + 32usize + lane] = vbr;
+            su_im[cb * 65usize + 32usize + lane] = vbi;
+        }
+        sync_cube();
+    }
+
+    // Coalesced store of solved U_12[j0..j0+jb, col0..col0+nc].
+    let mut c_st = warp;
+    while c_st < nc {
+        let gbase = u_off + j0_u + (col0 + c_st) * k_s;
+        if lane < jb {
+            u_re[gbase + lane] = su_re[c_st * 65usize + lane];
+            u_im[gbase + lane] = su_im[c_st * 65usize + lane];
+        }
+        if lane + 32usize < jb {
+            u_re[gbase + 32usize + lane] = su_re[c_st * 65usize + 32usize + lane];
+            u_im[gbase + 32usize + lane] = su_im[c_st * 65usize + 32usize + lane];
+        }
+        c_st += 8usize;
+    }
+}
+
+/// Batched trailing GEMM for blocked `U_12` left-TRSM:
+/// `U_12[j1 + r, c] -= sum_{p=j0..j1} L_11[j1 + r, p] * U_12[p, c]` (`j1 = j0 + 64`).
+/// `32x32` tile (`16x16` CTA, `2x2`/thread, `BK = 16`, `16.9 KB f64`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn batched_zlu_u12_gemm_step_kernel<F: Float>(
+    l_re: &[F],
+    l_im: &[F],
+    u_re: &mut [F],
+    u_im: &mut [F],
+    snode_meta: &[u32],
+    tasks: &[u32],
+    num_tasks: u32,
+    j0: u32,
+) {
+    let tidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if tidx >= num_tasks as usize {
+        terminate!();
+    }
+    let s = tasks[tidx * 3usize] as usize;
+    let r0 = (tasks[tidx * 3usize + 1usize] as usize) * ZLU_SCHUR_TILE;
+    let c0 = (tasks[tidx * 3usize + 2usize] as usize) * ZLU_SCHUR_TILE;
+    let m = s * 9usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let u_off = snode_meta[m + 4usize] as usize;
+    let m_off = nrows - k_s;
+    let j0_u = j0 as usize;
+    let j1 = j0_u + 64usize;
+    let k_rem = k_s - j1;
+
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+
+    let mut sa_re = Shared::<[F]>::new_slice(comptime!(ZLU_SCHUR_SMEM_STRIDE * ZLU_SCHUR_BK));
+    let mut sa_im = Shared::<[F]>::new_slice(comptime!(ZLU_SCHUR_SMEM_STRIDE * ZLU_SCHUR_BK));
+    let mut sb_re = Shared::<[F]>::new_slice(comptime!(ZLU_SCHUR_SMEM_STRIDE * ZLU_SCHUR_BK));
+    let mut sb_im = Shared::<[F]>::new_slice(comptime!(ZLU_SCHUR_SMEM_STRIDE * ZLU_SCHUR_BK));
+
+    let zero = F::new(0.0_f32);
+    let mut r00 = zero;
+    let mut i00 = zero;
+    let mut r10 = zero;
+    let mut i10 = zero;
+    let mut r01 = zero;
+    let mut i01 = zero;
+    let mut r11 = zero;
+    let mut i11 = zero;
+
+    let mut kb = 0usize;
+    while kb < 64usize {
+        // Coalesced load of L_11[j1 + r0..r0+32, j0 + kb + ty].
+        let k_a = j0_u + kb + ty;
+        let col_a = val_off + j1 + k_a * nrows;
+        let s_a = ty * ZLU_SCHUR_SMEM_STRIDE + tx;
+        let ar0 = r0 + tx;
+        let ar1 = ar0 + 16usize;
+        if ar0 < k_rem {
+            sa_re[s_a] = l_re[col_a + ar0];
+            sa_im[s_a] = l_im[col_a + ar0];
+        } else {
+            sa_re[s_a] = zero;
+            sa_im[s_a] = zero;
+        }
+        if ar1 < k_rem {
+            sa_re[s_a + 16usize] = l_re[col_a + ar1];
+            sa_im[s_a + 16usize] = l_im[col_a + ar1];
+        } else {
+            sa_re[s_a + 16usize] = zero;
+            sa_im[s_a + 16usize] = zero;
+        }
+
+        // Coalesced load of U_12[j0 + kb + tx, c0 + ty / ty+16] along rows (tx).
+        let k_b = j0_u + kb + tx;
+        let s_b = tx * ZLU_SCHUR_SMEM_STRIDE + ty;
+        let bc0 = c0 + ty;
+        let bc1 = bc0 + 16usize;
+        if bc0 < m_off {
+            let g0 = u_off + k_b + bc0 * k_s;
+            sb_re[s_b] = u_re[g0];
+            sb_im[s_b] = u_im[g0];
+        } else {
+            sb_re[s_b] = zero;
+            sb_im[s_b] = zero;
+        }
+        if bc1 < m_off {
+            let g1 = u_off + k_b + bc1 * k_s;
+            sb_re[s_b + 16usize] = u_re[g1];
+            sb_im[s_b + 16usize] = u_im[g1];
+        } else {
+            sb_re[s_b + 16usize] = zero;
+            sb_im[s_b + 16usize] = zero;
+        }
+        sync_cube();
+
+        #[unroll]
+        for kk in 0..ZLU_SCHUR_BK {
+            let k_off = kk * ZLU_SCHUR_SMEM_STRIDE;
+            let a0r = sa_re[k_off + tx];
+            let a0i = sa_im[k_off + tx];
+            let a1r = sa_re[k_off + tx + 16usize];
+            let a1i = sa_im[k_off + tx + 16usize];
+            let b0r = sb_re[k_off + ty];
+            let b0i = sb_im[k_off + ty];
+            let b1r = sb_re[k_off + ty + 16usize];
+            let b1i = sb_im[k_off + ty + 16usize];
+
+            r00 = fma(a0r, b0r, fma(-a0i, b0i, r00));
+            i00 = fma(a0r, b0i, fma(a0i, b0r, i00));
+            r10 = fma(a1r, b0r, fma(-a1i, b0i, r10));
+            i10 = fma(a1r, b0i, fma(a1i, b0r, i10));
+            r01 = fma(a0r, b1r, fma(-a0i, b1i, r01));
+            i01 = fma(a0r, b1i, fma(a0i, b1r, i01));
+            r11 = fma(a1r, b1r, fma(-a1i, b1i, r11));
+            i11 = fma(a1r, b1i, fma(a1i, b1r, i11));
+        }
+        sync_cube();
+        kb += ZLU_SCHUR_BK;
+    }
+
+    let gr0 = r0 + tx;
+    let gr1 = gr0 + 16usize;
+    let gc0 = c0 + ty;
+    let gc1 = gc0 + 16usize;
+
+    if gc0 < m_off {
+        let cbase = u_off + j1 + gc0 * k_s;
+        if gr0 < k_rem {
+            let d = cbase + gr0;
+            u_re[d] -= r00;
+            u_im[d] -= i00;
+        }
+        if gr1 < k_rem {
+            let d = cbase + gr1;
+            u_re[d] -= r10;
+            u_im[d] -= i10;
+        }
+    }
+    if gc1 < m_off {
+        let cbase = u_off + j1 + gc1 * k_s;
+        if gr0 < k_rem {
+            let d = cbase + gr0;
+            u_re[d] -= r01;
+            u_im[d] -= i01;
+        }
+        if gr1 < k_rem {
+            let d = cbase + gr1;
+            u_re[d] -= r11;
+            u_im[d] -= i11;
+        }
+    }
+}
+
+/// Batched tiled `L_21 = F_21 U_11^{-1}` for small and medium supernodes (`k_s <= 64`).
+/// Each `64`-thread CTA processes `64` coalesced rows of `L_21` using 2x2 blocked `32x33` SMEM
+/// (`17.6 KB f64 / 8.8 KB f32`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn batched_zlu_trsm_l21_kernel<F: Float>(
+    l_re: &mut [F],
+    l_im: &mut [F],
+    snode_meta: &[u32],
+    tiles: &[u32],
+    num_tiles: u32,
+) {
+    let tidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if tidx >= num_tiles as usize {
+        terminate!();
+    }
+    let s = tiles[tidx * 2usize] as usize;
+    let row0 = tiles[tidx * 2usize + 1usize] as usize;
+    let m = s * 9usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let m_off = nrows - k_s;
+
+    let tid = UNIT_POS_X as usize;
+    let stride = CUBE_DIM_X as usize;
+    let r = row0 + tid;
+    let valid_row = r < m_off;
+    let row_g = val_off + k_s + r;
+
+    let mut s_re = Shared::<[F]>::new_slice(comptime!(SMALL_LU_FACTOR_K * SMALL_LU_SMEM_STRIDE));
+    let mut s_im = Shared::<[F]>::new_slice(comptime!(SMALL_LU_FACTOR_K * SMALL_LU_SMEM_STRIDE));
+    let mut inv_re = Shared::<[F]>::new_slice(comptime!(SMALL_LU_FACTOR_K));
+    let mut inv_im = Shared::<[F]>::new_slice(comptime!(SMALL_LU_FACTOR_K));
+
+    let k0 = if k_s < 32usize { k_s } else { 32usize };
+    // Load upper triangle U_00 (k0 x k0) + diagonal inverses.
+    let mut idx = tid;
+    let k0_sq = k0 * k0;
+    while idx < k0_sq {
+        let rr = idx % k0;
+        let cc = idx / k0;
+        if rr <= cc {
+            let g = val_off + rr + cc * nrows;
+            let ur = l_re[g];
+            let ui = l_im[g];
+            if rr == cc {
+                let mag = F::abs(ur) + F::abs(ui);
+                if mag == F::new(0.0_f32) {
+                    inv_re[cc] = F::new(1.0_f32);
+                    inv_im[cc] = F::new(0.0_f32);
+                } else {
+                    inv_re[cc] = zinv_re::<F>(ur, ui);
+                    inv_im[cc] = zinv_im::<F>(ur, ui);
+                }
+            } else {
+                s_re[rr + cc * SMALL_LU_SMEM_STRIDE] = ur;
+                s_im[rr + cc * SMALL_LU_SMEM_STRIDE] = ui;
+            }
+        }
+        idx += stride;
+    }
+    sync_cube();
+
+    if valid_row {
+        let mut c = 0usize;
+        while c < k0 {
+            let mut sum_r = l_re[row_g + c * nrows];
+            let mut sum_i = l_im[row_g + c * nrows];
             let mut p = 0usize;
-            while p < k_s {
-                let ar = l_re[val_off + k_s + row + p * nrows];
-                let ai = l_im[val_off + k_s + row + p * nrows];
-                let br = u_re[col_u + p];
-                let bi = u_im[col_u + p];
-                acc_r += ar * br - ai * bi;
-                acc_i += ar * bi + ai * br;
+            while p < c {
+                let xr = l_re[row_g + p * nrows];
+                let xi = l_im[row_g + p * nrows];
+                let ur = s_re[p + c * SMALL_LU_SMEM_STRIDE];
+                let ui = s_im[p + c * SMALL_LU_SMEM_STRIDE];
+                sum_r -= xr * ur - xi * ui;
+                sum_i -= xr * ui + xi * ur;
                 p += 1usize;
             }
-            let dst = cb_off + row + col * m_off;
-            cb_re[dst] = cb_re[dst] + acc_r;
-            cb_im[dst] = cb_im[dst] + acc_i;
-            idx += stride;
+            let ir = inv_re[c];
+            let ii = inv_im[c];
+            l_re[row_g + c * nrows] = sum_r * ir - sum_i * ii;
+            l_im[row_g + c * nrows] = sum_r * ii + sum_i * ir;
+            c += 1usize;
+        }
+    }
+
+    if k_s > 32usize {
+        let k2 = k_s - 32usize;
+        sync_cube();
+        // Load U_02 (32 x k2) into SMEM.
+        let mut idx2 = tid;
+        let tot02 = 32usize * k2;
+        while idx2 < tot02 {
+            let rr = idx2 % 32usize;
+            let dc = idx2 / 32usize;
+            let g = val_off + rr + (32usize + dc) * nrows;
+            s_re[rr + dc * SMALL_LU_SMEM_STRIDE] = l_re[g];
+            s_im[rr + dc * SMALL_LU_SMEM_STRIDE] = l_im[g];
+            idx2 += stride;
+        }
+        sync_cube();
+
+        if valid_row {
+            let mut dc = 0usize;
+            while dc < k2 {
+                let mut sum_r = l_re[row_g + (32usize + dc) * nrows];
+                let mut sum_i = l_im[row_g + (32usize + dc) * nrows];
+                let mut p = 0usize;
+                while p < 32usize {
+                    let xr = l_re[row_g + p * nrows];
+                    let xi = l_im[row_g + p * nrows];
+                    let ur = s_re[p + dc * SMALL_LU_SMEM_STRIDE];
+                    let ui = s_im[p + dc * SMALL_LU_SMEM_STRIDE];
+                    sum_r -= xr * ur - xi * ui;
+                    sum_i -= xr * ui + xi * ur;
+                    p += 1usize;
+                }
+                l_re[row_g + (32usize + dc) * nrows] = sum_r;
+                l_im[row_g + (32usize + dc) * nrows] = sum_i;
+                dc += 1usize;
+            }
+        }
+        sync_cube();
+
+        // Load U_22 (k2 x k2 upper triangle) + diagonal inverses into SMEM.
+        let mut idx3 = tid;
+        let k2_sq = k2 * k2;
+        while idx3 < k2_sq {
+            let dr = idx3 % k2;
+            let dc = idx3 / k2;
+            if dr <= dc {
+                let g = val_off + (32usize + dr) + (32usize + dc) * nrows;
+                let ur = l_re[g];
+                let ui = l_im[g];
+                if dr == dc {
+                    let mag = F::abs(ur) + F::abs(ui);
+                    if mag == F::new(0.0_f32) {
+                        inv_re[dc] = F::new(1.0_f32);
+                        inv_im[dc] = F::new(0.0_f32);
+                    } else {
+                        inv_re[dc] = zinv_re::<F>(ur, ui);
+                        inv_im[dc] = zinv_im::<F>(ur, ui);
+                    }
+                } else {
+                    s_re[dr + dc * SMALL_LU_SMEM_STRIDE] = ur;
+                    s_im[dr + dc * SMALL_LU_SMEM_STRIDE] = ui;
+                }
+            }
+            idx3 += stride;
+        }
+        sync_cube();
+
+        if valid_row {
+            let mut dc = 0usize;
+            while dc < k2 {
+                let mut sum_r = l_re[row_g + (32usize + dc) * nrows];
+                let mut sum_i = l_im[row_g + (32usize + dc) * nrows];
+                let mut p = 0usize;
+                while p < dc {
+                    let xr = l_re[row_g + (32usize + p) * nrows];
+                    let xi = l_im[row_g + (32usize + p) * nrows];
+                    let ur = s_re[p + dc * SMALL_LU_SMEM_STRIDE];
+                    let ui = s_im[p + dc * SMALL_LU_SMEM_STRIDE];
+                    sum_r -= xr * ur - xi * ui;
+                    sum_i -= xr * ui + xi * ur;
+                    p += 1usize;
+                }
+                let ir = inv_re[dc];
+                let ii = inv_im[dc];
+                l_re[row_g + (32usize + dc) * nrows] = sum_r * ir - sum_i * ii;
+                l_im[row_g + (32usize + dc) * nrows] = sum_r * ii + sum_i * ir;
+                dc += 1usize;
+            }
+        }
+    }
+}
+
+/// Zero-barrier warp-shuffle right upper TRSM `X = F * U^{-1}` for any `1 <= jb <= 64`
+/// (`16` coalesced rows per `32x8` CTA, `12.7 KB f32 / 25.3 KB f64` SMEM).
+#[cube]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn zlu_trsm_l21_warp_impl<F: Float>(
+    l_re: &mut [F],
+    l_im: &mut [F],
+    diag_off: usize,
+    row_base: usize,
+    nrows: usize,
+    nr: usize,
+    jb: usize,
+) {
+    let lane = UNIT_POS_X as usize;
+    let warp = UNIT_POS_Y as usize;
+    let tid = warp * 32usize + lane;
+    let tx = tid & 15usize;
+    let ty = tid >> 4usize;
+
+    let mut su_re = Shared::<[F]>::new_slice(comptime!(SMALL_LU_FACTOR_K * SMALL_LU_SMEM_STRIDE));
+    let mut su_im = Shared::<[F]>::new_slice(comptime!(SMALL_LU_FACTOR_K * SMALL_LU_SMEM_STRIDE));
+    let mut sx_re = Shared::<[F]>::new_slice(comptime!(16usize * SMALL_LU_SMEM_STRIDE));
+    let mut sx_im = Shared::<[F]>::new_slice(comptime!(16usize * SMALL_LU_SMEM_STRIDE));
+
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
+
+    // Phase A: Solve X[:, 0..k0] = F[:, 0..k0] * U_00^{-1} (k0 = min(jb, 32)).
+    let k0 = if jb < 32usize { jb } else { 32usize };
+    if tx < nr {
+        if ty < k0 {
+            let g0 = row_base + tx + ty * nrows;
+            sx_re[tx * SMALL_LU_SMEM_STRIDE + ty] = l_re[g0];
+            sx_im[tx * SMALL_LU_SMEM_STRIDE + ty] = l_im[g0];
+        }
+        if ty + 16usize < k0 {
+            let g1 = row_base + tx + (ty + 16usize) * nrows;
+            sx_re[tx * SMALL_LU_SMEM_STRIDE + ty + 16usize] = l_re[g1];
+            sx_im[tx * SMALL_LU_SMEM_STRIDE + ty + 16usize] = l_im[g1];
+        }
+    }
+    let mut cc = warp;
+    while cc < k0 {
+        if lane <= cc {
+            let g = diag_off + lane + cc * nrows;
+            let ur = l_re[g];
+            let ui = l_im[g];
+            if lane == cc {
+                let mag = F::abs(ur) + F::abs(ui);
+                if mag == zero {
+                    su_re[cc * SMALL_LU_SMEM_STRIDE + cc] = one;
+                    su_im[cc * SMALL_LU_SMEM_STRIDE + cc] = zero;
+                } else {
+                    su_re[cc * SMALL_LU_SMEM_STRIDE + cc] = zinv_re::<F>(ur, ui);
+                    su_im[cc * SMALL_LU_SMEM_STRIDE + cc] = zinv_im::<F>(ur, ui);
+                }
+            } else {
+                su_re[lane * SMALL_LU_SMEM_STRIDE + cc] = ur;
+                su_im[lane * SMALL_LU_SMEM_STRIDE + cc] = ui;
+            }
+        }
+        cc += 8usize;
+    }
+    sync_cube();
+
+    let ra = warp;
+    let rb = warp + 8usize;
+    let mut xar = if ra < nr && lane < k0 {
+        sx_re[ra * SMALL_LU_SMEM_STRIDE + lane]
+    } else {
+        zero
+    };
+    let mut xai = if ra < nr && lane < k0 {
+        sx_im[ra * SMALL_LU_SMEM_STRIDE + lane]
+    } else {
+        zero
+    };
+    let mut xbr = if rb < nr && lane < k0 {
+        sx_re[rb * SMALL_LU_SMEM_STRIDE + lane]
+    } else {
+        zero
+    };
+    let mut xbi = if rb < nr && lane < k0 {
+        sx_im[rb * SMALL_LU_SMEM_STRIDE + lane]
+    } else {
+        zero
+    };
+
+    let mut kk = 0usize;
+    while kk < k0 {
+        if lane == kk {
+            let ir = su_re[kk * SMALL_LU_SMEM_STRIDE + kk];
+            let ii = su_im[kk * SMALL_LU_SMEM_STRIDE + kk];
+            let nar = xar * ir - xai * ii;
+            let nai = xar * ii + xai * ir;
+            xar = nar;
+            xai = nai;
+            let nbr = xbr * ir - xbi * ii;
+            let nbi = xbr * ii + xbi * ir;
+            xbr = nbr;
+            xbi = nbi;
+        }
+        let xkar = plane_shuffle(xar, kk as u32);
+        let xkai = plane_shuffle(xai, kk as u32);
+        let xkbr = plane_shuffle(xbr, kk as u32);
+        let xkbi = plane_shuffle(xbi, kk as u32);
+        if lane > kk && lane < k0 {
+            let ur = su_re[kk * SMALL_LU_SMEM_STRIDE + lane];
+            let ui = su_im[kk * SMALL_LU_SMEM_STRIDE + lane];
+            xar = fma(-xkar, ur, fma(xkai, ui, xar));
+            xai = fma(-xkar, ui, fma(-xkai, ur, xai));
+            xbr = fma(-xkbr, ur, fma(xkbi, ui, xbr));
+            xbi = fma(-xkbr, ui, fma(-xkbi, ur, xbi));
+        }
+        kk += 1usize;
+    }
+    if ra < nr && lane < k0 {
+        sx_re[ra * SMALL_LU_SMEM_STRIDE + lane] = xar;
+        sx_im[ra * SMALL_LU_SMEM_STRIDE + lane] = xai;
+    }
+    if rb < nr && lane < k0 {
+        sx_re[rb * SMALL_LU_SMEM_STRIDE + lane] = xbr;
+        sx_im[rb * SMALL_LU_SMEM_STRIDE + lane] = xbi;
+    }
+    sync_cube();
+
+    if tx < nr {
+        if ty < k0 {
+            let g0 = row_base + tx + ty * nrows;
+            l_re[g0] = sx_re[tx * SMALL_LU_SMEM_STRIDE + ty];
+            l_im[g0] = sx_im[tx * SMALL_LU_SMEM_STRIDE + ty];
+        }
+        if ty + 16usize < k0 {
+            let g1 = row_base + tx + (ty + 16usize) * nrows;
+            l_re[g1] = sx_re[tx * SMALL_LU_SMEM_STRIDE + ty + 16usize];
+            l_im[g1] = sx_im[tx * SMALL_LU_SMEM_STRIDE + ty + 16usize];
+        }
+    }
+
+    if jb > 32usize {
+        let k2 = jb - 32usize;
+        let mut acc0r = if tx < nr && ty < k2 {
+            l_re[row_base + tx + (32usize + ty) * nrows]
+        } else {
+            zero
+        };
+        let mut acc0i = if tx < nr && ty < k2 {
+            l_im[row_base + tx + (32usize + ty) * nrows]
+        } else {
+            zero
+        };
+        let mut acc1r = if tx < nr && ty + 16usize < k2 {
+            l_re[row_base + tx + (48usize + ty) * nrows]
+        } else {
+            zero
+        };
+        let mut acc1i = if tx < nr && ty + 16usize < k2 {
+            l_im[row_base + tx + (48usize + ty) * nrows]
+        } else {
+            zero
+        };
+
+        let mut dc02 = warp;
+        while dc02 < 32usize {
+            if dc02 < k2 {
+                let g = diag_off + lane + (32usize + dc02) * nrows;
+                su_re[lane * SMALL_LU_SMEM_STRIDE + dc02] = l_re[g];
+                su_im[lane * SMALL_LU_SMEM_STRIDE + dc02] = l_im[g];
+            } else {
+                su_re[lane * SMALL_LU_SMEM_STRIDE + dc02] = zero;
+                su_im[lane * SMALL_LU_SMEM_STRIDE + dc02] = zero;
+            }
+            dc02 += 8usize;
+        }
+        sync_cube();
+
+        let x_row = tx * SMALL_LU_SMEM_STRIDE;
+        #[unroll]
+        for p in 0..32usize {
+            let xr = sx_re[x_row + p];
+            let xi = sx_im[x_row + p];
+            let u0r = su_re[p * SMALL_LU_SMEM_STRIDE + ty];
+            let u0i = su_im[p * SMALL_LU_SMEM_STRIDE + ty];
+            let u1r = su_re[p * SMALL_LU_SMEM_STRIDE + ty + 16usize];
+            let u1i = su_im[p * SMALL_LU_SMEM_STRIDE + ty + 16usize];
+            acc0r = fma(-xr, u0r, fma(xi, u0i, acc0r));
+            acc0i = fma(-xr, u0i, fma(-xi, u0r, acc0i));
+            acc1r = fma(-xr, u1r, fma(xi, u1i, acc1r));
+            acc1i = fma(-xr, u1i, fma(-xi, u1r, acc1i));
+        }
+        sync_cube();
+
+        if tx < nr {
+            if ty < k2 {
+                sx_re[x_row + ty] = acc0r;
+                sx_im[x_row + ty] = acc0i;
+            }
+            if ty + 16usize < k2 {
+                sx_re[x_row + ty + 16usize] = acc1r;
+                sx_im[x_row + ty + 16usize] = acc1i;
+            }
+        }
+        let mut dc2 = warp;
+        while dc2 < k2 {
+            if lane <= dc2 {
+                let g = diag_off + (32usize + lane) + (32usize + dc2) * nrows;
+                let ur = l_re[g];
+                let ui = l_im[g];
+                if lane == dc2 {
+                    let mag = F::abs(ur) + F::abs(ui);
+                    if mag == zero {
+                        su_re[dc2 * SMALL_LU_SMEM_STRIDE + dc2] = one;
+                        su_im[dc2 * SMALL_LU_SMEM_STRIDE + dc2] = zero;
+                    } else {
+                        su_re[dc2 * SMALL_LU_SMEM_STRIDE + dc2] = zinv_re::<F>(ur, ui);
+                        su_im[dc2 * SMALL_LU_SMEM_STRIDE + dc2] = zinv_im::<F>(ur, ui);
+                    }
+                } else {
+                    su_re[lane * SMALL_LU_SMEM_STRIDE + dc2] = ur;
+                    su_im[lane * SMALL_LU_SMEM_STRIDE + dc2] = ui;
+                }
+            }
+            dc2 += 8usize;
+        }
+        sync_cube();
+
+        let mut yar = if ra < nr && lane < k2 {
+            sx_re[ra * SMALL_LU_SMEM_STRIDE + lane]
+        } else {
+            zero
+        };
+        let mut yai = if ra < nr && lane < k2 {
+            sx_im[ra * SMALL_LU_SMEM_STRIDE + lane]
+        } else {
+            zero
+        };
+        let mut ybr = if rb < nr && lane < k2 {
+            sx_re[rb * SMALL_LU_SMEM_STRIDE + lane]
+        } else {
+            zero
+        };
+        let mut ybi = if rb < nr && lane < k2 {
+            sx_im[rb * SMALL_LU_SMEM_STRIDE + lane]
+        } else {
+            zero
+        };
+
+        let mut kk2 = 0usize;
+        while kk2 < k2 {
+            if lane == kk2 {
+                let ir = su_re[kk2 * SMALL_LU_SMEM_STRIDE + kk2];
+                let ii = su_im[kk2 * SMALL_LU_SMEM_STRIDE + kk2];
+                let nar = yar * ir - yai * ii;
+                let nai = yar * ii + yai * ir;
+                yar = nar;
+                yai = nai;
+                let nbr = ybr * ir - ybi * ii;
+                let nbi = ybr * ii + ybi * ir;
+                ybr = nbr;
+                ybi = nbi;
+            }
+            let ykar = plane_shuffle(yar, kk2 as u32);
+            let ykai = plane_shuffle(yai, kk2 as u32);
+            let ykbr = plane_shuffle(ybr, kk2 as u32);
+            let ykbi = plane_shuffle(ybi, kk2 as u32);
+            if lane > kk2 && lane < k2 {
+                let ur = su_re[kk2 * SMALL_LU_SMEM_STRIDE + lane];
+                let ui = su_im[kk2 * SMALL_LU_SMEM_STRIDE + lane];
+                yar = fma(-ykar, ur, fma(ykai, ui, yar));
+                yai = fma(-ykar, ui, fma(-ykai, ur, yai));
+                ybr = fma(-ykbr, ur, fma(ykbi, ui, ybr));
+                ybi = fma(-ykbr, ui, fma(-ykbi, ur, ybi));
+            }
+            kk2 += 1usize;
+        }
+        if ra < nr && lane < k2 {
+            sx_re[ra * SMALL_LU_SMEM_STRIDE + lane] = yar;
+            sx_im[ra * SMALL_LU_SMEM_STRIDE + lane] = yai;
+        }
+        if rb < nr && lane < k2 {
+            sx_re[rb * SMALL_LU_SMEM_STRIDE + lane] = ybr;
+            sx_im[rb * SMALL_LU_SMEM_STRIDE + lane] = ybi;
+        }
+        sync_cube();
+
+        if tx < nr {
+            if ty < k2 {
+                let g0 = row_base + tx + (32usize + ty) * nrows;
+                l_re[g0] = sx_re[x_row + ty];
+                l_im[g0] = sx_im[x_row + ty];
+            }
+            if ty + 16usize < k2 {
+                let g1 = row_base + tx + (48usize + ty) * nrows;
+                l_re[g1] = sx_re[x_row + ty + 16usize];
+                l_im[g1] = sx_im[x_row + ty + 16usize];
+            }
+        }
+    }
+}
+
+/// Batched zero-barrier warp-shuffle right upper TRSM `L_21 = F_21 * U_11^{-1}` for `k_s <= 64`
+/// (`16` coalesced rows per `32x8` CTA, `12.7 KB f32 / 25.3 KB f64` SMEM).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn batched_zlu_trsm_l21_warp_kernel<F: Float>(
+    l_re: &mut [F],
+    l_im: &mut [F],
+    snode_meta: &[u32],
+    tiles: &[u32],
+    num_tiles: u32,
+) {
+    let tidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if tidx >= num_tiles as usize {
+        terminate!();
+    }
+    let s = tiles[tidx * 2usize] as usize;
+    let row0 = tiles[tidx * 2usize + 1usize] as usize;
+    let m = s * 9usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let m_off = nrows - k_s;
+
+    let mut nr = m_off - row0;
+    if nr > 16usize {
+        nr = 16usize;
+    }
+    let row_base = val_off + k_s + row0;
+
+    zlu_trsm_l21_warp_impl::<F>(l_re, l_im, val_off, row_base, nrows, nr, k_s);
+}
+
+/// Batched zero-barrier warp-shuffle right upper TRSM step
+/// `L_21[:, j0..j1] = L_21[:, j0..j1] * U_11[j0..j1, j0..j1]^{-1}` (`jb = min(k_s - j0, 64)`)
+/// for level-batched large LU supernodes (`16` rows per `32x8` CTA).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn batched_zlu_trsm_l21_step_warp_kernel<F: Float>(
+    l_re: &mut [F],
+    l_im: &mut [F],
+    snode_meta: &[u32],
+    tiles: &[u32],
+    num_tiles: u32,
+    j0: u32,
+) {
+    let tidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if tidx >= num_tiles as usize {
+        terminate!();
+    }
+    let s = tiles[tidx * 2usize] as usize;
+    let row0 = tiles[tidx * 2usize + 1usize] as usize;
+    let m = s * 9usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let m_off = nrows - k_s;
+
+    let j0_u = j0 as usize;
+    let rem = k_s - j0_u;
+    let jb = if rem < 64usize { rem } else { 64usize };
+    let mut nr = m_off - row0;
+    if nr > 16usize {
+        nr = 16usize;
+    }
+    let diag_off = val_off + j0_u + j0_u * nrows;
+    let row_base = val_off + k_s + row0 + j0_u * nrows;
+
+    zlu_trsm_l21_warp_impl::<F>(l_re, l_im, diag_off, row_base, nrows, nr, jb);
+}
+
+/// Batched trailing GEMM for blocked `L_21` right-TRSM:
+/// `L_21[r, j1 + c] -= sum_{p=j0..j1} L_21[r, p] * U_11[p, j1 + c]` (`j1 = j0 + 64`).
+/// `32x32` tile (`16x16` CTA, `2x2`/thread, `BK = 16`, `16.9 KB f64`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn batched_zlu_l21_gemm_step_kernel<F: Float>(
+    l_re: &mut [F],
+    l_im: &mut [F],
+    snode_meta: &[u32],
+    tasks: &[u32],
+    num_tasks: u32,
+    j0: u32,
+) {
+    let tidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if tidx >= num_tasks as usize {
+        terminate!();
+    }
+    let s = tasks[tidx * 3usize] as usize;
+    let r0 = (tasks[tidx * 3usize + 1usize] as usize) * ZLU_SCHUR_TILE;
+    let c0 = (tasks[tidx * 3usize + 2usize] as usize) * ZLU_SCHUR_TILE;
+    let m = s * 9usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let m_off = nrows - k_s;
+    let j0_u = j0 as usize;
+    let j1 = j0_u + 64usize;
+    let k_rem = k_s - j1;
+
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+
+    let mut sa_re = Shared::<[F]>::new_slice(comptime!(ZLU_SCHUR_SMEM_STRIDE * ZLU_SCHUR_BK));
+    let mut sa_im = Shared::<[F]>::new_slice(comptime!(ZLU_SCHUR_SMEM_STRIDE * ZLU_SCHUR_BK));
+    let mut sb_re = Shared::<[F]>::new_slice(comptime!(ZLU_SCHUR_SMEM_STRIDE * ZLU_SCHUR_BK));
+    let mut sb_im = Shared::<[F]>::new_slice(comptime!(ZLU_SCHUR_SMEM_STRIDE * ZLU_SCHUR_BK));
+
+    let zero = F::new(0.0_f32);
+    let mut r00 = zero;
+    let mut i00 = zero;
+    let mut r10 = zero;
+    let mut i10 = zero;
+    let mut r01 = zero;
+    let mut i01 = zero;
+    let mut r11 = zero;
+    let mut i11 = zero;
+
+    let mut kb = 0usize;
+    while kb < 64usize {
+        // Coalesced load of L_21[r0..r0+32, j0 + kb + ty].
+        let k_a = j0_u + kb + ty;
+        let col_a = val_off + k_s + k_a * nrows;
+        let s_a = ty * ZLU_SCHUR_SMEM_STRIDE + tx;
+        let ar0 = r0 + tx;
+        let ar1 = ar0 + 16usize;
+        if ar0 < m_off {
+            sa_re[s_a] = l_re[col_a + ar0];
+            sa_im[s_a] = l_im[col_a + ar0];
+        } else {
+            sa_re[s_a] = zero;
+            sa_im[s_a] = zero;
+        }
+        if ar1 < m_off {
+            sa_re[s_a + 16usize] = l_re[col_a + ar1];
+            sa_im[s_a + 16usize] = l_im[col_a + ar1];
+        } else {
+            sa_re[s_a + 16usize] = zero;
+            sa_im[s_a + 16usize] = zero;
+        }
+
+        // Coalesced load of U_11[j0 + kb + tx, j1 + c0 + ty / ty+16] along rows (tx).
+        let k_b = j0_u + kb + tx;
+        let s_b = tx * ZLU_SCHUR_SMEM_STRIDE + ty;
+        let bc0 = c0 + ty;
+        let bc1 = bc0 + 16usize;
+        if bc0 < k_rem {
+            let g0 = val_off + k_b + (j1 + bc0) * nrows;
+            sb_re[s_b] = l_re[g0];
+            sb_im[s_b] = l_im[g0];
+        } else {
+            sb_re[s_b] = zero;
+            sb_im[s_b] = zero;
+        }
+        if bc1 < k_rem {
+            let g1 = val_off + k_b + (j1 + bc1) * nrows;
+            sb_re[s_b + 16usize] = l_re[g1];
+            sb_im[s_b + 16usize] = l_im[g1];
+        } else {
+            sb_re[s_b + 16usize] = zero;
+            sb_im[s_b + 16usize] = zero;
+        }
+        sync_cube();
+
+        #[unroll]
+        for kk in 0..ZLU_SCHUR_BK {
+            let k_off = kk * ZLU_SCHUR_SMEM_STRIDE;
+            let a0r = sa_re[k_off + tx];
+            let a0i = sa_im[k_off + tx];
+            let a1r = sa_re[k_off + tx + 16usize];
+            let a1i = sa_im[k_off + tx + 16usize];
+            let b0r = sb_re[k_off + ty];
+            let b0i = sb_im[k_off + ty];
+            let b1r = sb_re[k_off + ty + 16usize];
+            let b1i = sb_im[k_off + ty + 16usize];
+
+            r00 = fma(a0r, b0r, fma(-a0i, b0i, r00));
+            i00 = fma(a0r, b0i, fma(a0i, b0r, i00));
+            r10 = fma(a1r, b0r, fma(-a1i, b0i, r10));
+            i10 = fma(a1r, b0i, fma(a1i, b0r, i10));
+            r01 = fma(a0r, b1r, fma(-a0i, b1i, r01));
+            i01 = fma(a0r, b1i, fma(a0i, b1r, i01));
+            r11 = fma(a1r, b1r, fma(-a1i, b1i, r11));
+            i11 = fma(a1r, b1i, fma(a1i, b1r, i11));
+        }
+        sync_cube();
+        kb += ZLU_SCHUR_BK;
+    }
+
+    let gr0 = r0 + tx;
+    let gr1 = gr0 + 16usize;
+    let gc0 = c0 + ty;
+    let gc1 = gc0 + 16usize;
+
+    if gc0 < k_rem {
+        let cbase = val_off + k_s + (j1 + gc0) * nrows;
+        if gr0 < m_off {
+            let d = cbase + gr0;
+            l_re[d] -= r00;
+            l_im[d] -= i00;
+        }
+        if gr1 < m_off {
+            let d = cbase + gr1;
+            l_re[d] -= r10;
+            l_im[d] -= i10;
+        }
+    }
+    if gc1 < k_rem {
+        let cbase = val_off + k_s + (j1 + gc1) * nrows;
+        if gr0 < m_off {
+            let d = cbase + gr0;
+            l_re[d] -= r01;
+            l_im[d] -= i01;
+        }
+        if gr1 < m_off {
+            let d = cbase + gr1;
+            l_re[d] -= r11;
+            l_im[d] -= i11;
+        }
+    }
+}
+
+/// Batched register-resident tall-skinny LU panel step (`A_11[j0..k_s, j0..j0+jb]`) for
+/// level-batched large LU supernodes (`CubeDim::new_1d(num_warps * 32)`). Delegates to
+/// [`zgetf2_reg_panel_impl`].
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn batched_zlu_panel_step_kernel<F: Float>(
+    l_re: &mut [F],
+    l_im: &mut [F],
+    pivots: &mut [i32],
+    info: &mut [u32],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
+    num_snodes: u32,
+    j0: u32,
+    jb_u32: u32,
+    #[comptime] num_warps: usize,
+    #[comptime] max_jb: usize,
+) {
+    let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bidx >= num_snodes as usize {
+        terminate!();
+    }
+    let s = snode_ids[bidx] as usize;
+    let m = s * 9usize;
+    let col_start = snode_meta[m] as usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let j0_u = j0 as usize;
+    let m_rem = k_s - j0_u;
+
+    zgetf2_reg_panel_impl::<F>(
+        l_re,
+        l_im,
+        pivots,
+        info,
+        val_off + j0_u + j0_u * nrows,
+        nrows,
+        col_start,
+        m_rem,
+        jb_u32 as usize,
+        j0_u,
+        col_start,
+        num_warps,
+        max_jb,
+    );
+}
+
+/// Batched 2-barrier SMEM tall-skinny LU panel step (`A_11[j0..k_s, j0..j0+jb]`) for
+/// level-batched large LU supernodes (`CubeDim::new_1d(num_warps * 32)`). Delegates to
+/// [`zgetf2_smem_panel_impl`].
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn batched_zlu_smem_panel_step_kernel<F: Float>(
+    l_re: &mut [F],
+    l_im: &mut [F],
+    pivots: &mut [i32],
+    info: &mut [u32],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
+    num_snodes: u32,
+    j0: u32,
+    jb_u32: u32,
+    #[comptime] max_m: usize,
+    #[comptime] max_jb: usize,
+    #[comptime] num_warps: usize,
+) {
+    let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bidx >= num_snodes as usize {
+        terminate!();
+    }
+    let s = snode_ids[bidx] as usize;
+    let m = s * 9usize;
+    let col_start = snode_meta[m] as usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let j0_u = j0 as usize;
+    let m_rem = k_s - j0_u;
+
+    zgetf2_smem_panel_impl::<F>(
+        l_re,
+        l_im,
+        pivots,
+        info,
+        val_off + j0_u + j0_u * nrows,
+        nrows,
+        col_start,
+        m_rem,
+        jb_u32 as usize,
+        j0_u,
+        col_start,
+        max_m,
+        max_jb,
+        num_warps,
+    );
+}
+
+/// Batched all-in-SMEM square trailing corner LU finish (`A_11[j0..k_s, j0..k_s]`,
+/// `k_s - j0 <= max_dim`) for level-batched large LU supernodes. Delegates to [`zgetrf_smem_impl`].
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn batched_zlu_corner_step_kernel<F: Float>(
+    l_re: &mut [F],
+    l_im: &mut [F],
+    pivots: &mut [i32],
+    info: &mut [u32],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
+    num_snodes: u32,
+    j0: u32,
+    #[comptime] max_dim: usize,
+) {
+    let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bidx >= num_snodes as usize {
+        terminate!();
+    }
+    let s = snode_ids[bidx] as usize;
+    let m = s * 9usize;
+    let col_start = snode_meta[m] as usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let j0_u = j0 as usize;
+    let rem = k_s - j0_u;
+
+    zgetrf_smem_impl::<F>(
+        l_re,
+        l_im,
+        pivots,
+        info,
+        val_off + j0_u + j0_u * nrows,
+        nrows,
+        col_start,
+        rem,
+        rem,
+        j0_u,
+        col_start,
+        max_dim,
+    );
+}
+
+/// Batched fused right-panel row swaps + zero-barrier warp-shuffle unit-lower TRSM
+/// `A_11[j0..j1, j1..k_s] = L_panel^{-1} * P_panel * A_11[j0..k_s, j1..k_s]` (`jb <= 32`,
+/// `16` columns per `32x8` CTA, `25.3 KB f64 / 12.7 KB f32`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn batched_zlu_panel_swap_trsm_kernel<F: Float>(
+    l_re: &mut [F],
+    l_im: &mut [F],
+    pivots: &[i32],
+    snode_meta: &[u32],
+    tiles: &[u32],
+    num_tiles: u32,
+    j0: u32,
+    jb_u32: u32,
+) {
+    let tidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if tidx >= num_tiles as usize {
+        terminate!();
+    }
+    let s = tiles[tidx * 2usize] as usize;
+    let col0 = tiles[tidx * 2usize + 1usize] as usize;
+    let m = s * 9usize;
+    let col_start = snode_meta[m] as usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let j0_u = j0 as usize;
+    let jb = jb_u32 as usize;
+    let j1 = j0_u + jb;
+    let n_rem = k_s - j1;
+
+    let mut nc = n_rem - col0;
+    if nc > 16usize {
+        nc = 16usize;
+    }
+
+    let lane = UNIT_POS_X as usize;
+    let warp = UNIT_POS_Y as usize;
+    let tid = warp * 32usize + lane;
+
+    let mut sl_re = Shared::<[F]>::new_slice(comptime!(SMALL_LU_FACTOR_K * SMALL_LU_SMEM_STRIDE));
+    let mut sl_im = Shared::<[F]>::new_slice(comptime!(SMALL_LU_FACTOR_K * SMALL_LU_SMEM_STRIDE));
+    let mut su_re = Shared::<[F]>::new_slice(comptime!(16usize * SMALL_LU_SMEM_STRIDE));
+    let mut su_im = Shared::<[F]>::new_slice(comptime!(16usize * SMALL_LU_SMEM_STRIDE));
+    let mut spiv = Shared::<[u32]>::new_slice(comptime!(SMALL_LU_FACTOR_K));
+
+    if tid < jb {
+        spiv[tid] = pivots[col_start + j0_u + tid] as u32;
+    }
+    let diag_off = val_off + j0_u + j0_u * nrows;
+    let mut c0 = warp;
+    while c0 < jb {
+        if lane > c0 && lane < jb {
+            let g = diag_off + lane + c0 * nrows;
+            sl_re[c0 * SMALL_LU_SMEM_STRIDE + lane] = l_re[g];
+            sl_im[c0 * SMALL_LU_SMEM_STRIDE + lane] = l_im[g];
+        }
+        c0 += 8usize;
+    }
+    sync_cube();
+
+    // 1. Apply row swaps j0..j1 across nc trailing columns in parallel.
+    if tid < nc {
+        let c_base = val_off + (j1 + col0 + tid) * nrows;
+        let mut step = 0usize;
+        while step < jb {
+            let p = spiv[step] as usize;
+            let row_k = j0_u + step;
+            if p != row_k {
+                let g0 = c_base + row_k;
+                let g1 = c_base + p;
+                let tr = l_re[g0];
+                let ti = l_im[g0];
+                l_re[g0] = l_re[g1];
+                l_im[g0] = l_im[g1];
+                l_re[g1] = tr;
+                l_im[g1] = ti;
+            }
+            step += 1usize;
+        }
+    }
+    sync_cube();
+
+    // 2. Coalesced load of U_panel[0..jb, 0..nc] into SMEM.
+    let mut c_ld = warp;
+    while c_ld < nc {
+        if lane < jb {
+            let g = val_off + (j0_u + lane) + (j1 + col0 + c_ld) * nrows;
+            su_re[c_ld * SMALL_LU_SMEM_STRIDE + lane] = l_re[g];
+            su_im[c_ld * SMALL_LU_SMEM_STRIDE + lane] = l_im[g];
+        }
+        c_ld += 8usize;
+    }
+    sync_cube();
+
+    // 3. Zero-barrier warp-shuffle unit-lower TRSM (jb <= 32).
+    let zero = F::new(0.0_f32);
+    let ca = warp;
+    let cb = warp + 8usize;
+    let mut uar = if ca < nc && lane < jb {
+        su_re[ca * SMALL_LU_SMEM_STRIDE + lane]
+    } else {
+        zero
+    };
+    let mut uai = if ca < nc && lane < jb {
+        su_im[ca * SMALL_LU_SMEM_STRIDE + lane]
+    } else {
+        zero
+    };
+    let mut ubr = if cb < nc && lane < jb {
+        su_re[cb * SMALL_LU_SMEM_STRIDE + lane]
+    } else {
+        zero
+    };
+    let mut ubi = if cb < nc && lane < jb {
+        su_im[cb * SMALL_LU_SMEM_STRIDE + lane]
+    } else {
+        zero
+    };
+
+    let mut kk = 0usize;
+    while kk < jb {
+        let ukar = plane_shuffle(uar, kk as u32);
+        let ukai = plane_shuffle(uai, kk as u32);
+        let ukbr = plane_shuffle(ubr, kk as u32);
+        let ukbi = plane_shuffle(ubi, kk as u32);
+        if lane > kk && lane < jb {
+            let lr = sl_re[kk * SMALL_LU_SMEM_STRIDE + lane];
+            let li = sl_im[kk * SMALL_LU_SMEM_STRIDE + lane];
+            uar = fma(-lr, ukar, fma(li, ukai, uar));
+            uai = fma(-lr, ukai, fma(-li, ukar, uai));
+            ubr = fma(-lr, ukbr, fma(li, ukbi, ubr));
+            ubi = fma(-lr, ukbi, fma(-li, ukbr, ubi));
+        }
+        kk += 1usize;
+    }
+    if ca < nc && lane < jb {
+        let g = val_off + (j0_u + lane) + (j1 + col0 + ca) * nrows;
+        l_re[g] = uar;
+        l_im[g] = uai;
+    }
+    if cb < nc && lane < jb {
+        let g = val_off + (j0_u + lane) + (j1 + col0 + cb) * nrows;
+        l_re[g] = ubr;
+        l_im[g] = ubi;
+    }
+}
+
+/// Batched trailing GEMM for level-batched `A_11` LU factorization:
+/// `A_11[j1 + r, j1 + c] -= sum_{p=0..jb} A_11[j1 + r, j0 + p] * A_11[j0 + p, j1 + c]`.
+/// `32x32` tile (`16x16` CTA, `2x2`/thread, `BK = 8`, `8.4 KB f64 / 4.2 KB f32`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn batched_zlu_trail_gemm_step_kernel<F: Float>(
+    l_re: &mut [F],
+    l_im: &mut [F],
+    snode_meta: &[u32],
+    tasks: &[u32],
+    num_tasks: u32,
+    j0: u32,
+    jb_u32: u32,
+) {
+    let tidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if tidx >= num_tasks as usize {
+        terminate!();
+    }
+    let s = tasks[tidx * 3usize] as usize;
+    let r0 = (tasks[tidx * 3usize + 1usize] as usize) * ZLU_SCHUR_TILE;
+    let c0 = (tasks[tidx * 3usize + 2usize] as usize) * ZLU_SCHUR_TILE;
+    let m = s * 9usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let j0_u = j0 as usize;
+    let jb = jb_u32 as usize;
+    let j1 = j0_u + jb;
+    let m_rem = k_s - j1;
+
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let tid = ty * 16usize + tx;
+    let ld_ra = tid & 31usize;
+    let ld_ka = tid >> 5usize;
+    let ld_kb = tid & 7usize;
+    let ld_cb = tid >> 3usize;
+
+    let mut sa_re = Shared::<[F]>::new_slice(comptime!(ZLU_SCHUR_SMEM_STRIDE * 8usize));
+    let mut sa_im = Shared::<[F]>::new_slice(comptime!(ZLU_SCHUR_SMEM_STRIDE * 8usize));
+    let mut sb_re = Shared::<[F]>::new_slice(comptime!(ZLU_SCHUR_SMEM_STRIDE * 8usize));
+    let mut sb_im = Shared::<[F]>::new_slice(comptime!(ZLU_SCHUR_SMEM_STRIDE * 8usize));
+
+    let zero = F::new(0.0_f32);
+    let mut r00 = zero;
+    let mut i00 = zero;
+    let mut r10 = zero;
+    let mut i10 = zero;
+    let mut r01 = zero;
+    let mut i01 = zero;
+    let mut r11 = zero;
+    let mut i11 = zero;
+
+    let mut kb = 0usize;
+    while kb < jb {
+        let ka = kb + ld_ka;
+        let ar = r0 + ld_ra;
+        let s_a = ld_ka * ZLU_SCHUR_SMEM_STRIDE + ld_ra;
+        if ka < jb && ar < m_rem {
+            let ga = val_off + (j1 + ar) + (j0_u + ka) * nrows;
+            sa_re[s_a] = l_re[ga];
+            sa_im[s_a] = l_im[ga];
+        } else {
+            sa_re[s_a] = zero;
+            sa_im[s_a] = zero;
+        }
+
+        let k_b = kb + ld_kb;
+        let bc = c0 + ld_cb;
+        let s_b = ld_kb * ZLU_SCHUR_SMEM_STRIDE + ld_cb;
+        if k_b < jb && bc < m_rem {
+            let gb = val_off + (j0_u + k_b) + (j1 + bc) * nrows;
+            sb_re[s_b] = l_re[gb];
+            sb_im[s_b] = l_im[gb];
+        } else {
+            sb_re[s_b] = zero;
+            sb_im[s_b] = zero;
+        }
+        sync_cube();
+
+        #[unroll]
+        for kk in 0..8usize {
+            let k_off = kk * ZLU_SCHUR_SMEM_STRIDE;
+            let a0r = sa_re[k_off + tx];
+            let a0i = sa_im[k_off + tx];
+            let a1r = sa_re[k_off + tx + 16usize];
+            let a1i = sa_im[k_off + tx + 16usize];
+            let b0r = sb_re[k_off + ty];
+            let b0i = sb_im[k_off + ty];
+            let b1r = sb_re[k_off + ty + 16usize];
+            let b1i = sb_im[k_off + ty + 16usize];
+
+            r00 = fma(a0r, b0r, fma(-a0i, b0i, r00));
+            i00 = fma(a0r, b0i, fma(a0i, b0r, i00));
+            r10 = fma(a1r, b0r, fma(-a1i, b0i, r10));
+            i10 = fma(a1r, b0i, fma(a1i, b0r, i10));
+            r01 = fma(a0r, b1r, fma(-a0i, b1i, r01));
+            i01 = fma(a0r, b1i, fma(a0i, b1r, i01));
+            r11 = fma(a1r, b1r, fma(-a1i, b1i, r11));
+            i11 = fma(a1r, b1i, fma(a1i, b1r, i11));
+        }
+        sync_cube();
+        kb += 8usize;
+    }
+
+    let gr0 = r0 + tx;
+    let gr1 = gr0 + 16usize;
+    let gc0 = c0 + ty;
+    let gc1 = gc0 + 16usize;
+
+    if gc0 < m_rem {
+        let cbase = val_off + j1 + (j1 + gc0) * nrows;
+        if gr0 < m_rem {
+            let d = cbase + gr0;
+            l_re[d] -= r00;
+            l_im[d] -= i00;
+        }
+        if gr1 < m_rem {
+            let d = cbase + gr1;
+            l_re[d] -= r10;
+            l_im[d] -= i10;
+        }
+    }
+    if gc1 < m_rem {
+        let cbase = val_off + j1 + (j1 + gc1) * nrows;
+        if gr0 < m_rem {
+            let d = cbase + gr0;
+            l_re[d] -= r01;
+            l_im[d] -= i01;
+        }
+        if gr1 < m_rem {
+            let d = cbase + gr1;
+            l_re[d] -= r11;
+            l_im[d] -= i11;
+        }
+    }
+}
+
+/// Batched deferred left row swaps for level-batched `A_11` LU factorization.
+/// Task tuple: `(s, col0, nc, start_step)` with `nc <= 32` (`CubeDim::new_1d(32)`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn batched_zlu_left_laswp_kernel<F: Float>(
+    l_re: &mut [F],
+    l_im: &mut [F],
+    pivots: &[i32],
+    snode_meta: &[u32],
+    tasks: &[u32],
+    num_tasks: u32,
+) {
+    let tidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if tidx >= num_tasks as usize {
+        terminate!();
+    }
+    let s = tasks[tidx * 4usize] as usize;
+    let col0 = tasks[tidx * 4usize + 1usize] as usize;
+    let nc = tasks[tidx * 4usize + 2usize] as usize;
+    let start_step = tasks[tidx * 4usize + 3usize] as usize;
+    let m = s * 9usize;
+    let col_start = snode_meta[m] as usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+
+    let tid = UNIT_POS_X as usize;
+    let c_base = val_off + (col0 + tid) * nrows;
+
+    let mut spiv = Shared::<[u32]>::new_slice(256usize);
+    let mut base = start_step;
+    while base < k_s {
+        let rem = k_s - base;
+        let chunk = if rem < 256usize { rem } else { 256usize };
+        let mut i = tid;
+        while i < chunk {
+            spiv[i] = pivots[col_start + base + i] as u32;
+            i += 32usize;
+        }
+        sync_cube();
+        if tid < nc {
+            let mut k = 0usize;
+            while k < chunk {
+                let step = base + k;
+                let p = spiv[k] as usize;
+                if p != step {
+                    let g0 = c_base + step;
+                    let g1 = c_base + p;
+                    let tr = l_re[g0];
+                    let ti = l_im[g0];
+                    l_re[g0] = l_re[g1];
+                    l_im[g0] = l_im[g1];
+                    l_re[g1] = tr;
+                    l_im[g1] = ti;
+                }
+                k += 1usize;
+            }
+        }
+        sync_cube();
+        base += 256usize;
+    }
+}
+
+/// Batched tiled `32x32` complex Schur update (`CB_s += L_21 * U_12`, full matrix) for
+/// small and medium supernodes (`k_s <= 64`, `m_off <= 128`).
+/// `16x16` CTA (`2x2` complex elements/thread, `BK = 16`, SMEM `17.1 KB f64 / 8.6 KB f32`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn batched_zlu_schur_tiled_kernel<F: Float>(
+    l_re: &[F],
+    l_im: &[F],
+    u_re: &[F],
+    u_im: &[F],
+    cb_re: &mut [F],
+    cb_im: &mut [F],
+    snode_meta: &[u32],
+    tasks: &[u32],
+    num_tasks: u32,
+) {
+    let tidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if tidx >= num_tasks as usize {
+        terminate!();
+    }
+    let s = tasks[tidx * 3usize] as usize;
+    let r0 = (tasks[tidx * 3usize + 1usize] as usize) * ZLU_SCHUR_TILE;
+    let c0 = (tasks[tidx * 3usize + 2usize] as usize) * ZLU_SCHUR_TILE;
+    let m = s * 9usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let u_off = snode_meta[m + 4usize] as usize;
+    let cb_off = snode_meta[m + 5usize] as usize;
+    let m_off = nrows - k_s;
+
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let ra = r0 + tx;
+    let rb = r0 + tx + 16usize;
+    let ca = c0 + ty;
+    let cb_c = c0 + ty + 16usize;
+
+    // sa: 16 x 33 (k in 0..16, row in 0..32); sb: 32 x 17 (col in 0..32, k in 0..16).
+    let mut sa_re = Shared::<[F]>::new_slice(comptime!(ZLU_SCHUR_BK * ZLU_SCHUR_SMEM_A_STRIDE));
+    let mut sa_im = Shared::<[F]>::new_slice(comptime!(ZLU_SCHUR_BK * ZLU_SCHUR_SMEM_A_STRIDE));
+    let mut sb_re = Shared::<[F]>::new_slice(comptime!(ZLU_SCHUR_TILE * ZLU_SCHUR_SMEM_B_STRIDE));
+    let mut sb_im = Shared::<[F]>::new_slice(comptime!(ZLU_SCHUR_TILE * ZLU_SCHUR_SMEM_B_STRIDE));
+
+    let zero = F::new(0.0_f32);
+    let mut r00 = zero;
+    let mut i00 = zero;
+    let mut r10 = zero;
+    let mut i10 = zero;
+    let mut r01 = zero;
+    let mut i01 = zero;
+    let mut r11 = zero;
+    let mut i11 = zero;
+
+    let mut kb = 0usize;
+    while kb < k_s {
+        let kl = kb + ty;
+        let kl_ok = kl < k_s;
+        let l_col = val_off + k_s + kl * nrows;
+        if kl_ok && ra < m_off {
+            sa_re[ty * ZLU_SCHUR_SMEM_A_STRIDE + tx] = l_re[l_col + ra];
+            sa_im[ty * ZLU_SCHUR_SMEM_A_STRIDE + tx] = l_im[l_col + ra];
+        } else {
+            sa_re[ty * ZLU_SCHUR_SMEM_A_STRIDE + tx] = zero;
+            sa_im[ty * ZLU_SCHUR_SMEM_A_STRIDE + tx] = zero;
+        }
+        if kl_ok && rb < m_off {
+            sa_re[ty * ZLU_SCHUR_SMEM_A_STRIDE + tx + 16usize] = l_re[l_col + rb];
+            sa_im[ty * ZLU_SCHUR_SMEM_A_STRIDE + tx + 16usize] = l_im[l_col + rb];
+        } else {
+            sa_re[ty * ZLU_SCHUR_SMEM_A_STRIDE + tx + 16usize] = zero;
+            sa_im[ty * ZLU_SCHUR_SMEM_A_STRIDE + tx + 16usize] = zero;
+        }
+
+        let ku = kb + tx;
+        let ku_ok = ku < k_s;
+        if ku_ok && ca < m_off {
+            let ug = u_off + ku + ca * k_s;
+            sb_re[ty * ZLU_SCHUR_SMEM_B_STRIDE + tx] = u_re[ug];
+            sb_im[ty * ZLU_SCHUR_SMEM_B_STRIDE + tx] = u_im[ug];
+        } else {
+            sb_re[ty * ZLU_SCHUR_SMEM_B_STRIDE + tx] = zero;
+            sb_im[ty * ZLU_SCHUR_SMEM_B_STRIDE + tx] = zero;
+        }
+        if ku_ok && cb_c < m_off {
+            let ug = u_off + ku + cb_c * k_s;
+            sb_re[(ty + 16usize) * ZLU_SCHUR_SMEM_B_STRIDE + tx] = u_re[ug];
+            sb_im[(ty + 16usize) * ZLU_SCHUR_SMEM_B_STRIDE + tx] = u_im[ug];
+        } else {
+            sb_re[(ty + 16usize) * ZLU_SCHUR_SMEM_B_STRIDE + tx] = zero;
+            sb_im[(ty + 16usize) * ZLU_SCHUR_SMEM_B_STRIDE + tx] = zero;
+        }
+        sync_cube();
+
+        #[unroll]
+        for kk in 0..ZLU_SCHUR_BK {
+            let a_off = kk * ZLU_SCHUR_SMEM_A_STRIDE;
+            let a0r = sa_re[a_off + tx];
+            let a0i = sa_im[a_off + tx];
+            let a1r = sa_re[a_off + tx + 16usize];
+            let a1i = sa_im[a_off + tx + 16usize];
+            let b0r = sb_re[ty * ZLU_SCHUR_SMEM_B_STRIDE + kk];
+            let b0i = sb_im[ty * ZLU_SCHUR_SMEM_B_STRIDE + kk];
+            let b1r = sb_re[(ty + 16usize) * ZLU_SCHUR_SMEM_B_STRIDE + kk];
+            let b1i = sb_im[(ty + 16usize) * ZLU_SCHUR_SMEM_B_STRIDE + kk];
+
+            r00 = fma(a0r, b0r, fma(-a0i, b0i, r00));
+            i00 = fma(a0r, b0i, fma(a0i, b0r, i00));
+            r10 = fma(a1r, b0r, fma(-a1i, b0i, r10));
+            i10 = fma(a1r, b0i, fma(a1i, b0r, i10));
+            r01 = fma(a0r, b1r, fma(-a0i, b1i, r01));
+            i01 = fma(a0r, b1i, fma(a0i, b1r, i01));
+            r11 = fma(a1r, b1r, fma(-a1i, b1i, r11));
+            i11 = fma(a1r, b1i, fma(a1i, b1r, i11));
+        }
+        sync_cube();
+        kb += ZLU_SCHUR_BK;
+    }
+
+    if ra < m_off && ca < m_off {
+        let d = cb_off + ra + ca * m_off;
+        cb_re[d] = cb_re[d] + r00;
+        cb_im[d] = cb_im[d] + i00;
+    }
+    if rb < m_off && ca < m_off {
+        let d = cb_off + rb + ca * m_off;
+        cb_re[d] = cb_re[d] + r10;
+        cb_im[d] = cb_im[d] + i10;
+    }
+    if ra < m_off && cb_c < m_off {
+        let d = cb_off + ra + cb_c * m_off;
+        cb_re[d] = cb_re[d] + r01;
+        cb_im[d] = cb_im[d] + i01;
+    }
+    if rb < m_off && cb_c < m_off {
+        let d = cb_off + rb + cb_c * m_off;
+        cb_re[d] = cb_re[d] + r11;
+        cb_im[d] = cb_im[d] + i11;
+    }
+}
+
+/// Batched tiled `64x64` complex Schur update (`CB_s += L_21 * U_12`, full matrix) for
+/// larger fronts (`96 < m_off <= 640`).
+/// `16x16` CTA (`4x4` complex elements/thread, `BK = 8`, SMEM `16.6 KB f64 / 8.3 KB f32`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn batched_zlu_schur_tiled64_kernel<F: Float>(
+    l_re: &[F],
+    l_im: &[F],
+    u_re: &[F],
+    u_im: &[F],
+    cb_re: &mut [F],
+    cb_im: &mut [F],
+    snode_meta: &[u32],
+    tasks: &[u32],
+    num_tasks: u32,
+) {
+    let tidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if tidx >= num_tasks as usize {
+        terminate!();
+    }
+    let s = tasks[tidx * 3usize] as usize;
+    let r0 = (tasks[tidx * 3usize + 1usize] as usize) * ZLU_SCHUR64_TILE;
+    let c0 = (tasks[tidx * 3usize + 2usize] as usize) * ZLU_SCHUR64_TILE;
+    let m = s * 9usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let u_off = snode_meta[m + 4usize] as usize;
+    let cb_off = snode_meta[m + 5usize] as usize;
+    let m_off = nrows - k_s;
+
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let tid = ty * 16usize + tx;
+    let a_row = tid & 31usize;
+    let a_kk = tid >> 5usize;
+    let b_kk = tid & 7usize;
+    let b_col = tid >> 3usize;
+
+    let mut sa_re = Shared::<[F]>::new_slice(comptime!(ZLU_SCHUR64_BK * ZLU_SCHUR64_SMEM_STRIDE));
+    let mut sa_im = Shared::<[F]>::new_slice(comptime!(ZLU_SCHUR64_BK * ZLU_SCHUR64_SMEM_STRIDE));
+    let mut sb_re = Shared::<[F]>::new_slice(comptime!(ZLU_SCHUR64_BK * ZLU_SCHUR64_SMEM_STRIDE));
+    let mut sb_im = Shared::<[F]>::new_slice(comptime!(ZLU_SCHUR64_BK * ZLU_SCHUR64_SMEM_STRIDE));
+
+    let zero = F::new(0.0_f32);
+    let mut r00 = zero;
+    let mut i00 = zero;
+    let mut r10 = zero;
+    let mut i10 = zero;
+    let mut r20 = zero;
+    let mut i20 = zero;
+    let mut r30 = zero;
+    let mut i30 = zero;
+    let mut r01 = zero;
+    let mut i01 = zero;
+    let mut r11 = zero;
+    let mut i11 = zero;
+    let mut r21 = zero;
+    let mut i21 = zero;
+    let mut r31 = zero;
+    let mut i31 = zero;
+    let mut r02 = zero;
+    let mut i02 = zero;
+    let mut r12 = zero;
+    let mut i12 = zero;
+    let mut r22 = zero;
+    let mut i22 = zero;
+    let mut r32 = zero;
+    let mut i32 = zero;
+    let mut r03 = zero;
+    let mut i03 = zero;
+    let mut r13 = zero;
+    let mut i13 = zero;
+    let mut r23 = zero;
+    let mut i23 = zero;
+    let mut r33 = zero;
+    let mut i33 = zero;
+
+    let mut kb = 0usize;
+    while kb < k_s {
+        let kl = kb + a_kk;
+        let kl_ok = kl < k_s;
+        let l_col = val_off + k_s + kl * nrows;
+        let sa_off = a_kk * ZLU_SCHUR64_SMEM_STRIDE + a_row;
+        let ra0 = r0 + a_row;
+        let ra1 = ra0 + 32usize;
+        if kl_ok && ra0 < m_off {
+            sa_re[sa_off] = l_re[l_col + ra0];
+            sa_im[sa_off] = l_im[l_col + ra0];
+        } else {
+            sa_re[sa_off] = zero;
+            sa_im[sa_off] = zero;
+        }
+        if kl_ok && ra1 < m_off {
+            sa_re[sa_off + 32usize] = l_re[l_col + ra1];
+            sa_im[sa_off + 32usize] = l_im[l_col + ra1];
+        } else {
+            sa_re[sa_off + 32usize] = zero;
+            sa_im[sa_off + 32usize] = zero;
+        }
+
+        let ku = kb + b_kk;
+        let ku_ok = ku < k_s;
+        let sb_off = b_kk * ZLU_SCHUR64_SMEM_STRIDE + b_col;
+        let bc0 = c0 + b_col;
+        let bc1 = bc0 + 32usize;
+        if ku_ok && bc0 < m_off {
+            let ug = u_off + ku + bc0 * k_s;
+            sb_re[sb_off] = u_re[ug];
+            sb_im[sb_off] = u_im[ug];
+        } else {
+            sb_re[sb_off] = zero;
+            sb_im[sb_off] = zero;
+        }
+        if ku_ok && bc1 < m_off {
+            let ug = u_off + ku + bc1 * k_s;
+            sb_re[sb_off + 32usize] = u_re[ug];
+            sb_im[sb_off + 32usize] = u_im[ug];
+        } else {
+            sb_re[sb_off + 32usize] = zero;
+            sb_im[sb_off + 32usize] = zero;
+        }
+        sync_cube();
+
+        #[unroll]
+        for kk in 0..ZLU_SCHUR64_BK {
+            let k_off = kk * ZLU_SCHUR64_SMEM_STRIDE;
+            let a0r = sa_re[k_off + tx];
+            let a0i = sa_im[k_off + tx];
+            let a1r = sa_re[k_off + tx + 16usize];
+            let a1i = sa_im[k_off + tx + 16usize];
+            let a2r = sa_re[k_off + tx + 32usize];
+            let a2i = sa_im[k_off + tx + 32usize];
+            let a3r = sa_re[k_off + tx + 48usize];
+            let a3i = sa_im[k_off + tx + 48usize];
+
+            let b0r = sb_re[k_off + ty];
+            let b0i = sb_im[k_off + ty];
+            r00 = fma(a0r, b0r, fma(-a0i, b0i, r00));
+            i00 = fma(a0r, b0i, fma(a0i, b0r, i00));
+            r10 = fma(a1r, b0r, fma(-a1i, b0i, r10));
+            i10 = fma(a1r, b0i, fma(a1i, b0r, i10));
+            r20 = fma(a2r, b0r, fma(-a2i, b0i, r20));
+            i20 = fma(a2r, b0i, fma(a2i, b0r, i20));
+            r30 = fma(a3r, b0r, fma(-a3i, b0i, r30));
+            i30 = fma(a3r, b0i, fma(a3i, b0r, i30));
+
+            let b1r = sb_re[k_off + ty + 16usize];
+            let b1i = sb_im[k_off + ty + 16usize];
+            r01 = fma(a0r, b1r, fma(-a0i, b1i, r01));
+            i01 = fma(a0r, b1i, fma(a0i, b1r, i01));
+            r11 = fma(a1r, b1r, fma(-a1i, b1i, r11));
+            i11 = fma(a1r, b1i, fma(a1i, b1r, i11));
+            r21 = fma(a2r, b1r, fma(-a2i, b1i, r21));
+            i21 = fma(a2r, b1i, fma(a2i, b1r, i21));
+            r31 = fma(a3r, b1r, fma(-a3i, b1i, r31));
+            i31 = fma(a3r, b1i, fma(a3i, b1r, i31));
+
+            let b2r = sb_re[k_off + ty + 32usize];
+            let b2i = sb_im[k_off + ty + 32usize];
+            r02 = fma(a0r, b2r, fma(-a0i, b2i, r02));
+            i02 = fma(a0r, b2i, fma(a0i, b2r, i02));
+            r12 = fma(a1r, b2r, fma(-a1i, b2i, r12));
+            i12 = fma(a1r, b2i, fma(a1i, b2r, i12));
+            r22 = fma(a2r, b2r, fma(-a2i, b2i, r22));
+            i22 = fma(a2r, b2i, fma(a2i, b2r, i22));
+            r32 = fma(a3r, b2r, fma(-a3i, b2i, r32));
+            i32 = fma(a3r, b2i, fma(a3i, b2r, i32));
+
+            let b3r = sb_re[k_off + ty + 48usize];
+            let b3i = sb_im[k_off + ty + 48usize];
+            r03 = fma(a0r, b3r, fma(-a0i, b3i, r03));
+            i03 = fma(a0r, b3i, fma(a0i, b3r, i03));
+            r13 = fma(a1r, b3r, fma(-a1i, b3i, r13));
+            i13 = fma(a1r, b3i, fma(a1i, b3r, i13));
+            r23 = fma(a2r, b3r, fma(-a2i, b3i, r23));
+            i23 = fma(a2r, b3i, fma(a2i, b3r, i23));
+            r33 = fma(a3r, b3r, fma(-a3i, b3i, r33));
+            i33 = fma(a3r, b3i, fma(a3i, b3r, i33));
+        }
+        sync_cube();
+        kb += ZLU_SCHUR64_BK;
+    }
+
+    let gr0 = r0 + tx;
+    let gr1 = gr0 + 16usize;
+    let gr2 = gr0 + 32usize;
+    let gr3 = gr0 + 48usize;
+    let gc0 = c0 + ty;
+    let gc1 = gc0 + 16usize;
+    let gc2 = gc0 + 32usize;
+    let gc3 = gc0 + 48usize;
+
+    if gc0 < m_off {
+        let cbase = cb_off + gc0 * m_off;
+        if gr0 < m_off {
+            let d = cbase + gr0;
+            cb_re[d] = cb_re[d] + r00;
+            cb_im[d] = cb_im[d] + i00;
+        }
+        if gr1 < m_off {
+            let d = cbase + gr1;
+            cb_re[d] = cb_re[d] + r10;
+            cb_im[d] = cb_im[d] + i10;
+        }
+        if gr2 < m_off {
+            let d = cbase + gr2;
+            cb_re[d] = cb_re[d] + r20;
+            cb_im[d] = cb_im[d] + i20;
+        }
+        if gr3 < m_off {
+            let d = cbase + gr3;
+            cb_re[d] = cb_re[d] + r30;
+            cb_im[d] = cb_im[d] + i30;
+        }
+    }
+    if gc1 < m_off {
+        let cbase = cb_off + gc1 * m_off;
+        if gr0 < m_off {
+            let d = cbase + gr0;
+            cb_re[d] = cb_re[d] + r01;
+            cb_im[d] = cb_im[d] + i01;
+        }
+        if gr1 < m_off {
+            let d = cbase + gr1;
+            cb_re[d] = cb_re[d] + r11;
+            cb_im[d] = cb_im[d] + i11;
+        }
+        if gr2 < m_off {
+            let d = cbase + gr2;
+            cb_re[d] = cb_re[d] + r21;
+            cb_im[d] = cb_im[d] + i21;
+        }
+        if gr3 < m_off {
+            let d = cbase + gr3;
+            cb_re[d] = cb_re[d] + r31;
+            cb_im[d] = cb_im[d] + i31;
+        }
+    }
+    if gc2 < m_off {
+        let cbase = cb_off + gc2 * m_off;
+        if gr0 < m_off {
+            let d = cbase + gr0;
+            cb_re[d] = cb_re[d] + r02;
+            cb_im[d] = cb_im[d] + i02;
+        }
+        if gr1 < m_off {
+            let d = cbase + gr1;
+            cb_re[d] = cb_re[d] + r12;
+            cb_im[d] = cb_im[d] + i12;
+        }
+        if gr2 < m_off {
+            let d = cbase + gr2;
+            cb_re[d] = cb_re[d] + r22;
+            cb_im[d] = cb_im[d] + i22;
+        }
+        if gr3 < m_off {
+            let d = cbase + gr3;
+            cb_re[d] = cb_re[d] + r32;
+            cb_im[d] = cb_im[d] + i32;
+        }
+    }
+    if gc3 < m_off {
+        let cbase = cb_off + gc3 * m_off;
+        if gr0 < m_off {
+            let d = cbase + gr0;
+            cb_re[d] = cb_re[d] + r03;
+            cb_im[d] = cb_im[d] + i03;
+        }
+        if gr1 < m_off {
+            let d = cbase + gr1;
+            cb_re[d] = cb_re[d] + r13;
+            cb_im[d] = cb_im[d] + i13;
+        }
+        if gr2 < m_off {
+            let d = cbase + gr2;
+            cb_re[d] = cb_re[d] + r23;
+            cb_im[d] = cb_im[d] + i23;
+        }
+        if gr3 < m_off {
+            let d = cbase + gr3;
+            cb_re[d] = cb_re[d] + r33;
+            cb_im[d] = cb_im[d] + i33;
         }
     }
 }
@@ -5594,6 +12647,1554 @@ fn batched_zlu_bwd_snode_kernel<F: Float>(
     }
 }
 
+/// Fused small-supernode complex LU forward solve (`k_s <= 32`, `m_off <= 64`, `nrhs <= 4`,
+/// 32 threads/CTA). Supports `op_mode = 0 (NoTrans), 1 (Trans), 2 (ConjTrans)`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn batched_zlu_fwd_small_kernel<F: Float>(
+    l_re: &[F],
+    l_im: &[F],
+    u_re: &[F],
+    u_im: &[F],
+    pivots: &[i32],
+    y_re: &mut [F],
+    y_im: &mut [F],
+    fw_re: &mut [F],
+    fw_im: &mut [F],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
+    num_snodes: u32,
+    n_u32: u32,
+    work_ld_u32: u32,
+    #[comptime] op_mode: u32,
+) {
+    let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bidx >= num_snodes as usize {
+        terminate!();
+    }
+    let rhs = CUBE_POS_Z as usize;
+    let s = snode_ids[bidx] as usize;
+    let m = s * 9usize;
+    let col_start = snode_meta[m] as usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let u_off = snode_meta[m + 4usize] as usize;
+    let fwd_off = snode_meta[m + 8usize] as usize;
+    let m_off = nrows - k_s;
+
+    let tid = UNIT_POS_X as usize;
+    let y_base = col_start + rhs * (n_u32 as usize);
+
+    let mut sy_re = Shared::<[F]>::new_slice(comptime!(ZSOLVE_SMALL_K));
+    let mut sy_im = Shared::<[F]>::new_slice(comptime!(ZSOLVE_SMALL_K));
+
+    if tid < k_s {
+        sy_re[tid] = y_re[y_base + tid];
+        sy_im[tid] = y_im[y_base + tid];
+    }
+    sync_cube();
+
+    if comptime!(op_mode == 0u32) {
+        if tid == 0 {
+            let mut i = 0usize;
+            while i < k_s {
+                let p = pivots[col_start + i] as usize;
+                if p != i {
+                    let tr = sy_re[i];
+                    let ti = sy_im[i];
+                    sy_re[i] = sy_re[p];
+                    sy_im[i] = sy_im[p];
+                    sy_re[p] = tr;
+                    sy_im[p] = ti;
+                }
+                i += 1usize;
+            }
+        }
+        sync_cube();
+        let mut c = 0usize;
+        while c < k_s {
+            let xcr = sy_re[c];
+            let xci = sy_im[c];
+            if tid > c && tid < k_s {
+                let g = val_off + tid + c * nrows;
+                let lr = l_re[g];
+                let li = l_im[g];
+                sy_re[tid] = sy_re[tid] - (lr * xcr - li * xci);
+                sy_im[tid] = sy_im[tid] - (lr * xci + li * xcr);
+            }
+            sync_cube();
+            c += 1usize;
+        }
+    } else {
+        let mut c = 0usize;
+        while c < k_s {
+            if tid == 0 {
+                let g = val_off + c + c * nrows;
+                let dr = l_re[g];
+                let mut di = l_im[g];
+                if comptime!(op_mode == 2u32) {
+                    di = -di;
+                }
+                let ir = zinv_re::<F>(dr, di);
+                let ii = zinv_im::<F>(dr, di);
+                let xr = sy_re[c];
+                let xi = sy_im[c];
+                sy_re[c] = xr * ir - xi * ii;
+                sy_im[c] = xr * ii + xi * ir;
+            }
+            sync_cube();
+            let xcr = sy_re[c];
+            let xci = sy_im[c];
+            if tid > c && tid < k_s {
+                let g = val_off + c + tid * nrows;
+                let ur = l_re[g];
+                let mut ui = l_im[g];
+                if comptime!(op_mode == 2u32) {
+                    ui = -ui;
+                }
+                sy_re[tid] = sy_re[tid] - (ur * xcr - ui * xci);
+                sy_im[tid] = sy_im[tid] - (ur * xci + ui * xcr);
+            }
+            sync_cube();
+            c += 1usize;
+        }
+    }
+
+    if tid < k_s {
+        y_re[y_base + tid] = sy_re[tid];
+        y_im[y_base + tid] = sy_im[tid];
+    }
+
+    if m_off > 0usize {
+        let fw_base = fwd_off + rhs * (work_ld_u32 as usize);
+        let mut r = tid;
+        while r < m_off {
+            let mut acc_r = F::new(0.0_f32);
+            let mut acc_i = F::new(0.0_f32);
+            let mut p = 0usize;
+            while p < k_s {
+                let xr = sy_re[p];
+                let xi = sy_im[p];
+                if comptime!(op_mode == 0u32) {
+                    let g = val_off + k_s + r + p * nrows;
+                    let lr = l_re[g];
+                    let li = l_im[g];
+                    acc_r += lr * xr - li * xi;
+                    acc_i += lr * xi + li * xr;
+                } else {
+                    let g = u_off + p + r * k_s;
+                    let ur = u_re[g];
+                    let mut ui = u_im[g];
+                    if comptime!(op_mode == 2u32) {
+                        ui = -ui;
+                    }
+                    acc_r += ur * xr - ui * xi;
+                    acc_i += ur * xi + ui * xr;
+                }
+                p += 1usize;
+            }
+            fw_re[fw_base + r] = acc_r;
+            fw_im[fw_base + r] = acc_i;
+            r += ZSOLVE_SMALL_K;
+        }
+    }
+}
+
+/// Fused small-supernode complex LU backward solve (`k_s <= 32`, `m_off <= 64`, `nrhs <= 4`,
+/// 32 threads/CTA). Supports `op_mode = 0 (NoTrans), 1 (Trans), 2 (ConjTrans)`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn batched_zlu_bwd_small_kernel<F: Float>(
+    l_re: &[F],
+    l_im: &[F],
+    u_re: &[F],
+    u_im: &[F],
+    pivots: &[i32],
+    snode_rows: &[u32],
+    y_re: &mut [F],
+    y_im: &mut [F],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
+    num_snodes: u32,
+    n_u32: u32,
+    #[comptime] op_mode: u32,
+) {
+    let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bidx >= num_snodes as usize {
+        terminate!();
+    }
+    let rhs = CUBE_POS_Z as usize;
+    let s = snode_ids[bidx] as usize;
+    let m = s * 9usize;
+    let col_start = snode_meta[m] as usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let u_off = snode_meta[m + 4usize] as usize;
+    let row_off = snode_meta[m + 6usize] as usize;
+    let m_off = nrows - k_s;
+
+    let tid = UNIT_POS_X as usize;
+    let y_col = rhs * (n_u32 as usize);
+    let y_base = col_start + y_col;
+
+    let mut sy_re = Shared::<[F]>::new_slice(comptime!(ZSOLVE_SMALL_K));
+    let mut sy_im = Shared::<[F]>::new_slice(comptime!(ZSOLVE_SMALL_K));
+    let mut syo_re = Shared::<[F]>::new_slice(comptime!(ZSOLVE_SMALL_MOFF));
+    let mut syo_im = Shared::<[F]>::new_slice(comptime!(ZSOLVE_SMALL_MOFF));
+
+    if tid < k_s {
+        sy_re[tid] = y_re[y_base + tid];
+        sy_im[tid] = y_im[y_base + tid];
+    }
+    let mut gr = tid;
+    while gr < m_off {
+        let glob_r = snode_rows[row_off + k_s + gr] as usize;
+        syo_re[gr] = y_re[y_col + glob_r];
+        syo_im[gr] = y_im[y_col + glob_r];
+        gr += ZSOLVE_SMALL_K;
+    }
+    sync_cube();
+
+    if m_off > 0usize && tid < k_s {
+        let mut acc_r = F::new(0.0_f32);
+        let mut acc_i = F::new(0.0_f32);
+        let mut r = 0usize;
+        while r < m_off {
+            let yr = syo_re[r];
+            let yi = syo_im[r];
+            if comptime!(op_mode == 0u32) {
+                let g = u_off + tid + r * k_s;
+                let ur = u_re[g];
+                let ui = u_im[g];
+                acc_r += ur * yr - ui * yi;
+                acc_i += ur * yi + ui * yr;
+            } else {
+                let g = val_off + k_s + r + tid * nrows;
+                let lr = l_re[g];
+                let mut li = l_im[g];
+                if comptime!(op_mode == 2u32) {
+                    li = -li;
+                }
+                acc_r += lr * yr - li * yi;
+                acc_i += lr * yi + li * yr;
+            }
+            r += 1usize;
+        }
+        sy_re[tid] = sy_re[tid] - acc_r;
+        sy_im[tid] = sy_im[tid] - acc_i;
+    }
+    sync_cube();
+
+    if comptime!(op_mode == 0u32) {
+        let mut step = 0usize;
+        while step < k_s {
+            let col = k_s - 1usize - step;
+            if tid == 0 {
+                let g = val_off + col + col * nrows;
+                let dr = l_re[g];
+                let di = l_im[g];
+                let ir = zinv_re::<F>(dr, di);
+                let ii = zinv_im::<F>(dr, di);
+                let xr = sy_re[col];
+                let xi = sy_im[col];
+                sy_re[col] = xr * ir - xi * ii;
+                sy_im[col] = xr * ii + xi * ir;
+            }
+            sync_cube();
+            let xcr = sy_re[col];
+            let xci = sy_im[col];
+            if tid < col {
+                let g = val_off + tid + col * nrows;
+                let ur = l_re[g];
+                let ui = l_im[g];
+                sy_re[tid] = sy_re[tid] - (ur * xcr - ui * xci);
+                sy_im[tid] = sy_im[tid] - (ur * xci + ui * xcr);
+            }
+            sync_cube();
+            step += 1usize;
+        }
+    } else {
+        let mut step = 0usize;
+        while step < k_s {
+            let col = k_s - 1usize - step;
+            let xcr = sy_re[col];
+            let xci = sy_im[col];
+            if tid < col {
+                let g = val_off + col + tid * nrows;
+                let lr = l_re[g];
+                let mut li = l_im[g];
+                if comptime!(op_mode == 2u32) {
+                    li = -li;
+                }
+                sy_re[tid] = sy_re[tid] - (lr * xcr - li * xci);
+                sy_im[tid] = sy_im[tid] - (lr * xci + li * xcr);
+            }
+            sync_cube();
+            step += 1usize;
+        }
+        if tid == 0 {
+            let mut step = 0usize;
+            while step < k_s {
+                let i = k_s - 1usize - step;
+                let p = pivots[col_start + i] as usize;
+                if p != i {
+                    let tr = sy_re[i];
+                    let ti = sy_im[i];
+                    sy_re[i] = sy_re[p];
+                    sy_im[i] = sy_im[p];
+                    sy_re[p] = tr;
+                    sy_im[p] = ti;
+                }
+                step += 1usize;
+            }
+        }
+        sync_cube();
+    }
+
+    if tid < k_s {
+        y_re[y_base + tid] = sy_re[tid];
+        y_im[y_base + tid] = sy_im[tid];
+    }
+}
+
+/// Batched medium-supernode complex LU diagonal TRSV (`k_s <= 512`, `nrhs <= 4`, 256 threads/CTA):
+/// Panel-blocked 16-column coalesced triangular solve for `NoTrans` (`op_mode = 0`), `Trans` (`1`),
+/// and `ConjTrans` (`2`) with warp-shuffle on 32-wide plane backends and portable SMEM fallback
+/// (`<= 16.3 KB` SMEM in `f64`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::manual_div_ceil)]
+fn batched_zlu_med_trsv_kernel<F: Float>(
+    l_re: &[F],
+    l_im: &[F],
+    pivots: &[i32],
+    y_re: &mut [F],
+    y_im: &mut [F],
+    snode_meta: &[u32],
+    snode_ids: &[u32],
+    num_snodes: u32,
+    n_u32: u32,
+    #[comptime] is_fwd: bool,
+    #[comptime] op_mode: u32,
+    #[comptime] use_plane: bool,
+    #[comptime] sred_len: usize,
+) {
+    let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bidx >= num_snodes as usize {
+        terminate!();
+    }
+    let rhs = CUBE_POS_Z as usize;
+    let s = snode_ids[bidx] as usize;
+    let m = s * 9usize;
+    let col_start = snode_meta[m] as usize;
+    let k_s = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let y_base = col_start + rhs * (n_u32 as usize);
+
+    let tid = UNIT_POS_X as usize;
+    let lane = tid & 31usize;
+    let warp = tid >> 5usize;
+
+    let mut sy_re = Shared::<[F]>::new_slice(comptime!(ZSOLVE_MED_K));
+    let mut sy_im = Shared::<[F]>::new_slice(comptime!(ZSOLVE_MED_K));
+    let mut sa_re =
+        Shared::<[F]>::new_slice(comptime!(ZSOLVE_TRSV_PANEL * ZSOLVE_TRSV_SMEM_STRIDE));
+    let mut sa_im =
+        Shared::<[F]>::new_slice(comptime!(ZSOLVE_TRSV_PANEL * ZSOLVE_TRSV_SMEM_STRIDE));
+    let mut sred_re = Shared::<[F]>::new_slice(sred_len);
+    let mut sred_im = Shared::<[F]>::new_slice(sred_len);
+
+    let mut idx = tid;
+    while idx < k_s {
+        sy_re[idx] = y_re[y_base + idx];
+        sy_im[idx] = y_im[y_base + idx];
+        idx += 256usize;
+    }
+    sync_cube();
+
+    if comptime!(is_fwd) {
+        if comptime!(op_mode == 0u32) {
+            // Forward NoTrans: apply row swaps, then unit lower-triangular L_11 * x = y.
+            if tid == 0 {
+                let mut i = 0usize;
+                while i < k_s {
+                    let p = pivots[col_start + i] as usize;
+                    if p != i {
+                        let tr = sy_re[i];
+                        let ti = sy_im[i];
+                        sy_re[i] = sy_re[p];
+                        sy_im[i] = sy_im[p];
+                        sy_re[p] = tr;
+                        sy_im[p] = ti;
+                    }
+                    i += 1usize;
+                }
+            }
+            sync_cube();
+
+            let mut c0 = 0usize;
+            while c0 < k_s {
+                let rem = k_s - c0;
+                let mut jb = rem;
+                if jb > ZSOLVE_TRSV_PANEL {
+                    jb = ZSOLVE_TRSV_PANEL;
+                }
+
+                // Load strict lower triangle: sa[c * 17 + lane] = L[c0+lane, c0+c] (c < lane).
+                if lane < jb {
+                    let mut c = warp;
+                    while c < lane {
+                        let g = val_off + (c0 + lane) + (c0 + c) * nrows;
+                        sa_re[c * ZSOLVE_TRSV_SMEM_STRIDE + lane] = l_re[g];
+                        sa_im[c * ZSOLVE_TRSV_SMEM_STRIDE + lane] = l_im[g];
+                        c += 8usize;
+                    }
+                }
+                sync_cube();
+
+                if comptime!(use_plane) {
+                    if warp == 0 {
+                        let mut xr = if lane < jb {
+                            sy_re[c0 + lane]
+                        } else {
+                            F::new(0.0_f32)
+                        };
+                        let mut xi = if lane < jb {
+                            sy_im[c0 + lane]
+                        } else {
+                            F::new(0.0_f32)
+                        };
+                        let mut k = 0usize;
+                        while k < jb {
+                            let xkr = plane_shuffle(xr, k as u32);
+                            let xki = plane_shuffle(xi, k as u32);
+                            if lane > k && lane < jb {
+                                let lr = sa_re[k * ZSOLVE_TRSV_SMEM_STRIDE + lane];
+                                let li = sa_im[k * ZSOLVE_TRSV_SMEM_STRIDE + lane];
+                                xr -= lr * xkr - li * xki;
+                                xi -= lr * xki + li * xkr;
+                            }
+                            k += 1usize;
+                        }
+                        if lane < jb {
+                            sy_re[c0 + lane] = xr;
+                            sy_im[c0 + lane] = xi;
+                        }
+                    }
+                    sync_cube();
+                } else {
+                    let mut k = 0usize;
+                    while k < jb {
+                        let xkr = sy_re[c0 + k];
+                        let xki = sy_im[c0 + k];
+                        if tid > k && tid < jb {
+                            let lr = sa_re[k * ZSOLVE_TRSV_SMEM_STRIDE + tid];
+                            let li = sa_im[k * ZSOLVE_TRSV_SMEM_STRIDE + tid];
+                            sy_re[c0 + tid] -= lr * xkr - li * xki;
+                            sy_im[c0 + tid] -= lr * xki + li * xkr;
+                        }
+                        sync_cube();
+                        k += 1usize;
+                    }
+                }
+
+                let mut r = c0 + jb + tid;
+                while r < k_s {
+                    let col_base = val_off + r + c0 * nrows;
+                    let mut acc_r = F::new(0.0_f32);
+                    let mut acc_i = F::new(0.0_f32);
+                    let mut k = 0usize;
+                    while k < jb {
+                        let g = col_base + k * nrows;
+                        let lr = l_re[g];
+                        let li = l_im[g];
+                        let xkr = sy_re[c0 + k];
+                        let xki = sy_im[c0 + k];
+                        acc_r += lr * xkr - li * xki;
+                        acc_i += lr * xki + li * xkr;
+                        k += 1usize;
+                    }
+                    sy_re[r] -= acc_r;
+                    sy_im[r] -= acc_i;
+                    r += 256usize;
+                }
+
+                c0 += jb;
+            }
+        } else {
+            // Forward Trans/ConjTrans: non-unit lower-triangular op(U_11) * x = y.
+            let mut c0 = 0usize;
+            while c0 < k_s {
+                let rem = k_s - c0;
+                let mut jb = rem;
+                if jb > ZSOLVE_TRSV_PANEL {
+                    jb = ZSOLVE_TRSV_PANEL;
+                }
+
+                // 1. Subtract already-solved sy[0..c0] into sy[c0..c0+jb] via coalesced column dots.
+                if c0 > 0 {
+                    if comptime!(use_plane) {
+                        let k0 = warp * 2usize;
+                        if k0 < jb {
+                            let b0 = val_off + (c0 + k0) * nrows;
+                            let mut ar0 = F::new(0.0_f32);
+                            let mut ai0 = F::new(0.0_f32);
+                            let mut r = lane;
+                            while r < c0 {
+                                let xr = sy_re[r];
+                                let xi = sy_im[r];
+                                let ur = l_re[b0 + r];
+                                let mut ui = l_im[b0 + r];
+                                if comptime!(op_mode == 2u32) {
+                                    ui = -ui;
+                                }
+                                ar0 += ur * xr - ui * xi;
+                                ai0 += ur * xi + ui * xr;
+                                r += 32usize;
+                            }
+                            let d0r = plane_sum(ar0);
+                            let d0i = plane_sum(ai0);
+                            if lane == 0 {
+                                sy_re[c0 + k0] -= d0r;
+                                sy_im[c0 + k0] -= d0i;
+                            }
+                        }
+                        if k0 + 1usize < jb {
+                            let b1 = val_off + (c0 + k0 + 1usize) * nrows;
+                            let mut ar1 = F::new(0.0_f32);
+                            let mut ai1 = F::new(0.0_f32);
+                            let mut r = lane;
+                            while r < c0 {
+                                let xr = sy_re[r];
+                                let xi = sy_im[r];
+                                let ur = l_re[b1 + r];
+                                let mut ui = l_im[b1 + r];
+                                if comptime!(op_mode == 2u32) {
+                                    ui = -ui;
+                                }
+                                ar1 += ur * xr - ui * xi;
+                                ai1 += ur * xi + ui * xr;
+                                r += 32usize;
+                            }
+                            let d1r = plane_sum(ar1);
+                            let d1i = plane_sum(ai1);
+                            if lane == 0 {
+                                sy_re[c0 + k0 + 1usize] -= d1r;
+                                sy_im[c0 + k0 + 1usize] -= d1i;
+                            }
+                        }
+                    } else {
+                        let mut step = 0usize;
+                        while step < 2usize {
+                            let k = warp + step * 8usize;
+                            let mut acc_r = F::new(0.0_f32);
+                            let mut acc_i = F::new(0.0_f32);
+                            if k < jb {
+                                let col_base = val_off + (c0 + k) * nrows;
+                                let mut r = lane;
+                                while r < c0 {
+                                    let ur = l_re[col_base + r];
+                                    let mut ui = l_im[col_base + r];
+                                    if comptime!(op_mode == 2u32) {
+                                        ui = -ui;
+                                    }
+                                    let xr = sy_re[r];
+                                    let xi = sy_im[r];
+                                    acc_r += ur * xr - ui * xi;
+                                    acc_i += ur * xi + ui * xr;
+                                    r += 32usize;
+                                }
+                            }
+                            let wbase = warp * 32usize;
+                            sred_re[wbase + lane] = acc_r;
+                            sred_im[wbase + lane] = acc_i;
+                            sync_cube();
+                            if lane < 16usize {
+                                sred_re[wbase + lane] =
+                                    sred_re[wbase + lane] + sred_re[wbase + lane + 16usize];
+                                sred_im[wbase + lane] =
+                                    sred_im[wbase + lane] + sred_im[wbase + lane + 16usize];
+                            }
+                            sync_cube();
+                            if lane < 8usize {
+                                sred_re[wbase + lane] =
+                                    sred_re[wbase + lane] + sred_re[wbase + lane + 8usize];
+                                sred_im[wbase + lane] =
+                                    sred_im[wbase + lane] + sred_im[wbase + lane + 8usize];
+                            }
+                            sync_cube();
+                            if lane < 4usize {
+                                sred_re[wbase + lane] =
+                                    sred_re[wbase + lane] + sred_re[wbase + lane + 4usize];
+                                sred_im[wbase + lane] =
+                                    sred_im[wbase + lane] + sred_im[wbase + lane + 4usize];
+                            }
+                            sync_cube();
+                            if lane < 2usize {
+                                sred_re[wbase + lane] =
+                                    sred_re[wbase + lane] + sred_re[wbase + lane + 2usize];
+                                sred_im[wbase + lane] =
+                                    sred_im[wbase + lane] + sred_im[wbase + lane + 2usize];
+                            }
+                            sync_cube();
+                            if k < jb && lane == 0 {
+                                sy_re[c0 + k] -= sred_re[wbase] + sred_re[wbase + 1usize];
+                                sy_im[c0 + k] -= sred_im[wbase] + sred_im[wbase + 1usize];
+                            }
+                            sync_cube();
+                            step += 1usize;
+                        }
+                    }
+                }
+
+                // 2. Load upper triangle U_11[c0+lane, c0+c] (lane <= c) into sa[lane * 17 + c].
+                if lane < jb {
+                    let mut c = warp;
+                    while c < jb {
+                        if lane <= c {
+                            let g = val_off + (c0 + lane) + (c0 + c) * nrows;
+                            sa_re[lane * ZSOLVE_TRSV_SMEM_STRIDE + c] = l_re[g];
+                            sa_im[lane * ZSOLVE_TRSV_SMEM_STRIDE + c] = l_im[g];
+                        }
+                        c += 8usize;
+                    }
+                }
+                sync_cube();
+
+                // 3. Solve jb x jb lower-triangular op(U_11) panel.
+                if comptime!(use_plane) {
+                    if warp == 0 {
+                        let mut xr = if lane < jb {
+                            sy_re[c0 + lane]
+                        } else {
+                            F::new(0.0_f32)
+                        };
+                        let mut xi = if lane < jb {
+                            sy_im[c0 + lane]
+                        } else {
+                            F::new(0.0_f32)
+                        };
+                        let mut inv_dr = F::new(0.0_f32);
+                        let mut inv_di = F::new(0.0_f32);
+                        if lane < jb {
+                            let dr = sa_re[lane * ZSOLVE_TRSV_SMEM_STRIDE + lane];
+                            let mut di = sa_im[lane * ZSOLVE_TRSV_SMEM_STRIDE + lane];
+                            if comptime!(op_mode == 2u32) {
+                                di = -di;
+                            }
+                            inv_dr = zinv_re::<F>(dr, di);
+                            inv_di = zinv_im::<F>(dr, di);
+                        }
+                        let mut k = 0usize;
+                        while k < jb {
+                            if lane == k {
+                                let nr = xr * inv_dr - xi * inv_di;
+                                let ni = xr * inv_di + xi * inv_dr;
+                                xr = nr;
+                                xi = ni;
+                            }
+                            let xkr = plane_shuffle(xr, k as u32);
+                            let xki = plane_shuffle(xi, k as u32);
+                            if lane > k && lane < jb {
+                                let ur = sa_re[k * ZSOLVE_TRSV_SMEM_STRIDE + lane];
+                                let mut ui = sa_im[k * ZSOLVE_TRSV_SMEM_STRIDE + lane];
+                                if comptime!(op_mode == 2u32) {
+                                    ui = -ui;
+                                }
+                                xr -= ur * xkr - ui * xki;
+                                xi -= ur * xki + ui * xkr;
+                            }
+                            k += 1usize;
+                        }
+                        if lane < jb {
+                            sy_re[c0 + lane] = xr;
+                            sy_im[c0 + lane] = xi;
+                        }
+                    }
+                    sync_cube();
+                } else {
+                    let mut k = 0usize;
+                    while k < jb {
+                        if tid == k {
+                            let dr = sa_re[k * ZSOLVE_TRSV_SMEM_STRIDE + k];
+                            let mut di = sa_im[k * ZSOLVE_TRSV_SMEM_STRIDE + k];
+                            if comptime!(op_mode == 2u32) {
+                                di = -di;
+                            }
+                            let ir = zinv_re::<F>(dr, di);
+                            let ii = zinv_im::<F>(dr, di);
+                            let xr = sy_re[c0 + k];
+                            let xi = sy_im[c0 + k];
+                            sy_re[c0 + k] = xr * ir - xi * ii;
+                            sy_im[c0 + k] = xr * ii + xi * ir;
+                        }
+                        sync_cube();
+                        let xkr = sy_re[c0 + k];
+                        let xki = sy_im[c0 + k];
+                        if tid > k && tid < jb {
+                            let ur = sa_re[k * ZSOLVE_TRSV_SMEM_STRIDE + tid];
+                            let mut ui = sa_im[k * ZSOLVE_TRSV_SMEM_STRIDE + tid];
+                            if comptime!(op_mode == 2u32) {
+                                ui = -ui;
+                            }
+                            sy_re[c0 + tid] -= ur * xkr - ui * xki;
+                            sy_im[c0 + tid] -= ur * xki + ui * xkr;
+                        }
+                        sync_cube();
+                        k += 1usize;
+                    }
+                }
+
+                c0 += jb;
+            }
+        }
+    } else if comptime!(op_mode == 0u32) {
+        // Backward NoTrans: non-unit upper-triangular U_11 * x = y in 16-col panels bottom-to-top.
+        let num_panels = (k_s + ZSOLVE_TRSV_PANEL - 1usize) / ZSOLVE_TRSV_PANEL;
+        let mut p_step = 0usize;
+        while p_step < num_panels {
+            let p = num_panels - 1usize - p_step;
+            let c0 = p * ZSOLVE_TRSV_PANEL;
+            let rem = k_s - c0;
+            let mut jb = rem;
+            if jb > ZSOLVE_TRSV_PANEL {
+                jb = ZSOLVE_TRSV_PANEL;
+            }
+
+            // Load upper triangle U_11[c0+lane, c0+c] (lane <= c) into sa[c * 17 + lane].
+            if lane < jb {
+                let mut c = warp;
+                while c < jb {
+                    if lane <= c {
+                        let g = val_off + (c0 + lane) + (c0 + c) * nrows;
+                        sa_re[c * ZSOLVE_TRSV_SMEM_STRIDE + lane] = l_re[g];
+                        sa_im[c * ZSOLVE_TRSV_SMEM_STRIDE + lane] = l_im[g];
+                    }
+                    c += 8usize;
+                }
+            }
+            sync_cube();
+
+            if comptime!(use_plane) {
+                if warp == 0 {
+                    let mut xr = if lane < jb {
+                        sy_re[c0 + lane]
+                    } else {
+                        F::new(0.0_f32)
+                    };
+                    let mut xi = if lane < jb {
+                        sy_im[c0 + lane]
+                    } else {
+                        F::new(0.0_f32)
+                    };
+                    let mut inv_dr = F::new(0.0_f32);
+                    let mut inv_di = F::new(0.0_f32);
+                    if lane < jb {
+                        let dr = sa_re[lane * ZSOLVE_TRSV_SMEM_STRIDE + lane];
+                        let di = sa_im[lane * ZSOLVE_TRSV_SMEM_STRIDE + lane];
+                        inv_dr = zinv_re::<F>(dr, di);
+                        inv_di = zinv_im::<F>(dr, di);
+                    }
+                    let mut step = 0usize;
+                    while step < jb {
+                        let k = jb - 1usize - step;
+                        if lane == k {
+                            let nr = xr * inv_dr - xi * inv_di;
+                            let ni = xr * inv_di + xi * inv_dr;
+                            xr = nr;
+                            xi = ni;
+                        }
+                        let xkr = plane_shuffle(xr, k as u32);
+                        let xki = plane_shuffle(xi, k as u32);
+                        if lane < k {
+                            let ur = sa_re[k * ZSOLVE_TRSV_SMEM_STRIDE + lane];
+                            let ui = sa_im[k * ZSOLVE_TRSV_SMEM_STRIDE + lane];
+                            xr -= ur * xkr - ui * xki;
+                            xi -= ur * xki + ui * xkr;
+                        }
+                        step += 1usize;
+                    }
+                    if lane < jb {
+                        sy_re[c0 + lane] = xr;
+                        sy_im[c0 + lane] = xi;
+                    }
+                }
+                sync_cube();
+            } else {
+                let mut step = 0usize;
+                while step < jb {
+                    let k = jb - 1usize - step;
+                    if tid == k {
+                        let dr = sa_re[k * ZSOLVE_TRSV_SMEM_STRIDE + k];
+                        let di = sa_im[k * ZSOLVE_TRSV_SMEM_STRIDE + k];
+                        let ir = zinv_re::<F>(dr, di);
+                        let ii = zinv_im::<F>(dr, di);
+                        let xr = sy_re[c0 + k];
+                        let xi = sy_im[c0 + k];
+                        sy_re[c0 + k] = xr * ir - xi * ii;
+                        sy_im[c0 + k] = xr * ii + xi * ir;
+                    }
+                    sync_cube();
+                    let xkr = sy_re[c0 + k];
+                    let xki = sy_im[c0 + k];
+                    if tid < k {
+                        let ur = sa_re[k * ZSOLVE_TRSV_SMEM_STRIDE + tid];
+                        let ui = sa_im[k * ZSOLVE_TRSV_SMEM_STRIDE + tid];
+                        sy_re[c0 + tid] -= ur * xkr - ui * xki;
+                        sy_im[c0 + tid] -= ur * xki + ui * xkr;
+                    }
+                    sync_cube();
+                    step += 1usize;
+                }
+            }
+
+            // Update remaining upper rows sy[0..c0] with coalesced column reads.
+            let mut r = tid;
+            while r < c0 {
+                let col_base = val_off + r + c0 * nrows;
+                let mut acc_r = F::new(0.0_f32);
+                let mut acc_i = F::new(0.0_f32);
+                let mut k = 0usize;
+                while k < jb {
+                    let g = col_base + k * nrows;
+                    let ur = l_re[g];
+                    let ui = l_im[g];
+                    let xkr = sy_re[c0 + k];
+                    let xki = sy_im[c0 + k];
+                    acc_r += ur * xkr - ui * xki;
+                    acc_i += ur * xki + ui * xkr;
+                    k += 1usize;
+                }
+                sy_re[r] -= acc_r;
+                sy_im[r] -= acc_i;
+                r += 256usize;
+            }
+
+            p_step += 1usize;
+        }
+    } else {
+        // Backward Trans/ConjTrans: unit upper-triangular op(L_11) * x = y, then reverse swaps.
+        let num_panels = (k_s + ZSOLVE_TRSV_PANEL - 1usize) / ZSOLVE_TRSV_PANEL;
+        let mut p_step = 0usize;
+        while p_step < num_panels {
+            let p = num_panels - 1usize - p_step;
+            let c0 = p * ZSOLVE_TRSV_PANEL;
+            let rem = k_s - c0;
+            let mut jb = rem;
+            if jb > ZSOLVE_TRSV_PANEL {
+                jb = ZSOLVE_TRSV_PANEL;
+            }
+
+            // 1. Subtract already-solved sy[c0+jb..k_s] into sy[c0..c0+jb] via coalesced column dots.
+            let tail_start = c0 + jb;
+            if tail_start < k_s {
+                if comptime!(use_plane) {
+                    let k0 = warp * 2usize;
+                    let b0 = val_off + (c0 + k0) * nrows;
+                    let b1 = b0 + nrows;
+                    let mut ar0 = F::new(0.0_f32);
+                    let mut ai0 = F::new(0.0_f32);
+                    let mut ar1 = F::new(0.0_f32);
+                    let mut ai1 = F::new(0.0_f32);
+                    let mut r = tail_start + lane;
+                    while r < k_s {
+                        let xr = sy_re[r];
+                        let xi = sy_im[r];
+                        let l0r = l_re[b0 + r];
+                        let mut l0i = l_im[b0 + r];
+                        let l1r = l_re[b1 + r];
+                        let mut l1i = l_im[b1 + r];
+                        if comptime!(op_mode == 2u32) {
+                            l0i = -l0i;
+                            l1i = -l1i;
+                        }
+                        ar0 += l0r * xr - l0i * xi;
+                        ai0 += l0r * xi + l0i * xr;
+                        ar1 += l1r * xr - l1i * xi;
+                        ai1 += l1r * xi + l1i * xr;
+                        r += 32usize;
+                    }
+                    let d0r = plane_sum(ar0);
+                    let d0i = plane_sum(ai0);
+                    let d1r = plane_sum(ar1);
+                    let d1i = plane_sum(ai1);
+                    if lane == 0 {
+                        sy_re[c0 + k0] -= d0r;
+                        sy_im[c0 + k0] -= d0i;
+                        sy_re[c0 + k0 + 1usize] -= d1r;
+                        sy_im[c0 + k0 + 1usize] -= d1i;
+                    }
+                } else {
+                    let mut step = 0usize;
+                    while step < 2usize {
+                        let k = warp + step * 8usize;
+                        let mut acc_r = F::new(0.0_f32);
+                        let mut acc_i = F::new(0.0_f32);
+                        if k < jb {
+                            let col_base = val_off + (c0 + k) * nrows;
+                            let mut r = tail_start + lane;
+                            while r < k_s {
+                                let lr = l_re[col_base + r];
+                                let mut li = l_im[col_base + r];
+                                if comptime!(op_mode == 2u32) {
+                                    li = -li;
+                                }
+                                let xr = sy_re[r];
+                                let xi = sy_im[r];
+                                acc_r += lr * xr - li * xi;
+                                acc_i += lr * xi + li * xr;
+                                r += 32usize;
+                            }
+                        }
+                        let wbase = warp * 32usize;
+                        sred_re[wbase + lane] = acc_r;
+                        sred_im[wbase + lane] = acc_i;
+                        sync_cube();
+                        if lane < 16usize {
+                            sred_re[wbase + lane] =
+                                sred_re[wbase + lane] + sred_re[wbase + lane + 16usize];
+                            sred_im[wbase + lane] =
+                                sred_im[wbase + lane] + sred_im[wbase + lane + 16usize];
+                        }
+                        sync_cube();
+                        if lane < 8usize {
+                            sred_re[wbase + lane] =
+                                sred_re[wbase + lane] + sred_re[wbase + lane + 8usize];
+                            sred_im[wbase + lane] =
+                                sred_im[wbase + lane] + sred_im[wbase + lane + 8usize];
+                        }
+                        sync_cube();
+                        if lane < 4usize {
+                            sred_re[wbase + lane] =
+                                sred_re[wbase + lane] + sred_re[wbase + lane + 4usize];
+                            sred_im[wbase + lane] =
+                                sred_im[wbase + lane] + sred_im[wbase + lane + 4usize];
+                        }
+                        sync_cube();
+                        if lane < 2usize {
+                            sred_re[wbase + lane] =
+                                sred_re[wbase + lane] + sred_re[wbase + lane + 2usize];
+                            sred_im[wbase + lane] =
+                                sred_im[wbase + lane] + sred_im[wbase + lane + 2usize];
+                        }
+                        sync_cube();
+                        if k < jb && lane == 0 {
+                            sy_re[c0 + k] -= sred_re[wbase] + sred_re[wbase + 1usize];
+                            sy_im[c0 + k] -= sred_im[wbase] + sred_im[wbase + 1usize];
+                        }
+                        sync_cube();
+                        step += 1usize;
+                    }
+                }
+            }
+
+            // 2. Load strict lower triangle L_11[c0+lane, c0+r] (r < lane) into sa[lane * 17 + r].
+            if lane < jb {
+                let mut r = warp;
+                while r < lane {
+                    let g = val_off + (c0 + lane) + (c0 + r) * nrows;
+                    sa_re[lane * ZSOLVE_TRSV_SMEM_STRIDE + r] = l_re[g];
+                    sa_im[lane * ZSOLVE_TRSV_SMEM_STRIDE + r] = l_im[g];
+                    r += 8usize;
+                }
+            }
+            sync_cube();
+
+            // 3. Solve jb x jb unit upper-triangular op(L_11) panel.
+            if comptime!(use_plane) {
+                if warp == 0 {
+                    let mut xr = if lane < jb {
+                        sy_re[c0 + lane]
+                    } else {
+                        F::new(0.0_f32)
+                    };
+                    let mut xi = if lane < jb {
+                        sy_im[c0 + lane]
+                    } else {
+                        F::new(0.0_f32)
+                    };
+                    let mut step = 0usize;
+                    while step < jb {
+                        let k = jb - 1usize - step;
+                        let xkr = plane_shuffle(xr, k as u32);
+                        let xki = plane_shuffle(xi, k as u32);
+                        if lane < k {
+                            let lr = sa_re[k * ZSOLVE_TRSV_SMEM_STRIDE + lane];
+                            let mut li = sa_im[k * ZSOLVE_TRSV_SMEM_STRIDE + lane];
+                            if comptime!(op_mode == 2u32) {
+                                li = -li;
+                            }
+                            xr -= lr * xkr - li * xki;
+                            xi -= lr * xki + li * xkr;
+                        }
+                        step += 1usize;
+                    }
+                    if lane < jb {
+                        sy_re[c0 + lane] = xr;
+                        sy_im[c0 + lane] = xi;
+                    }
+                }
+                sync_cube();
+            } else {
+                let mut step = 0usize;
+                while step < jb {
+                    let k = jb - 1usize - step;
+                    let xkr = sy_re[c0 + k];
+                    let xki = sy_im[c0 + k];
+                    if tid < k {
+                        let lr = sa_re[k * ZSOLVE_TRSV_SMEM_STRIDE + tid];
+                        let mut li = sa_im[k * ZSOLVE_TRSV_SMEM_STRIDE + tid];
+                        if comptime!(op_mode == 2u32) {
+                            li = -li;
+                        }
+                        sy_re[c0 + tid] -= lr * xkr - li * xki;
+                        sy_im[c0 + tid] -= lr * xki + li * xkr;
+                    }
+                    sync_cube();
+                    step += 1usize;
+                }
+            }
+
+            p_step += 1usize;
+        }
+
+        if tid == 0 {
+            let mut step = 0usize;
+            while step < k_s {
+                let i = k_s - 1usize - step;
+                let p = pivots[col_start + i] as usize;
+                if p != i {
+                    let tr = sy_re[i];
+                    let ti = sy_im[i];
+                    sy_re[i] = sy_re[p];
+                    sy_im[i] = sy_im[p];
+                    sy_re[p] = tr;
+                    sy_im[p] = ti;
+                }
+                step += 1usize;
+            }
+        }
+        sync_cube();
+    }
+
+    let mut out = tid;
+    while out < k_s {
+        y_re[y_base + out] = sy_re[out];
+        y_im[y_base + out] = sy_im[out];
+        out += 256usize;
+    }
+}
+
+/// Level-batched tiled complex LU forward GEMV (`NoTrans`: `fwd_work = L_21 * y_1`).
+/// `32 x 8` CTA computes `32` coalesced rows across `8` parallel K-slices.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn batched_zlu_fwd_gemv_nt_kernel<F: Float>(
+    l_re: &[F],
+    l_im: &[F],
+    y_re: &[F],
+    y_im: &[F],
+    fw_re: &mut [F],
+    fw_im: &mut [F],
+    snode_meta: &[u32],
+    tiles: &[u32],
+    num_tiles: u32,
+    ld_y: u32,
+    ld_work: u32,
+) {
+    let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bidx >= num_tiles as usize {
+        terminate!();
+    }
+    let rhs = CUBE_POS_Z as usize;
+    let y_base = rhs * (ld_y as usize);
+    let w_base = rhs * (ld_work as usize);
+
+    let s = tiles[bidx * 2usize] as usize;
+    let r0 = tiles[bidx * 2usize + 1usize] as usize;
+
+    let m = s * 9usize;
+    let col_start = snode_meta[m] as usize;
+    let ncols = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let fwd_off = snode_meta[m + 8usize] as usize;
+    let m_off = nrows - ncols;
+
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let row = r0 + tx;
+    let valid_row = row < m_off;
+
+    let mut p_re = Shared::<[F]>::new_slice(comptime!(ZSOLVE_GEMV_KSLICES * ZSOLVE_GEMV_STRIDE));
+    let mut p_im = Shared::<[F]>::new_slice(comptime!(ZSOLVE_GEMV_KSLICES * ZSOLVE_GEMV_STRIDE));
+    let zero = F::new(0.0_f32);
+    let mut acc_r = zero;
+    let mut acc_i = zero;
+
+    if valid_row {
+        let mut col = ty;
+        let mut a_idx = val_off + (ncols + row) + ty * nrows;
+        let col_step = ZSOLVE_GEMV_KSLICES * nrows;
+        let y_off = y_base + col_start;
+        while col < ncols {
+            let lr = l_re[a_idx];
+            let li = l_im[a_idx];
+            let yr = y_re[y_off + col];
+            let yi = y_im[y_off + col];
+            acc_r += lr * yr - li * yi;
+            acc_i += lr * yi + li * yr;
+            a_idx += col_step;
+            col += ZSOLVE_GEMV_KSLICES;
+        }
+    }
+
+    p_re[ty * ZSOLVE_GEMV_STRIDE + tx] = acc_r;
+    p_im[ty * ZSOLVE_GEMV_STRIDE + tx] = acc_i;
+    sync_cube();
+
+    if ty == 0 && valid_row {
+        let sum_r = p_re[tx]
+            + p_re[ZSOLVE_GEMV_STRIDE + tx]
+            + p_re[2usize * ZSOLVE_GEMV_STRIDE + tx]
+            + p_re[3usize * ZSOLVE_GEMV_STRIDE + tx]
+            + p_re[4usize * ZSOLVE_GEMV_STRIDE + tx]
+            + p_re[5usize * ZSOLVE_GEMV_STRIDE + tx]
+            + p_re[6usize * ZSOLVE_GEMV_STRIDE + tx]
+            + p_re[7usize * ZSOLVE_GEMV_STRIDE + tx];
+        let sum_i = p_im[tx]
+            + p_im[ZSOLVE_GEMV_STRIDE + tx]
+            + p_im[2usize * ZSOLVE_GEMV_STRIDE + tx]
+            + p_im[3usize * ZSOLVE_GEMV_STRIDE + tx]
+            + p_im[4usize * ZSOLVE_GEMV_STRIDE + tx]
+            + p_im[5usize * ZSOLVE_GEMV_STRIDE + tx]
+            + p_im[6usize * ZSOLVE_GEMV_STRIDE + tx]
+            + p_im[7usize * ZSOLVE_GEMV_STRIDE + tx];
+        fw_re[w_base + fwd_off + row] = sum_r;
+        fw_im[w_base + fwd_off + row] = sum_i;
+    }
+}
+
+/// Level-batched tiled complex LU forward GEMV (`Trans`/`ConjTrans`: `fwd_work = op(U_12) * y_1`).
+/// `256` threads (`8` warps x `2` rows = `16` rows/CTA) cache `256`-element chunks of `y_1`
+/// in SMEM and stream `U_12` (`k_s x m_off` col-major) with 100% coalesced reads.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn batched_zlu_fwd_gemv_t_kernel<F: Float>(
+    u_re: &[F],
+    u_im: &[F],
+    y_re: &[F],
+    y_im: &[F],
+    fw_re: &mut [F],
+    fw_im: &mut [F],
+    snode_meta: &[u32],
+    tiles: &[u32],
+    num_tiles: u32,
+    ld_y: u32,
+    ld_work: u32,
+    #[comptime] is_conj: bool,
+    #[comptime] use_plane: bool,
+    #[comptime] sred_len: usize,
+) {
+    let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bidx >= num_tiles as usize {
+        terminate!();
+    }
+    let rhs = CUBE_POS_Z as usize;
+    let y_col = rhs * (ld_y as usize);
+    let w_base = rhs * (ld_work as usize);
+
+    let s = tiles[bidx * 2usize] as usize;
+    let r0 = tiles[bidx * 2usize + 1usize] as usize;
+
+    let m = s * 9usize;
+    let col_start = snode_meta[m] as usize;
+    let ncols = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let u_off = snode_meta[m + 4usize] as usize;
+    let fwd_off = snode_meta[m + 8usize] as usize;
+    let m_off = nrows - ncols;
+
+    let tid = UNIT_POS_X as usize;
+    let warp = tid >> 5usize;
+    let lane = tid & 31usize;
+    let row0 = r0 + warp * 2usize;
+    let row1 = row0 + 1usize;
+    let valid0 = row0 < m_off;
+    let valid1 = row1 < m_off;
+
+    let mut sy_re = Shared::<[F]>::new_slice(256usize);
+    let mut sy_im = Shared::<[F]>::new_slice(256usize);
+    let mut sr_re = Shared::<[F]>::new_slice(comptime!(sred_len));
+    let mut sr_im = Shared::<[F]>::new_slice(comptime!(sred_len));
+
+    let zero = F::new(0.0_f32);
+    let mut acc0_r = zero;
+    let mut acc0_i = zero;
+    let mut acc1_r = zero;
+    let mut acc1_i = zero;
+
+    let u_col0 = u_off + row0 * ncols;
+    let u_col1 = u_off + row1 * ncols;
+
+    let mut k_base = 0usize;
+    while k_base < ncols {
+        let gk = k_base + tid;
+        if gk < ncols {
+            sy_re[tid] = y_re[y_col + col_start + gk];
+            sy_im[tid] = y_im[y_col + col_start + gk];
+        } else {
+            sy_re[tid] = zero;
+            sy_im[tid] = zero;
+        }
+        sync_cube();
+
+        let rem = ncols - k_base;
+        let mut chunk = 256usize;
+        if rem < 256usize {
+            chunk = rem;
+        }
+        let mut j = lane;
+        while j < chunk {
+            let yr = sy_re[j];
+            let yi = sy_im[j];
+            if valid0 {
+                let ur = u_re[u_col0 + k_base + j];
+                let mut ui = u_im[u_col0 + k_base + j];
+                if comptime!(is_conj) {
+                    ui = -ui;
+                }
+                acc0_r += ur * yr - ui * yi;
+                acc0_i += ur * yi + ui * yr;
+            }
+            if valid1 {
+                let ur = u_re[u_col1 + k_base + j];
+                let mut ui = u_im[u_col1 + k_base + j];
+                if comptime!(is_conj) {
+                    ui = -ui;
+                }
+                acc1_r += ur * yr - ui * yi;
+                acc1_i += ur * yi + ui * yr;
+            }
+            j += 32usize;
+        }
+        sync_cube();
+        k_base += 256usize;
+    }
+
+    if comptime!(use_plane) {
+        let sum0_r = plane_sum(acc0_r);
+        let sum0_i = plane_sum(acc0_i);
+        let sum1_r = plane_sum(acc1_r);
+        let sum1_i = plane_sum(acc1_i);
+        if lane == 0 {
+            if valid0 {
+                fw_re[w_base + fwd_off + row0] = sum0_r;
+                fw_im[w_base + fwd_off + row0] = sum0_i;
+            }
+            if valid1 {
+                fw_re[w_base + fwd_off + row1] = sum1_r;
+                fw_im[w_base + fwd_off + row1] = sum1_i;
+            }
+        }
+    } else {
+        sr_re[tid] = acc0_r;
+        sr_im[tid] = acc0_i;
+        sync_cube();
+        let mut stride = 16usize;
+        while stride >= 1usize {
+            if lane < stride {
+                let or = sr_re[tid + stride];
+                let oi = sr_im[tid + stride];
+                sr_re[tid] = sr_re[tid] + or;
+                sr_im[tid] = sr_im[tid] + oi;
+            }
+            sync_cube();
+            stride >>= 1usize;
+        }
+        if lane == 0 && valid0 {
+            fw_re[w_base + fwd_off + row0] = sr_re[tid];
+            fw_im[w_base + fwd_off + row0] = sr_im[tid];
+        }
+        sync_cube();
+
+        sr_re[tid] = acc1_r;
+        sr_im[tid] = acc1_i;
+        sync_cube();
+        let mut stride2 = 16usize;
+        while stride2 >= 1usize {
+            if lane < stride2 {
+                let or = sr_re[tid + stride2];
+                let oi = sr_im[tid + stride2];
+                sr_re[tid] = sr_re[tid] + or;
+                sr_im[tid] = sr_im[tid] + oi;
+            }
+            sync_cube();
+            stride2 >>= 1usize;
+        }
+        if lane == 0 && valid1 {
+            fw_re[w_base + fwd_off + row1] = sr_re[tid];
+            fw_im[w_base + fwd_off + row1] = sr_im[tid];
+        }
+    }
+}
+
+/// Level-batched tiled complex LU backward GEMV (`NoTrans`: `y_1 -= U_12 * y_off`).
+/// `32 x 8` CTA computes `32` coalesced rows of `U_12` (`k_s x m_off` col-major) across `8` K-slices.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn batched_zlu_bwd_gemv_nt_kernel<F: Float>(
+    u_re: &[F],
+    u_im: &[F],
+    snode_rows: &[u32],
+    y_re: &mut [F],
+    y_im: &mut [F],
+    snode_meta: &[u32],
+    tiles: &[u32],
+    num_tiles: u32,
+    ld_y: u32,
+) {
+    let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bidx >= num_tiles as usize {
+        terminate!();
+    }
+    let rhs = CUBE_POS_Z as usize;
+    let y_col = rhs * (ld_y as usize);
+
+    let s = tiles[bidx * 2usize] as usize;
+    let r0 = tiles[bidx * 2usize + 1usize] as usize;
+
+    let m = s * 9usize;
+    let col_start = snode_meta[m] as usize;
+    let ncols = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let u_off = snode_meta[m + 4usize] as usize;
+    let row_off = snode_meta[m + 6usize] as usize;
+    let m_off = nrows - ncols;
+
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let row = r0 + tx;
+    let valid_row = row < ncols;
+
+    let mut p_re = Shared::<[F]>::new_slice(comptime!(ZSOLVE_GEMV_KSLICES * ZSOLVE_GEMV_STRIDE));
+    let mut p_im = Shared::<[F]>::new_slice(comptime!(ZSOLVE_GEMV_KSLICES * ZSOLVE_GEMV_STRIDE));
+    let zero = F::new(0.0_f32);
+    let mut acc_r = zero;
+    let mut acc_i = zero;
+
+    if valid_row {
+        let mut col = ty;
+        let mut u_idx = u_off + row + ty * ncols;
+        let col_step = ZSOLVE_GEMV_KSLICES * ncols;
+        while col < m_off {
+            let glob_r = snode_rows[row_off + ncols + col] as usize;
+            let ur = u_re[u_idx];
+            let ui = u_im[u_idx];
+            let yr = y_re[y_col + glob_r];
+            let yi = y_im[y_col + glob_r];
+            acc_r += ur * yr - ui * yi;
+            acc_i += ur * yi + ui * yr;
+            u_idx += col_step;
+            col += ZSOLVE_GEMV_KSLICES;
+        }
+    }
+
+    p_re[ty * ZSOLVE_GEMV_STRIDE + tx] = acc_r;
+    p_im[ty * ZSOLVE_GEMV_STRIDE + tx] = acc_i;
+    sync_cube();
+
+    if ty == 0 && valid_row {
+        let sum_r = p_re[tx]
+            + p_re[ZSOLVE_GEMV_STRIDE + tx]
+            + p_re[2usize * ZSOLVE_GEMV_STRIDE + tx]
+            + p_re[3usize * ZSOLVE_GEMV_STRIDE + tx]
+            + p_re[4usize * ZSOLVE_GEMV_STRIDE + tx]
+            + p_re[5usize * ZSOLVE_GEMV_STRIDE + tx]
+            + p_re[6usize * ZSOLVE_GEMV_STRIDE + tx]
+            + p_re[7usize * ZSOLVE_GEMV_STRIDE + tx];
+        let sum_i = p_im[tx]
+            + p_im[ZSOLVE_GEMV_STRIDE + tx]
+            + p_im[2usize * ZSOLVE_GEMV_STRIDE + tx]
+            + p_im[3usize * ZSOLVE_GEMV_STRIDE + tx]
+            + p_im[4usize * ZSOLVE_GEMV_STRIDE + tx]
+            + p_im[5usize * ZSOLVE_GEMV_STRIDE + tx]
+            + p_im[6usize * ZSOLVE_GEMV_STRIDE + tx]
+            + p_im[7usize * ZSOLVE_GEMV_STRIDE + tx];
+        let dst = y_col + col_start + row;
+        y_re[dst] = y_re[dst] - sum_r;
+        y_im[dst] = y_im[dst] - sum_i;
+    }
+}
+
+/// Level-batched tiled complex LU backward GEMV (`Trans`/`ConjTrans`: `y_1 -= op(L_21) * y_off`).
+/// `256` threads (`8` warps x `2` cols = `16` cols/CTA) cooperatively gather `256`-element
+/// chunks of `y_off` into SMEM and stream `L_21` with 100% coalesced reads.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn batched_zlu_bwd_gemv_t_kernel<F: Float>(
+    l_re: &[F],
+    l_im: &[F],
+    snode_rows: &[u32],
+    y_re: &mut [F],
+    y_im: &mut [F],
+    snode_meta: &[u32],
+    tiles: &[u32],
+    num_tiles: u32,
+    ld_y: u32,
+    #[comptime] is_conj: bool,
+    #[comptime] use_plane: bool,
+    #[comptime] sred_len: usize,
+) {
+    let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bidx >= num_tiles as usize {
+        terminate!();
+    }
+    let rhs = CUBE_POS_Z as usize;
+    let y_col = rhs * (ld_y as usize);
+
+    let s = tiles[bidx * 2usize] as usize;
+    let c0 = tiles[bidx * 2usize + 1usize] as usize;
+
+    let m = s * 9usize;
+    let col_start = snode_meta[m] as usize;
+    let ncols = snode_meta[m + 1usize] as usize;
+    let nrows = snode_meta[m + 2usize] as usize;
+    let val_off = snode_meta[m + 3usize] as usize;
+    let row_off = snode_meta[m + 6usize] as usize;
+    let m_off = nrows - ncols;
+
+    let tid = UNIT_POS_X as usize;
+    let warp = tid >> 5usize;
+    let lane = tid & 31usize;
+    let col0 = c0 + warp * 2usize;
+    let col1 = col0 + 1usize;
+    let valid0 = col0 < ncols;
+    let valid1 = col1 < ncols;
+
+    let mut sy_re = Shared::<[F]>::new_slice(256usize);
+    let mut sy_im = Shared::<[F]>::new_slice(256usize);
+    let mut sr_re = Shared::<[F]>::new_slice(comptime!(sred_len));
+    let mut sr_im = Shared::<[F]>::new_slice(comptime!(sred_len));
+
+    let zero = F::new(0.0_f32);
+    let mut acc0_r = zero;
+    let mut acc0_i = zero;
+    let mut acc1_r = zero;
+    let mut acc1_i = zero;
+
+    let l_col0 = val_off + ncols + col0 * nrows;
+    let l_col1 = val_off + ncols + col1 * nrows;
+
+    let mut r_base = 0usize;
+    while r_base < m_off {
+        let gr = r_base + tid;
+        if gr < m_off {
+            let glob_r = snode_rows[row_off + ncols + gr] as usize;
+            sy_re[tid] = y_re[y_col + glob_r];
+            sy_im[tid] = y_im[y_col + glob_r];
+        } else {
+            sy_re[tid] = zero;
+            sy_im[tid] = zero;
+        }
+        sync_cube();
+
+        let rem = m_off - r_base;
+        let mut chunk = 256usize;
+        if rem < 256usize {
+            chunk = rem;
+        }
+        let mut j = lane;
+        while j < chunk {
+            let yr = sy_re[j];
+            let yi = sy_im[j];
+            if valid0 {
+                let lr = l_re[l_col0 + r_base + j];
+                let mut li = l_im[l_col0 + r_base + j];
+                if comptime!(is_conj) {
+                    li = -li;
+                }
+                acc0_r += lr * yr - li * yi;
+                acc0_i += lr * yi + li * yr;
+            }
+            if valid1 {
+                let lr = l_re[l_col1 + r_base + j];
+                let mut li = l_im[l_col1 + r_base + j];
+                if comptime!(is_conj) {
+                    li = -li;
+                }
+                acc1_r += lr * yr - li * yi;
+                acc1_i += lr * yi + li * yr;
+            }
+            j += 32usize;
+        }
+        sync_cube();
+        r_base += 256usize;
+    }
+
+    if comptime!(use_plane) {
+        let sum0_r = plane_sum(acc0_r);
+        let sum0_i = plane_sum(acc0_i);
+        let sum1_r = plane_sum(acc1_r);
+        let sum1_i = plane_sum(acc1_i);
+        if lane == 0 {
+            if valid0 {
+                let dst = y_col + col_start + col0;
+                y_re[dst] = y_re[dst] - sum0_r;
+                y_im[dst] = y_im[dst] - sum0_i;
+            }
+            if valid1 {
+                let dst = y_col + col_start + col1;
+                y_re[dst] = y_re[dst] - sum1_r;
+                y_im[dst] = y_im[dst] - sum1_i;
+            }
+        }
+    } else {
+        sr_re[tid] = acc0_r;
+        sr_im[tid] = acc0_i;
+        sync_cube();
+        let mut stride = 16usize;
+        while stride >= 1usize {
+            if lane < stride {
+                let or = sr_re[tid + stride];
+                let oi = sr_im[tid + stride];
+                sr_re[tid] = sr_re[tid] + or;
+                sr_im[tid] = sr_im[tid] + oi;
+            }
+            sync_cube();
+            stride >>= 1usize;
+        }
+        if lane == 0 && valid0 {
+            let dst = y_col + col_start + col0;
+            y_re[dst] = y_re[dst] - sr_re[tid];
+            y_im[dst] = y_im[dst] - sr_im[tid];
+        }
+        sync_cube();
+
+        sr_re[tid] = acc1_r;
+        sr_im[tid] = acc1_i;
+        sync_cube();
+        let mut stride2 = 16usize;
+        while stride2 >= 1usize {
+            if lane < stride2 {
+                let or = sr_re[tid + stride2];
+                let oi = sr_im[tid + stride2];
+                sr_re[tid] = sr_re[tid] + or;
+                sr_im[tid] = sr_im[tid] + oi;
+            }
+            sync_cube();
+            stride2 >>= 1usize;
+        }
+        if lane == 0 && valid1 {
+            let dst = y_col + col_start + col1;
+            y_re[dst] = y_re[dst] - sr_re[tid];
+            y_im[dst] = y_im[dst] - sr_im[tid];
+        }
+    }
+}
+
 /// GPU supernodal multifrontal **general unsymmetric / non-Hermitian** complex sparse LU
 /// solver (`P_r A P_c = L U`).
 ///
@@ -5633,6 +14234,12 @@ fn batched_zlu_bwd_snode_kernel<F: Float>(
 pub struct ComplexSparseLu<F: Float> {
     symbolic: SymbolicLu,
     factorized: bool,
+    graph_capture: bool,
+    // Declared BEFORE all device buffers so cached CUDA/HIP graphs and streams are destroyed
+    // while referenced device memory is still valid.
+    factorize_graph: CachedGraph,
+    solve_graphs: [Mutex<CachedGraph>; 3],
+    streams: StreamPool,
 
     l_re: DeviceVec<F>,
     l_im: DeviceVec<F>,
@@ -5653,10 +14260,27 @@ pub struct ComplexSparseLu<F: Float> {
     a_to_u_src_dev: DeviceVec<u32>,
     a_to_u_dst_dev: DeviceVec<u32>,
     level_gathers_dev: Vec<GatherTriple>,
-    level_zero_cb_dev: Vec<(DeviceVec<u32>, usize)>,
-    level_extend_dev: LevelExtendBatches,
+    level_zero_chunks_dev: Vec<(DeviceVec<u32>, usize)>,
+    level_extend_chunks_dev: Vec<Vec<(DeviceVec<u32>, usize)>>,
     level_small_factor_dev: Vec<(DeviceVec<u32>, usize)>,
+    level_med_factor_dev: Vec<(DeviceVec<u32>, usize)>,
+    level_u12_tiles_dev: Vec<(DeviceVec<u32>, usize)>,
+    level_l21_tiles_dev: Vec<(DeviceVec<u32>, usize)>,
+    level_schur_tasks_dev: Vec<(DeviceVec<u32>, usize)>,
+    level_schur64_tasks_dev: Vec<(DeviceVec<u32>, usize)>,
+    level_large_schur: Vec<Vec<usize>>,
     level_large_factor: Vec<Vec<usize>>,
+    level_large_plans: Vec<ZluLargeLevelPlan>,
+    use_warp_u12: bool,
+    use_warp_l21: bool,
+    use_med_smem: bool,
+    level_solve_small_dev: Vec<(DeviceVec<u32>, usize)>,
+    level_solve_med_trsv_dev: Vec<(DeviceVec<u32>, usize)>,
+    level_solve_huge_trsv: Vec<Vec<usize>>,
+    level_solve_fwd_nt_tiles_dev: Vec<(DeviceVec<u32>, usize)>,
+    level_solve_fwd_t_tiles_dev: Vec<(DeviceVec<u32>, usize)>,
+    level_solve_bwd_nt_tiles_dev: Vec<(DeviceVec<u32>, usize)>,
+    level_solve_bwd_t_tiles_dev: Vec<(DeviceVec<u32>, usize)>,
     level_small_solve_dev: Vec<(DeviceVec<u32>, usize)>,
     level_large_solve: Vec<Vec<usize>>,
 
@@ -5665,6 +14289,48 @@ pub struct ComplexSparseLu<F: Float> {
     solve_y_im: DeviceVec<F>,
     solve_fw_re: DeviceVec<F>,
     solve_fw_im: DeviceVec<F>,
+}
+
+#[derive(Clone, Copy)]
+enum ZluPanelMode {
+    /// 2-barrier SMEM panel (`m_rem <= 176`, `jb <= 32` f32 / `<= 16` f64, `CubeDim(192)`).
+    Smem176,
+    /// 2-barrier SMEM panel (`m_rem <= 368`, `jb <= 16` f32 only, `CubeDim(256)`).
+    Smem368,
+    /// Register-resident panel (`m_rem <= 256`, `jb <= 32` f32 / `<= 16` f64, `CubeDim(256)`).
+    Reg256,
+    /// Register-resident panel (`m_rem <= 512`, `jb <= 16`, `CubeDim(512)`).
+    Reg512,
+}
+
+struct ZluA11StepPlan {
+    j0: usize,
+    jb: usize,
+    panel_mode: ZluPanelMode,
+    corner_snodes: Option<(DeviceVec<u32>, usize)>,
+    panel_snodes: Option<(DeviceVec<u32>, usize)>,
+    swap_trsm_tiles: Option<(DeviceVec<u32>, usize)>,
+    trail_gemm_tasks: Option<(DeviceVec<u32>, usize)>,
+}
+
+struct ZluOffDiagStepPlan {
+    j0: usize,
+    u12_trsm_tiles: Option<(DeviceVec<u32>, usize)>,
+    u12_gemm_tasks: Option<(DeviceVec<u32>, usize)>,
+    l21_trsm_tiles: Option<(DeviceVec<u32>, usize)>,
+    l21_gemm_tasks: Option<(DeviceVec<u32>, usize)>,
+}
+
+struct ZluLargeLevelPlan {
+    active: bool,
+    a11_steps: Vec<ZluA11StepPlan>,
+    left_laswp_tasks: Option<(DeviceVec<u32>, usize)>,
+    a11_fallback: Vec<usize>,
+    u12_laswp_tiles: Option<(DeviceVec<u32>, usize)>,
+    offdiag_steps: Vec<ZluOffDiagStepPlan>,
+    cb_schur_tasks: Option<(DeviceVec<u32>, usize)>,
+    cb_schur_use_64: bool,
+    cb_schur_fallback: Vec<usize>,
 }
 
 impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLu<F> {
@@ -5757,6 +14423,25 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLu<F> {
         Self::analyze(client, a.nrows(), &rp, &ci, ordering)
     }
 
+    /// Enable or disable GPU graph capture/replay for repeated [`factorize`](Self::factorize) and
+    /// single-RHS [`solve`](Self::solve) / [`solve_op`](Self::solve_op) calls.
+    pub fn set_graph_capture(&mut self, enable: bool) {
+        self.graph_capture = enable;
+        if !enable {
+            self.factorize_graph.invalidate();
+            for slot in &self.solve_graphs {
+                if let Ok(mut g) = slot.lock() {
+                    g.invalidate();
+                }
+            }
+        }
+    }
+
+    /// Return whether GPU graph capture/replay is currently enabled on this solver.
+    pub fn graph_capture(&self) -> bool {
+        self.graph_capture
+    }
+
     /// Construct a [`ComplexSparseLu`] solver from a precomputed [`SymbolicLu`] plan (including
     /// plans built with custom [`SparseLuConfig`] or MC64 matching/equilibration via
     /// [`SymbolicLu::analyze_mc64`]), preallocating all GPU factor, pivot, contribution-block,
@@ -5828,79 +14513,594 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLu<F> {
             .collect();
 
         let num_levels = symbolic.sym.level_snodes.len();
-        let mut level_zero_cb_dev = Vec::with_capacity(num_levels);
-        let mut level_extend_dev = Vec::with_capacity(num_levels);
+        let mut level_zero_chunks_dev = Vec::with_capacity(num_levels);
+        let mut level_extend_chunks_dev = Vec::with_capacity(num_levels);
         let mut level_small_factor_dev = Vec::with_capacity(num_levels);
+        let mut level_med_factor_dev = Vec::with_capacity(num_levels);
+        let (use_plane_raw, num_warps) = plane_reduce_params(client);
+        let use_plane = use_plane_raw && num_warps == 8;
+        let hw = &client.properties().hardware;
+        let max_smem = hw.max_shared_memory_size;
+        let elem_bytes = core::mem::size_of::<F>();
+        let is_f32 = elem_bytes == 4;
+        let use_warp_l21 = use_plane && (is_f32 || max_smem >= 28_672);
+        let use_warp_u12 = use_plane && max_smem >= if is_f32 { 20_480 } else { 36_864 };
+        let use_med_smem = use_plane && max_smem >= if is_f32 { 36_864 } else { 45_056 };
+        let can_large_offdiag = use_warp_u12 && use_warp_l21;
+        let corner_dim = if is_f32 { 64usize } else { 32usize };
+        let can_corner =
+            use_plane && 2 * corner_dim * (corner_dim + 1) * elem_bytes + 256 <= max_smem;
+        let can_reg_256 = use_plane;
+        let can_reg_512 = use_plane && hw.max_units_per_cube >= 512 && hw.max_cube_dim.0 >= 512;
+        let can_smem_176 = use_plane && max_smem >= 46_080;
+        let can_smem_368 = use_plane && is_f32 && max_smem >= 48_128;
+        let can_swap_trsm = use_plane && max_smem >= if is_f32 { 16_384 } else { 28_672 };
+        let can_batched_a11 = can_corner && can_swap_trsm && can_reg_256;
+        let max_batched_k = if !can_batched_a11 {
+            0usize
+        } else if can_reg_512 {
+            512
+        } else if can_smem_368 {
+            368
+        } else {
+            256
+        };
+        let u12_tile_cols = if use_warp_u12 { 16usize } else { 64usize };
+        let l21_tile_rows = if use_warp_l21 { 16usize } else { 64usize };
+
+        let mut level_u12_tiles_dev = Vec::with_capacity(num_levels);
+        let mut level_l21_tiles_dev = Vec::with_capacity(num_levels);
+        let mut level_schur_tasks_dev = Vec::with_capacity(num_levels);
+        let mut level_schur64_tasks_dev = Vec::with_capacity(num_levels);
+        let mut level_large_schur = Vec::with_capacity(num_levels);
         let mut level_large_factor = Vec::with_capacity(num_levels);
+        let mut level_large_plans = Vec::with_capacity(num_levels);
+        let mut level_solve_small_dev = Vec::with_capacity(num_levels);
+        let mut level_solve_med_trsv_dev = Vec::with_capacity(num_levels);
+        let mut level_solve_huge_trsv = Vec::with_capacity(num_levels);
+        let mut level_solve_fwd_nt_tiles_dev = Vec::with_capacity(num_levels);
+        let mut level_solve_fwd_t_tiles_dev = Vec::with_capacity(num_levels);
+        let mut level_solve_bwd_nt_tiles_dev = Vec::with_capacity(num_levels);
+        let mut level_solve_bwd_t_tiles_dev = Vec::with_capacity(num_levels);
         let mut level_small_solve_dev = Vec::with_capacity(num_levels);
         let mut level_large_solve = Vec::with_capacity(num_levels);
+        let mut has_parallel_large = false;
 
         for (lvl, snodes_in_lvl) in symbolic.sym.level_snodes.iter().enumerate() {
-            let mut zcb = Vec::new();
+            let mut zchunks = Vec::new();
             let mut sf = Vec::new();
+            let mut mf = Vec::new();
+            let mut u12_tiles = Vec::new();
+            let mut l21_tiles = Vec::new();
+            let mut schur_tasks = Vec::new();
+            let mut schur64_tasks = Vec::new();
+            let mut lschur = Vec::new();
             let mut lf = Vec::new();
+            let mut solve_small = Vec::new();
+            let mut solve_med_trsv = Vec::new();
+            let mut solve_huge_trsv = Vec::new();
+            let mut fwd_nt_tiles = Vec::new();
+            let mut fwd_t_tiles = Vec::new();
+            let mut bwd_nt_tiles = Vec::new();
+            let mut bwd_t_tiles = Vec::new();
             let mut ss = Vec::new();
             let mut ls = Vec::new();
+
             for &s in snodes_in_lvl {
                 let meta = &symbolic.sym.snodes[s];
-                if meta.nrows > meta.ncols {
-                    zcb.push(s as u32);
+                let k_s = meta.ncols;
+                let m_off = meta.nrows - k_s;
+
+                if m_off > 0 {
+                    let total = m_off * m_off;
+                    let mut off = 0usize;
+                    while off < total {
+                        let len = (total - off).min(Z_ZERO_CHUNK_ELEMS);
+                        zchunks.push((meta.cb_offset + off) as u32);
+                        zchunks.push(len as u32);
+                        off += len;
+                    }
                 }
-                if meta.ncols <= SMALL_LU_FACTOR_K
-                    && meta.nrows - meta.ncols <= SMALL_LU_FACTOR_MOFF
-                {
+
+                if k_s <= SMALL_LU_FACTOR_K {
                     sf.push(s as u32);
+                    if m_off > ZLU_FUSED_TRSM_MAX_MOFF {
+                        let mut c0 = 0usize;
+                        while c0 < m_off {
+                            u12_tiles.push(s as u32);
+                            u12_tiles.push(c0 as u32);
+                            c0 += u12_tile_cols;
+                        }
+                        let mut r0 = 0usize;
+                        while r0 < m_off {
+                            l21_tiles.push(s as u32);
+                            l21_tiles.push(r0 as u32);
+                            r0 += l21_tile_rows;
+                        }
+                    }
+                    if m_off > ZLU_FUSED_CB_MAX_MOFF {
+                        if m_off < ZLU_SCHUR64_MIN_MOFF {
+                            let ntiles = m_off.div_ceil(ZLU_SCHUR_TILE);
+                            for bi in 0..ntiles {
+                                for bj in 0..ntiles {
+                                    schur_tasks.push(s as u32);
+                                    schur_tasks.push(bi as u32);
+                                    schur_tasks.push(bj as u32);
+                                }
+                            }
+                        } else if m_off <= ZLU_BATCHED_SCHUR_MAX_MOFF {
+                            let ntiles = m_off.div_ceil(ZLU_SCHUR64_TILE);
+                            for bi in 0..ntiles {
+                                for bj in 0..ntiles {
+                                    schur64_tasks.push(s as u32);
+                                    schur64_tasks.push(bi as u32);
+                                    schur64_tasks.push(bj as u32);
+                                }
+                            }
+                        } else {
+                            lschur.push(s);
+                        }
+                    }
+                } else if k_s <= MED_LU_FACTOR_K {
+                    mf.push(s as u32);
+                    if m_off > 0 {
+                        let mut c0 = 0usize;
+                        while c0 < m_off {
+                            u12_tiles.push(s as u32);
+                            u12_tiles.push(c0 as u32);
+                            c0 += u12_tile_cols;
+                        }
+                        let mut r0 = 0usize;
+                        while r0 < m_off {
+                            l21_tiles.push(s as u32);
+                            l21_tiles.push(r0 as u32);
+                            r0 += l21_tile_rows;
+                        }
+                        if m_off < ZLU_SCHUR64_MIN_MOFF {
+                            let ntiles = m_off.div_ceil(ZLU_SCHUR_TILE);
+                            for bi in 0..ntiles {
+                                for bj in 0..ntiles {
+                                    schur_tasks.push(s as u32);
+                                    schur_tasks.push(bi as u32);
+                                    schur_tasks.push(bj as u32);
+                                }
+                            }
+                        } else if m_off <= ZLU_BATCHED_SCHUR_MAX_MOFF {
+                            let ntiles = m_off.div_ceil(ZLU_SCHUR64_TILE);
+                            for bi in 0..ntiles {
+                                for bj in 0..ntiles {
+                                    schur64_tasks.push(s as u32);
+                                    schur64_tasks.push(bi as u32);
+                                    schur64_tasks.push(bj as u32);
+                                }
+                            }
+                        } else {
+                            lschur.push(s);
+                        }
+                    }
                 } else {
                     lf.push(s);
                 }
-                if meta.ncols <= SMALL_SOLVE_K {
+
+                // Multi-CTA coalesced solve bucketing (for nrhs <= ZSOLVE_BATCHED_MAX_NRHS).
+                if k_s <= ZSOLVE_SMALL_K && m_off <= ZSOLVE_SMALL_MOFF {
+                    solve_small.push(s as u32);
+                } else {
+                    if k_s <= ZSOLVE_MED_K {
+                        solve_med_trsv.push(s as u32);
+                    } else {
+                        solve_huge_trsv.push(s);
+                    }
+                    if m_off > 0 {
+                        let mut r0 = 0usize;
+                        while r0 < m_off {
+                            fwd_nt_tiles.push(s as u32);
+                            fwd_nt_tiles.push(r0 as u32);
+                            r0 += ZSOLVE_GEMV_ROWS;
+                        }
+                        let mut r0_t = 0usize;
+                        while r0_t < m_off {
+                            fwd_t_tiles.push(s as u32);
+                            fwd_t_tiles.push(r0_t as u32);
+                            r0_t += 16;
+                        }
+                        let mut c0_nt = 0usize;
+                        while c0_nt < k_s {
+                            bwd_nt_tiles.push(s as u32);
+                            bwd_nt_tiles.push(c0_nt as u32);
+                            c0_nt += ZSOLVE_GEMV_ROWS;
+                        }
+                        let mut c0_t = 0usize;
+                        while c0_t < k_s {
+                            bwd_t_tiles.push(s as u32);
+                            bwd_t_tiles.push(c0_t as u32);
+                            c0_t += 16;
+                        }
+                    }
+                }
+
+                // Multi-RHS fallback solve bucketing (nrhs > ZSOLVE_BATCHED_MAX_NRHS).
+                if k_s <= SMALL_SOLVE_K {
                     ss.push(s as u32);
                 } else {
                     ls.push(s);
                 }
             }
-            let zcb_n = zcb.len();
-            level_zero_cb_dev.push((DeviceVec::from_slice(client, &zcb), zcb_n));
+
+            let mut large_plan = ZluLargeLevelPlan {
+                active: false,
+                a11_steps: Vec::new(),
+                left_laswp_tasks: None,
+                a11_fallback: Vec::new(),
+                u12_laswp_tiles: None,
+                offdiag_steps: Vec::new(),
+                cb_schur_tasks: None,
+                cb_schur_use_64: false,
+                cb_schur_fallback: Vec::new(),
+            };
+            if can_large_offdiag && !lf.is_empty() {
+                const ZLU_LARGE_TILE64_MIN_CTAS: usize = 48;
+                large_plan.active = true;
+
+                // 1. Level-batched A_11 LU factorization steps (k_s <= max_batched_k) + fallback.
+                let mut active_a11 = Vec::new();
+                for &s in &lf {
+                    if symbolic.sym.snodes[s].ncols <= max_batched_k {
+                        active_a11.push(s);
+                    } else {
+                        large_plan.a11_fallback.push(s);
+                    }
+                }
+                let mut left_laswp = Vec::new();
+                let mut j0 = 0usize;
+                while !active_a11.is_empty() {
+                    let mut corner_ids = Vec::new();
+                    let mut panel_ids = Vec::new();
+                    let mut next_active = Vec::new();
+                    let mut max_panel_rem = 0usize;
+                    for &s in &active_a11 {
+                        let rem = symbolic.sym.snodes[s].ncols - j0;
+                        if rem <= corner_dim {
+                            corner_ids.push(s as u32);
+                        } else {
+                            panel_ids.push(s as u32);
+                            next_active.push(s);
+                            max_panel_rem = max_panel_rem.max(rem);
+                        }
+                    }
+                    let (jb, panel_mode) = if panel_ids.is_empty() {
+                        (0usize, ZluPanelMode::Smem176)
+                    } else if max_panel_rem <= 176 {
+                        (
+                            if is_f32 { 32usize } else { 16usize },
+                            if can_smem_176 {
+                                ZluPanelMode::Smem176
+                            } else {
+                                ZluPanelMode::Reg256
+                            },
+                        )
+                    } else if is_f32 && can_smem_368 && max_panel_rem <= 368 {
+                        (16usize, ZluPanelMode::Smem368)
+                    } else if max_panel_rem <= 256 {
+                        (if is_f32 { 32usize } else { 16usize }, ZluPanelMode::Reg256)
+                    } else {
+                        (16usize, ZluPanelMode::Reg512)
+                    };
+
+                    let mut swap_trsm = Vec::new();
+                    let mut trail_gemm = Vec::new();
+                    if !panel_ids.is_empty() {
+                        let j1 = j0 + jb;
+                        for &s in &next_active {
+                            let k_s = symbolic.sym.snodes[s].ncols;
+                            debug_assert!(k_s > j1);
+                            let rem_after = k_s - j1;
+                            let mut col0 = 0usize;
+                            while col0 < rem_after {
+                                swap_trsm.push(s as u32);
+                                swap_trsm.push(col0 as u32);
+                                col0 += 16;
+                            }
+                            let ntiles = rem_after.div_ceil(ZLU_SCHUR_TILE);
+                            for bi in 0..ntiles {
+                                for bj in 0..ntiles {
+                                    trail_gemm.push(s as u32);
+                                    trail_gemm.push(bi as u32);
+                                    trail_gemm.push(bj as u32);
+                                }
+                            }
+                            left_laswp.push(s as u32);
+                            left_laswp.push(j0 as u32);
+                            left_laswp.push(jb as u32);
+                            left_laswp.push(j1 as u32);
+                        }
+                    }
+
+                    let corner_cnt = corner_ids.len();
+                    let panel_cnt = panel_ids.len();
+                    let swap_cnt = swap_trsm.len() / 2;
+                    let trail_cnt = trail_gemm.len() / 3;
+                    large_plan.a11_steps.push(ZluA11StepPlan {
+                        j0,
+                        jb,
+                        panel_mode,
+                        corner_snodes: if corner_cnt > 0 {
+                            Some((DeviceVec::from_slice(client, &corner_ids), corner_cnt))
+                        } else {
+                            None
+                        },
+                        panel_snodes: if panel_cnt > 0 {
+                            Some((DeviceVec::from_slice(client, &panel_ids), panel_cnt))
+                        } else {
+                            None
+                        },
+                        swap_trsm_tiles: if swap_cnt > 0 {
+                            Some((DeviceVec::from_slice(client, &swap_trsm), swap_cnt))
+                        } else {
+                            None
+                        },
+                        trail_gemm_tasks: if trail_cnt > 0 {
+                            Some((DeviceVec::from_slice(client, &trail_gemm), trail_cnt))
+                        } else {
+                            None
+                        },
+                    });
+
+                    active_a11 = next_active;
+                    if jb == 0 {
+                        break;
+                    }
+                    j0 += jb;
+                }
+                let left_cnt = left_laswp.len() / 4;
+                if left_cnt > 0 {
+                    large_plan.left_laswp_tasks =
+                        Some((DeviceVec::from_slice(client, &left_laswp), left_cnt));
+                }
+
+                // 2. Level-batched U_12 laswp + blocked U_12 / L_21 TRSM + GEMM (step 64).
+                let mut u12_laswp = Vec::new();
+                let mut max_k_moff = 0usize;
+                for &s in &lf {
+                    let meta = &symbolic.sym.snodes[s];
+                    let k_s = meta.ncols;
+                    let m_off = meta.nrows - k_s;
+                    if m_off == 0 {
+                        continue;
+                    }
+                    max_k_moff = max_k_moff.max(k_s);
+                    let mut col0 = 0usize;
+                    while col0 < m_off {
+                        u12_laswp.push(s as u32);
+                        u12_laswp.push(col0 as u32);
+                        col0 += 32;
+                    }
+                }
+                let u12_laswp_cnt = u12_laswp.len() / 2;
+                if u12_laswp_cnt > 0 {
+                    large_plan.u12_laswp_tiles =
+                        Some((DeviceVec::from_slice(client, &u12_laswp), u12_laswp_cnt));
+                }
+
+                let mut oj0 = 0usize;
+                while oj0 < max_k_moff {
+                    let mut u12_trsm = Vec::new();
+                    let mut u12_gemm = Vec::new();
+                    let mut l21_trsm = Vec::new();
+                    let mut l21_gemm = Vec::new();
+                    let oj1 = oj0 + 64;
+                    for &s in &lf {
+                        let meta = &symbolic.sym.snodes[s];
+                        let k_s = meta.ncols;
+                        let m_off = meta.nrows - k_s;
+                        if m_off == 0 || k_s <= oj0 {
+                            continue;
+                        }
+                        let mut col0 = 0usize;
+                        while col0 < m_off {
+                            u12_trsm.push(s as u32);
+                            u12_trsm.push(col0 as u32);
+                            col0 += 16;
+                        }
+                        let mut row0 = 0usize;
+                        while row0 < m_off {
+                            l21_trsm.push(s as u32);
+                            l21_trsm.push(row0 as u32);
+                            row0 += 16;
+                        }
+                        if k_s > oj1 {
+                            let k_rem = k_s - oj1;
+                            let nr_u = k_rem.div_ceil(ZLU_SCHUR_TILE);
+                            let nc_u = m_off.div_ceil(ZLU_SCHUR_TILE);
+                            for bi in 0..nr_u {
+                                for bj in 0..nc_u {
+                                    u12_gemm.push(s as u32);
+                                    u12_gemm.push(bi as u32);
+                                    u12_gemm.push(bj as u32);
+                                }
+                            }
+                            let nr_l = m_off.div_ceil(ZLU_SCHUR_TILE);
+                            let nc_l = k_rem.div_ceil(ZLU_SCHUR_TILE);
+                            for bi in 0..nr_l {
+                                for bj in 0..nc_l {
+                                    l21_gemm.push(s as u32);
+                                    l21_gemm.push(bi as u32);
+                                    l21_gemm.push(bj as u32);
+                                }
+                            }
+                        }
+                    }
+                    let u12_tc = u12_trsm.len() / 2;
+                    let u12_gc = u12_gemm.len() / 3;
+                    let l21_tc = l21_trsm.len() / 2;
+                    let l21_gc = l21_gemm.len() / 3;
+                    large_plan.offdiag_steps.push(ZluOffDiagStepPlan {
+                        j0: oj0,
+                        u12_trsm_tiles: if u12_tc > 0 {
+                            Some((DeviceVec::from_slice(client, &u12_trsm), u12_tc))
+                        } else {
+                            None
+                        },
+                        u12_gemm_tasks: if u12_gc > 0 {
+                            Some((DeviceVec::from_slice(client, &u12_gemm), u12_gc))
+                        } else {
+                            None
+                        },
+                        l21_trsm_tiles: if l21_tc > 0 {
+                            Some((DeviceVec::from_slice(client, &l21_trsm), l21_tc))
+                        } else {
+                            None
+                        },
+                        l21_gemm_tasks: if l21_gc > 0 {
+                            Some((DeviceVec::from_slice(client, &l21_gemm), l21_gc))
+                        } else {
+                            None
+                        },
+                    });
+                    oj0 += 64;
+                }
+
+                // 3. Level-batched Schur update CB += L_21 * U_12 (m_off <= 640) + fallback.
+                let mut total_cb64 = 0usize;
+                for &s in &lf {
+                    let meta = &symbolic.sym.snodes[s];
+                    let m_off = meta.nrows - meta.ncols;
+                    if m_off == 0 {
+                        continue;
+                    }
+                    if m_off <= ZLU_BATCHED_SCHUR_MAX_MOFF {
+                        let nt = m_off.div_ceil(ZLU_SCHUR64_TILE);
+                        total_cb64 += nt * nt;
+                    } else {
+                        large_plan.cb_schur_fallback.push(s);
+                    }
+                }
+                if total_cb64 > 0 {
+                    let cb_use_64 = total_cb64 >= ZLU_LARGE_TILE64_MIN_CTAS;
+                    let t_sz = if cb_use_64 {
+                        ZLU_SCHUR64_TILE
+                    } else {
+                        ZLU_SCHUR_TILE
+                    };
+                    let mut cb_t = Vec::new();
+                    for &s in &lf {
+                        let meta = &symbolic.sym.snodes[s];
+                        let m_off = meta.nrows - meta.ncols;
+                        if m_off > 0 && m_off <= ZLU_BATCHED_SCHUR_MAX_MOFF {
+                            let nt = m_off.div_ceil(t_sz);
+                            for bi in 0..nt {
+                                for bj in 0..nt {
+                                    cb_t.push(s as u32);
+                                    cb_t.push(bi as u32);
+                                    cb_t.push(bj as u32);
+                                }
+                            }
+                        }
+                    }
+                    let cb_cnt = cb_t.len() / 3;
+                    large_plan.cb_schur_tasks =
+                        Some((DeviceVec::from_slice(client, &cb_t), cb_cnt));
+                    large_plan.cb_schur_use_64 = cb_use_64;
+                }
+            }
+
+            if (!large_plan.active && lf.len() >= 2)
+                || large_plan.a11_fallback.len() >= 2
+                || large_plan.cb_schur_fallback.len() >= 2
+                || lschur.len() >= 2
+            {
+                has_parallel_large = true;
+            }
+
+            let zc_n = zchunks.len() / 2;
+            level_zero_chunks_dev.push((DeviceVec::from_slice(client, &zchunks), zc_n));
             let sf_n = sf.len();
             level_small_factor_dev.push((DeviceVec::from_slice(client, &sf), sf_n));
+            let mf_n = mf.len();
+            level_med_factor_dev.push((DeviceVec::from_slice(client, &mf), mf_n));
+            let u12_n = u12_tiles.len() / 2;
+            level_u12_tiles_dev.push((DeviceVec::from_slice(client, &u12_tiles), u12_n));
+            let l21_n = l21_tiles.len() / 2;
+            level_l21_tiles_dev.push((DeviceVec::from_slice(client, &l21_tiles), l21_n));
+            let st_n = schur_tasks.len() / 3;
+            level_schur_tasks_dev.push((DeviceVec::from_slice(client, &schur_tasks), st_n));
+            let st64_n = schur64_tasks.len() / 3;
+            level_schur64_tasks_dev.push((DeviceVec::from_slice(client, &schur64_tasks), st64_n));
+            level_large_schur.push(lschur);
             level_large_factor.push(lf);
+            level_large_plans.push(large_plan);
+
+            let ssm_n = solve_small.len();
+            level_solve_small_dev.push((DeviceVec::from_slice(client, &solve_small), ssm_n));
+            let smt_n = solve_med_trsv.len();
+            level_solve_med_trsv_dev.push((DeviceVec::from_slice(client, &solve_med_trsv), smt_n));
+            level_solve_huge_trsv.push(solve_huge_trsv);
+            let fnt_n = fwd_nt_tiles.len() / 2;
+            level_solve_fwd_nt_tiles_dev
+                .push((DeviceVec::from_slice(client, &fwd_nt_tiles), fnt_n));
+            let ft_n = fwd_t_tiles.len() / 2;
+            level_solve_fwd_t_tiles_dev.push((DeviceVec::from_slice(client, &fwd_t_tiles), ft_n));
+            let bnt_n = bwd_nt_tiles.len() / 2;
+            level_solve_bwd_nt_tiles_dev
+                .push((DeviceVec::from_slice(client, &bwd_nt_tiles), bnt_n));
+            let bt_n = bwd_t_tiles.len() / 2;
+            level_solve_bwd_t_tiles_dev.push((DeviceVec::from_slice(client, &bwd_t_tiles), bt_n));
+
             let ss_n = ss.len();
             level_small_solve_dev.push((DeviceVec::from_slice(client, &ss), ss_n));
             level_large_solve.push(ls);
 
             let mut ext_batches = Vec::new();
             for batch in &symbolic.sym.level_extend_batches[lvl] {
-                let mut cs = Vec::new();
-                let mut ps = Vec::new();
+                let mut tasks = Vec::new();
                 for (&c_u32, &p_u32) in batch.children.iter().zip(batch.parents.iter()) {
                     let c_meta = &symbolic.sym.snodes[c_u32 as usize];
-                    if c_meta.nrows > c_meta.ncols {
-                        cs.push(c_u32);
-                        ps.push(p_u32);
+                    let m_off = c_meta.nrows - c_meta.ncols;
+                    if m_off > 0 {
+                        let total = m_off * m_off;
+                        let mut s_off = 0usize;
+                        while s_off < total {
+                            let e_off = (s_off + Z_EXTEND_CHUNK_ELEMS).min(total);
+                            tasks.push(c_u32);
+                            tasks.push(p_u32);
+                            tasks.push(s_off as u32);
+                            tasks.push(e_off as u32);
+                            s_off = e_off;
+                        }
                     }
                 }
-                let cnt = cs.len();
+                let cnt = tasks.len() / 4;
                 if cnt > 0 {
-                    ext_batches.push((
-                        DeviceVec::from_slice(client, &cs),
-                        DeviceVec::from_slice(client, &ps),
-                        cnt,
-                    ));
+                    ext_batches.push((DeviceVec::from_slice(client, &tasks), cnt));
                 }
             }
-            level_extend_dev.push(ext_batches);
+            level_extend_chunks_dev.push(ext_batches);
         }
+
+        let streams = if has_parallel_large {
+            StreamPool::new(client, 7)
+        } else {
+            StreamPool::new(client, 0)
+        };
 
         let y_len = symbolic.sym.n.max(1);
         let fw_len = symbolic.sym.max_fwd_work_len.max(1);
-        let solve_y_re = DeviceVec::<F>::uninit(client, y_len);
-        let solve_y_im = DeviceVec::<F>::uninit(client, y_len);
-        let solve_fw_re = DeviceVec::<F>::uninit(client, fw_len);
-        let solve_fw_im = DeviceVec::<F>::uninit(client, fw_len);
+        let solve_y_re = DeviceVec::<F>::zeros(client, y_len);
+        let solve_y_im = DeviceVec::<F>::zeros(client, y_len);
+        let solve_fw_re = DeviceVec::<F>::zeros(client, fw_len);
+        let solve_fw_im = DeviceVec::<F>::zeros(client, fw_len);
 
         Self {
             symbolic,
             factorized: false,
+            graph_capture: default_graph_capture(client),
+            factorize_graph: CachedGraph::Cold,
+            solve_graphs: [
+                Mutex::new(CachedGraph::Cold),
+                Mutex::new(CachedGraph::Cold),
+                Mutex::new(CachedGraph::Cold),
+            ],
+            streams,
             l_re,
             l_im,
             u_re,
@@ -5919,10 +15119,27 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLu<F> {
             a_to_u_src_dev,
             a_to_u_dst_dev,
             level_gathers_dev,
-            level_zero_cb_dev,
-            level_extend_dev,
+            level_zero_chunks_dev,
+            level_extend_chunks_dev,
             level_small_factor_dev,
+            level_med_factor_dev,
+            level_u12_tiles_dev,
+            level_l21_tiles_dev,
+            level_schur_tasks_dev,
+            level_schur64_tasks_dev,
+            level_large_schur,
             level_large_factor,
+            level_large_plans,
+            use_warp_u12,
+            use_warp_l21,
+            use_med_smem,
+            level_solve_small_dev,
+            level_solve_med_trsv_dev,
+            level_solve_huge_trsv,
+            level_solve_fwd_nt_tiles_dev,
+            level_solve_fwd_t_tiles_dev,
+            level_solve_bwd_nt_tiles_dev,
+            level_solve_bwd_t_tiles_dev,
             level_small_solve_dev,
             level_large_solve,
             solve_y_re,
@@ -5986,63 +15203,7 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLu<F> {
         &self.symbolic
     }
 
-    /// Run numeric GPU supernodal multifrontal complex LU factorization (`P_r A P_c = L U`)
-    /// with intra-supernode partial pivoting and zero per-supernode host synchronizations.
-    ///
-    /// # Algorithm
-    ///
-    /// 1. Clears `L`, `U`, and the device status flag, and scatters `a`'s values into the
-    ///    supernodal lower (`L`) and upper (`U`) panels.
-    /// 2. Sweeps bottom-up across elimination-tree levels:
-    ///    - Zeroes contribution blocks (`CB`) and executes conflict-free batched child-to-parent
-    ///      extend-add kernels updating `L`, `U`, and parent `CB`.
-    ///    - Factors small supernodes (`k_s ≤ 24`, `m_off ≤ 48`) in a single batched
-    ///      shared-memory kernel (`zgetrf` with partial pivoting, `L₂₁` & `U₁₂` triangular
-    ///      solves, and Schur update `CB += L₂₁ U₁₂`).
-    ///    - Factors large supernodes via blocked GPU BLAS-3 (`zgetrf`, `zlaswp`, `ztrsm`,
-    ///      `zgemm`).
-    /// 3. Reads back a single 1-`u32` status flag at the end to verify non-singularity.
-    ///
-    /// # Parameters
-    ///
-    /// - `client`: CubeCL compute client used to launch GPU kernels and read back status.
-    /// - `a`: square `n × n` general complex [`ComplexCsrMatrix`] matching the analyzed sparsity
-    ///   pattern.
-    ///
-    /// # Returns
-    ///
-    /// `Ok(())` on success, marking the solver as factorized and ready for solve calls.
-    ///
-    /// # Errors
-    ///
-    /// - [`LibreSparseError::DimensionMismatch`] if `a.nrows() != n` or `a.ncols() != n`.
-    /// - [`LibreSparseError::SingularMatrix`] if a zero pivot is encountered (carrying the
-    ///   1-based column index in `pivot`).
-    /// - [`LibreSparseError::DeviceError`] if GPU operations or status readback fail.
-    ///
-    /// # References
-    ///
-    /// - J. W. Demmel, S. C. Eisenstat, J. R. Gilbert, X. S. Li, & J. W. H. Liu (1999),
-    ///   *A supernodal approach to sparse partial pivoting*, SIAM J. Matrix Anal. Appl. 20(3),
-    ///   720–755 (SuperLU).
-    /// - J. W. H. Liu (1992), *The multifrontal method for sparse matrix solution: Theory and
-    ///   practice*, SIAM Review 34(1), 82–109.
-    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
-    pub fn factorize(&mut self, client: &Client, a: &ComplexCsrMatrix<F>) -> Result<()> {
-        crate::context::require_float_support::<F>(client, "factorize")?;
-        let n = self.symbolic.sym.n;
-        if a.nrows() != n || a.ncols() != n {
-            return Err(LibreSparseError::DimensionMismatch {
-                context: "ComplexSparseLu::factorize",
-                expected: n,
-                actual: a.nrows(),
-            });
-        }
-        if n == 0 {
-            self.factorized = true;
-            return Ok(());
-        }
-
+    fn stage_a_into_lu(&mut self, client: &Client, a: &ComplexCsrMatrix<F>) {
         self.l_re.fill_zero(client);
         self.l_im.fill_zero(client);
         self.u_re.fill_zero(client);
@@ -6085,7 +15246,9 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLu<F> {
                 );
             }
         }
+    }
 
+    fn factorize_interior(&self, client: &Client) {
         let (l_re_buf, l_im_buf) = (
             RawBuf::new(self.l_re.handle(), self.l_re.len()),
             RawBuf::new(self.l_im.handle(), self.l_im.len()),
@@ -6101,39 +15264,34 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLu<F> {
         let piv_buf = RawBuf::new(self.pivots_dev.handle(), self.pivots_dev.len());
         let info_buf = RawBuf::new(self.info_dev.handle(), 1);
         let c_one = Complex::<F>::one();
+        let can_stream = self.streams.is_multi_stream() && !client.is_capturing();
 
         for lvl in 0..self.symbolic.sym.level_snodes.len() {
-            // 1. Batched CB zeroing.
-            let (ref zcb_dev, zcb_n) = self.level_zero_cb_dev[lvl];
-            let mut base = 0usize;
-            while base < zcb_n {
-                let chunk = (zcb_n - base).min(MAX_BATCH_GRID_X);
+            // 1. Multi-CTA chunked CB zeroing.
+            let (ref zc_dev, zc_n) = self.level_zero_chunks_dev[lvl];
+            if zc_n > 0 {
+                let cc = grid_2d_for_blocks(zc_n, 1);
                 unsafe {
-                    batched_zero_complex_cb_kernel::launch_unchecked::<F>(
+                    batched_zero_complex_cb_chunks_kernel::launch_unchecked::<F>(
                         client,
-                        CubeCount::Static(chunk as u32, 1, 1),
+                        cc,
                         CubeDim::new_1d(WORKGROUP_SIZE),
                         self.cb_re.as_arg(),
                         self.cb_im.as_arg(),
-                        self.snode_meta_dev.as_arg(),
-                        zcb_dev.as_arg(),
-                        base as u32,
-                        LU_META_STRIDE,
-                        5usize,
+                        zc_dev.as_arg(),
+                        zc_n as u32,
                     );
                 }
-                base += chunk;
             }
 
-            // 2. Batched conflict-free extend-add.
-            for &(ref cs_dev, ref ps_dev, cnt) in &self.level_extend_dev[lvl] {
-                let mut eb = 0usize;
-                while eb < cnt {
-                    let chunk = (cnt - eb).min(MAX_BATCH_GRID_X);
+            // 2. Multi-CTA chunked conflict-free extend-add.
+            for &(ref tasks_dev, cnt) in &self.level_extend_chunks_dev[lvl] {
+                if cnt > 0 {
+                    let cc = grid_2d_for_blocks(cnt, 1);
                     unsafe {
-                        batched_extend_add_lu_cb_kernel::launch_unchecked::<F>(
+                        batched_extend_add_lu_cb_chunks_kernel::launch_unchecked::<F>(
                             client,
-                            CubeCount::Static(chunk as u32, 1, 1),
+                            cc,
                             CubeDim::new_1d(WORKGROUP_SIZE),
                             self.cb_re.as_arg(),
                             self.cb_im.as_arg(),
@@ -6143,24 +15301,22 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLu<F> {
                             self.u_im.as_arg(),
                             self.rel_maps_dev.as_arg(),
                             self.snode_meta_dev.as_arg(),
-                            cs_dev.as_arg(),
-                            ps_dev.as_arg(),
-                            eb as u32,
+                            tasks_dev.as_arg(),
+                            cnt as u32,
                         );
                     }
-                    eb += chunk;
                 }
             }
 
-            // 3. Batched small-supernode LU factorization (k_s <= 24, 64 threads/CTA).
+            // 3. Batched small-supernode panel factorization (k_s <= 32; fuses U_12/L_21 for
+            //    m_off <= 64 and CB for m_off <= 32).
             let (ref sf_dev, sf_n) = self.level_small_factor_dev[lvl];
-            let mut sb = 0usize;
-            while sb < sf_n {
-                let chunk = (sf_n - sb).min(MAX_BATCH_GRID_X);
+            if sf_n > 0 {
+                let cc = grid_2d_for_blocks(sf_n, 1);
                 unsafe {
-                    batched_zlu_small_snode_kernel::launch_unchecked::<F>(
+                    batched_zlu_small_panel_kernel::launch_unchecked::<F>(
                         client,
-                        CubeCount::Static(chunk as u32, 1, 1),
+                        cc,
                         CubeDim::new_1d(64),
                         self.l_re.as_arg(),
                         self.l_im.as_arg(),
@@ -6172,108 +15328,748 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLu<F> {
                         self.info_dev.as_arg(),
                         self.snode_meta_dev.as_arg(),
                         sf_dev.as_arg(),
-                        sb as u32,
+                        sf_n as u32,
                     );
                 }
-                sb += chunk;
             }
 
-            // 4. Large supernodes (k_s > 24): zero-sync BLAS-3 path.
-            for &s in &self.level_large_factor[lvl] {
+            // 4. Batched medium-supernode panel factorization (32 < k_s <= 64).
+            let (ref mf_dev, mf_n) = self.level_med_factor_dev[lvl];
+            if mf_n > 0 {
+                let cc = grid_2d_for_blocks(mf_n, 1);
+                if self.use_med_smem {
+                    if core::mem::size_of::<F>() == 4 {
+                        unsafe {
+                            batched_zlu_med_64_smem_kernel::launch_unchecked::<F>(
+                                client,
+                                cc,
+                                CubeDim::new_2d(64, 4),
+                                self.l_re.as_arg(),
+                                self.l_im.as_arg(),
+                                self.pivots_dev.as_arg(),
+                                self.info_dev.as_arg(),
+                                self.snode_meta_dev.as_arg(),
+                                mf_dev.as_arg(),
+                                mf_n as u32,
+                            );
+                        }
+                    } else {
+                        unsafe {
+                            batched_zlu_med_32x2_smem_kernel::launch_unchecked::<F>(
+                                client,
+                                cc,
+                                CubeDim::new_2d(64, 4),
+                                self.l_re.as_arg(),
+                                self.l_im.as_arg(),
+                                self.pivots_dev.as_arg(),
+                                self.info_dev.as_arg(),
+                                self.snode_meta_dev.as_arg(),
+                                mf_dev.as_arg(),
+                                mf_n as u32,
+                            );
+                        }
+                    }
+                } else {
+                    unsafe {
+                        batched_zlu_med_panel_kernel::launch_unchecked::<F>(
+                            client,
+                            cc,
+                            CubeDim::new_1d(64),
+                            self.l_re.as_arg(),
+                            self.l_im.as_arg(),
+                            self.pivots_dev.as_arg(),
+                            self.info_dev.as_arg(),
+                            self.snode_meta_dev.as_arg(),
+                            mf_dev.as_arg(),
+                            mf_n as u32,
+                        );
+                    }
+                }
+            }
+
+            // 5. Batched U_12 (zlaswp + left unit lower TRSM) for k_s <= 64 tiles.
+            let (ref u12_dev, u12_n) = self.level_u12_tiles_dev[lvl];
+            if u12_n > 0 {
+                let cc = grid_2d_for_blocks(u12_n, 1);
+                if self.use_warp_u12 {
+                    unsafe {
+                        batched_zlu_trsm_u12_warp_kernel::launch_unchecked::<F>(
+                            client,
+                            cc,
+                            CubeDim::new_2d(32, 8),
+                            self.l_re.as_arg(),
+                            self.l_im.as_arg(),
+                            self.u_re.as_arg(),
+                            self.u_im.as_arg(),
+                            self.pivots_dev.as_arg(),
+                            self.snode_meta_dev.as_arg(),
+                            u12_dev.as_arg(),
+                            u12_n as u32,
+                        );
+                    }
+                } else {
+                    unsafe {
+                        batched_zlu_trsm_u12_kernel::launch_unchecked::<F>(
+                            client,
+                            cc,
+                            CubeDim::new_1d(64),
+                            self.l_re.as_arg(),
+                            self.l_im.as_arg(),
+                            self.u_re.as_arg(),
+                            self.u_im.as_arg(),
+                            self.pivots_dev.as_arg(),
+                            self.snode_meta_dev.as_arg(),
+                            u12_dev.as_arg(),
+                            u12_n as u32,
+                        );
+                    }
+                }
+            }
+
+            // 6. Batched coalesced L_21 (right upper TRSM) for k_s <= 64 tiles.
+            let (ref l21_dev, l21_n) = self.level_l21_tiles_dev[lvl];
+            if l21_n > 0 {
+                let cc = grid_2d_for_blocks(l21_n, 1);
+                if self.use_warp_l21 {
+                    unsafe {
+                        batched_zlu_trsm_l21_warp_kernel::launch_unchecked::<F>(
+                            client,
+                            cc,
+                            CubeDim::new_2d(32, 8),
+                            self.l_re.as_arg(),
+                            self.l_im.as_arg(),
+                            self.snode_meta_dev.as_arg(),
+                            l21_dev.as_arg(),
+                            l21_n as u32,
+                        );
+                    }
+                } else {
+                    unsafe {
+                        batched_zlu_trsm_l21_kernel::launch_unchecked::<F>(
+                            client,
+                            cc,
+                            CubeDim::new_1d(64),
+                            self.l_re.as_arg(),
+                            self.l_im.as_arg(),
+                            self.snode_meta_dev.as_arg(),
+                            l21_dev.as_arg(),
+                            l21_n as u32,
+                        );
+                    }
+                }
+            }
+
+            // 7. Batched tiled 32x32 and 64x64 Schur update (CB += L_21 * U_12) for m_off <= 640.
+            let (ref st_dev, st_n) = self.level_schur_tasks_dev[lvl];
+            if st_n > 0 {
+                let cc = grid_2d_for_blocks(st_n, 1);
+                unsafe {
+                    batched_zlu_schur_tiled_kernel::launch_unchecked::<F>(
+                        client,
+                        cc,
+                        CubeDim::new_2d(16, 16),
+                        self.l_re.as_arg(),
+                        self.l_im.as_arg(),
+                        self.u_re.as_arg(),
+                        self.u_im.as_arg(),
+                        self.cb_re.as_arg(),
+                        self.cb_im.as_arg(),
+                        self.snode_meta_dev.as_arg(),
+                        st_dev.as_arg(),
+                        st_n as u32,
+                    );
+                }
+            }
+            let (ref st64_dev, st64_n) = self.level_schur64_tasks_dev[lvl];
+            if st64_n > 0 {
+                let cc = grid_2d_for_blocks(st64_n, 1);
+                unsafe {
+                    batched_zlu_schur_tiled64_kernel::launch_unchecked::<F>(
+                        client,
+                        cc,
+                        CubeDim::new_2d(16, 16),
+                        self.l_re.as_arg(),
+                        self.l_im.as_arg(),
+                        self.u_re.as_arg(),
+                        self.u_im.as_arg(),
+                        self.cb_re.as_arg(),
+                        self.cb_im.as_arg(),
+                        self.snode_meta_dev.as_arg(),
+                        st64_dev.as_arg(),
+                        st64_n as u32,
+                    );
+                }
+            }
+
+            // 8. Tier-2 zgemm Schur update for k_s <= 64 fronts with m_off > 128.
+            let large_schurs = &self.level_large_schur[lvl];
+            let run_schur = |c: &Client, s: usize| {
                 let meta = &self.symbolic.sym.snodes[s];
                 let k_s = meta.ncols;
                 let nrows = meta.nrows;
                 let m_off = nrows - k_s;
                 let u_off = self.symbolic.u_offsets[s];
-
-                zgetrf_submatrix_device_status::<F>(
-                    client,
+                zgemm_submatrix(
+                    c,
+                    ComplexOp::NoTrans,
+                    ComplexOp::NoTrans,
+                    m_off,
+                    m_off,
                     k_s,
-                    k_s,
+                    c_one,
                     l_re_buf,
                     l_im_buf,
-                    meta.val_offset,
+                    meta.val_offset + k_s,
                     nrows,
-                    piv_buf,
-                    meta.col_start,
-                    info_buf,
-                    meta.col_start,
+                    u_re_buf,
+                    u_im_buf,
+                    u_off,
+                    k_s,
+                    c_one,
+                    cb_re_buf,
+                    cb_im_buf,
+                    meta.cb_offset,
+                    m_off,
                 );
-
-                if m_off > 0 {
-                    zlaswp_submatrix_raw::<F>(
-                        client,
-                        u_re_buf,
-                        u_im_buf,
-                        u_off,
-                        k_s,
-                        m_off,
-                        piv_buf,
-                        meta.col_start,
-                        0,
-                        k_s,
-                        false,
-                    );
-                    ztrsm_submatrix(
-                        client,
-                        Side::Left,
-                        Uplo::Lower,
-                        ComplexOp::NoTrans,
-                        Diag::Unit,
-                        k_s,
-                        m_off,
-                        c_one,
-                        l_re_buf,
-                        l_im_buf,
-                        meta.val_offset,
-                        nrows,
-                        u_re_buf,
-                        u_im_buf,
-                        u_off,
-                        k_s,
-                    );
-                    ztrsm_submatrix(
-                        client,
-                        Side::Right,
-                        Uplo::Upper,
-                        ComplexOp::NoTrans,
-                        Diag::NonUnit,
-                        m_off,
-                        k_s,
-                        c_one,
-                        l_re_buf,
-                        l_im_buf,
-                        meta.val_offset,
-                        nrows,
-                        l_re_buf,
-                        l_im_buf,
-                        meta.val_offset + k_s,
-                        nrows,
-                    );
-                    zgemm_submatrix(
-                        client,
-                        ComplexOp::NoTrans,
-                        ComplexOp::NoTrans,
-                        m_off,
-                        m_off,
-                        k_s,
-                        c_one,
-                        l_re_buf,
-                        l_im_buf,
-                        meta.val_offset + k_s,
-                        nrows,
-                        u_re_buf,
-                        u_im_buf,
-                        u_off,
-                        k_s,
-                        c_one,
-                        cb_re_buf,
-                        cb_im_buf,
-                        meta.cb_offset,
-                        m_off,
-                    );
+            };
+            if large_schurs.len() >= 2 && can_stream {
+                self.streams
+                    .fork_join_indexed(large_schurs.len(), |c, idx| {
+                        run_schur(c, large_schurs[idx]);
+                    });
+            } else {
+                for &s in large_schurs {
+                    run_schur(client, s);
                 }
             }
+
+            // 9. Large supernodes (k_s > 64): level-batched SMEM panel / warp-shuffle TRSM /
+            //    tiled Schur path when supported, falling back to per-supernode BLAS-3 otherwise.
+            let large_snodes = &self.level_large_factor[lvl];
+            let large_plan = &self.level_large_plans[lvl];
+
+            if large_plan.active {
+                let is_f32 = core::mem::size_of::<F>() == 4;
+                // 9a. Batched A_11 LU factorization across all fronts at this level + fallback.
+                for step in &large_plan.a11_steps {
+                    if let Some((ref ids_dev, cnt)) = step.corner_snodes {
+                        let cc = grid_2d_for_blocks(cnt, 1);
+                        if is_f32 {
+                            unsafe {
+                                batched_zlu_corner_step_kernel::launch_unchecked::<F>(
+                                    client,
+                                    cc,
+                                    CubeDim::new_2d(64, 4),
+                                    self.l_re.as_arg(),
+                                    self.l_im.as_arg(),
+                                    self.pivots_dev.as_arg(),
+                                    self.info_dev.as_arg(),
+                                    self.snode_meta_dev.as_arg(),
+                                    ids_dev.as_arg(),
+                                    cnt as u32,
+                                    step.j0 as u32,
+                                    64usize,
+                                );
+                            }
+                        } else {
+                            unsafe {
+                                batched_zlu_corner_step_kernel::launch_unchecked::<F>(
+                                    client,
+                                    cc,
+                                    CubeDim::new_2d(32, 8),
+                                    self.l_re.as_arg(),
+                                    self.l_im.as_arg(),
+                                    self.pivots_dev.as_arg(),
+                                    self.info_dev.as_arg(),
+                                    self.snode_meta_dev.as_arg(),
+                                    ids_dev.as_arg(),
+                                    cnt as u32,
+                                    step.j0 as u32,
+                                    32usize,
+                                );
+                            }
+                        }
+                    }
+                    if let Some((ref ids_dev, cnt)) = step.panel_snodes {
+                        let cc = grid_2d_for_blocks(cnt, 1);
+                        match step.panel_mode {
+                            ZluPanelMode::Smem176 => {
+                                let max_jb = if is_f32 { 32usize } else { 16usize };
+                                unsafe {
+                                    batched_zlu_smem_panel_step_kernel::launch_unchecked::<F>(
+                                        client,
+                                        cc,
+                                        CubeDim::new_1d(192),
+                                        self.l_re.as_arg(),
+                                        self.l_im.as_arg(),
+                                        self.pivots_dev.as_arg(),
+                                        self.info_dev.as_arg(),
+                                        self.snode_meta_dev.as_arg(),
+                                        ids_dev.as_arg(),
+                                        cnt as u32,
+                                        step.j0 as u32,
+                                        step.jb as u32,
+                                        176usize,
+                                        max_jb,
+                                        6usize,
+                                    );
+                                }
+                            }
+                            ZluPanelMode::Smem368 => unsafe {
+                                batched_zlu_smem_panel_step_kernel::launch_unchecked::<F>(
+                                    client,
+                                    cc,
+                                    CubeDim::new_1d(WORKGROUP_SIZE),
+                                    self.l_re.as_arg(),
+                                    self.l_im.as_arg(),
+                                    self.pivots_dev.as_arg(),
+                                    self.info_dev.as_arg(),
+                                    self.snode_meta_dev.as_arg(),
+                                    ids_dev.as_arg(),
+                                    cnt as u32,
+                                    step.j0 as u32,
+                                    step.jb as u32,
+                                    368usize,
+                                    16usize,
+                                    8usize,
+                                );
+                            },
+                            ZluPanelMode::Reg256 => {
+                                let max_jb = if is_f32 { 32usize } else { 16usize };
+                                unsafe {
+                                    batched_zlu_panel_step_kernel::launch_unchecked::<F>(
+                                        client,
+                                        cc,
+                                        CubeDim::new_1d(WORKGROUP_SIZE),
+                                        self.l_re.as_arg(),
+                                        self.l_im.as_arg(),
+                                        self.pivots_dev.as_arg(),
+                                        self.info_dev.as_arg(),
+                                        self.snode_meta_dev.as_arg(),
+                                        ids_dev.as_arg(),
+                                        cnt as u32,
+                                        step.j0 as u32,
+                                        step.jb as u32,
+                                        8usize,
+                                        max_jb,
+                                    );
+                                }
+                            }
+                            ZluPanelMode::Reg512 => unsafe {
+                                batched_zlu_panel_step_kernel::launch_unchecked::<F>(
+                                    client,
+                                    cc,
+                                    CubeDim::new_1d(512),
+                                    self.l_re.as_arg(),
+                                    self.l_im.as_arg(),
+                                    self.pivots_dev.as_arg(),
+                                    self.info_dev.as_arg(),
+                                    self.snode_meta_dev.as_arg(),
+                                    ids_dev.as_arg(),
+                                    cnt as u32,
+                                    step.j0 as u32,
+                                    step.jb as u32,
+                                    16usize,
+                                    16usize,
+                                );
+                            },
+                        }
+                    }
+                    if let Some((ref tiles_dev, cnt)) = step.swap_trsm_tiles {
+                        let cc = grid_2d_for_blocks(cnt, 1);
+                        unsafe {
+                            batched_zlu_panel_swap_trsm_kernel::launch_unchecked::<F>(
+                                client,
+                                cc,
+                                CubeDim::new_2d(32, 8),
+                                self.l_re.as_arg(),
+                                self.l_im.as_arg(),
+                                self.pivots_dev.as_arg(),
+                                self.snode_meta_dev.as_arg(),
+                                tiles_dev.as_arg(),
+                                cnt as u32,
+                                step.j0 as u32,
+                                step.jb as u32,
+                            );
+                        }
+                    }
+                    if let Some((ref tasks_dev, cnt)) = step.trail_gemm_tasks {
+                        let cc = grid_2d_for_blocks(cnt, 1);
+                        unsafe {
+                            batched_zlu_trail_gemm_step_kernel::launch_unchecked::<F>(
+                                client,
+                                cc,
+                                CubeDim::new_2d(16, 16),
+                                self.l_re.as_arg(),
+                                self.l_im.as_arg(),
+                                self.snode_meta_dev.as_arg(),
+                                tasks_dev.as_arg(),
+                                cnt as u32,
+                                step.j0 as u32,
+                                step.jb as u32,
+                            );
+                        }
+                    }
+                }
+                if let Some((ref tasks_dev, cnt)) = large_plan.left_laswp_tasks {
+                    let cc = grid_2d_for_blocks(cnt, 1);
+                    unsafe {
+                        batched_zlu_left_laswp_kernel::launch_unchecked::<F>(
+                            client,
+                            cc,
+                            CubeDim::new_1d(32),
+                            self.l_re.as_arg(),
+                            self.l_im.as_arg(),
+                            self.pivots_dev.as_arg(),
+                            self.snode_meta_dev.as_arg(),
+                            tasks_dev.as_arg(),
+                            cnt as u32,
+                        );
+                    }
+                }
+                let run_a11_fb = |c: &Client, s: usize| {
+                    let meta = &self.symbolic.sym.snodes[s];
+                    let k_s = meta.ncols;
+                    let nrows = meta.nrows;
+                    zgetrf_submatrix_device_status::<F>(
+                        c,
+                        k_s,
+                        k_s,
+                        l_re_buf,
+                        l_im_buf,
+                        meta.val_offset,
+                        nrows,
+                        piv_buf,
+                        meta.col_start,
+                        info_buf,
+                        meta.col_start,
+                    );
+                };
+                if large_plan.a11_fallback.len() >= 2 && can_stream {
+                    self.streams
+                        .fork_join_indexed(large_plan.a11_fallback.len(), |c, idx| {
+                            run_a11_fb(c, large_plan.a11_fallback[idx]);
+                        });
+                } else {
+                    for &s in &large_plan.a11_fallback {
+                        run_a11_fb(client, s);
+                    }
+                }
+
+                // 9b. Batched U_12 laswp + blocked U_12 / L_21 warp-shuffle TRSM + GEMM.
+                if let Some((ref tiles_dev, cnt)) = large_plan.u12_laswp_tiles {
+                    let cc = grid_2d_for_blocks(cnt, 1);
+                    unsafe {
+                        batched_zlu_laswp_u12_kernel::launch_unchecked::<F>(
+                            client,
+                            cc,
+                            CubeDim::new_1d(32),
+                            self.u_re.as_arg(),
+                            self.u_im.as_arg(),
+                            self.pivots_dev.as_arg(),
+                            self.snode_meta_dev.as_arg(),
+                            tiles_dev.as_arg(),
+                            cnt as u32,
+                        );
+                    }
+                }
+                for ostep in &large_plan.offdiag_steps {
+                    if let Some((ref tiles_dev, cnt)) = ostep.u12_trsm_tiles {
+                        let cc = grid_2d_for_blocks(cnt, 1);
+                        unsafe {
+                            batched_zlu_trsm_u12_step_warp_kernel::launch_unchecked::<F>(
+                                client,
+                                cc,
+                                CubeDim::new_2d(32, 8),
+                                self.l_re.as_arg(),
+                                self.l_im.as_arg(),
+                                self.u_re.as_arg(),
+                                self.u_im.as_arg(),
+                                self.snode_meta_dev.as_arg(),
+                                tiles_dev.as_arg(),
+                                cnt as u32,
+                                ostep.j0 as u32,
+                            );
+                        }
+                    }
+                    if let Some((ref tasks_dev, cnt)) = ostep.u12_gemm_tasks {
+                        let cc = grid_2d_for_blocks(cnt, 1);
+                        unsafe {
+                            batched_zlu_u12_gemm_step_kernel::launch_unchecked::<F>(
+                                client,
+                                cc,
+                                CubeDim::new_2d(16, 16),
+                                self.l_re.as_arg(),
+                                self.l_im.as_arg(),
+                                self.u_re.as_arg(),
+                                self.u_im.as_arg(),
+                                self.snode_meta_dev.as_arg(),
+                                tasks_dev.as_arg(),
+                                cnt as u32,
+                                ostep.j0 as u32,
+                            );
+                        }
+                    }
+                    if let Some((ref tiles_dev, cnt)) = ostep.l21_trsm_tiles {
+                        let cc = grid_2d_for_blocks(cnt, 1);
+                        unsafe {
+                            batched_zlu_trsm_l21_step_warp_kernel::launch_unchecked::<F>(
+                                client,
+                                cc,
+                                CubeDim::new_2d(32, 8),
+                                self.l_re.as_arg(),
+                                self.l_im.as_arg(),
+                                self.snode_meta_dev.as_arg(),
+                                tiles_dev.as_arg(),
+                                cnt as u32,
+                                ostep.j0 as u32,
+                            );
+                        }
+                    }
+                    if let Some((ref tasks_dev, cnt)) = ostep.l21_gemm_tasks {
+                        let cc = grid_2d_for_blocks(cnt, 1);
+                        unsafe {
+                            batched_zlu_l21_gemm_step_kernel::launch_unchecked::<F>(
+                                client,
+                                cc,
+                                CubeDim::new_2d(16, 16),
+                                self.l_re.as_arg(),
+                                self.l_im.as_arg(),
+                                self.snode_meta_dev.as_arg(),
+                                tasks_dev.as_arg(),
+                                cnt as u32,
+                                ostep.j0 as u32,
+                            );
+                        }
+                    }
+                }
+
+                // 9c. Batched Schur update CB += L_21 * U_12 + fallback.
+                if let Some((ref tasks_dev, cnt)) = large_plan.cb_schur_tasks {
+                    let cc = grid_2d_for_blocks(cnt, 1);
+                    if large_plan.cb_schur_use_64 {
+                        unsafe {
+                            batched_zlu_schur_tiled64_kernel::launch_unchecked::<F>(
+                                client,
+                                cc,
+                                CubeDim::new_2d(16, 16),
+                                self.l_re.as_arg(),
+                                self.l_im.as_arg(),
+                                self.u_re.as_arg(),
+                                self.u_im.as_arg(),
+                                self.cb_re.as_arg(),
+                                self.cb_im.as_arg(),
+                                self.snode_meta_dev.as_arg(),
+                                tasks_dev.as_arg(),
+                                cnt as u32,
+                            );
+                        }
+                    } else {
+                        unsafe {
+                            batched_zlu_schur_tiled_kernel::launch_unchecked::<F>(
+                                client,
+                                cc,
+                                CubeDim::new_2d(16, 16),
+                                self.l_re.as_arg(),
+                                self.l_im.as_arg(),
+                                self.u_re.as_arg(),
+                                self.u_im.as_arg(),
+                                self.cb_re.as_arg(),
+                                self.cb_im.as_arg(),
+                                self.snode_meta_dev.as_arg(),
+                                tasks_dev.as_arg(),
+                                cnt as u32,
+                            );
+                        }
+                    }
+                }
+                if large_plan.cb_schur_fallback.len() >= 2 && can_stream {
+                    self.streams
+                        .fork_join_indexed(large_plan.cb_schur_fallback.len(), |c, idx| {
+                            run_schur(c, large_plan.cb_schur_fallback[idx]);
+                        });
+                } else {
+                    for &s in &large_plan.cb_schur_fallback {
+                        run_schur(client, s);
+                    }
+                }
+            } else if !large_snodes.is_empty() {
+                let run_large = |c: &Client, s: usize| {
+                    let meta = &self.symbolic.sym.snodes[s];
+                    let k_s = meta.ncols;
+                    let nrows = meta.nrows;
+                    let m_off = nrows - k_s;
+                    let u_off = self.symbolic.u_offsets[s];
+
+                    zgetrf_submatrix_device_status::<F>(
+                        c,
+                        k_s,
+                        k_s,
+                        l_re_buf,
+                        l_im_buf,
+                        meta.val_offset,
+                        nrows,
+                        piv_buf,
+                        meta.col_start,
+                        info_buf,
+                        meta.col_start,
+                    );
+
+                    if m_off > 0 {
+                        zlaswp_submatrix_raw::<F>(
+                            c,
+                            u_re_buf,
+                            u_im_buf,
+                            u_off,
+                            k_s,
+                            m_off,
+                            piv_buf,
+                            meta.col_start,
+                            0,
+                            k_s,
+                            false,
+                        );
+                        ztrsm_submatrix(
+                            c,
+                            Side::Left,
+                            Uplo::Lower,
+                            ComplexOp::NoTrans,
+                            Diag::Unit,
+                            k_s,
+                            m_off,
+                            c_one,
+                            l_re_buf,
+                            l_im_buf,
+                            meta.val_offset,
+                            nrows,
+                            u_re_buf,
+                            u_im_buf,
+                            u_off,
+                            k_s,
+                        );
+                        ztrsm_submatrix(
+                            c,
+                            Side::Right,
+                            Uplo::Upper,
+                            ComplexOp::NoTrans,
+                            Diag::NonUnit,
+                            m_off,
+                            k_s,
+                            c_one,
+                            l_re_buf,
+                            l_im_buf,
+                            meta.val_offset,
+                            nrows,
+                            l_re_buf,
+                            l_im_buf,
+                            meta.val_offset + k_s,
+                            nrows,
+                        );
+                        zgemm_submatrix(
+                            c,
+                            ComplexOp::NoTrans,
+                            ComplexOp::NoTrans,
+                            m_off,
+                            m_off,
+                            k_s,
+                            c_one,
+                            l_re_buf,
+                            l_im_buf,
+                            meta.val_offset + k_s,
+                            nrows,
+                            u_re_buf,
+                            u_im_buf,
+                            u_off,
+                            k_s,
+                            c_one,
+                            cb_re_buf,
+                            cb_im_buf,
+                            meta.cb_offset,
+                            m_off,
+                        );
+                    }
+                };
+                if large_snodes.len() >= 2 && can_stream {
+                    self.streams
+                        .fork_join_indexed(large_snodes.len(), |c, idx| {
+                            run_large(c, large_snodes[idx]);
+                        });
+                } else {
+                    for &s in large_snodes {
+                        run_large(client, s);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Run numeric GPU supernodal multifrontal complex LU factorization (`P_r A P_c = L U`)
+    /// with intra-supernode partial pivoting and zero per-supernode host synchronizations.
+    ///
+    /// # Algorithm
+    ///
+    /// 1. Clears `L`, `U`, and the device status flag, and scatters `a`'s values into the
+    ///    supernodal lower (`L`) and upper (`U`) panels.
+    /// 2. Sweeps bottom-up across elimination-tree levels:
+    ///    - Zeroes contribution blocks (`CB`) and executes conflict-free multi-CTA chunked
+    ///      child-to-parent extend-add kernels updating `L`, `U`, and parent `CB`.
+    ///    - Factors small (`k_s ≤ 32`) and medium (`32 < k_s ≤ 64`) supernodes via decoupled
+    ///      batched panel LU, coalesced `U₁₂`/`L₂₁` triangular solves, and tiled `32 × 32`
+    ///      Schur-complement updates (`CB += L₂₁ U₁₂`).
+    ///    - Factors large supernodes (`k_s > 64`) via blocked GPU BLAS-3 (`zgetrf`, `zlaswp`,
+    ///      `ztrsm`, `zgemm`) with multi-stream concurrency across independent fronts.
+    /// 3. Reads back a single 1-`u32` status flag at the end to verify non-singularity.
+    ///
+    /// # Parameters
+    ///
+    /// - `client`: CubeCL compute client used to launch GPU kernels and read back status.
+    /// - `a`: square `n × n` general complex [`ComplexCsrMatrix`] matching the analyzed sparsity
+    ///   pattern.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` on success, marking the solver as factorized and ready for solve calls.
+    ///
+    /// # Errors
+    ///
+    /// - [`LibreSparseError::DimensionMismatch`] if `a.nrows() != n` or `a.ncols() != n`.
+    /// - [`LibreSparseError::SingularMatrix`] if a zero pivot is encountered (carrying the
+    ///   1-based column index in `pivot`).
+    /// - [`LibreSparseError::DeviceError`] if GPU operations or status readback fail.
+    ///
+    /// # References
+    ///
+    /// - J. W. Demmel, S. C. Eisenstat, J. R. Gilbert, X. S. Li, & J. W. H. Liu (1999),
+    ///   *A supernodal approach to sparse partial pivoting*, SIAM J. Matrix Anal. Appl. 20(3),
+    ///   720–755 (SuperLU).
+    /// - J. W. H. Liu (1992), *The multifrontal method for sparse matrix solution: Theory and
+    ///   practice*, SIAM Review 34(1), 82–109.
+    /// - T. A. Davis (2006), *Direct Methods for Sparse Linear Systems*, SIAM.
+    pub fn factorize(&mut self, client: &Client, a: &ComplexCsrMatrix<F>) -> Result<()> {
+        crate::context::require_float_support::<F>(client, "factorize")?;
+        let n = self.symbolic.sym.n;
+        if a.nrows() != n || a.ncols() != n {
+            return Err(LibreSparseError::DimensionMismatch {
+                context: "ComplexSparseLu::factorize",
+                expected: n,
+                actual: a.nrows(),
+            });
+        }
+        if n == 0 {
+            self.factorized = true;
+            return Ok(());
+        }
+
+        self.stage_a_into_lu(client, a);
+
+        let mut graph = core::mem::replace(&mut self.factorize_graph, CachedGraph::Cold);
+        let needs_retry = graph.execute_or_replay(client, self.graph_capture, || {
+            self.factorize_interior(client);
+        });
+        self.factorize_graph = graph;
+        if needs_retry {
+            self.stage_a_into_lu(client, a);
+            self.factorize_interior(client);
         }
 
         // Single host sync at end to verify non-singularity across all supernodes.
@@ -6287,51 +16083,19 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLu<F> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn solve_raw(
+    fn solve_interior(
         &self,
         client: &Client,
         op: ComplexOp,
+        op_mode: u32,
         nrhs: usize,
-        b_re: RawBuf<'_>,
-        b_im: RawBuf<'_>,
-        ldb: usize,
-        x_re: RawBuf<'_>,
-        x_im: RawBuf<'_>,
-        ldx: usize,
-    ) -> Result<()> {
-        if !self.factorized {
-            return Err(LibreSparseError::NotFactorized("ComplexSparseLu::solve"));
-        }
+        y_re: RawBuf<'_>,
+        y_im: RawBuf<'_>,
+        fw_re: RawBuf<'_>,
+        fw_im: RawBuf<'_>,
+    ) {
         let n = self.symbolic.sym.n;
-        if n == 0 || nrhs == 0 {
-            return Ok(());
-        }
-
         let work_ld = self.symbolic.sym.max_fwd_work_len.max(1);
-        let y_multi = if nrhs > 1 {
-            Some(ComplexDenseMatrix::<F>::uninit(client, n, nrhs))
-        } else {
-            None
-        };
-        let fw_multi = if nrhs > 1 {
-            Some(ComplexDenseMatrix::<F>::uninit(client, work_ld, nrhs))
-        } else {
-            None
-        };
-        let (y_re, y_im) = match &y_multi {
-            Some(m) => m.raw_bufs(),
-            None => (
-                RawBuf::new(self.solve_y_re.handle(), self.solve_y_re.len()),
-                RawBuf::new(self.solve_y_im.handle(), self.solve_y_im.len()),
-            ),
-        };
-        let (fw_re, fw_im) = match &fw_multi {
-            Some(m) => m.raw_bufs(),
-            None => (
-                RawBuf::new(self.solve_fw_re.handle(), self.solve_fw_re.len()),
-                RawBuf::new(self.solve_fw_im.handle(), self.solve_fw_im.len()),
-            ),
-        };
         let (l_re_buf, l_im_buf) = (
             RawBuf::new(self.l_re.handle(), self.l_re.len()),
             RawBuf::new(self.l_im.handle(), self.l_im.len()),
@@ -6344,38 +16108,368 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLu<F> {
         let c_one = Complex::one();
         let c_zero = Complex::zero();
         let c_neg_one = Complex::from_real(-F::one());
-        let (cc_p, cd_p) = launch_config_1d(n * nrhs);
-        let op_mode: u32 = match op {
-            ComplexOp::NoTrans => 0,
-            ComplexOp::Trans => 1,
-            ComplexOp::ConjTrans => 2,
-        };
 
-        // 1. Input permutation: y = P_r b (NoTrans) or y = P_c^T b (Trans / ConjTrans).
-        let in_perm = if op_mode == 0 {
-            &self.row_perm_dev
-        } else {
-            &self.col_perm_dev
-        };
-        unsafe {
-            permute_complex_rows_kernel::launch_unchecked::<F>(
-                client,
-                cc_p.clone(),
-                cd_p,
-                b_re.as_arg(),
-                b_im.as_arg(),
-                y_re.as_arg(),
-                y_im.as_arg(),
-                in_perm.as_arg(),
-                n as u32,
-                nrhs as u32,
-                ldb as u32,
-                n as u32,
-                false,
-            );
+        if nrhs <= ZSOLVE_BATCHED_MAX_NRHS {
+            let (use_plane_raw, num_warps) = plane_reduce_params(client);
+            let use_plane = use_plane_raw && num_warps == 8;
+            let sred_len = if use_plane { 1usize } else { 256usize };
+            let is_conj = op_mode == 2;
+
+            // 2. Forward solve (bottom-up: L for NoTrans, op(U) for Trans/ConjTrans).
+            for lvl in 0..self.symbolic.sym.level_snodes.len() {
+                let (ref ss_dev, ss_n) = self.level_solve_small_dev[lvl];
+                if ss_n > 0 {
+                    let cc = grid_2d_for_blocks(ss_n, nrhs);
+                    unsafe {
+                        batched_zlu_fwd_small_kernel::launch_unchecked::<F>(
+                            client,
+                            cc,
+                            CubeDim::new_1d(ZSOLVE_SMALL_K as u32),
+                            self.l_re.as_arg(),
+                            self.l_im.as_arg(),
+                            self.u_re.as_arg(),
+                            self.u_im.as_arg(),
+                            self.pivots_dev.as_arg(),
+                            y_re.as_arg(),
+                            y_im.as_arg(),
+                            fw_re.as_arg(),
+                            fw_im.as_arg(),
+                            self.snode_meta_dev.as_arg(),
+                            ss_dev.as_arg(),
+                            ss_n as u32,
+                            n as u32,
+                            work_ld as u32,
+                            op_mode,
+                        );
+                    }
+                }
+
+                let (ref mt_dev, mt_n) = self.level_solve_med_trsv_dev[lvl];
+                if mt_n > 0 {
+                    let cc = grid_2d_for_blocks(mt_n, nrhs);
+                    unsafe {
+                        batched_zlu_med_trsv_kernel::launch_unchecked::<F>(
+                            client,
+                            cc,
+                            CubeDim::new_1d(WORKGROUP_SIZE),
+                            self.l_re.as_arg(),
+                            self.l_im.as_arg(),
+                            self.pivots_dev.as_arg(),
+                            y_re.as_arg(),
+                            y_im.as_arg(),
+                            self.snode_meta_dev.as_arg(),
+                            mt_dev.as_arg(),
+                            mt_n as u32,
+                            n as u32,
+                            true,
+                            op_mode,
+                            use_plane,
+                            sred_len,
+                        );
+                    }
+                }
+
+                for &s in &self.level_solve_huge_trsv[lvl] {
+                    let meta = &self.symbolic.sym.snodes[s];
+                    let k_s = meta.ncols;
+                    let nrows = meta.nrows;
+                    if op_mode == 0 {
+                        zlaswp_submatrix_raw::<F>(
+                            client,
+                            y_re,
+                            y_im,
+                            meta.col_start,
+                            n,
+                            nrhs,
+                            piv_buf,
+                            meta.col_start,
+                            0,
+                            k_s,
+                            false,
+                        );
+                        ztrsm_submatrix(
+                            client,
+                            Side::Left,
+                            Uplo::Lower,
+                            ComplexOp::NoTrans,
+                            Diag::Unit,
+                            k_s,
+                            nrhs,
+                            c_one,
+                            l_re_buf,
+                            l_im_buf,
+                            meta.val_offset,
+                            nrows,
+                            y_re,
+                            y_im,
+                            meta.col_start,
+                            n,
+                        );
+                    } else {
+                        ztrsm_submatrix(
+                            client,
+                            Side::Left,
+                            Uplo::Upper,
+                            op,
+                            Diag::NonUnit,
+                            k_s,
+                            nrhs,
+                            c_one,
+                            l_re_buf,
+                            l_im_buf,
+                            meta.val_offset,
+                            nrows,
+                            y_re,
+                            y_im,
+                            meta.col_start,
+                            n,
+                        );
+                    }
+                }
+
+                if op_mode == 0 {
+                    let (ref fg_dev, fg_n) = self.level_solve_fwd_nt_tiles_dev[lvl];
+                    if fg_n > 0 {
+                        let cc = grid_2d_for_blocks(fg_n, nrhs);
+                        unsafe {
+                            batched_zlu_fwd_gemv_nt_kernel::launch_unchecked::<F>(
+                                client,
+                                cc,
+                                CubeDim::new_2d(
+                                    ZSOLVE_GEMV_ROWS as u32,
+                                    ZSOLVE_GEMV_KSLICES as u32,
+                                ),
+                                self.l_re.as_arg(),
+                                self.l_im.as_arg(),
+                                y_re.as_arg(),
+                                y_im.as_arg(),
+                                fw_re.as_arg(),
+                                fw_im.as_arg(),
+                                self.snode_meta_dev.as_arg(),
+                                fg_dev.as_arg(),
+                                fg_n as u32,
+                                n as u32,
+                                work_ld as u32,
+                            );
+                        }
+                    }
+                } else {
+                    let (ref fg_dev, fg_n) = self.level_solve_fwd_t_tiles_dev[lvl];
+                    if fg_n > 0 {
+                        let cc = grid_2d_for_blocks(fg_n, nrhs);
+                        unsafe {
+                            batched_zlu_fwd_gemv_t_kernel::launch_unchecked::<F>(
+                                client,
+                                cc,
+                                CubeDim::new_1d(WORKGROUP_SIZE),
+                                self.u_re.as_arg(),
+                                self.u_im.as_arg(),
+                                y_re.as_arg(),
+                                y_im.as_arg(),
+                                fw_re.as_arg(),
+                                fw_im.as_arg(),
+                                self.snode_meta_dev.as_arg(),
+                                fg_dev.as_arg(),
+                                fg_n as u32,
+                                n as u32,
+                                work_ld as u32,
+                                is_conj,
+                                use_plane,
+                                sred_len,
+                            );
+                        }
+                    }
+                }
+
+                let nt = self.symbolic.sym.level_fwd_gathers[lvl].target_rows.len();
+                if nt > 0 {
+                    let (ref t_dev, ref rp_dev, ref src_dev) = self.level_gathers_dev[lvl];
+                    let (cc, cd) = launch_config_1d(nt * nrhs);
+                    unsafe {
+                        level_fwd_gather_sub_complex_kernel::launch_unchecked::<F>(
+                            client,
+                            cc,
+                            cd,
+                            t_dev.as_arg(),
+                            rp_dev.as_arg(),
+                            src_dev.as_arg(),
+                            fw_re.as_arg(),
+                            fw_im.as_arg(),
+                            y_re.as_arg(),
+                            y_im.as_arg(),
+                            nt as u32,
+                            nrhs as u32,
+                            work_ld as u32,
+                            n as u32,
+                        );
+                    }
+                }
+            }
+
+            // 3. Backward solve (top-down: U for NoTrans, op(L) for Trans/ConjTrans).
+            for lvl in (0..self.symbolic.sym.level_snodes.len()).rev() {
+                let (ref ss_dev, ss_n) = self.level_solve_small_dev[lvl];
+                if ss_n > 0 {
+                    let cc = grid_2d_for_blocks(ss_n, nrhs);
+                    unsafe {
+                        batched_zlu_bwd_small_kernel::launch_unchecked::<F>(
+                            client,
+                            cc,
+                            CubeDim::new_1d(ZSOLVE_SMALL_K as u32),
+                            self.l_re.as_arg(),
+                            self.l_im.as_arg(),
+                            self.u_re.as_arg(),
+                            self.u_im.as_arg(),
+                            self.pivots_dev.as_arg(),
+                            self.snode_rows_dev.as_arg(),
+                            y_re.as_arg(),
+                            y_im.as_arg(),
+                            self.snode_meta_dev.as_arg(),
+                            ss_dev.as_arg(),
+                            ss_n as u32,
+                            n as u32,
+                            op_mode,
+                        );
+                    }
+                }
+
+                if op_mode == 0 {
+                    let (ref bg_dev, bg_n) = self.level_solve_bwd_nt_tiles_dev[lvl];
+                    if bg_n > 0 {
+                        let cc = grid_2d_for_blocks(bg_n, nrhs);
+                        unsafe {
+                            batched_zlu_bwd_gemv_nt_kernel::launch_unchecked::<F>(
+                                client,
+                                cc,
+                                CubeDim::new_2d(
+                                    ZSOLVE_GEMV_ROWS as u32,
+                                    ZSOLVE_GEMV_KSLICES as u32,
+                                ),
+                                self.u_re.as_arg(),
+                                self.u_im.as_arg(),
+                                self.snode_rows_dev.as_arg(),
+                                y_re.as_arg(),
+                                y_im.as_arg(),
+                                self.snode_meta_dev.as_arg(),
+                                bg_dev.as_arg(),
+                                bg_n as u32,
+                                n as u32,
+                            );
+                        }
+                    }
+                } else {
+                    let (ref bg_dev, bg_n) = self.level_solve_bwd_t_tiles_dev[lvl];
+                    if bg_n > 0 {
+                        let cc = grid_2d_for_blocks(bg_n, nrhs);
+                        unsafe {
+                            batched_zlu_bwd_gemv_t_kernel::launch_unchecked::<F>(
+                                client,
+                                cc,
+                                CubeDim::new_1d(WORKGROUP_SIZE),
+                                self.l_re.as_arg(),
+                                self.l_im.as_arg(),
+                                self.snode_rows_dev.as_arg(),
+                                y_re.as_arg(),
+                                y_im.as_arg(),
+                                self.snode_meta_dev.as_arg(),
+                                bg_dev.as_arg(),
+                                bg_n as u32,
+                                n as u32,
+                                is_conj,
+                                use_plane,
+                                sred_len,
+                            );
+                        }
+                    }
+                }
+
+                let (ref mt_dev, mt_n) = self.level_solve_med_trsv_dev[lvl];
+                if mt_n > 0 {
+                    let cc = grid_2d_for_blocks(mt_n, nrhs);
+                    unsafe {
+                        batched_zlu_med_trsv_kernel::launch_unchecked::<F>(
+                            client,
+                            cc,
+                            CubeDim::new_1d(WORKGROUP_SIZE),
+                            self.l_re.as_arg(),
+                            self.l_im.as_arg(),
+                            self.pivots_dev.as_arg(),
+                            y_re.as_arg(),
+                            y_im.as_arg(),
+                            self.snode_meta_dev.as_arg(),
+                            mt_dev.as_arg(),
+                            mt_n as u32,
+                            n as u32,
+                            false,
+                            op_mode,
+                            use_plane,
+                            sred_len,
+                        );
+                    }
+                }
+
+                for &s in &self.level_solve_huge_trsv[lvl] {
+                    let meta = &self.symbolic.sym.snodes[s];
+                    let k_s = meta.ncols;
+                    let nrows = meta.nrows;
+                    if op_mode == 0 {
+                        ztrsm_submatrix(
+                            client,
+                            Side::Left,
+                            Uplo::Upper,
+                            ComplexOp::NoTrans,
+                            Diag::NonUnit,
+                            k_s,
+                            nrhs,
+                            c_one,
+                            l_re_buf,
+                            l_im_buf,
+                            meta.val_offset,
+                            nrows,
+                            y_re,
+                            y_im,
+                            meta.col_start,
+                            n,
+                        );
+                    } else {
+                        ztrsm_submatrix(
+                            client,
+                            Side::Left,
+                            Uplo::Lower,
+                            op,
+                            Diag::Unit,
+                            k_s,
+                            nrhs,
+                            c_one,
+                            l_re_buf,
+                            l_im_buf,
+                            meta.val_offset,
+                            nrows,
+                            y_re,
+                            y_im,
+                            meta.col_start,
+                            n,
+                        );
+                        zlaswp_submatrix_raw::<F>(
+                            client,
+                            y_re,
+                            y_im,
+                            meta.col_start,
+                            n,
+                            nrhs,
+                            piv_buf,
+                            meta.col_start,
+                            0,
+                            k_s,
+                            true,
+                        );
+                    }
+                }
+            }
+            return;
         }
 
-        // 2. Forward solve (bottom-up: L for NoTrans, op(U) for Trans/ConjTrans).
+        // Multi-RHS fallback (nrhs > ZSOLVE_BATCHED_MAX_NRHS): BLAS-3 path for large supernodes.
         for lvl in 0..self.symbolic.sym.level_snodes.len() {
             let (ref ss_dev, ss_n) = self.level_small_solve_dev[lvl];
             let mut sb = 0usize;
@@ -6537,7 +16631,6 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLu<F> {
             }
         }
 
-        // 3. Backward solve (top-down: U for NoTrans, op(L) for Trans/ConjTrans).
         for lvl in (0..self.symbolic.sym.level_snodes.len()).rev() {
             let (ref ss_dev, ss_n) = self.level_small_solve_dev[lvl];
             let mut sb = 0usize;
@@ -6692,6 +16785,102 @@ impl<F: Float + CubeElement + num_traits::Float> ComplexSparseLu<F> {
                     );
                 }
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_raw(
+        &self,
+        client: &Client,
+        op: ComplexOp,
+        nrhs: usize,
+        b_re: RawBuf<'_>,
+        b_im: RawBuf<'_>,
+        ldb: usize,
+        x_re: RawBuf<'_>,
+        x_im: RawBuf<'_>,
+        ldx: usize,
+    ) -> Result<()> {
+        if !self.factorized {
+            return Err(LibreSparseError::NotFactorized("ComplexSparseLu::solve"));
+        }
+        let n = self.symbolic.sym.n;
+        if n == 0 || nrhs == 0 {
+            return Ok(());
+        }
+
+        let work_ld = self.symbolic.sym.max_fwd_work_len.max(1);
+        let y_multi = if nrhs > 1 {
+            Some(ComplexDenseMatrix::<F>::uninit(client, n, nrhs))
+        } else {
+            None
+        };
+        let fw_multi = if nrhs > 1 {
+            Some(ComplexDenseMatrix::<F>::uninit(client, work_ld, nrhs))
+        } else {
+            None
+        };
+        let (y_re, y_im) = match &y_multi {
+            Some(m) => m.raw_bufs(),
+            None => (
+                RawBuf::new(self.solve_y_re.handle(), self.solve_y_re.len()),
+                RawBuf::new(self.solve_y_im.handle(), self.solve_y_im.len()),
+            ),
+        };
+        let (fw_re, fw_im) = match &fw_multi {
+            Some(m) => m.raw_bufs(),
+            None => (
+                RawBuf::new(self.solve_fw_re.handle(), self.solve_fw_re.len()),
+                RawBuf::new(self.solve_fw_im.handle(), self.solve_fw_im.len()),
+            ),
+        };
+        let (cc_p, cd_p) = launch_config_1d(n * nrhs);
+        let op_mode: u32 = match op {
+            ComplexOp::NoTrans => 0,
+            ComplexOp::Trans => 1,
+            ComplexOp::ConjTrans => 2,
+        };
+
+        // 1. Input permutation: y = P_r b (NoTrans) or y = P_c^T b (Trans / ConjTrans).
+        let in_perm = if op_mode == 0 {
+            &self.row_perm_dev
+        } else {
+            &self.col_perm_dev
+        };
+        let permute_in = || unsafe {
+            permute_complex_rows_kernel::launch_unchecked::<F>(
+                client,
+                cc_p.clone(),
+                cd_p,
+                b_re.as_arg(),
+                b_im.as_arg(),
+                y_re.as_arg(),
+                y_im.as_arg(),
+                in_perm.as_arg(),
+                n as u32,
+                nrhs as u32,
+                ldb as u32,
+                n as u32,
+                false,
+            );
+        };
+        permute_in();
+
+        // 2 & 3. Forward and backward solve sweeps (with lazy graph capture for nrhs == 1).
+        if nrhs == 1 && self.graph_capture {
+            if let Ok(mut g) = self.solve_graphs[op_mode as usize].lock() {
+                let needs_retry = g.execute_or_replay(client, self.graph_capture, || {
+                    self.solve_interior(client, op, op_mode, 1, y_re, y_im, fw_re, fw_im);
+                });
+                if needs_retry {
+                    permute_in();
+                    self.solve_interior(client, op, op_mode, 1, y_re, y_im, fw_re, fw_im);
+                }
+            } else {
+                self.solve_interior(client, op, op_mode, 1, y_re, y_im, fw_re, fw_im);
+            }
+        } else {
+            self.solve_interior(client, op, op_mode, nrhs, y_re, y_im, fw_re, fw_im);
         }
 
         // 4. Output unpermutation: x = P_c z (NoTrans) or x = P_r z (Trans / ConjTrans).

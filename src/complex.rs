@@ -3442,6 +3442,828 @@ fn zgemm3m_epilogue_beta_kernel<F: Float + CubeElement>(
 }
 
 /// Complex submatrix GEMM: `C ← α op_A(A) op_B(B) + β C`.
+/// Single-launch native fused complex `64x64` tiled GEMM (`16x16` CTA, `4x4` complex/thread):
+/// `C ← ar * op(A) * op(B) + beta_r * C` (for real `ar`, `beta_r`).
+///
+/// Uses `BK = 8` for `f64` and `BK = 16` for `f32` (`16.64 KB` shared memory in both precisions),
+/// replacing 4 separate real GEMM launches with 1 launch and halving global memory traffic on
+/// small/medium matrices and sparse supernode Schur updates.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn zgemm_tiled64_kernel<F: Float>(
+    a_re: &[F],
+    a_im: &[F],
+    b_re: &[F],
+    b_im: &[F],
+    c_re: &mut [F],
+    c_im: &mut [F],
+    ar_in: InputScalar,
+    beta_in: InputScalar,
+    m_u32: u32,
+    n_u32: u32,
+    k_u32: u32,
+    a_off_u32: u32,
+    lda_u32: u32,
+    b_off_u32: u32,
+    ldb_u32: u32,
+    c_off_u32: u32,
+    ldc_u32: u32,
+    #[comptime] bk: usize,
+    #[comptime] ta: bool,
+    #[comptime] conj_a: bool,
+    #[comptime] tb: bool,
+    #[comptime] conj_b: bool,
+    #[comptime] beta_is_zero: bool,
+) {
+    let ar = ar_in.get::<F>();
+    let beta_r = beta_in.get::<F>();
+    let m = m_u32 as usize;
+    let n = n_u32 as usize;
+    let k = k_u32 as usize;
+    let a_off = a_off_u32 as usize;
+    let lda = lda_u32 as usize;
+    let b_off = b_off_u32 as usize;
+    let ldb = ldb_u32 as usize;
+    let c_off = c_off_u32 as usize;
+    let ldc = ldc_u32 as usize;
+
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let tid = ty * 16usize + tx;
+    let r0 = (CUBE_POS_X as usize) * 64usize;
+    let c0 = (CUBE_POS_Y as usize) * 64usize;
+
+    let stride = comptime!(65usize);
+    let mut sa_re = Shared::<[F]>::new_slice(comptime!(65usize * bk));
+    let mut sa_im = Shared::<[F]>::new_slice(comptime!(65usize * bk));
+    let mut sb_re = Shared::<[F]>::new_slice(comptime!(65usize * bk));
+    let mut sb_im = Shared::<[F]>::new_slice(comptime!(65usize * bk));
+
+    let zero = F::new(0.0_f32);
+    let mut r00 = zero;
+    let mut i00 = zero;
+    let mut r10 = zero;
+    let mut i10 = zero;
+    let mut r20 = zero;
+    let mut i20 = zero;
+    let mut r30 = zero;
+    let mut i30 = zero;
+    let mut r01 = zero;
+    let mut i01 = zero;
+    let mut r11 = zero;
+    let mut i11 = zero;
+    let mut r21 = zero;
+    let mut i21 = zero;
+    let mut r31 = zero;
+    let mut i31 = zero;
+    let mut r02 = zero;
+    let mut i02 = zero;
+    let mut r12 = zero;
+    let mut i12 = zero;
+    let mut r22 = zero;
+    let mut i22 = zero;
+    let mut r32 = zero;
+    let mut i32 = zero;
+    let mut r03 = zero;
+    let mut i03 = zero;
+    let mut r13 = zero;
+    let mut i13 = zero;
+    let mut r23 = zero;
+    let mut i23 = zero;
+    let mut r33 = zero;
+    let mut i33 = zero;
+
+    let bk_mask = comptime!(bk - 1usize);
+    let bk_rows_step = comptime!(256usize / bk);
+
+    let mut kb = 0usize;
+    while kb < k {
+        // Coalesced load of op(A)[r0..r0+64, kb..kb+bk] into sa[r_loc + k_loc * 65].
+        if comptime!(!ta) {
+            let r_loc = tid & 63usize;
+            let gr = r0 + r_loc;
+            let mut k_loc = tid >> 6usize;
+            while k_loc < bk {
+                let gk = kb + k_loc;
+                if gr < m && gk < k {
+                    let idx = a_off + gr + gk * lda;
+                    sa_re[r_loc + k_loc * stride] = a_re[idx];
+                    let v = a_im[idx];
+                    sa_im[r_loc + k_loc * stride] = if comptime!(conj_a) { -v } else { v };
+                } else {
+                    sa_re[r_loc + k_loc * stride] = zero;
+                    sa_im[r_loc + k_loc * stride] = zero;
+                }
+                k_loc += 4usize;
+            }
+        } else {
+            let k_loc = tid & bk_mask;
+            let gk = kb + k_loc;
+            let mut r_loc = tid / bk;
+            while r_loc < 64usize {
+                let gr = r0 + r_loc;
+                if gr < m && gk < k {
+                    let idx = a_off + gk + gr * lda;
+                    sa_re[r_loc + k_loc * stride] = a_re[idx];
+                    let v = a_im[idx];
+                    sa_im[r_loc + k_loc * stride] = if comptime!(conj_a) { -v } else { v };
+                } else {
+                    sa_re[r_loc + k_loc * stride] = zero;
+                    sa_im[r_loc + k_loc * stride] = zero;
+                }
+                r_loc += bk_rows_step;
+            }
+        }
+
+        // Coalesced load of op(B)[kb..kb+bk, c0..c0+64] into sb[c_loc + k_loc * 65].
+        if comptime!(!tb) {
+            let k_loc = tid & bk_mask;
+            let gk = kb + k_loc;
+            let mut c_loc = tid / bk;
+            while c_loc < 64usize {
+                let gc = c0 + c_loc;
+                if gc < n && gk < k {
+                    let idx = b_off + gk + gc * ldb;
+                    sb_re[c_loc + k_loc * stride] = b_re[idx];
+                    let v = b_im[idx];
+                    sb_im[c_loc + k_loc * stride] = if comptime!(conj_b) { -v } else { v };
+                } else {
+                    sb_re[c_loc + k_loc * stride] = zero;
+                    sb_im[c_loc + k_loc * stride] = zero;
+                }
+                c_loc += bk_rows_step;
+            }
+        } else {
+            let c_loc = tid & 63usize;
+            let gc = c0 + c_loc;
+            let mut k_loc = tid >> 6usize;
+            while k_loc < bk {
+                let gk = kb + k_loc;
+                if gc < n && gk < k {
+                    let idx = b_off + gc + gk * ldb;
+                    sb_re[c_loc + k_loc * stride] = b_re[idx];
+                    let v = b_im[idx];
+                    sb_im[c_loc + k_loc * stride] = if comptime!(conj_b) { -v } else { v };
+                } else {
+                    sb_re[c_loc + k_loc * stride] = zero;
+                    sb_im[c_loc + k_loc * stride] = zero;
+                }
+                k_loc += 4usize;
+            }
+        }
+        sync_cube();
+
+        let mut kk = 0usize;
+        while kk < bk {
+            let ko = kk * stride;
+            let a0r = sa_re[tx + ko];
+            let a0i = sa_im[tx + ko];
+            let a1r = sa_re[tx + 16usize + ko];
+            let a1i = sa_im[tx + 16usize + ko];
+            let a2r = sa_re[tx + 32usize + ko];
+            let a2i = sa_im[tx + 32usize + ko];
+            let a3r = sa_re[tx + 48usize + ko];
+            let a3i = sa_im[tx + 48usize + ko];
+
+            let b0r = sb_re[ty + ko];
+            let b0i = sb_im[ty + ko];
+            let b1r = sb_re[ty + 16usize + ko];
+            let b1i = sb_im[ty + 16usize + ko];
+            let b2r = sb_re[ty + 32usize + ko];
+            let b2i = sb_im[ty + 32usize + ko];
+            let b3r = sb_re[ty + 48usize + ko];
+            let b3i = sb_im[ty + 48usize + ko];
+
+            r00 += a0r * b0r - a0i * b0i;
+            i00 += a0r * b0i + a0i * b0r;
+            r10 += a1r * b0r - a1i * b0i;
+            i10 += a1r * b0i + a1i * b0r;
+            r20 += a2r * b0r - a2i * b0i;
+            i20 += a2r * b0i + a2i * b0r;
+            r30 += a3r * b0r - a3i * b0i;
+            i30 += a3r * b0i + a3i * b0r;
+
+            r01 += a0r * b1r - a0i * b1i;
+            i01 += a0r * b1i + a0i * b1r;
+            r11 += a1r * b1r - a1i * b1i;
+            i11 += a1r * b1i + a1i * b1r;
+            r21 += a2r * b1r - a2i * b1i;
+            i21 += a2r * b1i + a2i * b1r;
+            r31 += a3r * b1r - a3i * b1i;
+            i31 += a3r * b1i + a3i * b1r;
+
+            r02 += a0r * b2r - a0i * b2i;
+            i02 += a0r * b2i + a0i * b2r;
+            r12 += a1r * b2r - a1i * b2i;
+            i12 += a1r * b2i + a1i * b2r;
+            r22 += a2r * b2r - a2i * b2i;
+            i22 += a2r * b2i + a2i * b2r;
+            r32 += a3r * b2r - a3i * b2i;
+            i32 += a3r * b2i + a3i * b2r;
+
+            r03 += a0r * b3r - a0i * b3i;
+            i03 += a0r * b3i + a0i * b3r;
+            r13 += a1r * b3r - a1i * b3i;
+            i13 += a1r * b3i + a1i * b3r;
+            r23 += a2r * b3r - a2i * b3i;
+            i23 += a2r * b3i + a2i * b3r;
+            r33 += a3r * b3r - a3i * b3i;
+            i33 += a3r * b3i + a3i * b3r;
+            kk += 1usize;
+        }
+        sync_cube();
+        kb += bk;
+    }
+
+    let gr0 = r0 + tx;
+    let gr1 = gr0 + 16usize;
+    let gr2 = gr0 + 32usize;
+    let gr3 = gr0 + 48usize;
+    let gc0 = c0 + ty;
+    let gc1 = gc0 + 16usize;
+    let gc2 = gc0 + 32usize;
+    let gc3 = gc0 + 48usize;
+
+    if gc0 < n {
+        let cb = c_off + gc0 * ldc;
+        if gr0 < m {
+            let d = cb + gr0;
+            c_re[d] = if comptime!(beta_is_zero) {
+                ar * r00
+            } else {
+                ar * r00 + beta_r * c_re[d]
+            };
+            c_im[d] = if comptime!(beta_is_zero) {
+                ar * i00
+            } else {
+                ar * i00 + beta_r * c_im[d]
+            };
+        }
+        if gr1 < m {
+            let d = cb + gr1;
+            c_re[d] = if comptime!(beta_is_zero) {
+                ar * r10
+            } else {
+                ar * r10 + beta_r * c_re[d]
+            };
+            c_im[d] = if comptime!(beta_is_zero) {
+                ar * i10
+            } else {
+                ar * i10 + beta_r * c_im[d]
+            };
+        }
+        if gr2 < m {
+            let d = cb + gr2;
+            c_re[d] = if comptime!(beta_is_zero) {
+                ar * r20
+            } else {
+                ar * r20 + beta_r * c_re[d]
+            };
+            c_im[d] = if comptime!(beta_is_zero) {
+                ar * i20
+            } else {
+                ar * i20 + beta_r * c_im[d]
+            };
+        }
+        if gr3 < m {
+            let d = cb + gr3;
+            c_re[d] = if comptime!(beta_is_zero) {
+                ar * r30
+            } else {
+                ar * r30 + beta_r * c_re[d]
+            };
+            c_im[d] = if comptime!(beta_is_zero) {
+                ar * i30
+            } else {
+                ar * i30 + beta_r * c_im[d]
+            };
+        }
+    }
+    if gc1 < n {
+        let cb = c_off + gc1 * ldc;
+        if gr0 < m {
+            let d = cb + gr0;
+            c_re[d] = if comptime!(beta_is_zero) {
+                ar * r01
+            } else {
+                ar * r01 + beta_r * c_re[d]
+            };
+            c_im[d] = if comptime!(beta_is_zero) {
+                ar * i01
+            } else {
+                ar * i01 + beta_r * c_im[d]
+            };
+        }
+        if gr1 < m {
+            let d = cb + gr1;
+            c_re[d] = if comptime!(beta_is_zero) {
+                ar * r11
+            } else {
+                ar * r11 + beta_r * c_re[d]
+            };
+            c_im[d] = if comptime!(beta_is_zero) {
+                ar * i11
+            } else {
+                ar * i11 + beta_r * c_im[d]
+            };
+        }
+        if gr2 < m {
+            let d = cb + gr2;
+            c_re[d] = if comptime!(beta_is_zero) {
+                ar * r21
+            } else {
+                ar * r21 + beta_r * c_re[d]
+            };
+            c_im[d] = if comptime!(beta_is_zero) {
+                ar * i21
+            } else {
+                ar * i21 + beta_r * c_im[d]
+            };
+        }
+        if gr3 < m {
+            let d = cb + gr3;
+            c_re[d] = if comptime!(beta_is_zero) {
+                ar * r31
+            } else {
+                ar * r31 + beta_r * c_re[d]
+            };
+            c_im[d] = if comptime!(beta_is_zero) {
+                ar * i31
+            } else {
+                ar * i31 + beta_r * c_im[d]
+            };
+        }
+    }
+    if gc2 < n {
+        let cb = c_off + gc2 * ldc;
+        if gr0 < m {
+            let d = cb + gr0;
+            c_re[d] = if comptime!(beta_is_zero) {
+                ar * r02
+            } else {
+                ar * r02 + beta_r * c_re[d]
+            };
+            c_im[d] = if comptime!(beta_is_zero) {
+                ar * i02
+            } else {
+                ar * i02 + beta_r * c_im[d]
+            };
+        }
+        if gr1 < m {
+            let d = cb + gr1;
+            c_re[d] = if comptime!(beta_is_zero) {
+                ar * r12
+            } else {
+                ar * r12 + beta_r * c_re[d]
+            };
+            c_im[d] = if comptime!(beta_is_zero) {
+                ar * i12
+            } else {
+                ar * i12 + beta_r * c_im[d]
+            };
+        }
+        if gr2 < m {
+            let d = cb + gr2;
+            c_re[d] = if comptime!(beta_is_zero) {
+                ar * r22
+            } else {
+                ar * r22 + beta_r * c_re[d]
+            };
+            c_im[d] = if comptime!(beta_is_zero) {
+                ar * i22
+            } else {
+                ar * i22 + beta_r * c_im[d]
+            };
+        }
+        if gr3 < m {
+            let d = cb + gr3;
+            c_re[d] = if comptime!(beta_is_zero) {
+                ar * r32
+            } else {
+                ar * r32 + beta_r * c_re[d]
+            };
+            c_im[d] = if comptime!(beta_is_zero) {
+                ar * i32
+            } else {
+                ar * i32 + beta_r * c_im[d]
+            };
+        }
+    }
+    if gc3 < n {
+        let cb = c_off + gc3 * ldc;
+        if gr0 < m {
+            let d = cb + gr0;
+            c_re[d] = if comptime!(beta_is_zero) {
+                ar * r03
+            } else {
+                ar * r03 + beta_r * c_re[d]
+            };
+            c_im[d] = if comptime!(beta_is_zero) {
+                ar * i03
+            } else {
+                ar * i03 + beta_r * c_im[d]
+            };
+        }
+        if gr1 < m {
+            let d = cb + gr1;
+            c_re[d] = if comptime!(beta_is_zero) {
+                ar * r13
+            } else {
+                ar * r13 + beta_r * c_re[d]
+            };
+            c_im[d] = if comptime!(beta_is_zero) {
+                ar * i13
+            } else {
+                ar * i13 + beta_r * c_im[d]
+            };
+        }
+        if gr2 < m {
+            let d = cb + gr2;
+            c_re[d] = if comptime!(beta_is_zero) {
+                ar * r23
+            } else {
+                ar * r23 + beta_r * c_re[d]
+            };
+            c_im[d] = if comptime!(beta_is_zero) {
+                ar * i23
+            } else {
+                ar * i23 + beta_r * c_im[d]
+            };
+        }
+        if gr3 < m {
+            let d = cb + gr3;
+            c_re[d] = if comptime!(beta_is_zero) {
+                ar * r33
+            } else {
+                ar * r33 + beta_r * c_re[d]
+            };
+            c_im[d] = if comptime!(beta_is_zero) {
+                ar * i33
+            } else {
+                ar * i33 + beta_r * c_im[d]
+            };
+        }
+    }
+}
+
+/// Single-launch native fused complex `32x32` tiled GEMM (`16x16` CTA, `2x2` complex/thread,
+/// `BK = 8`, `8.4 KB f64 / 4.2 KB f32` SMEM — WebGPU-safe and high-occupancy on skinny shapes).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn zgemm_tiled32_kernel<F: Float>(
+    a_re: &[F],
+    a_im: &[F],
+    b_re: &[F],
+    b_im: &[F],
+    c_re: &mut [F],
+    c_im: &mut [F],
+    ar_in: InputScalar,
+    beta_in: InputScalar,
+    m_u32: u32,
+    n_u32: u32,
+    k_u32: u32,
+    a_off_u32: u32,
+    lda_u32: u32,
+    b_off_u32: u32,
+    ldb_u32: u32,
+    c_off_u32: u32,
+    ldc_u32: u32,
+    #[comptime] ta: bool,
+    #[comptime] conj_a: bool,
+    #[comptime] tb: bool,
+    #[comptime] conj_b: bool,
+    #[comptime] beta_is_zero: bool,
+) {
+    let ar = ar_in.get::<F>();
+    let beta_r = beta_in.get::<F>();
+    let m = m_u32 as usize;
+    let n = n_u32 as usize;
+    let k = k_u32 as usize;
+    let a_off = a_off_u32 as usize;
+    let lda = lda_u32 as usize;
+    let b_off = b_off_u32 as usize;
+    let ldb = ldb_u32 as usize;
+    let c_off = c_off_u32 as usize;
+    let ldc = ldc_u32 as usize;
+
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let tid = ty * 16usize + tx;
+    let r0 = (CUBE_POS_X as usize) * 32usize;
+    let c0 = (CUBE_POS_Y as usize) * 32usize;
+
+    let mut sa_re = Shared::<[F]>::new_slice(comptime!(33usize * 8usize));
+    let mut sa_im = Shared::<[F]>::new_slice(comptime!(33usize * 8usize));
+    let mut sb_re = Shared::<[F]>::new_slice(comptime!(33usize * 8usize));
+    let mut sb_im = Shared::<[F]>::new_slice(comptime!(33usize * 8usize));
+
+    let zero = F::new(0.0_f32);
+    let mut r00 = zero;
+    let mut i00 = zero;
+    let mut r10 = zero;
+    let mut i10 = zero;
+    let mut r01 = zero;
+    let mut i01 = zero;
+    let mut r11 = zero;
+    let mut i11 = zero;
+
+    let mut kb = 0usize;
+    while kb < k {
+        // 256 threads load 32 x 8 elements in a single step!
+        if comptime!(!ta) {
+            let r_loc = tid & 31usize;
+            let k_loc = tid >> 5usize;
+            let gr = r0 + r_loc;
+            let gk = kb + k_loc;
+            if gr < m && gk < k {
+                let idx = a_off + gr + gk * lda;
+                sa_re[r_loc + k_loc * 33usize] = a_re[idx];
+                let v = a_im[idx];
+                sa_im[r_loc + k_loc * 33usize] = if comptime!(conj_a) { -v } else { v };
+            } else {
+                sa_re[r_loc + k_loc * 33usize] = zero;
+                sa_im[r_loc + k_loc * 33usize] = zero;
+            }
+        } else {
+            let k_loc = tid & 7usize;
+            let r_loc = tid >> 3usize;
+            let gr = r0 + r_loc;
+            let gk = kb + k_loc;
+            if gr < m && gk < k {
+                let idx = a_off + gk + gr * lda;
+                sa_re[r_loc + k_loc * 33usize] = a_re[idx];
+                let v = a_im[idx];
+                sa_im[r_loc + k_loc * 33usize] = if comptime!(conj_a) { -v } else { v };
+            } else {
+                sa_re[r_loc + k_loc * 33usize] = zero;
+                sa_im[r_loc + k_loc * 33usize] = zero;
+            }
+        }
+
+        if comptime!(!tb) {
+            let k_loc = tid & 7usize;
+            let c_loc = tid >> 3usize;
+            let gc = c0 + c_loc;
+            let gk = kb + k_loc;
+            if gc < n && gk < k {
+                let idx = b_off + gk + gc * ldb;
+                sb_re[c_loc + k_loc * 33usize] = b_re[idx];
+                let v = b_im[idx];
+                sb_im[c_loc + k_loc * 33usize] = if comptime!(conj_b) { -v } else { v };
+            } else {
+                sb_re[c_loc + k_loc * 33usize] = zero;
+                sb_im[c_loc + k_loc * 33usize] = zero;
+            }
+        } else {
+            let c_loc = tid & 31usize;
+            let k_loc = tid >> 5usize;
+            let gc = c0 + c_loc;
+            let gk = kb + k_loc;
+            if gc < n && gk < k {
+                let idx = b_off + gc + gk * ldb;
+                sb_re[c_loc + k_loc * 33usize] = b_re[idx];
+                let v = b_im[idx];
+                sb_im[c_loc + k_loc * 33usize] = if comptime!(conj_b) { -v } else { v };
+            } else {
+                sb_re[c_loc + k_loc * 33usize] = zero;
+                sb_im[c_loc + k_loc * 33usize] = zero;
+            }
+        }
+        sync_cube();
+
+        let mut kk = 0usize;
+        while kk < 8usize {
+            let ko = kk * 33usize;
+            let a0r = sa_re[tx + ko];
+            let a0i = sa_im[tx + ko];
+            let a1r = sa_re[tx + 16usize + ko];
+            let a1i = sa_im[tx + 16usize + ko];
+            let b0r = sb_re[ty + ko];
+            let b0i = sb_im[ty + ko];
+            let b1r = sb_re[ty + 16usize + ko];
+            let b1i = sb_im[ty + 16usize + ko];
+
+            r00 += a0r * b0r - a0i * b0i;
+            i00 += a0r * b0i + a0i * b0r;
+            r10 += a1r * b0r - a1i * b0i;
+            i10 += a1r * b0i + a1i * b0r;
+            r01 += a0r * b1r - a0i * b1i;
+            i01 += a0r * b1i + a0i * b1r;
+            r11 += a1r * b1r - a1i * b1i;
+            i11 += a1r * b1i + a1i * b1r;
+            kk += 1usize;
+        }
+        sync_cube();
+        kb += 8usize;
+    }
+
+    let gr0 = r0 + tx;
+    let gr1 = gr0 + 16usize;
+    let gc0 = c0 + ty;
+    let gc1 = gc0 + 16usize;
+
+    if gc0 < n {
+        let cb = c_off + gc0 * ldc;
+        if gr0 < m {
+            let d = cb + gr0;
+            c_re[d] = if comptime!(beta_is_zero) {
+                ar * r00
+            } else {
+                ar * r00 + beta_r * c_re[d]
+            };
+            c_im[d] = if comptime!(beta_is_zero) {
+                ar * i00
+            } else {
+                ar * i00 + beta_r * c_im[d]
+            };
+        }
+        if gr1 < m {
+            let d = cb + gr1;
+            c_re[d] = if comptime!(beta_is_zero) {
+                ar * r10
+            } else {
+                ar * r10 + beta_r * c_re[d]
+            };
+            c_im[d] = if comptime!(beta_is_zero) {
+                ar * i10
+            } else {
+                ar * i10 + beta_r * c_im[d]
+            };
+        }
+    }
+    if gc1 < n {
+        let cb = c_off + gc1 * ldc;
+        if gr0 < m {
+            let d = cb + gr0;
+            c_re[d] = if comptime!(beta_is_zero) {
+                ar * r01
+            } else {
+                ar * r01 + beta_r * c_re[d]
+            };
+            c_im[d] = if comptime!(beta_is_zero) {
+                ar * i01
+            } else {
+                ar * i01 + beta_r * c_im[d]
+            };
+        }
+        if gr1 < m {
+            let d = cb + gr1;
+            c_re[d] = if comptime!(beta_is_zero) {
+                ar * r11
+            } else {
+                ar * r11 + beta_r * c_re[d]
+            };
+            c_im[d] = if comptime!(beta_is_zero) {
+                ar * i11
+            } else {
+                ar * i11 + beta_r * c_im[d]
+            };
+        }
+    }
+}
+
+/// High-occupancy `16×16` single-launch native fused complex GEMM (`16×16` CTA, `1×1` complex/thread,
+/// `BK = 16`, SMEM `8.7 KB` f64 / `4.35 KB` f32, 6 storage buffers).
+/// Maximizes SM saturation and eliminates FP64 register pressure on small/medium sparse fronts.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn zgemm_tiled16_kernel<F: Float>(
+    a_re: &[F],
+    a_im: &[F],
+    b_re: &[F],
+    b_im: &[F],
+    c_re: &mut [F],
+    c_im: &mut [F],
+    ar_in: InputScalar,
+    beta_in: InputScalar,
+    m_u32: u32,
+    n_u32: u32,
+    k_u32: u32,
+    a_off_u32: u32,
+    lda_u32: u32,
+    b_off_u32: u32,
+    ldb_u32: u32,
+    c_off_u32: u32,
+    ldc_u32: u32,
+    #[comptime] ta: bool,
+    #[comptime] conj_a: bool,
+    #[comptime] tb: bool,
+    #[comptime] conj_b: bool,
+    #[comptime] beta_is_zero: bool,
+) {
+    let ar = ar_in.get::<F>();
+    let beta_r = beta_in.get::<F>();
+    let m = m_u32 as usize;
+    let n = n_u32 as usize;
+    let k = k_u32 as usize;
+    let a_off = a_off_u32 as usize;
+    let lda = lda_u32 as usize;
+    let b_off = b_off_u32 as usize;
+    let ldb = ldb_u32 as usize;
+    let c_off = c_off_u32 as usize;
+    let ldc = ldc_u32 as usize;
+
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let r0 = (CUBE_POS_X as usize) * 16usize;
+    let c0 = (CUBE_POS_Y as usize) * 16usize;
+
+    let stride = comptime!(17usize);
+    let mut sa_re = Shared::<[F]>::new_slice(comptime!(17usize * 16usize));
+    let mut sa_im = Shared::<[F]>::new_slice(comptime!(17usize * 16usize));
+    let mut sb_re = Shared::<[F]>::new_slice(comptime!(17usize * 16usize));
+    let mut sb_im = Shared::<[F]>::new_slice(comptime!(17usize * 16usize));
+
+    let zero = F::new(0.0_f32);
+    let mut acc_r = zero;
+    let mut acc_i = zero;
+
+    let mut kb = 0usize;
+    while kb < k {
+        if comptime!(!ta) {
+            let gr = r0 + tx;
+            let gk = kb + ty;
+            if gr < m && gk < k {
+                let idx = a_off + gr + gk * lda;
+                sa_re[tx + ty * stride] = a_re[idx];
+                let v = a_im[idx];
+                sa_im[tx + ty * stride] = if comptime!(conj_a) { -v } else { v };
+            } else {
+                sa_re[tx + ty * stride] = zero;
+                sa_im[tx + ty * stride] = zero;
+            }
+        } else {
+            let gk = kb + tx;
+            let gr = r0 + ty;
+            if gr < m && gk < k {
+                let idx = a_off + gk + gr * lda;
+                sa_re[ty + tx * stride] = a_re[idx];
+                let v = a_im[idx];
+                sa_im[ty + tx * stride] = if comptime!(conj_a) { -v } else { v };
+            } else {
+                sa_re[ty + tx * stride] = zero;
+                sa_im[ty + tx * stride] = zero;
+            }
+        }
+
+        if comptime!(!tb) {
+            let gk = kb + tx;
+            let gc = c0 + ty;
+            if gc < n && gk < k {
+                let idx = b_off + gk + gc * ldb;
+                sb_re[ty + tx * stride] = b_re[idx];
+                let v = b_im[idx];
+                sb_im[ty + tx * stride] = if comptime!(conj_b) { -v } else { v };
+            } else {
+                sb_re[ty + tx * stride] = zero;
+                sb_im[ty + tx * stride] = zero;
+            }
+        } else {
+            let gc = c0 + tx;
+            let gk = kb + ty;
+            if gc < n && gk < k {
+                let idx = b_off + gc + gk * ldb;
+                sb_re[tx + ty * stride] = b_re[idx];
+                let v = b_im[idx];
+                sb_im[tx + ty * stride] = if comptime!(conj_b) { -v } else { v };
+            } else {
+                sb_re[tx + ty * stride] = zero;
+                sb_im[tx + ty * stride] = zero;
+            }
+        }
+        sync_cube();
+
+        #[unroll]
+        for kk in 0..16usize {
+            let ko = comptime!(kk * 17usize);
+            let a_r = sa_re[tx + ko];
+            let a_i = sa_im[tx + ko];
+            let b_r = sb_re[ty + ko];
+            let b_i = sb_im[ty + ko];
+            acc_r += a_r * b_r - a_i * b_i;
+            acc_i += a_r * b_i + a_i * b_r;
+        }
+        sync_cube();
+        kb += 16usize;
+    }
+
+    let gr = r0 + tx;
+    let gc = c0 + ty;
+    if gr < m && gc < n {
+        let d = c_off + gr + gc * ldc;
+        c_re[d] = if comptime!(beta_is_zero) {
+            ar * acc_r
+        } else {
+            ar * acc_r + beta_r * c_re[d]
+        };
+        c_im[d] = if comptime!(beta_is_zero) {
+            ar * acc_i
+        } else {
+            ar * acc_i + beta_r * c_im[d]
+        };
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn zgemm_submatrix<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
@@ -3475,6 +4297,19 @@ pub(crate) fn zgemm_submatrix<F: Float + CubeElement + num_traits::Float>(
         return;
     }
 
+    // Single-column fast path: avoid 4 real 2D GEMM launches with 127/128 masked columns.
+    if n == 1 && op_b == ComplexOp::NoTrans {
+        let (a_m, a_n) = match op_a {
+            ComplexOp::NoTrans => (m, k),
+            ComplexOp::Trans | ComplexOp::ConjTrans => (k, m),
+        };
+        zgemv_submatrix(
+            client, op_a, a_m, a_n, alpha, a_re, a_im, a_offset, lda, b_re, b_im, b_offset, beta,
+            c_re, c_im, c_offset,
+        );
+        return;
+    }
+
     let ta = op_a.transpose();
     let tb = op_b.transpose();
     let sa = if op_a.is_conj() { -one } else { one };
@@ -3490,10 +4325,15 @@ pub(crate) fn zgemm_submatrix<F: Float + CubeElement + num_traits::Float>(
 
     if alpha.im == zero {
         let ar = alpha.re;
-        let use_3m = if core::mem::size_of::<F>() == 8 {
-            m >= 64 && n >= 64 && k >= 64 && (m as u64) * (n as u64) * (k as u64) >= 24_000_000u64
+        let is_f64 = core::mem::size_of::<F>() == 8;
+        let use_3m = if is_f64 {
+            !client.is_capturing()
+                && m >= 192
+                && n >= 192
+                && k >= 128
+                && (m as u64) * (n as u64) * (k as u64) >= 12_000_000u64
         } else {
-            m >= 256 && n >= 256 && k >= 256
+            !client.is_capturing() && m >= 256 && n >= 256 && k >= 256
         };
         if use_3m {
             // 3M Gauss complex multiplication: 3 real GEMMs instead of 4 (25% FLOP reduction).
@@ -3686,70 +4526,125 @@ pub(crate) fn zgemm_submatrix<F: Float + CubeElement + num_traits::Float>(
             return;
         }
 
-        // Zero-workspace 4M fast path for small/medium GEMMs:
-        // Re(op(A) op(B)) = A_r B_r - (sa*sb) A_i B_i
-        // Im(op(A) op(B)) = sb A_r B_i + sa A_i B_r
-        gemm_submatrix(
-            client, ta, tb, m, n, k, ar, a_re, a_offset, lda, b_re, b_offset, ldb, beta_r, c_re,
-            c_offset, ldc,
-        );
-        gemm_submatrix(
-            client,
-            ta,
-            tb,
-            m,
-            n,
-            k,
-            -ar * sa * sb,
-            a_im,
-            a_offset,
-            lda,
-            b_im,
-            b_offset,
-            ldb,
-            one,
-            c_re,
-            c_offset,
-            ldc,
-        );
-        gemm_submatrix(
-            client,
-            ta,
-            tb,
-            m,
-            n,
-            k,
-            ar * sb,
-            a_re,
-            a_offset,
-            lda,
-            b_im,
-            b_offset,
-            ldb,
-            beta_r,
-            c_im,
-            c_offset,
-            ldc,
-        );
-        gemm_submatrix(
-            client,
-            ta,
-            tb,
-            m,
-            n,
-            k,
-            ar * sa,
-            a_im,
-            a_offset,
-            lda,
-            b_re,
-            b_offset,
-            ldb,
-            one,
-            c_im,
-            c_offset,
-            ldc,
-        );
+        // Single-launch zero-workspace native fused complex tiled GEMM:
+        // replaces 4 real GEMMs with 1 launch and halves global A/B/C traffic.
+        // Tile selection balances SM saturation and FP64 register pressure:
+        // - f64 avoids 4×4 complex accumulators (32 f64 regs) to prevent spills; uses 16×16 for
+        //   small/medium fronts (`blocks32 < 64`) and 32×32 for larger grids.
+        // - f32 uses 64×64 when `blocks64 >= 16`, 32×32 when `blocks32 >= 16`, else 16×16.
+        let max_smem = client.properties().hardware.max_shared_memory_size;
+        let is_ta = ta == Transpose::Trans;
+        let is_tb = tb == Transpose::Trans;
+        let conj_a = op_a.is_conj();
+        let conj_b = op_b.is_conj();
+        let beta_is_zero = beta_r == zero;
+        let blocks64 = m.div_ceil(64) * n.div_ceil(64);
+        let blocks32 = m.div_ceil(32) * n.div_ceil(32);
+        if !is_f64 && blocks64 >= 16 && max_smem >= 20_480 {
+            let gx = m.div_ceil(64) as u32;
+            let gy = n.div_ceil(64) as u32;
+            unsafe {
+                zgemm_tiled64_kernel::launch_unchecked::<F>(
+                    client,
+                    CubeCount::Static(gx, gy, 1),
+                    CubeDim::new_2d(16, 16),
+                    a_re.as_arg(),
+                    a_im.as_arg(),
+                    b_re.as_arg(),
+                    b_im.as_arg(),
+                    c_re.as_arg(),
+                    c_im.as_arg(),
+                    InputScalar::new(ar, F::elem_type_native()),
+                    InputScalar::new(beta_r, F::elem_type_native()),
+                    m as u32,
+                    n as u32,
+                    k as u32,
+                    a_offset as u32,
+                    lda as u32,
+                    b_offset as u32,
+                    ldb as u32,
+                    c_offset as u32,
+                    ldc as u32,
+                    16usize,
+                    is_ta,
+                    conj_a,
+                    is_tb,
+                    conj_b,
+                    beta_is_zero,
+                );
+            }
+            return;
+        }
+        let use_tiled32 = if is_f64 {
+            blocks32 >= 64
+        } else {
+            blocks32 >= 16
+        };
+        if use_tiled32 {
+            let gx = m.div_ceil(32) as u32;
+            let gy = n.div_ceil(32) as u32;
+            unsafe {
+                zgemm_tiled32_kernel::launch_unchecked::<F>(
+                    client,
+                    CubeCount::Static(gx, gy, 1),
+                    CubeDim::new_2d(16, 16),
+                    a_re.as_arg(),
+                    a_im.as_arg(),
+                    b_re.as_arg(),
+                    b_im.as_arg(),
+                    c_re.as_arg(),
+                    c_im.as_arg(),
+                    InputScalar::new(ar, F::elem_type_native()),
+                    InputScalar::new(beta_r, F::elem_type_native()),
+                    m as u32,
+                    n as u32,
+                    k as u32,
+                    a_offset as u32,
+                    lda as u32,
+                    b_offset as u32,
+                    ldb as u32,
+                    c_offset as u32,
+                    ldc as u32,
+                    is_ta,
+                    conj_a,
+                    is_tb,
+                    conj_b,
+                    beta_is_zero,
+                );
+            }
+            return;
+        }
+        let gx = m.div_ceil(16) as u32;
+        let gy = n.div_ceil(16) as u32;
+        unsafe {
+            zgemm_tiled16_kernel::launch_unchecked::<F>(
+                client,
+                CubeCount::Static(gx, gy, 1),
+                CubeDim::new_2d(16, 16),
+                a_re.as_arg(),
+                a_im.as_arg(),
+                b_re.as_arg(),
+                b_im.as_arg(),
+                c_re.as_arg(),
+                c_im.as_arg(),
+                InputScalar::new(ar, F::elem_type_native()),
+                InputScalar::new(beta_r, F::elem_type_native()),
+                m as u32,
+                n as u32,
+                k as u32,
+                a_offset as u32,
+                lda as u32,
+                b_offset as u32,
+                ldb as u32,
+                c_offset as u32,
+                ldc as u32,
+                is_ta,
+                conj_a,
+                is_tb,
+                conj_b,
+                beta_is_zero,
+            );
+        }
         return;
     }
 
@@ -3958,6 +4853,945 @@ pub fn zgemm<F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
+#[cube]
+fn decode_tri_block_z(bid: usize, #[comptime] is_lower: bool) -> (usize, usize) {
+    let disc = f32::cast_from(8usize * bid + 1usize);
+    let est = (f32::sqrt(disc) - 1.0f32) * 0.5f32;
+    let mut r = usize::cast_from(est);
+    while (r + 1usize) * (r + 2usize) / 2usize <= bid {
+        r += 1usize;
+    }
+    while r * (r + 1usize) / 2usize > bid {
+        r -= 1usize;
+    }
+    let c = bid - r * (r + 1usize) / 2usize;
+    if comptime!(is_lower) { (r, c) } else { (c, r) }
+}
+
+/// Single-launch native fused complex `64x64` tiled HERK (`16x16` CTA, `4x4` complex/thread,
+/// compact 1D triangular block grid):
+/// - `!is_conj_trans`: `C ← alpha * A * Aᴴ + beta * C`
+/// - `is_conj_trans`:  `C ← alpha * Aᴴ * A + beta * C`
+///
+/// Updates ONLY the selected triangle (`Lower` or `Upper`) and zeroes `Im(diag(C))` in-kernel,
+/// replacing 5 separate real launches (`2×syrk + 2×gemm_tri + zero_diag`) with 1 launch.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn zherk_tiled64_kernel<F: Float>(
+    a_re: &[F],
+    a_im: &[F],
+    c_re: &mut [F],
+    c_im: &mut [F],
+    alpha_in: InputScalar,
+    beta_in: InputScalar,
+    n_u32: u32,
+    k_u32: u32,
+    a_off_u32: u32,
+    lda_u32: u32,
+    c_off_u32: u32,
+    ldc_u32: u32,
+    #[comptime] bk: usize,
+    #[comptime] is_lower: bool,
+    #[comptime] is_conj_trans: bool,
+    #[comptime] beta_is_zero: bool,
+) {
+    let alpha = alpha_in.get::<F>();
+    let beta = beta_in.get::<F>();
+    let n = n_u32 as usize;
+    let k = k_u32 as usize;
+    let a_off = a_off_u32 as usize;
+    let lda = lda_u32 as usize;
+    let c_off = c_off_u32 as usize;
+    let ldc = ldc_u32 as usize;
+
+    let (br, bc) = decode_tri_block_z(CUBE_POS_X as usize, is_lower);
+    let r0 = br * 64usize;
+    let c0 = bc * 64usize;
+
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let tid = ty * 16usize + tx;
+
+    let stride = comptime!(65usize);
+    let mut sa_re = Shared::<[F]>::new_slice(comptime!(65usize * bk));
+    let mut sa_im = Shared::<[F]>::new_slice(comptime!(65usize * bk));
+    let mut sb_re = Shared::<[F]>::new_slice(comptime!(65usize * bk));
+    let mut sb_im = Shared::<[F]>::new_slice(comptime!(65usize * bk));
+
+    let zero = F::new(0.0_f32);
+    let mut r00 = zero;
+    let mut i00 = zero;
+    let mut r10 = zero;
+    let mut i10 = zero;
+    let mut r20 = zero;
+    let mut i20 = zero;
+    let mut r30 = zero;
+    let mut i30 = zero;
+    let mut r01 = zero;
+    let mut i01 = zero;
+    let mut r11 = zero;
+    let mut i11 = zero;
+    let mut r21 = zero;
+    let mut i21 = zero;
+    let mut r31 = zero;
+    let mut i31 = zero;
+    let mut r02 = zero;
+    let mut i02 = zero;
+    let mut r12 = zero;
+    let mut i12 = zero;
+    let mut r22 = zero;
+    let mut i22 = zero;
+    let mut r32 = zero;
+    let mut i32 = zero;
+    let mut r03 = zero;
+    let mut i03 = zero;
+    let mut r13 = zero;
+    let mut i13 = zero;
+    let mut r23 = zero;
+    let mut i23 = zero;
+    let mut r33 = zero;
+    let mut i33 = zero;
+
+    let bk_mask = comptime!(bk - 1usize);
+    let bk_rows_step = comptime!(256usize / bk);
+
+    let mut kb = 0usize;
+    while kb < k {
+        if comptime!(!is_conj_trans) {
+            // NoTrans: op(A) = A (no conj), op(A)^H = conj(A)^T -> negate sb_im on load.
+            let loc = tid & 63usize;
+            let gr = r0 + loc;
+            let gc = c0 + loc;
+            let mut k_loc = tid >> 6usize;
+            while k_loc < bk {
+                let gk = kb + k_loc;
+                if gr < n && gk < k {
+                    let idx = a_off + gr + gk * lda;
+                    sa_re[loc + k_loc * stride] = a_re[idx];
+                    sa_im[loc + k_loc * stride] = a_im[idx];
+                } else {
+                    sa_re[loc + k_loc * stride] = zero;
+                    sa_im[loc + k_loc * stride] = zero;
+                }
+                if gc < n && gk < k {
+                    let idx = a_off + gc + gk * lda;
+                    sb_re[loc + k_loc * stride] = a_re[idx];
+                    sb_im[loc + k_loc * stride] = -a_im[idx];
+                } else {
+                    sb_re[loc + k_loc * stride] = zero;
+                    sb_im[loc + k_loc * stride] = zero;
+                }
+                k_loc += 4usize;
+            }
+        } else {
+            // ConjTrans: op(A) = conj(A)^T -> negate sa_im on load, op(A)^H = A.
+            let k_loc = tid & bk_mask;
+            let gk = kb + k_loc;
+            let mut loc = tid / bk;
+            while loc < 64usize {
+                let gr = r0 + loc;
+                let gc = c0 + loc;
+                if gr < n && gk < k {
+                    let idx = a_off + gk + gr * lda;
+                    sa_re[loc + k_loc * stride] = a_re[idx];
+                    sa_im[loc + k_loc * stride] = -a_im[idx];
+                } else {
+                    sa_re[loc + k_loc * stride] = zero;
+                    sa_im[loc + k_loc * stride] = zero;
+                }
+                if gc < n && gk < k {
+                    let idx = a_off + gk + gc * lda;
+                    sb_re[loc + k_loc * stride] = a_re[idx];
+                    sb_im[loc + k_loc * stride] = a_im[idx];
+                } else {
+                    sb_re[loc + k_loc * stride] = zero;
+                    sb_im[loc + k_loc * stride] = zero;
+                }
+                loc += bk_rows_step;
+            }
+        }
+        sync_cube();
+
+        let mut kk = 0usize;
+        while kk < bk {
+            let ko = kk * stride;
+            let a0r = sa_re[tx + ko];
+            let a0i = sa_im[tx + ko];
+            let a1r = sa_re[tx + 16usize + ko];
+            let a1i = sa_im[tx + 16usize + ko];
+            let a2r = sa_re[tx + 32usize + ko];
+            let a2i = sa_im[tx + 32usize + ko];
+            let a3r = sa_re[tx + 48usize + ko];
+            let a3i = sa_im[tx + 48usize + ko];
+
+            let b0r = sb_re[ty + ko];
+            let b0i = sb_im[ty + ko];
+            let b1r = sb_re[ty + 16usize + ko];
+            let b1i = sb_im[ty + 16usize + ko];
+            let b2r = sb_re[ty + 32usize + ko];
+            let b2i = sb_im[ty + 32usize + ko];
+            let b3r = sb_re[ty + 48usize + ko];
+            let b3i = sb_im[ty + 48usize + ko];
+
+            r00 += a0r * b0r - a0i * b0i;
+            i00 += a0r * b0i + a0i * b0r;
+            r10 += a1r * b0r - a1i * b0i;
+            i10 += a1r * b0i + a1i * b0r;
+            r20 += a2r * b0r - a2i * b0i;
+            i20 += a2r * b0i + a2i * b0r;
+            r30 += a3r * b0r - a3i * b0i;
+            i30 += a3r * b0i + a3i * b0r;
+
+            r01 += a0r * b1r - a0i * b1i;
+            i01 += a0r * b1i + a0i * b1r;
+            r11 += a1r * b1r - a1i * b1i;
+            i11 += a1r * b1i + a1i * b1r;
+            r21 += a2r * b1r - a2i * b1i;
+            i21 += a2r * b1i + a2i * b1r;
+            r31 += a3r * b1r - a3i * b1i;
+            i31 += a3r * b1i + a3i * b1r;
+
+            r02 += a0r * b2r - a0i * b2i;
+            i02 += a0r * b2i + a0i * b2r;
+            r12 += a1r * b2r - a1i * b2i;
+            i12 += a1r * b2i + a1i * b2r;
+            r22 += a2r * b2r - a2i * b2i;
+            i22 += a2r * b2i + a2i * b2r;
+            r32 += a3r * b2r - a3i * b2i;
+            i32 += a3r * b2i + a3i * b2r;
+
+            r03 += a0r * b3r - a0i * b3i;
+            i03 += a0r * b3i + a0i * b3r;
+            r13 += a1r * b3r - a1i * b3i;
+            i13 += a1r * b3i + a1i * b3r;
+            r23 += a2r * b3r - a2i * b3i;
+            i23 += a2r * b3i + a2i * b3r;
+            r33 += a3r * b3r - a3i * b3i;
+            i33 += a3r * b3i + a3i * b3r;
+            kk += 1usize;
+        }
+        sync_cube();
+        kb += bk;
+    }
+
+    let gr0 = r0 + tx;
+    let gr1 = gr0 + 16usize;
+    let gr2 = gr0 + 32usize;
+    let gr3 = gr0 + 48usize;
+    let gc0 = c0 + ty;
+    let gc1 = gc0 + 16usize;
+    let gc2 = gc0 + 32usize;
+    let gc3 = gc0 + 48usize;
+
+    if gc0 < n {
+        let cb = c_off + gc0 * ldc;
+        if gr0 < n
+            && if comptime!(is_lower) {
+                gr0 >= gc0
+            } else {
+                gr0 <= gc0
+            }
+        {
+            let d = cb + gr0;
+            c_re[d] = if comptime!(beta_is_zero) {
+                alpha * r00
+            } else {
+                alpha * r00 + beta * c_re[d]
+            };
+            c_im[d] = if gr0 == gc0 {
+                zero
+            } else if comptime!(beta_is_zero) {
+                alpha * i00
+            } else {
+                alpha * i00 + beta * c_im[d]
+            };
+        }
+        if gr1 < n
+            && if comptime!(is_lower) {
+                gr1 >= gc0
+            } else {
+                gr1 <= gc0
+            }
+        {
+            let d = cb + gr1;
+            c_re[d] = if comptime!(beta_is_zero) {
+                alpha * r10
+            } else {
+                alpha * r10 + beta * c_re[d]
+            };
+            c_im[d] = if gr1 == gc0 {
+                zero
+            } else if comptime!(beta_is_zero) {
+                alpha * i10
+            } else {
+                alpha * i10 + beta * c_im[d]
+            };
+        }
+        if gr2 < n
+            && if comptime!(is_lower) {
+                gr2 >= gc0
+            } else {
+                gr2 <= gc0
+            }
+        {
+            let d = cb + gr2;
+            c_re[d] = if comptime!(beta_is_zero) {
+                alpha * r20
+            } else {
+                alpha * r20 + beta * c_re[d]
+            };
+            c_im[d] = if gr2 == gc0 {
+                zero
+            } else if comptime!(beta_is_zero) {
+                alpha * i20
+            } else {
+                alpha * i20 + beta * c_im[d]
+            };
+        }
+        if gr3 < n
+            && if comptime!(is_lower) {
+                gr3 >= gc0
+            } else {
+                gr3 <= gc0
+            }
+        {
+            let d = cb + gr3;
+            c_re[d] = if comptime!(beta_is_zero) {
+                alpha * r30
+            } else {
+                alpha * r30 + beta * c_re[d]
+            };
+            c_im[d] = if gr3 == gc0 {
+                zero
+            } else if comptime!(beta_is_zero) {
+                alpha * i30
+            } else {
+                alpha * i30 + beta * c_im[d]
+            };
+        }
+    }
+    if gc1 < n {
+        let cb = c_off + gc1 * ldc;
+        if gr0 < n
+            && if comptime!(is_lower) {
+                gr0 >= gc1
+            } else {
+                gr0 <= gc1
+            }
+        {
+            let d = cb + gr0;
+            c_re[d] = if comptime!(beta_is_zero) {
+                alpha * r01
+            } else {
+                alpha * r01 + beta * c_re[d]
+            };
+            c_im[d] = if gr0 == gc1 {
+                zero
+            } else if comptime!(beta_is_zero) {
+                alpha * i01
+            } else {
+                alpha * i01 + beta * c_im[d]
+            };
+        }
+        if gr1 < n
+            && if comptime!(is_lower) {
+                gr1 >= gc1
+            } else {
+                gr1 <= gc1
+            }
+        {
+            let d = cb + gr1;
+            c_re[d] = if comptime!(beta_is_zero) {
+                alpha * r11
+            } else {
+                alpha * r11 + beta * c_re[d]
+            };
+            c_im[d] = if gr1 == gc1 {
+                zero
+            } else if comptime!(beta_is_zero) {
+                alpha * i11
+            } else {
+                alpha * i11 + beta * c_im[d]
+            };
+        }
+        if gr2 < n
+            && if comptime!(is_lower) {
+                gr2 >= gc1
+            } else {
+                gr2 <= gc1
+            }
+        {
+            let d = cb + gr2;
+            c_re[d] = if comptime!(beta_is_zero) {
+                alpha * r21
+            } else {
+                alpha * r21 + beta * c_re[d]
+            };
+            c_im[d] = if gr2 == gc1 {
+                zero
+            } else if comptime!(beta_is_zero) {
+                alpha * i21
+            } else {
+                alpha * i21 + beta * c_im[d]
+            };
+        }
+        if gr3 < n
+            && if comptime!(is_lower) {
+                gr3 >= gc1
+            } else {
+                gr3 <= gc1
+            }
+        {
+            let d = cb + gr3;
+            c_re[d] = if comptime!(beta_is_zero) {
+                alpha * r31
+            } else {
+                alpha * r31 + beta * c_re[d]
+            };
+            c_im[d] = if gr3 == gc1 {
+                zero
+            } else if comptime!(beta_is_zero) {
+                alpha * i31
+            } else {
+                alpha * i31 + beta * c_im[d]
+            };
+        }
+    }
+    if gc2 < n {
+        let cb = c_off + gc2 * ldc;
+        if gr0 < n
+            && if comptime!(is_lower) {
+                gr0 >= gc2
+            } else {
+                gr0 <= gc2
+            }
+        {
+            let d = cb + gr0;
+            c_re[d] = if comptime!(beta_is_zero) {
+                alpha * r02
+            } else {
+                alpha * r02 + beta * c_re[d]
+            };
+            c_im[d] = if gr0 == gc2 {
+                zero
+            } else if comptime!(beta_is_zero) {
+                alpha * i02
+            } else {
+                alpha * i02 + beta * c_im[d]
+            };
+        }
+        if gr1 < n
+            && if comptime!(is_lower) {
+                gr1 >= gc2
+            } else {
+                gr1 <= gc2
+            }
+        {
+            let d = cb + gr1;
+            c_re[d] = if comptime!(beta_is_zero) {
+                alpha * r12
+            } else {
+                alpha * r12 + beta * c_re[d]
+            };
+            c_im[d] = if gr1 == gc2 {
+                zero
+            } else if comptime!(beta_is_zero) {
+                alpha * i12
+            } else {
+                alpha * i12 + beta * c_im[d]
+            };
+        }
+        if gr2 < n
+            && if comptime!(is_lower) {
+                gr2 >= gc2
+            } else {
+                gr2 <= gc2
+            }
+        {
+            let d = cb + gr2;
+            c_re[d] = if comptime!(beta_is_zero) {
+                alpha * r22
+            } else {
+                alpha * r22 + beta * c_re[d]
+            };
+            c_im[d] = if gr2 == gc2 {
+                zero
+            } else if comptime!(beta_is_zero) {
+                alpha * i22
+            } else {
+                alpha * i22 + beta * c_im[d]
+            };
+        }
+        if gr3 < n
+            && if comptime!(is_lower) {
+                gr3 >= gc2
+            } else {
+                gr3 <= gc2
+            }
+        {
+            let d = cb + gr3;
+            c_re[d] = if comptime!(beta_is_zero) {
+                alpha * r32
+            } else {
+                alpha * r32 + beta * c_re[d]
+            };
+            c_im[d] = if gr3 == gc2 {
+                zero
+            } else if comptime!(beta_is_zero) {
+                alpha * i32
+            } else {
+                alpha * i32 + beta * c_im[d]
+            };
+        }
+    }
+    if gc3 < n {
+        let cb = c_off + gc3 * ldc;
+        if gr0 < n
+            && if comptime!(is_lower) {
+                gr0 >= gc3
+            } else {
+                gr0 <= gc3
+            }
+        {
+            let d = cb + gr0;
+            c_re[d] = if comptime!(beta_is_zero) {
+                alpha * r03
+            } else {
+                alpha * r03 + beta * c_re[d]
+            };
+            c_im[d] = if gr0 == gc3 {
+                zero
+            } else if comptime!(beta_is_zero) {
+                alpha * i03
+            } else {
+                alpha * i03 + beta * c_im[d]
+            };
+        }
+        if gr1 < n
+            && if comptime!(is_lower) {
+                gr1 >= gc3
+            } else {
+                gr1 <= gc3
+            }
+        {
+            let d = cb + gr1;
+            c_re[d] = if comptime!(beta_is_zero) {
+                alpha * r13
+            } else {
+                alpha * r13 + beta * c_re[d]
+            };
+            c_im[d] = if gr1 == gc3 {
+                zero
+            } else if comptime!(beta_is_zero) {
+                alpha * i13
+            } else {
+                alpha * i13 + beta * c_im[d]
+            };
+        }
+        if gr2 < n
+            && if comptime!(is_lower) {
+                gr2 >= gc3
+            } else {
+                gr2 <= gc3
+            }
+        {
+            let d = cb + gr2;
+            c_re[d] = if comptime!(beta_is_zero) {
+                alpha * r23
+            } else {
+                alpha * r23 + beta * c_re[d]
+            };
+            c_im[d] = if gr2 == gc3 {
+                zero
+            } else if comptime!(beta_is_zero) {
+                alpha * i23
+            } else {
+                alpha * i23 + beta * c_im[d]
+            };
+        }
+        if gr3 < n
+            && if comptime!(is_lower) {
+                gr3 >= gc3
+            } else {
+                gr3 <= gc3
+            }
+        {
+            let d = cb + gr3;
+            c_re[d] = if comptime!(beta_is_zero) {
+                alpha * r33
+            } else {
+                alpha * r33 + beta * c_re[d]
+            };
+            c_im[d] = if gr3 == gc3 {
+                zero
+            } else if comptime!(beta_is_zero) {
+                alpha * i33
+            } else {
+                alpha * i33 + beta * c_im[d]
+            };
+        }
+    }
+}
+
+/// Single-launch native fused complex `32x32` tiled HERK (`16x16` CTA, `2x2` complex/thread,
+/// `BK = 8`, `8.4 KB f64 / 4.2 KB f32` SMEM — WebGPU-safe and high-occupancy on small `n`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn zherk_tiled32_kernel<F: Float>(
+    a_re: &[F],
+    a_im: &[F],
+    c_re: &mut [F],
+    c_im: &mut [F],
+    alpha_in: InputScalar,
+    beta_in: InputScalar,
+    n_u32: u32,
+    k_u32: u32,
+    a_off_u32: u32,
+    lda_u32: u32,
+    c_off_u32: u32,
+    ldc_u32: u32,
+    #[comptime] is_lower: bool,
+    #[comptime] is_conj_trans: bool,
+    #[comptime] beta_is_zero: bool,
+) {
+    let alpha = alpha_in.get::<F>();
+    let beta = beta_in.get::<F>();
+    let n = n_u32 as usize;
+    let k = k_u32 as usize;
+    let a_off = a_off_u32 as usize;
+    let lda = lda_u32 as usize;
+    let c_off = c_off_u32 as usize;
+    let ldc = ldc_u32 as usize;
+
+    let (br, bc) = decode_tri_block_z(CUBE_POS_X as usize, is_lower);
+    let r0 = br * 32usize;
+    let c0 = bc * 32usize;
+
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let tid = ty * 16usize + tx;
+
+    let mut sa_re = Shared::<[F]>::new_slice(comptime!(33usize * 8usize));
+    let mut sa_im = Shared::<[F]>::new_slice(comptime!(33usize * 8usize));
+    let mut sb_re = Shared::<[F]>::new_slice(comptime!(33usize * 8usize));
+    let mut sb_im = Shared::<[F]>::new_slice(comptime!(33usize * 8usize));
+
+    let zero = F::new(0.0_f32);
+    let mut r00 = zero;
+    let mut i00 = zero;
+    let mut r10 = zero;
+    let mut i10 = zero;
+    let mut r01 = zero;
+    let mut i01 = zero;
+    let mut r11 = zero;
+    let mut i11 = zero;
+
+    let mut kb = 0usize;
+    while kb < k {
+        if comptime!(!is_conj_trans) {
+            let loc = tid & 31usize;
+            let k_loc = tid >> 5usize;
+            let gr = r0 + loc;
+            let gc = c0 + loc;
+            let gk = kb + k_loc;
+            if gr < n && gk < k {
+                let idx = a_off + gr + gk * lda;
+                sa_re[loc + k_loc * 33usize] = a_re[idx];
+                sa_im[loc + k_loc * 33usize] = a_im[idx];
+            } else {
+                sa_re[loc + k_loc * 33usize] = zero;
+                sa_im[loc + k_loc * 33usize] = zero;
+            }
+            if gc < n && gk < k {
+                let idx = a_off + gc + gk * lda;
+                sb_re[loc + k_loc * 33usize] = a_re[idx];
+                sb_im[loc + k_loc * 33usize] = -a_im[idx];
+            } else {
+                sb_re[loc + k_loc * 33usize] = zero;
+                sb_im[loc + k_loc * 33usize] = zero;
+            }
+        } else {
+            let k_loc = tid & 7usize;
+            let loc = tid >> 3usize;
+            let gr = r0 + loc;
+            let gc = c0 + loc;
+            let gk = kb + k_loc;
+            if gr < n && gk < k {
+                let idx = a_off + gk + gr * lda;
+                sa_re[loc + k_loc * 33usize] = a_re[idx];
+                sa_im[loc + k_loc * 33usize] = -a_im[idx];
+            } else {
+                sa_re[loc + k_loc * 33usize] = zero;
+                sa_im[loc + k_loc * 33usize] = zero;
+            }
+            if gc < n && gk < k {
+                let idx = a_off + gk + gc * lda;
+                sb_re[loc + k_loc * 33usize] = a_re[idx];
+                sb_im[loc + k_loc * 33usize] = a_im[idx];
+            } else {
+                sb_re[loc + k_loc * 33usize] = zero;
+                sb_im[loc + k_loc * 33usize] = zero;
+            }
+        }
+        sync_cube();
+
+        #[unroll]
+        for kk in 0..8usize {
+            let ko = comptime!(kk * 33usize);
+            let a0r = sa_re[tx + ko];
+            let a0i = sa_im[tx + ko];
+            let a1r = sa_re[tx + 16usize + ko];
+            let a1i = sa_im[tx + 16usize + ko];
+            let b0r = sb_re[ty + ko];
+            let b0i = sb_im[ty + ko];
+            let b1r = sb_re[ty + 16usize + ko];
+            let b1i = sb_im[ty + 16usize + ko];
+
+            r00 += a0r * b0r - a0i * b0i;
+            i00 += a0r * b0i + a0i * b0r;
+            r10 += a1r * b0r - a1i * b0i;
+            i10 += a1r * b0i + a1i * b0r;
+            r01 += a0r * b1r - a0i * b1i;
+            i01 += a0r * b1i + a0i * b1r;
+            r11 += a1r * b1r - a1i * b1i;
+            i11 += a1r * b1i + a1i * b1r;
+        }
+        sync_cube();
+        kb += 8usize;
+    }
+
+    let gr0 = r0 + tx;
+    let gr1 = gr0 + 16usize;
+    let gc0 = c0 + ty;
+    let gc1 = gc0 + 16usize;
+
+    if gc0 < n {
+        let cb = c_off + gc0 * ldc;
+        if gr0 < n
+            && if comptime!(is_lower) {
+                gr0 >= gc0
+            } else {
+                gr0 <= gc0
+            }
+        {
+            let d = cb + gr0;
+            c_re[d] = if comptime!(beta_is_zero) {
+                alpha * r00
+            } else {
+                alpha * r00 + beta * c_re[d]
+            };
+            c_im[d] = if gr0 == gc0 {
+                zero
+            } else if comptime!(beta_is_zero) {
+                alpha * i00
+            } else {
+                alpha * i00 + beta * c_im[d]
+            };
+        }
+        if gr1 < n
+            && if comptime!(is_lower) {
+                gr1 >= gc0
+            } else {
+                gr1 <= gc0
+            }
+        {
+            let d = cb + gr1;
+            c_re[d] = if comptime!(beta_is_zero) {
+                alpha * r10
+            } else {
+                alpha * r10 + beta * c_re[d]
+            };
+            c_im[d] = if gr1 == gc0 {
+                zero
+            } else if comptime!(beta_is_zero) {
+                alpha * i10
+            } else {
+                alpha * i10 + beta * c_im[d]
+            };
+        }
+    }
+    if gc1 < n {
+        let cb = c_off + gc1 * ldc;
+        if gr0 < n
+            && if comptime!(is_lower) {
+                gr0 >= gc1
+            } else {
+                gr0 <= gc1
+            }
+        {
+            let d = cb + gr0;
+            c_re[d] = if comptime!(beta_is_zero) {
+                alpha * r01
+            } else {
+                alpha * r01 + beta * c_re[d]
+            };
+            c_im[d] = if gr0 == gc1 {
+                zero
+            } else if comptime!(beta_is_zero) {
+                alpha * i01
+            } else {
+                alpha * i01 + beta * c_im[d]
+            };
+        }
+        if gr1 < n
+            && if comptime!(is_lower) {
+                gr1 >= gc1
+            } else {
+                gr1 <= gc1
+            }
+        {
+            let d = cb + gr1;
+            c_re[d] = if comptime!(beta_is_zero) {
+                alpha * r11
+            } else {
+                alpha * r11 + beta * c_re[d]
+            };
+            c_im[d] = if gr1 == gc1 {
+                zero
+            } else if comptime!(beta_is_zero) {
+                alpha * i11
+            } else {
+                alpha * i11 + beta * c_im[d]
+            };
+        }
+    }
+}
+
+/// High-occupancy `16×16` single-launch native fused complex HERK with compact 1D triangular grid
+/// (`16×16` CTA, `1×1` complex/thread, `BK = 16`, SMEM `8.7 KB` f64 / `4.35 KB` f32, 4 storage
+/// buffers). Saturates all SMs with zero FP64 register pressure on small/medium sparse fronts.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn zherk_tiled16_kernel<F: Float>(
+    a_re: &[F],
+    a_im: &[F],
+    c_re: &mut [F],
+    c_im: &mut [F],
+    alpha_in: InputScalar,
+    beta_in: InputScalar,
+    n_u32: u32,
+    k_u32: u32,
+    a_off_u32: u32,
+    lda_u32: u32,
+    c_off_u32: u32,
+    ldc_u32: u32,
+    #[comptime] is_lower: bool,
+    #[comptime] is_conj_trans: bool,
+    #[comptime] beta_is_zero: bool,
+) {
+    let alpha = alpha_in.get::<F>();
+    let beta = beta_in.get::<F>();
+    let n = n_u32 as usize;
+    let k = k_u32 as usize;
+    let a_off = a_off_u32 as usize;
+    let lda = lda_u32 as usize;
+    let c_off = c_off_u32 as usize;
+    let ldc = ldc_u32 as usize;
+
+    let (br, bc) = decode_tri_block_z(CUBE_POS_X as usize, is_lower);
+    let r0 = br * 16usize;
+    let c0 = bc * 16usize;
+
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+
+    let stride = comptime!(17usize);
+    let mut sa_re = Shared::<[F]>::new_slice(comptime!(17usize * 16usize));
+    let mut sa_im = Shared::<[F]>::new_slice(comptime!(17usize * 16usize));
+    let mut sb_re = Shared::<[F]>::new_slice(comptime!(17usize * 16usize));
+    let mut sb_im = Shared::<[F]>::new_slice(comptime!(17usize * 16usize));
+
+    let zero = F::new(0.0_f32);
+    let mut acc_r = zero;
+    let mut acc_i = zero;
+
+    let mut kb = 0usize;
+    while kb < k {
+        if comptime!(!is_conj_trans) {
+            // NoTrans: A[r, k] * conj(A[c, k])
+            let gk = kb + ty;
+            let gr = r0 + tx;
+            if gr < n && gk < k {
+                let idx = a_off + gr + gk * lda;
+                sa_re[tx + ty * stride] = a_re[idx];
+                sa_im[tx + ty * stride] = a_im[idx];
+            } else {
+                sa_re[tx + ty * stride] = zero;
+                sa_im[tx + ty * stride] = zero;
+            }
+            let gc = c0 + tx;
+            if gc < n && gk < k {
+                let idx = a_off + gc + gk * lda;
+                sb_re[tx + ty * stride] = a_re[idx];
+                sb_im[tx + ty * stride] = -a_im[idx];
+            } else {
+                sb_re[tx + ty * stride] = zero;
+                sb_im[tx + ty * stride] = zero;
+            }
+        } else {
+            // ConjTrans: conj(A[k, r]) * A[k, c]
+            let gk = kb + tx;
+            let gr = r0 + ty;
+            if gr < n && gk < k {
+                let idx = a_off + gk + gr * lda;
+                sa_re[ty + tx * stride] = a_re[idx];
+                sa_im[ty + tx * stride] = -a_im[idx];
+            } else {
+                sa_re[ty + tx * stride] = zero;
+                sa_im[ty + tx * stride] = zero;
+            }
+            let gc = c0 + ty;
+            if gc < n && gk < k {
+                let idx = a_off + gk + gc * lda;
+                sb_re[ty + tx * stride] = a_re[idx];
+                sb_im[ty + tx * stride] = a_im[idx];
+            } else {
+                sb_re[ty + tx * stride] = zero;
+                sb_im[ty + tx * stride] = zero;
+            }
+        }
+        sync_cube();
+
+        #[unroll]
+        for kk in 0..16usize {
+            let ko = comptime!(kk * 17usize);
+            let a_r = sa_re[tx + ko];
+            let a_i = sa_im[tx + ko];
+            let b_r = sb_re[ty + ko];
+            let b_i = sb_im[ty + ko];
+            acc_r += a_r * b_r - a_i * b_i;
+            acc_i += a_r * b_i + a_i * b_r;
+        }
+        sync_cube();
+        kb += 16usize;
+    }
+
+    let gr = r0 + tx;
+    let gc = c0 + ty;
+    if gr < n
+        && gc < n
+        && if comptime!(is_lower) {
+            gr >= gc
+        } else {
+            gr <= gc
+        }
+    {
+        let d = c_off + gr + gc * ldc;
+        c_re[d] = if comptime!(beta_is_zero) {
+            alpha * acc_r
+        } else {
+            alpha * acc_r + beta * c_re[d]
+        };
+        c_im[d] = if gr == gc {
+            zero
+        } else if comptime!(beta_is_zero) {
+            alpha * acc_i
+        } else {
+            alpha * acc_i + beta * c_im[d]
+        };
+    }
+}
+
 /// Internal submatrix Hermitian rank-`k` update (`zherk`):
 /// - `NoTrans`: `C ← α A Aᴴ + β C`
 /// - `ConjTrans`: `C ← α Aᴴ A + β C`
@@ -4018,6 +5852,106 @@ pub(crate) fn zherk_submatrix<F: Float + CubeElement + num_traits::Float>(
                 c_offset as u32,
                 n as u32,
                 ldc as u32,
+            );
+        }
+        return;
+    }
+
+    // Single-launch native fused complex tiled HERK for small/medium and sparse fronts
+    // (eliminates 5-kernel real split and halves A/C memory traffic).
+    // - f64 avoids 4×4 complex accumulators (32 f64 regs) to prevent spills; uses 16×16 for
+    //   `tri32 < 64` (`n <= 320`) to saturate all SMs and 32×32 above that.
+    // - f32 uses 64×64 when `tri64 >= 16` (`n >= 321`), 32×32 when `tri32 >= 16` (`n >= 161`),
+    //   else 16×16.
+    let is_f64 = core::mem::size_of::<F>() == 8;
+    let is_conj_trans = matches!(op, ComplexOp::ConjTrans | ComplexOp::Trans);
+    let f32_unaligned = !is_f64
+        && ((n & 3) != 0
+            || (a_offset & 3) != 0
+            || (lda & 3) != 0
+            || (c_offset & 3) != 0
+            || (ldc & 3) != 0);
+    if n <= 1024 || k <= 256 || f32_unaligned {
+        let max_smem = client.properties().hardware.max_shared_memory_size;
+        let beta_is_zero = beta == zero;
+        let t64 = n.div_ceil(64);
+        let tri64 = t64 * (t64 + 1) / 2;
+        let t32 = n.div_ceil(32);
+        let tri32 = t32 * (t32 + 1) / 2;
+        if !is_f64 && tri64 >= 16 && max_smem >= 20_480 {
+            unsafe {
+                zherk_tiled64_kernel::launch_unchecked::<F>(
+                    client,
+                    CubeCount::Static(tri64 as u32, 1, 1),
+                    CubeDim::new_2d(16, 16),
+                    a_re.as_arg(),
+                    a_im.as_arg(),
+                    c_re.as_arg(),
+                    c_im.as_arg(),
+                    InputScalar::new(alpha, F::elem_type_native()),
+                    InputScalar::new(beta, F::elem_type_native()),
+                    n as u32,
+                    k as u32,
+                    a_offset as u32,
+                    lda as u32,
+                    c_offset as u32,
+                    ldc as u32,
+                    16usize,
+                    is_lower,
+                    is_conj_trans,
+                    beta_is_zero,
+                );
+            }
+            return;
+        }
+        let use_tiled32 = if is_f64 { tri32 >= 64 } else { tri32 >= 16 };
+        if use_tiled32 {
+            unsafe {
+                zherk_tiled32_kernel::launch_unchecked::<F>(
+                    client,
+                    CubeCount::Static(tri32 as u32, 1, 1),
+                    CubeDim::new_2d(16, 16),
+                    a_re.as_arg(),
+                    a_im.as_arg(),
+                    c_re.as_arg(),
+                    c_im.as_arg(),
+                    InputScalar::new(alpha, F::elem_type_native()),
+                    InputScalar::new(beta, F::elem_type_native()),
+                    n as u32,
+                    k as u32,
+                    a_offset as u32,
+                    lda as u32,
+                    c_offset as u32,
+                    ldc as u32,
+                    is_lower,
+                    is_conj_trans,
+                    beta_is_zero,
+                );
+            }
+            return;
+        }
+        let t16 = n.div_ceil(16);
+        let tri16 = t16 * (t16 + 1) / 2;
+        unsafe {
+            zherk_tiled16_kernel::launch_unchecked::<F>(
+                client,
+                CubeCount::Static(tri16 as u32, 1, 1),
+                CubeDim::new_2d(16, 16),
+                a_re.as_arg(),
+                a_im.as_arg(),
+                c_re.as_arg(),
+                c_im.as_arg(),
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
+                n as u32,
+                k as u32,
+                a_offset as u32,
+                lda as u32,
+                c_offset as u32,
+                ldc as u32,
+                is_lower,
+                is_conj_trans,
+                beta_is_zero,
             );
         }
         return;
@@ -4914,13 +6848,553 @@ fn ztrsm_right_diag_tile32_kernel<F: Float>(
     }
 }
 
+/// Warp-shuffle fused complex Left-TRSM macro-panel kernel (`op(A) * X = B`, `m <= macro_blk`):
+/// `32x8` CTA (`8` warps = `8` columns of `B` per CTA), solving `32`-row sub-blocks in registers
+/// via `plane_shuffle` (zero barriers inside each `32`-row solve) and updating remaining rows of
+/// the macro-panel in SMEM. Supports `macro_blk = 64` (`f64`, `25.2 KB` SMEM) and `macro_blk = 128`
+/// (`f32`, `16.7 KB` SMEM).
+#[cube(launch_unchecked)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::manual_div_ceil,
+    clippy::collapsible_if
+)]
+fn ztrsm_left_fused_panel_kernel<F: Float>(
+    a_re: &[F],
+    a_im: &[F],
+    b_re: &mut [F],
+    b_im: &mut [F],
+    a_off_u32: u32,
+    lda_u32: u32,
+    b_off_u32: u32,
+    ldb_u32: u32,
+    m_u32: u32,
+    n_u32: u32,
+    #[comptime] macro_blk: usize,
+    #[comptime] op_is_lower: bool,
+    #[comptime] is_trans: bool,
+    #[comptime] is_conj: bool,
+    #[comptime] is_unit: bool,
+) {
+    let jb = m_u32 as usize;
+    let n = n_u32 as usize;
+    let lda = lda_u32 as usize;
+    let ldb = ldb_u32 as usize;
+    let a_off = a_off_u32 as usize;
+    let b_off = b_off_u32 as usize;
+
+    let lane = UNIT_POS_X as usize;
+    let warp = UNIT_POS_Y as usize;
+    let col0 = (CUBE_POS_X as usize) * 8usize;
+    let mut nc = 0usize;
+    if col0 < n {
+        nc = n - col0;
+        if nc > 8usize {
+            nc = 8usize;
+        }
+    }
+
+    let sb_stride = comptime!(macro_blk + 1usize);
+    let mut sa_re = Shared::<[F]>::new_slice(comptime!(32usize * 33usize));
+    let mut sa_im = Shared::<[F]>::new_slice(comptime!(32usize * 33usize));
+    let mut sb_re = Shared::<[F]>::new_slice(comptime!(8usize * (macro_blk + 1usize)));
+    let mut sb_im = Shared::<[F]>::new_slice(comptime!(8usize * (macro_blk + 1usize)));
+
+    // Coalesced load of B[0..jb, col0..col0+nc] into sb[warp * sb_stride + r].
+    if warp < nc {
+        let g_col = b_off + (col0 + warp) * ldb;
+        let mut r = lane;
+        while r < jb {
+            sb_re[warp * sb_stride + r] = b_re[g_col + r];
+            sb_im[warp * sb_stride + r] = b_im[g_col + r];
+            r += 32usize;
+        }
+    }
+    sync_cube();
+
+    let num_panels = (jb + 31usize) / 32usize;
+    let mut p_step = 0usize;
+    while p_step < num_panels {
+        let p_idx = if comptime!(op_is_lower) {
+            p_step
+        } else {
+            num_panels - 1usize - p_step
+        };
+        let p0 = p_idx * 32usize;
+        let mut pb = jb - p0;
+        if pb > 32usize {
+            pb = 32usize;
+        }
+
+        // 1. Load diagonal block op(A)[p0..p0+pb, p0..p0+pb] into sa[c * 33 + r].
+        if comptime!(!is_trans) {
+            if lane < pb {
+                let mut c = warp;
+                while c < pb {
+                    let src = a_off + (p0 + lane) + (p0 + c) * lda;
+                    let ar = a_re[src];
+                    let mut ai = a_im[src];
+                    if comptime!(is_conj) {
+                        ai = -ai;
+                    }
+                    if comptime!(!is_unit) && lane == c {
+                        sa_re[c * 33usize + lane] =
+                            cdiv_re::<F>(F::new(1.0_f32), F::new(0.0_f32), ar, ai);
+                        sa_im[c * 33usize + lane] =
+                            cdiv_im::<F>(F::new(1.0_f32), F::new(0.0_f32), ar, ai);
+                    } else {
+                        sa_re[c * 33usize + lane] = ar;
+                        sa_im[c * 33usize + lane] = ai;
+                    }
+                    c += 8usize;
+                }
+            }
+        } else if lane < pb {
+            let mut r = warp;
+            while r < pb {
+                let src = a_off + (p0 + lane) + (p0 + r) * lda;
+                let ar = a_re[src];
+                let mut ai = a_im[src];
+                if comptime!(is_conj) {
+                    ai = -ai;
+                }
+                if comptime!(!is_unit) && r == lane {
+                    sa_re[lane * 33usize + r] =
+                        cdiv_re::<F>(F::new(1.0_f32), F::new(0.0_f32), ar, ai);
+                    sa_im[lane * 33usize + r] =
+                        cdiv_im::<F>(F::new(1.0_f32), F::new(0.0_f32), ar, ai);
+                } else {
+                    sa_re[lane * 33usize + r] = ar;
+                    sa_im[lane * 33usize + r] = ai;
+                }
+                r += 8usize;
+            }
+        }
+        sync_cube();
+
+        // 2. Solve op(A_pp) * X_p = B_p in registers via plane_shuffle (zero barriers).
+        if warp < nc {
+            let mut xr = if lane < pb {
+                sb_re[warp * sb_stride + p0 + lane]
+            } else {
+                F::new(0.0_f32)
+            };
+            let mut xi = if lane < pb {
+                sb_im[warp * sb_stride + p0 + lane]
+            } else {
+                F::new(0.0_f32)
+            };
+            let inv_dr = if comptime!(!is_unit) && lane < pb {
+                sa_re[lane * 33usize + lane]
+            } else {
+                F::new(1.0_f32)
+            };
+            let inv_di = if comptime!(!is_unit) && lane < pb {
+                sa_im[lane * 33usize + lane]
+            } else {
+                F::new(0.0_f32)
+            };
+
+            if comptime!(op_is_lower) {
+                let mut k = 0usize;
+                while k < pb {
+                    if comptime!(!is_unit) {
+                        if lane == k {
+                            let tr = xr * inv_dr - xi * inv_di;
+                            let ti = xr * inv_di + xi * inv_dr;
+                            xr = tr;
+                            xi = ti;
+                        }
+                    }
+                    let xkr = plane_shuffle(xr, k as u32);
+                    let xki = plane_shuffle(xi, k as u32);
+                    if lane > k && lane < pb {
+                        let ar = sa_re[k * 33usize + lane];
+                        let ai = sa_im[k * 33usize + lane];
+                        xr -= ar * xkr - ai * xki;
+                        xi -= ar * xki + ai * xkr;
+                    }
+                    k += 1usize;
+                }
+            } else {
+                let mut step = 0usize;
+                while step < pb {
+                    let k = pb - 1usize - step;
+                    if comptime!(!is_unit) {
+                        if lane == k {
+                            let tr = xr * inv_dr - xi * inv_di;
+                            let ti = xr * inv_di + xi * inv_dr;
+                            xr = tr;
+                            xi = ti;
+                        }
+                    }
+                    let xkr = plane_shuffle(xr, k as u32);
+                    let xki = plane_shuffle(xi, k as u32);
+                    if lane < k {
+                        let ar = sa_re[k * 33usize + lane];
+                        let ai = sa_im[k * 33usize + lane];
+                        xr -= ar * xkr - ai * xki;
+                        xi -= ar * xki + ai * xkr;
+                    }
+                    step += 1usize;
+                }
+            }
+
+            if lane < pb {
+                sb_re[warp * sb_stride + p0 + lane] = xr;
+                sb_im[warp * sb_stride + p0 + lane] = xi;
+            }
+        }
+        sync_cube();
+
+        // 3. In-SMEM GEMM update of remaining 32-row blocks in this macro-panel.
+        let mut r0 = 0usize;
+        let mut r_limit = p0;
+        if comptime!(op_is_lower) {
+            r0 = p0 + 32usize;
+            r_limit = jb;
+        }
+        while r0 < r_limit {
+            let mut rb = r_limit - r0;
+            if rb > 32usize {
+                rb = 32usize;
+            }
+            // Load op(A)[r0..r0+rb, p0..p0+pb] into sa[k * 33 + r_loc].
+            if comptime!(!is_trans) {
+                if lane < rb {
+                    let mut k = warp;
+                    while k < pb {
+                        let src = a_off + (r0 + lane) + (p0 + k) * lda;
+                        sa_re[k * 33usize + lane] = a_re[src];
+                        let v = a_im[src];
+                        sa_im[k * 33usize + lane] = if comptime!(is_conj) { -v } else { v };
+                        k += 8usize;
+                    }
+                }
+            } else if lane < pb {
+                let mut r_loc = warp;
+                while r_loc < rb {
+                    let src = a_off + (p0 + lane) + (r0 + r_loc) * lda;
+                    sa_re[lane * 33usize + r_loc] = a_re[src];
+                    let v = a_im[src];
+                    sa_im[lane * 33usize + r_loc] = if comptime!(is_conj) { -v } else { v };
+                    r_loc += 8usize;
+                }
+            }
+            sync_cube();
+
+            if warp < nc && lane < rb {
+                let mut acc_r = sb_re[warp * sb_stride + r0 + lane];
+                let mut acc_i = sb_im[warp * sb_stride + r0 + lane];
+                let mut k = 0usize;
+                while k < pb {
+                    let xr = sb_re[warp * sb_stride + p0 + k];
+                    let xi = sb_im[warp * sb_stride + p0 + k];
+                    let ar = sa_re[k * 33usize + lane];
+                    let ai = sa_im[k * 33usize + lane];
+                    acc_r -= ar * xr - ai * xi;
+                    acc_i -= ar * xi + ai * xr;
+                    k += 1usize;
+                }
+                sb_re[warp * sb_stride + r0 + lane] = acc_r;
+                sb_im[warp * sb_stride + r0 + lane] = acc_i;
+            }
+            sync_cube();
+            r0 += 32usize;
+        }
+        p_step += 1usize;
+    }
+
+    // Coalesced store of B[0..jb, col0..col0+nc].
+    if warp < nc {
+        let g_col = b_off + (col0 + warp) * ldb;
+        let mut r = lane;
+        while r < jb {
+            b_re[g_col + r] = sb_re[warp * sb_stride + r];
+            b_im[g_col + r] = sb_im[warp * sb_stride + r];
+            r += 32usize;
+        }
+    }
+}
+
+/// Warp-shuffle fused complex Right-TRSM macro-panel kernel (`X * op(A) = B`, `n <= macro_blk`):
+/// `32x8` CTA (`8` warps = `8` rows of `B` per CTA), solving `32`-col sub-blocks in registers
+/// via `plane_shuffle` (zero barriers inside each `32`-col solve) and updating remaining columns
+/// of the macro-panel in SMEM. Supports `macro_blk = 64` (`f64`, `25.2 KB` SMEM) and
+/// `macro_blk = 128` (`f32`, `16.7 KB` SMEM).
+#[cube(launch_unchecked)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::manual_div_ceil,
+    clippy::collapsible_if
+)]
+fn ztrsm_right_fused_panel_kernel<F: Float>(
+    a_re: &[F],
+    a_im: &[F],
+    b_re: &mut [F],
+    b_im: &mut [F],
+    a_off_u32: u32,
+    lda_u32: u32,
+    b_off_u32: u32,
+    ldb_u32: u32,
+    m_u32: u32,
+    n_u32: u32,
+    #[comptime] macro_blk: usize,
+    #[comptime] op_is_lower: bool,
+    #[comptime] is_trans: bool,
+    #[comptime] is_conj: bool,
+    #[comptime] is_unit: bool,
+) {
+    let m = m_u32 as usize;
+    let jb = n_u32 as usize;
+    let lda = lda_u32 as usize;
+    let ldb = ldb_u32 as usize;
+    let a_off = a_off_u32 as usize;
+    let b_off = b_off_u32 as usize;
+
+    let lane = UNIT_POS_X as usize;
+    let warp = UNIT_POS_Y as usize;
+    let tid = warp * 32usize + lane;
+    let row0 = (CUBE_POS_X as usize) * 8usize;
+    let mut nr = 0usize;
+    if row0 < m {
+        nr = m - row0;
+        if nr > 8usize {
+            nr = 8usize;
+        }
+    }
+
+    let sb_stride = comptime!(macro_blk + 1usize);
+    let mut sa_re = Shared::<[F]>::new_slice(comptime!(32usize * 33usize));
+    let mut sa_im = Shared::<[F]>::new_slice(comptime!(32usize * 33usize));
+    let mut sb_re = Shared::<[F]>::new_slice(comptime!(8usize * (macro_blk + 1usize)));
+    let mut sb_im = Shared::<[F]>::new_slice(comptime!(8usize * (macro_blk + 1usize)));
+
+    // Load B[row0..row0+nr, 0..jb] into sb[r_loc * sb_stride + col] with 8-row coalesced chunks.
+    let r_load = tid & 7usize;
+    let mut c_load = tid >> 3usize;
+    while c_load < jb {
+        if r_load < nr {
+            let g = b_off + (row0 + r_load) + c_load * ldb;
+            sb_re[r_load * sb_stride + c_load] = b_re[g];
+            sb_im[r_load * sb_stride + c_load] = b_im[g];
+        }
+        c_load += 32usize;
+    }
+    sync_cube();
+
+    let num_panels = (jb + 31usize) / 32usize;
+    let mut p_step = 0usize;
+    while p_step < num_panels {
+        let p_idx = if comptime!(!op_is_lower) {
+            p_step
+        } else {
+            num_panels - 1usize - p_step
+        };
+        let p0 = p_idx * 32usize;
+        let mut pb = jb - p0;
+        if pb > 32usize {
+            pb = 32usize;
+        }
+
+        // 1. Load diagonal block op(A)[p0..p0+pb, p0..p0+pb] into sa[r * 33 + c].
+        if comptime!(!is_trans) {
+            if lane < pb {
+                let mut c = warp;
+                while c < pb {
+                    let src = a_off + (p0 + lane) + (p0 + c) * lda;
+                    let ar = a_re[src];
+                    let mut ai = a_im[src];
+                    if comptime!(is_conj) {
+                        ai = -ai;
+                    }
+                    if comptime!(!is_unit) && lane == c {
+                        sa_re[lane * 33usize + c] =
+                            cdiv_re::<F>(F::new(1.0_f32), F::new(0.0_f32), ar, ai);
+                        sa_im[lane * 33usize + c] =
+                            cdiv_im::<F>(F::new(1.0_f32), F::new(0.0_f32), ar, ai);
+                    } else {
+                        sa_re[lane * 33usize + c] = ar;
+                        sa_im[lane * 33usize + c] = ai;
+                    }
+                    c += 8usize;
+                }
+            }
+        } else if lane < pb {
+            let mut r = warp;
+            while r < pb {
+                let src = a_off + (p0 + lane) + (p0 + r) * lda;
+                let ar = a_re[src];
+                let mut ai = a_im[src];
+                if comptime!(is_conj) {
+                    ai = -ai;
+                }
+                if comptime!(!is_unit) && r == lane {
+                    sa_re[r * 33usize + lane] =
+                        cdiv_re::<F>(F::new(1.0_f32), F::new(0.0_f32), ar, ai);
+                    sa_im[r * 33usize + lane] =
+                        cdiv_im::<F>(F::new(1.0_f32), F::new(0.0_f32), ar, ai);
+                } else {
+                    sa_re[r * 33usize + lane] = ar;
+                    sa_im[r * 33usize + lane] = ai;
+                }
+                r += 8usize;
+            }
+        }
+        sync_cube();
+
+        // 2. Solve X_p * op(A_pp) = B_p in registers via plane_shuffle (zero barriers).
+        if warp < nr {
+            let mut xr = if lane < pb {
+                sb_re[warp * sb_stride + p0 + lane]
+            } else {
+                F::new(0.0_f32)
+            };
+            let mut xi = if lane < pb {
+                sb_im[warp * sb_stride + p0 + lane]
+            } else {
+                F::new(0.0_f32)
+            };
+            let inv_dr = if comptime!(!is_unit) && lane < pb {
+                sa_re[lane * 33usize + lane]
+            } else {
+                F::new(1.0_f32)
+            };
+            let inv_di = if comptime!(!is_unit) && lane < pb {
+                sa_im[lane * 33usize + lane]
+            } else {
+                F::new(0.0_f32)
+            };
+
+            if comptime!(!op_is_lower) {
+                let mut k = 0usize;
+                while k < pb {
+                    if comptime!(!is_unit) {
+                        if lane == k {
+                            let tr = xr * inv_dr - xi * inv_di;
+                            let ti = xr * inv_di + xi * inv_dr;
+                            xr = tr;
+                            xi = ti;
+                        }
+                    }
+                    let xkr = plane_shuffle(xr, k as u32);
+                    let xki = plane_shuffle(xi, k as u32);
+                    if lane > k && lane < pb {
+                        let ar = sa_re[k * 33usize + lane];
+                        let ai = sa_im[k * 33usize + lane];
+                        xr -= xkr * ar - xki * ai;
+                        xi -= xkr * ai + xki * ar;
+                    }
+                    k += 1usize;
+                }
+            } else {
+                let mut step = 0usize;
+                while step < pb {
+                    let k = pb - 1usize - step;
+                    if comptime!(!is_unit) {
+                        if lane == k {
+                            let tr = xr * inv_dr - xi * inv_di;
+                            let ti = xr * inv_di + xi * inv_dr;
+                            xr = tr;
+                            xi = ti;
+                        }
+                    }
+                    let xkr = plane_shuffle(xr, k as u32);
+                    let xki = plane_shuffle(xi, k as u32);
+                    if lane < k {
+                        let ar = sa_re[k * 33usize + lane];
+                        let ai = sa_im[k * 33usize + lane];
+                        xr -= xkr * ar - xki * ai;
+                        xi -= xkr * ai + xki * ar;
+                    }
+                    step += 1usize;
+                }
+            }
+
+            if lane < pb {
+                sb_re[warp * sb_stride + p0 + lane] = xr;
+                sb_im[warp * sb_stride + p0 + lane] = xi;
+            }
+        }
+        sync_cube();
+
+        // 3. In-SMEM GEMM update of remaining 32-col blocks in this macro-panel.
+        let mut c0 = 0usize;
+        let mut c_limit = p0;
+        if comptime!(!op_is_lower) {
+            c0 = p0 + 32usize;
+            c_limit = jb;
+        }
+        while c0 < c_limit {
+            let mut cb = c_limit - c0;
+            if cb > 32usize {
+                cb = 32usize;
+            }
+            // Load op(A)[p0..p0+pb, c0..c0+cb] into sa[k * 33 + c_loc].
+            if comptime!(!is_trans) {
+                if lane < pb {
+                    let mut c_loc = warp;
+                    while c_loc < cb {
+                        let src = a_off + (p0 + lane) + (c0 + c_loc) * lda;
+                        sa_re[lane * 33usize + c_loc] = a_re[src];
+                        let v = a_im[src];
+                        sa_im[lane * 33usize + c_loc] = if comptime!(is_conj) { -v } else { v };
+                        c_loc += 8usize;
+                    }
+                }
+            } else if lane < cb {
+                let mut k = warp;
+                while k < pb {
+                    let src = a_off + (c0 + lane) + (p0 + k) * lda;
+                    sa_re[k * 33usize + lane] = a_re[src];
+                    let v = a_im[src];
+                    sa_im[k * 33usize + lane] = if comptime!(is_conj) { -v } else { v };
+                    k += 8usize;
+                }
+            }
+            sync_cube();
+
+            if warp < nr && lane < cb {
+                let mut acc_r = sb_re[warp * sb_stride + c0 + lane];
+                let mut acc_i = sb_im[warp * sb_stride + c0 + lane];
+                let mut k = 0usize;
+                while k < pb {
+                    let xr = sb_re[warp * sb_stride + p0 + k];
+                    let xi = sb_im[warp * sb_stride + p0 + k];
+                    let ar = sa_re[k * 33usize + lane];
+                    let ai = sa_im[k * 33usize + lane];
+                    acc_r -= xr * ar - xi * ai;
+                    acc_i -= xr * ai + xi * ar;
+                    k += 1usize;
+                }
+                sb_re[warp * sb_stride + c0 + lane] = acc_r;
+                sb_im[warp * sb_stride + c0 + lane] = acc_i;
+            }
+            sync_cube();
+            c0 += 32usize;
+        }
+        p_step += 1usize;
+    }
+
+    // Store B[row0..row0+nr, 0..jb] back to global memory.
+    let mut c_store = tid >> 3usize;
+    while c_store < jb {
+        if r_load < nr {
+            let g = b_off + (row0 + r_load) + c_store * ldb;
+            b_re[g] = sb_re[r_load * sb_stride + c_store];
+            b_im[g] = sb_im[r_load * sb_stride + c_store];
+        }
+        c_store += 32usize;
+    }
+}
+
 /// Choose an aligned midpoint split for recursive `ztrsm` so trailing `zgemm` calls stay
-/// multiples of 32 (and 128-bit `vec4` aligned) whenever possible.
+/// multiples of `align` (`32` or `64`) whenever possible.
 #[inline]
-fn ztrsm_split(dim: usize) -> usize {
+fn ztrsm_split(dim: usize, align: usize) -> usize {
     let half = dim / 2;
-    let aligned = (half + 15) & !31usize;
-    if aligned >= 32 && aligned < dim {
+    let aligned = (half + align / 2) & !(align - 1usize);
+    if aligned >= align && aligned < dim {
         aligned
     } else {
         half
@@ -4936,6 +7410,8 @@ fn ztrsm_recursive<F: Float + CubeElement + num_traits::Float>(
     is_trans: bool,
     is_conj: bool,
     is_unit: bool,
+    use_warp: bool,
+    macro_blk: usize,
     m: usize,
     n: usize,
     a_re: RawBuf<'_>,
@@ -4953,9 +7429,43 @@ fn ztrsm_recursive<F: Float + CubeElement + num_traits::Float>(
     let one = F::one();
     let neg_one = Complex::from_real(-one);
     let c_one = Complex::one();
+    let split_align = macro_blk.min(64);
 
     match side {
         Side::Left => {
+            if use_warp && m <= macro_blk {
+                let blk = if m <= 32 {
+                    32usize
+                } else if m <= 64 {
+                    64usize
+                } else {
+                    128usize
+                };
+                let blocks = n.div_ceil(8) as u32;
+                unsafe {
+                    ztrsm_left_fused_panel_kernel::launch_unchecked::<F>(
+                        client,
+                        CubeCount::Static(blocks, 1, 1),
+                        CubeDim::new_2d(32, 8),
+                        a_re.as_arg(),
+                        a_im.as_arg(),
+                        b_re.as_arg(),
+                        b_im.as_arg(),
+                        a_offset as u32,
+                        lda as u32,
+                        b_offset as u32,
+                        ldb as u32,
+                        m as u32,
+                        n as u32,
+                        blk,
+                        op_is_lower,
+                        is_trans,
+                        is_conj,
+                        is_unit,
+                    );
+                }
+                return;
+            }
             if m <= ZTRSM_TILE_MAX {
                 let blocks = n.div_ceil(16) as u32;
                 unsafe {
@@ -4981,7 +7491,7 @@ fn ztrsm_recursive<F: Float + CubeElement + num_traits::Float>(
                 }
                 return;
             }
-            let m1 = ztrsm_split(m);
+            let m1 = ztrsm_split(m, split_align);
             let m2 = m - m1;
             if op_is_lower {
                 ztrsm_recursive::<F>(
@@ -4992,6 +7502,8 @@ fn ztrsm_recursive<F: Float + CubeElement + num_traits::Float>(
                     is_trans,
                     is_conj,
                     is_unit,
+                    use_warp,
+                    macro_blk,
                     m1,
                     n,
                     a_re,
@@ -5038,6 +7550,8 @@ fn ztrsm_recursive<F: Float + CubeElement + num_traits::Float>(
                     is_trans,
                     is_conj,
                     is_unit,
+                    use_warp,
+                    macro_blk,
                     m2,
                     n,
                     a_re,
@@ -5058,6 +7572,8 @@ fn ztrsm_recursive<F: Float + CubeElement + num_traits::Float>(
                     is_trans,
                     is_conj,
                     is_unit,
+                    use_warp,
+                    macro_blk,
                     m2,
                     n,
                     a_re,
@@ -5104,6 +7620,8 @@ fn ztrsm_recursive<F: Float + CubeElement + num_traits::Float>(
                     is_trans,
                     is_conj,
                     is_unit,
+                    use_warp,
+                    macro_blk,
                     m1,
                     n,
                     a_re,
@@ -5118,6 +7636,39 @@ fn ztrsm_recursive<F: Float + CubeElement + num_traits::Float>(
             }
         }
         Side::Right => {
+            if use_warp && n <= macro_blk {
+                let blk = if n <= 32 {
+                    32usize
+                } else if n <= 64 {
+                    64usize
+                } else {
+                    128usize
+                };
+                let blocks = m.div_ceil(8) as u32;
+                unsafe {
+                    ztrsm_right_fused_panel_kernel::launch_unchecked::<F>(
+                        client,
+                        CubeCount::Static(blocks, 1, 1),
+                        CubeDim::new_2d(32, 8),
+                        a_re.as_arg(),
+                        a_im.as_arg(),
+                        b_re.as_arg(),
+                        b_im.as_arg(),
+                        a_offset as u32,
+                        lda as u32,
+                        b_offset as u32,
+                        ldb as u32,
+                        m as u32,
+                        n as u32,
+                        blk,
+                        op_is_lower,
+                        is_trans,
+                        is_conj,
+                        is_unit,
+                    );
+                }
+                return;
+            }
             if n <= ZTRSM_TILE_MAX {
                 let blocks = m.div_ceil(32) as u32;
                 unsafe {
@@ -5143,7 +7694,7 @@ fn ztrsm_recursive<F: Float + CubeElement + num_traits::Float>(
                 }
                 return;
             }
-            let n1 = ztrsm_split(n);
+            let n1 = ztrsm_split(n, split_align);
             let n2 = n - n1;
             if !op_is_lower {
                 // op(A) is Upper: solve left n1 cols, update right n2 cols, solve right n2 cols.
@@ -5155,6 +7706,8 @@ fn ztrsm_recursive<F: Float + CubeElement + num_traits::Float>(
                     is_trans,
                     is_conj,
                     is_unit,
+                    use_warp,
+                    macro_blk,
                     m,
                     n1,
                     a_re,
@@ -5201,6 +7754,8 @@ fn ztrsm_recursive<F: Float + CubeElement + num_traits::Float>(
                     is_trans,
                     is_conj,
                     is_unit,
+                    use_warp,
+                    macro_blk,
                     m,
                     n2,
                     a_re,
@@ -5222,6 +7777,8 @@ fn ztrsm_recursive<F: Float + CubeElement + num_traits::Float>(
                     is_trans,
                     is_conj,
                     is_unit,
+                    use_warp,
+                    macro_blk,
                     m,
                     n2,
                     a_re,
@@ -5268,6 +7825,8 @@ fn ztrsm_recursive<F: Float + CubeElement + num_traits::Float>(
                     is_trans,
                     is_conj,
                     is_unit,
+                    use_warp,
+                    macro_blk,
                     m,
                     n1,
                     a_re,
@@ -5326,6 +7885,28 @@ pub(crate) fn ztrsm_submatrix<F: Float + CubeElement + num_traits::Float>(
     let is_trans = op.is_trans();
     let is_conj = op.is_conj();
     let is_unit = diag == Diag::Unit;
+    let (use_plane, num_warps) = plane_reduce_params(client);
+    let max_smem = client.properties().hardware.max_shared_memory_size;
+    let is_f64 = core::mem::size_of::<F>() == 8;
+    let (use_warp, macro_blk) = if use_plane && num_warps == 8 {
+        if !is_f64 {
+            if max_smem >= 20_480 {
+                (true, 128usize)
+            } else if max_smem >= 14_336 {
+                (true, 64usize)
+            } else {
+                (true, 32usize)
+            }
+        } else if max_smem >= 28_672 {
+            (true, 64usize)
+        } else if max_smem >= 22_528 {
+            (true, 32usize)
+        } else {
+            (false, ZTRSM_TILE_MAX)
+        }
+    } else {
+        (false, ZTRSM_TILE_MAX)
+    };
 
     ztrsm_recursive::<F>(
         client,
@@ -5335,6 +7916,8 @@ pub(crate) fn ztrsm_submatrix<F: Float + CubeElement + num_traits::Float>(
         is_trans,
         is_conj,
         is_unit,
+        use_warp,
+        macro_blk,
         m,
         n,
         a_re,

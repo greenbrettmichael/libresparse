@@ -2066,6 +2066,185 @@ fn check_complex_sparse_direct<F: TestFloat>(client: &Client) {
         assert!(err < tol * 20.0, "ComplexSparseLu ({op:?}) err={err:.2e}");
     }
 
+    // 3b. Large-grid (48x48 ND) ComplexSparseCholesky & ComplexSparseLu: exercises medium/large
+    //     panel kernels, coalesced TRSM, tiled HERK/Schur, panel-blocked med TRSV, multi-CTA GEMV,
+    //     NoTrans/Trans/ConjTrans, multi-RHS (nrhs=3 batched & nrhs=6 fallback), and graph replay.
+    {
+        let (nb, brp, bci, bvals) = make_2d_magnetic_laplacian(48, 48, 0.35, 0.4);
+        let a_big =
+            ComplexCsrMatrix::<F>::from_host(client, nb, nb, &brp, &bci, &to_scalar_vec(&bvals))
+                .unwrap();
+        let xb_true: Vec<Complex<f64>> = (0..nb).map(|i| det_c64(5800 + i as u64)).collect();
+        let bb_h = host_csr_spmv(nb, &brp, &bci, &bvals, &xb_true);
+        let bb_d = ComplexDeviceVec::<F>::from_slice(client, &to_scalar_vec(&bb_h));
+
+        let mut chol_big =
+            ComplexSparseCholesky::<F>::analyze_csr(client, &a_big, Ordering::NestedDissection)
+                .expect("chol 48x48 analyze");
+        chol_big.factorize(client, &a_big).expect("chol 48x48 fac");
+        let mut xb_out = ComplexDeviceVec::<F>::zeros(client, nb);
+        chol_big
+            .solve(client, &bb_d, &mut xb_out)
+            .expect("chol 48x48 solve");
+        let err = rel_err_vec(&xb_out.to_vec(client).unwrap(), &xb_true);
+        assert!(
+            err < tol * 50.0,
+            "ComplexSparseCholesky 48x48 err={err:.2e}"
+        );
+
+        // Multi-RHS: nrhs=3 (batched multi-CTA path) and nrhs=6 (BLAS-3 fallback path)
+        for &nrhs_b in &[3usize, 6usize] {
+            let xm_true: Vec<Complex<f64>> = (0..nb * nrhs_b)
+                .map(|i| det_c64(5850 + (nrhs_b * 10000 + i) as u64))
+                .collect();
+            let mut bm_h = vec![Complex::zero(); nb * nrhs_b];
+            for c in 0..nrhs_b {
+                let col_b = host_csr_spmv(nb, &brp, &bci, &bvals, &xm_true[c * nb..(c + 1) * nb]);
+                bm_h[c * nb..(c + 1) * nb].copy_from_slice(&col_b);
+            }
+            let bm_d =
+                ComplexDenseMatrix::<F>::from_col_major(client, nb, nrhs_b, &to_scalar_vec(&bm_h))
+                    .unwrap();
+            let mut xm_d = ComplexDenseMatrix::<F>::zeros(client, nb, nrhs_b);
+            chol_big
+                .solve_mat(client, &bm_d, &mut xm_d)
+                .expect("chol 48x48 solve_mat");
+            let em = rel_err_vec(&xm_d.to_col_major(client).unwrap(), &xm_true);
+            assert!(
+                em < tol * 50.0,
+                "ComplexSparseCholesky 48x48 solve_mat(nrhs={nrhs_b}) err={em:.2e}"
+            );
+        }
+
+        // Graph-capture toggle & 4-cycle replay (Cold -> Warmed -> Capture -> Replay when
+        // LIBRESPARSE_CUDA_GRAPHS=1 or on WGPU) with updated values on the same pattern.
+        let chol_default_graph = chol_big.graph_capture();
+        chol_big.set_graph_capture(false);
+        assert!(!chol_big.graph_capture());
+        chol_big
+            .factorize(client, &a_big)
+            .expect("chol 48x48 no-graph fac");
+        chol_big.set_graph_capture(chol_default_graph);
+        assert_eq!(chol_big.graph_capture(), chol_default_graph);
+        for _ in 0..4 {
+            chol_big
+                .factorize(client, &a_big)
+                .expect("chol 48x48 graph fac cycle");
+            chol_big
+                .solve(client, &bb_d, &mut xb_out)
+                .expect("chol 48x48 graph solve cycle");
+        }
+        let (_, _, _, bvals2) = make_2d_magnetic_laplacian(48, 48, 1.25, 0.25);
+        let a_big2 =
+            ComplexCsrMatrix::<F>::from_host(client, nb, nb, &brp, &bci, &to_scalar_vec(&bvals2))
+                .unwrap();
+        let bb2_h = host_csr_spmv(nb, &brp, &bci, &bvals2, &xb_true);
+        let bb2_d = ComplexDeviceVec::<F>::from_slice(client, &to_scalar_vec(&bb2_h));
+        chol_big
+            .factorize(client, &a_big2)
+            .expect("chol 48x48 graph fac updated");
+        chol_big
+            .solve(client, &bb2_d, &mut xb_out)
+            .expect("chol 48x48 graph solve updated");
+        let err_g = rel_err_vec(&xb_out.to_vec(client).unwrap(), &xb_true);
+        assert!(
+            err_g < tol * 50.0,
+            "ComplexSparseCholesky 48x48 graph replay err={err_g:.2e}"
+        );
+
+        // Large-grid unsymmetric ComplexSparseLu (48x48 ND)
+        let (nlu, lurp, luci, luvals) = make_2d_complex_convdiff(48, 48);
+        let a_lubig = ComplexCsrMatrix::<F>::from_host(
+            client,
+            nlu,
+            nlu,
+            &lurp,
+            &luci,
+            &to_scalar_vec(&luvals),
+        )
+        .unwrap();
+        let mut slu_big =
+            ComplexSparseLu::<F>::analyze_csr(client, &a_lubig, Ordering::NestedDissection)
+                .expect("slu 48x48 analyze");
+        slu_big.factorize(client, &a_lubig).expect("slu 48x48 fac");
+        for op in [ComplexOp::NoTrans, ComplexOp::Trans, ComplexOp::ConjTrans] {
+            let b_op = host_csr_spmv_op(op, nlu, nlu, &lurp, &luci, &luvals, &xb_true);
+            let b_op_d = ComplexDeviceVec::<F>::from_slice(client, &to_scalar_vec(&b_op));
+            let mut x_op_d = ComplexDeviceVec::<F>::zeros(client, nlu);
+            slu_big
+                .solve_op(client, op, &b_op_d, &mut x_op_d)
+                .expect("slu 48x48 solve_op");
+            let e = rel_err_vec(&x_op_d.to_vec(client).unwrap(), &xb_true);
+            assert!(e < tol * 50.0, "ComplexSparseLu 48x48 ({op:?}) err={e:.2e}");
+        }
+        // Multi-RHS (nrhs=3 batched & nrhs=6 fallback) for NoTrans and ConjTrans
+        for &nrhs_b in &[3usize, 6usize] {
+            let xm_true: Vec<Complex<f64>> = (0..nlu * nrhs_b)
+                .map(|i| det_c64(5900 + (nrhs_b * 10000 + i) as u64))
+                .collect();
+            for op in [ComplexOp::NoTrans, ComplexOp::ConjTrans] {
+                let mut bm_h = vec![Complex::zero(); nlu * nrhs_b];
+                for c in 0..nrhs_b {
+                    let col_b = host_csr_spmv_op(
+                        op,
+                        nlu,
+                        nlu,
+                        &lurp,
+                        &luci,
+                        &luvals,
+                        &xm_true[c * nlu..(c + 1) * nlu],
+                    );
+                    bm_h[c * nlu..(c + 1) * nlu].copy_from_slice(&col_b);
+                }
+                let bm_d = ComplexDenseMatrix::<F>::from_col_major(
+                    client,
+                    nlu,
+                    nrhs_b,
+                    &to_scalar_vec(&bm_h),
+                )
+                .unwrap();
+                let mut xm_d = ComplexDenseMatrix::<F>::zeros(client, nlu, nrhs_b);
+                slu_big
+                    .solve_mat_op(client, op, &bm_d, &mut xm_d)
+                    .expect("slu 48x48 solve_mat_op");
+                let em = rel_err_vec(&xm_d.to_col_major(client).unwrap(), &xm_true);
+                assert!(
+                    em < tol * 50.0,
+                    "ComplexSparseLu 48x48 ({op:?}, nrhs={nrhs_b}) err={em:.2e}"
+                );
+            }
+        }
+        // Graph-capture toggle & 4-cycle replay across all 3 ops
+        let slu_default_graph = slu_big.graph_capture();
+        slu_big.set_graph_capture(false);
+        assert!(!slu_big.graph_capture());
+        slu_big
+            .factorize(client, &a_lubig)
+            .expect("slu 48x48 no-graph fac");
+        slu_big.set_graph_capture(slu_default_graph);
+        assert_eq!(slu_big.graph_capture(), slu_default_graph);
+        for _ in 0..4 {
+            slu_big
+                .factorize(client, &a_lubig)
+                .expect("slu 48x48 graph fac cycle");
+        }
+        for op in [ComplexOp::NoTrans, ComplexOp::Trans, ComplexOp::ConjTrans] {
+            let b_op = host_csr_spmv_op(op, nlu, nlu, &lurp, &luci, &luvals, &xb_true);
+            let b_op_d = ComplexDeviceVec::<F>::from_slice(client, &to_scalar_vec(&b_op));
+            let mut x_op_d = ComplexDeviceVec::<F>::zeros(client, nlu);
+            for _ in 0..4 {
+                slu_big
+                    .solve_op(client, op, &b_op_d, &mut x_op_d)
+                    .expect("slu 48x48 graph solve cycle");
+            }
+            let e = rel_err_vec(&x_op_d.to_vec(client).unwrap(), &xb_true);
+            assert!(
+                e < tol * 50.0,
+                "ComplexSparseLu 48x48 graph replay ({op:?}) err={e:.2e}"
+            );
+        }
+    }
+
     // 4. ComplexSparseQr (square + overdetermined rectangular least-squares)
     let (nq, qrp, qci, qvals) = make_2d_complex_convdiff(10, 10);
     let a_sqr =

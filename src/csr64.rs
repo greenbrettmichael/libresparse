@@ -1655,6 +1655,21 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky64<F> {
     pub fn is_factorized(&self) -> bool {
         self.inner.is_factorized()
     }
+
+    /// Enable or disable portable CubeCL command-graph capture/replay for repeated
+    /// [`factorize`](Self::factorize) and [`solve`](Self::solve) calls on this solver.
+    ///
+    /// Delegates directly to the underlying [`SparseCholesky::set_graph_capture`].
+    #[inline]
+    pub fn set_graph_capture(&mut self, enabled: bool) {
+        self.inner.set_graph_capture(enabled);
+    }
+
+    /// Return whether portable CubeCL command-graph capture/replay is enabled on this solver.
+    #[inline]
+    pub fn graph_capture(&self) -> bool {
+        self.inner.graph_capture()
+    }
 }
 
 impl<F: Float + CubeElement + num_traits::Float> DirectSolver<F> for SparseCholesky64<F> {

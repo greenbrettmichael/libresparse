@@ -3897,7 +3897,7 @@ fn cuda_hip_graphs_enabled_by_env() -> bool {
 /// the same process with `CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED (900)`. Software graphs on WGPU
 /// are strictly per-stream and safe to enable by default; CUDA/HIP require opt-in via
 /// [`SparseCholesky::set_graph_capture`] (or `LIBRESPARSE_CUDA_GRAPHS=1`).
-fn default_graph_capture(client: &Client) -> bool {
+pub(crate) fn default_graph_capture(client: &Client) -> bool {
     if graphs_disabled_by_env() {
         return false;
     }
@@ -3909,7 +3909,7 @@ fn default_graph_capture(client: &Client) -> bool {
 
 /// Backend server, device, and thread-stream identity guarding portable CubeCL [`Graph`] replay.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct GraphKey {
+pub(crate) struct GraphKey {
     service: core::any::TypeId,
     device_type: u16,
     device_index: u16,
@@ -3932,7 +3932,7 @@ impl GraphKey {
 /// Lazily captured portable CubeCL command graph (`CUDA Graph`, `HIP Graph`, or `WGPU` prebuilt
 /// command-list replay) with automatic fallback on unsupported backends or stream changes.
 #[derive(Default)]
-enum CachedGraph {
+pub(crate) enum CachedGraph {
     /// First invocation runs directly so one-shot callers pay zero capture overhead.
     #[default]
     Cold,
@@ -3946,14 +3946,14 @@ enum CachedGraph {
 
 impl CachedGraph {
     #[inline]
-    fn invalidate(&mut self) {
+    pub(crate) fn invalidate(&mut self) {
         if !matches!(self, Self::Disabled) {
             *self = Self::Cold;
         }
     }
 
     #[inline]
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         *self = Self::Cold;
     }
 
@@ -3962,7 +3962,12 @@ impl CachedGraph {
     ///
     /// Returns `true` if `stop_capture` failed after recording launches (tainting recorded write
     /// targets in CubeCL), instructing the caller to re-stage inputs and re-run `interior` once.
-    fn execute_or_replay<G: Fn()>(&mut self, client: &Client, enabled: bool, interior: G) -> bool {
+    pub(crate) fn execute_or_replay<G: Fn()>(
+        &mut self,
+        client: &Client,
+        enabled: bool,
+        interior: G,
+    ) -> bool {
         if !enabled || graphs_disabled_by_env() || client.is_capturing() {
             interior();
             return false;

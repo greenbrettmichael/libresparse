@@ -37,6 +37,7 @@ use crate::equilibration::{
 };
 use crate::error::{LibreSparseError, Result};
 use crate::ordering::Ordering;
+use crate::sparse_cholesky::{CachedGraph, default_graph_capture};
 use crate::stream::StreamPool;
 use crate::symbolic::{SupernodeConfig, SymbolicCholesky};
 use crate::types::{CsrMatrix, DeviceVec, WORKGROUP_SIZE, launch_config_1d};
@@ -3734,6 +3735,12 @@ pub struct SparseLdlt<F: Float + CubeElement> {
     pub(crate) symbolic: SymbolicCholesky,
     pub(crate) expected_pattern_id: Option<u64>,
     pub(crate) config: LdltConfig,
+    graph_capture: bool,
+    // Declared BEFORE all device handles so cached CUDA/HIP graphs and streams are destroyed
+    // while referenced device memory is still valid.
+    factorize_graph: CachedGraph,
+    solve_graph: CachedGraph,
+    streams: StreamPool,
     // Static symbolic tables on device.
     perm_dev: Handle,
     inv_perm_dev: Handle,
@@ -4322,10 +4329,22 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
         let fwd_work = client.empty(symbolic.max_fwd_work_len.max(1) * elem_f);
         let status = LdltInertiaStatus::zero(client);
 
+        let has_parallel_work = levels.iter().any(|lvl| {
+            (lvl.bk_large.is_some() && (lvl.bk_small.is_some() || lvl.bk_medium.is_some()))
+                || (lvl.bk_small.is_some() && lvl.bk_medium.is_some())
+                || lvl.schur_large.len() >= 2
+                || (!lvl.schur_large.is_empty() && lvl.schur_batched.is_some())
+        });
+        let streams = StreamPool::new(client, if has_parallel_work { 7 } else { 0 });
+
         Self {
             symbolic,
             expected_pattern_id: None,
             config,
+            graph_capture: default_graph_capture(client),
+            factorize_graph: CachedGraph::Cold,
+            solve_graph: CachedGraph::Cold,
+            streams,
             perm_dev,
             inv_perm_dev,
             snode_meta,
@@ -4357,6 +4376,22 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
             eq_scaled_vals: None,
             _marker: PhantomData,
         }
+    }
+
+    /// Enable or disable GPU graph capture/replay for repeated [`factorize`](Self::factorize) and
+    /// single-RHS [`solve`](Self::solve) calls.
+    pub fn set_graph_capture(&mut self, enabled: bool) {
+        self.graph_capture = enabled;
+        if !enabled {
+            self.factorize_graph.invalidate();
+            self.solve_graph.invalidate();
+        }
+    }
+
+    /// Return whether GPU graph capture/replay is currently enabled on this solver.
+    #[inline]
+    pub fn graph_capture(&self) -> bool {
+        self.graph_capture
     }
 
     /// Return the matrix dimension `n` of the analyzed `n × n` symmetric matrix.
@@ -4485,25 +4520,25 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
             return Ok(status);
         }
 
+        self.stage_a_into_l(client, a)?;
+
+        let mut graph = core::mem::replace(&mut self.factorize_graph, CachedGraph::Cold);
+        let needs_retry = graph.execute_or_replay(client, self.graph_capture, || {
+            self.factorize_interior(client);
+        });
+        self.factorize_graph = graph;
+        if needs_retry {
+            self.stage_a_into_l(client, a)?;
+            self.factorize_interior(client);
+        }
+
+        self.factorized = true;
+        Ok(status)
+    }
+
+    fn stage_a_into_l(&mut self, client: &Client, a: &CsrMatrix<F>) -> Result<()> {
         let l_len = self.symbolic.l_total_elems.max(1);
-        let w_len = self.w_total_elems.max(1);
-        let cb_len = self.symbolic.cb_workspace_elems.max(1);
-        let meta_len = (self.symbolic.snodes.len() * 8).max(1);
-        let snode_cnt = self.symbolic.snodes.len().max(1);
-        let rel_len = self.symbolic.child_rel_maps_flat.len().max(1);
-
         let l_buf = RawBuf::new(&self.l_values, l_len);
-        let w_buf = RawBuf::new(&self.w_values, w_len);
-        let cb_buf = RawBuf::new(&self.cb_workspace, cb_len);
-        let (use_plane_raw, num_warps) = plane_reduce_params(client);
-        let use_plane = use_plane_raw && num_warps == 8;
-
-        let bk_red_len: usize = if use_plane { 8 } else { BK_MEDIUM_THREADS };
-        let large_red_len: usize = if use_plane {
-            8
-        } else {
-            WORKGROUP_SIZE as usize
-        };
 
         // 0. Reset inertia and zero L panel buffer, then scatter A values into L.
         unsafe {
@@ -4511,7 +4546,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(32),
-                BufferArg::from_raw_parts(status.handle().clone(), 3),
+                BufferArg::from_raw_parts(self.status.handle().clone(), 3),
             );
         }
         if self.symbolic.l_total_elems > 0 {
@@ -4565,6 +4600,31 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                 );
             }
         }
+        Ok(())
+    }
+
+    fn factorize_interior(&self, client: &Client) {
+        let n = self.symbolic.n;
+        let status = &self.status;
+        let l_len = self.symbolic.l_total_elems.max(1);
+        let w_len = self.w_total_elems.max(1);
+        let cb_len = self.symbolic.cb_workspace_elems.max(1);
+        let meta_len = (self.symbolic.snodes.len() * 8).max(1);
+        let snode_cnt = self.symbolic.snodes.len().max(1);
+        let rel_len = self.symbolic.child_rel_maps_flat.len().max(1);
+
+        let l_buf = RawBuf::new(&self.l_values, l_len);
+        let w_buf = RawBuf::new(&self.w_values, w_len);
+        let cb_buf = RawBuf::new(&self.cb_workspace, cb_len);
+        let (use_plane_raw, num_warps) = plane_reduce_params(client);
+        let use_plane = use_plane_raw && num_warps == 8;
+
+        let bk_red_len: usize = if use_plane { 8 } else { BK_MEDIUM_THREADS };
+        let large_red_len: usize = if use_plane {
+            8
+        } else {
+            WORKGROUP_SIZE as usize
+        };
 
         let alpha: F = num_traits::NumCast::from(self.config.pivot_threshold).unwrap();
         let zero_tol: F = num_traits::NumCast::from(self.config.zero_pivot_tol).unwrap();
@@ -4575,13 +4635,8 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
             BK_PANEL_NB_F32
         };
 
-        let has_parallel_work = self.levels.iter().any(|lvl| {
-            (lvl.bk_large.is_some() && (lvl.bk_small.is_some() || lvl.bk_medium.is_some()))
-                || (lvl.bk_small.is_some() && lvl.bk_medium.is_some())
-                || lvl.schur_large.len() >= 2
-                || (!lvl.schur_large.is_empty() && lvl.schur_batched.is_some())
-        });
-        let streams = StreamPool::new(client, if has_parallel_work { 7 } else { 0 });
+        let streams = &self.streams;
+        let can_stream = streams.is_multi_stream() && !client.is_capturing();
 
         // 1. Bottom-up level-scheduled multifrontal L D L^T factorization.
         for lvl in &self.levels {
@@ -4634,7 +4689,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
             let bk_w_raw = RawBuf::new(&self.bk_w_buf, self.bk_w_elems);
             let mut offdiag_small_done = false;
             let has_bk_small_med = lvl.bk_small.is_some() || lvl.bk_medium.is_some();
-            if lvl.bk_large.is_some() && has_bk_small_med && streams.is_multi_stream() {
+            if lvl.bk_large.is_some() && has_bk_small_med && can_stream {
                 streams.wait_worker_on_primary(0);
                 let bk_large_client = streams.worker(0);
                 if let Some(ref bkl) = lvl.bk_large {
@@ -4752,7 +4807,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
             } else if lvl.bk_large.is_none()
                 && lvl.bk_small.is_some()
                 && lvl.bk_medium.is_some()
-                && streams.is_multi_stream()
+                && can_stream
             {
                 streams.wait_worker_on_primary(0);
                 let small_client = streams.worker(0);
@@ -4950,7 +5005,10 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
 
             // Schur complement update: U <- U - L_10 * W_10^T.
             let has_schur_batched = lvl.schur_batched.is_some();
-            if !lvl.schur_large.is_empty() && (lvl.schur_large.len() >= 2 || has_schur_batched) {
+            if !lvl.schur_large.is_empty()
+                && (lvl.schur_large.len() >= 2 || has_schur_batched)
+                && can_stream
+            {
                 let total_jobs = lvl.schur_large.len() + usize::from(has_schur_batched);
                 streams.fork_join_indexed(total_jobs, |c, idx| {
                     if has_schur_batched && idx == lvl.schur_large.len() {
@@ -5037,9 +5095,6 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                 }
             }
         }
-
-        self.factorized = true;
-        Ok(status)
     }
 
     /// Performs GPU numeric symmetric indefinite `L D Lᵀ` factorization and returns the
@@ -5163,6 +5218,65 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
             return Ok(());
         }
 
+        let (cc_n, cd_n) = launch_config_1d(n);
+
+        // 1. Optional symmetric equilibration D_s * b, then permute y_work <- P * (D_s * b).
+        let permute_in = |s: &Self| -> Result<()> {
+            let rhs_handle = if let Some(ref ds) = s.eq_scale {
+                let mut z_vec = DeviceVec::<F>::from_handle(s.z_buf.clone(), n);
+                scale_vec_with_device_factors(client, ds, b, &mut z_vec)?;
+                s.z_buf.clone()
+            } else {
+                b.handle().clone()
+            };
+            unsafe {
+                permute_vec_kernel::launch_unchecked::<F>(
+                    client,
+                    cc_n.clone(),
+                    cd_n,
+                    BufferArg::from_raw_parts(rhs_handle, n),
+                    BufferArg::from_raw_parts(s.perm_dev.clone(), n),
+                    BufferArg::from_raw_parts(s.y_work.clone(), n),
+                    n as u32,
+                );
+            }
+            Ok(())
+        };
+        permute_in(self)?;
+
+        // 2-4. Forward solve, block-diagonal D solve, and backward solve (graph-cached when enabled).
+        let mut graph = core::mem::replace(&mut self.solve_graph, CachedGraph::Cold);
+        let needs_retry = graph.execute_or_replay(client, self.graph_capture, || {
+            self.solve_interior(client);
+        });
+        self.solve_graph = graph;
+        if needs_retry {
+            permute_in(self)?;
+            self.solve_interior(client);
+        }
+
+        // 5. Unpermute x <- P^T * x_perm.
+        unsafe {
+            unpermute_vec_kernel::launch_unchecked::<F>(
+                client,
+                cc_n,
+                cd_n,
+                BufferArg::from_raw_parts(self.y_work.clone(), n),
+                BufferArg::from_raw_parts(self.inv_perm_dev.clone(), n),
+                x.as_array_arg(),
+                n as u32,
+            );
+        }
+        if let Some(ref ds) = self.eq_scale {
+            let x_ro = DeviceVec::<F>::from_handle(x.handle().clone(), n);
+            scale_vec_with_device_factors(client, ds, &x_ro, x)?;
+        }
+
+        Ok(())
+    }
+
+    fn solve_interior(&self, client: &Client) {
+        let n = self.symbolic.n;
         let l_len = self.symbolic.l_total_elems.max(1);
         let meta_len = (self.symbolic.snodes.len() * 8).max(1);
         let rows_len = self.symbolic.snode_rows_flat.len().max(1);
@@ -5175,26 +5289,6 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
         let l_raw = RawBuf::new(&self.l_values, l_len);
         let z_raw = RawBuf::new(&self.z_buf, n);
         let w_raw = RawBuf::new(&self.w_buf, n);
-
-        // 1. Optional symmetric equilibration D_s * b, then permute y_work <- P * (D_s * b).
-        let rhs_handle = if let Some(ref ds) = self.eq_scale {
-            let mut z_vec = DeviceVec::<F>::from_handle(self.z_buf.clone(), n);
-            scale_vec_with_device_factors(client, ds, b, &mut z_vec)?;
-            self.z_buf.clone()
-        } else {
-            b.handle().clone()
-        };
-        unsafe {
-            permute_vec_kernel::launch_unchecked::<F>(
-                client,
-                cc_n.clone(),
-                cd_n,
-                BufferArg::from_raw_parts(rhs_handle, n),
-                BufferArg::from_raw_parts(self.perm_dev.clone(), n),
-                BufferArg::from_raw_parts(self.y_work.clone(), n),
-                n as u32,
-            );
-        }
 
         // 2. Forward solve L z = P b (bottom-up by level).
         for lvl in &self.levels {
@@ -5397,25 +5491,6 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                 }
             }
         }
-
-        // 5. Unpermute x <- P^T * x_perm.
-        unsafe {
-            unpermute_vec_kernel::launch_unchecked::<F>(
-                client,
-                cc_n,
-                cd_n,
-                BufferArg::from_raw_parts(self.y_work.clone(), n),
-                BufferArg::from_raw_parts(self.inv_perm_dev.clone(), n),
-                x.as_array_arg(),
-                n as u32,
-            );
-        }
-        if let Some(ref ds) = self.eq_scale {
-            let x_ro = DeviceVec::<F>::from_handle(x.handle().clone(), n);
-            scale_vec_with_device_factors(client, ds, &x_ro, x)?;
-        }
-
-        Ok(())
     }
 
     /// Solves the multi-right-hand-side symmetric linear system `A X = B` out-of-place for
