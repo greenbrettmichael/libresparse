@@ -1261,6 +1261,86 @@ fn test_qr<F: TestFloat>(client: &Client) {
             assert!(err < tol, "tall rank-deficient TSQR ||QR-A|| err={err:e}");
         }
     }
+
+    // CholeskyQR2 fallback stress tests (m = 512 >= CHOLQR_MIN_M, n = 128 = 2 macro-panels):
+    // 1. Severely ill-conditioned columns (10^-10..1) -> CholeskyQR2 fails cond check & falls back
+    // 2. Duplicate columns (rank-deficient) -> CholeskyQR2 fails SPD check & falls back
+    // 3. Near-overflow scale (1e20 in f32, 1e160 in f64) -> A^T A overflows, CholeskyQR2 falls back
+    {
+        let (m, n) = (512usize, 128usize);
+        let overflow_scale = if F::is_f64() { 1e160_f64 } else { 1e20_f64 };
+        for case in 0..3 {
+            let (mut a64, _) = gen_col_major::<F>(m, n, 3500 + case * 100);
+            match case {
+                0 => {
+                    // Geometric column scaling spanning 1e-10..1 + linear dependency perturbation.
+                    for col in 0..n {
+                        let scale = 10.0_f64.powf(-10.0 * (col as f64) / ((n - 1) as f64));
+                        for row in 0..m {
+                            a64[row + col * m] *= scale;
+                        }
+                    }
+                }
+                1 => {
+                    // Duplicate columns across both macro-panels.
+                    for &dup_col in &[7usize, 19, 63, 64, 95, 120] {
+                        for row in 0..m {
+                            a64[row + dup_col * m] = a64[row + (dup_col - 1) * m];
+                        }
+                    }
+                }
+                _ => {
+                    // Scale entries so A^T A overflows while A itself is finite.
+                    for v in &mut a64 {
+                        *v *= overflow_scale;
+                    }
+                }
+            }
+            let af: Vec<F> = a64.iter().map(|&v| F::from_f64_lossy(v)).collect();
+            let a64_exact: Vec<f64> = af.iter().map(|v| v.to_f64_val()).collect();
+            let mut qr_dev = DenseMatrix::from_col_major(client, m, n, &af).unwrap();
+            let tau = geqrf(client, &mut qr_dev).unwrap();
+
+            let qr_host = qr_dev.to_col_major_vec(client).unwrap();
+            assert!(
+                tau.to_vec(client)
+                    .unwrap()
+                    .iter()
+                    .all(|v| v.to_f64_val().is_finite()),
+                "QR fallback case {case}: non-finite tau"
+            );
+            assert!(
+                qr_host.iter().all(|v| v.to_f64_val().is_finite()),
+                "QR fallback case {case}: non-finite R/V"
+            );
+
+            // Verify Q * R == A via ormqr (handles huge scale without f64 overflow).
+            let mut r_mat = vec![F::from_f64_lossy(0.0); m * n];
+            for col in 0..n {
+                for row in 0..=col {
+                    r_mat[row + col * m] = qr_host[row + col * m];
+                }
+            }
+            let mut recon_dev = DenseMatrix::from_col_major(client, m, n, &r_mat).unwrap();
+            ormqr(client, Transpose::NoTrans, &qr_dev, &tau, &mut recon_dev).unwrap();
+            let recon_err = rel_inf_err(&recon_dev.to_col_major_vec(client).unwrap(), &a64_exact);
+            assert!(
+                recon_err < tol,
+                "QR fallback case {case} ||Q R - A|| err={recon_err:e}"
+            );
+
+            // Verify orthogonality of Q^T * (Q * C) == C on a 64-column RHS.
+            let (c64, cf) = gen_col_major::<F>(m, 64, 3900 + case * 17);
+            let mut c_dev = DenseMatrix::from_col_major(client, m, 64, &cf).unwrap();
+            ormqr(client, Transpose::NoTrans, &qr_dev, &tau, &mut c_dev).unwrap();
+            ormqr(client, Transpose::Trans, &qr_dev, &tau, &mut c_dev).unwrap();
+            let rt_err = rel_inf_err(&c_dev.to_col_major_vec(client).unwrap(), &c64);
+            assert!(
+                rt_err < tol,
+                "QR fallback case {case} ormqr roundtrip err={rt_err:e}"
+            );
+        }
+    }
 }
 
 /// Verifies all large-matrix `gemm` and `syrk` fast paths (`tile64_vec4`, `tile128_vec4`,

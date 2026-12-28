@@ -83,6 +83,162 @@ pub(crate) fn plane_reduce_params(client: &Client) -> (bool, usize) {
 // Reusable workgroup reduction primitives (plane-accelerated + smem fallback)
 // ============================================================================
 
+/// Pure-arithmetic natural logarithm `ln(x)` for positive finite `x > 0`.
+///
+/// Uses exact power-of-2 range reduction and a degree-7 Padé/artanh polynomial on
+/// `[sqrt(0.5), sqrt(2)]` (~7 digits of accuracy) without calling `F::ln`, avoiding
+/// CUDA `libdevice.10.bc` dependencies on machines without a full CUDA toolkit.
+#[cube]
+pub(crate) fn cube_ln_pos<F: Float>(x: F) -> F {
+    let mut m = x;
+    let mut k = F::new(0.0_f32);
+
+    // Handle large/small f64 magnitudes (> 2^64 or < 2^-64) with bounded steps.
+    let mut steps = 0u32;
+    while m >= F::new(18_446_744_073_709_551_616.0_f32) && steps < 20u32 {
+        m *= F::new(5.421_011e-20_f32);
+        k += F::new(64.0_f32);
+        steps += 1u32;
+    }
+    let mut steps_lo = 0u32;
+    while m < F::new(5.421_011e-20_f32) && steps_lo < 20u32 {
+        m *= F::new(18_446_744_073_709_551_616.0_f32);
+        k -= F::new(64.0_f32);
+        steps_lo += 1u32;
+    }
+
+    if m >= F::new(4_294_967_296.0_f32) {
+        m *= F::new(2.328_306_4e-10_f32);
+        k += F::new(32.0_f32);
+    } else if m < F::new(2.328_306_4e-10_f32) {
+        m *= F::new(4_294_967_296.0_f32);
+        k -= F::new(32.0_f32);
+    }
+    if m >= F::new(65_536.0_f32) {
+        m *= F::new(1.525_878_9e-5_f32);
+        k += F::new(16.0_f32);
+    } else if m < F::new(1.525_878_9e-5_f32) {
+        m *= F::new(65_536.0_f32);
+        k -= F::new(16.0_f32);
+    }
+    if m >= F::new(256.0_f32) {
+        m *= F::new(0.003_906_25_f32);
+        k += F::new(8.0_f32);
+    } else if m < F::new(0.003_906_25_f32) {
+        m *= F::new(256.0_f32);
+        k -= F::new(8.0_f32);
+    }
+    if m >= F::new(16.0_f32) {
+        m *= F::new(0.062_5_f32);
+        k += F::new(4.0_f32);
+    } else if m < F::new(0.062_5_f32) {
+        m *= F::new(16.0_f32);
+        k -= F::new(4.0_f32);
+    }
+    if m >= F::new(4.0_f32) {
+        m *= F::new(0.25_f32);
+        k += F::new(2.0_f32);
+    } else if m < F::new(0.25_f32) {
+        m *= F::new(4.0_f32);
+        k -= F::new(2.0_f32);
+    }
+    if m >= F::new(core::f32::consts::SQRT_2) {
+        m *= F::new(0.5_f32);
+        k += F::new(1.0_f32);
+    } else if m < F::new(core::f32::consts::FRAC_1_SQRT_2) {
+        m *= F::new(2.0_f32);
+        k -= F::new(1.0_f32);
+    }
+
+    let one = F::new(1.0_f32);
+    let t = (m - one) / (m + one);
+    let t2 = t * t;
+    let poly = one
+        + t2 * (F::new(0.333_333_34_f32) + t2 * (F::new(0.2_f32) + t2 * F::new(0.142_857_15_f32)));
+    k * F::new(core::f32::consts::LN_2) + F::new(2.0_f32) * t * poly
+}
+
+/// Pure-arithmetic exponential `exp(y)` for bounded `y ∈ [-28, 28]` (returns `0.0` outside).
+///
+/// Uses binary range reduction by multiples of `ln(2)` and a degree-6 Taylor polynomial on
+/// `[-ln(2)/2, ln(2)/2]` (~7 digits of accuracy) without calling `F::exp`, avoiding
+/// CUDA `libdevice.10.bc` dependencies.
+#[cube]
+pub(crate) fn cube_exp_bounded<F: Float>(y: F) -> F {
+    let mut out = F::new(0.0_f32);
+    if y >= F::new(-28.0_f32) && y <= F::new(28.0_f32) {
+        let mut r = y;
+        let mut scale = F::new(1.0_f32);
+
+        // 32 * ln(2) = 22.1807098
+        if r >= F::new(22.180_71_f32) {
+            r -= F::new(22.180_71_f32);
+            scale *= F::new(4_294_967_296.0_f32);
+        } else if r <= F::new(-22.180_71_f32) {
+            r += F::new(22.180_71_f32);
+            scale *= F::new(2.328_306_4e-10_f32);
+        }
+        // 16 * ln(2) = 11.0903549
+        if r >= F::new(11.090_355_f32) {
+            r -= F::new(11.090_355_f32);
+            scale *= F::new(65_536.0_f32);
+        } else if r <= F::new(-11.090_355_f32) {
+            r += F::new(11.090_355_f32);
+            scale *= F::new(1.525_878_9e-5_f32);
+        }
+        // 8 * ln(2) = 5.5451774
+        if r >= F::new(5.545_177_5_f32) {
+            r -= F::new(5.545_177_5_f32);
+            scale *= F::new(256.0_f32);
+        } else if r <= F::new(-5.545_177_5_f32) {
+            r += F::new(5.545_177_5_f32);
+            scale *= F::new(0.003_906_25_f32);
+        }
+        // 4 * ln(2) = 2.7725887
+        if r >= F::new(2.772_588_7_f32) {
+            r -= F::new(2.772_588_7_f32);
+            scale *= F::new(16.0_f32);
+        } else if r <= F::new(-2.772_588_7_f32) {
+            r += F::new(2.772_588_7_f32);
+            scale *= F::new(0.062_5_f32);
+        }
+        // 2 * ln(2) = 1.3862944
+        if r >= F::new(1.386_294_4_f32) {
+            r -= F::new(1.386_294_4_f32);
+            scale *= F::new(4.0_f32);
+        } else if r <= F::new(-1.386_294_4_f32) {
+            r += F::new(1.386_294_4_f32);
+            scale *= F::new(0.25_f32);
+        }
+        // 1 * ln(2)
+        if r >= F::new(core::f32::consts::LN_2) {
+            r -= F::new(core::f32::consts::LN_2);
+            scale *= F::new(2.0_f32);
+        } else if r <= F::new(-core::f32::consts::LN_2) {
+            r += F::new(core::f32::consts::LN_2);
+            scale *= F::new(0.5_f32);
+        }
+        // Final half-step to ensure |r| <= ln(2)/2 = 0.3465736
+        if r >= F::new(0.346_573_6_f32) {
+            r -= F::new(core::f32::consts::LN_2);
+            scale *= F::new(2.0_f32);
+        } else if r <= F::new(-0.346_573_6_f32) {
+            r += F::new(core::f32::consts::LN_2);
+            scale *= F::new(0.5_f32);
+        }
+
+        let one = F::new(1.0_f32);
+        let p = one
+            + r * (one
+                + r * (F::new(0.5_f32)
+                    + r * (F::new(0.166_666_67_f32)
+                        + r * (F::new(0.041_666_668_f32)
+                            + r * (F::new(0.008_333_334_f32) + r * F::new(0.001_388_889_f32))))));
+        out = scale * p;
+    }
+    out
+}
+
 /// Reduce one scalar per thread across the workgroup via addition.
 ///
 /// The final sum is returned to thread `UNIT_POS_X == 0`.

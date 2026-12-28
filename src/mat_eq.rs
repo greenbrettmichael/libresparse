@@ -96,15 +96,17 @@ fn symmetrize_dense_kernel<F: Float + CubeElement>(a: &[F], out: &mut [F], n_u32
     }
 }
 
-pub(crate) fn symmetrize_dense_gpu<F: Float + CubeElement>(
+pub(crate) fn symmetrize_dense_into_gpu<F: Float + CubeElement>(
     client: &Client,
     a: &DenseMatrix<F>,
-) -> DenseMatrix<F> {
+    out: &mut DenseMatrix<F>,
+) {
     let n = a.nrows();
     debug_assert_eq!(n, a.ncols());
-    let out = DenseMatrix::<F>::zeros(client, n, n);
+    debug_assert_eq!(n, out.nrows());
+    debug_assert_eq!(n, out.ncols());
     if n == 0 {
-        return out;
+        return;
     }
     let (cc, cd) = launch_config_1d(n * n);
     unsafe {
@@ -117,6 +119,16 @@ pub(crate) fn symmetrize_dense_gpu<F: Float + CubeElement>(
             n as u32,
         );
     }
+}
+
+pub(crate) fn symmetrize_dense_gpu<F: Float + CubeElement>(
+    client: &Client,
+    a: &DenseMatrix<F>,
+) -> DenseMatrix<F> {
+    let n = a.nrows();
+    debug_assert_eq!(n, a.ncols());
+    let mut out = DenseMatrix::<F>::uninit(client, n, n);
+    symmetrize_dense_into_gpu(client, a, &mut out);
     out
 }
 

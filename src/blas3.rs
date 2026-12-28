@@ -9110,7 +9110,7 @@ pub(crate) fn gemm_submatrix<F: Float + CubeElement + num_traits::Float>(
                 }
                 return;
             }
-            if blocks64 >= 64 || (blocks64 >= 8 && k >= 64) {
+            if blocks64 >= 64 || (blocks64 >= 2 && k >= 64) {
                 let gx64 = m.div_ceil(TILE_M) as u32;
                 let gy64 = n.div_ceil(TILE_N) as u32;
                 unsafe {
@@ -9144,7 +9144,12 @@ pub(crate) fn gemm_submatrix<F: Float + CubeElement + num_traits::Float>(
         }
     }
 
-    if blocks32 < 32 && k >= 128 {
+    let scalar_splitk_min_k = if core::mem::size_of::<F>() == 4 {
+        512
+    } else {
+        128
+    };
+    if blocks32 < 32 && k >= scalar_splitk_min_k {
         let grid_x = m.div_ceil(TILE16);
         let grid_y = n.div_ceil(TILE16);
         let blocks16 = grid_x * grid_y;
@@ -9195,7 +9200,7 @@ pub(crate) fn gemm_submatrix<F: Float + CubeElement + num_traits::Float>(
         return;
     }
 
-    if blocks64 < 64 {
+    if blocks64 < 64 || (core::mem::size_of::<F>() == 8 && (m <= 32 || n <= 32)) {
         let grid_x = m.div_ceil(TILE32) as u32;
         let grid_y = n.div_ceil(TILE32) as u32;
         unsafe {

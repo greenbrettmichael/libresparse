@@ -47,15 +47,15 @@ use core::mem::size_of;
 
 use cubecl::prelude::*;
 
-use crate::blas1::{block_reduce_sum, plane_reduce_params};
-use crate::blas3::gemm;
+use crate::blas1::{block_reduce_sum, cube_exp_bounded, cube_ln_pos, plane_reduce_params};
+use crate::blas3::{gemm, gemm_submatrix};
 use crate::cholesky::{potrf_uplo, potrs_uplo};
 use crate::dense::DenseMatrix;
 use crate::descriptors::{Transpose, Uplo};
 use crate::error::{LibreSparseError, Result};
 use crate::geev::{SchurJob, gees};
-use crate::lu::{getrf, getrs};
-use crate::mat_eq::{lyap, symmetrize_dense_gpu};
+use crate::lu::{getrf, getrf_device_status, getrs};
+use crate::mat_eq::{lyap, symmetrize_dense_gpu, symmetrize_dense_into_gpu};
 use crate::qr::qr_solve_mat;
 use crate::spectral_common::{
     cpu_reorder_real_schur_select, dense_to_f64_col_major, dense_transpose_gpu,
@@ -261,18 +261,6 @@ fn riccati_axpby_kernel<F: Float + CubeElement>(
     }
 }
 
-/// Extract diagonal entries `diag[i] = A[i, i]` of a square column-major matrix.
-#[cube(launch_unchecked)]
-fn riccati_extract_diag_kernel<F: Float + CubeElement>(a: &[F], diag: &mut [F], n_u32: u32) {
-    let mut i = ABSOLUTE_POS;
-    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
-    let n = n_u32 as usize;
-    while i < n {
-        diag[i] = a[i + i * n];
-        i += stride;
-    }
-}
-
 /// Add scalar `shift` to the diagonal of an `n × n` column-major matrix in place.
 #[cube(launch_unchecked)]
 fn riccati_add_diag_kernel<F: Float + CubeElement>(a: &mut [F], shift: InputScalar, n_u32: u32) {
@@ -283,6 +271,184 @@ fn riccati_add_diag_kernel<F: Float + CubeElement>(a: &mut [F], shift: InputScal
     while i < n {
         a[i + i * n] += shift;
         i += stride;
+    }
+}
+
+/// GPU-side determinantal scaling for CARE Matrix Sign Function:
+/// computes `(c_w, c_inv) = (0.5 * gamma, 0.5 / gamma)` with `gamma = |det(W)|^(-1 / (2n))`
+/// from the diagonal of `w_lu`, writing `scale_out = [c_w, c_inv, singular]`.
+/// Runs as a single CTA of `WORKGROUP_SIZE` threads (zero host sync).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn riccati_det_scale_kernel<F: Float + CubeElement>(
+    w_lu: &[F],
+    scale_out: &mut [F],
+    inv_neg_n2: InputScalar,
+    min_g: InputScalar,
+    max_g: InputScalar,
+    n2_u32: u32,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+) {
+    let inv_neg_n2 = inv_neg_n2.get::<F>();
+    let min_g = min_g.get::<F>();
+    let max_g = max_g.get::<F>();
+    let n2 = n2_u32 as usize;
+
+    let mut i = UNIT_POS_X as usize;
+    let mut log_acc = F::new(0.0_f32);
+    let mut bad_acc = F::new(0.0_f32);
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
+
+    while i < n2 {
+        let d = F::abs(w_lu[i + i * n2]);
+        if d > zero {
+            log_acc += cube_ln_pos::<F>(d);
+        } else {
+            bad_acc += one;
+        }
+        i += block_size;
+    }
+
+    let sum_log: F = block_reduce_sum::<F>(log_acc, block_size, use_plane, num_warps);
+    let sum_bad: F = block_reduce_sum::<F>(bad_acc, block_size, use_plane, num_warps);
+
+    if UNIT_POS_X == 0 {
+        let half = F::new(0.5_f32);
+        let singular = if sum_bad > zero { one } else { zero };
+        let mut c_w = half;
+        let mut c_inv = half;
+        if singular == zero {
+            let g = cube_exp_bounded::<F>(sum_log * inv_neg_n2);
+            if g > min_g && g < max_g {
+                c_w = half * g;
+                c_inv = half / g;
+            }
+        }
+        scale_out[0] = c_w;
+        scale_out[1] = c_inv;
+        scale_out[2] = singular;
+    }
+}
+
+/// Fused sign-function update + convergence norms:
+/// `w <- scale_buf[0] * w + scale_buf[1] * w_inv` while accumulating `||w_new - w_old||_F^2`
+/// (`partials[0..num_blocks]`), `||w_new||_F^2` (`partials[num_blocks..2*num_blocks]`),
+/// and propagating `partials[2*num_blocks] = scale_buf[2]`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn riccati_axpby_scale_buf_diff_nrm2_kernel<F: Float + CubeElement>(
+    w_inv: &[F],
+    w: &mut [F],
+    scale_buf: &[F],
+    partials: &mut [F],
+    total_u32: u32,
+    num_blocks_u32: u32,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+) {
+    let c_w = scale_buf[0];
+    let c_inv = scale_buf[1];
+    let mut diff_acc = F::new(0.0_f32);
+    let mut norm_acc = F::new(0.0_f32);
+    let mut idx = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let total = total_u32 as usize;
+
+    while idx < total {
+        let w_old = w[idx];
+        let w_new = c_w * w_old + c_inv * w_inv[idx];
+        w[idx] = w_new;
+        let d = w_new - w_old;
+        diff_acc += d * d;
+        norm_acc += w_new * w_new;
+        idx += stride;
+    }
+
+    let diff_sum = block_reduce_sum::<F>(diff_acc, block_size, use_plane, num_warps);
+    let norm_sum = block_reduce_sum::<F>(norm_acc, block_size, use_plane, num_warps);
+    if UNIT_POS == 0 {
+        let nb = num_blocks_u32 as usize;
+        let bid = CUBE_POS;
+        partials[bid] = diff_sum;
+        partials[nb + bid] = norm_sum;
+        if bid == 0 {
+            partials[2 * nb] = scale_buf[2];
+        }
+    }
+}
+
+/// Pack two `n × n` column-major matrices `[A | G]` into a single `n × 2n` column-major buffer
+/// so both solves `M_k^{-1} A_k` and `M_k^{-1} G_k` execute in a single `getrs` call.
+#[cube(launch_unchecked)]
+fn riccati_pack_two_cols_kernel<F: Float + CubeElement>(
+    a: &[F],
+    g: &[F],
+    ag: &mut [F],
+    total_u32: u32,
+) {
+    let mut idx = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let total = total_u32 as usize;
+    while idx < total {
+        ag[idx] = a[idx];
+        ag[total + idx] = g[idx];
+        idx += stride;
+    }
+}
+
+/// Single-pass DARE convergence norm reduction: computes `||h_next - h_k||_F^2`, `||h_next||_F^2`,
+/// `||a_next||_F^2`, and propagates LU singularity status (`lu_info[0] != 0`) in one host sync.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn dare_convergence_norms_kernel<F: Float + CubeElement>(
+    h_next: &[F],
+    h_k: &[F],
+    a_next: &[F],
+    lu_info: &[i32],
+    partials: &mut [F],
+    total_u32: u32,
+    num_blocks_u32: u32,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+) {
+    let mut diff_acc = F::new(0.0_f32);
+    let mut h_acc = F::new(0.0_f32);
+    let mut a_acc = F::new(0.0_f32);
+    let mut idx = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let total = total_u32 as usize;
+
+    while idx < total {
+        let hn = h_next[idx];
+        let d = hn - h_k[idx];
+        let an = a_next[idx];
+        diff_acc += d * d;
+        h_acc += hn * hn;
+        a_acc += an * an;
+        idx += stride;
+    }
+
+    let diff_sum = block_reduce_sum::<F>(diff_acc, block_size, use_plane, num_warps);
+    let h_sum = block_reduce_sum::<F>(h_acc, block_size, use_plane, num_warps);
+    let a_sum = block_reduce_sum::<F>(a_acc, block_size, use_plane, num_warps);
+    if UNIT_POS == 0 {
+        let nb = num_blocks_u32 as usize;
+        let bid = CUBE_POS;
+        partials[bid] = diff_sum;
+        partials[nb + bid] = h_sum;
+        partials[2 * nb + bid] = a_sum;
+        if bid == 0 {
+            partials[3 * nb] = if lu_info[0] != 0i32 {
+                F::new(1.0_f32)
+            } else {
+                F::new(0.0_f32)
+            };
+        }
     }
 }
 
@@ -311,29 +477,38 @@ fn riccati_fro_sq_kernel<F: Float + CubeElement>(
     }
 }
 
-/// Partial sum of squared differences for `||A - B||_F^2`.
+/// Single-pass dual Frobenius norm reduction for two same-size matrices `||A||_F^2` and `||B||_F^2`.
 #[cube(launch_unchecked)]
-fn riccati_diff_fro_sq_kernel<F: Float + CubeElement>(
+#[allow(clippy::too_many_arguments)]
+fn riccati_dual_fro_sq_kernel<F: Float + CubeElement>(
     a: &[F],
     b: &[F],
     partials: &mut [F],
     total_u32: u32,
+    num_blocks_u32: u32,
     #[comptime] block_size: usize,
     #[comptime] use_plane: bool,
     #[comptime] num_warps: usize,
 ) {
-    let mut acc = F::new(0.0_f32);
+    let mut acc_a = F::new(0.0_f32);
+    let mut acc_b = F::new(0.0_f32);
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let total = total_u32 as usize;
     while idx < total {
-        let d = a[idx] - b[idx];
-        acc += d * d;
+        let va = a[idx];
+        let vb = b[idx];
+        acc_a += va * va;
+        acc_b += vb * vb;
         idx += stride;
     }
-    let reduced = block_reduce_sum::<F>(acc, block_size, use_plane, num_warps);
+    let red_a = block_reduce_sum::<F>(acc_a, block_size, use_plane, num_warps);
+    let red_b = block_reduce_sum::<F>(acc_b, block_size, use_plane, num_warps);
     if UNIT_POS == 0 {
-        partials[CUBE_POS] = reduced;
+        let nb = num_blocks_u32 as usize;
+        let bid = CUBE_POS;
+        partials[bid] = red_a;
+        partials[nb + bid] = red_b;
     }
 }
 
@@ -342,16 +517,15 @@ fn f_from<F: Float + CubeElement + num_traits::Float>(v: f64) -> F {
     <F as num_traits::NumCast>::from(v).unwrap_or_else(|| F::new(0.0))
 }
 
-fn dense_eye_gpu<F: Float + CubeElement>(client: &Client, n: usize) -> DenseMatrix<F> {
-    let out = DenseMatrix::<F>::zeros(client, n, n);
+fn dense_set_eye_into_gpu<F: Float + CubeElement>(client: &Client, out: &mut DenseMatrix<F>) {
+    let n = out.nrows();
     if n == 0 {
-        return out;
+        return;
     }
     let (cc, cd) = launch_config_1d(n * n);
     unsafe {
         riccati_set_eye_kernel::launch_unchecked::<F>(client, cc, cd, out.as_array_arg(), n as u32);
     }
-    out
 }
 
 fn dense_axpby_gpu<F: Float + CubeElement>(
@@ -389,8 +563,8 @@ fn dense_fro_norm_gpu<F: Float + CubeElement + num_traits::Float>(
         return Ok(0.0);
     }
     let (use_plane, num_warps) = plane_reduce_params(client);
-    let num_blocks = total.div_ceil(WORKGROUP_SIZE as usize).clamp(1, 1024);
-    let partials = DeviceVec::<F>::zeros(client, num_blocks);
+    let num_blocks = total.div_ceil(WORKGROUP_SIZE as usize).clamp(1, 256);
+    let partials = DeviceVec::<F>::uninit(client, num_blocks);
     unsafe {
         riccati_fro_sq_kernel::launch_unchecked::<F>(
             client,
@@ -412,20 +586,20 @@ fn dense_fro_norm_gpu<F: Float + CubeElement + num_traits::Float>(
     Ok(sum_sq.max(0.0).sqrt())
 }
 
-fn dense_diff_fro_norm_gpu<F: Float + CubeElement + num_traits::Float>(
+fn dense_dual_fro_norms_gpu<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     a: &DenseMatrix<F>,
     b: &DenseMatrix<F>,
-) -> Result<f64> {
+) -> Result<(f64, f64)> {
     let total = a.nrows() * a.ncols();
     if total == 0 {
-        return Ok(0.0);
+        return Ok((0.0, 0.0));
     }
     let (use_plane, num_warps) = plane_reduce_params(client);
-    let num_blocks = total.div_ceil(WORKGROUP_SIZE as usize).clamp(1, 1024);
-    let partials = DeviceVec::<F>::zeros(client, num_blocks);
+    let num_blocks = total.div_ceil(WORKGROUP_SIZE as usize).clamp(1, 256);
+    let partials = DeviceVec::<F>::uninit(client, 2 * num_blocks);
     unsafe {
-        riccati_diff_fro_sq_kernel::launch_unchecked::<F>(
+        riccati_dual_fro_sq_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(num_blocks as u32, 1, 1),
             CubeDim::new_1d(WORKGROUP_SIZE),
@@ -433,49 +607,22 @@ fn dense_diff_fro_norm_gpu<F: Float + CubeElement + num_traits::Float>(
             b.as_array_arg(),
             partials.as_array_arg(),
             total as u32,
+            num_blocks as u32,
             WORKGROUP_SIZE as usize,
             use_plane,
             num_warps,
         );
     }
     let host = partials.to_vec(client)?;
-    let sum_sq: f64 = host
-        .into_iter()
-        .map(|v| num_traits::ToPrimitive::to_f64(&v).unwrap_or(0.0))
+    let sum_a: f64 = host[..num_blocks]
+        .iter()
+        .map(|v| num_traits::ToPrimitive::to_f64(v).unwrap_or(0.0))
         .sum();
-    Ok(sum_sq.max(0.0).sqrt())
-}
-
-fn log_abs_det_from_lu_gpu<F: Float + CubeElement + num_traits::Float>(
-    client: &Client,
-    lu: &DenseMatrix<F>,
-) -> Result<Option<f64>> {
-    let n = lu.nrows();
-    if n == 0 {
-        return Ok(Some(0.0));
-    }
-    let diag = DeviceVec::<F>::zeros(client, n);
-    let (cc, cd) = launch_config_1d(n);
-    unsafe {
-        riccati_extract_diag_kernel::launch_unchecked::<F>(
-            client,
-            cc,
-            cd,
-            lu.as_array_arg(),
-            diag.as_array_arg(),
-            n as u32,
-        );
-    }
-    let host = diag.to_vec(client)?;
-    let mut sum = 0.0_f64;
-    for v in host {
-        let a = num_traits::ToPrimitive::to_f64(&v).unwrap_or(0.0).abs();
-        if a <= 0.0 || !a.is_finite() {
-            return Ok(None);
-        }
-        sum += a.ln();
-    }
-    Ok(Some(sum))
+    let sum_b: f64 = host[num_blocks..2 * num_blocks]
+        .iter()
+        .map(|v| num_traits::ToPrimitive::to_f64(v).unwrap_or(0.0))
+        .sum();
+    Ok((sum_a.max(0.0).sqrt(), sum_b.max(0.0).sqrt()))
 }
 
 /// Compute CARE residual matrix `R(X) = Aᵀ X + X A - X G X + Q` on GPU and its relative norm.
@@ -513,7 +660,7 @@ fn care_residual_gpu<F: Float + CubeElement + num_traits::Float>(
         one,
         &mut res,
     )?;
-    let mut gx = DenseMatrix::<F>::zeros(client, n, n);
+    let mut gx = DenseMatrix::<F>::uninit(client, n, n);
     gemm(
         client,
         Transpose::NoTrans,
@@ -535,8 +682,7 @@ fn care_residual_gpu<F: Float + CubeElement + num_traits::Float>(
         &mut res,
     )?;
     let res_sym = symmetrize_dense_gpu(client, &res);
-    let r_norm = dense_fro_norm_gpu(client, &res_sym)?;
-    let x_norm = dense_fro_norm_gpu(client, x)?;
+    let (r_norm, x_norm) = dense_dual_fro_norms_gpu(client, &res_sym, x)?;
     let scale = q_norm.max(x_norm).max(1.0);
     Ok((res_sym, r_norm / scale))
 }
@@ -558,7 +704,7 @@ fn dare_gain_and_residual_gpu<F: Float + CubeElement + num_traits::Float>(
     let zero = F::new(0.0);
 
     // XB = X * B (`n x m`)
-    let mut xb = DenseMatrix::<F>::zeros(client, n, m);
+    let mut xb = DenseMatrix::<F>::uninit(client, n, m);
     gemm(
         client,
         Transpose::NoTrans,
@@ -585,7 +731,7 @@ fn dare_gain_and_residual_gpu<F: Float + CubeElement + num_traits::Float>(
     let mut s_sym = symmetrize_dense_gpu(client, &s_mat);
 
     // rhs = B^T * X * A = (XB)^T * A (`m x n`)
-    let mut btxa = DenseMatrix::<F>::zeros(client, m, n);
+    let mut btxa = DenseMatrix::<F>::uninit(client, m, n);
     gemm(
         client,
         Transpose::Trans,
@@ -608,7 +754,7 @@ fn dare_gain_and_residual_gpu<F: Float + CubeElement + num_traits::Float>(
     }
 
     // res = Q - X + A^T * (X * A) - (B^T X A)^T * K
-    let mut xa = DenseMatrix::<F>::zeros(client, n, n);
+    let mut xa = DenseMatrix::<F>::uninit(client, n, n);
     gemm(
         client,
         Transpose::NoTrans,
@@ -642,8 +788,7 @@ fn dare_gain_and_residual_gpu<F: Float + CubeElement + num_traits::Float>(
         &mut res,
     )?;
 
-    let r_norm = dense_fro_norm_gpu(client, &res)?;
-    let x_norm = dense_fro_norm_gpu(client, x)?;
+    let (r_norm, x_norm) = dense_dual_fro_norms_gpu(client, &res, x)?;
     let scale = q_norm.max(x_norm).max(1.0);
     Ok((gain, r_norm / scale))
 }
@@ -704,8 +849,19 @@ fn care_sign_function_solve<F: Float + CubeElement + num_traits::Float>(
     max_iters: usize,
 ) -> Result<(DenseMatrix<F>, usize, bool)> {
     let n2 = 2 * n;
-    let eye = dense_eye_gpu::<F>(client, n2);
-    let mut w = h.clone_device(client);
+    let total = n2 * n2;
+    let w = h.clone_device(client);
+
+    // Preallocate per-iteration GPU scratch buffers once outside the loop.
+    let mut w_lu = DenseMatrix::<F>::uninit(client, n2, n2);
+    let mut w_inv = DenseMatrix::<F>::uninit(client, n2, n2);
+    let (use_plane, num_warps) = plane_reduce_params(client);
+    let num_blocks = total.div_ceil(WORKGROUP_SIZE as usize).clamp(1, 256);
+    let scale_buf = DeviceVec::<F>::uninit(client, 3);
+    let partials = DeviceVec::<F>::uninit(client, 2 * num_blocks + 1);
+    let inv_neg_n2 = f_from::<F>(-1.0 / (n2 as f64));
+    let min_g = f_from::<F>(1e-6);
+    let max_g = f_from::<F>(1e6);
 
     let mut converged = false;
     let mut iters = 0usize;
@@ -713,32 +869,65 @@ fn care_sign_function_solve<F: Float + CubeElement + num_traits::Float>(
     for k in 0..max_iters {
         iters = k + 1;
 
-        let mut w_lu = w.clone_device(client);
-        let piv = getrf(client, &mut w_lu)?;
+        w_lu.copy_from(client, &w)?;
+        let (piv, status) = getrf_device_status(client, &mut w_lu)?;
 
-        // Determinantal scaling: gamma = |det(W)|^(-1 / (2n))
-        let gamma = match log_abs_det_from_lu_gpu(client, &w_lu)? {
-            Some(ld) => {
-                let g = (-ld / (n2 as f64)).exp();
-                if g.is_finite() && g > 1e-6 && g < 1e6 {
-                    g
-                } else {
-                    1.0
-                }
-            }
-            None => 1.0,
-        };
+        // GPU-side determinantal scaling: gamma = |det(W)|^(-1 / (2n)), zero host sync.
+        unsafe {
+            riccati_det_scale_kernel::launch_unchecked::<F>(
+                client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(WORKGROUP_SIZE),
+                w_lu.as_array_arg(),
+                scale_buf.as_array_arg(),
+                InputScalar::new(inv_neg_n2, F::elem_type_native()),
+                InputScalar::new(min_g, F::elem_type_native()),
+                InputScalar::new(max_g, F::elem_type_native()),
+                n2 as u32,
+                WORKGROUP_SIZE as usize,
+                use_plane,
+                num_warps,
+            );
+        }
 
-        let mut w_inv = eye.clone_device(client);
+        dense_set_eye_into_gpu(client, &mut w_inv);
         getrs(client, Transpose::NoTrans, &w_lu, &piv, &mut w_inv)?;
 
-        let w_prev = w.clone_device(client);
-        let c_w = f_from::<F>(0.5 * gamma);
-        let c_inv = f_from::<F>(0.5 / gamma);
-        dense_axpby_gpu(client, c_inv, &w_inv, c_w, &mut w);
+        // Fused w <- c_w * w + c_inv * w_inv + ||w_new - w_old||_F^2 + ||w_new||_F^2 + singular.
+        unsafe {
+            riccati_axpby_scale_buf_diff_nrm2_kernel::launch_unchecked::<F>(
+                client,
+                CubeCount::Static(num_blocks as u32, 1, 1),
+                CubeDim::new_1d(WORKGROUP_SIZE),
+                w_inv.as_array_arg(),
+                w.as_array_arg(),
+                scale_buf.as_array_arg(),
+                partials.as_array_arg(),
+                total as u32,
+                num_blocks as u32,
+                WORKGROUP_SIZE as usize,
+                use_plane,
+                num_warps,
+            );
+        }
 
-        let diff = dense_diff_fro_norm_gpu(client, &w, &w_prev)?;
-        let w_norm = dense_fro_norm_gpu(client, &w)?.max(1.0);
+        // Single host sync per iteration.
+        let host = partials.to_vec(client)?;
+        let diff_sq: f64 = host[..num_blocks]
+            .iter()
+            .map(|v| num_traits::ToPrimitive::to_f64(v).unwrap_or(0.0))
+            .sum();
+        let norm_sq: f64 = host[num_blocks..2 * num_blocks]
+            .iter()
+            .map(|v| num_traits::ToPrimitive::to_f64(v).unwrap_or(0.0))
+            .sum();
+        let singular_flag = num_traits::ToPrimitive::to_f64(&host[2 * num_blocks]).unwrap_or(1.0);
+        if singular_flag != 0.0 || !diff_sq.is_finite() || !norm_sq.is_finite() {
+            status.check(client)?;
+        }
+
+        let diff = diff_sq.max(0.0).sqrt();
+        let w_norm = norm_sq.max(0.0).sqrt().max(1.0);
         if diff / w_norm <= tol {
             converged = true;
             break;
@@ -747,8 +936,8 @@ fn care_sign_function_solve<F: Float + CubeElement + num_traits::Float>(
 
     // Form overdetermined 2n x n least-squares system:
     //   [ W12; W22 + I ] * X = -[ W11 + I; W21 ]
-    let lhs = DenseMatrix::<F>::zeros(client, n2, n);
-    let rhs = DenseMatrix::<F>::zeros(client, n2, n);
+    let lhs = DenseMatrix::<F>::uninit(client, n2, n);
+    let rhs = DenseMatrix::<F>::uninit(client, n2, n);
     let (cc, cd) = launch_config_1d(n2 * n);
     unsafe {
         extract_sign_ls_kernel::launch_unchecked::<F>(
@@ -911,7 +1100,7 @@ pub fn care<F: Float + CubeElement + num_traits::Float>(
         let mut r_inv_bt = dense_transpose_gpu(client, b);
         potrs_uplo(client, Uplo::Lower, &r_chol, &mut r_inv_bt)?;
 
-        let mut g_raw = DenseMatrix::<F>::zeros(client, n, n);
+        let mut g_raw = DenseMatrix::<F>::uninit(client, n, n);
         gemm(
             client,
             Transpose::NoTrans,
@@ -927,7 +1116,7 @@ pub fn care<F: Float + CubeElement + num_traits::Float>(
 
     // Assemble 2n x 2n Hamiltonian H = [A, -G; -Q, -A^T] on GPU.
     let n2 = 2 * n;
-    let h = DenseMatrix::<F>::zeros(client, n2, n2);
+    let h = DenseMatrix::<F>::uninit(client, n2, n2);
     let (cc, cd) = launch_config_1d(n2 * n2);
     unsafe {
         assemble_hamiltonian_kernel::launch_unchecked::<F>(
@@ -1001,7 +1190,7 @@ pub fn care<F: Float + CubeElement + num_traits::Float>(
     }
 
     // Optimal feedback gain K = R^{-1} B^T X (`m x n`).
-    let mut gain = DenseMatrix::<F>::zeros(client, m, n);
+    let mut gain = DenseMatrix::<F>::uninit(client, m, n);
     if m > 0 {
         gemm(
             client,
@@ -1161,7 +1350,7 @@ pub fn dare<F: Float + CubeElement + num_traits::Float>(
         potrf_uplo(client, Uplo::Lower, &mut r_chol)?;
         let mut r_inv_bt = dense_transpose_gpu(client, b);
         potrs_uplo(client, Uplo::Lower, &r_chol, &mut r_inv_bt)?;
-        let mut g_raw = DenseMatrix::<F>::zeros(client, n, n);
+        let mut g_raw = DenseMatrix::<F>::uninit(client, n, n);
         gemm(
             client,
             Transpose::NoTrans,
@@ -1178,10 +1367,22 @@ pub fn dare<F: Float + CubeElement + num_traits::Float>(
     let mut a_k = a.clone_device(client);
     let mut h_k = q_sym.clone_device(client);
 
-    // Reusable GPU scratch buffers for SDA.
-    let mut m_lu = DenseMatrix::<F>::zeros(client, n, n);
-    let mut tmp_n = DenseMatrix::<F>::zeros(client, n, n);
-    let mut a_next = DenseMatrix::<F>::zeros(client, n, n);
+    // Preallocate all GPU scratch buffers once outside the SDA loop.
+    let total = n * n;
+    let mut m_lu = DenseMatrix::<F>::uninit(client, n, n);
+    let mut ag_buf = DenseMatrix::<F>::uninit(client, n, 2 * n);
+    let tmp_n = DenseMatrix::<F>::uninit(client, n, n);
+    let mut a_next = DenseMatrix::<F>::uninit(client, n, n);
+    let mut h_work = DenseMatrix::<F>::uninit(client, n, n);
+    let mut h_next = DenseMatrix::<F>::uninit(client, n, n);
+    let mut g_work = DenseMatrix::<F>::uninit(client, n, n);
+    let mut g_next = DenseMatrix::<F>::uninit(client, n, n);
+
+    let (use_plane, num_warps) = plane_reduce_params(client);
+    let num_blocks = total.div_ceil(WORKGROUP_SIZE as usize).clamp(1, 256);
+    let partials = DeviceVec::<F>::uninit(client, 3 * num_blocks + 1);
+    let (cc_d, cd_d) = launch_config_1d(n);
+    let (cc_pack, cd_pack) = launch_config_1d(total);
 
     let mut converged = false;
     let mut iters = 0usize;
@@ -1200,11 +1401,10 @@ pub fn dare<F: Float + CubeElement + num_traits::Float>(
             zero,
             &mut m_lu,
         )?;
-        let (cc_d, cd_d) = launch_config_1d(n);
         unsafe {
             riccati_add_diag_kernel::launch_unchecked::<F>(
                 client,
-                cc_d,
+                cc_d.clone(),
                 cd_d,
                 m_lu.as_array_arg(),
                 InputScalar::new(one, F::elem_type_native()),
@@ -1212,40 +1412,65 @@ pub fn dare<F: Float + CubeElement + num_traits::Float>(
             );
         }
 
-        let piv = getrf(client, &mut m_lu)?;
+        let (piv, status) = getrf_device_status(client, &mut m_lu)?;
 
-        // P_k = M_k^{-1} * A_k
-        let mut p_k = a_k.clone_device(client);
-        getrs(client, Transpose::NoTrans, &m_lu, &piv, &mut p_k)?;
+        // Pack [A_k | G_k] into `ag_buf` (`n x 2n`) and solve M_k * [P_k | W_G] = [A_k | G_k]
+        // in a single batched-width `getrs` call.
+        unsafe {
+            riccati_pack_two_cols_kernel::launch_unchecked::<F>(
+                client,
+                cc_pack.clone(),
+                cd_pack,
+                a_k.as_array_arg(),
+                g_k.as_array_arg(),
+                ag_buf.as_array_arg(),
+                total as u32,
+            );
+        }
+        getrs(client, Transpose::NoTrans, &m_lu, &piv, &mut ag_buf)?;
 
-        // W_G = M_k^{-1} * G_k
-        let mut w_g = g_k.clone_device(client);
-        getrs(client, Transpose::NoTrans, &m_lu, &piv, &mut w_g)?;
-
-        // A_{k+1} = A_k * P_k
-        gemm(
+        // A_{k+1} = A_k * P_k  (P_k sits in left n x n half of ag_buf at offset 0)
+        gemm_submatrix(
             client,
             Transpose::NoTrans,
             Transpose::NoTrans,
+            n,
+            n,
+            n,
             one,
-            &a_k,
-            &p_k,
+            a_k.raw_buf(),
+            0,
+            a_k.ld(),
+            ag_buf.raw_buf(),
+            0,
+            ag_buf.ld(),
             zero,
-            &mut a_next,
-        )?;
+            a_next.raw_buf(),
+            0,
+            a_next.ld(),
+        );
 
         // H_{k+1} = H_k + A_k^T * (H_k * P_k)
-        gemm(
+        gemm_submatrix(
             client,
             Transpose::NoTrans,
             Transpose::NoTrans,
+            n,
+            n,
+            n,
             one,
-            &h_k,
-            &p_k,
+            h_k.raw_buf(),
+            0,
+            h_k.ld(),
+            ag_buf.raw_buf(),
+            0,
+            ag_buf.ld(),
             zero,
-            &mut tmp_n,
-        )?;
-        let mut h_next = h_k.clone_device(client);
+            tmp_n.raw_buf(),
+            0,
+            tmp_n.ld(),
+        );
+        h_work.copy_from(client, &h_k)?;
         gemm(
             client,
             Transpose::Trans,
@@ -1254,22 +1479,31 @@ pub fn dare<F: Float + CubeElement + num_traits::Float>(
             &a_k,
             &tmp_n,
             one,
-            &mut h_next,
+            &mut h_work,
         )?;
-        let h_next = symmetrize_dense_gpu(client, &h_next);
+        symmetrize_dense_into_gpu(client, &h_work, &mut h_next);
 
-        // G_{k+1} = G_k + (A_k * W_G) * A_k^T
-        gemm(
+        // G_{k+1} = G_k + (A_k * W_G) * A_k^T  (W_G sits in right n x n half of ag_buf at offset total)
+        gemm_submatrix(
             client,
             Transpose::NoTrans,
             Transpose::NoTrans,
+            n,
+            n,
+            n,
             one,
-            &a_k,
-            &w_g,
+            a_k.raw_buf(),
+            0,
+            a_k.ld(),
+            ag_buf.raw_buf(),
+            total,
+            ag_buf.ld(),
             zero,
-            &mut tmp_n,
-        )?;
-        let mut g_next = g_k.clone_device(client);
+            tmp_n.raw_buf(),
+            0,
+            tmp_n.ld(),
+        );
+        g_work.copy_from(client, &g_k)?;
         gemm(
             client,
             Transpose::NoTrans,
@@ -1278,17 +1512,55 @@ pub fn dare<F: Float + CubeElement + num_traits::Float>(
             &tmp_n,
             &a_k,
             one,
-            &mut g_next,
+            &mut g_work,
         )?;
-        let g_next = symmetrize_dense_gpu(client, &g_next);
+        symmetrize_dense_into_gpu(client, &g_work, &mut g_next);
 
-        let diff_h = dense_diff_fro_norm_gpu(client, &h_next, &h_k)?;
-        let h_norm = dense_fro_norm_gpu(client, &h_next)?.max(1.0);
-        let a_norm = dense_fro_norm_gpu(client, &a_next)?;
+        // Single-pass reduction for ||h_next - h_k||_F^2, ||h_next||_F^2, ||a_next||_F^2, and lu_info.
+        unsafe {
+            dare_convergence_norms_kernel::launch_unchecked::<F>(
+                client,
+                CubeCount::Static(num_blocks as u32, 1, 1),
+                CubeDim::new_1d(WORKGROUP_SIZE),
+                h_next.as_array_arg(),
+                h_k.as_array_arg(),
+                a_next.as_array_arg(),
+                BufferArg::from_raw_parts(status.handle().clone(), 1),
+                partials.as_array_arg(),
+                total as u32,
+                num_blocks as u32,
+                WORKGROUP_SIZE as usize,
+                use_plane,
+                num_warps,
+            );
+        }
+
+        // Single host sync per iteration.
+        let host = partials.to_vec(client)?;
+        let diff_sq: f64 = host[..num_blocks]
+            .iter()
+            .map(|v| num_traits::ToPrimitive::to_f64(v).unwrap_or(0.0))
+            .sum();
+        let h_sq: f64 = host[num_blocks..2 * num_blocks]
+            .iter()
+            .map(|v| num_traits::ToPrimitive::to_f64(v).unwrap_or(0.0))
+            .sum();
+        let a_sq: f64 = host[2 * num_blocks..3 * num_blocks]
+            .iter()
+            .map(|v| num_traits::ToPrimitive::to_f64(v).unwrap_or(0.0))
+            .sum();
+        let singular_flag = num_traits::ToPrimitive::to_f64(&host[3 * num_blocks]).unwrap_or(1.0);
+        if singular_flag != 0.0 || !diff_sq.is_finite() || !h_sq.is_finite() || !a_sq.is_finite() {
+            status.check(client)?;
+        }
+
+        let diff_h = diff_sq.max(0.0).sqrt();
+        let h_norm = h_sq.max(0.0).sqrt().max(1.0);
+        let a_norm = a_sq.max(0.0).sqrt();
 
         core::mem::swap(&mut a_k, &mut a_next);
-        h_k = h_next;
-        g_k = g_next;
+        core::mem::swap(&mut h_k, &mut h_next);
+        core::mem::swap(&mut g_k, &mut g_next);
 
         if diff_h / h_norm <= tol && (a_norm <= tol.sqrt() || diff_h == 0.0) {
             converged = true;
@@ -1298,7 +1570,7 @@ pub fn dare<F: Float + CubeElement + num_traits::Float>(
 
     let (gain, rel_res) = if m == 0 {
         // Pure discrete Lyapunov fallback residual: ||A^T X A - X + Q||_F / scale
-        let mut xa = DenseMatrix::<F>::zeros(client, n, n);
+        let mut xa = DenseMatrix::<F>::uninit(client, n, n);
         gemm(
             client,
             Transpose::NoTrans,
@@ -1321,8 +1593,7 @@ pub fn dare<F: Float + CubeElement + num_traits::Float>(
             one,
             &mut res,
         )?;
-        let r_norm = dense_fro_norm_gpu(client, &res)?;
-        let x_norm = dense_fro_norm_gpu(client, &h_k)?;
+        let (r_norm, x_norm) = dense_dual_fro_norms_gpu(client, &res, &h_k)?;
         (
             DenseMatrix::zeros(client, 0, n),
             r_norm / q_norm.max(x_norm).max(1.0),

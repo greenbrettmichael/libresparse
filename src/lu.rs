@@ -46,13 +46,13 @@ use crate::descriptors::{Diag, Side, Transpose, Uplo};
 use crate::error::{LibreSparseError, Result};
 use crate::stream::StreamPool;
 use crate::tensor_core::{LowPrecision, gemm_submatrix_lowp};
-use crate::types::{DeviceVec, launch_config_1d};
+use crate::types::DeviceVec;
 
 /// Outer macro-panel width for two-level blocked right-looking LU (saturates blocked BLAS-3
 /// `trsm_submatrix` and `gemm_submatrix`).
 const GETRF_NB_F64: usize = 128;
 const GETRF_NB_F32: usize = 256;
-/// Inner micro-panel width (`16` keeps CALU local/reduce register-resident with zero spills).
+/// Inner micro-panel width (`16` keeps register pressure zero-spill and minimizes unrolled code size).
 const GETRF_IB_F64: usize = 16;
 const GETRF_IB_F32: usize = 16;
 const PANEL_THREADS: usize = 256;
@@ -431,8 +431,418 @@ fn getf2_panel_kernel<F: Float>(
     }
 }
 
+/// Single-CTA 100%-SMEM dense LU with partial pivoting on `A[j0..j0+pm, j0..j0+pn]`
+/// (`pm <= max_m`, `pn <= max_n`, `use_plane == true`, `CubeDim = (32, 8)`).
+///
+/// Handles small matrices (`n <= 96` in `f32`, `n <= 64` in `f64`), bottom-right corners of
+/// larger blocked factorizations, and small macro-panels (`<= 128 x 64` in `f32`) in a single
+/// kernel launch with zero global memory traffic during elimination and only 3 barriers/step.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn getrf_small_smem_kernel<F: Float>(
+    a: &mut [F],
+    ipiv: &mut [i32],
+    info: &mut [i32],
+    pm_u32: u32,
+    pn_u32: u32,
+    lda_u32: u32,
+    j0_u32: u32,
+    #[comptime] max_m: usize,
+    #[comptime] max_n: usize,
+) {
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let tid = ty * 32usize + tx;
+    let pm = pm_u32 as usize;
+    let pn = pn_u32 as usize;
+    let lda = lda_u32 as usize;
+    let j0 = j0_u32 as usize;
+    let ld_s = comptime!(max_m + 1);
+    let k_rem = if pm < pn { pm } else { pn };
+
+    let mut s_a = Shared::<[F]>::new_slice(comptime!((max_m + 1) * max_n));
+    let mut s_max_v = Shared::<[F]>::new_slice(8usize);
+    let mut s_max_i = Shared::<[u32]>::new_slice(8usize);
+
+    // 1. Coalesced load of A[j0..j0+pm, j0..j0+pn] into padded SMEM.
+    let mut c_ld = ty;
+    while c_ld < pn {
+        let col_off = (j0 + c_ld) * lda + j0;
+        let s_col_off = c_ld * ld_s;
+        let mut r_ld = tx;
+        while r_ld < pm {
+            s_a[s_col_off + r_ld] = a[col_off + r_ld];
+            r_ld += 32usize;
+        }
+        c_ld += 8usize;
+    }
+    sync_cube();
+
+    // 2. Unblocked GEPP entirely inside SMEM.
+    let mut k = 0usize;
+    while k < k_rem {
+        // 2a. Warp-shuffle argmax over column `k`, rows `k..pm`.
+        let mut best_v = F::new(-1.0_f32);
+        let mut best_r = pm as u32;
+        let mut r_p = k + tid;
+        while r_p < pm {
+            let v = F::abs(s_a[k * ld_s + r_p]);
+            if v > best_v || (v == best_v && (r_p as u32) < best_r) {
+                best_v = v;
+                best_r = r_p as u32;
+            }
+            r_p += 256usize;
+        }
+        let wmax = plane_max(best_v);
+        let cand_r = if best_v == wmax { best_r } else { pm as u32 };
+        let widx = plane_min(cand_r);
+        if tx == 0 {
+            s_max_v[ty] = wmax;
+            s_max_i[ty] = widx;
+        }
+        sync_cube();
+
+        let mut mv = s_max_v[0];
+        let mut mi = s_max_i[0];
+        #[unroll]
+        for w in 1..8usize {
+            let wv = s_max_v[w];
+            let wi = s_max_i[w];
+            if wv > mv || (wv == mv && wi < mi) {
+                mv = wv;
+                mi = wi;
+            }
+        }
+        let piv_local = mi as usize;
+        if tid == 0 {
+            ipiv[j0 + k] = (j0 + piv_local) as i32;
+            if mv == F::new(0.0_f32) && info[0] == 0i32 {
+                info[0] = (j0 + k + 1) as i32;
+            }
+        }
+
+        // 2b. Swap rows `k` and `piv_local` across all `pn` columns in SMEM.
+        if piv_local != k {
+            let mut cs = tid;
+            while cs < pn {
+                let off = cs * ld_s;
+                let tmp = s_a[off + k];
+                s_a[off + k] = s_a[off + piv_local];
+                s_a[off + piv_local] = tmp;
+                cs += 256usize;
+            }
+            sync_cube();
+        }
+
+        // 2c. Rank-1 trailing update (reading unscaled col `k`) then write scaled col `k`.
+        if mv != F::new(0.0_f32) {
+            let inv_piv_lane0 = if tx == 0 {
+                F::new(1.0_f32) / s_a[k * ld_s + k]
+            } else {
+                F::new(0.0_f32)
+            };
+            let inv_piv = plane_broadcast(inv_piv_lane0, 0u32);
+            let mut r_u = k + 1 + tx;
+            while r_u < pm {
+                let neg_l_rk = -(s_a[k * ld_s + r_u] * inv_piv);
+                let mut c_u = k + 1 + ty;
+                while c_u < pn {
+                    let pos = c_u * ld_s + r_u;
+                    s_a[pos] = fma(neg_l_rk, s_a[c_u * ld_s + k], s_a[pos]);
+                    c_u += 8usize;
+                }
+                r_u += 32usize;
+            }
+            sync_cube();
+
+            // Write scaled multipliers into col `k` (disjoint from col `k+1` read by the next
+            // iteration's pivot search, which syncs before the next row swap).
+            if ty == 0 {
+                let mut r_s = k + 1 + tx;
+                while r_s < pm {
+                    s_a[k * ld_s + r_s] *= inv_piv;
+                    r_s += 32usize;
+                }
+            }
+        }
+        k += 1;
+    }
+    sync_cube();
+
+    // 3. Coalesced store of factored L/U back to global memory.
+    let mut c_st = ty;
+    while c_st < pn {
+        let col_off = (j0 + c_st) * lda + j0;
+        let s_col_off = c_st * ld_s;
+        let mut r_st = tx;
+        while r_st < pm {
+            a[col_off + r_st] = s_a[s_col_off + r_st];
+            r_st += 32usize;
+        }
+        c_st += 8usize;
+    }
+}
+
+/// Single-CTA (`threads` ∈ {256, 512, 1024}) 100%-register-resident micro-panel LU (`getf2`) for
+/// panels with `m - col_q <= (if two_rows { 2 * threads } else { threads })`, zero global memory
+/// traffic during elimination, and exact LAPACK pivot replay on writeback.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn getf2_panel_reg_kernel<F: Float>(
+    a: &mut [F],
+    ipiv: &mut [i32],
+    info: &mut [i32],
+    m_u32: u32,
+    lda_u32: u32,
+    col_q_u32: u32,
+    cb_u32: u32,
+    #[comptime] ib: usize,
+    #[comptime] threads: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+    #[comptime] two_rows: bool,
+) {
+    let tid = UNIT_POS_X as usize;
+    let m = m_u32 as usize;
+    let lda = lda_u32 as usize;
+    let col_q = col_q_u32 as usize;
+    let cb = cb_u32 as usize;
+    let m_rem = m - col_q;
+
+    let red_len = comptime!(if use_plane { num_warps } else { threads });
+    let mut s_max_val = Shared::<[F]>::new_slice(red_len);
+    let mut s_max_idx = Shared::<[u32]>::new_slice(red_len);
+    let mut s_urow = Shared::<[F]>::new_slice(ib);
+    let mut s_win_rows = Shared::<[u32]>::new_slice(ib);
+    let mut s_ipiv_local = Shared::<[u32]>::new_slice(ib);
+    let mut s_inv_piv = Shared::<[F]>::new_slice(1usize);
+
+    let mut va = Array::<F>::new(ib);
+    let mut vb = Array::<F>::new(comptime!(if two_rows { ib } else { 1usize }));
+
+    let has0 = tid < m_rem;
+    let mut alive0 = has0;
+    if has0 {
+        let gr0 = col_q + tid;
+        #[unroll]
+        for c in 0..ib {
+            if c < cb {
+                va[c] = a[gr0 + (col_q + c) * lda];
+            }
+        }
+    }
+
+    let tid1 = tid + threads;
+    let has1 = comptime!(two_rows) && tid1 < m_rem;
+    let mut alive1 = has1;
+    if comptime!(two_rows) {
+        if has1 {
+            let gr1 = col_q + tid1;
+            #[unroll]
+            for c in 0..ib {
+                if c < cb {
+                    vb[c] = a[gr1 + (col_q + c) * lda];
+                }
+            }
+        }
+    }
+
+    // 1. Register-resident no-swap GEPP (2 barriers per pivot step).
+    #[unroll]
+    for k in 0..ib {
+        if k < cb {
+            let mut best_v = F::new(-1.0_f32);
+            let mut best_r = m_rem as u32;
+            if alive0 {
+                best_v = F::abs(va[k]);
+                best_r = tid as u32;
+            }
+            if comptime!(two_rows) {
+                if alive1 {
+                    let v1 = F::abs(vb[k]);
+                    if v1 > best_v || (v1 == best_v && (tid1 as u32) < best_r) {
+                        best_v = v1;
+                        best_r = tid1 as u32;
+                    }
+                }
+            }
+
+            let (max_v, piv_r) = if comptime!(use_plane) {
+                let lane = tid & 31usize;
+                let warp = tid >> 5usize;
+                let wmax = plane_max(best_v);
+                let cand_r = if best_v == wmax { best_r } else { m_rem as u32 };
+                let widx = plane_min(cand_r);
+                if lane == 0 {
+                    s_max_val[warp] = wmax;
+                    s_max_idx[warp] = widx;
+                }
+                sync_cube();
+                let mut mv = s_max_val[0];
+                let mut mi = s_max_idx[0];
+                #[unroll]
+                for w in 1..num_warps {
+                    let wv = s_max_val[w];
+                    let wi = s_max_idx[w];
+                    if wv > mv || (wv == mv && wi < mi) {
+                        mv = wv;
+                        mi = wi;
+                    }
+                }
+                (mv, mi as usize)
+            } else {
+                s_max_val[tid] = best_v;
+                s_max_idx[tid] = best_r;
+                sync_cube();
+                #[unroll]
+                for shift in 0..8usize {
+                    let stride = comptime!(threads >> (shift + 1));
+                    if tid < stride {
+                        let va_s = s_max_val[tid];
+                        let ia_s = s_max_idx[tid];
+                        let vb_s = s_max_val[tid + stride];
+                        let ib_s = s_max_idx[tid + stride];
+                        if vb_s > va_s || (vb_s == va_s && ib_s < ia_s) {
+                            s_max_val[tid] = vb_s;
+                            s_max_idx[tid] = ib_s;
+                        }
+                    }
+                    sync_cube();
+                }
+                (s_max_val[0], s_max_idx[0] as usize)
+            };
+
+            if tid == 0 && max_v == F::new(0.0_f32) {
+                if info[0] == 0i32 {
+                    info[0] = (col_q + k + 1) as i32;
+                }
+            }
+
+            if tid == piv_r {
+                alive0 = false;
+                s_win_rows[k] = tid as u32;
+                let pv = va[k];
+                s_inv_piv[0] = if pv != F::new(0.0_f32) {
+                    F::new(1.0_f32) / pv
+                } else {
+                    F::new(0.0_f32)
+                };
+                #[unroll]
+                for c in (k + 1)..ib {
+                    s_urow[c] = va[c];
+                }
+            } else if comptime!(two_rows) {
+                if tid1 == piv_r {
+                    alive1 = false;
+                    s_win_rows[k] = tid1 as u32;
+                    let pv = vb[k];
+                    s_inv_piv[0] = if pv != F::new(0.0_f32) {
+                        F::new(1.0_f32) / pv
+                    } else {
+                        F::new(0.0_f32)
+                    };
+                    #[unroll]
+                    for c in (k + 1)..ib {
+                        s_urow[c] = vb[c];
+                    }
+                }
+            }
+            sync_cube();
+
+            let inv_piv = s_inv_piv[0];
+            if inv_piv != F::new(0.0_f32) {
+                if alive0 {
+                    let l0 = va[k] * inv_piv;
+                    va[k] = l0;
+                    let neg_l0 = -l0;
+                    #[unroll]
+                    for c in (k + 1)..ib {
+                        va[c] = fma(neg_l0, s_urow[c], va[c]);
+                    }
+                }
+                if comptime!(two_rows) {
+                    if alive1 {
+                        let l1 = vb[k] * inv_piv;
+                        vb[k] = l1;
+                        let neg_l1 = -l1;
+                        #[unroll]
+                        for c in (k + 1)..ib {
+                            vb[c] = fma(neg_l1, s_urow[c], vb[c]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Convert local winning row indices `s_win_rows[0..cb]` into sequential LAPACK `ipiv`.
+    if tid == 0 {
+        let mut s = 0usize;
+        while s < cb {
+            let pk = s_win_rows[s] as usize;
+            s_ipiv_local[s] = pk as u32;
+            ipiv[col_q + s] = (col_q + pk) as i32;
+            let mut t = s + 1;
+            while t < cb {
+                if (s_win_rows[t] as usize) == s {
+                    s_win_rows[t] = pk as u32;
+                }
+                t += 1;
+            }
+            s += 1;
+        }
+    }
+    sync_cube();
+
+    // 3. Replay `s_ipiv_local[0..cb]` on each thread's original row index and scatter directly to
+    // its exact final LAPACK row in `A[col_q..m, col_q..col_q+cb]` (zero aliasing).
+    if has0 {
+        let mut pos0 = tid;
+        let mut s = 0usize;
+        while s < cb {
+            let p = s_ipiv_local[s] as usize;
+            if pos0 == s {
+                pos0 = p;
+            } else if pos0 == p {
+                pos0 = s;
+            }
+            s += 1;
+        }
+        let dst0 = col_q + pos0;
+        #[unroll]
+        for c in 0..ib {
+            if c < cb {
+                a[dst0 + (col_q + c) * lda] = va[c];
+            }
+        }
+    }
+    if comptime!(two_rows) {
+        if has1 {
+            let mut pos1 = tid1;
+            let mut s = 0usize;
+            while s < cb {
+                let p = s_ipiv_local[s] as usize;
+                if pos1 == s {
+                    pos1 = p;
+                } else if pos1 == p {
+                    pos1 = s;
+                }
+                s += 1;
+            }
+            let dst1 = col_q + pos1;
+            #[unroll]
+            for c in 0..ib {
+                if c < cb {
+                    a[dst1 + (col_q + c) * lda] = vb[c];
+                }
+            }
+        }
+    }
+}
+
 /// Maximum parallel row-partition CTAs in multi-CTA Tournament Pivoting (`CALU`).
-/// `32 * 16 = 512` candidates fit in 2 rows/thread inside 256-thread `calu_reduce_lu_kernel`.
+/// `32 * 16 = 512` (or `16 * 32 = 512`) candidates fit in 2 rows/thread inside 256-thread
+/// `calu_reduce_lu_kernel`.
 const CALU_MAX_BLOCKS: usize = 32;
 /// Threads per CTA in `calu_local_lu_kernel` (`256` = WGSL max workgroup size; handles up to
 /// `32 * 256 = 8192` rows in a single pass with zero winner reloads).
@@ -442,8 +852,8 @@ const CALU_CHUNK_H: usize = 64;
 const CALU_CHUNK_STRIDE: usize = CALU_CHUNK_H + 1;
 /// Minimum remaining panel height to dispatch multi-CTA CALU over single-CTA `getf2`.
 const CALU_MIN_M: usize = 512;
-/// Columns handled per CTA in `panel_laswp_trsm_kernel`.
-const PTRS_COLS_PER_CTA: usize = 8;
+/// Columns handled per CTA in `calu_trsm_and_laswp_kernel` (1 full warp = 32 threads active).
+const PTRS_COLS_PER_CTA: usize = 32;
 
 /// Stage 1 of Multi-CTA Tournament Pivoting (CALU): partitions rows `[col_q, m)` across up to
 /// `CALU_MAX_BLOCKS = 32` CTAs running across SMs. Each 256-thread CTA holds 1 row of `ib = 16`
@@ -463,6 +873,7 @@ fn calu_local_lu_kernel<F: Float>(
     num_blocks_u32: u32,
     cand_ld_u32: u32,
     #[comptime] ib: usize,
+    #[comptime] local_threads: usize,
     #[comptime] use_plane: bool,
     #[comptime] num_warps: usize,
 ) {
@@ -489,11 +900,7 @@ fn calu_local_lu_kernel<F: Float>(
         r_begin + base_rows
     };
 
-    let red_len = comptime!(if use_plane {
-        num_warps
-    } else {
-        CALU_LOCAL_THREADS
-    });
+    let red_len = comptime!(if use_plane { num_warps } else { local_threads });
     let mut s_urow = Shared::<[F]>::new_slice(ib);
     let mut s_win = Shared::<[u32]>::new_slice(ib);
     let mut s_max_v = Shared::<[F]>::new_slice(red_len);
@@ -509,8 +916,8 @@ fn calu_local_lu_kernel<F: Float>(
         let mut h = r_end - cur;
         let mut alive = false;
         if is_first {
-            if h > CALU_LOCAL_THREADS {
-                h = CALU_LOCAL_THREADS;
+            if h > local_threads {
+                h = local_threads;
             }
             if tid < h {
                 let gr = cur + tid;
@@ -526,7 +933,7 @@ fn calu_local_lu_kernel<F: Float>(
             cur += h;
             is_first = false;
         } else {
-            let cap = CALU_LOCAL_THREADS - cb;
+            let cap = local_threads - cb;
             let mut take = h;
             if take > cap {
                 take = cap;
@@ -557,12 +964,12 @@ fn calu_local_lu_kernel<F: Float>(
             sync_cube();
         }
 
-        // Register-resident no-swap GEPP over `h <= 256` rows (2 barriers per pivot step).
+        // Register-resident no-swap GEPP over `h <= local_threads` rows (2 barriers per pivot step).
         #[unroll]
         for k in 0..ib {
             if k < cb && k < h {
                 let mut best_v = F::new(-1.0_f32);
-                let mut best_i = (tid + CALU_LOCAL_THREADS) as u32;
+                let mut best_i = (tid + local_threads) as u32;
                 if alive {
                     best_v = F::abs(v[k]);
                     best_i = tid as u32;
@@ -575,7 +982,7 @@ fn calu_local_lu_kernel<F: Float>(
                     let cand_i = if best_v == wmax {
                         best_i
                     } else {
-                        (tid + CALU_LOCAL_THREADS) as u32
+                        (tid + local_threads) as u32
                     };
                     let widx = plane_min(cand_i);
                     if lane == 0 {
@@ -585,15 +992,14 @@ fn calu_local_lu_kernel<F: Float>(
                     sync_cube();
                     let mut mv = s_max_v[0];
                     let mut mi = s_max_i[0];
-                    let mut w = 1usize;
-                    while w < num_warps {
+                    #[unroll]
+                    for w in 1..num_warps {
                         let wv = s_max_v[w];
                         let wi = s_max_i[w];
                         if wv > mv || (wv == mv && wi < mi) {
                             mv = wv;
                             mi = wi;
                         }
-                        w += 1;
                     }
                     mi as usize
                 } else {
@@ -602,7 +1008,7 @@ fn calu_local_lu_kernel<F: Float>(
                     sync_cube();
                     #[unroll]
                     for shift in 0..8usize {
-                        let stride = comptime!(CALU_LOCAL_THREADS >> (shift + 1));
+                        let stride = comptime!(local_threads >> (shift + 1));
                         if tid < stride {
                             let va = s_max_v[tid];
                             let ia = s_max_i[tid];
@@ -658,7 +1064,7 @@ fn calu_local_lu_kernel<F: Float>(
         let c = idx / cb;
         let gr = s_win[r] as usize;
         cand_vals[(out_row_base + r) + c * cand_ld] = a[gr + (col_q + c) * lda];
-        idx += CALU_LOCAL_THREADS;
+        idx += local_threads;
     }
 }
 
@@ -681,6 +1087,7 @@ fn calu_reduce_lu_kernel<F: Float>(
     n_cand_u32: u32,
     cand_ld_u32: u32,
     #[comptime] ib: usize,
+    #[comptime] reduce_threads: usize,
     #[comptime] use_plane: bool,
     #[comptime] num_warps: usize,
     #[comptime] two_rows: bool,
@@ -693,7 +1100,7 @@ fn calu_reduce_lu_kernel<F: Float>(
     let cand_ld = cand_ld_u32 as usize;
     let ib_stride = comptime!(ib + 1);
 
-    let red_len = comptime!(if use_plane { num_warps } else { PANEL_THREADS });
+    let red_len = comptime!(if use_plane { num_warps } else { reduce_threads });
     let mut s_max_val = Shared::<[F]>::new_slice(red_len);
     let mut s_max_idx = Shared::<[u32]>::new_slice(red_len);
     let mut s_urow = Shared::<[F]>::new_slice(ib);
@@ -721,7 +1128,7 @@ fn calu_reduce_lu_kernel<F: Float>(
         }
     }
 
-    let tid1 = tid + PANEL_THREADS;
+    let tid1 = tid + reduce_threads;
     let mut alive1 = false;
     let mut gr1 = col_q_u32;
     if comptime!(two_rows) {
@@ -774,15 +1181,14 @@ fn calu_reduce_lu_kernel<F: Float>(
                 sync_cube();
                 let mut mv = s_max_val[0];
                 let mut mi = s_max_idx[0];
-                let mut w = 1usize;
-                while w < num_warps {
+                #[unroll]
+                for w in 1..num_warps {
                     let wv = s_max_val[w];
                     let wi = s_max_idx[w];
                     if wv > mv || (wv == mv && wi < mi) {
                         mv = wv;
                         mi = wi;
                     }
-                    w += 1;
                 }
                 (mv, mi as usize)
             } else {
@@ -791,7 +1197,7 @@ fn calu_reduce_lu_kernel<F: Float>(
                 sync_cube();
                 #[unroll]
                 for shift in 0..8usize {
-                    let stride = comptime!(PANEL_THREADS >> (shift + 1));
+                    let stride = comptime!(reduce_threads >> (shift + 1));
                     if tid < stride {
                         let va_s = s_max_val[tid];
                         let ia_s = s_max_idx[tid];
@@ -947,7 +1353,7 @@ fn calu_reduce_lu_kernel<F: Float>(
             let dst_r = s_ext_dst[e] as usize;
             let col_off = (col_q + c) * lda;
             a[col_off + dst_r] = a[col_off + src_r];
-            ci += PANEL_THREADS;
+            ci += reduce_threads;
         }
     }
     sync_cube();
@@ -959,7 +1365,7 @@ fn calu_reduce_lu_kernel<F: Float>(
         let r = ui % cb;
         let c = ui / cb;
         a[(col_q + r) + (col_q + c) * lda] = s_lu[c * ib_stride + r];
-        ui += PANEL_THREADS;
+        ui += reduce_threads;
     }
 }
 
@@ -1103,6 +1509,83 @@ fn calu_trsm_and_laswp_kernel<F: Float>(
     }
 }
 
+/// Lightweight 1-warp (32-thread) fused intra-panel `LASWP + unit-lower TRSM` kernel for
+/// non-CALU micro-panels: applies `ipiv[col_q..col_q+cb]` and solves `L11 * U12 = P * A12` on
+/// remaining macro-panel columns `col_q+cb..j0+jb` with `<= 2.2 KB` SMEM and 100% warp activity.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn panel_laswp_trsm_kernel<F: Float>(
+    a: &mut [F],
+    ipiv: &[i32],
+    lda_u32: u32,
+    col_q_u32: u32,
+    cb_u32: u32,
+    rem_p_u32: u32,
+    #[comptime] ib: usize,
+) {
+    let pb = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let lda = lda_u32 as usize;
+    let col_q = col_q_u32 as usize;
+    let cb = cb_u32 as usize;
+    let rem_p = rem_p_u32 as usize;
+    let ib_stride = comptime!(ib + 1);
+
+    let mut s_lu = Shared::<[F]>::new_slice(comptime!(ib * (ib + 1)));
+    let mut s_ipiv = Shared::<[u32]>::new_slice(ib);
+
+    if tid < cb {
+        s_ipiv[tid] = ipiv[col_q + tid] as u32;
+    }
+    let total_l = cb * cb;
+    let mut li = tid;
+    while li < total_l {
+        let r = li % cb;
+        let c = li / cb;
+        s_lu[c * ib_stride + r] = if r > c {
+            a[(col_q + r) + (col_q + c) * lda]
+        } else {
+            F::new(0.0_f32)
+        };
+        li += PTRS_COLS_PER_CTA;
+    }
+    sync_cube();
+
+    let lc = pb * PTRS_COLS_PER_CTA + tid;
+    if lc < rem_p {
+        let col_off = (col_q + cb + lc) * lda;
+
+        let mut k = 0usize;
+        while k < cb {
+            let row_k = col_q + k;
+            let piv = s_ipiv[k] as usize;
+            if piv != row_k {
+                let va = a[col_off + row_k];
+                let vb = a[col_off + piv];
+                a[col_off + row_k] = vb;
+                a[col_off + piv] = va;
+            }
+            k += 1;
+        }
+
+        let mut x = Array::<F>::new(ib);
+        #[unroll]
+        for r in 0..ib {
+            if r < cb {
+                let mut val = a[col_off + col_q + r];
+                #[unroll]
+                for p in 0..r {
+                    val = fma(-s_lu[p * ib_stride + r], x[p], val);
+                }
+                x[r] = val;
+                if comptime!(r > 0) {
+                    a[col_off + col_q + r] = val;
+                }
+            }
+        }
+    }
+}
+
 /// Apply row interchanges `ipiv[k_start..k_end]` to a contiguous column range `[c_start, c_end)`
 /// of a column-major matrix `(a, lda)`, caching chunks of `ipiv` in shared memory.
 #[cube(launch_unchecked)]
@@ -1141,8 +1624,10 @@ fn laswp_cols_kernel<F: Float>(
                 if chunk > 128 {
                     chunk = 128;
                 }
-                if tid < chunk {
-                    s_ipiv[tid] = ipiv[ks + tid] as u32;
+                let mut li = tid;
+                while li < chunk {
+                    s_ipiv[li] = ipiv[ks + li] as u32;
+                    li += CUBE_DIM_X as usize;
                 }
                 sync_cube();
                 if active {
@@ -1170,8 +1655,10 @@ fn laswp_cols_kernel<F: Float>(
                     chunk = 128;
                 }
                 let ks = ke - chunk;
-                if tid < chunk {
-                    s_ipiv[tid] = ipiv[ks + tid] as u32;
+                let mut li = tid;
+                while li < chunk {
+                    s_ipiv[li] = ipiv[ks + li] as u32;
+                    li += CUBE_DIM_X as usize;
                 }
                 sync_cube();
                 if active {
@@ -1236,8 +1723,10 @@ fn laswp_left_deferred_kernel<F: Float>(
             if chunk > 128 {
                 chunk = 128;
             }
-            if tid < chunk {
-                s_ipiv[tid] = ipiv[ks + tid] as u32;
+            let mut li = tid;
+            while li < chunk {
+                s_ipiv[li] = ipiv[ks + li] as u32;
+                li += CUBE_DIM_X as usize;
             }
             sync_cube();
             if active && ks + chunk > col_k_start {
@@ -1263,6 +1752,14 @@ fn laswp_left_deferred_kernel<F: Float>(
 
         base_lc += grid_stride;
     }
+}
+
+/// 1-warp (32-column) CTA launch configuration for column-parallel `laswp` kernels, spreading
+/// strided column swaps across 8× more SMs than 256-thread CTAs.
+#[inline]
+fn laswp_launch_config(num_cols: usize) -> (CubeCount, CubeDim) {
+    let blocks = num_cols.div_ceil(32).clamp(1, 65_535) as u32;
+    (CubeCount::Static(blocks, 1, 1), CubeDim::new_1d(32))
 }
 
 /// Apply row interchanges `ipiv[0..n]` to a single vector `x` on device (single-thread sequential
@@ -1394,28 +1891,108 @@ fn getrf_device_status_impl<F: Float + CubeElement + num_traits::Float>(
         return Ok((ipiv, status));
     }
 
-    let (nb, ib) = if size_of::<F>() == 4 {
-        (GETRF_NB_F32, GETRF_IB_F32)
+    let is_f32 = size_of::<F>() == 4;
+    let (nb, ib) = if is_f32 {
+        let nb_f32 = if k_min <= 512 {
+            64
+        } else if k_min <= 2048 {
+            128
+        } else {
+            GETRF_NB_F32
+        };
+        (nb_f32, GETRF_IB_F32)
     } else {
-        (GETRF_NB_F64, GETRF_IB_F64)
+        let nb_f64 = if k_min <= 512 { 64 } else { GETRF_NB_F64 };
+        (nb_f64, GETRF_IB_F64)
     };
-    let calu_max_blocks = CALU_MAX_BLOCKS;
+    let calu_max_blocks = if ib >= 32 { 16 } else { CALU_MAX_BLOCKS };
     let (use_plane_raw, num_warps) = plane_reduce_params(client);
     let use_plane = use_plane_raw && num_warps == 8;
+    let hw = &client.properties().hardware;
+    let can_512 = use_plane && hw.max_units_per_cube >= 512 && hw.max_cube_dim.0 >= 512;
+    let reg_max_m = if is_f32 && can_512 {
+        1024usize
+    } else {
+        2 * PANEL_THREADS
+    };
+    let calu_min_m = if use_plane {
+        if is_f32 { reg_max_m + 1 } else { 257 }
+    } else {
+        CALU_MIN_M
+    };
     let a_buf = a.raw_buf();
     let status_buf = RawBuf::new(status.handle(), 1);
+
+    // Single-launch 100%-SMEM fast path for small matrices (eliminates all blocking/laswp overhead).
+    if use_plane {
+        if m <= 64 && n <= 64 {
+            unsafe {
+                getrf_small_smem_kernel::launch_unchecked::<F>(
+                    client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_2d(32, 8),
+                    a_buf.as_arg(),
+                    BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
+                    status_buf.as_arg(),
+                    m as u32,
+                    n as u32,
+                    lda as u32,
+                    0u32,
+                    64usize,
+                    64usize,
+                );
+            }
+            return Ok((ipiv, status));
+        } else if is_f32 && m <= 96 && n <= 96 {
+            unsafe {
+                getrf_small_smem_kernel::launch_unchecked::<F>(
+                    client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_2d(32, 8),
+                    a_buf.as_arg(),
+                    BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
+                    status_buf.as_arg(),
+                    m as u32,
+                    n as u32,
+                    lda as u32,
+                    0u32,
+                    96usize,
+                    96usize,
+                );
+            }
+            return Ok((ipiv, status));
+        } else if is_f32 && m <= 128 && n <= 64 {
+            unsafe {
+                getrf_small_smem_kernel::launch_unchecked::<F>(
+                    client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_2d(32, 8),
+                    a_buf.as_arg(),
+                    BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
+                    status_buf.as_arg(),
+                    m as u32,
+                    n as u32,
+                    lda as u32,
+                    0u32,
+                    128usize,
+                    64usize,
+                );
+            }
+            return Ok((ipiv, status));
+        }
+    }
 
     // Enable 2-stream lookahead for f64 (where trailing GEMM dominates and hides the panel).
     // On f32, CubeCL 0.10 lacks stream priorities (`cuStreamCreateWithPriority`), so equal-priority
     // trailing GEMM waves can delay the many small sequential micro-panel kernels.
-    let use_lookahead = size_of::<F>() == 8 && k_min > nb * 2 && n > nb * 2;
+    let use_lookahead = !is_f32 && k_min > nb * 2 && n > nb * 2;
     let streams = StreamPool::new(client, if use_lookahead { 1 } else { 0 });
     let panel_client = streams.worker(0);
     let trail_client = streams.primary();
 
     // Pre-allocate small reusable L2-resident scratch for multi-CTA Tournament Pivoting (CALU)
     // on `panel_client` so CALU kernels never trigger cross-stream scratch synchronization.
-    let calu_scratch = if m >= CALU_MIN_M {
+    let calu_scratch = if m >= calu_min_m {
         let max_cand_rows = calu_max_blocks * ib;
         let max_cand_ld = max_cand_rows + 1;
         let vals_len = max_cand_ld * ib;
@@ -1427,6 +2004,65 @@ fn getrf_device_status_impl<F: Float + CubeElement + num_traits::Float>(
     };
 
     let factor_panel = |c: &Client, j0: usize, jb: usize| {
+        let pm = m - j0;
+        if use_plane {
+            if pm <= 64 && jb <= 64 {
+                unsafe {
+                    getrf_small_smem_kernel::launch_unchecked::<F>(
+                        c,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_2d(32, 8),
+                        a_buf.as_arg(),
+                        BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
+                        status_buf.as_arg(),
+                        pm as u32,
+                        jb as u32,
+                        lda as u32,
+                        j0 as u32,
+                        64usize,
+                        64usize,
+                    );
+                }
+                return;
+            } else if is_f32 && pm <= 128 && jb <= 64 {
+                unsafe {
+                    getrf_small_smem_kernel::launch_unchecked::<F>(
+                        c,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_2d(32, 8),
+                        a_buf.as_arg(),
+                        BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
+                        status_buf.as_arg(),
+                        pm as u32,
+                        jb as u32,
+                        lda as u32,
+                        j0 as u32,
+                        128usize,
+                        64usize,
+                    );
+                }
+                return;
+            } else if is_f32 && pm <= 96 && jb <= 96 {
+                unsafe {
+                    getrf_small_smem_kernel::launch_unchecked::<F>(
+                        c,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_2d(32, 8),
+                        a_buf.as_arg(),
+                        BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
+                        status_buf.as_arg(),
+                        pm as u32,
+                        jb as u32,
+                        lda as u32,
+                        j0 as u32,
+                        96usize,
+                        96usize,
+                    );
+                }
+                return;
+            }
+        }
+
         // Two-level panel LU on A[j0..m, j0..j0+jb] using `ib` micro-panels.
         let mut c0 = 0usize;
         while c0 < jb {
@@ -1437,17 +2073,50 @@ fn getrf_device_status_impl<F: Float + CubeElement + num_traits::Float>(
             let rem_p = jb - (c0 + cb);
             let mut need_calu_trsm = false;
             if let Some((ref cand_vals, vals_len, ref cand_rows, rows_len)) = calu_scratch
-                && m_rem >= CALU_MIN_M
+                && m_rem >= calu_min_m
             {
-                let num_blocks = m_rem.div_ceil(CALU_LOCAL_THREADS).clamp(2, calu_max_blocks);
+                let local_threads = if use_plane {
+                    if m_rem <= 512 {
+                        64usize
+                    } else if m_rem <= 1024 {
+                        128usize
+                    } else {
+                        CALU_LOCAL_THREADS
+                    }
+                } else {
+                    CALU_LOCAL_THREADS
+                };
+                let local_warps = if use_plane {
+                    local_threads / 32
+                } else {
+                    num_warps
+                };
+                let num_blocks = m_rem.div_ceil(local_threads).clamp(2, calu_max_blocks);
                 let n_cand = num_blocks * cb;
                 let cand_ld = n_cand | 1;
-                let two_rows = n_cand > PANEL_THREADS;
+                let (reduce_threads, two_rows) = if use_plane {
+                    if n_cand <= 64 {
+                        (64usize, false)
+                    } else if n_cand <= 128 {
+                        (128usize, false)
+                    } else if n_cand <= PANEL_THREADS {
+                        (PANEL_THREADS, false)
+                    } else {
+                        (PANEL_THREADS, true)
+                    }
+                } else {
+                    (PANEL_THREADS, n_cand > PANEL_THREADS)
+                };
+                let reduce_warps = if use_plane {
+                    reduce_threads / 32
+                } else {
+                    num_warps
+                };
                 unsafe {
                     calu_local_lu_kernel::launch_unchecked::<F>(
                         c,
                         CubeCount::Static(num_blocks as u32, 1, 1),
-                        CubeDim::new_1d(CALU_LOCAL_THREADS as u32),
+                        CubeDim::new_1d(local_threads as u32),
                         a_buf.as_arg(),
                         BufferArg::from_raw_parts(cand_vals.clone(), vals_len),
                         BufferArg::from_raw_parts(cand_rows.clone(), rows_len),
@@ -1458,15 +2127,14 @@ fn getrf_device_status_impl<F: Float + CubeElement + num_traits::Float>(
                         num_blocks as u32,
                         cand_ld as u32,
                         ib,
+                        local_threads,
                         use_plane,
-                        num_warps,
+                        local_warps,
                     );
-                }
-                unsafe {
                     calu_reduce_lu_kernel::launch_unchecked::<F>(
                         c,
                         CubeCount::Static(1, 1, 1),
-                        CubeDim::new_1d(PANEL_THREADS as u32),
+                        CubeDim::new_1d(reduce_threads as u32),
                         a_buf.as_arg(),
                         BufferArg::from_raw_parts(cand_vals.clone(), vals_len),
                         BufferArg::from_raw_parts(cand_rows.clone(), rows_len),
@@ -1478,12 +2146,53 @@ fn getrf_device_status_impl<F: Float + CubeElement + num_traits::Float>(
                         n_cand as u32,
                         cand_ld as u32,
                         ib,
+                        reduce_threads,
                         use_plane,
-                        num_warps,
+                        reduce_warps,
                         two_rows,
                     );
                 }
                 need_calu_trsm = true;
+            } else if m_rem <= reg_max_m {
+                let (reg_threads, two_rows) = if use_plane {
+                    if m_rem <= 64 {
+                        (64usize, false)
+                    } else if m_rem <= 128 {
+                        (128usize, false)
+                    } else if m_rem <= PANEL_THREADS {
+                        (PANEL_THREADS, false)
+                    } else if m_rem <= 2 * PANEL_THREADS {
+                        (PANEL_THREADS, true)
+                    } else {
+                        (512usize, true)
+                    }
+                } else {
+                    (PANEL_THREADS, m_rem > PANEL_THREADS)
+                };
+                let reg_warps = if use_plane {
+                    reg_threads / 32
+                } else {
+                    num_warps
+                };
+                unsafe {
+                    getf2_panel_reg_kernel::launch_unchecked::<F>(
+                        c,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_1d(reg_threads as u32),
+                        a_buf.as_arg(),
+                        BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
+                        status_buf.as_arg(),
+                        m as u32,
+                        lda as u32,
+                        col_q as u32,
+                        cb as u32,
+                        ib,
+                        reg_threads,
+                        use_plane,
+                        reg_warps,
+                        two_rows,
+                    );
+                }
             } else {
                 unsafe {
                     getf2_panel_kernel::launch_unchecked::<F>(
@@ -1515,8 +2224,8 @@ fn getrf_device_status_impl<F: Float + CubeElement + num_traits::Float>(
             } else {
                 0u32
             };
-            let total_fused_blocks = trsm_blocks + ptrs_blocks;
-            if total_fused_blocks > 0 {
+            if trsm_blocks > 0 {
+                let total_fused_blocks = trsm_blocks + ptrs_blocks;
                 unsafe {
                     calu_trsm_and_laswp_kernel::launch_unchecked::<F>(
                         c,
@@ -1530,6 +2239,21 @@ fn getrf_device_status_impl<F: Float + CubeElement + num_traits::Float>(
                         cb as u32,
                         rem_p as u32,
                         trsm_blocks,
+                        ib,
+                    );
+                }
+            } else if ptrs_blocks > 0 {
+                unsafe {
+                    panel_laswp_trsm_kernel::launch_unchecked::<F>(
+                        c,
+                        CubeCount::Static(ptrs_blocks, 1, 1),
+                        CubeDim::new_1d(PTRS_COLS_PER_CTA as u32),
+                        a_buf.as_arg(),
+                        BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
+                        lda as u32,
+                        col_q as u32,
+                        cb as u32,
+                        rem_p as u32,
                         ib,
                     );
                 }
@@ -1567,7 +2291,7 @@ fn getrf_device_status_impl<F: Float + CubeElement + num_traits::Float>(
         // `L11` (used by `trsm_submatrix`) and `L21` (used by `gemm_submatrix`) reflect all
         // pivots from this macro-panel before updating the trailing submatrix.
         if jb > ib {
-            let (cc, cd) = launch_config_1d(jb);
+            let (cc, cd) = laswp_launch_config(jb);
             unsafe {
                 laswp_left_deferred_kernel::launch_unchecked::<F>(
                     c,
@@ -1585,7 +2309,7 @@ fn getrf_device_status_impl<F: Float + CubeElement + num_traits::Float>(
     };
 
     let update_cols = |c: &Client, j0: usize, jb: usize, col_start: usize, ncols: usize| {
-        let (cc, cd) = launch_config_1d(ncols);
+        let (cc, cd) = laswp_launch_config(ncols);
         unsafe {
             laswp_cols_kernel::launch_unchecked::<F>(
                 c,
@@ -1711,6 +2435,99 @@ fn getrf_device_status_impl<F: Float + CubeElement + num_traits::Float>(
     } else {
         let mut j0 = 0usize;
         while j0 < k_min {
+            let rem_m = m - j0;
+            let rem_n = n - j0;
+            // Terminate bottom-right corner in 1–2 SMEM launches when it fits inside a macro-panel.
+            if use_plane && rem_m <= nb && rem_n <= nb {
+                if rem_m <= 64 && rem_n <= 64 {
+                    unsafe {
+                        getrf_small_smem_kernel::launch_unchecked::<F>(
+                            client,
+                            CubeCount::Static(1, 1, 1),
+                            CubeDim::new_2d(32, 8),
+                            a_buf.as_arg(),
+                            BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
+                            status_buf.as_arg(),
+                            rem_m as u32,
+                            rem_n as u32,
+                            lda as u32,
+                            j0 as u32,
+                            64usize,
+                            64usize,
+                        );
+                    }
+                    break;
+                } else if is_f32 && rem_m <= 96 && rem_n <= 96 {
+                    unsafe {
+                        getrf_small_smem_kernel::launch_unchecked::<F>(
+                            client,
+                            CubeCount::Static(1, 1, 1),
+                            CubeDim::new_2d(32, 8),
+                            a_buf.as_arg(),
+                            BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
+                            status_buf.as_arg(),
+                            rem_m as u32,
+                            rem_n as u32,
+                            lda as u32,
+                            j0 as u32,
+                            96usize,
+                            96usize,
+                        );
+                    }
+                    break;
+                } else if is_f32 && rem_m <= 128 && rem_n <= 128 && k_min - j0 > 64 {
+                    unsafe {
+                        getrf_small_smem_kernel::launch_unchecked::<F>(
+                            client,
+                            CubeCount::Static(1, 1, 1),
+                            CubeDim::new_2d(32, 8),
+                            a_buf.as_arg(),
+                            BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
+                            status_buf.as_arg(),
+                            rem_m as u32,
+                            64u32,
+                            lda as u32,
+                            j0 as u32,
+                            128usize,
+                            64usize,
+                        );
+                    }
+                    update_cols(client, j0, 64, j0 + 64, rem_n - 64);
+                    unsafe {
+                        getrf_small_smem_kernel::launch_unchecked::<F>(
+                            client,
+                            CubeCount::Static(1, 1, 1),
+                            CubeDim::new_2d(32, 8),
+                            a_buf.as_arg(),
+                            BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
+                            status_buf.as_arg(),
+                            (rem_m - 64) as u32,
+                            (rem_n - 64) as u32,
+                            lda as u32,
+                            (j0 + 64) as u32,
+                            64usize,
+                            64usize,
+                        );
+                    }
+                    let (cc, cd) = laswp_launch_config(64);
+                    unsafe {
+                        laswp_cols_kernel::launch_unchecked::<F>(
+                            client,
+                            cc,
+                            cd,
+                            a_buf.as_arg(),
+                            BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
+                            lda as u32,
+                            j0 as u32,
+                            64u32,
+                            (j0 + 64) as u32,
+                            k_min as u32,
+                            false,
+                        );
+                    }
+                    break;
+                }
+            }
             let jb = (k_min - j0).min(nb);
             factor_panel(client, j0, jb);
             let right_cols = n - (j0 + jb);
@@ -1723,7 +2540,7 @@ fn getrf_device_status_impl<F: Float + CubeElement + num_traits::Float>(
 
     // 3. Apply all deferred cross-macro-panel left-column row interchanges in a single pass.
     if k_min > nb {
-        let (cc, cd) = launch_config_1d(k_min);
+        let (cc, cd) = laswp_launch_config(k_min);
         unsafe {
             laswp_left_deferred_kernel::launch_unchecked::<F>(
                 client,
@@ -1845,7 +2662,7 @@ pub fn getrs<F: Float + CubeElement + num_traits::Float>(
     }
 
     let one = F::new(1.0);
-    let (cc, cd) = launch_config_1d(nrhs);
+    let (cc, cd) = laswp_launch_config(nrhs);
 
     match trans {
         Transpose::NoTrans => {
