@@ -13,8 +13,8 @@
     "os": "Darwin 25.3.0",
     "arch": "arm64",
     "driver": "macOS 26.3.1 / Metal 4",
-    "timestamp": "2026-12-27T19:09:53Z",
-    "git_sha": "5ba1ca8"
+    "timestamp": "2026-12-28T04:09:28Z",
+    "git_sha": "82c1430"
   },
   "workloads": [
     {
@@ -940,18 +940,18 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 0.8608,
-          "gb_s": 233.897
+          "time_ms": 0.875,
+          "gb_s": 230.098
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 0.7317,
-          "gb_s": 275.162
+          "time_ms": 0.7143,
+          "gb_s": 281.839
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.8361,
-          "gb_s": 240.785
+          "time_ms": 0.8467,
+          "gb_s": 237.776
         }
       },
       "f64": {
@@ -973,18 +973,18 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 0.5248,
-          "gb_s": 127.877
+          "time_ms": 0.5592,
+          "gb_s": 120.016
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 0.5188,
-          "gb_s": 129.366
+          "time_ms": 0.8887,
+          "gb_s": 75.513
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.8456,
-          "gb_s": 79.36
+          "time_ms": 0.4752,
+          "gb_s": 141.207
         }
       },
       "f64": {
@@ -1006,18 +1006,18 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 0.3617,
-          "gb_s": 185.623
+          "time_ms": 0.3528,
+          "gb_s": 190.338
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 0.3305,
-          "gb_s": 203.152
+          "time_ms": 0.3239,
+          "gb_s": 207.307
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.6685,
-          "gb_s": 100.43
+          "time_ms": 0.3297,
+          "gb_s": 203.666
         }
       },
       "f64": {
@@ -1039,18 +1039,18 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 2.3723,
-          "gflops": 3620.943
+          "time_ms": 2.9596,
+          "gflops": 2902.414
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 3.1863,
-          "gflops": 2695.903
+          "time_ms": 3.1643,
+          "gflops": 2714.611
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 3.1675,
-          "gflops": 2711.862
+          "time_ms": 3.1624,
+          "gflops": 2716.256
         }
       },
       "f64": {
@@ -1072,18 +1072,18 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 0.6378,
-          "gflops": 3367.065
+          "time_ms": 1.2221,
+          "gflops": 1757.232
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 0.4091,
-          "gflops": 5248.967
+          "time_ms": 1.2684,
+          "gflops": 1693.044
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.6248,
-          "gflops": 3436.892
+          "time_ms": 0.6211,
+          "gflops": 3457.638
         }
       },
       "f64": {
@@ -1105,15 +1105,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 12.2412
+          "time_ms": 12.2701
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 13.0006
+          "time_ms": 12.9934
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 14.2814
+          "time_ms": 14.2144
         }
       },
       "f64": {
@@ -1135,15 +1135,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 9.7092
+          "time_ms": 9.5977
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 12.1138
+          "time_ms": 12.0192
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 12.084
+          "time_ms": 12.2145
         }
       },
       "f64": {
@@ -1165,15 +1165,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 14.4778
+          "time_ms": 14.4447
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 13.9526
+          "time_ms": 14.0051
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 13.948
+          "time_ms": 13.7501
         }
       },
       "f64": {
@@ -1195,15 +1195,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 3.0985
+          "time_ms": 3.1235
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 1.9185
+          "time_ms": 1.0702
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 2.075
+          "time_ms": 1.5082
         }
       },
       "f64": {
@@ -1225,15 +1225,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 1.1881
+          "time_ms": 2.3355
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 2.5153
+          "time_ms": 2.5023
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 2.6424
+          "time_ms": 2.616
         }
       },
       "f64": {
@@ -1255,15 +1255,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 0.622
+          "time_ms": 0.5842
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 0.4162
+          "time_ms": 0.4251
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.4248
+          "time_ms": 0.429
         }
       },
       "f64": {
@@ -1285,15 +1285,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 2.2982
+          "time_ms": 2.3117
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 2.1005
+          "time_ms": 2.0974
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 2.2207
+          "time_ms": 2.2504
         }
       },
       "f64": {
@@ -1315,15 +1315,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 12.0962
+          "time_ms": 11.6155
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 12.866
+          "time_ms": 13.1536
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 12.6042
+          "time_ms": 12.3568
         }
       },
       "f64": {
@@ -1345,15 +1345,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 12.9469
+          "time_ms": 13.1028
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 13.5474
+          "time_ms": 13.2346
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 13.2538
+          "time_ms": 13.0828
         }
       },
       "f64": {
@@ -1375,15 +1375,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 28.4115
+          "time_ms": 28.5046
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 27.1234
+          "time_ms": 27.0869
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 28.0066
+          "time_ms": 29.3508
         }
       },
       "f64": {
@@ -1405,15 +1405,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 20.3397
+          "time_ms": 20.4265
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 21.0019
+          "time_ms": 20.9334
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 21.2026
+          "time_ms": 20.7777
         }
       },
       "f64": {
@@ -1435,15 +1435,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 21.1358
+          "time_ms": 20.6726
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 21.7515
+          "time_ms": 21.4971
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 21.7776
+          "time_ms": 22.3018
         }
       },
       "f64": {
@@ -1465,15 +1465,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 0.8316
+          "time_ms": 0.301
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 0.8316
+          "time_ms": 0.863
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.8523
+          "time_ms": 0.878
         }
       },
       "f64": {
@@ -1495,15 +1495,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 0.9397
+          "time_ms": 0.3059
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 0.8977
+          "time_ms": 0.9647
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.8888
+          "time_ms": 0.8722
         }
       },
       "f64": {
@@ -1525,15 +1525,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 0.7611
+          "time_ms": 0.2961
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 0.7701
+          "time_ms": 1.0399
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.839
+          "time_ms": 0.8622
         }
       },
       "f64": {
@@ -1555,15 +1555,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 2.5068
+          "time_ms": 1.0079
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 3.0017
+          "time_ms": 3.274
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 1.4487
+          "time_ms": 1.4473
         }
       },
       "f64": {
@@ -1585,15 +1585,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 0.2117
+          "time_ms": 0.2165
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 0.2513
+          "time_ms": 0.2876
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.279
+          "time_ms": 0.2879
         }
       },
       "f64": {
@@ -1675,18 +1675,18 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 2.0622,
-          "gflops": 8330.979
+          "time_ms": 2.0491,
+          "gflops": 8384.003
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 2.0892,
-          "gflops": 8223.149
+          "time_ms": 2.0731,
+          "gflops": 8286.943
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 3.3753,
-          "gflops": 5089.955
+          "time_ms": 3.3884,
+          "gflops": 5070.238
         }
       },
       "f64": {
@@ -1708,18 +1708,18 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 2.5775,
-          "gflops": 6665.431
+          "time_ms": 2.5712,
+          "gflops": 6681.74
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 2.6407,
-          "gflops": 6505.781
+          "time_ms": 2.6475,
+          "gflops": 6488.988
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 4.0975,
-          "gflops": 4192.769
+          "time_ms": 4.1806,
+          "gflops": 4109.443
         }
       },
       "f64": {
@@ -1741,15 +1741,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 0.1727
+          "time_ms": 0.1602
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 0.195
+          "time_ms": 0.1869
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.2182
+          "time_ms": 0.1893
         }
       },
       "f64": {
@@ -1771,15 +1771,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 0.861
+          "time_ms": 0.8087
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 1.481
+          "time_ms": 1.5097
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 1.4622
+          "time_ms": 1.5232
         }
       },
       "f64": {
@@ -1801,15 +1801,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 0.5259
+          "time_ms": 0.7067
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 0.566
+          "time_ms": 0.5885
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.5911
+          "time_ms": 0.7772
         }
       },
       "f64": {
@@ -1831,15 +1831,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 1.0387
+          "time_ms": 0.7004
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 1.0986
+          "time_ms": 2.2538
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 1.7289
+          "time_ms": 0.5645
         }
       },
       "f64": {
@@ -1861,15 +1861,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 1.078
+          "time_ms": 1.0249
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 0.842
+          "time_ms": 0.8448
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.6501
+          "time_ms": 1.1813
         }
       },
       "f64": {
@@ -1891,15 +1891,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 0.1929
+          "time_ms": 0.2209
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 0.2229
+          "time_ms": 0.2034
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.2162
+          "time_ms": 0.2076
         }
       },
       "f64": {
@@ -1921,15 +1921,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 1.7707
+          "time_ms": 1.6923
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 2.4376
+          "time_ms": 1.9426
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 2.4822
+          "time_ms": 1.8193
         }
       },
       "f64": {
@@ -1951,15 +1951,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 3.3213
+          "time_ms": 3.2556
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 2.483
+          "time_ms": 2.981
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 3.5274
+          "time_ms": 2.6322
         }
       },
       "f64": {
@@ -1981,15 +1981,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 2.6878
+          "time_ms": 3.1652
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 3.9344
+          "time_ms": 3.1086
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 3.4936
+          "time_ms": 2.7165
         }
       },
       "f64": {
@@ -2011,15 +2011,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 0.189
+          "time_ms": 0.2045
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 0.214
+          "time_ms": 0.2613
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.244
+          "time_ms": 0.5791
         }
       },
       "f64": {
@@ -2041,15 +2041,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 4.2552
+          "time_ms": 4.2033
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 4.2246
+          "time_ms": 4.2333
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 2.4672
+          "time_ms": 4.6726
         }
       },
       "f64": {
@@ -2071,15 +2071,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 0.3941
+          "time_ms": 0.6997
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 0.4713
+          "time_ms": 0.7469
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.6687
+          "time_ms": 0.7172
         }
       },
       "f64": {
@@ -2101,15 +2101,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 0.2622
+          "time_ms": 0.2529
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 0.2814
+          "time_ms": 0.5859
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.6136
+          "time_ms": 0.2811
         }
       },
       "f64": {
@@ -2131,15 +2131,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 0.247
+          "time_ms": 0.2364
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 0.571
+          "time_ms": 0.5553
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.5817
+          "time_ms": 0.5113
         }
       },
       "f64": {
@@ -2161,15 +2161,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 0.2593
+          "time_ms": 0.3144
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 0.5692
+          "time_ms": 0.5817
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.5908
+          "time_ms": 0.2973
         }
       },
       "f64": {
@@ -2191,15 +2191,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 2.4686
+          "time_ms": 2.4577
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 4.7737
+          "time_ms": 4.8376
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 4.7247
+          "time_ms": 5.1152
         }
       },
       "f64": {
@@ -2221,15 +2221,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 1.8965
+          "time_ms": 1.2176
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 1.8959
+          "time_ms": 1.8882
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 3.3518
+          "time_ms": 3.346
         }
       },
       "f64": {
@@ -2251,15 +2251,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 43.1551
+          "time_ms": 48.7234
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 44.1404
+          "time_ms": 44.5127
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 47.2787
+          "time_ms": 49.2998
         }
       },
       "f64": {
@@ -2281,15 +2281,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 3.3149
+          "time_ms": 4.2341
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 3.3583
+          "time_ms": 4.2016
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 3.9185
+          "time_ms": 4.7934
         }
       },
       "f64": {
@@ -2311,15 +2311,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 6.54
+          "time_ms": 6.6695
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 6.3859
+          "time_ms": 6.6467
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 6.8248
+          "time_ms": 7.1951
         }
       },
       "f64": {
@@ -2341,15 +2341,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 35.5576
+          "time_ms": 39.0904
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 34.5979
+          "time_ms": 37.7651
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 38.525
+          "time_ms": 41.7418
         }
       },
       "f64": {
@@ -2371,15 +2371,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 22.8246
+          "time_ms": 18.945
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 23.8461
+          "time_ms": 21.0059
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 25.5977
+          "time_ms": 22.3249
         }
       },
       "f64": {
@@ -2401,15 +2401,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 5.3328
+          "time_ms": 5.341
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 5.2363
+          "time_ms": 7.5964
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 5.7146
+          "time_ms": 4.9361
         }
       },
       "f64": {
@@ -2461,15 +2461,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 2.2147
+          "time_ms": 2.1494
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 2.1103
+          "time_ms": 2.0984
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 2.2782
+          "time_ms": 2.2726
         }
       },
       "f64": {
@@ -2491,17 +2491,17 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 42.6764,
+          "time_ms": 40.4552,
           "iterations": 156
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 58.0935,
+          "time_ms": 57.9788,
           "iterations": 156
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 59.1526,
+          "time_ms": 58.6901,
           "iterations": 156
         }
       },
@@ -2524,17 +2524,17 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 43.026,
+          "time_ms": 42.8639,
           "iterations": 156
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 59.1817,
+          "time_ms": 58.7014,
           "iterations": 156
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 60.1304,
+          "time_ms": 59.7308,
           "iterations": 156
         }
       },
@@ -2557,17 +2557,17 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 11.0319,
+          "time_ms": 10.7542,
           "iterations": 15
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 14.744,
+          "time_ms": 14.5294,
           "iterations": 15
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 14.9586,
+          "time_ms": 14.4378,
           "iterations": 15
         }
       },
@@ -2590,17 +2590,17 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 15.8744,
+          "time_ms": 15.7738,
           "iterations": 56
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 22.723,
+          "time_ms": 22.5484,
           "iterations": 56
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 23.1275,
+          "time_ms": 22.5989,
           "iterations": 56
         }
       },
@@ -2623,17 +2623,17 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 30.5838,
+          "time_ms": 30.6111,
           "iterations": 60
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 43.4246,
+          "time_ms": 43.2129,
           "iterations": 60
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 43.6375,
+          "time_ms": 43.0239,
           "iterations": 60
         }
       },
@@ -2656,15 +2656,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 89.6755
+          "time_ms": 89.0465
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 155.8485
+          "time_ms": 154.3193
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 152.4788
+          "time_ms": 156.4142
         }
       },
       "f64": {
@@ -2686,17 +2686,17 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 69.4769,
+          "time_ms": 69.2193,
           "iterations": 198
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 107.3222,
+          "time_ms": 107.6215,
           "iterations": 194
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 120.1974,
+          "time_ms": 124.764,
           "iterations": 219
         }
       },
@@ -2719,17 +2719,17 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 3.6508,
+          "time_ms": 3.602,
           "iterations": 10
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 3.2508,
+          "time_ms": 2.554,
           "iterations": 10
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 3.3799,
+          "time_ms": 3.3815,
           "iterations": 10
         }
       },
@@ -2752,18 +2752,18 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 50.0947,
-          "iterations": 15
+          "time_ms": 36.4592,
+          "iterations": 14
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 48.5924,
-          "iterations": 15
+          "time_ms": 35.8569,
+          "iterations": 14
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 52.243,
-          "iterations": 15
+          "time_ms": 38.0958,
+          "iterations": 14
         }
       },
       "f64": {
@@ -2785,17 +2785,17 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 17.0738,
+          "time_ms": 17.1315,
           "iterations": 40
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 17.9053,
+          "time_ms": 17.7423,
           "iterations": 40
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 19.2671,
+          "time_ms": 19.2731,
           "iterations": 40
         }
       },
@@ -2818,17 +2818,17 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 25.6608,
+          "time_ms": 25.4655,
           "iterations": 29
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 25.1397,
+          "time_ms": 25.003,
           "iterations": 29
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 26.0307,
+          "time_ms": 26.0376,
           "iterations": 29
         }
       },
@@ -2851,15 +2851,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 3.732
+          "time_ms": 3.8128
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 4.4748
+          "time_ms": 4.5793
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 5.6279
+          "time_ms": 4.7881
         }
       },
       "f64": {
@@ -2881,15 +2881,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 6.7691
+          "time_ms": 6.9916
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 5.7704
+          "time_ms": 6.24
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 5.4767
+          "time_ms": 5.998
         }
       },
       "f64": {
@@ -2911,15 +2911,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 4.7177
+          "time_ms": 3.2937
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 3.2793
+          "time_ms": 3.4972
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 3.1018
+          "time_ms": 3.3173
         }
       },
       "f64": {
@@ -2941,15 +2941,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 7.9075
+          "time_ms": 7.8625
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 6.5145
+          "time_ms": 9.0143
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 8.9314
+          "time_ms": 7.2802
         }
       },
       "f64": {
@@ -2971,15 +2971,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 2.1758
+          "time_ms": 2.1785
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 2.6175
+          "time_ms": 2.7115
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 2.7937
+          "time_ms": 2.7743
         }
       },
       "f64": {
@@ -3001,15 +3001,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 23.7177
+          "time_ms": 13.4654
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 22.9294
+          "time_ms": 14.2301
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 23.3651
+          "time_ms": 13.8853
         }
       },
       "f64": {
@@ -3031,15 +3031,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 2.5686
+          "time_ms": 2.7241
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 3.8326
+          "time_ms": 3.2952
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 3.4629
+          "time_ms": 3.4848
         }
       },
       "f64": {
@@ -3061,15 +3061,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 67.9671
+          "time_ms": 67.5498
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 63.978
+          "time_ms": 64.4049
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 65.9742
+          "time_ms": 62.2015
         }
       },
       "f64": {
@@ -3091,15 +3091,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 45.8107
+          "time_ms": 46.9914
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 65.7565
+          "time_ms": 66.5612
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 66.7199
+          "time_ms": 67.1423
         }
       },
       "f64": {
@@ -3121,15 +3121,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 33.9693
+          "time_ms": 35.2818
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 48.9701
+          "time_ms": 49.4471
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 49.3091
+          "time_ms": 49.8604
         }
       },
       "f64": {
@@ -3151,15 +3151,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 55.364
+          "time_ms": 61.0528
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 53.7561
+          "time_ms": 56.1159
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 52.8704
+          "time_ms": 58.8009
         }
       },
       "f64": {
@@ -3181,15 +3181,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 6.8622
+          "time_ms": 6.2885
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 6.6948
+          "time_ms": 6.4428
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 6.3954
+          "time_ms": 7.8994
         }
       },
       "f64": {
@@ -3211,15 +3211,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 3.9843
+          "time_ms": 3.986
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 4.1835
+          "time_ms": 4.2235
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 3.0137
+          "time_ms": 3.8788
         }
       },
       "f64": {
@@ -3241,17 +3241,17 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 0.8129,
+          "time_ms": 1.6016,
           "iterations": 10
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 1.5751,
+          "time_ms": 1.5706,
           "iterations": 10
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.8579,
+          "time_ms": 0.852,
           "iterations": 10
         }
       },
@@ -3274,15 +3274,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 13.0104
+          "time_ms": 7.2144
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 11.4238
+          "time_ms": 12.8293
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 6.1913
+          "time_ms": 8.2064
         }
       },
       "f64": {
@@ -3304,15 +3304,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 75.309
+          "time_ms": 75.6737
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 74.8923
+          "time_ms": 74.8288
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 75.7285
+          "time_ms": 75.9
         }
       },
       "f64": {
@@ -3334,15 +3334,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 31.6281
+          "time_ms": 30.8897
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 33.1433
+          "time_ms": 30.197
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 32.959
+          "time_ms": 33.1369
         }
       },
       "f64": {
@@ -3364,15 +3364,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 1609.4144
+          "time_ms": 1626.0204
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 2391.3369
+          "time_ms": 2410.5964
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 2422.989
+          "time_ms": 2396.0295
         }
       },
       "f64": {
@@ -3394,15 +3394,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 3.581
+          "time_ms": 3.4816
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 4.3388
+          "time_ms": 4.3736
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 4.2935
+          "time_ms": 4.3556
         }
       },
       "f64": {
@@ -3424,15 +3424,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 196.5791
+          "time_ms": 194.0673
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 272.2457
+          "time_ms": 271.1539
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 274.8118
+          "time_ms": 275.8148
         }
       },
       "f64": {
@@ -3454,15 +3454,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 61.0851
+          "time_ms": 60.9331
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 57.9465
+          "time_ms": 57.5504
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 57.7428
+          "time_ms": 57.6664
         }
       },
       "f64": {
@@ -3484,15 +3484,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 17.658
+          "time_ms": 16.3607
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 17.6066
+          "time_ms": 17.9587
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 23.0768
+          "time_ms": 17.861
         }
       },
       "f64": {
@@ -3514,15 +3514,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 81.2373
+          "time_ms": 81.7602
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 81.7703
+          "time_ms": 82.2879
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 83.1979
+          "time_ms": 81.7945
         }
       },
       "f64": {
@@ -3544,15 +3544,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 26.1103
+          "time_ms": 21.8962
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 24.2741
+          "time_ms": 29.2058
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 23.7245
+          "time_ms": 26.6302
         }
       },
       "f64": {
@@ -3574,15 +3574,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 37.4709
+          "time_ms": 37.8338
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 50.222
+          "time_ms": 49.8901
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 50.7939
+          "time_ms": 50.1749
         }
       },
       "f64": {
@@ -3604,15 +3604,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 9.4956
+          "time_ms": 4.9476
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 4.408
+          "time_ms": 5.0963
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 4.9215
+          "time_ms": 5.2262
         }
       },
       "f64": {
@@ -3634,15 +3634,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 5.6747
+          "time_ms": 6.6182
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 4.6799
+          "time_ms": 4.0143
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 5.4047
+          "time_ms": 5.4135
         }
       },
       "f64": {
@@ -3664,15 +3664,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 13.7309
+          "time_ms": 13.8811
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 13.1661
+          "time_ms": 13.138
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 12.339
+          "time_ms": 13.5945
         }
       },
       "f64": {
@@ -3694,15 +3694,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 42.9707
+          "time_ms": 42.2644
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 52.1774
+          "time_ms": 52.4808
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 51.2174
+          "time_ms": 48.0507
         }
       },
       "f64": {
@@ -3724,15 +3724,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 4.2832
+          "time_ms": 4.3115
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 4.6664
+          "time_ms": 4.5302
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 5.3091
+          "time_ms": 4.6415
         }
       },
       "f64": {
@@ -3754,15 +3754,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 0.502
+          "time_ms": 0.5082
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 0.9445
+          "time_ms": 0.9247
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.9352
+          "time_ms": 0.9325
         }
       },
       "f64": {
@@ -3784,15 +3784,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 15.8647
+          "time_ms": 15.249
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 16.0572
+          "time_ms": 14.602
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 15.1563
+          "time_ms": 15.066
         }
       },
       "f64": {
@@ -3814,15 +3814,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 7.7211
+          "time_ms": 7.4844
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 7.4349
+          "time_ms": 7.304
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 7.5478
+          "time_ms": 7.808
         }
       },
       "f64": {
@@ -3844,15 +3844,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 39.3884
+          "time_ms": 43.1027
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 47.7556
+          "time_ms": 65.1228
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 54.0142
+          "time_ms": 47.158
         }
       },
       "f64": {
@@ -3874,15 +3874,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 2.2458
+          "time_ms": 2.1308
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 2.1448
+          "time_ms": 3.417
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 2.7886
+          "time_ms": 2.7387
         }
       },
       "f64": {
@@ -3904,15 +3904,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 178.8476
+          "time_ms": 179.7572
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 270.6882
+          "time_ms": 271.6417
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 269.3026
+          "time_ms": 271.4322
         }
       },
       "f64": {
@@ -3934,15 +3934,15 @@
       "f32": {
         "libresparse_metal_native": {
           "status": "ok",
-          "time_ms": 51.9132
+          "time_ms": 52.2198
         },
         "libresparse_wgpu_msl": {
           "status": "ok",
-          "time_ms": 77.3347
+          "time_ms": 77.0841
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 68.8215
+          "time_ms": 67.6805
         }
       },
       "f64": {
