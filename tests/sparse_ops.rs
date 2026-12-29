@@ -551,6 +551,209 @@ mod spgemm_geam_suite {
             CsrMatrix::from_host(client, 35, big_n, &wide_b_rp, &wide_b_ci, &wide_b_vals).unwrap();
         let wc = csr_spgemm(client, &wa, &wb).unwrap();
         assert_eq!(wc.nnz(), big_n + 20);
+        // Also verify CsrSpgemmPlan on the wide-row overflow matrix.
+        let wide_plan = CsrSpgemmPlan::analyze(client, &wa, &wb).unwrap();
+        let mut wc_plan = wide_plan.compute(client, &wa, &wb).unwrap();
+        wide_plan
+            .update_values(client, &wa, &wb, &mut wc_plan)
+            .unwrap();
+        assert_eq!(wc_plan.nnz(), big_n + 20);
+        let x_big: Vec<F> = (0..big_n)
+            .map(|i| F::from_f64_lossy(det_val(i as u64 + 1234)))
+            .collect();
+        let x_big_dev = DeviceVec::from_slice(client, &x_big);
+        let mut wy_one = DeviceVec::zeros(client, 2);
+        let mut wy_plan = DeviceVec::zeros(client, 2);
+        csr_spmv(
+            client,
+            F::from_f64_lossy(1.0),
+            &wc,
+            &x_big_dev,
+            F::from_f64_lossy(0.0),
+            &mut wy_one,
+        )
+        .unwrap();
+        csr_spmv(
+            client,
+            F::from_f64_lossy(1.0),
+            &wc_plan,
+            &x_big_dev,
+            F::from_f64_lossy(0.0),
+            &mut wy_plan,
+        )
+        .unwrap();
+        assert!(
+            rel_err(
+                &wy_plan.to_vec(client).unwrap(),
+                &wy_one.to_vec(client).unwrap()
+            ) < tol
+        );
+
+        // 4e. Plan reuse with DIFFERENT numeric values on the same sparsity pattern
+        let a2_vals: Vec<F> = a_vals
+            .iter()
+            .enumerate()
+            .map(|(i, _)| F::from_f64_lossy(det_val(i as u64 + 5555)))
+            .collect();
+        let c2_vals: Vec<F> = c_vals
+            .iter()
+            .enumerate()
+            .map(|(i, _)| F::from_f64_lossy(det_val(i as u64 + 9999)))
+            .collect();
+        let a2_dev = CsrMatrix::from_host(client, m, k, &a_rp, &a_ci, &a2_vals).unwrap();
+        let c2_dev = CsrMatrix::from_host(client, k, n, &c_rp, &c_ci, &c2_vals).unwrap();
+        sp_plan
+            .update_values(client, &a2_dev, &c2_dev, &mut prod_reuse)
+            .unwrap();
+        let prod2_ref = csr_spgemm(client, &a2_dev, &c2_dev).unwrap();
+        let mut p2_got = DeviceVec::zeros(client, m);
+        let mut p2_ref = DeviceVec::zeros(client, m);
+        csr_spmv(
+            client,
+            F::from_f64_lossy(1.0),
+            &prod_reuse,
+            &x_n_dev,
+            F::from_f64_lossy(0.0),
+            &mut p2_got,
+        )
+        .unwrap();
+        csr_spmv(
+            client,
+            F::from_f64_lossy(1.0),
+            &prod2_ref,
+            &x_n_dev,
+            F::from_f64_lossy(0.0),
+            &mut p2_ref,
+        )
+        .unwrap();
+        assert!(
+            rel_err(
+                &p2_got.to_vec(client).unwrap(),
+                &p2_ref.to_vec(client).unwrap()
+            ) < tol
+        );
+
+        // 4f. Unsorted B + empty rows with CsrSpgemmPlan::analyze & update_values
+        let mut c_unsorted_ci = c_ci.clone();
+        let mut c_unsorted_vals = c_vals.clone();
+        for r in 0..k {
+            let s = c_rp[r] as usize;
+            let e = c_rp[r + 1] as usize;
+            c_unsorted_ci[s..e].reverse();
+            c_unsorted_vals[s..e].reverse();
+        }
+        let c_unsorted_dev =
+            CsrMatrix::from_host(client, k, n, &c_rp, &c_unsorted_ci, &c_unsorted_vals).unwrap();
+        assert!(!c_unsorted_dev.is_sorted());
+        // Insert an empty row at row 0 and at the end of A.
+        let mut a_emp_rp = vec![0i32, 0i32];
+        for &p in &a_rp[1..] {
+            a_emp_rp.push(p);
+        }
+        a_emp_rp.push(*a_rp.last().unwrap());
+        let a_emp_dev = CsrMatrix::from_host(client, m + 2, k, &a_emp_rp, &a_ci, &a_vals).unwrap();
+        let uns_plan = CsrSpgemmPlan::analyze(client, &a_emp_dev, &c_unsorted_dev).unwrap();
+        let mut uns_prod = uns_plan
+            .compute(client, &a_emp_dev, &c_unsorted_dev)
+            .unwrap();
+        uns_plan
+            .update_values(client, &a_emp_dev, &c_unsorted_dev, &mut uns_prod)
+            .unwrap();
+        let uns_ref = csr_spgemm(client, &a_emp_dev, &c_unsorted_dev).unwrap();
+        let mut u_got = DeviceVec::zeros(client, m + 2);
+        let mut u_ref = DeviceVec::zeros(client, m + 2);
+        csr_spmv(
+            client,
+            F::from_f64_lossy(1.0),
+            &uns_prod,
+            &x_n_dev,
+            F::from_f64_lossy(0.0),
+            &mut u_got,
+        )
+        .unwrap();
+        csr_spmv(
+            client,
+            F::from_f64_lossy(1.0),
+            &uns_ref,
+            &x_n_dev,
+            F::from_f64_lossy(0.0),
+            &mut u_ref,
+        )
+        .unwrap();
+        assert!(
+            rel_err(
+                &u_got.to_vec(client).unwrap(),
+                &u_ref.to_vec(client).unwrap()
+            ) < tol
+        );
+
+        // 4g. Skewed matrix triggering speculative Pass 1 retry (pass1_cap < max_cap -> retry at max_cap)
+        let sk_m = 64usize;
+        let sk_k = 80usize;
+        let sk_n = 80usize;
+        let mut sk_a_rp = vec![0i32];
+        let mut sk_a_ci = Vec::new();
+        let mut sk_a_vals = Vec::new();
+        // Row 0 hits all 80 rows of B; rows 1..64 each have 1 entry (avg nnz/row ~ 2.2 -> pass1_cap=32).
+        for t in 0..sk_k {
+            sk_a_ci.push(t as i32);
+            sk_a_vals.push(F::from_f64_lossy(det_val(t as u64 + 10)));
+        }
+        sk_a_rp.push(sk_a_ci.len() as i32);
+        for r in 1..sk_m {
+            sk_a_ci.push((r % sk_k) as i32);
+            sk_a_vals.push(F::from_f64_lossy(det_val(r as u64 + 200)));
+            sk_a_rp.push(sk_a_ci.len() as i32);
+        }
+        let mut sk_b_rp = vec![0i32];
+        let mut sk_b_ci = Vec::new();
+        let mut sk_b_vals = Vec::new();
+        for r in 0..sk_k {
+            sk_b_ci.push(r as i32);
+            sk_b_vals.push(F::from_f64_lossy(det_val(r as u64 + 500)));
+            sk_b_rp.push(sk_b_ci.len() as i32);
+        }
+        let sk_a =
+            CsrMatrix::from_host(client, sk_m, sk_k, &sk_a_rp, &sk_a_ci, &sk_a_vals).unwrap();
+        let sk_b =
+            CsrMatrix::from_host(client, sk_k, sk_n, &sk_b_rp, &sk_b_ci, &sk_b_vals).unwrap();
+        let sk_c = csr_spgemm(client, &sk_a, &sk_b).unwrap();
+        assert_eq!(sk_c.nnz(), sk_k + (sk_m - 1));
+        let sk_plan = CsrSpgemmPlan::analyze(client, &sk_a, &sk_b).unwrap();
+        let mut sk_c_plan = sk_plan.compute(client, &sk_a, &sk_b).unwrap();
+        sk_plan
+            .update_values(client, &sk_a, &sk_b, &mut sk_c_plan)
+            .unwrap();
+        let x_sk: Vec<F> = (0..sk_n)
+            .map(|i| F::from_f64_lossy(det_val(i as u64 + 3333)))
+            .collect();
+        let x_sk_dev = DeviceVec::from_slice(client, &x_sk);
+        let mut sy_one = DeviceVec::zeros(client, sk_m);
+        let mut sy_plan = DeviceVec::zeros(client, sk_m);
+        csr_spmv(
+            client,
+            F::from_f64_lossy(1.0),
+            &sk_c,
+            &x_sk_dev,
+            F::from_f64_lossy(0.0),
+            &mut sy_one,
+        )
+        .unwrap();
+        csr_spmv(
+            client,
+            F::from_f64_lossy(1.0),
+            &sk_c_plan,
+            &x_sk_dev,
+            F::from_f64_lossy(0.0),
+            &mut sy_plan,
+        )
+        .unwrap();
+        assert!(
+            rel_err(
+                &sy_plan.to_vec(client).unwrap(),
+                &sy_one.to_vec(client).unwrap()
+            ) < tol
+        );
     }
 
     pub fn check_spgemm_and_geam<F: TestFloat>(client: &Client) {

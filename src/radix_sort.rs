@@ -176,6 +176,188 @@ pub(crate) fn exclusive_scan_u32(client: &Client, input: &Handle, output: &Handl
     }
 }
 
+/// Single-block (`n <= 256`) Blelloch exclusive scan directly writing `i32` and a compact
+/// 3- or 4-`u32` summary (`[meta[0], meta[1], scanned[n-1], (extra[n-1])]`).
+#[cube(launch_unchecked)]
+#[allow(clippy::manual_is_multiple_of, clippy::too_many_arguments)]
+fn scan_block_u32_to_i32_summary_kernel(
+    input: &[u32],
+    meta: &[u32],
+    extra_scanned: &[u32],
+    output_i32: &mut [i32],
+    summary: &mut [u32],
+    n_u32: u32,
+    #[comptime] has_extra: bool,
+) {
+    let tid = UNIT_POS_X as usize;
+    let n = n_u32 as usize;
+
+    let mut s = Shared::<[u32]>::new_slice(SCAN_BLOCK);
+    let mut v_in = 0u32;
+    if tid < n {
+        v_in = input[tid];
+    }
+    s[tid] = v_in;
+    sync_cube();
+
+    #[unroll]
+    for shift in 0..8usize {
+        let offset = 1usize << shift;
+        let stride = offset * 2;
+        if (tid + 1) % stride == 0 {
+            let a = s[tid];
+            let b = s[tid - offset];
+            s[tid] = a + b;
+        }
+        sync_cube();
+    }
+
+    if tid == 0 {
+        s[SCAN_BLOCK - 1] = 0u32;
+    }
+    sync_cube();
+
+    #[unroll]
+    for step in 0..8usize {
+        let d = (SCAN_BLOCK / 2) >> step;
+        let stride = d * 2;
+        if (tid + 1) % stride == 0 {
+            let t = s[tid - d];
+            let cur = s[tid];
+            s[tid - d] = cur;
+            s[tid] = cur + t;
+        }
+        sync_cube();
+    }
+
+    if tid < n {
+        let val = s[tid];
+        output_i32[tid] = val as i32;
+        if tid + 1 == n {
+            summary[0] = meta[0];
+            summary[1] = meta[1];
+            summary[2] = val;
+            if has_extra {
+                summary[3] = extra_scanned[tid];
+            }
+        }
+    }
+}
+
+/// Fused offset-add + `u32 -> i32` conversion + compact 3- or 4-`u32` summary writeback.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn scan_add_offsets_to_i32_summary_kernel(
+    scanned: &[u32],
+    block_offsets: &[u32],
+    meta: &[u32],
+    extra_scanned: &[u32],
+    output_i32: &mut [i32],
+    summary: &mut [u32],
+    n_u32: u32,
+    num_blocks_u32: u32,
+    grid_x_u32: u32,
+    #[comptime] has_extra: bool,
+) {
+    let bid = (CUBE_POS_X + CUBE_POS_Y * grid_x_u32) as usize;
+    if bid >= num_blocks_u32 as usize {
+        terminate!();
+    }
+    let idx = bid * SCAN_BLOCK + (UNIT_POS_X as usize);
+    let n = n_u32 as usize;
+    if idx < n {
+        let val = scanned[idx] + block_offsets[bid];
+        output_i32[idx] = val as i32;
+        if idx + 1 == n {
+            summary[0] = meta[0];
+            summary[1] = meta[1];
+            summary[2] = val;
+            if has_extra {
+                summary[3] = extra_scanned[idx];
+            }
+        }
+    }
+}
+
+/// Compute an exclusive prefix sum of `n` `u32` elements directly into `output_i32`, and write
+/// `[meta[0], meta[1], output_i32[n - 1], (extra_scanned[n - 1])]` into `summary` so callers can
+/// read all scalar metadata in one 12- or 16-byte device-to-host transfer.
+pub(crate) fn exclusive_scan_u32_to_i32_summary(
+    client: &Client,
+    input: &Handle,
+    output_i32: &Handle,
+    meta: &Handle,
+    extra_scanned: Option<&Handle>,
+    summary: &Handle,
+    n: usize,
+) {
+    if n == 0 {
+        return;
+    }
+    let has_extra = extra_scanned.is_some();
+    let (extra_handle, extra_len) = match extra_scanned {
+        Some(h) => (h.clone(), n),
+        None => (meta.clone(), 2),
+    };
+    let summary_len = if has_extra { 4 } else { 3 };
+    let num_blocks = n.div_ceil(SCAN_BLOCK);
+
+    if num_blocks == 1 {
+        unsafe {
+            scan_block_u32_to_i32_summary_kernel::launch_unchecked(
+                client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(SCAN_BLOCK as u32),
+                BufferArg::from_raw_parts(input.clone(), n),
+                BufferArg::from_raw_parts(meta.clone(), 2),
+                BufferArg::from_raw_parts(extra_handle, extra_len),
+                BufferArg::from_raw_parts(output_i32.clone(), n),
+                BufferArg::from_raw_parts(summary.clone(), summary_len),
+                n as u32,
+                has_extra,
+            );
+        }
+        return;
+    }
+
+    let temp_scanned = client.empty(n * size_of::<u32>());
+    let block_sums = client.empty(num_blocks * size_of::<u32>());
+    let (grid, gx) = grid_2d_for_blocks(num_blocks);
+    unsafe {
+        scan_block_u32_kernel::launch_unchecked(
+            client,
+            grid.clone(),
+            CubeDim::new_1d(SCAN_BLOCK as u32),
+            BufferArg::from_raw_parts(input.clone(), n),
+            BufferArg::from_raw_parts(temp_scanned.clone(), n),
+            BufferArg::from_raw_parts(block_sums.clone(), num_blocks),
+            n as u32,
+            num_blocks as u32,
+            gx,
+        );
+    }
+
+    let scanned_sums = client.empty(num_blocks * size_of::<u32>());
+    exclusive_scan_u32(client, &block_sums, &scanned_sums, num_blocks);
+    unsafe {
+        scan_add_offsets_to_i32_summary_kernel::launch_unchecked(
+            client,
+            grid,
+            CubeDim::new_1d(SCAN_BLOCK as u32),
+            BufferArg::from_raw_parts(temp_scanned, n),
+            BufferArg::from_raw_parts(scanned_sums, num_blocks),
+            BufferArg::from_raw_parts(meta.clone(), 2),
+            BufferArg::from_raw_parts(extra_handle, extra_len),
+            BufferArg::from_raw_parts(output_i32.clone(), n),
+            BufferArg::from_raw_parts(summary.clone(), summary_len),
+            n as u32,
+            num_blocks as u32,
+            gx,
+            has_extra,
+        );
+    }
+}
+
 /// Pass 1 of 4-bit LSD radix sort: compute 16-bucket histograms per 256-element block with
 /// 100% thread utilization, zero atomics, and 2 KB shared memory.
 #[cube(launch_unchecked)]
