@@ -75,51 +75,94 @@ mod strided_blas_chol_suite {
         // 2. Strided-Batched Dense BLAS & LAPACK (GEMM, SYRK, POTRF, TRSM, POTRS)
         // ------------------------------------------------------------------------
         {
-            for &(batch, m, n, k) in &[(64usize, 6usize, 6usize, 6usize), (16, 20, 18, 22)] {
-                let a_h: Vec<F> = (0..batch * m * k)
-                    .map(|i| F::from_f64_lossy(det_val(i as u64 + 13)))
-                    .collect();
-                let b_h: Vec<F> = (0..batch * k * n)
-                    .map(|i| F::from_f64_lossy(det_val(i as u64 + 5003)))
-                    .collect();
-                let a_d = BatchedDenseMatrix::from_col_major(client, batch, m, k, &a_h).unwrap();
-                let b_d = BatchedDenseMatrix::from_col_major(client, batch, k, n, &b_h).unwrap();
-                let mut c_d = BatchedDenseMatrix::zeros(client, batch, m, n);
-                gemm_strided_batched(
-                    client,
-                    Transpose::NoTrans,
-                    Transpose::NoTrans,
-                    F::from_f64_lossy(1.5),
-                    &a_d,
-                    &b_d,
-                    F::from_f64_lossy(0.0),
-                    &mut c_d,
-                )
-                .unwrap();
-                let c_got: Vec<f64> = c_d
-                    .to_col_major_vec(client)
-                    .unwrap()
-                    .into_iter()
-                    .map(|v| v.to_f64_val())
-                    .collect();
-                let mut c_exp = vec![0.0f64; batch * m * n];
-                for b in 0..batch {
-                    for j in 0..n {
-                        for i in 0..m {
-                            let mut acc = 0.0;
-                            for p in 0..k {
-                                acc += a_h[b * m * k + i + p * m].to_f64_val()
-                                    * b_h[b * k * n + p + j * k].to_f64_val();
+            for &(batch, m, n, k) in &[
+                (64usize, 6usize, 6usize, 6usize),
+                (16, 16, 16, 16),
+                (16, 20, 18, 22),
+                (8, 32, 32, 32),
+                (6, 37, 35, 19),
+            ] {
+                for &(trans_a, trans_b, beta_f64) in &[
+                    (Transpose::NoTrans, Transpose::NoTrans, 0.0f64),
+                    (Transpose::Trans, Transpose::NoTrans, -0.75f64),
+                    (Transpose::NoTrans, Transpose::Trans, 0.5f64),
+                    (Transpose::Trans, Transpose::Trans, 0.0f64),
+                ] {
+                    let (ra, ca) = match trans_a {
+                        Transpose::NoTrans => (m, k),
+                        Transpose::Trans => (k, m),
+                    };
+                    let (rb, cb) = match trans_b {
+                        Transpose::NoTrans => (k, n),
+                        Transpose::Trans => (n, k),
+                    };
+                    let a_h: Vec<F> = (0..batch * ra * ca)
+                        .map(|i| F::from_f64_lossy(det_val(i as u64 + 13)))
+                        .collect();
+                    let b_h: Vec<F> = (0..batch * rb * cb)
+                        .map(|i| F::from_f64_lossy(det_val(i as u64 + 5003)))
+                        .collect();
+                    let c_init: Vec<F> = (0..batch * m * n)
+                        .map(|i| F::from_f64_lossy(det_val(i as u64 + 9007)))
+                        .collect();
+                    let a_d =
+                        BatchedDenseMatrix::from_col_major(client, batch, ra, ca, &a_h).unwrap();
+                    let b_d =
+                        BatchedDenseMatrix::from_col_major(client, batch, rb, cb, &b_h).unwrap();
+                    let mut c_d =
+                        BatchedDenseMatrix::from_col_major(client, batch, m, n, &c_init).unwrap();
+                    gemm_strided_batched(
+                        client,
+                        trans_a,
+                        trans_b,
+                        F::from_f64_lossy(1.5),
+                        &a_d,
+                        &b_d,
+                        F::from_f64_lossy(beta_f64),
+                        &mut c_d,
+                    )
+                    .unwrap();
+                    let c_got: Vec<f64> = c_d
+                        .to_col_major_vec(client)
+                        .unwrap()
+                        .into_iter()
+                        .map(|v| v.to_f64_val())
+                        .collect();
+                    let mut c_exp = vec![0.0f64; batch * m * n];
+                    for b in 0..batch {
+                        for j in 0..n {
+                            for i in 0..m {
+                                let mut acc = 0.0;
+                                for p in 0..k {
+                                    let av = match trans_a {
+                                        Transpose::NoTrans => {
+                                            a_h[b * ra * ca + i + p * ra].to_f64_val()
+                                        }
+                                        Transpose::Trans => {
+                                            a_h[b * ra * ca + p + i * ra].to_f64_val()
+                                        }
+                                    };
+                                    let bv = match trans_b {
+                                        Transpose::NoTrans => {
+                                            b_h[b * rb * cb + p + j * rb].to_f64_val()
+                                        }
+                                        Transpose::Trans => {
+                                            b_h[b * rb * cb + j + p * rb].to_f64_val()
+                                        }
+                                    };
+                                    acc += av * bv;
+                                }
+                                let idx = b * m * n + i + j * m;
+                                c_exp[idx] = 1.5 * acc + beta_f64 * c_init[idx].to_f64_val();
                             }
-                            c_exp[b * m * n + i + j * m] = 1.5 * acc;
                         }
                     }
+                    assert!(
+                        rel_err(&c_got, &c_exp) < tol,
+                        "gemm_strided_batched ({batch}x{m}x{n}x{k} {trans_a:?} {trans_b:?} beta={beta_f64}) rel_err = {}",
+                        rel_err(&c_got, &c_exp)
+                    );
                 }
-                assert!(
-                    rel_err(&c_got, &c_exp) < tol,
-                    "gemm_strided_batched ({batch}x{m}x{n}x{k}) rel_err = {}",
-                    rel_err(&c_got, &c_exp)
-                );
             }
 
             // Batched SYRK + POTRF + POTRS + POTRS_VEC + TRSM for small (6x6) and CTA (24x24)
@@ -375,14 +418,18 @@ mod strided_lu_qr_suite {
     fn test_batched_lu<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-10 } else { 2e-3 };
 
-        // Test both SMEM small-batch path (n <= 32) and general global-memory path (n = 48).
+        // Test SMEM small (n <= 16), wide blocked SMEM (n <= 64, exact & non-multiple-of-4),
+        // and general global-memory + cooperative getrs path (n = 72).
         for &(n, batch, nrhs) in &[
             (3usize, 32usize, 1usize),
             (6, 48, 5),
             (9, 24, 3),
             (16, 16, 7),
             (32, 12, 19),
+            (37, 8, 5),
             (48, 6, 4),
+            (64, 8, 6),
+            (72, 4, 5),
         ] {
             let mut a_host = vec![0.0f64; batch * n * n];
             let mut b_host = vec![0.0f64; batch * n * nrhs];
@@ -478,8 +525,14 @@ mod strided_lu_qr_suite {
             }
         }
 
-        // Singular matrix detection in batch (both small n=6 and large n=40)
-        for &(n, batch, bad_b, bad_col) in &[(6usize, 8usize, 5usize, 3usize), (40, 4, 2, 17)] {
+        // Singular matrix detection across small SMEM (n=6), wide blocked SMEM (n=40, 64),
+        // and general global-memory path (n=72).
+        for &(n, batch, bad_b, bad_col) in &[
+            (6usize, 8usize, 5usize, 3usize),
+            (40, 4, 2, 17),
+            (64, 4, 1, 51),
+            (72, 3, 2, 41),
+        ] {
             let mut a_host = vec![F::from_f64_lossy(0.0); batch * n * n];
             for b in 0..batch {
                 for i in 0..n {

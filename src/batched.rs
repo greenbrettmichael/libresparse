@@ -599,11 +599,15 @@ fn gemm_batched_tiny_kernel<F: Float + CubeElement>(
     }
 }
 
-/// 2D `16×16` shared-memory tiled batched GEMM (`2 * 16 * 17 * sizeof(F) <= 4.35 KB` SMEM)
-/// flattened across a 2D grid so arbitrary `batch_count` stays within WebGPU limits.
+/// Multi-tile-per-CTA `16×16` batched GEMM with `4×4` register blocking (`16` threads per
+/// `16×16` tile × `m_per_cta` tiles per CTA = `64` threads/CTA for `f32`, 1 exact AMD wavefront
+/// or 2 Apple/NVIDIA warps; SMEM `<= 8.7 KB`, WGSL-safe).
+///
+/// Reduces SMEM/LDS reads per FMA by `4×` (`0.5` vs `2.0`) compared to `1×1` per thread, uses
+/// coalesced loads for all 4 transpose modes, and executes a single `sync_cube()` when `k <= 16`.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn gemm_batched_tiled_kernel<F: Float + CubeElement>(
+fn gemm_batched_reg16_kernel<F: Float + CubeElement>(
     a: &[F],
     b: &[F],
     c: &mut [F],
@@ -625,6 +629,523 @@ fn gemm_batched_tiled_kernel<F: Float + CubeElement>(
     #[comptime] trans_a: bool,
     #[comptime] trans_b: bool,
     #[comptime] beta_is_zero: bool,
+    #[comptime] single_k_tile: bool,
+    #[comptime] full_tile: bool,
+    #[comptime] m_per_cta: usize,
+) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
+    let lane = UNIT_POS_X as usize; // 0..16
+    let ty = UNIT_POS_Y as usize; // 0..m_per_cta
+    let cta_id = (CUBE_POS_X + CUBE_POS_Y * grid_x_u32) as usize;
+    let bid = cta_id * m_per_cta + ty;
+    let valid_t = bid < total_blocks_u32 as usize;
+
+    let tm = tiles_m_u32 as usize;
+    let tn = tiles_n_u32 as usize;
+    let tiles_per_batch = tm * tn;
+    let mut batch = 0usize;
+    let mut tile_r = 0usize;
+    let mut tile_c = 0usize;
+    if valid_t {
+        batch = bid / tiles_per_batch;
+        let local_tile = bid - batch * tiles_per_batch;
+        tile_c = local_tile / tm;
+        tile_r = local_tile - tile_c * tm;
+    }
+
+    let m = m_u32 as usize;
+    let n = n_u32 as usize;
+    let k = k_u32 as usize;
+    let lda = lda_u32 as usize;
+    let ldb = ldb_u32 as usize;
+    let ldc = ldc_u32 as usize;
+
+    let row_base = tile_r * 16usize;
+    let col_base = tile_c * 16usize;
+    let a_base = batch * (stride_a_u32 as usize);
+    let b_base = batch * (stride_b_u32 as usize);
+
+    let tile_smem = comptime!(BATCH_TILE * BATCH_SMEM_STRIDE);
+    let mut sa = Shared::<[F]>::new_slice(comptime!(m_per_cta * BATCH_TILE * BATCH_SMEM_STRIDE));
+    let mut sb = Shared::<[F]>::new_slice(comptime!(m_per_cta * BATCH_TILE * BATCH_SMEM_STRIDE));
+    let mat_off = ty * tile_smem;
+
+    let tr = lane & 3usize;
+    let tc = lane >> 2usize;
+    let r0 = tr * 4usize;
+    let c0 = tc;
+
+    let mut acc00 = F::new(0.0_f32);
+    let mut acc10 = F::new(0.0_f32);
+    let mut acc20 = F::new(0.0_f32);
+    let mut acc30 = F::new(0.0_f32);
+    let mut acc01 = F::new(0.0_f32);
+    let mut acc11 = F::new(0.0_f32);
+    let mut acc21 = F::new(0.0_f32);
+    let mut acc31 = F::new(0.0_f32);
+    let mut acc02 = F::new(0.0_f32);
+    let mut acc12 = F::new(0.0_f32);
+    let mut acc22 = F::new(0.0_f32);
+    let mut acc32 = F::new(0.0_f32);
+    let mut acc03 = F::new(0.0_f32);
+    let mut acc13 = F::new(0.0_f32);
+    let mut acc23 = F::new(0.0_f32);
+    let mut acc33 = F::new(0.0_f32);
+
+    if comptime!(single_k_tile) {
+        // Single k-tile fast path (k <= 16): only 1 sync_cube() in the entire kernel.
+        if comptime!(full_tile) {
+            if valid_t {
+                if comptime!(!trans_a) {
+                    let row = row_base + lane;
+                    #[unroll]
+                    for p in 0..16usize {
+                        sa[mat_off + p * BATCH_SMEM_STRIDE + lane] = a[a_base + row + p * lda];
+                    }
+                } else {
+                    #[unroll]
+                    for r in 0..16usize {
+                        sa[mat_off + lane * BATCH_SMEM_STRIDE + r] =
+                            a[a_base + lane + (row_base + r) * lda];
+                    }
+                }
+                if comptime!(!trans_b) {
+                    #[unroll]
+                    for j in 0..16usize {
+                        sb[mat_off + j * BATCH_SMEM_STRIDE + lane] =
+                            b[b_base + lane + (col_base + j) * ldb];
+                    }
+                } else {
+                    let col = col_base + lane;
+                    #[unroll]
+                    for p in 0..16usize {
+                        sb[mat_off + lane * BATCH_SMEM_STRIDE + p] = b[b_base + col + p * ldb];
+                    }
+                }
+            }
+        } else {
+            if comptime!(!trans_a) {
+                let row = row_base + lane;
+                let row_ok = valid_t && row < m;
+                #[unroll]
+                for p in 0..16usize {
+                    let mut av = F::new(0.0_f32);
+                    if row_ok && p < k {
+                        av = a[a_base + row + p * lda];
+                    }
+                    sa[mat_off + p * BATCH_SMEM_STRIDE + lane] = av;
+                }
+            } else {
+                let k_ok = valid_t && lane < k;
+                #[unroll]
+                for r in 0..16usize {
+                    let mut av = F::new(0.0_f32);
+                    if k_ok && row_base + r < m {
+                        av = a[a_base + lane + (row_base + r) * lda];
+                    }
+                    sa[mat_off + lane * BATCH_SMEM_STRIDE + r] = av;
+                }
+            }
+            if comptime!(!trans_b) {
+                let k_ok = valid_t && lane < k;
+                #[unroll]
+                for j in 0..16usize {
+                    let mut bv = F::new(0.0_f32);
+                    if k_ok && col_base + j < n {
+                        bv = b[b_base + lane + (col_base + j) * ldb];
+                    }
+                    sb[mat_off + j * BATCH_SMEM_STRIDE + lane] = bv;
+                }
+            } else {
+                let col = col_base + lane;
+                let col_ok = valid_t && col < n;
+                #[unroll]
+                for p in 0..16usize {
+                    let mut bv = F::new(0.0_f32);
+                    if col_ok && p < k {
+                        bv = b[b_base + col + p * ldb];
+                    }
+                    sb[mat_off + lane * BATCH_SMEM_STRIDE + p] = bv;
+                }
+            }
+        }
+        sync_cube();
+
+        #[unroll]
+        for p in 0..16usize {
+            let a_idx = mat_off + p * BATCH_SMEM_STRIDE + r0;
+            let a0 = sa[a_idx];
+            let a1 = sa[a_idx + 1usize];
+            let a2 = sa[a_idx + 2usize];
+            let a3 = sa[a_idx + 3usize];
+
+            let b0 = sb[mat_off + c0 * BATCH_SMEM_STRIDE + p];
+            let b1 = sb[mat_off + (c0 + 4usize) * BATCH_SMEM_STRIDE + p];
+            let b2 = sb[mat_off + (c0 + 8usize) * BATCH_SMEM_STRIDE + p];
+            let b3 = sb[mat_off + (c0 + 12usize) * BATCH_SMEM_STRIDE + p];
+
+            acc00 = fma(a0, b0, acc00);
+            acc10 = fma(a1, b0, acc10);
+            acc20 = fma(a2, b0, acc20);
+            acc30 = fma(a3, b0, acc30);
+            acc01 = fma(a0, b1, acc01);
+            acc11 = fma(a1, b1, acc11);
+            acc21 = fma(a2, b1, acc21);
+            acc31 = fma(a3, b1, acc31);
+            acc02 = fma(a0, b2, acc02);
+            acc12 = fma(a1, b2, acc12);
+            acc22 = fma(a2, b2, acc22);
+            acc32 = fma(a3, b2, acc32);
+            acc03 = fma(a0, b3, acc03);
+            acc13 = fma(a1, b3, acc13);
+            acc23 = fma(a2, b3, acc23);
+            acc33 = fma(a3, b3, acc33);
+        }
+    } else {
+        let mut k0 = 0usize;
+        while k0 < k {
+            if comptime!(full_tile) {
+                if valid_t {
+                    if comptime!(!trans_a) {
+                        let row = row_base + lane;
+                        #[unroll]
+                        for p in 0..16usize {
+                            sa[mat_off + p * BATCH_SMEM_STRIDE + lane] =
+                                a[a_base + row + (k0 + p) * lda];
+                        }
+                    } else {
+                        let a_col = k0 + lane;
+                        #[unroll]
+                        for r in 0..16usize {
+                            sa[mat_off + lane * BATCH_SMEM_STRIDE + r] =
+                                a[a_base + a_col + (row_base + r) * lda];
+                        }
+                    }
+                    if comptime!(!trans_b) {
+                        let b_row = k0 + lane;
+                        #[unroll]
+                        for j in 0..16usize {
+                            sb[mat_off + j * BATCH_SMEM_STRIDE + lane] =
+                                b[b_base + b_row + (col_base + j) * ldb];
+                        }
+                    } else {
+                        let col = col_base + lane;
+                        #[unroll]
+                        for p in 0..16usize {
+                            sb[mat_off + lane * BATCH_SMEM_STRIDE + p] =
+                                b[b_base + col + (k0 + p) * ldb];
+                        }
+                    }
+                }
+            } else {
+                if comptime!(!trans_a) {
+                    let row = row_base + lane;
+                    let row_ok = valid_t && row < m;
+                    #[unroll]
+                    for p in 0..16usize {
+                        let mut av = F::new(0.0_f32);
+                        if row_ok && k0 + p < k {
+                            av = a[a_base + row + (k0 + p) * lda];
+                        }
+                        sa[mat_off + p * BATCH_SMEM_STRIDE + lane] = av;
+                    }
+                } else {
+                    let a_col = k0 + lane;
+                    let k_ok = valid_t && a_col < k;
+                    #[unroll]
+                    for r in 0..16usize {
+                        let mut av = F::new(0.0_f32);
+                        if k_ok && row_base + r < m {
+                            av = a[a_base + a_col + (row_base + r) * lda];
+                        }
+                        sa[mat_off + lane * BATCH_SMEM_STRIDE + r] = av;
+                    }
+                }
+                if comptime!(!trans_b) {
+                    let b_row = k0 + lane;
+                    let k_ok = valid_t && b_row < k;
+                    #[unroll]
+                    for j in 0..16usize {
+                        let mut bv = F::new(0.0_f32);
+                        if k_ok && col_base + j < n {
+                            bv = b[b_base + b_row + (col_base + j) * ldb];
+                        }
+                        sb[mat_off + j * BATCH_SMEM_STRIDE + lane] = bv;
+                    }
+                } else {
+                    let col = col_base + lane;
+                    let col_ok = valid_t && col < n;
+                    #[unroll]
+                    for p in 0..16usize {
+                        let mut bv = F::new(0.0_f32);
+                        if col_ok && k0 + p < k {
+                            bv = b[b_base + col + (k0 + p) * ldb];
+                        }
+                        sb[mat_off + lane * BATCH_SMEM_STRIDE + p] = bv;
+                    }
+                }
+            }
+            sync_cube();
+
+            #[unroll]
+            for p in 0..16usize {
+                let a_idx = mat_off + p * BATCH_SMEM_STRIDE + r0;
+                let a0 = sa[a_idx];
+                let a1 = sa[a_idx + 1usize];
+                let a2 = sa[a_idx + 2usize];
+                let a3 = sa[a_idx + 3usize];
+
+                let b0 = sb[mat_off + c0 * BATCH_SMEM_STRIDE + p];
+                let b1 = sb[mat_off + (c0 + 4usize) * BATCH_SMEM_STRIDE + p];
+                let b2 = sb[mat_off + (c0 + 8usize) * BATCH_SMEM_STRIDE + p];
+                let b3 = sb[mat_off + (c0 + 12usize) * BATCH_SMEM_STRIDE + p];
+
+                acc00 = fma(a0, b0, acc00);
+                acc10 = fma(a1, b0, acc10);
+                acc20 = fma(a2, b0, acc20);
+                acc30 = fma(a3, b0, acc30);
+                acc01 = fma(a0, b1, acc01);
+                acc11 = fma(a1, b1, acc11);
+                acc21 = fma(a2, b1, acc21);
+                acc31 = fma(a3, b1, acc31);
+                acc02 = fma(a0, b2, acc02);
+                acc12 = fma(a1, b2, acc12);
+                acc22 = fma(a2, b2, acc22);
+                acc32 = fma(a3, b2, acc32);
+                acc03 = fma(a0, b3, acc03);
+                acc13 = fma(a1, b3, acc13);
+                acc23 = fma(a2, b3, acc23);
+                acc33 = fma(a3, b3, acc33);
+            }
+
+            sync_cube();
+            k0 += 16usize;
+        }
+    }
+
+    if valid_t {
+        let c_base = batch * (stride_c_u32 as usize);
+        let gr0 = row_base + r0;
+        let gc0 = col_base + c0;
+        let gc1 = gc0 + 4usize;
+        let gc2 = gc0 + 8usize;
+        let gc3 = gc0 + 12usize;
+
+        if comptime!(full_tile) {
+            let off0 = c_base + gr0 + gc0 * ldc;
+            let off1 = c_base + gr0 + gc1 * ldc;
+            let off2 = c_base + gr0 + gc2 * ldc;
+            let off3 = c_base + gr0 + gc3 * ldc;
+            if comptime!(beta_is_zero) {
+                c[off0] = alpha * acc00;
+                c[off0 + 1usize] = alpha * acc10;
+                c[off0 + 2usize] = alpha * acc20;
+                c[off0 + 3usize] = alpha * acc30;
+                c[off1] = alpha * acc01;
+                c[off1 + 1usize] = alpha * acc11;
+                c[off1 + 2usize] = alpha * acc21;
+                c[off1 + 3usize] = alpha * acc31;
+                c[off2] = alpha * acc02;
+                c[off2 + 1usize] = alpha * acc12;
+                c[off2 + 2usize] = alpha * acc22;
+                c[off2 + 3usize] = alpha * acc32;
+                c[off3] = alpha * acc03;
+                c[off3 + 1usize] = alpha * acc13;
+                c[off3 + 2usize] = alpha * acc23;
+                c[off3 + 3usize] = alpha * acc33;
+            } else {
+                let o00 = c[off0];
+                let o10 = c[off0 + 1usize];
+                let o20 = c[off0 + 2usize];
+                let o30 = c[off0 + 3usize];
+                c[off0] = fma(alpha, acc00, beta * o00);
+                c[off0 + 1usize] = fma(alpha, acc10, beta * o10);
+                c[off0 + 2usize] = fma(alpha, acc20, beta * o20);
+                c[off0 + 3usize] = fma(alpha, acc30, beta * o30);
+                let o01 = c[off1];
+                let o11 = c[off1 + 1usize];
+                let o21 = c[off1 + 2usize];
+                let o31 = c[off1 + 3usize];
+                c[off1] = fma(alpha, acc01, beta * o01);
+                c[off1 + 1usize] = fma(alpha, acc11, beta * o11);
+                c[off1 + 2usize] = fma(alpha, acc21, beta * o21);
+                c[off1 + 3usize] = fma(alpha, acc31, beta * o31);
+                let o02 = c[off2];
+                let o12 = c[off2 + 1usize];
+                let o22 = c[off2 + 2usize];
+                let o32 = c[off2 + 3usize];
+                c[off2] = fma(alpha, acc02, beta * o02);
+                c[off2 + 1usize] = fma(alpha, acc12, beta * o12);
+                c[off2 + 2usize] = fma(alpha, acc22, beta * o22);
+                c[off2 + 3usize] = fma(alpha, acc32, beta * o32);
+                let o03 = c[off3];
+                let o13 = c[off3 + 1usize];
+                let o23 = c[off3 + 2usize];
+                let o33 = c[off3 + 3usize];
+                c[off3] = fma(alpha, acc03, beta * o03);
+                c[off3 + 1usize] = fma(alpha, acc13, beta * o13);
+                c[off3 + 2usize] = fma(alpha, acc23, beta * o23);
+                c[off3 + 3usize] = fma(alpha, acc33, beta * o33);
+            }
+        } else {
+            if gc0 < n {
+                let off = c_base + gr0 + gc0 * ldc;
+                if gr0 < m {
+                    c[off] = if comptime!(beta_is_zero) {
+                        alpha * acc00
+                    } else {
+                        fma(alpha, acc00, beta * c[off])
+                    };
+                }
+                if gr0 + 1usize < m {
+                    c[off + 1usize] = if comptime!(beta_is_zero) {
+                        alpha * acc10
+                    } else {
+                        fma(alpha, acc10, beta * c[off + 1usize])
+                    };
+                }
+                if gr0 + 2usize < m {
+                    c[off + 2usize] = if comptime!(beta_is_zero) {
+                        alpha * acc20
+                    } else {
+                        fma(alpha, acc20, beta * c[off + 2usize])
+                    };
+                }
+                if gr0 + 3usize < m {
+                    c[off + 3usize] = if comptime!(beta_is_zero) {
+                        alpha * acc30
+                    } else {
+                        fma(alpha, acc30, beta * c[off + 3usize])
+                    };
+                }
+            }
+            if gc1 < n {
+                let off = c_base + gr0 + gc1 * ldc;
+                if gr0 < m {
+                    c[off] = if comptime!(beta_is_zero) {
+                        alpha * acc01
+                    } else {
+                        fma(alpha, acc01, beta * c[off])
+                    };
+                }
+                if gr0 + 1usize < m {
+                    c[off + 1usize] = if comptime!(beta_is_zero) {
+                        alpha * acc11
+                    } else {
+                        fma(alpha, acc11, beta * c[off + 1usize])
+                    };
+                }
+                if gr0 + 2usize < m {
+                    c[off + 2usize] = if comptime!(beta_is_zero) {
+                        alpha * acc21
+                    } else {
+                        fma(alpha, acc21, beta * c[off + 2usize])
+                    };
+                }
+                if gr0 + 3usize < m {
+                    c[off + 3usize] = if comptime!(beta_is_zero) {
+                        alpha * acc31
+                    } else {
+                        fma(alpha, acc31, beta * c[off + 3usize])
+                    };
+                }
+            }
+            if gc2 < n {
+                let off = c_base + gr0 + gc2 * ldc;
+                if gr0 < m {
+                    c[off] = if comptime!(beta_is_zero) {
+                        alpha * acc02
+                    } else {
+                        fma(alpha, acc02, beta * c[off])
+                    };
+                }
+                if gr0 + 1usize < m {
+                    c[off + 1usize] = if comptime!(beta_is_zero) {
+                        alpha * acc12
+                    } else {
+                        fma(alpha, acc12, beta * c[off + 1usize])
+                    };
+                }
+                if gr0 + 2usize < m {
+                    c[off + 2usize] = if comptime!(beta_is_zero) {
+                        alpha * acc22
+                    } else {
+                        fma(alpha, acc22, beta * c[off + 2usize])
+                    };
+                }
+                if gr0 + 3usize < m {
+                    c[off + 3usize] = if comptime!(beta_is_zero) {
+                        alpha * acc32
+                    } else {
+                        fma(alpha, acc32, beta * c[off + 3usize])
+                    };
+                }
+            }
+            if gc3 < n {
+                let off = c_base + gr0 + gc3 * ldc;
+                if gr0 < m {
+                    c[off] = if comptime!(beta_is_zero) {
+                        alpha * acc03
+                    } else {
+                        fma(alpha, acc03, beta * c[off])
+                    };
+                }
+                if gr0 + 1usize < m {
+                    c[off + 1usize] = if comptime!(beta_is_zero) {
+                        alpha * acc13
+                    } else {
+                        fma(alpha, acc13, beta * c[off + 1usize])
+                    };
+                }
+                if gr0 + 2usize < m {
+                    c[off + 2usize] = if comptime!(beta_is_zero) {
+                        alpha * acc23
+                    } else {
+                        fma(alpha, acc23, beta * c[off + 2usize])
+                    };
+                }
+                if gr0 + 3usize < m {
+                    c[off + 3usize] = if comptime!(beta_is_zero) {
+                        alpha * acc33
+                    } else {
+                        fma(alpha, acc33, beta * c[off + 3usize])
+                    };
+                }
+            }
+        }
+    }
+}
+
+/// `32×32` output-tiled batched GEMM with `4×4` register blocking (`8×8 = 64` threads/CTA,
+/// `k_tile = 16`, SMEM `= 4.3 KB` `f32` / `8.6 KB` `f64`, WGSL-safe) for medium/large matrices
+/// (`m >= 32 && n >= 32`). Halves global memory traffic vs `16×16` tiles and cuts SMEM reads per
+/// FMA by `4×`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::if_same_then_else)]
+fn gemm_batched_reg32_kernel<F: Float + CubeElement>(
+    a: &[F],
+    b: &[F],
+    c: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
+    m_u32: u32,
+    n_u32: u32,
+    k_u32: u32,
+    lda_u32: u32,
+    ldb_u32: u32,
+    ldc_u32: u32,
+    stride_a_u32: u32,
+    stride_b_u32: u32,
+    stride_c_u32: u32,
+    tiles_m_u32: u32,
+    tiles_n_u32: u32,
+    total_blocks_u32: u32,
+    grid_x_u32: u32,
+    #[comptime] trans_a: bool,
+    #[comptime] trans_b: bool,
+    #[comptime] beta_is_zero: bool,
+    #[comptime] full_tile: bool,
 ) {
     let alpha = alpha.get::<F>();
     let beta = beta.get::<F>();
@@ -641,8 +1162,9 @@ fn gemm_batched_tiled_kernel<F: Float + CubeElement>(
     let tile_c = local_tile / tm;
     let tile_r = local_tile - tile_c * tm;
 
-    let tx = UNIT_POS_X as usize; // 0..16 (row)
-    let ty = UNIT_POS_Y as usize; // 0..16 (col)
+    let tx = UNIT_POS_X as usize; // 0..8
+    let ty = UNIT_POS_Y as usize; // 0..8
+    let tid = ty * 8usize + tx; // 0..64
 
     let m = m_u32 as usize;
     let n = n_u32 as usize;
@@ -651,56 +1173,330 @@ fn gemm_batched_tiled_kernel<F: Float + CubeElement>(
     let ldb = ldb_u32 as usize;
     let ldc = ldc_u32 as usize;
 
-    let row = tile_r * BATCH_TILE + tx;
-    let col = tile_c * BATCH_TILE + ty;
+    let row_base = tile_r * 32usize;
+    let col_base = tile_c * 32usize;
     let a_base = batch * (stride_a_u32 as usize);
     let b_base = batch * (stride_b_u32 as usize);
 
-    let mut sa = Shared::<[F]>::new_slice(BATCH_TILE * BATCH_SMEM_STRIDE);
-    let mut sb = Shared::<[F]>::new_slice(BATCH_TILE * BATCH_SMEM_STRIDE);
+    let mut sa = Shared::<[F]>::new_slice(comptime!(16usize * 33usize));
+    let mut sb = Shared::<[F]>::new_slice(comptime!(32usize * 17usize));
 
-    let mut acc = F::new(0.0_f32);
+    let r0 = tx * 4usize;
+
+    let mut acc00 = F::new(0.0_f32);
+    let mut acc10 = F::new(0.0_f32);
+    let mut acc20 = F::new(0.0_f32);
+    let mut acc30 = F::new(0.0_f32);
+    let mut acc01 = F::new(0.0_f32);
+    let mut acc11 = F::new(0.0_f32);
+    let mut acc21 = F::new(0.0_f32);
+    let mut acc31 = F::new(0.0_f32);
+    let mut acc02 = F::new(0.0_f32);
+    let mut acc12 = F::new(0.0_f32);
+    let mut acc22 = F::new(0.0_f32);
+    let mut acc32 = F::new(0.0_f32);
+    let mut acc03 = F::new(0.0_f32);
+    let mut acc13 = F::new(0.0_f32);
+    let mut acc23 = F::new(0.0_f32);
+    let mut acc33 = F::new(0.0_f32);
+
     let mut k0 = 0usize;
     while k0 < k {
-        let a_col = k0 + ty;
-        let mut av = F::new(0.0_f32);
-        if row < m && a_col < k {
-            av = if comptime!(trans_a) {
-                a[a_base + a_col + row * lda]
-            } else {
-                a[a_base + row + a_col * lda]
-            };
+        if comptime!(!trans_a) {
+            let lr = tid & 31usize;
+            let lc0 = tid >> 5usize; // 0 or 1
+            let gr = row_base + lr;
+            #[unroll]
+            for s in 0..8usize {
+                let lc = lc0 + s * 2usize;
+                let av = if comptime!(full_tile) {
+                    a[a_base + gr + (k0 + lc) * lda]
+                } else if gr < m && k0 + lc < k {
+                    a[a_base + gr + (k0 + lc) * lda]
+                } else {
+                    F::new(0.0_f32)
+                };
+                sa[lc * 33usize + lr] = av;
+            }
+        } else {
+            let lk = tid & 15usize;
+            let lr0 = tid >> 4usize; // 0..4
+            let gk = k0 + lk;
+            #[unroll]
+            for s in 0..8usize {
+                let lr = lr0 + s * 4usize;
+                let gr = row_base + lr;
+                let av = if comptime!(full_tile) {
+                    a[a_base + gk + gr * lda]
+                } else if gr < m && gk < k {
+                    a[a_base + gk + gr * lda]
+                } else {
+                    F::new(0.0_f32)
+                };
+                sa[lk * 33usize + lr] = av;
+            }
         }
-        sa[ty * BATCH_SMEM_STRIDE + tx] = av;
 
-        let b_row = k0 + tx;
-        let mut bv = F::new(0.0_f32);
-        if b_row < k && col < n {
-            bv = if comptime!(trans_b) {
-                b[b_base + col + b_row * ldb]
-            } else {
-                b[b_base + b_row + col * ldb]
-            };
+        if comptime!(!trans_b) {
+            let lk = tid & 15usize;
+            let lc0 = tid >> 4usize; // 0..4
+            let gk = k0 + lk;
+            #[unroll]
+            for s in 0..8usize {
+                let lc = lc0 + s * 4usize;
+                let gc = col_base + lc;
+                let bv = if comptime!(full_tile) {
+                    b[b_base + gk + gc * ldb]
+                } else if gk < k && gc < n {
+                    b[b_base + gk + gc * ldb]
+                } else {
+                    F::new(0.0_f32)
+                };
+                sb[lc * 17usize + lk] = bv;
+            }
+        } else {
+            let lc = tid & 31usize;
+            let lk0 = tid >> 5usize; // 0 or 1
+            let gc = col_base + lc;
+            #[unroll]
+            for s in 0..8usize {
+                let lk = lk0 + s * 2usize;
+                let gk = k0 + lk;
+                let bv = if comptime!(full_tile) {
+                    b[b_base + gc + gk * ldb]
+                } else if gk < k && gc < n {
+                    b[b_base + gc + gk * ldb]
+                } else {
+                    F::new(0.0_f32)
+                };
+                sb[lc * 17usize + lk] = bv;
+            }
         }
-        sb[ty * BATCH_SMEM_STRIDE + tx] = bv;
 
         sync_cube();
 
         #[unroll]
         for p in 0..16usize {
-            acc += sa[p * BATCH_SMEM_STRIDE + tx] * sb[ty * BATCH_SMEM_STRIDE + p];
+            let a_idx = p * 33usize + r0;
+            let a0 = sa[a_idx];
+            let a1 = sa[a_idx + 1usize];
+            let a2 = sa[a_idx + 2usize];
+            let a3 = sa[a_idx + 3usize];
+
+            let b0 = sb[ty * 17usize + p];
+            let b1 = sb[(ty + 8usize) * 17usize + p];
+            let b2 = sb[(ty + 16usize) * 17usize + p];
+            let b3 = sb[(ty + 24usize) * 17usize + p];
+
+            acc00 = fma(a0, b0, acc00);
+            acc10 = fma(a1, b0, acc10);
+            acc20 = fma(a2, b0, acc20);
+            acc30 = fma(a3, b0, acc30);
+            acc01 = fma(a0, b1, acc01);
+            acc11 = fma(a1, b1, acc11);
+            acc21 = fma(a2, b1, acc21);
+            acc31 = fma(a3, b1, acc31);
+            acc02 = fma(a0, b2, acc02);
+            acc12 = fma(a1, b2, acc12);
+            acc22 = fma(a2, b2, acc22);
+            acc32 = fma(a3, b2, acc32);
+            acc03 = fma(a0, b3, acc03);
+            acc13 = fma(a1, b3, acc13);
+            acc23 = fma(a2, b3, acc23);
+            acc33 = fma(a3, b3, acc33);
         }
 
         sync_cube();
-        k0 += BATCH_TILE;
+        k0 += 16usize;
     }
 
-    if row < m && col < n {
-        let c_idx = batch * (stride_c_u32 as usize) + row + col * ldc;
+    let c_base = batch * (stride_c_u32 as usize);
+    let gr0 = row_base + r0;
+    let gc0 = col_base + ty;
+    let gc1 = gc0 + 8usize;
+    let gc2 = gc0 + 16usize;
+    let gc3 = gc0 + 24usize;
+
+    if comptime!(full_tile) {
+        let off0 = c_base + gr0 + gc0 * ldc;
+        let off1 = c_base + gr0 + gc1 * ldc;
+        let off2 = c_base + gr0 + gc2 * ldc;
+        let off3 = c_base + gr0 + gc3 * ldc;
         if comptime!(beta_is_zero) {
-            c[c_idx] = alpha * acc;
+            c[off0] = alpha * acc00;
+            c[off0 + 1usize] = alpha * acc10;
+            c[off0 + 2usize] = alpha * acc20;
+            c[off0 + 3usize] = alpha * acc30;
+            c[off1] = alpha * acc01;
+            c[off1 + 1usize] = alpha * acc11;
+            c[off1 + 2usize] = alpha * acc21;
+            c[off1 + 3usize] = alpha * acc31;
+            c[off2] = alpha * acc02;
+            c[off2 + 1usize] = alpha * acc12;
+            c[off2 + 2usize] = alpha * acc22;
+            c[off2 + 3usize] = alpha * acc32;
+            c[off3] = alpha * acc03;
+            c[off3 + 1usize] = alpha * acc13;
+            c[off3 + 2usize] = alpha * acc23;
+            c[off3 + 3usize] = alpha * acc33;
         } else {
-            c[c_idx] = alpha * acc + beta * c[c_idx];
+            let o00 = c[off0];
+            let o10 = c[off0 + 1usize];
+            let o20 = c[off0 + 2usize];
+            let o30 = c[off0 + 3usize];
+            c[off0] = fma(alpha, acc00, beta * o00);
+            c[off0 + 1usize] = fma(alpha, acc10, beta * o10);
+            c[off0 + 2usize] = fma(alpha, acc20, beta * o20);
+            c[off0 + 3usize] = fma(alpha, acc30, beta * o30);
+            let o01 = c[off1];
+            let o11 = c[off1 + 1usize];
+            let o21 = c[off1 + 2usize];
+            let o31 = c[off1 + 3usize];
+            c[off1] = fma(alpha, acc01, beta * o01);
+            c[off1 + 1usize] = fma(alpha, acc11, beta * o11);
+            c[off1 + 2usize] = fma(alpha, acc21, beta * o21);
+            c[off1 + 3usize] = fma(alpha, acc31, beta * o31);
+            let o02 = c[off2];
+            let o12 = c[off2 + 1usize];
+            let o22 = c[off2 + 2usize];
+            let o32 = c[off2 + 3usize];
+            c[off2] = fma(alpha, acc02, beta * o02);
+            c[off2 + 1usize] = fma(alpha, acc12, beta * o12);
+            c[off2 + 2usize] = fma(alpha, acc22, beta * o22);
+            c[off2 + 3usize] = fma(alpha, acc32, beta * o32);
+            let o03 = c[off3];
+            let o13 = c[off3 + 1usize];
+            let o23 = c[off3 + 2usize];
+            let o33 = c[off3 + 3usize];
+            c[off3] = fma(alpha, acc03, beta * o03);
+            c[off3 + 1usize] = fma(alpha, acc13, beta * o13);
+            c[off3 + 2usize] = fma(alpha, acc23, beta * o23);
+            c[off3 + 3usize] = fma(alpha, acc33, beta * o33);
+        }
+    } else {
+        if gc0 < n {
+            let off = c_base + gr0 + gc0 * ldc;
+            if gr0 < m {
+                c[off] = if comptime!(beta_is_zero) {
+                    alpha * acc00
+                } else {
+                    fma(alpha, acc00, beta * c[off])
+                };
+            }
+            if gr0 + 1usize < m {
+                c[off + 1usize] = if comptime!(beta_is_zero) {
+                    alpha * acc10
+                } else {
+                    fma(alpha, acc10, beta * c[off + 1usize])
+                };
+            }
+            if gr0 + 2usize < m {
+                c[off + 2usize] = if comptime!(beta_is_zero) {
+                    alpha * acc20
+                } else {
+                    fma(alpha, acc20, beta * c[off + 2usize])
+                };
+            }
+            if gr0 + 3usize < m {
+                c[off + 3usize] = if comptime!(beta_is_zero) {
+                    alpha * acc30
+                } else {
+                    fma(alpha, acc30, beta * c[off + 3usize])
+                };
+            }
+        }
+        if gc1 < n {
+            let off = c_base + gr0 + gc1 * ldc;
+            if gr0 < m {
+                c[off] = if comptime!(beta_is_zero) {
+                    alpha * acc01
+                } else {
+                    fma(alpha, acc01, beta * c[off])
+                };
+            }
+            if gr0 + 1usize < m {
+                c[off + 1usize] = if comptime!(beta_is_zero) {
+                    alpha * acc11
+                } else {
+                    fma(alpha, acc11, beta * c[off + 1usize])
+                };
+            }
+            if gr0 + 2usize < m {
+                c[off + 2usize] = if comptime!(beta_is_zero) {
+                    alpha * acc21
+                } else {
+                    fma(alpha, acc21, beta * c[off + 2usize])
+                };
+            }
+            if gr0 + 3usize < m {
+                c[off + 3usize] = if comptime!(beta_is_zero) {
+                    alpha * acc31
+                } else {
+                    fma(alpha, acc31, beta * c[off + 3usize])
+                };
+            }
+        }
+        if gc2 < n {
+            let off = c_base + gr0 + gc2 * ldc;
+            if gr0 < m {
+                c[off] = if comptime!(beta_is_zero) {
+                    alpha * acc02
+                } else {
+                    fma(alpha, acc02, beta * c[off])
+                };
+            }
+            if gr0 + 1usize < m {
+                c[off + 1usize] = if comptime!(beta_is_zero) {
+                    alpha * acc12
+                } else {
+                    fma(alpha, acc12, beta * c[off + 1usize])
+                };
+            }
+            if gr0 + 2usize < m {
+                c[off + 2usize] = if comptime!(beta_is_zero) {
+                    alpha * acc22
+                } else {
+                    fma(alpha, acc22, beta * c[off + 2usize])
+                };
+            }
+            if gr0 + 3usize < m {
+                c[off + 3usize] = if comptime!(beta_is_zero) {
+                    alpha * acc32
+                } else {
+                    fma(alpha, acc32, beta * c[off + 3usize])
+                };
+            }
+        }
+        if gc3 < n {
+            let off = c_base + gr0 + gc3 * ldc;
+            if gr0 < m {
+                c[off] = if comptime!(beta_is_zero) {
+                    alpha * acc03
+                } else {
+                    fma(alpha, acc03, beta * c[off])
+                };
+            }
+            if gr0 + 1usize < m {
+                c[off + 1usize] = if comptime!(beta_is_zero) {
+                    alpha * acc13
+                } else {
+                    fma(alpha, acc13, beta * c[off + 1usize])
+                };
+            }
+            if gr0 + 2usize < m {
+                c[off + 2usize] = if comptime!(beta_is_zero) {
+                    alpha * acc23
+                } else {
+                    fma(alpha, acc23, beta * c[off + 2usize])
+                };
+            }
+            if gr0 + 3usize < m {
+                c[off + 3usize] = if comptime!(beta_is_zero) {
+                    alpha * acc33
+                } else {
+                    fma(alpha, acc33, beta * c[off + 3usize])
+                };
+            }
         }
     }
 }
@@ -712,14 +1508,18 @@ fn gemm_batched_tiled_kernel<F: Float + CubeElement>(
 /// `op(A_b)` of shape `m × k`, `op(B_b)` of shape `k × n`, and `C_b` of shape `m × n`.
 ///
 /// # Algorithm & GPU Dispatch
-/// Selects between two GPU scheduling strategies based on output dimensions `(m, n)`:
+/// Selects between three GPU scheduling strategies based on output dimensions `(m, n)`:
 /// - **Tiny matrices (`m <= 12 && n <= 12`)**: 1D thread-per-output-element kernel packing many
 ///   independent batches into each 256-thread workgroup for 100% lane utilization and zero
 ///   synchronization barriers (ideal for `3×3`, `6×6`, `9×9` Bundle Adjustment and robotics
 ///   batches).
-/// - **Medium/large matrices (`m > 12 || n > 12`)**: 2D `16×16` shared-memory tiled GEMM using
-///   padded `16×17` SMEM tiles (`<= 4.35 KB` SMEM per CTA) flattened across a 2D grid so arbitrary
-///   `batch_count` remains below WebGPU's 65,535 per-dimension block limit.
+/// - **Small matrices (`(m > 12 || n > 12) && (m < 32 || n < 32)`)**: multi-tile-per-CTA `16×16`
+///   SMEM kernel with `4×4` register blocking (`16` threads per tile, `2`–`4` tiles per CTA =
+///   `32`–`64` threads/CTA, `<= 8.7 KB` SMEM) cutting SMEM/LDS reads per FMA by `4×` and using a
+///   single barrier when `k <= 16`.
+/// - **Medium/large matrices (`m >= 32 && n >= 32`)**: `32×32` output-tiled SMEM kernel with
+///   `4×4` register blocking (`8×8 = 64` threads/CTA, `k_tile = 16`, `<= 8.6 KB` SMEM) halving
+///   global memory traffic vs `16×16` tiles.
 ///
 /// When `beta == 0`, existing entries of `C_b` are not read (safe for uninitialized `c` or buffers
 /// containing `NaN`/`Inf`).
@@ -836,16 +1636,18 @@ pub fn gemm_strided_batched<F: Float + CubeElement + num_traits::Float>(
                 beta_is_zero,
             );
         }
-    } else {
-        let tm = m.div_ceil(BATCH_TILE);
-        let tn = n.div_ceil(BATCH_TILE);
+    } else if m >= 32 && n >= 32 {
+        let tm = m.div_ceil(32);
+        let tn = n.div_ceil(32);
         let total_blocks = batch * tm * tn;
         let (cc, gx) = grid_2d_blocks(total_blocks);
+        let full_tile =
+            m.is_multiple_of(32) && n.is_multiple_of(32) && ka > 0 && ka.is_multiple_of(16);
         unsafe {
-            gemm_batched_tiled_kernel::launch_unchecked::<F>(
+            gemm_batched_reg32_kernel::launch_unchecked::<F>(
                 client,
                 cc,
-                CubeDim::new_2d(BATCH_TILE as u32, BATCH_TILE as u32),
+                CubeDim::new_2d(8, 8),
                 a.as_array_arg(),
                 b.as_array_arg(),
                 c.as_array_arg(),
@@ -867,6 +1669,55 @@ pub fn gemm_strided_batched<F: Float + CubeElement + num_traits::Float>(
                 ta,
                 tb,
                 beta_is_zero,
+                full_tile,
+            );
+        }
+    } else {
+        let tm = m.div_ceil(BATCH_TILE);
+        let tn = n.div_ceil(BATCH_TILE);
+        let total_blocks = batch * tm * tn;
+        let max_smem = client.properties().hardware.max_shared_memory_size;
+        let m_per_cta = if size_of::<F>() <= 4 || max_smem >= 20 * 1024 {
+            4usize
+        } else {
+            2usize
+        };
+        let num_ctas = total_blocks.div_ceil(m_per_cta);
+        let (cc, gx) = grid_2d_blocks(num_ctas);
+        let single_k_tile = ka > 0 && ka <= BATCH_TILE;
+        let full_tile = m.is_multiple_of(BATCH_TILE)
+            && n.is_multiple_of(BATCH_TILE)
+            && ka > 0
+            && ka.is_multiple_of(BATCH_TILE);
+        unsafe {
+            gemm_batched_reg16_kernel::launch_unchecked::<F>(
+                client,
+                cc,
+                CubeDim::new_2d(16, m_per_cta as u32),
+                a.as_array_arg(),
+                b.as_array_arg(),
+                c.as_array_arg(),
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
+                m as u32,
+                n as u32,
+                ka as u32,
+                a.ld() as u32,
+                b.ld() as u32,
+                c.ld() as u32,
+                a.stride() as u32,
+                b.stride() as u32,
+                c.stride() as u32,
+                tm as u32,
+                tn as u32,
+                total_blocks as u32,
+                gx,
+                ta,
+                tb,
+                beta_is_zero,
+                single_k_tile,
+                full_tile,
+                m_per_cta,
             );
         }
     }
@@ -2867,7 +3718,8 @@ impl BatchedLuStatus {
 }
 
 /// Multi-matrix-per-CTA bank-conflict-free SMEM batched LU factorization with partial pivoting
-/// (`n <= 32`). Every thread hits all `sync_cube()` barriers unconditionally.
+/// (`n <= 32`). When `use_plane` is true (`plane_dim >= tile`), pivot argmax uses zero-barrier
+/// butterfly `plane_shuffle_xor` across all `tile` lanes, cutting barriers from 3 to 2 per column.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn getrf_batched_smem_kernel<F: Float>(
@@ -2881,9 +3733,11 @@ fn getrf_batched_smem_kernel<F: Float>(
     grid_x_u32: u32,
     #[comptime] tile: usize,
     #[comptime] m_per_cta: usize,
+    #[comptime] use_plane: bool,
 ) {
-    let tx = UNIT_POS_X as usize;
-    let ty = UNIT_POS_Y as usize;
+    let tid = UNIT_POS_X as usize;
+    let tx = tid % tile;
+    let ty = tid / tile;
     let cta_idx = (CUBE_POS_X + CUBE_POS_Y * grid_x_u32) as usize;
     let b = cta_idx * m_per_cta + ty;
     let batch = batch_u32 as usize;
@@ -2898,10 +3752,12 @@ fn getrf_batched_smem_kernel<F: Float>(
 
     let sm_stride = comptime!(tile + 1);
     let mut s_a = Shared::<[F]>::new_slice(comptime!(m_per_cta * tile * (tile + 1)));
-    let mut s_piv_row = Shared::<[u32]>::new_slice(comptime!(m_per_cta));
-    let mut s_inv_diag = Shared::<[F]>::new_slice(comptime!(m_per_cta));
-    let mut s_fail = Shared::<[u32]>::new_slice(comptime!(m_per_cta));
+    let mut s_piv = Shared::<[u32]>::new_slice(comptime!(m_per_cta * tile));
+    let mut s_piv_row =
+        Shared::<[u32]>::new_slice(comptime!(if use_plane { 1 } else { m_per_cta }));
+    let mut s_inv_diag = Shared::<[F]>::new_slice(comptime!(if use_plane { 1 } else { m_per_cta }));
     let a_off = ty * tile * sm_stride;
+    let piv_off = ty * tile;
 
     // Coalesced load of n x n matrix into SMEM (column-major with sm_stride = tile + 1).
     if valid_b && tx < n {
@@ -2911,51 +3767,115 @@ fn getrf_batched_smem_kernel<F: Float>(
             c += 1;
         }
     }
-    if tx == 0 {
-        s_fail[ty] = 0u32;
-    }
+    let mut fail_col = 0u32;
     sync_cube();
 
     let mut k = 0usize;
     while k < n {
-        // Thread 0 selects partial pivot in column k over rows k..n (in-SMEM, <= 32 elems).
-        if tx == 0 {
-            let mut piv = k;
-            let mut best = F::new(-1.0_f32);
-            if valid_b {
-                let mut i = k;
-                while i < n {
-                    let v = F::abs(s_a[a_off + k * sm_stride + i]);
-                    if v > best {
-                        best = v;
-                        piv = i;
-                    }
-                    i += 1;
-                }
-                pivots[b * n + k] = piv as u32;
-            }
-            s_piv_row[ty] = piv as u32;
-            if valid_b && best == F::new(0.0_f32) {
-                if s_fail[ty] == 0u32 {
-                    s_fail[ty] = (k + 1) as u32;
-                }
-                s_inv_diag[ty] = F::new(0.0_f32);
-            } else if valid_b {
-                let diag = s_a[a_off + k * sm_stride + piv];
-                s_inv_diag[ty] = F::new(1.0_f32) / diag;
-            } else {
-                s_inv_diag[ty] = F::new(0.0_f32);
-            }
-        }
-        sync_cube();
+        #[allow(unused_assignments)]
+        let mut piv = k;
+        let mut inv_diag = F::new(0.0_f32);
 
-        let piv = s_piv_row[ty] as usize;
-        let inv_diag = s_inv_diag[ty];
+        if comptime!(use_plane) {
+            let lane_base = UNIT_POS_PLANE - (tx as u32);
+            let mut col_k_val = F::new(0.0_f32);
+            let mut best_v = F::new(-1.0_f32);
+            let mut best_i = tx as u32;
+            if valid_b && tx < n {
+                col_k_val = s_a[a_off + k * sm_stride + tx];
+                if tx >= k {
+                    best_v = F::abs(col_k_val);
+                }
+            }
+            if comptime!(tile >= 32) {
+                let ov = plane_shuffle_xor(best_v, 16u32);
+                let oi = plane_shuffle_xor(best_i, 16u32);
+                if ov > best_v || (ov == best_v && oi < best_i) {
+                    best_v = ov;
+                    best_i = oi;
+                }
+            }
+            if comptime!(tile >= 16) {
+                let ov = plane_shuffle_xor(best_v, 8u32);
+                let oi = plane_shuffle_xor(best_i, 8u32);
+                if ov > best_v || (ov == best_v && oi < best_i) {
+                    best_v = ov;
+                    best_i = oi;
+                }
+            }
+            let ov4 = plane_shuffle_xor(best_v, 4u32);
+            let oi4 = plane_shuffle_xor(best_i, 4u32);
+            if ov4 > best_v || (ov4 == best_v && oi4 < best_i) {
+                best_v = ov4;
+                best_i = oi4;
+            }
+            let ov2 = plane_shuffle_xor(best_v, 2u32);
+            let oi2 = plane_shuffle_xor(best_i, 2u32);
+            if ov2 > best_v || (ov2 == best_v && oi2 < best_i) {
+                best_v = ov2;
+                best_i = oi2;
+            }
+            let ov1 = plane_shuffle_xor(best_v, 1u32);
+            let oi1 = plane_shuffle_xor(best_i, 1u32);
+            if ov1 > best_v || (ov1 == best_v && oi1 < best_i) {
+                best_v = ov1;
+                best_i = oi1;
+            }
+            let diag = plane_shuffle(col_k_val, lane_base + best_i);
+            piv = best_i as usize;
+            if valid_b {
+                if best_v == F::new(0.0_f32) {
+                    if tx == 0 && fail_col == 0u32 {
+                        fail_col = (k + 1) as u32;
+                    }
+                    inv_diag = F::new(0.0_f32);
+                } else {
+                    inv_diag = F::new(1.0_f32) / diag;
+                }
+                if tx == 0 {
+                    s_piv[piv_off + k] = best_i;
+                }
+            }
+        } else {
+            // Portable serial pivot selection on thread 0 (no plane ops required).
+            if tx == 0 {
+                let mut best_p = k;
+                let mut best = F::new(-1.0_f32);
+                if valid_b {
+                    let mut i = k;
+                    while i < n {
+                        let v = F::abs(s_a[a_off + k * sm_stride + i]);
+                        if v > best {
+                            best = v;
+                            best_p = i;
+                        }
+                        i += 1;
+                    }
+                    s_piv[piv_off + k] = best_p as u32;
+                }
+                s_piv_row[ty] = best_p as u32;
+                if valid_b && best == F::new(0.0_f32) {
+                    if fail_col == 0u32 {
+                        fail_col = (k + 1) as u32;
+                    }
+                    s_inv_diag[ty] = F::new(0.0_f32);
+                } else if valid_b {
+                    let diag = s_a[a_off + k * sm_stride + best_p];
+                    s_inv_diag[ty] = F::new(1.0_f32) / diag;
+                } else {
+                    s_inv_diag[ty] = F::new(0.0_f32);
+                }
+            }
+            sync_cube();
+            piv = s_piv_row[ty] as usize;
+            inv_diag = s_inv_diag[ty];
+        }
 
         // Parallel row swap across all n columns (thread tx swaps column tx).
         if valid_b && piv != k && tx < n {
             let tmp = s_a[a_off + tx * sm_stride + k];
-            s_a[a_off + tx * sm_stride + k] = s_a[a_off + tx * sm_stride + piv];
+            let v_piv = s_a[a_off + tx * sm_stride + piv];
+            s_a[a_off + tx * sm_stride + k] = v_piv;
             s_a[a_off + tx * sm_stride + piv] = tmp;
         }
         sync_cube();
@@ -2967,7 +3887,8 @@ fn getrf_batched_smem_kernel<F: Float>(
             let mut c = k + 1;
             while c < n {
                 let u_kc = s_a[a_off + c * sm_stride + k];
-                s_a[a_off + c * sm_stride + tx] -= l_ik * u_kc;
+                let cur = s_a[a_off + c * sm_stride + tx];
+                s_a[a_off + c * sm_stride + tx] = fma(-l_ik, u_kc, cur);
                 c += 1;
             }
         }
@@ -2975,8 +3896,9 @@ fn getrf_batched_smem_kernel<F: Float>(
         k += 1;
     }
 
-    // Coalesced store back to global memory.
+    // Coalesced store of LU factor, pivots, and status back to global memory.
     if valid_b && tx < n {
+        pivots[b * n + tx] = s_piv[piv_off + tx];
         let mut c = 0usize;
         while c < n {
             a[a_base + tx + c * lda] = s_a[a_off + c * sm_stride + tx];
@@ -2984,7 +3906,837 @@ fn getrf_batched_smem_kernel<F: Float>(
         }
     }
     if valid_b && tx == 0 {
-        info[b] = s_fail[ty];
+        info[b] = fail_col;
+    }
+}
+
+/// Broadcast element at row `idx` (`0..tile`) from a column `(v0, v1)` distributed across 32 lanes
+/// (`rows_per_lane` in `{1, 2}`).
+#[cube]
+fn lu_warp_read_row<F: Float>(
+    v0: F,
+    v1: F,
+    idx: usize,
+    lane_base: u32,
+    #[comptime] rows_per_lane: usize,
+) -> F {
+    let idx_lane = (idx & 31usize) as u32;
+    let r0 = plane_shuffle(v0, lane_base + idx_lane);
+    if comptime!(rows_per_lane == 2) {
+        let r1 = plane_shuffle(v1, lane_base + idx_lane);
+        if idx < 32usize { r0 } else { r1 }
+    } else {
+        r0
+    }
+}
+
+/// Swap rows `k` and `piv` inside a 32-lane register column `(v0, v1)` and return
+/// `(new_v0, new_v1, val_piv)` where `val_piv` is the element moved into row `k` (`U[k, c]`).
+#[cube]
+fn lu_warp_swap_col<F: Float>(
+    v0: F,
+    v1: F,
+    k: usize,
+    piv: usize,
+    tx: usize,
+    lane_base: u32,
+    #[comptime] rows_per_lane: usize,
+) -> (F, F, F) {
+    let val_piv = lu_warp_read_row::<F>(v0, v1, piv, lane_base, rows_per_lane);
+    let val_k = lu_warp_read_row::<F>(v0, v1, k, lane_base, rows_per_lane);
+    let mut nv0 = v0;
+    let mut nv1 = v1;
+    if piv != k {
+        if tx == k {
+            nv0 = val_piv;
+        } else if tx == piv {
+            nv0 = val_k;
+        }
+        if comptime!(rows_per_lane == 2) {
+            let r1 = tx + 32usize;
+            if r1 == k {
+                nv1 = val_piv;
+            } else if r1 == piv {
+                nv1 = val_k;
+            }
+        }
+    }
+    (nv0, nv1, val_piv)
+}
+
+/// 32-lane butterfly argmax on register column `(v0, v1)` over rows `k..n`.
+/// Returns `(max_abs, pivot_row_u32, raw_pivot_val)` identically across all 32 lanes.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn lu_warp_argmax_col<F: Float>(
+    v0: F,
+    v1: F,
+    k: usize,
+    n: usize,
+    tx: usize,
+    valid_b: bool,
+    lane_base: u32,
+    #[comptime] rows_per_lane: usize,
+) -> (F, u32, F) {
+    let mut best_v = F::new(-1.0_f32);
+    let mut best_i = tx as u32;
+    let mut best_raw = F::new(0.0_f32);
+    if valid_b && tx >= k && tx < n {
+        best_v = F::abs(v0);
+        best_i = tx as u32;
+        best_raw = v0;
+    }
+    if comptime!(rows_per_lane == 2) {
+        let r1 = tx + 32usize;
+        if valid_b && r1 >= k && r1 < n {
+            let av1 = F::abs(v1);
+            if av1 > best_v {
+                best_v = av1;
+                best_i = r1 as u32;
+                best_raw = v1;
+            }
+        }
+    }
+
+    let mut win_lane = tx as u32;
+    let ov16 = plane_shuffle_xor(best_v, 16u32);
+    let oi16 = plane_shuffle_xor(best_i, 16u32);
+    let ow16 = plane_shuffle_xor(win_lane, 16u32);
+    if ov16 > best_v || (ov16 == best_v && oi16 < best_i) {
+        best_v = ov16;
+        best_i = oi16;
+        win_lane = ow16;
+    }
+    let ov8 = plane_shuffle_xor(best_v, 8u32);
+    let oi8 = plane_shuffle_xor(best_i, 8u32);
+    let ow8 = plane_shuffle_xor(win_lane, 8u32);
+    if ov8 > best_v || (ov8 == best_v && oi8 < best_i) {
+        best_v = ov8;
+        best_i = oi8;
+        win_lane = ow8;
+    }
+    let ov4 = plane_shuffle_xor(best_v, 4u32);
+    let oi4 = plane_shuffle_xor(best_i, 4u32);
+    let ow4 = plane_shuffle_xor(win_lane, 4u32);
+    if ov4 > best_v || (ov4 == best_v && oi4 < best_i) {
+        best_v = ov4;
+        best_i = oi4;
+        win_lane = ow4;
+    }
+    let ov2 = plane_shuffle_xor(best_v, 2u32);
+    let oi2 = plane_shuffle_xor(best_i, 2u32);
+    let ow2 = plane_shuffle_xor(win_lane, 2u32);
+    if ov2 > best_v || (ov2 == best_v && oi2 < best_i) {
+        best_v = ov2;
+        best_i = oi2;
+        win_lane = ow2;
+    }
+    let ov1 = plane_shuffle_xor(best_v, 1u32);
+    let oi1 = plane_shuffle_xor(best_i, 1u32);
+    let ow1 = plane_shuffle_xor(win_lane, 1u32);
+    if ov1 > best_v || (ov1 == best_v && oi1 < best_i) {
+        best_v = ov1;
+        best_i = oi1;
+        win_lane = ow1;
+    }
+
+    let diag = plane_shuffle(best_raw, lane_base + win_lane);
+    (best_v, best_i, diag)
+}
+
+/// High-occupancy right-looking blocked SMEM batched LU factorization (`16 < n <= 64`, `tile` in
+/// `{32, 64}`) using `CubeDim = (32, col_workers)` with `rows_per_lane = tile / 32`.
+///
+/// When `use_plane` is enabled (`plane_dim >= 32`), processes `nb = 4` columns per block:
+/// 1. **Register-resident 4-column panel** (`ty == 0`): factors 4 columns entirely in registers
+///    via `plane_shuffle_xor` / `plane_shuffle` with **0 barriers** inside the panel and
+///    single-thread `1.0 / diag` reciprocals, then writes the factored `n × 4` panel to `s_a`.
+/// 2. **Parallel row swaps + 4×4 forward TRSM** (`tid < n`): every non-panel column applies the
+///    4 row swaps and (for `c >= k0 + 4`) solves `L_panel \ A[k0..k0+4, c]` in parallel.
+/// 3. **Rank-4 GEMM trailing update** (all `col_workers` warps): loads `L[:, k0..k0+4]` into
+///    registers and performs 4 back-to-back FMAs per SMEM read-modify-write (`4×` less SMEM
+///    traffic and `2.67×` fewer CTA barriers than unblocked LU).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn getrf_batched_smem_wide_kernel<F: Float>(
+    a: &mut [F],
+    pivots: &mut [u32],
+    info: &mut [u32],
+    n_u32: u32,
+    lda_u32: u32,
+    stride_a_u32: u32,
+    batch_u32: u32,
+    grid_x_u32: u32,
+    #[comptime] tile: usize,
+    #[comptime] rows_per_lane: usize,
+    #[comptime] col_workers: usize,
+    #[comptime] use_plane: bool,
+) {
+    let tid = UNIT_POS_X as usize;
+    let tx = tid & 31usize; // 0..32
+    let ty = tid >> 5usize; // 0..col_workers
+    let b = (CUBE_POS_X + CUBE_POS_Y * grid_x_u32) as usize;
+    let batch = batch_u32 as usize;
+    let n = n_u32 as usize;
+    let lda = lda_u32 as usize;
+    let stride_a = stride_a_u32 as usize;
+    let valid_b = b < batch;
+    let mut a_base = 0usize;
+    if valid_b {
+        a_base = b * stride_a;
+    }
+
+    let sm_stride = comptime!(tile + 1);
+    let red_len = comptime!(if use_plane { 1usize } else { 32usize });
+    let mut s_a = Shared::<[F]>::new_slice(comptime!(tile * (tile + 1)));
+    let mut s_piv = Shared::<[u32]>::new_slice(tile);
+    let mut s_blk_piv = Shared::<[u32]>::new_slice(4usize);
+    let mut s_ok = Shared::<[u32]>::new_slice(1usize);
+    let mut s_inv = Shared::<[F]>::new_slice(1usize);
+    let mut s_red_v = Shared::<[F]>::new_slice(red_len);
+    let mut s_red_raw = Shared::<[F]>::new_slice(red_len);
+    let mut s_red_i = Shared::<[u32]>::new_slice(red_len);
+
+    // Parallel coalesced load of n x n matrix into bank-conflict-free SMEM.
+    if valid_b {
+        let mut c = ty;
+        while c < n {
+            if tx < n {
+                s_a[c * sm_stride + tx] = a[a_base + tx + c * lda];
+            }
+            if comptime!(rows_per_lane == 2) {
+                let r1 = tx + 32usize;
+                if r1 < n {
+                    s_a[c * sm_stride + r1] = a[a_base + r1 + c * lda];
+                }
+            }
+            c += col_workers;
+        }
+    }
+    if tx == 0 && ty == 0 {
+        s_ok[0] = 0u32;
+    }
+    let mut fail_col = 0u32;
+    sync_cube();
+
+    let mut k = 0usize;
+
+    // Right-looking nb = 4 blocked fast path on plane-capable GPUs (zero barriers inside panel).
+    if comptime!(use_plane) {
+        while k + 4usize <= n {
+            let k0 = k;
+            let k1 = k + 1usize;
+            let k2 = k + 2usize;
+            let k3 = k + 3usize;
+
+            // Step 1: Register-resident 4-column panel factorization on warp ty == 0.
+            if ty == 0 {
+                let lane_base = UNIT_POS_PLANE - (tx as u32);
+                let mut p0 = F::new(0.0_f32);
+                let mut p1 = F::new(0.0_f32);
+                let mut p2 = F::new(0.0_f32);
+                let mut p3 = F::new(0.0_f32);
+                let mut q0 = F::new(0.0_f32);
+                let mut q1 = F::new(0.0_f32);
+                let mut q2 = F::new(0.0_f32);
+                let mut q3 = F::new(0.0_f32);
+                if valid_b && tx < n {
+                    p0 = s_a[k0 * sm_stride + tx];
+                    p1 = s_a[k1 * sm_stride + tx];
+                    p2 = s_a[k2 * sm_stride + tx];
+                    p3 = s_a[k3 * sm_stride + tx];
+                }
+                if comptime!(rows_per_lane == 2) {
+                    let r1 = tx + 32usize;
+                    if valid_b && r1 < n {
+                        q0 = s_a[k0 * sm_stride + r1];
+                        q1 = s_a[k1 * sm_stride + r1];
+                        q2 = s_a[k2 * sm_stride + r1];
+                        q3 = s_a[k3 * sm_stride + r1];
+                    }
+                }
+
+                // Panel column 0 (k0)
+                let (bv0, bi0, d0) =
+                    lu_warp_argmax_col::<F>(p0, q0, k0, n, tx, valid_b, lane_base, rows_per_lane);
+                let piv0 = bi0 as usize;
+                let ok0 = bv0 > F::new(0.0_f32);
+                let mut inv0 = F::new(0.0_f32);
+                if valid_b && tx == 0 {
+                    s_piv[k0] = bi0;
+                    s_blk_piv[0] = bi0;
+                    if ok0 {
+                        inv0 = F::new(1.0_f32) / d0;
+                    } else if fail_col == 0u32 {
+                        fail_col = (k0 + 1) as u32;
+                    }
+                }
+                inv0 = plane_shuffle(inv0, lane_base);
+                let (np0, nq0, _) =
+                    lu_warp_swap_col::<F>(p0, q0, k0, piv0, tx, lane_base, rows_per_lane);
+                let (np1, nq1, u01) =
+                    lu_warp_swap_col::<F>(p1, q1, k0, piv0, tx, lane_base, rows_per_lane);
+                let (np2, nq2, u02) =
+                    lu_warp_swap_col::<F>(p2, q2, k0, piv0, tx, lane_base, rows_per_lane);
+                let (np3, nq3, u03) =
+                    lu_warp_swap_col::<F>(p3, q3, k0, piv0, tx, lane_base, rows_per_lane);
+                p0 = np0;
+                q0 = nq0;
+                p1 = np1;
+                q1 = nq1;
+                p2 = np2;
+                q2 = nq2;
+                p3 = np3;
+                q3 = nq3;
+                if valid_b && ok0 {
+                    if tx > k0 && tx < n {
+                        p0 = p0 * inv0;
+                        p1 = fma(-p0, u01, p1);
+                        p2 = fma(-p0, u02, p2);
+                        p3 = fma(-p0, u03, p3);
+                    }
+                    if comptime!(rows_per_lane == 2) {
+                        let r1 = tx + 32usize;
+                        if r1 > k0 && r1 < n {
+                            q0 = q0 * inv0;
+                            q1 = fma(-q0, u01, q1);
+                            q2 = fma(-q0, u02, q2);
+                            q3 = fma(-q0, u03, q3);
+                        }
+                    }
+                }
+
+                // Panel column 1 (k1)
+                let (bv1, bi1, d1) =
+                    lu_warp_argmax_col::<F>(p1, q1, k1, n, tx, valid_b, lane_base, rows_per_lane);
+                let piv1 = bi1 as usize;
+                let ok1 = bv1 > F::new(0.0_f32);
+                let mut inv1 = F::new(0.0_f32);
+                if valid_b && tx == 0 {
+                    s_piv[k1] = bi1;
+                    s_blk_piv[1] = bi1;
+                    if ok1 {
+                        inv1 = F::new(1.0_f32) / d1;
+                    } else if fail_col == 0u32 {
+                        fail_col = (k1 + 1) as u32;
+                    }
+                }
+                inv1 = plane_shuffle(inv1, lane_base);
+                let (np0, nq0, _) =
+                    lu_warp_swap_col::<F>(p0, q0, k1, piv1, tx, lane_base, rows_per_lane);
+                let (np1, nq1, _) =
+                    lu_warp_swap_col::<F>(p1, q1, k1, piv1, tx, lane_base, rows_per_lane);
+                let (np2, nq2, u12) =
+                    lu_warp_swap_col::<F>(p2, q2, k1, piv1, tx, lane_base, rows_per_lane);
+                let (np3, nq3, u13) =
+                    lu_warp_swap_col::<F>(p3, q3, k1, piv1, tx, lane_base, rows_per_lane);
+                p0 = np0;
+                q0 = nq0;
+                p1 = np1;
+                q1 = nq1;
+                p2 = np2;
+                q2 = nq2;
+                p3 = np3;
+                q3 = nq3;
+                if valid_b && ok1 {
+                    if tx > k1 && tx < n {
+                        p1 = p1 * inv1;
+                        p2 = fma(-p1, u12, p2);
+                        p3 = fma(-p1, u13, p3);
+                    }
+                    if comptime!(rows_per_lane == 2) {
+                        let r1 = tx + 32usize;
+                        if r1 > k1 && r1 < n {
+                            q1 = q1 * inv1;
+                            q2 = fma(-q1, u12, q2);
+                            q3 = fma(-q1, u13, q3);
+                        }
+                    }
+                }
+
+                // Panel column 2 (k2)
+                let (bv2, bi2, d2) =
+                    lu_warp_argmax_col::<F>(p2, q2, k2, n, tx, valid_b, lane_base, rows_per_lane);
+                let piv2 = bi2 as usize;
+                let ok2 = bv2 > F::new(0.0_f32);
+                let mut inv2 = F::new(0.0_f32);
+                if valid_b && tx == 0 {
+                    s_piv[k2] = bi2;
+                    s_blk_piv[2] = bi2;
+                    if ok2 {
+                        inv2 = F::new(1.0_f32) / d2;
+                    } else if fail_col == 0u32 {
+                        fail_col = (k2 + 1) as u32;
+                    }
+                }
+                inv2 = plane_shuffle(inv2, lane_base);
+                let (np0, nq0, _) =
+                    lu_warp_swap_col::<F>(p0, q0, k2, piv2, tx, lane_base, rows_per_lane);
+                let (np1, nq1, _) =
+                    lu_warp_swap_col::<F>(p1, q1, k2, piv2, tx, lane_base, rows_per_lane);
+                let (np2, nq2, _) =
+                    lu_warp_swap_col::<F>(p2, q2, k2, piv2, tx, lane_base, rows_per_lane);
+                let (np3, nq3, u23) =
+                    lu_warp_swap_col::<F>(p3, q3, k2, piv2, tx, lane_base, rows_per_lane);
+                p0 = np0;
+                q0 = nq0;
+                p1 = np1;
+                q1 = nq1;
+                p2 = np2;
+                q2 = nq2;
+                p3 = np3;
+                q3 = nq3;
+                if valid_b && ok2 {
+                    if tx > k2 && tx < n {
+                        p2 = p2 * inv2;
+                        p3 = fma(-p2, u23, p3);
+                    }
+                    if comptime!(rows_per_lane == 2) {
+                        let r1 = tx + 32usize;
+                        if r1 > k2 && r1 < n {
+                            q2 = q2 * inv2;
+                            q3 = fma(-q2, u23, q3);
+                        }
+                    }
+                }
+
+                // Panel column 3 (k3)
+                let (bv3, bi3, d3) =
+                    lu_warp_argmax_col::<F>(p3, q3, k3, n, tx, valid_b, lane_base, rows_per_lane);
+                let piv3 = bi3 as usize;
+                let ok3 = bv3 > F::new(0.0_f32);
+                let mut inv3 = F::new(0.0_f32);
+                if valid_b && tx == 0 {
+                    s_piv[k3] = bi3;
+                    s_blk_piv[3] = bi3;
+                    if ok3 {
+                        inv3 = F::new(1.0_f32) / d3;
+                    } else if fail_col == 0u32 {
+                        fail_col = (k3 + 1) as u32;
+                    }
+                }
+                inv3 = plane_shuffle(inv3, lane_base);
+                let (np0, nq0, _) =
+                    lu_warp_swap_col::<F>(p0, q0, k3, piv3, tx, lane_base, rows_per_lane);
+                let (np1, nq1, _) =
+                    lu_warp_swap_col::<F>(p1, q1, k3, piv3, tx, lane_base, rows_per_lane);
+                let (np2, nq2, _) =
+                    lu_warp_swap_col::<F>(p2, q2, k3, piv3, tx, lane_base, rows_per_lane);
+                let (np3, nq3, _) =
+                    lu_warp_swap_col::<F>(p3, q3, k3, piv3, tx, lane_base, rows_per_lane);
+                p0 = np0;
+                q0 = nq0;
+                p1 = np1;
+                q1 = nq1;
+                p2 = np2;
+                q2 = nq2;
+                p3 = np3;
+                q3 = nq3;
+                if valid_b && ok3 {
+                    if tx > k3 && tx < n {
+                        p3 = p3 * inv3;
+                    }
+                    if comptime!(rows_per_lane == 2) {
+                        let r1 = tx + 32usize;
+                        if r1 > k3 && r1 < n {
+                            q3 = q3 * inv3;
+                        }
+                    }
+                }
+
+                // Store factored 4-column panel back to SMEM.
+                if valid_b && tx < n {
+                    s_a[k0 * sm_stride + tx] = p0;
+                    s_a[k1 * sm_stride + tx] = p1;
+                    s_a[k2 * sm_stride + tx] = p2;
+                    s_a[k3 * sm_stride + tx] = p3;
+                }
+                if comptime!(rows_per_lane == 2) {
+                    let r1 = tx + 32usize;
+                    if valid_b && r1 < n {
+                        s_a[k0 * sm_stride + r1] = q0;
+                        s_a[k1 * sm_stride + r1] = q1;
+                        s_a[k2 * sm_stride + r1] = q2;
+                        s_a[k3 * sm_stride + r1] = q3;
+                    }
+                }
+            }
+            sync_cube(); // Barrier #1: panel + s_blk_piv ready
+
+            // Step 2a: Apply 4 sequential row swaps to all non-panel columns + 4x4 forward TRSM.
+            let k_next = k0 + 4usize;
+            if valid_b && tid < n && (tid < k0 || tid >= k_next) {
+                let col_off = tid * sm_stride;
+                let piv0 = s_blk_piv[0] as usize;
+                let piv1 = s_blk_piv[1] as usize;
+                let piv2 = s_blk_piv[2] as usize;
+                let piv3 = s_blk_piv[3] as usize;
+                if piv0 != k0 {
+                    let t = s_a[col_off + k0];
+                    let v = s_a[col_off + piv0];
+                    s_a[col_off + k0] = v;
+                    s_a[col_off + piv0] = t;
+                }
+                if piv1 != k1 {
+                    let t = s_a[col_off + k1];
+                    let v = s_a[col_off + piv1];
+                    s_a[col_off + k1] = v;
+                    s_a[col_off + piv1] = t;
+                }
+                if piv2 != k2 {
+                    let t = s_a[col_off + k2];
+                    let v = s_a[col_off + piv2];
+                    s_a[col_off + k2] = v;
+                    s_a[col_off + piv2] = t;
+                }
+                if piv3 != k3 {
+                    let t = s_a[col_off + k3];
+                    let v = s_a[col_off + piv3];
+                    s_a[col_off + k3] = v;
+                    s_a[col_off + piv3] = t;
+                }
+                if tid >= k_next {
+                    let u0 = s_a[col_off + k0];
+                    let mut u1 = s_a[col_off + k1];
+                    let mut u2 = s_a[col_off + k2];
+                    let mut u3 = s_a[col_off + k3];
+                    u1 = fma(-s_a[k0 * sm_stride + k1], u0, u1);
+                    u2 = fma(-s_a[k0 * sm_stride + k2], u0, u2);
+                    u3 = fma(-s_a[k0 * sm_stride + k3], u0, u3);
+                    u2 = fma(-s_a[k1 * sm_stride + k2], u1, u2);
+                    u3 = fma(-s_a[k1 * sm_stride + k3], u1, u3);
+                    u3 = fma(-s_a[k2 * sm_stride + k3], u2, u3);
+                    s_a[col_off + k1] = u1;
+                    s_a[col_off + k2] = u2;
+                    s_a[col_off + k3] = u3;
+                }
+            }
+            sync_cube(); // Barrier #2: swaps & U_panel ready
+
+            // Step 2b: Parallel rank-4 GEMM trailing Schur update across all col_workers warps.
+            if k_next < n {
+                if valid_b {
+                    let active0 = tx >= k_next && tx < n;
+                    let mut l0_0 = F::new(0.0_f32);
+                    let mut l0_1 = F::new(0.0_f32);
+                    let mut l0_2 = F::new(0.0_f32);
+                    let mut l0_3 = F::new(0.0_f32);
+                    if active0 {
+                        l0_0 = s_a[k0 * sm_stride + tx];
+                        l0_1 = s_a[k1 * sm_stride + tx];
+                        l0_2 = s_a[k2 * sm_stride + tx];
+                        l0_3 = s_a[k3 * sm_stride + tx];
+                    }
+                    if comptime!(rows_per_lane == 2) {
+                        let r1 = tx + 32usize;
+                        let active1 = r1 >= k_next && r1 < n;
+                        let mut l1_0 = F::new(0.0_f32);
+                        let mut l1_1 = F::new(0.0_f32);
+                        let mut l1_2 = F::new(0.0_f32);
+                        let mut l1_3 = F::new(0.0_f32);
+                        if active1 {
+                            l1_0 = s_a[k0 * sm_stride + r1];
+                            l1_1 = s_a[k1 * sm_stride + r1];
+                            l1_2 = s_a[k2 * sm_stride + r1];
+                            l1_3 = s_a[k3 * sm_stride + r1];
+                        }
+                        if active0 || active1 {
+                            let mut c = k_next + ty;
+                            while c < n {
+                                let c_off = c * sm_stride;
+                                let u0 = s_a[c_off + k0];
+                                let u1 = s_a[c_off + k1];
+                                let u2 = s_a[c_off + k2];
+                                let u3 = s_a[c_off + k3];
+                                if active0 {
+                                    let mut a0 = s_a[c_off + tx];
+                                    a0 = fma(-l0_0, u0, a0);
+                                    a0 = fma(-l0_1, u1, a0);
+                                    a0 = fma(-l0_2, u2, a0);
+                                    a0 = fma(-l0_3, u3, a0);
+                                    s_a[c_off + tx] = a0;
+                                }
+                                if active1 {
+                                    let mut a1 = s_a[c_off + r1];
+                                    a1 = fma(-l1_0, u0, a1);
+                                    a1 = fma(-l1_1, u1, a1);
+                                    a1 = fma(-l1_2, u2, a1);
+                                    a1 = fma(-l1_3, u3, a1);
+                                    s_a[c_off + r1] = a1;
+                                }
+                                c += col_workers;
+                            }
+                        }
+                    } else if active0 {
+                        let mut c = k_next + ty;
+                        while c < n {
+                            let c_off = c * sm_stride;
+                            let u0 = s_a[c_off + k0];
+                            let u1 = s_a[c_off + k1];
+                            let u2 = s_a[c_off + k2];
+                            let u3 = s_a[c_off + k3];
+                            let mut a0 = s_a[c_off + tx];
+                            a0 = fma(-l0_0, u0, a0);
+                            a0 = fma(-l0_1, u1, a0);
+                            a0 = fma(-l0_2, u2, a0);
+                            a0 = fma(-l0_3, u3, a0);
+                            s_a[c_off + tx] = a0;
+                            c += col_workers;
+                        }
+                    }
+                }
+                sync_cube(); // Barrier #3: trailing update visible for next panel
+            }
+
+            k += 4usize;
+        }
+    }
+
+    // Remainder loop (n % 4 columns for plane path, or full 0..n portable SMEM path).
+    while k < n {
+        if comptime!(use_plane) {
+            if ty == 0 {
+                let lane_base = UNIT_POS_PLANE - (tx as u32);
+                let mut v0 = F::new(0.0_f32);
+                let mut v1 = F::new(0.0_f32);
+                if valid_b && tx < n {
+                    v0 = s_a[k * sm_stride + tx];
+                }
+                if comptime!(rows_per_lane == 2) {
+                    let r1 = tx + 32usize;
+                    if valid_b && r1 < n {
+                        v1 = s_a[k * sm_stride + r1];
+                    }
+                }
+                let (best_v, best_i, diag) =
+                    lu_warp_argmax_col::<F>(v0, v1, k, n, tx, valid_b, lane_base, rows_per_lane);
+                let a_kk_old = lu_warp_read_row::<F>(v0, v1, k, lane_base, rows_per_lane);
+                let is_ok = best_v > F::new(0.0_f32);
+                let mut inv_d = F::new(0.0_f32);
+                if valid_b && tx == 0 {
+                    s_piv[k] = best_i;
+                    if is_ok {
+                        inv_d = F::new(1.0_f32) / diag;
+                        s_ok[0] = 1u32;
+                    } else {
+                        if fail_col == 0u32 {
+                            fail_col = (k + 1) as u32;
+                        }
+                        s_ok[0] = 0u32;
+                    }
+                }
+                inv_d = plane_shuffle(inv_d, lane_base);
+
+                let piv = best_i as usize;
+                if valid_b {
+                    if piv != k {
+                        if tx < n && tx != k {
+                            let tmp = s_a[tx * sm_stride + k];
+                            let vp = s_a[tx * sm_stride + piv];
+                            s_a[tx * sm_stride + k] = vp;
+                            s_a[tx * sm_stride + piv] = tmp;
+                        }
+                        if comptime!(rows_per_lane == 2) {
+                            let c1 = tx + 32usize;
+                            if c1 < n && c1 != k {
+                                let tmp = s_a[c1 * sm_stride + k];
+                                let vp = s_a[c1 * sm_stride + piv];
+                                s_a[c1 * sm_stride + k] = vp;
+                                s_a[c1 * sm_stride + piv] = tmp;
+                            }
+                        }
+                    }
+                    if is_ok {
+                        if tx == k {
+                            s_a[k * sm_stride + k] = diag;
+                        } else if tx > k && tx < n {
+                            let a_ik = if tx == piv { a_kk_old } else { v0 };
+                            s_a[k * sm_stride + tx] = a_ik * inv_d;
+                        }
+                        if comptime!(rows_per_lane == 2) {
+                            let r1 = tx + 32usize;
+                            if r1 == k {
+                                s_a[k * sm_stride + k] = diag;
+                            } else if r1 > k && r1 < n {
+                                let a_ik = if r1 == piv { a_kk_old } else { v1 };
+                                s_a[k * sm_stride + r1] = a_ik * inv_d;
+                            }
+                        }
+                    }
+                }
+            }
+            sync_cube();
+        } else {
+            // Portable SMEM tree reduction + swap + L scale on ty == 0 (no subgroup ops required).
+            if ty == 0 {
+                let mut best_v = F::new(-1.0_f32);
+                let mut best_i = tx as u32;
+                let mut best_raw = F::new(0.0_f32);
+                if valid_b && tx >= k && tx < n {
+                    let v0 = s_a[k * sm_stride + tx];
+                    best_v = F::abs(v0);
+                    best_i = tx as u32;
+                    best_raw = v0;
+                }
+                if comptime!(rows_per_lane == 2) {
+                    let r1 = tx + 32usize;
+                    if valid_b && r1 >= k && r1 < n {
+                        let v1 = s_a[k * sm_stride + r1];
+                        let av1 = F::abs(v1);
+                        if av1 > best_v {
+                            best_v = av1;
+                            best_i = r1 as u32;
+                            best_raw = v1;
+                        }
+                    }
+                }
+                s_red_v[tx] = best_v;
+                s_red_i[tx] = best_i;
+                s_red_raw[tx] = best_raw;
+            }
+            sync_cube();
+
+            let mut step = 16usize;
+            while step > 0 {
+                if ty == 0 && tx < step {
+                    let vo = s_red_v[tx + step];
+                    let io = s_red_i[tx + step];
+                    let vs = s_red_v[tx];
+                    let is = s_red_i[tx];
+                    if vo > vs || (vo == vs && io < is) {
+                        s_red_v[tx] = vo;
+                        s_red_i[tx] = io;
+                        let ro = s_red_raw[tx + step];
+                        s_red_raw[tx] = ro;
+                    }
+                }
+                sync_cube();
+                step /= 2;
+            }
+
+            if valid_b && ty == 0 && tx == 0 {
+                let bv = s_red_v[0];
+                let bi = s_red_i[0];
+                s_piv[k] = bi;
+                if bv > F::new(0.0_f32) {
+                    s_inv[0] = F::new(1.0_f32) / s_red_raw[0];
+                    s_ok[0] = 1u32;
+                } else {
+                    if fail_col == 0u32 {
+                        fail_col = (k + 1) as u32;
+                    }
+                    s_inv[0] = F::new(0.0_f32);
+                    s_ok[0] = 0u32;
+                }
+            }
+            sync_cube();
+
+            let piv = s_red_i[0] as usize;
+            if valid_b && ty == 0 && piv != k {
+                if tx < n {
+                    let tmp = s_a[tx * sm_stride + k];
+                    let vp = s_a[tx * sm_stride + piv];
+                    s_a[tx * sm_stride + k] = vp;
+                    s_a[tx * sm_stride + piv] = tmp;
+                }
+                if comptime!(rows_per_lane == 2) {
+                    let c1 = tx + 32usize;
+                    if c1 < n {
+                        let tmp = s_a[c1 * sm_stride + k];
+                        let vp = s_a[c1 * sm_stride + piv];
+                        s_a[c1 * sm_stride + k] = vp;
+                        s_a[c1 * sm_stride + piv] = tmp;
+                    }
+                }
+            }
+            sync_cube();
+
+            if valid_b && ty == 0 && s_ok[0] != 0u32 {
+                let inv_d = s_inv[0];
+                if tx > k && tx < n {
+                    s_a[k * sm_stride + tx] = s_a[k * sm_stride + tx] * inv_d;
+                }
+                if comptime!(rows_per_lane == 2) {
+                    let r1 = tx + 32usize;
+                    if r1 > k && r1 < n {
+                        s_a[k * sm_stride + r1] = s_a[k * sm_stride + r1] * inv_d;
+                    }
+                }
+            }
+            sync_cube();
+        }
+
+        if valid_b && s_ok[0] != 0u32 {
+            let active0 = tx > k && tx < n;
+            let mut l0 = F::new(0.0_f32);
+            if active0 {
+                l0 = s_a[k * sm_stride + tx];
+            }
+            if comptime!(rows_per_lane == 2) {
+                let r1 = tx + 32usize;
+                let active1 = r1 > k && r1 < n;
+                let mut l1 = F::new(0.0_f32);
+                if active1 {
+                    l1 = s_a[k * sm_stride + r1];
+                }
+                if active0 || active1 {
+                    let mut c = k + 1 + ty;
+                    while c < n {
+                        let u_kc = s_a[c * sm_stride + k];
+                        if active0 {
+                            let cur0 = s_a[c * sm_stride + tx];
+                            s_a[c * sm_stride + tx] = fma(-l0, u_kc, cur0);
+                        }
+                        if active1 {
+                            let cur1 = s_a[c * sm_stride + r1];
+                            s_a[c * sm_stride + r1] = fma(-l1, u_kc, cur1);
+                        }
+                        c += col_workers;
+                    }
+                }
+            } else if active0 {
+                let mut c = k + 1 + ty;
+                while c < n {
+                    let u_kc = s_a[c * sm_stride + k];
+                    let cur0 = s_a[c * sm_stride + tx];
+                    s_a[c * sm_stride + tx] = fma(-l0, u_kc, cur0);
+                    c += col_workers;
+                }
+            }
+        }
+        sync_cube();
+        k += 1;
+    }
+
+    // Parallel coalesced store of LU factor, pivots, and status back to global memory.
+    if valid_b {
+        if ty == 0 {
+            if tx < n {
+                pivots[b * n + tx] = s_piv[tx];
+            }
+            if comptime!(rows_per_lane == 2) {
+                let r1 = tx + 32usize;
+                if r1 < n {
+                    pivots[b * n + r1] = s_piv[r1];
+                }
+            }
+        }
+        let mut c = ty;
+        while c < n {
+            if tx < n {
+                a[a_base + tx + c * lda] = s_a[c * sm_stride + tx];
+            }
+            if comptime!(rows_per_lane == 2) {
+                let r1 = tx + 32usize;
+                if r1 < n {
+                    a[a_base + r1 + c * lda] = s_a[c * sm_stride + r1];
+                }
+            }
+            c += col_workers;
+        }
+    }
+    if valid_b && tx == 0 && ty == 0 {
+        info[b] = fail_col;
     }
 }
 
@@ -3194,27 +4946,24 @@ pub fn getrf_strided_batched_device_status<F: Float + CubeElement>(
         ));
     }
 
-    if n <= 32 {
+    let plane_dim = plane_reduction_dim(client);
+    let max_smem = client.properties().hardware.max_shared_memory_size;
+    if n <= 16 {
         let (tile, m_per_cta) = if n <= 8 {
             (8usize, 8usize)
-        } else if n <= 16 {
-            if size_of::<F>() <= 4 {
-                (16usize, 4usize)
-            } else {
-                (16usize, 2usize)
-            }
-        } else if size_of::<F>() <= 4 {
-            (32usize, 2usize)
+        } else if size_of::<F>() <= 4 || max_smem >= 12 * 1024 {
+            (16usize, 4usize)
         } else {
-            (32usize, 1usize)
+            (16usize, 2usize)
         };
+        let use_plane = plane_dim.is_some_and(|p| p >= tile as u32);
         let num_blocks = batch.div_ceil(m_per_cta);
         let (cc, gx) = grid_2d_blocks(num_blocks);
         unsafe {
             getrf_batched_smem_kernel::launch_unchecked::<F>(
                 client,
                 cc,
-                CubeDim::new_2d(tile as u32, m_per_cta as u32),
+                CubeDim::new_1d((tile * m_per_cta) as u32),
                 a.as_array_arg(),
                 pivots.as_array_arg(),
                 info.as_array_arg(),
@@ -3225,16 +4974,63 @@ pub fn getrf_strided_batched_device_status<F: Float + CubeElement>(
                 gx,
                 tile,
                 m_per_cta,
+                use_plane,
             );
         }
-    } else {
-        let block_size = if n <= 64 {
-            64usize
-        } else if n <= 128 {
-            128usize
+    } else if n <= 64 {
+        let tile = if n <= 32 { 32usize } else { 64usize };
+        let rows_per_lane = tile / 32usize;
+        let use_plane = plane_dim.is_some_and(|p| p >= 32);
+        let red_len = if use_plane { 1usize } else { 32usize };
+        let smem_need = tile * (tile + 1) * size_of::<F>()
+            + (tile + 5) * size_of::<u32>()
+            + size_of::<F>()
+            + red_len * (2 * size_of::<F>() + size_of::<u32>())
+            + 512;
+        if max_smem >= smem_need {
+            let col_workers = if tile == 64 { 8usize } else { 4usize };
+            let (cc, gx) = grid_2d_blocks(batch);
+            unsafe {
+                getrf_batched_smem_wide_kernel::launch_unchecked::<F>(
+                    client,
+                    cc,
+                    CubeDim::new_1d((32 * col_workers) as u32),
+                    a.as_array_arg(),
+                    pivots.as_array_arg(),
+                    info.as_array_arg(),
+                    n as u32,
+                    a.ld() as u32,
+                    a.stride() as u32,
+                    batch as u32,
+                    gx,
+                    tile,
+                    rows_per_lane,
+                    col_workers,
+                    use_plane,
+                );
+            }
         } else {
-            256usize
-        };
+            let block_size = 64usize;
+            let (cc, gx) = grid_2d_blocks(batch);
+            unsafe {
+                getrf_batched_general_kernel::launch_unchecked::<F>(
+                    client,
+                    cc,
+                    CubeDim::new_1d(block_size as u32),
+                    a.as_array_arg(),
+                    pivots.as_array_arg(),
+                    info.as_array_arg(),
+                    n as u32,
+                    a.ld() as u32,
+                    a.stride() as u32,
+                    batch as u32,
+                    gx,
+                    block_size,
+                );
+            }
+        }
+    } else {
+        let block_size = if n <= 128 { 128usize } else { 256usize };
         let (cc, gx) = grid_2d_blocks(batch);
         unsafe {
             getrf_batched_general_kernel::launch_unchecked::<F>(
@@ -3470,6 +5266,960 @@ fn getrs_batched_smem_kernel<F: Float>(
                 lc += 1;
             }
         }
+        c0 += col_tile;
+        if c0 < nrhs {
+            sync_cube();
+        }
+    }
+}
+
+/// Sub-warp parallel-row batched LU solve (`n <= 64`, `rows_per_lane` in `{1, 2}`) using
+/// register-resident RHS strips (`col_tile` in `{1, 4}`), coalesced column loads of `LU`,
+/// and zero-barrier `plane_shuffle` / `plane_shuffle_xor` triangular solves.
+///
+/// Works on both 32-lane warps (CUDA, Metal, NVIDIA Vulkan) and 64-lane wavefronts (AMD HIP)
+/// via `lane_base = UNIT_POS_PLANE - tx`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn getrs_batched_warp_kernel<F: Float>(
+    lu: &[F],
+    pivots: &[u32],
+    b: &mut [F],
+    n_u32: u32,
+    nrhs_u32: u32,
+    ldlu_u32: u32,
+    ldb_u32: u32,
+    stride_lu_u32: u32,
+    stride_b_u32: u32,
+    batch_u32: u32,
+    grid_x_u32: u32,
+    #[comptime] is_trans: bool,
+    #[comptime] tile: usize,
+    #[comptime] rows_per_lane: usize,
+    #[comptime] col_tile: usize,
+    #[comptime] m_per_cta: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let tx = tid % tile;
+    let ty = tid / tile;
+    let lane_base = UNIT_POS_PLANE - (tx as u32);
+    let cta_idx = (CUBE_POS_X + CUBE_POS_Y * grid_x_u32) as usize;
+    let batch_id = cta_idx * m_per_cta + ty;
+    let batch = batch_u32 as usize;
+    let n = n_u32 as usize;
+    let nrhs = nrhs_u32 as usize;
+    let ldlu = ldlu_u32 as usize;
+    let ldb = ldb_u32 as usize;
+    let stride_lu = stride_lu_u32 as usize;
+    let stride_b = stride_b_u32 as usize;
+    let valid_b = batch_id < batch;
+    let mut lu_base = 0usize;
+    let mut b_base = 0usize;
+    if valid_b {
+        lu_base = batch_id * stride_lu;
+        b_base = batch_id * stride_b;
+    }
+
+    let r0 = tx;
+    let r1 = tx + tile;
+    let max_n = comptime!(tile * rows_per_lane);
+    let sm_n = comptime!(tile * rows_per_lane + 1);
+    let mut s_b =
+        Shared::<[F]>::new_slice(comptime!(m_per_cta * col_tile * (tile * rows_per_lane + 1)));
+    let mut s_piv = Shared::<[u32]>::new_slice(comptime!(m_per_cta * tile * rows_per_lane));
+    let b_off = ty * col_tile * sm_n;
+    let piv_off = ty * max_n;
+
+    // Load pivots into SMEM and precompute diagonal reciprocals in registers.
+    let mut inv_d0 = F::new(0.0_f32);
+    let mut inv_d1 = F::new(0.0_f32);
+    if valid_b && r0 < n {
+        s_piv[piv_off + r0] = pivots[batch_id * n + r0];
+        inv_d0 = F::new(1.0_f32) / lu[lu_base + r0 + r0 * ldlu];
+    }
+    if comptime!(rows_per_lane == 2) {
+        if valid_b && r1 < n {
+            s_piv[piv_off + r1] = pivots[batch_id * n + r1];
+            inv_d1 = F::new(1.0_f32) / lu[lu_base + r1 + r1 * ldlu];
+        }
+    }
+
+    let k_lim = if n < tile { n } else { tile };
+
+    let mut c0 = 0usize;
+    while c0 < nrhs {
+        let mut w = nrhs - c0;
+        if w > col_tile {
+            w = col_tile;
+        }
+
+        let mut y0_0 = F::new(0.0_f32);
+        let mut y0_1 = F::new(0.0_f32);
+        let mut y0_2 = F::new(0.0_f32);
+        let mut y0_3 = F::new(0.0_f32);
+        let mut y1_0 = F::new(0.0_f32);
+        let mut y1_1 = F::new(0.0_f32);
+        let mut y1_2 = F::new(0.0_f32);
+        let mut y1_3 = F::new(0.0_f32);
+
+        if comptime!(!is_trans) {
+            // Coalesced load of RHS strip into SMEM for P * B row permutation.
+            if valid_b && r0 < n {
+                let mut lc = 0usize;
+                while lc < w {
+                    s_b[b_off + lc * sm_n + r0] = b[b_base + r0 + (c0 + lc) * ldb];
+                    lc += 1;
+                }
+            }
+            if comptime!(rows_per_lane == 2) {
+                if valid_b && r1 < n {
+                    let mut lc = 0usize;
+                    while lc < w {
+                        s_b[b_off + lc * sm_n + r1] = b[b_base + r1 + (c0 + lc) * ldb];
+                        lc += 1;
+                    }
+                }
+            }
+            sync_cube();
+
+            // Parallel across columns 0..w: apply forward row swaps P * B in SMEM.
+            if valid_b && tx < w {
+                let col_off = b_off + tx * sm_n;
+                let mut k = 0usize;
+                while k < n {
+                    let p = s_piv[piv_off + k] as usize;
+                    if p != k {
+                        let tmp = s_b[col_off + k];
+                        s_b[col_off + k] = s_b[col_off + p];
+                        s_b[col_off + p] = tmp;
+                    }
+                    k += 1;
+                }
+            }
+            sync_cube();
+
+            // Load permuted rows into registers.
+            if valid_b && r0 < n {
+                y0_0 = s_b[b_off + r0];
+                if comptime!(col_tile == 4) {
+                    if w > 1 {
+                        y0_1 = s_b[b_off + sm_n + r0];
+                    }
+                    if w > 2 {
+                        y0_2 = s_b[b_off + 2 * sm_n + r0];
+                    }
+                    if w > 3 {
+                        y0_3 = s_b[b_off + 3 * sm_n + r0];
+                    }
+                }
+            }
+            if comptime!(rows_per_lane == 2) {
+                if valid_b && r1 < n {
+                    y1_0 = s_b[b_off + r1];
+                    if comptime!(col_tile == 4) {
+                        if w > 1 {
+                            y1_1 = s_b[b_off + sm_n + r1];
+                        }
+                        if w > 2 {
+                            y1_2 = s_b[b_off + 2 * sm_n + r1];
+                        }
+                        if w > 3 {
+                            y1_3 = s_b[b_off + 3 * sm_n + r1];
+                        }
+                    }
+                }
+            }
+
+            // Forward unit-lower solve L * y = P * b (zero barriers).
+            let mut k = 0usize;
+            while k < k_lim {
+                let src_lane = lane_base + (k as u32);
+                let yk0 = plane_shuffle(y0_0, src_lane);
+                let yk1 = if comptime!(col_tile == 4) {
+                    plane_shuffle(y0_1, src_lane)
+                } else {
+                    F::new(0.0_f32)
+                };
+                let yk2 = if comptime!(col_tile == 4) {
+                    plane_shuffle(y0_2, src_lane)
+                } else {
+                    F::new(0.0_f32)
+                };
+                let yk3 = if comptime!(col_tile == 4) {
+                    plane_shuffle(y0_3, src_lane)
+                } else {
+                    F::new(0.0_f32)
+                };
+                if valid_b && r0 > k && r0 < n {
+                    let l0 = lu[lu_base + r0 + k * ldlu];
+                    y0_0 = fma(-l0, yk0, y0_0);
+                    if comptime!(col_tile == 4) {
+                        y0_1 = fma(-l0, yk1, y0_1);
+                        y0_2 = fma(-l0, yk2, y0_2);
+                        y0_3 = fma(-l0, yk3, y0_3);
+                    }
+                }
+                if comptime!(rows_per_lane == 2) {
+                    if valid_b && r1 < n {
+                        let l1 = lu[lu_base + r1 + k * ldlu];
+                        y1_0 = fma(-l1, yk0, y1_0);
+                        if comptime!(col_tile == 4) {
+                            y1_1 = fma(-l1, yk1, y1_1);
+                            y1_2 = fma(-l1, yk2, y1_2);
+                            y1_3 = fma(-l1, yk3, y1_3);
+                        }
+                    }
+                }
+                k += 1;
+            }
+            if comptime!(rows_per_lane == 2) {
+                let mut k_hi = 0usize;
+                while tile + k_hi < n {
+                    let k = tile + k_hi;
+                    let src_lane = lane_base + (k_hi as u32);
+                    let yk0 = plane_shuffle(y1_0, src_lane);
+                    let yk1 = if comptime!(col_tile == 4) {
+                        plane_shuffle(y1_1, src_lane)
+                    } else {
+                        F::new(0.0_f32)
+                    };
+                    let yk2 = if comptime!(col_tile == 4) {
+                        plane_shuffle(y1_2, src_lane)
+                    } else {
+                        F::new(0.0_f32)
+                    };
+                    let yk3 = if comptime!(col_tile == 4) {
+                        plane_shuffle(y1_3, src_lane)
+                    } else {
+                        F::new(0.0_f32)
+                    };
+                    if valid_b && r1 > k && r1 < n {
+                        let l1 = lu[lu_base + r1 + k * ldlu];
+                        y1_0 = fma(-l1, yk0, y1_0);
+                        if comptime!(col_tile == 4) {
+                            y1_1 = fma(-l1, yk1, y1_1);
+                            y1_2 = fma(-l1, yk2, y1_2);
+                            y1_3 = fma(-l1, yk3, y1_3);
+                        }
+                    }
+                    k_hi += 1;
+                }
+            }
+
+            // Backward non-unit upper solve U * x = y (zero barriers).
+            if comptime!(rows_per_lane == 2) {
+                let mut k = n;
+                while k > tile {
+                    k -= 1;
+                    if r1 == k {
+                        y1_0 *= inv_d1;
+                        if comptime!(col_tile == 4) {
+                            y1_1 *= inv_d1;
+                            y1_2 *= inv_d1;
+                            y1_3 *= inv_d1;
+                        }
+                    }
+                    let src_lane = lane_base + ((k - tile) as u32);
+                    let xk0 = plane_shuffle(y1_0, src_lane);
+                    let xk1 = if comptime!(col_tile == 4) {
+                        plane_shuffle(y1_1, src_lane)
+                    } else {
+                        F::new(0.0_f32)
+                    };
+                    let xk2 = if comptime!(col_tile == 4) {
+                        plane_shuffle(y1_2, src_lane)
+                    } else {
+                        F::new(0.0_f32)
+                    };
+                    let xk3 = if comptime!(col_tile == 4) {
+                        plane_shuffle(y1_3, src_lane)
+                    } else {
+                        F::new(0.0_f32)
+                    };
+                    if valid_b && r0 < n {
+                        let u0 = lu[lu_base + r0 + k * ldlu];
+                        y0_0 = fma(-u0, xk0, y0_0);
+                        if comptime!(col_tile == 4) {
+                            y0_1 = fma(-u0, xk1, y0_1);
+                            y0_2 = fma(-u0, xk2, y0_2);
+                            y0_3 = fma(-u0, xk3, y0_3);
+                        }
+                    }
+                    if valid_b && r1 < k {
+                        let u1 = lu[lu_base + r1 + k * ldlu];
+                        y1_0 = fma(-u1, xk0, y1_0);
+                        if comptime!(col_tile == 4) {
+                            y1_1 = fma(-u1, xk1, y1_1);
+                            y1_2 = fma(-u1, xk2, y1_2);
+                            y1_3 = fma(-u1, xk3, y1_3);
+                        }
+                    }
+                }
+            }
+            let mut k = k_lim;
+            while k > 0 {
+                k -= 1;
+                if r0 == k {
+                    y0_0 *= inv_d0;
+                    if comptime!(col_tile == 4) {
+                        y0_1 *= inv_d0;
+                        y0_2 *= inv_d0;
+                        y0_3 *= inv_d0;
+                    }
+                }
+                let src_lane = lane_base + (k as u32);
+                let xk0 = plane_shuffle(y0_0, src_lane);
+                let xk1 = if comptime!(col_tile == 4) {
+                    plane_shuffle(y0_1, src_lane)
+                } else {
+                    F::new(0.0_f32)
+                };
+                let xk2 = if comptime!(col_tile == 4) {
+                    plane_shuffle(y0_2, src_lane)
+                } else {
+                    F::new(0.0_f32)
+                };
+                let xk3 = if comptime!(col_tile == 4) {
+                    plane_shuffle(y0_3, src_lane)
+                } else {
+                    F::new(0.0_f32)
+                };
+                if valid_b && r0 < k {
+                    let u0 = lu[lu_base + r0 + k * ldlu];
+                    y0_0 = fma(-u0, xk0, y0_0);
+                    if comptime!(col_tile == 4) {
+                        y0_1 = fma(-u0, xk1, y0_1);
+                        y0_2 = fma(-u0, xk2, y0_2);
+                        y0_3 = fma(-u0, xk3, y0_3);
+                    }
+                }
+            }
+
+            // Direct coalesced store from registers to global B.
+            if valid_b && r0 < n {
+                b[b_base + r0 + c0 * ldb] = y0_0;
+                if comptime!(col_tile == 4) {
+                    if w > 1 {
+                        b[b_base + r0 + (c0 + 1) * ldb] = y0_1;
+                    }
+                    if w > 2 {
+                        b[b_base + r0 + (c0 + 2) * ldb] = y0_2;
+                    }
+                    if w > 3 {
+                        b[b_base + r0 + (c0 + 3) * ldb] = y0_3;
+                    }
+                }
+            }
+            if comptime!(rows_per_lane == 2) {
+                if valid_b && r1 < n {
+                    b[b_base + r1 + c0 * ldb] = y1_0;
+                    if comptime!(col_tile == 4) {
+                        if w > 1 {
+                            b[b_base + r1 + (c0 + 1) * ldb] = y1_1;
+                        }
+                        if w > 2 {
+                            b[b_base + r1 + (c0 + 2) * ldb] = y1_2;
+                        }
+                        if w > 3 {
+                            b[b_base + r1 + (c0 + 3) * ldb] = y1_3;
+                        }
+                    }
+                }
+            }
+        } else {
+            // Transpose::Trans: U^T y = b -> L^T z = y -> x = P^T z.
+            if valid_b && r0 < n {
+                y0_0 = b[b_base + r0 + c0 * ldb];
+                if comptime!(col_tile == 4) {
+                    if w > 1 {
+                        y0_1 = b[b_base + r0 + (c0 + 1) * ldb];
+                    }
+                    if w > 2 {
+                        y0_2 = b[b_base + r0 + (c0 + 2) * ldb];
+                    }
+                    if w > 3 {
+                        y0_3 = b[b_base + r0 + (c0 + 3) * ldb];
+                    }
+                }
+            }
+            if comptime!(rows_per_lane == 2) {
+                if valid_b && r1 < n {
+                    y1_0 = b[b_base + r1 + c0 * ldb];
+                    if comptime!(col_tile == 4) {
+                        if w > 1 {
+                            y1_1 = b[b_base + r1 + (c0 + 1) * ldb];
+                        }
+                        if w > 2 {
+                            y1_2 = b[b_base + r1 + (c0 + 2) * ldb];
+                        }
+                        if w > 3 {
+                            y1_3 = b[b_base + r1 + (c0 + 3) * ldb];
+                        }
+                    }
+                }
+            }
+
+            // Forward non-unit U^T * y = b (coalesced column loads of U, butterfly dot reduction).
+            let mut i = 0usize;
+            while i < n {
+                let mut s0 = F::new(0.0_f32);
+                let mut s1 = F::new(0.0_f32);
+                let mut s2 = F::new(0.0_f32);
+                let mut s3 = F::new(0.0_f32);
+                if valid_b && r0 < i {
+                    let u0 = lu[lu_base + r0 + i * ldlu];
+                    s0 = fma(u0, y0_0, s0);
+                    if comptime!(col_tile == 4) {
+                        s1 = fma(u0, y0_1, s1);
+                        s2 = fma(u0, y0_2, s2);
+                        s3 = fma(u0, y0_3, s3);
+                    }
+                }
+                if comptime!(rows_per_lane == 2) {
+                    if valid_b && r1 < i {
+                        let u1 = lu[lu_base + r1 + i * ldlu];
+                        s0 = fma(u1, y1_0, s0);
+                        if comptime!(col_tile == 4) {
+                            s1 = fma(u1, y1_1, s1);
+                            s2 = fma(u1, y1_2, s2);
+                            s3 = fma(u1, y1_3, s3);
+                        }
+                    }
+                }
+                if comptime!(tile >= 32) {
+                    s0 += plane_shuffle_xor(s0, 16u32);
+                    if comptime!(col_tile == 4) {
+                        s1 += plane_shuffle_xor(s1, 16u32);
+                        s2 += plane_shuffle_xor(s2, 16u32);
+                        s3 += plane_shuffle_xor(s3, 16u32);
+                    }
+                }
+                if comptime!(tile >= 16) {
+                    s0 += plane_shuffle_xor(s0, 8u32);
+                    if comptime!(col_tile == 4) {
+                        s1 += plane_shuffle_xor(s1, 8u32);
+                        s2 += plane_shuffle_xor(s2, 8u32);
+                        s3 += plane_shuffle_xor(s3, 8u32);
+                    }
+                }
+                s0 += plane_shuffle_xor(s0, 4u32);
+                s0 += plane_shuffle_xor(s0, 2u32);
+                s0 += plane_shuffle_xor(s0, 1u32);
+                if comptime!(col_tile == 4) {
+                    s1 += plane_shuffle_xor(s1, 4u32);
+                    s1 += plane_shuffle_xor(s1, 2u32);
+                    s1 += plane_shuffle_xor(s1, 1u32);
+                    s2 += plane_shuffle_xor(s2, 4u32);
+                    s2 += plane_shuffle_xor(s2, 2u32);
+                    s2 += plane_shuffle_xor(s2, 1u32);
+                    s3 += plane_shuffle_xor(s3, 4u32);
+                    s3 += plane_shuffle_xor(s3, 2u32);
+                    s3 += plane_shuffle_xor(s3, 1u32);
+                }
+                if r0 == i {
+                    y0_0 = (y0_0 - s0) * inv_d0;
+                    if comptime!(col_tile == 4) {
+                        y0_1 = (y0_1 - s1) * inv_d0;
+                        y0_2 = (y0_2 - s2) * inv_d0;
+                        y0_3 = (y0_3 - s3) * inv_d0;
+                    }
+                }
+                if comptime!(rows_per_lane == 2) {
+                    if r1 == i {
+                        y1_0 = (y1_0 - s0) * inv_d1;
+                        if comptime!(col_tile == 4) {
+                            y1_1 = (y1_1 - s1) * inv_d1;
+                            y1_2 = (y1_2 - s2) * inv_d1;
+                            y1_3 = (y1_3 - s3) * inv_d1;
+                        }
+                    }
+                }
+                i += 1;
+            }
+
+            // Backward unit L^T * z = y (coalesced column loads of L, butterfly dot reduction).
+            let mut i = n;
+            while i > 0 {
+                i -= 1;
+                let mut s0 = F::new(0.0_f32);
+                let mut s1 = F::new(0.0_f32);
+                let mut s2 = F::new(0.0_f32);
+                let mut s3 = F::new(0.0_f32);
+                if valid_b && r0 > i && r0 < n {
+                    let l0 = lu[lu_base + r0 + i * ldlu];
+                    s0 = fma(l0, y0_0, s0);
+                    if comptime!(col_tile == 4) {
+                        s1 = fma(l0, y0_1, s1);
+                        s2 = fma(l0, y0_2, s2);
+                        s3 = fma(l0, y0_3, s3);
+                    }
+                }
+                if comptime!(rows_per_lane == 2) {
+                    if valid_b && r1 > i && r1 < n {
+                        let l1 = lu[lu_base + r1 + i * ldlu];
+                        s0 = fma(l1, y1_0, s0);
+                        if comptime!(col_tile == 4) {
+                            s1 = fma(l1, y1_1, s1);
+                            s2 = fma(l1, y1_2, s2);
+                            s3 = fma(l1, y1_3, s3);
+                        }
+                    }
+                }
+                if comptime!(tile >= 32) {
+                    s0 += plane_shuffle_xor(s0, 16u32);
+                    if comptime!(col_tile == 4) {
+                        s1 += plane_shuffle_xor(s1, 16u32);
+                        s2 += plane_shuffle_xor(s2, 16u32);
+                        s3 += plane_shuffle_xor(s3, 16u32);
+                    }
+                }
+                if comptime!(tile >= 16) {
+                    s0 += plane_shuffle_xor(s0, 8u32);
+                    if comptime!(col_tile == 4) {
+                        s1 += plane_shuffle_xor(s1, 8u32);
+                        s2 += plane_shuffle_xor(s2, 8u32);
+                        s3 += plane_shuffle_xor(s3, 8u32);
+                    }
+                }
+                s0 += plane_shuffle_xor(s0, 4u32);
+                s0 += plane_shuffle_xor(s0, 2u32);
+                s0 += plane_shuffle_xor(s0, 1u32);
+                if comptime!(col_tile == 4) {
+                    s1 += plane_shuffle_xor(s1, 4u32);
+                    s1 += plane_shuffle_xor(s1, 2u32);
+                    s1 += plane_shuffle_xor(s1, 1u32);
+                    s2 += plane_shuffle_xor(s2, 4u32);
+                    s2 += plane_shuffle_xor(s2, 2u32);
+                    s2 += plane_shuffle_xor(s2, 1u32);
+                    s3 += plane_shuffle_xor(s3, 4u32);
+                    s3 += plane_shuffle_xor(s3, 2u32);
+                    s3 += plane_shuffle_xor(s3, 1u32);
+                }
+                if r0 == i {
+                    y0_0 -= s0;
+                    if comptime!(col_tile == 4) {
+                        y0_1 -= s1;
+                        y0_2 -= s2;
+                        y0_3 -= s3;
+                    }
+                }
+                if comptime!(rows_per_lane == 2) {
+                    if r1 == i {
+                        y1_0 -= s0;
+                        if comptime!(col_tile == 4) {
+                            y1_1 -= s1;
+                            y1_2 -= s2;
+                            y1_3 -= s3;
+                        }
+                    }
+                }
+            }
+
+            // Stage z into SMEM, apply reverse swaps P^T * z, and store coalesced to global B.
+            if valid_b && r0 < n {
+                s_b[b_off + r0] = y0_0;
+                if comptime!(col_tile == 4) {
+                    if w > 1 {
+                        s_b[b_off + sm_n + r0] = y0_1;
+                    }
+                    if w > 2 {
+                        s_b[b_off + 2 * sm_n + r0] = y0_2;
+                    }
+                    if w > 3 {
+                        s_b[b_off + 3 * sm_n + r0] = y0_3;
+                    }
+                }
+            }
+            if comptime!(rows_per_lane == 2) {
+                if valid_b && r1 < n {
+                    s_b[b_off + r1] = y1_0;
+                    if comptime!(col_tile == 4) {
+                        if w > 1 {
+                            s_b[b_off + sm_n + r1] = y1_1;
+                        }
+                        if w > 2 {
+                            s_b[b_off + 2 * sm_n + r1] = y1_2;
+                        }
+                        if w > 3 {
+                            s_b[b_off + 3 * sm_n + r1] = y1_3;
+                        }
+                    }
+                }
+            }
+            sync_cube();
+
+            if valid_b && tx < w {
+                let col_off = b_off + tx * sm_n;
+                let mut step = 0usize;
+                while step < n {
+                    let k = n - 1 - step;
+                    let p = s_piv[piv_off + k] as usize;
+                    if p != k {
+                        let tmp = s_b[col_off + k];
+                        s_b[col_off + k] = s_b[col_off + p];
+                        s_b[col_off + p] = tmp;
+                    }
+                    step += 1;
+                }
+            }
+            sync_cube();
+
+            if valid_b && r0 < n {
+                let mut lc = 0usize;
+                while lc < w {
+                    b[b_base + r0 + (c0 + lc) * ldb] = s_b[b_off + lc * sm_n + r0];
+                    lc += 1;
+                }
+            }
+            if comptime!(rows_per_lane == 2) {
+                if valid_b && r1 < n {
+                    let mut lc = 0usize;
+                    while lc < w {
+                        b[b_base + r1 + (c0 + lc) * ldb] = s_b[b_off + lc * sm_n + r1];
+                        lc += 1;
+                    }
+                }
+            }
+        }
+
+        c0 += col_tile;
+        if c0 < nrhs {
+            sync_cube();
+        }
+    }
+}
+
+/// Portable cooperative-CTA parallel-row batched LU solve (`32 < n <= 128`, 1 matrix per CTA)
+/// using tiny SMEM (`s_b` + `s_piv` + broadcast/reduction scratch <= 6 KB, WGSL-safe) and
+/// coalesced column loads of `LU` in a single kernel launch.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn getrs_batched_coop_kernel<F: Float>(
+    lu: &[F],
+    pivots: &[u32],
+    b: &mut [F],
+    n_u32: u32,
+    nrhs_u32: u32,
+    ldlu_u32: u32,
+    ldb_u32: u32,
+    stride_lu_u32: u32,
+    stride_b_u32: u32,
+    batch_u32: u32,
+    grid_x_u32: u32,
+    #[comptime] is_trans: bool,
+    #[comptime] tile: usize,
+    #[comptime] col_tile: usize,
+) {
+    let tx = UNIT_POS_X as usize;
+    let batch_id = (CUBE_POS_X + CUBE_POS_Y * grid_x_u32) as usize;
+    let batch = batch_u32 as usize;
+    let n = n_u32 as usize;
+    let nrhs = nrhs_u32 as usize;
+    let ldlu = ldlu_u32 as usize;
+    let ldb = ldb_u32 as usize;
+    let stride_lu = stride_lu_u32 as usize;
+    let stride_b = stride_b_u32 as usize;
+    let valid_b = batch_id < batch;
+    let mut lu_base = 0usize;
+    let mut b_base = 0usize;
+    if valid_b {
+        lu_base = batch_id * stride_lu;
+        b_base = batch_id * stride_b;
+    }
+
+    let sm_n = comptime!(tile + 1);
+    let mut s_b = Shared::<[F]>::new_slice(comptime!(col_tile * (tile + 1)));
+    let mut s_piv = Shared::<[u32]>::new_slice(tile);
+    let mut s_yk = Shared::<[F]>::new_slice(col_tile);
+    let mut s_red = Shared::<[F]>::new_slice(comptime!(if is_trans { tile * col_tile } else { 1 }));
+
+    let mut inv_d = F::new(0.0_f32);
+    if valid_b && tx < n {
+        s_piv[tx] = pivots[batch_id * n + tx];
+        inv_d = F::new(1.0_f32) / lu[lu_base + tx + tx * ldlu];
+    }
+
+    let mut c0 = 0usize;
+    while c0 < nrhs {
+        let mut w = nrhs - c0;
+        if w > col_tile {
+            w = col_tile;
+        }
+
+        let mut y0 = F::new(0.0_f32);
+        let mut y1 = F::new(0.0_f32);
+        let mut y2 = F::new(0.0_f32);
+        let mut y3 = F::new(0.0_f32);
+
+        if comptime!(!is_trans) {
+            if valid_b && tx < n {
+                let mut lc = 0usize;
+                while lc < w {
+                    s_b[lc * sm_n + tx] = b[b_base + tx + (c0 + lc) * ldb];
+                    lc += 1;
+                }
+            }
+            sync_cube();
+
+            if valid_b && tx < w {
+                let col_off = tx * sm_n;
+                let mut k = 0usize;
+                while k < n {
+                    let p = s_piv[k] as usize;
+                    if p != k {
+                        let tmp = s_b[col_off + k];
+                        s_b[col_off + k] = s_b[col_off + p];
+                        s_b[col_off + p] = tmp;
+                    }
+                    k += 1;
+                }
+            }
+            sync_cube();
+
+            if valid_b && tx < n {
+                y0 = s_b[tx];
+                if comptime!(col_tile == 4) {
+                    if w > 1 {
+                        y1 = s_b[sm_n + tx];
+                    }
+                    if w > 2 {
+                        y2 = s_b[2 * sm_n + tx];
+                    }
+                    if w > 3 {
+                        y3 = s_b[3 * sm_n + tx];
+                    }
+                }
+            }
+
+            // Forward L * y = P * b.
+            let mut k = 0usize;
+            while k < n {
+                if tx == k {
+                    s_yk[0] = y0;
+                    if comptime!(col_tile == 4) {
+                        s_yk[1] = y1;
+                        s_yk[2] = y2;
+                        s_yk[3] = y3;
+                    }
+                }
+                sync_cube();
+                if valid_b && tx > k && tx < n {
+                    let l_ik = lu[lu_base + tx + k * ldlu];
+                    y0 = fma(-l_ik, s_yk[0], y0);
+                    if comptime!(col_tile == 4) {
+                        y1 = fma(-l_ik, s_yk[1], y1);
+                        y2 = fma(-l_ik, s_yk[2], y2);
+                        y3 = fma(-l_ik, s_yk[3], y3);
+                    }
+                }
+                sync_cube();
+                k += 1;
+            }
+
+            // Backward U * x = y.
+            let mut k = n;
+            while k > 0 {
+                k -= 1;
+                if tx == k {
+                    y0 *= inv_d;
+                    s_yk[0] = y0;
+                    if comptime!(col_tile == 4) {
+                        y1 *= inv_d;
+                        y2 *= inv_d;
+                        y3 *= inv_d;
+                        s_yk[1] = y1;
+                        s_yk[2] = y2;
+                        s_yk[3] = y3;
+                    }
+                }
+                sync_cube();
+                if valid_b && tx < k {
+                    let u_ik = lu[lu_base + tx + k * ldlu];
+                    y0 = fma(-u_ik, s_yk[0], y0);
+                    if comptime!(col_tile == 4) {
+                        y1 = fma(-u_ik, s_yk[1], y1);
+                        y2 = fma(-u_ik, s_yk[2], y2);
+                        y3 = fma(-u_ik, s_yk[3], y3);
+                    }
+                }
+                sync_cube();
+            }
+
+            if valid_b && tx < n {
+                b[b_base + tx + c0 * ldb] = y0;
+                if comptime!(col_tile == 4) {
+                    if w > 1 {
+                        b[b_base + tx + (c0 + 1) * ldb] = y1;
+                    }
+                    if w > 2 {
+                        b[b_base + tx + (c0 + 2) * ldb] = y2;
+                    }
+                    if w > 3 {
+                        b[b_base + tx + (c0 + 3) * ldb] = y3;
+                    }
+                }
+            }
+        } else {
+            if valid_b && tx < n {
+                y0 = b[b_base + tx + c0 * ldb];
+                if comptime!(col_tile == 4) {
+                    if w > 1 {
+                        y1 = b[b_base + tx + (c0 + 1) * ldb];
+                    }
+                    if w > 2 {
+                        y2 = b[b_base + tx + (c0 + 2) * ldb];
+                    }
+                    if w > 3 {
+                        y3 = b[b_base + tx + (c0 + 3) * ldb];
+                    }
+                }
+            }
+
+            // Forward U^T * y = b.
+            let mut i = 0usize;
+            while i < n {
+                let mut p0 = F::new(0.0_f32);
+                let mut p1 = F::new(0.0_f32);
+                let mut p2 = F::new(0.0_f32);
+                let mut p3 = F::new(0.0_f32);
+                if valid_b && tx < i {
+                    let u_ti = lu[lu_base + tx + i * ldlu];
+                    p0 = u_ti * y0;
+                    if comptime!(col_tile == 4) {
+                        p1 = u_ti * y1;
+                        p2 = u_ti * y2;
+                        p3 = u_ti * y3;
+                    }
+                }
+                s_red[tx] = p0;
+                if comptime!(col_tile == 4) {
+                    s_red[tile + tx] = p1;
+                    s_red[2 * tile + tx] = p2;
+                    s_red[3 * tile + tx] = p3;
+                }
+                sync_cube();
+                let mut stride = (CUBE_DIM_X as usize) / 2;
+                while stride > 0 {
+                    if tx < stride {
+                        let v0 = s_red[tx + stride];
+                        s_red[tx] += v0;
+                        if comptime!(col_tile == 4) {
+                            let v1 = s_red[tile + tx + stride];
+                            let v2 = s_red[2 * tile + tx + stride];
+                            let v3 = s_red[3 * tile + tx + stride];
+                            s_red[tile + tx] += v1;
+                            s_red[2 * tile + tx] += v2;
+                            s_red[3 * tile + tx] += v3;
+                        }
+                    }
+                    sync_cube();
+                    stride /= 2;
+                }
+                if tx == i {
+                    y0 = (y0 - s_red[0]) * inv_d;
+                    if comptime!(col_tile == 4) {
+                        y1 = (y1 - s_red[tile]) * inv_d;
+                        y2 = (y2 - s_red[2 * tile]) * inv_d;
+                        y3 = (y3 - s_red[3 * tile]) * inv_d;
+                    }
+                }
+                sync_cube();
+                i += 1;
+            }
+
+            // Backward L^T * z = y.
+            let mut i = n;
+            while i > 0 {
+                i -= 1;
+                let mut p0 = F::new(0.0_f32);
+                let mut p1 = F::new(0.0_f32);
+                let mut p2 = F::new(0.0_f32);
+                let mut p3 = F::new(0.0_f32);
+                if valid_b && tx > i && tx < n {
+                    let l_ti = lu[lu_base + tx + i * ldlu];
+                    p0 = l_ti * y0;
+                    if comptime!(col_tile == 4) {
+                        p1 = l_ti * y1;
+                        p2 = l_ti * y2;
+                        p3 = l_ti * y3;
+                    }
+                }
+                s_red[tx] = p0;
+                if comptime!(col_tile == 4) {
+                    s_red[tile + tx] = p1;
+                    s_red[2 * tile + tx] = p2;
+                    s_red[3 * tile + tx] = p3;
+                }
+                sync_cube();
+                let mut stride = (CUBE_DIM_X as usize) / 2;
+                while stride > 0 {
+                    if tx < stride {
+                        let v0 = s_red[tx + stride];
+                        s_red[tx] += v0;
+                        if comptime!(col_tile == 4) {
+                            let v1 = s_red[tile + tx + stride];
+                            let v2 = s_red[2 * tile + tx + stride];
+                            let v3 = s_red[3 * tile + tx + stride];
+                            s_red[tile + tx] += v1;
+                            s_red[2 * tile + tx] += v2;
+                            s_red[3 * tile + tx] += v3;
+                        }
+                    }
+                    sync_cube();
+                    stride /= 2;
+                }
+                if tx == i {
+                    y0 -= s_red[0];
+                    if comptime!(col_tile == 4) {
+                        y1 -= s_red[tile];
+                        y2 -= s_red[2 * tile];
+                        y3 -= s_red[3 * tile];
+                    }
+                }
+                sync_cube();
+            }
+
+            if valid_b && tx < n {
+                s_b[tx] = y0;
+                if comptime!(col_tile == 4) {
+                    if w > 1 {
+                        s_b[sm_n + tx] = y1;
+                    }
+                    if w > 2 {
+                        s_b[2 * sm_n + tx] = y2;
+                    }
+                    if w > 3 {
+                        s_b[3 * sm_n + tx] = y3;
+                    }
+                }
+            }
+            sync_cube();
+
+            if valid_b && tx < w {
+                let col_off = tx * sm_n;
+                let mut step = 0usize;
+                while step < n {
+                    let k = n - 1 - step;
+                    let p = s_piv[k] as usize;
+                    if p != k {
+                        let tmp = s_b[col_off + k];
+                        s_b[col_off + k] = s_b[col_off + p];
+                        s_b[col_off + p] = tmp;
+                    }
+                    step += 1;
+                }
+            }
+            sync_cube();
+
+            if valid_b && tx < n {
+                let mut lc = 0usize;
+                while lc < w {
+                    b[b_base + tx + (c0 + lc) * ldb] = s_b[lc * sm_n + tx];
+                    lc += 1;
+                }
+            }
+        }
+
         c0 += col_tile;
         if c0 < nrhs {
             sync_cube();
@@ -3713,7 +6463,57 @@ pub fn getrs_strided_batched<F: Float + CubeElement>(
     }
 
     let is_trans = trans == Transpose::Trans;
-    if n <= 32 {
+    let plane_dim = plane_reduction_dim(client);
+    let col_tile_par = if nrhs == 1 { 1usize } else { 4usize };
+    let warp_tile = if n <= 8 {
+        8usize
+    } else if n <= 16 {
+        16usize
+    } else {
+        32usize
+    };
+    if n <= 64 && plane_dim.is_some_and(|p| p >= warp_tile as u32) {
+        let (rows_per_lane, m_per_cta) = if n <= 8 {
+            (1usize, 8usize)
+        } else if n <= 16 {
+            (1usize, 4usize)
+        } else if n <= 32 {
+            if size_of::<F>() <= 4 {
+                (1usize, 4usize)
+            } else {
+                (1usize, 2usize)
+            }
+        } else if batch >= 256 {
+            (2usize, 2usize)
+        } else {
+            (2usize, 1usize)
+        };
+        let num_blocks = batch.div_ceil(m_per_cta);
+        let (cc, gx) = grid_2d_blocks(num_blocks);
+        unsafe {
+            getrs_batched_warp_kernel::launch_unchecked::<F>(
+                client,
+                cc,
+                CubeDim::new_1d((warp_tile * m_per_cta) as u32),
+                lu.as_array_arg(),
+                pivots.pivots.as_array_arg(),
+                b.as_array_arg(),
+                n as u32,
+                nrhs as u32,
+                lu.ld() as u32,
+                b.ld() as u32,
+                lu.stride() as u32,
+                b.stride() as u32,
+                batch as u32,
+                gx,
+                is_trans,
+                warp_tile,
+                rows_per_lane,
+                col_tile_par,
+                m_per_cta,
+            );
+        }
+    } else if n <= 32 {
         let (tile, col_tile, m_per_cta) = if n <= 8 {
             (8usize, 8usize, 8usize)
         } else if n <= 16 {
@@ -3749,6 +6549,30 @@ pub fn getrs_strided_batched<F: Float + CubeElement>(
                 tile,
                 col_tile,
                 m_per_cta,
+            );
+        }
+    } else if n <= 128 {
+        let tile = if n <= 64 { 64usize } else { 128usize };
+        let (cc, gx) = grid_2d_blocks(batch);
+        unsafe {
+            getrs_batched_coop_kernel::launch_unchecked::<F>(
+                client,
+                cc,
+                CubeDim::new_1d(tile as u32),
+                lu.as_array_arg(),
+                pivots.pivots.as_array_arg(),
+                b.as_array_arg(),
+                n as u32,
+                nrhs as u32,
+                lu.ld() as u32,
+                b.ld() as u32,
+                lu.stride() as u32,
+                b.stride() as u32,
+                batch as u32,
+                gx,
+                is_trans,
+                tile,
+                col_tile_par,
             );
         }
     } else {
