@@ -1384,15 +1384,18 @@ fn blocked_ell_spmv_general_kernel<F: Float + CubeElement>(
     }
 }
 
-/// SMEM-tiled BLAS-3 `Blocked-ELL` SpMM for `block_size` divisible by `16` (`C <- alpha * A * B + beta * C`).
+/// Register- and SMEM-tiled `Blocked-ELL` SpMM kernel (`BM ∈ {16, 32}`, `BN ∈ {32, 64}`, `BK = 16`).
 ///
-/// CTA = `16 × 16` (`256` threads) computing a `16 × 32` tile of `C` (`2` columns per thread):
+/// - 256 threads (`16 × 16` tile `(tx, ty)`) compute a `BM × BN` output tile (`2`, `4`, or `8`
+///   register-blocked outputs per thread) with full `#[unroll]` FMA accumulation.
 /// - `A` (`ell_values`, row-major), `B` (col-major), and `C` (col-major) are ALL loaded/stored
 ///   with 100%-coalesced stride-1 warp transactions along `tx = UNIT_POS_X % 16`.
-/// - Shared memory: `s_a[16 * 17] + s_b[32 * 17]` = `6.5 KB` `f64` / `3.26 KB` `f32` (bank-conflict-free, WGSL-safe).
+/// - Shared memory: `s_a[BM * 17] + s_b[BN * 17]` ≤ `13.1 KB` `f64` / `6.5 KB` `f32`
+///   (bank-conflict-free, WGSL-safe).
 /// - Storage buffers: 4 (`ell_col_ind`, `ell_values`, `b`, `c_out`).
+#[allow(clippy::too_many_arguments)]
 #[cube(launch_unchecked)]
-fn blocked_ell_spmm_tiled16_kernel<F: Float + CubeElement>(
+fn blocked_ell_spmm_tiled_kernel<F: Float + CubeElement>(
     ell_col_ind: &[i32],
     ell_values: &[F],
     b: &[F],
@@ -1406,6 +1409,9 @@ fn blocked_ell_spmm_tiled16_kernel<F: Float + CubeElement>(
     max_blocks_per_row: u32,
     ell_cols: u32,
     sub_rows_per_blk: u32,
+    #[comptime] bm: usize,
+    #[comptime] bn: usize,
+    #[comptime] beta_is_zero: bool,
 ) {
     let alpha = alpha.get::<F>();
     let beta = beta.get::<F>();
@@ -1425,56 +1431,111 @@ fn blocked_ell_spmm_tiled16_kernel<F: Float + CubeElement>(
     let mb = max_blocks_per_row as usize;
     let ec = ell_cols as usize;
 
-    let r0 = br * bs + sub_r * 16usize;
-    let j0 = tile_j * 32usize;
+    let r0 = br * bs + sub_r * bm;
+    let j0 = tile_j * bn;
 
     // Padded SMEM stride 17 avoids 16/32-way bank conflicts.
-    let mut s_a = Shared::<[F]>::new_slice(16usize * 17usize);
-    let mut s_b = Shared::<[F]>::new_slice(32usize * 17usize);
+    let mut s_a = Shared::<[F]>::new_slice(bm * 17usize);
+    let mut s_b = Shared::<[F]>::new_slice(bn * 17usize);
 
-    let mut acc0 = F::new(0.0_f32);
-    let mut acc1 = F::new(0.0_f32);
+    let mut acc00 = F::new(0.0_f32);
+    let mut acc01 = F::new(0.0_f32);
+    let mut acc02 = F::new(0.0_f32);
+    let mut acc03 = F::new(0.0_f32);
+    let mut acc10 = F::new(0.0_f32);
+    let mut acc11 = F::new(0.0_f32);
+    let mut acc12 = F::new(0.0_f32);
+    let mut acc13 = F::new(0.0_f32);
     let ci_base = br * mb;
+
+    let ra0 = r0 + ty;
+    let ra1 = r0 + ty + 16usize;
+    let jb0 = j0 + ty;
+    let jb1 = j0 + ty + 16usize;
+    let jb2 = j0 + ty + 32usize;
+    let jb3 = j0 + ty + 48usize;
+
+    let a0_off = tx * 17usize;
+    let a1_off = (tx + 16usize) * 17usize;
+    let b0_off = ty * 17usize;
+    let b1_off = (ty + 16usize) * 17usize;
+    let b2_off = (ty + 32usize) * 17usize;
+    let b3_off = (ty + 48usize) * 17usize;
 
     let mut s = 0usize;
     while s < mb {
         let bc = ell_col_ind[ci_base + s];
         if bc >= 0i32 {
             let col0 = (bc as usize) * bs;
+            let s_off = s * bs;
             let mut kk = 0usize;
             while kk < bs {
-                // Coalesced load of A[r0 + ty, s*bs + kk + tx]
-                let ra = r0 + ty;
-                s_a[ty * 17usize + tx] = if ra < n {
-                    ell_values[ra * ec + s * bs + kk + tx]
+                // Coalesced load of A[r0 + ty (+16), s*bs + kk + tx]
+                let a_col = s_off + kk + tx;
+                s_a[ty * 17usize + tx] = if ra0 < n {
+                    ell_values[ra0 * ec + a_col]
                 } else {
                     F::new(0.0_f32)
                 };
-                // Coalesced load of B[col0 + kk + tx, j0 + ty] and B[col0 + kk + tx, j0 + ty + 16]
+                if comptime!(bm == 32) {
+                    s_a[(ty + 16usize) * 17usize + tx] = if ra1 < n {
+                        ell_values[ra1 * ec + a_col]
+                    } else {
+                        F::new(0.0_f32)
+                    };
+                }
+
+                // Coalesced load of B[col0 + kk + tx, j0 + ty (+16/+32/+48)]
                 let kb = col0 + kk + tx;
-                let jb0 = j0 + ty;
-                let jb1 = j0 + ty + 16usize;
-                s_b[ty * 17usize + tx] = if kb < nc && jb0 < kc {
+                let kb_ok = kb < nc;
+                s_b[ty * 17usize + tx] = if kb_ok && jb0 < kc {
                     b[kb + jb0 * nc]
                 } else {
                     F::new(0.0_f32)
                 };
-                s_b[(ty + 16usize) * 17usize + tx] = if kb < nc && jb1 < kc {
+                s_b[(ty + 16usize) * 17usize + tx] = if kb_ok && jb1 < kc {
                     b[kb + jb1 * nc]
                 } else {
                     F::new(0.0_f32)
                 };
+                if comptime!(bn == 64) {
+                    s_b[(ty + 32usize) * 17usize + tx] = if kb_ok && jb2 < kc {
+                        b[kb + jb2 * nc]
+                    } else {
+                        F::new(0.0_f32)
+                    };
+                    s_b[(ty + 48usize) * 17usize + tx] = if kb_ok && jb3 < kc {
+                        b[kb + jb3 * nc]
+                    } else {
+                        F::new(0.0_f32)
+                    };
+                }
                 sync_cube();
 
-                let a_off = tx * 17usize;
-                let b0_off = ty * 17usize;
-                let b1_off = (ty + 16usize) * 17usize;
-                let mut p = 0usize;
-                while p < 16usize {
-                    let av = s_a[a_off + p];
-                    acc0 += av * s_b[b0_off + p];
-                    acc1 += av * s_b[b1_off + p];
-                    p += 1;
+                #[unroll]
+                for p in 0..16usize {
+                    let av0 = s_a[a0_off + p];
+                    let bv0 = s_b[b0_off + p];
+                    let bv1 = s_b[b1_off + p];
+                    acc00 = fma(av0, bv0, acc00);
+                    acc01 = fma(av0, bv1, acc01);
+                    if comptime!(bn == 64) {
+                        let bv2 = s_b[b2_off + p];
+                        let bv3 = s_b[b3_off + p];
+                        acc02 = fma(av0, bv2, acc02);
+                        acc03 = fma(av0, bv3, acc03);
+                        if comptime!(bm == 32) {
+                            let av1 = s_a[a1_off + p];
+                            acc10 = fma(av1, bv0, acc10);
+                            acc11 = fma(av1, bv1, acc11);
+                            acc12 = fma(av1, bv2, acc12);
+                            acc13 = fma(av1, bv3, acc13);
+                        }
+                    } else if comptime!(bm == 32) {
+                        let av1 = s_a[a1_off + p];
+                        acc10 = fma(av1, bv0, acc10);
+                        acc11 = fma(av1, bv1, acc11);
+                    }
                 }
                 sync_cube();
                 kk += 16usize;
@@ -1483,24 +1544,409 @@ fn blocked_ell_spmm_tiled16_kernel<F: Float + CubeElement>(
         s += 1;
     }
 
-    let r_out = r0 + tx;
+    let r_out0 = r0 + tx;
+    let r_out1 = r0 + tx + 16usize;
     let c0 = j0 + ty;
     let c1 = j0 + ty + 16usize;
-    if r_out < n {
+    let c2 = j0 + ty + 32usize;
+    let c3 = j0 + ty + 48usize;
+
+    if r_out0 < n {
         if c0 < kc {
-            let idx0 = r_out + c0 * n;
-            if beta == F::new(0.0_f32) {
-                c_out[idx0] = alpha * acc0;
+            let idx = r_out0 + c0 * n;
+            if comptime!(beta_is_zero) {
+                c_out[idx] = alpha * acc00;
             } else {
-                c_out[idx0] = alpha * acc0 + beta * c_out[idx0];
+                c_out[idx] = fma(alpha, acc00, beta * c_out[idx]);
             }
         }
         if c1 < kc {
-            let idx1 = r_out + c1 * n;
-            if beta == F::new(0.0_f32) {
-                c_out[idx1] = alpha * acc1;
+            let idx = r_out0 + c1 * n;
+            if comptime!(beta_is_zero) {
+                c_out[idx] = alpha * acc01;
             } else {
-                c_out[idx1] = alpha * acc1 + beta * c_out[idx1];
+                c_out[idx] = fma(alpha, acc01, beta * c_out[idx]);
+            }
+        }
+        if comptime!(bn == 64) {
+            if c2 < kc {
+                let idx = r_out0 + c2 * n;
+                if comptime!(beta_is_zero) {
+                    c_out[idx] = alpha * acc02;
+                } else {
+                    c_out[idx] = fma(alpha, acc02, beta * c_out[idx]);
+                }
+            }
+            if c3 < kc {
+                let idx = r_out0 + c3 * n;
+                if comptime!(beta_is_zero) {
+                    c_out[idx] = alpha * acc03;
+                } else {
+                    c_out[idx] = fma(alpha, acc03, beta * c_out[idx]);
+                }
+            }
+        }
+    }
+
+    if comptime!(bm == 32) && r_out1 < n {
+        if c0 < kc {
+            let idx = r_out1 + c0 * n;
+            if comptime!(beta_is_zero) {
+                c_out[idx] = alpha * acc10;
+            } else {
+                c_out[idx] = fma(alpha, acc10, beta * c_out[idx]);
+            }
+        }
+        if c1 < kc {
+            let idx = r_out1 + c1 * n;
+            if comptime!(beta_is_zero) {
+                c_out[idx] = alpha * acc11;
+            } else {
+                c_out[idx] = fma(alpha, acc11, beta * c_out[idx]);
+            }
+        }
+        if comptime!(bn == 64) {
+            if c2 < kc {
+                let idx = r_out1 + c2 * n;
+                if comptime!(beta_is_zero) {
+                    c_out[idx] = alpha * acc12;
+                } else {
+                    c_out[idx] = fma(alpha, acc12, beta * c_out[idx]);
+                }
+            }
+            if c3 < kc {
+                let idx = r_out1 + c3 * n;
+                if comptime!(beta_is_zero) {
+                    c_out[idx] = alpha * acc13;
+                } else {
+                    c_out[idx] = fma(alpha, acc13, beta * c_out[idx]);
+                }
+            }
+        }
+    }
+}
+
+/// Full-warp-coalesced `Blocked-ELL` SpMM kernel (`BM = 32`, `BN ∈ {32, 64}`, `BK = 32`) for
+/// `f32` (`size_of::<F>() <= 4`) when `block_size` is a multiple of `32`.
+///
+/// - 128 threads (4 warps/CTA) maximize CTA occupancy and halve barrier sync cost.
+/// - Global loads use `32 × 4` thread mapping (`lx = tid % 32`, `ly = tid / 32`) for full 128-byte
+///   warp-coalesced transactions on both `ell_values` and `B`.
+/// - Compute and output stores use `8 × 16` thread mapping (`4 × 2` for `BN = 32`, `4 × 4` = 16
+///   outputs/thread for `BN = 64` — achieving `2.0` FMAs per SMEM load) with `#[unroll]` 32-step
+///   FMA accumulation and padded stride-33 SMEM (`8.25 KB` for `BN = 32`, `12.38 KB` for `BN = 64`
+///   in `f32` — bank-conflict-free and WGSL-safe).
+/// - Storage buffers: 4 (`ell_col_ind`, `ell_values`, `b`, `c_out`).
+#[allow(clippy::too_many_arguments)]
+#[cube(launch_unchecked)]
+fn blocked_ell_spmm_tiled32_bk32_kernel<F: Float + CubeElement>(
+    ell_col_ind: &[i32],
+    ell_values: &[F],
+    b: &[F],
+    c_out: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
+    nrows: u32,
+    ncols: u32,
+    k_cols: u32,
+    block_size: u32,
+    max_blocks_per_row: u32,
+    ell_cols: u32,
+    sub_rows_per_blk: u32,
+    #[comptime] bn: usize,
+    #[comptime] beta_is_zero: bool,
+) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
+    let tile_r = CUBE_POS_X as usize;
+    let tile_j = CUBE_POS_Y as usize;
+    let tid = UNIT_POS_X as usize;
+    let lx = tid % 32usize;
+    let ly = tid / 32usize; // 0..3
+    let tx = tid % 8usize; // 0..7 (4 rows/thread, stride 8)
+    let ty = tid / 8usize; // 0..15 (2 or 4 cols/thread, stride 16)
+
+    let srpb = sub_rows_per_blk as usize;
+    let br = tile_r / srpb;
+    let sub_r = tile_r % srpb;
+    let bs = block_size as usize;
+    let n = nrows as usize;
+    let nc = ncols as usize;
+    let kc = k_cols as usize;
+    let mb = max_blocks_per_row as usize;
+    let ec = ell_cols as usize;
+
+    let r0 = br * bs + sub_r * 32usize;
+    let j0 = tile_j * bn;
+
+    // Padded SMEM stride 33 avoids 32-way bank conflicts across both load and compute phases.
+    let mut s_a = Shared::<[F]>::new_slice(32usize * 33usize);
+    let mut s_b = Shared::<[F]>::new_slice(bn * 33usize);
+
+    let mut acc00 = F::new(0.0_f32);
+    let mut acc01 = F::new(0.0_f32);
+    let mut acc02 = F::new(0.0_f32);
+    let mut acc03 = F::new(0.0_f32);
+    let mut acc10 = F::new(0.0_f32);
+    let mut acc11 = F::new(0.0_f32);
+    let mut acc12 = F::new(0.0_f32);
+    let mut acc13 = F::new(0.0_f32);
+    let mut acc20 = F::new(0.0_f32);
+    let mut acc21 = F::new(0.0_f32);
+    let mut acc22 = F::new(0.0_f32);
+    let mut acc23 = F::new(0.0_f32);
+    let mut acc30 = F::new(0.0_f32);
+    let mut acc31 = F::new(0.0_f32);
+    let mut acc32 = F::new(0.0_f32);
+    let mut acc33 = F::new(0.0_f32);
+    let ci_base = br * mb;
+
+    let a0_off = tx * 33usize;
+    let a1_off = (tx + 8usize) * 33usize;
+    let a2_off = (tx + 16usize) * 33usize;
+    let a3_off = (tx + 24usize) * 33usize;
+    let b0_off = ty * 33usize;
+    let b1_off = (ty + 16usize) * 33usize;
+    let b2_off = (ty + 32usize) * 33usize;
+    let b3_off = (ty + 48usize) * 33usize;
+
+    let mut s = 0usize;
+    while s < mb {
+        let bc = ell_col_ind[ci_base + s];
+        if bc >= 0i32 {
+            let col0 = (bc as usize) * bs;
+            let s_off = s * bs;
+            let mut kk = 0usize;
+            while kk < bs {
+                // Full 32-lane coalesced load of A[r0 + ly + u*4, s*bs + kk + lx] (8 passes).
+                let a_col = s_off + kk + lx;
+                #[unroll]
+                for u in 0..8usize {
+                    let row_l = ly + u * 4usize;
+                    let ra = r0 + row_l;
+                    s_a[row_l * 33usize + lx] = if ra < n {
+                        ell_values[ra * ec + a_col]
+                    } else {
+                        F::new(0.0_f32)
+                    };
+                }
+
+                // Full 32-lane coalesced load of B[col0 + kk + lx, j0 + ly + u*4].
+                let kb = col0 + kk + lx;
+                let kb_ok = kb < nc;
+                #[unroll]
+                for u in 0..8usize {
+                    let col_l = ly + u * 4usize;
+                    let jb = j0 + col_l;
+                    s_b[col_l * 33usize + lx] = if kb_ok && jb < kc {
+                        b[kb + jb * nc]
+                    } else {
+                        F::new(0.0_f32)
+                    };
+                }
+                if comptime!(bn == 64) {
+                    #[unroll]
+                    for u in 8..16usize {
+                        let col_l = ly + u * 4usize;
+                        let jb = j0 + col_l;
+                        s_b[col_l * 33usize + lx] = if kb_ok && jb < kc {
+                            b[kb + jb * nc]
+                        } else {
+                            F::new(0.0_f32)
+                        };
+                    }
+                }
+                sync_cube();
+
+                #[unroll]
+                for p in 0..32usize {
+                    let av0 = s_a[a0_off + p];
+                    let av1 = s_a[a1_off + p];
+                    let av2 = s_a[a2_off + p];
+                    let av3 = s_a[a3_off + p];
+                    let bv0 = s_b[b0_off + p];
+                    let bv1 = s_b[b1_off + p];
+                    acc00 = fma(av0, bv0, acc00);
+                    acc01 = fma(av0, bv1, acc01);
+                    acc10 = fma(av1, bv0, acc10);
+                    acc11 = fma(av1, bv1, acc11);
+                    acc20 = fma(av2, bv0, acc20);
+                    acc21 = fma(av2, bv1, acc21);
+                    acc30 = fma(av3, bv0, acc30);
+                    acc31 = fma(av3, bv1, acc31);
+                    if comptime!(bn == 64) {
+                        let bv2 = s_b[b2_off + p];
+                        let bv3 = s_b[b3_off + p];
+                        acc02 = fma(av0, bv2, acc02);
+                        acc03 = fma(av0, bv3, acc03);
+                        acc12 = fma(av1, bv2, acc12);
+                        acc13 = fma(av1, bv3, acc13);
+                        acc22 = fma(av2, bv2, acc22);
+                        acc23 = fma(av2, bv3, acc23);
+                        acc32 = fma(av3, bv2, acc32);
+                        acc33 = fma(av3, bv3, acc33);
+                    }
+                }
+                sync_cube();
+                kk += 32usize;
+            }
+        }
+        s += 1;
+    }
+
+    let r_out0 = r0 + tx;
+    let r_out1 = r0 + tx + 8usize;
+    let r_out2 = r0 + tx + 16usize;
+    let r_out3 = r0 + tx + 24usize;
+    let c0 = j0 + ty;
+    let c1 = j0 + ty + 16usize;
+    let c2 = j0 + ty + 32usize;
+    let c3 = j0 + ty + 48usize;
+
+    if r_out0 < n {
+        if c0 < kc {
+            let idx = r_out0 + c0 * n;
+            if comptime!(beta_is_zero) {
+                c_out[idx] = alpha * acc00;
+            } else {
+                c_out[idx] = fma(alpha, acc00, beta * c_out[idx]);
+            }
+        }
+        if c1 < kc {
+            let idx = r_out0 + c1 * n;
+            if comptime!(beta_is_zero) {
+                c_out[idx] = alpha * acc01;
+            } else {
+                c_out[idx] = fma(alpha, acc01, beta * c_out[idx]);
+            }
+        }
+        if comptime!(bn == 64) {
+            if c2 < kc {
+                let idx = r_out0 + c2 * n;
+                if comptime!(beta_is_zero) {
+                    c_out[idx] = alpha * acc02;
+                } else {
+                    c_out[idx] = fma(alpha, acc02, beta * c_out[idx]);
+                }
+            }
+            if c3 < kc {
+                let idx = r_out0 + c3 * n;
+                if comptime!(beta_is_zero) {
+                    c_out[idx] = alpha * acc03;
+                } else {
+                    c_out[idx] = fma(alpha, acc03, beta * c_out[idx]);
+                }
+            }
+        }
+    }
+
+    if r_out1 < n {
+        if c0 < kc {
+            let idx = r_out1 + c0 * n;
+            if comptime!(beta_is_zero) {
+                c_out[idx] = alpha * acc10;
+            } else {
+                c_out[idx] = fma(alpha, acc10, beta * c_out[idx]);
+            }
+        }
+        if c1 < kc {
+            let idx = r_out1 + c1 * n;
+            if comptime!(beta_is_zero) {
+                c_out[idx] = alpha * acc11;
+            } else {
+                c_out[idx] = fma(alpha, acc11, beta * c_out[idx]);
+            }
+        }
+        if comptime!(bn == 64) {
+            if c2 < kc {
+                let idx = r_out1 + c2 * n;
+                if comptime!(beta_is_zero) {
+                    c_out[idx] = alpha * acc12;
+                } else {
+                    c_out[idx] = fma(alpha, acc12, beta * c_out[idx]);
+                }
+            }
+            if c3 < kc {
+                let idx = r_out1 + c3 * n;
+                if comptime!(beta_is_zero) {
+                    c_out[idx] = alpha * acc13;
+                } else {
+                    c_out[idx] = fma(alpha, acc13, beta * c_out[idx]);
+                }
+            }
+        }
+    }
+
+    if r_out2 < n {
+        if c0 < kc {
+            let idx = r_out2 + c0 * n;
+            if comptime!(beta_is_zero) {
+                c_out[idx] = alpha * acc20;
+            } else {
+                c_out[idx] = fma(alpha, acc20, beta * c_out[idx]);
+            }
+        }
+        if c1 < kc {
+            let idx = r_out2 + c1 * n;
+            if comptime!(beta_is_zero) {
+                c_out[idx] = alpha * acc21;
+            } else {
+                c_out[idx] = fma(alpha, acc21, beta * c_out[idx]);
+            }
+        }
+        if comptime!(bn == 64) {
+            if c2 < kc {
+                let idx = r_out2 + c2 * n;
+                if comptime!(beta_is_zero) {
+                    c_out[idx] = alpha * acc22;
+                } else {
+                    c_out[idx] = fma(alpha, acc22, beta * c_out[idx]);
+                }
+            }
+            if c3 < kc {
+                let idx = r_out2 + c3 * n;
+                if comptime!(beta_is_zero) {
+                    c_out[idx] = alpha * acc23;
+                } else {
+                    c_out[idx] = fma(alpha, acc23, beta * c_out[idx]);
+                }
+            }
+        }
+    }
+
+    if r_out3 < n {
+        if c0 < kc {
+            let idx = r_out3 + c0 * n;
+            if comptime!(beta_is_zero) {
+                c_out[idx] = alpha * acc30;
+            } else {
+                c_out[idx] = fma(alpha, acc30, beta * c_out[idx]);
+            }
+        }
+        if c1 < kc {
+            let idx = r_out3 + c1 * n;
+            if comptime!(beta_is_zero) {
+                c_out[idx] = alpha * acc31;
+            } else {
+                c_out[idx] = fma(alpha, acc31, beta * c_out[idx]);
+            }
+        }
+        if comptime!(bn == 64) {
+            if c2 < kc {
+                let idx = r_out3 + c2 * n;
+                if comptime!(beta_is_zero) {
+                    c_out[idx] = alpha * acc32;
+                } else {
+                    c_out[idx] = fma(alpha, acc32, beta * c_out[idx]);
+                }
+            }
+            if c3 < kc {
+                let idx = r_out3 + c3 * n;
+                if comptime!(beta_is_zero) {
+                    c_out[idx] = alpha * acc33;
+                } else {
+                    c_out[idx] = fma(alpha, acc33, beta * c_out[idx]);
+                }
             }
         }
     }
@@ -2010,11 +2456,16 @@ pub fn blocked_ell_spmv_op<F: Float + CubeElement + num_traits::Float>(
 /// Computes the GPU `Blocked-ELL` sparse-matrix times dense-matrix product
 /// `C ← α A B + β C`, where `B` and `C` are column-major [`DenseMatrix`] operands.
 ///
-/// For `block_size` divisible by `16` (`16`, `32`, `64`, …), dispatches a 100%-coalesced
-/// `16 × 32` shared-memory-tiled BLAS-3 block-GEMM kernel (`6.5 KB` `f64` / `3.26 KB` `f32`
-/// padded SMEM, bank-conflict-free and WGSL-safe). For arbitrary block sizes, falls back to a
-/// 4-column register-tiled (`TILE_K = 4`) coalesced kernel. Respects BLAS `β == 0` overwrite
-/// semantics.
+/// - For `f32` (`size_of::<F>() <= 4`) with `block_size` divisible by `32` (`32`, `64`, …),
+///   dispatches a full-warp-coalesced `32 × BN × 32` (`BN ∈ {32, 64}`) SMEM-tiled BLAS-3
+///   block-GEMM kernel (`≤ 12.4 KB` padded SMEM, WGSL-safe, full IEEE `f32` precision).
+/// - For other `block_size` divisible by `16` (`16`, `32`, `64`, …), dispatches a 100%-coalesced
+///   `16 × BN × 16` (`BN ∈ {32, 64}`) shared-memory-tiled BLAS-3 block-GEMM kernel (`≤ 10.9 KB`
+///   `f64` / `5.5 KB` `f32` padded SMEM, bank-conflict-free and WGSL-safe).
+/// - For arbitrary block sizes, falls back to a 4-column register-tiled (`TILE_K = 4`) coalesced
+///   kernel.
+///
+/// Respects BLAS `β == 0` overwrite semantics.
 ///
 /// # Parameters
 /// - `client`: Active CubeCL compute client.
@@ -2062,12 +2513,43 @@ pub fn blocked_ell_spmm<F: Float + CubeElement>(
         return Ok(());
     }
 
-    if a.block_size.is_multiple_of(16) && a.max_blocks_per_row > 0 {
-        let sub_rows_per_blk = a.block_size / 16;
+    let beta_is_zero = beta == F::new(0.0);
+    if a.block_size.is_multiple_of(32) && core::mem::size_of::<F>() <= 4 && a.max_blocks_per_row > 0
+    {
+        let bn = if k > 32 { 64usize } else { 32usize };
+        let sub_rows_per_blk = a.block_size / 32;
         let gx = (a.num_block_rows * sub_rows_per_blk).max(1) as u32;
-        let gy = k.div_ceil(32).max(1) as u32;
+        let gy = k.div_ceil(bn).max(1) as u32;
         unsafe {
-            blocked_ell_spmm_tiled16_kernel::launch_unchecked::<F>(
+            blocked_ell_spmm_tiled32_bk32_kernel::launch_unchecked::<F>(
+                client,
+                CubeCount::Static(gx, gy, 1),
+                CubeDim::new_1d(128),
+                a.ell_col_ind.as_arg(),
+                a.ell_values.as_arg(),
+                b.as_array_arg(),
+                c_out.as_array_arg(),
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
+                a.nrows as u32,
+                a.ncols as u32,
+                k as u32,
+                a.block_size as u32,
+                a.max_blocks_per_row as u32,
+                a.ell_cols as u32,
+                sub_rows_per_blk as u32,
+                bn,
+                beta_is_zero,
+            );
+        }
+    } else if a.block_size.is_multiple_of(16) && a.max_blocks_per_row > 0 {
+        let bm = 16usize;
+        let bn = if k > 32 { 64usize } else { 32usize };
+        let sub_rows_per_blk = a.block_size / bm;
+        let gx = (a.num_block_rows * sub_rows_per_blk).max(1) as u32;
+        let gy = k.div_ceil(bn).max(1) as u32;
+        unsafe {
+            blocked_ell_spmm_tiled_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(gx, gy, 1),
                 CubeDim::new_1d(256),
@@ -2084,6 +2566,9 @@ pub fn blocked_ell_spmm<F: Float + CubeElement>(
                 a.max_blocks_per_row as u32,
                 a.ell_cols as u32,
                 sub_rows_per_blk as u32,
+                bm,
+                bn,
+                beta_is_zero,
             );
         }
     } else {

@@ -21,6 +21,7 @@
 use core::marker::PhantomData;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::OnceLock;
 
 use cubecl::prelude::*;
 use cubecl::server::Handle;
@@ -808,6 +809,7 @@ pub struct CsrMatrix<F: Float> {
     row_ptr: Handle,
     col_ind: Handle,
     values: Handle,
+    transpose_plan: OnceLock<Box<crate::spmm::CsrTransposePlan>>,
     _marker: PhantomData<F>,
 }
 
@@ -933,6 +935,7 @@ impl<F: Float> CsrMatrix<F> {
             row_ptr,
             col_ind,
             values,
+            transpose_plan: OnceLock::new(),
             _marker: PhantomData,
         }
     }
@@ -960,6 +963,7 @@ impl<F: Float> CsrMatrix<F> {
             row_ptr,
             col_ind,
             values,
+            transpose_plan: OnceLock::new(),
             _marker: PhantomData,
         }
     }
@@ -1107,6 +1111,7 @@ impl<F: Float + CubeElement> CsrMatrix<F> {
             row_ptr: row_ptr_handle,
             col_ind: col_ind_handle,
             values: values_handle,
+            transpose_plan: OnceLock::new(),
             _marker: PhantomData,
         })
     }
@@ -1347,8 +1352,27 @@ impl<F: Float + CubeElement> CsrMatrix<F> {
             row_ptr: self.row_ptr.clone(),
             col_ind: self.col_ind.clone(),
             values,
+            transpose_plan: OnceLock::new(),
             _marker: PhantomData,
         }
+    }
+
+    /// Lazily build and cache the symbolic [`crate::spmm::CsrTransposePlan`] for this matrix's
+    /// immutable sparsity pattern.
+    ///
+    /// Because `row_ptr` and `col_ind` never mutate on a [`CsrMatrix`] (even across in-place
+    /// value updates such as [`Self::update_values`] or [`csr_scale_cols`]), the symbolic
+    /// transpose structure and value-gather permutation remain permanently valid for the lifetime
+    /// of this matrix.
+    pub(crate) fn cached_transpose_plan(
+        &self,
+        client: &Client,
+    ) -> Result<&crate::spmm::CsrTransposePlan> {
+        if let Some(plan) = self.transpose_plan.get() {
+            return Ok(plan.as_ref());
+        }
+        let plan = crate::spmm::CsrTransposePlan::analyze(client, self)?;
+        Ok(self.transpose_plan.get_or_init(|| Box::new(plan)).as_ref())
     }
 }
 

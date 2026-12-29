@@ -1013,6 +1013,7 @@ pub struct NllsReport {
 ///
 /// Allows a single [`LevenbergMarquardtSolver`] or [`DoglegSolver`] interface to operate
 /// seamlessly across dense, sparse CSR, and matrix-free operator Jacobians.
+#[allow(clippy::large_enum_variant)]
 pub enum NllsJacobian<F: Float + CubeElement + num_traits::Float> {
     /// Dense `m × n` column-major Jacobian matrix on GPU.
     Dense(DenseMatrix<F>),

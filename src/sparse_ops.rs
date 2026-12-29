@@ -42,7 +42,7 @@ use core::marker::PhantomData;
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 
-use crate::blas1::scal;
+use crate::blas1::{REDUCE_BLOCK_SIZE, block_reduce_sum, plane_reduce_params, scal};
 use crate::bsr::{BsrMatrix, BsrTriangularAnalysis, BsrWaveGroup};
 use crate::complex::{
     Complex, ComplexCsrMatrix, ComplexDenseMatrix, ComplexDeviceVec, ComplexOp, ComplexSparseHost,
@@ -61,14 +61,15 @@ use crate::sparse_ldlt::{Inertia, LdltConfig};
 use crate::spgemm::{csr_geam, csr_spgemm};
 use crate::spmm::{CsrTransposePlan, csr_spmm, csr_spmv_op, csr_transpose};
 use crate::sptrsv::{CsrTriangularAnalysis, WavefrontGroup};
-use crate::types::{CsrMatrix, CsrMatrix64, DeviceVec, WORKGROUP_SIZE, next_pattern_id};
+use crate::types::{
+    CsrMatrix, CsrMatrix64, DeviceVec, WORKGROUP_SIZE, next_pattern_id, plane_reduction_dim,
+};
 
 const MAX_GRID_X: usize = 32_768;
 const SPSM_COL_TILE: usize = 4;
 const SDDMM_WARP_GROUP: usize = 16;
 const SDDMM_ROW_TILE: usize = 16;
 const SDDMM_K_TILE: usize = 64;
-const SDDMM_K_STRIDE: usize = SDDMM_K_TILE + 1;
 
 #[inline]
 fn grid_2d_for_blocks(num_blocks: usize, z: usize) -> CubeCount {
@@ -416,59 +417,49 @@ fn spvv_reduce_pass1_kernel<F: Float + CubeElement>(
     y_dense: &[F],
     partials: &mut [F],
     nnz: u32,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
 ) {
     let tid = UNIT_POS_X as usize;
     let cta = CUBE_POS_X as usize;
     let total_threads = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let limit = nnz as usize;
     let mut i = cta * (CUBE_DIM_X as usize) + tid;
-    let mut acc = F::new(0.0_f32);
-    while i < nnz as usize {
+    let mut acc0 = F::new(0.0_f32);
+    let mut acc1 = F::new(0.0_f32);
+    let mut acc2 = F::new(0.0_f32);
+    let mut acc3 = F::new(0.0_f32);
+    let stride2 = total_threads * 2usize;
+    let stride3 = total_threads * 3usize;
+    let stride4 = total_threads * 4usize;
+
+    while i + stride3 < limit {
+        let i0 = i;
+        let i1 = i + total_threads;
+        let i2 = i + stride2;
+        let i3 = i + stride3;
+        let idx0 = x_indices[i0] as usize;
+        let idx1 = x_indices[i1] as usize;
+        let idx2 = x_indices[i2] as usize;
+        let idx3 = x_indices[i3] as usize;
+        acc0 = fma(x_vals[i0], y_dense[idx0], acc0);
+        acc1 = fma(x_vals[i1], y_dense[idx1], acc1);
+        acc2 = fma(x_vals[i2], y_dense[idx2], acc2);
+        acc3 = fma(x_vals[i3], y_dense[idx3], acc3);
+        i += stride4;
+    }
+
+    let mut acc = (acc0 + acc1) + (acc2 + acc3);
+    while i < limit {
         let idx = x_indices[i] as usize;
-        acc += x_vals[i] * y_dense[idx];
+        acc = fma(x_vals[i], y_dense[idx], acc);
         i += total_threads;
     }
 
-    let mut s_red = Shared::<[F]>::new_slice(256usize);
-    s_red[tid] = acc;
-    sync_cube();
-
-    let mut offset = 128usize;
-    while offset > 0 {
-        if tid < offset {
-            let v = s_red[tid + offset];
-            s_red[tid] += v;
-        }
-        sync_cube();
-        offset >>= 1;
-    }
+    let total = block_reduce_sum::<F>(acc, block_size, use_plane, num_warps);
     if tid == 0 {
-        partials[cta] = s_red[0];
-    }
-}
-
-#[cube(launch_unchecked)]
-fn spvv_reduce_pass2_kernel<F: Float + CubeElement>(partials: &[F], out: &mut [F], count: u32) {
-    let tid = UNIT_POS_X as usize;
-    let mut acc = F::new(0.0_f32);
-    let mut i = tid;
-    while i < count as usize {
-        acc += partials[i];
-        i += 256usize;
-    }
-    let mut s_red = Shared::<[F]>::new_slice(256usize);
-    s_red[tid] = acc;
-    sync_cube();
-    let mut offset = 128usize;
-    while offset > 0 {
-        if tid < offset {
-            let v = s_red[tid + offset];
-            s_red[tid] += v;
-        }
-        sync_cube();
-        offset >>= 1;
-    }
-    if tid == 0 {
-        out[0] = s_red[0];
+        partials[cta] = total;
     }
 }
 
@@ -477,12 +468,12 @@ fn spvv_reduce_pass2_kernel<F: Float + CubeElement>(partials: &[F], out: &mut [F
 ///
 /// # Algorithm
 ///
-/// Uses a two-pass fused GPU reduction without materializing an intermediate gathered vector:
-/// 1. **Pass 1**: Up to 256 workgroups of 256 threads execute a grid-stride fused gather-multiply
-///    loop over `0..nnz`, accumulating per-thread products and performing a shared-memory binary
-///    tree reduction into per-workgroup partial sums.
-/// 2. **Pass 2**: A single workgroup reduces the partial sums into a scalar on device and reads
-///    the single element back to the host.
+/// Executes a single-launch fused GPU gather-FMA reduction without materializing an intermediate
+/// gathered vector: up to 128 workgroups of 256 threads stream `0..nnz` via a 4×-unrolled
+/// grid-stride loop and reduce per workgroup using subgroup/plane shuffles (with a portable
+/// shared-memory fallback on WebGPU/WGSL). The `≤ 128` per-workgroup partial sums are read back
+/// in a single transfer and summed deterministically on the host, avoiding a second GPU kernel
+/// launch.
 ///
 /// # References
 ///
@@ -503,7 +494,7 @@ fn spvv_reduce_pass2_kernel<F: Float + CubeElement>(partials: &[F], out: &mut [F
 /// # Errors
 ///
 /// - [`LibreSparseError::DimensionMismatch`] if `y_dense.len() != x_sparse.len()`.
-/// - [`LibreSparseError::DeviceError`] if reading back the reduced scalar from device fails.
+/// - [`LibreSparseError::DeviceError`] if reading back the reduced partial sums from device fails.
 pub fn spvv<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     x_sparse: &SparseVec<F>,
@@ -521,31 +512,33 @@ pub fn spvv<F: Float + CubeElement + num_traits::Float>(
     if nnz == 0 {
         return Ok(F::new(0.0));
     }
-    let num_blocks = nnz.div_ceil(WORKGROUP_SIZE as usize).clamp(1, 256);
-    let partials = DeviceVec::<F>::uninit(client, num_blocks);
-    let out = DeviceVec::<F>::uninit(client, 1);
+    let num_blocks = nnz.div_ceil((REDUCE_BLOCK_SIZE as usize) * 4).clamp(1, 128);
+    let (use_plane, num_warps) = plane_reduce_params(client);
+    let partials = client.empty(num_blocks * core::mem::size_of::<F>());
     unsafe {
         spvv_reduce_pass1_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(num_blocks as u32, 1, 1),
-            CubeDim::new_1d(WORKGROUP_SIZE),
+            CubeDim::new_1d(REDUCE_BLOCK_SIZE),
             x_sparse.indices_arg(),
             x_sparse.values.as_arg(),
             y_dense.as_arg(),
-            partials.as_arg(),
+            BufferArg::from_raw_parts(partials.clone(), num_blocks),
             nnz as u32,
-        );
-        spvv_reduce_pass2_kernel::launch_unchecked::<F>(
-            client,
-            CubeCount::Static(1, 1, 1),
-            CubeDim::new_1d(WORKGROUP_SIZE),
-            partials.as_arg(),
-            out.as_arg(),
-            num_blocks as u32,
+            REDUCE_BLOCK_SIZE as usize,
+            use_plane,
+            num_warps,
         );
     }
-    let host = out.to_vec(client)?;
-    Ok(host[0])
+    let bytes = client
+        .read_one(partials)
+        .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
+    let host = F::from_bytes(&bytes);
+    let mut sum = F::new(0.0);
+    for &v in &host[..num_blocks] {
+        sum = sum + v;
+    }
+    Ok(sum)
 }
 
 /// Compute a GPU sparse-dense scaled vector update (`cusparseAxpby`):
@@ -2097,7 +2090,8 @@ fn csr_sddmm_scalar_kernel<F: Float + CubeElement>(
 
 /// Cooperative 16-lane sub-group SDDMM kernel for `k >= 32`.
 /// Each CTA of 256 threads processes 16 nonzeros concurrently with coalesced K-strides and
-/// workgroup-uniform shared-memory reduction (WGSL/SPIR-V/CUDA safe).
+/// subgroup `plane_shuffle_xor` reduction (with workgroup-uniform SMEM fallback for WGSL).
+#[allow(clippy::too_many_arguments)]
 #[cube(launch_unchecked)]
 fn csr_sddmm_group_kernel<F: Float + CubeElement>(
     a: &[F],
@@ -2114,6 +2108,7 @@ fn csr_sddmm_group_kernel<F: Float + CubeElement>(
     #[comptime] trans_a: bool,
     #[comptime] trans_b: bool,
     #[comptime] beta_is_zero: bool,
+    #[comptime] use_plane: bool,
 ) {
     let alpha = alpha.get::<F>();
     let beta = beta.get::<F>();
@@ -2124,7 +2119,6 @@ fn csr_sddmm_group_kernel<F: Float + CubeElement>(
     let cta_id = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
     let nz = cta_id * groups_per_cta + group_in_cta;
 
-    let mut s_partial = Shared::<[F]>::new_slice(256usize);
     let mut acc = F::new(0.0_f32);
 
     if nz < nnz as usize {
@@ -2136,57 +2130,389 @@ fn csr_sddmm_group_kernel<F: Float + CubeElement>(
 
         let mut p = lane;
         while p < k_len {
-            let av = if trans_a {
+            let av = if comptime!(trans_a) {
                 a[r * la + p]
             } else {
                 a[p * la + r]
             };
-            let bv = if trans_b {
+            let bv = if comptime!(trans_b) {
                 b[p * lb + col]
             } else {
                 b[col * lb + p]
             };
-            acc += av * bv;
+            acc = fma(av, bv, acc);
             p += SDDMM_WARP_GROUP;
         }
     }
-    s_partial[tid] = acc;
-    sync_cube();
 
-    // Tree reduce within each 16-thread group (workgroup-uniform barriers).
-    if lane < 8 {
-        let v = s_partial[tid + 8];
-        s_partial[tid] += v;
-    }
-    sync_cube();
-    if lane < 4 {
-        let v = s_partial[tid + 4];
-        s_partial[tid] += v;
-    }
-    sync_cube();
-    if lane < 2 {
-        let v = s_partial[tid + 2];
-        s_partial[tid] += v;
-    }
-    sync_cube();
-    if lane == 0 && nz < nnz as usize {
-        let sum = s_partial[tid] + s_partial[tid + 1];
-        if beta_is_zero {
-            c_vals[nz] = alpha * sum;
-        } else {
-            c_vals[nz] = alpha * sum + beta * c_vals[nz];
+    if comptime!(use_plane) {
+        acc += plane_shuffle_xor(acc, 8u32);
+        acc += plane_shuffle_xor(acc, 4u32);
+        acc += plane_shuffle_xor(acc, 2u32);
+        acc += plane_shuffle_xor(acc, 1u32);
+        if lane == 0 && nz < nnz as usize {
+            if comptime!(beta_is_zero) {
+                c_vals[nz] = alpha * acc;
+            } else {
+                c_vals[nz] = fma(alpha, acc, beta * c_vals[nz]);
+            }
+        }
+    } else {
+        let mut s_partial = Shared::<[F]>::new_slice(256usize);
+        s_partial[tid] = acc;
+        sync_cube();
+
+        // Tree reduce within each 16-thread group (workgroup-uniform barriers).
+        if lane < 8 {
+            let v = s_partial[tid + 8];
+            s_partial[tid] += v;
+        }
+        sync_cube();
+        if lane < 4 {
+            let v = s_partial[tid + 4];
+            s_partial[tid] += v;
+        }
+        sync_cube();
+        if lane < 2 {
+            let v = s_partial[tid + 2];
+            s_partial[tid] += v;
+        }
+        sync_cube();
+        if lane == 0 && nz < nnz as usize {
+            let sum = s_partial[tid] + s_partial[tid + 1];
+            if comptime!(beta_is_zero) {
+                c_vals[nz] = alpha * sum;
+            } else {
+                c_vals[nz] = fma(alpha, sum, beta * c_vals[nz]);
+            }
         }
     }
 }
 
-/// Coalesced Row-Tile SMEM SDDMM kernel (`R_TILE = 16`, `K_TILE = 64`).
+/// Coalesced Row-Tile SMEM SDDMM kernel for `trans_b == true` (`op(B) = Bᵀ`, where `B` is
+/// `n × k` column-major so `B[col, p]` has stride `ldb = n` along `p`).
 ///
-/// Each CTA of 256 threads loads `A[r0..r0+15, k_base..k_base+63]` ONCE via 100%-coalesced
-/// transactions into shared memory (`10.4 KB` f64 / `5.2 KB` f32, WGSL-safe), then processes
-/// all nonzeros across the 16 CSR rows in 16-lane cooperative sub-groups with coalesced `B`
-/// reads and zero `row_ind` expansion.
+/// Assigns 1 thread per nonzero (all 256 threads active simultaneously on up to 256 nonzeros per
+/// 16-row CTA):
+/// - Loads `A[r0..r0+15, k_base..k_base+k_tile]` once via 100%-coalesced transactions into padded
+///   SMEM (`2.1–4.2 KB` f32 / `4.2–8.3 KB` f64, WGSL-safe).
+/// - Broadcasts `s_a[lr, p]` across threads sharing the same row `lr` with zero bank conflicts.
+/// - Zero inter-thread reductions, zero `s_red` SMEM, only 2 `sync_cube()` barriers total for
+///   `k <= 64`, and 4×-unrolled FMA accumulation (register-resident across K-slabs when
+///   `num_nz <= 256`).
+/// - Storage buffers: 5 (`a`, `b`, `row_ptr`, `col_ind`, `c_vals`).
+#[allow(clippy::too_many_arguments)]
+#[cube(launch_unchecked)]
+fn csr_sddmm_row_tiled_tb_kernel<F: Float + CubeElement>(
+    a: &[F],
+    b: &[F],
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    c_vals: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
+    m_rows: u32,
+    k_dim: u32,
+    lda: u32,
+    ldb: u32,
+    #[comptime] trans_a: bool,
+    #[comptime] beta_is_zero: bool,
+    #[comptime] k_tile: usize,
+    #[comptime] k_stride: usize,
+) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
+    let cta_id = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    let m_u = m_rows as usize;
+    let r0 = cta_id * SDDMM_ROW_TILE;
+    if r0 >= m_u {
+        terminate!();
+    }
+    let tid = UNIT_POS_X as usize;
+    let mut rows_in_tile = m_u - r0;
+    if rows_in_tile > SDDMM_ROW_TILE {
+        rows_in_tile = SDDMM_ROW_TILE;
+    }
+
+    let mut s_rp = Shared::<[u32]>::new_slice(SDDMM_ROW_TILE + 1);
+    if tid <= rows_in_tile {
+        s_rp[tid] = row_ptr[r0 + tid] as u32;
+    }
+    sync_cube();
+
+    let nz_start = s_rp[0] as usize;
+    let nz_end = s_rp[rows_in_tile] as usize;
+    if nz_start == nz_end {
+        terminate!();
+    }
+
+    let num_nz = nz_end - nz_start;
+    let k_len = k_dim as usize;
+    let la = lda as usize;
+    let lb = ldb as usize;
+
+    let mut s_a = Shared::<[F]>::new_slice(SDDMM_ROW_TILE * k_stride);
+
+    if num_nz <= 256usize {
+        // Fast path: each thread owns at most one nonzero; keep `lr`, `col`, and `acc` in
+        // registers across all K-slabs so `c_vals[nz]` is written exactly once.
+        let nz = nz_start + tid;
+        let has_nz = nz < nz_end;
+        let mut a_row_off = 0usize;
+        let mut col = 0usize;
+        if has_nz {
+            let nz_u32 = nz as u32;
+            let mut lo = 0usize;
+            let mut hi = rows_in_tile;
+            while lo + 1 < hi {
+                let mid = (lo + hi) >> 1;
+                if s_rp[mid] <= nz_u32 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            a_row_off = lo * k_stride;
+            col = col_ind[nz] as usize;
+        }
+
+        let mut acc0 = F::new(0.0_f32);
+        let mut acc1 = F::new(0.0_f32);
+        let mut k_base = 0usize;
+        while k_base < k_len {
+            let mut k_chunk = k_len - k_base;
+            if k_chunk > k_tile {
+                k_chunk = k_tile;
+            }
+
+            if comptime!(!trans_a) {
+                let tx = tid % SDDMM_ROW_TILE;
+                let ty = tid / SDDMM_ROW_TILE;
+                let mut p = ty;
+                while p < k_chunk {
+                    s_a[tx * k_stride + p] = if tx < rows_in_tile {
+                        a[(k_base + p) * la + (r0 + tx)]
+                    } else {
+                        F::new(0.0_f32)
+                    };
+                    p += 16usize;
+                }
+            } else {
+                let tx = tid % 32usize;
+                let ty = tid / 32usize;
+                let mut lr = ty;
+                while lr < rows_in_tile {
+                    let mut p = tx;
+                    while p < k_chunk {
+                        s_a[lr * k_stride + p] = a[(r0 + lr) * la + (k_base + p)];
+                        p += 32usize;
+                    }
+                    lr += 8usize;
+                }
+            }
+            sync_cube();
+
+            if has_nz {
+                let mut p = 0usize;
+                let mut b_off = k_base * lb + col;
+                let lb2 = lb * 2usize;
+                let lb3 = lb * 3usize;
+                let lb4 = lb * 4usize;
+                while p + 3usize < k_chunk {
+                    let a0 = s_a[a_row_off + p];
+                    let a1 = s_a[a_row_off + p + 1usize];
+                    let a2 = s_a[a_row_off + p + 2usize];
+                    let a3 = s_a[a_row_off + p + 3usize];
+                    let b0 = b[b_off];
+                    let b1 = b[b_off + lb];
+                    let b2 = b[b_off + lb2];
+                    let b3 = b[b_off + lb3];
+                    acc0 = fma(a0, b0, acc0);
+                    acc1 = fma(a1, b1, acc1);
+                    acc0 = fma(a2, b2, acc0);
+                    acc1 = fma(a3, b3, acc1);
+                    p += 4usize;
+                    b_off += lb4;
+                }
+                while p < k_chunk {
+                    acc0 = fma(s_a[a_row_off + p], b[b_off], acc0);
+                    p += 1usize;
+                    b_off += lb;
+                }
+            }
+
+            let next_k = k_base + k_tile;
+            if next_k < k_len {
+                sync_cube();
+            }
+            k_base = next_k;
+        }
+
+        if has_nz {
+            let sum = acc0 + acc1;
+            if comptime!(beta_is_zero) {
+                c_vals[nz] = alpha * sum;
+            } else {
+                c_vals[nz] = fma(alpha, sum, beta * c_vals[nz]);
+            }
+        }
+    } else {
+        // General path (`num_nz > 256`): stream nonzeros in strides of 256 per K-slab.
+        let mut k_base = 0usize;
+        while k_base < k_len {
+            let mut k_chunk = k_len - k_base;
+            if k_chunk > k_tile {
+                k_chunk = k_tile;
+            }
+
+            if comptime!(!trans_a) {
+                let tx = tid % SDDMM_ROW_TILE;
+                let ty = tid / SDDMM_ROW_TILE;
+                let mut p = ty;
+                while p < k_chunk {
+                    s_a[tx * k_stride + p] = if tx < rows_in_tile {
+                        a[(k_base + p) * la + (r0 + tx)]
+                    } else {
+                        F::new(0.0_f32)
+                    };
+                    p += 16usize;
+                }
+            } else {
+                let tx = tid % 32usize;
+                let ty = tid / 32usize;
+                let mut lr = ty;
+                while lr < rows_in_tile {
+                    let mut p = tx;
+                    while p < k_chunk {
+                        s_a[lr * k_stride + p] = a[(r0 + lr) * la + (k_base + p)];
+                        p += 32usize;
+                    }
+                    lr += 8usize;
+                }
+            }
+            sync_cube();
+
+            let mut nz = nz_start + tid;
+            while nz < nz_end {
+                let nz_u32 = nz as u32;
+                let mut lo = 0usize;
+                let mut hi = rows_in_tile;
+                while lo + 1 < hi {
+                    let mid = (lo + hi) >> 1;
+                    if s_rp[mid] <= nz_u32 {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                let a_row_off = lo * k_stride;
+                let col = col_ind[nz] as usize;
+
+                let mut acc0 = F::new(0.0_f32);
+                let mut acc1 = F::new(0.0_f32);
+                let mut p = 0usize;
+                let mut b_off = k_base * lb + col;
+                let lb2 = lb * 2usize;
+                let lb3 = lb * 3usize;
+                let lb4 = lb * 4usize;
+                while p + 3usize < k_chunk {
+                    let a0 = s_a[a_row_off + p];
+                    let a1 = s_a[a_row_off + p + 1usize];
+                    let a2 = s_a[a_row_off + p + 2usize];
+                    let a3 = s_a[a_row_off + p + 3usize];
+                    let b0 = b[b_off];
+                    let b1 = b[b_off + lb];
+                    let b2 = b[b_off + lb2];
+                    let b3 = b[b_off + lb3];
+                    acc0 = fma(a0, b0, acc0);
+                    acc1 = fma(a1, b1, acc1);
+                    acc0 = fma(a2, b2, acc0);
+                    acc1 = fma(a3, b3, acc1);
+                    p += 4usize;
+                    b_off += lb4;
+                }
+                while p < k_chunk {
+                    acc0 = fma(s_a[a_row_off + p], b[b_off], acc0);
+                    p += 1usize;
+                    b_off += lb;
+                }
+                let sum = acc0 + acc1;
+                if k_base == 0 {
+                    if comptime!(beta_is_zero) {
+                        c_vals[nz] = alpha * sum;
+                    } else {
+                        c_vals[nz] = fma(alpha, sum, beta * c_vals[nz]);
+                    }
+                } else {
+                    c_vals[nz] = fma(alpha, sum, c_vals[nz]);
+                }
+                nz += 256usize;
+            }
+
+            let next_k = k_base + k_tile;
+            if next_k < k_len {
+                sync_cube();
+            }
+            k_base = next_k;
+        }
+    }
+}
+
+/// Coalesced `16 × 16` padded-SMEM column-major dense matrix transpose (`src: rows × cols`,
+/// leading dimension `lds` → `dst: cols × rows`, leading dimension `ldd = cols`).
+///
+/// Both global reads and global writes are 100% stride-1 coalesced across `tx = tid % 16`, with
+/// `s_tile[16 * 17]` eliminating shared-memory bank conflicts (`≤ 2.2 KB`, WGSL-safe).
+/// Storage buffers: 2 (`src`, `dst`).
+#[cube(launch_unchecked)]
+fn dense_transpose_col_major_kernel<F: Float + CubeElement>(
+    src: &[F],
+    dst: &mut [F],
+    rows: u32,
+    cols: u32,
+    lds: u32,
+    ldd: u32,
+    tile_rows: u32,
+    tile_cols: u32,
+) {
+    let tile_id = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    let tr_cnt = tile_rows as usize;
+    let tc_cnt = tile_cols as usize;
+    let tr = tile_id % tr_cnt;
+    let tc = tile_id / tr_cnt;
+    if tc >= tc_cnt {
+        terminate!();
+    }
+
+    let tid = UNIT_POS_X as usize;
+    let tx = tid % 16usize;
+    let ty = tid / 16usize;
+
+    let mut s_tile = Shared::<[F]>::new_slice(16usize * 17usize);
+
+    let r_in = tr * 16usize + tx;
+    let c_in = tc * 16usize + ty;
+    if r_in < rows as usize && c_in < cols as usize {
+        s_tile[tx * 17usize + ty] = src[c_in * (lds as usize) + r_in];
+    }
+    sync_cube();
+
+    let c_out = tc * 16usize + tx;
+    let r_out = tr * 16usize + ty;
+    if r_out < rows as usize && c_out < cols as usize {
+        dst[r_out * (ldd as usize) + c_out] = s_tile[ty * 17usize + tx];
+    }
+}
+
+/// Coalesced Row-Tile SMEM SDDMM kernel (`R_TILE = 16`, `K_TILE ∈ {32, 64}`) for `trans_b == false`
+/// (`B` is `k × n` column-major so 16 cooperative lanes read 16 contiguous elements of `B`).
+///
+/// Each CTA of 256 threads loads `A[r0..r0+15, k_base..k_base+k_tile]` ONCE via 100%-coalesced
+/// transactions into shared memory, then processes all nonzeros across the 16 CSR rows in 16-lane
+/// cooperative sub-groups using barrier-free `plane_shuffle_xor` reductions (with portable SMEM
+/// fallback on WebGPU/WGSL).
 /// Storage buffers: 5 (`a`, `b`, `row_ptr`, `col_ind`, `c_vals`).
-#[allow(clippy::manual_div_ceil)]
+#[allow(clippy::manual_div_ceil, clippy::too_many_arguments)]
 #[cube(launch_unchecked)]
 fn csr_sddmm_row_tiled_kernel<F: Float + CubeElement>(
     a: &[F],
@@ -2203,6 +2529,9 @@ fn csr_sddmm_row_tiled_kernel<F: Float + CubeElement>(
     #[comptime] trans_a: bool,
     #[comptime] trans_b: bool,
     #[comptime] beta_is_zero: bool,
+    #[comptime] use_plane: bool,
+    #[comptime] k_tile: usize,
+    #[comptime] k_stride: usize,
 ) {
     let alpha = alpha.get::<F>();
     let beta = beta.get::<F>();
@@ -2236,8 +2565,13 @@ fn csr_sddmm_row_tiled_kernel<F: Float + CubeElement>(
     let la = lda as usize;
     let lb = ldb as usize;
 
-    let mut s_a = Shared::<[F]>::new_slice(SDDMM_ROW_TILE * SDDMM_K_STRIDE);
-    let mut s_red = Shared::<[F]>::new_slice(256usize);
+    let mut s_a = Shared::<[F]>::new_slice(SDDMM_ROW_TILE * k_stride);
+    let red_len = if comptime!(use_plane) {
+        1usize
+    } else {
+        256usize
+    };
+    let mut s_red = Shared::<[F]>::new_slice(red_len);
 
     let group = tid / SDDMM_WARP_GROUP;
     let lane = tid % SDDMM_WARP_GROUP;
@@ -2245,18 +2579,18 @@ fn csr_sddmm_row_tiled_kernel<F: Float + CubeElement>(
     let mut k_base = 0usize;
     while k_base < k_len {
         let mut k_chunk = k_len - k_base;
-        if k_chunk > SDDMM_K_TILE {
-            k_chunk = SDDMM_K_TILE;
+        if k_chunk > k_tile {
+            k_chunk = k_tile;
         }
 
-        // 1. Coalesced load of A tile into padded shared memory s_a[lr * SDDMM_K_STRIDE + p].
-        if !trans_a {
+        // 1. Coalesced load of A tile into padded shared memory s_a[lr * k_stride + p].
+        if comptime!(!trans_a) {
             // A is m x k column-major: consecutive `lr = tx` reads are contiguous in memory.
             let tx = tid % SDDMM_ROW_TILE;
             let ty = tid / SDDMM_ROW_TILE; // 0..15
             let mut p = ty;
             while p < k_chunk {
-                s_a[tx * SDDMM_K_STRIDE + p] = if tx < rows_in_tile {
+                s_a[tx * k_stride + p] = if tx < rows_in_tile {
                     a[(k_base + p) * la + (r0 + tx)]
                 } else {
                     F::new(0.0_f32)
@@ -2271,7 +2605,7 @@ fn csr_sddmm_row_tiled_kernel<F: Float + CubeElement>(
             while lr < rows_in_tile {
                 let mut p = tx;
                 while p < k_chunk {
-                    s_a[lr * SDDMM_K_STRIDE + p] = a[(r0 + lr) * la + (k_base + p)];
+                    s_a[lr * k_stride + p] = a[(r0 + lr) * la + (k_base + p)];
                     p += 32usize;
                 }
                 lr += 8usize;
@@ -2299,55 +2633,107 @@ fn csr_sddmm_row_tiled_kernel<F: Float + CubeElement>(
                 }
                 let lr = lo;
                 let col = col_ind[nz] as usize;
-                let a_row_off = lr * SDDMM_K_STRIDE;
+                let a_row_off = lr * k_stride;
 
-                let mut p = lane;
-                while p < k_chunk {
-                    let av = s_a[a_row_off + p];
-                    let bv = if trans_b {
-                        b[(k_base + p) * lb + col]
+                if comptime!(!trans_b) && k_chunk == k_tile {
+                    let b_base = col * lb + k_base + lane;
+                    if comptime!(k_tile == 32) {
+                        let b0 = b[b_base];
+                        let b1 = b[b_base + 16usize];
+                        let a0 = s_a[a_row_off + lane];
+                        let a1 = s_a[a_row_off + lane + 16usize];
+                        acc = fma(a1, b1, a0 * b0);
+                    } else if comptime!(k_tile == 64) {
+                        let b0 = b[b_base];
+                        let b1 = b[b_base + 16usize];
+                        let b2 = b[b_base + 32usize];
+                        let b3 = b[b_base + 48usize];
+                        let a0 = s_a[a_row_off + lane];
+                        let a1 = s_a[a_row_off + lane + 16usize];
+                        let a2 = s_a[a_row_off + lane + 32usize];
+                        let a3 = s_a[a_row_off + lane + 48usize];
+                        let acc0 = fma(a2, b2, a0 * b0);
+                        let acc1 = fma(a3, b3, a1 * b1);
+                        acc = acc0 + acc1;
                     } else {
-                        b[col * lb + (k_base + p)]
-                    };
-                    acc += av * bv;
-                    p += SDDMM_WARP_GROUP;
-                }
-            }
-
-            s_red[tid] = acc;
-            sync_cube();
-
-            if lane < 8 {
-                let v = s_red[tid + 8];
-                s_red[tid] += v;
-            }
-            sync_cube();
-            if lane < 4 {
-                let v = s_red[tid + 4];
-                s_red[tid] += v;
-            }
-            sync_cube();
-            if lane < 2 {
-                let v = s_red[tid + 2];
-                s_red[tid] += v;
-            }
-            sync_cube();
-            if lane == 0 && nz < nz_end {
-                let sum = s_red[tid] + s_red[tid + 1];
-                if k_base == 0 {
-                    if beta_is_zero {
-                        c_vals[nz] = alpha * sum;
-                    } else {
-                        c_vals[nz] = alpha * sum + beta * c_vals[nz];
+                        let mut p = lane;
+                        while p < k_chunk {
+                            acc = fma(s_a[a_row_off + p], b[col * lb + (k_base + p)], acc);
+                            p += SDDMM_WARP_GROUP;
+                        }
                     }
                 } else {
-                    c_vals[nz] += alpha * sum;
+                    let mut p = lane;
+                    while p < k_chunk {
+                        let av = s_a[a_row_off + p];
+                        let bv = if comptime!(trans_b) {
+                            b[(k_base + p) * lb + col]
+                        } else {
+                            b[col * lb + (k_base + p)]
+                        };
+                        acc = fma(av, bv, acc);
+                        p += SDDMM_WARP_GROUP;
+                    }
                 }
             }
-            sync_cube();
+
+            if comptime!(use_plane) {
+                acc += plane_shuffle_xor(acc, 8u32);
+                acc += plane_shuffle_xor(acc, 4u32);
+                acc += plane_shuffle_xor(acc, 2u32);
+                acc += plane_shuffle_xor(acc, 1u32);
+                if lane == 0 && nz < nz_end {
+                    if k_base == 0 {
+                        if comptime!(beta_is_zero) {
+                            c_vals[nz] = alpha * acc;
+                        } else {
+                            c_vals[nz] = fma(alpha, acc, beta * c_vals[nz]);
+                        }
+                    } else {
+                        c_vals[nz] = fma(alpha, acc, c_vals[nz]);
+                    }
+                }
+            } else {
+                s_red[tid] = acc;
+                sync_cube();
+
+                if lane < 8 {
+                    let v = s_red[tid + 8];
+                    s_red[tid] += v;
+                }
+                sync_cube();
+                if lane < 4 {
+                    let v = s_red[tid + 4];
+                    s_red[tid] += v;
+                }
+                sync_cube();
+                if lane < 2 {
+                    let v = s_red[tid + 2];
+                    s_red[tid] += v;
+                }
+                sync_cube();
+                if lane == 0 && nz < nz_end {
+                    let sum = s_red[tid] + s_red[tid + 1];
+                    if k_base == 0 {
+                        if comptime!(beta_is_zero) {
+                            c_vals[nz] = alpha * sum;
+                        } else {
+                            c_vals[nz] = fma(alpha, sum, beta * c_vals[nz]);
+                        }
+                    } else {
+                        c_vals[nz] = fma(alpha, sum, c_vals[nz]);
+                    }
+                }
+                sync_cube();
+            }
             iter += 1;
         }
-        k_base += SDDMM_K_TILE;
+
+        let next_k = k_base + k_tile;
+        if comptime!(use_plane) && next_k < k_len {
+            sync_cube();
+        }
+        k_base = next_k;
     }
 }
 
@@ -2366,17 +2752,23 @@ fn csr_sddmm_row_tiled_kernel<F: Float + CubeElement>(
 ///
 /// # Algorithm
 ///
-/// Dispatches dynamically across three portable GPU kernels depending on inner dimension `k` and
-/// average row degree:
-/// 1. **Coalesced Row-Tiled Shared-Memory Kernel** (`k ≥ 16` and `nnz ≤ 256 · m`): each 256-thread
-///    workgroup cooperatively loads a `16 × 64` tile of `op(A)` into bank-conflict-free padded
-///    shared memory once per `K`-slab, locates each nonzero's local row via binary search on
-///    cached `row_ptr` entries (zero `row_ind` expansion), and evaluates 16 nonzeros concurrently
-///    in 16-lane cooperative reduction sub-groups.
-/// 2. **Cooperative 16-Lane Sub-Group Kernel** (`k ≥ 32`, dense/skewed rows): expands `row_ptr`
+/// Dispatches dynamically across four portable GPU kernels depending on transpose layout, inner
+/// dimension `k`, and average row degree:
+/// 1. **Coalesced 16-Lane Row-Tiled SMEM Kernel** (`k ≥ 16`, `nnz ≤ 256 · m`): caches a
+///    `16 × k_tile` (`k_tile ∈ {32, 64}`) tile of `op(A)` in bank-conflict-free shared memory and
+///    evaluates 16 nonzeros concurrently via 16-lane coalesced `B` reads and barrier-free
+///    `plane_shuffle_xor` subgroup reductions (with portable SMEM fallback on WebGPU/WGSL). When
+///    `trans_b == Trans` and `nnz ≥ 2 · n` (each row of `B` is sampled multiple times, scratch
+///    `≤ 256 MiB`), `B` is first transposed once via a coalesced `16 × 16` SMEM transpose kernel
+///    (`n × k → k × n`), turning strided per-element gathers into contiguous 16-lane cache-line
+///    loads (cutting L2/DRAM sector traffic by `4×` in `f64` and `8×` in `f32`).
+/// 2. **Barrier-Free 1-Thread-Per-Nonzero Row-Tiled SMEM Kernel** (`trans_b == Trans`, `k ≥ 16`,
+///    `nnz ≤ 256 · m` when `B` is too sparse or large to pre-transpose): assigns 1 thread per
+///    nonzero with zero inter-thread reductions and 4×-unrolled FMA accumulation.
+/// 3. **Cooperative 16-Lane Sub-Group Kernel** (`k ≥ 32`, dense/skewed rows): expands `row_ptr`
 ///    into `row_ind` via lock-free GPU binary search, then reduces each nonzero's length-`k` dot
-///    product across 16 cooperative threads with coalesced `K`-strides.
-/// 3. **1-Thread-Per-Nonzero Scalar Kernel** (`k < 32`): expands `row_ptr` into `row_ind` and
+///    product across 16 cooperative threads using `plane_shuffle_xor` (or SMEM fallback).
+/// 4. **1-Thread-Per-Nonzero Scalar Kernel** (`k < 32`): expands `row_ptr` into `row_ind` and
 ///    assigns one thread per nonzero for low-overhead small-`k` inner products.
 ///
 /// # References
@@ -2451,30 +2843,102 @@ pub fn csr_sddmm<F: Float + CubeElement + num_traits::Float>(
     let ta = matches!(trans_a, Transpose::Trans);
     let tb = matches!(trans_b, Transpose::Trans);
     let beta_zero = beta == F::new(0.0);
+    let use_plane = plane_reduction_dim(client).is_some_and(|p| p >= SDDMM_WARP_GROUP as u32);
 
-    // Fast coalesced SMEM row-tiled kernel (zero row_ind expansion, A loaded once per 16 rows).
+    // When B is stored n×k column-major (trans_b == Trans) and each row of B is accessed multiple
+    // times, pre-transposing B once to k×n column-major converts random strided scalar gathers into
+    // contiguous 16-lane cache-line loads (4× less L2 traffic in f64, 8× in f32).
+    const MAX_TRANSPOSE_SCRATCH_BYTES: usize = 256 * 1024 * 1024;
+    let b_t_len = n.saturating_mul(ka);
+    let b_t_bytes = b_t_len.saturating_mul(core::mem::size_of::<F>());
+    let pretranspose_b = tb
+        && ka >= 16
+        && n > 0
+        && nnz >= n.saturating_mul(2)
+        && b_t_bytes > 0
+        && b_t_bytes <= MAX_TRANSPOSE_SCRATCH_BYTES;
+
+    let _b_t_keepalive;
+    let (b_arg, ldb_eff, tb_eff) = if pretranspose_b {
+        let b_t = client.empty(b_t_bytes);
+        let tile_rows = n.div_ceil(16).max(1);
+        let tile_cols = ka.div_ceil(16).max(1);
+        unsafe {
+            dense_transpose_col_major_kernel::launch_unchecked::<F>(
+                client,
+                grid_2d_for_blocks(tile_rows * tile_cols, 1),
+                CubeDim::new_1d(WORKGROUP_SIZE),
+                b.as_array_arg(),
+                BufferArg::from_raw_parts(b_t.clone(), b_t_len),
+                n as u32,
+                ka as u32,
+                b.ld() as u32,
+                ka as u32,
+                tile_rows as u32,
+                tile_cols as u32,
+            );
+        }
+        let arg = unsafe { BufferArg::from_raw_parts(b_t.clone(), b_t_len) };
+        _b_t_keepalive = Some(b_t);
+        (arg, ka as u32, false)
+    } else {
+        _b_t_keepalive = None;
+        (b.as_array_arg(), b.ld() as u32, tb)
+    };
+
+    // Fast coalesced SMEM row-tiled kernels (zero row_ind expansion, A loaded once per 16 rows).
     if ka >= 16 && m > 0 && nnz <= m.saturating_mul(256) {
         let num_ctas = m.div_ceil(SDDMM_ROW_TILE).max(1);
-        unsafe {
-            csr_sddmm_row_tiled_kernel::launch_unchecked::<F>(
-                client,
-                grid_2d_for_blocks(num_ctas, 1),
-                CubeDim::new_1d(WORKGROUP_SIZE),
-                a.as_array_arg(),
-                b.as_array_arg(),
-                c.row_ptr_arg(),
-                c.col_ind_arg(),
-                c.values_arg(),
-                InputScalar::new(alpha, F::elem_type_native()),
-                InputScalar::new(beta, F::elem_type_native()),
-                m as u32,
-                ka as u32,
-                a.ld() as u32,
-                b.ld() as u32,
-                ta,
-                tb,
-                beta_zero,
-            );
+        let k_tile = if ka <= 32 { 32 } else { SDDMM_K_TILE };
+        let k_stride = k_tile + 1;
+        if tb_eff {
+            unsafe {
+                csr_sddmm_row_tiled_tb_kernel::launch_unchecked::<F>(
+                    client,
+                    grid_2d_for_blocks(num_ctas, 1),
+                    CubeDim::new_1d(WORKGROUP_SIZE),
+                    a.as_array_arg(),
+                    b_arg,
+                    c.row_ptr_arg(),
+                    c.col_ind_arg(),
+                    c.values_arg(),
+                    InputScalar::new(alpha, F::elem_type_native()),
+                    InputScalar::new(beta, F::elem_type_native()),
+                    m as u32,
+                    ka as u32,
+                    a.ld() as u32,
+                    ldb_eff,
+                    ta,
+                    beta_zero,
+                    k_tile,
+                    k_stride,
+                );
+            }
+        } else {
+            unsafe {
+                csr_sddmm_row_tiled_kernel::launch_unchecked::<F>(
+                    client,
+                    grid_2d_for_blocks(num_ctas, 1),
+                    CubeDim::new_1d(WORKGROUP_SIZE),
+                    a.as_array_arg(),
+                    b_arg,
+                    c.row_ptr_arg(),
+                    c.col_ind_arg(),
+                    c.values_arg(),
+                    InputScalar::new(alpha, F::elem_type_native()),
+                    InputScalar::new(beta, F::elem_type_native()),
+                    m as u32,
+                    ka as u32,
+                    a.ld() as u32,
+                    ldb_eff,
+                    ta,
+                    tb_eff,
+                    beta_zero,
+                    use_plane,
+                    k_tile,
+                    k_stride,
+                );
+            }
         }
         return Ok(());
     }
@@ -2503,7 +2967,7 @@ pub fn csr_sddmm<F: Float + CubeElement + num_traits::Float>(
                 grid_2d_for_blocks(num_ctas, 1),
                 CubeDim::new_1d(WORKGROUP_SIZE),
                 a.as_array_arg(),
-                b.as_array_arg(),
+                b_arg,
                 row_ind_arg,
                 c.col_ind_arg(),
                 c.values_arg(),
@@ -2511,11 +2975,12 @@ pub fn csr_sddmm<F: Float + CubeElement + num_traits::Float>(
                 InputScalar::new(beta, F::elem_type_native()),
                 ka as u32,
                 a.ld() as u32,
-                b.ld() as u32,
+                ldb_eff,
                 nnz as u32,
                 ta,
-                tb,
+                tb_eff,
                 beta_zero,
+                use_plane,
             );
         }
     } else {
@@ -2526,7 +2991,7 @@ pub fn csr_sddmm<F: Float + CubeElement + num_traits::Float>(
                 sc,
                 sd,
                 a.as_array_arg(),
-                b.as_array_arg(),
+                b_arg,
                 row_ind_arg,
                 c.col_ind_arg(),
                 c.values_arg(),
@@ -2534,10 +2999,10 @@ pub fn csr_sddmm<F: Float + CubeElement + num_traits::Float>(
                 InputScalar::new(beta, F::elem_type_native()),
                 ka as u32,
                 a.ld() as u32,
-                b.ld() as u32,
+                ldb_eff,
                 nnz as u32,
                 ta,
-                tb,
+                tb_eff,
                 beta_zero,
             );
         }

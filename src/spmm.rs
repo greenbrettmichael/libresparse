@@ -514,6 +514,16 @@ impl CsrTransposePlan {
     }
 
     #[inline]
+    pub(crate) fn row_ptr_arg(&self) -> BufferArg {
+        unsafe { BufferArg::from_raw_parts(self.t_row_ptr.clone(), self.src_ncols + 1) }
+    }
+
+    #[inline]
+    pub(crate) fn col_ind_arg(&self) -> BufferArg {
+        unsafe { BufferArg::from_raw_parts(self.t_col_ind.clone(), self.nnz.max(1)) }
+    }
+
+    #[inline]
     pub(crate) fn perm_arg(&self) -> BufferArg {
         unsafe { BufferArg::from_raw_parts(self.perm.clone(), self.nnz.max(1)) }
     }
@@ -705,13 +715,11 @@ pub fn csr_transpose<F: Float + CubeElement>(
 ///
 /// # Algorithm
 /// - For [`Transpose::NoTrans`], dispatches directly to [`csr_spmv`].
-/// - For [`Transpose::Trans`], explicitly computes the deterministic GPU transpose `Aᵀ` via
-///   [`csr_transpose`] and executes [`csr_spmv`] on `Aᵀ`, avoiding non-deterministic atomic
-///   scatters into `y`.
-///
-/// For repeated transpose multiplies with an invariant sparsity pattern (e.g., `CGNR`, `LSQR`, or
-/// `LSMR`), prefer precomputing a [`CsrTransposePlan`] (or [`crate::CsrTransposePair`]) once and
-/// calling [`csr_spmv`] directly on `Aᵀ`.
+/// - For [`Transpose::Trans`], lazily builds and caches the symbolic [`CsrTransposePlan`]
+///   (`t_row_ptr`, `t_col_ind`, `perm`) on `a` once per matrix instance and executes a fused
+///   zero-allocation permutation-gather `SpMV` kernel directly over `a`'s live values buffer
+///   (zero floating-point atomics, bit-reproducible output, always reflecting in-place numeric
+///   updates such as [`CsrMatrix::update_values`] or [`crate::csr_scale_cols`]).
 ///
 /// # Parameters
 /// - `client`: Active CubeCL GPU compute client.
@@ -762,8 +770,23 @@ pub fn csr_spmv_op<F: Float + CubeElement + num_traits::Float>(
                     actual: y.len(),
                 });
             }
-            let a_t = csr_transpose(client, a)?;
-            csr_spmv(client, alpha, &a_t, x, beta, y)
+            if a.ncols() == 0 {
+                return Ok(());
+            }
+            let plan = a.cached_transpose_plan(client)?;
+            crate::spmv::csr_spmv_perm(
+                client,
+                alpha,
+                a.ncols(),
+                a.nnz(),
+                plan.row_ptr_arg(),
+                plan.col_ind_arg(),
+                plan.perm_arg(),
+                a.values_arg(),
+                x,
+                beta,
+                y,
+            )
         }
     }
 }
