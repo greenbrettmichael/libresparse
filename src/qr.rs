@@ -998,12 +998,11 @@ fn larft_64_blocks_kernel<F: Float>(
     // Load packed upper-triangular G_00 into s_work[0..528] and G_11 into s_work[528..1056].
     let mut idx = tid;
     while idx < 528usize {
-        // Recover (r, c) from upper-triangular index using simple scanless mapping?
-        // Actually iterate directly over 32x32 squares below — even cleaner and branch-free.
         s_work[idx] = F::new(0.0_f32);
         s_work[528usize + idx] = F::new(0.0_f32);
         idx += 256usize;
     }
+    sync_cube();
     let mut i0 = tid;
     while i0 < 1024usize {
         let r = i0 & 31usize;

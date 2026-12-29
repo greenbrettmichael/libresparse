@@ -2590,48 +2590,9 @@ fn swap_schur_blocks(n: usize, s: &mut [f64], q: &mut [f64], j1: usize, n1: usiz
     }
 
     // 3. Apply orthogonal similarity S <- U^T S U on block [j1..j1+m] and Q <- Q U.
-    // Left: S[j1..j1+m, j1..n] <- U^T * S[j1..j1+m, j1..n]
-    for col in j1..n {
-        let mut tmp = [0.0f64; 4];
-        for r in 0..m {
-            let mut acc = 0.0f64;
-            for (k, u_row) in u.iter().enumerate().take(m) {
-                acc += u_row[r] * s[(j1 + k) + col * n];
-            }
-            tmp[r] = acc;
-        }
-        for (r, &val) in tmp.iter().enumerate().take(m) {
-            s[(j1 + r) + col * n] = val;
-        }
-    }
-    // Right: S[0..j1+m, j1..j1+m] <- S[0..j1+m, j1..j1+m] * U
-    for row in 0..(j1 + m) {
-        let mut tmp = [0.0f64; 4];
-        for c in 0..m {
-            let mut acc = 0.0f64;
-            for (k, u_row) in u.iter().enumerate().take(m) {
-                acc += s[row + (j1 + k) * n] * u_row[c];
-            }
-            tmp[c] = acc;
-        }
-        for (c, &val) in tmp.iter().enumerate().take(m) {
-            s[row + (j1 + c) * n] = val;
-        }
-    }
-    // Right: Q[0..n, j1..j1+m] <- Q[0..n, j1..j1+m] * U
-    for row in 0..n {
-        let mut tmp = [0.0f64; 4];
-        for c in 0..m {
-            let mut acc = 0.0f64;
-            for (k, u_row) in u.iter().enumerate().take(m) {
-                acc += q[row + (j1 + k) * n] * u_row[c];
-            }
-            tmp[c] = acc;
-        }
-        for (c, &val) in tmp.iter().enumerate().take(m) {
-            q[row + (j1 + c) * n] = val;
-        }
-    }
+    apply_small_orth_left_f64(n, s, j1, m, &u);
+    apply_small_orth_right_f64(n, s, j1 + m, j1, m, &u);
+    apply_small_orth_right_f64(n, q, n, j1, m, &u);
 
     // 4. Clean exact zeros in the lower-left (n1 x n2) sub-block after swapping.
     for r in n2..m {
@@ -2648,7 +2609,9 @@ fn swap_schur_blocks(n: usize, s: &mut [f64], q: &mut [f64], j1: usize, n1: usiz
             s[(j1 + 1) + j1 * n],
             s[(j1 + 1) + (j1 + 1) * n],
         );
-        apply_givens_similarity(n, s, q, j1, j1 + 1, cs, sn, j1, j1 + 2);
+        if cs != 1.0 || sn != 0.0 {
+            apply_givens_similarity(n, s, q, j1, j1 + 1, cs, sn, j1, j1 + 2);
+        }
         s[j1 + j1 * n] = a;
         s[j1 + (j1 + 1) * n] = b;
         s[(j1 + 1) + j1 * n] = c;
@@ -2662,12 +2625,354 @@ fn swap_schur_blocks(n: usize, s: &mut [f64], q: &mut [f64], j1: usize, n1: usiz
             s[(b2 + 1) + b2 * n],
             s[(b2 + 1) + (b2 + 1) * n],
         );
-        apply_givens_similarity(n, s, q, b2, b2 + 1, cs, sn, b2, b2 + 2);
+        if cs != 1.0 || sn != 0.0 {
+            apply_givens_similarity(n, s, q, b2, b2 + 1, cs, sn, b2, b2 + 2);
+        }
         s[b2 + b2 * n] = a;
         s[b2 + (b2 + 1) * n] = b;
         s[(b2 + 1) + b2 * n] = c;
         s[(b2 + 1) + (b2 + 1) * n] = d;
     }
+}
+
+#[inline]
+fn sc_has_avx2_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *HAS.get_or_init(|| {
+            std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn apply_small_orth_left_avx2(
+    n: usize,
+    s: &mut [f64],
+    j1: usize,
+    m: usize,
+    u: &[[f64; 4]; 4],
+) {
+    let ptr = s.as_mut_ptr();
+    unsafe {
+        match m {
+            2 => {
+                let u00 = u[0][0];
+                let u10 = u[1][0];
+                let u01 = u[0][1];
+                let u11 = u[1][1];
+                for col in j1..n {
+                    let p = ptr.add(j1 + col * n);
+                    let a0 = *p;
+                    let a1 = *p.add(1);
+                    *p = u00.mul_add(a0, u10 * a1);
+                    *p.add(1) = u01.mul_add(a0, u11 * a1);
+                }
+            }
+            3 => {
+                let u00 = u[0][0];
+                let u10 = u[1][0];
+                let u20 = u[2][0];
+                let u01 = u[0][1];
+                let u11 = u[1][1];
+                let u21 = u[2][1];
+                let u02 = u[0][2];
+                let u12 = u[1][2];
+                let u22 = u[2][2];
+                for col in j1..n {
+                    let p = ptr.add(j1 + col * n);
+                    let a0 = *p;
+                    let a1 = *p.add(1);
+                    let a2 = *p.add(2);
+                    *p = u00.mul_add(a0, u10.mul_add(a1, u20 * a2));
+                    *p.add(1) = u01.mul_add(a0, u11.mul_add(a1, u21 * a2));
+                    *p.add(2) = u02.mul_add(a0, u12.mul_add(a1, u22 * a2));
+                }
+            }
+            _ => {
+                let u00 = u[0][0];
+                let u10 = u[1][0];
+                let u20 = u[2][0];
+                let u30 = u[3][0];
+                let u01 = u[0][1];
+                let u11 = u[1][1];
+                let u21 = u[2][1];
+                let u31 = u[3][1];
+                let u02 = u[0][2];
+                let u12 = u[1][2];
+                let u22 = u[2][2];
+                let u32 = u[3][2];
+                let u03 = u[0][3];
+                let u13 = u[1][3];
+                let u23 = u[2][3];
+                let u33 = u[3][3];
+                for col in j1..n {
+                    let p = ptr.add(j1 + col * n);
+                    let a0 = *p;
+                    let a1 = *p.add(1);
+                    let a2 = *p.add(2);
+                    let a3 = *p.add(3);
+                    *p = u00.mul_add(a0, u10.mul_add(a1, u20.mul_add(a2, u30 * a3)));
+                    *p.add(1) = u01.mul_add(a0, u11.mul_add(a1, u21.mul_add(a2, u31 * a3)));
+                    *p.add(2) = u02.mul_add(a0, u12.mul_add(a1, u22.mul_add(a2, u32 * a3)));
+                    *p.add(3) = u03.mul_add(a0, u13.mul_add(a1, u23.mul_add(a2, u33 * a3)));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn apply_small_orth_right_avx2(
+    n: usize,
+    mat: &mut [f64],
+    nrows: usize,
+    j1: usize,
+    m: usize,
+    u: &[[f64; 4]; 4],
+) {
+    use std::arch::x86_64::*;
+    let base = mat.as_mut_ptr();
+    unsafe {
+        let p0 = base.add(j1 * n);
+        let p1 = p0.add(n);
+        let mut r = 0usize;
+        match m {
+            2 => {
+                let u00 = _mm256_set1_pd(u[0][0]);
+                let u10 = _mm256_set1_pd(u[1][0]);
+                let u01 = _mm256_set1_pd(u[0][1]);
+                let u11 = _mm256_set1_pd(u[1][1]);
+                while r + 4 <= nrows {
+                    let a0 = _mm256_loadu_pd(p0.add(r));
+                    let a1 = _mm256_loadu_pd(p1.add(r));
+                    _mm256_storeu_pd(p0.add(r), _mm256_fmadd_pd(a0, u00, _mm256_mul_pd(a1, u10)));
+                    _mm256_storeu_pd(p1.add(r), _mm256_fmadd_pd(a0, u01, _mm256_mul_pd(a1, u11)));
+                    r += 4;
+                }
+                while r < nrows {
+                    let a0 = *p0.add(r);
+                    let a1 = *p1.add(r);
+                    *p0.add(r) = a0.mul_add(u[0][0], a1 * u[1][0]);
+                    *p1.add(r) = a0.mul_add(u[0][1], a1 * u[1][1]);
+                    r += 1;
+                }
+            }
+            3 => {
+                let p2 = p1.add(n);
+                let u00 = _mm256_set1_pd(u[0][0]);
+                let u10 = _mm256_set1_pd(u[1][0]);
+                let u20 = _mm256_set1_pd(u[2][0]);
+                let u01 = _mm256_set1_pd(u[0][1]);
+                let u11 = _mm256_set1_pd(u[1][1]);
+                let u21 = _mm256_set1_pd(u[2][1]);
+                let u02 = _mm256_set1_pd(u[0][2]);
+                let u12 = _mm256_set1_pd(u[1][2]);
+                let u22 = _mm256_set1_pd(u[2][2]);
+                while r + 4 <= nrows {
+                    let a0 = _mm256_loadu_pd(p0.add(r));
+                    let a1 = _mm256_loadu_pd(p1.add(r));
+                    let a2 = _mm256_loadu_pd(p2.add(r));
+                    let y0 =
+                        _mm256_fmadd_pd(a0, u00, _mm256_fmadd_pd(a1, u10, _mm256_mul_pd(a2, u20)));
+                    let y1 =
+                        _mm256_fmadd_pd(a0, u01, _mm256_fmadd_pd(a1, u11, _mm256_mul_pd(a2, u21)));
+                    let y2 =
+                        _mm256_fmadd_pd(a0, u02, _mm256_fmadd_pd(a1, u12, _mm256_mul_pd(a2, u22)));
+                    _mm256_storeu_pd(p0.add(r), y0);
+                    _mm256_storeu_pd(p1.add(r), y1);
+                    _mm256_storeu_pd(p2.add(r), y2);
+                    r += 4;
+                }
+                while r < nrows {
+                    let a0 = *p0.add(r);
+                    let a1 = *p1.add(r);
+                    let a2 = *p2.add(r);
+                    *p0.add(r) = a0.mul_add(u[0][0], a1.mul_add(u[1][0], a2 * u[2][0]));
+                    *p1.add(r) = a0.mul_add(u[0][1], a1.mul_add(u[1][1], a2 * u[2][1]));
+                    *p2.add(r) = a0.mul_add(u[0][2], a1.mul_add(u[1][2], a2 * u[2][2]));
+                    r += 1;
+                }
+            }
+            _ => {
+                let p2 = p1.add(n);
+                let p3 = p2.add(n);
+                let u00 = _mm256_set1_pd(u[0][0]);
+                let u10 = _mm256_set1_pd(u[1][0]);
+                let u20 = _mm256_set1_pd(u[2][0]);
+                let u30 = _mm256_set1_pd(u[3][0]);
+                let u01 = _mm256_set1_pd(u[0][1]);
+                let u11 = _mm256_set1_pd(u[1][1]);
+                let u21 = _mm256_set1_pd(u[2][1]);
+                let u31 = _mm256_set1_pd(u[3][1]);
+                let u02 = _mm256_set1_pd(u[0][2]);
+                let u12 = _mm256_set1_pd(u[1][2]);
+                let u22 = _mm256_set1_pd(u[2][2]);
+                let u32 = _mm256_set1_pd(u[3][2]);
+                let u03 = _mm256_set1_pd(u[0][3]);
+                let u13 = _mm256_set1_pd(u[1][3]);
+                let u23 = _mm256_set1_pd(u[2][3]);
+                let u33 = _mm256_set1_pd(u[3][3]);
+                while r + 4 <= nrows {
+                    let a0 = _mm256_loadu_pd(p0.add(r));
+                    let a1 = _mm256_loadu_pd(p1.add(r));
+                    let a2 = _mm256_loadu_pd(p2.add(r));
+                    let a3 = _mm256_loadu_pd(p3.add(r));
+                    let y0 = _mm256_fmadd_pd(
+                        a0,
+                        u00,
+                        _mm256_fmadd_pd(a1, u10, _mm256_fmadd_pd(a2, u20, _mm256_mul_pd(a3, u30))),
+                    );
+                    let y1 = _mm256_fmadd_pd(
+                        a0,
+                        u01,
+                        _mm256_fmadd_pd(a1, u11, _mm256_fmadd_pd(a2, u21, _mm256_mul_pd(a3, u31))),
+                    );
+                    let y2 = _mm256_fmadd_pd(
+                        a0,
+                        u02,
+                        _mm256_fmadd_pd(a1, u12, _mm256_fmadd_pd(a2, u22, _mm256_mul_pd(a3, u32))),
+                    );
+                    let y3 = _mm256_fmadd_pd(
+                        a0,
+                        u03,
+                        _mm256_fmadd_pd(a1, u13, _mm256_fmadd_pd(a2, u23, _mm256_mul_pd(a3, u33))),
+                    );
+                    _mm256_storeu_pd(p0.add(r), y0);
+                    _mm256_storeu_pd(p1.add(r), y1);
+                    _mm256_storeu_pd(p2.add(r), y2);
+                    _mm256_storeu_pd(p3.add(r), y3);
+                    r += 4;
+                }
+                while r < nrows {
+                    let a0 = *p0.add(r);
+                    let a1 = *p1.add(r);
+                    let a2 = *p2.add(r);
+                    let a3 = *p3.add(r);
+                    *p0.add(r) = a0.mul_add(
+                        u[0][0],
+                        a1.mul_add(u[1][0], a2.mul_add(u[2][0], a3 * u[3][0])),
+                    );
+                    *p1.add(r) = a0.mul_add(
+                        u[0][1],
+                        a1.mul_add(u[1][1], a2.mul_add(u[2][1], a3 * u[3][1])),
+                    );
+                    *p2.add(r) = a0.mul_add(
+                        u[0][2],
+                        a1.mul_add(u[1][2], a2.mul_add(u[2][2], a3 * u[3][2])),
+                    );
+                    *p3.add(r) = a0.mul_add(
+                        u[0][3],
+                        a1.mul_add(u[1][3], a2.mul_add(u[2][3], a3 * u[3][3])),
+                    );
+                    r += 1;
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn apply_small_orth_left_f64(n: usize, s: &mut [f64], j1: usize, m: usize, u: &[[f64; 4]; 4]) {
+    #[cfg(target_arch = "x86_64")]
+    if sc_has_avx2_fma() {
+        unsafe { apply_small_orth_left_avx2(n, s, j1, m, u) };
+        return;
+    }
+    for col in j1..n {
+        let mut tmp = [0.0f64; 4];
+        for r in 0..m {
+            let mut acc = 0.0f64;
+            for (k, u_row) in u.iter().enumerate().take(m) {
+                acc += u_row[r] * s[(j1 + k) + col * n];
+            }
+            tmp[r] = acc;
+        }
+        for (r, &val) in tmp.iter().enumerate().take(m) {
+            s[(j1 + r) + col * n] = val;
+        }
+    }
+}
+
+#[inline]
+fn apply_small_orth_right_f64(
+    n: usize,
+    mat: &mut [f64],
+    nrows: usize,
+    j1: usize,
+    m: usize,
+    u: &[[f64; 4]; 4],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if sc_has_avx2_fma() {
+        unsafe { apply_small_orth_right_avx2(n, mat, nrows, j1, m, u) };
+        return;
+    }
+    for row in 0..nrows {
+        let mut tmp = [0.0f64; 4];
+        for c in 0..m {
+            let mut acc = 0.0f64;
+            for (k, u_row) in u.iter().enumerate().take(m) {
+                acc += mat[row + (j1 + k) * n] * u_row[c];
+            }
+            tmp[c] = acc;
+        }
+        for (c, &val) in tmp.iter().enumerate().take(m) {
+            mat[row + (j1 + c) * n] = val;
+        }
+    }
+}
+
+/// Zero-allocation helper for Aggressive Early Deflation (`dlaqr3`): bubbles the single diagonal
+/// Schur block at `b_start` (size `b_size` = 1 or 2) up to block boundary `dest` (`dest < b_start`),
+/// returning the new end index `dest + b_size`.
+pub(crate) fn cpu_move_schur_block_up(
+    n: usize,
+    s: &mut [f64],
+    q: &mut [f64],
+    b_start: usize,
+    b_size: usize,
+    dest: usize,
+) -> usize {
+    if dest >= b_start || b_start + b_size > n {
+        return dest + b_size;
+    }
+    // Enumerate block start/size pairs in `[dest, b_start)` on stack (AED `nw <= 128`).
+    let mut starts_stack = [0usize; 128];
+    let mut sizes_stack = [0usize; 128];
+    let mut count = 0usize;
+    let mut extra: Vec<(usize, usize)> = Vec::new();
+    let mut i = dest;
+    while i < b_start {
+        let sz = if i + 1 < b_start && s[(i + 1) + i * n] != 0.0 {
+            2
+        } else {
+            1
+        };
+        if count < 128 {
+            starts_stack[count] = i;
+            sizes_stack[count] = sz;
+            count += 1;
+        } else {
+            extra.push((i, sz));
+        }
+        i += sz;
+    }
+    for &(prev_start, prev_sz) in extra.iter().rev() {
+        swap_schur_blocks(n, s, q, prev_start, prev_sz, b_size);
+    }
+    for p in (0..count).rev() {
+        swap_schur_blocks(n, s, q, starts_stack[p], sizes_stack[p], b_size);
+    }
+    dest + b_size
 }
 
 /// Reorder a real Schur decomposition `(s, q)` so that the `want_count` most-wanted eigenvalues

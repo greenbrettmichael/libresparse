@@ -34,8 +34,7 @@ use cubecl::prelude::*;
 use cubecl::server::Handle;
 
 use crate::blas1::{REDUCE_BLOCK_SIZE, block_reduce_max, block_reduce_sum, plane_reduce_params};
-use crate::blas2::gemv_submatrix;
-use crate::blas3::{gemm, gemm_submatrix, trsm};
+use crate::blas3::{gemm, gemm_submatrix, gemm_tri_submatrix, trsm};
 use crate::cholesky::potrf_uplo;
 use crate::dense::{DenseMatrix, RawBuf};
 use crate::descriptors::{Diag, Side, Transpose, Uplo};
@@ -84,9 +83,45 @@ pub struct EigenResult<F: Float> {
     pub eigenvectors: Option<DenseMatrix<F>>,
 }
 
+/// Copy triangle `uplo` of `src` (`n x n`, leading dimension `ld_src`) into the lower triangle of
+/// `dst` (`ld_dst x n`), zeroing padding rows `n..ld_dst` so padded `ormtr` can apply 4-aligned
+/// Householder reflectors without reading uninitialized memory.
+#[cube(launch_unchecked)]
+fn copy_lower_pad_kernel<F: Float>(
+    src: &[F],
+    dst: &mut [F],
+    n_u32: u32,
+    ld_src_u32: u32,
+    ld_dst_u32: u32,
+    #[comptime] is_lower: bool,
+) {
+    let n = n_u32 as usize;
+    let ld_src = ld_src_u32 as usize;
+    let ld_dst = ld_dst_u32 as usize;
+    let total = ld_dst * n;
+    let mut idx = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    while idx < total {
+        let r = idx % ld_dst;
+        let c = idx / ld_dst;
+        if r < n {
+            if r >= c {
+                let val = if comptime!(is_lower) {
+                    src[r + c * ld_src]
+                } else {
+                    src[c + r * ld_src]
+                };
+                dst[r + c * ld_dst] = val;
+            }
+        } else {
+            dst[r + c * ld_dst] = F::new(0.0_f32);
+        }
+        idx += stride;
+    }
+}
+
 /// Copy triangle `uplo` of `src` (`n x n`, leading dimension `ld_src`) into a full symmetric
-/// `n x n` matrix `dst` with padded leading dimension `ld_dst` (breaking power-of-two L1/L2 set
-/// conflicts).
+/// `n x n` matrix `dst` with leading dimension `ld_dst`.
 #[cube(launch_unchecked)]
 fn symmetrize_copy_kernel<F: Float>(
     src: &[F],
@@ -123,15 +158,15 @@ fn symmetrize_copy_kernel<F: Float>(
 
 /// Initial column Householder reflector for column `c = 0` of a `latrd` panel (`j = j0`).
 /// Writes `v_0` into both `vw_panel[:, 0]` and `wv_panel[:, nb]` so the trailing rank-2k update
-/// runs as a single `K = 2 * nb` symmetric update (`A_trail -= [V, W] * [W, V]^T`).
+/// runs as a single `K = 2 * nb` symmetric update (`A_trail -= [V, W] * [W, V]^T`), and writes
+/// `d[j0]` to `de_out[j0]` and `e[j0]` to `de_out[n + j0]`.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn latrd_col0_householder_kernel<F: Float>(
     a: &mut [F],
     vw_panel: &mut [F],
     wv_panel: &mut [F],
-    d_out: &mut [F],
-    e_out: &mut [F],
+    de_out: &mut [F],
     tau_out: &mut [F],
     n_u32: u32,
     lda_u32: u32,
@@ -151,7 +186,7 @@ fn latrd_col0_householder_kernel<F: Float>(
     let mut s_scalar = Shared::<[F]>::new_slice(4usize);
 
     if tid == 0 {
-        d_out[j0] = a[j0 + j0 * lda];
+        de_out[j0] = a[j0 + j0 * lda];
     }
 
     if j0 + 1 < n {
@@ -175,7 +210,7 @@ fn latrd_col0_householder_kernel<F: Float>(
         let wv_v_base = nb * pm;
         if max_val == F::new(0.0_f32) {
             if tid == 0 {
-                e_out[j0] = F::new(0.0_f32);
+                de_out[n + j0] = F::new(0.0_f32);
                 tau_out[j0] = F::new(0.0_f32);
             }
             let mut rr = tid;
@@ -203,7 +238,7 @@ fn latrd_col0_householder_kernel<F: Float>(
             if tid == 0 {
                 let alpha = a[(j0 + 1) + col_base];
                 if tail_sq == F::new(0.0_f32) {
-                    e_out[j0] = alpha;
+                    de_out[n + j0] = alpha;
                     tau_out[j0] = F::new(0.0_f32);
                     s_scalar[1] = F::new(0.0_f32);
                 } else {
@@ -216,7 +251,7 @@ fn latrd_col0_householder_kernel<F: Float>(
                     };
                     let tau = (beta - alpha) / beta;
                     let inv_denom = F::new(1.0_f32) / (alpha - beta);
-                    e_out[j0] = beta;
+                    de_out[n + j0] = beta;
                     tau_out[j0] = tau;
                     s_scalar[1] = inv_denom;
                 }
@@ -280,22 +315,24 @@ fn warp_reduce_sum<F: Float>(
     }
 }
 
-/// Fused multi-column symmetric GEMV + panel dot-product kernel for `latrd` (32-lane plane
-/// backends: CUDA & Vulkan SPIR-V).
+/// Fused 2D lower-triangle-only symmetric matrix-vector product + panel dot-product kernel for
+/// `latrd` (100% portable across CUDA, Vulkan SPIR-V, and WebGPU/WGSL).
 ///
-/// Launched with `grid_x = grid_a + c`, `CubeDim::new_2d(32, 4)` (128 threads = 4 warps):
-/// - Blocks `0..grid_a`: each warp computes 2 columns of `y = A[j+1..n, j+1..n]^T * v_c` (8 cols
-///   per CTA), reusing every `v_c[r]` register across 2 columns and 2x unrolled coalesced loads
-///   with zero shared-memory barriers.
+/// Launched with `grid_x = grid_a + c`, `CubeDim::new_2d(32, 4)` (128 threads = 4 warps), where
+/// `nb_t = ceil(m_rem / 32)` and `grid_a = nb_t * (nb_t + 1) / 2`:
+/// - Blocks `0..grid_a`: each CTA owns one `32 x 32` lower-triangular tile `(bi >= bj)` of
+///   `A[j+1..n, j+1..n]`, reading ONLY the lower triangle (50% DRAM bandwidth vs full `gemv`)
+///   with coalesced 32-lane column loads and writing both row and transpose-column partial sums
+///   into collision-free `y_ws[m_rem * nb_t]` (zero atomics!).
 /// - Blocks `grid_a..grid_a + c`: block `grid_a + k` computes `u1[k] = W[:, k]^T * v_c` and
-///   `u2[k] = V[:, k]^T * v_c` across all 128 threads in parallel, removing the sequential `u1/u2`
-///   loop from the single-CTA `latrd_finish_w_and_next_col_kernel`.
+///   `u2[k] = V[:, k]^T * v_c` across all 128 threads in parallel.
 #[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments)]
-fn sytrd_symv_u_kernel<F: Float>(
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn sytrd_symv_lower_u_kernel<F: Float>(
     a: &[F],
     vw_panel: &[F],
-    wv_panel: &mut [F],
+    wv_panel: &[F],
+    y_ws: &mut [F],
     u12_out: &mut [F],
     a_off_u32: u32,
     lda_u32: u32,
@@ -303,6 +340,8 @@ fn sytrd_symv_u_kernel<F: Float>(
     pm_u32: u32,
     c_u32: u32,
     grid_a_u32: u32,
+    #[comptime] use_plane: bool,
+    #[comptime] sred_len: usize,
 ) {
     let lane = UNIT_POS_X as usize;
     let warp = UNIT_POS_Y as usize;
@@ -313,54 +352,137 @@ fn sytrd_symv_u_kernel<F: Float>(
     let c = c_u32 as usize;
     let v_off = (c + 1) + c * pm;
 
-    let mut sw = Shared::<[F]>::new_slice(8usize);
+    let mut s_x = Shared::<[F]>::new_slice(32usize);
+    let mut s_yrow = Shared::<[F]>::new_slice(128usize);
+    let mut s_diag_col = Shared::<[F]>::new_slice(32usize);
+    let mut s_red = Shared::<[F]>::new_slice(sred_len);
 
     if bx < grid_a {
+        // Decode lower-triangular block coordinates (bi >= bj) from 1D index bx (workgroup-uniform).
+        let disc = (8u32 * (bx as u32) + 1u32) as f32;
+        let bi_init = ((f32::sqrt(disc) - 1.0f32) * 0.5f32) as u32;
+        let mut bi = bi_init as usize;
+        while (bi + 1) * (bi + 2) / 2 <= bx {
+            bi += 1;
+        }
+        while bi * (bi + 1) / 2 > bx {
+            bi -= 1;
+        }
+        let bj = bx - bi * (bi + 1) / 2;
+
         let a_off = a_off_u32 as usize;
         let lda = lda_u32 as usize;
-        let col0 = bx * 8 + warp * 2;
-        let col1 = col0 + 1;
-        if col1 < m_rem {
-            let base0 = a_off + col0 * lda;
-            let base1 = a_off + col1 * lda;
-            let mut acc0 = F::new(0.0_f32);
-            let mut acc1 = F::new(0.0_f32);
-            let mut r = lane;
-            while r + 32 < m_rem {
-                let x0 = vw_panel[v_off + r];
-                let x1 = vw_panel[v_off + r + 32];
-                acc0 += a[base0 + r] * x0 + a[base0 + r + 32] * x1;
-                acc1 += a[base1 + r] * x0 + a[base1 + r + 32] * x1;
-                r += 64;
+        let row0 = bi * 32;
+        let col0 = bj * 32;
+        let r_glob = row0 + lane;
+        let r_valid = r_glob < m_rem;
+
+        let x_r = if r_valid {
+            vw_panel[v_off + r_glob]
+        } else {
+            F::new(0.0_f32)
+        };
+        if warp == 0 {
+            let c_glob = col0 + lane;
+            s_x[lane] = if c_glob < m_rem {
+                vw_panel[v_off + c_glob]
+            } else {
+                F::new(0.0_f32)
+            };
+        }
+        sync_cube();
+
+        let lc_start = warp * 8;
+        if bi > bj {
+            let mut y_row_acc = F::new(0.0_f32);
+            if row0 + 32 <= m_rem {
+                // Interior strictly-lower 32x32 tile (zero bounds checks, 2x unrolled columns).
+                let mut k = 0usize;
+                while k < 8 {
+                    let lc0 = lc_start + k;
+                    let lc1 = lc0 + 1;
+                    let c0 = col0 + lc0;
+                    let c1 = col0 + lc1;
+                    let a0 = a[a_off + r_glob + c0 * lda];
+                    let a1 = a[a_off + r_glob + c1 * lda];
+                    y_row_acc += a0 * s_x[lc0] + a1 * s_x[lc1];
+                    let dot0 = warp_reduce_sum::<F>(a0 * x_r, lane, warp, &mut s_red, use_plane);
+                    let dot1 = warp_reduce_sum::<F>(a1 * x_r, lane, warp, &mut s_red, use_plane);
+                    if lane == 0 {
+                        y_ws[c0 + bi * m_rem] = dot0;
+                        y_ws[c1 + bi * m_rem] = dot1;
+                    }
+                    k += 2;
+                }
+            } else {
+                // Bottom-edge strictly-lower tile (col0 + 32 <= row0 < m_rem).
+                let mut k = 0usize;
+                while k < 8 {
+                    let lc0 = lc_start + k;
+                    let lc1 = lc0 + 1;
+                    let c0 = col0 + lc0;
+                    let c1 = col0 + lc1;
+                    let a0 = if r_valid {
+                        a[a_off + r_glob + c0 * lda]
+                    } else {
+                        F::new(0.0_f32)
+                    };
+                    let a1 = if r_valid {
+                        a[a_off + r_glob + c1 * lda]
+                    } else {
+                        F::new(0.0_f32)
+                    };
+                    y_row_acc += a0 * s_x[lc0] + a1 * s_x[lc1];
+                    let dot0 = warp_reduce_sum::<F>(a0 * x_r, lane, warp, &mut s_red, use_plane);
+                    let dot1 = warp_reduce_sum::<F>(a1 * x_r, lane, warp, &mut s_red, use_plane);
+                    if lane == 0 {
+                        y_ws[c0 + bi * m_rem] = dot0;
+                        y_ws[c1 + bi * m_rem] = dot1;
+                    }
+                    k += 2;
+                }
             }
-            while r < m_rem {
-                let x0 = vw_panel[v_off + r];
-                acc0 += a[base0 + r] * x0;
-                acc1 += a[base1 + r] * x0;
-                r += 32;
+            s_yrow[warp * 32 + lane] = y_row_acc;
+            sync_cube();
+            if warp == 0 && r_valid {
+                let sum = s_yrow[lane] + s_yrow[32 + lane] + s_yrow[64 + lane] + s_yrow[96 + lane];
+                y_ws[r_glob + bj * m_rem] = sum;
             }
-            let s0 = plane_sum(acc0);
-            let s1 = plane_sum(acc1);
-            if lane == 0 {
-                wv_panel[v_off + col0] = s0;
-                wv_panel[v_off + col1] = s1;
+        } else {
+            // Diagonal 32x32 tile: read lower triangle (lane >= lc); strict lower (lane > lc)
+            // contributes to both row `lane` and column `lc`.
+            let mut y_row_acc = F::new(0.0_f32);
+            let mut k = 0usize;
+            while k < 8 {
+                let lc = lc_start + k;
+                let c_glob = col0 + lc;
+                let mut a_row = F::new(0.0_f32);
+                let mut a_col = F::new(0.0_f32);
+                if r_valid && c_glob < m_rem {
+                    if lane > lc {
+                        let v = a[a_off + r_glob + c_glob * lda];
+                        a_row = v;
+                        a_col = v;
+                    } else if lane == lc {
+                        a_row = a[a_off + r_glob + c_glob * lda];
+                    }
+                }
+                y_row_acc += a_row * s_x[lc];
+                let dot = warp_reduce_sum::<F>(a_col * x_r, lane, warp, &mut s_red, use_plane);
+                if lane == 0 {
+                    s_diag_col[lc] = dot;
+                }
+                k += 1;
             }
-        } else if col0 < m_rem {
-            let base0 = a_off + col0 * lda;
-            let mut acc0 = F::new(0.0_f32);
-            let mut r = lane;
-            while r + 32 < m_rem {
-                acc0 += a[base0 + r] * vw_panel[v_off + r]
-                    + a[base0 + r + 32] * vw_panel[v_off + r + 32];
-                r += 64;
-            }
-            while r < m_rem {
-                acc0 += a[base0 + r] * vw_panel[v_off + r];
-                r += 32;
-            }
-            let s0 = plane_sum(acc0);
-            if lane == 0 {
-                wv_panel[v_off + col0] = s0;
+            s_yrow[warp * 32 + lane] = y_row_acc;
+            sync_cube();
+            if warp == 0 && r_valid {
+                let sum = s_yrow[lane]
+                    + s_yrow[32 + lane]
+                    + s_yrow[64 + lane]
+                    + s_yrow[96 + lane]
+                    + s_diag_col[lane];
+                y_ws[r_glob + bi * m_rem] = sum;
             }
         }
     } else {
@@ -376,26 +498,26 @@ fn sytrd_symv_u_kernel<F: Float>(
             acc2 += vw_panel[k_base + r] * vc;
             r += 128;
         }
-        let d1 = plane_sum(acc1);
-        let d2 = plane_sum(acc2);
+        let d1 = warp_reduce_sum::<F>(acc1, lane, warp, &mut s_red, use_plane);
+        let d2 = warp_reduce_sum::<F>(acc2, lane, warp, &mut s_red, use_plane);
         if lane == 0 {
-            sw[warp] = d1;
-            sw[4 + warp] = d2;
+            s_yrow[warp] = d1;
+            s_yrow[4 + warp] = d2;
         }
         sync_cube();
         if warp == 0 && lane == 0 {
-            u12_out[k] = sw[0] + sw[1] + sw[2] + sw[3];
-            u12_out[SYTRD_BLOCK_SIZE + k] = sw[4] + sw[5] + sw[6] + sw[7];
+            u12_out[k] = s_yrow[0] + s_yrow[1] + s_yrow[2] + s_yrow[3];
+            u12_out[SYTRD_BLOCK_SIZE + k] = s_yrow[4] + s_yrow[5] + s_yrow[6] + s_yrow[7];
         }
     }
 }
 
-/// Fused `latrd` step:
-/// 1. Finalize `w_c = p - 0.5 * tau_c * (p^T v_c) * v_c` in both `wv_panel[:, c]` and
-///    `vw_panel[:, nb + c]`.
+/// Fused `latrd` step (7 storage buffers <= 8 WGSL limit):
+/// 1. Reduce `y_ws[m_rem x nb_t]` partials into `y`, subtract `V * u1 + W * u2`, and finalize
+///    `w_c = p - 0.5 * tau_c * (p^T v_c) * v_c` in both `wv_panel[:, c]` and `vw_panel[:, nb + c]`.
 /// 2. If `do_next` (`c + 1 < nb`), immediately update column `j_next = j0 + c + 1` of `A`, record
-///    `d_out[j_next]`, and compute Householder reflector `v_{c+1}` into both `vw_panel[:, c + 1]`
-///    and `wv_panel[:, nb + c + 1]` inside the same CTA.
+///    `d[j_next]` and `e[j_next]` in packed `de_out`, and compute Householder reflector `v_{c+1}`
+///    into both `vw_panel[:, c + 1]` and `wv_panel[:, nb + c + 1]` inside the same CTA.
 #[cube(launch_unchecked)]
 #[allow(
     clippy::too_many_arguments,
@@ -406,38 +528,36 @@ fn latrd_finish_w_and_next_col_kernel<F: Float>(
     a: &mut [F],
     vw_panel: &mut [F],
     wv_panel: &mut [F],
+    y_ws: &[F],
     u12_in: &[F],
-    d_out: &mut [F],
-    e_out: &mut [F],
+    de_out: &mut [F],
     tau_out: &mut [F],
     n_u32: u32,
     lda_u32: u32,
     j0_u32: u32,
     nb_u32: u32,
     c_u32: u32,
+    nb_t_u32: u32,
     #[comptime] block_size: usize,
     #[comptime] use_plane: bool,
     #[comptime] num_warps: usize,
-    #[comptime] sred_len: usize,
-    #[comptime] precomputed_u: bool,
     #[comptime] do_next: bool,
 ) {
     let tid = UNIT_POS_X as usize;
-    let lane = tid & 31usize;
-    let warp = tid >> 5usize;
     let n = n_u32 as usize;
     let lda = lda_u32 as usize;
     let j0 = j0_u32 as usize;
     let nb = nb_u32 as usize;
     let c = c_u32 as usize;
+    let nb_t = nb_t_u32 as usize;
     let pm = n - j0;
     let j = j0 + c;
+    let m_rem = n - (j + 1);
     let tau_c = tau_out[j];
 
     let mut s_u1 = Shared::<[F]>::new_slice(SYTRD_BLOCK_SIZE);
     let mut s_u2 = Shared::<[F]>::new_slice(SYTRD_BLOCK_SIZE);
     let mut s_scalar = Shared::<[F]>::new_slice(4usize);
-    let mut sred = Shared::<[F]>::new_slice(sred_len);
 
     // Panel layout:
     // vw_panel: cols 0..nb = V, cols nb..2*nb = W
@@ -460,47 +580,32 @@ fn latrd_finish_w_and_next_col_kernel<F: Float>(
             r += block_size;
         }
     } else {
-        // 1. Load precomputed u1/u2 (from sytrd_symv_u_kernel) or compute them on-the-fly.
-        if c > 0 {
-            if comptime!(precomputed_u) {
-                if tid < c {
-                    s_u1[tid] = u12_in[tid];
-                    s_u2[tid] = u12_in[SYTRD_BLOCK_SIZE + tid];
-                }
-            } else {
-                let iters = (c + num_warps - 1) / num_warps;
-                let mut step = 0usize;
-                while step < iters {
-                    let k = warp + step * num_warps;
-                    let mut acc1 = F::new(0.0_f32);
-                    let mut acc2 = F::new(0.0_f32);
-                    if k < c {
-                        let k_base = k * pm;
-                        let mut r = c + 1 + lane;
-                        while r < pm {
-                            let vc = vw_panel[v_col_base + r];
-                            acc1 += wv_panel[k_base + r] * vc;
-                            acc2 += vw_panel[k_base + r] * vc;
-                            r += 32;
-                        }
-                    }
-                    let d1 = warp_reduce_sum::<F>(acc1, lane, warp, &mut sred, use_plane);
-                    let d2 = warp_reduce_sum::<F>(acc2, lane, warp, &mut sred, use_plane);
-                    if k < c && lane == 0 {
-                        s_u1[k] = d1;
-                        s_u2[k] = d2;
-                    }
-                    step += 1;
-                }
-            }
+        // 1. Load precomputed u1/u2 from sytrd_symv_lower_u_kernel.
+        if c > 0 && tid < c {
+            s_u1[tid] = u12_in[tid];
+            s_u2[tid] = u12_in[SYTRD_BLOCK_SIZE + tid];
         }
         sync_cube();
 
-        // 2. Subtract V*u1 + W*u2 (4x unrolled), scale by tau_c, and accumulate dot(p, v_c).
+        // 2. Reduce y_ws partials (4x unrolled), subtract V*u1 + W*u2 (4x unrolled), scale by
+        //    tau_c, and accumulate dot(p, v_c).
         let mut local_pv = F::new(0.0_f32);
         let mut r = c + 1 + tid;
         while r < pm {
-            let mut y = wv_panel[w_col_base + r];
+            let r_sub = r - (c + 1);
+            let mut y = F::new(0.0_f32);
+            let mut b = 0usize;
+            while b + 4 <= nb_t {
+                y += y_ws[r_sub + b * m_rem]
+                    + y_ws[r_sub + (b + 1) * m_rem]
+                    + y_ws[r_sub + (b + 2) * m_rem]
+                    + y_ws[r_sub + (b + 3) * m_rem];
+                b += 4;
+            }
+            while b < nb_t {
+                y += y_ws[r_sub + b * m_rem];
+                b += 1;
+            }
             let mut k = 0usize;
             while k + 4 <= c {
                 let k0 = k * pm + r;
@@ -558,8 +663,10 @@ fn latrd_finish_w_and_next_col_kernel<F: Float>(
         }
         sync_cube();
 
-        // Apply accumulated rank-2*cn update to column `jn` in rows `jn..n` (4x unrolled).
+        // Apply accumulated rank-2*cn update to column `jn` in rows `jn..n` (4x unrolled),
+        // simultaneously tracking max_abs of subdiagonal entries `cn + 1 .. pm`.
         let col_base = jn * lda;
+        let mut local_max = F::new(0.0_f32);
         let mut r = cn + tid;
         while r < pm {
             let mut val = a[(j0 + r) + col_base];
@@ -585,24 +692,18 @@ fn latrd_finish_w_and_next_col_kernel<F: Float>(
                 k += 1;
             }
             a[(j0 + r) + col_base] = val;
+            if r == cn {
+                de_out[jn] = val;
+            } else {
+                let av = F::abs(val);
+                if av > local_max {
+                    local_max = av;
+                }
+            }
             r += block_size;
-        }
-        sync_cube();
-
-        if tid == 0 {
-            d_out[jn] = a[jn + col_base];
         }
 
         if jn + 1 < n {
-            let mut local_max = F::new(0.0_f32);
-            let mut r_m = cn + 1 + tid;
-            while r_m < pm {
-                let v = F::abs(a[(j0 + r_m) + col_base]);
-                if v > local_max {
-                    local_max = v;
-                }
-                r_m += block_size;
-            }
             let max_abs = block_reduce_max::<F>(local_max, block_size, use_plane, num_warps);
             if tid == 0 {
                 s_scalar[0] = max_abs;
@@ -615,7 +716,7 @@ fn latrd_finish_w_and_next_col_kernel<F: Float>(
 
             if max_val == F::new(0.0_f32) {
                 if tid == 0 {
-                    e_out[jn] = F::new(0.0_f32);
+                    de_out[n + jn] = F::new(0.0_f32);
                     tau_out[jn] = F::new(0.0_f32);
                 }
                 let mut rr = tid;
@@ -643,7 +744,7 @@ fn latrd_finish_w_and_next_col_kernel<F: Float>(
                 if tid == 0 {
                     let alpha = a[(jn + 1) + col_base];
                     if tail_sq == F::new(0.0_f32) {
-                        e_out[jn] = alpha;
+                        de_out[n + jn] = alpha;
                         tau_out[jn] = F::new(0.0_f32);
                         s_scalar[1] = F::new(0.0_f32);
                     } else {
@@ -656,7 +757,7 @@ fn latrd_finish_w_and_next_col_kernel<F: Float>(
                         };
                         let tau = (beta - alpha) / beta;
                         let inv_denom = F::new(1.0_f32) / (alpha - beta);
-                        e_out[jn] = beta;
+                        de_out[n + jn] = beta;
                         tau_out[jn] = tau;
                         s_scalar[1] = inv_denom;
                     }
@@ -683,375 +784,419 @@ fn latrd_finish_w_and_next_col_kernel<F: Float>(
     }
 }
 
-/// Symmetric lower-triangular rank-2k trailing update (`A_trail -= [V, W] * [W, V]^T`) that
-/// mirrors strictly-lower outputs to the upper triangle so `A_trail` remains bit-for-bit symmetric
-/// while performing 50% fewer FLOPs and CTAs than full square `gemm_submatrix`.
-///
-/// Uses `64 x 64` output tiles (`16 x 16` threads, `4 x 4` register blocking, `BK = 16`, padded
-/// SMEM stride 65: `8.3 KB` in `f32`, `16.6 KB` in `f64`).
+/// Mirror strict lower triangle of trailing submatrix `a[j0..n, j0..n]` (`ld = lda`) into its
+/// strict upper triangle so `sytrd_l2_kernel` performs 100% unit-stride coalesced column loads.
 #[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments)]
-fn sytrd_syr2k_sym_kernel<F: Float>(
-    vw_panel: &[F],
-    wv_panel: &[F],
-    a: &mut [F],
-    trail_u32: u32,
-    k_dim_u32: u32,
-    v_off_u32: u32,
-    pm_u32: u32,
-    a_off_u32: u32,
-    lda_u32: u32,
-) {
-    let tx = UNIT_POS_X as usize;
-    let ty = UNIT_POS_Y as usize;
-    let tid = ty * 16 + tx;
-    let idx = CUBE_POS_X as usize;
-
-    // Decode lower-triangular block coordinates (bi >= bj) from 1D index idx.
-    let disc = (8u32 * (idx as u32) + 1u32) as f32;
-    let bi_init = ((f32::sqrt(disc) - 1.0f32) * 0.5f32) as u32;
-    let mut bi = bi_init as usize;
-    while (bi + 1) * (bi + 2) / 2 <= idx {
-        bi += 1;
-    }
-    while bi * (bi + 1) / 2 > idx {
-        bi -= 1;
-    }
-    let bj = idx - bi * (bi + 1) / 2;
-
-    let trail = trail_u32 as usize;
-    let k_dim = k_dim_u32 as usize;
-    let v_off = v_off_u32 as usize;
-    let pm = pm_u32 as usize;
-    let a_off = a_off_u32 as usize;
+fn mirror_lower_to_upper_sub_kernel<F: Float>(a: &mut [F], j0_u32: u32, m_u32: u32, lda_u32: u32) {
+    let j0 = j0_u32 as usize;
+    let m = m_u32 as usize;
     let lda = lda_u32 as usize;
-
-    let row0 = bi * 64;
-    let col0 = bj * 64;
-
-    let mut sa = Shared::<[F]>::new_slice(16usize * 65usize);
-    let mut sb = Shared::<[F]>::new_slice(16usize * 65usize);
-
-    let mut acc00 = F::new(0.0_f32);
-    let mut acc01 = F::new(0.0_f32);
-    let mut acc02 = F::new(0.0_f32);
-    let mut acc03 = F::new(0.0_f32);
-    let mut acc10 = F::new(0.0_f32);
-    let mut acc11 = F::new(0.0_f32);
-    let mut acc12 = F::new(0.0_f32);
-    let mut acc13 = F::new(0.0_f32);
-    let mut acc20 = F::new(0.0_f32);
-    let mut acc21 = F::new(0.0_f32);
-    let mut acc22 = F::new(0.0_f32);
-    let mut acc23 = F::new(0.0_f32);
-    let mut acc30 = F::new(0.0_f32);
-    let mut acc31 = F::new(0.0_f32);
-    let mut acc32 = F::new(0.0_f32);
-    let mut acc33 = F::new(0.0_f32);
-
-    // 256 threads load 64 x 16 = 1024 elements (4 elements/thread, coalesced along row/col).
-    let l_row = tid & 63usize;
-    let l_k0 = tid >> 6usize;
-
-    let mut k0 = 0usize;
-    while k0 < k_dim {
-        #[unroll]
-        for s in 0usize..4usize {
-            let lk = l_k0 + s * 4;
-            let gk = k0 + lk;
-            let gr = row0 + l_row;
-            let gc = col0 + l_row;
-            sa[lk * 65 + l_row] = if gr < trail && gk < k_dim {
-                vw_panel[v_off + gr + gk * pm]
-            } else {
-                F::new(0.0_f32)
-            };
-            sb[lk * 65 + l_row] = if gc < trail && gk < k_dim {
-                wv_panel[v_off + gc + gk * pm]
-            } else {
-                F::new(0.0_f32)
-            };
+    let total = m * m;
+    let mut idx = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    while idx < total {
+        let r = idx % m;
+        let c = idx / m;
+        if r > c {
+            a[(j0 + c) + (j0 + r) * lda] = a[(j0 + r) + (j0 + c) * lda];
         }
-        sync_cube();
-
-        #[unroll]
-        for p in 0usize..16usize {
-            let base = p * 65;
-            let a0 = sa[base + tx];
-            let a1 = sa[base + tx + 16];
-            let a2 = sa[base + tx + 32];
-            let a3 = sa[base + tx + 48];
-            let b0 = sb[base + ty];
-            let b1 = sb[base + ty + 16];
-            let b2 = sb[base + ty + 32];
-            let b3 = sb[base + ty + 48];
-
-            acc00 += a0 * b0;
-            acc01 += a0 * b1;
-            acc02 += a0 * b2;
-            acc03 += a0 * b3;
-            acc10 += a1 * b0;
-            acc11 += a1 * b1;
-            acc12 += a1 * b2;
-            acc13 += a1 * b3;
-            acc20 += a2 * b0;
-            acc21 += a2 * b1;
-            acc22 += a2 * b2;
-            acc23 += a2 * b3;
-            acc30 += a3 * b0;
-            acc31 += a3 * b1;
-            acc32 += a3 * b2;
-            acc33 += a3 * b3;
-        }
-        sync_cube();
-        k0 += 16;
-    }
-
-    let r0 = row0 + tx;
-    let r1 = r0 + 16;
-    let r2 = r0 + 32;
-    let r3 = r0 + 48;
-    let c0 = col0 + ty;
-    let c1 = c0 + 16;
-    let c2 = c0 + 32;
-    let c3 = c0 + 48;
-
-    if bi > bj {
-        if r0 < trail && c0 < trail {
-            let v = a[a_off + r0 + c0 * lda] - acc00;
-            a[a_off + r0 + c0 * lda] = v;
-            a[a_off + c0 + r0 * lda] = v;
-        }
-        if r0 < trail && c1 < trail {
-            let v = a[a_off + r0 + c1 * lda] - acc01;
-            a[a_off + r0 + c1 * lda] = v;
-            a[a_off + c1 + r0 * lda] = v;
-        }
-        if r0 < trail && c2 < trail {
-            let v = a[a_off + r0 + c2 * lda] - acc02;
-            a[a_off + r0 + c2 * lda] = v;
-            a[a_off + c2 + r0 * lda] = v;
-        }
-        if r0 < trail && c3 < trail {
-            let v = a[a_off + r0 + c3 * lda] - acc03;
-            a[a_off + r0 + c3 * lda] = v;
-            a[a_off + c3 + r0 * lda] = v;
-        }
-        if r1 < trail && c0 < trail {
-            let v = a[a_off + r1 + c0 * lda] - acc10;
-            a[a_off + r1 + c0 * lda] = v;
-            a[a_off + c0 + r1 * lda] = v;
-        }
-        if r1 < trail && c1 < trail {
-            let v = a[a_off + r1 + c1 * lda] - acc11;
-            a[a_off + r1 + c1 * lda] = v;
-            a[a_off + c1 + r1 * lda] = v;
-        }
-        if r1 < trail && c2 < trail {
-            let v = a[a_off + r1 + c2 * lda] - acc12;
-            a[a_off + r1 + c2 * lda] = v;
-            a[a_off + c2 + r1 * lda] = v;
-        }
-        if r1 < trail && c3 < trail {
-            let v = a[a_off + r1 + c3 * lda] - acc13;
-            a[a_off + r1 + c3 * lda] = v;
-            a[a_off + c3 + r1 * lda] = v;
-        }
-        if r2 < trail && c0 < trail {
-            let v = a[a_off + r2 + c0 * lda] - acc20;
-            a[a_off + r2 + c0 * lda] = v;
-            a[a_off + c0 + r2 * lda] = v;
-        }
-        if r2 < trail && c1 < trail {
-            let v = a[a_off + r2 + c1 * lda] - acc21;
-            a[a_off + r2 + c1 * lda] = v;
-            a[a_off + c1 + r2 * lda] = v;
-        }
-        if r2 < trail && c2 < trail {
-            let v = a[a_off + r2 + c2 * lda] - acc22;
-            a[a_off + r2 + c2 * lda] = v;
-            a[a_off + c2 + r2 * lda] = v;
-        }
-        if r2 < trail && c3 < trail {
-            let v = a[a_off + r2 + c3 * lda] - acc23;
-            a[a_off + r2 + c3 * lda] = v;
-            a[a_off + c3 + r2 * lda] = v;
-        }
-        if r3 < trail && c0 < trail {
-            let v = a[a_off + r3 + c0 * lda] - acc30;
-            a[a_off + r3 + c0 * lda] = v;
-            a[a_off + c0 + r3 * lda] = v;
-        }
-        if r3 < trail && c1 < trail {
-            let v = a[a_off + r3 + c1 * lda] - acc31;
-            a[a_off + r3 + c1 * lda] = v;
-            a[a_off + c1 + r3 * lda] = v;
-        }
-        if r3 < trail && c2 < trail {
-            let v = a[a_off + r3 + c2 * lda] - acc32;
-            a[a_off + r3 + c2 * lda] = v;
-            a[a_off + c2 + r3 * lda] = v;
-        }
-        if r3 < trail && c3 < trail {
-            let v = a[a_off + r3 + c3 * lda] - acc33;
-            a[a_off + r3 + c3 * lda] = v;
-            a[a_off + c3 + r3 * lda] = v;
-        }
-    } else {
-        // Diagonal tile (bi == bj): write lower triangle + diagonal and mirror to upper triangle.
-        if r0 < trail && c0 < trail && r0 >= c0 {
-            let v = a[a_off + r0 + c0 * lda] - acc00;
-            a[a_off + r0 + c0 * lda] = v;
-            if r0 > c0 {
-                a[a_off + c0 + r0 * lda] = v;
-            }
-        }
-        if r0 < trail && c1 < trail && r0 >= c1 {
-            let v = a[a_off + r0 + c1 * lda] - acc01;
-            a[a_off + r0 + c1 * lda] = v;
-            if r0 > c1 {
-                a[a_off + c1 + r0 * lda] = v;
-            }
-        }
-        if r0 < trail && c2 < trail && r0 >= c2 {
-            let v = a[a_off + r0 + c2 * lda] - acc02;
-            a[a_off + r0 + c2 * lda] = v;
-            if r0 > c2 {
-                a[a_off + c2 + r0 * lda] = v;
-            }
-        }
-        if r0 < trail && c3 < trail && r0 >= c3 {
-            let v = a[a_off + r0 + c3 * lda] - acc03;
-            a[a_off + r0 + c3 * lda] = v;
-            if r0 > c3 {
-                a[a_off + c3 + r0 * lda] = v;
-            }
-        }
-        if r1 < trail && c0 < trail && r1 >= c0 {
-            let v = a[a_off + r1 + c0 * lda] - acc10;
-            a[a_off + r1 + c0 * lda] = v;
-            if r1 > c0 {
-                a[a_off + c0 + r1 * lda] = v;
-            }
-        }
-        if r1 < trail && c1 < trail && r1 >= c1 {
-            let v = a[a_off + r1 + c1 * lda] - acc11;
-            a[a_off + r1 + c1 * lda] = v;
-            if r1 > c1 {
-                a[a_off + c1 + r1 * lda] = v;
-            }
-        }
-        if r1 < trail && c2 < trail && r1 >= c2 {
-            let v = a[a_off + r1 + c2 * lda] - acc12;
-            a[a_off + r1 + c2 * lda] = v;
-            if r1 > c2 {
-                a[a_off + c2 + r1 * lda] = v;
-            }
-        }
-        if r1 < trail && c3 < trail && r1 >= c3 {
-            let v = a[a_off + r1 + c3 * lda] - acc13;
-            a[a_off + r1 + c3 * lda] = v;
-            if r1 > c3 {
-                a[a_off + c3 + r1 * lda] = v;
-            }
-        }
-        if r2 < trail && c0 < trail && r2 >= c0 {
-            let v = a[a_off + r2 + c0 * lda] - acc20;
-            a[a_off + r2 + c0 * lda] = v;
-            if r2 > c0 {
-                a[a_off + c0 + r2 * lda] = v;
-            }
-        }
-        if r2 < trail && c1 < trail && r2 >= c1 {
-            let v = a[a_off + r2 + c1 * lda] - acc21;
-            a[a_off + r2 + c1 * lda] = v;
-            if r2 > c1 {
-                a[a_off + c1 + r2 * lda] = v;
-            }
-        }
-        if r2 < trail && c2 < trail && r2 >= c2 {
-            let v = a[a_off + r2 + c2 * lda] - acc22;
-            a[a_off + r2 + c2 * lda] = v;
-            if r2 > c2 {
-                a[a_off + c2 + r2 * lda] = v;
-            }
-        }
-        if r2 < trail && c3 < trail && r2 >= c3 {
-            let v = a[a_off + r2 + c3 * lda] - acc23;
-            a[a_off + r2 + c3 * lda] = v;
-            if r2 > c3 {
-                a[a_off + c3 + r2 * lda] = v;
-            }
-        }
-        if r3 < trail && c0 < trail && r3 >= c0 {
-            let v = a[a_off + r3 + c0 * lda] - acc30;
-            a[a_off + r3 + c0 * lda] = v;
-            if r3 > c0 {
-                a[a_off + c0 + r3 * lda] = v;
-            }
-        }
-        if r3 < trail && c1 < trail && r3 >= c1 {
-            let v = a[a_off + r3 + c1 * lda] - acc31;
-            a[a_off + r3 + c1 * lda] = v;
-            if r3 > c1 {
-                a[a_off + c1 + r3 * lda] = v;
-            }
-        }
-        if r3 < trail && c2 < trail && r3 >= c2 {
-            let v = a[a_off + r3 + c2 * lda] - acc32;
-            a[a_off + r3 + c2 * lda] = v;
-            if r3 > c2 {
-                a[a_off + c2 + r3 * lda] = v;
-            }
-        }
-        if r3 < trail && c3 < trail && r3 >= c3 {
-            let v = a[a_off + r3 + c3 * lda] - acc33;
-            a[a_off + r3 + c3 * lda] = v;
-            if r3 > c3 {
-                a[a_off + c3 + r3 * lda] = v;
-            }
-        }
+        idx += stride;
     }
 }
 
-type SytrdOutput<F> = (
-    DeviceVec<F>,
-    usize,
-    DeviceVec<F>,
-    DeviceVec<F>,
-    DeviceVec<F>,
-);
+/// Single-CTA fused L2-resident Householder tridiagonalization (`sytrd`) for trailing symmetric
+/// submatrix `a[j0..n, j0..n]` (`m = n - j0 <= max_m`, full symmetric input).
+///
+/// Uses a 2D logical thread layout (`32` consecutive rows per warp × `col_dim` column-strip warps)
+/// so every warp performs 100% coalesced 128-byte column loads/stores and all `16` warps stay
+/// active even as `m - k` shrinks to `32`. Fuses step `k`'s symmetric rank-2 update with step
+/// `k+1`'s matvec `p_{k+1} = tau_{k+1} * A_new * v_{k+1}` in a single pass inside one CTA with
+/// 100% WGSL-uniform `sync_cube()` barriers.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn sytrd_l2_kernel<F: Float>(
+    a: &mut [F],
+    de_out: &mut [F],
+    tau_out: &mut [F],
+    n_u32: u32,
+    j0_u32: u32,
+    lda_u32: u32,
+    #[comptime] max_m: usize,
+    #[comptime] block_size: usize,
+    #[comptime] col_dim: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let rx = tid % 32usize;
+    let cy = tid / 32usize;
+    let n = n_u32 as usize;
+    let j0 = j0_u32 as usize;
+    let lda = lda_u32 as usize;
+    let m = n - j0;
+
+    let mut s_v = Shared::<[F]>::new_slice(max_m);
+    let mut s_w = Shared::<[F]>::new_slice(max_m);
+    let mut s_vn = Shared::<[F]>::new_slice(max_m);
+    let mut s_p = Shared::<[F]>::new_slice(max_m);
+    let mut s_p_part = Shared::<[F]>::new_slice(comptime!(max_m * col_dim));
+    let mut s_scalar = Shared::<[F]>::new_slice(4usize);
+
+    if tid == 0 {
+        de_out[j0] = a[j0 + j0 * lda];
+    }
+    if m <= 1 {
+        terminate!();
+    }
+
+    // --- Initial column k = 0: Householder reflector (v_0, tau_0) + initial w_0 ---
+    {
+        let col_base = j0 * lda;
+        let mut local_max = F::new(0.0_f32);
+        let mut r = 1 + tid;
+        while r < m {
+            let av = F::abs(a[(j0 + r) + col_base]);
+            if av > local_max {
+                local_max = av;
+            }
+            r += block_size;
+        }
+        let max_abs = block_reduce_max::<F>(local_max, block_size, use_plane, num_warps);
+        if tid == 0 {
+            s_scalar[0] = max_abs;
+        }
+        sync_cube();
+        let max_val = s_scalar[0];
+        let inv_max = if max_val > F::new(0.0_f32) {
+            F::new(1.0_f32) / max_val
+        } else {
+            F::new(0.0_f32)
+        };
+
+        let mut local_sq = F::new(0.0_f32);
+        let mut r2 = 2 + tid;
+        while r2 < m {
+            let s = a[(j0 + r2) + col_base] * inv_max;
+            local_sq += s * s;
+            r2 += block_size;
+        }
+        let tail_sq = block_reduce_sum::<F>(local_sq, block_size, use_plane, num_warps);
+
+        if tid == 0 {
+            let alpha = a[(j0 + 1) + col_base];
+            if max_val == F::new(0.0_f32) {
+                de_out[n + j0] = F::new(0.0_f32);
+                tau_out[j0] = F::new(0.0_f32);
+                s_scalar[1] = F::new(0.0_f32);
+                s_scalar[2] = F::new(0.0_f32);
+            } else if tail_sq == F::new(0.0_f32) {
+                de_out[n + j0] = alpha;
+                tau_out[j0] = F::new(0.0_f32);
+                s_scalar[1] = F::new(0.0_f32);
+                s_scalar[2] = F::new(0.0_f32);
+            } else {
+                let alpha_s = alpha * inv_max;
+                let norm = max_val * F::sqrt(alpha_s * alpha_s + tail_sq);
+                let beta = if alpha >= F::new(0.0_f32) {
+                    -norm
+                } else {
+                    norm
+                };
+                let tau = (beta - alpha) / beta;
+                let inv_denom = F::new(1.0_f32) / (alpha - beta);
+                de_out[n + j0] = beta;
+                tau_out[j0] = tau;
+                s_scalar[1] = inv_denom;
+                s_scalar[2] = tau;
+            }
+        }
+        sync_cube();
+        let inv_denom = s_scalar[1];
+        let tau0 = s_scalar[2];
+
+        let mut rr = 1 + tid;
+        while rr < m {
+            let mut val = F::new(0.0_f32);
+            if rr == 1 {
+                val = F::new(1.0_f32);
+            } else if inv_denom != F::new(0.0_f32) {
+                let vi = a[(j0 + rr) + col_base] * inv_denom;
+                a[(j0 + rr) + col_base] = vi;
+                val = vi;
+            }
+            s_v[rr] = val;
+            rr += block_size;
+        }
+        sync_cube();
+
+        // 2D column-striped p_0 = tau_0 * A[1..m, 1..m] * v_0.
+        let part_base = cy * max_m;
+        let mut r3 = 1 + rx;
+        while r3 < m {
+            let mut acc = F::new(0.0_f32);
+            if tau0 != F::new(0.0_f32) {
+                let row_g = j0 + r3;
+                let mut c = 1 + cy;
+                while c + col_dim < m {
+                    let c1 = c + col_dim;
+                    acc = fma(a[row_g + (j0 + c) * lda], s_v[c], acc);
+                    acc = fma(a[row_g + (j0 + c1) * lda], s_v[c1], acc);
+                    c += 2 * col_dim;
+                }
+                while c < m {
+                    acc = fma(a[row_g + (j0 + c) * lda], s_v[c], acc);
+                    c += col_dim;
+                }
+            }
+            s_p_part[r3 + part_base] = acc;
+            r3 += 32usize;
+        }
+        sync_cube();
+
+        let mut local_pv = F::new(0.0_f32);
+        let mut rp = 1 + tid;
+        while rp < m {
+            let mut sum = F::new(0.0_f32);
+            #[unroll]
+            for cc in 0..col_dim {
+                sum += s_p_part[rp + cc * max_m];
+            }
+            let p_r = tau0 * sum;
+            s_p[rp] = p_r;
+            local_pv += p_r * s_v[rp];
+            rp += block_size;
+        }
+        let pv = block_reduce_sum::<F>(local_pv, block_size, use_plane, num_warps);
+        if tid == 0 {
+            s_scalar[3] = F::new(-0.5_f32) * tau0 * pv;
+        }
+        sync_cube();
+        let alpha_w = s_scalar[3];
+
+        let mut r4 = 1 + tid;
+        while r4 < m {
+            s_w[r4] = if tau0 != F::new(0.0_f32) {
+                s_p[r4] + alpha_w * s_v[r4]
+            } else {
+                F::new(0.0_f32)
+            };
+            r4 += block_size;
+        }
+        sync_cube();
+    }
+
+    // --- Fused main loop k = 0 .. m - 1 ---
+    let part_base = cy * max_m;
+    let mut k = 0usize;
+    while k + 1 < m {
+        let kn = k + 1;
+        let jn = j0 + kn;
+        let vk_kn = s_v[kn];
+        let wk_kn = s_w[kn];
+        let col_base = jn * lda;
+
+        // Step A: Update column kn of A and track max_abs of subdiagonal entries kn+1..m.
+        let mut local_max = F::new(0.0_f32);
+        let mut r = kn + tid;
+        while r < m {
+            let val = a[(j0 + r) + col_base] - s_v[r] * wk_kn - s_w[r] * vk_kn;
+            a[(j0 + r) + col_base] = val;
+            if r == kn {
+                de_out[jn] = val;
+            } else {
+                let av = F::abs(val);
+                if av > local_max {
+                    local_max = av;
+                }
+            }
+            r += block_size;
+        }
+
+        if kn + 1 < m {
+            // Step B: Compute next Householder reflector (v_{kn}, tau_{kn}) on updated column kn.
+            let max_abs = block_reduce_max::<F>(local_max, block_size, use_plane, num_warps);
+            if tid == 0 {
+                s_scalar[0] = max_abs;
+            }
+            sync_cube();
+            let max_val = s_scalar[0];
+            let inv_max = if max_val > F::new(0.0_f32) {
+                F::new(1.0_f32) / max_val
+            } else {
+                F::new(0.0_f32)
+            };
+
+            let mut local_sq = F::new(0.0_f32);
+            let mut r2 = kn + 2 + tid;
+            while r2 < m {
+                let s = a[(j0 + r2) + col_base] * inv_max;
+                local_sq += s * s;
+                r2 += block_size;
+            }
+            let tail_sq = block_reduce_sum::<F>(local_sq, block_size, use_plane, num_warps);
+
+            if tid == 0 {
+                let alpha = a[(jn + 1) + col_base];
+                if max_val == F::new(0.0_f32) {
+                    de_out[n + jn] = F::new(0.0_f32);
+                    tau_out[jn] = F::new(0.0_f32);
+                    s_scalar[1] = F::new(0.0_f32);
+                    s_scalar[2] = F::new(0.0_f32);
+                } else if tail_sq == F::new(0.0_f32) {
+                    de_out[n + jn] = alpha;
+                    tau_out[jn] = F::new(0.0_f32);
+                    s_scalar[1] = F::new(0.0_f32);
+                    s_scalar[2] = F::new(0.0_f32);
+                } else {
+                    let alpha_s = alpha * inv_max;
+                    let norm = max_val * F::sqrt(alpha_s * alpha_s + tail_sq);
+                    let beta = if alpha >= F::new(0.0_f32) {
+                        -norm
+                    } else {
+                        norm
+                    };
+                    let tau = (beta - alpha) / beta;
+                    let inv_denom = F::new(1.0_f32) / (alpha - beta);
+                    de_out[n + jn] = beta;
+                    tau_out[jn] = tau;
+                    s_scalar[1] = inv_denom;
+                    s_scalar[2] = tau;
+                }
+            }
+            sync_cube();
+            let inv_denom = s_scalar[1];
+            let tau_n = s_scalar[2];
+
+            let mut rr = kn + 1 + tid;
+            while rr < m {
+                let mut val = F::new(0.0_f32);
+                if rr == kn + 1 {
+                    val = F::new(1.0_f32);
+                } else if inv_denom != F::new(0.0_f32) {
+                    let vi = a[(j0 + rr) + col_base] * inv_denom;
+                    a[(j0 + rr) + col_base] = vi;
+                    val = vi;
+                }
+                s_vn[rr] = val;
+                rr += block_size;
+            }
+            sync_cube();
+
+            // Step C (FUSED 2D): Apply step k's rank-2 update to A[kn+1..m, kn+1..m] and
+            // simultaneously accumulate partial p_{kn} = A_new * v_{kn} across `col_dim` warps.
+            let mut r3 = kn + 1 + rx;
+            while r3 < m {
+                let row_g = j0 + r3;
+                let vr = s_v[r3];
+                let wr = s_w[r3];
+                let mut acc = F::new(0.0_f32);
+                let mut c = kn + 1 + cy;
+                while c + col_dim < m {
+                    let c1 = c + col_dim;
+                    let i0 = row_g + (j0 + c) * lda;
+                    let i1 = row_g + (j0 + c1) * lda;
+                    let a0 = a[i0] - vr * s_w[c] - wr * s_v[c];
+                    let a1 = a[i1] - vr * s_w[c1] - wr * s_v[c1];
+                    a[i0] = a0;
+                    a[i1] = a1;
+                    acc = fma(a0, s_vn[c], acc);
+                    acc = fma(a1, s_vn[c1], acc);
+                    c += 2 * col_dim;
+                }
+                while c < m {
+                    let ic = row_g + (j0 + c) * lda;
+                    let ac = a[ic] - vr * s_w[c] - wr * s_v[c];
+                    a[ic] = ac;
+                    acc = fma(ac, s_vn[c], acc);
+                    c += col_dim;
+                }
+                s_p_part[r3 + part_base] = acc;
+                r3 += 32usize;
+            }
+            sync_cube();
+
+            let mut local_pv = F::new(0.0_f32);
+            let mut rp = kn + 1 + tid;
+            while rp < m {
+                let mut sum = F::new(0.0_f32);
+                #[unroll]
+                for cc in 0..col_dim {
+                    sum += s_p_part[rp + cc * max_m];
+                }
+                let p_r = tau_n * sum;
+                s_p[rp] = p_r;
+                local_pv += p_r * s_vn[rp];
+                rp += block_size;
+            }
+
+            let pv = block_reduce_sum::<F>(local_pv, block_size, use_plane, num_warps);
+            if tid == 0 {
+                s_scalar[3] = F::new(-0.5_f32) * tau_n * pv;
+            }
+            sync_cube();
+            let alpha_w = s_scalar[3];
+
+            let mut r4 = kn + 1 + tid;
+            while r4 < m {
+                let vn = s_vn[r4];
+                s_v[r4] = vn;
+                s_w[r4] = if tau_n != F::new(0.0_f32) {
+                    s_p[r4] + alpha_w * vn
+                } else {
+                    F::new(0.0_f32)
+                };
+                r4 += block_size;
+            }
+            sync_cube();
+        }
+
+        k += 1;
+    }
+}
+
+type SytrdOutput<F> = (DeviceVec<F>, usize, DeviceVec<F>, DeviceVec<F>);
 
 /// GPU blocked Householder symmetric tridiagonalization (`sytrd`).
 ///
-/// Symmetrizes `a` (reading `uplo`) into a padded `ld_work x n` working buffer `work`, reduces
-/// `work` to tridiagonal `(d, e)`, and leaves the Householder reflectors `v_j` in
-/// `work[j+2..n, j]` (leading dimension `ld_work`) with scalars `tau[0..n-1]`.
+/// Copies triangle `uplo` of `a` into the lower triangle of a padded `ld_work x n` working buffer
+/// `work` (zeroing padding rows `n..ld_work`), reduces `work` to tridiagonal `(d, e)` packed in
+/// `de_dev` (`[d[0..n], e[0..n-1]]`), and leaves Householder reflectors `v_j` in
+/// `work[j+2..n, j]` (leading dimension `ld_work`) with scalars `tau[0..n-1]` (zero-padded to
+/// `tau_len >= (n - 1).next_multiple_of(4)`).
 fn sytrd_gpu<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     uplo: Uplo,
     a: &DenseMatrix<F>,
 ) -> Result<SytrdOutput<F>> {
     let n = a.nrows();
-    // Pad power-of-two leading dimensions by 8 elements (64 B in f64) to eliminate L1/L2 set conflicts.
-    let ld_work = if n >= 256 && n.is_multiple_of(16) {
-        n + 8
+    let m_pad = n.saturating_sub(1).next_multiple_of(4);
+    // Pad leading dimension so (a) `ld_work >= 1 + m_pad` for 4-aligned padded `ormtr`,
+    // (b) `ld_work` is a multiple of 8 (4-aligned for vec4 + 64B aligned in f64), and
+    // (c) `ld_work` is not a multiple of 16 (eliminates power-of-two L1/L2 set conflicts).
+    let ld_work = if n >= 64 {
+        let min_ld = (1 + m_pad).next_multiple_of(8);
+        if min_ld.is_multiple_of(16) {
+            min_ld + 8
+        } else {
+            min_ld
+        }
     } else {
         n
     };
-    let work = DeviceVec::<F>::uninit(client, (ld_work * n).max(1));
-    let d_dev = DeviceVec::<F>::uninit(client, n);
-    let e_dev = DeviceVec::<F>::uninit(client, n.saturating_sub(1).max(1));
-    let tau_dev = DeviceVec::<F>::uninit(client, n.saturating_sub(1).max(1));
+    let work_len = (ld_work * n).max(1).next_multiple_of(4);
+    let work = DeviceVec::<F>::uninit(client, work_len);
+    let de_dev = DeviceVec::<F>::uninit(client, (2 * n).max(1));
+    let tau_len = m_pad.max(n.saturating_sub(1)).max(1);
+    let tau_dev = DeviceVec::<F>::zeros(client, tau_len);
 
     if n == 0 {
-        return Ok((work, ld_work, d_dev, e_dev, tau_dev));
+        return Ok((work, ld_work, de_dev, tau_dev));
     }
 
-    // 1. Copy and symmetrize into `work` (leading dimension `ld_work`).
-    let (grid, dim) = launch_config_1d(n * n);
+    // 1. Copy triangle `uplo` into lower triangle of `work` and zero padding rows `n..ld_work`.
+    let (grid, dim) = launch_config_1d(ld_work * n);
     unsafe {
-        symmetrize_copy_kernel::launch_unchecked::<F>(
+        copy_lower_pad_kernel::launch_unchecked::<F>(
             client,
             grid,
             dim,
@@ -1066,36 +1211,124 @@ fn sytrd_gpu<F: Float + CubeElement + num_traits::Float>(
 
     if n == 1 {
         let a_host = work.to_vec(client)?;
-        let d_out = DeviceVec::from_slice(client, &a_host[..1]);
-        return Ok((work, ld_work, d_out, e_dev, tau_dev));
+        let de_out = DeviceVec::from_slice(client, &[a_host[0], F::new(0.0)]);
+        return Ok((work, ld_work, de_out, tau_dev));
     }
 
-    let (use_plane, num_warps) = plane_reduce_params(client);
-    let use_fast_symv = use_plane && num_warps == 8;
-    let sred_len = if use_plane { 1usize } else { 256usize };
-
-    // Double-width panel buffers for fused K = 2*nb trailing symmetric rank-2k update:
-    // vw_panel = [V, W], wv_panel = [W, V].
-    let vw_panel = DeviceVec::<F>::uninit(client, n * 2 * SYTRD_BLOCK_SIZE);
-    let wv_panel = DeviceVec::<F>::uninit(client, n * 2 * SYTRD_BLOCK_SIZE);
-    let u12_panel = DeviceVec::<F>::uninit(client, 2 * SYTRD_BLOCK_SIZE);
+    let (use_plane_raw, num_warps) = plane_reduce_params(client);
+    let use_plane32 = use_plane_raw && num_warps == 8;
+    let symv_sred_len = if use_plane32 { 1usize } else { 128usize };
 
     let a_buf = RawBuf::new(work.handle(), work.len());
-    let vw_buf = RawBuf::new(vw_panel.handle(), vw_panel.len());
-    let wv_buf = RawBuf::new(wv_panel.handle(), wv_panel.len());
-    let u12_buf = RawBuf::new(u12_panel.handle(), u12_panel.len());
-    let d_buf = RawBuf::new(d_dev.handle(), d_dev.len());
-    let e_buf = RawBuf::new(e_dev.handle(), e_dev.len());
+    let de_buf = RawBuf::new(de_dev.handle(), de_dev.len());
     let tau_buf = RawBuf::new(tau_dev.handle(), tau_dev.len());
 
-    let one = F::new(1.0);
-    let zero = F::new(0.0);
+    // Single-CTA 2D column-striped L2-resident fused threshold:
+    // SMEM = (4 + col_dim) * l2_max_m * sizeof(F):
+    //   f32 m<=256: 20 KB (col_dim=16 on CUDA/SPIR-V) / 12 KB (col_dim=8 on WGSL <= 16 KB)
+    //   f64 m<=128: 20 KB (col_dim=16 on CUDA/SPIR-V) / 12 KB (col_dim=8 on WGSL <= 16 KB)
+    let elem_bytes = core::mem::size_of::<F>();
+    let max_smem = client.properties().hardware.max_shared_memory_size;
+    let l2_max_m: usize = if max_smem >= 24 * 1024 {
+        if elem_bytes == 4 { 256 } else { 128 }
+    } else if elem_bytes == 4 {
+        128
+    } else {
+        64
+    };
+    let use_512_l2 = use_plane32 && (20 * l2_max_m * elem_bytes + 512) <= max_smem;
+    let (l2_threads, l2_col_dim, l2_warps) = if use_512_l2 {
+        (512u32, 16usize, 16usize)
+    } else {
+        (REDUCE_BLOCK_SIZE, 8usize, num_warps)
+    };
+
+    if n <= l2_max_m {
+        let (gm, dm) = launch_config_1d(n * n);
+        unsafe {
+            mirror_lower_to_upper_sub_kernel::launch_unchecked::<F>(
+                client,
+                gm,
+                dm,
+                a_buf.as_arg(),
+                0u32,
+                n as u32,
+                ld_work as u32,
+            );
+        }
+        unsafe {
+            sytrd_l2_kernel::launch_unchecked::<F>(
+                client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(l2_threads),
+                a_buf.as_arg(),
+                de_buf.as_arg(),
+                tau_buf.as_arg(),
+                n as u32,
+                0u32,
+                ld_work as u32,
+                l2_max_m,
+                l2_threads as usize,
+                l2_col_dim,
+                use_plane_raw,
+                l2_warps,
+            );
+        }
+        return Ok((work, ld_work, de_dev, tau_dev));
+    }
+
+    // Double-width panel buffers for fused K = 2*nb trailing symmetric rank-2k update:
+    // vw_panel = [V, W], wv_panel = [W, V]. Padded to multiple of 4 for `gemm_tri_submatrix` vec4.
+    let panel_len = (n * 2 * SYTRD_BLOCK_SIZE).next_multiple_of(4);
+    let vw_panel = DeviceVec::<F>::uninit(client, panel_len);
+    let wv_panel = DeviceVec::<F>::uninit(client, panel_len);
+    let y_ws = DeviceVec::<F>::uninit(client, (n * n.div_ceil(32)).max(1));
+    let u12_panel = DeviceVec::<F>::uninit(client, 2 * SYTRD_BLOCK_SIZE);
+
+    let vw_buf = RawBuf::new(vw_panel.handle(), vw_panel.len());
+    let wv_buf = RawBuf::new(wv_panel.handle(), wv_panel.len());
+    let y_ws_buf = RawBuf::new(y_ws.handle(), y_ws.len());
+    let u12_buf = RawBuf::new(u12_panel.handle(), u12_panel.len());
 
     let mut j0 = 0usize;
     while j0 < n {
         let pm = n - j0;
+        if pm <= l2_max_m {
+            let (gm, dm) = launch_config_1d(pm * pm);
+            unsafe {
+                mirror_lower_to_upper_sub_kernel::launch_unchecked::<F>(
+                    client,
+                    gm,
+                    dm,
+                    a_buf.as_arg(),
+                    j0 as u32,
+                    pm as u32,
+                    ld_work as u32,
+                );
+            }
+            unsafe {
+                sytrd_l2_kernel::launch_unchecked::<F>(
+                    client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_1d(l2_threads),
+                    a_buf.as_arg(),
+                    de_buf.as_arg(),
+                    tau_buf.as_arg(),
+                    n as u32,
+                    j0 as u32,
+                    ld_work as u32,
+                    l2_max_m,
+                    l2_threads as usize,
+                    l2_col_dim,
+                    use_plane_raw,
+                    l2_warps,
+                );
+            }
+            break;
+        }
+
         let nb = SYTRD_BLOCK_SIZE.min(pm);
-        let (panel_threads, panel_warps) = if use_fast_symv && pm >= 512 {
+        let (panel_threads, panel_warps) = if use_plane32 && pm >= 512 {
             (512u32, 16usize)
         } else {
             (REDUCE_BLOCK_SIZE, num_warps)
@@ -1110,15 +1343,14 @@ fn sytrd_gpu<F: Float + CubeElement + num_traits::Float>(
                 a_buf.as_arg(),
                 vw_buf.as_arg(),
                 wv_buf.as_arg(),
-                d_buf.as_arg(),
-                e_buf.as_arg(),
+                de_buf.as_arg(),
                 tau_buf.as_arg(),
                 n as u32,
                 ld_work as u32,
                 j0 as u32,
                 nb as u32,
                 panel_threads as usize,
-                use_plane,
+                use_plane_raw,
                 panel_warps,
             );
         }
@@ -1127,46 +1359,32 @@ fn sytrd_gpu<F: Float + CubeElement + num_traits::Float>(
             let j = j0 + c;
             let m_rem = n - (j + 1);
             if m_rem > 0 {
-                // Step 2: y = A[j+1..n, j+1..n]^T * v_c (and u1/u2 dot products in parallel!).
-                if use_fast_symv {
-                    let grid_a = m_rem.div_ceil(8);
-                    let grid_total = (grid_a + c) as u32;
-                    unsafe {
-                        sytrd_symv_u_kernel::launch_unchecked::<F>(
-                            client,
-                            CubeCount::Static(grid_total, 1, 1),
-                            CubeDim::new_2d(32, 4),
-                            a_buf.as_arg(),
-                            vw_buf.as_arg(),
-                            wv_buf.as_arg(),
-                            u12_buf.as_arg(),
-                            ((j + 1) + (j + 1) * ld_work) as u32,
-                            ld_work as u32,
-                            m_rem as u32,
-                            pm as u32,
-                            c as u32,
-                            grid_a as u32,
-                        );
-                    }
-                } else {
-                    gemv_submatrix(
+                // Step 2: lower-triangle-only 2D tiled y = A[j+1..n, j+1..n] * v_c + u1/u2 dots.
+                let nb_t = m_rem.div_ceil(32);
+                let grid_a = nb_t * (nb_t + 1) / 2;
+                let grid_total = (grid_a + c) as u32;
+                unsafe {
+                    sytrd_symv_lower_u_kernel::launch_unchecked::<F>(
                         client,
-                        Transpose::Trans,
-                        m_rem,
-                        m_rem,
-                        one,
-                        a_buf,
-                        (j + 1) + (j + 1) * ld_work,
-                        ld_work,
-                        vw_buf,
-                        (c + 1) + c * pm,
-                        zero,
-                        wv_buf,
-                        (c + 1) + c * pm,
+                        CubeCount::Static(grid_total, 1, 1),
+                        CubeDim::new_2d(32, 4),
+                        a_buf.as_arg(),
+                        vw_buf.as_arg(),
+                        wv_buf.as_arg(),
+                        y_ws_buf.as_arg(),
+                        u12_buf.as_arg(),
+                        ((j + 1) + (j + 1) * ld_work) as u32,
+                        ld_work as u32,
+                        m_rem as u32,
+                        pm as u32,
+                        c as u32,
+                        grid_a as u32,
+                        use_plane32,
+                        symv_sred_len,
                     );
                 }
 
-                // Step 3 (fused): finish w_c + update & Householder next column (c + 1 < nb).
+                // Step 3 (fused): reduce y_ws, finish w_c, update & Householder next col (c+1 < nb).
                 let do_next = c + 1 < nb;
                 unsafe {
                     latrd_finish_w_and_next_col_kernel::launch_unchecked::<F>(
@@ -1176,55 +1394,54 @@ fn sytrd_gpu<F: Float + CubeElement + num_traits::Float>(
                         a_buf.as_arg(),
                         vw_buf.as_arg(),
                         wv_buf.as_arg(),
+                        y_ws_buf.as_arg(),
                         u12_buf.as_arg(),
-                        d_buf.as_arg(),
-                        e_buf.as_arg(),
+                        de_buf.as_arg(),
                         tau_buf.as_arg(),
                         n as u32,
                         ld_work as u32,
                         j0 as u32,
                         nb as u32,
                         c as u32,
+                        nb_t as u32,
                         panel_threads as usize,
-                        use_plane,
+                        use_plane_raw,
                         panel_warps,
-                        sred_len,
-                        use_fast_symv,
                         do_next,
                     );
                 }
             }
         }
 
-        // Symmetric lower-triangle trailing rank-2k update (50% FLOPs of full GEMM, mirrors to
-        // upper triangle so A_trail stays bit-for-bit symmetric).
+        // Lower-triangular trailing rank-2k update via BLAS-3 `gemm_tri_submatrix`
+        // (`A_trail_L -= [V, W] * [W, V]^T`, 100% vec4 + tile128/64/32 + zero mirror writes).
         let trail = n - (j0 + nb);
         if trail > 0 {
             let trail_off = (j0 + nb) + (j0 + nb) * ld_work;
-            let nt = trail.div_ceil(64);
-            let num_tri = (nt * (nt + 1)) / 2;
-            unsafe {
-                sytrd_syr2k_sym_kernel::launch_unchecked::<F>(
-                    client,
-                    CubeCount::Static(num_tri as u32, 1, 1),
-                    CubeDim::new_2d(16, 16),
-                    vw_buf.as_arg(),
-                    wv_buf.as_arg(),
-                    a_buf.as_arg(),
-                    trail as u32,
-                    (2 * nb) as u32,
-                    nb as u32,
-                    pm as u32,
-                    trail_off as u32,
-                    ld_work as u32,
-                );
-            }
+            gemm_tri_submatrix::<F>(
+                client,
+                Uplo::Lower,
+                Transpose::NoTrans,
+                trail,
+                2 * nb,
+                F::new(-1.0),
+                vw_buf,
+                nb,
+                pm,
+                wv_buf,
+                nb,
+                pm,
+                F::new(1.0),
+                a_buf,
+                trail_off,
+                ld_work,
+            );
         }
 
         j0 += nb;
     }
 
-    Ok((work, ld_work, d_dev, e_dev, tau_dev))
+    Ok((work, ld_work, de_dev, tau_dev))
 }
 
 // ================================================================================================
@@ -1572,26 +1789,17 @@ fn solve_secular_root(d: &[f64], z2: &[f64], sigma: f64, i: usize) -> (usize, f6
 // Persistent worker pool for zero-spawn-overhead parallel `stedc`
 // ================================================================================================
 
-struct SendCtx(*const ());
-// SAFETY: only accessed by pool workers while the calling thread is blocked waiting for all
-// workers to complete the current generation before returning and dropping referenced stack data.
-unsafe impl Send for SendCtx {}
-unsafe impl Sync for SendCtx {}
-
-struct PoolState {
-    generation: u64,
-    active_bg: usize,
-    finished_bg: usize,
-    trampoline: fn(*const (), usize),
-    ctx: SendCtx,
-    n_tasks: usize,
-}
-
 struct PoolShared {
-    state: std::sync::Mutex<PoolState>,
-    work_cvar: std::sync::Condvar,
-    done_cvar: std::sync::Condvar,
+    job_gen: std::sync::atomic::AtomicU64,
+    active_bg: std::sync::atomic::AtomicUsize,
+    finished_bg: std::sync::atomic::AtomicUsize,
+    trampoline: std::sync::atomic::AtomicUsize,
+    ctx: std::sync::atomic::AtomicUsize,
+    n_tasks: std::sync::atomic::AtomicUsize,
     next_task: std::sync::atomic::AtomicUsize,
+    parked_bg: std::sync::atomic::AtomicUsize,
+    park_mu: std::sync::Mutex<()>,
+    work_cvar: std::sync::Condvar,
 }
 
 struct StedcPool {
@@ -1600,26 +1808,25 @@ struct StedcPool {
     n_workers: usize,
 }
 
-fn noop_trampoline(_: *const (), _: usize) {}
-
 impl StedcPool {
     fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
         let n_workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
             .clamp(1, 16);
         let shared = std::sync::Arc::new(PoolShared {
-            state: std::sync::Mutex::new(PoolState {
-                generation: 0,
-                active_bg: 0,
-                finished_bg: 0,
-                trampoline: noop_trampoline,
-                ctx: SendCtx(core::ptr::null()),
-                n_tasks: 0,
-            }),
+            job_gen: AtomicU64::new(0),
+            active_bg: AtomicUsize::new(0),
+            finished_bg: AtomicUsize::new(0),
+            trampoline: AtomicUsize::new(0),
+            ctx: AtomicUsize::new(0),
+            n_tasks: AtomicUsize::new(0),
+            next_task: AtomicUsize::new(0),
+            parked_bg: AtomicUsize::new(0),
+            park_mu: std::sync::Mutex::new(()),
             work_cvar: std::sync::Condvar::new(),
-            done_cvar: std::sync::Condvar::new(),
-            next_task: std::sync::atomic::AtomicUsize::new(0),
         });
 
         let bg = n_workers.saturating_sub(1);
@@ -1628,32 +1835,55 @@ impl StedcPool {
             let _ = std::thread::Builder::new()
                 .name(format!("libresparse-stedc-{tid}"))
                 .spawn(move || {
-                    use std::sync::atomic::Ordering;
                     let mut my_gen = 0u64;
                     loop {
-                        let (trampoline, ctx, n_tasks) = {
-                            let mut st = shared_bg.state.lock().unwrap();
-                            while st.generation == my_gen {
-                                st = shared_bg.work_cvar.wait(st).unwrap();
+                        // Brief lock-free spin so back-to-back Cuppen levels dispatch in ~0.2 us
+                        // without Linux futex wakeups; parks cleanly when idle.
+                        let mut observed = shared_bg.job_gen.load(Ordering::Acquire);
+                        if observed == my_gen {
+                            let mut spins = 0u32;
+                            while spins < 8000 {
+                                core::hint::spin_loop();
+                                observed = shared_bg.job_gen.load(Ordering::Acquire);
+                                if observed != my_gen {
+                                    break;
+                                }
+                                spins += 1;
                             }
-                            my_gen = st.generation;
-                            if tid >= st.active_bg {
-                                continue;
+                            if observed == my_gen {
+                                let mut guard = shared_bg.park_mu.lock().unwrap();
+                                shared_bg.parked_bg.fetch_add(1, Ordering::SeqCst);
+                                loop {
+                                    observed = shared_bg.job_gen.load(Ordering::SeqCst);
+                                    if observed != my_gen {
+                                        break;
+                                    }
+                                    guard = shared_bg.work_cvar.wait(guard).unwrap();
+                                }
+                                shared_bg.parked_bg.fetch_sub(1, Ordering::SeqCst);
+                                drop(guard);
                             }
-                            (st.trampoline, st.ctx.0, st.n_tasks)
-                        };
+                        }
+                        my_gen = observed;
 
                         struct BgFinishGuard<'a>(&'a PoolShared);
                         impl Drop for BgFinishGuard<'_> {
                             fn drop(&mut self) {
-                                let mut st = self.0.state.lock().unwrap();
-                                st.finished_bg += 1;
-                                if st.finished_bg == st.active_bg {
-                                    self.0.done_cvar.notify_one();
-                                }
+                                self.0.finished_bg.fetch_add(1, Ordering::Release);
                             }
                         }
                         let _finish = BgFinishGuard(&shared_bg);
+
+                        if tid >= shared_bg.active_bg.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        let trampoline_addr = shared_bg.trampoline.load(Ordering::Relaxed);
+                        let ctx = shared_bg.ctx.load(Ordering::Relaxed) as *const ();
+                        let n_tasks = shared_bg.n_tasks.load(Ordering::Relaxed);
+                        // SAFETY: `trampoline_addr` was written from `fn(*const (), usize)` before
+                        // the Release/SeqCst store to `job_gen`.
+                        let trampoline: fn(*const (), usize) =
+                            unsafe { core::mem::transmute(trampoline_addr) };
 
                         loop {
                             let idx = shared_bg.next_task.fetch_add(1, Ordering::Relaxed);
@@ -1693,43 +1923,49 @@ impl StedcPool {
             return;
         };
 
-        let active_bg = (n_tasks - 1).min(self.n_workers - 1);
+        let bg = self.n_workers - 1;
+        let active_bg = (n_tasks - 1).min(bg);
 
         fn trampoline<FnTask: Fn(usize) + Sync>(ctx: *const (), idx: usize) {
             // SAFETY: `ctx` points to `f` on the calling thread's stack, which remains live until
-            // all `active_bg` background workers finish and signal `done_cvar`.
+            // all `bg` background workers increment `finished_bg`.
             let f = unsafe { &*(ctx as *const FnTask) };
             f(idx);
         }
 
-        self.shared.next_task.store(0, Ordering::Release);
-        {
-            let mut st = self.shared.state.lock().unwrap();
-            st.active_bg = active_bg;
-            st.finished_bg = 0;
-            st.trampoline = trampoline::<FnTask>;
-            st.ctx = SendCtx(&f as *const FnTask as *const ());
-            st.n_tasks = n_tasks;
-            st.generation = st.generation.wrapping_add(1);
+        self.shared.next_task.store(0, Ordering::Relaxed);
+        self.shared.finished_bg.store(0, Ordering::Relaxed);
+        self.shared.active_bg.store(active_bg, Ordering::Relaxed);
+        self.shared.trampoline.store(
+            trampoline::<FnTask> as fn(*const (), usize) as usize,
+            Ordering::Relaxed,
+        );
+        self.shared
+            .ctx
+            .store(&f as *const FnTask as usize, Ordering::Relaxed);
+        self.shared.n_tasks.store(n_tasks, Ordering::Relaxed);
+        self.shared.job_gen.fetch_add(1, Ordering::SeqCst);
+
+        if self.shared.parked_bg.load(Ordering::SeqCst) > 0 {
+            let _g = self.shared.park_mu.lock().unwrap();
+            self.shared.work_cvar.notify_all();
         }
-        self.shared.work_cvar.notify_all();
 
         struct MainWaitGuard<'a> {
             shared: &'a PoolShared,
-            active_bg: usize,
+            bg: usize,
         }
         impl Drop for MainWaitGuard<'_> {
             fn drop(&mut self) {
-                let mut st = self.shared.state.lock().unwrap();
-                while st.finished_bg < self.active_bg {
-                    st = self.shared.done_cvar.wait(st).unwrap();
+                while self.shared.finished_bg.load(Ordering::Acquire) < self.bg {
+                    core::hint::spin_loop();
                 }
-                st.ctx = SendCtx(core::ptr::null());
+                self.shared.ctx.store(0, Ordering::Relaxed);
             }
         }
         let _wait = MainWaitGuard {
             shared: &self.shared,
-            active_bg,
+            bg,
         };
 
         loop {
@@ -1851,6 +2087,147 @@ fn download_handle_as_f64<F: Float + CubeElement + num_traits::Float>(
         .collect()
 }
 
+/// AVX2+FMA 8×4 register-blocked, L1-tiled CPU matmul microkernel for `matmul_cpu_block`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn matmul_cpu_block_avx2(
+    m: usize,
+    k: usize,
+    a: &[f64],
+    b: &[f64],
+    col_start: usize,
+    col_count: usize,
+    c_out: &mut [f64],
+) {
+    use std::arch::x86_64::*;
+
+    const KB: usize = 64;
+
+    let mut lj = 0usize;
+    while lj + 4 <= col_count {
+        let j0 = col_start + lj;
+        let b0 = &b[j0 * k..(j0 + 1) * k];
+        let b1 = &b[(j0 + 1) * k..(j0 + 2) * k];
+        let b2 = &b[(j0 + 2) * k..(j0 + 3) * k];
+        let b3 = &b[(j0 + 3) * k..(j0 + 4) * k];
+
+        let (c0_all, rest) = c_out[lj * m..(lj + 4) * m].split_at_mut(m);
+        let (c1_all, rest) = rest.split_at_mut(m);
+        let (c2_all, c3_all) = rest.split_at_mut(m);
+
+        let mut i = 0usize;
+        while i + 8 <= m {
+            let mut v00 = unsafe { _mm256_loadu_pd(c0_all.as_ptr().add(i)) };
+            let mut v10 = unsafe { _mm256_loadu_pd(c0_all.as_ptr().add(i + 4)) };
+            let mut v01 = unsafe { _mm256_loadu_pd(c1_all.as_ptr().add(i)) };
+            let mut v11 = unsafe { _mm256_loadu_pd(c1_all.as_ptr().add(i + 4)) };
+            let mut v02 = unsafe { _mm256_loadu_pd(c2_all.as_ptr().add(i)) };
+            let mut v12 = unsafe { _mm256_loadu_pd(c2_all.as_ptr().add(i + 4)) };
+            let mut v03 = unsafe { _mm256_loadu_pd(c3_all.as_ptr().add(i)) };
+            let mut v13 = unsafe { _mm256_loadu_pd(c3_all.as_ptr().add(i + 4)) };
+
+            for p in 0..k {
+                let a_ptr = unsafe { a.as_ptr().add(p * m + i) };
+                let va0 = unsafe { _mm256_loadu_pd(a_ptr) };
+                let va1 = unsafe { _mm256_loadu_pd(a_ptr.add(4)) };
+                let vb0 = _mm256_set1_pd(b0[p]);
+                let vb1 = _mm256_set1_pd(b1[p]);
+                let vb2 = _mm256_set1_pd(b2[p]);
+                let vb3 = _mm256_set1_pd(b3[p]);
+                v00 = _mm256_fmadd_pd(va0, vb0, v00);
+                v10 = _mm256_fmadd_pd(va1, vb0, v10);
+                v01 = _mm256_fmadd_pd(va0, vb1, v01);
+                v11 = _mm256_fmadd_pd(va1, vb1, v11);
+                v02 = _mm256_fmadd_pd(va0, vb2, v02);
+                v12 = _mm256_fmadd_pd(va1, vb2, v12);
+                v03 = _mm256_fmadd_pd(va0, vb3, v03);
+                v13 = _mm256_fmadd_pd(va1, vb3, v13);
+            }
+
+            unsafe {
+                _mm256_storeu_pd(c0_all.as_mut_ptr().add(i), v00);
+                _mm256_storeu_pd(c0_all.as_mut_ptr().add(i + 4), v10);
+                _mm256_storeu_pd(c1_all.as_mut_ptr().add(i), v01);
+                _mm256_storeu_pd(c1_all.as_mut_ptr().add(i + 4), v11);
+                _mm256_storeu_pd(c2_all.as_mut_ptr().add(i), v02);
+                _mm256_storeu_pd(c2_all.as_mut_ptr().add(i + 4), v12);
+                _mm256_storeu_pd(c3_all.as_mut_ptr().add(i), v03);
+                _mm256_storeu_pd(c3_all.as_mut_ptr().add(i + 4), v13);
+            }
+            i += 8;
+        }
+        while i + 4 <= m {
+            let mut v00 = unsafe { _mm256_loadu_pd(c0_all.as_ptr().add(i)) };
+            let mut v01 = unsafe { _mm256_loadu_pd(c1_all.as_ptr().add(i)) };
+            let mut v02 = unsafe { _mm256_loadu_pd(c2_all.as_ptr().add(i)) };
+            let mut v03 = unsafe { _mm256_loadu_pd(c3_all.as_ptr().add(i)) };
+            for p in 0..k {
+                let va0 = unsafe { _mm256_loadu_pd(a.as_ptr().add(p * m + i)) };
+                v00 = _mm256_fmadd_pd(va0, _mm256_set1_pd(b0[p]), v00);
+                v01 = _mm256_fmadd_pd(va0, _mm256_set1_pd(b1[p]), v01);
+                v02 = _mm256_fmadd_pd(va0, _mm256_set1_pd(b2[p]), v02);
+                v03 = _mm256_fmadd_pd(va0, _mm256_set1_pd(b3[p]), v03);
+            }
+            unsafe {
+                _mm256_storeu_pd(c0_all.as_mut_ptr().add(i), v00);
+                _mm256_storeu_pd(c1_all.as_mut_ptr().add(i), v01);
+                _mm256_storeu_pd(c2_all.as_mut_ptr().add(i), v02);
+                _mm256_storeu_pd(c3_all.as_mut_ptr().add(i), v03);
+            }
+            i += 4;
+        }
+        if i < m {
+            let mut p0 = 0usize;
+            while p0 < k {
+                let pb = (k - p0).min(KB);
+                for p in p0..p0 + pb {
+                    let bp0 = b0[p];
+                    let bp1 = b1[p];
+                    let bp2 = b2[p];
+                    let bp3 = b3[p];
+                    let a_col = &a[p * m..p * m + m];
+                    for ii in i..m {
+                        let av = a_col[ii];
+                        c0_all[ii] += av * bp0;
+                        c1_all[ii] += av * bp1;
+                        c2_all[ii] += av * bp2;
+                        c3_all[ii] += av * bp3;
+                    }
+                }
+                p0 += pb;
+            }
+        }
+        lj += 4;
+    }
+
+    while lj < col_count {
+        let j = col_start + lj;
+        let b_col = &b[j * k..(j + 1) * k];
+        let c_col = &mut c_out[lj * m..(lj + 1) * m];
+        for p in 0..k {
+            let bpj = b_col[p];
+            if bpj != 0.0 {
+                let a_col = &a[p * m..(p + 1) * m];
+                let vb = _mm256_set1_pd(bpj);
+                let mut i = 0usize;
+                while i + 4 <= m {
+                    unsafe {
+                        let va = _mm256_loadu_pd(a_col.as_ptr().add(i));
+                        let vc = _mm256_loadu_pd(c_col.as_ptr().add(i));
+                        _mm256_storeu_pd(c_col.as_mut_ptr().add(i), _mm256_fmadd_pd(va, vb, vc));
+                    }
+                    i += 4;
+                }
+                while i < m {
+                    c_col[i] += a_col[i] * bpj;
+                    i += 1;
+                }
+            }
+        }
+        lj += 1;
+    }
+}
+
 /// Column-major 4-column register-blocked, L1-tiled CPU matmul into `c_out` (`m x col_count`)
 /// for columns `col_start .. col_start + col_count` of `b` (`k x n_b`). `c_out` must be zeroed.
 fn matmul_cpu_block(
@@ -1863,6 +2240,14 @@ fn matmul_cpu_block(
     c_out: &mut [f64],
 ) {
     if m == 0 || k == 0 || col_count == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        // SAFETY: runtime feature check verified AVX2 + FMA support.
+        unsafe {
+            matmul_cpu_block_avx2(m, k, a, b, col_start, col_count, c_out);
+        }
         return;
     }
     const MB: usize = 64;
@@ -2031,7 +2416,8 @@ fn stedc_apply_givens_kernel<F: Float>(
 }
 
 /// Gather `rows x k_half` active columns from `q_p[row_off..row_off+rows, cols[p]]` into dense
-/// column-major `q_half` directly in GPU VRAM.
+/// zero-padded `rows_pad x k_half_pad` column-major `q_half` directly in GPU VRAM so downstream
+/// `f32` GEMMs achieve 100% `vec4` alignment regardless of deflation counts.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn stedc_gather_q_half_kernel<F: Float>(
@@ -2042,19 +2428,28 @@ fn stedc_gather_q_half_kernel<F: Float>(
     row_off_u32: u32,
     rows_u32: u32,
     k_half_u32: u32,
+    rows_pad_u32: u32,
+    k_half_pad_u32: u32,
 ) {
     let n = n_u32 as usize;
     let row_off = row_off_u32 as usize;
     let rows = rows_u32 as usize;
     let k_half = k_half_u32 as usize;
-    let total = rows * k_half;
+    let rows_pad = rows_pad_u32 as usize;
+    let k_half_pad = k_half_pad_u32 as usize;
+    let total = rows_pad * k_half_pad;
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     while idx < total {
-        let r = idx % rows;
-        let p = idx / rows;
-        let src_col = cols[p] as usize;
-        q_half[r + p * rows] = q_p[(row_off + r) + src_col * n];
+        let r = idx % rows_pad;
+        let p = idx / rows_pad;
+        let val = if r < rows && p < k_half {
+            let src_col = cols[p] as usize;
+            q_p[(row_off + r) + src_col * n]
+        } else {
+            F::new(0.0_f32)
+        };
+        q_half[r + p * rows_pad] = val;
         idx += stride;
     }
 }
@@ -2068,24 +2463,22 @@ fn stedc_shifted_diff<F: Float>(d_j: F, d_orig: F, tau_c: F) -> F {
         F::new(0.0_f32) - tau_c
     } else {
         let s = F::abs(delta) + F::abs(tau_c);
-        s * (delta / s - tau_c / s)
+        let inv_s = F::new(1.0_f32) / s;
+        s * (delta * inv_s - tau_c * inv_s)
     }
 }
 
 /// Build normalized Gu–Eisenstat eigenvector matrices `U_top (k_top x k)` and `U_bot (k_bot x k)`
-/// directly in GPU VRAM from the `O(k)` secular outputs `(d_act, z_tilde, root_d_orig, root_tau)`
-/// for `F = f64`, eliminating host allocation and `O(k^2)` PCIe uploads.
+/// directly in GPU VRAM from the packed `4*k` secular buffer `[d_act, z_tilde, root_d_orig,
+/// root_tau]` and packed `[top_rows, bot_rows]` index buffer for `F = f64`, caching the
+/// unnormalized column in SMEM when `cache_in_smem` is true to halve FP64 divisions.
 ///
-/// Uses 8 storage buffers (`<= 8` WGSL limit). One 256-thread CTA per column `col = 0..k`.
+/// Uses 4 storage buffers (`<= 8` WGSL limit). One 256-thread CTA per column `col = 0..k`.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn stedc_build_u_kernel<F: Float>(
-    d_act: &[F],
-    z_tilde: &[F],
-    root_d_orig: &[F],
-    root_tau: &[F],
-    top_rows: &[u32],
-    bot_rows: &[u32],
+    secular: &[F],
+    rows: &[u32],
     u_top: &mut [F],
     u_bot: &mut [F],
     k_u32: u32,
@@ -2093,6 +2486,8 @@ fn stedc_build_u_kernel<F: Float>(
     k_bot_u32: u32,
     #[comptime] use_plane: bool,
     #[comptime] num_warps: usize,
+    #[comptime] cache_in_smem: bool,
+    #[comptime] smem_u_len: usize,
 ) {
     let col = CUBE_POS_X as usize;
     let tid = UNIT_POS_X as usize;
@@ -2100,24 +2495,29 @@ fn stedc_build_u_kernel<F: Float>(
     let k_top = k_top_u32 as usize;
     let k_bot = k_bot_u32 as usize;
 
-    let d_orig = root_d_orig[col];
-    let tau_c = root_tau[col];
+    let mut s_u = Shared::<[F]>::new_slice(smem_u_len);
+    let mut s_inv = Shared::<[F]>::new_slice(1usize);
+
+    let d_orig = secular[2 * k + col];
+    let tau_c = secular[3 * k + col];
 
     let mut local_sq = F::new(0.0_f32);
     let mut j = tid;
     while j < k {
-        let diff = stedc_shifted_diff::<F>(d_act[j], d_orig, tau_c);
+        let diff = stedc_shifted_diff::<F>(secular[j], d_orig, tau_c);
         let val = if diff == F::new(0.0_f32) {
             F::new(1.0_f32)
         } else {
-            z_tilde[j] / diff
+            secular[k + j] / diff
         };
+        if comptime!(cache_in_smem) {
+            s_u[j] = val;
+        }
         local_sq += val * val;
         j += 256;
     }
 
     let norm_sq = block_reduce_sum::<F>(local_sq, 256usize, use_plane, num_warps);
-    let mut s_inv = Shared::<[F]>::new_slice(1usize);
     if tid == 0 {
         let nrm = F::sqrt(norm_sq);
         s_inv[0] = if nrm > F::new(0.0_f32) {
@@ -2131,12 +2531,16 @@ fn stedc_build_u_kernel<F: Float>(
 
     let mut p = tid;
     while p < k_top {
-        let jj = top_rows[p] as usize;
-        let diff = stedc_shifted_diff::<F>(d_act[jj], d_orig, tau_c);
-        let val = if diff == F::new(0.0_f32) {
-            F::new(1.0_f32)
+        let jj = rows[p] as usize;
+        let val = if comptime!(cache_in_smem) {
+            s_u[jj]
         } else {
-            z_tilde[jj] / diff
+            let diff = stedc_shifted_diff::<F>(secular[jj], d_orig, tau_c);
+            if diff == F::new(0.0_f32) {
+                F::new(1.0_f32)
+            } else {
+                secular[k + jj] / diff
+            }
         };
         u_top[p + col * k_top] = val * inv_n;
         p += 256;
@@ -2144,20 +2548,147 @@ fn stedc_build_u_kernel<F: Float>(
 
     let mut p2 = tid;
     while p2 < k_bot {
-        let jj = bot_rows[p2] as usize;
-        let diff = stedc_shifted_diff::<F>(d_act[jj], d_orig, tau_c);
-        let val = if diff == F::new(0.0_f32) {
-            F::new(1.0_f32)
+        let jj = rows[k_top + p2] as usize;
+        let val = if comptime!(cache_in_smem) {
+            s_u[jj]
         } else {
-            z_tilde[jj] / diff
+            let diff = stedc_shifted_diff::<F>(secular[jj], d_orig, tau_c);
+            if diff == F::new(0.0_f32) {
+                F::new(1.0_f32)
+            } else {
+                secular[k + jj] / diff
+            }
         };
         u_bot[p2 + col * k_bot] = val * inv_n;
         p2 += 256;
     }
 }
 
+/// Build normalized Gu–Eisenstat eigenvector matrices in `f64` directly on GPU from packed `4*k`
+/// `secular` and `[top_rows, bot_rows]` buffers and store into 4-aligned zero-padded `f32`
+/// matrices `U_top (k_top_pad x k_pad)` and `U_bot (k_bot_pad x k_pad)`.
+///
+/// Uses 4 storage buffers (`<= 8` WGSL limit). One 256-thread CTA per column `col = 0..k_pad`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn stedc_build_u_f64_to_f32_kernel(
+    secular: &[f64],
+    rows: &[u32],
+    u_top: &mut [f32],
+    u_bot: &mut [f32],
+    k_u32: u32,
+    k_top_u32: u32,
+    k_bot_u32: u32,
+    k_top_pad_u32: u32,
+    k_bot_pad_u32: u32,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+    #[comptime] cache_in_smem: bool,
+    #[comptime] smem_u_len: usize,
+) {
+    let col = CUBE_POS_X as usize;
+    let tid = UNIT_POS_X as usize;
+    let k = k_u32 as usize;
+    let k_top = k_top_u32 as usize;
+    let k_bot = k_bot_u32 as usize;
+    let k_top_pad = k_top_pad_u32 as usize;
+    let k_bot_pad = k_bot_pad_u32 as usize;
+
+    let mut s_u = Shared::<[f64]>::new_slice(smem_u_len);
+    let mut s_inv = Shared::<[f64]>::new_slice(1usize);
+
+    if col >= k {
+        let mut p = tid;
+        while p < k_top_pad {
+            u_top[p + col * k_top_pad] = 0.0_f32;
+            p += 256;
+        }
+        let mut p2 = tid;
+        while p2 < k_bot_pad {
+            u_bot[p2 + col * k_bot_pad] = 0.0_f32;
+            p2 += 256;
+        }
+    } else {
+        let d_orig = secular[2 * k + col];
+        let tau_c = secular[3 * k + col];
+
+        let mut local_sq = 0.0_f64;
+        let mut j = tid;
+        while j < k {
+            let diff = stedc_shifted_diff::<f64>(secular[j], d_orig, tau_c);
+            let val = if diff == 0.0_f64 {
+                1.0_f64
+            } else {
+                secular[k + j] / diff
+            };
+            if comptime!(cache_in_smem) {
+                s_u[j] = val;
+            }
+            local_sq += val * val;
+            j += 256;
+        }
+
+        let norm_sq = block_reduce_sum::<f64>(local_sq, 256usize, use_plane, num_warps);
+        if tid == 0 {
+            let nrm = f64::sqrt(norm_sq);
+            s_inv[0] = if nrm > 0.0_f64 {
+                1.0_f64 / nrm
+            } else {
+                1.0_f64
+            };
+        }
+        sync_cube();
+        let inv_n = s_inv[0];
+
+        let mut p = tid;
+        while p < k_top_pad {
+            let out_val = if p < k_top {
+                let jj = rows[p] as usize;
+                let val = if comptime!(cache_in_smem) {
+                    s_u[jj]
+                } else {
+                    let diff = stedc_shifted_diff::<f64>(secular[jj], d_orig, tau_c);
+                    if diff == 0.0_f64 {
+                        1.0_f64
+                    } else {
+                        secular[k + jj] / diff
+                    }
+                };
+                f32::cast_from(val * inv_n)
+            } else {
+                0.0_f32
+            };
+            u_top[p + col * k_top_pad] = out_val;
+            p += 256;
+        }
+
+        let mut p2 = tid;
+        while p2 < k_bot_pad {
+            let out_val = if p2 < k_bot {
+                let jj = rows[k_top + p2] as usize;
+                let val = if comptime!(cache_in_smem) {
+                    s_u[jj]
+                } else {
+                    let diff = stedc_shifted_diff::<f64>(secular[jj], d_orig, tau_c);
+                    if diff == 0.0_f64 {
+                        1.0_f64
+                    } else {
+                        secular[k + jj] / diff
+                    }
+                };
+                f32::cast_from(val * inv_n)
+            } else {
+                0.0_f32
+            };
+            u_bot[p2 + col * k_bot_pad] = out_val;
+            p2 += 256;
+        }
+    }
+}
+
 /// Assemble merged `stedc` eigenvector matrix `Q_out (n x n)` directly in GPU VRAM from GPU GEMM
-/// outputs `q_new_top (n1 x k)` and `q_new_bot (n2 x k)` plus deflated columns directly from `q_p`.
+/// outputs `q_new_top (ld_top x k_pad)` and `q_new_bot (ld_bot x k_pad)` plus deflated columns
+/// directly from `q_p`.
 ///
 /// `col_src[col] >= 0` selects active column `col_src[col]` from `(q_new_top, q_new_bot)`;
 /// `col_src[col] < 0` selects deflated column `(-1 - col_src[col])` directly from `q_p`.
@@ -2171,13 +2702,15 @@ fn stedc_assemble_q_from_qp_kernel<F: Float>(
     q_out: &mut [F],
     n_u32: u32,
     n1_u32: u32,
-    n2_u32: u32,
+    ld_top_u32: u32,
+    ld_bot_u32: u32,
     #[comptime] has_top: bool,
     #[comptime] has_bot: bool,
 ) {
     let n = n_u32 as usize;
     let n1 = n1_u32 as usize;
-    let n2 = n2_u32 as usize;
+    let ld_top = ld_top_u32 as usize;
+    let ld_bot = ld_bot_u32 as usize;
     let total = n * n;
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -2193,10 +2726,10 @@ fn stedc_assemble_q_from_qp_kernel<F: Float>(
             let a_col = src as usize;
             if row < n1 {
                 if comptime!(has_top) {
-                    val = q_new_top[row + a_col * n1];
+                    val = q_new_top[row + a_col * ld_top];
                 }
             } else if comptime!(has_bot) {
-                val = q_new_bot[(row - n1) + a_col * n2];
+                val = q_new_bot[(row - n1) + a_col * ld_bot];
             }
         }
         q_out[row + col * n] = val;
@@ -2822,11 +3355,25 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
     }
     let k_top = top_rows.len();
     let k_bot = bot_rows.len();
+    let pad4 = core::mem::size_of::<F>() == 4;
+    let n1_pad = if pad4 { n1.next_multiple_of(4) } else { n1 };
+    let n2_pad = if pad4 { n2.next_multiple_of(4) } else { n2 };
+    let k_top_pad = if pad4 {
+        k_top.next_multiple_of(4)
+    } else {
+        k_top
+    };
+    let k_bot_pad = if pad4 {
+        k_bot.next_multiple_of(4)
+    } else {
+        k_bot
+    };
+    let k_pad = if pad4 { k.next_multiple_of(4) } else { k };
 
     let q_top_h = if k_top > 0 {
         let cols_h = client.create_from_slice(u32::as_bytes(&top_cols_u32));
-        let h = client.empty((n1 * k_top).max(1) * elem_f);
-        let (g, d) = launch_config_1d(n1 * k_top);
+        let h = client.empty((n1_pad * k_top_pad).max(1) * elem_f);
+        let (g, d) = launch_config_1d(n1_pad * k_top_pad);
         unsafe {
             stedc_gather_q_half_kernel::launch_unchecked::<F>(
                 client,
@@ -2834,11 +3381,13 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
                 d,
                 RawBuf::new(&q_p_h, n * n).as_arg(),
                 RawBuf::new(&cols_h, k_top).as_arg(),
-                RawBuf::new(&h, n1 * k_top).as_arg(),
+                RawBuf::new(&h, n1_pad * k_top_pad).as_arg(),
                 n as u32,
                 0u32,
                 n1 as u32,
                 k_top as u32,
+                n1_pad as u32,
+                k_top_pad as u32,
             );
         }
         Some(h)
@@ -2848,8 +3397,8 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
 
     let q_bot_h = if k_bot > 0 {
         let cols_h = client.create_from_slice(u32::as_bytes(&bot_cols_u32));
-        let h = client.empty((n2 * k_bot).max(1) * elem_f);
-        let (g, d) = launch_config_1d(n2 * k_bot);
+        let h = client.empty((n2_pad * k_bot_pad).max(1) * elem_f);
+        let (g, d) = launch_config_1d(n2_pad * k_bot_pad);
         unsafe {
             stedc_gather_q_half_kernel::launch_unchecked::<F>(
                 client,
@@ -2857,11 +3406,13 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
                 d,
                 RawBuf::new(&q_p_h, n * n).as_arg(),
                 RawBuf::new(&cols_h, k_bot).as_arg(),
-                RawBuf::new(&h, n2 * k_bot).as_arg(),
+                RawBuf::new(&h, n2_pad * k_bot_pad).as_arg(),
                 n as u32,
                 n1 as u32,
                 n2 as u32,
                 k_bot as u32,
+                n2_pad as u32,
+                k_bot_pad as u32,
             );
         }
         Some(h)
@@ -2938,47 +3489,84 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
         Vec::new()
     };
 
-    let (u_top_h, u_bot_h) = if core::any::TypeId::of::<F>() == core::any::TypeId::of::<f64>() {
-        // F = f64: build U_top and U_bot directly in GPU VRAM from O(k) secular vectors (zero
-        // O(k^2) host allocation or PCIe upload!).
+    let is_f64 = core::any::TypeId::of::<F>() == core::any::TypeId::of::<f64>();
+    let is_f32 = core::any::TypeId::of::<F>() == core::any::TypeId::of::<f32>();
+    let use_gpu_u_build =
+        is_f64 || (is_f32 && crate::context::client_supports_float::<f64>(client));
+
+    let (u_top_h, u_bot_h) = if use_gpu_u_build {
+        // Build U_top and U_bot directly in GPU VRAM in f64 (casting to f32 on store when F=f32)
+        // from O(k) secular vectors — zero O(k^2) host allocation or PCIe upload!
         let (use_plane, num_warps) = plane_reduce_params(client);
-        let d_act_h = upload_f64_as_handle::<F>(client, &d_act, None);
-        let z_tilde_h = upload_f64_as_handle::<F>(client, &z_tilde, None);
-        let rd_h = upload_f64_as_handle::<F>(client, &root_d_orig, None);
-        let rt_h = upload_f64_as_handle::<F>(client, &root_tau, None);
-        let top_u32: Vec<u32> = if k_top > 0 {
-            top_rows.iter().map(|&v| v as u32).collect()
+        let max_smem = client.properties().hardware.max_shared_memory_size;
+        let smem_cap = if max_smem >= 36 * 1024 {
+            4096usize
         } else {
-            vec![0u32]
+            1920usize
         };
-        let bot_u32: Vec<u32> = if k_bot > 0 {
-            bot_rows.iter().map(|&v| v as u32).collect()
+        let cache_in_smem = k <= smem_cap;
+        let smem_u_len = if cache_in_smem { smem_cap } else { 1usize };
+
+        let mut secular_vec = Vec::with_capacity(4 * k);
+        secular_vec.extend_from_slice(&d_act);
+        secular_vec.extend_from_slice(&z_tilde);
+        secular_vec.extend_from_slice(&root_d_orig);
+        secular_vec.extend_from_slice(&root_tau);
+        let secular_h = client.create_from_slice(f64::as_bytes(&secular_vec));
+
+        let mut rows_u32 = Vec::with_capacity((k_top + k_bot).max(1));
+        for &v in &top_rows {
+            rows_u32.push(v as u32);
+        }
+        for &v in &bot_rows {
+            rows_u32.push(v as u32);
+        }
+        if rows_u32.is_empty() {
+            rows_u32.push(0u32);
+        }
+        let rows_h = client.create_from_slice(u32::as_bytes(&rows_u32));
+        let ut_h = client.empty((k_top_pad * k_pad).max(1) * elem_f);
+        let ub_h = client.empty((k_bot_pad * k_pad).max(1) * elem_f);
+        if is_f64 {
+            unsafe {
+                stedc_build_u_kernel::launch_unchecked::<F>(
+                    client,
+                    CubeCount::Static(k as u32, 1, 1),
+                    CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                    RawBuf::new(&secular_h, 4 * k).as_arg(),
+                    RawBuf::new(&rows_h, rows_u32.len()).as_arg(),
+                    RawBuf::new(&ut_h, (k_top * k).max(1)).as_arg(),
+                    RawBuf::new(&ub_h, (k_bot * k).max(1)).as_arg(),
+                    k as u32,
+                    k_top as u32,
+                    k_bot as u32,
+                    use_plane,
+                    num_warps,
+                    cache_in_smem,
+                    smem_u_len,
+                );
+            }
         } else {
-            vec![0u32]
-        };
-        let top_rows_h = client.create_from_slice(u32::as_bytes(&top_u32));
-        let bot_rows_h = client.create_from_slice(u32::as_bytes(&bot_u32));
-        let ut_h = client.empty((k_top * k).max(1) * elem_f);
-        let ub_h = client.empty((k_bot * k).max(1) * elem_f);
-        unsafe {
-            stedc_build_u_kernel::launch_unchecked::<F>(
-                client,
-                CubeCount::Static(k as u32, 1, 1),
-                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
-                RawBuf::new(&d_act_h, k).as_arg(),
-                RawBuf::new(&z_tilde_h, k).as_arg(),
-                RawBuf::new(&rd_h, k).as_arg(),
-                RawBuf::new(&rt_h, k).as_arg(),
-                RawBuf::new(&top_rows_h, top_u32.len()).as_arg(),
-                RawBuf::new(&bot_rows_h, bot_u32.len()).as_arg(),
-                RawBuf::new(&ut_h, (k_top * k).max(1)).as_arg(),
-                RawBuf::new(&ub_h, (k_bot * k).max(1)).as_arg(),
-                k as u32,
-                k_top as u32,
-                k_bot as u32,
-                use_plane,
-                num_warps,
-            );
+            unsafe {
+                stedc_build_u_f64_to_f32_kernel::launch_unchecked(
+                    client,
+                    CubeCount::Static(k_pad as u32, 1, 1),
+                    CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                    RawBuf::new(&secular_h, 4 * k).as_arg(),
+                    RawBuf::new(&rows_h, rows_u32.len()).as_arg(),
+                    RawBuf::new(&ut_h, (k_top_pad * k_pad).max(1)).as_arg(),
+                    RawBuf::new(&ub_h, (k_bot_pad * k_pad).max(1)).as_arg(),
+                    k as u32,
+                    k_top as u32,
+                    k_bot as u32,
+                    k_top_pad as u32,
+                    k_bot_pad as u32,
+                    use_plane,
+                    num_warps,
+                    cache_in_smem,
+                    smem_u_len,
+                );
+            }
         }
         // While GPU builds U_top/U_bot, compute the two scalar boundary rows on CPU if non-root.
         if need_boundary_rows {
@@ -3021,10 +3609,10 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
             if k_bot > 0 { Some(ub_h) } else { None },
         )
     } else {
-        // F = f32 (or other): compute normalized U columns in f64 on host pool and store directly
-        // into compact f32 buffers (plus boundary rows in one pass — zero f64 U allocation!).
-        let mut u_top_f = vec![0.0f32; k_top * k];
-        let mut u_bot_f = vec![0.0f32; k_bot * k];
+        // Fallback for non-f64 GPUs (e.g. WebGPU/WGSL): compute normalized U columns in f64 on
+        // host pool and store directly into 4-aligned zero-padded f32 buffers.
+        let mut u_top_f = vec![0.0f32; k_top_pad * k_pad];
+        let mut u_bot_f = vec![0.0f32; k_bot_pad * k_pad];
         let d_ref = &d_act;
         let zt_ref = &z_tilde;
         let rd_ref = &root_d_orig;
@@ -3058,13 +3646,13 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
                 // SAFETY: distinct `col` slabs per chunk `ci`.
                 unsafe {
                     if k_top > 0 {
-                        let dst = (ut_ptr as *mut f32).add(col * k_top);
+                        let dst = (ut_ptr as *mut f32).add(col * k_top_pad);
                         for (p, &j) in top_ref.iter().enumerate() {
                             *dst.add(p) = (col_buf[j] * inv_n) as f32;
                         }
                     }
                     if k_bot > 0 {
-                        let dst = (ub_ptr as *mut f32).add(col * k_bot);
+                        let dst = (ub_ptr as *mut f32).add(col * k_bot_pad);
                         for (p, &j) in bot_ref.iter().enumerate() {
                             *dst.add(p) = (col_buf[j] * inv_n) as f32;
                         }
@@ -3083,7 +3671,7 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
             }
         });
         let ut_h = if k_top > 0 {
-            if core::any::TypeId::of::<F>() == core::any::TypeId::of::<f32>() {
+            if is_f32 {
                 Some(client.create_from_slice(f32::as_bytes(&u_top_f)))
             } else {
                 let tmp: Vec<F> = u_top_f
@@ -3096,7 +3684,7 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
             None
         };
         let ub_h = if k_bot > 0 {
-            if core::any::TypeId::of::<F>() == core::any::TypeId::of::<f32>() {
+            if is_f32 {
                 Some(client.create_from_slice(f32::as_bytes(&u_bot_f)))
             } else {
                 let tmp: Vec<F> = u_bot_f
@@ -3112,26 +3700,27 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
     };
 
     // Launch GPU GEMMs: Q_new_top = Q_top * U_top and Q_new_bot = Q_bot * U_bot.
+    // All dimensions/leading dimensions are padded to multiples of 4 in f32 for 100% vec4 hits.
     let top_res_h = if let (Some(qt_h), Some(ut_h)) = (&q_top_h, &u_top_h) {
-        let ct_h = client.empty((n1 * k).max(1) * elem_f);
+        let ct_h = client.empty((n1_pad * k_pad).max(1) * elem_f);
         gemm_submatrix::<F>(
             client,
             Transpose::NoTrans,
             Transpose::NoTrans,
-            n1,
-            k,
-            k_top,
+            n1_pad,
+            k_pad,
+            k_top_pad,
             F::new(1.0),
-            RawBuf::new(qt_h, n1 * k_top),
+            RawBuf::new(qt_h, n1_pad * k_top_pad),
             0,
-            n1,
-            RawBuf::new(ut_h, k_top * k),
+            n1_pad,
+            RawBuf::new(ut_h, k_top_pad * k_pad),
             0,
-            k_top,
+            k_top_pad,
             F::new(0.0),
-            RawBuf::new(&ct_h, n1 * k),
+            RawBuf::new(&ct_h, n1_pad * k_pad),
             0,
-            n1,
+            n1_pad,
         );
         Some(ct_h)
     } else {
@@ -3139,25 +3728,25 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
     };
 
     let bot_res_h = if let (Some(qb_h), Some(ub_h)) = (&q_bot_h, &u_bot_h) {
-        let cb_h = client.empty((n2 * k).max(1) * elem_f);
+        let cb_h = client.empty((n2_pad * k_pad).max(1) * elem_f);
         gemm_submatrix::<F>(
             client,
             Transpose::NoTrans,
             Transpose::NoTrans,
-            n2,
-            k,
-            k_bot,
+            n2_pad,
+            k_pad,
+            k_bot_pad,
             F::new(1.0),
-            RawBuf::new(qb_h, n2 * k_bot),
+            RawBuf::new(qb_h, n2_pad * k_bot_pad),
             0,
-            n2,
-            RawBuf::new(ub_h, k_bot * k),
+            n2_pad,
+            RawBuf::new(ub_h, k_bot_pad * k_pad),
             0,
-            k_bot,
+            k_bot_pad,
             F::new(0.0),
-            RawBuf::new(&cb_h, n2 * k),
+            RawBuf::new(&cb_h, n2_pad * k_pad),
             0,
-            n2,
+            n2_pad,
         );
         Some(cb_h)
     } else {
@@ -3226,14 +3815,15 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
             client,
             grid_nn,
             dim_nn,
-            RawBuf::new(top_ref, if has_top { n1 * k } else { 1 }).as_arg(),
-            RawBuf::new(bot_ref, if has_bot { n2 * k } else { 1 }).as_arg(),
+            RawBuf::new(top_ref, if has_top { n1_pad * k_pad } else { 1 }).as_arg(),
+            RawBuf::new(bot_ref, if has_bot { n2_pad * k_pad } else { 1 }).as_arg(),
             RawBuf::new(&q_p_h, n * n).as_arg(),
             RawBuf::new(&col_src_h, n).as_arg(),
             RawBuf::new(&q_out_h, n * n).as_arg(),
             n as u32,
             n1 as u32,
-            n2 as u32,
+            n1_pad as u32,
+            n2_pad as u32,
             has_top,
             has_bot,
         );
@@ -3427,6 +4017,53 @@ pub(crate) fn tridiag_stedc_gpu<F: Float + CubeElement + num_traits::Float>(
     }
 }
 
+/// Pack `src[1..n, 0..n]` (`n x n`) into 4-aligned zero-padded `dst[0..m_pad, 0..cn_pad]`
+/// (`m_pad x cn_pad`) so `ormqr_submatrix` achieves 100% `f32` `vec4` GEMM/SYRK alignment.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn pack_ormtr_c_kernel<F: Float>(
+    src: &[F],
+    dst: &mut [F],
+    n_u32: u32,
+    m_pad_u32: u32,
+    cn_pad_u32: u32,
+) {
+    let n = n_u32 as usize;
+    let m_pad = m_pad_u32 as usize;
+    let cn_pad = cn_pad_u32 as usize;
+    let m_real = n - 1;
+    let total = m_pad * cn_pad;
+    let mut idx = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    while idx < total {
+        let r = idx % m_pad;
+        let c = idx / m_pad;
+        dst[r + c * m_pad] = if r < m_real && c < n {
+            src[(1 + r) + c * n]
+        } else {
+            F::new(0.0_f32)
+        };
+        idx += stride;
+    }
+}
+
+/// Unpack `src[0..n-1, 0..n]` (`m_pad x cn_pad`) back into `dst[1..n, 0..n]` (`n x n`).
+#[cube(launch_unchecked)]
+fn unpack_ormtr_c_kernel<F: Float>(src: &[F], dst: &mut [F], n_u32: u32, m_pad_u32: u32) {
+    let n = n_u32 as usize;
+    let m_pad = m_pad_u32 as usize;
+    let m_real = n - 1;
+    let total = m_real * n;
+    let mut idx = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    while idx < total {
+        let r = idx % m_real;
+        let c = idx / m_real;
+        dst[(1 + r) + c * n] = src[r + c * m_pad];
+        idx += stride;
+    }
+}
+
 /// Compute all eigenvalues (and optionally orthonormal eigenvectors) of a real symmetric `n × n`
 /// dense matrix `a` (`syevd`), solving `A V = V Λ` (equivalently `A = V diag(λ) Vᵀ` with
 /// `Vᵀ V = I`).
@@ -3436,8 +4073,8 @@ pub(crate) fn tridiag_stedc_gpu<F: Float + CubeElement + num_traits::Float>(
 ///
 /// # Algorithm
 /// 1. **Tridiagonal reduction (`sytrd`)**: GPU blocked Householder tridiagonalization (panel width
-///    32) reduces `A = Q_T T Q_Tᵀ` using fused multi-column `symv` + panel dot products and
-///    symmetric lower-triangle rank-2k updates (`syr2k`).
+///    32) reduces `A = Q_T T Q_Tᵀ` using lower-triangle-only 2D tiled `symv` + panel dot products
+///    and BLAS-3 lower-triangular rank-2k updates (`gemm_tri_submatrix`).
 /// 2. **Tridiagonal eigensolve**: The `2n` tridiagonal scalars `(d, e)` are solved in `f64` via
 ///    implicit QL (`tql1`) when [`EigJob::ValuesOnly`] is requested or `n ≤ 32`, and via
 ///    bottom-up level-parallel Cuppen Divide-and-Conquer (`stedc`) with Gu–Eisenstat secular
@@ -3508,16 +4145,15 @@ pub fn syevd<F: Float + CubeElement + num_traits::Float>(
     }
 
     // 1. GPU blocked Householder tridiagonalization.
-    let (work, ld_work, d_dev, e_dev, tau_dev) = sytrd_gpu(client, uplo, a)?;
+    let (work, ld_work, de_dev, tau_dev) = sytrd_gpu(client, uplo, a)?;
 
-    // 2. Read tridiagonal (d, e) to host (2n scalars) and solve in f64.
-    let d_host_f = d_dev.to_vec(client)?;
-    let e_host_f = e_dev.to_vec(client)?;
-    let d_f64: Vec<f64> = d_host_f
+    // 2. Read packed tridiagonal (d, e) to host in a single D2H sync (2n scalars) and solve in f64.
+    let de_host_f = de_dev.to_vec(client)?;
+    let d_f64: Vec<f64> = de_host_f[..n]
         .iter()
         .map(|v| num_traits::ToPrimitive::to_f64(v).unwrap())
         .collect();
-    let e_f64: Vec<f64> = e_host_f[..n - 1]
+    let e_f64: Vec<f64> = de_host_f[n..2 * n - 1]
         .iter()
         .map(|v| num_traits::ToPrimitive::to_f64(v).unwrap())
         .collect();
@@ -3534,21 +4170,73 @@ pub fn syevd<F: Float + CubeElement + num_traits::Float>(
             // Reflectors v_j (0 <= j < n - 1) live in work[1..n, 0..n-1] (offset = 1, ld = ld_work)
             // and act on rows 1..n of q_dev (c_base_offset = 1, ld = n).
             let work_buf = RawBuf::new(work.handle(), work.len());
-            let tau_buf = RawBuf::new(tau_dev.handle(), n - 1);
-            ormqr_submatrix::<F>(
-                client,
-                Transpose::NoTrans,
-                n - 1,
-                n - 1,
-                n,
-                work_buf,
-                1,
-                ld_work,
-                tau_buf,
-                q_dev.raw_buf(),
-                1,
-                n,
-            );
+            let m_pad = (n - 1).next_multiple_of(4);
+            let cn_pad = n.next_multiple_of(4);
+            let use_padded_ormtr = core::mem::size_of::<F>() == 4 && n >= 64 && ld_work > m_pad;
+            if use_padded_ormtr {
+                // Pack Q[1..n, 0..n] into a 4-aligned zero-padded `m_pad x cn_pad` buffer so every
+                // Y^T*Y, Y^T*C, and C -= Y*Z GEMM/SYRK inside `ormqr_submatrix` hits `vec4`!
+                // Padding rows `work[n..ld_work, :]` and `tau[n-1..m_pad]` are already zeroed.
+                let k_ormtr = if m_pad <= n { m_pad } else { n - 1 };
+                let q_pad = DeviceVec::<F>::uninit(client, m_pad * cn_pad);
+                let (gp, dp) = launch_config_1d(m_pad * cn_pad);
+                unsafe {
+                    pack_ormtr_c_kernel::launch_unchecked::<F>(
+                        client,
+                        gp,
+                        dp,
+                        q_dev.as_array_arg(),
+                        q_pad.as_array_arg(),
+                        n as u32,
+                        m_pad as u32,
+                        cn_pad as u32,
+                    );
+                }
+                let tau_buf = RawBuf::new(tau_dev.handle(), k_ormtr);
+                let q_pad_buf = RawBuf::new(q_pad.handle(), q_pad.len());
+                ormqr_submatrix::<F>(
+                    client,
+                    Transpose::NoTrans,
+                    m_pad,
+                    k_ormtr,
+                    cn_pad,
+                    work_buf,
+                    1,
+                    ld_work,
+                    tau_buf,
+                    q_pad_buf,
+                    0,
+                    m_pad,
+                );
+                let (gu, du) = launch_config_1d((n - 1) * n);
+                unsafe {
+                    unpack_ormtr_c_kernel::launch_unchecked::<F>(
+                        client,
+                        gu,
+                        du,
+                        q_pad.as_array_arg(),
+                        q_dev.as_array_arg(),
+                        n as u32,
+                        m_pad as u32,
+                    );
+                }
+            } else {
+                let tau_buf = RawBuf::new(tau_dev.handle(), n - 1);
+                ormqr_submatrix::<F>(
+                    client,
+                    Transpose::NoTrans,
+                    n - 1,
+                    n - 1,
+                    n,
+                    work_buf,
+                    1,
+                    ld_work,
+                    tau_buf,
+                    q_dev.raw_buf(),
+                    1,
+                    n,
+                );
+            }
             (vals, Some(q_dev))
         }
     };
@@ -3643,11 +4331,9 @@ fn symmetrize_average_kernel<F: Float>(src: &[F], dst: &mut [F], n_u32: u32) {
 /// # Algorithm
 /// 1. **Cholesky factorization (`potrf_uplo`)**: Factorizes `B = L Lᵀ` (`Uplo::Lower`) or
 ///    `B = Uᵀ U` (`Uplo::Upper`) on GPU.
-/// 2. **Reduction to standard symmetric form (`sygst`)**: Transforms the pencil to an equivalent
-///    standard symmetric problem `C Y = Y Λ` via GPU BLAS-3 triangular solves (`trsm`:
-///    `C = L⁻¹ A L⁻ᵀ` or `C = U⁻ᵀ A U⁻¹` for `ITYPE = 1`) or masked triangular `gemm`
-///    (`C = Lᵀ A L` or `C = U A Uᵀ` for `ITYPE = 2, 3`), followed by explicit symmetrization
-///    `C ← 0.5 (C + Cᵀ)` to eliminate floating-point asymmetry.
+/// 2. **Reduction to standard symmetric form**: Transforms the pencil to an equivalent standard
+///    symmetric problem `C Y = Y Λ` via GPU BLAS-3 triangular solves (`trsm`) or masked triangular
+///    `gemm`, followed by exact symmetrization `C ← ½ (C + Cᵀ)`.
 /// 3. **Standard eigensolve**: Solves `C Y = Y Λ` via [`syevd`].
 /// 4. **Back-transformation**: Recovers `X` on GPU (`X = L⁻ᵀ Y` or `X = U⁻¹ Y` via `trsm` for
 ///    `ITYPE = 1, 2`; `X = L Y` or `X = Uᵀ Y` via `gemm` for `ITYPE = 3`).
@@ -3744,11 +4430,12 @@ pub fn sygvd<F: Float + CubeElement + num_traits::Float>(
     let mut b_fac = b.clone_device(client);
     potrf_uplo(client, uplo, &mut b_fac)?;
 
-    // 2. Build full symmetric copy of A from triangle `uplo`.
+    let is_lower = uplo == Uplo::Lower;
+
+    // Build full symmetric copy of A from triangle `uplo`.
     let mut c_mat = DenseMatrix::<F>::uninit(client, n, n);
     let total = n * n;
     let (cc, cd) = launch_config_1d(total);
-    let is_lower = uplo == Uplo::Lower;
     unsafe {
         symmetrize_copy_kernel::launch_unchecked::<F>(
             client,
@@ -3766,6 +4453,7 @@ pub fn sygvd<F: Float + CubeElement + num_traits::Float>(
     // Optional masked triangular factor (L or U) needed for ITYPE = 2, 3.
     let mut tri_factor: Option<DenseMatrix<F>> = None;
 
+    // 2. Reduce pencil to standard symmetric form C Y = Y Lambda.
     match itype {
         GenEigType::AxEqLambdaBx => {
             if is_lower {

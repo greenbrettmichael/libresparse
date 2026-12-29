@@ -7943,9 +7943,64 @@ fn syevd_batched_tiny_kernel<F: Float + CubeElement>(
     }
 }
 
-/// Parallel 2D-CTA Brent–Luk round-robin SMEM Jacobi symmetric eigensolver for `5 <= n <= 32`:
-/// 1 CTA of `(kt_dim, num_pairs)` threads per matrix (`32` for `n<=8`, `128` for `n<=16`,
-/// `256` for `n<=32`), bank-conflict-free `max_n + 1` SMEM stride, and WGSL-uniform early skip.
+/// Overflow/underflow-safe Euclidean hypotenuse `sqrt(a^2 + b^2)` for GPU spectral kernels.
+#[cube]
+fn safe_hypot<F: Float>(a: F, b: F) -> F {
+    let aa = F::abs(a);
+    let bb = F::abs(b);
+    let hi = F::max(aa, bb);
+    let lo = F::min(aa, bb);
+    if hi == F::new(0.0_f32) {
+        F::new(0.0_f32)
+    } else {
+        let ratio = lo / hi;
+        hi * F::sqrt(F::new(1.0_f32) + ratio * ratio)
+    }
+}
+
+/// Barrier-free sub-warp butterfly sum across `width` contiguous lanes (`width` in `{8, 16, 32}`).
+#[cube]
+fn subwarp_sum<F: Float>(mut val: F, #[comptime] width: usize) -> F {
+    if comptime!(width >= 32) {
+        val += plane_shuffle_xor(val, 16u32);
+    }
+    if comptime!(width >= 16) {
+        val += plane_shuffle_xor(val, 8u32);
+    }
+    if comptime!(width >= 8) {
+        val += plane_shuffle_xor(val, 4u32);
+    }
+    val += plane_shuffle_xor(val, 2u32);
+    val += plane_shuffle_xor(val, 1u32);
+    val
+}
+
+/// Barrier-free sub-warp butterfly max across `width` contiguous lanes (`width` in `{8, 16, 32}`).
+#[cube]
+fn subwarp_max<F: Float>(mut val: F, #[comptime] width: usize) -> F {
+    if comptime!(width >= 32) {
+        val = F::max(val, plane_shuffle_xor(val, 16u32));
+    }
+    if comptime!(width >= 16) {
+        val = F::max(val, plane_shuffle_xor(val, 8u32));
+    }
+    if comptime!(width >= 8) {
+        val = F::max(val, plane_shuffle_xor(val, 4u32));
+    }
+    val = F::max(val, plane_shuffle_xor(val, 2u32));
+    val = F::max(val, plane_shuffle_xor(val, 1u32));
+    val
+}
+
+/// 1-warp-per-CTA in-place Householder tridiagonalization (`sytrd`) + in-place orthogonal
+/// accumulation (`orgtr`) + row-parallel implicit QL (`tql2`) symmetric eigensolver for
+/// `5 <= n <= 32`.
+///
+/// Packs `mats_per_cta` matrices per 32-thread warp (`4` for `n<=8`, `2` for `n<=16`, `1` for
+/// `n<=32`), keeping all storage strictly inside `<= 10.4 KB` SMEM (`<= 16 KB` WebGPU limit) with
+/// bank-conflict-free `max_n + 1` stride, barrier-free `plane_shuffle_xor` sub-warp reductions in
+/// `sytrd` (on 32-lane plane backends), register-carried Givens sweeps, and WGSL-uniform
+/// `sync_cube()` barriers (early break enabled on CUDA/HIP when all CTA slots finish).
 #[cube(launch_unchecked)]
 #[allow(
     clippy::too_many_arguments,
@@ -7966,209 +8021,543 @@ fn syevd_batched_smem_kernel<F: Float + CubeElement>(
     grid_x_u32: u32,
     eps: InputScalar,
     #[comptime] max_n: usize,
-    #[comptime] kt_dim: usize,
-    #[comptime] num_pairs: usize,
+    #[comptime] mats_per_cta: usize,
     #[comptime] is_lower: bool,
     #[comptime] want_v: bool,
-    #[comptime] sweeps: usize,
+    #[comptime] allow_early_break: bool,
+    #[comptime] use_plane: bool,
 ) {
     let eps = eps.get::<F>();
-    let kt = UNIT_POS_X as usize;
-    let pair = UNIT_POS_Y as usize;
-    let tid = pair * comptime!(kt_dim) + kt;
-    let total_threads = comptime!(kt_dim * num_pairs);
+    let tx = UNIT_POS_X as usize;
+    let slot = UNIT_POS_Y as usize;
     let ld_s = comptime!(max_n + 1);
+    let mat_stride = comptime!(ld_s * max_n);
 
-    let b = (CUBE_POS_Y * grid_x_u32 + CUBE_POS_X) as usize;
+    let cta_idx = (CUBE_POS_Y * grid_x_u32 + CUBE_POS_X) as usize;
+    let b = cta_idx * comptime!(mats_per_cta) + slot;
     let valid = b < batch_count_u32 as usize;
 
     let n = n_u32 as usize;
-    let half = (n + 1) / 2;
-    let np = half * 2; // uniform even padded order
     let lda = lda_u32 as usize;
     let a_base = b * (stride_a_u32 as usize);
     let w_base = b * (stride_w_u32 as usize);
     let ldv = ldv_u32 as usize;
     let v_base = b * (stride_v_u32 as usize);
 
-    let s_a_len = comptime!(ld_s * max_n);
-    let s_v_len = comptime!(if want_v { ld_s * max_n } else { 1usize });
-    let mut s_a = Shared::<[F]>::new_slice(s_a_len);
-    let mut s_v = Shared::<[F]>::new_slice(s_v_len);
-    let mut s_p = Shared::<[u32]>::new_slice(num_pairs);
-    let mut s_q = Shared::<[u32]>::new_slice(num_pairs);
-    let mut s_c = Shared::<[F]>::new_slice(num_pairs);
-    let mut s_s = Shared::<[F]>::new_slice(num_pairs);
-    let mut s_perm = Shared::<[u32]>::new_slice(max_n);
-    let mut s_rot_any = Shared::<[u32]>::new_slice(num_pairs);
-    let mut s_done = Shared::<[u32]>::new_slice(2usize);
+    let a_off = slot * mat_stride;
+    let v_off = slot * comptime!(max_n);
+    let meta_off = slot * 4usize;
 
-    if tid == 0 {
-        s_done[0] = 0u32;
+    let mut s_a = Shared::<[F]>::new_slice(comptime!(mats_per_cta * (max_n + 1) * max_n));
+    let mut s_d = Shared::<[F]>::new_slice(comptime!(mats_per_cta * max_n));
+    let mut s_e = Shared::<[F]>::new_slice(comptime!(mats_per_cta * max_n));
+    let mut s_tau = Shared::<[F]>::new_slice(comptime!(mats_per_cta * max_n));
+    let mut s_v = Shared::<[F]>::new_slice(comptime!(mats_per_cta * max_n));
+    let mut s_w = Shared::<[F]>::new_slice(comptime!(mats_per_cta * max_n));
+    let mut s_c = Shared::<[F]>::new_slice(comptime!(mats_per_cta * max_n));
+    let mut s_s = Shared::<[F]>::new_slice(comptime!(mats_per_cta * max_n));
+    let mut s_perm = Shared::<[u32]>::new_slice(comptime!(mats_per_cta * max_n));
+    let mut s_meta = Shared::<[u32]>::new_slice(comptime!(mats_per_cta * 4));
+    let mut s_done = Shared::<[u32]>::new_slice(mats_per_cta);
+
+    // -------------------------------------------------------------------------
+    // Phase 0: Load symmetric A into s_a (mirroring triangle `uplo`).
+    // -------------------------------------------------------------------------
+    if tx == 0 {
+        s_meta[meta_off] = 0u32; // l
+        s_meta[meta_off + 1] = 0u32; // l_start
+        s_meta[meta_off + 2] = 0u32; // m_end
+        s_meta[meta_off + 3] = 0u32; // l_iters
+        s_done[slot] = if valid { 0u32 } else { 1u32 };
     }
-    if valid {
-        let total = n * n;
-        let mut idx = tid;
-        while idx < total {
-            let r = idx % n;
-            let c = idx / n;
+    if valid && tx < n {
+        let mut c = 0usize;
+        while c < n {
             let val = if comptime!(is_lower) {
-                if r >= c {
-                    a_in[a_base + r + c * lda]
+                if tx >= c {
+                    a_in[a_base + tx + c * lda]
                 } else {
-                    a_in[a_base + c + r * lda]
+                    a_in[a_base + c + tx * lda]
                 }
-            } else if r <= c {
-                a_in[a_base + r + c * lda]
+            } else if tx <= c {
+                a_in[a_base + tx + c * lda]
             } else {
-                a_in[a_base + c + r * lda]
+                a_in[a_base + c + tx * lda]
             };
-            s_a[r + c * ld_s] = val;
-            if comptime!(want_v) {
-                s_v[r + c * ld_s] = if r == c {
-                    F::new(1.0_f32)
-                } else {
-                    F::new(0.0_f32)
-                };
-            }
-            idx += total_threads;
+            s_a[a_off + tx + c * ld_s] = val;
+            c += 1;
         }
     }
     sync_cube();
 
-    let rounds = np - 1;
-    let mut sw = 0usize;
-    while sw < comptime!(sweeps) {
-        if tid < comptime!(num_pairs) {
-            s_rot_any[tid] = 0u32;
-        }
-        sync_cube();
+    // -------------------------------------------------------------------------
+    // Phase 1: In-place Householder tridiagonalization (`sytrd`) for k = 0..n-2.
+    // -------------------------------------------------------------------------
+    let mut k = 0usize;
+    while k + 2 < n {
+        if comptime!(use_plane) {
+            // Fast 32-lane plane path: barrier-free sub-warp reductions cut barriers from 6 to 3/step
+            // and eliminate all serial tx == 0 loops.
+            let ak = if valid && tx > k && tx < n {
+                s_a[a_off + tx + k * ld_s]
+            } else {
+                F::new(0.0_f32)
+            };
+            let max_abs = subwarp_max::<F>(F::abs(ak), max_n);
+            let inv_max = if max_abs > F::new(0.0_f32) {
+                F::new(1.0_f32) / max_abs
+            } else {
+                F::new(0.0_f32)
+            };
+            let tail_sc = if valid && tx > k + 1 && tx < n {
+                ak * inv_max
+            } else {
+                F::new(0.0_f32)
+            };
+            let tail_sq = subwarp_sum::<F>(tail_sc * tail_sc, max_n);
 
-        let mut r_idx = 0usize;
-        while r_idx < rounds {
-            // 1. Compute all `half` disjoint rotation angles `(p, q, c, s)` in parallel (`kt == 0`).
-            if valid && s_done[0] == 0u32 && kt == 0 && pair < half {
-                let mut ia = 0usize;
-                if pair != 0 {
-                    ia = 1 + ((pair + r_idx - 1) % rounds);
+            let mut tau = F::new(0.0_f32);
+            let mut v_tx = F::new(0.0_f32);
+            if valid {
+                let alpha = s_a[a_off + (k + 1) + k * ld_s];
+                let mut e_k = alpha;
+                let mut inv_denom = F::new(0.0_f32);
+                if max_abs == F::new(0.0_f32) {
+                    e_k = F::new(0.0_f32);
+                } else if tail_sq > F::new(0.0_f32) {
+                    let alpha_s = alpha * inv_max;
+                    let norm = max_abs * F::sqrt(fma(alpha_s, alpha_s, tail_sq));
+                    let beta = if alpha >= F::new(0.0_f32) {
+                        F::new(0.0_f32) - norm
+                    } else {
+                        norm
+                    };
+                    tau = (beta - alpha) / beta;
+                    inv_denom = F::new(1.0_f32) / (alpha - beta);
+                    e_k = beta;
                 }
-                let ib = 1 + ((np - 2 - pair + r_idx) % rounds);
-                let p = if ia < ib { ia } else { ib };
-                let q = if ia < ib { ib } else { ia };
-                s_p[pair] = p as u32;
-                s_q[pair] = q as u32;
-                if q < n {
-                    let (cs, sn) = sym_jacobi_cs::<F>(
-                        s_a[p + p * ld_s],
-                        s_a[q + q * ld_s],
-                        s_a[p + q * ld_s],
-                        eps,
-                    );
-                    s_c[pair] = cs;
-                    s_s[pair] = sn;
-                    if sn != F::new(0.0_f32) {
-                        s_rot_any[pair] = 1u32;
+                if tx == 0 {
+                    s_d[v_off + k] = s_a[a_off + k + k * ld_s];
+                    s_e[v_off + k] = e_k;
+                    s_tau[v_off + k] = tau;
+                }
+                if tx > k && tx < n {
+                    v_tx = if tx == k + 1 {
+                        F::new(1.0_f32)
+                    } else if inv_denom != F::new(0.0_f32) {
+                        let vi = ak * inv_denom;
+                        s_a[a_off + tx + k * ld_s] = vi;
+                        vi
+                    } else {
+                        F::new(0.0_f32)
+                    };
+                    s_v[v_off + tx] = v_tx;
+                }
+            }
+            sync_cube();
+
+            // Fused 1c + 1d + 1e: p = tau * A * v, pv = p^T v via subwarp_sum, w = p - 0.5*tau*pv*v.
+            let mut p_tx = F::new(0.0_f32);
+            if valid && tx > k && tx < n && tau != F::new(0.0_f32) {
+                let mut acc = F::new(0.0_f32);
+                let mut c = k + 1;
+                while c < n {
+                    acc = fma(s_a[a_off + tx + c * ld_s], s_v[v_off + c], acc);
+                    c += 1;
+                }
+                p_tx = tau * acc;
+            }
+            let pv_term = if valid && tx > k && tx < n {
+                p_tx * v_tx
+            } else {
+                F::new(0.0_f32)
+            };
+            let pv = subwarp_sum::<F>(pv_term, max_n);
+            let w_tx = fma(F::new(-0.5_f32) * tau * pv, v_tx, p_tx);
+            if valid && tx > k && tx < n {
+                s_w[v_off + tx] = w_tx;
+            }
+            sync_cube();
+
+            // 1f. Symmetric rank-2 update A[k+1..n, k+1..n] -= v w^T + w v^T.
+            if valid && tx > k && tx < n && tau != F::new(0.0_f32) {
+                let mut c = k + 1;
+                while c < n {
+                    let cur = s_a[a_off + tx + c * ld_s];
+                    s_a[a_off + tx + c * ld_s] =
+                        cur - v_tx * s_w[v_off + c] - w_tx * s_v[v_off + c];
+                    c += 1;
+                }
+            }
+            sync_cube();
+        } else {
+            // Portable WGSL fallback (strictly uniform barriers, zero plane ops).
+            if valid && tx == 0 {
+                s_d[v_off + k] = s_a[a_off + k + k * ld_s];
+                let mut max_abs = F::new(0.0_f32);
+                let mut r = k + 1;
+                while r < n {
+                    let av = F::abs(s_a[a_off + r + k * ld_s]);
+                    if av > max_abs {
+                        max_abs = av;
                     }
+                    r += 1;
+                }
+                let alpha = s_a[a_off + (k + 1) + k * ld_s];
+                if max_abs == F::new(0.0_f32) {
+                    s_e[v_off + k] = F::new(0.0_f32);
+                    s_tau[v_off + k] = F::new(0.0_f32);
+                    s_s[v_off] = F::new(0.0_f32);
                 } else {
-                    s_c[pair] = F::new(1.0_f32);
-                    s_s[pair] = F::new(0.0_f32);
-                }
-            }
-            sync_cube();
-
-            // 2. Apply left row rotations in parallel across `(pair, kt)`.
-            if valid && s_done[0] == 0u32 && pair < half {
-                let p = s_p[pair] as usize;
-                let q = s_q[pair] as usize;
-                let cs = s_c[pair];
-                let sn = s_s[pair];
-                if q < n && sn != F::new(0.0_f32) {
-                    let mut col = kt;
-                    while col < n {
-                        let ap = s_a[p + col * ld_s];
-                        let aq = s_a[q + col * ld_s];
-                        s_a[p + col * ld_s] = cs * ap - sn * aq;
-                        s_a[q + col * ld_s] = sn * ap + cs * aq;
-                        col += comptime!(kt_dim);
+                    let inv_max = F::new(1.0_f32) / max_abs;
+                    let mut tail_sq = F::new(0.0_f32);
+                    let mut r2 = k + 2;
+                    while r2 < n {
+                        let sc = s_a[a_off + r2 + k * ld_s] * inv_max;
+                        tail_sq += sc * sc;
+                        r2 += 1;
                     }
-                }
-            }
-            sync_cube();
-
-            // 3. Apply right column rotations on A (and V) in parallel across `(pair, kt)`.
-            if valid && s_done[0] == 0u32 && pair < half {
-                let p = s_p[pair] as usize;
-                let q = s_q[pair] as usize;
-                let cs = s_c[pair];
-                let sn = s_s[pair];
-                if q < n && sn != F::new(0.0_f32) {
-                    let mut row = kt;
-                    while row < n {
-                        let ap = s_a[row + p * ld_s];
-                        let aq = s_a[row + q * ld_s];
-                        let np_val = if row == q {
-                            F::new(0.0_f32)
+                    if tail_sq == F::new(0.0_f32) {
+                        s_e[v_off + k] = alpha;
+                        s_tau[v_off + k] = F::new(0.0_f32);
+                        s_s[v_off] = F::new(0.0_f32);
+                    } else {
+                        let alpha_s = alpha * inv_max;
+                        let norm = max_abs * F::sqrt(alpha_s * alpha_s + tail_sq);
+                        let beta = if alpha >= F::new(0.0_f32) {
+                            F::new(0.0_f32) - norm
                         } else {
-                            cs * ap - sn * aq
+                            norm
                         };
-                        let nq_val = if row == p {
-                            F::new(0.0_f32)
-                        } else {
-                            sn * ap + cs * aq
-                        };
-                        s_a[row + p * ld_s] = np_val;
-                        s_a[row + q * ld_s] = nq_val;
-                        row += comptime!(kt_dim);
-                    }
-                    if comptime!(want_v) {
-                        let mut row = kt;
-                        while row < n {
-                            let vp = s_v[row + p * ld_s];
-                            let vq = s_v[row + q * ld_s];
-                            s_v[row + p * ld_s] = cs * vp - sn * vq;
-                            s_v[row + q * ld_s] = sn * vp + cs * vq;
-                            row += comptime!(kt_dim);
-                        }
+                        let tau = (beta - alpha) / beta;
+                        let inv_denom = F::new(1.0_f32) / (alpha - beta);
+                        s_e[v_off + k] = beta;
+                        s_tau[v_off + k] = tau;
+                        s_s[v_off] = inv_denom;
                     }
                 }
             }
             sync_cube();
 
-            r_idx += 1;
+            if valid && tx > k && tx < n {
+                let inv_denom = s_s[v_off];
+                let v_val = if tx == k + 1 {
+                    F::new(1.0_f32)
+                } else if inv_denom != F::new(0.0_f32) {
+                    let vi = s_a[a_off + tx + k * ld_s] * inv_denom;
+                    s_a[a_off + tx + k * ld_s] = vi;
+                    vi
+                } else {
+                    F::new(0.0_f32)
+                };
+                s_v[v_off + tx] = v_val;
+            }
+            sync_cube();
+
+            if valid && tx > k && tx < n {
+                let tau = s_tau[v_off + k];
+                let mut acc = F::new(0.0_f32);
+                if tau != F::new(0.0_f32) {
+                    let mut c = k + 1;
+                    while c < n {
+                        acc = fma(s_a[a_off + tx + c * ld_s], s_v[v_off + c], acc);
+                        c += 1;
+                    }
+                }
+                s_w[v_off + tx] = tau * acc;
+            }
+            sync_cube();
+
+            if valid && tx == 0 {
+                let tau = s_tau[v_off + k];
+                let mut pv = F::new(0.0_f32);
+                if tau != F::new(0.0_f32) {
+                    let mut r = k + 1;
+                    while r < n {
+                        pv = fma(s_w[v_off + r], s_v[v_off + r], pv);
+                        r += 1;
+                    }
+                }
+                s_s[v_off + 1] = F::new(-0.5_f32) * tau * pv;
+            }
+            sync_cube();
+
+            if valid && tx > k && tx < n {
+                s_w[v_off + tx] = fma(s_s[v_off + 1], s_v[v_off + tx], s_w[v_off + tx]);
+            }
+            sync_cube();
+
+            if valid && tx > k && tx < n {
+                let tau = s_tau[v_off + k];
+                if tau != F::new(0.0_f32) {
+                    let vr = s_v[v_off + tx];
+                    let wr = s_w[v_off + tx];
+                    let mut c = k + 1;
+                    while c < n {
+                        let cur = s_a[a_off + tx + c * ld_s];
+                        s_a[a_off + tx + c * ld_s] =
+                            cur - vr * s_w[v_off + c] - wr * s_v[v_off + c];
+                        c += 1;
+                    }
+                }
+            }
+            sync_cube();
         }
 
-        if valid && s_done[0] == 0u32 && tid == 0 {
-            let mut any = 0u32;
-            let mut i = 0usize;
-            while i < half {
-                any |= s_rot_any[i];
-                i += 1;
-            }
-            if any == 0u32 {
-                s_done[0] = 1u32;
-            }
-        }
-        sync_cube();
-
-        sw += 1;
+        k += 1;
     }
 
-    // Compute ascending sort permutation on thread 0 (`n <= 32`).
-    if valid && tid == 0 {
+    // Extract trailing 2x2 tridiagonal entries into (s_d, s_e).
+    if valid && tx == 0 {
+        s_d[v_off + n - 2] = s_a[a_off + (n - 2) + (n - 2) * ld_s];
+        s_e[v_off + n - 2] = s_a[a_off + (n - 1) + (n - 2) * ld_s];
+        s_d[v_off + n - 1] = s_a[a_off + (n - 1) + (n - 1) * ld_s];
+        s_e[v_off + n - 1] = F::new(0.0_f32);
+    }
+    sync_cube();
+
+    // -------------------------------------------------------------------------
+    // Phase 2: In-place `orgtr` (accumulate Q = H_0 H_1 ... H_{n-3} inside s_a).
+    // -------------------------------------------------------------------------
+    if comptime!(want_v) {
+        if valid && tx == 0 {
+            s_a[a_off + (n - 2) + (n - 2) * ld_s] = F::new(1.0_f32);
+            s_a[a_off + (n - 1) + (n - 2) * ld_s] = F::new(0.0_f32);
+            s_a[a_off + (n - 2) + (n - 1) * ld_s] = F::new(0.0_f32);
+            s_a[a_off + (n - 1) + (n - 1) * ld_s] = F::new(1.0_f32);
+        }
+        sync_cube();
+
+        let n_ref = n - 2;
+        let mut step = 0usize;
+        while step < n_ref {
+            let kb = (n_ref - 1) - step; // n-3 down to 0
+            if valid && tx > kb && tx < n {
+                s_v[v_off + tx] = if tx == kb + 1 {
+                    F::new(1.0_f32)
+                } else {
+                    s_a[a_off + tx + kb * ld_s]
+                };
+            }
+            sync_cube();
+
+            // w[c] = tau_kb * sum_{r=kb+1..n} v[r] * Q[r, c] for each column c = tx in kb+1..n.
+            if valid && tx > kb && tx < n {
+                let tau = s_tau[v_off + kb];
+                let mut acc = F::new(0.0_f32);
+                if tau != F::new(0.0_f32) {
+                    let mut r = kb + 1;
+                    while r < n {
+                        acc = fma(s_v[v_off + r], s_a[a_off + r + tx * ld_s], acc);
+                        r += 1;
+                    }
+                }
+                s_w[v_off + tx] = tau * acc;
+            }
+            sync_cube();
+
+            // Q[r, c] -= v[r] * w[c] for r = tx in kb+1..n, and set row/col kb to e_kb.
+            if valid && tx < n {
+                if tx > kb {
+                    let tau = s_tau[v_off + kb];
+                    if tau != F::new(0.0_f32) {
+                        let vr = s_v[v_off + tx];
+                        let mut c = kb + 1;
+                        while c < n {
+                            s_a[a_off + tx + c * ld_s] -= vr * s_w[v_off + c];
+                            c += 1;
+                        }
+                    }
+                    s_a[a_off + tx + kb * ld_s] = F::new(0.0_f32);
+                    s_a[a_off + kb + tx * ld_s] = F::new(0.0_f32);
+                } else if tx == kb {
+                    s_a[a_off + kb + kb * ld_s] = F::new(1.0_f32);
+                }
+            }
+            sync_cube();
+
+            step += 1;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 3: Row-parallel implicit QL with Wilkinson shifts (`tql2`).
+    // -------------------------------------------------------------------------
+    let max_iters = comptime!(5 * max_n);
+    let mut iter = 0usize;
+    while iter < max_iters {
+        // 3a. Thread tx == 0 performs one scalar Wilkinson-shifted QL chase on (s_d, s_e),
+        // recording the Givens chain (s_c[i], s_s[i]) for i in l_start..m_end.
+        if valid && tx == 0 && s_done[slot] == 0u32 {
+            let mut l = s_meta[meta_off] as usize;
+            let mut l_iters = s_meta[meta_off + 3];
+            let mut m = l;
+            let mut found = false;
+
+            while l < n {
+                m = l;
+                while m + 1 < n {
+                    let dd = F::abs(s_d[v_off + m]) + F::abs(s_d[v_off + m + 1]);
+                    if F::abs(s_e[v_off + m]) <= eps * dd {
+                        break;
+                    }
+                    m += 1;
+                }
+                if m == l {
+                    l += 1;
+                    l_iters = 0u32;
+                } else if l_iters >= 40u32 {
+                    // Stagnation fallback: force split and advance.
+                    s_e[v_off + l] = F::new(0.0_f32);
+                    l += 1;
+                    l_iters = 0u32;
+                } else {
+                    found = true;
+                    break;
+                }
+            }
+
+            if !found {
+                s_done[slot] = 1u32;
+                s_meta[meta_off] = n as u32;
+                s_meta[meta_off + 1] = 0u32;
+                s_meta[meta_off + 2] = 0u32;
+                s_meta[meta_off + 3] = 0u32;
+            } else {
+                l_iters += 1u32;
+                let dl = s_d[v_off + l];
+                let el = s_e[v_off + l];
+                let dl1 = s_d[v_off + l + 1];
+                let mut g = (dl1 - dl) / (F::new(2.0_f32) * el);
+                let ag = F::abs(g);
+                let r_shift = if ag < F::new(1.0e15_f32) {
+                    F::sqrt(fma(g, g, F::new(1.0_f32)))
+                } else {
+                    ag
+                };
+                let r_signed = if g >= F::new(0.0_f32) {
+                    r_shift
+                } else {
+                    F::new(0.0_f32) - r_shift
+                };
+                g = s_d[v_off + m] - dl + el / (g + r_signed);
+
+                let mut s = F::new(1.0_f32);
+                let mut c = F::new(1.0_f32);
+                let mut p = F::new(0.0_f32);
+                let mut l_start = l;
+                let mut underflow_break = false;
+
+                let mut rev = 0usize;
+                let span = m - l;
+                while rev < span {
+                    let i = (m - 1) - rev;
+                    let ei = s_e[v_off + i];
+                    let f = s * ei;
+                    let b_val = c * ei;
+                    let fg2 = fma(f, f, g * g);
+                    let r = if fg2 > F::new(1.0e-20_f32) && fg2 < F::new(1.0e20_f32) {
+                        F::sqrt(fg2)
+                    } else {
+                        safe_hypot::<F>(f, g)
+                    };
+                    let inv_r = if r != F::new(0.0_f32) {
+                        F::new(1.0_f32) / r
+                    } else {
+                        F::new(0.0_f32)
+                    };
+                    s_e[v_off + i + 1] = r;
+                    if r == F::new(0.0_f32) {
+                        s_d[v_off + i + 1] -= p;
+                        s_e[v_off + m] = F::new(0.0_f32);
+                        l_start = i + 1;
+                        underflow_break = true;
+                        break;
+                    }
+                    s = f * inv_r;
+                    c = g * inv_r;
+                    g = s_d[v_off + i + 1] - p;
+                    let t = fma(s_d[v_off + i] - g, s, F::new(2.0_f32) * c * b_val);
+                    p = s * t;
+                    s_d[v_off + i + 1] = g + p;
+                    g = fma(c, t, F::new(0.0_f32) - b_val);
+                    s_c[v_off + i] = c;
+                    s_s[v_off + i] = s;
+                    rev += 1;
+                }
+
+                if !underflow_break {
+                    s_d[v_off + l] -= p;
+                    s_e[v_off + l] = g;
+                    s_e[v_off + m] = F::new(0.0_f32);
+                }
+
+                s_meta[meta_off] = l as u32;
+                s_meta[meta_off + 1] = l_start as u32;
+                s_meta[meta_off + 2] = m as u32;
+                s_meta[meta_off + 3] = l_iters;
+            }
+        }
+        sync_cube();
+
+        // 3b. Early exit when all CTA slots are converged (uniform across CTA on CUDA/HIP).
+        if comptime!(allow_early_break) {
+            let mut all_done = 1u32;
+            #[unroll]
+            for sl in 0..mats_per_cta {
+                all_done &= s_done[sl];
+            }
+            if all_done != 0u32 {
+                break;
+            }
+        }
+
+        // 3c. Row-parallel Givens update: each lane tx < n updates row tx of s_a, keeping q_{i+1}
+        // in a register across the entire sweep (zero bank conflicts, 2x less SMEM traffic).
+        if comptime!(want_v) {
+            if valid && tx < n && s_done[slot] == 0u32 {
+                let l_start = s_meta[meta_off + 1] as usize;
+                let m_end = s_meta[meta_off + 2] as usize;
+                if l_start < m_end {
+                    let mut q_ip1 = s_a[a_off + tx + m_end * ld_s];
+                    let span = m_end - l_start;
+                    let mut rev = 0usize;
+                    while rev < span {
+                        let i = (m_end - 1) - rev;
+                        let ci = s_c[v_off + i];
+                        let si = s_s[v_off + i];
+                        let q_i = s_a[a_off + tx + i * ld_s];
+                        s_a[a_off + tx + (i + 1) * ld_s] = si * q_i + ci * q_ip1;
+                        q_ip1 = ci * q_i - si * q_ip1;
+                        rev += 1;
+                    }
+                    s_a[a_off + tx + l_start * ld_s] = q_ip1;
+                }
+            }
+            sync_cube();
+        }
+
+        iter += 1;
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 4: Sort eigenvalues ascending and store coalesced outputs.
+    // -------------------------------------------------------------------------
+    if valid && tx == 0 {
         let mut i = 0usize;
         while i < n {
-            s_perm[i] = i as u32;
+            s_perm[v_off + i] = i as u32;
             i += 1;
         }
         let mut i2 = 0usize;
         while i2 < n {
             let mut min_j = i2;
-            let p_i2 = s_perm[i2] as usize;
-            let mut min_v = s_a[p_i2 + p_i2 * ld_s];
+            let p_i2 = s_perm[v_off + i2] as usize;
+            let mut min_v = s_d[v_off + p_i2];
             let mut j = i2 + 1;
             while j < n {
-                let p_j = s_perm[j] as usize;
-                let vv = s_a[p_j + p_j * ld_s];
+                let p_j = s_perm[v_off + j] as usize;
+                let vv = s_d[v_off + p_j];
                 if vv < min_v {
                     min_v = vv;
                     min_j = j;
@@ -8176,29 +8565,24 @@ fn syevd_batched_smem_kernel<F: Float + CubeElement>(
                 j += 1;
             }
             if min_j != i2 {
-                let tmp = s_perm[i2];
-                s_perm[i2] = s_perm[min_j];
-                s_perm[min_j] = tmp;
+                let tmp = s_perm[v_off + i2];
+                s_perm[v_off + i2] = s_perm[v_off + min_j];
+                s_perm[v_off + min_j] = tmp;
             }
             i2 += 1;
         }
     }
     sync_cube();
 
-    if valid {
-        if tid < n {
-            let src_idx = s_perm[tid] as usize;
-            w_out[w_base + tid] = s_a[src_idx + src_idx * ld_s];
-        }
+    if valid && tx < n {
+        let src_idx = s_perm[v_off + tx] as usize;
+        w_out[w_base + tx] = s_d[v_off + src_idx];
         if comptime!(want_v) {
-            let total = n * n;
-            let mut idx = tid;
-            while idx < total {
-                let r = idx % n;
-                let c = idx / n;
-                let src_c = s_perm[c] as usize;
-                v_out[v_base + r + c * ldv] = s_v[r + src_c * ld_s];
-                idx += total_threads;
+            let mut c = 0usize;
+            while c < n {
+                let src_c = s_perm[v_off + c] as usize;
+                v_out[v_base + tx + c * ldv] = s_a[a_off + tx + src_c * ld_s];
+                c += 1;
             }
         }
     }
@@ -8213,17 +8597,16 @@ fn syevd_batched_smem_kernel<F: Float + CubeElement>(
 /// - **Tiny matrices (`n <= 4`)**: 1-thread-per-matrix warp-packed cyclic Jacobi eigensolver
 ///   (`32` independent matrices per CTA, zero barriers, `7` sweeps in `f32`, `10` in `f64`)—ideal
 ///   for `3×3` stress/strain tensors, covariance ellipsoids, and inertia matrices.
-/// - **Small matrices (`5 <= n <= 32`)**: 1-CTA-per-matrix 2D parallel Brent–Luk round-robin
-///   Jacobi eigensolver completely in shared memory (`8` sweeps in `f32`, `11` in `f64`) with
-///   WGSL-uniform barriers and in-CTA ascending eigenvalue sorting.
+/// - **Small matrices (`5 <= n <= 32`)**: 1-warp-per-CTA in-place Householder tridiagonalization
+///   (`sytrd`) + in-place orthogonal accumulation (`orgtr`) + row-parallel implicit QL (`tql2`)
+///   completely in shared memory (`4` matrices/warp for `n<=8`, `2` for `n<=16`, `1` for `n<=32`)
+///   with WGSL-uniform barriers and in-CTA ascending eigenvalue sorting.
 /// - **Larger matrices (`n > 32`)**: falls back to per-matrix [`syevd`] (Householder
 ///   tridiagonalization + divide-and-conquer / QR) so arbitrary matrix dimensions work seamlessly.
 ///
 /// # References
-/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §8.5. Johns Hopkins
-///   University Press.
-/// - Brent, R. P., & Luk, F. T. (1985). *The Solution of Singular-Value and Symmetric Eigenvalue
-///   Problems on Multiprocessor Arrays*. SIAM J. Sci. Stat. Comput., 6(1), 69–84.
+/// - Golub, G. H., & Van Loan, C. F. (2013). *Matrix Computations* (4th ed.), §8.3–§8.5. Johns
+///   Hopkins University Press.
 /// - Dongarra, J., et al. (2017). *The Design and Performance of Batched BLAS on Modern
 ///   High-Performance Computing Systems*. Procedia Computer Science, 108, 495–504.
 /// - Haidar, A., Dong, T., Luszczek, P., Tomov, S., & Dongarra, J. (2015). *Batched Matrix
@@ -8329,20 +8712,28 @@ pub fn syevd_strided_batched<F: Float + CubeElement + num_traits::Float>(
     }
 
     if n <= 32 {
-        let (cc, gx) = grid_2d(nb);
-        let (max_n, kt_dim, num_pairs) = if n <= 8 {
-            (8usize, 8usize, 4usize)
+        let (max_n, mats_per_cta) = if n <= 8 {
+            (8usize, 4usize)
         } else if n <= 16 {
-            (16usize, 16usize, 8usize)
+            (16usize, 2usize)
         } else {
-            (32usize, 16usize, 16usize)
+            (32usize, 1usize)
         };
-        let sweeps = if is_f32 { 8usize } else { 11usize };
+        let num_ctas = nb.div_ceil(mats_per_cta);
+        let (cc, gx) = grid_2d(num_ctas);
+        let allow_early_break = crate::context::is_cuda_or_hip(client);
+        let (p_ok, p_warps) = crate::blas1::plane_reduce_params(client);
+        let use_plane = p_ok && p_warps == 8;
+        let ql_eps = if is_f32 {
+            F::new(f32::EPSILON)
+        } else {
+            F::new(f64::EPSILON as f32)
+        };
         unsafe {
             syevd_batched_smem_kernel::launch_unchecked::<F>(
                 client,
                 cc,
-                CubeDim::new_2d(kt_dim as u32, num_pairs as u32),
+                CubeDim::new_2d(max_n as u32, mats_per_cta as u32),
                 a.as_array_arg(),
                 eigenvalues.as_array_arg(),
                 v_ref.as_array_arg(),
@@ -8354,13 +8745,13 @@ pub fn syevd_strided_batched<F: Float + CubeElement + num_traits::Float>(
                 v_ref.ld() as u32,
                 v_ref.stride() as u32,
                 gx,
-                InputScalar::new(eps, F::elem_type_native()),
+                InputScalar::new(ql_eps, F::elem_type_native()),
                 max_n,
-                kt_dim,
-                num_pairs,
+                mats_per_cta,
                 is_lower,
                 want_v,
-                sweeps,
+                allow_early_break,
+                use_plane,
             );
         }
         return Ok(BatchedEigenResult {

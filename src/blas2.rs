@@ -1811,7 +1811,11 @@ pub(crate) fn gemv_submatrix<F: Float + CubeElement + num_traits::Float>(
                 && y.len.is_multiple_of(vec_size);
             if can_vec_nt {
                 let m_vecs = nrows / vec_size;
-                let (rows_vecs, kslices) = (16usize, 16usize);
+                let (rows_vecs, kslices) = if m_vecs <= 512 {
+                    (8usize, 32usize)
+                } else {
+                    (16usize, 16usize)
+                };
                 let smem_stride = rows_vecs * vec_size + 1;
                 let blocks = (m_vecs as u64)
                     .div_ceil(rows_vecs as u64)

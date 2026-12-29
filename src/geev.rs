@@ -42,7 +42,7 @@ use crate::descriptors::Transpose;
 use crate::error::{LibreSparseError, Result};
 use crate::qr::ormqr_submatrix;
 use crate::spectral_common::{
-    cpu_dlanv2, cpu_reorder_real_schur_select, dense_to_f64_col_major, extract_schur_eigenvalues,
+    cpu_dlanv2, cpu_move_schur_block_up, dense_to_f64_col_major, extract_schur_eigenvalues,
     f64_col_major_to_dense, f64_to_scalar,
 };
 use crate::types::{DeviceVec, launch_config_1d};
@@ -380,6 +380,68 @@ fn apply_givens_right_q_kernel<F: Float + CubeElement>(
     }
 }
 
+/// Compute off-diagonal row and column 1-norms and infinity-norms of an `n × n` column-major
+/// matrix `a` (`1` CTA of `block_size` threads per index `i in 0..n`).
+///
+/// Output layout in `stats` (length `4 * n`):
+/// - `stats[0 * n + i] = sum_{r != i} |a[r, i]|` (column 1-norm)
+/// - `stats[1 * n + i] = sum_{c != i} |a[i, c]|` (row 1-norm)
+/// - `stats[2 * n + i] = max_{r != i} |a[r, i]|` (column inf-norm)
+/// - `stats[3 * n + i] = max_{c != i} |a[i, c]|` (row inf-norm)
+///
+/// Used by `geev` for an exact `< 0.25 ms` GPU check of whether Parlett–Reinsch balancing
+/// (`dgebal`) is the identity, avoiding full-matrix host downloads for well-scaled matrices.
+#[cube(launch_unchecked)]
+fn gebal_stats_kernel<F: Float + CubeElement>(
+    a: &[F],
+    stats: &mut [F],
+    n_u32: u32,
+    lda_u32: u32,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let i = CUBE_POS_X as usize;
+    let n = n_u32 as usize;
+    let lda = lda_u32 as usize;
+    let col_base = i * lda;
+
+    let mut c_sum = F::new(0.0_f32);
+    let mut r_sum = F::new(0.0_f32);
+    let mut c_max = F::new(0.0_f32);
+    let mut r_max = F::new(0.0_f32);
+
+    let mut j = tid;
+    while j < n {
+        if j != i {
+            let av_c = F::abs(a[col_base + j]);
+            let av_r = F::abs(a[i + j * lda]);
+            c_sum += av_c;
+            r_sum += av_r;
+            if av_c > c_max {
+                c_max = av_c;
+            }
+            if av_r > r_max {
+                r_max = av_r;
+            }
+        }
+        j += block_size;
+    }
+
+    let tot_c = block_reduce_sum::<F>(c_sum, block_size, use_plane, num_warps);
+    let tot_r = block_reduce_sum::<F>(r_sum, block_size, use_plane, num_warps);
+    let max_c = block_reduce_max::<F>(c_max, block_size, use_plane, num_warps);
+    let max_r = block_reduce_max::<F>(r_max, block_size, use_plane, num_warps);
+
+    if tid == 0 {
+        stats[i] = tot_c;
+        stats[n + i] = tot_r;
+        stats[2 * n + i] = max_c;
+        stats[3 * n + i] = max_r;
+    }
+}
+
 /// Single-CTA fused `lahr2` panel step for column `j` inside panel starting at `k0`:
 /// 1. Loads `col_work[0..n] = H[0..n, k0 + j]`.
 /// 2. If `j > 0`, applies prior right updates `- Y[:, 0..j] * (T[0..j, 0..j] * V[j-1, 0..j]^T)`
@@ -457,20 +519,40 @@ fn lahr2_panel_step_kernel<F: Float>(
 
     // Step 2: Apply left update (I - V[:, 0..j] * T[0..j, 0..j]^T * V[:, 0..j]^T) to col_work[k0+1..n].
     // Reduce p_vec[c] = dot(V[:, c], col_work[row_start..n]) for each c in 0..j.
-    let mut c_idx = 0usize;
-    while c_idx < j {
-        let mut partial = F::new(0.0_f32);
-        let mut rv = tid + c_idx;
-        while rv < m_v {
-            partial += v_panel[rv + c_idx * ldv] * col_work[row_start + rv];
-            rv += block_size;
-        }
-        let total = block_reduce_sum::<F>(partial, block_size, use_plane, num_warps);
-        if tid == 0 {
-            s_small[32 + c_idx] = total;
+    if comptime!(use_plane && num_warps == 8 && block_size == 256) {
+        let warp_id = tid / 32;
+        let lane = tid % 32;
+        let mut c_idx = warp_id;
+        while c_idx < j {
+            let mut partial = F::new(0.0_f32);
+            let mut rv = c_idx + lane;
+            while rv < m_v {
+                partial += v_panel[rv + c_idx * ldv] * col_work[row_start + rv];
+                rv += 32;
+            }
+            let total = plane_sum(partial);
+            if lane == 0 {
+                s_small[32 + c_idx] = total;
+            }
+            c_idx += 8;
         }
         sync_cube();
-        c_idx += 1;
+    } else {
+        let mut c_idx = 0usize;
+        while c_idx < j {
+            let mut partial = F::new(0.0_f32);
+            let mut rv = tid + c_idx;
+            while rv < m_v {
+                partial += v_panel[rv + c_idx * ldv] * col_work[row_start + rv];
+                rv += block_size;
+            }
+            let total = block_reduce_sum::<F>(partial, block_size, use_plane, num_warps);
+            if tid == 0 {
+                s_small[32 + c_idx] = total;
+            }
+            sync_cube();
+            c_idx += 1;
+        }
     }
 
     // Compute q_vec[0..j] = T[0..j, 0..j]^T * p_vec[0..j].
@@ -588,20 +670,40 @@ fn lahr2_panel_step_kernel<F: Float>(
 
     // Step 4: Compute T[0..=j, j]:
     // tv[c] = dot(V[j..m_v, c], V[j..m_v, j]) for c in 0..j.
-    let mut c_t = 0usize;
-    while c_t < j {
-        let mut partial = F::new(0.0_f32);
-        let mut rv_d = j + tid;
-        while rv_d < m_v {
-            partial += v_panel[rv_d + c_t * ldv] * v_panel[rv_d + j * ldv];
-            rv_d += block_size;
-        }
-        let total = block_reduce_sum::<F>(partial, block_size, use_plane, num_warps);
-        if tid == 0 {
-            s_small[c_t] = total;
+    if comptime!(use_plane && num_warps == 8 && block_size == 256) {
+        let warp_id = tid / 32;
+        let lane = tid % 32;
+        let mut c_t = warp_id;
+        while c_t < j {
+            let mut partial = F::new(0.0_f32);
+            let mut rv_d = j + lane;
+            while rv_d < m_v {
+                partial += v_panel[rv_d + c_t * ldv] * v_panel[rv_d + j * ldv];
+                rv_d += 32;
+            }
+            let total = plane_sum(partial);
+            if lane == 0 {
+                s_small[c_t] = total;
+            }
+            c_t += 8;
         }
         sync_cube();
-        c_t += 1;
+    } else {
+        let mut c_t = 0usize;
+        while c_t < j {
+            let mut partial = F::new(0.0_f32);
+            let mut rv_d = j + tid;
+            while rv_d < m_v {
+                partial += v_panel[rv_d + c_t * ldv] * v_panel[rv_d + j * ldv];
+                rv_d += block_size;
+            }
+            let total = block_reduce_sum::<F>(partial, block_size, use_plane, num_warps);
+            if tid == 0 {
+                s_small[c_t] = total;
+            }
+            sync_cube();
+            c_t += 1;
+        }
     }
 
     // T[r, j] = -tau_j * sum_{c=r..j} T[r, c] * tv[c], T[j, j] = tau_j, T[r>j, j] = 0.
@@ -1325,6 +1427,452 @@ fn apply_givens_sim_range(
     }
 }
 
+#[inline]
+fn has_avx2_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *HAS.get_or_init(|| {
+            std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn hh_right3_f64_avx2(
+    c0: &mut [f64],
+    c1: &mut [f64],
+    c2: &mut [f64],
+    w1: f64,
+    w2: f64,
+    tau: f64,
+) {
+    use std::arch::x86_64::*;
+    let len = c0.len();
+    let p0 = c0.as_mut_ptr();
+    let p1 = c1.as_mut_ptr();
+    let p2 = c2.as_mut_ptr();
+    let vw1 = _mm256_set1_pd(w1);
+    let vw2 = _mm256_set1_pd(w2);
+    let vtau = _mm256_set1_pd(tau);
+    let mut i = 0usize;
+    unsafe {
+        while i + 8 <= len {
+            let a0 = _mm256_loadu_pd(p0.add(i));
+            let a1 = _mm256_loadu_pd(p1.add(i));
+            let a2 = _mm256_loadu_pd(p2.add(i));
+            let b0 = _mm256_loadu_pd(p0.add(i + 4));
+            let b1 = _mm256_loadu_pd(p1.add(i + 4));
+            let b2 = _mm256_loadu_pd(p2.add(i + 4));
+
+            let sa = _mm256_mul_pd(vtau, _mm256_fmadd_pd(vw2, a2, _mm256_fmadd_pd(vw1, a1, a0)));
+            let sb = _mm256_mul_pd(vtau, _mm256_fmadd_pd(vw2, b2, _mm256_fmadd_pd(vw1, b1, b0)));
+
+            _mm256_storeu_pd(p0.add(i), _mm256_sub_pd(a0, sa));
+            _mm256_storeu_pd(p1.add(i), _mm256_fnmadd_pd(sa, vw1, a1));
+            _mm256_storeu_pd(p2.add(i), _mm256_fnmadd_pd(sa, vw2, a2));
+            _mm256_storeu_pd(p0.add(i + 4), _mm256_sub_pd(b0, sb));
+            _mm256_storeu_pd(p1.add(i + 4), _mm256_fnmadd_pd(sb, vw1, b1));
+            _mm256_storeu_pd(p2.add(i + 4), _mm256_fnmadd_pd(sb, vw2, b2));
+            i += 8;
+        }
+        while i + 4 <= len {
+            let a0 = _mm256_loadu_pd(p0.add(i));
+            let a1 = _mm256_loadu_pd(p1.add(i));
+            let a2 = _mm256_loadu_pd(p2.add(i));
+            let sa = _mm256_mul_pd(vtau, _mm256_fmadd_pd(vw2, a2, _mm256_fmadd_pd(vw1, a1, a0)));
+            _mm256_storeu_pd(p0.add(i), _mm256_sub_pd(a0, sa));
+            _mm256_storeu_pd(p1.add(i), _mm256_fnmadd_pd(sa, vw1, a1));
+            _mm256_storeu_pd(p2.add(i), _mm256_fnmadd_pd(sa, vw2, a2));
+            i += 4;
+        }
+    }
+    while i < len {
+        let s = tau * (c0[i] + w1 * c1[i] + w2 * c2[i]);
+        c0[i] -= s;
+        c1[i] -= s * w1;
+        c2[i] -= s * w2;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn hh_right2_f64_avx2(c0: &mut [f64], c1: &mut [f64], w1: f64, tau: f64) {
+    use std::arch::x86_64::*;
+    let len = c0.len();
+    let p0 = c0.as_mut_ptr();
+    let p1 = c1.as_mut_ptr();
+    let vw1 = _mm256_set1_pd(w1);
+    let vtau = _mm256_set1_pd(tau);
+    let mut i = 0usize;
+    unsafe {
+        while i + 8 <= len {
+            let a0 = _mm256_loadu_pd(p0.add(i));
+            let a1 = _mm256_loadu_pd(p1.add(i));
+            let b0 = _mm256_loadu_pd(p0.add(i + 4));
+            let b1 = _mm256_loadu_pd(p1.add(i + 4));
+            let sa = _mm256_mul_pd(vtau, _mm256_fmadd_pd(vw1, a1, a0));
+            let sb = _mm256_mul_pd(vtau, _mm256_fmadd_pd(vw1, b1, b0));
+            _mm256_storeu_pd(p0.add(i), _mm256_sub_pd(a0, sa));
+            _mm256_storeu_pd(p1.add(i), _mm256_fnmadd_pd(sa, vw1, a1));
+            _mm256_storeu_pd(p0.add(i + 4), _mm256_sub_pd(b0, sb));
+            _mm256_storeu_pd(p1.add(i + 4), _mm256_fnmadd_pd(sb, vw1, b1));
+            i += 8;
+        }
+        while i + 4 <= len {
+            let a0 = _mm256_loadu_pd(p0.add(i));
+            let a1 = _mm256_loadu_pd(p1.add(i));
+            let sa = _mm256_mul_pd(vtau, _mm256_fmadd_pd(vw1, a1, a0));
+            _mm256_storeu_pd(p0.add(i), _mm256_sub_pd(a0, sa));
+            _mm256_storeu_pd(p1.add(i), _mm256_fnmadd_pd(sa, vw1, a1));
+            i += 4;
+        }
+    }
+    while i < len {
+        let s = tau * (c0[i] + w1 * c1[i]);
+        c0[i] -= s;
+        c1[i] -= s * w1;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn hh_right3_f32_avx2(
+    c0: &mut [f32],
+    c1: &mut [f32],
+    c2: &mut [f32],
+    w1: f32,
+    w2: f32,
+    tau: f32,
+) {
+    use std::arch::x86_64::*;
+    let len = c0.len();
+    let p0 = c0.as_mut_ptr();
+    let p1 = c1.as_mut_ptr();
+    let p2 = c2.as_mut_ptr();
+    let vw1 = _mm256_set1_ps(w1);
+    let vw2 = _mm256_set1_ps(w2);
+    let vtau = _mm256_set1_ps(tau);
+    let mut i = 0usize;
+    unsafe {
+        while i + 16 <= len {
+            let a0 = _mm256_loadu_ps(p0.add(i));
+            let a1 = _mm256_loadu_ps(p1.add(i));
+            let a2 = _mm256_loadu_ps(p2.add(i));
+            let b0 = _mm256_loadu_ps(p0.add(i + 8));
+            let b1 = _mm256_loadu_ps(p1.add(i + 8));
+            let b2 = _mm256_loadu_ps(p2.add(i + 8));
+
+            let sa = _mm256_mul_ps(vtau, _mm256_fmadd_ps(vw2, a2, _mm256_fmadd_ps(vw1, a1, a0)));
+            let sb = _mm256_mul_ps(vtau, _mm256_fmadd_ps(vw2, b2, _mm256_fmadd_ps(vw1, b1, b0)));
+
+            _mm256_storeu_ps(p0.add(i), _mm256_sub_ps(a0, sa));
+            _mm256_storeu_ps(p1.add(i), _mm256_fnmadd_ps(sa, vw1, a1));
+            _mm256_storeu_ps(p2.add(i), _mm256_fnmadd_ps(sa, vw2, a2));
+            _mm256_storeu_ps(p0.add(i + 8), _mm256_sub_ps(b0, sb));
+            _mm256_storeu_ps(p1.add(i + 8), _mm256_fnmadd_ps(sb, vw1, b1));
+            _mm256_storeu_ps(p2.add(i + 8), _mm256_fnmadd_ps(sb, vw2, b2));
+            i += 16;
+        }
+        while i + 8 <= len {
+            let a0 = _mm256_loadu_ps(p0.add(i));
+            let a1 = _mm256_loadu_ps(p1.add(i));
+            let a2 = _mm256_loadu_ps(p2.add(i));
+            let sa = _mm256_mul_ps(vtau, _mm256_fmadd_ps(vw2, a2, _mm256_fmadd_ps(vw1, a1, a0)));
+            _mm256_storeu_ps(p0.add(i), _mm256_sub_ps(a0, sa));
+            _mm256_storeu_ps(p1.add(i), _mm256_fnmadd_ps(sa, vw1, a1));
+            _mm256_storeu_ps(p2.add(i), _mm256_fnmadd_ps(sa, vw2, a2));
+            i += 8;
+        }
+    }
+    while i < len {
+        let s = tau * (c0[i] + w1 * c1[i] + w2 * c2[i]);
+        c0[i] -= s;
+        c1[i] -= s * w1;
+        c2[i] -= s * w2;
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn hh_right2_f32_avx2(c0: &mut [f32], c1: &mut [f32], w1: f32, tau: f32) {
+    use std::arch::x86_64::*;
+    let len = c0.len();
+    let p0 = c0.as_mut_ptr();
+    let p1 = c1.as_mut_ptr();
+    let vw1 = _mm256_set1_ps(w1);
+    let vtau = _mm256_set1_ps(tau);
+    let mut i = 0usize;
+    unsafe {
+        while i + 16 <= len {
+            let a0 = _mm256_loadu_ps(p0.add(i));
+            let a1 = _mm256_loadu_ps(p1.add(i));
+            let b0 = _mm256_loadu_ps(p0.add(i + 8));
+            let b1 = _mm256_loadu_ps(p1.add(i + 8));
+            let sa = _mm256_mul_ps(vtau, _mm256_fmadd_ps(vw1, a1, a0));
+            let sb = _mm256_mul_ps(vtau, _mm256_fmadd_ps(vw1, b1, b0));
+            _mm256_storeu_ps(p0.add(i), _mm256_sub_ps(a0, sa));
+            _mm256_storeu_ps(p1.add(i), _mm256_fnmadd_ps(sa, vw1, a1));
+            _mm256_storeu_ps(p0.add(i + 8), _mm256_sub_ps(b0, sb));
+            _mm256_storeu_ps(p1.add(i + 8), _mm256_fnmadd_ps(sb, vw1, b1));
+            i += 16;
+        }
+        while i + 8 <= len {
+            let a0 = _mm256_loadu_ps(p0.add(i));
+            let a1 = _mm256_loadu_ps(p1.add(i));
+            let sa = _mm256_mul_ps(vtau, _mm256_fmadd_ps(vw1, a1, a0));
+            _mm256_storeu_ps(p0.add(i), _mm256_sub_ps(a0, sa));
+            _mm256_storeu_ps(p1.add(i), _mm256_fnmadd_ps(sa, vw1, a1));
+            i += 8;
+        }
+    }
+    while i < len {
+        let s = tau * (c0[i] + w1 * c1[i]);
+        c0[i] -= s;
+        c1[i] -= s * w1;
+        i += 1;
+    }
+}
+
+#[inline]
+fn hh_right3_f64(c0: &mut [f64], c1: &mut [f64], c2: &mut [f64], w1: f64, w2: f64, tau: f64) {
+    #[cfg(target_arch = "x86_64")]
+    if c0.len() >= 4 && has_avx2_fma() {
+        unsafe { hh_right3_f64_avx2(c0, c1, c2, w1, w2, tau) };
+        return;
+    }
+    for i in 0..c0.len() {
+        let s = tau * (c0[i] + w1 * c1[i] + w2 * c2[i]);
+        c0[i] -= s;
+        c1[i] -= s * w1;
+        c2[i] -= s * w2;
+    }
+}
+
+#[inline]
+fn hh_right2_f64(c0: &mut [f64], c1: &mut [f64], w1: f64, tau: f64) {
+    #[cfg(target_arch = "x86_64")]
+    if c0.len() >= 4 && has_avx2_fma() {
+        unsafe { hh_right2_f64_avx2(c0, c1, w1, tau) };
+        return;
+    }
+    for i in 0..c0.len() {
+        let s = tau * (c0[i] + w1 * c1[i]);
+        c0[i] -= s;
+        c1[i] -= s * w1;
+    }
+}
+
+#[inline]
+fn hh_right3_native<F: Float + CubeElement + num_traits::Float>(
+    c0: &mut [F],
+    c1: &mut [F],
+    c2: &mut [F],
+    w1: F,
+    w2: F,
+    tau: F,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        if size_of::<F>() == 4 && c0.len() >= 8 {
+            let n = c0.len();
+            unsafe {
+                let s0 = std::slice::from_raw_parts_mut(c0.as_mut_ptr() as *mut f32, n);
+                let s1 = std::slice::from_raw_parts_mut(c1.as_mut_ptr() as *mut f32, n);
+                let s2 = std::slice::from_raw_parts_mut(c2.as_mut_ptr() as *mut f32, n);
+                let w1_v = *(&w1 as *const F as *const f32);
+                let w2_v = *(&w2 as *const F as *const f32);
+                let tau_v = *(&tau as *const F as *const f32);
+                hh_right3_f32_avx2(s0, s1, s2, w1_v, w2_v, tau_v);
+            }
+            return;
+        } else if size_of::<F>() == 8 && c0.len() >= 4 {
+            let n = c0.len();
+            unsafe {
+                let s0 = std::slice::from_raw_parts_mut(c0.as_mut_ptr() as *mut f64, n);
+                let s1 = std::slice::from_raw_parts_mut(c1.as_mut_ptr() as *mut f64, n);
+                let s2 = std::slice::from_raw_parts_mut(c2.as_mut_ptr() as *mut f64, n);
+                let w1_v = *(&w1 as *const F as *const f64);
+                let w2_v = *(&w2 as *const F as *const f64);
+                let tau_v = *(&tau as *const F as *const f64);
+                hh_right3_f64_avx2(s0, s1, s2, w1_v, w2_v, tau_v);
+            }
+            return;
+        }
+    }
+    for i in 0..c0.len() {
+        let s = tau * (c0[i] + w1 * c1[i] + w2 * c2[i]);
+        c0[i] = c0[i] - s;
+        c1[i] = c1[i] - s * w1;
+        c2[i] = c2[i] - s * w2;
+    }
+}
+
+#[inline]
+fn hh_right2_native<F: Float + CubeElement + num_traits::Float>(
+    c0: &mut [F],
+    c1: &mut [F],
+    w1: F,
+    tau: F,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        if size_of::<F>() == 4 && c0.len() >= 8 {
+            let n = c0.len();
+            unsafe {
+                let s0 = std::slice::from_raw_parts_mut(c0.as_mut_ptr() as *mut f32, n);
+                let s1 = std::slice::from_raw_parts_mut(c1.as_mut_ptr() as *mut f32, n);
+                let w1_v = *(&w1 as *const F as *const f32);
+                let tau_v = *(&tau as *const F as *const f32);
+                hh_right2_f32_avx2(s0, s1, w1_v, tau_v);
+            }
+            return;
+        } else if size_of::<F>() == 8 && c0.len() >= 4 {
+            let n = c0.len();
+            unsafe {
+                let s0 = std::slice::from_raw_parts_mut(c0.as_mut_ptr() as *mut f64, n);
+                let s1 = std::slice::from_raw_parts_mut(c1.as_mut_ptr() as *mut f64, n);
+                let w1_v = *(&w1 as *const F as *const f64);
+                let tau_v = *(&tau as *const F as *const f64);
+                hh_right2_f64_avx2(s0, s1, w1_v, tau_v);
+            }
+            return;
+        }
+    }
+    for i in 0..c0.len() {
+        let s = tau * (c0[i] + w1 * c1[i]);
+        c0[i] = c0[i] - s;
+        c1[i] = c1[i] - s * w1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn hh_left3_f64_avx2(
+    h: &mut [f64],
+    ld: usize,
+    k: usize,
+    col_start: usize,
+    col_end: usize,
+    w1: f64,
+    w2: f64,
+    tau: f64,
+) {
+    let ptr = h.as_mut_ptr();
+    let mut j = col_start;
+    unsafe {
+        while j + 4 <= col_end {
+            let p0 = ptr.add(k + j * ld);
+            let p1 = p0.add(ld);
+            let p2 = p1.add(ld);
+            let p3 = p2.add(ld);
+            let a0 = *p0;
+            let b0 = *p0.add(1);
+            let d0 = *p0.add(2);
+            let a1 = *p1;
+            let b1 = *p1.add(1);
+            let d1 = *p1.add(2);
+            let a2 = *p2;
+            let b2 = *p2.add(1);
+            let d2 = *p2.add(2);
+            let a3 = *p3;
+            let b3 = *p3.add(1);
+            let d3 = *p3.add(2);
+            let s0 = tau * w2.mul_add(d0, w1.mul_add(b0, a0));
+            let s1 = tau * w2.mul_add(d1, w1.mul_add(b1, a1));
+            let s2 = tau * w2.mul_add(d2, w1.mul_add(b2, a2));
+            let s3 = tau * w2.mul_add(d3, w1.mul_add(b3, a3));
+            *p0 = a0 - s0;
+            *p0.add(1) = (-s0).mul_add(w1, b0);
+            *p0.add(2) = (-s0).mul_add(w2, d0);
+            *p1 = a1 - s1;
+            *p1.add(1) = (-s1).mul_add(w1, b1);
+            *p1.add(2) = (-s1).mul_add(w2, d1);
+            *p2 = a2 - s2;
+            *p2.add(1) = (-s2).mul_add(w1, b2);
+            *p2.add(2) = (-s2).mul_add(w2, d2);
+            *p3 = a3 - s3;
+            *p3.add(1) = (-s3).mul_add(w1, b3);
+            *p3.add(2) = (-s3).mul_add(w2, d3);
+            j += 4;
+        }
+        while j < col_end {
+            let p0 = ptr.add(k + j * ld);
+            let a0 = *p0;
+            let b0 = *p0.add(1);
+            let d0 = *p0.add(2);
+            let s0 = tau * w2.mul_add(d0, w1.mul_add(b0, a0));
+            *p0 = a0 - s0;
+            *p0.add(1) = (-s0).mul_add(w1, b0);
+            *p0.add(2) = (-s0).mul_add(w2, d0);
+            j += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn hh_left2_f64_avx2(
+    h: &mut [f64],
+    ld: usize,
+    k: usize,
+    col_start: usize,
+    col_end: usize,
+    w1: f64,
+    tau: f64,
+) {
+    let ptr = h.as_mut_ptr();
+    let mut j = col_start;
+    unsafe {
+        while j + 4 <= col_end {
+            let p0 = ptr.add(k + j * ld);
+            let p1 = p0.add(ld);
+            let p2 = p1.add(ld);
+            let p3 = p2.add(ld);
+            let a0 = *p0;
+            let b0 = *p0.add(1);
+            let a1 = *p1;
+            let b1 = *p1.add(1);
+            let a2 = *p2;
+            let b2 = *p2.add(1);
+            let a3 = *p3;
+            let b3 = *p3.add(1);
+            let s0 = tau * w1.mul_add(b0, a0);
+            let s1 = tau * w1.mul_add(b1, a1);
+            let s2 = tau * w1.mul_add(b2, a2);
+            let s3 = tau * w1.mul_add(b3, a3);
+            *p0 = a0 - s0;
+            *p0.add(1) = (-s0).mul_add(w1, b0);
+            *p1 = a1 - s1;
+            *p1.add(1) = (-s1).mul_add(w1, b1);
+            *p2 = a2 - s2;
+            *p2.add(1) = (-s2).mul_add(w1, b2);
+            *p3 = a3 - s3;
+            *p3.add(1) = (-s3).mul_add(w1, b3);
+            j += 4;
+        }
+        while j < col_end {
+            let p0 = ptr.add(k + j * ld);
+            let a0 = *p0;
+            let b0 = *p0.add(1);
+            let s0 = tau * w1.mul_add(b0, a0);
+            *p0 = a0 - s0;
+            *p0.add(1) = (-s0).mul_add(w1, b0);
+            j += 1;
+        }
+    }
+}
+
 /// Apply a single 2- or 3-element Householder reflector `(w, tau)` at index `k` (`nr` = 2 or 3)
 /// from the left on `H[k..k+nr, col_start..col_end]` and from the right on `H[row_start..row_end, k..k+nr]`,
 /// plus optionally on `Q[0..nq, k..k+nr]`.
@@ -1345,6 +1893,22 @@ fn apply_householder_tiny(
     right_row_end: usize,
 ) {
     if nr == 3 {
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2_fma() {
+            unsafe {
+                hh_left3_f64_avx2(h, n, k, left_col_start, left_col_end, w1, w2, tau);
+            }
+        } else {
+            for j in left_col_start..left_col_end {
+                let base = k + j * n;
+                let dot = h[base] + w1 * h[base + 1] + w2 * h[base + 2];
+                let s = tau * dot;
+                h[base] -= s;
+                h[base + 1] -= s * w1;
+                h[base + 2] -= s * w2;
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
         for j in left_col_start..left_col_end {
             let base = k + j * n;
             let dot = h[base] + w1 * h[base + 1] + w2 * h[base + 2];
@@ -1353,30 +1917,39 @@ fn apply_householder_tiny(
             h[base + 1] -= s * w1;
             h[base + 2] -= s * w2;
         }
-        for i in right_row_start..right_row_end {
-            let p0 = i + k * n;
-            let p1 = p0 + n;
-            let p2 = p1 + n;
-            let dot = h[p0] + w1 * h[p1] + w2 * h[p2];
-            let s = tau * dot;
-            h[p0] -= s;
-            h[p1] -= s * w1;
-            h[p2] -= s * w2;
+        if right_row_end > right_row_start {
+            let (left_h, rest_h) = h.split_at_mut((k + 1) * n);
+            let h0 = &mut left_h[k * n + right_row_start..k * n + right_row_end];
+            let (mid_h, right_h) = rest_h.split_at_mut(n);
+            let h1 = &mut mid_h[right_row_start..right_row_end];
+            let h2 = &mut right_h[right_row_start..right_row_end];
+            hh_right3_f64(h0, h1, h2, w1, w2, tau);
         }
         if let Some((q_mat, ld_q, q_col_offset)) = q {
             let kc = k - q_col_offset;
-            for i in 0..ld_q {
-                let p0 = i + kc * ld_q;
-                let p1 = p0 + ld_q;
-                let p2 = p1 + ld_q;
-                let dot = q_mat[p0] + w1 * q_mat[p1] + w2 * q_mat[p2];
-                let s = tau * dot;
-                q_mat[p0] -= s;
-                q_mat[p1] -= s * w1;
-                q_mat[p2] -= s * w2;
-            }
+            let (left_q, rest_q) = q_mat.split_at_mut((kc + 1) * ld_q);
+            let q0 = &mut left_q[kc * ld_q..(kc + 1) * ld_q];
+            let (mid_q, right_q) = rest_q.split_at_mut(ld_q);
+            let q1 = &mut mid_q[..ld_q];
+            let q2 = &mut right_q[..ld_q];
+            hh_right3_f64(q0, q1, q2, w1, w2, tau);
         }
     } else {
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2_fma() {
+            unsafe {
+                hh_left2_f64_avx2(h, n, k, left_col_start, left_col_end, w1, tau);
+            }
+        } else {
+            for j in left_col_start..left_col_end {
+                let base = k + j * n;
+                let dot = h[base] + w1 * h[base + 1];
+                let s = tau * dot;
+                h[base] -= s;
+                h[base + 1] -= s * w1;
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
         for j in left_col_start..left_col_end {
             let base = k + j * n;
             let dot = h[base] + w1 * h[base + 1];
@@ -1384,24 +1957,18 @@ fn apply_householder_tiny(
             h[base] -= s;
             h[base + 1] -= s * w1;
         }
-        for i in right_row_start..right_row_end {
-            let p0 = i + k * n;
-            let p1 = p0 + n;
-            let dot = h[p0] + w1 * h[p1];
-            let s = tau * dot;
-            h[p0] -= s;
-            h[p1] -= s * w1;
+        if right_row_end > right_row_start {
+            let (left_h, rest_h) = h.split_at_mut((k + 1) * n);
+            let h0 = &mut left_h[k * n + right_row_start..k * n + right_row_end];
+            let h1 = &mut rest_h[right_row_start..right_row_end];
+            hh_right2_f64(h0, h1, w1, tau);
         }
         if let Some((q_mat, ld_q, q_col_offset)) = q {
             let kc = k - q_col_offset;
-            for i in 0..ld_q {
-                let p0 = i + kc * ld_q;
-                let p1 = p0 + ld_q;
-                let dot = q_mat[p0] + w1 * q_mat[p1];
-                let s = tau * dot;
-                q_mat[p0] -= s;
-                q_mat[p1] -= s * w1;
-            }
+            let (left_q, rest_q) = q_mat.split_at_mut((kc + 1) * ld_q);
+            let q0 = &mut left_q[kc * ld_q..(kc + 1) * ld_q];
+            let (q1, _) = rest_q.split_at_mut(ld_q);
+            hh_right2_f64(q0, q1, w1, tau);
         }
     }
 }
@@ -1628,7 +2195,191 @@ fn dlahqr_range(
     ihi
 }
 
-/// Re-Hessenbergize an `m x m` matrix `s` with an attached left spike vector `spike[0..m]`
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn hh_apply_left_f64_avx2(
+    mat: &mut [f64],
+    ld: usize,
+    row0: usize,
+    col0: usize,
+    ncols: usize,
+    v: &[f64],
+    tau: f64,
+) {
+    use std::arch::x86_64::*;
+    let len = v.len();
+    let v_ptr = v.as_ptr();
+    let m_ptr = mat.as_mut_ptr();
+    unsafe {
+        for j in col0..ncols {
+            let col_ptr = m_ptr.add(row0 + j * ld);
+            let mut acc = _mm256_setzero_pd();
+            let mut r = 0usize;
+            while r + 4 <= len {
+                acc = _mm256_fmadd_pd(
+                    _mm256_loadu_pd(v_ptr.add(r)),
+                    _mm256_loadu_pd(col_ptr.add(r)),
+                    acc,
+                );
+                r += 4;
+            }
+            let hi = _mm256_extractf128_pd(acc, 1);
+            let lo = _mm256_castpd256_pd128(acc);
+            let sum2 = _mm_add_pd(lo, hi);
+            let mut dot = _mm_cvtsd_f64(sum2) + _mm_cvtsd_f64(_mm_unpackhi_pd(sum2, sum2));
+            while r < len {
+                dot = (*v_ptr.add(r)).mul_add(*col_ptr.add(r), dot);
+                r += 1;
+            }
+            let sc = tau * dot;
+            let vsc = _mm256_set1_pd(sc);
+            let mut r = 0usize;
+            while r + 4 <= len {
+                let c = _mm256_loadu_pd(col_ptr.add(r));
+                let vv = _mm256_loadu_pd(v_ptr.add(r));
+                _mm256_storeu_pd(col_ptr.add(r), _mm256_fnmadd_pd(vsc, vv, c));
+                r += 4;
+            }
+            while r < len {
+                *col_ptr.add(r) = (-sc).mul_add(*v_ptr.add(r), *col_ptr.add(r));
+                r += 1;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn hh_apply_right_f64_avx2(
+    mat: &mut [f64],
+    ld: usize,
+    nrows: usize,
+    col0: usize,
+    v: &[f64],
+    tau: f64,
+    work: &mut [f64],
+) {
+    use std::arch::x86_64::*;
+    let len = v.len();
+    let m_ptr = mat.as_mut_ptr();
+    let w_ptr = work.as_mut_ptr();
+    work[..nrows].fill(0.0);
+    unsafe {
+        // Column-major `work[0..nrows] = mat[0..nrows, col0..col0+len] * v[0..len]`.
+        for r in 0..len {
+            let vr = *v.get_unchecked(r);
+            let vvr = _mm256_set1_pd(vr);
+            let col_ptr = m_ptr.add((col0 + r) * ld);
+            let mut i = 0usize;
+            while i + 8 <= nrows {
+                let w0 = _mm256_loadu_pd(w_ptr.add(i));
+                let w1 = _mm256_loadu_pd(w_ptr.add(i + 4));
+                let a0 = _mm256_loadu_pd(col_ptr.add(i));
+                let a1 = _mm256_loadu_pd(col_ptr.add(i + 4));
+                _mm256_storeu_pd(w_ptr.add(i), _mm256_fmadd_pd(a0, vvr, w0));
+                _mm256_storeu_pd(w_ptr.add(i + 4), _mm256_fmadd_pd(a1, vvr, w1));
+                i += 8;
+            }
+            while i + 4 <= nrows {
+                let w0 = _mm256_loadu_pd(w_ptr.add(i));
+                let a0 = _mm256_loadu_pd(col_ptr.add(i));
+                _mm256_storeu_pd(w_ptr.add(i), _mm256_fmadd_pd(a0, vvr, w0));
+                i += 4;
+            }
+            while i < nrows {
+                *w_ptr.add(i) = (*col_ptr.add(i)).mul_add(vr, *w_ptr.add(i));
+                i += 1;
+            }
+        }
+        // Rank-1 update `mat[0..nrows, col0+r] -= (tau * v[r]) * work[0..nrows]`.
+        for r in 0..len {
+            let sc = tau * *v.get_unchecked(r);
+            let vsc = _mm256_set1_pd(sc);
+            let col_ptr = m_ptr.add((col0 + r) * ld);
+            let mut i = 0usize;
+            while i + 8 <= nrows {
+                let a0 = _mm256_loadu_pd(col_ptr.add(i));
+                let a1 = _mm256_loadu_pd(col_ptr.add(i + 4));
+                let w0 = _mm256_loadu_pd(w_ptr.add(i));
+                let w1 = _mm256_loadu_pd(w_ptr.add(i + 4));
+                _mm256_storeu_pd(col_ptr.add(i), _mm256_fnmadd_pd(vsc, w0, a0));
+                _mm256_storeu_pd(col_ptr.add(i + 4), _mm256_fnmadd_pd(vsc, w1, a1));
+                i += 8;
+            }
+            while i + 4 <= nrows {
+                let a0 = _mm256_loadu_pd(col_ptr.add(i));
+                let w0 = _mm256_loadu_pd(w_ptr.add(i));
+                _mm256_storeu_pd(col_ptr.add(i), _mm256_fnmadd_pd(vsc, w0, a0));
+                i += 4;
+            }
+            while i < nrows {
+                *col_ptr.add(i) = (-sc).mul_add(*w_ptr.add(i), *col_ptr.add(i));
+                i += 1;
+            }
+        }
+    }
+}
+
+#[inline]
+fn hh_apply_left_f64(
+    mat: &mut [f64],
+    ld: usize,
+    row0: usize,
+    col0: usize,
+    ncols: usize,
+    v: &[f64],
+    tau: f64,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        unsafe { hh_apply_left_f64_avx2(mat, ld, row0, col0, ncols, v, tau) };
+        return;
+    }
+    let len = v.len();
+    for j in col0..ncols {
+        let mut dot = 0.0f64;
+        for r in 0..len {
+            dot += v[r] * mat[(row0 + r) + j * ld];
+        }
+        let sc = tau * dot;
+        for r in 0..len {
+            mat[(row0 + r) + j * ld] -= sc * v[r];
+        }
+    }
+}
+
+#[inline]
+fn hh_apply_right_f64(
+    mat: &mut [f64],
+    ld: usize,
+    nrows: usize,
+    col0: usize,
+    v: &[f64],
+    tau: f64,
+    work: &mut [f64],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        unsafe { hh_apply_right_f64_avx2(mat, ld, nrows, col0, v, tau, work) };
+        return;
+    }
+    let len = v.len();
+    work[..nrows].fill(0.0);
+    for (r, &vr) in v.iter().enumerate().take(len) {
+        let col = &mat[(col0 + r) * ld..(col0 + r) * ld + nrows];
+        for i in 0..nrows {
+            work[i] += col[i] * vr;
+        }
+    }
+    for (r, &vr) in v.iter().enumerate().take(len) {
+        let sc = tau * vr;
+        let col = &mut mat[(col0 + r) * ld..(col0 + r) * ld + nrows];
+        for i in 0..nrows {
+            col[i] -= sc * work[i];
+        }
+    }
+}
+
 /// (zeroing `spike[1..m]` first, then reducing `s` to upper Hessenberg), accumulating the
 /// orthogonal updates from the right into `u[:, 0..m]` (`u` is `nw x nw`).
 fn re_hessenbergize_with_spike(
@@ -1642,62 +2393,51 @@ fn re_hessenbergize_with_spike(
     if m <= 1 {
         return;
     }
+    let max_dim = lds.max(ldu);
+    let mut v_stack = [0.0f64; 128];
+    let mut w_stack = [0.0f64; 128];
+    let mut v_heap: Vec<f64> = Vec::new();
+    let mut w_heap: Vec<f64> = Vec::new();
+    let v_buf: &mut [f64] = if m <= 128 {
+        &mut v_stack[..m]
+    } else {
+        v_heap.resize(m, 0.0);
+        &mut v_heap[..m]
+    };
+    let work: &mut [f64] = if max_dim <= 128 {
+        &mut w_stack[..max_dim]
+    } else {
+        w_heap.resize(max_dim, 0.0);
+        &mut w_heap[..max_dim]
+    };
+
     // Step 1: Zero spike[1..m] with a single Householder reflection on indices 0..m.
     {
         let mut tail_sq = 0.0f64;
-        for &v in spike.iter().take(m).skip(1) {
-            tail_sq += v * v;
+        for &val in spike.iter().take(m).skip(1) {
+            tail_sq += val * val;
         }
         if tail_sq > 0.0 {
             let head = spike[0];
             let norm = (head * head + tail_sq).sqrt();
             let beta = if head >= 0.0 { -norm } else { norm };
             let alpha = head - beta;
-            let mut v = vec![0.0f64; m];
-            v[0] = 1.0;
+            v_buf[0] = 1.0;
             let mut v_sq = 1.0f64;
             for i in 1..m {
-                v[i] = spike[i] / alpha;
-                v_sq += v[i] * v[i];
+                let vi = spike[i] / alpha;
+                v_buf[i] = vi;
+                v_sq += vi * vi;
             }
             let tau = 2.0 / v_sq;
             spike[0] = beta;
             for si in spike.iter_mut().take(m).skip(1) {
                 *si = 0.0;
             }
-            // Left apply to S[0..m, 0..lds].
-            for j in 0..lds {
-                let mut dot = 0.0f64;
-                for i in 0..m {
-                    dot += v[i] * s[i + j * lds];
-                }
-                let sc = tau * dot;
-                for i in 0..m {
-                    s[i + j * lds] -= sc * v[i];
-                }
-            }
-            // Right apply to S[0..m, 0..m].
-            for i in 0..m {
-                let mut dot = 0.0f64;
-                for j in 0..m {
-                    dot += s[i + j * lds] * v[j];
-                }
-                let sc = tau * dot;
-                for j in 0..m {
-                    s[i + j * lds] -= sc * v[j];
-                }
-            }
-            // Right apply to U[0..ldu, 0..m].
-            for i in 0..ldu {
-                let mut dot = 0.0f64;
-                for j in 0..m {
-                    dot += u[i + j * ldu] * v[j];
-                }
-                let sc = tau * dot;
-                for j in 0..m {
-                    u[i + j * ldu] -= sc * v[j];
-                }
-            }
+            let v = &v_buf[..m];
+            hh_apply_left_f64(s, lds, 0, 0, lds, v, tau);
+            hh_apply_right_f64(s, lds, m, 0, v, tau, work);
+            hh_apply_right_f64(u, ldu, ldu, 0, v, tau, work);
         }
     }
 
@@ -1716,51 +2456,22 @@ fn re_hessenbergize_with_spike(
         let norm = (head * head + tail_sq).sqrt();
         let beta = if head >= 0.0 { -norm } else { norm };
         let alpha = head - beta;
-        let mut v = vec![0.0f64; len];
-        v[0] = 1.0;
+        v_buf[0] = 1.0;
         let mut v_sq = 1.0f64;
         for r in 1..len {
-            v[r] = s[(k + 1 + r) + k * lds] / alpha;
-            v_sq += v[r] * v[r];
+            let vr = s[(k + 1 + r) + k * lds] / alpha;
+            v_buf[r] = vr;
+            v_sq += vr * vr;
         }
         let tau = 2.0 / v_sq;
         s[(k + 1) + k * lds] = beta;
         for r in (k + 2)..m {
             s[r + k * lds] = 0.0;
         }
-        // Left apply to S[k+1..m, k+1..lds].
-        for j in (k + 1)..lds {
-            let mut dot = 0.0f64;
-            for r in 0..len {
-                dot += v[r] * s[(k + 1 + r) + j * lds];
-            }
-            let sc = tau * dot;
-            for r in 0..len {
-                s[(k + 1 + r) + j * lds] -= sc * v[r];
-            }
-        }
-        // Right apply to S[0..m, k+1..m].
-        for i in 0..m {
-            let mut dot = 0.0f64;
-            for r in 0..len {
-                dot += s[i + (k + 1 + r) * lds] * v[r];
-            }
-            let sc = tau * dot;
-            for r in 0..len {
-                s[i + (k + 1 + r) * lds] -= sc * v[r];
-            }
-        }
-        // Right apply to U[0..ldu, k+1..m].
-        for i in 0..ldu {
-            let mut dot = 0.0f64;
-            for r in 0..len {
-                dot += u[i + (k + 1 + r) * ldu] * v[r];
-            }
-            let sc = tau * dot;
-            for r in 0..len {
-                u[i + (k + 1 + r) * ldu] -= sc * v[r];
-            }
-        }
+        let v = &v_buf[..len];
+        hh_apply_left_f64(s, lds, k + 1, k + 1, lds, v, tau);
+        hh_apply_right_f64(s, lds, m, k + 1, v, tau, work);
+        hh_apply_right_f64(u, ldu, ldu, k + 1, v, tau, work);
     }
 }
 
@@ -1853,16 +2564,8 @@ fn aggressive_early_deflation(
         } else {
             // Not deflatable: move this block from `b_start` to `ilst_undef`!
             if b_start > ilst_undef {
-                // Build a selection mask marking `0..ilst_undef` AND `b_start..b_start+b_size`
-                // so `cpu_reorder_real_schur` bubbles `b_start` right up to `ilst_undef`.
-                let mut select = vec![false; nw];
-                for s in select.iter_mut().take(ilst_undef) {
-                    *s = true;
-                }
-                for s in select.iter_mut().take(b_start + b_size).skip(b_start) {
-                    *s = true;
-                }
-                let moved = cpu_reorder_real_schur_select(nw, &mut sw, &mut uw, &select);
+                let moved =
+                    cpu_move_schur_block_up(nw, &mut sw, &mut uw, b_start, b_size, ilst_undef);
                 if moved >= ilst_undef + b_size {
                     ilst_undef = moved;
                 } else {
@@ -2330,9 +3033,9 @@ fn cpu_multishift_schur(
 #[inline]
 fn choose_schur_params(nh: usize) -> (usize, usize) {
     if nh >= 1536 {
-        (96, 64)
-    } else if nh >= 1024 {
         (72, 48)
+    } else if nh >= 1024 {
+        (64, 32)
     } else if nh >= 512 {
         (48, 32)
     } else if nh >= 256 {
@@ -2529,8 +3232,69 @@ fn gpu_insert_submatrix_f64<F: Float + CubeElement + num_traits::Float>(
     );
 }
 
+/// Extract a small `nrows x ncols` submatrix directly in native element type `F` with custom
+/// host leading dimension `ld_host >= nrows` (e.g. odd-padded to eliminate L1 cache aliasing).
+#[allow(clippy::too_many_arguments)]
+fn gpu_extract_submatrix_native<F: Float + CubeElement>(
+    client: &Client,
+    h_dev: &DeviceVec<F>,
+    ldh: usize,
+    row0: usize,
+    col0: usize,
+    nrows: usize,
+    ncols: usize,
+    ld_host: usize,
+) -> Result<Vec<F>> {
+    let mut tmp = DeviceVec::<F>::uninit(client, (ld_host * ncols).max(1));
+    gpu_copy_submatrix_pad(
+        client,
+        h_dev,
+        row0 + col0 * ldh,
+        ldh,
+        &mut tmp,
+        0,
+        ld_host,
+        nrows,
+        ncols,
+        ld_host,
+        ncols,
+    );
+    tmp.to_vec(client)
+}
+
+/// Upload a small `nrows x ncols` host `F` submatrix (stored with leading dimension `ld_host`)
+/// into `h_dev[row0..row0+nrows, col0..col0+ncols]`.
+#[allow(clippy::too_many_arguments)]
+fn gpu_insert_submatrix_native<F: Float + CubeElement>(
+    client: &Client,
+    h_dev: &mut DeviceVec<F>,
+    ldh: usize,
+    row0: usize,
+    col0: usize,
+    nrows: usize,
+    ncols: usize,
+    ld_host: usize,
+    data: &[F],
+) {
+    let tmp = DeviceVec::<F>::from_slice(client, &data[..ld_host * ncols]);
+    gpu_copy_submatrix_pad(
+        client,
+        &tmp,
+        0,
+        ld_host,
+        h_dev,
+        row0 + col0 * ldh,
+        ldh,
+        nrows,
+        ncols,
+        nrows,
+        ncols,
+    );
+}
+
 /// Apply orthogonal similarity updates for diagonal window `[w_top, w_bot)` (`w = w_bot - w_top`)
-/// directly on GPU via 4-aligned BLAS-3 `gemm_submatrix`:
+/// directly on GPU via 4-aligned BLAS-3 `gemm_submatrix` using a pre-padded device buffer `u_dev`
+/// (`w4 × w4` where `w4 = (w + 3) & !3`):
 /// 1. `H[w_top..w_bot, w_bot..col_end] <- U^T * H[w_top..w_bot, w_bot..col_end]`
 /// 2. `H[row_top..w_top, w_top..w_bot] <- H[row_top..w_top, w_top..w_bot] * U`
 /// 3. `Q[0..n, w_top..w_bot] <- Q[0..n, w_top..w_bot] * U` (when `q_dev` is `Some`).
@@ -2570,62 +3334,120 @@ fn gpu_apply_orth_updates<F: Float + CubeElement + num_traits::Float>(
         }
     }
     let u_dev = DeviceVec::<F>::from_slice(client, &u_pad);
+    gpu_apply_orth_left_dev(
+        client, ldh, h_dev, src_dev, work_dev, &u_dev, w_top, w_bot, col_end,
+    );
+    gpu_apply_orth_right_dev(
+        client, n, ldh, h_dev, q_dev, src_dev, work_dev, &u_dev, w_top, w_bot, row_top,
+    );
+}
+
+/// Left orthogonal update on `H`: `H[w_top..w_bot, w_bot..col_end] = U^T * H[w_top..w_bot, w_bot..col_end]`.
+#[allow(clippy::too_many_arguments)]
+fn gpu_apply_orth_left_dev<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    ldh: usize,
+    h_dev: &mut DeviceVec<F>,
+    src_dev: &mut DeviceVec<F>,
+    work_dev: &mut DeviceVec<F>,
+    u_dev: &DeviceVec<F>,
+    w_top: usize,
+    w_bot: usize,
+    col_end: usize,
+) {
+    let w = w_bot.saturating_sub(w_top);
+    let ncols = col_end.saturating_sub(w_bot);
+    if w == 0 || ncols == 0 {
+        return;
+    }
+    let w4 = (w + 3) & !3;
     let u_buf = RawBuf::new(u_dev.handle(), u_dev.len());
     let work_buf = RawBuf::new(work_dev.handle(), work_dev.len());
     let one = F::new(1.0);
     let zero = F::new(0.0);
 
-    // 1. Left update: H[w_top..w_bot, w_bot..col_end] = U^T * H[w_top..w_bot, w_bot..col_end]
-    if ncols > 0 {
-        gpu_copy_submatrix_pad(
-            client,
-            h_dev,
-            w_top + w_bot * ldh,
-            ldh,
-            src_dev,
-            0,
-            w4,
-            w,
-            ncols,
-            w4,
-            ncols,
-        );
-        let src_buf = RawBuf::new(src_dev.handle(), src_dev.len());
-        gemm_submatrix::<F>(
-            client,
-            Transpose::Trans,
-            Transpose::NoTrans,
-            w4,
-            ncols,
-            w4,
-            one,
-            u_buf,
-            0,
-            w4,
-            src_buf,
-            0,
-            w4,
-            zero,
-            work_buf,
-            0,
-            w4,
-        );
-        gpu_copy_submatrix_pad(
-            client,
-            work_dev,
-            0,
-            w4,
-            h_dev,
-            w_top + w_bot * ldh,
-            ldh,
-            w,
-            ncols,
-            w,
-            ncols,
-        );
+    gpu_copy_submatrix_pad(
+        client,
+        h_dev,
+        w_top + w_bot * ldh,
+        ldh,
+        src_dev,
+        0,
+        w4,
+        w,
+        ncols,
+        w4,
+        ncols,
+    );
+    let src_buf = RawBuf::new(src_dev.handle(), src_dev.len());
+    gemm_submatrix::<F>(
+        client,
+        Transpose::Trans,
+        Transpose::NoTrans,
+        w4,
+        ncols,
+        w4,
+        one,
+        u_buf,
+        0,
+        w4,
+        src_buf,
+        0,
+        w4,
+        zero,
+        work_buf,
+        0,
+        w4,
+    );
+    gpu_copy_submatrix_pad(
+        client,
+        work_dev,
+        0,
+        w4,
+        h_dev,
+        w_top + w_bot * ldh,
+        ldh,
+        w,
+        ncols,
+        w,
+        ncols,
+    );
+}
+
+/// Right orthogonal updates on `H` above the diagonal window and on `Q`:
+/// - `H[row_top..w_top, w_top..w_bot] = H[row_top..w_top, w_top..w_bot] * U`
+/// - `Q[0..n, w_top..w_bot] = Q[0..n, w_top..w_bot] * U` (when `q_dev` is `Some`).
+///
+/// Touches only rows `< w_top` of `H` (and `Q`), so it is strictly disjoint from any subsequent
+/// diagonal window `[next_w_top, next_w_bot)` with `next_w_top >= w_top` and can be overlapped
+/// asynchronously with CPU chasing of the next window.
+#[allow(clippy::too_many_arguments)]
+fn gpu_apply_orth_right_dev<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    n: usize,
+    ldh: usize,
+    h_dev: &mut DeviceVec<F>,
+    q_dev: Option<&mut DeviceVec<F>>,
+    src_dev: &mut DeviceVec<F>,
+    work_dev: &mut DeviceVec<F>,
+    u_dev: &DeviceVec<F>,
+    w_top: usize,
+    w_bot: usize,
+    row_top: usize,
+) {
+    let w = w_bot.saturating_sub(w_top);
+    let nrows = w_top.saturating_sub(row_top);
+    if w == 0 || (nrows == 0 && q_dev.is_none()) {
+        return;
     }
 
-    // 2. Right update on H: H[row_top..w_top, w_top..w_bot] = H[row_top..w_top, w_top..w_bot] * U
+    let w4 = (w + 3) & !3;
+    let u_buf = RawBuf::new(u_dev.handle(), u_dev.len());
+    let work_buf = RawBuf::new(work_dev.handle(), work_dev.len());
+    let one = F::new(1.0);
+    let zero = F::new(0.0);
+
+    // Right update on H: H[row_top..w_top, w_top..w_bot] = H[row_top..w_top, w_top..w_bot] * U
     if nrows > 0 {
         let m4 = (nrows + 3) & !3;
         if (row_top & 3) == 0 && nrows == m4 && w == w4 {
@@ -2699,7 +3521,7 @@ fn gpu_apply_orth_updates<F: Float + CubeElement + num_traits::Float>(
         );
     }
 
-    // 3. Right update on Q: Q[0..n, w_top..w_bot] = Q[0..n, w_top..w_bot] * U
+    // Right update on Q: Q[0..n, w_top..w_bot] = Q[0..n, w_top..w_bot] * U
     if let Some(q_mat) = q_dev {
         let n4 = ldh;
         if w == w4 {
@@ -2834,14 +3656,7 @@ fn gpu_aggressive_early_deflation<F: Float + CubeElement + num_traits::Float>(
         if kw == ilo || spike_mag <= (eps * diag_scale).max(smlnum) {
             ifst -= b_size;
         } else if b_start > ilst_undef {
-            let mut select = vec![false; nw];
-            for s in select.iter_mut().take(ilst_undef) {
-                *s = true;
-            }
-            for s in select.iter_mut().take(b_start + b_size).skip(b_start) {
-                *s = true;
-            }
-            let moved = cpu_reorder_real_schur_select(nw, &mut sw, &mut uw, &select);
+            let moved = cpu_move_schur_block_up(nw, &mut sw, &mut uw, b_start, b_size, ilst_undef);
             if moved >= ilst_undef + b_size {
                 ilst_undef = moved;
             } else {
@@ -2885,46 +3700,697 @@ fn gpu_aggressive_early_deflation<F: Float + CubeElement + num_traits::Float>(
     Ok((nd, shifts_re, shifts_im))
 }
 
-/// Banded slice-vectorized 2x2/3x3 Householder update on local window `h_win` (`w x w`) and
-/// orthogonal accumulator `u_loc` (`w x w`), updating ONLY the exact nonzero row envelope
-/// `[r_lo, r_hi)` of `u_loc`'s affected columns.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn accum_strip32_f32_avx2(
+    local: &mut [f32],
+    ref_meta: &[u32],
+    ref_coeffs: &[f32],
+    r_start: usize,
+    r_end: usize,
+) {
+    use std::arch::x86_64::*;
+    let num_refs = ref_meta.len() / 2;
+    let base_ptr = local.as_mut_ptr();
+    unsafe {
+        for t in 0..num_refs {
+            let lohi = *ref_meta.get_unchecked(2 * t + 1);
+            let r_lo = (lohi >> 16) as usize;
+            let r_hi = (lohi & 0xFFFF) as usize;
+            if r_hi <= r_start || r_lo >= r_end {
+                continue;
+            }
+            let lk_nr = *ref_meta.get_unchecked(2 * t);
+            let lk = (lk_nr >> 16) as usize;
+            let nr = (lk_nr & 0xFFFF) as usize;
+            let w1 = *ref_coeffs.get_unchecked(3 * t);
+            let tau = *ref_coeffs.get_unchecked(3 * t + 2);
+            let vw1 = _mm256_set1_ps(w1);
+            let vtau = _mm256_set1_ps(tau);
+            let p0 = base_ptr.add(lk * 32);
+            let p1 = p0.add(32);
+            if nr == 3 {
+                let w2 = *ref_coeffs.get_unchecked(3 * t + 1);
+                let vw2 = _mm256_set1_ps(w2);
+                let p2 = p1.add(32);
+                for off in [0usize, 8, 16, 24] {
+                    let a0 = _mm256_loadu_ps(p0.add(off));
+                    let a1 = _mm256_loadu_ps(p1.add(off));
+                    let a2 = _mm256_loadu_ps(p2.add(off));
+                    let s =
+                        _mm256_mul_ps(vtau, _mm256_fmadd_ps(vw2, a2, _mm256_fmadd_ps(vw1, a1, a0)));
+                    _mm256_storeu_ps(p0.add(off), _mm256_sub_ps(a0, s));
+                    _mm256_storeu_ps(p1.add(off), _mm256_fnmadd_ps(s, vw1, a1));
+                    _mm256_storeu_ps(p2.add(off), _mm256_fnmadd_ps(s, vw2, a2));
+                }
+            } else {
+                for off in [0usize, 8, 16, 24] {
+                    let a0 = _mm256_loadu_ps(p0.add(off));
+                    let a1 = _mm256_loadu_ps(p1.add(off));
+                    let s = _mm256_mul_ps(vtau, _mm256_fmadd_ps(vw1, a1, a0));
+                    _mm256_storeu_ps(p0.add(off), _mm256_sub_ps(a0, s));
+                    _mm256_storeu_ps(p1.add(off), _mm256_fnmadd_ps(s, vw1, a1));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn accum_strip16_f64_avx2(
+    local: &mut [f64],
+    ref_meta: &[u32],
+    ref_coeffs: &[f64],
+    r_start: usize,
+    r_end: usize,
+) {
+    use std::arch::x86_64::*;
+    let num_refs = ref_meta.len() / 2;
+    let base_ptr = local.as_mut_ptr();
+    unsafe {
+        for t in 0..num_refs {
+            let lohi = *ref_meta.get_unchecked(2 * t + 1);
+            let r_lo = (lohi >> 16) as usize;
+            let r_hi = (lohi & 0xFFFF) as usize;
+            if r_hi <= r_start || r_lo >= r_end {
+                continue;
+            }
+            let lk_nr = *ref_meta.get_unchecked(2 * t);
+            let lk = (lk_nr >> 16) as usize;
+            let nr = (lk_nr & 0xFFFF) as usize;
+            let w1 = *ref_coeffs.get_unchecked(3 * t);
+            let tau = *ref_coeffs.get_unchecked(3 * t + 2);
+            let vw1 = _mm256_set1_pd(w1);
+            let vtau = _mm256_set1_pd(tau);
+            let p0 = base_ptr.add(lk * 16);
+            let p1 = p0.add(16);
+            if nr == 3 {
+                let w2 = *ref_coeffs.get_unchecked(3 * t + 1);
+                let vw2 = _mm256_set1_pd(w2);
+                let p2 = p1.add(16);
+                for off in [0usize, 4, 8, 12] {
+                    let a0 = _mm256_loadu_pd(p0.add(off));
+                    let a1 = _mm256_loadu_pd(p1.add(off));
+                    let a2 = _mm256_loadu_pd(p2.add(off));
+                    let s =
+                        _mm256_mul_pd(vtau, _mm256_fmadd_pd(vw2, a2, _mm256_fmadd_pd(vw1, a1, a0)));
+                    _mm256_storeu_pd(p0.add(off), _mm256_sub_pd(a0, s));
+                    _mm256_storeu_pd(p1.add(off), _mm256_fnmadd_pd(s, vw1, a1));
+                    _mm256_storeu_pd(p2.add(off), _mm256_fnmadd_pd(s, vw2, a2));
+                }
+            } else {
+                for off in [0usize, 4, 8, 12] {
+                    let a0 = _mm256_loadu_pd(p0.add(off));
+                    let a1 = _mm256_loadu_pd(p1.add(off));
+                    let s = _mm256_mul_pd(vtau, _mm256_fmadd_pd(vw1, a1, a0));
+                    _mm256_storeu_pd(p0.add(off), _mm256_sub_pd(a0, s));
+                    _mm256_storeu_pd(p1.add(off), _mm256_fnmadd_pd(s, vw1, a1));
+                }
+            }
+        }
+    }
+}
+
+/// L1-resident CPU orthogonal accumulator for `gpu_multishift_qr_sweep`:
+/// partitions rows `0..w` into exact 32 KB L1-resident horizontal strips (`32` rows for `f32`,
+/// `16` rows for `f64`), accumulates all recorded 2×2/3×3 Householder reflectors using branchless
+/// AVX2+FMA micro-kernels on the calling P-core (preserving peak single-core Turbo Boost and GPU
+/// Dynamic Boost), and scatters into the 4-aligned padded `u_pad` (`w4 × w4`, column-major).
+fn accumulate_bulge_u_cpu<F: Float + CubeElement + num_traits::Float>(
+    w: usize,
+    w4: usize,
+    ref_meta: &[u32],
+    ref_coeffs: &[F],
+    u_pad: &mut [F],
+    strip_scratch: &mut [F],
+) {
+    debug_assert!(w <= 256);
+    let zero_f = F::new(0.0);
+    let one_f = F::new(1.0);
+    let strip = if size_of::<F>() == 4 {
+        32usize
+    } else {
+        16usize
+    };
+    let n_strips = w.div_ceil(strip);
+    let num_refs = ref_meta.len() / 2;
+
+    // Zero any padding columns `w..w4` once up front (at most 3 columns).
+    for c in w..w4 {
+        u_pad[c * w4..(c + 1) * w4].fill(zero_f);
+    }
+
+    let avx2 = has_avx2_fma();
+    for s_idx in 0..n_strips {
+        let r_start = s_idx * strip;
+        let r_end = (r_start + strip).min(w);
+        let nr_s = r_end - r_start;
+        let local = &mut strip_scratch[..nr_s * w];
+        local.fill(zero_f);
+        for r in r_start..r_end {
+            local[(r - r_start) + r * nr_s] = one_f;
+        }
+
+        let mut handled_avx2 = false;
+        #[cfg(target_arch = "x86_64")]
+        if avx2 {
+            if size_of::<F>() == 4 && nr_s == 32 {
+                unsafe {
+                    let loc_f32 =
+                        std::slice::from_raw_parts_mut(local.as_mut_ptr() as *mut f32, nr_s * w);
+                    let coeff_f32 = std::slice::from_raw_parts(
+                        ref_coeffs.as_ptr() as *const f32,
+                        ref_coeffs.len(),
+                    );
+                    accum_strip32_f32_avx2(loc_f32, ref_meta, coeff_f32, r_start, r_end);
+                }
+                handled_avx2 = true;
+            } else if size_of::<F>() == 8 && nr_s == 16 {
+                unsafe {
+                    let loc_f64 =
+                        std::slice::from_raw_parts_mut(local.as_mut_ptr() as *mut f64, nr_s * w);
+                    let coeff_f64 = std::slice::from_raw_parts(
+                        ref_coeffs.as_ptr() as *const f64,
+                        ref_coeffs.len(),
+                    );
+                    accum_strip16_f64_avx2(loc_f64, ref_meta, coeff_f64, r_start, r_end);
+                }
+                handled_avx2 = true;
+            }
+        }
+        if !handled_avx2 {
+            for t in 0..num_refs {
+                let lohi = ref_meta[2 * t + 1];
+                let r_lo = (lohi >> 16) as usize;
+                let r_hi = (lohi & 0xFFFF) as usize;
+                if r_hi <= r_start || r_lo >= r_end {
+                    continue;
+                }
+                let lk_nr = ref_meta[2 * t];
+                let lk = (lk_nr >> 16) as usize;
+                let nr = (lk_nr & 0xFFFF) as usize;
+                let w1 = ref_coeffs[3 * t];
+                let tau = ref_coeffs[3 * t + 2];
+                let (left, rest) = local.split_at_mut((lk + 1) * nr_s);
+                let c0 = &mut left[lk * nr_s..(lk + 1) * nr_s];
+                if nr == 3 {
+                    let w2 = ref_coeffs[3 * t + 1];
+                    let (mid, right) = rest.split_at_mut(nr_s);
+                    let c1 = &mut mid[..nr_s];
+                    let c2 = &mut right[..nr_s];
+                    hh_right3_native(c0, c1, c2, w1, w2, tau);
+                } else {
+                    let c1 = &mut rest[..nr_s];
+                    hh_right2_native(c0, c1, w1, tau);
+                }
+            }
+        }
+
+        let is_last = s_idx + 1 == n_strips;
+        let pad_rows = if is_last { w4 - w } else { 0 };
+        let u_ptr = u_pad.as_mut_ptr();
+        for c in 0..w {
+            let src = &local[c * nr_s..(c + 1) * nr_s];
+            unsafe {
+                let dst = u_ptr.add(r_start + c * w4);
+                std::ptr::copy_nonoverlapping(src.as_ptr(), dst, nr_s);
+                for pr in 0..pad_rows {
+                    *dst.add(nr_s + pr) = zero_f;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn apply_householder_tiny_banded(
+unsafe fn apply_one_left3_f32_avx2(
+    h_ptr: *mut f32,
+    ld: usize,
+    lk: usize,
+    j_start: usize,
+    j_end: usize,
+    vw: std::arch::x86_64::__m256,
+    vtw: std::arch::x86_64::__m256,
+    mask3: std::arch::x86_64::__m256,
+) {
+    use std::arch::x86_64::*;
+    let mut j = j_start;
+    unsafe {
+        while j + 8 <= j_end {
+            let p0 = h_ptr.add(lk + j * ld);
+            let p1 = p0.add(ld);
+            let p2 = p1.add(ld);
+            let p3 = p2.add(ld);
+            let p4 = p3.add(ld);
+            let p5 = p4.add(ld);
+            let p6 = p5.add(ld);
+            let p7 = p6.add(ld);
+
+            let x0 = _mm256_insertf128_ps(
+                _mm256_castps128_ps256(_mm_loadu_ps(p0)),
+                _mm_loadu_ps(p1),
+                1,
+            );
+            let x1 = _mm256_insertf128_ps(
+                _mm256_castps128_ps256(_mm_loadu_ps(p2)),
+                _mm_loadu_ps(p3),
+                1,
+            );
+            let x2 = _mm256_insertf128_ps(
+                _mm256_castps128_ps256(_mm_loadu_ps(p4)),
+                _mm_loadu_ps(p5),
+                1,
+            );
+            let x3 = _mm256_insertf128_ps(
+                _mm256_castps128_ps256(_mm_loadu_ps(p6)),
+                _mm_loadu_ps(p7),
+                1,
+            );
+
+            let pr0 = _mm256_mul_ps(_mm256_and_ps(x0, mask3), vw);
+            let pr1 = _mm256_mul_ps(_mm256_and_ps(x1, mask3), vw);
+            let pr2 = _mm256_mul_ps(_mm256_and_ps(x2, mask3), vw);
+            let pr3 = _mm256_mul_ps(_mm256_and_ps(x3, mask3), vw);
+
+            let s0 = _mm256_add_ps(pr0, _mm256_permute_ps(pr0, 0xB1));
+            let s1 = _mm256_add_ps(pr1, _mm256_permute_ps(pr1, 0xB1));
+            let s2 = _mm256_add_ps(pr2, _mm256_permute_ps(pr2, 0xB1));
+            let s3 = _mm256_add_ps(pr3, _mm256_permute_ps(pr3, 0xB1));
+
+            let d0 = _mm256_add_ps(s0, _mm256_permute_ps(s0, 0x4E));
+            let d1 = _mm256_add_ps(s1, _mm256_permute_ps(s1, 0x4E));
+            let d2 = _mm256_add_ps(s2, _mm256_permute_ps(s2, 0x4E));
+            let d3 = _mm256_add_ps(s3, _mm256_permute_ps(s3, 0x4E));
+
+            let r0 = _mm256_fnmadd_ps(d0, vtw, x0);
+            let r1 = _mm256_fnmadd_ps(d1, vtw, x1);
+            let r2 = _mm256_fnmadd_ps(d2, vtw, x2);
+            let r3 = _mm256_fnmadd_ps(d3, vtw, x3);
+
+            _mm_storeu_ps(p0, _mm256_castps256_ps128(r0));
+            _mm_storeu_ps(p1, _mm256_extractf128_ps(r0, 1));
+            _mm_storeu_ps(p2, _mm256_castps256_ps128(r1));
+            _mm_storeu_ps(p3, _mm256_extractf128_ps(r1, 1));
+            _mm_storeu_ps(p4, _mm256_castps256_ps128(r2));
+            _mm_storeu_ps(p5, _mm256_extractf128_ps(r2, 1));
+            _mm_storeu_ps(p6, _mm256_castps256_ps128(r3));
+            _mm_storeu_ps(p7, _mm256_extractf128_ps(r3, 1));
+            j += 8;
+        }
+        while j + 2 <= j_end {
+            let p0 = h_ptr.add(lk + j * ld);
+            let p1 = p0.add(ld);
+            let x0 = _mm256_insertf128_ps(
+                _mm256_castps128_ps256(_mm_loadu_ps(p0)),
+                _mm_loadu_ps(p1),
+                1,
+            );
+            let pr0 = _mm256_mul_ps(_mm256_and_ps(x0, mask3), vw);
+            let s0 = _mm256_add_ps(pr0, _mm256_permute_ps(pr0, 0xB1));
+            let d0 = _mm256_add_ps(s0, _mm256_permute_ps(s0, 0x4E));
+            let r0 = _mm256_fnmadd_ps(d0, vtw, x0);
+            _mm_storeu_ps(p0, _mm256_castps256_ps128(r0));
+            _mm_storeu_ps(p1, _mm256_extractf128_ps(r0, 1));
+            j += 2;
+        }
+        if j < j_end {
+            let p0 = h_ptr.add(lk + j * ld);
+            let x0 = _mm_loadu_ps(p0);
+            let pr0 = _mm_mul_ps(
+                _mm_and_ps(x0, _mm256_castps256_ps128(mask3)),
+                _mm256_castps256_ps128(vw),
+            );
+            let s0 = _mm_add_ps(pr0, _mm_permute_ps(pr0, 0xB1));
+            let d0 = _mm_add_ps(s0, _mm_permute_ps(s0, 0x4E));
+            let r0 = _mm_fnmadd_ps(d0, _mm256_castps256_ps128(vtw), x0);
+            _mm_storeu_ps(p0, r0);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn apply_wave_left_f32_avx2(
+    h_win: &mut [f32],
     w: usize,
-    h: &mut [f64],
-    u_loc: &mut [f64],
+    ld: usize,
+    wave_lk: &[usize],
+    wave_nr: &[usize],
+    wave_w1: &[f32],
+    wave_w2: &[f32],
+    wave_tau: &[f32],
+    n_wave: usize,
+) {
+    use std::arch::x86_64::*;
+    debug_assert!(ld > w);
+    let h_ptr = h_win.as_mut_ptr();
+    unsafe {
+        // Only the frontmost bulge (`q == 0`) can ever have `nr == 2`. Handle it upfront so
+        // the remaining `q_base..n_wave` reflectors are branchless `nr == 3`.
+        let q_base = if *wave_nr.get_unchecked(0) == 2 {
+            let lk = *wave_lk.get_unchecked(0);
+            let w1 = *wave_w1.get_unchecked(0);
+            let tau = *wave_tau.get_unchecked(0);
+            for j in lk..w {
+                let p = h_ptr.add(lk + j * ld);
+                let a0 = *p;
+                let a1 = *p.add(1);
+                let s = tau * w1.mul_add(a1, a0);
+                *p = a0 - s;
+                *p.add(1) = (-s).mul_add(w1, a1);
+            }
+            1usize
+        } else {
+            0usize
+        };
+        if q_base >= n_wave {
+            return;
+        }
+
+        let mut vw_arr = [_mm256_setzero_ps(); MAX_NBM];
+        let mut vtw_arr = [_mm256_setzero_ps(); MAX_NBM];
+        for q in q_base..n_wave {
+            let w1 = *wave_w1.get_unchecked(q);
+            let w2 = *wave_w2.get_unchecked(q);
+            let tau = *wave_tau.get_unchecked(q);
+            let vw = _mm256_set_ps(0.0, w2, w1, 1.0, 0.0, w2, w1, 1.0);
+            let vtw = _mm256_mul_ps(vw, _mm256_set1_ps(tau));
+            *vw_arr.get_unchecked_mut(q) = vw;
+            *vtw_arr.get_unchecked_mut(q) = vtw;
+        }
+        let mask3 = _mm256_castsi256_ps(_mm256_set_epi32(0, -1, -1, -1, 0, -1, -1, -1));
+        let lk_max = *wave_lk.get_unchecked(q_base);
+
+        // Region A (`lk..lk_max`): outer-`q` in even/odd passes eliminates store-forwarding stalls
+        // (`wave_lk[q] - wave_lk[q+2] >= 6 >= 4`) and avoids 3-column fragmentation.
+        for parity in 0..2usize {
+            let mut q = q_base + 1 + parity;
+            while q < n_wave {
+                let lk = *wave_lk.get_unchecked(q);
+                apply_one_left3_f32_avx2(
+                    h_ptr,
+                    ld,
+                    lk,
+                    lk,
+                    lk_max,
+                    *vw_arr.get_unchecked(q),
+                    *vtw_arr.get_unchecked(q),
+                    mask3,
+                );
+                q += 2;
+            }
+        }
+
+        // Region B (`lk_max..w`): all `q_base..n_wave` reflectors active; 32-column L1-resident
+        // tiles with even/odd outer-`q` passes.
+        let mut j0 = lk_max;
+        while j0 < w {
+            let j_tile_end = (j0 + 32).min(w);
+            for parity in 0..2usize {
+                let mut q = q_base + parity;
+                while q < n_wave {
+                    let lk = *wave_lk.get_unchecked(q);
+                    apply_one_left3_f32_avx2(
+                        h_ptr,
+                        ld,
+                        lk,
+                        j0,
+                        j_tile_end,
+                        *vw_arr.get_unchecked(q),
+                        *vtw_arr.get_unchecked(q),
+                        mask3,
+                    );
+                    q += 2;
+                }
+            }
+            j0 = j_tile_end;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+unsafe fn apply_one_left3_f64_avx2(
+    h_ptr: *mut f64,
+    ld: usize,
+    lk: usize,
+    j_start: usize,
+    j_end: usize,
+    vw: std::arch::x86_64::__m256d,
+    vtw: std::arch::x86_64::__m256d,
+    mask3: std::arch::x86_64::__m256d,
+) {
+    use std::arch::x86_64::*;
+    let mut j = j_start;
+    unsafe {
+        while j + 4 <= j_end {
+            let p0 = h_ptr.add(lk + j * ld);
+            let p1 = p0.add(ld);
+            let p2 = p1.add(ld);
+            let p3 = p2.add(ld);
+
+            let x0 = _mm256_loadu_pd(p0);
+            let x1 = _mm256_loadu_pd(p1);
+            let x2 = _mm256_loadu_pd(p2);
+            let x3 = _mm256_loadu_pd(p3);
+
+            let pr0 = _mm256_mul_pd(_mm256_and_pd(x0, mask3), vw);
+            let pr1 = _mm256_mul_pd(_mm256_and_pd(x1, mask3), vw);
+            let pr2 = _mm256_mul_pd(_mm256_and_pd(x2, mask3), vw);
+            let pr3 = _mm256_mul_pd(_mm256_and_pd(x3, mask3), vw);
+
+            let s0 = _mm256_add_pd(pr0, _mm256_permute_pd(pr0, 0x5));
+            let s1 = _mm256_add_pd(pr1, _mm256_permute_pd(pr1, 0x5));
+            let s2 = _mm256_add_pd(pr2, _mm256_permute_pd(pr2, 0x5));
+            let s3 = _mm256_add_pd(pr3, _mm256_permute_pd(pr3, 0x5));
+
+            let d0 = _mm256_add_pd(s0, _mm256_permute2f128_pd(s0, s0, 0x01));
+            let d1 = _mm256_add_pd(s1, _mm256_permute2f128_pd(s1, s1, 0x01));
+            let d2 = _mm256_add_pd(s2, _mm256_permute2f128_pd(s2, s2, 0x01));
+            let d3 = _mm256_add_pd(s3, _mm256_permute2f128_pd(s3, s3, 0x01));
+
+            _mm256_storeu_pd(p0, _mm256_fnmadd_pd(d0, vtw, x0));
+            _mm256_storeu_pd(p1, _mm256_fnmadd_pd(d1, vtw, x1));
+            _mm256_storeu_pd(p2, _mm256_fnmadd_pd(d2, vtw, x2));
+            _mm256_storeu_pd(p3, _mm256_fnmadd_pd(d3, vtw, x3));
+            j += 4;
+        }
+        while j < j_end {
+            let p0 = h_ptr.add(lk + j * ld);
+            let x0 = _mm256_loadu_pd(p0);
+            let pr0 = _mm256_mul_pd(_mm256_and_pd(x0, mask3), vw);
+            let s0 = _mm256_add_pd(pr0, _mm256_permute_pd(pr0, 0x5));
+            let d0 = _mm256_add_pd(s0, _mm256_permute2f128_pd(s0, s0, 0x01));
+            _mm256_storeu_pd(p0, _mm256_fnmadd_pd(d0, vtw, x0));
+            j += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn apply_wave_left_f64_avx2(
+    h_win: &mut [f64],
+    w: usize,
+    ld: usize,
+    wave_lk: &[usize],
+    wave_nr: &[usize],
+    wave_w1: &[f64],
+    wave_w2: &[f64],
+    wave_tau: &[f64],
+    n_wave: usize,
+) {
+    use std::arch::x86_64::*;
+    debug_assert!(ld > w);
+    let h_ptr = h_win.as_mut_ptr();
+    unsafe {
+        let q_base = if *wave_nr.get_unchecked(0) == 2 {
+            let lk = *wave_lk.get_unchecked(0);
+            let w1 = *wave_w1.get_unchecked(0);
+            let tau = *wave_tau.get_unchecked(0);
+            for j in lk..w {
+                let p = h_ptr.add(lk + j * ld);
+                let a0 = *p;
+                let a1 = *p.add(1);
+                let s = tau * w1.mul_add(a1, a0);
+                *p = a0 - s;
+                *p.add(1) = (-s).mul_add(w1, a1);
+            }
+            1usize
+        } else {
+            0usize
+        };
+        if q_base >= n_wave {
+            return;
+        }
+
+        let mut vw_arr = [_mm256_setzero_pd(); MAX_NBM];
+        let mut vtw_arr = [_mm256_setzero_pd(); MAX_NBM];
+        for q in q_base..n_wave {
+            let w1 = *wave_w1.get_unchecked(q);
+            let w2 = *wave_w2.get_unchecked(q);
+            let tau = *wave_tau.get_unchecked(q);
+            let vw = _mm256_set_pd(0.0, w2, w1, 1.0);
+            let vtw = _mm256_mul_pd(vw, _mm256_set1_pd(tau));
+            *vw_arr.get_unchecked_mut(q) = vw;
+            *vtw_arr.get_unchecked_mut(q) = vtw;
+        }
+        let mask3 = _mm256_castsi256_pd(_mm256_set_epi64x(0, -1, -1, -1));
+        let lk_max = *wave_lk.get_unchecked(q_base);
+
+        for parity in 0..2usize {
+            let mut q = q_base + 1 + parity;
+            while q < n_wave {
+                let lk = *wave_lk.get_unchecked(q);
+                apply_one_left3_f64_avx2(
+                    h_ptr,
+                    ld,
+                    lk,
+                    lk,
+                    lk_max,
+                    *vw_arr.get_unchecked(q),
+                    *vtw_arr.get_unchecked(q),
+                    mask3,
+                );
+                q += 2;
+            }
+        }
+
+        let mut j0 = lk_max;
+        while j0 < w {
+            let j_tile_end = (j0 + 32).min(w);
+            for parity in 0..2usize {
+                let mut q = q_base + parity;
+                while q < n_wave {
+                    let lk = *wave_lk.get_unchecked(q);
+                    apply_one_left3_f64_avx2(
+                        h_ptr,
+                        ld,
+                        lk,
+                        j0,
+                        j_tile_end,
+                        *vw_arr.get_unchecked(q),
+                        *vtw_arr.get_unchecked(q),
+                        mask3,
+                    );
+                    q += 2;
+                }
+            }
+            j0 = j_tile_end;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn apply_wave_left_native<F: Float + CubeElement + num_traits::Float>(
+    h_win: &mut [F],
+    w: usize,
+    ld: usize,
+    wave_lk: &[usize],
+    wave_nr: &[usize],
+    wave_w1: &[F],
+    wave_w2: &[F],
+    wave_tau: &[F],
+    n_wave: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        if size_of::<F>() == 4 {
+            unsafe {
+                let hf =
+                    std::slice::from_raw_parts_mut(h_win.as_mut_ptr() as *mut f32, h_win.len());
+                let w1f = std::slice::from_raw_parts(wave_w1.as_ptr() as *const f32, n_wave);
+                let w2f = std::slice::from_raw_parts(wave_w2.as_ptr() as *const f32, n_wave);
+                let tauf = std::slice::from_raw_parts(wave_tau.as_ptr() as *const f32, n_wave);
+                apply_wave_left_f32_avx2(hf, w, ld, wave_lk, wave_nr, w1f, w2f, tauf, n_wave);
+            }
+            return;
+        } else if size_of::<F>() == 8 {
+            unsafe {
+                let hf =
+                    std::slice::from_raw_parts_mut(h_win.as_mut_ptr() as *mut f64, h_win.len());
+                let w1f = std::slice::from_raw_parts(wave_w1.as_ptr() as *const f64, n_wave);
+                let w2f = std::slice::from_raw_parts(wave_w2.as_ptr() as *const f64, n_wave);
+                let tauf = std::slice::from_raw_parts(wave_tau.as_ptr() as *const f64, n_wave);
+                apply_wave_left_f64_avx2(hf, w, ld, wave_lk, wave_nr, w1f, w2f, tauf, n_wave);
+            }
+            return;
+        }
+    }
+    let j_min = wave_lk[n_wave - 1];
+    let mut q_start = n_wave - 1;
+    for j in j_min..w {
+        while q_start > 0 && wave_lk[q_start - 1] <= j {
+            q_start -= 1;
+        }
+        let col = &mut h_win[j * ld..j * ld + w];
+        for q in q_start..n_wave {
+            let lk = wave_lk[q];
+            let w1 = wave_w1[q];
+            let tau = wave_tau[q];
+            if wave_nr[q] == 3 {
+                let w2 = wave_w2[q];
+                let s = tau * (col[lk] + w1 * col[lk + 1] + w2 * col[lk + 2]);
+                col[lk] = col[lk] - s;
+                col[lk + 1] = col[lk + 1] - s * w1;
+                col[lk + 2] = col[lk + 2] - s * w2;
+            } else {
+                let s = tau * (col[lk] + w1 * col[lk + 1]);
+                col[lk] = col[lk] - s;
+                col[lk + 1] = col[lk + 1] - s * w1;
+            }
+        }
+    }
+}
+
+/// Apply a single 2×2 or 3×3 Householder similarity reflector to diagonal window `h` (`w × w`
+/// stored with odd-padded leading dimension `ld`) in native precision `F`, tracking `[r_lo, r_hi)`
+/// and recording reflector metadata `(ref_meta, ref_coeffs)` for [`accumulate_bulge_u_cpu`].
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn apply_householder_h_only<F: Float + CubeElement + num_traits::Float>(
+    w: usize,
+    ld: usize,
+    h: &mut [F],
     col_lo: &mut [usize],
     col_hi: &mut [usize],
+    ref_meta: &mut Vec<u32>,
+    ref_coeffs: &mut Vec<F>,
     lk: usize,
     nr: usize,
-    w1: f64,
-    w2: f64,
-    tau: f64,
+    w1_f64: f64,
+    w2_f64: f64,
+    tau_f64: f64,
     left_col_start: usize,
     right_row_end: usize,
 ) {
+    let w1 = f64_to_scalar::<F>(w1_f64);
+    let w2 = f64_to_scalar::<F>(w2_f64);
+    let tau = f64_to_scalar::<F>(tau_f64);
     if nr == 3 {
         for j in left_col_start..w {
-            let base = lk + j * w;
-            let dot = h[base] + w1 * h[base + 1] + w2 * h[base + 2];
-            let s = tau * dot;
-            h[base] -= s;
-            h[base + 1] -= s * w1;
-            h[base + 2] -= s * w2;
+            let base = lk + j * ld;
+            let s = tau * (h[base] + w1 * h[base + 1] + w2 * h[base + 2]);
+            h[base] = h[base] - s;
+            h[base + 1] = h[base + 1] - s * w1;
+            h[base + 2] = h[base + 2] - s * w2;
         }
         {
-            let (left_h, rest_h) = h.split_at_mut((lk + 1) * w);
-            let h0 = &mut left_h[lk * w..lk * w + right_row_end];
-            let (mid_h, right_h) = rest_h.split_at_mut(w);
+            let (left_h, rest_h) = h.split_at_mut((lk + 1) * ld);
+            let h0 = &mut left_h[lk * ld..lk * ld + right_row_end];
+            let (mid_h, right_h) = rest_h.split_at_mut(ld);
             let h1 = &mut mid_h[..right_row_end];
             let h2 = &mut right_h[..right_row_end];
-            for i in 0..right_row_end {
-                let s = tau * (h0[i] + w1 * h1[i] + w2 * h2[i]);
-                h0[i] -= s;
-                h1[i] -= s * w1;
-                h2[i] -= s * w2;
-            }
+            hh_right3_native(h0, h1, h2, w1, w2, tau);
         }
         let r_lo = col_lo[lk].min(col_lo[lk + 1]).min(col_lo[lk + 2]);
         let r_hi = col_hi[lk].max(col_hi[lk + 1]).max(col_hi[lk + 2]);
@@ -2934,35 +4400,23 @@ fn apply_householder_tiny_banded(
         col_hi[lk] = r_hi;
         col_hi[lk + 1] = r_hi;
         col_hi[lk + 2] = r_hi;
-        let (left_u, rest_u) = u_loc.split_at_mut((lk + 1) * w);
-        let u0 = &mut left_u[lk * w + r_lo..lk * w + r_hi];
-        let (mid_u, right_u) = rest_u.split_at_mut(w);
-        let u1 = &mut mid_u[r_lo..r_hi];
-        let u2 = &mut right_u[r_lo..r_hi];
-        let len = r_hi - r_lo;
-        for i in 0..len {
-            let s = tau * (u0[i] + w1 * u1[i] + w2 * u2[i]);
-            u0[i] -= s;
-            u1[i] -= s * w1;
-            u2[i] -= s * w2;
-        }
+        ref_meta.push(((lk as u32) << 16) | 3u32);
+        ref_meta.push(((r_lo as u32) << 16) | (r_hi as u32));
+        ref_coeffs.push(w1);
+        ref_coeffs.push(w2);
+        ref_coeffs.push(tau);
     } else {
         for j in left_col_start..w {
-            let base = lk + j * w;
-            let dot = h[base] + w1 * h[base + 1];
-            let s = tau * dot;
-            h[base] -= s;
-            h[base + 1] -= s * w1;
+            let base = lk + j * ld;
+            let s = tau * (h[base] + w1 * h[base + 1]);
+            h[base] = h[base] - s;
+            h[base + 1] = h[base + 1] - s * w1;
         }
         {
-            let (left_h, rest_h) = h.split_at_mut((lk + 1) * w);
-            let h0 = &mut left_h[lk * w..lk * w + right_row_end];
+            let (left_h, rest_h) = h.split_at_mut((lk + 1) * ld);
+            let h0 = &mut left_h[lk * ld..lk * ld + right_row_end];
             let h1 = &mut rest_h[..right_row_end];
-            for i in 0..right_row_end {
-                let s = tau * (h0[i] + w1 * h1[i]);
-                h0[i] -= s;
-                h1[i] -= s * w1;
-            }
+            hh_right2_native(h0, h1, w1, tau);
         }
         let r_lo = col_lo[lk].min(col_lo[lk + 1]);
         let r_hi = col_hi[lk].max(col_hi[lk + 1]);
@@ -2970,21 +4424,21 @@ fn apply_householder_tiny_banded(
         col_lo[lk + 1] = r_lo;
         col_hi[lk] = r_hi;
         col_hi[lk + 1] = r_hi;
-        let (left_u, rest_u) = u_loc.split_at_mut((lk + 1) * w);
-        let u0 = &mut left_u[lk * w + r_lo..lk * w + r_hi];
-        let u1 = &mut rest_u[r_lo..r_hi];
-        let len = r_hi - r_lo;
-        for i in 0..len {
-            let s = tau * (u0[i] + w1 * u1[i]);
-            u0[i] -= s;
-            u1[i] -= s * w1;
-        }
+        ref_meta.push(((lk as u32) << 16) | 2u32);
+        ref_meta.push(((r_lo as u32) << 16) | (r_hi as u32));
+        ref_coeffs.push(w1);
+        ref_coeffs.push(F::new(0.0));
+        ref_coeffs.push(tau);
     }
 }
 
-/// GPU-resident tightly-packed multi-bulge Francis QR sweep (`dlaqr5`): chases `nbm` paired
-/// double-shift bulges inside small `w x w` diagonal windows in `f64` on CPU, uploads `H_win`
-/// and `U_loc`, and applies all off-diagonal `H` and `Q` updates on GPU via BLAS-3 `gemm`.
+/// GPU-resident tightly-packed multi-bulge Francis QR sweep (`dlaqr5`):
+/// - Chases `nbm` paired double-shift bulges in commuting waves: all disjoint bulges in a wave
+///   compute reflectors upfront, apply ALL left updates in a single contiguous column-major pass
+///   over `h_win` (eliminating `nbm×` strided cache traffic), and apply right updates via AVX2+FMA.
+/// - Accumulates `U` in parallel L1-resident horizontal strips via [`accumulate_bulge_u_cpu`].
+/// - Overlaps each window's right orthogonal GEMMs (`H` above + `Q`) asynchronously on GPU
+///   with CPU chasing of the next diagonal window.
 #[allow(clippy::too_many_arguments)]
 fn gpu_multishift_qr_sweep<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
@@ -3002,8 +4456,10 @@ fn gpu_multishift_qr_sweep<F: Float + CubeElement + num_traits::Float>(
 ) -> Result<()> {
     let nh = ihi - ilo;
     let nbm = (shifts_re.len() / 2).clamp(1, MAX_NBM);
-    let kwin = (8 * nbm).clamp(24, 256).min(nh);
-    let step = (kwin / 2).max(4 * nbm).min(kwin).max(8);
+    // Keep the chased diagonal window `kwin` compact (<= 160) for large bulge counts (`nbm >= 20`)
+    // so `h_win` and `u_pad` stay cache-friendly while preserving good GPU GEMM arithmetic intensity.
+    let kmult = if nbm >= 20 { 6 } else { 8 };
+    let kwin = (kmult * nbm).clamp(24, 160).min(nh);
 
     let mut tr = [0.0f64; MAX_NBM];
     let mut det = [0.0f64; MAX_NBM];
@@ -3018,11 +4474,30 @@ fn gpu_multishift_qr_sweep<F: Float + CubeElement + num_traits::Float>(
 
     let mut b_pos: [Option<usize>; MAX_NBM] = [None; MAX_NBM];
     let mut w_top = ilo;
-    let mut u_loc = vec![0.0f64; kwin * kwin];
     let mut col_lo = vec![0usize; kwin];
     let mut col_hi = vec![0usize; kwin];
+    let mut ref_meta: Vec<u32> = Vec::with_capacity(2 * nbm * kwin);
+    let mut ref_coeffs: Vec<F> = Vec::with_capacity(3 * nbm * kwin);
+    let kwin4 = (kwin + 3) & !3;
+    let mut u_pad: Vec<F> = vec![F::new(0.0); kwin4 * kwin4];
+    let strip_h = if std::mem::size_of::<F>() == 4 {
+        32usize
+    } else {
+        16usize
+    };
+    let mut strip_scratch: Vec<F> = vec![F::new(0.0); strip_h * kwin];
     let row_top = if want_t { 0 } else { ilo };
     let col_end = if want_t { n } else { ihi };
+    let mut pending_right: Option<(usize, usize, DeviceVec<F>)> = None;
+
+    // Stack scratch for commuting wave reflectors (strictly disjoint rows/cols).
+    let zero_f = F::new(0.0);
+    let mut wave_lk = [0usize; MAX_NBM];
+    let mut wave_nr = [0usize; MAX_NBM];
+    let mut wave_w1 = [zero_f; MAX_NBM];
+    let mut wave_w2 = [zero_f; MAX_NBM];
+    let mut wave_tau = [zero_f; MAX_NBM];
+    let mut wave_beta = [zero_f; MAX_NBM];
 
     loop {
         if b_pos[..nbm].iter().all(|&p| p == Some(ihi)) {
@@ -3030,11 +4505,57 @@ fn gpu_multishift_qr_sweep<F: Float + CubeElement + num_traits::Float>(
         }
         let w_bot = (w_top + kwin).min(ihi);
         let w = w_bot - w_top;
+        // Strictly `> w` (at least 1 zero-padded row for safe 4-lane AVX2 loads/stores at
+        // `lk = w - 3`), 4-aligned, and non-multiple of 16 to avoid L1 set aliasing.
+        let mut ld_win = (w + 4) & !3;
+        if ld_win.is_multiple_of(16) {
+            ld_win += 4;
+        }
 
-        let mut h_win = gpu_extract_submatrix_f64(client, h_dev, ldh, w_top, w_top, w, w)?;
-        u_loc[..w * w].fill(0.0);
+        // If a previous window deferred right updates and we wrapped backward, flush first.
+        if let Some((p_top, _p_bot, _)) = pending_right.as_ref()
+            && w_top <= *p_top
+        {
+            let (p_top, p_bot, p_u_dev) = pending_right.take().unwrap();
+            gpu_apply_orth_right_dev(
+                client,
+                n,
+                ldh,
+                h_dev,
+                q_dev.as_deref_mut(),
+                src_dev,
+                work_dev,
+                &p_u_dev,
+                p_top,
+                p_bot,
+                row_top,
+            );
+        }
+
+        let mut h_win =
+            gpu_extract_submatrix_native(client, h_dev, ldh, w_top, w_top, w, w, ld_win)?;
+
+        // Queue previous window's disjoint right updates (H[row_top..p_top] and Q) NOW so GPU
+        // executes them concurrently while CPU chases the current diagonal window `h_win`.
+        if let Some((p_top, p_bot, p_u_dev)) = pending_right.take() {
+            gpu_apply_orth_right_dev(
+                client,
+                n,
+                ldh,
+                h_dev,
+                q_dev.as_deref_mut(),
+                src_dev,
+                work_dev,
+                &p_u_dev,
+                p_top,
+                p_bot,
+                row_top,
+            );
+        }
+
+        ref_meta.clear();
+        ref_coeffs.clear();
         for i in 0..w {
-            u_loc[i + i * w] = 1.0;
             col_lo[i] = i;
             col_hi[i] = i + 1;
         }
@@ -3042,7 +4563,10 @@ fn gpu_multishift_qr_sweep<F: Float + CubeElement + num_traits::Float>(
 
         loop {
             let mut moved_any = false;
+            let mut n_wave = 0usize;
 
+            // Phase 1: identify all disjoint active bulges advancing in this wave and compute
+            // their reflectors upfront (strictly descending `lk`, separated by `>= 3`).
             for m in 0..nbm {
                 if let Some(k) = b_pos[m] {
                     if k >= ihi - 1 {
@@ -3068,37 +4592,26 @@ fn gpu_multishift_qr_sweep<F: Float + CubeElement + num_traits::Float>(
                     }
 
                     let lk = k - w_top;
+                    let col_m1 = (lk - 1) * ld_win;
                     let u = [
-                        h_win[lk + (lk - 1) * w],
-                        h_win[(lk + 1) + (lk - 1) * w],
+                        num_traits::ToPrimitive::to_f64(&h_win[lk + col_m1]).unwrap_or(0.0),
+                        num_traits::ToPrimitive::to_f64(&h_win[(lk + 1) + col_m1]).unwrap_or(0.0),
                         if nr == 3 {
-                            h_win[(lk + 2) + (lk - 1) * w]
+                            num_traits::ToPrimitive::to_f64(&h_win[(lk + 2) + col_m1])
+                                .unwrap_or(0.0)
                         } else {
                             0.0
                         },
                     ];
                     let (beta, w1, w2, tau) = householder_tiny(u, nr);
                     if tau != 0.0 {
-                        h_win[lk + (lk - 1) * w] = beta;
-                        h_win[(lk + 1) + (lk - 1) * w] = 0.0;
-                        if nr == 3 {
-                            h_win[(lk + 2) + (lk - 1) * w] = 0.0;
-                        }
-                        let lr_lim = (lk + nr + 1).min(w);
-                        apply_householder_tiny_banded(
-                            w,
-                            &mut h_win,
-                            &mut u_loc[..w * w],
-                            &mut col_lo[..w],
-                            &mut col_hi[..w],
-                            lk,
-                            nr,
-                            w1,
-                            w2,
-                            tau,
-                            lk,
-                            lr_lim,
-                        );
+                        wave_lk[n_wave] = lk;
+                        wave_nr[n_wave] = nr;
+                        wave_w1[n_wave] = f64_to_scalar::<F>(w1);
+                        wave_w2[n_wave] = f64_to_scalar::<F>(w2);
+                        wave_tau[n_wave] = f64_to_scalar::<F>(tau);
+                        wave_beta[n_wave] = f64_to_scalar::<F>(beta);
+                        n_wave += 1;
                     }
                     b_pos[m] = if k + 1 >= ihi - 1 {
                         Some(ihi)
@@ -3110,42 +4623,103 @@ fn gpu_multishift_qr_sweep<F: Float + CubeElement + num_traits::Float>(
                 }
             }
 
+            // Phase 2: apply all `n_wave` commuting reflectors in one contiguous column-major
+            // left-update pass, followed by AVX2+FMA unit-stride right updates.
+            if n_wave > 0 {
+                // 2a. Zero eliminated subdiagonals in columns `lk - 1` and record metadata.
+                for q in 0..n_wave {
+                    let lk = wave_lk[q];
+                    let nr = wave_nr[q];
+                    let col_m1 = (lk - 1) * ld_win;
+                    h_win[lk + col_m1] = wave_beta[q];
+                    h_win[(lk + 1) + col_m1] = zero_f;
+                    if nr == 3 {
+                        h_win[(lk + 2) + col_m1] = zero_f;
+                        let r_lo = col_lo[lk].min(col_lo[lk + 1]).min(col_lo[lk + 2]);
+                        let r_hi = col_hi[lk].max(col_hi[lk + 1]).max(col_hi[lk + 2]);
+                        col_lo[lk] = r_lo;
+                        col_lo[lk + 1] = r_lo;
+                        col_lo[lk + 2] = r_lo;
+                        col_hi[lk] = r_hi;
+                        col_hi[lk + 1] = r_hi;
+                        col_hi[lk + 2] = r_hi;
+                        ref_meta.push(((lk as u32) << 16) | 3u32);
+                        ref_meta.push(((r_lo as u32) << 16) | (r_hi as u32));
+                        ref_coeffs.push(wave_w1[q]);
+                        ref_coeffs.push(wave_w2[q]);
+                        ref_coeffs.push(wave_tau[q]);
+                    } else {
+                        let r_lo = col_lo[lk].min(col_lo[lk + 1]);
+                        let r_hi = col_hi[lk].max(col_hi[lk + 1]);
+                        col_lo[lk] = r_lo;
+                        col_lo[lk + 1] = r_lo;
+                        col_hi[lk] = r_hi;
+                        col_hi[lk + 1] = r_hi;
+                        ref_meta.push(((lk as u32) << 16) | 2u32);
+                        ref_meta.push(((r_lo as u32) << 16) | (r_hi as u32));
+                        ref_coeffs.push(wave_w1[q]);
+                        ref_coeffs.push(zero_f);
+                        ref_coeffs.push(wave_tau[q]);
+                    }
+                }
+
+                // 2b. Single contiguous column-major pass for ALL left updates in this wave.
+                // `wave_lk[0] > wave_lk[1] > ... > wave_lk[n_wave - 1]` (strictly descending).
+                apply_wave_left_native(
+                    &mut h_win, w, ld_win, &wave_lk, &wave_nr, &wave_w1, &wave_w2, &wave_tau,
+                    n_wave,
+                );
+
+                // 2c. AVX2+FMA unit-stride right updates on disjoint column triplets.
+                for q in 0..n_wave {
+                    let lk = wave_lk[q];
+                    let nr = wave_nr[q];
+                    let lr_lim = (lk + nr + 1).min(w);
+                    let w1 = wave_w1[q];
+                    let tau = wave_tau[q];
+                    let (left_h, rest_h) = h_win.split_at_mut((lk + 1) * ld_win);
+                    let h0 = &mut left_h[lk * ld_win..lk * ld_win + lr_lim];
+                    if nr == 3 {
+                        let (mid_h, right_h) = rest_h.split_at_mut(ld_win);
+                        let h1 = &mut mid_h[..lr_lim];
+                        let h2 = &mut right_h[..lr_lim];
+                        hh_right3_native(h0, h1, h2, w1, wave_w2[q], tau);
+                    } else {
+                        let h1 = &mut rest_h[..lr_lim];
+                        hh_right2_native(h0, h1, w1, tau);
+                    }
+                }
+            }
+
             if w_top == ilo
                 && w >= 4
-                && let Some(m_next) = b_pos[..nbm].iter().position(|p| p.is_none())
+                && let Some(m_new) = (0..nbm).find(|&m| b_pos[m].is_none())
             {
-                let space_clear = if m_next == 0 {
-                    true
-                } else {
-                    match b_pos[m_next - 1] {
-                        Some(prev_k) => prev_k >= ilo + 4,
+                let space_clear = m_new == 0
+                    || match b_pos[m_new - 1] {
+                        Some(pk) => pk >= ilo + 4,
                         None => false,
-                    }
-                };
-                if space_clear {
-                    let h00 = h_win[0];
-                    let h10 = h_win[1];
-                    let h01 = h_win[w];
-                    let h11 = h_win[1 + w];
-                    let h21 = h_win[2 + w];
-                    let c0 = (h00 * h00 - tr[m_next] * h00 + det[m_next]) + h01 * h10;
-                    let c1 = h10 * (h00 + h11 - tr[m_next]);
-                    let c2 = h10 * h21;
-                    let sc = c0.abs() + c1.abs() + c2.abs();
-                    let u_init = if sc > 0.0 {
-                        [c0 / sc, c1 / sc, c2 / sc]
-                    } else {
-                        [1.0, 0.0, 0.0]
                     };
-                    let (_, w1, w2, tau) = householder_tiny(u_init, 3);
+                if space_clear {
+                    let h00 = num_traits::ToPrimitive::to_f64(&h_win[0]).unwrap_or(0.0);
+                    let h10 = num_traits::ToPrimitive::to_f64(&h_win[1]).unwrap_or(0.0);
+                    let h01 = num_traits::ToPrimitive::to_f64(&h_win[ld_win]).unwrap_or(0.0);
+                    let h11 = num_traits::ToPrimitive::to_f64(&h_win[1 + ld_win]).unwrap_or(0.0);
+                    let h21 = num_traits::ToPrimitive::to_f64(&h_win[2 + ld_win]).unwrap_or(0.0);
+                    let c0 = (h00 * h00 - tr[m_new] * h00 + det[m_new]) + h01 * h10;
+                    let c1 = h10 * (h00 + h11 - tr[m_new]);
+                    let c2 = h10 * h21;
+                    let (_, w1, w2, tau) = householder_tiny([c0, c1, c2], 3);
                     if tau != 0.0 {
-                        let lr_lim = 4usize.min(w);
-                        apply_householder_tiny_banded(
+                        let lr_lim = 4.min(w);
+                        apply_householder_h_only(
                             w,
+                            ld_win,
                             &mut h_win,
-                            &mut u_loc[..w * w],
                             &mut col_lo[..w],
                             &mut col_hi[..w],
+                            &mut ref_meta,
+                            &mut ref_coeffs,
                             0,
                             3,
                             w1,
@@ -3155,7 +4729,7 @@ fn gpu_multishift_qr_sweep<F: Float + CubeElement + num_traits::Float>(
                             lr_lim,
                         );
                     }
-                    b_pos[m_next] = Some(ilo + 1);
+                    b_pos[m_new] = Some(ilo + 1);
                     moved_any = true;
                     window_moved = true;
                 }
@@ -3167,21 +4741,26 @@ fn gpu_multishift_qr_sweep<F: Float + CubeElement + num_traits::Float>(
         }
 
         if window_moved {
-            gpu_insert_submatrix_f64(client, h_dev, ldh, w_top, w_top, w, w, &h_win);
-            gpu_apply_orth_updates(
-                client,
-                n,
-                ldh,
-                h_dev,
-                q_dev.as_deref_mut(),
-                src_dev,
-                work_dev,
-                w_top,
-                w_bot,
-                row_top,
-                col_end,
-                &u_loc[..w * w],
-            );
+            let num_refs = ref_meta.len() / 2;
+            let w4 = (w + 3) & !3;
+            if num_refs > 0 {
+                accumulate_bulge_u_cpu(
+                    w,
+                    w4,
+                    &ref_meta,
+                    &ref_coeffs,
+                    &mut u_pad[..w4 * w4],
+                    &mut strip_scratch,
+                );
+            }
+            gpu_insert_submatrix_native(client, h_dev, ldh, w_top, w_top, w, w, ld_win, &h_win);
+            if num_refs > 0 {
+                let cur_u_dev = DeviceVec::<F>::from_slice(client, &u_pad[..w4 * w4]);
+                gpu_apply_orth_left_dev(
+                    client, ldh, h_dev, src_dev, work_dev, &cur_u_dev, w_top, w_bot, col_end,
+                );
+                pending_right = Some((w_top, w_bot, cur_u_dev));
+            }
         }
 
         let min_active = b_pos[..nbm]
@@ -3191,7 +4770,7 @@ fn gpu_multishift_qr_sweep<F: Float + CubeElement + num_traits::Float>(
             .min();
         match min_active {
             Some(k_min) => {
-                let next_top = k_min.saturating_sub(1).max(ilo).min(w_top + step);
+                let next_top = k_min.saturating_sub(1).max(ilo);
                 if next_top <= w_top {
                     if w_bot == ihi {
                         break;
@@ -3208,6 +4787,12 @@ fn gpu_multishift_qr_sweep<F: Float + CubeElement + num_traits::Float>(
                 w_top = ilo;
             }
         }
+    }
+
+    if let Some((p_top, p_bot, p_u_dev)) = pending_right.take() {
+        gpu_apply_orth_right_dev(
+            client, n, ldh, h_dev, q_dev, src_dev, work_dev, &p_u_dev, p_top, p_bot, row_top,
+        );
     }
 
     Ok(())
@@ -3491,6 +5076,89 @@ struct BalanceInfo {
     /// for `ilo <= i < ihi`, `scale[i]` stores the exact power-of-2 diagonal scaling `D_ii`.
     perm: Vec<usize>,
     scale: Vec<f64>,
+}
+
+/// Fast GPU check (`< 0.25 ms`, `4 * n` readback) determining whether Parlett–Reinsch balancing
+/// (`dgebal('B')`) is guaranteed to be the identity (`ilo = 0, ihi = n, scale = 1`).
+///
+/// Returns `Ok(true)` iff no row/column is isolated (`row_sum > 0 && col_sum > 0`) and no index
+/// triggers a radix-2 scaling step on the first pass (with a conservative `0.96` margin in `f32`).
+/// Returns `Ok(false)` whenever any permutation, scaling, or non-finite entry is detected so the
+/// caller falls back to full `f64` [`cpu_gebal`].
+fn gpu_try_identity_gebal<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    a: &DenseMatrix<F>,
+) -> Result<bool> {
+    let n = a.nrows();
+    if n <= 1 {
+        return Ok(true);
+    }
+    let stats_dev = DeviceVec::<F>::uninit(client, 4 * n);
+    let (use_plane, num_warps) = plane_reduce_params(client);
+    unsafe {
+        gebal_stats_kernel::launch_unchecked::<F>(
+            client,
+            CubeCount::Static(n as u32, 1, 1),
+            CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+            a.as_array_arg(),
+            stats_dev.as_array_arg(),
+            n as u32,
+            a.ld() as u32,
+            REDUCE_BLOCK_SIZE as usize,
+            use_plane,
+            num_warps,
+        );
+    }
+    let raw = stats_dev.to_vec(client)?;
+
+    const RADIX: f64 = 2.0;
+    let factor = if size_of::<F>() == 4 { 0.96 } else { 0.95 };
+    let sfmin1 = f64::MIN_POSITIVE / f64::EPSILON;
+    let sfmax1 = 1.0 / sfmin1;
+    let sfmin2 = sfmin1 * RADIX;
+    let sfmax2 = 1.0 / sfmin2;
+
+    for i in 0..n {
+        let mut c = num_traits::ToPrimitive::to_f64(&raw[i]).unwrap_or(0.0);
+        let mut r = num_traits::ToPrimitive::to_f64(&raw[n + i]).unwrap_or(0.0);
+        let mut ca = num_traits::ToPrimitive::to_f64(&raw[2 * n + i]).unwrap_or(0.0);
+        let mut ra = num_traits::ToPrimitive::to_f64(&raw[3 * n + i]).unwrap_or(0.0);
+        if !c.is_finite() || !r.is_finite() || !ca.is_finite() || !ra.is_finite() {
+            return Ok(false);
+        }
+        if c == 0.0 || r == 0.0 {
+            // Isolated row or column -> needs permutation in `cpu_gebal`.
+            return Ok(false);
+        }
+        let mut g = r / RADIX;
+        let mut f = 1.0f64;
+        let s = c + r;
+        while c < g && f.max(c).max(ca) < sfmax2 && r.min(g).min(ra) > sfmin2 {
+            f *= RADIX;
+            c *= RADIX;
+            ca *= RADIX;
+            r /= RADIX;
+            g /= RADIX;
+            ra /= RADIX;
+        }
+        g = c / RADIX;
+        while g >= r && r.max(ra) < sfmax2 && f.min(c).min(g).min(ca) > sfmin2 {
+            f /= RADIX;
+            c /= RADIX;
+            g /= RADIX;
+            ca /= RADIX;
+            r *= RADIX;
+            ra *= RADIX;
+        }
+        if f != 1.0
+            && c + r < factor * s
+            && !(f < 1.0 && f <= sfmin1)
+            && !(f > 1.0 && 1.0 >= sfmax1 / f)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Parlett-Reinsch balancing (`dgebal('B')`): isolates trivial eigenvalues via permutations into
@@ -3808,8 +5476,54 @@ fn schur_block_starts(n: usize, s: &[f64]) -> (Vec<bool>, Vec<(usize, bool)>) {
     (is_2x2_first, blocks)
 }
 
+/// Partition Schur eigenvalue blocks into up to `max_threads` contiguous column ranges with
+/// approximately equal quadratic triangular-solve work (`O(k^2)` for right, `O((n - k)^2)` for left).
+fn partition_schur_blocks_by_work(
+    blocks: &[(usize, bool)],
+    n: usize,
+    max_threads: usize,
+    is_right: bool,
+) -> Vec<usize> {
+    let mut split_points = Vec::with_capacity(max_threads + 1);
+    split_points.push(0usize);
+    if max_threads <= 1 || blocks.is_empty() {
+        split_points.push(n);
+        return split_points;
+    }
+    let block_work = |k: usize, is_2x2: bool| -> u64 {
+        let len = if is_right { k + 1 } else { n - k } as u64;
+        let mult = if is_2x2 { 2u64 } else { 1u64 };
+        len * len * mult + 16
+    };
+    let total_work: u64 = blocks
+        .iter()
+        .map(|&(k, is_2x2)| block_work(k, is_2x2))
+        .sum();
+    let mut acc = 0u64;
+    let mut next_t = 1usize;
+    for &(k, is_2x2) in blocks {
+        if next_t < max_threads && acc * (max_threads as u64) >= total_work * (next_t as u64) {
+            if k > *split_points.last().unwrap() {
+                split_points.push(k);
+            }
+            while next_t < max_threads && acc * (max_threads as u64) >= total_work * (next_t as u64)
+            {
+                next_t += 1;
+            }
+        }
+        acc += block_work(k, is_2x2);
+    }
+    if *split_points.last().unwrap() < n {
+        split_points.push(n);
+    }
+    split_points
+}
+
 /// Compute right eigenvectors of an `n x n` real Schur matrix `s` (`T Y_R = Y_R \Lambda`),
 /// parallelized across independent eigenvalue blocks via `std::thread::scope`.
+///
+/// Uses column-oriented unit-stride AXPY updates on column-major `s` (avoiding stride-`n`
+/// L1 cache aliasing) and `k^2`-balanced thread partitioning with reused thread-local scratch.
 fn cpu_schur_right_eigenvectors_parallel(n: usize, s: &[f64]) -> Vec<f64> {
     let mut vecs = vec![0.0f64; n * n];
     if n == 0 {
@@ -3822,63 +5536,82 @@ fn cpu_schur_right_eigenvectors_parallel(n: usize, s: &[f64]) -> Vec<f64> {
     let tiny = (f64::EPSILON * s_norm).max(1.0e-300);
     let (is_2x2_first, blocks) = schur_block_starts(n, s);
 
-    let compute_block = |k: usize, is_2x2: bool, out: &mut [f64]| {
+    let compute_block = |k: usize,
+                         is_2x2: bool,
+                         out: &mut [f64],
+                         xr: &mut [f64],
+                         xi: &mut [f64],
+                         rhs_r: &mut [f64],
+                         rhs_i: &mut [f64]| {
         if !is_2x2 {
             let lam = s[k + k * n];
-            let mut x = vec![0.0f64; k + 1];
-            x[k] = 1.0;
+            xr[k] = 1.0;
+            let col_k = &s[k * n..k * n + k];
+            for r in 0..k {
+                rhs_r[r] = -col_k[r];
+            }
             let mut i = k;
             while i > 0 {
                 if i >= 2 && is_2x2_first[i - 2] {
                     let r0 = i - 2;
                     let r1 = i - 1;
-                    let mut rhs0 = 0.0f64;
-                    let mut rhs1 = 0.0f64;
-                    for (m, &xm) in x.iter().enumerate().take(k + 1).skip(i) {
-                        rhs0 -= s[r0 + m * n] * xm;
-                        rhs1 -= s[r1 + m * n] * xm;
-                    }
                     let mut sys = [[0.0f64; 4]; 4];
                     sys[0][0] = s[r0 + r0 * n] - lam;
                     sys[0][1] = s[r0 + r1 * n];
                     sys[1][0] = s[r1 + r0 * n];
                     sys[1][1] = s[r1 + r1 * n] - lam;
-                    let (sol, sc) = solve_tiny_sys(2, sys, [rhs0, rhs1, 0.0, 0.0]);
+                    let (sol, sc) = solve_tiny_sys(2, sys, [rhs_r[r0], rhs_r[r1], 0.0, 0.0]);
                     if sc != 1.0 {
-                        for xm in x.iter_mut().take(k + 1).skip(i) {
+                        for xm in &mut xr[i..=k] {
                             *xm *= sc;
                         }
+                        for rv in &mut rhs_r[..r0] {
+                            *rv *= sc;
+                        }
                     }
-                    x[r0] = sol[0];
-                    x[r1] = sol[1];
+                    let s0 = sol[0];
+                    let s1 = sol[1];
+                    xr[r0] = s0;
+                    xr[r1] = s1;
+                    if r0 > 0 && (s0 != 0.0 || s1 != 0.0) {
+                        let col0 = &s[r0 * n..r0 * n + r0];
+                        let col1 = &s[r1 * n..r1 * n + r0];
+                        for r in 0..r0 {
+                            rhs_r[r] -= col0[r] * s0 + col1[r] * s1;
+                        }
+                    }
                     i -= 2;
                 } else {
                     let r0 = i - 1;
-                    let mut rhs = 0.0f64;
-                    for (m, &xm) in x.iter().enumerate().take(k + 1).skip(i) {
-                        rhs -= s[r0 + m * n] * xm;
-                    }
                     let mut diag = s[r0 + r0 * n] - lam;
                     if diag.abs() < tiny {
                         diag = tiny.copysign(diag);
                     }
-                    let val = rhs / diag;
+                    let mut val = rhs_r[r0] / diag;
                     if val.abs() > 1.0e100 {
                         let sc = 1.0 / val.abs();
-                        for xm in x.iter_mut().take(k + 1).skip(i) {
+                        for xm in &mut xr[i..=k] {
                             *xm *= sc;
                         }
-                        x[r0] = val * sc;
-                    } else {
-                        x[r0] = val;
+                        for rv in &mut rhs_r[..r0] {
+                            *rv *= sc;
+                        }
+                        val *= sc;
+                    }
+                    xr[r0] = val;
+                    if r0 > 0 && val != 0.0 {
+                        let col0 = &s[r0 * n..r0 * n + r0];
+                        for r in 0..r0 {
+                            rhs_r[r] -= col0[r] * val;
+                        }
                     }
                     i -= 1;
                 }
             }
-            let norm = x.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let norm = xr[..=k].iter().map(|v| v * v).sum::<f64>().sqrt();
             let inv = if norm > 0.0 { 1.0 / norm } else { 1.0 };
             for r in 0..=k {
-                out[r] = x[r] * inv;
+                out[r] = xr[r] * inv;
             }
         } else {
             let a = s[k + k * n];
@@ -3889,16 +5622,29 @@ fn cpu_schur_right_eigenvectors_parallel(n: usize, s: &[f64]) -> Vec<f64> {
             let disc = 0.25 * (a - d) * (a - d) + b * c;
             let beta = if disc < 0.0 { (-disc).sqrt() } else { 0.0 };
 
-            let mut xr = vec![0.0f64; k + 2];
-            let mut xi = vec![0.0f64; k + 2];
             if b.abs() >= c.abs() {
                 xr[k] = b;
+                xi[k] = 0.0;
                 xr[k + 1] = alpha - a;
                 xi[k + 1] = beta;
             } else {
                 xr[k] = alpha - d;
                 xi[k] = beta;
                 xr[k + 1] = c;
+                xi[k + 1] = 0.0;
+            }
+
+            let col_k = &s[k * n..k * n + k];
+            let col_k1 = &s[(k + 1) * n..(k + 1) * n + k];
+            let xrk = xr[k];
+            let xrk1 = xr[k + 1];
+            let xik = xi[k];
+            let xik1 = xi[k + 1];
+            for r in 0..k {
+                let sk = col_k[r];
+                let sk1 = col_k1[r];
+                rhs_r[r] = -(sk * xrk + sk1 * xrk1);
+                rhs_i[r] = -(sk * xik + sk1 * xik1);
             }
 
             let mut i = k;
@@ -3906,13 +5652,7 @@ fn cpu_schur_right_eigenvectors_parallel(n: usize, s: &[f64]) -> Vec<f64> {
                 if i >= 2 && is_2x2_first[i - 2] {
                     let r0 = i - 2;
                     let r1 = i - 1;
-                    let mut rhs = [0.0f64; 4];
-                    for m in i..=(k + 1) {
-                        rhs[0] -= s[r0 + m * n] * xr[m];
-                        rhs[1] -= s[r1 + m * n] * xr[m];
-                        rhs[2] -= s[r0 + m * n] * xi[m];
-                        rhs[3] -= s[r1 + m * n] * xi[m];
-                    }
+                    let rhs = [rhs_r[r0], rhs_r[r1], rhs_i[r0], rhs_i[r1]];
                     let t00 = s[r0 + r0 * n] - alpha;
                     let t01 = s[r0 + r1 * n];
                     let t10 = s[r1 + r0 * n];
@@ -3929,28 +5669,42 @@ fn cpu_schur_right_eigenvectors_parallel(n: usize, s: &[f64]) -> Vec<f64> {
                             xr[m] *= sc;
                             xi[m] *= sc;
                         }
+                        for r in 0..r0 {
+                            rhs_r[r] *= sc;
+                            rhs_i[r] *= sc;
+                        }
                     }
-                    xr[r0] = sol[0];
-                    xr[r1] = sol[1];
-                    xi[r0] = sol[2];
-                    xi[r1] = sol[3];
+                    let sr0 = sol[0];
+                    let sr1 = sol[1];
+                    let si0 = sol[2];
+                    let si1 = sol[3];
+                    xr[r0] = sr0;
+                    xr[r1] = sr1;
+                    xi[r0] = si0;
+                    xi[r1] = si1;
+                    if r0 > 0 {
+                        let col0 = &s[r0 * n..r0 * n + r0];
+                        let col1 = &s[r1 * n..r1 * n + r0];
+                        for r in 0..r0 {
+                            let c0 = col0[r];
+                            let c1 = col1[r];
+                            rhs_r[r] -= c0 * sr0 + c1 * sr1;
+                            rhs_i[r] -= c0 * si0 + c1 * si1;
+                        }
+                    }
                     i -= 2;
                 } else {
                     let r0 = i - 1;
-                    let mut rhs_r = 0.0f64;
-                    let mut rhs_i = 0.0f64;
-                    for m in i..=(k + 1) {
-                        rhs_r -= s[r0 + m * n] * xr[m];
-                        rhs_i -= s[r0 + m * n] * xi[m];
-                    }
                     let dr = s[r0 + r0 * n] - alpha;
                     let di = -beta;
                     let mut denom = dr * dr + di * di;
                     if denom < tiny * tiny {
                         denom = tiny * tiny;
                     }
-                    let vr = (rhs_r * dr + rhs_i * di) / denom;
-                    let vi = (rhs_i * dr - rhs_r * di) / denom;
+                    let rr = rhs_r[r0];
+                    let ri = rhs_i[r0];
+                    let mut vr = (rr * dr + ri * di) / denom;
+                    let mut vi = (ri * dr - rr * di) / denom;
                     let mag = vr.hypot(vi);
                     if mag > 1.0e100 {
                         let sc = 1.0 / mag;
@@ -3958,18 +5712,29 @@ fn cpu_schur_right_eigenvectors_parallel(n: usize, s: &[f64]) -> Vec<f64> {
                             xr[m] *= sc;
                             xi[m] *= sc;
                         }
-                        xr[r0] = vr * sc;
-                        xi[r0] = vi * sc;
-                    } else {
-                        xr[r0] = vr;
-                        xi[r0] = vi;
+                        for r in 0..r0 {
+                            rhs_r[r] *= sc;
+                            rhs_i[r] *= sc;
+                        }
+                        vr *= sc;
+                        vi *= sc;
+                    }
+                    xr[r0] = vr;
+                    xi[r0] = vi;
+                    if r0 > 0 && (vr != 0.0 || vi != 0.0) {
+                        let col0 = &s[r0 * n..r0 * n + r0];
+                        for r in 0..r0 {
+                            let c0 = col0[r];
+                            rhs_r[r] -= c0 * vr;
+                            rhs_i[r] -= c0 * vi;
+                        }
                     }
                     i -= 1;
                 }
             }
 
-            let norm = (xr.iter().map(|v| v * v).sum::<f64>()
-                + xi.iter().map(|v| v * v).sum::<f64>())
+            let norm = (xr[..=(k + 1)].iter().map(|v| v * v).sum::<f64>()
+                + xi[..=(k + 1)].iter().map(|v| v * v).sum::<f64>())
             .sqrt();
             let inv = if norm > 0.0 { 1.0 / norm } else { 1.0 };
             for r in 0..=(k + 1) {
@@ -3980,9 +5745,21 @@ fn cpu_schur_right_eigenvectors_parallel(n: usize, s: &[f64]) -> Vec<f64> {
     };
 
     if n < 96 {
+        let mut xr = vec![0.0f64; n];
+        let mut xi = vec![0.0f64; n];
+        let mut rhs_r = vec![0.0f64; n];
+        let mut rhs_i = vec![0.0f64; n];
         for &(k, is_2x2) in &blocks {
             let cols = if is_2x2 { 2 } else { 1 };
-            compute_block(k, is_2x2, &mut vecs[k * n..(k + cols) * n]);
+            compute_block(
+                k,
+                is_2x2,
+                &mut vecs[k * n..(k + cols) * n],
+                &mut xr,
+                &mut xi,
+                &mut rhs_r,
+                &mut rhs_i,
+            );
         }
         return vecs;
     }
@@ -3991,25 +5768,7 @@ fn cpu_schur_right_eigenvectors_parallel(n: usize, s: &[f64]) -> Vec<f64> {
         .map(|p| p.get())
         .unwrap_or(1)
         .min(16);
-    // Partition blocks into `max_threads` contiguous column ranges so each thread owns a
-    // disjoint `&mut [f64]` slice of `vecs` without `unsafe`.
-    let mut split_points = Vec::with_capacity(max_threads + 1);
-    split_points.push(0usize);
-    let b_per_t = blocks.len().div_ceil(max_threads);
-    for t in 1..max_threads {
-        let b_idx = (t * b_per_t).min(blocks.len());
-        let col = if b_idx < blocks.len() {
-            blocks[b_idx].0
-        } else {
-            n
-        };
-        if col > *split_points.last().unwrap() {
-            split_points.push(col);
-        }
-    }
-    if *split_points.last().unwrap() < n {
-        split_points.push(n);
-    }
+    let split_points = partition_schur_blocks_by_work(&blocks, n, max_threads, true);
 
     std::thread::scope(|scope| {
         let mut rest = &mut vecs[..];
@@ -4021,11 +5780,23 @@ fn cpu_schur_right_eigenvectors_parallel(n: usize, s: &[f64]) -> Vec<f64> {
             let blocks_ref = &blocks;
             let cb = &compute_block;
             scope.spawn(move || {
+                let mut xr = vec![0.0f64; n];
+                let mut xi = vec![0.0f64; n];
+                let mut rhs_r = vec![0.0f64; n];
+                let mut rhs_i = vec![0.0f64; n];
                 for &(k, is_2x2) in blocks_ref {
                     if k >= start_col && k < end_col {
                         let cols = if is_2x2 { 2 } else { 1 };
                         let local = k - start_col;
-                        cb(k, is_2x2, &mut chunk[local * n..(local + cols) * n]);
+                        cb(
+                            k,
+                            is_2x2,
+                            &mut chunk[local * n..(local + cols) * n],
+                            &mut xr,
+                            &mut xi,
+                            &mut rhs_r,
+                            &mut rhs_i,
+                        );
                     }
                 }
             });
@@ -4050,183 +5821,209 @@ fn cpu_schur_left_eigenvectors_parallel(n: usize, s: &[f64]) -> Vec<f64> {
     let tiny = (f64::EPSILON * s_norm).max(1.0e-300);
     let (is_2x2_first, blocks) = schur_block_starts(n, s);
 
-    // Note: in `s`, `s[r + c * n]` is T_{r,c}, so `(T^T)_{r,c} = s[c + r * n]`.
-    let compute_block = |k: usize, is_2x2: bool, out: &mut [f64]| {
-        if !is_2x2 {
-            let lam = s[k + k * n];
-            let mut x = vec![0.0f64; n];
-            x[k] = 1.0;
-            let mut i = k + 1;
-            while i < n {
-                if is_2x2_first[i] {
-                    // 2x2 diagonal block of T^T at rows/cols (i, i+1):
-                    // [T_{i,i} - lam,   T_{i+1,i}    ] [x_i  ] = -[sum_{m=k..i} T_{m,i}   x_m]
-                    // [T_{i,i+1},       T_{i+1,i+1}-lam] [x_{i+1}]   [sum_{m=k..i} T_{m,i+1} x_m]
-                    let r0 = i;
-                    let r1 = i + 1;
-                    let mut rhs0 = 0.0f64;
-                    let mut rhs1 = 0.0f64;
-                    for (m, &xm) in x.iter().enumerate().take(i).skip(k) {
-                        rhs0 -= s[m + r0 * n] * xm;
-                        rhs1 -= s[m + r1 * n] * xm;
-                    }
-                    let mut sys = [[0.0f64; 4]; 4];
-                    sys[0][0] = s[r0 + r0 * n] - lam;
-                    sys[0][1] = s[r1 + r0 * n];
-                    sys[1][0] = s[r0 + r1 * n];
-                    sys[1][1] = s[r1 + r1 * n] - lam;
-                    let (sol, sc) = solve_tiny_sys(2, sys, [rhs0, rhs1, 0.0, 0.0]);
-                    if sc != 1.0 {
-                        for xm in x.iter_mut().take(i).skip(k) {
-                            *xm *= sc;
+    // Note: in `s`, `s[r + c * n]` is T_{r,c}, so `(T^T)_{r,c} = s[c + r * n]` (unit-stride in `c`).
+    let compute_block =
+        |k: usize, is_2x2: bool, out: &mut [f64], ur: &mut [f64], ui: &mut [f64]| {
+            if !is_2x2 {
+                let lam = s[k + k * n];
+                ur[k] = 1.0;
+                let mut i = k + 1;
+                while i < n {
+                    if is_2x2_first[i] {
+                        // 2x2 diagonal block of T^T at rows/cols (i, i+1):
+                        // [T_{i,i} - lam,   T_{i+1,i}    ] [x_i  ] = -[sum_{m=k..i} T_{m,i}   x_m]
+                        // [T_{i,i+1},       T_{i+1,i+1}-lam] [x_{i+1}]   [sum_{m=k..i} T_{m,i+1} x_m]
+                        let r0 = i;
+                        let r1 = i + 1;
+                        let col0 = &s[r0 * n + k..r0 * n + i];
+                        let col1 = &s[r1 * n + k..r1 * n + i];
+                        let xk = &ur[k..i];
+                        let mut rhs0 = 0.0f64;
+                        let mut rhs1 = 0.0f64;
+                        for idx in 0..xk.len() {
+                            let xm = xk[idx];
+                            rhs0 -= col0[idx] * xm;
+                            rhs1 -= col1[idx] * xm;
                         }
-                    }
-                    x[r0] = sol[0];
-                    x[r1] = sol[1];
-                    i += 2;
-                } else {
-                    let r0 = i;
-                    let mut rhs = 0.0f64;
-                    for (m, &xm) in x.iter().enumerate().take(i).skip(k) {
-                        rhs -= s[m + r0 * n] * xm;
-                    }
-                    let mut diag = s[r0 + r0 * n] - lam;
-                    if diag.abs() < tiny {
-                        diag = tiny.copysign(diag);
-                    }
-                    let val = rhs / diag;
-                    if val.abs() > 1.0e100 {
-                        let sc = 1.0 / val.abs();
-                        for xm in x.iter_mut().take(i).skip(k) {
-                            *xm *= sc;
+                        let mut sys = [[0.0f64; 4]; 4];
+                        sys[0][0] = s[r0 + r0 * n] - lam;
+                        sys[0][1] = s[r1 + r0 * n];
+                        sys[1][0] = s[r0 + r1 * n];
+                        sys[1][1] = s[r1 + r1 * n] - lam;
+                        let (sol, sc) = solve_tiny_sys(2, sys, [rhs0, rhs1, 0.0, 0.0]);
+                        if sc != 1.0 {
+                            for xm in &mut ur[k..i] {
+                                *xm *= sc;
+                            }
                         }
-                        x[r0] = val * sc;
+                        ur[r0] = sol[0];
+                        ur[r1] = sol[1];
+                        i += 2;
                     } else {
-                        x[r0] = val;
+                        let r0 = i;
+                        let col0 = &s[r0 * n + k..r0 * n + i];
+                        let xk = &ur[k..i];
+                        let mut rhs = 0.0f64;
+                        for idx in 0..xk.len() {
+                            rhs -= col0[idx] * xk[idx];
+                        }
+                        let mut diag = s[r0 + r0 * n] - lam;
+                        if diag.abs() < tiny {
+                            diag = tiny.copysign(diag);
+                        }
+                        let val = rhs / diag;
+                        if val.abs() > 1.0e100 {
+                            let sc = 1.0 / val.abs();
+                            for xm in &mut ur[k..i] {
+                                *xm *= sc;
+                            }
+                            ur[r0] = val * sc;
+                        } else {
+                            ur[r0] = val;
+                        }
+                        i += 1;
                     }
-                    i += 1;
                 }
-            }
-            let norm = x[k..n].iter().map(|v| v * v).sum::<f64>().sqrt();
-            let inv = if norm > 0.0 { 1.0 / norm } else { 1.0 };
-            for r in k..n {
-                out[r] = x[r] * inv;
-            }
-        } else {
-            // Complex conjugate pair at (k, k+1): lambda = alpha + i*beta (beta > 0).
-            // Left eigenvector y_L = ur + i*ui satisfies T^T (ur + i*ui) = (alpha - i*beta)(ur + i*ui):
-            //   (T^T - alpha I) ur - beta ui = 0   =>  (T^T - alpha I) ur - beta ui = rhs_r
-            //    beta ur + (T^T - alpha I) ui = 0  =>   beta ur + (T^T - alpha I) ui = rhs_i
-            let a = s[k + k * n];
-            let b = s[k + (k + 1) * n];
-            let c = s[(k + 1) + k * n];
-            let d = s[(k + 1) + (k + 1) * n];
-            let alpha = 0.5 * (a + d);
-            let disc = 0.25 * (a - d) * (a - d) + b * c;
-            let beta = if disc < 0.0 { (-disc).sqrt() } else { 0.0 };
-
-            let mut ur = vec![0.0f64; n];
-            let mut ui = vec![0.0f64; n];
-            // Solve 2x2 block: [a - alpha, c; b, d - alpha] (ur + i*ui) = -i*beta (ur + i*ui)
-            // Row 0: (a - alpha + i*beta) u0 + c u1 = 0
-            // Row 1: b u0 + (d - alpha + i*beta) u1 = 0
-            if c.abs() >= b.abs() {
-                // Choose u0 = c, u1 = -(a - alpha) - i*beta = (alpha - a) - i*beta
-                ur[k] = c;
-                ur[k + 1] = alpha - a;
-                ui[k + 1] = -beta;
+                let norm = ur[k..n].iter().map(|v| v * v).sum::<f64>().sqrt();
+                let inv = if norm > 0.0 { 1.0 / norm } else { 1.0 };
+                for r in k..n {
+                    out[r] = ur[r] * inv;
+                }
             } else {
-                // Choose u1 = b, u0 = (alpha - d) - i*beta
-                ur[k] = alpha - d;
-                ui[k] = -beta;
-                ur[k + 1] = b;
-            }
+                // Complex conjugate pair at (k, k+1): lambda = alpha + i*beta (beta > 0).
+                // Left eigenvector y_L = ur + i*ui satisfies T^T (ur + i*ui) = (alpha - i*beta)(ur + i*ui):
+                //   (T^T - alpha I) ur - beta ui = 0   =>  (T^T - alpha I) ur - beta ui = rhs_r
+                //    beta ur + (T^T - alpha I) ui = 0  =>   beta ur + (T^T - alpha I) ui = rhs_i
+                let a = s[k + k * n];
+                let b = s[k + (k + 1) * n];
+                let c = s[(k + 1) + k * n];
+                let d = s[(k + 1) + (k + 1) * n];
+                let alpha = 0.5 * (a + d);
+                let disc = 0.25 * (a - d) * (a - d) + b * c;
+                let beta = if disc < 0.0 { (-disc).sqrt() } else { 0.0 };
 
-            let mut i = k + 2;
-            while i < n {
-                if is_2x2_first[i] {
-                    let r0 = i;
-                    let r1 = i + 1;
-                    let mut rhs = [0.0f64; 4];
-                    for m in k..i {
-                        rhs[0] -= s[m + r0 * n] * ur[m];
-                        rhs[1] -= s[m + r1 * n] * ur[m];
-                        rhs[2] -= s[m + r0 * n] * ui[m];
-                        rhs[3] -= s[m + r1 * n] * ui[m];
-                    }
-                    let t00 = s[r0 + r0 * n] - alpha;
-                    let t01 = s[r1 + r0 * n];
-                    let t10 = s[r0 + r1 * n];
-                    let t11 = s[r1 + r1 * n] - alpha;
-                    // (T^T - alpha I) ur - beta ui = rhs_r
-                    //  beta ur + (T^T - alpha I) ui = rhs_i
-                    let sys = [
-                        [t00, t01, -beta, 0.0],
-                        [t10, t11, 0.0, -beta],
-                        [beta, 0.0, t00, t01],
-                        [0.0, beta, t10, t11],
-                    ];
-                    let (sol, sc) = solve_tiny_sys(4, sys, rhs);
-                    if sc != 1.0 {
-                        for m in k..i {
-                            ur[m] *= sc;
-                            ui[m] *= sc;
-                        }
-                    }
-                    ur[r0] = sol[0];
-                    ur[r1] = sol[1];
-                    ui[r0] = sol[2];
-                    ui[r1] = sol[3];
-                    i += 2;
+                // Solve 2x2 block: [a - alpha, c; b, d - alpha] (ur + i*ui) = -i*beta (ur + i*ui)
+                // Row 0: (a - alpha + i*beta) u0 + c u1 = 0
+                // Row 1: b u0 + (d - alpha + i*beta) u1 = 0
+                if c.abs() >= b.abs() {
+                    // Choose u0 = c, u1 = -(a - alpha) - i*beta = (alpha - a) - i*beta
+                    ur[k] = c;
+                    ui[k] = 0.0;
+                    ur[k + 1] = alpha - a;
+                    ui[k + 1] = -beta;
                 } else {
-                    // ((T_{ii} - alpha) + i*beta) * (ur + i*ui) = rhs_r + i*rhs_i
-                    let r0 = i;
-                    let mut rhs_r = 0.0f64;
-                    let mut rhs_i = 0.0f64;
-                    for m in k..i {
-                        rhs_r -= s[m + r0 * n] * ur[m];
-                        rhs_i -= s[m + r0 * n] * ui[m];
-                    }
-                    let dr = s[r0 + r0 * n] - alpha;
-                    let di = beta;
-                    let mut denom = dr * dr + di * di;
-                    if denom < tiny * tiny {
-                        denom = tiny * tiny;
-                    }
-                    let vr = (rhs_r * dr + rhs_i * di) / denom;
-                    let vi = (rhs_i * dr - rhs_r * di) / denom;
-                    let mag = vr.hypot(vi);
-                    if mag > 1.0e100 {
-                        let sc = 1.0 / mag;
-                        for m in k..i {
-                            ur[m] *= sc;
-                            ui[m] *= sc;
+                    // Choose u1 = b, u0 = (alpha - d) - i*beta
+                    ur[k] = alpha - d;
+                    ui[k] = -beta;
+                    ur[k + 1] = b;
+                    ui[k + 1] = 0.0;
+                }
+
+                let mut i = k + 2;
+                while i < n {
+                    if is_2x2_first[i] {
+                        let r0 = i;
+                        let r1 = i + 1;
+                        let col0 = &s[r0 * n + k..r0 * n + i];
+                        let col1 = &s[r1 * n + k..r1 * n + i];
+                        let urk = &ur[k..i];
+                        let uik = &ui[k..i];
+                        let mut rhs = [0.0f64; 4];
+                        for idx in 0..urk.len() {
+                            let s0 = col0[idx];
+                            let s1 = col1[idx];
+                            let vr = urk[idx];
+                            let vi = uik[idx];
+                            rhs[0] -= s0 * vr;
+                            rhs[1] -= s1 * vr;
+                            rhs[2] -= s0 * vi;
+                            rhs[3] -= s1 * vi;
                         }
-                        ur[r0] = vr * sc;
-                        ui[r0] = vi * sc;
+                        let t00 = s[r0 + r0 * n] - alpha;
+                        let t01 = s[r1 + r0 * n];
+                        let t10 = s[r0 + r1 * n];
+                        let t11 = s[r1 + r1 * n] - alpha;
+                        // (T^T - alpha I) ur - beta ui = rhs_r
+                        //  beta ur + (T^T - alpha I) ui = rhs_i
+                        let sys = [
+                            [t00, t01, -beta, 0.0],
+                            [t10, t11, 0.0, -beta],
+                            [beta, 0.0, t00, t01],
+                            [0.0, beta, t10, t11],
+                        ];
+                        let (sol, sc) = solve_tiny_sys(4, sys, rhs);
+                        if sc != 1.0 {
+                            for m in k..i {
+                                ur[m] *= sc;
+                                ui[m] *= sc;
+                            }
+                        }
+                        ur[r0] = sol[0];
+                        ur[r1] = sol[1];
+                        ui[r0] = sol[2];
+                        ui[r1] = sol[3];
+                        i += 2;
                     } else {
-                        ur[r0] = vr;
-                        ui[r0] = vi;
+                        // ((T_{ii} - alpha) + i*beta) * (ur + i*ui) = rhs_r + i*rhs_i
+                        let r0 = i;
+                        let col0 = &s[r0 * n + k..r0 * n + i];
+                        let urk = &ur[k..i];
+                        let uik = &ui[k..i];
+                        let mut rhs_r = 0.0f64;
+                        let mut rhs_i = 0.0f64;
+                        for idx in 0..urk.len() {
+                            let s0 = col0[idx];
+                            rhs_r -= s0 * urk[idx];
+                            rhs_i -= s0 * uik[idx];
+                        }
+                        let dr = s[r0 + r0 * n] - alpha;
+                        let di = beta;
+                        let mut denom = dr * dr + di * di;
+                        if denom < tiny * tiny {
+                            denom = tiny * tiny;
+                        }
+                        let vr = (rhs_r * dr + rhs_i * di) / denom;
+                        let vi = (rhs_i * dr - rhs_r * di) / denom;
+                        let mag = vr.hypot(vi);
+                        if mag > 1.0e100 {
+                            let sc = 1.0 / mag;
+                            for m in k..i {
+                                ur[m] *= sc;
+                                ui[m] *= sc;
+                            }
+                            ur[r0] = vr * sc;
+                            ui[r0] = vi * sc;
+                        } else {
+                            ur[r0] = vr;
+                            ui[r0] = vi;
+                        }
+                        i += 1;
                     }
-                    i += 1;
+                }
+
+                let norm = (ur[k..n].iter().map(|v| v * v).sum::<f64>()
+                    + ui[k..n].iter().map(|v| v * v).sum::<f64>())
+                .sqrt();
+                let inv = if norm > 0.0 { 1.0 / norm } else { 1.0 };
+                for r in k..n {
+                    out[r] = ur[r] * inv;
+                    out[n + r] = ui[r] * inv;
                 }
             }
-
-            let norm = (ur[k..n].iter().map(|v| v * v).sum::<f64>()
-                + ui[k..n].iter().map(|v| v * v).sum::<f64>())
-            .sqrt();
-            let inv = if norm > 0.0 { 1.0 / norm } else { 1.0 };
-            for r in k..n {
-                out[r] = ur[r] * inv;
-                out[n + r] = ui[r] * inv;
-            }
-        }
-    };
+        };
 
     if n < 96 {
+        let mut ur = vec![0.0f64; n];
+        let mut ui = vec![0.0f64; n];
         for &(k, is_2x2) in &blocks {
             let cols = if is_2x2 { 2 } else { 1 };
-            compute_block(k, is_2x2, &mut vecs[k * n..(k + cols) * n]);
+            compute_block(
+                k,
+                is_2x2,
+                &mut vecs[k * n..(k + cols) * n],
+                &mut ur,
+                &mut ui,
+            );
         }
         return vecs;
     }
@@ -4235,23 +6032,7 @@ fn cpu_schur_left_eigenvectors_parallel(n: usize, s: &[f64]) -> Vec<f64> {
         .map(|p| p.get())
         .unwrap_or(1)
         .min(16);
-    let mut split_points = Vec::with_capacity(max_threads + 1);
-    split_points.push(0usize);
-    let b_per_t = blocks.len().div_ceil(max_threads);
-    for t in 1..max_threads {
-        let b_idx = (t * b_per_t).min(blocks.len());
-        let col = if b_idx < blocks.len() {
-            blocks[b_idx].0
-        } else {
-            n
-        };
-        if col > *split_points.last().unwrap() {
-            split_points.push(col);
-        }
-    }
-    if *split_points.last().unwrap() < n {
-        split_points.push(n);
-    }
+    let split_points = partition_schur_blocks_by_work(&blocks, n, max_threads, false);
 
     std::thread::scope(|scope| {
         let mut rest = &mut vecs[..];
@@ -4263,11 +6044,19 @@ fn cpu_schur_left_eigenvectors_parallel(n: usize, s: &[f64]) -> Vec<f64> {
             let blocks_ref = &blocks;
             let cb = &compute_block;
             scope.spawn(move || {
+                let mut ur = vec![0.0f64; n];
+                let mut ui = vec![0.0f64; n];
                 for &(k, is_2x2) in blocks_ref {
                     if k >= start_col && k < end_col {
                         let cols = if is_2x2 { 2 } else { 1 };
                         let local = k - start_col;
-                        cb(k, is_2x2, &mut chunk[local * n..(local + cols) * n]);
+                        cb(
+                            k,
+                            is_2x2,
+                            &mut chunk[local * n..(local + cols) * n],
+                            &mut ur,
+                            &mut ui,
+                        );
                     }
                 }
             });
@@ -4984,11 +6773,28 @@ pub fn geev<F: Float + CubeElement + num_traits::Float>(
     let want_vr = job_vr == GeevJob::Compute;
     let want_q = want_vl || want_vr;
 
-    // 1. Download A to f64 and apply Parlett-Reinsch balancing (`dgebal`).
-    let mut h_host = dense_to_f64_col_major(client, a)?;
-    let bal = cpu_gebal(n, &mut h_host);
+    // 1. Parlett-Reinsch balancing (`dgebal`): for large matrices (`n >= GPU_SCHUR_MIN_N`),
+    //    check on GPU first (< 0.25 ms, 4*n readback) whether balancing is the identity,
+    //    avoiding a full n*n D2H copy + CPU `dgebal` + H2D round-trip for well-scaled matrices.
+    let (mut h_host, bal, bal_is_identity) =
+        if n >= GPU_SCHUR_MIN_N && gpu_try_identity_gebal(client, a)? {
+            (
+                Vec::new(),
+                BalanceInfo {
+                    ilo: 0,
+                    ihi: n,
+                    perm: (0..n).collect(),
+                    scale: vec![1.0; n],
+                },
+                true,
+            )
+        } else {
+            let mut h = dense_to_f64_col_major(client, a)?;
+            let bal = cpu_gebal(n, &mut h);
+            let is_id = bal.ilo == 0 && bal.ihi == n && bal.scale.iter().all(|&s| s == 1.0);
+            (h, bal, is_id)
+        };
     let nh = bal.ihi.saturating_sub(bal.ilo);
-    let bal_is_identity = bal.ilo == 0 && bal.ihi == n && bal.scale.iter().all(|&s| s == 1.0);
 
     // GPU-resident Hessenberg + multi-shift Francis QR + AED path for large active blocks (`nh >= 512`).
     if nh >= GPU_SCHUR_MIN_N {

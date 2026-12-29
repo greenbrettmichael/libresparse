@@ -33,10 +33,9 @@
 
 use cubecl::prelude::*;
 
-use crate::blas1::{axpy, dot, nrm2, scal};
-use crate::blas2::gemv_submatrix;
+use crate::blas1::{REDUCE_BLOCK_SIZE, axpy, block_reduce_sum, dot, nrm2, plane_reduce_params};
 use crate::blas3::gemm;
-use crate::dense::{DenseMatrix, RawBuf};
+use crate::dense::DenseMatrix;
 use crate::descriptors::Transpose;
 use crate::error::{LibreSparseError, Result};
 use crate::spectral_common::{
@@ -46,6 +45,792 @@ use crate::spectral_common::{
 };
 use crate::traits::LinearOperator;
 use crate::types::DeviceVec;
+
+// ============================================================================
+// High-Occupancy Tall-Skinny Fused CGS2 GPU Kernels
+// ============================================================================
+
+/// Maximum columns cached in shared memory per 32-row tile for the fused Pass-1 update + Pass-2
+/// dot kernel (`32 * 48 * 8 B = 12,288 B`, total SMEM = `15,040 B < 16 KB` even in `f64`).
+const CGS2_MAX_SMEM_COLS: usize = 48;
+/// Padded warp-reduction stride (`32 + 1`) to avoid SMEM bank conflicts.
+const CGS2_WPART_STRIDE: usize = 33;
+
+/// Reduce a value across the 32 threads (`tx = 0..32`) sharing row `ty` of a `(32, 8)` CTA.
+/// Uses zero-SMEM `plane_sum` on 32-lane plane backends and a WGSL-uniform SMEM tree otherwise.
+#[cube]
+fn cgs2_warp_sum_32<F: Float>(
+    val: F,
+    s_red: &mut Shared<[F]>,
+    tx: usize,
+    ty: usize,
+    #[comptime] use_plane: bool,
+) -> F {
+    if comptime!(use_plane) {
+        plane_sum(val)
+    } else {
+        let base = ty * CGS2_WPART_STRIDE;
+        s_red[base + tx] = val;
+        sync_cube();
+        if tx < 16 {
+            let rhs = s_red[base + tx + 16];
+            s_red[base + tx] += rhs;
+        }
+        sync_cube();
+        if tx < 8 {
+            let rhs = s_red[base + tx + 8];
+            s_red[base + tx] += rhs;
+        }
+        sync_cube();
+        if tx < 4 {
+            let rhs = s_red[base + tx + 4];
+            s_red[base + tx] += rhs;
+        }
+        sync_cube();
+        if tx < 2 {
+            let rhs = s_red[base + tx + 2];
+            s_red[base + tx] += rhs;
+        }
+        sync_cube();
+        if tx == 0 {
+            let rhs = s_red[base + 1];
+            s_red[base] += rhs;
+        }
+        sync_cube();
+        s_red[base]
+    }
+}
+
+/// Split-M multi-column tall-skinny dot product `partials[block, c] = bv[chunk, c]^T * w[chunk]`.
+///
+/// Launches `num_chunks` CTAs of `CubeDim(32, 8)` saturating all SMs even for tiny `ncols = 1..48`,
+/// unrolling 4 columns per warp (`c, c+8, c+16, c+24`) to reuse `w[r]` 4x in registers.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn cgs2_dot_split_kernel<F: Float + CubeElement>(
+    bv: &[F],
+    w: &[F],
+    partials: &mut [F],
+    n_u32: u32,
+    ld_u32: u32,
+    ncols_u32: u32,
+    stride_u32: u32,
+    chunk_rows_u32: u32,
+    #[comptime] use_plane: bool,
+) {
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let block_id = CUBE_POS_X as usize;
+    let n = n_u32 as usize;
+    let ld = ld_u32 as usize;
+    let ncols = ncols_u32 as usize;
+    let stride = stride_u32 as usize;
+    let chunk_rows = chunk_rows_u32 as usize;
+
+    let r_start = block_id * chunk_rows;
+    let mut r_end = r_start + chunk_rows;
+    if r_end > n {
+        r_end = n;
+    }
+
+    let mut s_red = Shared::<[F]>::new_slice(comptime!(8 * CGS2_WPART_STRIDE));
+
+    let mut c_base = 0usize;
+    while c_base < ncols {
+        let c0 = c_base + ty;
+        let c1 = c0 + 8;
+        let c2 = c0 + 16;
+        let c3 = c0 + 24;
+
+        let mut a0 = F::new(0.0_f32);
+        let mut a1 = F::new(0.0_f32);
+        let mut a2 = F::new(0.0_f32);
+        let mut a3 = F::new(0.0_f32);
+
+        if c3 < ncols {
+            let b0 = c0 * ld;
+            let b1 = c1 * ld;
+            let b2 = c2 * ld;
+            let b3 = c3 * ld;
+            let mut r = r_start + tx;
+            while r < r_end {
+                let wr = w[r];
+                a0 = fma(bv[b0 + r], wr, a0);
+                a1 = fma(bv[b1 + r], wr, a1);
+                a2 = fma(bv[b2 + r], wr, a2);
+                a3 = fma(bv[b3 + r], wr, a3);
+                r += 32;
+            }
+        } else if c2 < ncols {
+            let b0 = c0 * ld;
+            let b1 = c1 * ld;
+            let b2 = c2 * ld;
+            let mut r = r_start + tx;
+            while r < r_end {
+                let wr = w[r];
+                a0 = fma(bv[b0 + r], wr, a0);
+                a1 = fma(bv[b1 + r], wr, a1);
+                a2 = fma(bv[b2 + r], wr, a2);
+                r += 32;
+            }
+        } else if c1 < ncols {
+            let b0 = c0 * ld;
+            let b1 = c1 * ld;
+            let mut r = r_start + tx;
+            while r < r_end {
+                let wr = w[r];
+                a0 = fma(bv[b0 + r], wr, a0);
+                a1 = fma(bv[b1 + r], wr, a1);
+                r += 32;
+            }
+        } else if c0 < ncols {
+            let b0 = c0 * ld;
+            let mut r = r_start + tx;
+            while r < r_end {
+                a0 = fma(bv[b0 + r], w[r], a0);
+                r += 32;
+            }
+        }
+
+        let s0 = cgs2_warp_sum_32::<F>(a0, &mut s_red, tx, ty, use_plane);
+        let s1 = cgs2_warp_sum_32::<F>(a1, &mut s_red, tx, ty, use_plane);
+        let s2 = cgs2_warp_sum_32::<F>(a2, &mut s_red, tx, ty, use_plane);
+        let s3 = cgs2_warp_sum_32::<F>(a3, &mut s_red, tx, ty, use_plane);
+
+        if tx == 0 {
+            let out_base = block_id * stride;
+            if c0 < ncols {
+                partials[out_base + c0] = s0;
+            }
+            if c1 < ncols {
+                partials[out_base + c1] = s1;
+            }
+            if c2 < ncols {
+                partials[out_base + c2] = s2;
+            }
+            if c3 < ncols {
+                partials[out_base + c3] = s3;
+            }
+        }
+
+        c_base += 32;
+    }
+}
+
+/// Reduce split-M partial dot products across `num_chunks` blocks for each column `c in 0..ncols`.
+/// When `accum_total` is true, also stores `h_tot[c] = h1[c] + dst[c]`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn cgs2_reduce_partials_kernel<F: Float + CubeElement>(
+    partials: &[F],
+    h1: &[F],
+    dst: &mut [F],
+    h_tot: &mut [F],
+    num_chunks_u32: u32,
+    stride_u32: u32,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+    #[comptime] accum_total: bool,
+) {
+    let tid = UNIT_POS_X as usize;
+    let col = CUBE_POS_X as usize;
+    let num_chunks = num_chunks_u32 as usize;
+    let stride = stride_u32 as usize;
+
+    let mut acc = F::new(0.0_f32);
+    let mut b = tid;
+    while b < num_chunks {
+        acc += partials[b * stride + col];
+        b += block_size;
+    }
+    let total = block_reduce_sum::<F>(acc, block_size, use_plane, num_warps);
+    if tid == 0 {
+        dst[col] = total;
+        if comptime!(accum_total) {
+            h_tot[col] = h1[col] + total;
+        }
+    }
+}
+
+/// Fused Pass-1 orthogonal update (`w1 = w0 - V * h1`) + Pass-2 dot (`h2_part = V^T * w1`)
+/// reading the Krylov basis `V` **ONLY ONCE** from DRAM.
+///
+/// Keeps `v0..v5` and `h0..h5` purely in per-thread registers (zero `s_v` SMEM — only ~2.4 KB
+/// total SMEM even in `f64` for maximum occupancy) and needs only 2 `sync_cube()` barriers per
+/// 32-row tile. Supports `ncols <= CGS2_MAX_SMEM_COLS` (48).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn cgs2_update_and_dot_fused_kernel<F: Float + CubeElement>(
+    v: &[F],
+    h1: &[F],
+    w: &mut [F],
+    partials: &mut [F],
+    n_u32: u32,
+    ld_u32: u32,
+    ncols_u32: u32,
+    stride_u32: u32,
+    chunk_rows_u32: u32,
+    #[comptime] use_plane: bool,
+) {
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let block_id = CUBE_POS_X as usize;
+    let n = n_u32 as usize;
+    let ld = ld_u32 as usize;
+    let ncols = ncols_u32 as usize;
+    let stride = stride_u32 as usize;
+    let chunk_rows = chunk_rows_u32 as usize;
+
+    let r_start = block_id * chunk_rows;
+    let mut r_end = r_start + chunk_rows;
+    if r_end > n {
+        r_end = n;
+    }
+
+    let mut s_wpart = Shared::<[F]>::new_slice(comptime!(8 * CGS2_WPART_STRIDE));
+    let mut s_w = Shared::<[F]>::new_slice(32usize);
+
+    let c0 = ty;
+    let c1 = ty + 8;
+    let c2 = ty + 16;
+    let c3 = ty + 24;
+    let c4 = ty + 32;
+    let c5 = ty + 40;
+
+    let h0 = if c0 < ncols { h1[c0] } else { F::new(0.0_f32) };
+    let h1_v = if c1 < ncols { h1[c1] } else { F::new(0.0_f32) };
+    let h2 = if c2 < ncols { h1[c2] } else { F::new(0.0_f32) };
+    let h3 = if c3 < ncols { h1[c3] } else { F::new(0.0_f32) };
+    let h4 = if c4 < ncols { h1[c4] } else { F::new(0.0_f32) };
+    let h5 = if c5 < ncols { h1[c5] } else { F::new(0.0_f32) };
+
+    let b0 = c0 * ld;
+    let b1 = c1 * ld;
+    let b2 = c2 * ld;
+    let b3 = c3 * ld;
+    let b4 = c4 * ld;
+    let b5 = c5 * ld;
+
+    let mut a0 = F::new(0.0_f32);
+    let mut a1 = F::new(0.0_f32);
+    let mut a2 = F::new(0.0_f32);
+    let mut a3 = F::new(0.0_f32);
+    let mut a4 = F::new(0.0_f32);
+    let mut a5 = F::new(0.0_f32);
+
+    let mut r0 = r_start;
+    while r0 < r_end {
+        let r = r0 + tx;
+        let mut v0 = F::new(0.0_f32);
+        let mut v1 = F::new(0.0_f32);
+        let mut v2 = F::new(0.0_f32);
+        let mut v3 = F::new(0.0_f32);
+        let mut v4 = F::new(0.0_f32);
+        let mut v5 = F::new(0.0_f32);
+        let mut wp = F::new(0.0_f32);
+        if r < r_end {
+            if c0 < ncols {
+                v0 = v[b0 + r];
+                wp = fma(v0, h0, wp);
+            }
+            if c1 < ncols {
+                v1 = v[b1 + r];
+                wp = fma(v1, h1_v, wp);
+            }
+            if c2 < ncols {
+                v2 = v[b2 + r];
+                wp = fma(v2, h2, wp);
+            }
+            if c3 < ncols {
+                v3 = v[b3 + r];
+                wp = fma(v3, h3, wp);
+            }
+            if c4 < ncols {
+                v4 = v[b4 + r];
+                wp = fma(v4, h4, wp);
+            }
+            if c5 < ncols {
+                v5 = v[b5 + r];
+                wp = fma(v5, h5, wp);
+            }
+        }
+        s_wpart[ty * CGS2_WPART_STRIDE + tx] = wp;
+        sync_cube();
+
+        if ty == 0 {
+            if r < r_end {
+                let sum_wp = s_wpart[tx]
+                    + s_wpart[CGS2_WPART_STRIDE + tx]
+                    + s_wpart[2 * CGS2_WPART_STRIDE + tx]
+                    + s_wpart[3 * CGS2_WPART_STRIDE + tx]
+                    + s_wpart[4 * CGS2_WPART_STRIDE + tx]
+                    + s_wpart[5 * CGS2_WPART_STRIDE + tx]
+                    + s_wpart[6 * CGS2_WPART_STRIDE + tx]
+                    + s_wpart[7 * CGS2_WPART_STRIDE + tx];
+                let w1 = w[r] - sum_wp;
+                s_w[tx] = w1;
+                w[r] = w1;
+            } else {
+                s_w[tx] = F::new(0.0_f32);
+            }
+        }
+        sync_cube();
+
+        if r < r_end {
+            let w1 = s_w[tx];
+            a0 = fma(v0, w1, a0);
+            a1 = fma(v1, w1, a1);
+            a2 = fma(v2, w1, a2);
+            a3 = fma(v3, w1, a3);
+            a4 = fma(v4, w1, a4);
+            a5 = fma(v5, w1, a5);
+        }
+
+        r0 += 32;
+    }
+
+    let s0 = cgs2_warp_sum_32::<F>(a0, &mut s_wpart, tx, ty, use_plane);
+    let s1 = cgs2_warp_sum_32::<F>(a1, &mut s_wpart, tx, ty, use_plane);
+    let s2 = cgs2_warp_sum_32::<F>(a2, &mut s_wpart, tx, ty, use_plane);
+    let s3 = cgs2_warp_sum_32::<F>(a3, &mut s_wpart, tx, ty, use_plane);
+    let s4 = cgs2_warp_sum_32::<F>(a4, &mut s_wpart, tx, ty, use_plane);
+    let s5 = cgs2_warp_sum_32::<F>(a5, &mut s_wpart, tx, ty, use_plane);
+
+    if tx == 0 {
+        let out_base = block_id * stride;
+        if c0 < ncols {
+            partials[out_base + c0] = s0;
+        }
+        if c1 < ncols {
+            partials[out_base + c1] = s1;
+        }
+        if c2 < ncols {
+            partials[out_base + c2] = s2;
+        }
+        if c3 < ncols {
+            partials[out_base + c3] = s3;
+        }
+        if c4 < ncols {
+            partials[out_base + c4] = s4;
+        }
+        if c5 < ncols {
+            partials[out_base + c5] = s5;
+        }
+    }
+}
+
+/// Barrier-free 1D tall-skinny orthogonal update `w -= V[:, 0..ncols] * h` for arbitrary `ncols`,
+/// optionally fused with `||w||_2^2` partial accumulation into `norm_partials[block]`.
+///
+/// Each thread owns independent rows (`r_start + tid + 256*k`), streaming coalesced 256-wide
+/// loads from `V` with 4-way column unrolling and zero barriers inside the row loop.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn cgs2_update_and_norm_kernel<F: Float + CubeElement>(
+    v: &[F],
+    h: &[F],
+    w: &mut [F],
+    norm_partials: &mut [F],
+    n_u32: u32,
+    ld_u32: u32,
+    ncols_u32: u32,
+    chunk_rows_u32: u32,
+    #[comptime] block_size: usize,
+    #[comptime] compute_norm: bool,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let block_id = CUBE_POS_X as usize;
+    let n = n_u32 as usize;
+    let ld = ld_u32 as usize;
+    let ncols = ncols_u32 as usize;
+    let chunk_rows = chunk_rows_u32 as usize;
+
+    let r_start = block_id * chunk_rows;
+    let mut r_end = r_start + chunk_rows;
+    if r_end > n {
+        r_end = n;
+    }
+
+    let mut s_h = Shared::<[F]>::new_slice(64usize);
+    if tid < 64 && tid < ncols {
+        s_h[tid] = h[tid];
+    }
+    sync_cube();
+
+    let mut norm_acc = F::new(0.0_f32);
+    let mut r = r_start + tid;
+    while r < r_end {
+        let mut wn = w[r];
+        let mut c = 0usize;
+        let smem_lim = if ncols < 64 { ncols } else { 64usize };
+        while c + 4 <= smem_lim {
+            wn = fma(-v[c * ld + r], s_h[c], wn);
+            wn = fma(-v[(c + 1) * ld + r], s_h[c + 1], wn);
+            wn = fma(-v[(c + 2) * ld + r], s_h[c + 2], wn);
+            wn = fma(-v[(c + 3) * ld + r], s_h[c + 3], wn);
+            c += 4;
+        }
+        while c < smem_lim {
+            wn = fma(-v[c * ld + r], s_h[c], wn);
+            c += 1;
+        }
+        while c < ncols {
+            wn = fma(-v[c * ld + r], h[c], wn);
+            c += 1;
+        }
+        w[r] = wn;
+        if comptime!(compute_norm) {
+            norm_acc = fma(wn, wn, norm_acc);
+        }
+        r += block_size;
+    }
+
+    if comptime!(compute_norm) {
+        let blk_norm = block_reduce_sum::<F>(norm_acc, block_size, use_plane, num_warps);
+        if tid == 0 {
+            norm_partials[block_id] = blk_norm;
+        }
+    }
+}
+
+/// Final single-CTA reduction of `||w||_2^2` partials, appended directly into `h_tot[out_slot]`
+/// so a single D2H transfer returns both `h_col[0..ncols]` and `||w||_2^2`.
+#[cube(launch_unchecked)]
+fn cgs2_finish_norm_kernel<F: Float + CubeElement>(
+    norm_partials: &[F],
+    h_tot: &mut [F],
+    num_chunks_u32: u32,
+    out_slot_u32: u32,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let num_chunks = num_chunks_u32 as usize;
+    let mut acc = F::new(0.0_f32);
+    let mut b = tid;
+    while b < num_chunks {
+        acc += norm_partials[b];
+        b += block_size;
+    }
+    let total = block_reduce_sum::<F>(acc, block_size, use_plane, num_warps);
+    if tid == 0 {
+        h_tot[out_slot_u32 as usize] = total;
+    }
+}
+
+/// Fused normalization write: `v[r, col] = inv_beta * src[r]` and `cur_v[r] = inv_beta * src[r]`,
+/// eliminating separate `scal`, `copy_vec_to_col`, and next-step `copy_col_to_vec` passes.
+#[cube(launch_unchecked)]
+fn copy_scaled_vec_to_col_and_cur_kernel<F: Float + CubeElement>(
+    src: &[F],
+    v_mat: &mut [F],
+    cur_v: &mut [F],
+    scale: InputScalar,
+    n_u32: u32,
+    col_offset_u32: u32,
+) {
+    let idx = ABSOLUTE_POS;
+    let n = n_u32 as usize;
+    if idx < n {
+        let val = scale.get::<F>() * src[idx];
+        v_mat[col_offset_u32 as usize + idx] = val;
+        cur_v[idx] = val;
+    }
+}
+
+/// Fused normalization write into a single column `dst_mat[r, col] = scale * src[r]`.
+#[cube(launch_unchecked)]
+fn copy_scaled_vec_to_col_kernel<F: Float + CubeElement>(
+    src: &[F],
+    dst_mat: &mut [F],
+    scale: InputScalar,
+    n_u32: u32,
+    col_offset_u32: u32,
+) {
+    let idx = ABSOLUTE_POS;
+    let n = n_u32 as usize;
+    if idx < n {
+        dst_mat[col_offset_u32 as usize + idx] = scale.get::<F>() * src[idx];
+    }
+}
+
+/// Reusable GPU workspace for zero-allocation tall-skinny fused CGS2 orthogonalization.
+struct Cgs2Workspace<F: Float + CubeElement> {
+    num_chunks: usize,
+    chunk_rows: usize,
+    stride: usize,
+    partials: DeviceVec<F>,
+    h1_dev: DeviceVec<F>,
+    h2_dev: DeviceVec<F>,
+    h_tot_dev: DeviceVec<F>,
+}
+
+impl<F: Float + CubeElement + num_traits::Float> Cgs2Workspace<F> {
+    fn new(client: &Client, n: usize, max_cols: usize) -> Self {
+        let num_chunks = n.div_ceil(512).clamp(1, 256);
+        let chunk_rows = n.div_ceil(num_chunks).div_ceil(32) * 32;
+        let stride = (max_cols + 2).max(4);
+        Self {
+            num_chunks,
+            chunk_rows,
+            stride,
+            partials: DeviceVec::uninit(client, num_chunks * stride),
+            h1_dev: DeviceVec::uninit(client, stride),
+            h2_dev: DeviceVec::uninit(client, stride),
+            h_tot_dev: DeviceVec::uninit(client, stride),
+        }
+    }
+}
+
+/// Launch `copy_scaled_vec_to_col_and_cur_kernel`: writes `scale * src` to both `v[:, col]`
+/// and `cur_v` in one coalesced pass.
+fn copy_scaled_vec_to_col_and_cur<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    src: &DeviceVec<F>,
+    v: &mut DenseMatrix<F>,
+    col: usize,
+    cur_v: &mut DeviceVec<F>,
+    scale: F,
+) {
+    let n = v.nrows();
+    if n == 0 {
+        return;
+    }
+    let blocks = n.div_ceil(256) as u32;
+    let col_off = (col * v.ld()) as u32;
+    unsafe {
+        copy_scaled_vec_to_col_and_cur_kernel::launch_unchecked::<F>(
+            client,
+            CubeCount::Static(blocks, 1, 1),
+            CubeDim::new_1d(256),
+            src.as_array_arg(),
+            v.as_array_arg(),
+            cur_v.as_array_arg(),
+            InputScalar::new(scale, F::elem_type_native()),
+            n as u32,
+            col_off,
+        );
+    }
+}
+
+/// Launch `copy_scaled_vec_to_col_kernel`: writes `scale * src` to `dst[:, col]`.
+fn copy_scaled_vec_to_col<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    src: &DeviceVec<F>,
+    dst: &mut DenseMatrix<F>,
+    col: usize,
+    scale: F,
+) {
+    let n = dst.nrows();
+    if n == 0 {
+        return;
+    }
+    let blocks = n.div_ceil(256) as u32;
+    let col_off = (col * dst.ld()) as u32;
+    unsafe {
+        copy_scaled_vec_to_col_kernel::launch_unchecked::<F>(
+            client,
+            CubeCount::Static(blocks, 1, 1),
+            CubeDim::new_1d(256),
+            src.as_array_arg(),
+            dst.as_array_arg(),
+            InputScalar::new(scale, F::elem_type_native()),
+            n as u32,
+            col_off,
+        );
+    }
+}
+
+/// Perform full CGS2 orthogonalization of `w` against the first `ncols` columns of `v`
+/// using inner product `bv[:, 0..ncols]^T * w` (`is_euclidean == true` when `bv == v`).
+///
+/// When `compute_euclidean_norm` is true (`is_euclidean == true`), fuses Pass-1 update + Pass-2
+/// dot into a single DRAM read of `V` (for `ncols <= 48`), fuses Pass-2 update with `||w||_2^2`,
+/// and returns `Some(beta)` alongside `h_accum[0..ncols]` in **one single GPU->CPU sync**.
+#[allow(clippy::too_many_arguments)]
+fn cgs2_ortho_vec<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    v: &DenseMatrix<F>,
+    bv: &DenseMatrix<F>,
+    is_euclidean: bool,
+    compute_euclidean_norm: bool,
+    ncols: usize,
+    w: &mut DeviceVec<F>,
+    ws: &mut Cgs2Workspace<F>,
+    h_accum: &mut [f64],
+) -> Result<Option<f64>> {
+    if ncols == 0 {
+        return Ok(None);
+    }
+    let n = v.nrows();
+    let (use_plane_raw, num_warps) = plane_reduce_params(client);
+    let use_plane_32 = use_plane_raw && num_warps == 8;
+    let nc = ws.num_chunks as u32;
+    let cr = ws.chunk_rows as u32;
+    let st = ws.stride as u32;
+
+    // Pass 1 dot: h1[0..ncols] = bv[:, 0..ncols]^T * w
+    unsafe {
+        cgs2_dot_split_kernel::launch_unchecked::<F>(
+            client,
+            CubeCount::Static(nc, 1, 1),
+            CubeDim::new_2d(32, 8),
+            bv.as_array_arg(),
+            w.as_array_arg(),
+            ws.partials.as_array_arg(),
+            n as u32,
+            bv.ld() as u32,
+            ncols as u32,
+            st,
+            cr,
+            use_plane_32,
+        );
+        cgs2_reduce_partials_kernel::launch_unchecked::<F>(
+            client,
+            CubeCount::Static(ncols as u32, 1, 1),
+            CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+            ws.partials.as_array_arg(),
+            ws.h2_dev.as_array_arg(),
+            ws.h1_dev.as_array_arg(),
+            ws.h_tot_dev.as_array_arg(),
+            nc,
+            st,
+            REDUCE_BLOCK_SIZE as usize,
+            use_plane_raw,
+            num_warps,
+            false,
+        );
+    }
+
+    // Pass 1 update + Pass 2 dot:
+    // Fused single-DRAM-read path when Euclidean (`bv == v`) and `ncols <= CGS2_MAX_SMEM_COLS`.
+    if is_euclidean && ncols <= CGS2_MAX_SMEM_COLS {
+        unsafe {
+            cgs2_update_and_dot_fused_kernel::launch_unchecked::<F>(
+                client,
+                CubeCount::Static(nc, 1, 1),
+                CubeDim::new_2d(32, 8),
+                v.as_array_arg(),
+                ws.h1_dev.as_array_arg(),
+                w.as_array_arg(),
+                ws.partials.as_array_arg(),
+                n as u32,
+                v.ld() as u32,
+                ncols as u32,
+                st,
+                cr,
+                use_plane_32,
+            );
+        }
+    } else {
+        unsafe {
+            cgs2_update_and_norm_kernel::launch_unchecked::<F>(
+                client,
+                CubeCount::Static(nc, 1, 1),
+                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                v.as_array_arg(),
+                ws.h1_dev.as_array_arg(),
+                w.as_array_arg(),
+                ws.partials.as_array_arg(),
+                n as u32,
+                v.ld() as u32,
+                ncols as u32,
+                cr,
+                REDUCE_BLOCK_SIZE as usize,
+                false,
+                use_plane_raw,
+                num_warps,
+            );
+            cgs2_dot_split_kernel::launch_unchecked::<F>(
+                client,
+                CubeCount::Static(nc, 1, 1),
+                CubeDim::new_2d(32, 8),
+                bv.as_array_arg(),
+                w.as_array_arg(),
+                ws.partials.as_array_arg(),
+                n as u32,
+                bv.ld() as u32,
+                ncols as u32,
+                st,
+                cr,
+                use_plane_32,
+            );
+        }
+    }
+
+    // Reduce Pass 2 partials into h2_dev AND accumulate h_tot_dev = h1_dev + h2_dev.
+    unsafe {
+        cgs2_reduce_partials_kernel::launch_unchecked::<F>(
+            client,
+            CubeCount::Static(ncols as u32, 1, 1),
+            CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+            ws.partials.as_array_arg(),
+            ws.h1_dev.as_array_arg(),
+            ws.h2_dev.as_array_arg(),
+            ws.h_tot_dev.as_array_arg(),
+            nc,
+            st,
+            REDUCE_BLOCK_SIZE as usize,
+            use_plane_raw,
+            num_warps,
+            true,
+        );
+    }
+
+    // Pass 2 update: w -= V * h2, optionally fused with ||w||_2^2 reduction into h_tot_dev[ncols].
+    unsafe {
+        cgs2_update_and_norm_kernel::launch_unchecked::<F>(
+            client,
+            CubeCount::Static(nc, 1, 1),
+            CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+            v.as_array_arg(),
+            ws.h2_dev.as_array_arg(),
+            w.as_array_arg(),
+            ws.partials.as_array_arg(),
+            n as u32,
+            v.ld() as u32,
+            ncols as u32,
+            cr,
+            REDUCE_BLOCK_SIZE as usize,
+            compute_euclidean_norm,
+            use_plane_raw,
+            num_warps,
+        );
+    }
+
+    if compute_euclidean_norm {
+        unsafe {
+            cgs2_finish_norm_kernel::launch_unchecked::<F>(
+                client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                ws.partials.as_array_arg(),
+                ws.h_tot_dev.as_array_arg(),
+                nc,
+                ncols as u32,
+                REDUCE_BLOCK_SIZE as usize,
+                use_plane_raw,
+                num_warps,
+            );
+        }
+    }
+
+    // Single D2H readback of h_tot_dev (returns h_accum[0..ncols] and optional ||w||_2^2).
+    let h_host = ws.h_tot_dev.to_vec(client)?;
+    for i in 0..ncols {
+        h_accum[i] = num_traits::ToPrimitive::to_f64(&h_host[i]).unwrap_or(0.0);
+    }
+    if compute_euclidean_norm {
+        let nrm_sq = num_traits::ToPrimitive::to_f64(&h_host[ncols]).unwrap_or(0.0);
+        Ok(Some(nrm_sq.max(0.0).sqrt()))
+    } else {
+        Ok(None)
+    }
+}
 
 // ============================================================================
 // Thick-Restart Lanczos (Symmetric Operators)
@@ -89,98 +874,6 @@ impl Default for LanczosConfig {
             seed: 0x9e37_79b9_7f4a_7c15,
         }
     }
-}
-
-/// Perform full CGS2 orthogonalization of `w` against the first `ncols` columns of `v`
-/// using inner product `bv[:, 0..ncols]^T * w` (`bv == v` for Euclidean inner product).
-///
-/// Accumulates both CGS passes on GPU (`h_buf += h_buf2`) and performs a single host readback
-/// into `h_accum[0..ncols]` in `f64` (halving GPU->CPU syncs per Krylov step).
-#[allow(clippy::too_many_arguments)]
-fn cgs2_ortho_vec<F: Float + CubeElement + num_traits::Float>(
-    client: &Client,
-    v: &DenseMatrix<F>,
-    bv: &DenseMatrix<F>,
-    ncols: usize,
-    w: &mut DeviceVec<F>,
-    h_buf: &mut DeviceVec<F>,
-    h_buf2: &mut DeviceVec<F>,
-    h_accum: &mut [f64],
-) -> Result<()> {
-    if ncols == 0 {
-        return Ok(());
-    }
-    let n = v.nrows();
-    // Pass 1: h_buf[0..ncols] = bv^T * w; w -= v * h_buf
-    gemv_submatrix(
-        client,
-        Transpose::Trans,
-        n,
-        ncols,
-        F::new(1.0),
-        bv.raw_buf(),
-        0,
-        bv.ld(),
-        RawBuf::new(w.handle(), w.len()),
-        0,
-        F::new(0.0),
-        RawBuf::new(h_buf.handle(), h_buf.len()),
-        0,
-    );
-    gemv_submatrix(
-        client,
-        Transpose::NoTrans,
-        n,
-        ncols,
-        F::new(-1.0),
-        v.raw_buf(),
-        0,
-        v.ld(),
-        RawBuf::new(h_buf.handle(), h_buf.len()),
-        0,
-        F::new(1.0),
-        RawBuf::new(w.handle(), w.len()),
-        0,
-    );
-
-    // Pass 2: h_buf2[0..ncols] = bv^T * w; w -= v * h_buf2; h_buf += h_buf2
-    gemv_submatrix(
-        client,
-        Transpose::Trans,
-        n,
-        ncols,
-        F::new(1.0),
-        bv.raw_buf(),
-        0,
-        bv.ld(),
-        RawBuf::new(w.handle(), w.len()),
-        0,
-        F::new(0.0),
-        RawBuf::new(h_buf2.handle(), h_buf2.len()),
-        0,
-    );
-    gemv_submatrix(
-        client,
-        Transpose::NoTrans,
-        n,
-        ncols,
-        F::new(-1.0),
-        v.raw_buf(),
-        0,
-        v.ld(),
-        RawBuf::new(h_buf2.handle(), h_buf2.len()),
-        0,
-        F::new(1.0),
-        RawBuf::new(w.handle(), w.len()),
-        0,
-    );
-    axpy(client, F::new(1.0), h_buf2, h_buf)?;
-
-    let h_host = h_buf.to_vec(client)?;
-    for i in 0..ncols {
-        h_accum[i] = num_traits::ToPrimitive::to_f64(&h_host[i]).unwrap_or(0.0);
-    }
-    Ok(())
 }
 
 /// Compute `||w||_B` (where `bw = B * w` if `b_op` is `Some`, or `||w||_2` if `None`).
@@ -330,17 +1023,17 @@ pub fn lanczos_eig_b_inner<F: Float + CubeElement + num_traits::Float>(
     let mut bv_opt = b_op.map(|_| DenseMatrix::<F>::zeros(client, n, m + 1));
     let mut bv_scratch_opt = b_op.map(|_| DenseMatrix::<F>::uninit(client, n, m + 1));
 
+    let is_euclidean = b_op.is_none();
     let mut cur_v = DeviceVec::<F>::zeros(client, n);
     let mut w = DeviceVec::<F>::zeros(client, n);
     let mut bw_scratch = DeviceVec::<F>::zeros(client, n);
-    let mut h_buf = DeviceVec::<F>::zeros(client, m + 1);
-    let mut h_buf2 = DeviceVec::<F>::zeros(client, m + 1);
+    let mut cgs2_ws = Cgs2Workspace::<F>::new(client, n, m + 1);
     let mut h_col = vec![0.0f64; m + 1];
 
-    // Initialize starting vector v_0 with unit B-norm.
+    // Initialize starting vector v_0 with unit B-norm (populates both V[:, 0] and cur_v).
     let mut seed_state = config.seed;
     {
-        let mut v0 = random_gaussian_vec::<F>(client, n, seed_state);
+        let v0 = random_gaussian_vec::<F>(client, n, seed_state);
         seed_state = seed_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let nrm = b_norm_vec(client, b_op, &v0, &mut bw_scratch)?;
         if nrm == 0.0 {
@@ -348,11 +1041,10 @@ pub fn lanczos_eig_b_inner<F: Float + CubeElement + num_traits::Float>(
                 "lanczos_eig: initial vector has zero B-norm".to_string(),
             ));
         }
-        scal(client, f64_to_scalar(1.0 / nrm), &mut v0)?;
-        v.copy_vec_to_col(client, 0, &v0)?;
+        let inv_nrm = f64_to_scalar::<F>(1.0 / nrm);
+        copy_scaled_vec_to_col_and_cur(client, &v0, &mut v, 0, &mut cur_v, inv_nrm);
         if let Some(ref mut bv) = bv_opt {
-            scal(client, f64_to_scalar(1.0 / nrm), &mut bw_scratch)?;
-            bv.copy_vec_to_col(client, 0, &bw_scratch)?;
+            copy_scaled_vec_to_col(client, &bw_scratch, bv, 0, inv_nrm);
         }
     }
 
@@ -375,38 +1067,41 @@ pub fn lanczos_eig_b_inner<F: Float + CubeElement + num_traits::Float>(
         let mut beta_last = 0.0f64;
         let mut m_act = m;
 
-        // Expand Krylov subspace from j = start_j .. m.
+        // Expand Krylov subspace from j = start_j .. m (`cur_v` always holds `V[:, j]`).
         for j in start_j..m {
-            v.copy_col_to_vec(client, j, &mut cur_v)?;
             op.apply(client, &cur_v, &mut w)?;
             matvecs += 1;
 
-            // Full CGS2 reorthogonalization against V[:, 0..=j] in B-inner product.
-            {
+            // Full CGS2 reorthogonalization against V[:, 0..=j] (fused with ||w||_2 in Euclidean case).
+            let beta_opt = {
                 let bv_ref = bv_opt.as_ref().unwrap_or(&v);
                 cgs2_ortho_vec(
                     client,
                     &v,
                     bv_ref,
+                    is_euclidean,
+                    is_euclidean,
                     j + 1,
                     &mut w,
-                    &mut h_buf,
-                    &mut h_buf2,
+                    &mut cgs2_ws,
                     &mut h_col,
-                )?;
-            }
+                )?
+            };
 
-            // Fill symmetric projected matrix H[:, j] and H[j, :].
-            for (i, &val) in h_col.iter().enumerate().take(j + 1) {
-                h_mat[i + j * m] = val;
-                if i < j {
-                    // Preserve arrow-head entries for i < start_j (which already equal val to ~eps).
-                    h_mat[j + i * m] = 0.5 * (h_mat[j + i * m] + val);
-                    h_mat[i + j * m] = h_mat[j + i * m];
+            // Maintain strict symmetric arrowhead-tridiagonal projected matrix H.
+            h_mat[j + j * m] = h_col[j];
+            if j == start_j && start_j > 0 {
+                for (i, &val) in h_col.iter().enumerate().take(start_j) {
+                    let avg = 0.5 * (h_mat[j + i * m] + val);
+                    h_mat[i + j * m] = avg;
+                    h_mat[j + i * m] = avg;
                 }
             }
 
-            let beta = b_norm_vec(client, b_op, &w, &mut bw_scratch)?;
+            let beta = match beta_opt {
+                Some(b) => b,
+                None => b_norm_vec(client, b_op, &w, &mut bw_scratch)?,
+            };
             let h_scale = h_col[..=j]
                 .iter()
                 .fold(0.0f64, |acc, &x| acc.max(x.abs()))
@@ -425,26 +1120,36 @@ pub fn lanczos_eig_b_inner<F: Float + CubeElement + num_traits::Float>(
                     for _ in 0..4 {
                         let mut rvec = random_gaussian_vec::<F>(client, n, seed_state);
                         seed_state = seed_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-                        {
+                        let rnrm_opt = {
                             let bv_ref = bv_opt.as_ref().unwrap_or(&v);
                             cgs2_ortho_vec(
                                 client,
                                 &v,
                                 bv_ref,
+                                is_euclidean,
+                                is_euclidean,
                                 j + 1,
                                 &mut rvec,
-                                &mut h_buf,
-                                &mut h_buf2,
+                                &mut cgs2_ws,
                                 &mut h_col,
-                            )?;
-                        }
-                        let rnrm = b_norm_vec(client, b_op, &rvec, &mut bw_scratch)?;
+                            )?
+                        };
+                        let rnrm = match rnrm_opt {
+                            Some(b) => b,
+                            None => b_norm_vec(client, b_op, &rvec, &mut bw_scratch)?,
+                        };
                         if rnrm > brk_floor {
-                            scal(client, f64_to_scalar(1.0 / rnrm), &mut rvec)?;
-                            v.copy_vec_to_col(client, j + 1, &rvec)?;
+                            let inv_r = f64_to_scalar::<F>(1.0 / rnrm);
+                            copy_scaled_vec_to_col_and_cur(
+                                client,
+                                &rvec,
+                                &mut v,
+                                j + 1,
+                                &mut cur_v,
+                                inv_r,
+                            );
                             if let Some(ref mut bv) = bv_opt {
-                                scal(client, f64_to_scalar(1.0 / rnrm), &mut bw_scratch)?;
-                                bv.copy_vec_to_col(client, j + 1, &bw_scratch)?;
+                                copy_scaled_vec_to_col(client, &bw_scratch, bv, j + 1, inv_r);
                             }
                             h_mat[(j + 1) + j * m] = 0.0;
                             h_mat[j + (j + 1) * m] = 0.0;
@@ -463,11 +1168,10 @@ pub fn lanczos_eig_b_inner<F: Float + CubeElement + num_traits::Float>(
                     break;
                 }
             } else {
-                scal(client, f64_to_scalar(1.0 / beta), &mut w)?;
-                v.copy_vec_to_col(client, j + 1, &w)?;
+                let inv_beta = f64_to_scalar::<F>(1.0 / beta);
+                copy_scaled_vec_to_col_and_cur(client, &w, &mut v, j + 1, &mut cur_v, inv_beta);
                 if let Some(ref mut bv) = bv_opt {
-                    scal(client, f64_to_scalar(1.0 / beta), &mut bw_scratch)?;
-                    bv.copy_vec_to_col(client, j + 1, &bw_scratch)?;
+                    copy_scaled_vec_to_col(client, &bw_scratch, bv, j + 1, inv_beta);
                 }
                 if j + 1 < m {
                     h_mat[(j + 1) + j * m] = beta;
@@ -563,8 +1267,7 @@ pub fn lanczos_eig_b_inner<F: Float + CubeElement + num_traits::Float>(
                 &mut v_dst,
             )?;
         }
-        // Copy v_{m} into V_scratch[:, p] and swap buffers (zero reallocations).
-        v.copy_col_to_vec(client, m, &mut cur_v)?;
+        // `cur_v` already holds v_{m} from step j = m - 1; copy into V_scratch[:, p] and swap.
         v_scratch.copy_vec_to_col(client, p, &cur_v)?;
         core::mem::swap(&mut v, &mut v_scratch);
 
@@ -766,14 +1469,13 @@ pub fn arnoldi_eig<F: Float + CubeElement + num_traits::Float>(
     let mut v_scratch = DenseMatrix::<F>::uninit(client, n, m + 1);
     let mut cur_v = DeviceVec::<F>::zeros(client, n);
     let mut w = DeviceVec::<F>::zeros(client, n);
-    let mut h_buf = DeviceVec::<F>::zeros(client, m + 1);
-    let mut h_buf2 = DeviceVec::<F>::zeros(client, m + 1);
+    let mut cgs2_ws = Cgs2Workspace::<F>::new(client, n, m + 1);
     let mut h_col = vec![0.0f64; m + 1];
 
-    // Starting vector v_0 with unit Euclidean norm.
+    // Starting vector v_0 with unit Euclidean norm (populates both V[:, 0] and cur_v).
     let mut seed_state = config.seed;
     {
-        let mut v0 = random_gaussian_vec::<F>(client, n, seed_state);
+        let v0 = random_gaussian_vec::<F>(client, n, seed_state);
         seed_state = seed_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let nrm = num_traits::ToPrimitive::to_f64(&nrm2(client, &v0)?).unwrap_or(0.0);
         if nrm == 0.0 {
@@ -781,8 +1483,14 @@ pub fn arnoldi_eig<F: Float + CubeElement + num_traits::Float>(
                 "arnoldi_eig: initial vector has zero norm".to_string(),
             ));
         }
-        scal(client, f64_to_scalar(1.0 / nrm), &mut v0)?;
-        v.copy_vec_to_col(client, 0, &v0)?;
+        copy_scaled_vec_to_col_and_cur(
+            client,
+            &v0,
+            &mut v,
+            0,
+            &mut cur_v,
+            f64_to_scalar(1.0 / nrm),
+        );
     }
 
     // m x m projected Krylov-Schur matrix H (column-major f64 on host).
@@ -805,28 +1513,28 @@ pub fn arnoldi_eig<F: Float + CubeElement + num_traits::Float>(
         let mut beta_last = 0.0f64;
         let mut m_act = m;
 
-        // Expand Krylov-Schur factorization from j = start_j .. m.
+        // Expand Krylov-Schur factorization from j = start_j .. m (`cur_v` always holds `V[:, j]`).
         for j in start_j..m {
-            v.copy_col_to_vec(client, j, &mut cur_v)?;
             a.apply(client, &cur_v, &mut w)?;
             matvecs += 1;
 
-            // Full CGS2 reorthogonalization against V[:, 0..=j].
-            cgs2_ortho_vec(
+            // Full CGS2 reorthogonalization against V[:, 0..=j] fused with ||w||_2.
+            let beta = cgs2_ortho_vec(
                 client,
                 &v,
                 &v,
+                true,
+                true,
                 j + 1,
                 &mut w,
-                &mut h_buf,
-                &mut h_buf2,
+                &mut cgs2_ws,
                 &mut h_col,
-            )?;
+            )?
+            .unwrap_or(0.0);
             for (i, &val) in h_col.iter().enumerate().take(j + 1) {
                 h_mat[i + j * m] = val;
             }
 
-            let beta = num_traits::ToPrimitive::to_f64(&nrm2(client, &w)?).unwrap_or(0.0);
             let h_scale = h_col[..=j]
                 .iter()
                 .fold(0.0f64, |acc, &x| acc.max(x.abs()))
@@ -843,21 +1551,27 @@ pub fn arnoldi_eig<F: Float + CubeElement + num_traits::Float>(
                     for _ in 0..4 {
                         let mut rvec = random_gaussian_vec::<F>(client, n, seed_state);
                         seed_state = seed_state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-                        cgs2_ortho_vec(
+                        let rnrm = cgs2_ortho_vec(
                             client,
                             &v,
                             &v,
+                            true,
+                            true,
                             j + 1,
                             &mut rvec,
-                            &mut h_buf,
-                            &mut h_buf2,
+                            &mut cgs2_ws,
                             &mut h_col,
-                        )?;
-                        let rnrm =
-                            num_traits::ToPrimitive::to_f64(&nrm2(client, &rvec)?).unwrap_or(0.0);
+                        )?
+                        .unwrap_or(0.0);
                         if rnrm > brk_floor {
-                            scal(client, f64_to_scalar(1.0 / rnrm), &mut rvec)?;
-                            v.copy_vec_to_col(client, j + 1, &rvec)?;
+                            copy_scaled_vec_to_col_and_cur(
+                                client,
+                                &rvec,
+                                &mut v,
+                                j + 1,
+                                &mut cur_v,
+                                f64_to_scalar(1.0 / rnrm),
+                            );
                             h_mat[(j + 1) + j * m] = 0.0;
                             injected = true;
                             break;
@@ -874,8 +1588,14 @@ pub fn arnoldi_eig<F: Float + CubeElement + num_traits::Float>(
                     break;
                 }
             } else {
-                scal(client, f64_to_scalar(1.0 / beta), &mut w)?;
-                v.copy_vec_to_col(client, j + 1, &w)?;
+                copy_scaled_vec_to_col_and_cur(
+                    client,
+                    &w,
+                    &mut v,
+                    j + 1,
+                    &mut cur_v,
+                    f64_to_scalar(1.0 / beta),
+                );
                 if j + 1 < m {
                     h_mat[(j + 1) + j * m] = beta;
                 } else {
@@ -997,7 +1717,7 @@ pub fn arnoldi_eig<F: Float + CubeElement + num_traits::Float>(
                 &mut v_dst,
             )?;
         }
-        v.copy_col_to_vec(client, m, &mut cur_v)?;
+        // `cur_v` already holds v_{m} from step j = m - 1; copy into V_scratch[:, p] and swap.
         v_scratch.copy_vec_to_col(client, p, &cur_v)?;
         core::mem::swap(&mut v, &mut v_scratch);
 
