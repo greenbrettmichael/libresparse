@@ -24,12 +24,13 @@
 
 use cubecl::prelude::*;
 
+use crate::blas1::{REDUCE_BLOCK_SIZE, block_reduce_max, block_reduce_sum, plane_reduce_params};
 use crate::complex::{
     Complex, ComplexDenseMatrix, ComplexDeviceVec, ComplexOp, cdiv_im, cdiv_re, zgemm,
     zgemm_submatrix, zgemv_submatrix, ztrsm,
 };
 use crate::complex_dense::{zgeqrf, zpotrf, zunmqr, zunmqr_submatrix};
-use crate::dense::DenseMatrix;
+use crate::dense::{DenseMatrix, RawBuf};
 use crate::descriptors::{Diag, Side, Uplo};
 use crate::eigen::{EigJob, GenEigType, tridiag_ql, tridiag_stedc_gpu};
 use crate::error::{LibreSparseError, Result};
@@ -293,222 +294,1190 @@ fn zlarfg_vec_kernel<F: Float>(
     }
 }
 
-/// Apply pending `k` panel rank-2 updates to column `j` of `A` in `zlatrd`:
-/// `A[j..n, j] -= sum_{p=0..k} (V[k.., p] * conj(W[k, p]) + W[k.., p] * conj(V[k, p]))`
-/// and record `d[j] = A[j, j].re`.
+const ZHETRD_NB: usize = 32;
+
+#[cube]
+fn zhetrd_warp_reduce_sum<F: Float>(
+    val: F,
+    lane: usize,
+    warp: usize,
+    sred: &mut Shared<[F]>,
+    #[comptime] use_plane: bool,
+) -> F {
+    if comptime!(use_plane) {
+        plane_sum(val)
+    } else {
+        let base = warp * 32;
+        sred[base + lane] = val;
+        sync_cube();
+        if lane < 16 {
+            sred[base + lane] = sred[base + lane] + sred[base + lane + 16];
+        }
+        sync_cube();
+        if lane < 8 {
+            sred[base + lane] = sred[base + lane] + sred[base + lane + 8];
+        }
+        sync_cube();
+        if lane < 4 {
+            sred[base + lane] = sred[base + lane] + sred[base + lane + 4];
+        }
+        sync_cube();
+        if lane < 2 {
+            sred[base + lane] = sred[base + lane] + sred[base + lane + 2];
+        }
+        sync_cube();
+        if lane == 0 {
+            sred[base] = sred[base] + sred[base + 1];
+        }
+        sync_cube();
+        sred[base]
+    }
+}
+
+/// Initial column `c = 0` Householder reflector for a `zhetrd` panel (`j0..j0+nb`).
+///
+/// Packs `d`, `e`, `tau_re`, `tau_im`, and `u1/u2` into a single `scalars` buffer so the kernel
+/// uses only 7 storage buffers (`<= 8` WGSL limit):
+/// - `scalars[0..n]` = `d`
+/// - `scalars[n..2*n]` = `e`
+/// - `scalars[2*n..3*n]` = `tau_re`
+/// - `scalars[3*n..4*n]` = `tau_im`
+/// - `scalars[4*n .. 4*n + 4*ZHETRD_NB]` = `u1_re, u1_im, u2_re, u2_im`
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn zlatrd_update_col_kernel<F: Float>(
+fn zlatrd_col0_householder_kernel<F: Float>(
     a_re: &mut [F],
     a_im: &mut [F],
-    v_re: &[F],
-    v_im: &[F],
-    w_re: &[F],
-    w_im: &[F],
-    d_out: &mut [F],
-    a_col_off_u32: u32,
-    n_rem_u32: u32,
-    ld_vw_u32: u32,
-    k_u32: u32,
-    j_u32: u32,
+    vw_re: &mut [F],
+    vw_im: &mut [F],
+    wv_re: &mut [F],
+    wv_im: &mut [F],
+    scalars: &mut [F],
+    n_u32: u32,
+    lda_u32: u32,
+    j0_u32: u32,
+    nb_u32: u32,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
 ) {
-    let tid = ABSOLUTE_POS;
-    let k = k_u32 as usize;
-    let n_rem = n_rem_u32 as usize;
-    let ld_vw = ld_vw_u32 as usize;
-    let col_len = n_rem - k;
-    if tid < col_len {
-        let r = k + tid;
-        let a_idx = a_col_off_u32 as usize + tid;
-        let mut ar = a_re[a_idx];
-        let mut ai = a_im[a_idx];
-        let mut p = 0usize;
-        while p < k {
-            let p_off = p * ld_vw;
-            let vr = v_re[p_off + r];
-            let vi = v_im[p_off + r];
-            let wr = w_re[p_off + r];
-            let wi = w_im[p_off + r];
-            let wkr = w_re[p_off + k];
-            let wki = w_im[p_off + k];
-            let vkr = v_re[p_off + k];
-            let vki = v_im[p_off + k];
-            // v * conj(wk) = (vr*wkr + vi*wki) + i*(vi*wkr - vr*wki)
-            // w * conj(vk) = (wr*vkr + wi*vki) + i*(wi*vkr - wr*vki)
-            ar -= (vr * wkr + vi * wki) + (wr * vkr + wi * vki);
-            ai -= (vi * wkr - vr * wki) + (wi * vkr - wr * vki);
-            p += 1usize;
+    let tid = UNIT_POS_X as usize;
+    let n = n_u32 as usize;
+    let lda = lda_u32 as usize;
+    let j0 = j0_u32 as usize;
+    let nb = nb_u32 as usize;
+    let pm = n - j0;
+
+    let mut s_scalar = Shared::<[F]>::new_slice(4usize);
+
+    let col_base = j0 * lda;
+    if tid == 0 {
+        scalars[j0] = a_re[j0 + col_base];
+        a_im[j0 + col_base] = F::new(0.0_f32);
+    }
+
+    if j0 + 1 < n {
+        let mut local_max = F::new(0.0_f32);
+        let mut r = 1usize + tid;
+        while r < pm {
+            let ar = F::abs(a_re[(j0 + r) + col_base]);
+            let ai = F::abs(a_im[(j0 + r) + col_base]);
+            let m = if ar > ai { ar } else { ai };
+            if m > local_max {
+                local_max = m;
+            }
+            r += block_size;
         }
-        a_re[a_idx] = ar;
+        let max_abs = block_reduce_max::<F>(local_max, block_size, use_plane, num_warps);
         if tid == 0 {
-            a_im[a_idx] = F::new(0.0_f32);
-            d_out[j_u32 as usize] = ar;
+            s_scalar[0] = max_abs;
+        }
+        sync_cube();
+        let max_val = s_scalar[0];
+
+        let wv_v_base = nb * pm;
+        if max_val == F::new(0.0_f32) {
+            if tid == 0 {
+                scalars[n + j0] = F::new(0.0_f32);
+                scalars[2 * n + j0] = F::new(0.0_f32);
+                scalars[3 * n + j0] = F::new(0.0_f32);
+            }
+            let mut rr = tid;
+            while rr < pm {
+                let vr = if rr == 1 {
+                    F::new(1.0_f32)
+                } else {
+                    F::new(0.0_f32)
+                };
+                vw_re[rr] = vr;
+                vw_im[rr] = F::new(0.0_f32);
+                wv_re[wv_v_base + rr] = vr;
+                wv_im[wv_v_base + rr] = F::new(0.0_f32);
+                rr += block_size;
+            }
         } else {
-            a_im[a_idx] = ai;
+            let inv_max = F::new(1.0_f32) / max_val;
+            let mut local_sq = F::new(0.0_f32);
+            let mut r2 = 2usize + tid;
+            while r2 < pm {
+                let sr = a_re[(j0 + r2) + col_base] * inv_max;
+                let si = a_im[(j0 + r2) + col_base] * inv_max;
+                local_sq += sr * sr + si * si;
+                r2 += block_size;
+            }
+            let tail_sq = block_reduce_sum::<F>(local_sq, block_size, use_plane, num_warps);
+
+            if tid == 0 {
+                let x0r = a_re[(j0 + 1) + col_base];
+                let x0i = a_im[(j0 + 1) + col_base];
+                if tail_sq == F::new(0.0_f32) && x0i == F::new(0.0_f32) {
+                    scalars[n + j0] = x0r;
+                    scalars[2 * n + j0] = F::new(0.0_f32);
+                    scalars[3 * n + j0] = F::new(0.0_f32);
+                    s_scalar[1] = F::new(0.0_f32);
+                    s_scalar[2] = F::new(0.0_f32);
+                } else {
+                    let x0rs = x0r * inv_max;
+                    let x0is = x0i * inv_max;
+                    let norm = max_val * F::sqrt(x0rs * x0rs + x0is * x0is + tail_sq);
+                    let beta = if x0r >= F::new(0.0_f32) { -norm } else { norm };
+                    let tr = (beta - x0r) / beta;
+                    let ti = -x0i / beta;
+                    let dr = x0r - beta;
+                    let di = x0i;
+                    let sr = cdiv_re::<F>(F::new(1.0_f32), F::new(0.0_f32), dr, di);
+                    let si = cdiv_im::<F>(F::new(1.0_f32), F::new(0.0_f32), dr, di);
+                    scalars[n + j0] = beta;
+                    scalars[2 * n + j0] = tr;
+                    scalars[3 * n + j0] = ti;
+                    a_re[(j0 + 1) + col_base] = beta;
+                    a_im[(j0 + 1) + col_base] = F::new(0.0_f32);
+                    s_scalar[1] = sr;
+                    s_scalar[2] = si;
+                }
+            }
+            sync_cube();
+            let sr = s_scalar[1];
+            let si = s_scalar[2];
+            let has_scale = sr != F::new(0.0_f32) || si != F::new(0.0_f32);
+
+            let mut rr = tid;
+            while rr < pm {
+                let mut vr = F::new(0.0_f32);
+                let mut vi = F::new(0.0_f32);
+                if rr == 1 {
+                    vr = F::new(1.0_f32);
+                } else if rr > 1 && has_scale {
+                    let xr = a_re[(j0 + rr) + col_base];
+                    let xi = a_im[(j0 + rr) + col_base];
+                    vr = xr * sr - xi * si;
+                    vi = xr * si + xi * sr;
+                    a_re[(j0 + rr) + col_base] = vr;
+                    a_im[(j0 + rr) + col_base] = vi;
+                }
+                vw_re[rr] = vr;
+                vw_im[rr] = vi;
+                wv_re[wv_v_base + rr] = vr;
+                wv_im[wv_v_base + rr] = vi;
+                rr += block_size;
+            }
         }
     }
 }
 
-/// Fused single-CTA panel orthogonalization and `w` finalization for `zlatrd`:
-/// 1. If `k > 0`: `u1 = W_{0:k}^H v`, `u2 = V_{0:k}^H v`,
-///    `w -= V_{0:k} u1 + W_{0:k} u2` (all in SMEM; `k < ZHETRD_NB = 32`),
-/// 2. Scale `w = tau[j] * w`,
-/// 3. Compute `alpha = -0.5 * conj(tau[j]) * (v^H w)`,
-/// 4. `w += alpha * v`.
+/// Fused multi-column Hermitian GEMV + parallel panel dot-product kernel for `zlatrd` (32-lane
+/// plane backends: CUDA & Vulkan SPIR-V). Uses 7 storage buffers (`<= 8` WGSL limit).
 ///
-/// Replaces 4 `zgemv_submatrix` launches + `zlatrd_finish_w_kernel` with 1 launch and 4.5 KB SMEM
-/// (`f32`) / 9 KB SMEM (`f64`).
+/// Launched with `grid_x = grid_a + c`, `CubeDim::new_2d(32, 4)` (128 threads = 4 warps):
+/// - Blocks `0..grid_a`: each warp computes 2 columns of `y = A[j+1..n, j+1..n] * v_c = A^H * v_c`
+///   (8 columns per CTA) with coalesced column reads and zero SMEM barriers.
+/// - Blocks `grid_a..grid_a + c`: block `grid_a + k` computes `u1[k] = W[:, k]^H * v_c` and
+///   `u2[k] = V[:, k]^H * v_c` across all 128 threads in parallel, writing into `scalars[4*n..]`.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn zlatrd_panel_orth_and_finish_w_kernel<F: Float>(
-    v_re: &[F],
-    v_im: &[F],
-    w_re: &mut [F],
-    w_im: &mut [F],
-    tau_re: &[F],
-    tau_im: &[F],
-    row_off_u32: u32,
-    vw_col_off_u32: u32,
-    len_u32: u32,
-    k_u32: u32,
-    ld_vw_u32: u32,
-    j_u32: u32,
+fn zhetrd_hemv_u_kernel<F: Float>(
+    a_re: &[F],
+    a_im: &[F],
+    vw_re: &[F],
+    vw_im: &[F],
+    wv_re: &mut [F],
+    wv_im: &mut [F],
+    scalars: &mut [F],
+    a_off_u32: u32,
+    lda_u32: u32,
+    m_rem_u32: u32,
+    pm_u32: u32,
+    c_u32: u32,
+    grid_a_u32: u32,
+    u_base_u32: u32,
 ) {
-    let len = len_u32 as usize;
-    let row_off = row_off_u32 as usize;
-    let col_off = vw_col_off_u32 as usize;
-    let k = k_u32 as usize;
-    let ld_vw = ld_vw_u32 as usize;
+    let lane = UNIT_POS_X as usize;
+    let warp = UNIT_POS_Y as usize;
+    let bx = CUBE_POS_X as usize;
+    let grid_a = grid_a_u32 as usize;
+    let m_rem = m_rem_u32 as usize;
+    let pm = pm_u32 as usize;
+    let c = c_u32 as usize;
+    let v_off = (c + 1) + c * pm;
+
+    let mut sw = Shared::<[F]>::new_slice(16usize);
+
+    if bx < grid_a {
+        let a_off = a_off_u32 as usize;
+        let lda = lda_u32 as usize;
+        let col0 = bx * 8 + warp * 2;
+        let col1 = col0 + 1;
+        if col1 < m_rem {
+            let base0 = a_off + col0 * lda;
+            let base1 = a_off + col1 * lda;
+            let mut acc0r = F::new(0.0_f32);
+            let mut acc0i = F::new(0.0_f32);
+            let mut acc1r = F::new(0.0_f32);
+            let mut acc1i = F::new(0.0_f32);
+            let mut r = lane;
+            while r + 32 < m_rem {
+                let x0r = vw_re[v_off + r];
+                let x0i = vw_im[v_off + r];
+                let x1r = vw_re[v_off + r + 32];
+                let x1i = vw_im[v_off + r + 32];
+
+                let a00r = a_re[base0 + r];
+                let a00i = a_im[base0 + r];
+                let a01r = a_re[base0 + r + 32];
+                let a01i = a_im[base0 + r + 32];
+                // conj(A[r, col]) * v[r]
+                acc0r += (a00r * x0r + a00i * x0i) + (a01r * x1r + a01i * x1i);
+                acc0i += (a00r * x0i - a00i * x0r) + (a01r * x1i - a01i * x1r);
+
+                let a10r = a_re[base1 + r];
+                let a10i = a_im[base1 + r];
+                let a11r = a_re[base1 + r + 32];
+                let a11i = a_im[base1 + r + 32];
+                acc1r += (a10r * x0r + a10i * x0i) + (a11r * x1r + a11i * x1i);
+                acc1i += (a10r * x0i - a10i * x0r) + (a11r * x1i - a11i * x1r);
+                r += 64;
+            }
+            while r < m_rem {
+                let x0r = vw_re[v_off + r];
+                let x0i = vw_im[v_off + r];
+                let a00r = a_re[base0 + r];
+                let a00i = a_im[base0 + r];
+                acc0r += a00r * x0r + a00i * x0i;
+                acc0i += a00r * x0i - a00i * x0r;
+                let a10r = a_re[base1 + r];
+                let a10i = a_im[base1 + r];
+                acc1r += a10r * x0r + a10i * x0i;
+                acc1i += a10r * x0i - a10i * x0r;
+                r += 32;
+            }
+            let s0r = plane_sum(acc0r);
+            let s0i = plane_sum(acc0i);
+            let s1r = plane_sum(acc1r);
+            let s1i = plane_sum(acc1i);
+            if lane == 0 {
+                wv_re[v_off + col0] = s0r;
+                wv_im[v_off + col0] = s0i;
+                wv_re[v_off + col1] = s1r;
+                wv_im[v_off + col1] = s1i;
+            }
+        } else if col0 < m_rem {
+            let base0 = a_off + col0 * lda;
+            let mut acc0r = F::new(0.0_f32);
+            let mut acc0i = F::new(0.0_f32);
+            let mut r = lane;
+            while r + 32 < m_rem {
+                let x0r = vw_re[v_off + r];
+                let x0i = vw_im[v_off + r];
+                let x1r = vw_re[v_off + r + 32];
+                let x1i = vw_im[v_off + r + 32];
+                let a00r = a_re[base0 + r];
+                let a00i = a_im[base0 + r];
+                let a01r = a_re[base0 + r + 32];
+                let a01i = a_im[base0 + r + 32];
+                acc0r += (a00r * x0r + a00i * x0i) + (a01r * x1r + a01i * x1i);
+                acc0i += (a00r * x0i - a00i * x0r) + (a01r * x1i - a01i * x1r);
+                r += 64;
+            }
+            while r < m_rem {
+                let x0r = vw_re[v_off + r];
+                let x0i = vw_im[v_off + r];
+                let a00r = a_re[base0 + r];
+                let a00i = a_im[base0 + r];
+                acc0r += a00r * x0r + a00i * x0i;
+                acc0i += a00r * x0i - a00i * x0r;
+                r += 32;
+            }
+            let s0r = plane_sum(acc0r);
+            let s0i = plane_sum(acc0i);
+            if lane == 0 {
+                wv_re[v_off + col0] = s0r;
+                wv_im[v_off + col0] = s0i;
+            }
+        }
+    } else {
+        let k = bx - grid_a;
+        let k_base = (c + 1) + k * pm;
+        let tid = warp * 32 + lane;
+        let mut acc1r = F::new(0.0_f32);
+        let mut acc1i = F::new(0.0_f32);
+        let mut acc2r = F::new(0.0_f32);
+        let mut acc2i = F::new(0.0_f32);
+        let mut r = tid;
+        while r < m_rem {
+            let vcr = vw_re[v_off + r];
+            let vci = vw_im[v_off + r];
+            let wkr = wv_re[k_base + r];
+            let wki = wv_im[k_base + r];
+            // conj(W[:, k]) * v_c
+            acc1r += wkr * vcr + wki * vci;
+            acc1i += wkr * vci - wki * vcr;
+            let vkr = vw_re[k_base + r];
+            let vki = vw_im[k_base + r];
+            // conj(V[:, k]) * v_c
+            acc2r += vkr * vcr + vki * vci;
+            acc2i += vkr * vci - vki * vcr;
+            r += 128;
+        }
+        let d1r = plane_sum(acc1r);
+        let d1i = plane_sum(acc1i);
+        let d2r = plane_sum(acc2r);
+        let d2i = plane_sum(acc2i);
+        if lane == 0 {
+            sw[warp] = d1r;
+            sw[4 + warp] = d1i;
+            sw[8 + warp] = d2r;
+            sw[12 + warp] = d2i;
+        }
+        sync_cube();
+        if warp == 0 && lane == 0 {
+            let u_base = u_base_u32 as usize;
+            scalars[u_base + k] = sw[0] + sw[1] + sw[2] + sw[3];
+            scalars[u_base + ZHETRD_NB + k] = sw[4] + sw[5] + sw[6] + sw[7];
+            scalars[u_base + 2 * ZHETRD_NB + k] = sw[8] + sw[9] + sw[10] + sw[11];
+            scalars[u_base + 3 * ZHETRD_NB + k] = sw[12] + sw[13] + sw[14] + sw[15];
+        }
+    }
+}
+
+/// Fused `zlatrd` step (7 storage buffers `<= 8` WGSL limit):
+/// 1. Orthogonalizes `y = wv[:, c] - V_{0:c} u1 - W_{0:c} u2`, scales `p = tau_c * y`, and
+///    finalizes `w_c = p - 0.5 * conj(tau_c) * (v_c^H p) * v_c` into both `wv[:, c]` and
+///    `vw[:, nb + c]`.
+/// 2. If `do_next` (`c + 1 < nb`), immediately updates column `jn = j0 + c + 1` of `A`, records
+///    `d[jn]`, and computes the complex Householder reflector `v_{c+1}` into both `vw[:, c + 1]`
+///    and `wv[:, nb + c + 1]` inside the same CTA.
+#[cube(launch_unchecked)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::manual_div_ceil,
+    clippy::collapsible_if
+)]
+fn zlatrd_finish_w_and_next_col_kernel<F: Float>(
+    a_re: &mut [F],
+    a_im: &mut [F],
+    vw_re: &mut [F],
+    vw_im: &mut [F],
+    wv_re: &mut [F],
+    wv_im: &mut [F],
+    scalars: &mut [F],
+    n_u32: u32,
+    lda_u32: u32,
+    j0_u32: u32,
+    nb_u32: u32,
+    c_u32: u32,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+    #[comptime] sred_len: usize,
+    #[comptime] precomputed_u: bool,
+    #[comptime] do_next: bool,
+) {
     let tid = UNIT_POS_X as usize;
-    let stride = CUBE_DIM_X as usize;
+    let lane = tid & 31usize;
+    let warp = tid >> 5usize;
+    let n = n_u32 as usize;
+    let lda = lda_u32 as usize;
+    let j0 = j0_u32 as usize;
+    let nb = nb_u32 as usize;
+    let c = c_u32 as usize;
+    let pm = n - j0;
+    let j = j0 + c;
+    let u_base = 4 * n;
+    let tr = scalars[2 * n + j];
+    let ti = scalars[3 * n + j];
 
-    let tr = tau_re[j_u32 as usize];
-    let ti = tau_im[j_u32 as usize];
+    let mut s_u1_re = Shared::<[F]>::new_slice(ZHETRD_NB);
+    let mut s_u1_im = Shared::<[F]>::new_slice(ZHETRD_NB);
+    let mut s_u2_re = Shared::<[F]>::new_slice(ZHETRD_NB);
+    let mut s_u2_im = Shared::<[F]>::new_slice(ZHETRD_NB);
+    let mut s_scalar = Shared::<[F]>::new_slice(4usize);
+    let mut sred = Shared::<[F]>::new_slice(sred_len);
 
-    let mut s1_re = Shared::<[F]>::new_slice(256usize);
-    let mut s1_im = Shared::<[F]>::new_slice(256usize);
-    let mut s2_re = Shared::<[F]>::new_slice(256usize);
-    let mut s2_im = Shared::<[F]>::new_slice(256usize);
-    let mut u1_re = Shared::<[F]>::new_slice(32usize);
-    let mut u1_im = Shared::<[F]>::new_slice(32usize);
-    let mut u2_re = Shared::<[F]>::new_slice(32usize);
-    let mut u2_im = Shared::<[F]>::new_slice(32usize);
+    let v_col_base = c * pm;
+    let w_col_base = c * pm;
+    let vw_w_base = (nb + c) * pm;
 
-    // Phase 1: Parallel panel inner products u1 = W_{0:k}^H v, u2 = V_{0:k}^H v (8 threads per col).
-    if k > 0usize {
-        let p = tid >> 3usize;
-        let lane = tid & 7usize;
-        let mut d1r = F::new(0.0_f32);
-        let mut d1i = F::new(0.0_f32);
-        let mut d2r = F::new(0.0_f32);
-        let mut d2i = F::new(0.0_f32);
-        if p < k {
-            let p_base = row_off + p * ld_vw;
-            let mut i = lane;
-            while i < len {
-                let vr = v_re[col_off + i];
-                let vi = v_im[col_off + i];
-                let wpr = w_re[p_base + i];
-                let wpi = w_im[p_base + i];
-                d1r += wpr * vr + wpi * vi;
-                d1i += wpr * vi - wpi * vr;
-                let vpr = v_re[p_base + i];
-                let vpi = v_im[p_base + i];
-                d2r += vpr * vr + vpi * vi;
-                d2i += vpr * vi - vpi * vr;
-                i += 8usize;
-            }
-        }
-        s1_re[tid] = d1r;
-        s1_im[tid] = d1i;
-        s2_re[tid] = d2r;
-        s2_im[tid] = d2i;
-        sync_cube();
-
-        if tid < k {
-            let b = tid * 8usize;
-            let mut a1r = F::new(0.0_f32);
-            let mut a1i = F::new(0.0_f32);
-            let mut a2r = F::new(0.0_f32);
-            let mut a2i = F::new(0.0_f32);
-            #[unroll]
-            for l in 0..8usize {
-                a1r += s1_re[b + l];
-                a1i += s1_im[b + l];
-                a2r += s2_re[b + l];
-                a2i += s2_im[b + l];
-            }
-            u1_re[tid] = a1r;
-            u1_im[tid] = a1i;
-            u2_re[tid] = a2r;
-            u2_im[tid] = a2i;
-        }
-        sync_cube();
+    if tid <= c {
+        wv_re[w_col_base + tid] = F::new(0.0_f32);
+        wv_im[w_col_base + tid] = F::new(0.0_f32);
+        vw_re[vw_w_base + tid] = F::new(0.0_f32);
+        vw_im[vw_w_base + tid] = F::new(0.0_f32);
     }
 
-    // Phase 2: Subtract V_{0:k} u1 + W_{0:k} u2, scale by tau[j], and accumulate v^H p.
-    let mut dot_r = F::new(0.0_f32);
-    let mut dot_i = F::new(0.0_f32);
-    let mut i = tid;
-    while i < len {
-        let mut wr0 = w_re[col_off + i];
-        let mut wi0 = w_im[col_off + i];
-        let mut p = 0usize;
-        while p < k {
-            let p_base = row_off + p * ld_vw;
-            let vpr = v_re[p_base + i];
-            let vpi = v_im[p_base + i];
-            let wpr = w_re[p_base + i];
-            let wpi = w_im[p_base + i];
-            let c1r = u1_re[p];
-            let c1i = u1_im[p];
-            let c2r = u2_re[p];
-            let c2i = u2_im[p];
-            wr0 -= (vpr * c1r - vpi * c1i) + (wpr * c2r - wpi * c2i);
-            wi0 -= (vpr * c1i + vpi * c1r) + (wpr * c2i + wpi * c2r);
-            p += 1usize;
+    if tr == F::new(0.0_f32) && ti == F::new(0.0_f32) {
+        let mut r = c + 1 + tid;
+        while r < pm {
+            wv_re[w_col_base + r] = F::new(0.0_f32);
+            wv_im[w_col_base + r] = F::new(0.0_f32);
+            vw_re[vw_w_base + r] = F::new(0.0_f32);
+            vw_im[vw_w_base + r] = F::new(0.0_f32);
+            r += block_size;
+        }
+    } else {
+        if c > 0 {
+            if comptime!(precomputed_u) {
+                if tid < c {
+                    s_u1_re[tid] = scalars[u_base + tid];
+                    s_u1_im[tid] = scalars[u_base + ZHETRD_NB + tid];
+                    s_u2_re[tid] = scalars[u_base + 2 * ZHETRD_NB + tid];
+                    s_u2_im[tid] = scalars[u_base + 3 * ZHETRD_NB + tid];
+                }
+            } else {
+                let iters = (c + num_warps - 1) / num_warps;
+                let mut step = 0usize;
+                while step < iters {
+                    let k = warp + step * num_warps;
+                    let mut acc1r = F::new(0.0_f32);
+                    let mut acc1i = F::new(0.0_f32);
+                    let mut acc2r = F::new(0.0_f32);
+                    let mut acc2i = F::new(0.0_f32);
+                    if k < c {
+                        let k_base = k * pm;
+                        let mut r = c + 1 + lane;
+                        while r < pm {
+                            let vcr = vw_re[v_col_base + r];
+                            let vci = vw_im[v_col_base + r];
+                            let wkr = wv_re[k_base + r];
+                            let wki = wv_im[k_base + r];
+                            acc1r += wkr * vcr + wki * vci;
+                            acc1i += wkr * vci - wki * vcr;
+                            let vkr = vw_re[k_base + r];
+                            let vki = vw_im[k_base + r];
+                            acc2r += vkr * vcr + vki * vci;
+                            acc2i += vkr * vci - vki * vcr;
+                            r += 32;
+                        }
+                    }
+                    let d1r = zhetrd_warp_reduce_sum::<F>(acc1r, lane, warp, &mut sred, use_plane);
+                    let d1i = zhetrd_warp_reduce_sum::<F>(acc1i, lane, warp, &mut sred, use_plane);
+                    let d2r = zhetrd_warp_reduce_sum::<F>(acc2r, lane, warp, &mut sred, use_plane);
+                    let d2i = zhetrd_warp_reduce_sum::<F>(acc2i, lane, warp, &mut sred, use_plane);
+                    if k < c && lane == 0 {
+                        s_u1_re[k] = d1r;
+                        s_u1_im[k] = d1i;
+                        s_u2_re[k] = d2r;
+                        s_u2_im[k] = d2i;
+                    }
+                    step += 1;
+                }
+            }
+        }
+        sync_cube();
+
+        // Subtract V_{0:c} * u1 + W_{0:c} * u2, scale by tau_c, and accumulate dot = v_c^H p.
+        let mut local_pvr = F::new(0.0_f32);
+        let mut local_pvi = F::new(0.0_f32);
+        let mut r = c + 1 + tid;
+        while r < pm {
+            let mut yr = wv_re[w_col_base + r];
+            let mut yi = wv_im[w_col_base + r];
+            let mut k = 0usize;
+            while k + 2 <= c {
+                let k0 = k * pm + r;
+                let k1 = k0 + pm;
+                let v0r = vw_re[k0];
+                let v0i = vw_im[k0];
+                let w0r = wv_re[k0];
+                let w0i = wv_im[k0];
+                let u10r = s_u1_re[k];
+                let u10i = s_u1_im[k];
+                let u20r = s_u2_re[k];
+                let u20i = s_u2_im[k];
+                yr -= (v0r * u10r - v0i * u10i) + (w0r * u20r - w0i * u20i);
+                yi -= (v0r * u10i + v0i * u10r) + (w0r * u20i + w0i * u20r);
+
+                let v1r = vw_re[k1];
+                let v1i = vw_im[k1];
+                let w1r = wv_re[k1];
+                let w1i = wv_im[k1];
+                let u11r = s_u1_re[k + 1];
+                let u11i = s_u1_im[k + 1];
+                let u21r = s_u2_re[k + 1];
+                let u21i = s_u2_im[k + 1];
+                yr -= (v1r * u11r - v1i * u11i) + (w1r * u21r - w1i * u21i);
+                yi -= (v1r * u11i + v1i * u11r) + (w1r * u21i + w1i * u21r);
+                k += 2;
+            }
+            while k < c {
+                let kb = k * pm + r;
+                let vkr = vw_re[kb];
+                let vki = vw_im[kb];
+                let wkr = wv_re[kb];
+                let wki = wv_im[kb];
+                let u1r = s_u1_re[k];
+                let u1i = s_u1_im[k];
+                let u2r = s_u2_re[k];
+                let u2i = s_u2_im[k];
+                yr -= (vkr * u1r - vki * u1i) + (wkr * u2r - wki * u2i);
+                yi -= (vkr * u1i + vki * u1r) + (wkr * u2i + wki * u2r);
+                k += 1;
+            }
+            let pr = tr * yr - ti * yi;
+            let pi = tr * yi + ti * yr;
+            wv_re[w_col_base + r] = pr;
+            wv_im[w_col_base + r] = pi;
+
+            let vcr = vw_re[v_col_base + r];
+            let vci = vw_im[v_col_base + r];
+            // conj(v_c) * p
+            local_pvr += vcr * pr + vci * pi;
+            local_pvi += vcr * pi - vci * pr;
+            r += block_size;
         }
 
-        // p = tau * w
-        let pr = tr * wr0 - ti * wi0;
-        let pi = tr * wi0 + ti * wr0;
-        w_re[col_off + i] = pr;
-        w_im[col_off + i] = pi;
+        let dr = block_reduce_sum::<F>(local_pvr, block_size, use_plane, num_warps);
+        let di = block_reduce_sum::<F>(local_pvi, block_size, use_plane, num_warps);
+        if tid == 0 {
+            // alpha = -0.5 * conj(tau_c) * (v_c^H p)
+            s_scalar[0] = F::new(-0.5_f32) * (tr * dr + ti * di);
+            s_scalar[1] = F::new(-0.5_f32) * (tr * di - ti * dr);
+        }
+        sync_cube();
+        let ar = s_scalar[0];
+        let ai = s_scalar[1];
 
-        let vr = v_re[col_off + i];
-        let vi = v_im[col_off + i];
-        // conj(v) * p
-        dot_r += vr * pr + vi * pi;
-        dot_i += vr * pi - vi * pr;
-        i += stride;
+        let mut r2 = c + 1 + tid;
+        while r2 < pm {
+            let vcr = vw_re[v_col_base + r2];
+            let vci = vw_im[v_col_base + r2];
+            let wr = wv_re[w_col_base + r2] + (ar * vcr - ai * vci);
+            let wi = wv_im[w_col_base + r2] + (ar * vci + ai * vcr);
+            wv_re[w_col_base + r2] = wr;
+            wv_im[w_col_base + r2] = wi;
+            vw_re[vw_w_base + r2] = wr;
+            vw_im[vw_w_base + r2] = wi;
+            r2 += block_size;
+        }
     }
 
-    s1_re[tid] = dot_r;
-    s1_im[tid] = dot_i;
-    sync_cube();
+    // Phase 2: fused column update + scaled complex Householder reflector for `cn = c + 1`.
+    if comptime!(do_next) {
+        sync_cube();
+        let cn = c + 1;
+        let jn = j0 + cn;
+
+        if tid < cn {
+            s_u1_re[tid] = vw_re[cn + tid * pm];
+            s_u1_im[tid] = vw_im[cn + tid * pm];
+            s_u2_re[tid] = wv_re[cn + tid * pm];
+            s_u2_im[tid] = wv_im[cn + tid * pm];
+        }
+        sync_cube();
+
+        let col_base = jn * lda;
+        let mut r = cn + tid;
+        while r < pm {
+            let idx = (j0 + r) + col_base;
+            let mut val_r = a_re[idx];
+            let mut val_i = a_im[idx];
+            let mut k = 0usize;
+            while k + 2 <= cn {
+                let k0 = k * pm + r;
+                let k1 = k0 + pm;
+                let v0r = vw_re[k0];
+                let v0i = vw_im[k0];
+                let w0r = wv_re[k0];
+                let w0i = wv_im[k0];
+                let vk0r = s_u1_re[k];
+                let vk0i = s_u1_im[k];
+                let wk0r = s_u2_re[k];
+                let wk0i = s_u2_im[k];
+                // V[r,k]*conj(W[cn,k]) + W[r,k]*conj(V[cn,k])
+                val_r -= (v0r * wk0r + v0i * wk0i) + (w0r * vk0r + w0i * vk0i);
+                val_i -= (v0i * wk0r - v0r * wk0i) + (w0i * vk0r - w0r * vk0i);
+
+                let v1r = vw_re[k1];
+                let v1i = vw_im[k1];
+                let w1r = wv_re[k1];
+                let w1i = wv_im[k1];
+                let vk1r = s_u1_re[k + 1];
+                let vk1i = s_u1_im[k + 1];
+                let wk1r = s_u2_re[k + 1];
+                let wk1i = s_u2_im[k + 1];
+                val_r -= (v1r * wk1r + v1i * wk1i) + (w1r * vk1r + w1i * vk1i);
+                val_i -= (v1i * wk1r - v1r * wk1i) + (w1i * vk1r - w1r * vk1i);
+                k += 2;
+            }
+            while k < cn {
+                let kb = k * pm + r;
+                let vr = vw_re[kb];
+                let vi = vw_im[kb];
+                let wr = wv_re[kb];
+                let wi = wv_im[kb];
+                let vkr = s_u1_re[k];
+                let vki = s_u1_im[k];
+                let wkr = s_u2_re[k];
+                let wki = s_u2_im[k];
+                val_r -= (vr * wkr + vi * wki) + (wr * vkr + wi * vki);
+                val_i -= (vi * wkr - vr * wki) + (wi * vkr - wr * vki);
+                k += 1;
+            }
+            a_re[idx] = val_r;
+            a_im[idx] = if r == cn { F::new(0.0_f32) } else { val_i };
+            r += block_size;
+        }
+        sync_cube();
+
+        if tid == 0 {
+            scalars[jn] = a_re[jn + col_base];
+        }
+
+        if jn + 1 < n {
+            let mut local_max = F::new(0.0_f32);
+            let mut r_m = cn + 1 + tid;
+            while r_m < pm {
+                let ar = F::abs(a_re[(j0 + r_m) + col_base]);
+                let ai = F::abs(a_im[(j0 + r_m) + col_base]);
+                let m = if ar > ai { ar } else { ai };
+                if m > local_max {
+                    local_max = m;
+                }
+                r_m += block_size;
+            }
+            let max_abs = block_reduce_max::<F>(local_max, block_size, use_plane, num_warps);
+            if tid == 0 {
+                s_scalar[0] = max_abs;
+            }
+            sync_cube();
+            let max_val = s_scalar[0];
+
+            let vn_col_base = cn * pm;
+            let wv_vn_base = (nb + cn) * pm;
+
+            if max_val == F::new(0.0_f32) {
+                if tid == 0 {
+                    scalars[n + jn] = F::new(0.0_f32);
+                    scalars[2 * n + jn] = F::new(0.0_f32);
+                    scalars[3 * n + jn] = F::new(0.0_f32);
+                }
+                let mut rr = tid;
+                while rr < pm {
+                    let vr = if rr == cn + 1 {
+                        F::new(1.0_f32)
+                    } else {
+                        F::new(0.0_f32)
+                    };
+                    vw_re[vn_col_base + rr] = vr;
+                    vw_im[vn_col_base + rr] = F::new(0.0_f32);
+                    wv_re[wv_vn_base + rr] = vr;
+                    wv_im[wv_vn_base + rr] = F::new(0.0_f32);
+                    rr += block_size;
+                }
+            } else {
+                let inv_max = F::new(1.0_f32) / max_val;
+                let mut local_sq = F::new(0.0_f32);
+                let mut r2 = cn + 2 + tid;
+                while r2 < pm {
+                    let sr = a_re[(j0 + r2) + col_base] * inv_max;
+                    let si = a_im[(j0 + r2) + col_base] * inv_max;
+                    local_sq += sr * sr + si * si;
+                    r2 += block_size;
+                }
+                let tail_sq = block_reduce_sum::<F>(local_sq, block_size, use_plane, num_warps);
+
+                if tid == 0 {
+                    let x0r = a_re[(jn + 1) + col_base];
+                    let x0i = a_im[(jn + 1) + col_base];
+                    if tail_sq == F::new(0.0_f32) && x0i == F::new(0.0_f32) {
+                        scalars[n + jn] = x0r;
+                        scalars[2 * n + jn] = F::new(0.0_f32);
+                        scalars[3 * n + jn] = F::new(0.0_f32);
+                        s_scalar[1] = F::new(0.0_f32);
+                        s_scalar[2] = F::new(0.0_f32);
+                    } else {
+                        let x0rs = x0r * inv_max;
+                        let x0is = x0i * inv_max;
+                        let norm = max_val * F::sqrt(x0rs * x0rs + x0is * x0is + tail_sq);
+                        let beta = if x0r >= F::new(0.0_f32) { -norm } else { norm };
+                        let ntr = (beta - x0r) / beta;
+                        let nti = -x0i / beta;
+                        let dr = x0r - beta;
+                        let di = x0i;
+                        let sr = cdiv_re::<F>(F::new(1.0_f32), F::new(0.0_f32), dr, di);
+                        let si = cdiv_im::<F>(F::new(1.0_f32), F::new(0.0_f32), dr, di);
+                        scalars[n + jn] = beta;
+                        scalars[2 * n + jn] = ntr;
+                        scalars[3 * n + jn] = nti;
+                        a_re[(jn + 1) + col_base] = beta;
+                        a_im[(jn + 1) + col_base] = F::new(0.0_f32);
+                        s_scalar[1] = sr;
+                        s_scalar[2] = si;
+                    }
+                }
+                sync_cube();
+                let sr = s_scalar[1];
+                let si = s_scalar[2];
+                let has_scale = sr != F::new(0.0_f32) || si != F::new(0.0_f32);
+
+                let mut rr = tid;
+                while rr < pm {
+                    let mut vr = F::new(0.0_f32);
+                    let mut vi = F::new(0.0_f32);
+                    if rr == cn + 1 {
+                        vr = F::new(1.0_f32);
+                    } else if rr > cn + 1 && has_scale {
+                        let xr = a_re[(j0 + rr) + col_base];
+                        let xi = a_im[(j0 + rr) + col_base];
+                        vr = xr * sr - xi * si;
+                        vi = xr * si + xi * sr;
+                        a_re[(j0 + rr) + col_base] = vr;
+                        a_im[(j0 + rr) + col_base] = vi;
+                    }
+                    vw_re[vn_col_base + rr] = vr;
+                    vw_im[vn_col_base + rr] = vi;
+                    wv_re[wv_vn_base + rr] = vr;
+                    wv_im[wv_vn_base + rr] = vi;
+                    rr += block_size;
+                }
+            }
+        }
+    }
+}
+
+/// Hermitian lower-triangular rank-`2k` trailing update (`A_trail -= [V, W] * [W, V]^H`) that
+/// mirrors strictly-lower outputs with conjugation to the upper triangle so `A_trail` stays
+/// bit-for-bit Hermitian while performing 50% fewer FLOPs and 1 launch instead of 2 full GEMMs.
+///
+/// Uses `32 x 32` output tiles (`16 x 16` threads, `2 x 2` complex register blocking, `BK = 8`,
+/// padded SMEM stride 33: `4.2 KB` in `f32`, `8.4 KB` in `f64` — <= 16 KB WGSL limit, zero f64
+/// register spills, and high CTA saturation on `n = 512..1024`). Uses 6 storage buffers.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn zhetrd_her2k_herm32_kernel<F: Float>(
+    vw_re: &[F],
+    vw_im: &[F],
+    wv_re: &[F],
+    wv_im: &[F],
+    a_re: &mut [F],
+    a_im: &mut [F],
+    trail_u32: u32,
+    k_dim_u32: u32,
+    v_off_u32: u32,
+    pm_u32: u32,
+    a_off_u32: u32,
+    lda_u32: u32,
+) {
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let tid = ty * 16 + tx;
+    let idx = CUBE_POS_X as usize;
+
+    let disc = (8u32 * (idx as u32) + 1u32) as f32;
+    let bi_init = ((f32::sqrt(disc) - 1.0f32) * 0.5f32) as u32;
+    let mut bi = bi_init as usize;
+    while (bi + 1) * (bi + 2) / 2 <= idx {
+        bi += 1;
+    }
+    while bi * (bi + 1) / 2 > idx {
+        bi -= 1;
+    }
+    let bj = idx - bi * (bi + 1) / 2;
+
+    let trail = trail_u32 as usize;
+    let k_dim = k_dim_u32 as usize;
+    let v_off = v_off_u32 as usize;
+    let pm = pm_u32 as usize;
+    let a_off = a_off_u32 as usize;
+    let lda = lda_u32 as usize;
+
+    let row0 = bi * 32;
+    let col0 = bj * 32;
+
+    let mut sa_re = Shared::<[F]>::new_slice(8usize * 33usize);
+    let mut sa_im = Shared::<[F]>::new_slice(8usize * 33usize);
+    let mut sb_re = Shared::<[F]>::new_slice(8usize * 33usize);
+    let mut sb_im = Shared::<[F]>::new_slice(8usize * 33usize);
+
+    let mut acc00r = F::new(0.0_f32);
+    let mut acc00i = F::new(0.0_f32);
+    let mut acc01r = F::new(0.0_f32);
+    let mut acc01i = F::new(0.0_f32);
+    let mut acc10r = F::new(0.0_f32);
+    let mut acc10i = F::new(0.0_f32);
+    let mut acc11r = F::new(0.0_f32);
+    let mut acc11i = F::new(0.0_f32);
+
+    // 256 threads load 32 x 8 = 256 elements (1 coalesced complex element/thread).
+    let l_row = tid & 31usize;
+    let l_k = tid >> 5usize;
+    let gr = row0 + l_row;
+    let gc = col0 + l_row;
+
+    let mut k0 = 0usize;
+    while k0 < k_dim {
+        let gk = k0 + l_k;
+        let sidx = l_k * 33 + l_row;
+        if gr < trail && gk < k_dim {
+            let p = v_off + gr + gk * pm;
+            sa_re[sidx] = vw_re[p];
+            sa_im[sidx] = vw_im[p];
+        } else {
+            sa_re[sidx] = F::new(0.0_f32);
+            sa_im[sidx] = F::new(0.0_f32);
+        }
+        if gc < trail && gk < k_dim {
+            let p = v_off + gc + gk * pm;
+            sb_re[sidx] = wv_re[p];
+            sb_im[sidx] = wv_im[p];
+        } else {
+            sb_re[sidx] = F::new(0.0_f32);
+            sb_im[sidx] = F::new(0.0_f32);
+        }
+        sync_cube();
+
+        #[unroll]
+        for p in 0usize..8usize {
+            let base = p * 33;
+            let a0r = sa_re[base + tx];
+            let a0i = sa_im[base + tx];
+            let a1r = sa_re[base + tx + 16];
+            let a1i = sa_im[base + tx + 16];
+            let b0r = sb_re[base + ty];
+            let b0i = sb_im[base + ty];
+            let b1r = sb_re[base + ty + 16];
+            let b1i = sb_im[base + ty + 16];
+
+            // a * conj(b) = (ar*br + ai*bi) + i*(ai*br - ar*bi)
+            acc00r += a0r * b0r + a0i * b0i;
+            acc00i += a0i * b0r - a0r * b0i;
+            acc01r += a0r * b1r + a0i * b1i;
+            acc01i += a0i * b1r - a0r * b1i;
+            acc10r += a1r * b0r + a1i * b0i;
+            acc10i += a1i * b0r - a1r * b0i;
+            acc11r += a1r * b1r + a1i * b1i;
+            acc11i += a1i * b1r - a1r * b1i;
+        }
+        sync_cube();
+        k0 += 8;
+    }
+
+    let r0 = row0 + tx;
+    let r1 = r0 + 16;
+    let c0 = col0 + ty;
+    let c1 = c0 + 16;
+
+    if bi > bj {
+        if r0 < trail && c0 < trail {
+            let l_idx = a_off + r0 + c0 * lda;
+            let u_idx = a_off + c0 + r0 * lda;
+            let vr = a_re[l_idx] - acc00r;
+            let vi = a_im[l_idx] - acc00i;
+            a_re[l_idx] = vr;
+            a_im[l_idx] = vi;
+            a_re[u_idx] = vr;
+            a_im[u_idx] = -vi;
+        }
+        if r0 < trail && c1 < trail {
+            let l_idx = a_off + r0 + c1 * lda;
+            let u_idx = a_off + c1 + r0 * lda;
+            let vr = a_re[l_idx] - acc01r;
+            let vi = a_im[l_idx] - acc01i;
+            a_re[l_idx] = vr;
+            a_im[l_idx] = vi;
+            a_re[u_idx] = vr;
+            a_im[u_idx] = -vi;
+        }
+        if r1 < trail && c0 < trail {
+            let l_idx = a_off + r1 + c0 * lda;
+            let u_idx = a_off + c0 + r1 * lda;
+            let vr = a_re[l_idx] - acc10r;
+            let vi = a_im[l_idx] - acc10i;
+            a_re[l_idx] = vr;
+            a_im[l_idx] = vi;
+            a_re[u_idx] = vr;
+            a_im[u_idx] = -vi;
+        }
+        if r1 < trail && c1 < trail {
+            let l_idx = a_off + r1 + c1 * lda;
+            let u_idx = a_off + c1 + r1 * lda;
+            let vr = a_re[l_idx] - acc11r;
+            let vi = a_im[l_idx] - acc11i;
+            a_re[l_idx] = vr;
+            a_im[l_idx] = vi;
+            a_re[u_idx] = vr;
+            a_im[u_idx] = -vi;
+        }
+    } else {
+        if r0 < trail && c0 < trail && r0 >= c0 {
+            let l_idx = a_off + r0 + c0 * lda;
+            let vr = a_re[l_idx] - acc00r;
+            let vi = a_im[l_idx] - acc00i;
+            a_re[l_idx] = vr;
+            if r0 > c0 {
+                a_im[l_idx] = vi;
+                let u_idx = a_off + c0 + r0 * lda;
+                a_re[u_idx] = vr;
+                a_im[u_idx] = -vi;
+            } else {
+                a_im[l_idx] = F::new(0.0_f32);
+            }
+        }
+        if r0 < trail && c1 < trail && r0 >= c1 {
+            let l_idx = a_off + r0 + c1 * lda;
+            let vr = a_re[l_idx] - acc01r;
+            let vi = a_im[l_idx] - acc01i;
+            a_re[l_idx] = vr;
+            if r0 > c1 {
+                a_im[l_idx] = vi;
+                let u_idx = a_off + c1 + r0 * lda;
+                a_re[u_idx] = vr;
+                a_im[u_idx] = -vi;
+            } else {
+                a_im[l_idx] = F::new(0.0_f32);
+            }
+        }
+        if r1 < trail && c0 < trail && r1 >= c0 {
+            let l_idx = a_off + r1 + c0 * lda;
+            let vr = a_re[l_idx] - acc10r;
+            let vi = a_im[l_idx] - acc10i;
+            a_re[l_idx] = vr;
+            if r1 > c0 {
+                a_im[l_idx] = vi;
+                let u_idx = a_off + c0 + r1 * lda;
+                a_re[u_idx] = vr;
+                a_im[u_idx] = -vi;
+            } else {
+                a_im[l_idx] = F::new(0.0_f32);
+            }
+        }
+        if r1 < trail && c1 < trail && r1 >= c1 {
+            let l_idx = a_off + r1 + c1 * lda;
+            let vr = a_re[l_idx] - acc11r;
+            let vi = a_im[l_idx] - acc11i;
+            a_re[l_idx] = vr;
+            if r1 > c1 {
+                a_im[l_idx] = vi;
+                let u_idx = a_off + c1 + r1 * lda;
+                a_re[u_idx] = vr;
+                a_im[u_idx] = -vi;
+            } else {
+                a_im[l_idx] = F::new(0.0_f32);
+            }
+        }
+    }
+}
+
+/// `64 x 64` Hermitian lower-triangular rank-`2k` trailing update for `f32` (`16 x 16` threads,
+/// `4 x 4` complex register tile, `BK = 8`, stride 65: `8.3 KB` SMEM). Mirrors conjugated
+/// off-diagonal entries to the upper triangle in a single launch (6 storage buffers).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn zhetrd_her2k_herm64_kernel<F: Float>(
+    vw_re: &[F],
+    vw_im: &[F],
+    wv_re: &[F],
+    wv_im: &[F],
+    a_re: &mut [F],
+    a_im: &mut [F],
+    trail_u32: u32,
+    k_dim_u32: u32,
+    v_off_u32: u32,
+    pm_u32: u32,
+    a_off_u32: u32,
+    lda_u32: u32,
+) {
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let tid = ty * 16 + tx;
+    let idx = CUBE_POS_X as usize;
+
+    let disc = (8u32 * (idx as u32) + 1u32) as f32;
+    let bi_init = ((f32::sqrt(disc) - 1.0f32) * 0.5f32) as u32;
+    let mut bi = bi_init as usize;
+    while (bi + 1) * (bi + 2) / 2 <= idx {
+        bi += 1;
+    }
+    while bi * (bi + 1) / 2 > idx {
+        bi -= 1;
+    }
+    let bj = idx - bi * (bi + 1) / 2;
+
+    let trail = trail_u32 as usize;
+    let k_dim = k_dim_u32 as usize;
+    let v_off = v_off_u32 as usize;
+    let pm = pm_u32 as usize;
+    let a_off = a_off_u32 as usize;
+    let lda = lda_u32 as usize;
+
+    let row0 = bi * 64;
+    let col0 = bj * 64;
+
+    let mut sa_re = Shared::<[F]>::new_slice(8usize * 65usize);
+    let mut sa_im = Shared::<[F]>::new_slice(8usize * 65usize);
+    let mut sb_re = Shared::<[F]>::new_slice(8usize * 65usize);
+    let mut sb_im = Shared::<[F]>::new_slice(8usize * 65usize);
+
+    let mut acc_re = Array::<F>::new(16usize);
+    let mut acc_im = Array::<F>::new(16usize);
     #[unroll]
-    for step in 0..8usize {
-        let s = 128usize >> step;
-        if tid < s {
-            s1_re[tid] = s1_re[tid] + s1_re[tid + s];
-            s1_im[tid] = s1_im[tid] + s1_im[tid + s];
-        }
-        sync_cube();
+    for q in 0usize..16usize {
+        acc_re[q] = F::new(0.0_f32);
+        acc_im[q] = F::new(0.0_f32);
     }
 
-    // Phase 3: alpha = -0.5 * conj(tau) * (v^H p); w += alpha * v.
-    let dr = s1_re[0];
-    let di = s1_im[0];
-    let ar = F::new(-0.5_f32) * (tr * dr + ti * di);
-    let ai = F::new(-0.5_f32) * (tr * di - ti * dr);
+    // 256 threads load 64 x 8 = 512 elements (2 coalesced loads/thread).
+    let l_row = tid & 63usize;
+    let l_k0 = tid >> 6usize;
+    let gr = row0 + l_row;
+    let gc = col0 + l_row;
 
-    let mut idx = tid;
-    while idx < len {
-        let vr = v_re[col_off + idx];
-        let vi = v_im[col_off + idx];
-        w_re[col_off + idx] = w_re[col_off + idx] + (ar * vr - ai * vi);
-        w_im[col_off + idx] = w_im[col_off + idx] + (ar * vi + ai * vr);
-        idx += stride;
+    let mut k0 = 0usize;
+    while k0 < k_dim {
+        #[unroll]
+        for s in 0usize..2usize {
+            let lk = l_k0 + s * 4;
+            let gk = k0 + lk;
+            let sidx = lk * 65 + l_row;
+            if gr < trail && gk < k_dim {
+                let p = v_off + gr + gk * pm;
+                sa_re[sidx] = vw_re[p];
+                sa_im[sidx] = vw_im[p];
+            } else {
+                sa_re[sidx] = F::new(0.0_f32);
+                sa_im[sidx] = F::new(0.0_f32);
+            }
+            if gc < trail && gk < k_dim {
+                let p = v_off + gc + gk * pm;
+                sb_re[sidx] = wv_re[p];
+                sb_im[sidx] = wv_im[p];
+            } else {
+                sb_re[sidx] = F::new(0.0_f32);
+                sb_im[sidx] = F::new(0.0_f32);
+            }
+        }
+        sync_cube();
+
+        #[unroll]
+        for p in 0usize..8usize {
+            let base = p * 65;
+            let a0r = sa_re[base + tx];
+            let a0i = sa_im[base + tx];
+            let a1r = sa_re[base + tx + 16];
+            let a1i = sa_im[base + tx + 16];
+            let a2r = sa_re[base + tx + 32];
+            let a2i = sa_im[base + tx + 32];
+            let a3r = sa_re[base + tx + 48];
+            let a3i = sa_im[base + tx + 48];
+
+            let b0r = sb_re[base + ty];
+            let b0i = sb_im[base + ty];
+            let b1r = sb_re[base + ty + 16];
+            let b1i = sb_im[base + ty + 16];
+            let b2r = sb_re[base + ty + 32];
+            let b2i = sb_im[base + ty + 32];
+            let b3r = sb_re[base + ty + 48];
+            let b3i = sb_im[base + ty + 48];
+
+            acc_re[0] += a0r * b0r + a0i * b0i;
+            acc_im[0] += a0i * b0r - a0r * b0i;
+            acc_re[1] += a0r * b1r + a0i * b1i;
+            acc_im[1] += a0i * b1r - a0r * b1i;
+            acc_re[2] += a0r * b2r + a0i * b2i;
+            acc_im[2] += a0i * b2r - a0r * b2i;
+            acc_re[3] += a0r * b3r + a0i * b3i;
+            acc_im[3] += a0i * b3r - a0r * b3i;
+
+            acc_re[4] += a1r * b0r + a1i * b0i;
+            acc_im[4] += a1i * b0r - a1r * b0i;
+            acc_re[5] += a1r * b1r + a1i * b1i;
+            acc_im[5] += a1i * b1r - a1r * b1i;
+            acc_re[6] += a1r * b2r + a1i * b2i;
+            acc_im[6] += a1i * b2r - a1r * b2i;
+            acc_re[7] += a1r * b3r + a1i * b3i;
+            acc_im[7] += a1i * b3r - a1r * b3i;
+
+            acc_re[8] += a2r * b0r + a2i * b0i;
+            acc_im[8] += a2i * b0r - a2r * b0i;
+            acc_re[9] += a2r * b1r + a2i * b1i;
+            acc_im[9] += a2i * b1r - a2r * b1i;
+            acc_re[10] += a2r * b2r + a2i * b2i;
+            acc_im[10] += a2i * b2r - a2r * b2i;
+            acc_re[11] += a2r * b3r + a2i * b3i;
+            acc_im[11] += a2i * b3r - a2r * b3i;
+
+            acc_re[12] += a3r * b0r + a3i * b0i;
+            acc_im[12] += a3i * b0r - a3r * b0i;
+            acc_re[13] += a3r * b1r + a3i * b1i;
+            acc_im[13] += a3i * b1r - a3r * b1i;
+            acc_re[14] += a3r * b2r + a3i * b2i;
+            acc_im[14] += a3i * b2r - a3r * b2i;
+            acc_re[15] += a3r * b3r + a3i * b3i;
+            acc_im[15] += a3i * b3r - a3r * b3i;
+        }
+        sync_cube();
+        k0 += 8;
+    }
+
+    #[unroll]
+    for ri in 0usize..4usize {
+        let r = row0 + tx + ri * 16;
+        #[unroll]
+        for ci in 0usize..4usize {
+            let c = col0 + ty + ci * 16;
+            let q = ri * 4 + ci;
+            if bi > bj {
+                if r < trail && c < trail {
+                    let l_idx = a_off + r + c * lda;
+                    let u_idx = a_off + c + r * lda;
+                    let vr = a_re[l_idx] - acc_re[q];
+                    let vi = a_im[l_idx] - acc_im[q];
+                    a_re[l_idx] = vr;
+                    a_im[l_idx] = vi;
+                    a_re[u_idx] = vr;
+                    a_im[u_idx] = -vi;
+                }
+            } else if r < trail && c < trail && r >= c {
+                let l_idx = a_off + r + c * lda;
+                let vr = a_re[l_idx] - acc_re[q];
+                let vi = a_im[l_idx] - acc_im[q];
+                a_re[l_idx] = vr;
+                if r > c {
+                    a_im[l_idx] = vi;
+                    let u_idx = a_off + c + r * lda;
+                    a_re[u_idx] = vr;
+                    a_im[u_idx] = -vi;
+                } else {
+                    a_im[l_idx] = F::new(0.0_f32);
+                }
+            }
+        }
+    }
+}
+
+/// Unpack `tau_re = scalars[2*n..3*n-1]` and `tau_im = scalars[3*n..4*n-1]` into split-SoA
+/// `ComplexDeviceVec` buffers (3 storage buffers).
+#[cube(launch_unchecked)]
+fn unpack_tau_from_scalars_kernel<F: Float>(
+    scalars: &[F],
+    tau_re: &mut [F],
+    tau_im: &mut [F],
+    n_u32: u32,
+) {
+    let tid = ABSOLUTE_POS;
+    let n = n_u32 as usize;
+    if tid + 1 < n {
+        tau_re[tid] = scalars[2 * n + tid];
+        tau_im[tid] = scalars[3 * n + tid];
     }
 }
 
@@ -516,219 +1485,350 @@ fn zlatrd_panel_orth_and_finish_w_kernel<F: Float>(
 // 1. Hermitian Eigensolver: zheevd
 // ============================================================================
 
-const ZHETRD_NB: usize = 32;
+type ZhetrdOutput<F> = (
+    DeviceVec<F>,
+    DeviceVec<F>,
+    usize,
+    Vec<f64>,
+    Vec<f64>,
+    Option<ComplexDeviceVec<F>>,
+);
 
 /// GPU blocked Hermitian tridiagonalization (`zhetrd`):
-/// Reduces full Hermitian matrix `a` (`n x n`) to real symmetric tridiagonal `(d, e)` and stores
-/// Householder reflectors in the strict lower subdiagonal `a[j+2..n, j]` with scalars `tau[0..n-1]`.
+/// Copies and Hermitianizes `a` (reading `uplo`) into padded `(h_re, h_im)` with leading
+/// dimension `ld_work`, reduces `H = Q_1 T Q_1^H` to real symmetric tridiagonal `(d, e)`, and
+/// stores Householder reflectors in `H[j+2..n, j]` with scalars `tau[0..n-1]`.
 fn zhetrd_gpu<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
-    a: &mut ComplexDenseMatrix<F>,
-) -> Result<(Vec<f64>, Vec<f64>, ComplexDeviceVec<F>)> {
+    uplo: Uplo,
+    a: &ComplexDenseMatrix<F>,
+    need_tau: bool,
+) -> Result<ZhetrdOutput<F>> {
     let n = a.nrows();
+    // Pad power-of-two leading dimensions by 8 elements to eliminate L1/L2 cache-set conflicts.
+    let ld_work = if n >= 256 && n.is_multiple_of(16) {
+        n + 8
+    } else {
+        n
+    };
+    let h_re = DeviceVec::<F>::zeros(client, (ld_work * n).max(1));
+    let h_im = DeviceVec::<F>::zeros(client, (ld_work * n).max(1));
+
     if n == 0 {
-        return Ok((Vec::new(), Vec::new(), ComplexDeviceVec::zeros(client, 0)));
-    }
-    if n == 1 {
-        let a_host = a.to_col_major(client)?;
-        return Ok((
-            vec![a_host[0].re.to_f64().unwrap_or(0.0)],
-            Vec::new(),
-            ComplexDeviceVec::zeros(client, 0),
-        ));
+        return Ok((h_re, h_im, ld_work, Vec::new(), Vec::new(), None));
     }
 
-    let d_dev = DeviceVec::<F>::zeros(client, n);
-    let e_dev = DeviceVec::<F>::zeros(client, n - 1);
-    let tau = ComplexDeviceVec::<F>::zeros(client, n - 1);
-    let (a_re, a_im) = a.raw_bufs();
-    let (t_re, t_im) = tau.raw_bufs();
-    let lda = a.ld();
-
-    // Preallocate panel workspaces once across all panels (zero per-panel allocations).
-    let ld_vw = n;
-    let v_mat = ComplexDenseMatrix::<F>::uninit(client, ld_vw, ZHETRD_NB);
-    let w_mat = ComplexDenseMatrix::<F>::uninit(client, ld_vw, ZHETRD_NB);
-    let (v_re, v_im) = v_mat.raw_bufs();
-    let (w_re, w_im) = w_mat.raw_bufs();
-
-    let c_one = Complex::one();
-    let c_zero = Complex::zero();
-    let c_neg_one = Complex::from_real(-F::one());
-
-    let mut j0 = 0usize;
-    while j0 + 1 < n {
-        let jb = (n - 1 - j0).min(ZHETRD_NB);
-        let n_rem = n - j0;
-
-        for k in 0..jb {
-            let j = j0 + k;
-            let col_len = n - j;
-            // 1. Update column j with pending 0..k panel updates and extract d[j].
-            let (cc, cd) = launch_config_1d(col_len);
-            unsafe {
-                zlatrd_update_col_kernel::launch_unchecked::<F>(
-                    client,
-                    cc,
-                    cd,
-                    a_re.as_arg(),
-                    a_im.as_arg(),
-                    v_re.as_arg(),
-                    v_im.as_arg(),
-                    w_re.as_arg(),
-                    w_im.as_arg(),
-                    d_dev.as_arg(),
-                    (j + j * lda) as u32,
-                    n_rem as u32,
-                    ld_vw as u32,
-                    k as u32,
-                    j as u32,
-                );
-            }
-
-            // 2. Compute Householder reflector on A[j+1..n, j] -> e[j], tau[j], V[k+1..n_rem, k].
-            let sub_len = n - (j + 1);
-            let vw_col_off = k + 1 + k * ld_vw;
-            unsafe {
-                zlarfg_vec_kernel::launch_unchecked::<F>(
-                    client,
-                    CubeCount::Static(1, 1, 1),
-                    CubeDim::new_1d(WORKGROUP_SIZE),
-                    a_re.as_arg(),
-                    a_im.as_arg(),
-                    v_re.as_arg(),
-                    v_im.as_arg(),
-                    e_dev.as_arg(),
-                    t_re.as_arg(),
-                    t_im.as_arg(),
-                    (j + 1 + j * lda) as u32,
-                    vw_col_off as u32,
-                    sub_len as u32,
-                    j as u32,
-                    true,
-                );
-            }
-
-            // 3. Compute w_tmp = A_orig[j+1..n, j+1..n] * v
-            zgemv_submatrix(
-                client,
-                ComplexOp::NoTrans,
-                sub_len,
-                sub_len,
-                c_one,
-                a_re,
-                a_im,
-                (j + 1) + (j + 1) * lda,
-                lda,
-                v_re,
-                v_im,
-                vw_col_off,
-                c_zero,
-                w_re,
-                w_im,
-                vw_col_off,
-            );
-
-            // 4+5 (fused): w -= V_{0:k}(W_{0:k}^H v) + W_{0:k}(V_{0:k}^H v), scale by tau, finish w.
-            unsafe {
-                zlatrd_panel_orth_and_finish_w_kernel::launch_unchecked::<F>(
-                    client,
-                    CubeCount::Static(1, 1, 1),
-                    CubeDim::new_1d(WORKGROUP_SIZE),
-                    v_re.as_arg(),
-                    v_im.as_arg(),
-                    w_re.as_arg(),
-                    w_im.as_arg(),
-                    t_re.as_arg(),
-                    t_im.as_arg(),
-                    (k + 1) as u32,
-                    vw_col_off as u32,
-                    sub_len as u32,
-                    k as u32,
-                    ld_vw as u32,
-                    j as u32,
-                );
-            }
-        }
-
-        // 6. Trailing BLAS-3 Hermitian rank-2k update on full trailing block A[j0+jb..n, j0+jb..n]:
-        //    A_trail -= V_trail * W_trail^H + W_trail * V_trail^H
-        let rem = n - (j0 + jb);
-        if rem > 0 {
-            let a_trail_off = (j0 + jb) + (j0 + jb) * lda;
-            zgemm_submatrix(
-                client,
-                ComplexOp::NoTrans,
-                ComplexOp::ConjTrans,
-                rem,
-                rem,
-                jb,
-                c_neg_one,
-                v_re,
-                v_im,
-                jb,
-                ld_vw,
-                w_re,
-                w_im,
-                jb,
-                ld_vw,
-                c_one,
-                a_re,
-                a_im,
-                a_trail_off,
-                lda,
-            );
-            zgemm_submatrix(
-                client,
-                ComplexOp::NoTrans,
-                ComplexOp::ConjTrans,
-                rem,
-                rem,
-                jb,
-                c_neg_one,
-                w_re,
-                w_im,
-                jb,
-                ld_vw,
-                v_re,
-                v_im,
-                jb,
-                ld_vw,
-                c_one,
-                a_re,
-                a_im,
-                a_trail_off,
-                lda,
-            );
-        }
-
-        j0 += jb;
-    }
-
-    // Record final diagonal d[n - 1] = Re(A[n - 1, n - 1]).
+    // 1. Copy active triangle into full padded Hermitian workspace `(h_re, h_im)`.
+    let (cc, cd) = launch_config_1d(n * n);
     unsafe {
-        copy_single_elem_kernel::launch_unchecked::<F>(
+        hermitize_copy_kernel::launch_unchecked::<F>(
             client,
-            CubeCount::Static(1, 1, 1),
-            CubeDim::new_1d(1),
-            a_re.as_arg(),
-            d_dev.as_arg(),
-            ((n - 1) + (n - 1) * lda) as u32,
-            (n - 1) as u32,
+            cc,
+            cd,
+            a.re.raw_buf().as_arg(),
+            a.im.raw_buf().as_arg(),
+            h_re.as_arg(),
+            h_im.as_arg(),
+            n as u32,
+            a.ld() as u32,
+            ld_work as u32,
+            uplo == Uplo::Lower,
         );
     }
 
-    let d_f: Vec<F> = d_dev.to_vec(client)?;
-    let e_f: Vec<F> = e_dev.to_vec(client)?;
-    let d_f64: Vec<f64> = d_f.into_iter().map(|v| v.to_f64().unwrap_or(0.0)).collect();
-    let e_f64: Vec<f64> = e_f.into_iter().map(|v| v.to_f64().unwrap_or(0.0)).collect();
-    Ok((d_f64, e_f64, tau))
+    if n == 1 {
+        let d0 = h_re.to_vec(client)?[0].to_f64().unwrap_or(0.0);
+        return Ok((
+            h_re,
+            h_im,
+            ld_work,
+            vec![d0],
+            Vec::new(),
+            if need_tau {
+                Some(ComplexDeviceVec::zeros(client, 0))
+            } else {
+                None
+            },
+        ));
+    }
+
+    let (use_plane, num_warps) = plane_reduce_params(client);
+    let use_fast_hemv = use_plane && num_warps == 8;
+    let sred_len = if use_plane { 1usize } else { 256usize };
+    let is_f32 = core::mem::size_of::<F>() == 4;
+
+    // Double-width panel workspaces for single-launch K = 2*nb Hermitian rank-2k update:
+    // vw = [V, W], wv = [W, V].
+    let vw_mat = ComplexDenseMatrix::<F>::uninit(client, n, 2 * ZHETRD_NB);
+    let wv_mat = ComplexDenseMatrix::<F>::uninit(client, n, 2 * ZHETRD_NB);
+    // Packed scalars: [d (n) | e (n) | tau_re (n) | tau_im (n) | u1_re/im, u2_re/im (4*NB)].
+    let scalars = DeviceVec::<F>::zeros(client, 4 * n + 4 * ZHETRD_NB);
+
+    let a_re_buf = RawBuf::new(h_re.handle(), h_re.len());
+    let a_im_buf = RawBuf::new(h_im.handle(), h_im.len());
+    let (vw_re, vw_im) = vw_mat.raw_bufs();
+    let (wv_re, wv_im) = wv_mat.raw_bufs();
+    let scalars_buf = RawBuf::new(scalars.handle(), scalars.len());
+
+    let c_one = Complex::<F>::one();
+    let c_zero = Complex::<F>::zero();
+
+    let mut j0 = 0usize;
+    while j0 < n {
+        let pm = n - j0;
+        let nb = ZHETRD_NB.min(pm);
+        let (panel_threads, panel_warps) = if use_fast_hemv && pm >= 512 {
+            (512u32, 16usize)
+        } else {
+            (REDUCE_BLOCK_SIZE, num_warps)
+        };
+
+        // Initial column c = 0 complex Householder reflector.
+        unsafe {
+            zlatrd_col0_householder_kernel::launch_unchecked::<F>(
+                client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(panel_threads),
+                a_re_buf.as_arg(),
+                a_im_buf.as_arg(),
+                vw_re.as_arg(),
+                vw_im.as_arg(),
+                wv_re.as_arg(),
+                wv_im.as_arg(),
+                scalars_buf.as_arg(),
+                n as u32,
+                ld_work as u32,
+                j0 as u32,
+                nb as u32,
+                panel_threads as usize,
+                use_plane,
+                panel_warps,
+            );
+        }
+
+        for c in 0..nb {
+            let j = j0 + c;
+            let m_rem = n - (j + 1);
+            if m_rem > 0 {
+                // Step 2: y = A[j+1..n, j+1..n] * v_c = A^H * v_c (and u1/u2 dots in parallel).
+                if use_fast_hemv {
+                    let grid_a = m_rem.div_ceil(8);
+                    let grid_total = (grid_a + c) as u32;
+                    unsafe {
+                        zhetrd_hemv_u_kernel::launch_unchecked::<F>(
+                            client,
+                            CubeCount::Static(grid_total, 1, 1),
+                            CubeDim::new_2d(32, 4),
+                            a_re_buf.as_arg(),
+                            a_im_buf.as_arg(),
+                            vw_re.as_arg(),
+                            vw_im.as_arg(),
+                            wv_re.as_arg(),
+                            wv_im.as_arg(),
+                            scalars_buf.as_arg(),
+                            ((j + 1) + (j + 1) * ld_work) as u32,
+                            ld_work as u32,
+                            m_rem as u32,
+                            pm as u32,
+                            c as u32,
+                            grid_a as u32,
+                            (4 * n) as u32,
+                        );
+                    }
+                } else {
+                    zgemv_submatrix(
+                        client,
+                        ComplexOp::ConjTrans,
+                        m_rem,
+                        m_rem,
+                        c_one,
+                        a_re_buf,
+                        a_im_buf,
+                        (j + 1) + (j + 1) * ld_work,
+                        ld_work,
+                        vw_re,
+                        vw_im,
+                        (c + 1) + c * pm,
+                        c_zero,
+                        wv_re,
+                        wv_im,
+                        (c + 1) + c * pm,
+                    );
+                }
+
+                // Step 3 (fused): finish w_c + update & Householder next column (c + 1 < nb).
+                let do_next = c + 1 < nb;
+                unsafe {
+                    zlatrd_finish_w_and_next_col_kernel::launch_unchecked::<F>(
+                        client,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_1d(panel_threads),
+                        a_re_buf.as_arg(),
+                        a_im_buf.as_arg(),
+                        vw_re.as_arg(),
+                        vw_im.as_arg(),
+                        wv_re.as_arg(),
+                        wv_im.as_arg(),
+                        scalars_buf.as_arg(),
+                        n as u32,
+                        ld_work as u32,
+                        j0 as u32,
+                        nb as u32,
+                        c as u32,
+                        panel_threads as usize,
+                        use_plane,
+                        panel_warps,
+                        sred_len,
+                        use_fast_hemv,
+                        do_next,
+                    );
+                }
+            }
+        }
+
+        // Single-launch Hermitian lower-triangle trailing rank-2k update (50% FLOPs, mirrors conj
+        // to upper triangle so A_trail stays bit-for-bit Hermitian).
+        let trail = n - (j0 + nb);
+        if trail > 0 {
+            let trail_off = (j0 + nb) + (j0 + nb) * ld_work;
+            let nt64 = trail.div_ceil(64);
+            let tri64 = (nt64 * (nt64 + 1)) / 2;
+            if is_f32 && tri64 >= 64 {
+                unsafe {
+                    zhetrd_her2k_herm64_kernel::launch_unchecked::<F>(
+                        client,
+                        CubeCount::Static(tri64 as u32, 1, 1),
+                        CubeDim::new_2d(16, 16),
+                        vw_re.as_arg(),
+                        vw_im.as_arg(),
+                        wv_re.as_arg(),
+                        wv_im.as_arg(),
+                        a_re_buf.as_arg(),
+                        a_im_buf.as_arg(),
+                        trail as u32,
+                        (2 * nb) as u32,
+                        nb as u32,
+                        pm as u32,
+                        trail_off as u32,
+                        ld_work as u32,
+                    );
+                }
+            } else {
+                let nt32 = trail.div_ceil(32);
+                let tri32 = (nt32 * (nt32 + 1)) / 2;
+                unsafe {
+                    zhetrd_her2k_herm32_kernel::launch_unchecked::<F>(
+                        client,
+                        CubeCount::Static(tri32 as u32, 1, 1),
+                        CubeDim::new_2d(16, 16),
+                        vw_re.as_arg(),
+                        vw_im.as_arg(),
+                        wv_re.as_arg(),
+                        wv_im.as_arg(),
+                        a_re_buf.as_arg(),
+                        a_im_buf.as_arg(),
+                        trail as u32,
+                        (2 * nb) as u32,
+                        nb as u32,
+                        pm as u32,
+                        trail_off as u32,
+                        ld_work as u32,
+                    );
+                }
+            }
+        }
+
+        j0 += nb;
+    }
+
+    let tau_opt = if need_tau {
+        let tau = ComplexDeviceVec::<F>::uninit(client, n - 1);
+        let (t_re, t_im) = tau.raw_bufs();
+        let (cc_t, cd_t) = launch_config_1d(n - 1);
+        unsafe {
+            unpack_tau_from_scalars_kernel::launch_unchecked::<F>(
+                client,
+                cc_t,
+                cd_t,
+                scalars_buf.as_arg(),
+                t_re.as_arg(),
+                t_im.as_arg(),
+                n as u32,
+            );
+        }
+        Some(tau)
+    } else {
+        None
+    };
+
+    // Single D2H readback for both `d[0..n]` and `e[0..n-1]`.
+    let scalars_host = scalars.to_vec(client)?;
+    let d_f64: Vec<f64> = scalars_host[0..n]
+        .iter()
+        .map(|v| v.to_f64().unwrap_or(0.0))
+        .collect();
+    let e_f64: Vec<f64> = scalars_host[n..2 * n - 1]
+        .iter()
+        .map(|v| v.to_f64().unwrap_or(0.0))
+        .collect();
+    Ok((h_re, h_im, ld_work, d_f64, e_f64, tau_opt))
 }
 
 #[cube(launch_unchecked)]
-fn copy_single_elem_kernel<F: Float>(src: &[F], dst: &mut [F], src_idx: u32, dst_idx: u32) {
-    if ABSOLUTE_POS == 0 {
-        dst[dst_idx as usize] = src[src_idx as usize];
+#[allow(clippy::too_many_arguments)]
+fn pack_real_subrows_to_complex_padded_kernel<F: Float>(
+    z_re: &[F],
+    pad_re: &mut [F],
+    pad_im: &mut [F],
+    n_u32: u32,
+    ldz_u32: u32,
+    m_pad_u32: u32,
+) {
+    let tid = ABSOLUTE_POS;
+    let n = n_u32 as usize;
+    let ldz = ldz_u32 as usize;
+    let m_pad = m_pad_u32 as usize;
+    let total = m_pad * n;
+    if tid < total {
+        let r = tid % m_pad;
+        let c = tid / m_pad;
+        let zero = F::new(0.0_f32);
+        if r + 1usize < n {
+            pad_re[tid] = z_re[(r + 1usize) + c * ldz];
+        } else {
+            pad_re[tid] = zero;
+        }
+        pad_im[tid] = zero;
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn unpack_complex_padded_subrows_kernel<F: Float>(
+    pad_re: &[F],
+    pad_im: &[F],
+    q_re: &mut [F],
+    q_im: &mut [F],
+    n_u32: u32,
+    ldq_u32: u32,
+    m_pad_u32: u32,
+) {
+    let tid = ABSOLUTE_POS;
+    let n = n_u32 as usize;
+    let ldq = ldq_u32 as usize;
+    let m_pad = m_pad_u32 as usize;
+    let total = n * n;
+    if tid < total {
+        let r = tid % n;
+        let c = tid / n;
+        let dst = r + c * ldq;
+        if r == 0usize {
+            q_im[dst] = F::new(0.0_f32);
+        } else {
+            let src = (r - 1usize) + c * m_pad;
+            q_re[dst] = pad_re[src];
+            q_im[dst] = pad_im[src];
+        }
     }
 }
 
@@ -743,13 +1843,14 @@ fn copy_single_elem_kernel<F: Float>(src: &[F], dst: &mut [F], src_idx: u32, dst
 /// # Algorithm
 ///
 /// Follows the three-stage LAPACK `ZHEEVD` divide-and-conquer pipeline on GPU:
-/// 1. **Hermitization**: copies the triangle selected by `uplo` into a full Hermitian workspace
-///    `H` (mirroring off-diagonal entries with complex conjugation and zeroing diagonal
-///    imaginary parts).
+/// 1. **Hermitization**: copies the triangle selected by `uplo` into a cache-conflict-padded full
+///    Hermitian workspace `H` (mirroring off-diagonal entries with complex conjugation and zeroing
+///    diagonal imaginary parts).
 /// 2. **Blocked Hermitian tridiagonalization (`ZHETRD` / `ZLATRD`)**: reduces `H = Q₁ T Q₁ᴴ`
 ///    into a real symmetric tridiagonal matrix `T = tridiag(e, d, e)` using panel width 32,
-///    fused GPU panel orthogonalization kernels, and BLAS-3 trailing rank-`2k` Hermitian
-///    updates (`A_trail -= V Wᴴ + W Vᴴ`).
+///    fused multi-column Hermitian HEMV + parallel panel dot-product kernels, fused column update
+///    and Householder kernels, and single-launch lower-triangle Hermitian rank-`2k` updates
+///    (`A_trail -= [V, W] [W, V]ᴴ`).
 /// 3. **Tridiagonal eigensolve and back-transformation**:
 ///    - For [`EigJob::ValuesOnly`], computes the eigenvalues of `T` via implicit-shift QL
 ///      iteration (`DSTERF`-style).
@@ -828,27 +1929,9 @@ pub fn zheevd<F: Float + CubeElement + num_traits::Float>(
         });
     }
 
-    // 1. Copy active triangle into a full Hermitian workspace matrix H.
-    let mut h = ComplexDenseMatrix::<F>::uninit(client, n, n);
-    let (cc, cd) = launch_config_1d(n * n);
-    unsafe {
-        hermitize_copy_kernel::launch_unchecked::<F>(
-            client,
-            cc,
-            cd,
-            a.re.raw_buf().as_arg(),
-            a.im.raw_buf().as_arg(),
-            h.re.raw_buf().as_arg(),
-            h.im.raw_buf().as_arg(),
-            n as u32,
-            a.ld() as u32,
-            h.ld() as u32,
-            uplo == Uplo::Lower,
-        );
-    }
-
-    // 2. GPU blocked Hermitian tridiagonalization: H = Q_1 T Q_1^H (T real symmetric tridiagonal).
-    let (d, e, tau) = zhetrd_gpu(client, &mut h)?;
+    // 1+2. Hermitize into padded workspace and run GPU blocked tridiagonalization H = Q_1 T Q_1^H.
+    let need_vecs = matches!(job, EigJob::ValuesAndVectors);
+    let (h_re_dev, h_im_dev, ld_work, d, e, tau_opt) = zhetrd_gpu(client, uplo, a, need_vecs)?;
 
     // 3. Real symmetric tridiagonal eigensolver (reusing `tridiag_ql` / Cuppen `tridiag_stedc_gpu`).
     match job {
@@ -866,30 +1949,96 @@ pub fn zheevd<F: Float + CubeElement + num_traits::Float>(
             let evals = DeviceVec::from_slice(client, &vals_f);
 
             // Start Q = Z (real matrix, im = 0), then apply Q_1 to rows 1..n via `zunmqr_submatrix`.
-            let q_im = DenseMatrix::<F>::zeros(client, n, n);
-            let q = ComplexDenseMatrix::from_parts(z_real, q_im)?;
-            let (h_re, h_im) = h.raw_bufs();
+            let h_re = RawBuf::new(h_re_dev.handle(), h_re_dev.len());
+            let h_im = RawBuf::new(h_im_dev.handle(), h_im_dev.len());
+            let tau = tau_opt.expect("tau computed when need_vecs is true");
             let (t_re, t_im) = tau.raw_bufs();
-            let (q_re, q_im_b) = q.raw_bufs();
-            zunmqr_submatrix::<F>(
-                client,
-                Side::Left,
-                ComplexOp::NoTrans,
-                n - 1,
-                n,
-                n - 1,
-                h_re,
-                h_im,
-                1,
-                h.ld(),
-                t_re,
-                t_im,
-                0,
-                q_re,
-                q_im_b,
-                1,
-                q.ld(),
-            );
+            let m_pad = (n - 1).next_multiple_of(4);
+            let q = if core::mem::size_of::<F>() == 4 && n >= 256 && ld_work > m_pad && (n & 3) == 0
+            {
+                // Pack Z[1..n, 0..n] into 4-aligned zero-padded `m_pad × n` buffer so every wide
+                // `zunmqr` GEMM satisfies `c_offset % 4 == 0`, `m % 4 == 0`, and `ld % 4 == 0`
+                // (enabling 4M double-buffered vec4 GEMM). Extra reflector rows in `H[n..1+m_pad]`
+                // are already zero-padded by `zhetrd_gpu`.
+                let q_pad = ComplexDenseMatrix::<F>::uninit(client, m_pad, n);
+                let (pad_re, pad_im) = q_pad.raw_bufs();
+                let (cc_p, cd_p) = launch_config_1d(m_pad * n);
+                unsafe {
+                    pack_real_subrows_to_complex_padded_kernel::launch_unchecked::<F>(
+                        client,
+                        cc_p,
+                        cd_p,
+                        z_real.raw_buf().as_arg(),
+                        pad_re.as_arg(),
+                        pad_im.as_arg(),
+                        n as u32,
+                        z_real.ld() as u32,
+                        m_pad as u32,
+                    );
+                }
+                zunmqr_submatrix::<F>(
+                    client,
+                    Side::Left,
+                    ComplexOp::NoTrans,
+                    m_pad,
+                    n,
+                    n - 1,
+                    h_re,
+                    h_im,
+                    1,
+                    ld_work,
+                    t_re,
+                    t_im,
+                    0,
+                    pad_re,
+                    pad_im,
+                    0,
+                    m_pad,
+                );
+                let q_im = DenseMatrix::<F>::uninit(client, n, n);
+                let q_out = ComplexDenseMatrix::from_parts(z_real, q_im)?;
+                let (q_re, q_im_b) = q_out.raw_bufs();
+                let (cc_u, cd_u) = launch_config_1d(n * n);
+                unsafe {
+                    unpack_complex_padded_subrows_kernel::launch_unchecked::<F>(
+                        client,
+                        cc_u,
+                        cd_u,
+                        pad_re.as_arg(),
+                        pad_im.as_arg(),
+                        q_re.as_arg(),
+                        q_im_b.as_arg(),
+                        n as u32,
+                        q_out.ld() as u32,
+                        m_pad as u32,
+                    );
+                }
+                q_out
+            } else {
+                let q_im = DenseMatrix::<F>::zeros(client, n, n);
+                let q_out = ComplexDenseMatrix::from_parts(z_real, q_im)?;
+                let (q_re, q_im_b) = q_out.raw_bufs();
+                zunmqr_submatrix::<F>(
+                    client,
+                    Side::Left,
+                    ComplexOp::NoTrans,
+                    n - 1,
+                    n,
+                    n - 1,
+                    h_re,
+                    h_im,
+                    1,
+                    ld_work,
+                    t_re,
+                    t_im,
+                    0,
+                    q_re,
+                    q_im_b,
+                    1,
+                    q_out.ld(),
+                );
+                q_out
+            };
             Ok(ComplexEigenResult {
                 eigenvalues: evals,
                 eigenvectors: Some(q),

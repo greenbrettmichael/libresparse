@@ -2026,10 +2026,15 @@ pub(crate) fn zpotrf_submatrix_device_status<F: Float + CubeElement + num_traits
         16usize
     };
 
-    let macro_nb = if use_smem64_lower && n < 512 {
-        64usize
-    } else if use_cta_f32 {
-        if n >= 1024 { 256usize } else { 128usize }
+    // Wide-panel iterative outer loop preserves maximum GPU SM occupancy on trailing `ztrsm` and
+    // `zherk` updates (avoiding n/2 tile starvation on 76-SM GPUs), while recursively factoring
+    // diagonal panels > base CTA/SMEM size so `jb = 256` (`f32`) uses two `zpotrf_cta_kernel(128)`
+    // calls and `jb = 128` (`f64 Lower`) uses two `zpotrf_64_smem_lower_kernel(64)` calls instead
+    // of falling back to the unblocked `ib = 32` loop.
+    let macro_nb = if use_cta_f32 {
+        if n > 4096 { 256usize } else { 128usize }
+    } else if use_smem64_lower {
+        if n >= 256 { 128usize } else { 64usize }
     } else if elem_bytes == 4 && n >= 512 {
         256usize
     } else if n >= 256 {
@@ -2039,21 +2044,39 @@ pub(crate) fn zpotrf_submatrix_device_status<F: Float + CubeElement + num_traits
     };
 
     if n <= macro_nb {
-        zpotrf_unblocked_loop::<F>(
-            client,
-            uplo,
-            n,
-            a_re,
-            a_im,
-            a_offset,
-            lda,
-            info_dev,
-            global_col_base,
-            smem_nb,
-            use_plane,
-        );
-        return;
+        if use_cta_f32 && n > 128 {
+            // Recursive 128-wide panels inside a <=256 block.
+        } else if use_smem64_lower && n > 64 {
+            // Recursive 64-wide panels inside a <=128 block.
+        } else {
+            zpotrf_unblocked_loop::<F>(
+                client,
+                uplo,
+                n,
+                a_re,
+                a_im,
+                a_offset,
+                lda,
+                info_dev,
+                global_col_base,
+                smem_nb,
+                use_plane,
+            );
+            return;
+        }
     }
+
+    let step_nb = if n <= macro_nb {
+        if use_cta_f32 {
+            128usize
+        } else if use_smem64_lower {
+            64usize
+        } else {
+            smem_nb
+        }
+    } else {
+        macro_nb
+    };
 
     let one = F::one();
     let neg_one = -one;
@@ -2061,7 +2084,7 @@ pub(crate) fn zpotrf_submatrix_device_status<F: Float + CubeElement + num_traits
 
     let mut j = 0usize;
     while j < n {
-        let jb = (n - j).min(macro_nb);
+        let jb = (n - j).min(step_nb);
         if use_smem64_lower && jb <= 64 {
             unsafe {
                 zpotrf_64_smem_lower_kernel::launch_unchecked::<F>(
@@ -2094,6 +2117,18 @@ pub(crate) fn zpotrf_submatrix_device_status<F: Float + CubeElement + num_traits
                     use_plane,
                 );
             }
+        } else if (use_cta_f32 && jb > 128) || (use_smem64_lower && jb > 64) {
+            zpotrf_submatrix_device_status::<F>(
+                client,
+                uplo,
+                jb,
+                a_re,
+                a_im,
+                a_offset + j + j * lda,
+                lda,
+                info_dev,
+                global_col_base + j,
+            );
         } else {
             zpotrf_unblocked_loop::<F>(
                 client,
@@ -4561,25 +4596,32 @@ pub(crate) fn zgetrf_submatrix_device_status<F: Float + CubeElement + num_traits
     let can_smem_176 = can_reg_256 && max_smem >= 46_080;
     let can_smem_368 = can_reg_256 && elem_bytes == 4 && max_smem >= 48_128;
 
+    // Keep inner micro-panel width at ZGETRF_IB (16) so multi-CTA CALU launches up to 16 parallel
+    // leaf blocks and keeps single-CTA candidate merge lightweight on large panels (m >= 2048).
+    let inner_ib = ZGETRF_IB;
+    let calu_max_blocks = ZCALU_MAX_BLOCKS;
+
     // For f32 fronts with m <= 176, macro_nb = 32 runs each macro-panel in 1 single
     // 2-barrier SMEM launch (followed by multi-SM laswp+trsm+gemm and SMEM 64x64 tail finish).
+    // For f32 512..=2048, macro_nb = 128 matches the single-launch 128-row fused TRSM panel
+    // and hits 4M vec4 GEMM on trailing updates while halving intra-panel scalar GEMM work.
     let macro_nb = if elem_bytes == 4 && can_smem_176 && m <= 176 {
         32usize
-    } else if elem_bytes == 4 && k_min >= 512 {
+    } else if elem_bytes == 4 && k_min > 2048 {
         256usize
     } else if k_min >= 256 {
         128usize
     } else if k_min >= 64 {
         64usize
     } else {
-        ZGETRF_IB
+        inner_ib
     };
 
     // Preallocate tiny CALU candidate scratch once if any panel qualifies for multi-CTA CALU.
-    let cand_ld = ZCALU_MAX_BLOCKS * ZGETRF_IB;
+    let cand_ld = calu_max_blocks * inner_ib;
     let calu_scratch = if m >= ZCALU_MIN_M {
-        let cand_re = DeviceVec::<F>::uninit(client, cand_ld * ZGETRF_IB);
-        let cand_im = DeviceVec::<F>::uninit(client, cand_ld * ZGETRF_IB);
+        let cand_re = DeviceVec::<F>::uninit(client, cand_ld * inner_ib);
+        let cand_im = DeviceVec::<F>::uninit(client, cand_ld * inner_ib);
         let cand_rows = DeviceVec::<u32>::uninit(client, cand_ld);
         Some((cand_re, cand_im, cand_rows))
     } else {
@@ -4648,8 +4690,7 @@ pub(crate) fn zgetrf_submatrix_device_status<F: Float + CubeElement + num_traits
                 );
             }
         } else {
-            // Factor the macro-panel A[j..m, j..j+jb] using inner IB=16 micro-panels.
-            let inner_ib = ZGETRF_IB;
+            // Factor the macro-panel A[j..m, j..j+jb] using inner_ib micro-panels (32 f32 / 16 f64).
             let mut jj = 0usize;
             while jj < jb {
                 let k_cur = j + jj;
@@ -4662,7 +4703,8 @@ pub(crate) fn zgetrf_submatrix_device_status<F: Float + CubeElement + num_traits
                     && m_rem >= ZCALU_MIN_M
                     && ib >= 8
                 {
-                    let num_blocks = (m_rem / 64).clamp(2, ZCALU_MAX_BLOCKS);
+                    let rows_per_blk = if inner_ib == 32 { 128usize } else { 64usize };
+                    let num_blocks = (m_rem / rows_per_blk).clamp(2, calu_max_blocks);
                     let n_cand = num_blocks * ib;
                     unsafe {
                         zcalu_local_lu_kernel::launch_unchecked::<F>(
@@ -4681,7 +4723,7 @@ pub(crate) fn zgetrf_submatrix_device_status<F: Float + CubeElement + num_traits
                             ib as u32,
                             num_blocks as u32,
                             cand_ld as u32,
-                            ZGETRF_IB,
+                            inner_ib,
                             use_plane,
                             num_warps,
                         );
@@ -4704,7 +4746,7 @@ pub(crate) fn zgetrf_submatrix_device_status<F: Float + CubeElement + num_traits
                             n_cand as u32,
                             cand_ld as u32,
                             global_col_base as u32,
-                            ZGETRF_IB,
+                            inner_ib,
                             use_plane,
                             num_warps,
                         );
@@ -4729,13 +4771,14 @@ pub(crate) fn zgetrf_submatrix_device_status<F: Float + CubeElement + num_traits
                                 ib as u32,
                                 panel_rem as u32,
                                 trsm_blocks as u32,
-                                ZGETRF_IB,
+                                inner_ib,
                                 calu_chunk_h,
                             );
                         }
                     }
                 } else {
-                    if can_smem_176 && m_rem <= 176 && ib <= 16 {
+                    if can_smem_176 && m_rem <= 176 && (ib <= 16 || (elem_bytes == 4 && ib <= 32)) {
+                        let smem_ib = if ib <= 16 { 16usize } else { 32usize };
                         unsafe {
                             zgetf2_smem_panel_kernel::launch_unchecked::<F>(
                                 client,
@@ -4753,7 +4796,7 @@ pub(crate) fn zgetrf_submatrix_device_status<F: Float + CubeElement + num_traits
                                 k_cur as u32,
                                 global_col_base as u32,
                                 176usize,
-                                16usize,
+                                smem_ib,
                                 6usize,
                             );
                         }
@@ -4779,7 +4822,7 @@ pub(crate) fn zgetrf_submatrix_device_status<F: Float + CubeElement + num_traits
                                 8usize,
                             );
                         }
-                    } else if can_reg_256 && m_rem <= 256 && ib <= 16 {
+                    } else if can_reg_256 && m_rem <= 256 && ib <= inner_ib {
                         unsafe {
                             zgetf2_reg_panel_kernel::launch_unchecked::<F>(
                                 client,
@@ -4797,10 +4840,10 @@ pub(crate) fn zgetrf_submatrix_device_status<F: Float + CubeElement + num_traits
                                 k_cur as u32,
                                 global_col_base as u32,
                                 8usize,
-                                16usize,
+                                inner_ib,
                             );
                         }
-                    } else if can_reg_512 && m_rem <= 512 && ib <= 16 {
+                    } else if can_reg_512 && m_rem <= 512 && ib <= inner_ib {
                         unsafe {
                             zgetf2_reg_panel_kernel::launch_unchecked::<F>(
                                 client,
@@ -4818,7 +4861,7 @@ pub(crate) fn zgetrf_submatrix_device_status<F: Float + CubeElement + num_traits
                                 k_cur as u32,
                                 global_col_base as u32,
                                 16usize,
-                                16usize,
+                                inner_ib,
                             );
                         }
                     } else {
@@ -4861,7 +4904,7 @@ pub(crate) fn zgetrf_submatrix_device_status<F: Float + CubeElement + num_traits
                                 ib as u32,
                                 panel_rem as u32,
                                 0u32,
-                                ZGETRF_IB,
+                                inner_ib,
                                 calu_chunk_h,
                             );
                         }
@@ -7142,6 +7185,900 @@ fn ztsqr_trsm_y2_kernel<F: Float>(
     }
 }
 
+/// Minimum panel row count to attempt BLAS-3 Complex CholeskyQR2 + Householder Reconstruction.
+const ZCHOLQR_MIN_M: usize = 384;
+
+/// Pack the top `jb x jb` block of `Q_1` (`pm x jb`) into `g2_q1[jb*jb .. 2*jb*jb]` so `G_2` and
+/// `Q_{1,top}` can be downloaded in a single batched `client.read` call (4 storage buffers).
+#[cube(launch_unchecked)]
+fn zcholqr_pack_q1_top_kernel<F: Float>(
+    q1_re: &[F],
+    q1_im: &[F],
+    g2_q1_re: &mut [F],
+    g2_q1_im: &mut [F],
+    pm_u32: u32,
+    jb_u32: u32,
+) {
+    let r = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
+    let c = (CUBE_POS_Y * CUBE_DIM_Y + UNIT_POS_Y) as usize;
+    let jb = jb_u32 as usize;
+    if r < jb && c < jb {
+        let pm = pm_u32 as usize;
+        let src = r + c * pm;
+        let dst = jb * jb + r + c * jb;
+        g2_q1_re[dst] = q1_re[src];
+        g2_q1_im[dst] = q1_im[src];
+    }
+}
+
+/// Scatter CPU-reconstructed `A_top` (`r <= c`: `S * R_raw`, `r > c`: `Y_1`) into `A[a_off..]` and
+/// unit-lower `Y_1` into `Y[0..jb, 0..jb]` (`ld = pm`). Uses 6 storage buffers (<= WGSL limit 8).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn zcholqr_scatter_ay_kernel<F: Float>(
+    packed_re: &[F],
+    packed_im: &[F],
+    a_re: &mut [F],
+    a_im: &mut [F],
+    y_re: &mut [F],
+    y_im: &mut [F],
+    a_off_u32: u32,
+    lda_u32: u32,
+    jb_u32: u32,
+    pm_u32: u32,
+) {
+    let r = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
+    let c = (CUBE_POS_Y * CUBE_DIM_Y + UNIT_POS_Y) as usize;
+    let jb = jb_u32 as usize;
+    if r < jb && c < jb {
+        let lda = lda_u32 as usize;
+        let pm = pm_u32 as usize;
+        let idx = r + c * jb;
+        let ar = packed_re[idx];
+        let ai = packed_im[idx];
+        let a_dst = a_off_u32 as usize + r + c * lda;
+        a_re[a_dst] = ar;
+        a_im[a_dst] = ai;
+
+        let y_dst = r + c * pm;
+        if r == c {
+            y_re[y_dst] = F::new(1.0_f32);
+            y_im[y_dst] = F::new(0.0_f32);
+        } else if r > c {
+            y_re[y_dst] = ar;
+            y_im[y_dst] = ai;
+        } else {
+            y_re[y_dst] = F::new(0.0_f32);
+            y_im[y_dst] = F::new(0.0_f32);
+        }
+    }
+}
+
+/// Scatter CPU-reconstructed upper-triangular `T` (`jb x jb`) and `tau` (`jb`) onto device.
+/// Uses 6 storage buffers (<= WGSL limit 8).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn zcholqr_scatter_t_tau_kernel<F: Float>(
+    packed_re: &[F],
+    packed_im: &[F],
+    t_re: &mut [F],
+    t_im: &mut [F],
+    tau_re: &mut [F],
+    tau_im: &mut [F],
+    tau_off_u32: u32,
+    jb_u32: u32,
+) {
+    let r = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
+    let c = (CUBE_POS_Y * CUBE_DIM_Y + UNIT_POS_Y) as usize;
+    let jb = jb_u32 as usize;
+    if r < jb && c < jb {
+        let n2 = jb * jb;
+        let idx = r + c * jb;
+        t_re[idx] = packed_re[n2 + idx];
+        t_im[idx] = packed_im[n2 + idx];
+        if c == 0 {
+            let tau_dst = tau_off_u32 as usize + r;
+            tau_re[tau_dst] = packed_re[3 * n2 + r];
+            tau_im[tau_dst] = packed_im[3 * n2 + r];
+        }
+    }
+}
+
+/// Copy lower Householder reflector rows `Y_2` (`y2_rows x jb`) from `Y[jb..pm, 0..jb]` into
+/// `A[a_off + jb..pm, 0..jb]`. Uses 4 storage buffers (<= WGSL limit 8).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn zcholqr_copy_y2_to_a_kernel<F: Float>(
+    y_re: &[F],
+    y_im: &[F],
+    a_re: &mut [F],
+    a_im: &mut [F],
+    a_off_u32: u32,
+    y2_rows_u32: u32,
+    jb_u32: u32,
+    pm_u32: u32,
+    lda_u32: u32,
+) {
+    let r = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
+    let c = (CUBE_POS_Y * CUBE_DIM_Y + UNIT_POS_Y) as usize;
+    let y2_rows = y2_rows_u32 as usize;
+    let jb = jb_u32 as usize;
+    if r < y2_rows && c < jb {
+        let pm = pm_u32 as usize;
+        let lda = lda_u32 as usize;
+        let row = jb + r;
+        let src = row + c * pm;
+        let dst = a_off_u32 as usize + row + c * lda;
+        a_re[dst] = y_re[src];
+        a_im[dst] = y_im[src];
+    }
+}
+
+/// Reusable CPU `f64` scratch buffers for Complex CholeskyQR2 + Householder Reconstruction
+/// (`jb <= 128`).
+struct ZcholQrHostWork<F: Float> {
+    r1_re: Vec<f64>,
+    r1_im: Vec<f64>,
+    r1_inv_re: Vec<f64>,
+    r1_inv_im: Vec<f64>,
+    r1_inv_re_f: Vec<F>,
+    r1_inv_im_f: Vec<F>,
+    r2_re: Vec<f64>,
+    r2_im: Vec<f64>,
+    r2_inv_re: Vec<f64>,
+    r2_inv_im: Vec<f64>,
+    r_raw_re: Vec<f64>,
+    r_raw_im: Vec<f64>,
+    q1_re: Vec<f64>,
+    q1_im: Vec<f64>,
+    q2_re: Vec<f64>,
+    q2_im: Vec<f64>,
+    t_re: Vec<f64>,
+    t_im: Vec<f64>,
+    m_re: Vec<f64>,
+    m_im: Vec<f64>,
+    packed_re_64: Vec<f64>,
+    packed_im_64: Vec<f64>,
+    packed_re_f: Vec<F>,
+    packed_im_f: Vec<F>,
+}
+
+impl<F: Float + CubeElement + num_traits::Float> ZcholQrHostWork<F> {
+    fn new(max_jb: usize) -> Self {
+        let n2 = max_jb * max_jb;
+        let packed_len = 3 * n2 + max_jb;
+        let zf = F::new(0.0_f32);
+        Self {
+            r1_re: vec![0.0; n2],
+            r1_im: vec![0.0; n2],
+            r1_inv_re: vec![0.0; n2],
+            r1_inv_im: vec![0.0; n2],
+            r1_inv_re_f: vec![zf; n2],
+            r1_inv_im_f: vec![zf; n2],
+            r2_re: vec![0.0; n2],
+            r2_im: vec![0.0; n2],
+            r2_inv_re: vec![0.0; n2],
+            r2_inv_im: vec![0.0; n2],
+            r_raw_re: vec![0.0; n2],
+            r_raw_im: vec![0.0; n2],
+            q1_re: vec![0.0; n2],
+            q1_im: vec![0.0; n2],
+            q2_re: vec![0.0; n2],
+            q2_im: vec![0.0; n2],
+            t_re: vec![0.0; n2],
+            t_im: vec![0.0; n2],
+            m_re: vec![0.0; n2],
+            m_im: vec![0.0; n2],
+            packed_re_64: vec![0.0; packed_len],
+            packed_im_64: vec![0.0; packed_len],
+            packed_re_f: vec![zf; packed_len],
+            packed_im_f: vec![zf; packed_len],
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::eq_op)]
+fn zchol_convert_f64_to_f<F: Float + CubeElement + num_traits::Float>(
+    src: &[f64],
+    dst: &mut [F],
+) -> bool {
+    let mut finite_acc = 0.0f64;
+    if core::mem::size_of::<F>() == 4 {
+        let mut tmp = [0.0f32; 256];
+        let mut off = 0usize;
+        while off < src.len() {
+            let chunk = (src.len() - off).min(256);
+            for i in 0..chunk {
+                let v = src[off + i];
+                finite_acc += v - v;
+                tmp[i] = v as f32;
+            }
+            let src_f = F::from_bytes(f32::as_bytes(&tmp[..chunk]));
+            dst[off..off + chunk].copy_from_slice(src_f);
+            off += chunk;
+        }
+    } else if core::mem::size_of::<F>() == 8 {
+        for &v in src {
+            finite_acc += v - v;
+        }
+        let src_f = F::from_bytes(f64::as_bytes(src));
+        dst.copy_from_slice(src_f);
+    } else {
+        let zero_f = F::new(0.0_f32);
+        for (d, &v) in dst.iter_mut().zip(src.iter()) {
+            finite_acc += v - v;
+            *d = <F as num_traits::NumCast>::from(v).unwrap_or(zero_f);
+        }
+    }
+    finite_acc == 0.0
+}
+
+#[inline(always)]
+#[allow(clippy::eq_op)]
+fn zchol_unpack_upper_to_f64<F: Float + CubeElement + num_traits::Float>(
+    src: &[F],
+    dst: &mut [f64],
+    jb: usize,
+) -> bool {
+    let mut finite_acc = 0.0f64;
+    if core::mem::size_of::<F>() == 4 {
+        let s32 = f32::from_bytes(F::as_bytes(&src[..jb * jb]));
+        for c in 0..jb {
+            let col = c * jb;
+            let len = c + 1;
+            for (d, &s) in dst[col..col + len]
+                .iter_mut()
+                .zip(s32[col..col + len].iter())
+            {
+                let v = s as f64;
+                finite_acc += v - v;
+                *d = v;
+            }
+        }
+    } else if core::mem::size_of::<F>() == 8 {
+        let s64 = f64::from_bytes(F::as_bytes(&src[..jb * jb]));
+        for c in 0..jb {
+            let col = c * jb;
+            let len = c + 1;
+            for (d, &v) in dst[col..col + len]
+                .iter_mut()
+                .zip(s64[col..col + len].iter())
+            {
+                finite_acc += v - v;
+                *d = v;
+            }
+        }
+    } else {
+        for c in 0..jb {
+            let col = c * jb;
+            for r in 0..c + 1 {
+                let v = num_traits::ToPrimitive::to_f64(&src[r + col]).unwrap_or(f64::NAN);
+                finite_acc += v - v;
+                dst[r + col] = v;
+            }
+        }
+    }
+    finite_acc == 0.0
+}
+
+#[inline(always)]
+#[allow(clippy::eq_op)]
+fn zchol_unpack_full_to_f64<F: Float + CubeElement + num_traits::Float>(
+    src: &[F],
+    dst: &mut [f64],
+) -> bool {
+    let mut finite_acc = 0.0f64;
+    if core::mem::size_of::<F>() == 4 {
+        let s32 = f32::from_bytes(F::as_bytes(src));
+        for (d, &s) in dst.iter_mut().zip(s32.iter()) {
+            let v = s as f64;
+            finite_acc += v - v;
+            *d = v;
+        }
+    } else if core::mem::size_of::<F>() == 8 {
+        let s64 = f64::from_bytes(F::as_bytes(src));
+        for (d, &v) in dst.iter_mut().zip(s64.iter()) {
+            finite_acc += v - v;
+            *d = v;
+        }
+    } else {
+        for (d, s) in dst.iter_mut().zip(src.iter()) {
+            let v = num_traits::ToPrimitive::to_f64(s).unwrap_or(f64::NAN);
+            finite_acc += v - v;
+            *d = v;
+        }
+    }
+    finite_acc == 0.0
+}
+
+/// Checked upper-triangular Hermitian Cholesky `R^H * R = G` in-place (column-major `jb x jb`),
+/// producing positive real diagonal `R[j, j] > 0`.
+#[inline(always)]
+fn zchol_upper_inplace(
+    r_re: &mut [f64],
+    r_im: &mut [f64],
+    jb: usize,
+    cond_check: Option<(&[f64], f64, f64)>,
+) -> bool {
+    for j in 0..jb {
+        let jcol = j * jb;
+        let mut d = r_re[j + jcol];
+        for p in 0..j {
+            let pr = r_re[p + jcol];
+            let pi = r_im[p + jcol];
+            d = (-pr).mul_add(pr, (-pi).mul_add(pi, d));
+        }
+        if !d.is_finite() || d <= 0.0 {
+            return false;
+        }
+        if let Some((orig_diag, rel_thresh, min_diag)) = cond_check
+            && (d <= min_diag || d <= rel_thresh * orig_diag[j])
+        {
+            return false;
+        }
+        let diag = d.sqrt();
+        r_re[j + jcol] = diag;
+        r_im[j + jcol] = 0.0;
+        let inv_diag = 1.0 / diag;
+        for c in j + 1..jb {
+            let ccol = c * jb;
+            let mut sum_r = r_re[j + ccol];
+            let mut sum_i = r_im[j + ccol];
+            for p in 0..j {
+                let pr = r_re[p + jcol];
+                let pi = r_im[p + jcol];
+                let cr = r_re[p + ccol];
+                let ci = r_im[p + ccol];
+                // Subtract conj(R[p, j]) * R[p, c] = (pr*cr + pi*ci) + i*(pr*ci - pi*cr).
+                sum_r = (-pr).mul_add(cr, (-pi).mul_add(ci, sum_r));
+                sum_i = (-pr).mul_add(ci, pi.mul_add(cr, sum_i));
+            }
+            r_re[j + ccol] = sum_r * inv_diag;
+            r_im[j + ccol] = sum_i * inv_diag;
+        }
+    }
+    true
+}
+
+/// Invert upper-triangular complex matrix `R` with positive real diagonal into `inv`.
+#[inline(always)]
+fn ztrtri_upper_colmajor(
+    r_re: &[f64],
+    r_im: &[f64],
+    inv_re: &mut [f64],
+    inv_im: &mut [f64],
+    jb: usize,
+) {
+    let n2 = jb * jb;
+    inv_re[..n2].fill(0.0);
+    inv_im[..n2].fill(0.0);
+    for c in 0..jb {
+        let ccol = c * jb;
+        inv_re[c + ccol] = 1.0 / r_re[c + ccol];
+        inv_im[c + ccol] = 0.0;
+        for r in (0..c).rev() {
+            let mut acc_r = 0.0f64;
+            let mut acc_i = 0.0f64;
+            for p in r + 1..=c {
+                let rr = r_re[r + p * jb];
+                let ri = r_im[r + p * jb];
+                let ir = inv_re[p + ccol];
+                let ii = inv_im[p + ccol];
+                acc_r = rr.mul_add(ir, (-ri).mul_add(ii, acc_r));
+                acc_i = rr.mul_add(ii, ri.mul_add(ir, acc_i));
+            }
+            let neg_inv_rr = -1.0 / r_re[r + r * jb];
+            inv_re[r + ccol] = acc_r * neg_inv_rr;
+            inv_im[r + ccol] = acc_i * neg_inv_rr;
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn zcholqr_pass1_core(
+    r1_re: &mut [f64],
+    r1_im: &mut [f64],
+    r1_inv_re: &mut [f64],
+    r1_inv_im: &mut [f64],
+    orig_diag: &[f64],
+    jb: usize,
+    min_diag: f64,
+    rel_thresh: f64,
+) -> bool {
+    if !zchol_upper_inplace(r1_re, r1_im, jb, Some((orig_diag, rel_thresh, min_diag))) {
+        return false;
+    }
+    ztrtri_upper_colmajor(r1_re, r1_im, r1_inv_re, r1_inv_im, jb);
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn zcholqr_pass1_core_avx2(
+    r1_re: &mut [f64],
+    r1_im: &mut [f64],
+    r1_inv_re: &mut [f64],
+    r1_inv_im: &mut [f64],
+    orig_diag: &[f64],
+    jb: usize,
+    min_diag: f64,
+    rel_thresh: f64,
+) -> bool {
+    zcholqr_pass1_core(
+        r1_re, r1_im, r1_inv_re, r1_inv_im, orig_diag, jb, min_diag, rel_thresh,
+    )
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn zcholqr_pass2_core(
+    r1_re: &[f64],
+    r1_im: &[f64],
+    r2_re: &mut [f64],
+    r2_im: &mut [f64],
+    r2_inv_re: &mut [f64],
+    r2_inv_im: &mut [f64],
+    r_raw_re: &mut [f64],
+    r_raw_im: &mut [f64],
+    q1_re: &[f64],
+    q1_im: &[f64],
+    q2_re: &mut [f64],
+    q2_im: &mut [f64],
+    t_re: &mut [f64],
+    t_im: &mut [f64],
+    m_re: &mut [f64],
+    m_im: &mut [f64],
+    sign_re: &mut [f64; 128],
+    sign_im: &mut [f64; 128],
+    tau_re: &mut [f64; 128],
+    tau_im: &mut [f64; 128],
+    jb: usize,
+    max_m_abs: f64,
+) -> bool {
+    let n2 = jb * jb;
+
+    // 1. Checked Hermitian Cholesky R_2 = chol(G_2).
+    if !zchol_upper_inplace(r2_re, r2_im, jb, None) {
+        return false;
+    }
+
+    // 2. R_2^{-1} (upper triangular) and R_raw = R_2 * R_1 (upper triangular).
+    ztrtri_upper_colmajor(r2_re, r2_im, r2_inv_re, r2_inv_im, jb);
+    for c in 0..jb {
+        let ccol = c * jb;
+        let clen = c + 1;
+        r_raw_re[ccol..ccol + clen].fill(0.0);
+        r_raw_im[ccol..ccol + clen].fill(0.0);
+        for q in 0..clen {
+            let a_r = r1_re[q + ccol];
+            let a_i = r1_im[q + ccol];
+            let qcol = q * jb;
+            for r in 0..=q {
+                let b_r = r2_re[r + qcol];
+                let b_i = r2_im[r + qcol];
+                r_raw_re[r + ccol] = b_r.mul_add(a_r, (-b_i).mul_add(a_i, r_raw_re[r + ccol]));
+                r_raw_im[r + ccol] = b_r.mul_add(a_i, b_i.mul_add(a_r, r_raw_im[r + ccol]));
+            }
+        }
+    }
+
+    // 3. Q_{2,top} = Q_{1,top} * R_2^{-1}.
+    for c in 0..jb {
+        let ccol = c * jb;
+        let a0_r = r2_inv_re[ccol];
+        let a0_i = r2_inv_im[ccol];
+        for r in 0..jb {
+            let qr = q1_re[r];
+            let qi = q1_im[r];
+            q2_re[r + ccol] = qr * a0_r - qi * a0_i;
+            q2_im[r + ccol] = qr * a0_i + qi * a0_r;
+        }
+        for q in 1..=c {
+            let a_r = r2_inv_re[q + ccol];
+            let a_i = r2_inv_im[q + ccol];
+            let qcol = q * jb;
+            for r in 0..jb {
+                let qr = q1_re[r + qcol];
+                let qi = q1_im[r + qcol];
+                q2_re[r + ccol] = qr.mul_add(a_r, (-qi).mul_add(a_i, q2_re[r + ccol]));
+                q2_im[r + ccol] = qr.mul_add(a_i, qi.mul_add(a_r, q2_im[r + ccol]));
+            }
+        }
+    }
+
+    // 4. Complex Ballard signed LU in-place: Q_{2,top} - S = Y_1 * U (Y_1 unit lower, U upper).
+    for j in 0..jb {
+        let jcol = j * jb;
+        let wr = q2_re[j + jcol];
+        let wi = q2_im[j + jcol];
+        let mag = wr.hypot(wi);
+        let (sr, si) = if mag > 0.0 {
+            (-wr / mag, -wi / mag)
+        } else {
+            (-1.0, 0.0)
+        };
+        let ur = wr - sr;
+        let ui = wi - si;
+        let u_mag = ur.hypot(ui);
+        if !ur.is_finite() || !ui.is_finite() || u_mag < 0.5 {
+            return false;
+        }
+        sign_re[j] = sr;
+        sign_im[j] = si;
+        // tau_j = -U[j,j] * conj(S_j)
+        tau_re[j] = -(ur * sr + ui * si);
+        tau_im[j] = -(ui * sr - ur * si);
+        q2_re[j + jcol] = ur;
+        q2_im[j + jcol] = ui;
+
+        let inv_denom = 1.0 / (ur * ur + ui * ui);
+        let inv_ur = ur * inv_denom;
+        let inv_ui = -ui * inv_denom;
+        for r in j + 1..jb {
+            let qr = q2_re[r + jcol];
+            let qi = q2_im[r + jcol];
+            q2_re[r + jcol] = qr * inv_ur - qi * inv_ui;
+            q2_im[r + jcol] = qr * inv_ui + qi * inv_ur;
+        }
+
+        let rem = jb - j - 1;
+        if rem > 0 {
+            let (left_re, right_re) = q2_re[..n2].split_at_mut((j + 1) * jb);
+            let (left_im, right_im) = q2_im[..n2].split_at_mut((j + 1) * jb);
+            let y_re_col = &left_re[jcol + j + 1..jcol + jb];
+            let y_im_col = &left_im[jcol + j + 1..jcol + jb];
+            for c_rel in 0..rem {
+                let c_re = &mut right_re[c_rel * jb..(c_rel + 1) * jb];
+                let c_im = &mut right_im[c_rel * jb..(c_rel + 1) * jb];
+                let neg_ur = -c_re[j];
+                let neg_ui = -c_im[j];
+                for r_rel in 0..rem {
+                    let yr = y_re_col[r_rel];
+                    let yi = y_im_col[r_rel];
+                    let r = j + 1 + r_rel;
+                    c_re[r] = yr.mul_add(neg_ur, (-yi).mul_add(neg_ui, c_re[r]));
+                    c_im[r] = yr.mul_add(neg_ui, yi.mul_add(neg_ur, c_im[r]));
+                }
+            }
+        }
+    }
+
+    // 5. Upper-triangular T satisfying T * Y_1^H = -U * S^H.
+    for c in 0..jb {
+        let ccol = c * jb;
+        let clen = c + 1;
+        // -conj(s_c) = -sr + i*si
+        let neg_csr = -sign_re[c];
+        let neg_csi = sign_im[c];
+        let (left_tre, right_tre) = t_re[..n2].split_at_mut(ccol);
+        let (left_tim, right_tim) = t_im[..n2].split_at_mut(ccol);
+        let dst_re = &mut right_tre[..jb];
+        let dst_im = &mut right_tim[..jb];
+        for r in 0..clen {
+            let ur = q2_re[r + ccol];
+            let ui = q2_im[r + ccol];
+            dst_re[r] = ur * neg_csr - ui * neg_csi;
+            dst_im[r] = ur * neg_csi + ui * neg_csr;
+        }
+        dst_re[clen..jb].fill(0.0);
+        dst_im[clen..jb].fill(0.0);
+        for q in 0..c {
+            // -conj(Y_1[c, q]) = -yr + i*yi
+            let neg_cyr = -q2_re[c + q * jb];
+            let neg_cyi = q2_im[c + q * jb];
+            let qcol = q * jb;
+            for r in 0..=q {
+                let tr = left_tre[r + qcol];
+                let ti = left_tim[r + qcol];
+                dst_re[r] = tr.mul_add(neg_cyr, (-ti).mul_add(neg_cyi, dst_re[r]));
+                dst_im[r] = tr.mul_add(neg_cyi, ti.mul_add(neg_cyr, dst_im[r]));
+            }
+        }
+    }
+
+    // 6. Fused upper-triangular M = R_2^{-1} * U^{-1} via M * U = R_2^{-1}.
+    let mut m_max = 0.0f64;
+    for c in 0..jb {
+        let ccol = c * jb;
+        let clen = c + 1;
+        let (left_mre, right_mre) = m_re[..n2].split_at_mut(ccol);
+        let (left_mim, right_mim) = m_im[..n2].split_at_mut(ccol);
+        let dst_re = &mut right_mre[..jb];
+        let dst_im = &mut right_mim[..jb];
+        dst_re[..clen].copy_from_slice(&r2_inv_re[ccol..ccol + clen]);
+        dst_im[..clen].copy_from_slice(&r2_inv_im[ccol..ccol + clen]);
+        dst_re[clen..jb].fill(0.0);
+        dst_im[clen..jb].fill(0.0);
+
+        for q in 0..c {
+            let neg_ur = -q2_re[q + ccol];
+            let neg_ui = -q2_im[q + ccol];
+            let qcol = q * jb;
+            for r in 0..=q {
+                let mr = left_mre[r + qcol];
+                let mi = left_mim[r + qcol];
+                dst_re[r] = mr.mul_add(neg_ur, (-mi).mul_add(neg_ui, dst_re[r]));
+                dst_im[r] = mr.mul_add(neg_ui, mi.mul_add(neg_ur, dst_im[r]));
+            }
+        }
+
+        let ur = q2_re[c + ccol];
+        let ui = q2_im[c + ccol];
+        let inv_d = 1.0 / (ur * ur + ui * ui);
+        let inv_ur = ur * inv_d;
+        let inv_ui = -ui * inv_d;
+        for r in 0..clen {
+            let mr = dst_re[r];
+            let mi = dst_im[r];
+            let nr = mr * inv_ur - mi * inv_ui;
+            let ni = mr * inv_ui + mi * inv_ur;
+            dst_re[r] = nr;
+            dst_im[r] = ni;
+            let av = nr.abs().max(ni.abs());
+            if av > m_max {
+                m_max = av;
+            }
+        }
+    }
+    m_max.is_finite() && m_max <= max_m_abs
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn zcholqr_pass2_core_avx2(
+    r1_re: &[f64],
+    r1_im: &[f64],
+    r2_re: &mut [f64],
+    r2_im: &mut [f64],
+    r2_inv_re: &mut [f64],
+    r2_inv_im: &mut [f64],
+    r_raw_re: &mut [f64],
+    r_raw_im: &mut [f64],
+    q1_re: &[f64],
+    q1_im: &[f64],
+    q2_re: &mut [f64],
+    q2_im: &mut [f64],
+    t_re: &mut [f64],
+    t_im: &mut [f64],
+    m_re: &mut [f64],
+    m_im: &mut [f64],
+    sign_re: &mut [f64; 128],
+    sign_im: &mut [f64; 128],
+    tau_re: &mut [f64; 128],
+    tau_im: &mut [f64; 128],
+    jb: usize,
+    max_m_abs: f64,
+) -> bool {
+    zcholqr_pass2_core(
+        r1_re, r1_im, r2_re, r2_im, r2_inv_re, r2_inv_im, r_raw_re, r_raw_im, q1_re, q1_im, q2_re,
+        q2_im, t_re, t_im, m_re, m_im, sign_re, sign_im, tau_re, tau_im, jb, max_m_abs,
+    )
+}
+
+/// CPU `f64` Pass-1 checked Hermitian Cholesky `R_1` and upper-triangular inverse `R_1^{-1}` for
+/// `G_1 = A_p^H * A_p`.
+fn zcholqr_host_pass1<F: Float + CubeElement + num_traits::Float>(
+    g1_re_slice: &[F],
+    g1_im_slice: &[F],
+    jb: usize,
+    min_diag: f64,
+    max_diag: f64,
+    rel_thresh: f64,
+    work: &mut ZcholQrHostWork<F>,
+) -> bool {
+    let n2 = jb * jb;
+    if g1_re_slice.len() < n2 || g1_im_slice.len() < n2 || jb > 128 {
+        return false;
+    }
+    if !zchol_unpack_upper_to_f64(g1_re_slice, &mut work.r1_re[..n2], jb)
+        || !zchol_unpack_upper_to_f64(g1_im_slice, &mut work.r1_im[..n2], jb)
+    {
+        return false;
+    }
+    let mut orig_diag = [0.0f64; 128];
+    for c in 0..jb {
+        let d = work.r1_re[c + c * jb];
+        if !d.is_finite() || d <= min_diag || d > max_diag {
+            return false;
+        }
+        orig_diag[c] = d;
+        work.r1_im[c + c * jb] = 0.0;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    let ok = if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        unsafe {
+            zcholqr_pass1_core_avx2(
+                &mut work.r1_re[..n2],
+                &mut work.r1_im[..n2],
+                &mut work.r1_inv_re[..n2],
+                &mut work.r1_inv_im[..n2],
+                &orig_diag[..jb],
+                jb,
+                min_diag,
+                rel_thresh,
+            )
+        }
+    } else {
+        zcholqr_pass1_core(
+            &mut work.r1_re[..n2],
+            &mut work.r1_im[..n2],
+            &mut work.r1_inv_re[..n2],
+            &mut work.r1_inv_im[..n2],
+            &orig_diag[..jb],
+            jb,
+            min_diag,
+            rel_thresh,
+        )
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let ok = zcholqr_pass1_core(
+        &mut work.r1_re[..n2],
+        &mut work.r1_im[..n2],
+        &mut work.r1_inv_re[..n2],
+        &mut work.r1_inv_im[..n2],
+        &orig_diag[..jb],
+        jb,
+        min_diag,
+        rel_thresh,
+    );
+    if !ok {
+        return false;
+    }
+
+    zchol_convert_f64_to_f(&work.r1_inv_re[..n2], &mut work.r1_inv_re_f[..n2])
+        && zchol_convert_f64_to_f(&work.r1_inv_im[..n2], &mut work.r1_inv_im_f[..n2])
+}
+
+/// CPU `f64` Pass-2 Hermitian Cholesky + Complex Ballard Householder Reconstruction + fused
+/// lower-reflector transform `M = R_2^{-1} * U^{-1}`.
+fn zcholqr_host_pass2_and_reconstruct<F: Float + CubeElement + num_traits::Float>(
+    g2_q1_re_slice: &[F],
+    g2_q1_im_slice: &[F],
+    jb: usize,
+    max_m_abs: f64,
+    work: &mut ZcholQrHostWork<F>,
+) -> bool {
+    let n2 = jb * jb;
+    if g2_q1_re_slice.len() < 2 * n2 || g2_q1_im_slice.len() < 2 * n2 || jb > 128 {
+        return false;
+    }
+    if !zchol_unpack_upper_to_f64(&g2_q1_re_slice[..n2], &mut work.r2_re[..n2], jb)
+        || !zchol_unpack_upper_to_f64(&g2_q1_im_slice[..n2], &mut work.r2_im[..n2], jb)
+        || !zchol_unpack_full_to_f64(&g2_q1_re_slice[n2..2 * n2], &mut work.q1_re[..n2])
+        || !zchol_unpack_full_to_f64(&g2_q1_im_slice[n2..2 * n2], &mut work.q1_im[..n2])
+    {
+        return false;
+    }
+    for c in 0..jb {
+        work.r2_im[c + c * jb] = 0.0;
+    }
+
+    let mut sign_re = [0.0f64; 128];
+    let mut sign_im = [0.0f64; 128];
+    let mut tau_re = [0.0f64; 128];
+    let mut tau_im = [0.0f64; 128];
+
+    #[cfg(target_arch = "x86_64")]
+    let ok = if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        unsafe {
+            zcholqr_pass2_core_avx2(
+                &work.r1_re[..n2],
+                &work.r1_im[..n2],
+                &mut work.r2_re[..n2],
+                &mut work.r2_im[..n2],
+                &mut work.r2_inv_re[..n2],
+                &mut work.r2_inv_im[..n2],
+                &mut work.r_raw_re[..n2],
+                &mut work.r_raw_im[..n2],
+                &work.q1_re[..n2],
+                &work.q1_im[..n2],
+                &mut work.q2_re[..n2],
+                &mut work.q2_im[..n2],
+                &mut work.t_re[..n2],
+                &mut work.t_im[..n2],
+                &mut work.m_re[..n2],
+                &mut work.m_im[..n2],
+                &mut sign_re,
+                &mut sign_im,
+                &mut tau_re,
+                &mut tau_im,
+                jb,
+                max_m_abs,
+            )
+        }
+    } else {
+        zcholqr_pass2_core(
+            &work.r1_re[..n2],
+            &work.r1_im[..n2],
+            &mut work.r2_re[..n2],
+            &mut work.r2_im[..n2],
+            &mut work.r2_inv_re[..n2],
+            &mut work.r2_inv_im[..n2],
+            &mut work.r_raw_re[..n2],
+            &mut work.r_raw_im[..n2],
+            &work.q1_re[..n2],
+            &work.q1_im[..n2],
+            &mut work.q2_re[..n2],
+            &mut work.q2_im[..n2],
+            &mut work.t_re[..n2],
+            &mut work.t_im[..n2],
+            &mut work.m_re[..n2],
+            &mut work.m_im[..n2],
+            &mut sign_re,
+            &mut sign_im,
+            &mut tau_re,
+            &mut tau_im,
+            jb,
+            max_m_abs,
+        )
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let ok = zcholqr_pass2_core(
+        &work.r1_re[..n2],
+        &work.r1_im[..n2],
+        &mut work.r2_re[..n2],
+        &mut work.r2_im[..n2],
+        &mut work.r2_inv_re[..n2],
+        &mut work.r2_inv_im[..n2],
+        &mut work.r_raw_re[..n2],
+        &mut work.r_raw_im[..n2],
+        &work.q1_re[..n2],
+        &work.q1_im[..n2],
+        &mut work.q2_re[..n2],
+        &mut work.q2_im[..n2],
+        &mut work.t_re[..n2],
+        &mut work.t_im[..n2],
+        &mut work.m_re[..n2],
+        &mut work.m_im[..n2],
+        &mut sign_re,
+        &mut sign_im,
+        &mut tau_re,
+        &mut tau_im,
+        jb,
+        max_m_abs,
+    );
+    if !ok {
+        return false;
+    }
+
+    // Pack [A_top (n2) | T (n2) | M (n2) | tau (jb)] into contiguous f64 then F slices.
+    let packed_len = 3 * n2 + jb;
+    for c in 0..jb {
+        let ccol = c * jb;
+        for r in 0..=c {
+            let sr = sign_re[r];
+            let si = sign_im[r];
+            let rr = work.r_raw_re[r + ccol];
+            let ri = work.r_raw_im[r + ccol];
+            work.packed_re_64[r + ccol] = sr * rr - si * ri;
+            work.packed_im_64[r + ccol] = sr * ri + si * rr;
+        }
+        for r in c + 1..jb {
+            work.packed_re_64[r + ccol] = work.q2_re[r + ccol];
+            work.packed_im_64[r + ccol] = work.q2_im[r + ccol];
+        }
+    }
+    work.packed_re_64[n2..2 * n2].copy_from_slice(&work.t_re[..n2]);
+    work.packed_im_64[n2..2 * n2].copy_from_slice(&work.t_im[..n2]);
+    work.packed_re_64[2 * n2..3 * n2].copy_from_slice(&work.m_re[..n2]);
+    work.packed_im_64[2 * n2..3 * n2].copy_from_slice(&work.m_im[..n2]);
+    work.packed_re_64[3 * n2..packed_len].copy_from_slice(&tau_re[..jb]);
+    work.packed_im_64[3 * n2..packed_len].copy_from_slice(&tau_im[..jb]);
+
+    zchol_convert_f64_to_f(
+        &work.packed_re_64[..packed_len],
+        &mut work.packed_re_f[..packed_len],
+    ) && zchol_convert_f64_to_f(
+        &work.packed_im_64[..packed_len],
+        &mut work.packed_im_f[..packed_len],
+    )
+}
+
 /// Extract a sub-panel's unit-lower-trapezoidal reflector columns `c0..c0+cb` directly into a
 /// macro-panel `Y` (`m_rem x jb`, `ld = y_ld`), zeroing rows `0..c0+c`, setting `1` on the
 /// diagonal `r == c0+c`, and copying strictly-lower entries from `A`.
@@ -7774,6 +8711,13 @@ struct ZtsqrScratch<F: Float> {
     u_ws: ComplexDenseMatrix<F>,
 }
 
+/// Preallocated Complex CholeskyQR2 scratch buffers.
+struct ZcholQrScratch<F: Float> {
+    g1: ComplexDenseMatrix<F>,
+    g2_q1: ComplexDenseMatrix<F>,
+    q1: ComplexDenseMatrix<F>,
+}
+
 /// Reusable GPU scratch workspace for repeated [`zgeqrf_submatrix_with_ws`] calls
 /// (e.g., large fronts inside `ComplexSparseQr::factorize`).
 pub(crate) struct ZgeqrfWorkspace<F: Float> {
@@ -7787,6 +8731,7 @@ pub(crate) struct ZgeqrfWorkspace<F: Float> {
     w1_ws: ComplexDenseMatrix<F>,
     w2_ws: ComplexDenseMatrix<F>,
     tsqr: Option<ZtsqrScratch<F>>,
+    cholqr: Option<ZcholQrScratch<F>>,
 }
 
 impl<F: Float + CubeElement + num_traits::Float> ZgeqrfWorkspace<F> {
@@ -7799,9 +8744,7 @@ impl<F: Float + CubeElement + num_traits::Float> ZgeqrfWorkspace<F> {
             ZGEQRF_IB
         };
         let max_k = max_m.min(max_n);
-        let macro_nb = if elem_bytes == 4 && max_k >= 1536 && max_n >= 1536 {
-            ib * 4
-        } else if max_k >= 128 && max_n >= 128 {
+        let macro_nb = if max_k >= 128 && max_n >= 128 {
             ib * 2
         } else {
             ib
@@ -7827,6 +8770,15 @@ impl<F: Float + CubeElement + num_traits::Float> ZgeqrfWorkspace<F> {
         } else {
             None
         };
+        let cholqr = if max_m >= ZCHOLQR_MIN_M && max_k >= 16 && macro_nb <= 128 {
+            Some(ZcholQrScratch {
+                g1: ComplexDenseMatrix::<F>::uninit(client, macro_nb, macro_nb),
+                g2_q1: ComplexDenseMatrix::<F>::uninit(client, 2 * macro_nb, macro_nb),
+                q1: ComplexDenseMatrix::<F>::uninit(client, max_m, macro_nb),
+            })
+        } else {
+            None
+        };
         Self {
             ib,
             macro_nb,
@@ -7838,15 +8790,17 @@ impl<F: Float + CubeElement + num_traits::Float> ZgeqrfWorkspace<F> {
             w1_ws: ComplexDenseMatrix::<F>::uninit(client, macro_nb, max_n.max(1)),
             w2_ws: ComplexDenseMatrix::<F>::uninit(client, macro_nb, max_n.max(1)),
             tsqr,
+            cholqr,
         }
     }
 }
 
 /// Internal blocked complex Householder QR on an `m x n` submatrix (`tau` has length `min(m, n)`).
 ///
-/// Preallocates all panel/reflector/TSQR workspaces once, uses Multi-CTA Complex TSQR for tall
-/// panels, and merges sub-panels (`macro_nb = 64` in `f64`, up to `128` in `f32`) into a single
-/// Level-3 BLAS trailing update for high GEMM arithmetic intensity.
+/// Preallocates all panel/reflector/TSQR/CholeskyQR2 workspaces once, uses adaptive BLAS-3
+/// Complex CholeskyQR2 + Householder Reconstruction for tall well-conditioned macro-panels
+/// (falling back seamlessly to Multi-CTA Complex TSQR / exact Householder panels on rank-deficient
+/// or ill-conditioned panels), and applies `macro_nb = 64` Level-3 BLAS trailing updates.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn zgeqrf_submatrix<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
@@ -7891,9 +8845,7 @@ pub(crate) fn zgeqrf_submatrix_with_ws<F: Float + CubeElement + num_traits::Floa
     let ib = ws.ib;
     let max_smem = client.properties().hardware.max_shared_memory_size;
     let elem_bytes = core::mem::size_of::<F>();
-    let macro_nb = if elem_bytes == 4 && k_min >= 1536 && n >= 1536 {
-        (ib * 4).min(ws.macro_nb)
-    } else if k_min >= 128 && n >= 128 {
+    let macro_nb = if k_min >= 128 && n >= 128 {
         (ib * 2).min(ws.macro_nb)
     } else {
         ib
@@ -7909,6 +8861,18 @@ pub(crate) fn zgeqrf_submatrix_with_ws<F: Float + CubeElement + num_traits::Floa
     } else {
         32usize
     };
+
+    let (chol_min_diag, chol_max_diag, chol_rel_thresh, chol_max_m_abs) = if elem_bytes == 4 {
+        (1e-24_f64, 1e24_f64, 1e-6_f64, 1e4_f64)
+    } else {
+        (1e-180_f64, 1e180_f64, 1e-12_f64, 1e8_f64)
+    };
+    let mut chol_host_work = if ws.cholqr.is_some() && m >= ZCHOLQR_MIN_M && k_min >= 16 {
+        Some(ZcholQrHostWork::<F>::new(macro_nb.min(128)))
+    } else {
+        None
+    };
+    let mut chol_consecutive_fb = 0usize;
 
     let c_one = Complex::one();
     let c_zero = Complex::zero();
@@ -7929,8 +8893,258 @@ pub(crate) fn zgeqrf_submatrix_with_ws<F: Float + CubeElement + num_traits::Floa
         let n_rem = n - (j + jb);
         let use_merged = jb > ib;
 
+        // Fast path: adaptive BLAS-3 Complex CholeskyQR2 + Householder Reconstruction across all
+        // SMs. On any rank-deficiency, ill-conditioning, or overflow/underflow, `A` is untouched
+        // and execution seamlessly falls through to exact Complex TSQR / Householder panels.
+        let mut panel_done = false;
+        if let (Some(chol), Some(host_work)) = (ws.cholqr.as_ref(), chol_host_work.as_mut())
+            && chol_consecutive_fb < 2
+            && m_rem >= ZCHOLQR_MIN_M
+            && m_rem <= chol.q1.nrows()
+            && (16..=128).contains(&jb)
+            && jb <= chol.q1.ncols()
+        {
+            let a_panel_off = a_offset + j + j * lda;
+            let n2 = jb * jb;
+            let (g1_re, g1_im) = chol.g1.raw_bufs();
+            let (g2_q1_re, g2_q1_im) = chol.g2_q1.raw_bufs();
+            let (q1_re, q1_im) = chol.q1.raw_bufs();
+
+            // Pass 1a: G_1 = A_p^H * A_p via BLAS-3 complex GEMM (hits 3M f64 / 4M vec4 f32).
+            zgemm_submatrix(
+                client,
+                ComplexOp::ConjTrans,
+                ComplexOp::NoTrans,
+                jb,
+                jb,
+                m_rem,
+                c_one,
+                a_re,
+                a_im,
+                a_panel_off,
+                lda,
+                a_re,
+                a_im,
+                a_panel_off,
+                lda,
+                c_zero,
+                g1_re,
+                g1_im,
+                0,
+                jb,
+            );
+
+            // Pass 1b (CPU f64): single batched D2H readback + checked Hermitian Cholesky R_1 and
+            // upper-triangular inverse R_1^{-1}.
+            let pass1_ok = client
+                .read(vec![
+                    chol.g1.re().handle().clone(),
+                    chol.g1.im().handle().clone(),
+                ])
+                .ok()
+                .is_some_and(|vecs| {
+                    vecs.len() == 2
+                        && zcholqr_host_pass1(
+                            F::from_bytes(&vecs[0]),
+                            F::from_bytes(&vecs[1]),
+                            jb,
+                            chol_min_diag,
+                            chol_max_diag,
+                            chol_rel_thresh,
+                            host_work,
+                        )
+                });
+
+            if pass1_ok {
+                let r1i_re_handle =
+                    client.create_from_slice(F::as_bytes(&host_work.r1_inv_re_f[..n2]));
+                let r1i_im_handle =
+                    client.create_from_slice(F::as_bytes(&host_work.r1_inv_im_f[..n2]));
+                let r1i_re = RawBuf::new(&r1i_re_handle, n2);
+                let r1i_im = RawBuf::new(&r1i_im_handle, n2);
+
+                // Pass 1c: Q_1 = A_p * R_1^{-1} via BLAS-3 complex GEMM.
+                zgemm_submatrix(
+                    client,
+                    ComplexOp::NoTrans,
+                    ComplexOp::NoTrans,
+                    m_rem,
+                    jb,
+                    jb,
+                    c_one,
+                    a_re,
+                    a_im,
+                    a_panel_off,
+                    lda,
+                    r1i_re,
+                    r1i_im,
+                    0,
+                    jb,
+                    c_zero,
+                    q1_re,
+                    q1_im,
+                    0,
+                    m_rem,
+                );
+
+                // Pass 2a: G_2 = Q_1^H * Q_1 into g2_q1[0..jb^2] and pack Q_{1,top} into
+                // g2_q1[jb^2..2*jb^2] for a single combined batched D2H readback.
+                zgemm_submatrix(
+                    client,
+                    ComplexOp::ConjTrans,
+                    ComplexOp::NoTrans,
+                    jb,
+                    jb,
+                    m_rem,
+                    c_one,
+                    q1_re,
+                    q1_im,
+                    0,
+                    m_rem,
+                    q1_re,
+                    q1_im,
+                    0,
+                    m_rem,
+                    c_zero,
+                    g2_q1_re,
+                    g2_q1_im,
+                    0,
+                    jb,
+                );
+                unsafe {
+                    zcholqr_pack_q1_top_kernel::launch_unchecked::<F>(
+                        client,
+                        CubeCount::Static(jb.div_ceil(32) as u32, jb.div_ceil(8) as u32, 1),
+                        CubeDim::new_2d(32, 8),
+                        q1_re.as_arg(),
+                        q1_im.as_arg(),
+                        g2_q1_re.as_arg(),
+                        g2_q1_im.as_arg(),
+                        m_rem as u32,
+                        jb as u32,
+                    );
+                }
+
+                // Pass 2b + Complex Ballard Householder Reconstruction on CPU f64.
+                let pass2_ok = client
+                    .read(vec![
+                        chol.g2_q1.re().handle().clone(),
+                        chol.g2_q1.im().handle().clone(),
+                    ])
+                    .ok()
+                    .is_some_and(|vecs| {
+                        vecs.len() == 2
+                            && zcholqr_host_pass2_and_reconstruct(
+                                F::from_bytes(&vecs[0]),
+                                F::from_bytes(&vecs[1]),
+                                jb,
+                                chol_max_m_abs,
+                                host_work,
+                            )
+                    });
+
+                if pass2_ok {
+                    let packed_len = 3 * n2 + jb;
+                    let packed_re_handle =
+                        client.create_from_slice(F::as_bytes(&host_work.packed_re_f[..packed_len]));
+                    let packed_im_handle =
+                        client.create_from_slice(F::as_bytes(&host_work.packed_im_f[..packed_len]));
+                    let packed_re = RawBuf::new(&packed_re_handle, packed_len);
+                    let packed_im = RawBuf::new(&packed_im_handle, packed_len);
+
+                    let top_cc =
+                        CubeCount::Static(jb.div_ceil(32) as u32, jb.div_ceil(8) as u32, 1);
+                    let top_cd = CubeDim::new_2d(32, 8);
+                    unsafe {
+                        zcholqr_scatter_ay_kernel::launch_unchecked::<F>(
+                            client,
+                            top_cc.clone(),
+                            top_cd,
+                            packed_re.as_arg(),
+                            packed_im.as_arg(),
+                            a_re.as_arg(),
+                            a_im.as_arg(),
+                            y_re.as_arg(),
+                            y_im.as_arg(),
+                            a_panel_off as u32,
+                            lda as u32,
+                            jb as u32,
+                            m_rem as u32,
+                        );
+                        zcholqr_scatter_t_tau_kernel::launch_unchecked::<F>(
+                            client,
+                            top_cc,
+                            top_cd,
+                            packed_re.as_arg(),
+                            packed_im.as_arg(),
+                            t_re.as_arg(),
+                            t_im.as_arg(),
+                            tau_re.as_arg(),
+                            tau_im.as_arg(),
+                            (tau_offset + j) as u32,
+                            jb as u32,
+                        );
+                    }
+
+                    // Fused Pass 2c + lower reflector reconstruction:
+                    // Y_2 = Q_{2,bot} * U^{-1} = Q_{1,bot} * (R_2^{-1} * U^{-1}) = Q_{1,bot} * M.
+                    let y2_rows = m_rem - jb;
+                    if y2_rows > 0 {
+                        zgemm_submatrix(
+                            client,
+                            ComplexOp::NoTrans,
+                            ComplexOp::NoTrans,
+                            y2_rows,
+                            jb,
+                            jb,
+                            c_one,
+                            q1_re,
+                            q1_im,
+                            jb,
+                            m_rem,
+                            packed_re,
+                            packed_im,
+                            2 * n2,
+                            jb,
+                            c_zero,
+                            y_re,
+                            y_im,
+                            jb,
+                            m_rem,
+                        );
+                        unsafe {
+                            zcholqr_copy_y2_to_a_kernel::launch_unchecked::<F>(
+                                client,
+                                CubeCount::Static(
+                                    y2_rows.div_ceil(32) as u32,
+                                    jb.div_ceil(8) as u32,
+                                    1,
+                                ),
+                                CubeDim::new_2d(32, 8),
+                                y_re.as_arg(),
+                                y_im.as_arg(),
+                                a_re.as_arg(),
+                                a_im.as_arg(),
+                                a_panel_off as u32,
+                                y2_rows as u32,
+                                jb as u32,
+                                m_rem as u32,
+                                lda as u32,
+                            );
+                        }
+                    }
+                    panel_done = true;
+                    chol_consecutive_fb = 0;
+                } else {
+                    chol_consecutive_fb += 1;
+                }
+            } else {
+                chol_consecutive_fb += 1;
+            }
+        }
+
         let mut c0 = 0usize;
-        while c0 < jb {
+        while !panel_done && c0 < jb {
             let cb = (jb - c0).min(ib);
             let pm = m_rem - c0;
             let panel_rem = jb - (c0 + cb);
@@ -8299,6 +9513,39 @@ pub(crate) fn zgeqrf_submatrix_with_ws<F: Float + CubeElement + num_traits::Floa
     }
 }
 
+#[cube(launch_unchecked)]
+fn zzero_complex_buf_kernel<F: Float>(re: &mut [F], im: &mut [F], len_u32: u32) {
+    let tid = ABSOLUTE_POS;
+    if tid < len_u32 as usize {
+        re[tid] = F::new(0.0_f32);
+        im[tid] = F::new(0.0_f32);
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn zcopy_rect_to_submatrix_kernel<F: Float>(
+    src_re: &[F],
+    src_im: &[F],
+    dst_re: &mut [F],
+    dst_im: &mut [F],
+    rows_u32: u32,
+    cols_u32: u32,
+    dst_off_u32: u32,
+    ldd_u32: u32,
+) {
+    let tid = ABSOLUTE_POS;
+    let rows = rows_u32 as usize;
+    let total = rows * (cols_u32 as usize);
+    if tid < total {
+        let r = tid % rows;
+        let c = tid / rows;
+        let dst = dst_off_u32 as usize + r + c * (ldd_u32 as usize);
+        dst_re[dst] = src_re[tid];
+        dst_im[dst] = src_im[tid];
+    }
+}
+
 /// Internal blocked unitary QR factor application (`zunmqr` on submatrices) with preallocated scratch.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn zunmqr_submatrix<F: Float + CubeElement + num_traits::Float>(
@@ -8325,7 +9572,7 @@ pub(crate) fn zunmqr_submatrix<F: Float + CubeElement + num_traits::Float>(
     }
     let max_smem = client.properties().hardware.max_shared_memory_size;
     let elem_bytes = core::mem::size_of::<F>();
-    let nb = if 2 * 1024 * elem_bytes + 512 > max_smem {
+    let ib = if 2 * 1024 * elem_bytes + 512 > max_smem {
         16usize
     } else {
         ZGEQRF_IB
@@ -8344,19 +9591,40 @@ pub(crate) fn zunmqr_submatrix<F: Float + CubeElement + num_traits::Float>(
         (Side::Left, ComplexOp::ConjTrans) | (Side::Right, ComplexOp::NoTrans)
     );
 
-    let y_ws = ComplexDenseMatrix::<F>::uninit(client, q_dim, nb);
-    let t_ws = ComplexDenseMatrix::<F>::uninit(client, nb, nb);
-    let w1_ws = ComplexDenseMatrix::<F>::uninit(client, nb, other_dim);
-    let w2_ws = ComplexDenseMatrix::<F>::uninit(client, nb, other_dim);
+    // 2-level compact-WY widening: merge 2..4 subpanels of width `ib` into wide blocks of width
+    // `64` (f64) or `128` (f32) so trailing reflector GEMMs hit 3M (f64) and 4M vec4 (f32).
+    let wide_nb = if !client.is_capturing() && other_dim >= 64 && k_ref > ib {
+        if elem_bytes == 4 && other_dim >= 128 && k_ref >= 256 && ib >= 32 {
+            128usize
+        } else {
+            (ib * 2).min(64)
+        }
+    } else {
+        ib
+    };
+
+    let y_ws = ComplexDenseMatrix::<F>::uninit(client, q_dim, wide_nb);
+    let t_ws = ComplexDenseMatrix::<F>::uninit(client, wide_nb, wide_nb);
+    let w1_ws = ComplexDenseMatrix::<F>::uninit(client, wide_nb, other_dim);
+    let w2_ws = ComplexDenseMatrix::<F>::uninit(client, wide_nb, other_dim);
     let (y_re, y_im) = y_ws.raw_bufs();
     let (t_re, t_im) = t_ws.raw_bufs();
     let (w1_re, w1_im) = w1_ws.raw_bufs();
     let (w2_re, w2_im) = w2_ws.raw_bufs();
 
+    let merge_scratch = if wide_nb > ib {
+        Some((
+            ComplexDenseMatrix::<F>::uninit(client, wide_nb, ib),
+            ComplexDenseMatrix::<F>::uninit(client, wide_nb, ib),
+        ))
+    } else {
+        None
+    };
+
     let mut blocks = Vec::new();
     let mut j = 0usize;
     while j < k_ref {
-        let jb = (k_ref - j).min(nb);
+        let jb = (k_ref - j).min(wide_nb);
         blocks.push((j, jb));
         j += jb;
     }
@@ -8364,24 +9632,162 @@ pub(crate) fn zunmqr_submatrix<F: Float + CubeElement + num_traits::Float>(
         blocks.reverse();
     }
 
+    let c_one = Complex::<F>::one();
+    let c_zero = Complex::<F>::zero();
+    let c_neg_one = Complex::<F>::from_real(-F::one());
+
     for (j0, jb) in blocks {
         let len = q_dim - j0;
-        build_panel_y_and_t_into::<F>(
-            client,
-            a_re,
-            a_im,
-            a_offset + j0 + j0 * lda,
-            lda,
-            tau_re,
-            tau_im,
-            tau_offset + j0,
-            len,
-            jb,
-            y_re,
-            y_im,
-            t_re,
-            t_im,
-        );
+        if jb <= ib {
+            build_panel_y_and_t_into::<F>(
+                client,
+                a_re,
+                a_im,
+                a_offset + j0 + j0 * lda,
+                lda,
+                tau_re,
+                tau_im,
+                tau_offset + j0,
+                len,
+                jb,
+                y_re,
+                y_im,
+                t_re,
+                t_im,
+            );
+        } else {
+            let (cc_y, cd_y) = launch_config_1d(len * jb);
+            unsafe {
+                extract_unit_lower_y_kernel::launch_unchecked::<F>(
+                    client,
+                    cc_y,
+                    cd_y,
+                    a_re.as_arg(),
+                    a_im.as_arg(),
+                    y_re.as_arg(),
+                    y_im.as_arg(),
+                    (a_offset + j0 + j0 * lda) as u32,
+                    lda as u32,
+                    len as u32,
+                    jb as u32,
+                );
+            }
+            // Zero `t_ws[0..jb*jb]` so strict lower triangle is clean before upper-triangle Gram.
+            let (cc_z, cd_z) = launch_config_1d(jb * jb);
+            unsafe {
+                zzero_complex_buf_kernel::launch_unchecked::<F>(
+                    client,
+                    cc_z,
+                    cd_z,
+                    t_re.as_arg(),
+                    t_im.as_arg(),
+                    (jb * jb) as u32,
+                );
+            }
+            zherk_submatrix(
+                client,
+                Uplo::Upper,
+                ComplexOp::ConjTrans,
+                jb,
+                len,
+                F::one(),
+                y_re,
+                y_im,
+                0,
+                len,
+                F::zero(),
+                t_re,
+                t_im,
+                0,
+                jb,
+            );
+            let (ref tmp_ws, ref g12_ws) = *merge_scratch.as_ref().unwrap();
+            let (tmp_re, tmp_im) = tmp_ws.raw_bufs();
+            let (g12_re, g12_im) = g12_ws.raw_bufs();
+            let mut c0 = 0usize;
+            while c0 < jb {
+                let cb = (jb - c0).min(ib);
+                unsafe {
+                    zlarft_from_gram_kernel::launch_unchecked::<F>(
+                        client,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_1d(WORKGROUP_SIZE),
+                        t_re.as_arg(),
+                        t_im.as_arg(),
+                        tau_re.as_arg(),
+                        tau_im.as_arg(),
+                        (c0 + c0 * jb) as u32,
+                        jb as u32,
+                        (tau_offset + j0 + c0) as u32,
+                        cb as u32,
+                    );
+                }
+                if c0 > 0 {
+                    // T12 = -T11 * G12 * T22 with zero read/write buffer aliasing.
+                    zgemm_submatrix(
+                        client,
+                        ComplexOp::NoTrans,
+                        ComplexOp::NoTrans,
+                        c0,
+                        cb,
+                        c0,
+                        c_neg_one,
+                        t_re,
+                        t_im,
+                        0,
+                        jb,
+                        t_re,
+                        t_im,
+                        c0 * jb,
+                        jb,
+                        c_zero,
+                        tmp_re,
+                        tmp_im,
+                        0,
+                        c0,
+                    );
+                    zgemm_submatrix(
+                        client,
+                        ComplexOp::NoTrans,
+                        ComplexOp::NoTrans,
+                        c0,
+                        cb,
+                        cb,
+                        c_one,
+                        tmp_re,
+                        tmp_im,
+                        0,
+                        c0,
+                        t_re,
+                        t_im,
+                        c0 + c0 * jb,
+                        jb,
+                        c_zero,
+                        g12_re,
+                        g12_im,
+                        0,
+                        c0,
+                    );
+                    let (cc_cp, cd_cp) = launch_config_1d(c0 * cb);
+                    unsafe {
+                        zcopy_rect_to_submatrix_kernel::launch_unchecked::<F>(
+                            client,
+                            cc_cp,
+                            cd_cp,
+                            g12_re.as_arg(),
+                            g12_im.as_arg(),
+                            t_re.as_arg(),
+                            t_im.as_arg(),
+                            c0 as u32,
+                            cb as u32,
+                            (c0 * jb) as u32,
+                            jb as u32,
+                        );
+                    }
+                }
+                c0 += cb;
+            }
+        }
         match side {
             Side::Left => apply_block_reflector_with_ws::<F>(
                 client,

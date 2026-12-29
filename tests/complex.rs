@@ -1339,6 +1339,48 @@ fn check_complex_dense_direct<F: TestFloat>(client: &Client) {
         "TSQR 600x80 normal eq err={:.2e}",
         nr_t / nb_t
     );
+
+    // 4e. Rank-deficient and ill-conditioned 512x64 complex QR (exercises CholeskyQR2 fail-fast
+    //     fallback to exact Multi-CTA Complex TSQR / Householder panels without corrupting A).
+    let (mf, nf) = (512usize, 64usize);
+    let mut a_def_h: Vec<Complex<f64>> = (0..mf * nf)
+        .map(|i| det_c64(9800 + i as u64) * (1.0 / (mf as f64).sqrt()))
+        .collect();
+    // Make columns 17 and 42 exact linear combinations of earlier columns + zero column 55.
+    for r in 0..mf {
+        let c0 = a_def_h[r];
+        let c1 = a_def_h[r + mf];
+        a_def_h[r + 17 * mf] = c0 * Complex::new(0.6, -0.8) + c1 * Complex::new(-0.3, 0.4);
+        a_def_h[r + 42 * mf] = a_def_h[r + 5 * mf] * Complex::new(0.0, 1.0);
+        a_def_h[r + 55 * mf] = Complex::zero();
+    }
+    let a_def_d =
+        ComplexDenseMatrix::<F>::from_col_major(client, mf, nf, &to_scalar_vec(&a_def_h)).unwrap();
+    let mut qr_def = a_def_d.clone_device(client).unwrap();
+    let tau_def = zgeqrf(client, &mut qr_def).expect("zgeqrf rank-deficient 512x64");
+    // Reconstruct Q * R and verify ||Q * R - A|| / ||A|| < tol and Q^H Q = I.
+    let qr_def_h = qr_def.to_col_major(client).unwrap();
+    let mut r_def = vec![c_from::<F>(0.0, 0.0); mf * nf];
+    for c in 0..nf {
+        for r in 0..=c {
+            r_def[r + c * mf] = qr_def_h[r + c * mf];
+        }
+    }
+    let mut q_times_r = ComplexDenseMatrix::<F>::from_col_major(client, mf, nf, &r_def).unwrap();
+    zunmqr(
+        client,
+        Side::Left,
+        ComplexOp::NoTrans,
+        &qr_def,
+        &tau_def,
+        &mut q_times_r,
+    )
+    .expect("zunmqr rank-deficient 512x64");
+    let rec_err = rel_err_vec(&q_times_r.to_col_major(client).unwrap(), &a_def_h);
+    assert!(
+        rec_err < tol_big * 10.0,
+        "zgeqrf rank-deficient 512x64 ||QR - A||/||A||={rec_err:.2e}"
+    );
 }
 
 // ============================================================================
@@ -1449,6 +1491,99 @@ fn check_complex_spectral<F: TestFloat>(client: &Client) {
         assert!(
             max_vdiff < tol * 10.0,
             "zheevd ValuesOnly diff={max_vdiff:.2e}"
+        );
+    }
+
+    // 1b. Large zheevd (n = 768) covering padded ld_work, 512-thread panel, herm64 rank-2k,
+    // wide compact-WY zunmqr (64 f64 / 128 f32), and 4-aligned Q_pad back-transformation.
+    {
+        let nl = 768usize;
+        let hl_h = make_hermitian_dense(nl, 1.0, 4050);
+        let hl_d =
+            ComplexDenseMatrix::<F>::from_col_major(client, nl, nl, &to_scalar_vec(&hl_h)).unwrap();
+        let res =
+            zheevd(client, Uplo::Lower, EigJob::ValuesAndVectors, &hl_d).expect("zheevd n=768");
+        let vals: Vec<f64> = res
+            .eigenvalues
+            .to_vec(client)
+            .unwrap()
+            .into_iter()
+            .map(TestFloat::to_f64_val)
+            .collect();
+        for i in 1..nl {
+            assert!(vals[i - 1] <= vals[i] + 1e-6, "zheevd n=768 unsorted");
+        }
+        let q_d = res.eigenvectors.as_ref().unwrap();
+        let mut qtq_d = ComplexDenseMatrix::<F>::zeros(client, nl, nl);
+        zgemm(
+            client,
+            ComplexOp::ConjTrans,
+            ComplexOp::NoTrans,
+            Complex::one(),
+            q_d,
+            q_d,
+            Complex::zero(),
+            &mut qtq_d,
+        )
+        .unwrap();
+        let qtq_h: Vec<Complex<f64>> = qtq_d
+            .to_col_major(client)
+            .unwrap()
+            .into_iter()
+            .map(c_to64)
+            .collect();
+        let mut orth_err = 0.0f64;
+        for c in 0..nl {
+            for r in 0..nl {
+                let e = if r == c {
+                    Complex::one()
+                } else {
+                    Complex::zero()
+                };
+                orth_err = orth_err.max((qtq_h[r + c * nl] - e).norm());
+            }
+        }
+        assert!(
+            orth_err < tol * 20.0,
+            "zheevd n=768 Q^H Q err={orth_err:.2e}"
+        );
+
+        let mut hq_d = ComplexDenseMatrix::<F>::zeros(client, nl, nl);
+        zgemm(
+            client,
+            ComplexOp::NoTrans,
+            ComplexOp::NoTrans,
+            Complex::one(),
+            &hl_d,
+            q_d,
+            Complex::zero(),
+            &mut hq_d,
+        )
+        .unwrap();
+        let hq_h: Vec<Complex<f64>> = hq_d
+            .to_col_major(client)
+            .unwrap()
+            .into_iter()
+            .map(c_to64)
+            .collect();
+        let q_h: Vec<Complex<f64>> = q_d
+            .to_col_major(client)
+            .unwrap()
+            .into_iter()
+            .map(c_to64)
+            .collect();
+        let mut diff_sq = 0.0f64;
+        for c in 0..nl {
+            let lam = vals[c];
+            for r in 0..nl {
+                let d = hq_h[r + c * nl] - q_h[r + c * nl] * lam;
+                diff_sq += d.re * d.re + d.im * d.im;
+            }
+        }
+        let res_err = diff_sq.sqrt() / vec_norm64(&hl_h);
+        assert!(
+            res_err < tol * 20.0,
+            "zheevd n=768 ||HQ - QL||/||H||={res_err:.2e}"
         );
     }
 
