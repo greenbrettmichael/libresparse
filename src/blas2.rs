@@ -46,6 +46,14 @@ const TRSV_SMEM_STRIDE: usize = TRSV_BLOCK_SIZE + 1;
 const TRSV_FUSED_BLOCK_F64: usize = 256;
 const TRSV_FUSED_BLOCK_F32: usize = 1024;
 const TRSV_PANEL: usize = 32;
+/// Tile size (`64` rows/cols per CTA) for single-launch CUDA/HIP Tile-DAG `trsv`.
+const TRSV_DAG_TILE: usize = 64;
+const TRSV_DAG_RED_STRIDE: usize = TRSV_DAG_TILE + 1;
+const TRSV_DAG_PANEL: usize = 32;
+const TRSV_DAG_PANEL_STRIDE: usize = TRSV_DAG_PANEL + 1;
+const TRSV_DAG_SMEM_CAP: usize = TRSV_DAG_PANEL * TRSV_DAG_PANEL_STRIDE; // 1056 >= 16 * 65 = 1040
+/// 128-byte (32 × u32) cache-line stride between dynamic ticket and per-tile ready flags.
+const TRSV_DAG_FLAG_STRIDE: usize = 32;
 
 #[cube(launch_unchecked)]
 fn gemv_notrans_kernel<F: Float + CubeElement>(
@@ -1771,6 +1779,448 @@ fn trsv_block_kernel<F: Float>(
     }
 }
 
+#[cube(launch_unchecked)]
+fn zero_u32_kernel(buf: &mut [u32], len: u32) {
+    let mut tid = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let n = len as usize;
+    while tid < n {
+        buf[tid] = 0u32;
+        tid += stride;
+    }
+}
+
+/// Single-launch CUDA/HIP dynamic-ticket Tile-DAG triangular solve (`B = 64` rows/CTA, `256`
+/// threads = `16 × 16` = 8 warps/CTA, `12.9 KB` f32 / `25.7 KB` f64 SMEM).
+///
+/// Minimizes serial critical-path latency per 64-row tile:
+/// - Claims `tile_step` dynamically via `state[0].fetch_add(1)` (deadlock-free for any SM count).
+/// - Preloads both `32 × 32` diagonal panels (`s_diag0`, `s_diag1`), the `32 × 32` off-diagonal
+///   sub-block (`off0`, `off1` in registers), `b[tile]` (`sx`), and reciprocal diagonals
+///   (`inv_d0`, `inv_d1`) **before** the `k_step` dependency loop (completely off critical path!).
+/// - Uses 128-byte cache-line-padded per-tile ready flags (`state[(k + 1) * 32]`) polled by
+///   `tid == 0` only, with a single `sync_cube()` per `k_step` and direct non-atomic `x` reads
+///   (guaranteed cache-line isolated via `x_offset % 32 == 0`).
+/// - Evaluates the `32 × 32` intra-tile off-diagonal update with all 256 threads from registers
+///   and fuses its reduction directly into warp 0's `diag1` solve (zero DRAM reads, zero
+///   divisions on the critical path).
+///
+/// Strictly gated to CUDA/HIP so WebGPU/WGSL and Vulkan never spin across workgroups.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn trsv_dag_vec_kernel<F: Float + CubeElement, N: Size>(
+    a: &[Vector<F, N>],
+    x: &mut [F],
+    state: &mut [Atomic<u32>],
+    a_offset_v: u32,
+    x_offset: u32,
+    num_tiles_u32: u32,
+    lda_v: u32,
+    #[comptime] rows_v: usize,
+    #[comptime] panel_v: usize,
+    #[comptime] two_halves: bool,
+    #[comptime] op_is_lower: bool,
+    #[comptime] is_trans: bool,
+    #[comptime] is_unit: bool,
+) {
+    let rx = UNIT_POS_X as usize; // 0..16
+    let ky = UNIT_POS_Y as usize; // 0..16
+    let tid = ky * 16 + rx; // 0..256
+    let warp_id = tid / 32usize; // 0..8
+    let lane = tid & 31usize; // 0..32
+    let num_tiles = num_tiles_u32 as usize;
+    let a_off_v = a_offset_v as usize;
+    let x_off = x_offset as usize;
+    let ldv = lda_v as usize;
+    let zero_v = Vector::<F, N>::new(F::new(0.0_f32));
+
+    let mut s_red = Shared::<[F]>::new_slice(TRSV_DAG_SMEM_CAP);
+    let mut s_diag0 = Shared::<[F]>::new_slice(TRSV_DAG_PANEL * TRSV_DAG_PANEL_STRIDE);
+    let mut s_diag1 = Shared::<[F]>::new_slice(TRSV_DAG_PANEL * TRSV_DAG_PANEL_STRIDE);
+    let mut sx = Shared::<[F]>::new_slice(TRSV_DAG_TILE);
+    let mut s_tile = Shared::<[u32]>::new_slice(1usize);
+
+    if tid == 0 {
+        s_tile[0] = state[0].fetch_add(1u32);
+    }
+    sync_cube();
+    let tile_step = s_tile[0] as usize;
+    if tile_step >= num_tiles {
+        terminate!();
+    }
+
+    let tile_idx = if comptime!(op_is_lower) {
+        tile_step
+    } else {
+        num_tiles - 1 - tile_step
+    };
+    let tile_start = tile_idx * TRSV_DAG_TILE;
+    let tile_start_v = tile_idx * rows_v;
+
+    let c0 = if comptime!(op_is_lower) {
+        0usize
+    } else {
+        TRSV_DAG_PANEL
+    };
+    let c1 = if comptime!(op_is_lower) {
+        TRSV_DAG_PANEL
+    } else {
+        0usize
+    };
+    let c0_v = if comptime!(op_is_lower) {
+        0usize
+    } else {
+        panel_v
+    };
+    let c1_v = if comptime!(op_is_lower) {
+        panel_v
+    } else {
+        0usize
+    };
+
+    // Preload b[tile], both 32 x 32 diagonal panels, and the 32 x 32 intra-tile off-diagonal
+    // block BEFORE the k_step dependency loop so all diagonal DRAM latency and FP64 divisions
+    // are completely hidden off the critical path.
+    if tid < TRSV_DAG_TILE {
+        sx[tid] = x[x_off + tile_start + tid];
+    }
+    let mut off0 = zero_v;
+    let mut off1 = zero_v;
+    if rx < panel_v {
+        let r_off = rx * N::value();
+        if comptime!(!is_trans) {
+            let v0a = a[a_off_v + (tile_start_v + c0_v + rx) + (tile_start + c0 + ky) * ldv];
+            let v0b = a[a_off_v + (tile_start_v + c0_v + rx) + (tile_start + c0 + ky + 16) * ldv];
+            let d0a = ky * TRSV_DAG_PANEL_STRIDE + r_off;
+            let d0b = (ky + 16) * TRSV_DAG_PANEL_STRIDE + r_off;
+            #[unroll]
+            for i in 0..N::value() {
+                s_diag0[d0a + i] = v0a.extract(i);
+                s_diag0[d0b + i] = v0b.extract(i);
+            }
+
+            let v1a = a[a_off_v + (tile_start_v + c1_v + rx) + (tile_start + c1 + ky) * ldv];
+            let v1b = a[a_off_v + (tile_start_v + c1_v + rx) + (tile_start + c1 + ky + 16) * ldv];
+            #[unroll]
+            for i in 0..N::value() {
+                s_diag1[d0a + i] = v1a.extract(i);
+                s_diag1[d0b + i] = v1b.extract(i);
+            }
+
+            off0 = a[a_off_v + (tile_start_v + c1_v + rx) + (tile_start + c0 + ky) * ldv];
+            off1 = a[a_off_v + (tile_start_v + c1_v + rx) + (tile_start + c0 + ky + 16) * ldv];
+        } else {
+            let v0a = a[a_off_v + (tile_start_v + c0_v + rx) + (tile_start + c0 + ky) * ldv];
+            let v0b = a[a_off_v + (tile_start_v + c0_v + rx) + (tile_start + c0 + ky + 16) * ldv];
+            #[unroll]
+            for i in 0..N::value() {
+                let row_s = (r_off + i) * TRSV_DAG_PANEL_STRIDE;
+                s_diag0[row_s + ky] = v0a.extract(i);
+                s_diag0[row_s + ky + 16] = v0b.extract(i);
+            }
+
+            let v1a = a[a_off_v + (tile_start_v + c1_v + rx) + (tile_start + c1 + ky) * ldv];
+            let v1b = a[a_off_v + (tile_start_v + c1_v + rx) + (tile_start + c1 + ky + 16) * ldv];
+            #[unroll]
+            for i in 0..N::value() {
+                let row_s = (r_off + i) * TRSV_DAG_PANEL_STRIDE;
+                s_diag1[row_s + ky] = v1a.extract(i);
+                s_diag1[row_s + ky + 16] = v1b.extract(i);
+            }
+
+            off0 = a[a_off_v + (tile_start_v + c0_v + rx) + (tile_start + c1 + ky) * ldv];
+            off1 = a[a_off_v + (tile_start_v + c0_v + rx) + (tile_start + c1 + ky + 16) * ldv];
+        }
+    }
+    sync_cube();
+
+    let mut inv_d0 = F::new(1.0_f32);
+    let mut inv_d1 = F::new(1.0_f32);
+    if comptime!(!is_unit) {
+        if warp_id == 0 {
+            let d0 = s_diag0[lane * TRSV_DAG_PANEL_STRIDE + lane];
+            inv_d0 = if d0 != F::new(0.0_f32) {
+                F::new(1.0_f32) / d0
+            } else {
+                F::new(0.0_f32)
+            };
+            let d1 = s_diag1[lane * TRSV_DAG_PANEL_STRIDE + lane];
+            inv_d1 = if d1 != F::new(0.0_f32) {
+                F::new(1.0_f32) / d1
+            } else {
+                F::new(0.0_f32)
+            };
+            s_red[lane] = inv_d0;
+            s_red[TRSV_DAG_PANEL + lane] = inv_d1;
+        }
+        sync_cube();
+        // Pre-scale every row of s_diag0 and s_diag1 by inv_d[row] across all 256 threads so
+        // the critical-path 32 x 32 warp solves reduce to unit-diagonal substitution (cutting
+        // Ada's 16-cycle FP64 warp instructions in half on the critical path!).
+        let r_a = rx;
+        let r_b = rx + 16;
+        let inv0_a = s_red[r_a];
+        let inv0_b = s_red[r_b];
+        let inv1_a = s_red[TRSV_DAG_PANEL + r_a];
+        let inv1_b = s_red[TRSV_DAG_PANEL + r_b];
+        let col_a = ky * TRSV_DAG_PANEL_STRIDE;
+        let col_b = (ky + 16) * TRSV_DAG_PANEL_STRIDE;
+        s_diag0[col_a + r_a] *= inv0_a;
+        s_diag0[col_a + r_b] *= inv0_b;
+        s_diag0[col_b + r_a] *= inv0_a;
+        s_diag0[col_b + r_b] *= inv0_b;
+        s_diag1[col_a + r_a] *= inv1_a;
+        s_diag1[col_a + r_b] *= inv1_b;
+        s_diag1[col_b + r_a] *= inv1_a;
+        s_diag1[col_b + r_b] *= inv1_b;
+        sync_cube();
+    }
+
+    if tile_step > 0 {
+        if comptime!(!is_trans) {
+            let mut acc0 = zero_v;
+            let mut acc1 = zero_v;
+
+            let mut k_step = 0usize;
+            while k_step < tile_step {
+                let k_idx = if comptime!(op_is_lower) {
+                    k_step
+                } else {
+                    num_tiles - 1 - k_step
+                };
+                let k_start = k_idx * TRSV_DAG_TILE;
+
+                if tid == 0 {
+                    while state[(k_step + 1) * TRSV_DAG_FLAG_STRIDE].load() == 0u32 {}
+                }
+                sync_cube();
+
+                let col_base = a_off_v + (tile_start_v + rx) + (k_start + ky) * ldv;
+                #[unroll]
+                for s in 0..4usize {
+                    let c_off = s * 16;
+                    let xk = Vector::<F, N>::new(x[x_off + k_start + ky + c_off]);
+                    acc0 += a[col_base + c_off * ldv] * xk;
+                    if comptime!(two_halves) {
+                        acc1 += a[col_base + 16 + c_off * ldv] * xk;
+                    }
+                }
+                k_step += 1;
+            }
+
+            let dst0 = ky * TRSV_DAG_RED_STRIDE + rx * N::value();
+            #[unroll]
+            for i in 0..N::value() {
+                s_red[dst0 + i] = acc0.extract(i);
+            }
+            if comptime!(two_halves) {
+                let dst1 = ky * TRSV_DAG_RED_STRIDE + 32 + rx * N::value();
+                #[unroll]
+                for i in 0..N::value() {
+                    s_red[dst1 + i] = acc1.extract(i);
+                }
+            }
+            sync_cube();
+
+            if tid < TRSV_DAG_TILE {
+                let mut sum = F::new(0.0_f32);
+                #[unroll]
+                for s in 0..16usize {
+                    sum += s_red[s * TRSV_DAG_RED_STRIDE + tid];
+                }
+                sx[tid] -= sum;
+            }
+            sync_cube();
+        } else {
+            let mut t0 = zero_v;
+            let mut t1 = zero_v;
+            let mut t2 = zero_v;
+            let mut t3 = zero_v;
+            let mut t4 = zero_v;
+            let mut t5 = zero_v;
+            let mut t6 = zero_v;
+            let mut t7 = zero_v;
+
+            let mut k_step = 0usize;
+            while k_step < tile_step {
+                let k_idx = if comptime!(op_is_lower) {
+                    k_step
+                } else {
+                    num_tiles - 1 - k_step
+                };
+                let k_start = k_idx * TRSV_DAG_TILE;
+                let k_start_v = k_idx * rows_v;
+
+                if tid == 0 {
+                    while state[(k_step + 1) * TRSV_DAG_FLAG_STRIDE].load() == 0u32 {}
+                }
+                sync_cube();
+
+                if lane < rows_v {
+                    let mut xv = Vector::<F, N>::empty();
+                    #[unroll]
+                    for i in 0..N::value() {
+                        xv.insert(i, x[x_off + k_start + lane * N::value() + i]);
+                    }
+                    let col_base = a_off_v + (k_start_v + lane) + (tile_start + warp_id) * ldv;
+                    t0 += a[col_base] * xv;
+                    t1 += a[col_base + 8 * ldv] * xv;
+                    t2 += a[col_base + 16 * ldv] * xv;
+                    t3 += a[col_base + 24 * ldv] * xv;
+                    t4 += a[col_base + 32 * ldv] * xv;
+                    t5 += a[col_base + 40 * ldv] * xv;
+                    t6 += a[col_base + 48 * ldv] * xv;
+                    t7 += a[col_base + 56 * ldv] * xv;
+                }
+                k_step += 1;
+            }
+
+            let mut s0 = F::new(0.0_f32);
+            let mut s1 = F::new(0.0_f32);
+            let mut s2 = F::new(0.0_f32);
+            let mut s3 = F::new(0.0_f32);
+            let mut s4 = F::new(0.0_f32);
+            let mut s5 = F::new(0.0_f32);
+            let mut s6 = F::new(0.0_f32);
+            let mut s7 = F::new(0.0_f32);
+            #[unroll]
+            for i in 0..N::value() {
+                s0 += t0.extract(i);
+                s1 += t1.extract(i);
+                s2 += t2.extract(i);
+                s3 += t3.extract(i);
+                s4 += t4.extract(i);
+                s5 += t5.extract(i);
+                s6 += t6.extract(i);
+                s7 += t7.extract(i);
+            }
+            let d0 = plane_sum(s0);
+            let d1 = plane_sum(s1);
+            let d2 = plane_sum(s2);
+            let d3 = plane_sum(s3);
+            let d4 = plane_sum(s4);
+            let d5 = plane_sum(s5);
+            let d6 = plane_sum(s6);
+            let d7 = plane_sum(s7);
+            if lane == 0 {
+                sx[warp_id] -= d0;
+                sx[warp_id + 8] -= d1;
+                sx[warp_id + 16] -= d2;
+                sx[warp_id + 24] -= d3;
+                sx[warp_id + 32] -= d4;
+                sx[warp_id + 40] -= d5;
+                sx[warp_id + 48] -= d6;
+                sx[warp_id + 56] -= d7;
+            }
+            sync_cube();
+        }
+    }
+
+    // Critical path step 1: Warp 0 solves pre-scaled 32 x 32 diag0 (unit form, 31 unrolled steps).
+    if warp_id == 0 {
+        let mut xi = sx[c0 + lane];
+        if comptime!(!is_unit) {
+            xi *= inv_d0;
+        }
+        if comptime!(op_is_lower) {
+            #[unroll]
+            for k in 0..31usize {
+                let xk = plane_shuffle(xi, k as u32);
+                if lane > k {
+                    xi -= s_diag0[k * TRSV_DAG_PANEL_STRIDE + lane] * xk;
+                }
+            }
+        } else {
+            #[unroll]
+            for step in 0..31usize {
+                let k = 31usize - step;
+                let xk = plane_shuffle(xi, k as u32);
+                if lane < k {
+                    xi -= s_diag0[k * TRSV_DAG_PANEL_STRIDE + lane] * xk;
+                }
+            }
+        }
+        sx[c0 + lane] = xi;
+        x[x_off + tile_start + c0 + lane] = xi;
+    }
+    sync_cube();
+
+    // Critical path step 2: All 256 threads apply preloaded register off0/off1 (zero DRAM reads).
+    if rx < panel_v {
+        if comptime!(!is_trans) {
+            let prod = off0 * Vector::<F, N>::new(sx[c0 + ky])
+                + off1 * Vector::<F, N>::new(sx[c0 + ky + 16]);
+            let dst = ky * TRSV_DAG_PANEL_STRIDE + rx * N::value();
+            #[unroll]
+            for i in 0..N::value() {
+                s_red[dst + i] = prod.extract(i);
+            }
+        } else {
+            let mut xv = Vector::<F, N>::empty();
+            #[unroll]
+            for i in 0..N::value() {
+                xv.insert(i, sx[c0 + rx * N::value() + i]);
+            }
+            let p0v = off0 * xv;
+            let p1v = off1 * xv;
+            let mut p0 = F::new(0.0_f32);
+            let mut p1 = F::new(0.0_f32);
+            #[unroll]
+            for i in 0..N::value() {
+                p0 += p0v.extract(i);
+                p1 += p1v.extract(i);
+            }
+            let dst = rx * TRSV_DAG_PANEL_STRIDE;
+            s_red[dst + ky] = p0;
+            s_red[dst + ky + 16] = p1;
+        }
+    }
+    sync_cube();
+
+    // Critical path step 3: Warp 0 fuses s_red reduction + pre-scaled 32 x 32 diag1 solve.
+    if warp_id == 0 {
+        let mut xi = sx[c1 + lane];
+        if comptime!(!is_trans) {
+            #[unroll]
+            for k in 0..16usize {
+                xi -= s_red[k * TRSV_DAG_PANEL_STRIDE + lane];
+            }
+        } else {
+            #[unroll]
+            for r in 0..panel_v {
+                xi -= s_red[r * TRSV_DAG_PANEL_STRIDE + lane];
+            }
+        }
+        if comptime!(!is_unit) {
+            xi *= inv_d1;
+        }
+        if comptime!(op_is_lower) {
+            #[unroll]
+            for k in 0..31usize {
+                let xk = plane_shuffle(xi, k as u32);
+                if lane > k {
+                    xi -= s_diag1[k * TRSV_DAG_PANEL_STRIDE + lane] * xk;
+                }
+            }
+        } else {
+            #[unroll]
+            for step in 0..31usize {
+                let k = 31usize - step;
+                let xk = plane_shuffle(xi, k as u32);
+                if lane < k {
+                    xi -= s_diag1[k * TRSV_DAG_PANEL_STRIDE + lane] * xk;
+                }
+            }
+        }
+        x[x_off + tile_start + c1 + lane] = xi;
+    }
+
+    sync_storage();
+    if tid == 0 {
+        state[(tile_step + 1) * TRSV_DAG_FLAG_STRIDE].store(1u32);
+    }
+}
+
 /// Internal submatrix `gemv`: `y[y_off..] <- alpha * op(A[a_off..]) * x[x_off..] + beta * y[y_off..]`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gemv_submatrix<F: Float + CubeElement + num_traits::Float>(
@@ -2177,8 +2627,152 @@ pub(crate) fn trsv_submatrix<F: Float + CubeElement + num_traits::Float>(
     let use_fused = use_plane && num_warps == 8;
     let is_f32 = core::mem::size_of::<F>() == 4;
     let vec_size: usize = if is_f32 { 4 } else { 2 };
-    let base_vec_ok =
-        is_f32 && use_fused && lda.is_multiple_of(vec_size) && a.len.is_multiple_of(vec_size);
+
+    // CUDA/HIP single-launch dynamic-ticket Tile-DAG fast path (`B = 64` rows/CTA).
+    let n64 = (n / TRSV_DAG_TILE) * TRSV_DAG_TILE;
+    let num_tiles = n64 / TRSV_DAG_TILE;
+    if crate::context::is_cuda_or_hip(client)
+        && use_fused
+        && n >= 512
+        && num_tiles > 0
+        && num_tiles <= MAX_GRID_BLOCKS as usize
+        && a_offset.is_multiple_of(vec_size)
+        && lda.is_multiple_of(vec_size)
+        && a.len.is_multiple_of(vec_size)
+        && x_offset.is_multiple_of(32)
+    {
+        let rem = n - n64;
+        if !op_is_lower && rem > 0 {
+            trsv_submatrix::<F>(
+                client,
+                uplo,
+                trans,
+                diag,
+                rem,
+                a,
+                a_offset + n64 + n64 * lda,
+                lda,
+                x,
+                x_offset + n64,
+            );
+            match trans {
+                Transpose::NoTrans => gemv_submatrix(
+                    client,
+                    Transpose::NoTrans,
+                    n64,
+                    rem,
+                    F::new(-1.0),
+                    a,
+                    a_offset + n64 * lda,
+                    lda,
+                    x,
+                    x_offset + n64,
+                    F::new(1.0),
+                    x,
+                    x_offset,
+                ),
+                Transpose::Trans => gemv_submatrix(
+                    client,
+                    Transpose::Trans,
+                    rem,
+                    n64,
+                    F::new(-1.0),
+                    a,
+                    a_offset + n64,
+                    lda,
+                    x,
+                    x_offset + n64,
+                    F::new(1.0),
+                    x,
+                    x_offset,
+                ),
+            }
+        }
+
+        let state_len = (num_tiles + 1) * TRSV_DAG_FLAG_STRIDE;
+        let state = client.empty(state_len * core::mem::size_of::<u32>());
+        let zero_blocks = state_len.div_ceil(256).min(MAX_GRID_BLOCKS as usize) as u32;
+        unsafe {
+            zero_u32_kernel::launch_unchecked(
+                client,
+                CubeCount::Static(zero_blocks, 1, 1),
+                CubeDim::new_1d(256),
+                BufferArg::from_raw_parts(state.clone(), state_len),
+                state_len as u32,
+            );
+            let rows_v = TRSV_DAG_TILE / vec_size; // 16 (f32) or 32 (f64)
+            let panel_v = TRSV_DAG_PANEL / vec_size; // 8 (f32) or 16 (f64)
+            trsv_dag_vec_kernel::launch_unchecked::<F>(
+                client,
+                CubeCount::Static(num_tiles as u32, 1, 1),
+                CubeDim::new_2d(16, 16),
+                vec_size,
+                a.as_vec_arg(vec_size),
+                x.as_arg(),
+                BufferArg::from_raw_parts(state, state_len),
+                (a_offset / vec_size) as u32,
+                x_offset as u32,
+                num_tiles as u32,
+                (lda / vec_size) as u32,
+                rows_v,
+                panel_v,
+                !is_f32,
+                op_is_lower,
+                is_trans,
+                is_unit,
+            );
+        }
+
+        if op_is_lower && rem > 0 {
+            match trans {
+                Transpose::NoTrans => gemv_submatrix(
+                    client,
+                    Transpose::NoTrans,
+                    rem,
+                    n64,
+                    F::new(-1.0),
+                    a,
+                    a_offset + n64,
+                    lda,
+                    x,
+                    x_offset,
+                    F::new(1.0),
+                    x,
+                    x_offset + n64,
+                ),
+                Transpose::Trans => gemv_submatrix(
+                    client,
+                    Transpose::Trans,
+                    n64,
+                    rem,
+                    F::new(-1.0),
+                    a,
+                    a_offset + n64 * lda,
+                    lda,
+                    x,
+                    x_offset,
+                    F::new(1.0),
+                    x,
+                    x_offset + n64,
+                ),
+            }
+            trsv_submatrix::<F>(
+                client,
+                uplo,
+                trans,
+                diag,
+                rem,
+                a,
+                a_offset + n64 + n64 * lda,
+                lda,
+                x,
+                x_offset + n64,
+            );
+        }
+        return;
+    }
+
+    let base_vec_ok = use_fused && lda.is_multiple_of(vec_size) && a.len.is_multiple_of(vec_size);
     let blk = if use_fused {
         if is_f32 {
             if n <= TRSV_FUSED_BLOCK_F32 {
@@ -2208,7 +2802,7 @@ pub(crate) fn trsv_submatrix<F: Float + CubeElement + num_traits::Float>(
             let use_vec_panel = base_vec_ok
                 && panel_a_off.is_multiple_of(vec_size)
                 && jb.is_multiple_of(vec_size)
-                && (is_trans || jb >= (t_threads as usize) * vec_size / 2);
+                && jb >= TRSV_PANEL;
             unsafe {
                 if use_vec_panel {
                     trsv_fused_panel_vec_kernel::launch_unchecked::<F>(
@@ -2319,7 +2913,7 @@ pub(crate) fn trsv_submatrix<F: Float + CubeElement + num_traits::Float>(
             let use_vec_panel = base_vec_ok
                 && panel_a_off.is_multiple_of(vec_size)
                 && jb.is_multiple_of(vec_size)
-                && (is_trans || jb >= (t_threads as usize) * vec_size / 2);
+                && jb >= TRSV_PANEL;
             unsafe {
                 if use_vec_panel {
                     trsv_fused_panel_vec_kernel::launch_unchecked::<F>(

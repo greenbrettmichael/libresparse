@@ -59,12 +59,23 @@ const PCR_SMEM_MAX_N: usize = 256;
 const WANG_CTA_MAX_N: usize = 1024;
 /// Separator partitioning stride for large no-pivot systems (`<= 33` interior rows per thread).
 const NOPIV_SEP_STEP: usize = 33;
-/// Separator partitioning stride for pivoted systems (`<= 9` interior rows per thread, bank-conflict-free).
-const PIV_SEP_STEP: usize = 9;
-/// Base-case threshold for single-CTA SMEM pivoted tridiagonal solve (keeps sequential f64 divs tiny).
+/// Fine separator stride for large `f64` pivoted systems (`<= 8` interior slots/thread, halves
+/// serial FP64 divisions while keeping 2 recursion levels via coarse Level 1).
+const PIV_SEP_STEP_FINE: usize = 9;
+const PIV_SEP_SLOTS_FINE: usize = PIV_SEP_STEP_FINE - 1;
+/// Coarse separator stride for `f32` and medium `f64` pivoted systems (`<= 15` interior slots/thread).
+const PIV_SEP_STEP_COARSE: usize = 16;
+const PIV_SEP_SLOTS_COARSE: usize = PIV_SEP_STEP_COARSE - 1;
+/// Base-case threshold for single-thread SMEM pivoted tridiagonal solve.
 const PIV_SMEM_MAX_N: usize = 32;
+/// Base-case threshold for single-CTA 32-thread Wang-style parallel SMEM pivoted solve (`<= 512`).
+const PIV_CTA_THREADS: usize = 32;
+const PIV_CTA_MAX_N: usize = 512;
+const PIV_CTA_SLOTS: usize = (PIV_CTA_MAX_N / PIV_CTA_THREADS) - 1;
 /// Single-warp CTA size for SMEM-resident separator elimination & back-substitution.
 const SEP_CTA_SIZE: usize = 32;
+/// Two-warp CTA size for SMEM-resident pivoted back-substitution when SMEM <= 16 KB.
+const SEP_CTA_SIZE_WIDE: usize = 64;
 const BAND_B_TILE: usize = 16;
 const BAND_T_TILE: usize = 16;
 const BAND_T_STRIDE: usize = BAND_T_TILE + 1;
@@ -710,6 +721,7 @@ fn gtsv2_sep_backsub_nopivot_smem_kernel<F: Float + CubeElement>(
 /// `J T_k J` yields exact left-edge `(y_l, u_l, v_l)` directly in registers.
 /// Storage buffers: 6 (`dl`, `d`, `du`, `x`, `bounds`, `fail_flag`).
 #[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
 fn gtsv2_piv_sep_elim_reg_kernel<F: Float + CubeElement>(
     dl: &[F],
     d: &[F],
@@ -721,6 +733,7 @@ fn gtsv2_piv_sep_elim_reg_kernel<F: Float + CubeElement>(
     stride: u32,
     batch_count: u32,
     num_parts: u32,
+    #[comptime] part_step: usize,
 ) {
     let gblk = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
     let np = num_parts as usize;
@@ -737,11 +750,11 @@ fn gtsv2_piv_sep_elim_reg_kernel<F: Float + CubeElement>(
 
     let mut l_idx = 0usize;
     if k > 0 {
-        l_idx = k * PIV_SEP_STEP;
+        l_idx = k * part_step;
     }
     let mut r_idx = n;
     if k + 1 < np {
-        r_idx = (k + 1) * PIV_SEP_STEP - 1;
+        r_idx = (k + 1) * part_step - 1;
     }
     let len = r_idx - l_idx;
     let piv_tol = F::new(1e-12_f32);
@@ -945,10 +958,12 @@ fn gtsv2_piv_sep_elim_reg_kernel<F: Float + CubeElement>(
 }
 
 /// Stage 3 (partial pivoting): SMEM-resident interior pivoted solve with known separator values
-/// (`CTA = 32`, `<= 9` rows/thread, 3 SMEM arrays -> `6.9 KB` f64 / `3.45 KB` f32 SMEM).
+/// (parameterized `cta_size`/`slots`, always `<= 16 KB` SMEM). Stores reciprocal pivots `1/piv`
+/// in `s_u0` to halve divisions during back-substitution.
 /// Guarded by `fail_flag[0]` so `x` is left completely untouched if any level triggers fallback.
 /// Storage buffers: 6 (`dl`, `d`, `du`, `x_red`, `fail_flag`, `x`).
 #[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
 fn gtsv2_piv_sep_backsub_smem_kernel<F: Float + CubeElement>(
     dl: &[F],
     d: &[F],
@@ -960,6 +975,9 @@ fn gtsv2_piv_sep_backsub_smem_kernel<F: Float + CubeElement>(
     stride: u32,
     batch_count: u32,
     num_parts: u32,
+    #[comptime] part_step: usize,
+    #[comptime] slots: usize,
+    #[comptime] cta_size: usize,
 ) {
     let gblk = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
     let np = num_parts as usize;
@@ -979,11 +997,11 @@ fn gtsv2_piv_sep_backsub_smem_kernel<F: Float + CubeElement>(
 
     let mut l_idx = 0usize;
     if k > 0 {
-        l_idx = k * PIV_SEP_STEP;
+        l_idx = k * part_step;
     }
     let mut r_idx = n;
     if k + 1 < np {
-        r_idx = (k + 1) * PIV_SEP_STEP - 1;
+        r_idx = (k + 1) * part_step - 1;
     }
     let len = r_idx - l_idx;
 
@@ -1013,10 +1031,11 @@ fn gtsv2_piv_sep_backsub_smem_kernel<F: Float + CubeElement>(
         terminate!();
     }
 
-    let mut s_u0 = Shared::<[F]>::new_slice(SEP_CTA_SIZE * PIV_SEP_STEP);
-    let mut s_u1 = Shared::<[F]>::new_slice(SEP_CTA_SIZE * PIV_SEP_STEP);
-    let mut s_u2 = Shared::<[F]>::new_slice(SEP_CTA_SIZE * PIV_SEP_STEP);
-    let sbase = tid * PIV_SEP_STEP;
+    let mut s_u0 = Shared::<[F]>::new_slice(cta_size * slots);
+    let mut s_u1 = Shared::<[F]>::new_slice(cta_size * slots);
+    let mut s_u2 = Shared::<[F]>::new_slice(cta_size * slots);
+    let mut s_y = Shared::<[F]>::new_slice(cta_size * slots);
+    let sbase = tid * slots;
 
     let mut b_cur = d[base + l_idx];
     let mut c_cur = du[base + l_idx];
@@ -1039,21 +1058,23 @@ fn gtsv2_piv_sep_backsub_smem_kernel<F: Float + CubeElement>(
 
         let si = sbase + j;
         if F::abs(b_cur) >= F::abs(a_next) {
-            let mult = a_next / b_cur;
-            s_u0[si] = b_cur;
+            let inv_p = F::new(1.0_f32) / b_cur;
+            let mult = a_next * inv_p;
+            s_u0[si] = inv_p;
             s_u1[si] = c_cur;
             s_u2[si] = F::new(0.0_f32);
-            x[base + l_idx + j] = y_cur;
+            s_y[si] = y_cur;
 
             b_cur = b_next - mult * c_cur;
             c_cur = c_next;
             y_cur = y_next - mult * y_cur;
         } else {
-            let mult = b_cur / a_next;
-            s_u0[si] = a_next;
+            let inv_p = F::new(1.0_f32) / a_next;
+            let mult = b_cur * inv_p;
+            s_u0[si] = inv_p;
             s_u1[si] = b_next;
             s_u2[si] = c_next;
-            x[base + l_idx + j] = y_next;
+            s_y[si] = y_next;
 
             let nb = c_cur - mult * b_next;
             let nc = -mult * c_next;
@@ -1073,7 +1094,7 @@ fn gtsv2_piv_sep_backsub_smem_kernel<F: Float + CubeElement>(
     while back > 0 {
         let idx = back - 1;
         let si = sbase + idx;
-        let xv = (x[base + l_idx + idx] - s_u1[si] * xp1 - s_u2[si] * xp2) / s_u0[si];
+        let xv = (s_y[si] - s_u1[si] * xp1 - s_u2[si] * xp2) * s_u0[si];
         x[base + l_idx + idx] = xv;
         xp2 = xp1;
         xp1 = xv;
@@ -1131,8 +1152,9 @@ fn gtsv2_pivoted_smem_kernel<F: Float + CubeElement>(
         let rhs_next = x[base + i + 1];
 
         if F::abs(b_cur) >= F::abs(a_next) {
-            let mult = a_next / b_cur;
-            s_u0[i] = b_cur;
+            let inv_p = F::new(1.0_f32) / b_cur;
+            let mult = a_next * inv_p;
+            s_u0[i] = inv_p;
             s_u1[i] = c_cur;
             s_u2[i] = e_cur;
             s_y[i] = rhs_cur;
@@ -1142,8 +1164,9 @@ fn gtsv2_pivoted_smem_kernel<F: Float + CubeElement>(
             e_cur = F::new(0.0_f32);
             rhs_cur = rhs_next - mult * rhs_cur;
         } else {
-            let mult = b_cur / a_next;
-            s_u0[i] = a_next;
+            let inv_p = F::new(1.0_f32) / a_next;
+            let mult = b_cur * inv_p;
+            s_u0[i] = inv_p;
             s_u1[i] = b_next;
             s_u2[i] = c_next;
             s_y[i] = rhs_next;
@@ -1166,11 +1189,494 @@ fn gtsv2_pivoted_smem_kernel<F: Float + CubeElement>(
     let mut back = n - 1;
     while back > 0 {
         let idx = back - 1;
-        let xv = (s_y[idx] - s_u1[idx] * xp1 - s_u2[idx] * xp2) / s_u0[idx];
+        let xv = (s_y[idx] - s_u1[idx] * xp1 - s_u2[idx] * xp2) * s_u0[idx];
         x[base + idx] = xv;
         xp2 = xp1;
         xp1 = xv;
         back -= 1;
+    }
+}
+
+/// Single-CTA 32-thread Wang-style parallel SMEM partial-pivoted tridiagonal solver for
+/// `33 <= m <= 512` (`15.6 KB` f64 / `7.8 KB` f32 SMEM, WGSL-safe, zero global allocations).
+///
+/// Splits the system into `<= 32` partitions (`<= 16` rows/thread), performs parallel 2-sided
+/// register partial-pivoted elimination, assembles and solves the `<= 31`-row separator system in
+/// SMEM, and runs parallel SMEM-resident interior back-substitution. Guarded by `fail_flag[0]` so
+/// `x` is left untouched if any sub-block or separator pivot falls below `1e-12`.
+/// Storage buffers: 5 (`dl`, `d`, `du`, `fail_flag`, `x`).
+#[cube(launch_unchecked)]
+#[allow(clippy::manual_div_ceil)]
+fn gtsv2_piv_wang_cta_kernel<F: Float + CubeElement>(
+    dl: &[F],
+    d: &[F],
+    du: &[F],
+    fail_flag: &mut [u32],
+    x: &mut [F],
+    m: u32,
+    stride: u32,
+    batch_count: u32,
+) {
+    let bidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if bidx >= batch_count as usize {
+        terminate!();
+    }
+    if fail_flag[0] != 0u32 {
+        terminate!();
+    }
+
+    let tid = UNIT_POS_X as usize;
+    let n = m as usize;
+    let base = bidx * (stride as usize);
+    let step = (n + PIV_CTA_THREADS - 1) / PIV_CTA_THREADS;
+    let np = (n + step - 1) / step;
+    let ns = np - 1;
+    let piv_tol = F::new(1e-12_f32);
+
+    let mut s_u0 = Shared::<[F]>::new_slice(PIV_CTA_THREADS * PIV_CTA_SLOTS);
+    let mut s_u1 = Shared::<[F]>::new_slice(PIV_CTA_THREADS * PIV_CTA_SLOTS);
+    let mut s_u2 = Shared::<[F]>::new_slice(PIV_CTA_THREADS * PIV_CTA_SLOTS);
+    let mut s_y = Shared::<[F]>::new_slice(PIV_CTA_THREADS * PIV_CTA_SLOTS);
+    let mut s_xred = Shared::<[F]>::new_slice(PIV_CTA_THREADS);
+    let mut s_fail = Shared::<[u32]>::new_slice(1usize);
+
+    if tid == 0 {
+        s_fail[0] = 0u32;
+    }
+    sync_cube();
+
+    // Step 1: Parallel 2-sided register partial-pivoted elimination -> bounds in s_u0[k*10..].
+    let k = tid;
+    let l_idx = k * step;
+    let mut r_idx = n;
+    if k + 1 < np {
+        r_idx = (k + 1) * step - 1;
+    }
+    if k < np {
+        let len = r_idx - l_idx;
+        let p_out = k * 10;
+        if len == 1 {
+            let b0 = d[base + l_idx];
+            if F::abs(b0) <= piv_tol {
+                s_fail[0] = 1u32;
+                fail_flag[0] = 1u32;
+            } else {
+                let inv = F::new(1.0_f32) / b0;
+                let y0 = x[base + l_idx] * inv;
+                let u0 = if k > 0 {
+                    dl[base + l_idx] * inv
+                } else {
+                    F::new(0.0_f32)
+                };
+                let v0 = if k + 1 < np {
+                    du[base + l_idx] * inv
+                } else {
+                    F::new(0.0_f32)
+                };
+                s_u0[p_out] = y0;
+                s_u0[p_out + 1] = u0;
+                s_u0[p_out + 2] = v0;
+                s_u0[p_out + 3] = y0;
+                s_u0[p_out + 4] = u0;
+                s_u0[p_out + 5] = v0;
+                if k + 1 < np {
+                    let sep = r_idx;
+                    s_u0[p_out + 6] = dl[base + sep];
+                    s_u0[p_out + 7] = d[base + sep];
+                    s_u0[p_out + 8] = du[base + sep];
+                    s_u0[p_out + 9] = x[base + sep];
+                }
+            }
+        } else {
+            let mut failed = false;
+            let mut b_cur = d[base + l_idx];
+            let mut c_cur = du[base + l_idx];
+            let mut y_cur = x[base + l_idx];
+            let mut u_cur = if k > 0 {
+                dl[base + l_idx]
+            } else {
+                F::new(0.0_f32)
+            };
+            let mut v_cur = F::new(0.0_f32);
+
+            let mut j = 0usize;
+            while j + 1 < len {
+                let row_n = base + l_idx + j + 1;
+                let a_next = dl[row_n];
+                let b_next = d[row_n];
+                let c_next = if j + 2 < len {
+                    du[row_n]
+                } else {
+                    F::new(0.0_f32)
+                };
+                let y_next = x[row_n];
+                let v_next = if j + 2 == len && k + 1 < np {
+                    du[row_n]
+                } else {
+                    F::new(0.0_f32)
+                };
+
+                if F::abs(b_cur) >= F::abs(a_next) {
+                    if F::abs(b_cur) <= piv_tol {
+                        s_fail[0] = 1u32;
+                        fail_flag[0] = 1u32;
+                        failed = true;
+                    } else {
+                        let mult = a_next / b_cur;
+                        b_cur = b_next - mult * c_cur;
+                        c_cur = c_next;
+                        y_cur = y_next - mult * y_cur;
+                        u_cur = -mult * u_cur;
+                        v_cur = v_next - mult * v_cur;
+                    }
+                } else if F::abs(a_next) <= piv_tol {
+                    s_fail[0] = 1u32;
+                    fail_flag[0] = 1u32;
+                    failed = true;
+                } else {
+                    let mult = b_cur / a_next;
+                    let nb = c_cur - mult * b_next;
+                    let nc = -mult * c_next;
+                    let ny = y_cur - mult * y_next;
+                    let nv = v_cur - mult * v_next;
+                    b_cur = nb;
+                    c_cur = nc;
+                    y_cur = ny;
+                    v_cur = nv;
+                }
+                if !failed {
+                    j += 1;
+                } else {
+                    j = len;
+                }
+            }
+
+            let mut y_r = F::new(0.0_f32);
+            let mut u_r = F::new(0.0_f32);
+            let mut v_r = F::new(0.0_f32);
+            if !failed && F::abs(b_cur) > piv_tol {
+                let inv_r = F::new(1.0_f32) / b_cur;
+                y_r = y_cur * inv_r;
+                u_r = u_cur * inv_r;
+                v_r = v_cur * inv_r;
+            } else {
+                s_fail[0] = 1u32;
+                fail_flag[0] = 1u32;
+                failed = true;
+            }
+
+            let mut y_l = F::new(0.0_f32);
+            let mut u_l = F::new(0.0_f32);
+            let mut v_l = F::new(0.0_f32);
+            if !failed && k > 0 {
+                let last = r_idx - 1;
+                b_cur = d[base + last];
+                c_cur = dl[base + last];
+                y_cur = x[base + last];
+                u_cur = F::new(0.0_f32);
+                v_cur = if k + 1 < np {
+                    du[base + last]
+                } else {
+                    F::new(0.0_f32)
+                };
+
+                let mut p = 0usize;
+                while p + 1 < len {
+                    let row_n = base + last - (p + 1);
+                    let a_next = du[row_n];
+                    let b_next = d[row_n];
+                    let c_next = if p + 2 < len {
+                        dl[row_n]
+                    } else {
+                        F::new(0.0_f32)
+                    };
+                    let y_next = x[row_n];
+                    let u_next = if p + 2 == len {
+                        dl[row_n]
+                    } else {
+                        F::new(0.0_f32)
+                    };
+
+                    if F::abs(b_cur) >= F::abs(a_next) {
+                        if F::abs(b_cur) <= piv_tol {
+                            s_fail[0] = 1u32;
+                            fail_flag[0] = 1u32;
+                            failed = true;
+                        } else {
+                            let mult = a_next / b_cur;
+                            b_cur = b_next - mult * c_cur;
+                            c_cur = c_next;
+                            y_cur = y_next - mult * y_cur;
+                            u_cur = u_next - mult * u_cur;
+                            v_cur = -mult * v_cur;
+                        }
+                    } else if F::abs(a_next) <= piv_tol {
+                        s_fail[0] = 1u32;
+                        fail_flag[0] = 1u32;
+                        failed = true;
+                    } else {
+                        let mult = b_cur / a_next;
+                        let nb = c_cur - mult * b_next;
+                        let nc = -mult * c_next;
+                        let ny = y_cur - mult * y_next;
+                        let nu = u_cur - mult * u_next;
+                        b_cur = nb;
+                        c_cur = nc;
+                        y_cur = ny;
+                        u_cur = nu;
+                    }
+                    if !failed {
+                        p += 1;
+                    } else {
+                        p = len;
+                    }
+                }
+                if !failed && F::abs(b_cur) > piv_tol {
+                    let inv_l = F::new(1.0_f32) / b_cur;
+                    y_l = y_cur * inv_l;
+                    u_l = u_cur * inv_l;
+                    v_l = v_cur * inv_l;
+                } else {
+                    s_fail[0] = 1u32;
+                    fail_flag[0] = 1u32;
+                    failed = true;
+                }
+            }
+
+            if !failed {
+                s_u0[p_out] = y_l;
+                s_u0[p_out + 1] = u_l;
+                s_u0[p_out + 2] = v_l;
+                s_u0[p_out + 3] = y_r;
+                s_u0[p_out + 4] = u_r;
+                s_u0[p_out + 5] = v_r;
+                if k + 1 < np {
+                    let sep = r_idx;
+                    s_u0[p_out + 6] = dl[base + sep];
+                    s_u0[p_out + 7] = d[base + sep];
+                    s_u0[p_out + 8] = du[base + sep];
+                    s_u0[p_out + 9] = x[base + sep];
+                }
+            }
+        }
+    }
+    sync_cube();
+    if s_fail[0] != 0u32 {
+        terminate!();
+    }
+
+    // Step 2: Parallel separator assembly into s_u1[0..128] (dl, d, du, rhs).
+    if k < ns {
+        let pl = k * 10;
+        let pr = (k + 1) * 10;
+        let y_r = s_u0[pl + 3];
+        let u_r = s_u0[pl + 4];
+        let v_r = s_u0[pl + 5];
+        let dl_s = s_u0[pl + 6];
+        let d_s = s_u0[pl + 7];
+        let du_s = s_u0[pl + 8];
+        let rhs_s = s_u0[pl + 9];
+        let y_l = s_u0[pr];
+        let u_l = s_u0[pr + 1];
+        let v_l = s_u0[pr + 2];
+
+        s_u1[k] = if k > 0 { -dl_s * u_r } else { F::new(0.0_f32) };
+        s_u1[32 + k] = d_s - dl_s * v_r - du_s * u_l;
+        s_u1[64 + k] = if k + 1 < ns {
+            -du_s * v_l
+        } else {
+            F::new(0.0_f32)
+        };
+        s_u1[96 + k] = rhs_s - dl_s * y_r - du_s * y_l;
+    }
+    sync_cube();
+
+    // Step 3: Thread 0 solves the <= 31-row separator system in SMEM with partial pivoting.
+    if tid == 0 {
+        if ns == 1 {
+            let d0 = s_u1[32];
+            if F::abs(d0) <= piv_tol {
+                s_fail[0] = 1u32;
+                fail_flag[0] = 1u32;
+            } else {
+                s_xred[0] = s_u1[96] / d0;
+            }
+        } else {
+            let mut failed = false;
+            let mut b_cur = s_u1[32];
+            let mut c_cur = s_u1[64];
+            let mut e_cur = F::new(0.0_f32);
+            let mut rhs_cur = s_u1[96];
+
+            let mut i = 0usize;
+            while i + 1 < ns {
+                let a_next = s_u1[i + 1];
+                let b_next = s_u1[32 + i + 1];
+                let c_next = if i + 2 < ns {
+                    s_u1[64 + i + 1]
+                } else {
+                    F::new(0.0_f32)
+                };
+                let rhs_next = s_u1[96 + i + 1];
+
+                if F::abs(b_cur) >= F::abs(a_next) {
+                    if F::abs(b_cur) <= piv_tol {
+                        s_fail[0] = 1u32;
+                        fail_flag[0] = 1u32;
+                        failed = true;
+                    } else {
+                        let inv_p = F::new(1.0_f32) / b_cur;
+                        let mult = a_next * inv_p;
+                        s_u2[i] = inv_p;
+                        s_u2[32 + i] = c_cur;
+                        s_u2[64 + i] = e_cur;
+                        s_u2[96 + i] = rhs_cur;
+
+                        b_cur = b_next - mult * c_cur;
+                        c_cur = c_next - mult * e_cur;
+                        e_cur = F::new(0.0_f32);
+                        rhs_cur = rhs_next - mult * rhs_cur;
+                    }
+                } else if F::abs(a_next) <= piv_tol {
+                    s_fail[0] = 1u32;
+                    fail_flag[0] = 1u32;
+                    failed = true;
+                } else {
+                    let inv_p = F::new(1.0_f32) / a_next;
+                    let mult = b_cur * inv_p;
+                    s_u2[i] = inv_p;
+                    s_u2[32 + i] = b_next;
+                    s_u2[64 + i] = c_next;
+                    s_u2[96 + i] = rhs_next;
+
+                    let nb = c_cur - mult * b_next;
+                    let nc = e_cur - mult * c_next;
+                    let ny = rhs_cur - mult * rhs_next;
+                    b_cur = nb;
+                    c_cur = nc;
+                    e_cur = F::new(0.0_f32);
+                    rhs_cur = ny;
+                }
+                if !failed {
+                    i += 1;
+                } else {
+                    i = ns;
+                }
+            }
+            if !failed && F::abs(b_cur) > piv_tol {
+                let mut xp1 = rhs_cur / b_cur;
+                let mut xp2 = F::new(0.0_f32);
+                s_xred[ns - 1] = xp1;
+
+                let mut back = ns - 1;
+                while back > 0 {
+                    let idx = back - 1;
+                    let xv =
+                        (s_u2[96 + idx] - s_u2[32 + idx] * xp1 - s_u2[64 + idx] * xp2) * s_u2[idx];
+                    s_xred[idx] = xv;
+                    xp2 = xp1;
+                    xp1 = xv;
+                    back -= 1;
+                }
+            } else {
+                s_fail[0] = 1u32;
+                fail_flag[0] = 1u32;
+            }
+        }
+    }
+    sync_cube();
+    if s_fail[0] != 0u32 {
+        terminate!();
+    }
+
+    // Step 4: Parallel SMEM-resident interior pivoted back-substitution across all np threads.
+    if k < np {
+        let len = r_idx - l_idx;
+        let x_left = if k > 0 {
+            s_xred[k - 1]
+        } else {
+            F::new(0.0_f32)
+        };
+        let x_right = if k < ns { s_xred[k] } else { F::new(0.0_f32) };
+        if k < ns {
+            x[base + r_idx] = x_right;
+        }
+
+        let mut rhs0 = x[base + l_idx];
+        if k > 0 {
+            rhs0 -= dl[base + l_idx] * x_left;
+        }
+        if len == 1 {
+            if k < ns {
+                rhs0 -= du[base + l_idx] * x_right;
+            }
+            x[base + l_idx] = rhs0 / d[base + l_idx];
+        } else {
+            let sbase = tid * PIV_CTA_SLOTS;
+            let mut b_cur = d[base + l_idx];
+            let mut c_cur = du[base + l_idx];
+            let mut y_cur = rhs0;
+
+            let mut j = 0usize;
+            while j + 1 < len {
+                let row_n = base + l_idx + j + 1;
+                let a_next = dl[row_n];
+                let b_next = d[row_n];
+                let c_next = if j + 2 < len {
+                    du[row_n]
+                } else {
+                    F::new(0.0_f32)
+                };
+                let mut y_next = x[row_n];
+                if j + 2 == len && k < ns {
+                    y_next -= du[row_n] * x_right;
+                }
+
+                let si = sbase + j;
+                if F::abs(b_cur) >= F::abs(a_next) {
+                    let inv_p = F::new(1.0_f32) / b_cur;
+                    let mult = a_next * inv_p;
+                    s_u0[si] = inv_p;
+                    s_u1[si] = c_cur;
+                    s_u2[si] = F::new(0.0_f32);
+                    s_y[si] = y_cur;
+
+                    b_cur = b_next - mult * c_cur;
+                    c_cur = c_next;
+                    y_cur = y_next - mult * y_cur;
+                } else {
+                    let inv_p = F::new(1.0_f32) / a_next;
+                    let mult = b_cur * inv_p;
+                    s_u0[si] = inv_p;
+                    s_u1[si] = b_next;
+                    s_u2[si] = c_next;
+                    s_y[si] = y_next;
+
+                    let nb = c_cur - mult * b_next;
+                    let nc = -mult * c_next;
+                    let ny = y_cur - mult * y_next;
+                    b_cur = nb;
+                    c_cur = nc;
+                    y_cur = ny;
+                }
+                j += 1;
+            }
+
+            let mut xp1 = y_cur / b_cur;
+            let mut xp2 = F::new(0.0_f32);
+            x[base + r_idx - 1] = xp1;
+
+            let mut back = len - 1;
+            while back > 0 {
+                let idx = back - 1;
+                let si = sbase + idx;
+                let xv = (s_y[si] - s_u1[si] * xp1 - s_u2[si] * xp2) * s_u0[si];
+                x[base + l_idx + idx] = xv;
+                xp2 = xp1;
+                xp1 = xv;
+                back -= 1;
+            }
+        }
     }
 }
 
@@ -1428,8 +1934,9 @@ fn gtsv2_pivoted_batched_kernel<F: Float + CubeElement>(
 
         let wi = wbase + i * 3;
         if F::abs(b_cur) >= F::abs(a_next) {
-            let mult = a_next / b_cur;
-            work[wi] = b_cur;
+            let inv_p = F::new(1.0_f32) / b_cur;
+            let mult = a_next * inv_p;
+            work[wi] = inv_p;
             work[wi + 1] = c_cur;
             work[wi + 2] = e_cur;
             x[base + i] = rhs_cur;
@@ -1440,8 +1947,9 @@ fn gtsv2_pivoted_batched_kernel<F: Float + CubeElement>(
             rhs_cur = rhs_next - mult * rhs_cur;
         } else {
             // Pivot: swap row `i` and row `i + 1`.
-            let mult = b_cur / a_next;
-            work[wi] = a_next;
+            let inv_p = F::new(1.0_f32) / a_next;
+            let mult = b_cur * inv_p;
+            work[wi] = inv_p;
             work[wi + 1] = b_next;
             work[wi + 2] = c_next;
             x[base + i] = rhs_next;
@@ -1466,10 +1974,10 @@ fn gtsv2_pivoted_batched_kernel<F: Float + CubeElement>(
     while back > 0 {
         let idx = back - 1;
         let wi = wbase + idx * 3;
-        let u0 = work[wi];
+        let inv_u0 = work[wi];
         let u1 = work[wi + 1];
         let u2 = work[wi + 2];
-        let val = (x[base + idx] - u1 * x_p1 - u2 * x_p2) / u0;
+        let val = (x[base + idx] - u1 * x_p1 - u2 * x_p2) * inv_u0;
         x[base + idx] = val;
         x_p2 = x_p1;
         x_p1 = val;
@@ -1791,8 +2299,42 @@ fn gtsv2_pivoted_sep_recursive<F: Float + CubeElement>(
         }
         return Ok(());
     }
+    if m <= PIV_CTA_MAX_N {
+        unsafe {
+            gtsv2_piv_wang_cta_kernel::launch_unchecked::<F>(
+                client,
+                grid_2d_for_blocks(batch_count),
+                CubeDim::new_1d(PIV_CTA_THREADS as u32),
+                dl.as_arg(),
+                d.as_arg(),
+                du.as_arg(),
+                fail_flag.as_arg(),
+                x.as_arg(),
+                m as u32,
+                batch_stride as u32,
+                batch_count as u32,
+            );
+        }
+        return Ok(());
+    }
 
-    let num_parts = m.div_ceil(PIV_SEP_STEP);
+    // Adaptive stride & SMEM-safe CTA sizing (always <= 16 KB SMEM for WebGPU/WGSL portability):
+    // - f64 large (m > 8192): step = 9, CTA = 64 (16 KB SMEM) halves serial FP64 divisions and
+    //   doubles Level-0 parallelism while Level 1 (step = 16) still reaches the <= 512 base case
+    //   in 2 recursion levels (e.g. 65536 -> 7281 -> 455).
+    // - f64 medium (m <= 8192): step = 16, CTA = 32 (15.36 KB SMEM).
+    // - f32 (all m > 512): step = 16, CTA = 64 (15.36 KB SMEM, 2 warps/CTA).
+    let (part_step, slots, backsub_cta) = if core::mem::size_of::<F>() > 4 {
+        if m > 8192 {
+            (PIV_SEP_STEP_FINE, PIV_SEP_SLOTS_FINE, SEP_CTA_SIZE_WIDE)
+        } else {
+            (PIV_SEP_STEP_COARSE, PIV_SEP_SLOTS_COARSE, SEP_CTA_SIZE)
+        }
+    } else {
+        (PIV_SEP_STEP_COARSE, PIV_SEP_SLOTS_COARSE, SEP_CTA_SIZE_WIDE)
+    };
+
+    let num_parts = m.div_ceil(part_step);
     let num_sep = num_parts - 1;
     let total_parts = batch_count * num_parts;
     let total_sep = batch_count * num_sep;
@@ -1804,7 +2346,7 @@ fn gtsv2_pivoted_sep_recursive<F: Float + CubeElement>(
     let mut x_red = DeviceVec::<F>::uninit(client, total_sep);
 
     let (c_elim, d_elim) = grid_2d_for_threads(total_parts, WORKGROUP_SIZE);
-    let (c_parts, d_parts) = grid_2d_for_threads(total_parts, SEP_CTA_SIZE as u32);
+    let (c_parts, d_parts) = grid_2d_for_threads(total_parts, backsub_cta as u32);
     let (c_sep, d_sep) = grid_2d_for_threads(total_sep, WORKGROUP_SIZE);
     unsafe {
         gtsv2_piv_sep_elim_reg_kernel::launch_unchecked::<F>(
@@ -1821,6 +2363,7 @@ fn gtsv2_pivoted_sep_recursive<F: Float + CubeElement>(
             batch_stride as u32,
             batch_count as u32,
             num_parts as u32,
+            part_step,
         );
         gtsv2_sep_assemble_bounds_kernel::launch_unchecked::<F>(
             client,
@@ -1863,6 +2406,9 @@ fn gtsv2_pivoted_sep_recursive<F: Float + CubeElement>(
             batch_stride as u32,
             batch_count as u32,
             num_parts as u32,
+            part_step,
+            slots,
+            backsub_cta,
         );
     }
     Ok(())

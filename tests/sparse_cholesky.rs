@@ -373,6 +373,122 @@ fn test_csr_sptrsv<F: TestFloat>(client: &Client) {
             );
         }
     }
+
+    // Wide-wavefront (max_level_width = 1200 > 1024) 4-level DAG test: exercises both the
+    // single-launch multi-CTA cooperative kernel on CUDA/HIP (including repeated-call barrier
+    // sense-reversal and scratch reuse) and multi-CTA Wide kernels on Vulkan/WebGPU.
+    {
+        let n_w = 2600usize;
+        let mut rp_w = Vec::with_capacity(n_w + 1);
+        let mut ci_w = Vec::new();
+        let mut vals_w = Vec::new();
+        rp_w.push(0i32);
+        for row in 0..n_w {
+            let mut cols = Vec::with_capacity(3);
+            if (100..1300).contains(&row) {
+                let k = row - 100;
+                cols.push(k % 100);
+                let c2 = (k + 7) % 100;
+                if c2 != cols[0] {
+                    cols.push(c2);
+                }
+            } else if (1300..2500).contains(&row) {
+                let k = row - 1300;
+                cols.push(100 + k);
+                cols.push(100 + (k + 37) % 1200);
+            } else if row >= 2500 {
+                let k = row - 2500;
+                cols.push(1300 + k);
+                cols.push(1300 + k + 500);
+            }
+            cols.push(row);
+            cols.sort_unstable();
+            cols.dedup();
+            for &c in &cols {
+                ci_w.push(c as i32);
+                let v = if c == row {
+                    2.5 + 0.1 * ((row % 7) as f64)
+                } else {
+                    -0.15
+                };
+                vals_w.push(F::from_f64_lossy(v));
+            }
+            rp_w.push(ci_w.len() as i32);
+        }
+        // Build upper-triangular mirror as well so Uplo::Upper also has width 1200.
+        let mut upper_rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_w];
+        for r in 0..n_w {
+            for k in rp_w[r] as usize..rp_w[r + 1] as usize {
+                let c = ci_w[k] as usize;
+                upper_rows[c].push((r, vals_w[k].to_f64_val()));
+            }
+        }
+        let mut rp_u = Vec::with_capacity(n_w + 1);
+        let mut ci_u = Vec::new();
+        let mut vals_u = Vec::new();
+        rp_u.push(0i32);
+        for row_entries in &mut upper_rows {
+            row_entries.sort_unstable_by_key(|&(c, _)| c);
+            for &(c, v) in row_entries.iter() {
+                ci_u.push(c as i32);
+                vals_u.push(F::from_f64_lossy(v));
+            }
+            rp_u.push(ci_u.len() as i32);
+        }
+
+        for &(uplo, rp_cur, ci_cur, vals_cur) in &[
+            (Uplo::Lower, &rp_w, &ci_w, &vals_w),
+            (Uplo::Upper, &rp_u, &ci_u, &vals_u),
+        ] {
+            let a_w = CsrMatrix::from_host(client, n_w, n_w, rp_cur, ci_cur, vals_cur).unwrap();
+            let analysis_w =
+                CsrTriangularAnalysis::analyze(client, n_w, rp_cur, ci_cur, uplo).unwrap();
+            assert_eq!(analysis_w.num_levels(), 4);
+
+            for (call_idx, &diag) in [Diag::NonUnit, Diag::Unit, Diag::NonUnit]
+                .iter()
+                .enumerate()
+            {
+                let x_true_w: Vec<F> = (0..n_w)
+                    .map(|i| {
+                        F::from_f64_lossy(det_val(9001 + (call_idx as u64) * 10_000 + i as u64))
+                    })
+                    .collect();
+                let mut b_w = vec![F::from_f64_lossy(0.0); n_w];
+                for row in 0..n_w {
+                    let mut sum = 0.0f64;
+                    for k in rp_cur[row] as usize..rp_cur[row + 1] as usize {
+                        let col = ci_cur[k] as usize;
+                        let v = if col == row && diag == Diag::Unit {
+                            1.0
+                        } else {
+                            vals_cur[k].to_f64_val()
+                        };
+                        sum += v * x_true_w[col].to_f64_val();
+                    }
+                    b_w[row] = F::from_f64_lossy(sum);
+                }
+                let b_dev = DeviceVec::from_slice(client, &b_w);
+                let mut x_dev = DeviceVec::zeros(client, n_w);
+                csr_sptrsv(client, &a_w, &analysis_w, diag, &b_dev, &mut x_dev).unwrap();
+                let x_got = x_dev.to_vec(client).unwrap();
+                let mut max_err = 0.0f64;
+                let mut max_ref = 1.0f64;
+                for i in 0..n_w {
+                    let g = x_got[i].to_f64_val();
+                    let t = x_true_w[i].to_f64_val();
+                    assert!(g.is_finite(), "Wide SpTRSV non-finite at i={i}");
+                    max_err = max_err.max((g - t).abs());
+                    max_ref = max_ref.max(t.abs());
+                }
+                assert!(
+                    max_err / max_ref < tol,
+                    "Wide SpTRSV {uplo:?}/{diag:?} call={call_idx} rel err = {:e} >= {tol:e}",
+                    max_err / max_ref
+                );
+            }
+        }
+    }
 }
 
 // ============================================================================

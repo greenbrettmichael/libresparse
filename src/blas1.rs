@@ -349,24 +349,64 @@ fn scal_kernel<F: Float + CubeElement, N: Size>(
 ) {
     let alpha = alpha.get::<F>();
     let a = Vector::<F, N>::new(alpha);
-    let mut i = ABSOLUTE_POS;
-    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let dim = CUBE_DIM_X as usize;
+    let dim2 = dim * 2;
+    let dim3 = dim * 3;
+    let chunk = dim * 4;
+    let mut base = (CUBE_POS_X as usize) * chunk + (UNIT_POS_X as usize);
+    let grid_step = (CUBE_COUNT_X as usize) * chunk;
     let limit = n_vecs as usize;
-    while i < limit {
-        x[i] = a * x[i];
-        i += stride;
+    while base + dim3 < limit {
+        let x0 = x[base];
+        let x1 = x[base + dim];
+        let x2 = x[base + dim2];
+        let x3 = x[base + dim3];
+        x[base] = a * x0;
+        x[base + dim] = a * x1;
+        x[base + dim2] = a * x2;
+        x[base + dim3] = a * x3;
+        base += grid_step;
+    }
+    if base < limit {
+        x[base] = a * x[base];
+        if base + dim < limit {
+            x[base + dim] = a * x[base + dim];
+            if base + dim2 < limit {
+                x[base + dim2] = a * x[base + dim2];
+            }
+        }
     }
 }
 
 #[cube(launch_unchecked)]
 fn scal_device_kernel<F: Float, N: Size>(x: &mut [Vector<F, N>], alpha: &[F], n_vecs: u32) {
     let a = Vector::<F, N>::new(alpha[0]);
-    let mut i = ABSOLUTE_POS;
-    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let dim = CUBE_DIM_X as usize;
+    let dim2 = dim * 2;
+    let dim3 = dim * 3;
+    let chunk = dim * 4;
+    let mut base = (CUBE_POS_X as usize) * chunk + (UNIT_POS_X as usize);
+    let grid_step = (CUBE_COUNT_X as usize) * chunk;
     let limit = n_vecs as usize;
-    while i < limit {
-        x[i] = a * x[i];
-        i += stride;
+    while base + dim3 < limit {
+        let x0 = x[base];
+        let x1 = x[base + dim];
+        let x2 = x[base + dim2];
+        let x3 = x[base + dim3];
+        x[base] = a * x0;
+        x[base + dim] = a * x1;
+        x[base + dim2] = a * x2;
+        x[base + dim3] = a * x3;
+        base += grid_step;
+    }
+    if base < limit {
+        x[base] = a * x[base];
+        if base + dim < limit {
+            x[base + dim] = a * x[base + dim];
+            if base + dim2 < limit {
+                x[base + dim2] = a * x[base + dim2];
+            }
+        }
     }
 }
 
@@ -546,6 +586,94 @@ fn dot_stage1_kernel<F: Float, N: Size>(
     let total = block_reduce_sum::<F>(acc, block_size, use_plane, num_warps);
     if UNIT_POS_X == 0 {
         out[CUBE_POS_X as usize] = total;
+    }
+}
+
+#[cube(launch_unchecked)]
+fn nrm2_stage1_kernel<F: Float, N: Size>(
+    x: &[Vector<F, N>],
+    out: &mut [F],
+    n_vecs: u32,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+    #[comptime] take_sqrt: bool,
+) {
+    let dim = CUBE_DIM_X as usize;
+    let dim2 = dim * 2;
+    let dim3 = dim * 3;
+    let chunk = dim * 4;
+    let mut base = (CUBE_POS_X as usize) * chunk + (UNIT_POS_X as usize);
+    let grid_step = (CUBE_COUNT_X as usize) * chunk;
+    let limit = n_vecs as usize;
+
+    let mut acc0 = Vector::<F, N>::new(F::new(0.0_f32));
+    let mut acc1 = Vector::<F, N>::new(F::new(0.0_f32));
+    let mut acc2 = Vector::<F, N>::new(F::new(0.0_f32));
+    let mut acc3 = Vector::<F, N>::new(F::new(0.0_f32));
+    while base + dim3 < limit {
+        let v0 = x[base];
+        let v1 = x[base + dim];
+        let v2 = x[base + dim2];
+        let v3 = x[base + dim3];
+        acc0 += v0 * v0;
+        acc1 += v1 * v1;
+        acc2 += v2 * v2;
+        acc3 += v3 * v3;
+        base += grid_step;
+    }
+    if base < limit {
+        let v0 = x[base];
+        acc0 += v0 * v0;
+        if base + dim < limit {
+            let v1 = x[base + dim];
+            acc1 += v1 * v1;
+            if base + dim2 < limit {
+                let v2 = x[base + dim2];
+                acc2 += v2 * v2;
+            }
+        }
+    }
+    let acc_vec = (acc0 + acc1) + (acc2 + acc3);
+
+    let mut acc = F::new(0.0_f32);
+    #[unroll]
+    for k in 0..N::value() {
+        acc += acc_vec.extract(k);
+    }
+
+    let total = block_reduce_sum::<F>(acc, block_size, use_plane, num_warps);
+    if UNIT_POS_X == 0 {
+        out[CUBE_POS_X as usize] = if comptime!(take_sqrt) {
+            F::sqrt(total)
+        } else {
+            total
+        };
+    }
+}
+
+#[cube(launch_unchecked)]
+fn reduce_sum_sqrt_final_kernel<F: Float>(
+    input: &[F],
+    out: &mut [F],
+    n: u32,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+) {
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let limit = n as usize;
+
+    let mut acc = F::new(0.0_f32);
+    while i < limit {
+        acc += input[i];
+        i += stride;
+    }
+
+    let total = block_reduce_sum::<F>(acc, block_size, use_plane, num_warps);
+    if UNIT_POS_X == 0 {
+        out[0] = F::sqrt(total);
     }
 }
 
@@ -798,7 +926,9 @@ fn iamax_stage1_kernel<F: Float, N: Size>(
     #[comptime] num_warps: usize,
 ) {
     let dim = CUBE_DIM_X as usize;
-    let chunk = dim * 2;
+    let dim2 = dim * 2;
+    let dim3 = dim * 3;
+    let chunk = dim * 4;
     let mut base_i = (CUBE_POS_X as usize) * chunk + (UNIT_POS_X as usize);
     let grid_step = (CUBE_COUNT_X as usize) * chunk;
     let limit = n_vecs as usize;
@@ -806,58 +936,105 @@ fn iamax_stage1_kernel<F: Float, N: Size>(
     let mut best_val = F::new(-1.0_f32);
     let mut best_idx = 0xFFFF_FFFFu32;
 
-    while base_i + dim < limit {
+    while base_i + dim3 < limit {
         let v0 = x[base_i];
         let v1 = x[base_i + dim];
+        let v2 = x[base_i + dim2];
+        let v3 = x[base_i + dim3];
         let mut m0 = F::abs(v0.extract(0usize));
         let mut m1 = F::abs(v1.extract(0usize));
+        let mut m2 = F::abs(v2.extract(0usize));
+        let mut m3 = F::abs(v3.extract(0usize));
         #[unroll]
         for k in 1..N::value() {
             m0 = F::max(m0, F::abs(v0.extract(k)));
             m1 = F::max(m1, F::abs(v1.extract(k)));
+            m2 = F::max(m2, F::abs(v2.extract(k)));
+            m3 = F::max(m3, F::abs(v3.extract(k)));
         }
-        if m0 >= best_val {
-            let base = (base_i * N::value()) as u32;
-            #[unroll]
-            for k in 0..N::value() {
-                let av = F::abs(v0.extract(k));
-                let idx = base + (k as u32);
-                if av > best_val || (av == best_val && idx < best_idx) {
-                    best_val = av;
-                    best_idx = idx;
+        let m_all = F::max(F::max(m0, m1), F::max(m2, m3));
+        // Because base_i advances monotonically in ascending index order, any equal value
+        // encountered later has a strictly larger index and loses BLAS smallest-index ties.
+        if m_all > best_val {
+            if m0 > best_val {
+                let base = (base_i * N::value()) as u32;
+                #[unroll]
+                for k in 0..N::value() {
+                    let av = F::abs(v0.extract(k));
+                    if av > best_val {
+                        best_val = av;
+                        best_idx = base + (k as u32);
+                    }
                 }
             }
-        }
-        if m1 >= best_val {
-            let base = ((base_i + dim) * N::value()) as u32;
-            #[unroll]
-            for k in 0..N::value() {
-                let av = F::abs(v1.extract(k));
-                let idx = base + (k as u32);
-                if av > best_val || (av == best_val && idx < best_idx) {
-                    best_val = av;
-                    best_idx = idx;
+            if m1 > best_val {
+                let base = ((base_i + dim) * N::value()) as u32;
+                #[unroll]
+                for k in 0..N::value() {
+                    let av = F::abs(v1.extract(k));
+                    if av > best_val {
+                        best_val = av;
+                        best_idx = base + (k as u32);
+                    }
+                }
+            }
+            if m2 > best_val {
+                let base = ((base_i + dim2) * N::value()) as u32;
+                #[unroll]
+                for k in 0..N::value() {
+                    let av = F::abs(v2.extract(k));
+                    if av > best_val {
+                        best_val = av;
+                        best_idx = base + (k as u32);
+                    }
+                }
+            }
+            if m3 > best_val {
+                let base = ((base_i + dim3) * N::value()) as u32;
+                #[unroll]
+                for k in 0..N::value() {
+                    let av = F::abs(v3.extract(k));
+                    if av > best_val {
+                        best_val = av;
+                        best_idx = base + (k as u32);
+                    }
                 }
             }
         }
         base_i += grid_step;
     }
     if base_i < limit {
-        let v = x[base_i];
-        let mut mv = F::abs(v.extract(0usize));
+        let v0 = x[base_i];
+        let base = (base_i * N::value()) as u32;
         #[unroll]
-        for k in 1..N::value() {
-            mv = F::max(mv, F::abs(v.extract(k)));
+        for k in 0..N::value() {
+            let av = F::abs(v0.extract(k));
+            if av > best_val {
+                best_val = av;
+                best_idx = base + (k as u32);
+            }
         }
-        if mv >= best_val {
-            let base = (base_i * N::value()) as u32;
+        if base_i + dim < limit {
+            let v1 = x[base_i + dim];
+            let base1 = ((base_i + dim) * N::value()) as u32;
             #[unroll]
             for k in 0..N::value() {
-                let av = F::abs(v.extract(k));
-                let idx = base + (k as u32);
-                if av > best_val || (av == best_val && idx < best_idx) {
+                let av = F::abs(v1.extract(k));
+                if av > best_val {
                     best_val = av;
-                    best_idx = idx;
+                    best_idx = base1 + (k as u32);
+                }
+            }
+            if base_i + dim2 < limit {
+                let v2 = x[base_i + dim2];
+                let base2 = ((base_i + dim2) * N::value()) as u32;
+                #[unroll]
+                for k in 0..N::value() {
+                    let av = F::abs(v2.extract(k));
+                    if av > best_val {
+                        best_val = av;
+                        best_idx = base2 + (k as u32);
+                    }
                 }
             }
         }
@@ -1429,7 +1606,7 @@ pub fn scal<F: Float + CubeElement>(client: &Client, alpha: F, x: &mut DeviceVec
     }
     let vec_size = best_vector_size::<F>(x.len());
     let n_vecs = x.len() / vec_size;
-    let (cube_count, cube_dim) = launch_config_1d(n_vecs);
+    let (cube_count, cube_dim) = launch_config_stream_1d(n_vecs);
     unsafe {
         scal_kernel::launch_unchecked::<F>(
             client,
@@ -1474,7 +1651,7 @@ pub fn scal_device<F: Float + CubeElement>(
     }
     let vec_size = best_vector_size::<F>(x.len());
     let n_vecs = x.len() / vec_size;
-    let (cube_count, cube_dim) = launch_config_1d(n_vecs);
+    let (cube_count, cube_dim) = launch_config_stream_1d(n_vecs);
     unsafe {
         scal_device_kernel::launch_unchecked::<F>(
             client,
@@ -2162,11 +2339,13 @@ pub fn iamax<F: Float + CubeElement>(client: &Client, x: &DeviceVec<F>) -> Resul
     let idx_handle = client.empty(size_of::<u32>());
     iamax_reduce_device(client, x, &mut val_scalar, &idx_handle);
 
-    let max_val = val_scalar.to_host(client)?;
-    let idx_bytes = client
-        .read_one(idx_handle)
+    let bufs = client
+        .read(vec![val_scalar.handle().clone(), idx_handle])
         .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
-    let idx = *u32::from_bytes(&idx_bytes)
+    let max_val = *F::from_bytes(&bufs[0])
+        .first()
+        .ok_or_else(|| LibreSparseError::DeviceError("short iamax value read".to_string()))?;
+    let idx = *u32::from_bytes(&bufs[1])
         .first()
         .ok_or_else(|| LibreSparseError::DeviceError("short iamax index read".to_string()))?;
 
@@ -2651,13 +2830,6 @@ fn axpby_kernel<F: Float + CubeElement, N: Size>(
 }
 
 #[cube(launch_unchecked)]
-fn scalar_sqrt_kernel<F: Float>(x: &mut [F]) {
-    if ABSOLUTE_POS == 0 {
-        x[0] = F::sqrt(x[0]);
-    }
-}
-
-#[cube(launch_unchecked)]
 fn cast_vec_kernel<Src: Float, Dst: Float>(src: &[Src], dst: &mut [Dst], n_u32: u32) {
     let mut i = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -2773,13 +2945,62 @@ pub fn nrm2_into<F: Float + CubeElement>(
     out: &mut DeviceScalar<F>,
 ) -> Result<()> {
     crate::context::require_float_support::<F>(client, "nrm2_into")?;
-    dot_into(client, x, x, out)?;
+    let n = x.len();
+    if n == 0 {
+        out.set(client, F::new(0.0));
+        return Ok(());
+    }
+
+    let vec_size = best_vector_size::<F>(n);
+    let n_vecs = n / vec_size;
+    let blocks1 = reduce_blocks_vecs(n_vecs);
+    let block_size = REDUCE_BLOCK_SIZE as usize;
+    let (use_plane, num_warps) = plane_reduce_params(client);
+
+    if blocks1 == 1 {
+        unsafe {
+            nrm2_stage1_kernel::launch_unchecked::<F>(
+                client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                vec_size,
+                x.as_array_arg(),
+                out.as_array_arg(),
+                n_vecs as u32,
+                block_size,
+                use_plane,
+                num_warps,
+                true,
+            );
+        }
+        return Ok(());
+    }
+
+    let buf_a = DeviceVec::<F>::uninit(client, blocks1 as usize);
     unsafe {
-        scalar_sqrt_kernel::launch_unchecked::<F>(
+        nrm2_stage1_kernel::launch_unchecked::<F>(
+            client,
+            CubeCount::Static(blocks1, 1, 1),
+            CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+            vec_size,
+            x.as_array_arg(),
+            buf_a.as_array_arg(),
+            n_vecs as u32,
+            block_size,
+            use_plane,
+            num_warps,
+            false,
+        );
+        reduce_sum_sqrt_final_kernel::launch_unchecked::<F>(
             client,
             CubeCount::Static(1, 1, 1),
-            CubeDim::new_1d(1),
+            CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+            buf_a.as_array_arg(),
             out.as_array_arg(),
+            blocks1,
+            block_size,
+            use_plane,
+            num_warps,
         );
     }
     Ok(())
@@ -2787,8 +3008,8 @@ pub fn nrm2_into<F: Float + CubeElement>(
 
 /// Compute the Euclidean 2-norm `‖x‖₂ = √(xᵀ x)` and return it on the host (BLAS `NRM2`).
 ///
-/// Evaluates `xᵀ x` on the GPU via [`dot`], reads the resulting scalar back to the host, and
-/// takes its square root. Returns `0` for an empty vector without launching a kernel.
+/// Evaluates `‖x‖₂` on the GPU via [`nrm2_into`] and reads the resulting scalar back to the host.
+/// Returns `0` for an empty vector without launching a kernel.
 ///
 /// # Parameters
 /// - `client`: CubeCL compute client used to run the reduction and read back the scalar.
@@ -2798,7 +3019,7 @@ pub fn nrm2_into<F: Float + CubeElement>(
 /// The host scalar `‖x‖₂`.
 ///
 /// # Errors
-/// - [`LibreSparseError::DeviceError`] if reading the reduced dot product from the device fails.
+/// - [`LibreSparseError::DeviceError`] if reading the reduced norm from the device fails.
 ///
 /// # References
 /// - Lawson, C. L., Hanson, R. J., Kincaid, D. R., & Krogh, F. T. (1979). *Basic Linear Algebra
@@ -2811,8 +3032,9 @@ pub fn nrm2<F: Float + CubeElement + num_traits::Float>(
     if x.is_empty() {
         return Ok(<F as num_traits::Zero>::zero());
     }
-    let d = dot(client, x, x)?.to_host(client)?;
-    Ok(<F as num_traits::Float>::sqrt(d))
+    let mut out = DeviceScalar::uninit(client);
+    nrm2_into(client, x, &mut out)?;
+    out.to_host(client)
 }
 
 /// Cast a device vector elementwise from precision `Src` to `Dst` (e.g., `f64 → f32` or

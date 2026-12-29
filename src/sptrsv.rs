@@ -25,10 +25,18 @@ use crate::types::{
     CsrMatrix, DeviceVec, WORKGROUP_SIZE, launch_config_1d, max_fused_workgroup_size,
 };
 
-/// Maximum wavefront level width fused into a single workgroup `sync_storage()` super-level launch.
-/// Keeping this at 1024 preserves multi-SM parallelism on wide 3D wavefront levels while allowing
-/// 1024-thread backends (CUDA / Vulkan SPIR-V) to run fused 257..=1024 runs at 1 row/thread.
+/// Maximum wavefront level width fused into a single workgroup super-level launch (`1024`).
+/// Levels wider than this dispatch across multiple SMs (via a single cooperative multi-CTA
+/// kernel on CUDA/HIP or multi-CTA `Wide` launches on Vulkan/WebGPU).
 const FUSED_LEVEL_MAX_WIDTH: usize = 1024;
+
+pub(crate) struct CoopSchedule {
+    pub(crate) padded_n: usize,
+    pub(crate) edge_meta_coop: Handle,
+    pub(crate) pad_offsets_dev: Handle,
+    pub(crate) scratch: Handle,
+    pub(crate) barrier: Handle,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum WavefrontGroup {
@@ -47,7 +55,8 @@ pub(crate) enum WavefrontGroup {
 /// ([`csr_sptrsv`]).
 ///
 /// Partitions the rows of a triangular CSR sparsity pattern into topological dependency levels
-/// (wavefronts) whose rows can be solved concurrently without race conditions, and groups
+/// (wavefronts) whose rows can be solved concurrently without race conditions, packs row and
+/// off-diagonal index metadata in contiguous level order for coalesced GPU loads, and groups
 /// consecutive narrow/medium levels into fused single-CTA launches to eliminate host launch
 /// overhead.
 ///
@@ -68,12 +77,20 @@ pub(crate) enum WavefrontGroup {
 /// - Saad (2003), *Iterative Methods for Sparse Linear Systems* (2nd ed.), SIAM.
 pub struct CsrTriangularAnalysis {
     pub(crate) n: usize,
+    pub(crate) nnz_strict: usize,
     pub(crate) uplo: Uplo,
     pub(crate) sorted: bool,
     pub(crate) num_levels: usize,
+    pub(crate) max_level_width: usize,
     pub(crate) expected_pattern_id: Option<u64>,
     pub(crate) level_rows: Handle,
+    pub(crate) packed_rp: Handle,
+    /// Interleaved `[col, val_idx]` pairs (`2 * nnz_strict` `u32`s) in contiguous level order.
+    pub(crate) edge_meta: Handle,
+    /// Interleaved `[row, diag_idx]` pairs (`2 * n` `u32`s, `diag_idx = u32::MAX` if absent).
+    pub(crate) row_meta: Handle,
     pub(crate) level_offsets_dev: Handle,
+    pub(crate) coop: Option<CoopSchedule>,
     pub(crate) groups: Vec<WavefrontGroup>,
     _marker: PhantomData<()>,
 }
@@ -217,7 +234,6 @@ impl CsrTriangularAnalysis {
 
         let mut row_level = vec![0usize; n];
         let mut max_level = 0usize;
-        let mut sorted = true;
 
         match uplo {
             Uplo::Lower => {
@@ -225,12 +241,7 @@ impl CsrTriangularAnalysis {
                     let start = row_ptr[row] as usize;
                     let end = row_ptr[row + 1] as usize;
                     let mut lvl = 0usize;
-                    let mut prev_c = -1i32;
                     for &c in &col_ind[start..end] {
-                        if c <= prev_c {
-                            sorted = false;
-                        }
-                        prev_c = c;
                         let col = c as usize;
                         if col < row {
                             lvl = lvl.max(row_level[col] + 1);
@@ -245,12 +256,7 @@ impl CsrTriangularAnalysis {
                     let start = row_ptr[row] as usize;
                     let end = row_ptr[row + 1] as usize;
                     let mut lvl = 0usize;
-                    let mut prev_c = -1i32;
                     for &c in &col_ind[start..end] {
-                        if c <= prev_c {
-                            sorted = false;
-                        }
-                        prev_c = c;
                         let col = c as usize;
                         if col > row && col < n {
                             lvl = lvl.max(row_level[col] + 1);
@@ -274,12 +280,43 @@ impl CsrTriangularAnalysis {
         }
 
         let mut cursor = level_offsets[..num_levels].to_vec();
-        let mut rows_packed = vec![0i32; n];
+        let mut rows_packed = vec![0u32; n];
         for (row, &lvl) in row_level.iter().enumerate() {
             let pos = cursor[lvl];
-            rows_packed[pos] = row as i32;
+            rows_packed[pos] = row as u32;
             cursor[lvl] += 1;
         }
+
+        // Pack strictly-triangular off-diagonal edges and row/diagonal metadata in level order
+        // so all structural loads are 100% coalesced and branch-free inside solve kernels.
+        let mut packed_rp_host = Vec::with_capacity(n + 1);
+        let mut edge_meta_host = Vec::with_capacity(col_ind.len());
+        let mut row_meta_host = Vec::with_capacity(n * 2);
+        packed_rp_host.push(0u32);
+        for &row_u32 in &rows_packed {
+            let row = row_u32 as usize;
+            let start = row_ptr[row] as usize;
+            let end = row_ptr[row + 1] as usize;
+            let mut diag_idx = u32::MAX;
+            for (local_i, &c) in col_ind[start..end].iter().enumerate() {
+                let col = c as usize;
+                let idx = (start + local_i) as u32;
+                let keep = match uplo {
+                    Uplo::Lower => col < row,
+                    Uplo::Upper => col > row && col < n,
+                };
+                if keep {
+                    edge_meta_host.push(col as u32);
+                    edge_meta_host.push(idx);
+                } else if col == row {
+                    diag_idx = idx;
+                }
+            }
+            packed_rp_host.push((edge_meta_host.len() / 2) as u32);
+            row_meta_host.push(row_u32);
+            row_meta_host.push(diag_idx);
+        }
+        let nnz_strict = edge_meta_host.len() / 2;
 
         let max_wg = max_fused_workgroup_size(client) as usize;
         let fused_max_width = FUSED_LEVEL_MAX_WIDTH;
@@ -331,22 +368,100 @@ impl CsrTriangularAnalysis {
             }
         }
 
+        let mut sorted = true;
+        for row in 0..n {
+            let start = row_ptr[row] as usize;
+            let end = row_ptr[row + 1] as usize;
+            if col_ind[start..end].windows(2).any(|w| w[0] >= w[1]) {
+                sorted = false;
+                break;
+            }
+        }
+
+        let max_level_width = counts.iter().copied().max().unwrap_or(0);
         let level_offsets_u32: Vec<u32> = level_offsets.iter().map(|&v| v as u32).collect();
-        let level_rows = if n == 0 {
-            client.empty(core::mem::size_of::<i32>())
+        let level_rows = if rows_packed.is_empty() {
+            client.create_from_slice(u32::as_bytes(&[0u32]))
         } else {
-            client.create_from_slice(i32::as_bytes(&rows_packed))
+            client.create_from_slice(u32::as_bytes(&rows_packed))
+        };
+        let packed_rp = client.create_from_slice(u32::as_bytes(&packed_rp_host));
+        let edge_meta = if edge_meta_host.is_empty() {
+            client.create_from_slice(u32::as_bytes(&[0u32, 0u32]))
+        } else {
+            client.create_from_slice(u32::as_bytes(&edge_meta_host))
+        };
+        let row_meta = if row_meta_host.is_empty() {
+            client.create_from_slice(u32::as_bytes(&[0u32, 0u32]))
+        } else {
+            client.create_from_slice(u32::as_bytes(&row_meta_host))
         };
         let level_offsets_dev = client.create_from_slice(u32::as_bytes(&level_offsets_u32));
 
+        // On CUDA/HIP with wide wavefronts (> 1024), build a 32-element (128B f32 / 256B f64)
+        // cache-line-aligned level-padded coordinate map so the single-launch multi-CTA
+        // cooperative kernel can read/write `x_lvl` with plain non-atomic loads/stores and zero
+        // stale L1 cache lines across levels.
+        let coop = if crate::context::is_cuda_or_hip(client)
+            && num_levels > 1
+            && max_level_width > FUSED_LEVEL_MAX_WIDTH
+            && groups.len() > 1
+        {
+            let mut pad_offsets = Vec::with_capacity(num_levels + 1);
+            pad_offsets.push(0u32);
+            let mut cur_pad = 0usize;
+            for &c in &counts {
+                cur_pad += (c + 31) & !31;
+                pad_offsets.push(cur_pad as u32);
+            }
+            let padded_n = cur_pad.max(1);
+            let mut row_pad_pos = vec![0u32; n];
+            for l in 0..num_levels {
+                let s = level_offsets[l];
+                let e = level_offsets[l + 1];
+                let p0 = pad_offsets[l];
+                for (k, &row_u32) in rows_packed[s..e].iter().enumerate() {
+                    row_pad_pos[row_u32 as usize] = p0 + k as u32;
+                }
+            }
+            let mut edge_meta_coop_host = Vec::with_capacity(edge_meta_host.len());
+            for &[col, val_idx] in edge_meta_host.as_chunks::<2>().0 {
+                edge_meta_coop_host.push(row_pad_pos[col as usize]);
+                edge_meta_coop_host.push(val_idx);
+            }
+            let edge_meta_coop = if edge_meta_coop_host.is_empty() {
+                client.create_from_slice(u32::as_bytes(&[0u32, 0u32]))
+            } else {
+                client.create_from_slice(u32::as_bytes(&edge_meta_coop_host))
+            };
+            let pad_offsets_dev = client.create_from_slice(u32::as_bytes(&pad_offsets));
+            let scratch = client.empty(padded_n * 8);
+            let barrier = client.create_from_slice(u32::as_bytes(&[0u32]));
+            Some(CoopSchedule {
+                padded_n,
+                edge_meta_coop,
+                pad_offsets_dev,
+                scratch,
+                barrier,
+            })
+        } else {
+            None
+        };
+
         Ok(Self {
             n,
+            nnz_strict,
             uplo,
             sorted,
             num_levels,
+            max_level_width,
             expected_pattern_id: None,
             level_rows,
+            packed_rp,
+            edge_meta,
+            row_meta,
             level_offsets_dev,
+            coop,
             groups,
             _marker: PhantomData,
         })
@@ -377,90 +492,58 @@ impl CsrTriangularAnalysis {
 
 #[cube]
 #[allow(clippy::too_many_arguments)]
-fn solve_sptrsv_row<F: Float>(
-    row_ptr: &[i32],
-    col_ind: &[i32],
+fn solve_sptrsv_packed_pos<F: Float>(
+    packed_rp: &[u32],
+    edge_meta: &[u32],
+    row_meta: &[u32],
     values: &[F],
     b: &[F],
     x: &mut [F],
-    row: usize,
-    #[comptime] is_lower: bool,
+    pos: usize,
     #[comptime] is_unit: bool,
-    #[comptime] is_sorted: bool,
 ) {
-    let row_i32 = row as i32;
-    let start = row_ptr[row] as usize;
-    let end = row_ptr[row + 1] as usize;
+    let row = row_meta[pos * 2] as usize;
+    let p_start = packed_rp[pos] as usize;
+    let p_end = packed_rp[pos + 1] as usize;
 
     let mut sum = b[row];
-    let mut diag = F::new(1.0_f32);
-    if comptime!(is_sorted && !is_lower) {
-        let mut idx = end;
-        while idx > start {
-            idx -= 1;
-            let col_i32 = col_ind[idx];
-            if col_i32 > row_i32 {
-                sum -= values[idx] * x[col_i32 as usize];
-            } else {
-                if col_i32 == row_i32 {
-                    diag = values[idx];
-                }
-                idx = start;
-            }
-        }
-    } else {
-        let mut idx = start;
-        while idx < end {
-            let col_i32 = col_ind[idx];
-            if comptime!(is_lower) {
-                if col_i32 < row_i32 {
-                    sum -= values[idx] * x[col_i32 as usize];
-                    idx += 1;
-                } else if col_i32 == row_i32 {
-                    diag = values[idx];
-                    if comptime!(is_sorted) {
-                        idx = end;
-                    } else {
-                        idx += 1;
-                    }
-                } else if comptime!(is_sorted) {
-                    idx = end;
-                } else {
-                    idx += 1;
-                }
-            } else {
-                if col_i32 > row_i32 {
-                    sum -= values[idx] * x[col_i32 as usize];
-                } else if col_i32 == row_i32 {
-                    diag = values[idx];
-                }
-                idx += 1;
-            }
-        }
+    let mut p = p_start;
+    while p < p_end {
+        let e = p * 2;
+        let col = edge_meta[e] as usize;
+        let vi = edge_meta[e + 1] as usize;
+        sum -= values[vi] * x[col];
+        p += 1;
     }
 
     if comptime!(is_unit) {
         x[row] = sum;
     } else {
-        x[row] = sum / diag;
+        let diag_idx = row_meta[pos * 2 + 1];
+        if diag_idx != 0xFFFF_FFFFu32 {
+            x[row] = sum / values[diag_idx as usize];
+        } else {
+            x[row] = sum;
+        }
     }
 }
 
+/// Single-CTA fused level-set SpTRSV using level-packed coalesced index metadata (`7` storage
+/// buffers: WGSL/Vulkan/CUDA safe; uses `sync_cube()` on CUDA/HIP and `sync_storage()` elsewhere).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn csr_sptrsv_fused_levels_kernel<F: Float>(
-    row_ptr: &[i32],
-    col_ind: &[i32],
-    values: &[F],
-    level_rows: &[i32],
+fn csr_sptrsv_fused_packed_kernel<F: Float>(
+    packed_rp: &[u32],
+    edge_meta: &[u32],
+    row_meta: &[u32],
     level_offsets: &[u32],
+    values: &[F],
     b: &[F],
     x: &mut [F],
     lvl_start_u32: u32,
     lvl_end_u32: u32,
-    #[comptime] is_lower: bool,
     #[comptime] is_unit: bool,
-    #[comptime] is_sorted: bool,
+    #[comptime] need_storage_sync: bool,
 ) {
     let tid0 = UNIT_POS_X as usize;
     let stride = CUBE_DIM_X as usize;
@@ -474,31 +557,131 @@ fn csr_sptrsv_fused_levels_kernel<F: Float>(
 
         let mut k = tid0;
         while k < count {
-            let row = level_rows[start + k] as usize;
-            solve_sptrsv_row(
-                row_ptr, col_ind, values, b, x, row, is_lower, is_unit, is_sorted,
+            solve_sptrsv_packed_pos(
+                packed_rp,
+                edge_meta,
+                row_meta,
+                values,
+                b,
+                x,
+                start + k,
+                is_unit,
             );
             k += stride;
         }
-        sync_storage();
+        if comptime!(need_storage_sync) {
+            sync_storage();
+        } else {
+            sync_cube();
+        }
         lvl += 1;
     }
 }
 
+/// Single-launch multi-CTA cooperative level-set SpTRSV for CUDA/HIP when `max_level_width > 1024`.
+///
+/// Launches `num_ctas <= min(sm_count, 16)` resident workgroups and reads/writes per-level values
+/// through a 32-element (128B f32 / 256B f64) cache-line-padded `x_lvl` scratch buffer so every
+/// level's writes live in strictly disjoint cache lines from all earlier levels — enabling plain
+/// non-atomic loads/stores with zero float RMW atomics and zero stale L1 lines across levels.
+/// Synchronizes levels via `sync_storage()` (`__threadfence(); __syncthreads();`) plus a
+/// single-word sense-reversing atomic grid barrier. Strictly gated to CUDA/HIP.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn csr_sptrsv_level_kernel<F: Float>(
-    row_ptr: &[i32],
-    col_ind: &[i32],
+fn csr_sptrsv_coop_packed_kernel<F: Float>(
+    packed_rp: &[u32],
+    edge_meta_coop: &[u32],
+    row_meta: &[u32],
+    level_offsets: &[u32],
+    pad_offsets: &[u32],
     values: &[F],
-    level_rows: &[i32],
+    b: &[F],
+    x: &mut [F],
+    x_lvl: &mut [F],
+    barrier: &mut [Atomic<u32>],
+    num_levels_u32: u32,
+    #[comptime] is_unit: bool,
+) {
+    let tid0 = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let num_ctas = CUBE_COUNT_X;
+    let num_levels = num_levels_u32 as usize;
+
+    let mut local_sense = 0u32;
+    if UNIT_POS_X == 0u32 {
+        local_sense = barrier[0].load() >> 31u32;
+    }
+
+    let mut lvl = 0usize;
+    while lvl < num_levels {
+        let start = level_offsets[lvl] as usize;
+        let end = level_offsets[lvl + 1] as usize;
+        let count = end - start;
+        let pad_start = pad_offsets[lvl] as usize;
+
+        let mut k = tid0;
+        while k < count {
+            let pos = start + k;
+            let row = row_meta[pos * 2] as usize;
+            let p_start = packed_rp[pos] as usize;
+            let p_end = packed_rp[pos + 1] as usize;
+
+            let mut sum = b[row];
+            let mut p = p_start;
+            while p < p_end {
+                let e = p * 2;
+                let dep = edge_meta_coop[e] as usize;
+                let vi = edge_meta_coop[e + 1] as usize;
+                sum -= values[vi] * x_lvl[dep];
+                p += 1;
+            }
+
+            let val = if comptime!(is_unit) {
+                sum
+            } else {
+                let diag_idx = row_meta[pos * 2 + 1];
+                if diag_idx != 0xFFFF_FFFFu32 {
+                    sum / values[diag_idx as usize]
+                } else {
+                    sum
+                }
+            };
+            x_lvl[pad_start + k] = val;
+            x[row] = val;
+            k += stride;
+        }
+
+        if lvl + 1 < num_levels {
+            sync_storage();
+            if UNIT_POS_X == 0u32 {
+                let next_sense = 1u32 - local_sense;
+                let prev = barrier[0].fetch_add(1u32);
+                if (prev & 0x7FFF_FFFFu32) + 1u32 == num_ctas {
+                    barrier[0].store(next_sense << 31u32);
+                } else {
+                    while (barrier[0].load() >> 31u32) != next_sense {}
+                }
+                local_sense = next_sense;
+            }
+            sync_cube();
+        }
+        lvl += 1;
+    }
+}
+
+/// Multi-CTA wide-level SpTRSV using level-packed coalesced index metadata (`6` storage buffers).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn csr_sptrsv_wide_packed_kernel<F: Float>(
+    packed_rp: &[u32],
+    edge_meta: &[u32],
+    row_meta: &[u32],
+    values: &[F],
     b: &[F],
     x: &mut [F],
     level_start_u32: u32,
     level_count_u32: u32,
-    #[comptime] is_lower: bool,
     #[comptime] is_unit: bool,
-    #[comptime] is_sorted: bool,
 ) {
     let mut tid = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
@@ -506,9 +689,15 @@ fn csr_sptrsv_level_kernel<F: Float>(
     let count = level_count_u32 as usize;
 
     while tid < count {
-        let row = level_rows[level_start + tid] as usize;
-        solve_sptrsv_row(
-            row_ptr, col_ind, values, b, x, row, is_lower, is_unit, is_sorted,
+        solve_sptrsv_packed_pos(
+            packed_rp,
+            edge_meta,
+            row_meta,
+            values,
+            b,
+            x,
+            level_start + tid,
+            is_unit,
         );
         tid += stride;
     }
@@ -524,10 +713,10 @@ fn csr_sptrsv_level_kernel<F: Float>(
 /// directly without splitting.
 ///
 /// For each wavefront group in `analysis`, narrow consecutive levels are executed inside a
-/// single workgroup using `sync_storage()` barriers (`WavefrontGroup::Fused`) to amortize
-/// kernel-launch overhead, while wide levels are dispatched across the full GPU grid
-/// (`WavefrontGroup::Wide`). When `analysis` determined that CSR column indices are sorted per
-/// row, the solver short-circuits each row scan upon reaching the diagonal.
+/// single workgroup using `sync_cube()` (CUDA/HIP) or `sync_storage()` (Vulkan/WebGPU) barriers
+/// (`WavefrontGroup::Fused`) to amortize kernel-launch overhead, while wide levels are dispatched
+/// across the full GPU grid (`WavefrontGroup::Wide`). Level-packed metadata built during analysis
+/// eliminates structural pointer chasing and inner-loop column branching.
 ///
 /// # Parameters
 /// - `client`: Active CubeCL compute client used to enqueue the triangular solve kernels.
@@ -599,10 +788,51 @@ pub fn csr_sptrsv<F: Float + CubeElement>(
         return Ok(());
     }
 
-    let is_lower = analysis.uplo() == Uplo::Lower;
     let is_unit = diag == Diag::Unit;
-    let is_sorted = analysis.sorted;
     let offsets_len = analysis.num_levels + 1;
+    let edge_meta_len = (analysis.nnz_strict * 2).max(2);
+    let row_meta_len = (n * 2).max(2);
+    let is_cuda_hip = crate::context::is_cuda_or_hip(client);
+    let need_storage_sync = !is_cuda_hip;
+
+    // On CUDA/HIP, when wide wavefronts (`> 1024`) would otherwise require multiple host
+    // launches, dispatch a single persistent multi-CTA cooperative level-set kernel with
+    // cache-line-isolated `x_lvl` scratch (zero float atomics, zero per-call allocation).
+    if is_cuda_hip && let Some(coop) = &analysis.coop {
+        let sm_count = client
+            .properties()
+            .hardware
+            .num_streaming_multiprocessors
+            .unwrap_or(16)
+            .max(1) as usize;
+        let want_ctas = analysis
+            .max_level_width
+            .div_ceil(WORKGROUP_SIZE as usize)
+            .max(1);
+        let num_ctas = want_ctas.min(sm_count).min(16);
+        if num_ctas >= 2 {
+            unsafe {
+                csr_sptrsv_coop_packed_kernel::launch_unchecked::<F>(
+                    client,
+                    CubeCount::Static(num_ctas as u32, 1, 1),
+                    CubeDim::new_1d(WORKGROUP_SIZE),
+                    BufferArg::from_raw_parts(analysis.packed_rp.clone(), n + 1),
+                    BufferArg::from_raw_parts(coop.edge_meta_coop.clone(), edge_meta_len),
+                    BufferArg::from_raw_parts(analysis.row_meta.clone(), row_meta_len),
+                    BufferArg::from_raw_parts(analysis.level_offsets_dev.clone(), offsets_len),
+                    BufferArg::from_raw_parts(coop.pad_offsets_dev.clone(), offsets_len),
+                    a.values_arg(),
+                    b.as_array_arg(),
+                    x.as_array_arg(),
+                    BufferArg::from_raw_parts(coop.scratch.clone(), coop.padded_n),
+                    BufferArg::from_raw_parts(coop.barrier.clone(), 1),
+                    analysis.num_levels as u32,
+                    is_unit,
+                );
+            }
+            return Ok(());
+        }
+    }
 
     for &group in &analysis.groups {
         match group {
@@ -611,42 +841,39 @@ pub fn csr_sptrsv<F: Float + CubeElement>(
                 lvl_end,
                 threads,
             } => unsafe {
-                csr_sptrsv_fused_levels_kernel::launch_unchecked::<F>(
+                csr_sptrsv_fused_packed_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_1d(threads),
-                    a.row_ptr_arg(),
-                    a.col_ind_arg(),
-                    a.values_arg(),
-                    BufferArg::from_raw_parts(analysis.level_rows.clone(), n),
+                    BufferArg::from_raw_parts(analysis.packed_rp.clone(), n + 1),
+                    BufferArg::from_raw_parts(analysis.edge_meta.clone(), edge_meta_len),
+                    BufferArg::from_raw_parts(analysis.row_meta.clone(), row_meta_len),
                     BufferArg::from_raw_parts(analysis.level_offsets_dev.clone(), offsets_len),
+                    a.values_arg(),
                     b.as_array_arg(),
                     x.as_array_arg(),
                     lvl_start as u32,
                     lvl_end as u32,
-                    is_lower,
                     is_unit,
-                    is_sorted,
+                    need_storage_sync,
                 );
             },
             WavefrontGroup::Wide { start, count } => {
                 let (cc, cd) = launch_config_1d(count);
                 unsafe {
-                    csr_sptrsv_level_kernel::launch_unchecked::<F>(
+                    csr_sptrsv_wide_packed_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
-                        a.row_ptr_arg(),
-                        a.col_ind_arg(),
+                        BufferArg::from_raw_parts(analysis.packed_rp.clone(), n + 1),
+                        BufferArg::from_raw_parts(analysis.edge_meta.clone(), edge_meta_len),
+                        BufferArg::from_raw_parts(analysis.row_meta.clone(), row_meta_len),
                         a.values_arg(),
-                        BufferArg::from_raw_parts(analysis.level_rows.clone(), n),
                         b.as_array_arg(),
                         x.as_array_arg(),
                         start as u32,
                         count as u32,
-                        is_lower,
                         is_unit,
-                        is_sorted,
                     );
                 }
             }
@@ -774,7 +1001,7 @@ fn sptrsv_packed_fused_ring_kernel<F: Float>(
     }
 }
 
-/// Single-CTA fused level-packed SpTRSV backed by global `x_perm` + `sync_storage()`.
+/// Single-CTA fused level-packed SpTRSV backed by global `x_perm`.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn sptrsv_packed_fused_global_kernel<F: Float>(
@@ -788,6 +1015,7 @@ fn sptrsv_packed_fused_global_kernel<F: Float>(
     lvl_start_u32: u32,
     lvl_end_u32: u32,
     #[comptime] is_unit: bool,
+    #[comptime] need_storage_sync: bool,
 ) {
     let tid0 = UNIT_POS_X as usize;
     let stride = CUBE_DIM_X as usize;
@@ -819,7 +1047,11 @@ fn sptrsv_packed_fused_global_kernel<F: Float>(
             x_perm[pos] = val;
             k += stride;
         }
-        sync_storage();
+        if comptime!(need_storage_sync) {
+            sync_storage();
+        } else {
+            sync_cube();
+        }
         lvl += 1;
     }
 }
@@ -1179,6 +1411,7 @@ impl<F: Float + CubeElement> LevelPackedTriangular<F> {
         let n = self.n;
         let nnz = self.nnz_strict.max(1);
         let offsets_len = self.num_levels + 1;
+        let need_storage_sync = !crate::context::is_cuda_or_hip(client);
         for &group in &self.groups {
             match group {
                 PackedWaveGroup::FusedRing {
@@ -1223,6 +1456,7 @@ impl<F: Float + CubeElement> LevelPackedTriangular<F> {
                         lvl_start as u32,
                         lvl_end as u32,
                         self.is_unit,
+                        need_storage_sync,
                     );
                 },
                 PackedWaveGroup::Wide { start, count } => {

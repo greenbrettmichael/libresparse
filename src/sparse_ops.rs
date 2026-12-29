@@ -711,135 +711,383 @@ fn copy_scale_dense_kernel<F: Float + CubeElement>(
     }
 }
 
-/// Wide-level CSR SpSM kernel: processes 4 dense RHS columns per thread to amortize CSR
-/// index/value reads 4x. Storage buffers: 5 (`row_ptr`, `col_ind`, `values`, `level_rows`, `x`).
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn solve_spsm_row<F: Float + CubeElement>(
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[F],
+    b: &[F],
+    x: &mut [F],
+    alpha: F,
+    row: usize,
+    c0: usize,
+    nc: usize,
+    ldb: usize,
+    ldx: usize,
+    #[comptime] is_lower: bool,
+    #[comptime] is_unit: bool,
+    #[comptime] is_sorted: bool,
+    #[comptime] col_tile: usize,
+) {
+    let row_i32 = row as i32;
+    let start = row_ptr[row] as usize;
+    let end = row_ptr[row + 1] as usize;
+
+    if comptime!(col_tile == 1) {
+        let off_x0 = c0 * ldx;
+        let mut s0 = alpha * b[c0 * ldb + row];
+        let mut diag = F::new(1.0_f32);
+
+        if comptime!(is_sorted && !is_lower) {
+            let mut k = end;
+            while k > start {
+                k -= 1;
+                let col_i32 = col_ind[k];
+                if col_i32 > row_i32 {
+                    s0 -= values[k] * x[off_x0 + col_i32 as usize];
+                } else {
+                    if comptime!(!is_unit) && col_i32 == row_i32 {
+                        diag = values[k];
+                    }
+                    k = start;
+                }
+            }
+        } else {
+            let mut k = start;
+            while k < end {
+                let col_i32 = col_ind[k];
+                if comptime!(is_lower) {
+                    if col_i32 < row_i32 {
+                        s0 -= values[k] * x[off_x0 + col_i32 as usize];
+                        k += 1;
+                    } else if col_i32 == row_i32 {
+                        if comptime!(!is_unit) {
+                            diag = values[k];
+                        }
+                        if comptime!(is_sorted) {
+                            k = end;
+                        } else {
+                            k += 1;
+                        }
+                    } else if comptime!(is_sorted) {
+                        k = end;
+                    } else {
+                        k += 1;
+                    }
+                } else {
+                    if col_i32 > row_i32 {
+                        s0 -= values[k] * x[off_x0 + col_i32 as usize];
+                    } else if comptime!(!is_unit) && col_i32 == row_i32 {
+                        diag = values[k];
+                    }
+                    k += 1;
+                }
+            }
+        }
+
+        if comptime!(!is_unit) {
+            s0 /= diag;
+        }
+        x[off_x0 + row] = s0;
+    } else if comptime!(col_tile == 2) {
+        let c1 = c0 + 1;
+        let has1 = c1 < nc;
+        let off_x0 = c0 * ldx;
+        let off_x1 = c1 * ldx;
+        let mut s0 = alpha * b[c0 * ldb + row];
+        let mut s1 = if has1 {
+            alpha * b[c1 * ldb + row]
+        } else {
+            F::new(0.0_f32)
+        };
+        let mut diag = F::new(1.0_f32);
+
+        if comptime!(is_sorted && !is_lower) {
+            let mut k = end;
+            while k > start {
+                k -= 1;
+                let col_i32 = col_ind[k];
+                if col_i32 > row_i32 {
+                    let col = col_i32 as usize;
+                    let v = values[k];
+                    s0 -= v * x[off_x0 + col];
+                    if has1 {
+                        s1 -= v * x[off_x1 + col];
+                    }
+                } else {
+                    if comptime!(!is_unit) && col_i32 == row_i32 {
+                        diag = values[k];
+                    }
+                    k = start;
+                }
+            }
+        } else {
+            let mut k = start;
+            while k < end {
+                let col_i32 = col_ind[k];
+                if comptime!(is_lower) {
+                    if col_i32 < row_i32 {
+                        let col = col_i32 as usize;
+                        let v = values[k];
+                        s0 -= v * x[off_x0 + col];
+                        if has1 {
+                            s1 -= v * x[off_x1 + col];
+                        }
+                        k += 1;
+                    } else if col_i32 == row_i32 {
+                        if comptime!(!is_unit) {
+                            diag = values[k];
+                        }
+                        if comptime!(is_sorted) {
+                            k = end;
+                        } else {
+                            k += 1;
+                        }
+                    } else if comptime!(is_sorted) {
+                        k = end;
+                    } else {
+                        k += 1;
+                    }
+                } else {
+                    if col_i32 > row_i32 {
+                        let col = col_i32 as usize;
+                        let v = values[k];
+                        s0 -= v * x[off_x0 + col];
+                        if has1 {
+                            s1 -= v * x[off_x1 + col];
+                        }
+                    } else if comptime!(!is_unit) && col_i32 == row_i32 {
+                        diag = values[k];
+                    }
+                    k += 1;
+                }
+            }
+        }
+
+        if comptime!(!is_unit) {
+            let inv_d = F::new(1.0_f32) / diag;
+            s0 *= inv_d;
+            s1 *= inv_d;
+        }
+        x[off_x0 + row] = s0;
+        if has1 {
+            x[off_x1 + row] = s1;
+        }
+    } else {
+        let c1 = c0 + 1;
+        let c2 = c0 + 2;
+        let c3 = c0 + 3;
+        let has1 = c1 < nc;
+        let has2 = c2 < nc;
+        let has3 = c3 < nc;
+        let off_x0 = c0 * ldx;
+        let off_x1 = c1 * ldx;
+        let off_x2 = c2 * ldx;
+        let off_x3 = c3 * ldx;
+
+        let mut s0 = alpha * b[c0 * ldb + row];
+        let mut s1 = if has1 {
+            alpha * b[c1 * ldb + row]
+        } else {
+            F::new(0.0_f32)
+        };
+        let mut s2 = if has2 {
+            alpha * b[c2 * ldb + row]
+        } else {
+            F::new(0.0_f32)
+        };
+        let mut s3 = if has3 {
+            alpha * b[c3 * ldb + row]
+        } else {
+            F::new(0.0_f32)
+        };
+        let mut diag = F::new(1.0_f32);
+
+        if comptime!(is_sorted && !is_lower) {
+            let mut k = end;
+            while k > start {
+                k -= 1;
+                let col_i32 = col_ind[k];
+                if col_i32 > row_i32 {
+                    let col = col_i32 as usize;
+                    let v = values[k];
+                    s0 -= v * x[off_x0 + col];
+                    if has1 {
+                        s1 -= v * x[off_x1 + col];
+                    }
+                    if has2 {
+                        s2 -= v * x[off_x2 + col];
+                    }
+                    if has3 {
+                        s3 -= v * x[off_x3 + col];
+                    }
+                } else {
+                    if comptime!(!is_unit) && col_i32 == row_i32 {
+                        diag = values[k];
+                    }
+                    k = start;
+                }
+            }
+        } else {
+            let mut k = start;
+            while k < end {
+                let col_i32 = col_ind[k];
+                if comptime!(is_lower) {
+                    if col_i32 < row_i32 {
+                        let col = col_i32 as usize;
+                        let v = values[k];
+                        s0 -= v * x[off_x0 + col];
+                        if has1 {
+                            s1 -= v * x[off_x1 + col];
+                        }
+                        if has2 {
+                            s2 -= v * x[off_x2 + col];
+                        }
+                        if has3 {
+                            s3 -= v * x[off_x3 + col];
+                        }
+                        k += 1;
+                    } else if col_i32 == row_i32 {
+                        if comptime!(!is_unit) {
+                            diag = values[k];
+                        }
+                        if comptime!(is_sorted) {
+                            k = end;
+                        } else {
+                            k += 1;
+                        }
+                    } else if comptime!(is_sorted) {
+                        k = end;
+                    } else {
+                        k += 1;
+                    }
+                } else {
+                    if col_i32 > row_i32 {
+                        let col = col_i32 as usize;
+                        let v = values[k];
+                        s0 -= v * x[off_x0 + col];
+                        if has1 {
+                            s1 -= v * x[off_x1 + col];
+                        }
+                        if has2 {
+                            s2 -= v * x[off_x2 + col];
+                        }
+                        if has3 {
+                            s3 -= v * x[off_x3 + col];
+                        }
+                    } else if comptime!(!is_unit) && col_i32 == row_i32 {
+                        diag = values[k];
+                    }
+                    k += 1;
+                }
+            }
+        }
+
+        if comptime!(!is_unit) {
+            let inv_d = F::new(1.0_f32) / diag;
+            s0 *= inv_d;
+            s1 *= inv_d;
+            s2 *= inv_d;
+            s3 *= inv_d;
+        }
+        x[off_x0 + row] = s0;
+        if has1 {
+            x[off_x1 + row] = s1;
+        }
+        if has2 {
+            x[off_x2 + row] = s2;
+        }
+        if has3 {
+            x[off_x3 + row] = s3;
+        }
+    }
+}
+
+/// Wide-level CSR SpSM kernel: processes `col_tile` dense RHS columns per thread.
+/// Storage buffers: 6 (`row_ptr`, `col_ind`, `values`, `level_rows`, `b`, `x`).
 #[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
 fn csr_spsm_wide_kernel<F: Float + CubeElement>(
     row_ptr: &[i32],
     col_ind: &[i32],
     values: &[F],
     level_rows: &[i32],
+    b: &[F],
     x: &mut [F],
+    alpha: InputScalar,
     level_start: u32,
     level_count: u32,
     nrhs: u32,
+    ldb: u32,
     ldx: u32,
     #[comptime] is_lower: bool,
     #[comptime] is_unit: bool,
+    #[comptime] is_sorted: bool,
+    #[comptime] col_tile: usize,
 ) {
+    let alpha = alpha.get::<F>();
     let row_tid = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
-    let c0 = (CUBE_POS_Y as usize) * SPSM_COL_TILE;
+    let c0 = (CUBE_POS_Y as usize) * col_tile;
     if row_tid >= level_count as usize || c0 >= nrhs as usize {
         terminate!();
     }
 
     let row = level_rows[level_start as usize + row_tid] as usize;
-    let start = row_ptr[row] as usize;
-    let end = row_ptr[row + 1] as usize;
-    let ld = ldx as usize;
-    let nc = nrhs as usize;
-
-    let c1 = c0 + 1;
-    let c2 = c0 + 2;
-    let c3 = c0 + 3;
-    let has1 = c1 < nc;
-    let has2 = c2 < nc;
-    let has3 = c3 < nc;
-
-    let mut s0 = x[c0 * ld + row];
-    let mut s1 = if has1 {
-        x[c1 * ld + row]
-    } else {
-        F::new(0.0_f32)
-    };
-    let mut s2 = if has2 {
-        x[c2 * ld + row]
-    } else {
-        F::new(0.0_f32)
-    };
-    let mut s3 = if has3 {
-        x[c3 * ld + row]
-    } else {
-        F::new(0.0_f32)
-    };
-    let mut diag = F::new(1.0_f32);
-
-    let mut k = start;
-    while k < end {
-        let col = col_ind[k] as usize;
-        if col == row {
-            if !is_unit {
-                diag = values[k];
-            }
-        } else if (is_lower && col < row) || (!is_lower && col > row) {
-            let v = values[k];
-            s0 -= v * x[c0 * ld + col];
-            if has1 {
-                s1 -= v * x[c1 * ld + col];
-            }
-            if has2 {
-                s2 -= v * x[c2 * ld + col];
-            }
-            if has3 {
-                s3 -= v * x[c3 * ld + col];
-            }
-        }
-        k += 1;
-    }
-
-    if !is_unit {
-        let inv_d = F::new(1.0_f32) / diag;
-        s0 *= inv_d;
-        s1 *= inv_d;
-        s2 *= inv_d;
-        s3 *= inv_d;
-    }
-
-    x[c0 * ld + row] = s0;
-    if has1 {
-        x[c1 * ld + row] = s1;
-    }
-    if has2 {
-        x[c2 * ld + row] = s2;
-    }
-    if has3 {
-        x[c3 * ld + row] = s3;
-    }
+    solve_spsm_row(
+        row_ptr,
+        col_ind,
+        values,
+        b,
+        x,
+        alpha,
+        row,
+        c0,
+        nrhs as usize,
+        ldb as usize,
+        ldx as usize,
+        is_lower,
+        is_unit,
+        is_sorted,
+        col_tile,
+    );
 }
 
 /// Fused single-CTA-per-column-tile CSR SpSM kernel executing consecutive narrow levels with
-/// workgroup-uniform `sync_storage()`. Storage buffers: 6 (`row_ptr`, `col_ind`, `values`,
-/// `level_rows`, `level_offsets`, `x`).
+/// workgroup-uniform barrier (`sync_cube()` on CUDA/HIP, `sync_storage()` on Vulkan/WGSL).
+/// Storage buffers: 7 (`row_ptr`, `col_ind`, `values`, `level_rows`, `level_offsets`, `b`, `x`).
 #[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
 fn csr_spsm_fused_kernel<F: Float + CubeElement>(
     row_ptr: &[i32],
     col_ind: &[i32],
     values: &[F],
     level_rows: &[i32],
     level_offsets: &[u32],
+    b: &[F],
     x: &mut [F],
+    alpha: InputScalar,
     lvl_start: u32,
     lvl_end: u32,
     nrhs: u32,
+    ldb: u32,
     ldx: u32,
     #[comptime] is_lower: bool,
     #[comptime] is_unit: bool,
+    #[comptime] is_sorted: bool,
+    #[comptime] need_storage_sync: bool,
+    #[comptime] col_tile: usize,
 ) {
-    let c0 = (CUBE_POS_X as usize) * SPSM_COL_TILE;
+    let alpha = alpha.get::<F>();
+    let c0 = (CUBE_POS_X as usize) * col_tile;
     if c0 >= nrhs as usize {
         terminate!();
     }
     let tid = UNIT_POS_X as usize;
     let stride = CUBE_DIM_X as usize;
-    let ld = ldx as usize;
+    let ldb_u = ldb as usize;
+    let ldx_u = ldx as usize;
     let nc = nrhs as usize;
-
-    let c1 = c0 + 1;
-    let c2 = c0 + 2;
-    let c3 = c0 + 3;
-    let has1 = c1 < nc;
-    let has2 = c2 < nc;
-    let has3 = c3 < nc;
 
     let mut lvl = lvl_start as usize;
     while lvl < lvl_end as usize {
@@ -850,71 +1098,17 @@ fn csr_spsm_fused_kernel<F: Float + CubeElement>(
         let mut i = tid;
         while i < l_count {
             let row = level_rows[l_start + i] as usize;
-            let start = row_ptr[row] as usize;
-            let end = row_ptr[row + 1] as usize;
-
-            let mut s0 = x[c0 * ld + row];
-            let mut s1 = if has1 {
-                x[c1 * ld + row]
-            } else {
-                F::new(0.0_f32)
-            };
-            let mut s2 = if has2 {
-                x[c2 * ld + row]
-            } else {
-                F::new(0.0_f32)
-            };
-            let mut s3 = if has3 {
-                x[c3 * ld + row]
-            } else {
-                F::new(0.0_f32)
-            };
-            let mut diag = F::new(1.0_f32);
-
-            let mut k = start;
-            while k < end {
-                let col = col_ind[k] as usize;
-                if col == row {
-                    if !is_unit {
-                        diag = values[k];
-                    }
-                } else if (is_lower && col < row) || (!is_lower && col > row) {
-                    let v = values[k];
-                    s0 -= v * x[c0 * ld + col];
-                    if has1 {
-                        s1 -= v * x[c1 * ld + col];
-                    }
-                    if has2 {
-                        s2 -= v * x[c2 * ld + col];
-                    }
-                    if has3 {
-                        s3 -= v * x[c3 * ld + col];
-                    }
-                }
-                k += 1;
-            }
-
-            if !is_unit {
-                let inv_d = F::new(1.0_f32) / diag;
-                s0 *= inv_d;
-                s1 *= inv_d;
-                s2 *= inv_d;
-                s3 *= inv_d;
-            }
-
-            x[c0 * ld + row] = s0;
-            if has1 {
-                x[c1 * ld + row] = s1;
-            }
-            if has2 {
-                x[c2 * ld + row] = s2;
-            }
-            if has3 {
-                x[c3 * ld + row] = s3;
-            }
+            solve_spsm_row(
+                row_ptr, col_ind, values, b, x, alpha, row, c0, nc, ldb_u, ldx_u, is_lower,
+                is_unit, is_sorted, col_tile,
+            );
             i += stride;
         }
-        sync_storage();
+        if comptime!(need_storage_sync) {
+            sync_storage();
+        } else {
+            sync_cube();
+        }
         lvl += 1;
     }
 }
@@ -924,14 +1118,14 @@ fn csr_spsm_fused_kernel<F: Float + CubeElement>(
 ///
 /// # Algorithm
 ///
-/// 1. Initializes `X ← α B` on the GPU.
-/// 2. Replays the precomputed DAG wavefront schedule stored in [`CsrTriangularAnalysis`],
-///    dispatching consecutive narrow levels through a fused single-CTA-per-column-tile kernel
-///    synchronized via `sync_storage()` and wide levels through a 2D multi-block kernel.
-/// 3. Each thread processes a tile of 4 dense right-hand-side columns in registers, amortizing
-///    CSR `row_ptr`, `col_ind`, and `values` global-memory traffic by up to 4× compared to
-///    repeated single-vector `SpTRSV` calls. Entries outside the triangle selected by `analysis`
-///    are ignored.
+/// 1. Replays the precomputed DAG wavefront schedule stored in [`CsrTriangularAnalysis`],
+///    fusing `α B` scaling directly into the solve kernels so `X` is written only once.
+/// 2. Dispatches consecutive narrow levels through a fused single-CTA-per-column-tile kernel
+///    (using `sync_cube()` on CUDA/HIP and `sync_storage()` on Vulkan/WGSL) and wide levels
+///    through a 2D multi-block kernel.
+/// 3. Adaptively selects 1-, 2-, or 4-column register tiles per CTA to saturate SMs at moderate
+///    `nrhs` while amortizing CSR index/value reads at large `nrhs`. Entries outside the triangle
+///    selected by `analysis` are ignored.
 ///
 /// # References
 ///
@@ -954,7 +1148,7 @@ fn csr_spsm_fused_kernel<F: Float + CubeElement>(
 ///
 /// # Returns
 ///
-/// `Ok(())` after enqueueing the initialization and all wavefront solve kernels on `client`.
+/// `Ok(())` after enqueueing the wavefront solve kernels on `client`.
 ///
 /// # Errors
 ///
@@ -999,26 +1193,29 @@ pub fn csr_spsm<F: Float + CubeElement>(
         return Ok(());
     }
 
-    // X <- alpha * B
-    let (copy_count, copy_dim) = grid_2d_for_threads(n * nrhs, WORKGROUP_SIZE);
-    unsafe {
-        copy_scale_dense_kernel::launch_unchecked::<F>(
-            client,
-            copy_count,
-            copy_dim,
-            b.as_array_arg(),
-            x.as_array_arg(),
-            InputScalar::new(alpha, F::elem_type_native()),
-            n as u32,
-            nrhs as u32,
-            b.ld() as u32,
-            x.ld() as u32,
-        );
-    }
-
     let is_lower = matches!(analysis.uplo, Uplo::Lower);
     let is_unit = matches!(diag, Diag::Unit);
-    let col_tiles = nrhs.div_ceil(SPSM_COL_TILE);
+    let is_sorted = analysis.sorted;
+    let is_cuda_hip = crate::context::is_cuda_or_hip(client);
+    let need_storage_sync = !is_cuda_hip;
+    let sm_count = client
+        .properties()
+        .hardware
+        .num_streaming_multiprocessors
+        .unwrap_or(0) as usize;
+    let fused_col_tile: usize = if is_cuda_hip && sm_count > 0 {
+        if nrhs <= sm_count {
+            1
+        } else if nrhs <= 2 * sm_count {
+            2
+        } else {
+            SPSM_COL_TILE
+        }
+    } else {
+        SPSM_COL_TILE
+    };
+    let fused_col_tiles = nrhs.div_ceil(fused_col_tile);
+    let wide_col_tiles = nrhs.div_ceil(SPSM_COL_TILE);
 
     for &group in &analysis.groups {
         match group {
@@ -1029,7 +1226,7 @@ pub fn csr_spsm<F: Float + CubeElement>(
             } => unsafe {
                 csr_spsm_fused_kernel::launch_unchecked::<F>(
                     client,
-                    CubeCount::Static(col_tiles as u32, 1, 1),
+                    CubeCount::Static(fused_col_tiles as u32, 1, 1),
                     CubeDim::new_1d(threads),
                     a.row_ptr_arg(),
                     a.col_ind_arg(),
@@ -1039,13 +1236,19 @@ pub fn csr_spsm<F: Float + CubeElement>(
                         analysis.level_offsets_dev.clone(),
                         analysis.num_levels + 1,
                     ),
+                    b.as_array_arg(),
                     x.as_array_arg(),
+                    InputScalar::new(alpha, F::elem_type_native()),
                     lvl_start as u32,
                     lvl_end as u32,
                     nrhs as u32,
+                    b.ld() as u32,
                     x.ld() as u32,
                     is_lower,
                     is_unit,
+                    is_sorted,
+                    need_storage_sync,
+                    fused_col_tile,
                 );
             },
             WavefrontGroup::Wide { start, count } => {
@@ -1053,19 +1256,24 @@ pub fn csr_spsm<F: Float + CubeElement>(
                 unsafe {
                     csr_spsm_wide_kernel::launch_unchecked::<F>(
                         client,
-                        CubeCount::Static(row_blocks as u32, col_tiles as u32, 1),
+                        CubeCount::Static(row_blocks as u32, wide_col_tiles as u32, 1),
                         CubeDim::new_1d(WORKGROUP_SIZE),
                         a.row_ptr_arg(),
                         a.col_ind_arg(),
                         a.values_arg(),
                         BufferArg::from_raw_parts(analysis.level_rows.clone(), n.max(1)),
+                        b.as_array_arg(),
                         x.as_array_arg(),
+                        InputScalar::new(alpha, F::elem_type_native()),
                         start as u32,
                         count as u32,
                         nrhs as u32,
+                        b.ld() as u32,
                         x.ld() as u32,
                         is_lower,
                         is_unit,
+                        is_sorted,
+                        SPSM_COL_TILE,
                     );
                 }
             }
@@ -1249,6 +1457,7 @@ fn csr_spsm_i64_fused_kernel<F: Float + CubeElement>(
     ldx: u32,
     #[comptime] is_lower: bool,
     #[comptime] is_unit: bool,
+    #[comptime] need_storage_sync: bool,
 ) {
     let c0 = (CUBE_POS_X as usize) * SPSM_COL_TILE;
     if c0 >= nrhs as usize {
@@ -1338,7 +1547,11 @@ fn csr_spsm_i64_fused_kernel<F: Float + CubeElement>(
             }
             i += stride;
         }
-        sync_storage();
+        if comptime!(need_storage_sync) {
+            sync_storage();
+        } else {
+            sync_cube();
+        }
         lvl += 1;
     }
 }
@@ -1351,7 +1564,7 @@ fn csr_spsm_i64_fused_kernel<F: Float + CubeElement>(
 /// 1. Scales `X ← α B` on the GPU.
 /// 2. Replays the precomputed DAG wavefront schedule in [`CsrTriangularAnalysis64`], executing
 ///    consecutive narrow levels via a fused single-CTA-per-column-tile kernel synchronized with
-///    `sync_storage()` and wide levels via a 2D multi-block kernel.
+///    `sync_cube()` (CUDA/HIP) or `sync_storage()` (Vulkan/WGSL) and wide levels via a 2D multi-block kernel.
 /// 3. Processes 4 dense right-hand-side columns per thread in registers while reading raw `i64`
 ///    `row_ptr`/`col_ind` buffers via split `u32` pairs for portable WebGPU/WGSL, Vulkan, and
 ///    CUDA execution. Entries outside the selected triangle are ignored.
@@ -1440,6 +1653,7 @@ pub fn csr_spsm_i64<F: Float + CubeElement>(
 
     let is_lower = matches!(analysis.uplo, Uplo::Lower);
     let is_unit = matches!(diag, Diag::Unit);
+    let need_storage_sync = !crate::context::is_cuda_or_hip(client);
     let col_tiles = nrhs.div_ceil(SPSM_COL_TILE);
 
     for &group in &analysis.groups {
@@ -1468,6 +1682,7 @@ pub fn csr_spsm_i64<F: Float + CubeElement>(
                     x.ld() as u32,
                     is_lower,
                     is_unit,
+                    need_storage_sync,
                 );
             },
             WavefrontGroup::Wide { start, count } => {
