@@ -1900,6 +1900,60 @@ pub fn nested_dissection_order(n: usize, adj: &[Vec<usize>]) -> Vec<usize> {
     perm
 }
 
+/// Compute a constrained Nested Dissection ordering strictly on `subset` within the full
+/// symmetric graph `global_adj` (`0..n`), treating all vertices outside `subset` (e.g. pinned
+/// Schur-complement boundary DOFs) as fixed uneliminated halo vertices during leaf and separator
+/// Halo-AMD ordering.
+///
+/// Returns a permutation of `subset` containing original vertex IDs in `[0, n)`.
+pub(crate) fn nested_dissection_order_subset(
+    n: usize,
+    global_adj: &[Vec<usize>],
+    subset: &[usize],
+) -> Vec<usize> {
+    if subset.is_empty() {
+        return Vec::new();
+    }
+    let mut eliminated = vec![false; n];
+    let mut scratch_map = vec![usize::MAX; n];
+    let mut perm = Vec::with_capacity(subset.len());
+    nd_order_recursive(
+        global_adj,
+        subset,
+        &mut eliminated,
+        &mut scratch_map,
+        &mut perm,
+    );
+    perm
+}
+
+/// Compute a constrained Halo-aware AMD ordering strictly on `subset` within the full symmetric
+/// graph `global_adj` (`0..n`), attaching all adjacent vertices outside `subset` (e.g. pinned
+/// Schur-complement boundary DOFs) as non-eliminable halo vertices so boundary-adjacent interior
+/// nodes retain their true external degree and fill tracking.
+///
+/// Returns a permutation of `subset` containing original vertex IDs in `[0, n)`.
+pub(crate) fn amd_order_subset_with_halo(
+    n: usize,
+    global_adj: &[Vec<usize>],
+    subset: &[usize],
+) -> Vec<usize> {
+    if subset.is_empty() {
+        return Vec::new();
+    }
+    let mut eliminated = vec![false; n];
+    let mut scratch_map = vec![usize::MAX; n];
+    let mut perm = Vec::with_capacity(subset.len());
+    order_subset_with_halo(
+        global_adj,
+        subset,
+        &mut eliminated,
+        &mut scratch_map,
+        &mut perm,
+    );
+    perm
+}
+
 /// Multilevel 2-way edge-cut bisection (`0` or `1`) via HEM coarsening, multi-start BFS initial
 /// bisection, and FM refinement during uncoarsening.
 fn multilevel_edge_bisection(adj: &[Vec<usize>]) -> Vec<u8> {

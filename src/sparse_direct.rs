@@ -2358,41 +2358,34 @@ pub enum SchurFactorKind {
     Lu,
 }
 
-enum InteriorDirectSolver<F: Float + CubeElement + num_traits::Float> {
-    Cholesky(SparseCholesky<F>),
-    Ldlt(SparseLdlt<F>),
-    Lu(SparseLu<F>),
+struct LuSchurState<F: Float + CubeElement + num_traits::Float> {
+    interior_indices_dev: Handle,
+    schur_indices_dev: Handle,
+    a11: CsrMatrix<F>,
+    a12: CsrMatrix<F>,
+    a21: CsrMatrix<F>,
+    map_11: Handle,
+    map_12: Handle,
+    map_21: Handle,
+    a12_dense_dst: Handle,
+    a22_src_map: Handle,
+    a22_dense_dst: Handle,
+    a22_nnz: usize,
+    solver_11: SparseLu<F>,
+    a12_dense_work: DenseMatrix<F>,
+    w_work: DenseMatrix<F>,
 }
 
-impl<F: Float + CubeElement + num_traits::Float> InteriorDirectSolver<F> {
-    fn factorize(&mut self, client: &Client, a11: &CsrMatrix<F>) -> Result<()> {
-        match self {
-            Self::Cholesky(s) => s.factorize(client, a11),
-            Self::Ldlt(s) => s.factorize(client, a11).map(|_| ()),
-            Self::Lu(s) => s.factorize(client, a11),
-        }
-    }
-
-    fn solve(&mut self, client: &Client, b: &DeviceVec<F>, x: &mut DeviceVec<F>) -> Result<()> {
-        match self {
-            Self::Cholesky(s) => s.solve(client, b, x),
-            Self::Ldlt(s) => s.solve(client, b, x),
-            Self::Lu(s) => s.solve(client, b, x),
-        }
-    }
-
-    fn solve_mat(
-        &mut self,
-        client: &Client,
-        b: &DenseMatrix<F>,
-        x: &mut DenseMatrix<F>,
-    ) -> Result<()> {
-        match self {
-            Self::Cholesky(s) => s.solve_mat(client, b, x),
-            Self::Ldlt(s) => s.solve_mat(client, b, x),
-            Self::Lu(s) => s.solve_mat(client, b, x),
-        }
-    }
+enum SchurBackend<F: Float + CubeElement + num_traits::Float> {
+    /// Constrained-ordering multifrontal Cholesky elimination directly into an uneliminated
+    /// `n₂ × n₂` Schur root supernode (zero sub-block CSRs, zero `n₁ × n₂` dense workspaces).
+    Cholesky(Box<SparseCholesky<F>>),
+    /// Constrained-ordering multifrontal Bunch–Kaufman LDLᵀ elimination directly into an
+    /// uneliminated `n₂ × n₂` Schur root supernode.
+    Ldlt(Box<SparseLdlt<F>>),
+    /// General unsymmetric block-split LU Schur complement (`A₁₁ = L U`, `S = A₂₂ - A₂₁ A₁₁⁻¹ A₁₂`)
+    /// with zero-allocation in-place dense scatter.
+    Lu(Box<LuSchurState<F>>),
 }
 
 #[cube(launch_unchecked)]
@@ -2405,6 +2398,29 @@ fn gather_csr_values_kernel<F: Float + CubeElement>(
     let tid = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
     if tid < nnz as usize {
         dst_vals[tid] = src_vals[map[tid] as usize];
+    }
+}
+
+#[cube(launch_unchecked)]
+fn zero_dense_kernel<F: Float + CubeElement>(dst: &mut [F], len: u32) {
+    let tid = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
+    if tid < len as usize {
+        dst[tid] = F::new(0.0_f32);
+    }
+}
+
+#[cube(launch_unchecked)]
+fn scatter_csr_to_dense_kernel<F: Float + CubeElement>(
+    src_vals: &[F],
+    src_map: &[u32],
+    dst_map: &[u32],
+    dst_dense: &mut [F],
+    nnz: u32,
+) {
+    let tid = ((CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X) as usize;
+    if tid < nnz as usize {
+        let dst_idx = dst_map[tid] as usize;
+        dst_dense[dst_idx] = src_vals[src_map[tid] as usize];
     }
 }
 
@@ -2448,12 +2464,15 @@ fn scatter_vec_u32_kernel<F: Float + CubeElement>(
 ///     [ A₂₁  A₂₂ ] [ x₂ ] = [ b₂ ]
 /// ```
 ///
-/// the solver analyzes and factorizes the sparse interior block `A₁₁` once per numeric update,
-/// eliminates the interior DOFs directly on GPU to assemble the exact Schur complement
-/// `S = A₂₂ - A₂₁ A₁₁⁻¹ A₁₂` (available either as a dense [`DenseMatrix`] or thresholded sparse
-/// [`CsrMatrix`]), and exposes split [`SparseSchurSolver::forward_eliminate`] and
-/// [`SparseSchurSolver::back_substitute`] hooks so external interface/coarse solvers can solve
-/// `S x₂ = g_S` before recovering `x₁`.
+/// For symmetric modes ([`SchurFactorKind::Cholesky`] and [`SchurFactorKind::Ldlt`]), the solver
+/// performs **constrained-ordering multifrontal elimination**: `I₁` is fill-reduced first and `I₂`
+/// is pinned last as a single uneliminated root supernode of size `n₂ × n₂`. Eliminating `I₁` in a
+/// single multifrontal pass accumulates the exact Schur complement `S = A₂₂ - A₂₁ A₁₁⁻¹ A₁₂`
+/// directly into the root front on GPU without materializing `W = A₁₁⁻¹ A₁₂` (`O(n₁·n₂)` memory),
+/// while [`Self::forward_eliminate`] and [`Self::back_substitute`] execute directly via the
+/// interior supernodal triangular factors. For unsymmetric matrices ([`SchurFactorKind::Lu`]), the
+/// solver factorizes `A₁₁ = L U` and assembles `S = A₂₂ - A₂₁ A₁₁⁻¹ A₁₂` on GPU with zero-allocation
+/// workspace reuse.
 ///
 /// # References
 ///
@@ -2469,31 +2488,20 @@ pub struct SparseSchurSolver<F: Float + CubeElement + num_traits::Float> {
     n1: usize,
     n2: usize,
     expected_pattern_id: u64,
-    interior_indices_dev: Handle,
-    schur_indices_dev: Handle,
-    a11: CsrMatrix<F>,
-    a12: CsrMatrix<F>,
-    a21: CsrMatrix<F>,
-    a22: CsrMatrix<F>,
-    map_11: Handle,
-    map_12: Handle,
-    map_21: Handle,
-    map_22: Handle,
-    solver_11: InteriorDirectSolver<F>,
+    backend: SchurBackend<F>,
     schur_dense: DenseMatrix<F>,
-    a12_dense_work: DenseMatrix<F>,
-    w_work: DenseMatrix<F>,
     factorized: bool,
 }
 
 impl<F: Float + CubeElement + num_traits::Float> SparseSchurSolver<F> {
-    /// Performs symbolic partitioning and interior symbolic analysis of `a` for a user-specified
+    /// Performs symbolic partitioning and symbolic analysis of `a` for a user-specified
     /// Schur / boundary index set `schur_indices` (`I₂ ⊂ [0, n)`).
     ///
-    /// Splits the CSR sparsity pattern of `a` into four sub-blocks (`A₁₁`, `A₁₂`, `A₂₁`, `A₂₂`),
-    /// builds GPU gather maps so subsequent numeric updates extract values from `a` without
-    /// touching the host, runs symbolic analysis on `A₁₁` using the selected [`SchurFactorKind`],
-    /// and pre-allocates GPU dense workspaces for `S` (`n₂ × n₂`) and `W = A₁₁⁻¹ A₁₂` (`n₁ × n₂`).
+    /// For [`SchurFactorKind::Cholesky`] and [`SchurFactorKind::Ldlt`], builds a constrained
+    /// multifrontal elimination tree that orders `I₁` first (applying `ordering` to the induced
+    /// `A₁₁` subgraph) and pins `I₂` last as an uneliminated `n₂ × n₂` root supernode. For
+    /// [`SchurFactorKind::Lu`], partitions `a`'s CSR pattern into block submatrices and
+    /// pre-allocates GPU dense workspaces for `S` (`n₂ × n₂`) and `W = A₁₁⁻¹ A₁₂` (`n₁ × n₂`).
     ///
     /// # Parameters
     ///
@@ -2568,101 +2576,148 @@ impl<F: Float + CubeElement + num_traits::Float> SparseSchurSolver<F> {
         }
 
         let (rp, ci) = a.pattern_to_host(client)?;
-        let mut rp11 = vec![0i32; n1 + 1];
-        let mut ci11 = Vec::new();
-        let mut m11 = Vec::<u32>::new();
+        let schur_dense = DenseMatrix::zeros(client, n2, n2);
 
-        let mut rp12 = vec![0i32; n1 + 1];
-        let mut ci12 = Vec::new();
-        let mut m12 = Vec::<u32>::new();
-
-        let mut rp21 = vec![0i32; n2 + 1];
-        let mut ci21 = Vec::new();
-        let mut m21 = Vec::<u32>::new();
-
-        let mut rp22 = vec![0i32; n2 + 1];
-        let mut ci22 = Vec::new();
-        let mut m22 = Vec::<u32>::new();
-
-        for (r1, &orig_r) in interior_indices.iter().enumerate() {
-            let row_start = rp[orig_r] as usize;
-            let row_end = rp[orig_r + 1] as usize;
-            for (off, &c_val) in ci[row_start..row_end].iter().enumerate() {
-                let k = row_start + off;
-                let orig_c = c_val as usize;
-                if is_schur[orig_c] {
-                    ci12.push(local_idx[orig_c] as i32);
-                    m12.push(k as u32);
-                } else {
-                    ci11.push(local_idx[orig_c] as i32);
-                    m11.push(k as u32);
-                }
-            }
-            rp11[r1 + 1] = ci11.len() as i32;
-            rp12[r1 + 1] = ci12.len() as i32;
-        }
-
-        for (r2, &orig_r) in schur_indices.iter().enumerate() {
-            let row_start = rp[orig_r] as usize;
-            let row_end = rp[orig_r + 1] as usize;
-            for (off, &c_val) in ci[row_start..row_end].iter().enumerate() {
-                let k = row_start + off;
-                let orig_c = c_val as usize;
-                if is_schur[orig_c] {
-                    ci22.push(local_idx[orig_c] as i32);
-                    m22.push(k as u32);
-                } else {
-                    ci21.push(local_idx[orig_c] as i32);
-                    m21.push(k as u32);
-                }
-            }
-            rp21[r2 + 1] = ci21.len() as i32;
-            rp22[r2 + 1] = ci22.len() as i32;
-        }
-
-        let a11 =
-            CsrMatrix::from_host(client, n1, n1, &rp11, &ci11, &vec![F::new(0.0); ci11.len()])?;
-        let a12 =
-            CsrMatrix::from_host(client, n1, n2, &rp12, &ci12, &vec![F::new(0.0); ci12.len()])?;
-        let a21 =
-            CsrMatrix::from_host(client, n2, n1, &rp21, &ci21, &vec![F::new(0.0); ci21.len()])?;
-        let a22 =
-            CsrMatrix::from_host(client, n2, n2, &rp22, &ci22, &vec![F::new(0.0); ci22.len()])?;
-
-        let solver_11 = match kind {
+        let backend = match kind {
             SchurFactorKind::Cholesky => {
-                InteriorDirectSolver::Cholesky(SparseCholesky::analyze_csr(client, &a11, ordering)?)
+                SchurBackend::Cholesky(Box::new(SparseCholesky::analyze_schur_pattern(
+                    client,
+                    a,
+                    &rp,
+                    &ci,
+                    &interior_indices,
+                    schur_indices,
+                    ordering,
+                )?))
             }
             SchurFactorKind::Ldlt => {
-                InteriorDirectSolver::Ldlt(SparseLdlt::analyze_csr(client, &a11, ordering)?)
+                SchurBackend::Ldlt(Box::new(SparseLdlt::analyze_schur_pattern(
+                    client,
+                    a,
+                    &rp,
+                    &ci,
+                    &interior_indices,
+                    schur_indices,
+                    ordering,
+                )?))
             }
             SchurFactorKind::Lu => {
-                InteriorDirectSolver::Lu(SparseLu::analyze_csr(client, &a11, ordering)?)
+                let mut rp11 = vec![0i32; n1 + 1];
+                let mut ci11 = Vec::new();
+                let mut m11 = Vec::<u32>::new();
+
+                let mut rp12 = vec![0i32; n1 + 1];
+                let mut ci12 = Vec::new();
+                let mut m12 = Vec::<u32>::new();
+                let mut a12_dense_dst = Vec::<u32>::new();
+
+                let mut rp21 = vec![0i32; n2 + 1];
+                let mut ci21 = Vec::new();
+                let mut m21 = Vec::<u32>::new();
+
+                let mut a22_src = Vec::<u32>::new();
+                let mut a22_dense_dst = Vec::<u32>::new();
+
+                let a12_dense_work = DenseMatrix::zeros(client, n1, n2);
+                let w_work = DenseMatrix::zeros(client, n1, n2);
+                let ld_a12 = a12_dense_work.ld();
+                let ld_s = schur_dense.ld();
+
+                for (r1, &orig_r) in interior_indices.iter().enumerate() {
+                    let row_start = rp[orig_r] as usize;
+                    let row_end = rp[orig_r + 1] as usize;
+                    for (off, &c_val) in ci[row_start..row_end].iter().enumerate() {
+                        let k = row_start + off;
+                        let orig_c = c_val as usize;
+                        if is_schur[orig_c] {
+                            let c2 = local_idx[orig_c];
+                            ci12.push(c2 as i32);
+                            m12.push(k as u32);
+                            a12_dense_dst.push((c2 * ld_a12 + r1) as u32);
+                        } else {
+                            ci11.push(local_idx[orig_c] as i32);
+                            m11.push(k as u32);
+                        }
+                    }
+                    rp11[r1 + 1] = ci11.len() as i32;
+                    rp12[r1 + 1] = ci12.len() as i32;
+                }
+
+                for (r2, &orig_r) in schur_indices.iter().enumerate() {
+                    let row_start = rp[orig_r] as usize;
+                    let row_end = rp[orig_r + 1] as usize;
+                    for (off, &c_val) in ci[row_start..row_end].iter().enumerate() {
+                        let k = row_start + off;
+                        let orig_c = c_val as usize;
+                        if is_schur[orig_c] {
+                            let c2 = local_idx[orig_c];
+                            a22_src.push(k as u32);
+                            a22_dense_dst.push((c2 * ld_s + r2) as u32);
+                        } else {
+                            ci21.push(local_idx[orig_c] as i32);
+                            m21.push(k as u32);
+                        }
+                    }
+                    rp21[r2 + 1] = ci21.len() as i32;
+                }
+
+                let a11 = CsrMatrix::from_host(
+                    client,
+                    n1,
+                    n1,
+                    &rp11,
+                    &ci11,
+                    &vec![F::new(0.0); ci11.len()],
+                )?;
+                let a12 = CsrMatrix::from_host(
+                    client,
+                    n1,
+                    n2,
+                    &rp12,
+                    &ci12,
+                    &vec![F::new(0.0); ci12.len()],
+                )?;
+                let a21 = CsrMatrix::from_host(
+                    client,
+                    n2,
+                    n1,
+                    &rp21,
+                    &ci21,
+                    &vec![F::new(0.0); ci21.len()],
+                )?;
+
+                let solver_11 = SparseLu::analyze_csr(client, &a11, ordering)?;
+                let i1_u32: Vec<u32> = interior_indices.iter().map(|&v| v as u32).collect();
+                let i2_u32: Vec<u32> = schur_indices.iter().map(|&v| v as u32).collect();
+                let a22_nnz = a22_src.len();
+
+                SchurBackend::Lu(Box::new(LuSchurState {
+                    interior_indices_dev: upload_u32_slice(client, &i1_u32),
+                    schur_indices_dev: upload_u32_slice(client, &i2_u32),
+                    a11,
+                    a12,
+                    a21,
+                    map_11: upload_u32_slice(client, &m11),
+                    map_12: upload_u32_slice(client, &m12),
+                    map_21: upload_u32_slice(client, &m21),
+                    a12_dense_dst: upload_u32_slice(client, &a12_dense_dst),
+                    a22_src_map: upload_u32_slice(client, &a22_src),
+                    a22_dense_dst: upload_u32_slice(client, &a22_dense_dst),
+                    a22_nnz,
+                    solver_11,
+                    a12_dense_work,
+                    w_work,
+                }))
             }
         };
-
-        let i1_u32: Vec<u32> = interior_indices.iter().map(|&v| v as u32).collect();
-        let i2_u32: Vec<u32> = schur_indices.iter().map(|&v| v as u32).collect();
 
         Ok(Self {
             n,
             n1,
             n2,
             expected_pattern_id: a.pattern_id(),
-            interior_indices_dev: upload_u32_slice(client, &i1_u32),
-            schur_indices_dev: upload_u32_slice(client, &i2_u32),
-            a11,
-            a12,
-            a21,
-            a22,
-            map_11: upload_u32_slice(client, &m11),
-            map_12: upload_u32_slice(client, &m12),
-            map_21: upload_u32_slice(client, &m21),
-            map_22: upload_u32_slice(client, &m22),
-            solver_11,
-            schur_dense: DenseMatrix::zeros(client, n2, n2),
-            a12_dense_work: DenseMatrix::zeros(client, n1, n2),
-            w_work: DenseMatrix::zeros(client, n1, n2),
+            backend,
+            schur_dense,
             factorized: false,
         })
     }
@@ -2690,16 +2745,16 @@ impl<F: Float + CubeElement + num_traits::Float> SparseSchurSolver<F> {
     /// Numerically factorizes `A₁₁` and assembles the exact Schur complement
     /// `S = A₂₂ - A₂₁ A₁₁⁻¹ A₁₂` directly on GPU with zero symbolic reanalysis.
     ///
-    /// Executes four GPU stages:
-    /// 1. Gathers numeric values from `a` into the four pre-indexed CSR sub-blocks (`A₁₁`, `A₁₂`,
-    ///    `A₂₁`, `A₂₂`).
-    /// 2. Factorizes `A₁₁` via the chosen [`SchurFactorKind`] solver.
-    /// 3. Solves the multi-RHS system `A₁₁ W = A₁₂` on GPU (`n₁ × n₂`).
-    /// 4. Computes `S = A₂₂ - A₂₁ W` via GPU SpMM.
+    /// For [`SchurFactorKind::Cholesky`] and [`SchurFactorKind::Ldlt`], runs a single constrained
+    /// multifrontal pass over the interior levels (`0..num_levels - 1`), accumulates all Schur
+    /// updates directly into the uneliminated root front via deterministic extend-add kernels, and
+    /// symmetrizes its lower triangle into the cached `n₂ × n₂` dense Schur buffer. For
+    /// [`SchurFactorKind::Lu`], gathers sub-block values in-place on GPU, factorizes `A₁₁`, solves
+    /// `A₁₁ W = A₁₂`, and updates `S = A₂₂ - A₂₁ W` via GPU SpMM with zero per-call allocations.
     ///
     /// # Parameters
     ///
-    /// - `client`: Compute client used for GPU gather, factorization, multi-RHS solve, and SpMM.
+    /// - `client`: Compute client used for GPU factorization and Schur assembly.
     /// - `a`: Square sparse matrix in CSR format sharing the exact `pattern_id` analyzed by
     ///   [`Self::analyze`].
     ///
@@ -2727,49 +2782,114 @@ impl<F: Float + CubeElement + num_traits::Float> SparseSchurSolver<F> {
             ));
         }
 
-        // Gather sub-block CSR values from `a` directly on GPU.
-        for (sub, map) in [
-            (&self.a11, &self.map_11),
-            (&self.a12, &self.map_12),
-            (&self.a21, &self.map_21),
-            (&self.a22, &self.map_22),
-        ] {
-            let nnz = sub.nnz();
-            if nnz > 0 {
-                let (cnt, dim) = grid_2d_for_threads(nnz, WORKGROUP_SIZE);
-                unsafe {
-                    gather_csr_values_kernel::launch_unchecked::<F>(
-                        client,
-                        cnt,
-                        dim,
-                        a.values_arg(),
-                        BufferArg::from_raw_parts(map.clone(), nnz),
-                        sub.values_arg(),
-                        nnz as u32,
-                    );
+        self.factorized = false;
+        match &mut self.backend {
+            SchurBackend::Cholesky(solver) => {
+                solver.factorize_schur_to_dense(client, a, &mut self.schur_dense)?;
+            }
+            SchurBackend::Ldlt(solver) => {
+                solver.factorize_schur_to_dense(client, a, &mut self.schur_dense)?;
+            }
+            SchurBackend::Lu(lu) => {
+                // Gather sub-block CSR values from `a` directly on GPU.
+                for (sub, map) in [
+                    (&lu.a11, &lu.map_11),
+                    (&lu.a12, &lu.map_12),
+                    (&lu.a21, &lu.map_21),
+                ] {
+                    let nnz = sub.nnz();
+                    if nnz > 0 {
+                        let (cnt, dim) = grid_2d_for_threads(nnz, WORKGROUP_SIZE);
+                        unsafe {
+                            gather_csr_values_kernel::launch_unchecked::<F>(
+                                client,
+                                cnt,
+                                dim,
+                                a.values_arg(),
+                                BufferArg::from_raw_parts(map.clone(), nnz),
+                                sub.values_arg(),
+                                nnz as u32,
+                            );
+                        }
+                    }
                 }
+
+                // 1. Factorize interior block A_11.
+                lu.solver_11.factorize(client, &lu.a11)?;
+
+                // 2. Materialize A_12 dense in-place (n1 x n2) and solve A_11 * W = A_12 on GPU.
+                let a12_total = lu.a12_dense_work.ld() * self.n2;
+                if a12_total > 0 {
+                    let (cnt, dim) = grid_2d_for_threads(a12_total, WORKGROUP_SIZE);
+                    unsafe {
+                        zero_dense_kernel::launch_unchecked::<F>(
+                            client,
+                            cnt,
+                            dim,
+                            lu.a12_dense_work.raw_buf().as_arg(),
+                            a12_total as u32,
+                        );
+                    }
+                }
+                let a12_nnz = lu.a12.nnz();
+                if a12_nnz > 0 {
+                    let (cnt, dim) = grid_2d_for_threads(a12_nnz, WORKGROUP_SIZE);
+                    unsafe {
+                        scatter_csr_to_dense_kernel::launch_unchecked::<F>(
+                            client,
+                            cnt,
+                            dim,
+                            a.values_arg(),
+                            BufferArg::from_raw_parts(lu.map_12.clone(), a12_nnz),
+                            BufferArg::from_raw_parts(lu.a12_dense_dst.clone(), a12_nnz),
+                            lu.a12_dense_work.raw_buf().as_arg(),
+                            a12_nnz as u32,
+                        );
+                    }
+                }
+                lu.solver_11
+                    .solve_mat(client, &lu.a12_dense_work, &mut lu.w_work)?;
+
+                // 3. S = A_22 - A_21 * W in-place on GPU.
+                let s_total = self.schur_dense.ld() * self.n2;
+                if s_total > 0 {
+                    let (cnt, dim) = grid_2d_for_threads(s_total, WORKGROUP_SIZE);
+                    unsafe {
+                        zero_dense_kernel::launch_unchecked::<F>(
+                            client,
+                            cnt,
+                            dim,
+                            self.schur_dense.raw_buf().as_arg(),
+                            s_total as u32,
+                        );
+                    }
+                }
+                if lu.a22_nnz > 0 {
+                    let (cnt, dim) = grid_2d_for_threads(lu.a22_nnz, WORKGROUP_SIZE);
+                    unsafe {
+                        scatter_csr_to_dense_kernel::launch_unchecked::<F>(
+                            client,
+                            cnt,
+                            dim,
+                            a.values_arg(),
+                            BufferArg::from_raw_parts(lu.a22_src_map.clone(), lu.a22_nnz),
+                            BufferArg::from_raw_parts(lu.a22_dense_dst.clone(), lu.a22_nnz),
+                            self.schur_dense.raw_buf().as_arg(),
+                            lu.a22_nnz as u32,
+                        );
+                    }
+                }
+                csr_spmm(
+                    client,
+                    Transpose::NoTrans,
+                    F::new(-1.0),
+                    &lu.a21,
+                    &lu.w_work,
+                    F::new(1.0),
+                    &mut self.schur_dense,
+                )?;
             }
         }
-
-        // 1. Factorize interior block A_11.
-        self.solver_11.factorize(client, &self.a11)?;
-
-        // 2. Materialize A_12 dense (n1 x n2) and solve A_11 * W = A_12 on GPU.
-        self.a12_dense_work = crate::sparse_ops::csr_to_dense(client, &self.a12)?;
-        self.solver_11
-            .solve_mat(client, &self.a12_dense_work, &mut self.w_work)?;
-
-        // 3. S = A_22 - A_21 * W on GPU.
-        self.schur_dense = crate::sparse_ops::csr_to_dense(client, &self.a22)?;
-        csr_spmm(
-            client,
-            Transpose::NoTrans,
-            F::new(-1.0),
-            &self.a21,
-            &self.w_work,
-            F::new(1.0),
-            &mut self.schur_dense,
-        )?;
         self.factorized = true;
         Ok(())
     }
@@ -2831,14 +2951,14 @@ impl<F: Float + CubeElement + num_traits::Float> SparseSchurSolver<F> {
     /// Performs forward Schur elimination on a full right-hand side `b` (length `n`), computing
     /// the condensed Schur-complement right-hand side `g_S = b₂ - A₂₁ A₁₁⁻¹ b₁` (length `n₂`).
     ///
-    /// Gathers `b₁` (`I₁`) and `b₂` (`I₂`) on GPU, solves `A₁₁ y₁ = b₁` using the cached
-    /// interior factorization, and forms `g_S = b₂ - A₂₁ y₁` via GPU SpMV. The caller can then
-    /// solve `S x₂ = g_S` (using a dense solver, iterative interface solver, or global FETI/BDDC
-    /// assembly) and pass `x₂` to [`Self::back_substitute`].
+    /// For symmetric modes, runs a single bottom-up interior forward substitution sweep on GPU.
+    /// For LU mode, gathers `b₁` and `b₂`, solves `A₁₁ y₁ = b₁`, and forms `g_S = b₂ - A₂₁ y₁`.
+    /// The caller can then solve `S x₂ = g_S` (using a dense solver, iterative interface solver,
+    /// or global FETI/BDDC assembly) and pass `x₂` to [`Self::back_substitute`].
     ///
     /// # Parameters
     ///
-    /// - `client`: Compute client used for gather, interior solve, and SpMV kernels.
+    /// - `client`: Compute client used for GPU elimination kernels.
     /// - `b`: Full right-hand-side device vector of length `n` in original matrix ordering.
     ///
     /// # Returns
@@ -2870,54 +2990,60 @@ impl<F: Float + CubeElement + num_traits::Float> SparseSchurSolver<F> {
                 actual: b.len(),
             });
         }
-        let b1 = DeviceVec::<F>::uninit(client, self.n1);
-        let mut b2 = DeviceVec::<F>::uninit(client, self.n2);
-        let (c1, d1) = grid_2d_for_threads(self.n1, WORKGROUP_SIZE);
-        let (c2, d2) = grid_2d_for_threads(self.n2, WORKGROUP_SIZE);
-        unsafe {
-            gather_vec_u32_kernel::launch_unchecked::<F>(
-                client,
-                c1,
-                d1,
-                b.as_arg(),
-                BufferArg::from_raw_parts(self.interior_indices_dev.clone(), self.n1),
-                b1.as_arg(),
-                self.n1 as u32,
-            );
-            gather_vec_u32_kernel::launch_unchecked::<F>(
-                client,
-                c2,
-                d2,
-                b.as_arg(),
-                BufferArg::from_raw_parts(self.schur_indices_dev.clone(), self.n2),
-                b2.as_arg(),
-                self.n2 as u32,
-            );
+        match &mut self.backend {
+            SchurBackend::Cholesky(solver) => solver.forward_eliminate_schur(client, b),
+            SchurBackend::Ldlt(solver) => solver.forward_eliminate_schur(client, b),
+            SchurBackend::Lu(lu) => {
+                let b1 = DeviceVec::<F>::uninit(client, self.n1);
+                let mut b2 = DeviceVec::<F>::uninit(client, self.n2);
+                let (c1, d1) = grid_2d_for_threads(self.n1, WORKGROUP_SIZE);
+                let (c2, d2) = grid_2d_for_threads(self.n2, WORKGROUP_SIZE);
+                unsafe {
+                    gather_vec_u32_kernel::launch_unchecked::<F>(
+                        client,
+                        c1,
+                        d1,
+                        b.as_arg(),
+                        BufferArg::from_raw_parts(lu.interior_indices_dev.clone(), self.n1),
+                        b1.as_arg(),
+                        self.n1 as u32,
+                    );
+                    gather_vec_u32_kernel::launch_unchecked::<F>(
+                        client,
+                        c2,
+                        d2,
+                        b.as_arg(),
+                        BufferArg::from_raw_parts(lu.schur_indices_dev.clone(), self.n2),
+                        b2.as_arg(),
+                        self.n2 as u32,
+                    );
+                }
+                let mut y1 = DeviceVec::<F>::uninit(client, self.n1);
+                lu.solver_11.solve(client, &b1, &mut y1)?;
+                // g_S = b2 - A_21 * y1
+                csr_spmv_op(
+                    client,
+                    Transpose::NoTrans,
+                    F::new(-1.0),
+                    &lu.a21,
+                    &y1,
+                    F::new(1.0),
+                    &mut b2,
+                )?;
+                Ok(b2)
+            }
         }
-        let mut y1 = DeviceVec::<F>::uninit(client, self.n1);
-        self.solver_11.solve(client, &b1, &mut y1)?;
-        // g_S = b2 - A_21 * y1
-        csr_spmv_op(
-            client,
-            Transpose::NoTrans,
-            F::new(-1.0),
-            &self.a21,
-            &y1,
-            F::new(1.0),
-            &mut b2,
-        )?;
-        Ok(b2)
     }
 
     /// Back-substitutes a solved Schur/interface vector `x₂` (length `n₂`, solving `S x₂ = g_S`)
     /// to recover the complete solution vector `x` (length `n`) in original matrix ordering.
     ///
     /// Computes the interior solution `x₁ = A₁₁⁻¹ (b₁ - A₁₂ x₂)` on GPU using the cached
-    /// interior factorization, then scatters both `x₁` and `x₂` into `x_full`.
+    /// interior factorization and writes both `x₁` and `x₂` into `x_full`.
     ///
     /// # Parameters
     ///
-    /// - `client`: Compute client used for gather, SpMV, interior solve, and scatter kernels.
+    /// - `client`: Compute client used for GPU substitution kernels.
     /// - `b`: Full right-hand-side device vector of length `n` in original matrix ordering.
     /// - `x2`: Solved Schur/boundary device vector of length `n₂` ordered according to
     ///   `schur_indices`.
@@ -2959,53 +3085,59 @@ impl<F: Float + CubeElement + num_traits::Float> SparseSchurSolver<F> {
                 actual: x_full.len(),
             });
         }
-        let mut rhs1 = DeviceVec::<F>::uninit(client, self.n1);
-        let (c1, d1) = grid_2d_for_threads(self.n1, WORKGROUP_SIZE);
-        let (c2, d2) = grid_2d_for_threads(self.n2, WORKGROUP_SIZE);
-        unsafe {
-            gather_vec_u32_kernel::launch_unchecked::<F>(
-                client,
-                c1.clone(),
-                d1,
-                b.as_arg(),
-                BufferArg::from_raw_parts(self.interior_indices_dev.clone(), self.n1),
-                rhs1.as_arg(),
-                self.n1 as u32,
-            );
-        }
-        csr_spmv_op(
-            client,
-            Transpose::NoTrans,
-            F::new(-1.0),
-            &self.a12,
-            x2,
-            F::new(1.0),
-            &mut rhs1,
-        )?;
-        let mut x1 = DeviceVec::<F>::uninit(client, self.n1);
-        self.solver_11.solve(client, &rhs1, &mut x1)?;
+        match &mut self.backend {
+            SchurBackend::Cholesky(solver) => solver.back_substitute_schur(client, b, x2, x_full),
+            SchurBackend::Ldlt(solver) => solver.back_substitute_schur(client, b, x2, x_full),
+            SchurBackend::Lu(lu) => {
+                let mut rhs1 = DeviceVec::<F>::uninit(client, self.n1);
+                let (c1, d1) = grid_2d_for_threads(self.n1, WORKGROUP_SIZE);
+                let (c2, d2) = grid_2d_for_threads(self.n2, WORKGROUP_SIZE);
+                unsafe {
+                    gather_vec_u32_kernel::launch_unchecked::<F>(
+                        client,
+                        c1.clone(),
+                        d1,
+                        b.as_arg(),
+                        BufferArg::from_raw_parts(lu.interior_indices_dev.clone(), self.n1),
+                        rhs1.as_arg(),
+                        self.n1 as u32,
+                    );
+                }
+                csr_spmv_op(
+                    client,
+                    Transpose::NoTrans,
+                    F::new(-1.0),
+                    &lu.a12,
+                    x2,
+                    F::new(1.0),
+                    &mut rhs1,
+                )?;
+                let mut x1 = DeviceVec::<F>::uninit(client, self.n1);
+                lu.solver_11.solve(client, &rhs1, &mut x1)?;
 
-        unsafe {
-            scatter_vec_u32_kernel::launch_unchecked::<F>(
-                client,
-                c1,
-                d1,
-                x1.as_arg(),
-                BufferArg::from_raw_parts(self.interior_indices_dev.clone(), self.n1),
-                x_full.as_arg(),
-                self.n1 as u32,
-            );
-            scatter_vec_u32_kernel::launch_unchecked::<F>(
-                client,
-                c2,
-                d2,
-                x2.as_arg(),
-                BufferArg::from_raw_parts(self.schur_indices_dev.clone(), self.n2),
-                x_full.as_arg(),
-                self.n2 as u32,
-            );
+                unsafe {
+                    scatter_vec_u32_kernel::launch_unchecked::<F>(
+                        client,
+                        c1,
+                        d1,
+                        x1.as_arg(),
+                        BufferArg::from_raw_parts(lu.interior_indices_dev.clone(), self.n1),
+                        x_full.as_arg(),
+                        self.n1 as u32,
+                    );
+                    scatter_vec_u32_kernel::launch_unchecked::<F>(
+                        client,
+                        c2,
+                        d2,
+                        x2.as_arg(),
+                        BufferArg::from_raw_parts(lu.schur_indices_dev.clone(), self.n2),
+                        x_full.as_arg(),
+                        self.n2 as u32,
+                    );
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 }
 

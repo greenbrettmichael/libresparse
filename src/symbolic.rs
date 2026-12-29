@@ -145,6 +145,11 @@ pub struct SymbolicCholesky {
     pub(crate) max_fwd_work_len: usize,
     pub(crate) max_front_size: usize,
     pub(crate) nnz_l_true: usize,
+    /// Number of trailing uneliminated Schur-complement columns (`0` for standard full Cholesky/LDLᵀ).
+    /// When `> 0`, the final supernode `snodes[ns - 1]` covers `[n - schur_dim .. n)` on its own
+    /// dedicated top level `level_snodes[num_levels - 1]` and receives child extend-add updates
+    /// without being factorized.
+    pub(crate) schur_dim: usize,
 }
 
 impl SymbolicCholesky {
@@ -259,6 +264,7 @@ impl SymbolicCholesky {
                 max_fwd_work_len: 0,
                 max_front_size: 0,
                 nnz_l_true: 0,
+                schur_dim: 0,
             });
         }
 
@@ -368,22 +374,16 @@ impl SymbolicCholesky {
         // 6. Relaxed supernode amalgamation (preserves contiguous post-ordered columns and
         //    multifrontal subset property U_c ⊆ R_parent).
         let (final_starts, final_ncols, final_parent, final_rows) =
-            amalgamate_supernodes(raw_starts, raw_ncols, raw_parent, raw_rows, config);
+            amalgamate_supernodes(raw_starts, raw_ncols, raw_parent, raw_rows, config, NONE);
         let ns = final_starts.len();
 
-        // Rebuild column -> final supernode map and children lists.
-        let mut col_to_snode = vec![0usize; n];
+        // Rebuild children lists & compute elimination-tree levels (bottom-up).
         let mut children = vec![Vec::<usize>::new(); ns];
         for s in 0..ns {
-            let start = final_starts[s];
-            let end = start + final_ncols[s];
-            col_to_snode[start..end].fill(s);
             if final_parent[s] != NONE {
                 children[final_parent[s]].push(s);
             }
         }
-
-        // 7. Compute elimination-tree levels (bottom-up).
         let mut snode_level = vec![0usize; ns];
         let mut num_levels = 0usize;
         for s in 0..ns {
@@ -394,6 +394,302 @@ impl SymbolicCholesky {
             snode_level[s] = lvl;
             num_levels = num_levels.max(lvl + 1);
         }
+
+        Ok(Self::finalize_symbolic(
+            n,
+            nnz_a,
+            row_ptr,
+            col_ind,
+            perm,
+            inv_perm,
+            final_starts,
+            final_ncols,
+            final_parent,
+            final_rows,
+            children,
+            snode_level,
+            num_levels,
+            nnz_l_true,
+            0,
+        ))
+    }
+
+    /// Constrained-ordering multifrontal symbolic analysis for symmetric Schur complement mode.
+    ///
+    /// Orders interior DOFs `interior_indices` (`0..n1`) first using `ordering` on the induced
+    /// `A_11` subgraph (post-ordered strictly within `0..n1`), and pins `schur_indices` (`n1..n`)
+    /// last in exact caller order as a single uneliminated root supernode `s_root = ns - 1` on its
+    /// own dedicated top level `num_levels - 1`. All interior supernodes connected to `I_2`
+    /// extend-add their contribution blocks directly into `s_root`, yielding the exact lower
+    /// triangle of `S = A_22 - A_21 A_11^{-1} A_12` without materializing a dense `n1 × n2` RHS.
+    pub(crate) fn analyze_schur_with_config(
+        n: usize,
+        row_ptr: &[i32],
+        col_ind: &[i32],
+        interior_indices: &[usize],
+        schur_indices: &[usize],
+        ordering: Ordering,
+        config: SupernodeConfig,
+    ) -> Result<Self> {
+        validate_csr_pattern(n, row_ptr, col_ind)?;
+        let nnz_a = row_ptr[n] as usize;
+        let n1 = interior_indices.len();
+        let n2 = schur_indices.len();
+        debug_assert_eq!(n1 + n2, n);
+        debug_assert!(n1 > 0 && n2 > 0);
+
+        // 1. Build full symmetric undirected adjacency and induced A_11 adjacency.
+        let adj = build_symmetric_adjacency(n, row_ptr, col_ind);
+        let mut orig_to_i1 = vec![NONE; n];
+        for (idx1, &orig) in interior_indices.iter().enumerate() {
+            orig_to_i1[orig] = idx1;
+        }
+        let mut adj_11 = vec![Vec::<usize>::new(); n1];
+        for (u1, &orig_u) in interior_indices.iter().enumerate() {
+            for &orig_v in &adj[orig_u] {
+                let v1 = orig_to_i1[orig_v];
+                if v1 != NONE {
+                    adj_11[u1].push(v1);
+                }
+            }
+            adj_11[u1].sort_unstable();
+        }
+
+        // 2. Compute halo-aware constrained fill-reducing ordering strictly on interior block A_11,
+        //    retaining Schur boundary neighbors `I_2` as uneliminated halo vertices so interior
+        //    vertices adjacent to `I_2` preserve their true external degree and are eliminated after
+        //    strictly interior vertices. For `Ordering::Auto`, also evaluate the ND heuristic on the
+        //    full graph `A` so removing `n2` Schur DOFs does not push a mesh just below the ND
+        //    threshold into a taller AMD tree.
+        let perm_11_init: Vec<usize> = match ordering {
+            Ordering::Auto => {
+                let use_nd = (n1 >= 4_096
+                    && crate::ordering::should_use_nested_dissection(n, &adj))
+                    || crate::ordering::should_use_nested_dissection(n1, &adj_11);
+                let orig_perm = if use_nd {
+                    crate::ordering::nested_dissection_order_subset(n, &adj, interior_indices)
+                } else {
+                    crate::ordering::amd_order_subset_with_halo(n, &adj, interior_indices)
+                };
+                orig_perm.into_iter().map(|u| orig_to_i1[u]).collect()
+            }
+            Ordering::Natural => (0..n1).collect(),
+            Ordering::Amd | Ordering::Colamd => {
+                crate::ordering::amd_order_subset_with_halo(n, &adj, interior_indices)
+                    .into_iter()
+                    .map(|u| orig_to_i1[u])
+                    .collect()
+            }
+            Ordering::NestedDissection => {
+                crate::ordering::nested_dissection_order_subset(n, &adj, interior_indices)
+                    .into_iter()
+                    .map(|u| orig_to_i1[u])
+                    .collect()
+            }
+            Ordering::Rcm => crate::ordering::rcm_order(n1, &adj_11),
+            Ordering::Custom(p) => {
+                validate_permutation(n1, &p)?;
+                p
+            }
+        };
+
+        // 3. Post-order A_11's elimination tree strictly within 0..n1 so interior and Schur
+        //    columns never interleave, then append schur_indices verbatim at [n1..n).
+        let inv_11_init = invert_permutation(&perm_11_init);
+        let parent_11_init = elimination_tree(n1, &adj_11, &perm_11_init, &inv_11_init);
+        let post_11 = postorder_etree(n1, &parent_11_init);
+
+        let mut perm_11 = vec![0usize; n1];
+        for i in 0..n1 {
+            perm_11[i] = perm_11_init[post_11[i]];
+        }
+        let inv_11 = invert_permutation(&perm_11);
+        let parent_11 = elimination_tree(n1, &adj_11, &perm_11, &inv_11);
+
+        let mut perm = Vec::with_capacity(n);
+        for &u1 in &perm_11 {
+            perm.push(interior_indices[u1]);
+        }
+        perm.extend_from_slice(schur_indices);
+        let inv_perm = invert_permutation(&perm);
+
+        // Full lower adjacency under constrained perm (interior cols include both interior & Schur rows).
+        let lower_adj = build_ordered_lower_adjacency(n, &adj, &perm, &inv_perm);
+
+        // Propagate which interior subtrees connect to any Schur vertex (>= n1).
+        let mut touches_schur = vec![false; n1];
+        for j in 0..n1 {
+            if lower_adj[j].iter().any(|&r| r >= n1) {
+                touches_schur[j] = true;
+            }
+            if touches_schur[j] && parent_11[j] != NONE {
+                touches_schur[parent_11[j]] = true;
+            }
+        }
+
+        // Constrained elimination tree: interior non-roots keep parent_11[j]; interior roots that
+        // connect to I_2 attach to column n1 (the forced Schur root supernode); disconnected
+        // interior roots remain NONE.
+        let mut parent = vec![NONE; n1];
+        for j in 0..n1 {
+            if parent_11[j] != NONE {
+                parent[j] = parent_11[j];
+            } else if touches_schur[j] {
+                parent[j] = n1;
+            }
+        }
+
+        // 4. Exact Gilbert–Ng–Peyton column counts on interior columns 0..n1 (O(nnz) time & O(n) space).
+        let col_cnt = column_counts_prefix(n, n1, &parent, &lower_adj);
+        let nnz_l_true: usize = col_cnt.iter().sum::<usize>() + n2 * (n2 + 1) / 2;
+
+        // Fundamental supernodes strictly within 0..n1, plus one forced uneliminated root
+        // supernode covering [n1..n).
+        let mut snode_of_col = vec![0usize; n];
+        let mut raw_starts = Vec::new();
+        let mut raw_ncols = Vec::new();
+        {
+            let mut j = 0usize;
+            while j < n1 {
+                let s = raw_starts.len();
+                let start = j;
+                snode_of_col[j] = s;
+                while j + 1 < n1 && parent[j] == j + 1 && col_cnt[j] == col_cnt[j + 1] + 1 {
+                    j += 1;
+                    snode_of_col[j] = s;
+                }
+                raw_starts.push(start);
+                raw_ncols.push(j - start + 1);
+                j += 1;
+            }
+        }
+        let raw_schur_snode = raw_starts.len();
+        snode_of_col[n1..n].fill(raw_schur_snode);
+        raw_starts.push(n1);
+        raw_ncols.push(n2);
+        let num_raw = raw_starts.len();
+
+        let mut raw_parent = vec![NONE; num_raw];
+        let mut raw_children = vec![Vec::<usize>::new(); num_raw];
+        for s in 0..raw_schur_snode {
+            let last_col = raw_starts[s] + raw_ncols[s] - 1;
+            let p_col = parent[last_col];
+            if p_col != NONE {
+                let ps = snode_of_col[p_col];
+                raw_parent[s] = ps;
+                raw_children[ps].push(s);
+            }
+        }
+
+        // 5. Exact row sets bottom-up for interior supernodes; full [n1..n) for Schur root.
+        let mut raw_rows: Vec<Vec<usize>> = vec![Vec::new(); num_raw];
+        let mut mark = vec![NONE; n];
+        for s in 0..raw_schur_snode {
+            let c0 = raw_starts[s];
+            let c1 = c0 + raw_ncols[s];
+            let mut rows = Vec::with_capacity(col_cnt[c0]);
+            for (col, m) in mark.iter_mut().enumerate().take(c1).skip(c0) {
+                rows.push(col);
+                *m = s;
+            }
+            for adj_col in &lower_adj[c0..c1] {
+                for &r in adj_col {
+                    if r >= c1 && mark[r] != s {
+                        mark[r] = s;
+                        rows.push(r);
+                    }
+                }
+            }
+            for &ch in &raw_children[s] {
+                let ch_ncols = raw_ncols[ch];
+                for &r in &raw_rows[ch][ch_ncols..] {
+                    if r >= c1 && mark[r] != s {
+                        mark[r] = s;
+                        rows.push(r);
+                    }
+                }
+            }
+            rows[raw_ncols[s]..].sort_unstable();
+            raw_rows[s] = rows;
+        }
+        raw_rows[raw_schur_snode] = (n1..n).collect();
+
+        // 6. Relaxed amalgamation strictly within interior supernodes (never merges into [n1..n)).
+        let (final_starts, final_ncols, final_parent, final_rows) =
+            amalgamate_supernodes(raw_starts, raw_ncols, raw_parent, raw_rows, config, n1);
+        let ns = final_starts.len();
+        let schur_snode = ns - 1;
+        debug_assert_eq!(final_starts[schur_snode], n1);
+        debug_assert_eq!(final_ncols[schur_snode], n2);
+        debug_assert_eq!(final_rows[schur_snode].len(), n2);
+        debug_assert_eq!(final_parent[schur_snode], NONE);
+
+        // 7. Assign levels to interior supernodes, then place s_root on its own dedicated final level.
+        let mut children = vec![Vec::<usize>::new(); ns];
+        for s in 0..ns {
+            if final_parent[s] != NONE {
+                children[final_parent[s]].push(s);
+            }
+        }
+        let mut snode_level = vec![0usize; ns];
+        let mut num_interior_levels = 0usize;
+        for s in 0..schur_snode {
+            let mut lvl = 0usize;
+            for &ch in &children[s] {
+                lvl = lvl.max(snode_level[ch] + 1);
+            }
+            snode_level[s] = lvl;
+            num_interior_levels = num_interior_levels.max(lvl + 1);
+        }
+        snode_level[schur_snode] = num_interior_levels;
+        let num_levels = num_interior_levels + 1;
+
+        Ok(Self::finalize_symbolic(
+            n,
+            nnz_a,
+            row_ptr,
+            col_ind,
+            perm,
+            inv_perm,
+            final_starts,
+            final_ncols,
+            final_parent,
+            final_rows,
+            children,
+            snode_level,
+            num_levels,
+            nnz_l_true,
+            n2,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_symbolic(
+        n: usize,
+        nnz_a: usize,
+        row_ptr: &[i32],
+        col_ind: &[i32],
+        perm: Vec<usize>,
+        inv_perm: Vec<usize>,
+        final_starts: Vec<usize>,
+        final_ncols: Vec<usize>,
+        final_parent: Vec<usize>,
+        final_rows: Vec<Vec<usize>>,
+        children: Vec<Vec<usize>>,
+        snode_level: Vec<usize>,
+        num_levels: usize,
+        nnz_l_true: usize,
+        schur_dim: usize,
+    ) -> Self {
+        let ns = final_starts.len();
+
+        let mut col_to_snode = vec![0usize; n];
+        for s in 0..ns {
+            let start = final_starts[s];
+            let end = start + final_ncols[s];
+            col_to_snode[start..end].fill(s);
+        }
+
         let mut level_snodes = vec![Vec::<usize>::new(); num_levels];
         for (s, &lvl) in snode_level.iter().enumerate() {
             level_snodes[lvl].push(s);
@@ -541,7 +837,7 @@ impl SymbolicCholesky {
             &final_rows,
         );
 
-        Ok(Self {
+        Self {
             n,
             nnz_a,
             perm,
@@ -560,7 +856,8 @@ impl SymbolicCholesky {
             max_fwd_work_len,
             max_front_size,
             nnz_l_true,
-        })
+            schur_dim,
+        }
     }
 
     /// Return the matrix dimension `n` of the analyzed `n × n` symmetric matrix `A`.
@@ -1038,14 +1335,99 @@ pub fn column_counts(n: usize, parent: &[usize], lower_adj: &[Vec<usize>]) -> Ve
     col_cnt
 }
 
+/// Exact Gilbert–Ng–Peyton column counts on the interior prefix `0..n1` of a constrained Schur
+/// factorization where interior roots connected to `[n1..n)` attach to virtual root `n1`.
+///
+/// Runs in `O(nnz(A) · α(n1) + n)` time and `O(n)` memory without materializing a dense clique on
+/// `[n1..n)`.
+fn column_counts_prefix(
+    n: usize,
+    n1: usize,
+    parent: &[usize],
+    lower_adj: &[Vec<usize>],
+) -> Vec<usize> {
+    let mut first = vec![NONE; n1];
+    for j in 0..n1 {
+        let mut r = j;
+        while r < n1 && first[r] == NONE {
+            first[r] = j;
+            r = parent[r];
+        }
+    }
+
+    let mut uf_parent: Vec<usize> = (0..=n1).collect();
+    let mut uf_ancestor: Vec<usize> = (0..=n1).collect();
+
+    fn find(x: usize, uf_parent: &mut [usize]) -> usize {
+        let mut r = x;
+        while uf_parent[r] != r {
+            r = uf_parent[r];
+        }
+        let mut cur = x;
+        while uf_parent[cur] != r {
+            let nxt = uf_parent[cur];
+            uf_parent[cur] = r;
+            cur = nxt;
+        }
+        r
+    }
+
+    let mut delta = vec![0isize; n1 + 1];
+    for j in 0..n1 {
+        delta[j] = if first[j] == j { 1 } else { 0 };
+    }
+    let mut max_first = vec![NONE; n];
+    let mut prev_leaf = vec![NONE; n];
+
+    for j in 0..n1 {
+        for &i in &lower_adj[j] {
+            if max_first[i] == NONE || first[j] > max_first[i] {
+                max_first[i] = first[j];
+                let qprev = prev_leaf[i];
+                prev_leaf[i] = j;
+                delta[j] += 1;
+                if qprev != NONE {
+                    let root = find(qprev, &mut uf_parent);
+                    let lca = uf_ancestor[root];
+                    delta[lca] -= 1;
+                }
+            }
+        }
+        let p = parent[j];
+        if p != NONE {
+            debug_assert!(p <= n1);
+            let rj = find(j, &mut uf_parent);
+            let rp = find(p, &mut uf_parent);
+            uf_parent[rj] = rp;
+            uf_ancestor[rp] = p;
+        }
+    }
+
+    let mut col_cnt = vec![0usize; n1];
+    for j in 0..n1 {
+        let cnt = delta[j];
+        debug_assert!(cnt >= 1, "column count must be >= 1 at col {j}, got {cnt}");
+        col_cnt[j] = cnt as usize;
+        let p = parent[j];
+        if p < n1 {
+            delta[p] += cnt - 1;
+        }
+    }
+    col_cnt
+}
+
 /// Relaxed supernode amalgamation preserving contiguous post-ordered columns and the
 /// multifrontal subset invariant `U_c ⊆ R_{parent(c)}`.
+///
+/// Any supernode with `starts[p] >= protected_col_start` (used for the forced uneliminated Schur
+/// root supernode) is never merged with its children.
 fn amalgamate_supernodes(
     raw_starts: Vec<usize>,
     raw_ncols: Vec<usize>,
     raw_parent: Vec<usize>,
     raw_rows: Vec<Vec<usize>>,
     config: SupernodeConfig,
+    protected_col_start: usize,
 ) -> (Vec<usize>, Vec<usize>, Vec<usize>, Vec<Vec<usize>>) {
     let num_raw = raw_starts.len();
     if num_raw <= 1 {
@@ -1089,6 +1471,11 @@ fn amalgamate_supernodes(
         }
         let p = find_host(p_raw, &mut host);
         parent[s] = p;
+
+        // Never merge an interior supernode into a protected Schur root supernode.
+        if starts[p] >= protected_col_start {
+            continue;
+        }
 
         // Columns must be strictly contiguous: s ends right where p starts.
         if starts[s] + ncols[s] != starts[p] {

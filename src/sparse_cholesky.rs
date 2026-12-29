@@ -153,6 +153,48 @@ fn scatter_a_to_l_kernel<F: Float>(
     }
 }
 
+/// Copies and symmetrizes the lower triangle of an uneliminated Schur root supernode
+/// (`l_values[val_offset .. + n2 * n2]`, column-major `ld = n2`) into a full dense `n2 × n2`
+/// column-major matrix `dst` (`ld = ld_dst`).
+#[cube(launch_unchecked)]
+pub(crate) fn symmetrize_lower_snode_to_dense_kernel<F: Float>(
+    l_values: &[F],
+    val_offset: u32,
+    n2: u32,
+    dst: &mut [F],
+    ld_dst: u32,
+) {
+    let row = (CUBE_POS_X * CUBE_DIM_X + UNIT_POS_X) as usize;
+    let col = (CUBE_POS_Y * CUBE_DIM_Y + UNIT_POS_Y) as usize;
+    let m = n2 as usize;
+    if row < m && col < m {
+        let r_lo = if row >= col { row } else { col };
+        let c_lo = if row >= col { col } else { row };
+        let val = l_values[val_offset as usize + r_lo + c_lo * m];
+        dst[row + col * (ld_dst as usize)] = val;
+    }
+}
+
+/// Copies `len` contiguous elements from `src[src_off..src_off+len]` to `dst[dst_off..dst_off+len]`.
+#[cube(launch_unchecked)]
+pub(crate) fn copy_subslice_kernel<F: Float>(
+    src: &[F],
+    src_off: u32,
+    dst: &mut [F],
+    dst_off: u32,
+    len: u32,
+) {
+    let mut i = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let s_base = src_off as usize;
+    let d_base = dst_off as usize;
+    let limit = len as usize;
+    while i < limit {
+        dst[d_base + i] = src[s_base + i];
+        i += stride;
+    }
+}
+
 /// Zero strictly lower-triangular `64x64` contribution-block tiles (`[cb_off, m_off, bi, bj]`
 /// with `bj <= bi`) in one batched launch per level (`CubeDim::new_2d(32, 8)` = 256 threads).
 /// Halves global memory write traffic relative to zeroing the full `m_off * m_off` square.
@@ -4641,19 +4683,34 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
             }
             let has_small_ext = !small_by_parent.is_empty();
 
+            let is_schur_root_lvl = symbolic.schur_dim > 0 && lvl + 1 == num_levels;
             let fused_trsm_max_moff = if symbolic.level_snodes[lvl].len() < 64 {
                 64usize
             } else {
                 FUSED_TRSM_MAX_MOFF
             };
-            for &s in &symbolic.level_snodes[lvl] {
-                let sm = &symbolic.snodes[s];
-                let m_off = sm.nrows - sm.ncols;
+            if !is_schur_root_lvl {
+                for &s in &symbolic.level_snodes[lvl] {
+                    let sm = &symbolic.snodes[s];
+                    let m_off = sm.nrows - sm.ncols;
 
-                if m_off > 0 && cb_touched[s] {
-                    if let Some((zero_cb, _)) = small_by_parent.get_mut(&s) {
-                        if m_off <= 256 {
-                            *zero_cb = true;
+                    if m_off > 0 && cb_touched[s] {
+                        if let Some((zero_cb, _)) = small_by_parent.get_mut(&s) {
+                            if m_off <= 256 {
+                                *zero_cb = true;
+                            } else {
+                                let nt = m_off.div_ceil(SYRK64_TILE);
+                                for bi in 0..nt {
+                                    for bj in 0..=bi {
+                                        zero_tiles_flat.push(sm.cb_offset as u32);
+                                        zero_tiles_flat.push(m_off as u32);
+                                        zero_tiles_flat.push(bi as u32);
+                                        zero_tiles_flat.push(bj as u32);
+                                    }
+                                }
+                            }
+                        } else if has_small_ext && m_off <= 128 {
+                            small_by_parent.insert(s, (true, Vec::new()));
                         } else {
                             let nt = m_off.div_ceil(SYRK64_TILE);
                             for bi in 0..nt {
@@ -4665,48 +4722,36 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
                                 }
                             }
                         }
-                    } else if has_small_ext && m_off <= 128 {
-                        small_by_parent.insert(s, (true, Vec::new()));
+                    }
+
+                    if sm.ncols <= SMALL_SNODE_COLS && m_off <= fused_trsm_max_moff {
+                        panel_small.push(s as u32);
                     } else {
-                        let nt = m_off.div_ceil(SYRK64_TILE);
-                        for bi in 0..nt {
-                            for bj in 0..=bi {
-                                zero_tiles_flat.push(sm.cb_offset as u32);
-                                zero_tiles_flat.push(m_off as u32);
-                                zero_tiles_flat.push(bi as u32);
-                                zero_tiles_flat.push(bj as u32);
+                        panel_large.push(s);
+                    }
+
+                    if sm.ncols <= SMALL_SNODE_COLS && m_off <= SOLVE_SMALL_MAX_MOFF {
+                        solve_small.push(s as u32);
+                    } else {
+                        solve_large.push(s);
+                        if sm.ncols <= SOLVE_TRSV_MAX_COLS {
+                            solve_med_trsv.push(s as u32);
+                        } else {
+                            solve_huge_trsv.push(s);
+                        }
+                        if m_off > 0 {
+                            let mut r0 = 0usize;
+                            while r0 < m_off {
+                                solve_fwd_gemv_flat.push(s as u32);
+                                solve_fwd_gemv_flat.push(r0 as u32);
+                                r0 += SOLVE_FWD_GEMV_ROWS;
                             }
-                        }
-                    }
-                }
-
-                if sm.ncols <= SMALL_SNODE_COLS && m_off <= fused_trsm_max_moff {
-                    panel_small.push(s as u32);
-                } else {
-                    panel_large.push(s);
-                }
-
-                if sm.ncols <= SMALL_SNODE_COLS && m_off <= SOLVE_SMALL_MAX_MOFF {
-                    solve_small.push(s as u32);
-                } else {
-                    solve_large.push(s);
-                    if sm.ncols <= SOLVE_TRSV_MAX_COLS {
-                        solve_med_trsv.push(s as u32);
-                    } else {
-                        solve_huge_trsv.push(s);
-                    }
-                    if m_off > 0 {
-                        let mut r0 = 0usize;
-                        while r0 < m_off {
-                            solve_fwd_gemv_flat.push(s as u32);
-                            solve_fwd_gemv_flat.push(r0 as u32);
-                            r0 += SOLVE_FWD_GEMV_ROWS;
-                        }
-                        let mut c0 = 0usize;
-                        while c0 < sm.ncols {
-                            solve_bwd_gemv_flat.push(s as u32);
-                            solve_bwd_gemv_flat.push(c0 as u32);
-                            c0 += SOLVE_BWD_GEMV_COLS;
+                            let mut c0 = 0usize;
+                            while c0 < sm.ncols {
+                                solve_bwd_gemv_flat.push(s as u32);
+                                solve_bwd_gemv_flat.push(c0 as u32);
+                                c0 += SOLVE_BWD_GEMV_COLS;
+                            }
                         }
                     }
                 }
@@ -6087,7 +6132,8 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
         y_buf: RawBuf<'_>,
         work_buf: RawBuf<'_>,
         nrhs: usize,
-        forward_only: bool,
+        run_forward: bool,
+        run_backward: bool,
     ) {
         let n = self.symbolic.dim();
         let l_buf = RawBuf::new(&self.l_values, self.symbolic.l_total_elems.max(1));
@@ -6100,60 +6146,102 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
         let use_batched_vec = nrhs <= SOLVE_BATCHED_MAX_NRHS;
 
         // 1. Forward solve L * w = P b (bottom-up across levels).
-        for lvl in &self.levels {
-            if let Some((ref ids, count)) = lvl.solve_small {
-                unsafe {
-                    batched_fwd_snode_kernel::launch_unchecked::<F>(
-                        client,
-                        grid_2d_for_blocks(count, nrhs),
-                        CubeDim::new_1d(SMALL_SNODE_COLS as u32),
-                        l_buf.as_arg(),
-                        y_buf.as_arg(),
-                        work_buf.as_arg(),
-                        BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        BufferArg::from_raw_parts(ids.clone(), count),
-                        count as u32,
-                        n as u32,
-                        ld_work as u32,
-                        use_plane,
-                    );
-                }
-            }
-            if use_batched_vec {
-                if let Some((ref ids, count)) = lvl.solve_med_trsv {
+        if run_forward {
+            for lvl in &self.levels {
+                if let Some((ref ids, count)) = lvl.solve_small {
                     unsafe {
-                        batched_snode_trsv_kernel::launch_unchecked::<F>(
+                        batched_fwd_snode_kernel::launch_unchecked::<F>(
                             client,
                             grid_2d_for_blocks(count, nrhs),
-                            CubeDim::new_1d(WORKGROUP_SIZE),
+                            CubeDim::new_1d(SMALL_SNODE_COLS as u32),
                             l_buf.as_arg(),
                             y_buf.as_arg(),
+                            work_buf.as_arg(),
                             BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
                             BufferArg::from_raw_parts(ids.clone(), count),
                             count as u32,
                             n as u32,
-                            false,
+                            ld_work as u32,
                             use_plane,
-                            sred_len,
                         );
                     }
                 }
-                for &s in &lvl.solve_huge_trsv {
-                    let sm = &self.symbolic.snodes[s];
-                    if nrhs == 1 {
-                        trsv_submatrix::<F>(
-                            client,
-                            Uplo::Lower,
-                            Transpose::NoTrans,
-                            Diag::NonUnit,
-                            sm.ncols,
-                            l_buf,
-                            sm.val_offset,
-                            sm.nrows,
-                            y_buf,
-                            sm.col_start,
-                        );
-                    } else {
+                if use_batched_vec {
+                    if let Some((ref ids, count)) = lvl.solve_med_trsv {
+                        unsafe {
+                            batched_snode_trsv_kernel::launch_unchecked::<F>(
+                                client,
+                                grid_2d_for_blocks(count, nrhs),
+                                CubeDim::new_1d(WORKGROUP_SIZE),
+                                l_buf.as_arg(),
+                                y_buf.as_arg(),
+                                BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                                BufferArg::from_raw_parts(ids.clone(), count),
+                                count as u32,
+                                n as u32,
+                                false,
+                                use_plane,
+                                sred_len,
+                            );
+                        }
+                    }
+                    for &s in &lvl.solve_huge_trsv {
+                        let sm = &self.symbolic.snodes[s];
+                        if nrhs == 1 {
+                            trsv_submatrix::<F>(
+                                client,
+                                Uplo::Lower,
+                                Transpose::NoTrans,
+                                Diag::NonUnit,
+                                sm.ncols,
+                                l_buf,
+                                sm.val_offset,
+                                sm.nrows,
+                                y_buf,
+                                sm.col_start,
+                            );
+                        } else {
+                            trsm_submatrix(
+                                client,
+                                Side::Left,
+                                Uplo::Lower,
+                                Transpose::NoTrans,
+                                Diag::NonUnit,
+                                sm.ncols,
+                                nrhs,
+                                F::new(1.0),
+                                l_buf,
+                                sm.val_offset,
+                                sm.nrows,
+                                y_buf,
+                                sm.col_start,
+                                n,
+                            );
+                        }
+                    }
+                    if let Some((ref tiles, num_tiles)) = lvl.solve_fwd_gemv_tiles {
+                        unsafe {
+                            batched_snode_fwd_gemv_kernel::launch_unchecked::<F>(
+                                client,
+                                grid_2d_for_blocks(num_tiles, nrhs),
+                                CubeDim::new_2d(
+                                    SOLVE_FWD_GEMV_ROWS as u32,
+                                    SOLVE_FWD_GEMV_KSLICES as u32,
+                                ),
+                                l_buf.as_arg(),
+                                y_buf.as_arg(),
+                                work_buf.as_arg(),
+                                BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                                BufferArg::from_raw_parts(tiles.clone(), num_tiles * 2),
+                                num_tiles as u32,
+                                n as u32,
+                                ld_work as u32,
+                            );
+                        }
+                    }
+                } else {
+                    for &s in &lvl.solve_large {
+                        let sm = &self.symbolic.snodes[s];
                         trsm_submatrix(
                             client,
                             Side::Left,
@@ -6170,96 +6258,56 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
                             sm.col_start,
                             n,
                         );
+                        let m_off = sm.nrows - sm.ncols;
+                        if m_off > 0 {
+                            gemm_submatrix(
+                                client,
+                                Transpose::NoTrans,
+                                Transpose::NoTrans,
+                                m_off,
+                                nrhs,
+                                sm.ncols,
+                                F::new(1.0),
+                                l_buf,
+                                sm.val_offset + sm.ncols,
+                                sm.nrows,
+                                y_buf,
+                                sm.col_start,
+                                n,
+                                F::new(0.0),
+                                work_buf,
+                                sm.fwd_work_offset,
+                                ld_work,
+                            );
+                        }
                     }
                 }
-                if let Some((ref tiles, num_tiles)) = lvl.solve_fwd_gemv_tiles {
+
+                if let Some(ref fg) = lvl.fwd_gather {
+                    let blocks = fg.num_targets.div_ceil(WORKGROUP_SIZE as usize);
+                    let src_len = fg.num_targets.max(1);
+                    let rp_len = fg.num_targets + 1;
+                    let idx_len = fg.src_indices_len.max(1);
                     unsafe {
-                        batched_snode_fwd_gemv_kernel::launch_unchecked::<F>(
+                        level_fwd_gather_sub_kernel::launch_unchecked::<F>(
                             client,
-                            grid_2d_for_blocks(num_tiles, nrhs),
-                            CubeDim::new_2d(
-                                SOLVE_FWD_GEMV_ROWS as u32,
-                                SOLVE_FWD_GEMV_KSLICES as u32,
-                            ),
-                            l_buf.as_arg(),
+                            grid_2d_for_blocks(blocks, nrhs),
+                            CubeDim::new_1d(WORKGROUP_SIZE),
                             y_buf.as_arg(),
                             work_buf.as_arg(),
-                            BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                            BufferArg::from_raw_parts(tiles.clone(), num_tiles * 2),
-                            num_tiles as u32,
+                            BufferArg::from_raw_parts(fg.target_rows.clone(), src_len),
+                            BufferArg::from_raw_parts(fg.row_ptr.clone(), rp_len),
+                            BufferArg::from_raw_parts(fg.src_indices.clone(), idx_len),
+                            fg.num_targets as u32,
                             n as u32,
                             ld_work as u32,
                         );
                     }
                 }
-            } else {
-                for &s in &lvl.solve_large {
-                    let sm = &self.symbolic.snodes[s];
-                    trsm_submatrix(
-                        client,
-                        Side::Left,
-                        Uplo::Lower,
-                        Transpose::NoTrans,
-                        Diag::NonUnit,
-                        sm.ncols,
-                        nrhs,
-                        F::new(1.0),
-                        l_buf,
-                        sm.val_offset,
-                        sm.nrows,
-                        y_buf,
-                        sm.col_start,
-                        n,
-                    );
-                    let m_off = sm.nrows - sm.ncols;
-                    if m_off > 0 {
-                        gemm_submatrix(
-                            client,
-                            Transpose::NoTrans,
-                            Transpose::NoTrans,
-                            m_off,
-                            nrhs,
-                            sm.ncols,
-                            F::new(1.0),
-                            l_buf,
-                            sm.val_offset + sm.ncols,
-                            sm.nrows,
-                            y_buf,
-                            sm.col_start,
-                            n,
-                            F::new(0.0),
-                            work_buf,
-                            sm.fwd_work_offset,
-                            ld_work,
-                        );
-                    }
-                }
-            }
-
-            if let Some(ref fg) = lvl.fwd_gather {
-                let blocks = fg.num_targets.div_ceil(WORKGROUP_SIZE as usize);
-                let src_len = fg.num_targets.max(1);
-                let rp_len = fg.num_targets + 1;
-                let idx_len = fg.src_indices_len.max(1);
-                unsafe {
-                    level_fwd_gather_sub_kernel::launch_unchecked::<F>(
-                        client,
-                        grid_2d_for_blocks(blocks, nrhs),
-                        CubeDim::new_1d(WORKGROUP_SIZE),
-                        y_buf.as_arg(),
-                        work_buf.as_arg(),
-                        BufferArg::from_raw_parts(fg.target_rows.clone(), src_len),
-                        BufferArg::from_raw_parts(fg.row_ptr.clone(), rp_len),
-                        BufferArg::from_raw_parts(fg.src_indices.clone(), idx_len),
-                        fg.num_targets as u32,
-                        n as u32,
-                        ld_work as u32,
-                    );
-                }
             }
         }
 
-        if forward_only {
+        if !run_backward {
             return;
         }
 
@@ -6494,12 +6542,12 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
 
         let mut graph = core::mem::take(&mut self.solve_graph);
         let needs_clean_fallback = graph.execute_or_replay(client, self.graph_capture, || {
-            self.solve_permuted_in_place(client, y_buf, work_buf, 1, false);
+            self.solve_permuted_in_place(client, y_buf, work_buf, 1, true, true);
         });
         self.solve_graph = graph;
         if needs_clean_fallback {
             permute_in(&self.perm_dev);
-            self.solve_permuted_in_place(client, y_buf, work_buf, 1, false);
+            self.solve_permuted_in_place(client, y_buf, work_buf, 1, true, true);
         }
 
         // x = P^T * y
@@ -6614,7 +6662,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
             );
         }
 
-        self.solve_permuted_in_place(client, y_buf, work_buf, nrhs, false);
+        self.solve_permuted_in_place(client, y_buf, work_buf, nrhs, true, true);
 
         // X = P^T * Y
         unsafe {
@@ -6673,7 +6721,187 @@ impl<F: Float + CubeElement + num_traits::Float> SparseCholesky<F> {
             );
         }
 
-        self.solve_permuted_in_place(client, z.raw_buf(), work_buf, nrhs, true);
+        self.solve_permuted_in_place(client, z.raw_buf(), work_buf, nrhs, true, false);
+        Ok(())
+    }
+
+    /// Constrained-ordering multifrontal symbolic analysis for [`crate::SparseSchurSolver`]
+    /// (`SchurFactorKind::Cholesky`).
+    pub(crate) fn analyze_schur_pattern(
+        client: &Client,
+        a: &CsrMatrix<F>,
+        row_ptr: &[i32],
+        col_ind: &[i32],
+        interior_indices: &[usize],
+        schur_indices: &[usize],
+        ordering: Ordering,
+    ) -> Result<Self> {
+        let symbolic = SymbolicCholesky::analyze_schur_with_config(
+            a.nrows(),
+            row_ptr,
+            col_ind,
+            interior_indices,
+            schur_indices,
+            ordering,
+            SupernodeConfig::default(),
+        )?;
+        let mut solver = Self::from_symbolic(client, symbolic);
+        solver.expected_pattern_id = Some(a.pattern_id());
+        Ok(solver)
+    }
+
+    /// Numerically eliminate interior DOFs via multifrontal Cholesky and write the exact
+    /// symmetrized Schur complement `S = A₂₂ - A₂₁ A₁₁⁻¹ A₁₂` into `schur_out`.
+    pub(crate) fn factorize_schur_to_dense(
+        &mut self,
+        client: &Client,
+        a: &CsrMatrix<F>,
+        schur_out: &mut DenseMatrix<F>,
+    ) -> Result<()> {
+        let n2 = self.symbolic.schur_dim;
+        debug_assert!(n2 > 0);
+        debug_assert_eq!(schur_out.nrows(), n2);
+        debug_assert_eq!(schur_out.ncols(), n2);
+
+        self.factorized = false;
+        let status = self.factorize_device_status(client, a)?;
+
+        let s_root = self
+            .symbolic
+            .snodes
+            .last()
+            .expect("schur symbolic plan must have a root supernode");
+        let l_len = self.symbolic.l_total_elems.max(1);
+        let l_buf = RawBuf::new(&self.l_values, l_len);
+        let gx = n2.div_ceil(16) as u32;
+        unsafe {
+            symmetrize_lower_snode_to_dense_kernel::launch_unchecked::<F>(
+                client,
+                CubeCount::Static(gx, gx, 1),
+                CubeDim::new_2d(16, 16),
+                l_buf.as_arg(),
+                s_root.val_offset as u32,
+                n2 as u32,
+                schur_out.raw_buf().as_arg(),
+                schur_out.ld() as u32,
+            );
+        }
+
+        if let Err(err) = status.check(client) {
+            self.factorized = false;
+            return Err(err);
+        }
+        self.factorized = true;
+        Ok(())
+    }
+
+    /// Forward Schur elimination: `g_S = b₂ - A₂₁ A₁₁⁻¹ b₁` in a single bottom-up interior sweep.
+    pub(crate) fn forward_eliminate_schur(
+        &mut self,
+        client: &Client,
+        b: &DeviceVec<F>,
+    ) -> Result<DeviceVec<F>> {
+        let n = self.symbolic.dim();
+        let n2 = self.symbolic.schur_dim;
+        let n1 = n - n2;
+        let y_buf = RawBuf::new(&self.perm_vec, n);
+        let work_buf = RawBuf::new(&self.fwd_work, self.symbolic.max_fwd_work_len.max(1));
+        let blocks = n.div_ceil(WORKGROUP_SIZE as usize);
+
+        unsafe {
+            permute_mat_kernel::launch_unchecked::<F>(
+                client,
+                grid_2d_for_blocks(blocks, 1),
+                CubeDim::new_1d(WORKGROUP_SIZE),
+                BufferArg::from_raw_parts(b.handle().clone(), n),
+                y_buf.as_arg(),
+                BufferArg::from_raw_parts(self.perm_dev.clone(), n),
+                n as u32,
+                n as u32,
+                n as u32,
+            );
+        }
+
+        self.solve_permuted_in_place(client, y_buf, work_buf, 1, true, false);
+
+        let g_s = DeviceVec::<F>::uninit(client, n2);
+        let (cc2, cd2) = launch_config_1d(n2);
+        unsafe {
+            copy_subslice_kernel::launch_unchecked::<F>(
+                client,
+                cc2,
+                cd2,
+                y_buf.as_arg(),
+                n1 as u32,
+                g_s.as_array_arg(),
+                0u32,
+                n2 as u32,
+            );
+        }
+        Ok(g_s)
+    }
+
+    /// Back-substitute solved Schur vector `x2` to recover `x_full = [A₁₁⁻¹(b₁ - A₁₂ x₂); x₂]`.
+    pub(crate) fn back_substitute_schur(
+        &mut self,
+        client: &Client,
+        b: &DeviceVec<F>,
+        x2: &DeviceVec<F>,
+        x_full: &mut DeviceVec<F>,
+    ) -> Result<()> {
+        let n = self.symbolic.dim();
+        let n2 = self.symbolic.schur_dim;
+        let n1 = n - n2;
+        let y_buf = RawBuf::new(&self.perm_vec, n);
+        let work_buf = RawBuf::new(&self.fwd_work, self.symbolic.max_fwd_work_len.max(1));
+        let blocks = n.div_ceil(WORKGROUP_SIZE as usize);
+
+        // 1. y = P * b, then forward solve L_11 y_1 = P_1 b_1 on interior levels.
+        unsafe {
+            permute_mat_kernel::launch_unchecked::<F>(
+                client,
+                grid_2d_for_blocks(blocks, 1),
+                CubeDim::new_1d(WORKGROUP_SIZE),
+                BufferArg::from_raw_parts(b.handle().clone(), n),
+                y_buf.as_arg(),
+                BufferArg::from_raw_parts(self.perm_dev.clone(), n),
+                n as u32,
+                n as u32,
+                n as u32,
+            );
+        }
+        self.solve_permuted_in_place(client, y_buf, work_buf, 1, true, false);
+
+        // 2. Overwrite y[n1..n] = x2, then backward solve L_11^T x_1 = y_1 - L_21^T x2.
+        let (cc2, cd2) = launch_config_1d(n2);
+        unsafe {
+            copy_subslice_kernel::launch_unchecked::<F>(
+                client,
+                cc2,
+                cd2,
+                x2.as_array_arg(),
+                0u32,
+                y_buf.as_arg(),
+                n1 as u32,
+                n2 as u32,
+            );
+        }
+        self.solve_permuted_in_place(client, y_buf, work_buf, 1, false, true);
+
+        // 3. Unpermute x_full = P^T * y (writes both interior x1 and Schur x2).
+        unsafe {
+            permute_mat_kernel::launch_unchecked::<F>(
+                client,
+                grid_2d_for_blocks(blocks, 1),
+                CubeDim::new_1d(WORKGROUP_SIZE),
+                y_buf.as_arg(),
+                BufferArg::from_raw_parts(x_full.handle().clone(), n),
+                BufferArg::from_raw_parts(self.inv_perm_dev.clone(), n),
+                n as u32,
+                n as u32,
+                n as u32,
+            );
+        }
         Ok(())
     }
 }

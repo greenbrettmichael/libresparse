@@ -1751,6 +1751,405 @@ mod sparse_direct_ext_suite {
             }
         }
 
+        // --- 5A-ext. SparseSchurSolver edge cases & invariants ---
+        {
+            // (1) Out-of-order schur_indices + exact S agreement across Cholesky/Ldlt/Lu +
+            //     repeated factorize after update_values() + all Ordering variants.
+            let (n, rp, ci, vals) = build_2d_spd_grid(6, 6, 1.5);
+            let schur_idx: Vec<usize> = vec![35, 0, 29, 5, 17, 11, 30, 23];
+            let n2 = schur_idx.len();
+            let n1 = n - n2;
+            let vals_f: Vec<F> = vals.iter().map(|&v| F::from_f64(v)).collect();
+            let mut a = CsrMatrix::from_host(client, n, n, &rp, &ci, &vals_f).unwrap();
+
+            // Compute reference S from Lu, then compare Cholesky & Ldlt element-wise.
+            let mut ref_lu = SparseSchurSolver::analyze(
+                client,
+                &a,
+                &schur_idx,
+                SchurFactorKind::Lu,
+                Ordering::Amd,
+            )
+            .unwrap();
+            ref_lu.factorize(client, &a).unwrap();
+            let s_ref = dense_to_f64(client, ref_lu.schur_complement_dense().unwrap());
+
+            let custom_perm: Vec<usize> = (0..n1).rev().collect();
+            for ord in [
+                Ordering::Natural,
+                Ordering::Amd,
+                Ordering::NestedDissection,
+                Ordering::Auto,
+                Ordering::Rcm,
+                Ordering::Custom(custom_perm),
+            ] {
+                for &kind in &[SchurFactorKind::Cholesky, SchurFactorKind::Ldlt] {
+                    let mut schur =
+                        SparseSchurSolver::analyze(client, &a, &schur_idx, kind, ord.clone())
+                            .unwrap();
+                    assert_eq!(schur.interior_dim(), n1);
+                    assert_eq!(schur.schur_dim(), n2);
+                    schur.factorize(client, &a).unwrap();
+                    let s_got = dense_to_f64(client, schur.schur_complement_dense().unwrap());
+                    assert!(
+                        max_abs_diff(&s_got, &s_ref) < tol,
+                        "S mismatch vs LU for {kind:?}/{ord:?}: diff={:.3e}",
+                        max_abs_diff(&s_got, &s_ref)
+                    );
+                }
+            }
+
+            // Repeated factorize after update_values() (shift diagonal by +2.5).
+            let mut vals_shifted = vals.clone();
+            for i in 0..n {
+                for k in (rp[i] as usize)..(rp[i + 1] as usize) {
+                    if ci[k] as usize == i {
+                        vals_shifted[k] += 2.5;
+                    }
+                }
+            }
+            let x_true: Vec<f64> = (0..n).map(|_| lcg(&mut seed)).collect();
+            let b_shifted = csr_matvec_host(n, &rp, &ci, &vals_shifted, &x_true);
+            let b_sh_dev = DeviceVec::from_slice(
+                client,
+                &b_shifted
+                    .iter()
+                    .map(|&v| F::from_f64(v))
+                    .collect::<Vec<_>>(),
+            );
+            let mut chol_rep = SparseSchurSolver::analyze(
+                client,
+                &a,
+                &schur_idx,
+                SchurFactorKind::Cholesky,
+                Ordering::Amd,
+            )
+            .unwrap();
+            let mut ldlt_rep = SparseSchurSolver::analyze(
+                client,
+                &a,
+                &schur_idx,
+                SchurFactorKind::Ldlt,
+                Ordering::Amd,
+            )
+            .unwrap();
+            let mut lu_rep = SparseSchurSolver::analyze(
+                client,
+                &a,
+                &schur_idx,
+                SchurFactorKind::Lu,
+                Ordering::Amd,
+            )
+            .unwrap();
+            chol_rep.factorize(client, &a).unwrap();
+            ldlt_rep.factorize(client, &a).unwrap();
+            lu_rep.factorize(client, &a).unwrap();
+
+            let vals_sh_f: Vec<F> = vals_shifted.iter().map(|&v| F::from_f64(v)).collect();
+            a.update_values(client, &vals_sh_f).unwrap();
+            chol_rep.factorize(client, &a).unwrap();
+            ldlt_rep.factorize(client, &a).unwrap();
+            lu_rep.factorize(client, &a).unwrap();
+            let s_lu_sh = dense_to_f64(client, lu_rep.schur_complement_dense().unwrap());
+            for (name, solver) in [("Cholesky", &mut chol_rep), ("Ldlt", &mut ldlt_rep)] {
+                let s_cur = dense_to_f64(client, solver.schur_complement_dense().unwrap());
+                assert!(
+                    max_abs_diff(&s_cur, &s_lu_sh) < tol,
+                    "repeated factorize S mismatch for {name}"
+                );
+                let s_host = solver
+                    .schur_complement_dense()
+                    .unwrap()
+                    .to_col_major_vec(client)
+                    .unwrap();
+                let mut x_s = solver.forward_eliminate(client, &b_sh_dev).unwrap();
+                let mut s_copy = DenseMatrix::from_col_major(client, n2, n2, &s_host).unwrap();
+                lu_solve(client, &mut s_copy, &mut x_s).unwrap();
+                let mut x_full = DeviceVec::zeros(client, n);
+                solver
+                    .back_substitute(client, &b_sh_dev, &x_s, &mut x_full)
+                    .unwrap();
+                assert!(
+                    rel_err_slice(&vec_to_f64(client, &x_full), &x_true) < tol,
+                    "repeated factorize split solve failed for {name}"
+                );
+            }
+
+            // (2) Indefinite symmetric KKT/saddle-point matrix with zero diagonal entries in A_11
+            //     (forces 2x2 Bunch-Kaufman pivots inside SparseLdlt Schur mode).
+            let n_indef = 16usize;
+            let mut rows_indef: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_indef];
+            let mut add_sym = |r: usize, c: usize, v: f64| {
+                rows_indef[r].push((c, v));
+                if r != c {
+                    rows_indef[c].push((r, v));
+                }
+            };
+            // Pairs (0,1), (2,3), (4,5) have zero diagonal & strong off-diagonal -> 2x2 pivots!
+            for p in 0..3 {
+                add_sym(2 * p, 2 * p + 1, 2.5 + 0.3 * (p as f64));
+            }
+            // Remaining interior rows 6..12 with negative & positive diagonals.
+            for i in 6..12 {
+                let diag = if i % 2 == 0 { -3.5 } else { 4.2 };
+                add_sym(i, i, diag);
+            }
+            // Cross couplings inside A_11 and between A_11 and Schur set I_2 = [12, 13, 14, 15].
+            add_sym(0, 6, 0.7);
+            add_sym(1, 7, -0.6);
+            add_sym(2, 8, 0.5);
+            add_sym(3, 9, -0.8);
+            add_sym(4, 10, 0.9);
+            add_sym(5, 11, -0.4);
+            add_sym(6, 7, 0.5);
+            add_sym(8, 9, -0.5);
+            add_sym(10, 11, 0.6);
+            for j in 0..4 {
+                add_sym(12 + j, 12 + j, 5.0 + (j as f64));
+                add_sym(2 * (j % 3), 12 + j, 0.8 - 0.1 * (j as f64));
+                add_sym(6 + j, 12 + j, -0.7);
+                if j + 1 < 4 {
+                    add_sym(12 + j, 12 + j + 1, 0.3);
+                }
+            }
+            let mut rp_in = vec![0i32; n_indef + 1];
+            let mut ci_in = Vec::new();
+            let mut v_in = Vec::new();
+            for r in 0..n_indef {
+                rows_indef[r].sort_by_key(|&(c, _)| c);
+                for &(c, v) in &rows_indef[r] {
+                    ci_in.push(c as i32);
+                    v_in.push(v);
+                }
+                rp_in[r + 1] = ci_in.len() as i32;
+            }
+            let a_in = CsrMatrix::from_host(
+                client,
+                n_indef,
+                n_indef,
+                &rp_in,
+                &ci_in,
+                &v_in.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let schur_in = vec![12, 13, 14, 15];
+            let x_in_true: Vec<f64> = (0..n_indef).map(|_| lcg(&mut seed)).collect();
+            let b_in_h = csr_matvec_host(n_indef, &rp_in, &ci_in, &v_in, &x_in_true);
+            let b_in_dev = DeviceVec::from_slice(
+                client,
+                &b_in_h.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>(),
+            );
+
+            let mut s_in_ldlt = SparseSchurSolver::analyze(
+                client,
+                &a_in,
+                &schur_in,
+                SchurFactorKind::Ldlt,
+                Ordering::Natural,
+            )
+            .unwrap();
+            s_in_ldlt.factorize(client, &a_in).unwrap();
+            let mut s_in_lu = SparseSchurSolver::analyze(
+                client,
+                &a_in,
+                &schur_in,
+                SchurFactorKind::Lu,
+                Ordering::Natural,
+            )
+            .unwrap();
+            s_in_lu.factorize(client, &a_in).unwrap();
+            assert!(
+                max_abs_diff(
+                    &dense_to_f64(client, s_in_ldlt.schur_complement_dense().unwrap()),
+                    &dense_to_f64(client, s_in_lu.schur_complement_dense().unwrap()),
+                ) < tol * 10.0,
+                "Indefinite LDLT Schur complement differs from LU"
+            );
+            let s_in_host = s_in_ldlt
+                .schur_complement_dense()
+                .unwrap()
+                .to_col_major_vec(client)
+                .unwrap();
+            let mut x_s_in = s_in_ldlt.forward_eliminate(client, &b_in_dev).unwrap();
+            let mut s_in_copy = DenseMatrix::from_col_major(client, 4, 4, &s_in_host).unwrap();
+            lu_solve(client, &mut s_in_copy, &mut x_s_in).unwrap();
+            let mut x_in_full = DeviceVec::zeros(client, n_indef);
+            s_in_ldlt
+                .back_substitute(client, &b_in_dev, &x_s_in, &mut x_in_full)
+                .unwrap();
+            assert!(
+                rel_err_slice(&vec_to_f64(client, &x_in_full), &x_in_true) < tol * 10.0,
+                "Indefinite LDLT split solve failed"
+            );
+
+            // (3) Disconnected interior components (one connected to I_2, one isolated) +
+            //     completely decoupled A_12 = 0 case.
+            let n_dc = 12usize;
+            let mut rows_dc: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n_dc];
+            let mut add_dc = |r: usize, c: usize, v: f64| {
+                rows_dc[r].push((c, v));
+                if r != c {
+                    rows_dc[c].push((r, v));
+                }
+            };
+            // Component 0..4 isolated interior chain; Component 4..8 connects to Schur 8..12.
+            for i in 0..n_dc {
+                add_dc(i, i, 4.0 + 0.1 * (i as f64));
+            }
+            for i in 0..3 {
+                add_dc(i, i + 1, -0.5);
+            }
+            for i in 4..7 {
+                add_dc(i, i + 1, -0.5);
+            }
+            add_dc(7, 8, -0.6);
+            add_dc(6, 9, -0.4);
+            for i in 8..11 {
+                add_dc(i, i + 1, -0.3);
+            }
+            let mut rp_dc = vec![0i32; n_dc + 1];
+            let mut ci_dc = Vec::new();
+            let mut v_dc = Vec::new();
+            for r in 0..n_dc {
+                rows_dc[r].sort_by_key(|&(c, _)| c);
+                for &(c, v) in &rows_dc[r] {
+                    ci_dc.push(c as i32);
+                    v_dc.push(v);
+                }
+                rp_dc[r + 1] = ci_dc.len() as i32;
+            }
+            let a_dc = CsrMatrix::from_host(
+                client,
+                n_dc,
+                n_dc,
+                &rp_dc,
+                &ci_dc,
+                &v_dc.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let x_dc_true: Vec<f64> = (0..n_dc).map(|_| lcg(&mut seed)).collect();
+            let b_dc_h = csr_matvec_host(n_dc, &rp_dc, &ci_dc, &v_dc, &x_dc_true);
+            let b_dc_dev = DeviceVec::from_slice(
+                client,
+                &b_dc_h.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>(),
+            );
+            // Case 3a: mixed connected/isolated interior (schur = 8..12)
+            // Case 3b: completely decoupled A_12 = 0 (schur = 0..4)
+            for schur_dc in [vec![8, 9, 10, 11], vec![0, 1, 2, 3]] {
+                for &kind in &[
+                    SchurFactorKind::Cholesky,
+                    SchurFactorKind::Ldlt,
+                    SchurFactorKind::Lu,
+                ] {
+                    let mut sch =
+                        SparseSchurSolver::analyze(client, &a_dc, &schur_dc, kind, Ordering::Amd)
+                            .unwrap();
+                    sch.factorize(client, &a_dc).unwrap();
+                    let sh = sch
+                        .schur_complement_dense()
+                        .unwrap()
+                        .to_col_major_vec(client)
+                        .unwrap();
+                    let mut xs = sch.forward_eliminate(client, &b_dc_dev).unwrap();
+                    let mut sc =
+                        DenseMatrix::from_col_major(client, schur_dc.len(), schur_dc.len(), &sh)
+                            .unwrap();
+                    lu_solve(client, &mut sc, &mut xs).unwrap();
+                    let mut xf = DeviceVec::zeros(client, n_dc);
+                    sch.back_substitute(client, &b_dc_dev, &xs, &mut xf)
+                        .unwrap();
+                    assert!(
+                        rel_err_slice(&vec_to_f64(client, &xf), &x_dc_true) < tol,
+                        "Disconnected Schur ({kind:?}, schur={schur_dc:?}) failed"
+                    );
+                }
+            }
+
+            // (4) Extreme sizes: n2 = 1, n1 = 1, and n2 = 280 (> max_snode_cols = 256).
+            for schur_ext in [vec![n - 1], (1..n).collect::<Vec<usize>>()] {
+                let (n_e, rp_e, ci_e, v_e) = build_2d_spd_grid(6, 6, 1.5);
+                let a_e = CsrMatrix::from_host(
+                    client,
+                    n_e,
+                    n_e,
+                    &rp_e,
+                    &ci_e,
+                    &v_e.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>(),
+                )
+                .unwrap();
+                let x_e: Vec<f64> = (0..n_e).map(|_| lcg(&mut seed)).collect();
+                let b_e = csr_matvec_host(n_e, &rp_e, &ci_e, &v_e, &x_e);
+                let b_e_dev = DeviceVec::from_slice(
+                    client,
+                    &b_e.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>(),
+                );
+                for &kind in &[SchurFactorKind::Cholesky, SchurFactorKind::Ldlt] {
+                    let mut sch =
+                        SparseSchurSolver::analyze(client, &a_e, &schur_ext, kind, Ordering::Amd)
+                            .unwrap();
+                    sch.factorize(client, &a_e).unwrap();
+                    let sh = sch
+                        .schur_complement_dense()
+                        .unwrap()
+                        .to_col_major_vec(client)
+                        .unwrap();
+                    let mut xs = sch.forward_eliminate(client, &b_e_dev).unwrap();
+                    let mut sc =
+                        DenseMatrix::from_col_major(client, schur_ext.len(), schur_ext.len(), &sh)
+                            .unwrap();
+                    lu_solve(client, &mut sc, &mut xs).unwrap();
+                    let mut xf = DeviceVec::zeros(client, n_e);
+                    sch.back_substitute(client, &b_e_dev, &xs, &mut xf).unwrap();
+                    assert!(
+                        rel_err_slice(&vec_to_f64(client, &xf), &x_e) < tol,
+                        "Extreme size Schur ({kind:?}, n2={}) failed",
+                        schur_ext.len()
+                    );
+                }
+            }
+
+            // n2 = 280 (> default max_snode_cols = 256) verifies s_root is never split.
+            {
+                let (n_big, rp_b, ci_b, v_b) = build_2d_spd_grid(18, 18, 2.0);
+                let a_b = CsrMatrix::from_host(
+                    client,
+                    n_big,
+                    n_big,
+                    &rp_b,
+                    &ci_b,
+                    &v_b.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>(),
+                )
+                .unwrap();
+                let schur_big: Vec<usize> = ((n_big - 280)..n_big).collect();
+                let x_b: Vec<f64> = (0..n_big).map(|_| lcg(&mut seed)).collect();
+                let b_b = csr_matvec_host(n_big, &rp_b, &ci_b, &v_b, &x_b);
+                let b_b_dev = DeviceVec::from_slice(
+                    client,
+                    &b_b.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>(),
+                );
+                for &kind in &[SchurFactorKind::Cholesky, SchurFactorKind::Ldlt] {
+                    let mut sch =
+                        SparseSchurSolver::analyze(client, &a_b, &schur_big, kind, Ordering::Amd)
+                            .unwrap();
+                    sch.factorize(client, &a_b).unwrap();
+                    let sh = sch
+                        .schur_complement_dense()
+                        .unwrap()
+                        .to_col_major_vec(client)
+                        .unwrap();
+                    let mut xs = sch.forward_eliminate(client, &b_b_dev).unwrap();
+                    let mut sc = DenseMatrix::from_col_major(client, 280, 280, &sh).unwrap();
+                    lu_solve(client, &mut sc, &mut xs).unwrap();
+                    let mut xf = DeviceVec::zeros(client, n_big);
+                    sch.back_substitute(client, &b_b_dev, &xs, &mut xf).unwrap();
+                    assert!(
+                        rel_err_slice(&vec_to_f64(client, &xf), &x_b) < tol * 2.0,
+                        "Large n2=280 Schur ({kind:?}) failed"
+                    );
+                }
+            }
+        }
+
         // --- 5B. BatchedSparseCholesky (GPU-uniform + packed fast path + non-uniform), BatchedSparseLdlt, BatchedSparseLu ---
         {
             let (n, rp, ci, base_vals) = build_2d_spd_grid(6, 6, 1.0);

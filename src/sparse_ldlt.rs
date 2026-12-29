@@ -37,7 +37,10 @@ use crate::equilibration::{
 };
 use crate::error::{LibreSparseError, Result};
 use crate::ordering::Ordering;
-use crate::sparse_cholesky::{CachedGraph, default_graph_capture};
+use crate::sparse_cholesky::{
+    CachedGraph, copy_subslice_kernel, default_graph_capture,
+    symmetrize_lower_snode_to_dense_kernel,
+};
 use crate::stream::StreamPool;
 use crate::symbolic::{SupernodeConfig, SymbolicCholesky};
 use crate::types::{CsrMatrix, DeviceVec, WORKGROUP_SIZE, launch_config_1d};
@@ -4118,61 +4121,65 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
             let mut solve_fwd_gemv_flat = Vec::new();
             let mut solve_bwd_gemv_flat = Vec::new();
 
-            for &s in snodes_in_lvl {
-                let sm = &symbolic.snodes[s];
-                let m_off = sm.nrows - sm.ncols;
-                let w_off = snode_w_off_vec[s] as usize;
-                if sm.ncols <= SMALL_SNODE_COLS {
-                    bk_small_ids.push(s as u32);
-                    solve_small_ids.push(s as u32);
-                    if m_off > 0 {
-                        offdiag_small_ids.push(s as u32);
-                    }
-                } else {
-                    if sm.ncols <= BK_MEDIUM_MAX_COLS {
-                        bk_medium_ids.push(s as u32);
+            let is_schur_root_lvl =
+                symbolic.schur_dim > 0 && lvl_idx + 1 == symbolic.level_snodes.len();
+            if !is_schur_root_lvl {
+                for &s in snodes_in_lvl {
+                    let sm = &symbolic.snodes[s];
+                    let m_off = sm.nrows - sm.ncols;
+                    let w_off = snode_w_off_vec[s] as usize;
+                    if sm.ncols <= SMALL_SNODE_COLS {
+                        bk_small_ids.push(s as u32);
+                        solve_small_ids.push(s as u32);
+                        if m_off > 0 {
+                            offdiag_small_ids.push(s as u32);
+                        }
                     } else {
-                        bk_large_ids.push(s);
-                    }
-                    if sm.ncols <= SOLVE_TRSV_MAX_COLS {
-                        solve_med_trsv_ids.push(s as u32);
-                    } else {
-                        solve_huge_trsv.push(s);
-                    }
-                    if m_off > 0 {
-                        let mut r0 = 0usize;
-                        while r0 < m_off {
-                            offdiag_tiled_flat.push(s as u32);
-                            offdiag_tiled_flat.push(r0 as u32);
-                            r0 += 16;
+                        if sm.ncols <= BK_MEDIUM_MAX_COLS {
+                            bk_medium_ids.push(s as u32);
+                        } else {
+                            bk_large_ids.push(s);
                         }
-                        let mut fr0 = 0usize;
-                        while fr0 < m_off {
-                            solve_fwd_gemv_flat.push(s as u32);
-                            solve_fwd_gemv_flat.push(fr0 as u32);
-                            fr0 += SOLVE_FWD_GEMV_ROWS;
+                        if sm.ncols <= SOLVE_TRSV_MAX_COLS {
+                            solve_med_trsv_ids.push(s as u32);
+                        } else {
+                            solve_huge_trsv.push(s);
                         }
-                        let mut bc0 = 0usize;
-                        while bc0 < sm.ncols {
-                            solve_bwd_gemv_flat.push(s as u32);
-                            solve_bwd_gemv_flat.push(bc0 as u32);
-                            bc0 += SOLVE_BWD_GEMV_COLS;
-                        }
-                    }
-                }
-
-                if m_off > 0 {
-                    if m_off <= BATCHED_SCHUR_MAX_MOFF {
-                        let nb = m_off.div_ceil(SMALL_SNODE_COLS);
-                        for bi in 0..nb {
-                            for bj in 0..=bi {
-                                schur_tiles.push(s as u32);
-                                schur_tiles.push(bi as u32);
-                                schur_tiles.push(bj as u32);
+                        if m_off > 0 {
+                            let mut r0 = 0usize;
+                            while r0 < m_off {
+                                offdiag_tiled_flat.push(s as u32);
+                                offdiag_tiled_flat.push(r0 as u32);
+                                r0 += 16;
+                            }
+                            let mut fr0 = 0usize;
+                            while fr0 < m_off {
+                                solve_fwd_gemv_flat.push(s as u32);
+                                solve_fwd_gemv_flat.push(fr0 as u32);
+                                fr0 += SOLVE_FWD_GEMV_ROWS;
+                            }
+                            let mut bc0 = 0usize;
+                            while bc0 < sm.ncols {
+                                solve_bwd_gemv_flat.push(s as u32);
+                                solve_bwd_gemv_flat.push(bc0 as u32);
+                                bc0 += SOLVE_BWD_GEMV_COLS;
                             }
                         }
-                    } else {
-                        schur_large.push((s, w_off));
+                    }
+
+                    if m_off > 0 {
+                        if m_off <= BATCHED_SCHUR_MAX_MOFF {
+                            let nb = m_off.div_ceil(SMALL_SNODE_COLS);
+                            for bi in 0..nb {
+                                for bj in 0..=bi {
+                                    schur_tiles.push(s as u32);
+                                    schur_tiles.push(bi as u32);
+                                    schur_tiles.push(bj as u32);
+                                }
+                            }
+                        } else {
+                            schur_large.push((s, w_off));
+                        }
                     }
                 }
             }
@@ -5276,19 +5283,22 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
     }
 
     fn solve_interior(&self, client: &Client) {
+        self.solve_forward_interior(client);
+        self.solve_diag_interior(client, self.symbolic.n);
+        self.solve_backward_interior(client);
+    }
+
+    fn solve_forward_interior(&self, client: &Client) {
         let n = self.symbolic.n;
         let l_len = self.symbolic.l_total_elems.max(1);
         let meta_len = (self.symbolic.snodes.len() * 8).max(1);
-        let rows_len = self.symbolic.snode_rows_flat.len().max(1);
         let fwd_len = self.symbolic.max_fwd_work_len.max(1);
-        let (cc_n, cd_n) = launch_config_1d(n);
         let (use_plane_raw, num_warps) = plane_reduce_params(client);
         let use_plane = use_plane_raw && num_warps == 8;
         let trsv_sred_len: usize = if use_plane { 1 } else { 256 };
 
         let l_raw = RawBuf::new(&self.l_values, l_len);
         let z_raw = RawBuf::new(&self.z_buf, n);
-        let w_raw = RawBuf::new(&self.w_buf, n);
 
         // 2. Forward solve L z = P b (bottom-up by level).
         for lvl in &self.levels {
@@ -5390,20 +5400,39 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                 }
             }
         }
+    }
 
-        // 3. Block-diagonal solve D * w = z.
+    fn solve_diag_interior(&self, client: &Client, count: usize) {
+        let n = self.symbolic.n;
+        if count == 0 {
+            return;
+        }
+        let (cc_c, cd_c) = launch_config_1d(count);
+        // 3. Block-diagonal solve D * w = z on 0..count.
         unsafe {
             ldlt_diag_solve_kernel::launch_unchecked::<F>(
                 client,
-                cc_n.clone(),
-                cd_n,
+                cc_c,
+                cd_c,
                 BufferArg::from_raw_parts(self.d_data.clone(), n * 2),
                 BufferArg::from_raw_parts(self.p_meta.clone(), n * 2),
                 BufferArg::from_raw_parts(self.z_buf.clone(), n),
                 BufferArg::from_raw_parts(self.w_buf.clone(), n),
-                n as u32,
+                count as u32,
             );
         }
+    }
+
+    fn solve_backward_interior(&self, client: &Client) {
+        let n = self.symbolic.n;
+        let l_len = self.symbolic.l_total_elems.max(1);
+        let meta_len = (self.symbolic.snodes.len() * 8).max(1);
+        let rows_len = self.symbolic.snode_rows_flat.len().max(1);
+        let (use_plane_raw, num_warps) = plane_reduce_params(client);
+        let use_plane = use_plane_raw && num_warps == 8;
+        let trsv_sred_len: usize = if use_plane { 1 } else { 256 };
+        let l_raw = RawBuf::new(&self.l_values, l_len);
+        let w_raw = RawBuf::new(&self.w_buf, n);
 
         // 4. Backward solve L^T x_perm = w (top-down by level), storing x_perm into y_work.
         for lvl in self.levels.iter().rev() {
@@ -5664,6 +5693,182 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                     n as u32,
                 );
             }
+        }
+        Ok(())
+    }
+
+    /// Constrained-ordering multifrontal symbolic analysis for [`crate::SparseSchurSolver`]
+    /// (`SchurFactorKind::Ldlt`).
+    pub(crate) fn analyze_schur_pattern(
+        client: &Client,
+        a: &CsrMatrix<F>,
+        row_ptr: &[i32],
+        col_ind: &[i32],
+        interior_indices: &[usize],
+        schur_indices: &[usize],
+        ordering: Ordering,
+    ) -> Result<Self> {
+        let config = LdltConfig::default();
+        let symbolic = SymbolicCholesky::analyze_schur_with_config(
+            a.nrows(),
+            row_ptr,
+            col_ind,
+            interior_indices,
+            schur_indices,
+            ordering,
+            config.supernode,
+        )?;
+        let mut solver = Self::from_symbolic_with_config(client, symbolic, config);
+        solver.expected_pattern_id = Some(a.pattern_id());
+        Ok(solver)
+    }
+
+    /// Numerically eliminate interior DOFs via multifrontal Bunch–Kaufman `L D Lᵀ` and write the
+    /// exact symmetrized Schur complement `S = A₂₂ - A₂₁ A₁₁⁻¹ A₁₂` into `schur_out`.
+    pub(crate) fn factorize_schur_to_dense(
+        &mut self,
+        client: &Client,
+        a: &CsrMatrix<F>,
+        schur_out: &mut DenseMatrix<F>,
+    ) -> Result<()> {
+        let n2 = self.symbolic.schur_dim;
+        debug_assert!(n2 > 0);
+        debug_assert_eq!(schur_out.nrows(), n2);
+        debug_assert_eq!(schur_out.ncols(), n2);
+
+        self.factorized = false;
+        let status = self.factorize_device_status(client, a)?;
+
+        let s_root = self
+            .symbolic
+            .snodes
+            .last()
+            .expect("schur symbolic plan must have a root supernode");
+        let l_len = self.symbolic.l_total_elems.max(1);
+        let l_buf = RawBuf::new(&self.l_values, l_len);
+        let gx = n2.div_ceil(16) as u32;
+        unsafe {
+            symmetrize_lower_snode_to_dense_kernel::launch_unchecked::<F>(
+                client,
+                CubeCount::Static(gx, gx, 1),
+                CubeDim::new_2d(16, 16),
+                l_buf.as_arg(),
+                s_root.val_offset as u32,
+                n2 as u32,
+                schur_out.raw_buf().as_arg(),
+                schur_out.ld() as u32,
+            );
+        }
+
+        let inertia = match status.read_inertia(client) {
+            Ok(inertia) => inertia,
+            Err(err) => {
+                self.factorized = false;
+                return Err(err);
+            }
+        };
+        self.last_inertia = inertia;
+        self.factorized = true;
+        Ok(())
+    }
+
+    /// Forward Schur elimination: `g_S = b₂ - A₂₁ A₁₁⁻¹ b₁` in a single bottom-up interior sweep.
+    pub(crate) fn forward_eliminate_schur(
+        &mut self,
+        client: &Client,
+        b: &DeviceVec<F>,
+    ) -> Result<DeviceVec<F>> {
+        let n = self.symbolic.n;
+        let n2 = self.symbolic.schur_dim;
+        let n1 = n - n2;
+        let (cc_n, cd_n) = launch_config_1d(n);
+
+        unsafe {
+            permute_vec_kernel::launch_unchecked::<F>(
+                client,
+                cc_n,
+                cd_n,
+                BufferArg::from_raw_parts(b.handle().clone(), n),
+                BufferArg::from_raw_parts(self.perm_dev.clone(), n),
+                BufferArg::from_raw_parts(self.y_work.clone(), n),
+                n as u32,
+            );
+        }
+
+        self.solve_forward_interior(client);
+
+        let g_s = DeviceVec::<F>::uninit(client, n2);
+        let (cc2, cd2) = launch_config_1d(n2);
+        unsafe {
+            copy_subslice_kernel::launch_unchecked::<F>(
+                client,
+                cc2,
+                cd2,
+                BufferArg::from_raw_parts(self.y_work.clone(), n),
+                n1 as u32,
+                g_s.as_array_arg(),
+                0u32,
+                n2 as u32,
+            );
+        }
+        Ok(g_s)
+    }
+
+    /// Back-substitute solved Schur vector `x2` to recover `x_full = [A₁₁⁻¹(b₁ - A₁₂ x₂); x₂]`.
+    pub(crate) fn back_substitute_schur(
+        &mut self,
+        client: &Client,
+        b: &DeviceVec<F>,
+        x2: &DeviceVec<F>,
+        x_full: &mut DeviceVec<F>,
+    ) -> Result<()> {
+        let n = self.symbolic.n;
+        let n2 = self.symbolic.schur_dim;
+        let n1 = n - n2;
+        let (cc_n, cd_n) = launch_config_1d(n);
+
+        // 1. Permute y_work = P * b, forward solve L_11 z_1 = P_1 b_1, then D_1 w_1 = z_1.
+        unsafe {
+            permute_vec_kernel::launch_unchecked::<F>(
+                client,
+                cc_n.clone(),
+                cd_n,
+                BufferArg::from_raw_parts(b.handle().clone(), n),
+                BufferArg::from_raw_parts(self.perm_dev.clone(), n),
+                BufferArg::from_raw_parts(self.y_work.clone(), n),
+                n as u32,
+            );
+        }
+        self.solve_forward_interior(client);
+        self.solve_diag_interior(client, n1);
+
+        // 2. Write x2 into y_work[n1..n], then backward solve L_11^T x_1 = w_1 - L_21^T x2.
+        let (cc2, cd2) = launch_config_1d(n2);
+        unsafe {
+            copy_subslice_kernel::launch_unchecked::<F>(
+                client,
+                cc2,
+                cd2,
+                x2.as_array_arg(),
+                0u32,
+                BufferArg::from_raw_parts(self.y_work.clone(), n),
+                n1 as u32,
+                n2 as u32,
+            );
+        }
+        self.solve_backward_interior(client);
+
+        // 3. Unpermute x_full = P^T * y_work.
+        unsafe {
+            unpermute_vec_kernel::launch_unchecked::<F>(
+                client,
+                cc_n,
+                cd_n,
+                BufferArg::from_raw_parts(self.y_work.clone(), n),
+                BufferArg::from_raw_parts(self.inv_perm_dev.clone(), n),
+                x_full.as_array_arg(),
+                n as u32,
+            );
         }
         Ok(())
     }
