@@ -766,8 +766,17 @@ pub fn csr_geam<F: Float + CubeElement>(
 
 #[cube]
 fn hash_col(col: u32, mask: usize) -> usize {
-    // Multiplicative hash (Knuth golden ratio) with power-of-2 mask.
-    ((col * 2654435761u32) as usize) & mask
+    // Multiplicative hash (Knuth golden ratio) mixing high bits down so power-of-2
+    // grid strides (128, 256, 512, 4096) never alias to the same bucket.
+    let h = col * 2654435761u32;
+    (((h >> 16u32) ^ h) as usize) & mask
+}
+
+#[cube]
+fn hash_col_top(col: u32, #[comptime] shift: u32) -> usize {
+    // Knuth multiplicative top-bits hash: 2 instructions (mul + shr), uniform across
+    // arbitrary power-of-2 and non-power-of-2 2D/3D grid strides.
+    ((col * 2654435761u32) >> shift) as usize
 }
 
 fn read_u32_vec(client: &Client, buf: &Handle, expected: usize) -> Result<Vec<u32>> {
@@ -876,7 +885,8 @@ fn spgemm_symbolic_count_smem_kernel(
     if row < nrows {
         let tcap = table_cap;
         let mask = tcap - 1;
-        let half_cap = (table_cap / 2) as u32;
+        let hash_shift = comptime!(32u32 - table_cap.trailing_zeros());
+        let max_load = comptime!(((table_cap * 13) / 16) as u32);
 
         let mut slot = 0usize;
         while slot < tcap {
@@ -902,7 +912,7 @@ fn spgemm_symbolic_count_smem_kernel(
             let mut pb = b_start;
             while pb < b_end && !overflow {
                 let col = b_col_ind[pb] as u32;
-                let mut h = hash_col(col, mask);
+                let mut h = hash_col_top(col, hash_shift);
                 let mut probes = 0u32;
                 let mut done = false;
                 while probes < (table_cap as u32) && !done {
@@ -919,7 +929,7 @@ fn spgemm_symbolic_count_smem_kernel(
                         probes += 1u32;
                     }
                 }
-                if !done || cnt > half_cap {
+                if !done || cnt > max_load {
                     overflow = true;
                 }
                 pb += 1;
@@ -1009,12 +1019,14 @@ fn spgemm_symbolic_cols_smem_kernel(
     let c_start = c_row_ptr[row] as usize;
     let c_end = c_row_ptr[row + 1] as usize;
     let row_nnz = c_end - c_start;
-    if row_nnz == 0 || row_nnz > table_cap / 2 {
+    let max_load = comptime!((table_cap * 13) / 16);
+    if row_nnz == 0 || row_nnz > max_load {
         terminate!();
     }
 
     let tcap = table_cap;
     let mask = tcap - 1;
+    let hash_shift = comptime!(32u32 - table_cap.trailing_zeros());
     let mut s_keys = Shared::<[u32]>::new_slice(rows_per_cta * table_cap);
 
     let mut slot = 0usize;
@@ -1034,7 +1046,7 @@ fn spgemm_symbolic_cols_smem_kernel(
         let mut pb = b_start;
         while pb < b_end {
             let col = b_col_ind[pb] as u32;
-            let mut h = hash_col(col, mask);
+            let mut h = hash_col_top(col, hash_shift);
             let mut done = false;
             while !done {
                 let idx = h * rows_per_cta + lane;
@@ -1137,12 +1149,14 @@ fn spgemm_symbolic_cols_and_plan_smem_kernel(
     let c_start = c_row_ptr[row] as usize;
     let c_end = c_row_ptr[row + 1] as usize;
     let row_nnz = c_end - c_start;
-    if row_nnz == 0 || row_nnz > table_cap / 2 {
+    let max_load = comptime!((table_cap * 13) / 16);
+    if row_nnz == 0 || row_nnz > max_load {
         terminate!();
     }
 
     let tcap = table_cap;
     let mask = tcap - 1;
+    let hash_shift = comptime!(32u32 - table_cap.trailing_zeros());
     let mut s_keys = Shared::<[u32]>::new_slice(rows_per_cta * table_cap);
 
     let mut slot = 0usize;
@@ -1162,7 +1176,7 @@ fn spgemm_symbolic_cols_and_plan_smem_kernel(
         let mut pb = b_start;
         while pb < b_end {
             let col = b_col_ind[pb] as u32;
-            let mut h = hash_col(col, mask);
+            let mut h = hash_col_top(col, hash_shift);
             let mut done = false;
             while !done {
                 let idx = h * rows_per_cta + lane;
@@ -1402,12 +1416,14 @@ fn spgemm_numeric_cols_vals_smem_kernel<F: Float>(
     let c_start = c_row_ptr[row] as usize;
     let c_end = c_row_ptr[row + 1] as usize;
     let row_nnz = c_end - c_start;
-    if row_nnz == 0 || row_nnz > table_cap / 2 {
+    let max_load = comptime!((table_cap * 13) / 16);
+    if row_nnz == 0 || row_nnz > max_load {
         terminate!();
     }
 
     let tcap = table_cap;
     let mask = tcap - 1;
+    let hash_shift = comptime!(32u32 - table_cap.trailing_zeros());
 
     let mut s_keys = Shared::<[u32]>::new_slice(rows_per_cta * table_cap);
     let mut s_vals = Shared::<[F]>::new_slice(rows_per_cta * table_cap);
@@ -1432,7 +1448,7 @@ fn spgemm_numeric_cols_vals_smem_kernel<F: Float>(
         while pb < b_end {
             let col = b_col_ind[pb] as u32;
             let prod = av * b_values[pb];
-            let mut h = hash_col(col, mask);
+            let mut h = hash_col_top(col, hash_shift);
             let mut done = false;
             while !done {
                 let idx = h * rows_per_cta + lane;
@@ -1537,12 +1553,14 @@ fn spgemm_numeric_values_smem_kernel<F: Float>(
     let c_start = c_row_ptr[row] as usize;
     let c_end = c_row_ptr[row + 1] as usize;
     let row_nnz = c_end - c_start;
-    if row_nnz == 0 || row_nnz > table_cap / 2 {
+    let max_load = comptime!((table_cap * 13) / 16);
+    if row_nnz == 0 || row_nnz > max_load {
         terminate!();
     }
 
     let tcap = table_cap;
     let mask = tcap - 1;
+    let hash_shift = comptime!(32u32 - table_cap.trailing_zeros());
 
     let mut s_keys = Shared::<[u32]>::new_slice(rows_per_cta * table_cap);
     let mut s_vals = Shared::<[F]>::new_slice(rows_per_cta * table_cap);
@@ -1566,7 +1584,7 @@ fn spgemm_numeric_values_smem_kernel<F: Float>(
         while pb < b_end {
             let col = b_col_ind[pb] as u32;
             let prod = av * b_values[pb];
-            let mut h = hash_col(col, mask);
+            let mut h = hash_col_top(col, hash_shift);
             let mut done = false;
             while !done {
                 let idx = h * rows_per_cta + lane;
@@ -1879,12 +1897,19 @@ fn spgemm_global_compact_sort_kernel<F: Float>(
     let _ = write_cols;
 }
 
+/// Maximum unique columns per row allowed in a power-of-two SMEM hash table (`<= 13/16` load
+/// factor: e.g. 13 in 16 slots for 2D 5-pt², 26 in 32 slots for 3D 7-pt²).
+#[inline]
+const fn smem_max_row_nnz(table_cap: usize) -> usize {
+    (table_cap * 13) / 16
+}
+
 /// Choose the smallest power-of-two SMEM table capacity (`16..=MAX_SMEM_TABLE`) ensuring load
-/// factor `<= 0.5` for `max_est` unique columns per row.
+/// factor `<= 13/16` for `max_est` unique columns per row.
 #[inline]
 fn choose_smem_table_cap<F: Float>(max_est: usize) -> usize {
     let max_cap = max_smem_table_cap::<F>();
-    let needed = (max_est.max(1) * 2).next_power_of_two();
+    let needed = (max_est.max(1) * 16).div_ceil(13).next_power_of_two();
     needed.clamp(16, max_cap)
 }
 
@@ -2265,7 +2290,7 @@ fn spgemm_symbolic_count_and_scan<F: Float + CubeElement>(
     let avg_a = a.nnz().div_ceil(m.max(1));
     let avg_b = b.nnz().div_ceil(k_dim.max(1));
     let est_flops = avg_a.saturating_mul(avg_b).min(n);
-    let mut pass1_cap = choose_smem_table_cap::<F>(est_flops.max(16));
+    let mut pass1_cap = choose_smem_table_cap::<F>(est_flops.max(14));
 
     let row_nnz = client.empty((m + 1) * size_of::<u32>());
     let row_words = if record_words {
@@ -2365,7 +2390,9 @@ fn spgemm_symbolic_count_and_scan<F: Float + CubeElement>(
         let mut max_large_cap = 2048usize;
         for r in 0..m {
             if nnz_host[r] == EMPTY_KEY {
-                let est = (flops_host[r] as usize).min(n).max(pass1_cap / 2 + 1);
+                let est = (flops_host[r] as usize)
+                    .min(n)
+                    .max(smem_max_row_nnz(pass1_cap) + 1);
                 let cap = (est * 2).next_power_of_two();
                 max_large_cap = max_large_cap.max(cap);
                 large_ids.push(r as u32);

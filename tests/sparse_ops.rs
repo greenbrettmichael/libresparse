@@ -524,12 +524,12 @@ mod spgemm_geam_suite {
         }
         assert!(rel_err(&g_got.to_vec(client).unwrap(), &g_ref) < tol);
 
-        // 4d. Wide-row SpGEMM overflow test (> 512 unique columns in row 0 -> global hash fallback!)
-        let big_n = 700usize;
-        let wide_a_rp = vec![0i32, 35, 36];
+        // 4d. Wide-row SpGEMM overflow test (> 832 unique columns in row 0 -> global hash fallback!)
+        let big_n = 900usize;
+        let wide_a_rp = vec![0i32, 45, 46];
         let mut wide_a_ci = Vec::new();
         let mut wide_a_vals = Vec::new();
-        for t in 0..35i32 {
+        for t in 0..45i32 {
             wide_a_ci.push(t);
             wide_a_vals.push(F::from_f64_lossy(1.0 + 0.01 * t as f64));
         }
@@ -539,16 +539,16 @@ mod spgemm_geam_suite {
         let mut wide_b_rp = vec![0i32];
         let mut wide_b_ci = Vec::new();
         let mut wide_b_vals = Vec::new();
-        for r in 0..35 {
+        for r in 0..45 {
             for c in (r * 20)..((r + 1) * 20).min(big_n) {
                 wide_b_ci.push(c as i32);
                 wide_b_vals.push(F::from_f64_lossy(0.5 + 0.001 * c as f64));
             }
             wide_b_rp.push(wide_b_ci.len() as i32);
         }
-        let wa = CsrMatrix::from_host(client, 2, 35, &wide_a_rp, &wide_a_ci, &wide_a_vals).unwrap();
+        let wa = CsrMatrix::from_host(client, 2, 45, &wide_a_rp, &wide_a_ci, &wide_a_vals).unwrap();
         let wb =
-            CsrMatrix::from_host(client, 35, big_n, &wide_b_rp, &wide_b_ci, &wide_b_vals).unwrap();
+            CsrMatrix::from_host(client, 45, big_n, &wide_b_rp, &wide_b_ci, &wide_b_vals).unwrap();
         let wc = csr_spgemm(client, &wa, &wb).unwrap();
         assert_eq!(wc.nnz(), big_n + 20);
         // Also verify CsrSpgemmPlan on the wide-row overflow matrix.
