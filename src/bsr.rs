@@ -31,7 +31,6 @@ use std::collections::BTreeMap;
 use cubecl::prelude::*;
 use cubecl::server::Handle;
 
-use crate::blas1::plane_reduce_params;
 use crate::dense::DenseMatrix;
 use crate::descriptors::{Diag, Transpose, Uplo};
 use crate::error::{LibreSparseError, Result};
@@ -40,7 +39,7 @@ use crate::spmm::CsrTransposePlan;
 use crate::traits::{LinearOperator, Preconditioner};
 use crate::types::{
     CsrMatrix, DeviceVec, MAX_GRID_BLOCKS, WORKGROUP_SIZE, launch_config_1d,
-    max_fused_workgroup_size,
+    max_fused_workgroup_size, plane_reduction_dim,
 };
 
 /// GPU-resident Block-Sparse Row (`BSR`) matrix with fixed `b × b` row-major dense
@@ -265,6 +264,13 @@ impl<F: Float + CubeElement> BsrMatrix<F> {
     #[inline]
     pub(crate) fn values_arg(&self) -> BufferArg {
         unsafe { BufferArg::from_raw_parts(self.values.clone(), self.nnz_stored().max(1)) }
+    }
+
+    #[inline]
+    pub(crate) fn values_vec_arg(&self, vec_size: usize) -> BufferArg {
+        unsafe {
+            BufferArg::from_raw_parts(self.values.clone(), (self.nnz_stored() / vec_size).max(1))
+        }
     }
 
     /// Downloads the complete BSR representation `(row_ptr, col_ind, values)` back to the host.
@@ -509,47 +515,71 @@ fn bsr_spmv_row_kernel<F: Float + CubeElement>(
 ) {
     let alpha = alpha.get::<F>();
     let beta = beta.get::<F>();
-    let b = b_dyn as usize;
-    let b2 = b * b;
 
     let mut row = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     let limit = nrows as usize;
 
-    while row < limit {
-        let brow = row / b;
-        let lr = row - brow * b;
-        let start = row_ptr[brow] as usize;
-        let end = row_ptr[brow + 1] as usize;
+    if comptime!(b_const > 0u32) {
+        let b = comptime!(b_const as usize);
+        let b2 = comptime!((b_const * b_const) as usize);
+        while row < limit {
+            let brow = row / b;
+            let lr = row - brow * b;
+            let start = row_ptr[brow] as usize;
+            let end = row_ptr[brow + 1] as usize;
 
-        let mut acc = F::new(0.0_f32);
-        let mut blk = start;
-        while blk < end {
-            let x_base = (col_ind[blk] as usize) * b;
-            let v_base = blk * b2 + lr * b;
-            if comptime!(b_const > 0u32) {
+            let mut acc = F::new(0.0_f32);
+            let mut blk = start;
+            while blk < end {
+                let x_base = (col_ind[blk] as usize) * b;
+                let v_base = blk * b2 + lr * b;
                 #[unroll]
                 for c in 0..b_const {
                     let cu = c as usize;
                     acc += values[v_base + cu] * x[x_base + cu];
                 }
+                blk += 1;
+            }
+
+            if comptime!(beta_is_zero) {
+                y[row] = alpha * acc;
             } else {
+                y[row] = alpha * acc + beta * y[row];
+            }
+
+            row += stride;
+        }
+    } else {
+        let b = b_dyn as usize;
+        let b2 = b * b;
+        while row < limit {
+            let brow = row / b;
+            let lr = row - brow * b;
+            let start = row_ptr[brow] as usize;
+            let end = row_ptr[brow + 1] as usize;
+
+            let mut acc = F::new(0.0_f32);
+            let mut blk = start;
+            while blk < end {
+                let x_base = (col_ind[blk] as usize) * b;
+                let v_base = blk * b2 + lr * b;
                 let mut c = 0usize;
                 while c < b {
                     acc += values[v_base + c] * x[x_base + c];
                     c += 1;
                 }
+                blk += 1;
             }
-            blk += 1;
-        }
 
-        if comptime!(beta_is_zero) {
-            y[row] = alpha * acc;
-        } else {
-            y[row] = alpha * acc + beta * y[row];
-        }
+            if comptime!(beta_is_zero) {
+                y[row] = alpha * acc;
+            } else {
+                y[row] = alpha * acc + beta * y[row];
+            }
 
-        row += stride;
+            row += stride;
+        }
     }
 }
 
@@ -580,66 +610,177 @@ fn bsr_transpose_blocks_kernel<F: Float>(
     }
 }
 
-/// Coalesced half-warp (16 threads per `4x4` block row) BSR SpMV kernel for 32-lane plane
-/// backends (CUDA and Vulkan SPIR-V).
+/// 128-bit vectorized 1-thread-per-row BSR SpMV for `b = 4` (`Vector<f32, 4>` / `Vector<f64, 2>`).
 ///
-/// Adjacent lanes `0..16` read all 16 contiguous elements of each `4x4` row-major block with
-/// 100% unit-stride coalescing, then reduce each 4-lane row group via 2 `plane_shuffle_xor`
-/// instructions with zero shared memory and zero workgroup barriers.
+/// Portable across CUDA, Vulkan SPIR-V, and WebGPU/WGSL with zero integer division, zero plane
+/// shuffles, 100% active coalesced `y` writes, and 128-bit loads on both `values` and `x`.
 #[cube(launch_unchecked)]
-fn bsr_spmv_b4_warp_kernel<F: Float + CubeElement>(
+fn bsr_spmv_b4_vec_kernel<F: Float + CubeElement, N: Size>(
     row_ptr: &[i32],
     col_ind: &[i32],
-    values: &[F],
-    x: &[F],
+    values: &[Vector<F, N>],
+    x: &[Vector<F, N>],
     y: &mut [F],
     alpha: InputScalar,
     beta: InputScalar,
-    num_block_rows: u32,
+    nrows: u32,
+    #[comptime] vec_size: usize,
     #[comptime] beta_is_zero: bool,
 ) {
     let alpha = alpha.get::<F>();
     let beta = beta.get::<F>();
-    let gtid = ABSOLUTE_POS;
-    let lane16 = gtid & 15usize;
-    let lr = lane16 >> 2usize;
-    let lc = lane16 & 3usize;
-    let total_groups = ((CUBE_COUNT_X * CUBE_DIM_X) as usize) >> 4usize;
-    let mb = num_block_rows as usize;
+    let mut row = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let limit = nrows as usize;
 
-    let mut brow = gtid >> 4usize;
-    while brow < mb {
+    while row < limit {
+        let brow = row >> 2usize;
+        let lr = row & 3usize;
         let start = row_ptr[brow] as usize;
         let end = row_ptr[brow + 1] as usize;
-        let mut acc = F::new(0.0_f32);
+
+        let mut acc_v = Vector::<F, N>::new(F::new(0.0_f32));
         let mut blk = start;
-        while blk < end {
-            let bc = col_ind[blk] as usize;
-            acc += values[(blk << 4usize) + lane16] * x[(bc << 2usize) + lc];
-            blk += 1;
-        }
-        acc += plane_shuffle_xor(acc, 2u32);
-        acc += plane_shuffle_xor(acc, 1u32);
-        if lc == 0 {
-            let out_row = (brow << 2usize) + lr;
-            if comptime!(beta_is_zero) {
-                y[out_row] = alpha * acc;
-            } else {
-                y[out_row] = alpha * acc + beta * y[out_row];
+        if comptime!(vec_size == 4usize) {
+            while blk < end {
+                let bc = col_ind[blk] as usize;
+                acc_v += values[(blk << 2usize) + lr] * x[bc];
+                blk += 1;
+            }
+        } else {
+            while blk < end {
+                let bc2 = (col_ind[blk] as usize) << 1usize;
+                let vb = (blk << 3usize) + (lr << 1usize);
+                acc_v += values[vb] * x[bc2] + values[vb + 1usize] * x[bc2 + 1usize];
+                blk += 1;
             }
         }
-        brow += total_groups;
+        let mut acc = F::new(0.0_f32);
+        #[unroll]
+        for k in 0..N::value() {
+            acc += acc_v.extract(k);
+        }
+        if comptime!(beta_is_zero) {
+            y[row] = alpha * acc;
+        } else {
+            y[row] = alpha * acc + beta * y[row];
+        }
+        row += stride;
+    }
+}
+
+/// 8-lane sub-warp `Vector<F, 2>` BSR SpMV for `b = 4`: lanes `0..7` load the entire `4×4`
+/// block (`128B` in `f64`, `64B` in `f32`) in a single 100%-contiguous coalesced transaction
+/// with only 1 `plane_shuffle_xor(acc, 1u32)` reduction at the end of the row.
+#[cube(launch_unchecked)]
+fn bsr_spmv_b4_subwarp_kernel<F: Float + CubeElement, N: Size>(
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[Vector<F, N>],
+    x: &[Vector<F, N>],
+    y: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
+    mb_u32: u32,
+    #[comptime] beta_is_zero: bool,
+) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
+    let tid = UNIT_POS_X as usize;
+    let sw_lane = tid & 7usize;
+    let r = sw_lane >> 1usize;
+    let half = sw_lane & 1usize;
+    let local_sw = tid >> 3usize;
+    let sw_per_cta = (CUBE_DIM_X as usize) >> 3usize;
+    let total_sw = (CUBE_COUNT_X as usize) * sw_per_cta;
+    let warp_sw_base = local_sw - ((UNIT_POS_PLANE as usize) >> 3usize);
+    let mb = mb_u32 as usize;
+
+    let mut wave = (CUBE_POS_X as usize) * sw_per_cta;
+    while wave < mb {
+        if wave + warp_sw_base < mb {
+            let brow = wave + local_sw;
+            let active = brow < mb;
+            let mut acc = F::new(0.0_f32);
+            if active {
+                let start = row_ptr[brow] as usize;
+                let end = row_ptr[brow + 1] as usize;
+                let mut acc_v = Vector::<F, N>::new(F::new(0.0_f32));
+                let mut blk = start;
+                while blk < end {
+                    let bc = col_ind[blk] as usize;
+                    acc_v += values[(blk << 3usize) + sw_lane] * x[(bc << 1usize) + half];
+                    blk += 1;
+                }
+                acc = acc_v.extract(0usize) + acc_v.extract(1usize);
+            }
+            acc += plane_shuffle_xor(acc, 1u32);
+            if active && half == 0 {
+                let row = (brow << 2usize) + r;
+                if comptime!(beta_is_zero) {
+                    y[row] = alpha * acc;
+                } else {
+                    y[row] = alpha * acc + beta * y[row];
+                }
+            }
+        }
+        wave += total_sw;
+    }
+}
+
+/// Vectorized (`Vector<F, 2>`) 1-thread-per-row BSR SpMV for `b = 6` (`double2` 128-bit for `f64`,
+/// `float2` 64-bit for `f32`) with compile-time constant division and 3 vector loads per row.
+#[cube(launch_unchecked)]
+fn bsr_spmv_b6_vec2_kernel<F: Float + CubeElement, N: Size>(
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    values: &[Vector<F, N>],
+    x: &[Vector<F, N>],
+    y: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
+    nrows: u32,
+    #[comptime] beta_is_zero: bool,
+) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
+    let mut row = ABSOLUTE_POS;
+    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
+    let limit = nrows as usize;
+
+    while row < limit {
+        let brow = row / 6usize;
+        let lr = row - brow * 6usize;
+        let start = row_ptr[brow] as usize;
+        let end = row_ptr[brow + 1] as usize;
+
+        let mut acc_v = Vector::<F, N>::new(F::new(0.0_f32));
+        let mut blk = start;
+        while blk < end {
+            let bc3 = (col_ind[blk] as usize) * 3usize;
+            let vb = blk * 18usize + lr * 3usize;
+            acc_v += values[vb] * x[bc3]
+                + values[vb + 1usize] * x[bc3 + 1usize]
+                + values[vb + 2usize] * x[bc3 + 2usize];
+            blk += 1;
+        }
+        let acc = acc_v.extract(0usize) + acc_v.extract(1usize);
+        if comptime!(beta_is_zero) {
+            y[row] = alpha * acc;
+        } else {
+            y[row] = alpha * acc + beta * y[row];
+        }
+        row += stride;
     }
 }
 
 /// Computes the deterministic GPU BSR sparse matrix-vector product `y ← α A x + β y`.
 ///
-/// For `block_size == 4` on 32-lane plane-capable backends (CUDA and Vulkan SPIR-V), dispatches
-/// a coalesced half-warp kernel (16 threads per `4 × 4` block row) that reads all 16 contiguous
-/// block elements with unit stride and reduces each 4-lane row group via `plane_shuffle_xor`
-/// with zero shared memory. For all other block sizes and backends, dispatches a deterministic
-/// 1-thread-per-row kernel with compile-time inner-loop unrolling for common block sizes
-/// `b ∈ {1, 2, 3, 4, 6, 8, 9}`. Respects BLAS `β == 0` overwrite semantics.
+/// Uses 128-bit vectorized `Vector<F, N>` fast paths for `b = 4` (`float4` / `double2`) and
+/// `b = 6` (`float2` / `double2`) across all backends (CUDA, Vulkan SPIR-V, and WebGPU/WGSL),
+/// and a deterministic 1-thread-per-row kernel with compile-time division elimination and inner
+/// loop unrolling for all other block sizes `b ∈ {1, 2, 3, 8, 9, ...}`. Respects BLAS `β == 0`
+/// overwrite semantics.
 ///
 /// # Parameters
 /// - `client`: Active CubeCL compute client.
@@ -690,24 +831,76 @@ pub fn bsr_spmv<F: Float + CubeElement + num_traits::Float>(
 
     let b = a.block_size();
     let beta_is_zero = beta == F::new(0.0);
-    let (use_plane, _) = plane_reduce_params(client);
+    let (cc, cd) = launch_config_1d(nrows);
 
-    if b == 4 && use_plane {
-        let total_threads = a.num_block_rows() * 16;
-        let (cc, cd) = launch_config_1d(total_threads);
+    if b == 4 && a.nnzb() > 0 && a.ncols() > 0 {
+        if plane_reduction_dim(client).is_some_and(|p| p >= 8) {
+            let vec_size = 2usize;
+            let (cc_sw, cd_sw) = launch_config_1d(a.num_block_rows() * 8);
+            let x_vec = unsafe {
+                BufferArg::from_raw_parts(x.handle().clone(), (x.len() / vec_size).max(1))
+            };
+            unsafe {
+                bsr_spmv_b4_subwarp_kernel::launch_unchecked::<F>(
+                    client,
+                    cc_sw,
+                    cd_sw,
+                    vec_size,
+                    a.row_ptr_arg(),
+                    a.col_ind_arg(),
+                    a.values_vec_arg(vec_size),
+                    x_vec,
+                    y.as_array_arg(),
+                    InputScalar::new(alpha, F::elem_type_native()),
+                    InputScalar::new(beta, F::elem_type_native()),
+                    a.num_block_rows() as u32,
+                    beta_is_zero,
+                );
+            }
+            return Ok(());
+        }
+        let vec_size = if size_of::<F>() <= 4 { 4usize } else { 2usize };
+        let x_vec =
+            unsafe { BufferArg::from_raw_parts(x.handle().clone(), (x.len() / vec_size).max(1)) };
         unsafe {
-            bsr_spmv_b4_warp_kernel::launch_unchecked::<F>(
+            bsr_spmv_b4_vec_kernel::launch_unchecked::<F>(
                 client,
                 cc,
                 cd,
+                vec_size,
                 a.row_ptr_arg(),
                 a.col_ind_arg(),
-                a.values_arg(),
-                x.as_array_arg(),
+                a.values_vec_arg(vec_size),
+                x_vec,
                 y.as_array_arg(),
                 InputScalar::new(alpha, F::elem_type_native()),
                 InputScalar::new(beta, F::elem_type_native()),
-                a.num_block_rows() as u32,
+                nrows as u32,
+                vec_size,
+                beta_is_zero,
+            );
+        }
+        return Ok(());
+    }
+
+    if b == 6 && a.nnzb() > 0 && a.ncols() > 0 {
+        let vec_size = 2usize;
+        let x_vec =
+            unsafe { BufferArg::from_raw_parts(x.handle().clone(), (x.len() / vec_size).max(1)) };
+        unsafe {
+            bsr_spmv_b6_vec2_kernel::launch_unchecked::<F>(
+                client,
+                cc,
+                cd,
+                vec_size,
+                a.row_ptr_arg(),
+                a.col_ind_arg(),
+                a.values_vec_arg(vec_size),
+                x_vec,
+                y.as_array_arg(),
+                InputScalar::new(alpha, F::elem_type_native()),
+                InputScalar::new(beta, F::elem_type_native()),
+                nrows as u32,
                 beta_is_zero,
             );
         }
@@ -718,7 +911,6 @@ pub fn bsr_spmv<F: Float + CubeElement + num_traits::Float>(
         1 | 2 | 3 | 4 | 6 | 8 | 9 => b as u32,
         _ => 0u32,
     };
-    let (cc, cd) = launch_config_1d(nrows);
 
     unsafe {
         bsr_spmv_row_kernel::launch_unchecked::<F>(
@@ -1422,12 +1614,19 @@ pub fn bsr_spmm<F: Float + CubeElement + num_traits::Float>(
 // ============================================================================
 
 const BSR_FUSED_LEVEL_MAX_WIDTH: usize = 1024;
+/// On CUDA/HIP `f64` (consumer GPUs have 1/64 FP64 pipes/SM), spread wide `bsr_sptrsv` levels
+/// across multiple SMs once level width exceeds this threshold.
+const BSR_FUSED_MAX_WIDTH_F64_SOLVE: usize = 128;
+/// On CUDA/HIP `f64`, spread wide `bsr_ic0`/`bsr_ilu0` levels across multiple SMs once level
+/// width exceeds this threshold (factorization has ~5× more FP64 work per block row than solve).
+const BSR_FUSED_MAX_WIDTH_F64_FACTOR: usize = 48;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum BsrWaveGroup {
     Fused {
         lvl_start: usize,
         lvl_end: usize,
+        max_width: usize,
         threads: u32,
     },
     Wide {
@@ -1436,13 +1635,75 @@ pub(crate) enum BsrWaveGroup {
     },
 }
 
+#[inline]
+fn launch_config_subwarp_1d(count_rows: usize) -> (CubeCount, CubeDim) {
+    // 64 threads = 16 4-lane sub-warps = 2 NVIDIA warps / 1 AMD wavefront per CTA,
+    // spreading medium-width levels across 8–16 SMs so FP64-limited GPUs scale across SMs.
+    const SUBWARP_WG: u32 = 64;
+    let blocks = ((count_rows * 4).div_ceil(SUBWARP_WG as usize) as u32).clamp(1, MAX_GRID_BLOCKS);
+    (CubeCount::Static(blocks, 1, 1), CubeDim::new_1d(SUBWARP_WG))
+}
+
+fn build_bsr_wave_groups(
+    level_offsets: &[usize],
+    max_fused_width: usize,
+    max_wg: usize,
+) -> Vec<BsrWaveGroup> {
+    let num_levels = level_offsets.len().saturating_sub(1);
+    let mut groups = Vec::new();
+    let mut lvl = 0usize;
+    while lvl < num_levels {
+        let count = level_offsets[lvl + 1] - level_offsets[lvl];
+        if count == 0 {
+            lvl += 1;
+            continue;
+        }
+        if count <= max_fused_width {
+            let run_start = lvl;
+            let mut run_max = count;
+            while lvl < num_levels
+                && (level_offsets[lvl + 1] - level_offsets[lvl]) <= max_fused_width
+            {
+                let w = level_offsets[lvl + 1] - level_offsets[lvl];
+                if w > run_max {
+                    run_max = w;
+                }
+                lvl += 1;
+            }
+            if lvl - run_start >= 2 {
+                let threads = run_max
+                    .next_power_of_two()
+                    .clamp(WORKGROUP_SIZE as usize, max_wg) as u32;
+                groups.push(BsrWaveGroup::Fused {
+                    lvl_start: run_start,
+                    lvl_end: lvl,
+                    max_width: run_max,
+                    threads,
+                });
+            } else {
+                groups.push(BsrWaveGroup::Wide {
+                    start: level_offsets[run_start],
+                    count: level_offsets[run_start + 1] - level_offsets[run_start],
+                });
+            }
+        } else {
+            groups.push(BsrWaveGroup::Wide {
+                start: level_offsets[lvl],
+                count,
+            });
+            lvl += 1;
+        }
+    }
+    groups
+}
+
 fn build_bsr_wavefront_schedule(
     client: &Client,
     mb: usize,
     row_ptr: &[i32],
     col_ind: &[i32],
     uplo: Uplo,
-) -> (usize, Handle, Handle, Vec<BsrWaveGroup>) {
+) -> (usize, Handle, Handle, Vec<usize>, Vec<i32>) {
     let mut row_level = vec![0usize; mb];
     let mut max_level = 0usize;
 
@@ -1498,51 +1759,6 @@ fn build_bsr_wavefront_schedule(
         cursor[lvl] += 1;
     }
 
-    let max_wg = max_fused_workgroup_size(client) as usize;
-    let mut groups = Vec::new();
-    let mut lvl = 0usize;
-    while lvl < num_levels {
-        let count = level_offsets[lvl + 1] - level_offsets[lvl];
-        if count == 0 {
-            lvl += 1;
-            continue;
-        }
-        if count <= BSR_FUSED_LEVEL_MAX_WIDTH {
-            let run_start = lvl;
-            let mut run_max = count;
-            while lvl < num_levels
-                && (level_offsets[lvl + 1] - level_offsets[lvl]) <= BSR_FUSED_LEVEL_MAX_WIDTH
-            {
-                let w = level_offsets[lvl + 1] - level_offsets[lvl];
-                if w > run_max {
-                    run_max = w;
-                }
-                lvl += 1;
-            }
-            if lvl - run_start >= 2 {
-                let threads = run_max
-                    .next_power_of_two()
-                    .clamp(WORKGROUP_SIZE as usize, max_wg) as u32;
-                groups.push(BsrWaveGroup::Fused {
-                    lvl_start: run_start,
-                    lvl_end: lvl,
-                    threads,
-                });
-            } else {
-                groups.push(BsrWaveGroup::Wide {
-                    start: level_offsets[run_start],
-                    count: level_offsets[run_start + 1] - level_offsets[run_start],
-                });
-            }
-        } else {
-            groups.push(BsrWaveGroup::Wide {
-                start: level_offsets[lvl],
-                count,
-            });
-            lvl += 1;
-        }
-    }
-
     let level_offsets_u32: Vec<u32> = level_offsets.iter().map(|&v| v as u32).collect();
     let level_rows = if mb == 0 {
         client.empty(size_of::<i32>())
@@ -1550,15 +1766,113 @@ fn build_bsr_wavefront_schedule(
         client.create_from_slice(i32::as_bytes(&rows_packed))
     };
     let level_offsets_dev = client.create_from_slice(u32::as_bytes(&level_offsets_u32));
-    (num_levels, level_rows, level_offsets_dev, groups)
+    (
+        num_levels,
+        level_rows,
+        level_offsets_dev,
+        level_offsets,
+        rows_packed,
+    )
+}
+
+/// 128-bit vectorized load of row `r` (`0..4`) from a `4×4` row-major BSR block `blk`.
+#[cube]
+fn load_b4_row<F: Float, N: Size>(
+    vals: &[Vector<F, N>],
+    blk: usize,
+    r: usize,
+    #[comptime] vec_size: usize,
+) -> (F, F, F, F) {
+    if comptime!(vec_size == 4usize) {
+        let v = vals[(blk << 2usize) + r];
+        (
+            v.extract(0usize),
+            v.extract(1usize),
+            v.extract(2usize),
+            v.extract(3usize),
+        )
+    } else {
+        let base = ((blk << 2usize) + r) << 1usize;
+        let v0 = vals[base];
+        let v1 = vals[base + 1usize];
+        (
+            v0.extract(0usize),
+            v0.extract(1usize),
+            v1.extract(0usize),
+            v1.extract(1usize),
+        )
+    }
+}
+
+/// Mutable-buffer variant of [`load_b4_row`] for in-place BSR factorization kernels.
+#[cube]
+fn load_b4_row_mut<F: Float, N: Size>(
+    vals: &mut [Vector<F, N>],
+    blk: usize,
+    r: usize,
+    #[comptime] vec_size: usize,
+) -> (F, F, F, F) {
+    if comptime!(vec_size == 4usize) {
+        let v = vals[(blk << 2usize) + r];
+        (
+            v.extract(0usize),
+            v.extract(1usize),
+            v.extract(2usize),
+            v.extract(3usize),
+        )
+    } else {
+        let base = ((blk << 2usize) + r) << 1usize;
+        let v0 = vals[base];
+        let v1 = vals[base + 1usize];
+        (
+            v0.extract(0usize),
+            v0.extract(1usize),
+            v1.extract(0usize),
+            v1.extract(1usize),
+        )
+    }
+}
+
+/// 128-bit vectorized store of row `r` (`0..4`) into a `4×4` row-major BSR block `blk`.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn store_b4_row<F: Float, N: Size>(
+    vals: &mut [Vector<F, N>],
+    blk: usize,
+    r: usize,
+    e0: F,
+    e1: F,
+    e2: F,
+    e3: F,
+    #[comptime] vec_size: usize,
+) {
+    if comptime!(vec_size == 4usize) {
+        let mut v = Vector::<F, N>::empty();
+        v.insert(0usize, e0);
+        v.insert(1usize, e1);
+        v.insert(2usize, e2);
+        v.insert(3usize, e3);
+        vals[(blk << 2usize) + r] = v;
+    } else {
+        let base = ((blk << 2usize) + r) << 1usize;
+        let mut v0 = Vector::<F, N>::empty();
+        v0.insert(0usize, e0);
+        v0.insert(1usize, e1);
+        let mut v1 = Vector::<F, N>::empty();
+        v1.insert(0usize, e2);
+        v1.insert(1usize, e3);
+        vals[base] = v0;
+        vals[base + 1usize] = v1;
+    }
 }
 
 #[cube]
 #[allow(clippy::too_many_arguments)]
-fn bsr_sptrsv_solve_block_row<F: Float>(
-    brow: usize,
-    row_ptr: &[i32],
-    col_ind: &[i32],
+fn bsr_sptrsv_solve_block_row_packed<F: Float>(
+    pos: usize,
+    packed_rp: &[u32],
+    edge_meta: &[u32],
+    row_meta: &[u32],
     values: &[F],
     rhs: &[F],
     x: &mut [F],
@@ -1567,63 +1881,55 @@ fn bsr_sptrsv_solve_block_row<F: Float>(
     #[comptime] is_lower: bool,
     #[comptime] is_unit: bool,
 ) {
-    let start = row_ptr[brow] as usize;
-    let end = row_ptr[brow + 1] as usize;
-    let brow_i32 = brow as i32;
+    let brow = row_meta[pos * 2] as usize;
+    let diag_blk = row_meta[pos * 2 + 1];
+    let e_start = packed_rp[pos] as usize;
+    let e_end = packed_rp[pos + 1] as usize;
+    let one = F::new(1.0_f32);
 
     if comptime!(b_const == 3u32) {
         let x_row = brow * 3;
         let mut s0 = rhs[x_row];
         let mut s1 = rhs[x_row + 1];
         let mut s2 = rhs[x_row + 2];
-        let mut diag_blk = end;
 
-        let mut blk = start;
-        while blk < end {
-            let bcol = col_ind[blk];
-            if bcol == brow_i32 {
-                diag_blk = blk;
-            } else if (comptime!(is_lower) && bcol < brow_i32)
-                || (comptime!(!is_lower) && bcol > brow_i32)
-            {
-                let xc = (bcol as usize) * 3;
-                let x0 = x[xc];
-                let x1 = x[xc + 1];
-                let x2 = x[xc + 2];
-                let v = blk * 9;
-                s0 -= values[v] * x0 + values[v + 1] * x1 + values[v + 2] * x2;
-                s1 -= values[v + 3] * x0 + values[v + 4] * x1 + values[v + 5] * x2;
-                s2 -= values[v + 6] * x0 + values[v + 7] * x1 + values[v + 8] * x2;
-            }
-            blk += 1;
+        let mut e = e_start;
+        while e < e_end {
+            let xc = (edge_meta[e * 2] as usize) * 3;
+            let v = (edge_meta[e * 2 + 1] as usize) * 9;
+            let x0 = x[xc];
+            let x1 = x[xc + 1];
+            let x2 = x[xc + 2];
+            s0 -= values[v] * x0 + values[v + 1] * x1 + values[v + 2] * x2;
+            s1 -= values[v + 3] * x0 + values[v + 4] * x1 + values[v + 5] * x2;
+            s2 -= values[v + 6] * x0 + values[v + 7] * x1 + values[v + 8] * x2;
+            e += 1;
         }
 
-        if diag_blk < end {
-            let d = diag_blk * 9;
+        if diag_blk != 0xFFFF_FFFFu32 {
+            let d = (diag_blk as usize) * 9;
             if comptime!(is_lower) {
                 if comptime!(!is_unit) {
-                    s0 /= values[d];
+                    let inv0 = one / values[d];
+                    let inv1 = one / values[d + 4];
+                    let inv2 = one / values[d + 8];
+                    s0 *= inv0;
+                    s1 = (s1 - values[d + 3] * s0) * inv1;
+                    s2 = (s2 - values[d + 6] * s0 - values[d + 7] * s1) * inv2;
+                } else {
+                    s1 -= values[d + 3] * s0;
+                    s2 -= values[d + 6] * s0 + values[d + 7] * s1;
                 }
-                s1 -= values[d + 3] * s0;
-                if comptime!(!is_unit) {
-                    s1 /= values[d + 4];
-                }
-                s2 -= values[d + 6] * s0 + values[d + 7] * s1;
-                if comptime!(!is_unit) {
-                    s2 /= values[d + 8];
-                }
+            } else if comptime!(!is_unit) {
+                let inv0 = one / values[d];
+                let inv1 = one / values[d + 4];
+                let inv2 = one / values[d + 8];
+                s2 *= inv2;
+                s1 = (s1 - values[d + 5] * s2) * inv1;
+                s0 = (s0 - values[d + 1] * s1 - values[d + 2] * s2) * inv0;
             } else {
-                if comptime!(!is_unit) {
-                    s2 /= values[d + 8];
-                }
                 s1 -= values[d + 5] * s2;
-                if comptime!(!is_unit) {
-                    s1 /= values[d + 4];
-                }
                 s0 -= values[d + 1] * s1 + values[d + 2] * s2;
-                if comptime!(!is_unit) {
-                    s0 /= values[d];
-                }
             }
         }
         x[x_row] = s0;
@@ -1635,73 +1941,57 @@ fn bsr_sptrsv_solve_block_row<F: Float>(
         let mut s1 = rhs[x_row + 1];
         let mut s2 = rhs[x_row + 2];
         let mut s3 = rhs[x_row + 3];
-        let mut diag_blk = end;
 
-        let mut blk = start;
-        while blk < end {
-            let bcol = col_ind[blk];
-            if bcol == brow_i32 {
-                diag_blk = blk;
-            } else if (comptime!(is_lower) && bcol < brow_i32)
-                || (comptime!(!is_lower) && bcol > brow_i32)
-            {
-                let xc = (bcol as usize) * 4;
-                let x0 = x[xc];
-                let x1 = x[xc + 1];
-                let x2 = x[xc + 2];
-                let x3 = x[xc + 3];
-                let v = blk * 16;
-                s0 -= values[v] * x0 + values[v + 1] * x1 + values[v + 2] * x2 + values[v + 3] * x3;
-                s1 -= values[v + 4] * x0
-                    + values[v + 5] * x1
-                    + values[v + 6] * x2
-                    + values[v + 7] * x3;
-                s2 -= values[v + 8] * x0
-                    + values[v + 9] * x1
-                    + values[v + 10] * x2
-                    + values[v + 11] * x3;
-                s3 -= values[v + 12] * x0
-                    + values[v + 13] * x1
-                    + values[v + 14] * x2
-                    + values[v + 15] * x3;
-            }
-            blk += 1;
+        let mut e = e_start;
+        while e < e_end {
+            let xc = (edge_meta[e * 2] as usize) * 4;
+            let v = (edge_meta[e * 2 + 1] as usize) * 16;
+            let x0 = x[xc];
+            let x1 = x[xc + 1];
+            let x2 = x[xc + 2];
+            let x3 = x[xc + 3];
+            s0 -= values[v] * x0 + values[v + 1] * x1 + values[v + 2] * x2 + values[v + 3] * x3;
+            s1 -= values[v + 4] * x0 + values[v + 5] * x1 + values[v + 6] * x2 + values[v + 7] * x3;
+            s2 -=
+                values[v + 8] * x0 + values[v + 9] * x1 + values[v + 10] * x2 + values[v + 11] * x3;
+            s3 -= values[v + 12] * x0
+                + values[v + 13] * x1
+                + values[v + 14] * x2
+                + values[v + 15] * x3;
+            e += 1;
         }
 
-        if diag_blk < end {
-            let d = diag_blk * 16;
+        if diag_blk != 0xFFFF_FFFFu32 {
+            let d = (diag_blk as usize) * 16;
             if comptime!(is_lower) {
                 if comptime!(!is_unit) {
-                    s0 /= values[d];
+                    let inv0 = one / values[d];
+                    let inv1 = one / values[d + 5];
+                    let inv2 = one / values[d + 10];
+                    let inv3 = one / values[d + 15];
+                    s0 *= inv0;
+                    s1 = (s1 - values[d + 4] * s0) * inv1;
+                    s2 = (s2 - values[d + 8] * s0 - values[d + 9] * s1) * inv2;
+                    s3 = (s3 - values[d + 12] * s0 - values[d + 13] * s1 - values[d + 14] * s2)
+                        * inv3;
+                } else {
+                    s1 -= values[d + 4] * s0;
+                    s2 -= values[d + 8] * s0 + values[d + 9] * s1;
+                    s3 -= values[d + 12] * s0 + values[d + 13] * s1 + values[d + 14] * s2;
                 }
-                s1 -= values[d + 4] * s0;
-                if comptime!(!is_unit) {
-                    s1 /= values[d + 5];
-                }
-                s2 -= values[d + 8] * s0 + values[d + 9] * s1;
-                if comptime!(!is_unit) {
-                    s2 /= values[d + 10];
-                }
-                s3 -= values[d + 12] * s0 + values[d + 13] * s1 + values[d + 14] * s2;
-                if comptime!(!is_unit) {
-                    s3 /= values[d + 15];
-                }
+            } else if comptime!(!is_unit) {
+                let inv0 = one / values[d];
+                let inv1 = one / values[d + 5];
+                let inv2 = one / values[d + 10];
+                let inv3 = one / values[d + 15];
+                s3 *= inv3;
+                s2 = (s2 - values[d + 11] * s3) * inv2;
+                s1 = (s1 - values[d + 6] * s2 - values[d + 7] * s3) * inv1;
+                s0 = (s0 - values[d + 1] * s1 - values[d + 2] * s2 - values[d + 3] * s3) * inv0;
             } else {
-                if comptime!(!is_unit) {
-                    s3 /= values[d + 15];
-                }
                 s2 -= values[d + 11] * s3;
-                if comptime!(!is_unit) {
-                    s2 /= values[d + 10];
-                }
                 s1 -= values[d + 6] * s2 + values[d + 7] * s3;
-                if comptime!(!is_unit) {
-                    s1 /= values[d + 5];
-                }
                 s0 -= values[d + 1] * s1 + values[d + 2] * s2 + values[d + 3] * s3;
-                if comptime!(!is_unit) {
-                    s0 /= values[d];
-                }
             }
         }
         x[x_row] = s0;
@@ -1712,41 +2002,33 @@ fn bsr_sptrsv_solve_block_row<F: Float>(
         let b2 = b * b;
         let x_row_base = brow * b;
 
-        let mut diag_blk = end;
         let mut lr = 0usize;
         while lr < b {
             x[x_row_base + lr] = rhs[x_row_base + lr];
             lr += 1;
         }
 
-        let mut blk = start;
-        while blk < end {
-            let bcol = col_ind[blk];
-            if bcol == brow_i32 {
-                diag_blk = blk;
-            } else if (comptime!(is_lower) && bcol < brow_i32)
-                || (comptime!(!is_lower) && bcol > brow_i32)
-            {
-                let x_col_base = (bcol as usize) * b;
-                let v_blk = blk * b2;
-                let mut r = 0usize;
-                while r < b {
-                    let mut sum = F::new(0.0_f32);
-                    let v_row = v_blk + r * b;
-                    let mut c = 0usize;
-                    while c < b {
-                        sum += values[v_row + c] * x[x_col_base + c];
-                        c += 1;
-                    }
-                    x[x_row_base + r] -= sum;
-                    r += 1;
+        let mut e = e_start;
+        while e < e_end {
+            let x_col_base = (edge_meta[e * 2] as usize) * b;
+            let v_blk = (edge_meta[e * 2 + 1] as usize) * b2;
+            let mut r = 0usize;
+            while r < b {
+                let mut sum = F::new(0.0_f32);
+                let v_row = v_blk + r * b;
+                let mut c = 0usize;
+                while c < b {
+                    sum += values[v_row + c] * x[x_col_base + c];
+                    c += 1;
                 }
+                x[x_row_base + r] -= sum;
+                r += 1;
             }
-            blk += 1;
+            e += 1;
         }
 
-        if diag_blk < end {
-            let d_base = diag_blk * b2;
+        if diag_blk != 0xFFFF_FFFFu32 {
+            let d_base = (diag_blk as usize) * b2;
             if comptime!(is_lower) {
                 let mut r = 0usize;
                 while r < b {
@@ -1787,13 +2069,13 @@ fn bsr_sptrsv_solve_block_row<F: Float>(
 
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn bsr_sptrsv_wide_kernel<F: Float>(
-    row_ptr: &[i32],
-    col_ind: &[i32],
+fn bsr_sptrsv_wide_packed_kernel<F: Float>(
     values: &[F],
     rhs: &[F],
     x: &mut [F],
-    level_rows: &[i32],
+    packed_rp: &[u32],
+    edge_meta: &[u32],
+    row_meta: &[u32],
     b_u32: u32,
     level_start_u32: u32,
     level_count_u32: u32,
@@ -1807,9 +2089,18 @@ fn bsr_sptrsv_wide_kernel<F: Float>(
     let count = level_count_u32 as usize;
     let b = b_u32 as usize;
     while idx < count {
-        let brow = level_rows[start + idx] as usize;
-        bsr_sptrsv_solve_block_row::<F>(
-            brow, row_ptr, col_ind, values, rhs, x, b, b_const, is_lower, is_unit,
+        bsr_sptrsv_solve_block_row_packed::<F>(
+            start + idx,
+            packed_rp,
+            edge_meta,
+            row_meta,
+            values,
+            rhs,
+            x,
+            b,
+            b_const,
+            is_lower,
+            is_unit,
         );
         idx += stride;
     }
@@ -1817,13 +2108,13 @@ fn bsr_sptrsv_wide_kernel<F: Float>(
 
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn bsr_sptrsv_fused_kernel<F: Float>(
-    row_ptr: &[i32],
-    col_ind: &[i32],
+fn bsr_sptrsv_fused_packed_kernel<F: Float>(
     values: &[F],
     rhs: &[F],
     x: &mut [F],
-    level_rows: &[i32],
+    packed_rp: &[u32],
+    edge_meta: &[u32],
+    row_meta: &[u32],
     level_offsets: &[u32],
     b_u32: u32,
     lvl_start_u32: u32,
@@ -1831,6 +2122,7 @@ fn bsr_sptrsv_fused_kernel<F: Float>(
     #[comptime] b_const: u32,
     #[comptime] is_lower: bool,
     #[comptime] is_unit: bool,
+    #[comptime] need_storage_sync: bool,
 ) {
     let tid = UNIT_POS_X as usize;
     let block_dim = CUBE_DIM_X as usize;
@@ -1844,13 +2136,475 @@ fn bsr_sptrsv_fused_kernel<F: Float>(
         let count = end - start;
         let mut idx = tid;
         while idx < count {
-            let brow = level_rows[start + idx] as usize;
-            bsr_sptrsv_solve_block_row::<F>(
-                brow, row_ptr, col_ind, values, rhs, x, b, b_const, is_lower, is_unit,
+            bsr_sptrsv_solve_block_row_packed::<F>(
+                start + idx,
+                packed_rp,
+                edge_meta,
+                row_meta,
+                values,
+                rhs,
+                x,
+                b,
+                b_const,
+                is_lower,
+                is_unit,
             );
             idx += block_dim;
         }
-        sync_storage();
+        if comptime!(need_storage_sync) {
+            sync_storage();
+        } else {
+            sync_cube();
+        }
+        lvl += 1;
+    }
+}
+
+/// 4-lane sub-warp step for `b = 4` BSR SpTRSV (128-bit coalesced `Vector<F, N>` loads,
+/// parallel 4-way diagonal reciprocals, CTA-uniform `plane_shuffle` triangular solve).
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn bsr_sptrsv_b4_subwarp_step<F: Float, N: Size>(
+    active: bool,
+    pos: usize,
+    lr: usize,
+    base_lane: u32,
+    values: &[Vector<F, N>],
+    rhs: &[F],
+    x: &mut [F],
+    packed_rp: &[u32],
+    edge_meta: &[u32],
+    row_meta: &[u32],
+    #[comptime] vec_size: usize,
+    #[comptime] is_lower: bool,
+    #[comptime] is_unit: bool,
+) {
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
+    let mut brow = 0usize;
+    let mut s = zero;
+    let mut d0 = zero;
+    let mut d1 = zero;
+    let mut d2 = zero;
+    let mut d3 = zero;
+    let mut inv_d = one;
+
+    if active {
+        brow = row_meta[pos * 2] as usize;
+        let diag_blk = row_meta[pos * 2 + 1];
+        let e_start = packed_rp[pos] as usize;
+        let e_end = packed_rp[pos + 1] as usize;
+        s = rhs[brow * 4 + lr];
+
+        let mut e = e_start;
+        while e < e_end {
+            let xc = (edge_meta[e * 2] as usize) * 4;
+            let blk = edge_meta[e * 2 + 1] as usize;
+            let (a0, a1, a2, a3) = load_b4_row::<F, N>(values, blk, lr, vec_size);
+            let x0 = x[xc];
+            let x1 = x[xc + 1];
+            let x2 = x[xc + 2];
+            let x3 = x[xc + 3];
+            s -= a0 * x0 + a1 * x1 + a2 * x2 + a3 * x3;
+            e += 1;
+        }
+
+        if diag_blk != 0xFFFF_FFFFu32 {
+            let (ld0, ld1, ld2, ld3) = load_b4_row::<F, N>(values, diag_blk as usize, lr, vec_size);
+            d0 = ld0;
+            d1 = ld1;
+            d2 = ld2;
+            d3 = ld3;
+            if comptime!(!is_unit) {
+                let d_diag = if lr == 0 {
+                    d0
+                } else if lr == 1 {
+                    d1
+                } else if lr == 2 {
+                    d2
+                } else {
+                    d3
+                };
+                inv_d = one / d_diag;
+            }
+        }
+    }
+
+    if comptime!(is_lower) {
+        if comptime!(!is_unit) && active && lr == 0 {
+            s *= inv_d;
+        }
+        let x0 = plane_shuffle(s, base_lane);
+        if active && lr > 0 {
+            s -= d0 * x0;
+        }
+        if comptime!(!is_unit) && active && lr == 1 {
+            s *= inv_d;
+        }
+        let x1 = plane_shuffle(s, base_lane + 1u32);
+        if active && lr > 1 {
+            s -= d1 * x1;
+        }
+        if comptime!(!is_unit) && active && lr == 2 {
+            s *= inv_d;
+        }
+        let x2 = plane_shuffle(s, base_lane + 2u32);
+        if active && lr > 2 {
+            s -= d2 * x2;
+        }
+        if comptime!(!is_unit) && active && lr == 3 {
+            s *= inv_d;
+        }
+    } else {
+        if comptime!(!is_unit) && active && lr == 3 {
+            s *= inv_d;
+        }
+        let x3 = plane_shuffle(s, base_lane + 3u32);
+        if active && lr < 3 {
+            s -= d3 * x3;
+        }
+        if comptime!(!is_unit) && active && lr == 2 {
+            s *= inv_d;
+        }
+        let x2 = plane_shuffle(s, base_lane + 2u32);
+        if active && lr < 2 {
+            s -= d2 * x2;
+        }
+        if comptime!(!is_unit) && active && lr == 1 {
+            s *= inv_d;
+        }
+        let x1 = plane_shuffle(s, base_lane + 1u32);
+        if active && lr < 1 {
+            s -= d1 * x1;
+        }
+        if comptime!(!is_unit) && active && lr == 0 {
+            s *= inv_d;
+        }
+    }
+
+    if active {
+        x[brow * 4 + lr] = s;
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn bsr_sptrsv_b4_subwarp_wide_kernel<F: Float + CubeElement, N: Size>(
+    values: &[Vector<F, N>],
+    rhs: &[F],
+    x: &mut [F],
+    packed_rp: &[u32],
+    edge_meta: &[u32],
+    row_meta: &[u32],
+    level_start_u32: u32,
+    level_count_u32: u32,
+    #[comptime] vec_size: usize,
+    #[comptime] is_lower: bool,
+    #[comptime] is_unit: bool,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lr = tid & 3usize;
+    let local_sw = tid >> 2usize;
+    let warp_sw_base = local_sw - ((UNIT_POS_PLANE as usize) >> 2usize);
+    let sw_per_cta = (CUBE_DIM_X as usize) >> 2usize;
+    let total_sw = (CUBE_COUNT_X as usize) * sw_per_cta;
+    let base_lane = UNIT_POS_PLANE & 0xFFFF_FFFCu32;
+    let start = level_start_u32 as usize;
+    let count = level_count_u32 as usize;
+
+    let mut wave = (CUBE_POS_X as usize) * sw_per_cta;
+    while wave < count {
+        if wave + warp_sw_base < count {
+            let idx = wave + local_sw;
+            bsr_sptrsv_b4_subwarp_step::<F, N>(
+                idx < count,
+                start + idx,
+                lr,
+                base_lane,
+                values,
+                rhs,
+                x,
+                packed_rp,
+                edge_meta,
+                row_meta,
+                vec_size,
+                is_lower,
+                is_unit,
+            );
+        }
+        wave += total_sw;
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn bsr_sptrsv_b4_subwarp_fused_kernel<F: Float + CubeElement, N: Size>(
+    values: &[Vector<F, N>],
+    rhs: &[F],
+    x: &mut [F],
+    packed_rp: &[u32],
+    edge_meta: &[u32],
+    row_meta: &[u32],
+    level_offsets: &[u32],
+    lvl_start_u32: u32,
+    lvl_end_u32: u32,
+    #[comptime] vec_size: usize,
+    #[comptime] is_lower: bool,
+    #[comptime] is_unit: bool,
+    #[comptime] need_storage_sync: bool,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lr = tid & 3usize;
+    let local_sw = tid >> 2usize;
+    let warp_sw_base = local_sw - ((UNIT_POS_PLANE as usize) >> 2usize);
+    let num_sw = (CUBE_DIM_X as usize) >> 2usize;
+    let base_lane = UNIT_POS_PLANE & 0xFFFF_FFFCu32;
+    let mut lvl = lvl_start_u32 as usize;
+    let lvl_end = lvl_end_u32 as usize;
+
+    while lvl < lvl_end {
+        let start = level_offsets[lvl] as usize;
+        let end = level_offsets[lvl + 1] as usize;
+        let count = end - start;
+        let mut wave = 0usize;
+        while wave < count {
+            if wave + warp_sw_base < count {
+                let idx = wave + local_sw;
+                bsr_sptrsv_b4_subwarp_step::<F, N>(
+                    idx < count,
+                    start + idx,
+                    lr,
+                    base_lane,
+                    values,
+                    rhs,
+                    x,
+                    packed_rp,
+                    edge_meta,
+                    row_meta,
+                    vec_size,
+                    is_lower,
+                    is_unit,
+                );
+            }
+            wave += num_sw;
+        }
+        if comptime!(need_storage_sync) {
+            sync_storage();
+        } else {
+            sync_cube();
+        }
+        lvl += 1;
+    }
+}
+
+/// 4-lane sub-warp step (`lr < 3` active) for `b = 3` BSR SpTRSV.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn bsr_sptrsv_b3_subwarp_step<F: Float>(
+    active: bool,
+    pos: usize,
+    lr: usize,
+    base_lane: u32,
+    values: &[F],
+    rhs: &[F],
+    x: &mut [F],
+    packed_rp: &[u32],
+    edge_meta: &[u32],
+    row_meta: &[u32],
+    #[comptime] is_lower: bool,
+    #[comptime] is_unit: bool,
+) {
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
+    let lane_active = active && (lr < 3usize);
+    let mut brow = 0usize;
+    let mut s = zero;
+    let mut d0 = zero;
+    let mut d1 = zero;
+    let mut d2 = zero;
+    let mut inv_d = one;
+
+    if lane_active {
+        brow = row_meta[pos * 2] as usize;
+        let diag_blk = row_meta[pos * 2 + 1];
+        let e_start = packed_rp[pos] as usize;
+        let e_end = packed_rp[pos + 1] as usize;
+        s = rhs[brow * 3 + lr];
+
+        let mut e = e_start;
+        while e < e_end {
+            let xc = (edge_meta[e * 2] as usize) * 3;
+            let v = (edge_meta[e * 2 + 1] as usize) * 9 + lr * 3;
+            let x0 = x[xc];
+            let x1 = x[xc + 1];
+            let x2 = x[xc + 2];
+            s -= values[v] * x0 + values[v + 1] * x1 + values[v + 2] * x2;
+            e += 1;
+        }
+
+        if diag_blk != 0xFFFF_FFFFu32 {
+            let d = (diag_blk as usize) * 9 + lr * 3;
+            d0 = values[d];
+            d1 = values[d + 1];
+            d2 = values[d + 2];
+            if comptime!(!is_unit) {
+                let d_diag = if lr == 0 {
+                    d0
+                } else if lr == 1 {
+                    d1
+                } else {
+                    d2
+                };
+                inv_d = one / d_diag;
+            }
+        }
+    }
+
+    if comptime!(is_lower) {
+        if comptime!(!is_unit) && lane_active && lr == 0 {
+            s *= inv_d;
+        }
+        let x0 = plane_shuffle(s, base_lane);
+        if lane_active && lr > 0 {
+            s -= d0 * x0;
+        }
+        if comptime!(!is_unit) && lane_active && lr == 1 {
+            s *= inv_d;
+        }
+        let x1 = plane_shuffle(s, base_lane + 1u32);
+        if lane_active && lr == 2 {
+            s -= d1 * x1;
+        }
+        if comptime!(!is_unit) && lane_active && lr == 2 {
+            s *= inv_d;
+        }
+    } else {
+        if comptime!(!is_unit) && lane_active && lr == 2 {
+            s *= inv_d;
+        }
+        let x2 = plane_shuffle(s, base_lane + 2u32);
+        if lane_active && lr < 2 {
+            s -= d2 * x2;
+        }
+        if comptime!(!is_unit) && lane_active && lr == 1 {
+            s *= inv_d;
+        }
+        let x1 = plane_shuffle(s, base_lane + 1u32);
+        if lane_active && lr == 0 {
+            s -= d1 * x1;
+        }
+        if comptime!(!is_unit) && lane_active && lr == 0 {
+            s *= inv_d;
+        }
+    }
+
+    if lane_active {
+        x[brow * 3 + lr] = s;
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn bsr_sptrsv_b3_subwarp_wide_kernel<F: Float>(
+    values: &[F],
+    rhs: &[F],
+    x: &mut [F],
+    packed_rp: &[u32],
+    edge_meta: &[u32],
+    row_meta: &[u32],
+    level_start_u32: u32,
+    level_count_u32: u32,
+    #[comptime] is_lower: bool,
+    #[comptime] is_unit: bool,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lr = tid & 3usize;
+    let local_sw = tid >> 2usize;
+    let warp_sw_base = local_sw - ((UNIT_POS_PLANE as usize) >> 2usize);
+    let sw_per_cta = (CUBE_DIM_X as usize) >> 2usize;
+    let total_sw = (CUBE_COUNT_X as usize) * sw_per_cta;
+    let base_lane = UNIT_POS_PLANE & 0xFFFF_FFFCu32;
+    let start = level_start_u32 as usize;
+    let count = level_count_u32 as usize;
+
+    let mut wave = (CUBE_POS_X as usize) * sw_per_cta;
+    while wave < count {
+        if wave + warp_sw_base < count {
+            let idx = wave + local_sw;
+            bsr_sptrsv_b3_subwarp_step::<F>(
+                idx < count,
+                start + idx,
+                lr,
+                base_lane,
+                values,
+                rhs,
+                x,
+                packed_rp,
+                edge_meta,
+                row_meta,
+                is_lower,
+                is_unit,
+            );
+        }
+        wave += total_sw;
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn bsr_sptrsv_b3_subwarp_fused_kernel<F: Float>(
+    values: &[F],
+    rhs: &[F],
+    x: &mut [F],
+    packed_rp: &[u32],
+    edge_meta: &[u32],
+    row_meta: &[u32],
+    level_offsets: &[u32],
+    lvl_start_u32: u32,
+    lvl_end_u32: u32,
+    #[comptime] is_lower: bool,
+    #[comptime] is_unit: bool,
+    #[comptime] need_storage_sync: bool,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lr = tid & 3usize;
+    let local_sw = tid >> 2usize;
+    let warp_sw_base = local_sw - ((UNIT_POS_PLANE as usize) >> 2usize);
+    let num_sw = (CUBE_DIM_X as usize) >> 2usize;
+    let base_lane = UNIT_POS_PLANE & 0xFFFF_FFFCu32;
+    let mut lvl = lvl_start_u32 as usize;
+    let lvl_end = lvl_end_u32 as usize;
+
+    while lvl < lvl_end {
+        let start = level_offsets[lvl] as usize;
+        let end = level_offsets[lvl + 1] as usize;
+        let count = end - start;
+        let mut wave = 0usize;
+        while wave < count {
+            if wave + warp_sw_base < count {
+                let idx = wave + local_sw;
+                bsr_sptrsv_b3_subwarp_step::<F>(
+                    idx < count,
+                    start + idx,
+                    lr,
+                    base_lane,
+                    values,
+                    rhs,
+                    x,
+                    packed_rp,
+                    edge_meta,
+                    row_meta,
+                    is_lower,
+                    is_unit,
+                );
+            }
+            wave += num_sw;
+        }
+        if comptime!(need_storage_sync) {
+            sync_storage();
+        } else {
+            sync_cube();
+        }
         lvl += 1;
     }
 }
@@ -1862,7 +2616,7 @@ fn bsr_sptrsv_fused_kernel<F: Float>(
 /// including packed `LU` factors such as [`BsrIlu0Preconditioner`]) and reused across many
 /// Krylov iterations or nonlinear steps after numeric value updates via
 /// [`BsrMatrix::update_values`]. Narrow consecutive wavefront levels (`width ≤ 1024`) are
-/// fused into single-workgroup launches separated by `sync_storage()` barriers to amortize
+/// fused into single-workgroup launches separated by workgroup/storage barriers to amortize
 /// kernel-launch overhead, while wide levels execute across the full GPU grid.
 ///
 /// # References
@@ -1877,7 +2631,14 @@ pub struct BsrTriangularAnalysis {
     pub(crate) num_levels: usize,
     pub(crate) level_rows: Handle,
     pub(crate) level_offsets_dev: Handle,
+    pub(crate) packed_rp: Handle,
+    pub(crate) edge_meta: Handle,
+    pub(crate) edge_meta_len: usize,
+    pub(crate) row_meta: Handle,
     pub(crate) groups: Vec<BsrWaveGroup>,
+    pub(crate) groups_f64_solve: Vec<BsrWaveGroup>,
+    pub(crate) groups_f64_factor: Vec<BsrWaveGroup>,
+    pub(crate) rows_packed_host: Vec<i32>,
     _marker: PhantomData<()>,
 }
 
@@ -1963,8 +2724,60 @@ impl BsrTriangularAnalysis {
                 mb + 1
             )));
         }
-        let (num_levels, level_rows, level_offsets_dev, groups) =
+        let (num_levels, level_rows, level_offsets_dev, level_offsets, rows_packed) =
             build_bsr_wavefront_schedule(client, mb, row_ptr, col_ind, uplo);
+        let max_wg = max_fused_workgroup_size(client) as usize;
+        let is_gpu_native = crate::context::is_cuda_or_hip(client);
+        let groups = build_bsr_wave_groups(&level_offsets, BSR_FUSED_LEVEL_MAX_WIDTH, max_wg);
+        let groups_f64_solve = if is_gpu_native {
+            build_bsr_wave_groups(&level_offsets, BSR_FUSED_MAX_WIDTH_F64_SOLVE, max_wg)
+        } else {
+            groups.clone()
+        };
+        let groups_f64_factor = if is_gpu_native {
+            build_bsr_wave_groups(&level_offsets, BSR_FUSED_MAX_WIDTH_F64_FACTOR, max_wg)
+        } else {
+            groups.clone()
+        };
+
+        // Build level-packed, branch-free triangular edge & diagonal metadata.
+        let mut packed_rp_host = Vec::with_capacity(mb + 1);
+        let mut edge_meta_host: Vec<u32> = Vec::new();
+        let mut row_meta_host = Vec::with_capacity(mb * 2);
+        packed_rp_host.push(0u32);
+        let is_lower = uplo == Uplo::Lower;
+        for &brow_i32 in &rows_packed {
+            let brow = brow_i32 as usize;
+            let start = row_ptr[brow] as usize;
+            let end = row_ptr[brow + 1] as usize;
+            let mut diag_blk = 0xFFFF_FFFFu32;
+            for (off, &bcol_i32) in col_ind[start..end].iter().enumerate() {
+                let blk = (start + off) as u32;
+                if bcol_i32 == brow_i32 {
+                    diag_blk = blk;
+                } else if (is_lower && bcol_i32 < brow_i32) || (!is_lower && bcol_i32 > brow_i32) {
+                    edge_meta_host.push(bcol_i32 as u32);
+                    edge_meta_host.push(blk);
+                }
+            }
+            row_meta_host.push(brow as u32);
+            row_meta_host.push(diag_blk);
+            packed_rp_host.push((edge_meta_host.len() / 2) as u32);
+        }
+
+        let edge_meta_len = edge_meta_host.len().max(2);
+        let packed_rp = client.create_from_slice(u32::as_bytes(&packed_rp_host));
+        let edge_meta = if edge_meta_host.is_empty() {
+            client.create_from_slice(u32::as_bytes(&[0u32, 0u32]))
+        } else {
+            client.create_from_slice(u32::as_bytes(&edge_meta_host))
+        };
+        let row_meta = if row_meta_host.is_empty() {
+            client.create_from_slice(u32::as_bytes(&[0u32, 0xFFFF_FFFFu32]))
+        } else {
+            client.create_from_slice(u32::as_bytes(&row_meta_host))
+        };
+
         Ok(Self {
             mb,
             block_size,
@@ -1972,7 +2785,14 @@ impl BsrTriangularAnalysis {
             num_levels,
             level_rows,
             level_offsets_dev,
+            packed_rp,
+            edge_meta,
+            edge_meta_len,
+            row_meta,
             groups,
+            groups_f64_solve,
+            groups_f64_factor,
+            rows_packed_host: rows_packed,
             _marker: PhantomData,
         })
     }
@@ -2009,8 +2829,9 @@ impl BsrTriangularAnalysis {
 /// scalar upper-triangular (`Uplo::Upper`), supporting both [`Diag::NonUnit`] and
 /// [`Diag::Unit`] diagonal conventions — matching `cuSPARSE` `bsrsv2` / `bsric02` /
 /// `bsrilu02`. Entries outside the active block triangle are ignored so packed `L + U` BSR
-/// factors can be solved directly. Includes fully register-unrolled fast paths for `b = 3`
-/// and `b = 4` and performs **zero allocations** and **zero host synchronization**.
+/// factors can be solved directly. Includes 4-lane sub-warp register-resident fast paths for
+/// `b = 3` and `b = 4` (with 128-bit vectorized loads for `b = 4`) and performs **zero
+/// allocations** and **zero host synchronization**.
 ///
 /// # Parameters
 /// - `client`: Active CubeCL compute client.
@@ -2069,8 +2890,157 @@ pub fn bsr_sptrsv<F: Float + CubeElement>(
 
     let is_lower = analysis.uplo == Uplo::Lower;
     let is_unit = diag == Diag::Unit;
-    let b_u32 = a.block_size() as u32;
-    let b_const = if b_u32 == 3 || b_u32 == 4 { b_u32 } else { 0 };
+    let b = a.block_size();
+    let b_u32 = b as u32;
+    let b_const = if b == 3 || b == 4 { b_u32 } else { 0 };
+    let need_storage_sync = !crate::context::is_cuda_or_hip(client);
+    let use_subwarp = plane_reduction_dim(client).is_some_and(|p| p >= 4) && a.nnzb() > 0;
+    let max_wg = max_fused_workgroup_size(client) as usize;
+    let row_meta_len = (analysis.mb * 2).max(2);
+    let subwarp_groups = if size_of::<F>() > 4 {
+        &analysis.groups_f64_solve
+    } else {
+        &analysis.groups
+    };
+
+    if use_subwarp && b == 4 {
+        let vec_size = if size_of::<F>() <= 4 { 4usize } else { 2usize };
+        for &grp in subwarp_groups {
+            match grp {
+                BsrWaveGroup::Fused {
+                    lvl_start,
+                    lvl_end,
+                    max_width,
+                    ..
+                } => {
+                    let sw_threads = (max_width * 4)
+                        .next_power_of_two()
+                        .clamp(WORKGROUP_SIZE as usize, max_wg)
+                        as u32;
+                    unsafe {
+                        bsr_sptrsv_b4_subwarp_fused_kernel::launch_unchecked::<F>(
+                            client,
+                            CubeCount::Static(1, 1, 1),
+                            CubeDim::new_1d(sw_threads),
+                            vec_size,
+                            a.values_vec_arg(vec_size),
+                            rhs.as_array_arg(),
+                            x.as_array_arg(),
+                            BufferArg::from_raw_parts(analysis.packed_rp.clone(), analysis.mb + 1),
+                            BufferArg::from_raw_parts(
+                                analysis.edge_meta.clone(),
+                                analysis.edge_meta_len,
+                            ),
+                            BufferArg::from_raw_parts(analysis.row_meta.clone(), row_meta_len),
+                            BufferArg::from_raw_parts(
+                                analysis.level_offsets_dev.clone(),
+                                analysis.num_levels + 1,
+                            ),
+                            lvl_start as u32,
+                            lvl_end as u32,
+                            vec_size,
+                            is_lower,
+                            is_unit,
+                            need_storage_sync,
+                        );
+                    }
+                }
+                BsrWaveGroup::Wide { start, count } => {
+                    let (cc, cd) = launch_config_subwarp_1d(count);
+                    unsafe {
+                        bsr_sptrsv_b4_subwarp_wide_kernel::launch_unchecked::<F>(
+                            client,
+                            cc,
+                            cd,
+                            vec_size,
+                            a.values_vec_arg(vec_size),
+                            rhs.as_array_arg(),
+                            x.as_array_arg(),
+                            BufferArg::from_raw_parts(analysis.packed_rp.clone(), analysis.mb + 1),
+                            BufferArg::from_raw_parts(
+                                analysis.edge_meta.clone(),
+                                analysis.edge_meta_len,
+                            ),
+                            BufferArg::from_raw_parts(analysis.row_meta.clone(), row_meta_len),
+                            start as u32,
+                            count as u32,
+                            vec_size,
+                            is_lower,
+                            is_unit,
+                        );
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    if use_subwarp && b == 3 {
+        for &grp in subwarp_groups {
+            match grp {
+                BsrWaveGroup::Fused {
+                    lvl_start,
+                    lvl_end,
+                    max_width,
+                    ..
+                } => {
+                    let sw_threads = (max_width * 4)
+                        .next_power_of_two()
+                        .clamp(WORKGROUP_SIZE as usize, max_wg)
+                        as u32;
+                    unsafe {
+                        bsr_sptrsv_b3_subwarp_fused_kernel::launch_unchecked::<F>(
+                            client,
+                            CubeCount::Static(1, 1, 1),
+                            CubeDim::new_1d(sw_threads),
+                            a.values_arg(),
+                            rhs.as_array_arg(),
+                            x.as_array_arg(),
+                            BufferArg::from_raw_parts(analysis.packed_rp.clone(), analysis.mb + 1),
+                            BufferArg::from_raw_parts(
+                                analysis.edge_meta.clone(),
+                                analysis.edge_meta_len,
+                            ),
+                            BufferArg::from_raw_parts(analysis.row_meta.clone(), row_meta_len),
+                            BufferArg::from_raw_parts(
+                                analysis.level_offsets_dev.clone(),
+                                analysis.num_levels + 1,
+                            ),
+                            lvl_start as u32,
+                            lvl_end as u32,
+                            is_lower,
+                            is_unit,
+                            need_storage_sync,
+                        );
+                    }
+                }
+                BsrWaveGroup::Wide { start, count } => {
+                    let (cc, cd) = launch_config_subwarp_1d(count);
+                    unsafe {
+                        bsr_sptrsv_b3_subwarp_wide_kernel::launch_unchecked::<F>(
+                            client,
+                            cc,
+                            cd,
+                            a.values_arg(),
+                            rhs.as_array_arg(),
+                            x.as_array_arg(),
+                            BufferArg::from_raw_parts(analysis.packed_rp.clone(), analysis.mb + 1),
+                            BufferArg::from_raw_parts(
+                                analysis.edge_meta.clone(),
+                                analysis.edge_meta_len,
+                            ),
+                            BufferArg::from_raw_parts(analysis.row_meta.clone(), row_meta_len),
+                            start as u32,
+                            count as u32,
+                            is_lower,
+                            is_unit,
+                        );
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
 
     for &grp in &analysis.groups {
         match grp {
@@ -2078,17 +3048,18 @@ pub fn bsr_sptrsv<F: Float + CubeElement>(
                 lvl_start,
                 lvl_end,
                 threads,
+                ..
             } => unsafe {
-                bsr_sptrsv_fused_kernel::launch_unchecked::<F>(
+                bsr_sptrsv_fused_packed_kernel::launch_unchecked::<F>(
                     client,
                     CubeCount::Static(1, 1, 1),
                     CubeDim::new_1d(threads),
-                    a.row_ptr_arg(),
-                    a.col_ind_arg(),
                     a.values_arg(),
                     rhs.as_array_arg(),
                     x.as_array_arg(),
-                    BufferArg::from_raw_parts(analysis.level_rows.clone(), analysis.mb.max(1)),
+                    BufferArg::from_raw_parts(analysis.packed_rp.clone(), analysis.mb + 1),
+                    BufferArg::from_raw_parts(analysis.edge_meta.clone(), analysis.edge_meta_len),
+                    BufferArg::from_raw_parts(analysis.row_meta.clone(), row_meta_len),
                     BufferArg::from_raw_parts(
                         analysis.level_offsets_dev.clone(),
                         analysis.num_levels + 1,
@@ -2099,21 +3070,25 @@ pub fn bsr_sptrsv<F: Float + CubeElement>(
                     b_const,
                     is_lower,
                     is_unit,
+                    need_storage_sync,
                 );
             },
             BsrWaveGroup::Wide { start, count } => {
                 let (cc, cd) = launch_config_1d(count);
                 unsafe {
-                    bsr_sptrsv_wide_kernel::launch_unchecked::<F>(
+                    bsr_sptrsv_wide_packed_kernel::launch_unchecked::<F>(
                         client,
                         cc,
                         cd,
-                        a.row_ptr_arg(),
-                        a.col_ind_arg(),
                         a.values_arg(),
                         rhs.as_array_arg(),
                         x.as_array_arg(),
-                        BufferArg::from_raw_parts(analysis.level_rows.clone(), analysis.mb.max(1)),
+                        BufferArg::from_raw_parts(analysis.packed_rp.clone(), analysis.mb + 1),
+                        BufferArg::from_raw_parts(
+                            analysis.edge_meta.clone(),
+                            analysis.edge_meta_len,
+                        ),
+                        BufferArg::from_raw_parts(analysis.row_meta.clone(), row_meta_len),
                         b_u32,
                         start as u32,
                         count as u32,
@@ -2334,6 +3309,7 @@ fn bsr_ic0_fused_kernel<F: Float>(
     b_u32: u32,
     lvl_start_u32: u32,
     lvl_end_u32: u32,
+    #[comptime] need_storage_sync: bool,
 ) {
     let tid = UNIT_POS_X as usize;
     let block_dim = CUBE_DIM_X as usize;
@@ -2352,7 +3328,654 @@ fn bsr_ic0_fused_kernel<F: Float>(
             );
             idx += block_dim;
         }
-        sync_storage();
+        if comptime!(need_storage_sync) {
+            sync_storage();
+        } else {
+            sync_cube();
+        }
+        lvl += 1;
+    }
+}
+
+/// 4-lane sub-warp step for `b = 4` `BSR-IC(0)` (128-bit `Vector<F, N>` block rows,
+/// warp-uniform `plane_max` / `plane_shuffle`, cached `diag_inv`, register-resident `4×4` Cholesky).
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn bsr_ic0_subwarp_b4_step<F: Float, N: Size>(
+    active: bool,
+    pos: usize,
+    lr: usize,
+    base_lane: u32,
+    l_row_ptr: &[i32],
+    entry_meta: &[u32],
+    dot_pairs: &[u32],
+    l_vals: &mut [Vector<F, N>],
+    diag_inv: &mut [F],
+    level_rows: &[i32],
+    status: &mut [i32],
+    #[comptime] vec_size: usize,
+) {
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
+
+    let mut brow = 0usize;
+    let mut row_start = 0usize;
+    let mut row_diag = 0usize;
+    let mut my_n_lower = 0u32;
+    if active {
+        brow = level_rows[pos] as usize;
+        row_start = l_row_ptr[brow] as usize;
+        row_diag = (l_row_ptr[brow + 1] as usize) - 1;
+        my_n_lower = (row_diag - row_start) as u32;
+    }
+
+    // 1. Strictly lower off-diagonal blocks in warp-uniform lockstep.
+    let max_lower = plane_max(my_n_lower);
+    let mut off = 0u32;
+    while off < max_lower {
+        let p_active = active && (off < my_n_lower);
+        let mut p = 0usize;
+        let mut r0 = zero;
+        let mut r1 = zero;
+        let mut r2 = zero;
+        let mut r3 = zero;
+        let mut d0 = zero;
+        let mut d1 = zero;
+        let mut d2 = zero;
+        let mut inv_d = zero;
+
+        if p_active {
+            p = row_start + (off as usize);
+            let base = p * 2;
+            let j = entry_meta[base] as usize;
+            let k_start = entry_meta[base + 1] as usize;
+            let k_end = entry_meta[base + 3] as usize;
+            let j_diag = (l_row_ptr[j + 1] as usize) - 1;
+
+            let (tr0, tr1, tr2, tr3) = load_b4_row_mut::<F, N>(l_vals, p, lr, vec_size);
+            r0 = tr0;
+            r1 = tr1;
+            r2 = tr2;
+            r3 = tr3;
+
+            let mut k = k_start;
+            while k < k_end {
+                let pi = dot_pairs[k * 2] as usize;
+                let pj = dot_pairs[k * 2 + 1] as usize;
+                let (a0, a1, a2, a3) = load_b4_row_mut::<F, N>(l_vals, pi, lr, vec_size);
+                let (b0, b1, b2, b3) = load_b4_row_mut::<F, N>(l_vals, pj, 0usize, vec_size);
+                r0 -= a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3;
+                let (b0, b1, b2, b3) = load_b4_row_mut::<F, N>(l_vals, pj, 1usize, vec_size);
+                r1 -= a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3;
+                let (b0, b1, b2, b3) = load_b4_row_mut::<F, N>(l_vals, pj, 2usize, vec_size);
+                r2 -= a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3;
+                let (b0, b1, b2, b3) = load_b4_row_mut::<F, N>(l_vals, pj, 3usize, vec_size);
+                r3 -= a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3;
+                k += 1;
+            }
+
+            let (ld0, ld1, ld2, _ld3) = load_b4_row_mut::<F, N>(l_vals, j_diag, lr, vec_size);
+            d0 = ld0;
+            d1 = ld1;
+            d2 = ld2;
+            inv_d = diag_inv[j * 4 + lr];
+        }
+
+        // Right-TRSM: L_p * L_{jj}^T = R_p (broadcast lower triangle of L_{jj} + reciprocals).
+        let inv0 = plane_shuffle(inv_d, base_lane);
+        let inv1 = plane_shuffle(inv_d, base_lane + 1u32);
+        let inv2 = plane_shuffle(inv_d, base_lane + 2u32);
+        let inv3 = plane_shuffle(inv_d, base_lane + 3u32);
+        let l10 = plane_shuffle(d0, base_lane + 1u32);
+        let l20 = plane_shuffle(d0, base_lane + 2u32);
+        let l21 = plane_shuffle(d1, base_lane + 2u32);
+        let l30 = plane_shuffle(d0, base_lane + 3u32);
+        let l31 = plane_shuffle(d1, base_lane + 3u32);
+        let l32 = plane_shuffle(d2, base_lane + 3u32);
+
+        if p_active {
+            r0 *= inv0;
+            r1 = (r1 - r0 * l10) * inv1;
+            r2 = (r2 - r0 * l20 - r1 * l21) * inv2;
+            r3 = (r3 - r0 * l30 - r1 * l31 - r2 * l32) * inv3;
+            store_b4_row::<F, N>(l_vals, p, lr, r0, r1, r2, r3, vec_size);
+        }
+        off += 1u32;
+    }
+
+    // 2. Diagonal block: S = A_{ii} - sum_{q < row_diag} L_q * L_q^T.
+    let mut s0 = zero;
+    let mut s1 = zero;
+    let mut s2 = zero;
+    let mut s3 = zero;
+    if active {
+        let (ts0, ts1, ts2, ts3) = load_b4_row_mut::<F, N>(l_vals, row_diag, lr, vec_size);
+        s0 = ts0;
+        s1 = ts1;
+        s2 = ts2;
+        s3 = ts3;
+
+        let mut q = row_start;
+        while q < row_diag {
+            let (a0, a1, a2, a3) = load_b4_row_mut::<F, N>(l_vals, q, lr, vec_size);
+            let (b0, b1, b2, b3) = load_b4_row_mut::<F, N>(l_vals, q, 0usize, vec_size);
+            s0 -= a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3;
+            if lr >= 1 {
+                let (b0, b1, b2, b3) = load_b4_row_mut::<F, N>(l_vals, q, 1usize, vec_size);
+                s1 -= a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3;
+            }
+            if lr >= 2 {
+                let (b0, b1, b2, b3) = load_b4_row_mut::<F, N>(l_vals, q, 2usize, vec_size);
+                s2 -= a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3;
+            }
+            if lr >= 3 {
+                let (b0, b1, b2, b3) = load_b4_row_mut::<F, N>(l_vals, q, 3usize, vec_size);
+                s3 -= a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3;
+            }
+            q += 1;
+        }
+    }
+
+    // 3. In-register 4×4 lower-triangular Cholesky across the 4 lanes (CTA-uniform).
+    let mut inv = one;
+    let mut my_inv = one;
+    if active && lr == 0 {
+        if s0 > zero {
+            let d = F::sqrt(s0);
+            s0 = d;
+            inv = one / d;
+            my_inv = inv;
+        } else {
+            status[0] = (brow * 4 + 1) as i32;
+            s0 = one;
+        }
+    }
+    let inv0 = plane_shuffle(inv, base_lane);
+    if active && lr > 0 {
+        s0 *= inv0;
+    }
+    let l10 = plane_shuffle(s0, base_lane + 1u32);
+    let l20 = plane_shuffle(s0, base_lane + 2u32);
+    let l30 = plane_shuffle(s0, base_lane + 3u32);
+    if active && lr >= 1 {
+        s1 -= s0 * l10;
+    }
+    if active && lr >= 2 {
+        s2 -= s0 * l20;
+    }
+    if active && lr >= 3 {
+        s3 -= s0 * l30;
+    }
+
+    inv = one;
+    if active && lr == 1 {
+        if s1 > zero {
+            let d = F::sqrt(s1);
+            s1 = d;
+            inv = one / d;
+            my_inv = inv;
+        } else {
+            status[0] = (brow * 4 + 2) as i32;
+            s1 = one;
+        }
+    }
+    let inv1 = plane_shuffle(inv, base_lane + 1u32);
+    if active && lr > 1 {
+        s1 *= inv1;
+    }
+    let l21 = plane_shuffle(s1, base_lane + 2u32);
+    let l31 = plane_shuffle(s1, base_lane + 3u32);
+    if active && lr >= 2 {
+        s2 -= s1 * l21;
+    }
+    if active && lr >= 3 {
+        s3 -= s1 * l31;
+    }
+
+    inv = one;
+    if active && lr == 2 {
+        if s2 > zero {
+            let d = F::sqrt(s2);
+            s2 = d;
+            inv = one / d;
+            my_inv = inv;
+        } else {
+            status[0] = (brow * 4 + 3) as i32;
+            s2 = one;
+        }
+    }
+    let inv2 = plane_shuffle(inv, base_lane + 2u32);
+    if active && lr > 2 {
+        s2 *= inv2;
+    }
+    let l32 = plane_shuffle(s2, base_lane + 3u32);
+    if active && lr >= 3 {
+        s3 -= s2 * l32;
+    }
+
+    if active && lr == 3 {
+        if s3 > zero {
+            let d = F::sqrt(s3);
+            s3 = d;
+            my_inv = one / d;
+        } else {
+            status[0] = (brow * 4 + 4) as i32;
+            s3 = one;
+        }
+    }
+
+    if lr < 1 {
+        s1 = zero;
+    }
+    if lr < 2 {
+        s2 = zero;
+    }
+    if lr < 3 {
+        s3 = zero;
+    }
+    if active {
+        store_b4_row::<F, N>(l_vals, row_diag, lr, s0, s1, s2, s3, vec_size);
+        diag_inv[brow * 4 + lr] = my_inv;
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn bsr_ic0_subwarp_b4_wide_kernel<F: Float + CubeElement, N: Size>(
+    l_row_ptr: &[i32],
+    entry_meta: &[u32],
+    dot_pairs: &[u32],
+    l_vals: &mut [Vector<F, N>],
+    diag_inv: &mut [F],
+    level_rows: &[i32],
+    status: &mut [i32],
+    level_start_u32: u32,
+    level_count_u32: u32,
+    #[comptime] vec_size: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lr = tid & 3usize;
+    let local_sw = tid >> 2usize;
+    let warp_sw_base = local_sw - ((UNIT_POS_PLANE as usize) >> 2usize);
+    let sw_per_cta = (CUBE_DIM_X as usize) >> 2usize;
+    let total_sw = (CUBE_COUNT_X as usize) * sw_per_cta;
+    let base_lane = UNIT_POS_PLANE & 0xFFFF_FFFCu32;
+    let start = level_start_u32 as usize;
+    let count = level_count_u32 as usize;
+
+    let mut wave = (CUBE_POS_X as usize) * sw_per_cta;
+    while wave < count {
+        if wave + warp_sw_base < count {
+            let idx = wave + local_sw;
+            bsr_ic0_subwarp_b4_step::<F, N>(
+                idx < count,
+                start + idx,
+                lr,
+                base_lane,
+                l_row_ptr,
+                entry_meta,
+                dot_pairs,
+                l_vals,
+                diag_inv,
+                level_rows,
+                status,
+                vec_size,
+            );
+        }
+        wave += total_sw;
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn bsr_ic0_subwarp_b4_fused_kernel<F: Float + CubeElement, N: Size>(
+    l_row_ptr: &[i32],
+    entry_meta: &[u32],
+    dot_pairs: &[u32],
+    l_vals: &mut [Vector<F, N>],
+    diag_inv: &mut [F],
+    level_rows: &[i32],
+    level_offsets: &[u32],
+    status: &mut [i32],
+    lvl_start_u32: u32,
+    lvl_end_u32: u32,
+    #[comptime] vec_size: usize,
+    #[comptime] need_storage_sync: bool,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lr = tid & 3usize;
+    let local_sw = tid >> 2usize;
+    let warp_sw_base = local_sw - ((UNIT_POS_PLANE as usize) >> 2usize);
+    let num_sw = (CUBE_DIM_X as usize) >> 2usize;
+    let base_lane = UNIT_POS_PLANE & 0xFFFF_FFFCu32;
+    let mut lvl = lvl_start_u32 as usize;
+    let lvl_end = lvl_end_u32 as usize;
+
+    while lvl < lvl_end {
+        let start = level_offsets[lvl] as usize;
+        let end = level_offsets[lvl + 1] as usize;
+        let count = end - start;
+        let mut wave = 0usize;
+        while wave < count {
+            if wave + warp_sw_base < count {
+                let idx = wave + local_sw;
+                bsr_ic0_subwarp_b4_step::<F, N>(
+                    idx < count,
+                    start + idx,
+                    lr,
+                    base_lane,
+                    l_row_ptr,
+                    entry_meta,
+                    dot_pairs,
+                    l_vals,
+                    diag_inv,
+                    level_rows,
+                    status,
+                    vec_size,
+                );
+            }
+            wave += num_sw;
+        }
+        if comptime!(need_storage_sync) {
+            sync_storage();
+        } else {
+            sync_cube();
+        }
+        lvl += 1;
+    }
+}
+
+/// 4-lane sub-warp step (`lr < 3` active) for `b = 3` `BSR-IC(0)`.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn bsr_ic0_subwarp_b3_step<F: Float>(
+    active: bool,
+    pos: usize,
+    lr: usize,
+    base_lane: u32,
+    l_row_ptr: &[i32],
+    entry_meta: &[u32],
+    dot_pairs: &[u32],
+    l_vals: &mut [F],
+    diag_inv: &mut [F],
+    level_rows: &[i32],
+    status: &mut [i32],
+) {
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
+    let lane_active = active && (lr < 3usize);
+
+    let mut brow = 0usize;
+    let mut row_start = 0usize;
+    let mut row_diag = 0usize;
+    let mut my_n_lower = 0u32;
+    if active {
+        brow = level_rows[pos] as usize;
+        row_start = l_row_ptr[brow] as usize;
+        row_diag = (l_row_ptr[brow + 1] as usize) - 1;
+        my_n_lower = (row_diag - row_start) as u32;
+    }
+
+    let max_lower = plane_max(my_n_lower);
+    let mut off = 0u32;
+    while off < max_lower {
+        let p_lane_active = lane_active && (off < my_n_lower);
+        let mut p_row = 0usize;
+        let mut r0 = zero;
+        let mut r1 = zero;
+        let mut r2 = zero;
+        let mut d0 = zero;
+        let mut d1 = zero;
+        let mut inv_d = zero;
+
+        if p_lane_active {
+            let p = row_start + (off as usize);
+            let base = p * 2;
+            let j = entry_meta[base] as usize;
+            let k_start = entry_meta[base + 1] as usize;
+            let k_end = entry_meta[base + 3] as usize;
+            let j_diag = (l_row_ptr[j + 1] as usize) - 1;
+
+            p_row = p * 9 + lr * 3;
+            r0 = l_vals[p_row];
+            r1 = l_vals[p_row + 1];
+            r2 = l_vals[p_row + 2];
+
+            let mut k = k_start;
+            while k < k_end {
+                let pi_r = (dot_pairs[k * 2] as usize) * 9 + lr * 3;
+                let pj_b = (dot_pairs[k * 2 + 1] as usize) * 9;
+                let a0 = l_vals[pi_r];
+                let a1 = l_vals[pi_r + 1];
+                let a2 = l_vals[pi_r + 2];
+                r0 -= a0 * l_vals[pj_b] + a1 * l_vals[pj_b + 1] + a2 * l_vals[pj_b + 2];
+                r1 -= a0 * l_vals[pj_b + 3] + a1 * l_vals[pj_b + 4] + a2 * l_vals[pj_b + 5];
+                r2 -= a0 * l_vals[pj_b + 6] + a1 * l_vals[pj_b + 7] + a2 * l_vals[pj_b + 8];
+                k += 1;
+            }
+
+            let jd_r = j_diag * 9 + lr * 3;
+            d0 = l_vals[jd_r];
+            d1 = l_vals[jd_r + 1];
+            inv_d = diag_inv[j * 3 + lr];
+        }
+
+        let inv0 = plane_shuffle(inv_d, base_lane);
+        let inv1 = plane_shuffle(inv_d, base_lane + 1u32);
+        let inv2 = plane_shuffle(inv_d, base_lane + 2u32);
+        let l10 = plane_shuffle(d0, base_lane + 1u32);
+        let l20 = plane_shuffle(d0, base_lane + 2u32);
+        let l21 = plane_shuffle(d1, base_lane + 2u32);
+
+        if p_lane_active {
+            r0 *= inv0;
+            r1 = (r1 - r0 * l10) * inv1;
+            r2 = (r2 - r0 * l20 - r1 * l21) * inv2;
+            l_vals[p_row] = r0;
+            l_vals[p_row + 1] = r1;
+            l_vals[p_row + 2] = r2;
+        }
+        off += 1u32;
+    }
+
+    let mut s0 = zero;
+    let mut s1 = zero;
+    let mut s2 = zero;
+    let mut d_row = 0usize;
+    if lane_active {
+        d_row = row_diag * 9 + lr * 3;
+        s0 = l_vals[d_row];
+        s1 = l_vals[d_row + 1];
+        s2 = l_vals[d_row + 2];
+
+        let mut q = row_start;
+        while q < row_diag {
+            let qb = q * 9;
+            let qr = qb + lr * 3;
+            let a0 = l_vals[qr];
+            let a1 = l_vals[qr + 1];
+            let a2 = l_vals[qr + 2];
+            s0 -= a0 * l_vals[qb] + a1 * l_vals[qb + 1] + a2 * l_vals[qb + 2];
+            if lr >= 1 {
+                s1 -= a0 * l_vals[qb + 3] + a1 * l_vals[qb + 4] + a2 * l_vals[qb + 5];
+            }
+            if lr >= 2 {
+                s2 -= a0 * l_vals[qb + 6] + a1 * l_vals[qb + 7] + a2 * l_vals[qb + 8];
+            }
+            q += 1;
+        }
+    }
+
+    let mut inv = one;
+    let mut my_inv = one;
+    if active && lr == 0 {
+        if s0 > zero {
+            let d = F::sqrt(s0);
+            s0 = d;
+            inv = one / d;
+            my_inv = inv;
+        } else {
+            status[0] = (brow * 3 + 1) as i32;
+            s0 = one;
+        }
+    }
+    let inv0 = plane_shuffle(inv, base_lane);
+    if lane_active && lr > 0 {
+        s0 *= inv0;
+    }
+    let l10 = plane_shuffle(s0, base_lane + 1u32);
+    let l20 = plane_shuffle(s0, base_lane + 2u32);
+    if lane_active && lr > 0 {
+        s1 -= s0 * l10;
+    }
+    if lane_active && lr == 2 {
+        s2 -= s0 * l20;
+    }
+
+    inv = one;
+    if active && lr == 1 {
+        if s1 > zero {
+            let d = F::sqrt(s1);
+            s1 = d;
+            inv = one / d;
+            my_inv = inv;
+        } else {
+            status[0] = (brow * 3 + 2) as i32;
+            s1 = one;
+        }
+    }
+    let inv1 = plane_shuffle(inv, base_lane + 1u32);
+    if lane_active && lr == 2 {
+        s1 *= inv1;
+    }
+    let l21 = plane_shuffle(s1, base_lane + 2u32);
+    if lane_active && lr == 2 {
+        s2 -= s1 * l21;
+    }
+
+    if active && lr == 2 {
+        if s2 > zero {
+            let d = F::sqrt(s2);
+            s2 = d;
+            my_inv = one / d;
+        } else {
+            status[0] = (brow * 3 + 3) as i32;
+            s2 = one;
+        }
+    }
+
+    if lr < 1 {
+        s1 = zero;
+    }
+    if lr < 2 {
+        s2 = zero;
+    }
+    if lane_active {
+        l_vals[d_row] = s0;
+        l_vals[d_row + 1] = s1;
+        l_vals[d_row + 2] = s2;
+        diag_inv[brow * 3 + lr] = my_inv;
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn bsr_ic0_subwarp_b3_wide_kernel<F: Float>(
+    l_row_ptr: &[i32],
+    entry_meta: &[u32],
+    dot_pairs: &[u32],
+    l_vals: &mut [F],
+    diag_inv: &mut [F],
+    level_rows: &[i32],
+    status: &mut [i32],
+    level_start_u32: u32,
+    level_count_u32: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lr = tid & 3usize;
+    let local_sw = tid >> 2usize;
+    let warp_sw_base = local_sw - ((UNIT_POS_PLANE as usize) >> 2usize);
+    let sw_per_cta = (CUBE_DIM_X as usize) >> 2usize;
+    let total_sw = (CUBE_COUNT_X as usize) * sw_per_cta;
+    let base_lane = UNIT_POS_PLANE & 0xFFFF_FFFCu32;
+    let start = level_start_u32 as usize;
+    let count = level_count_u32 as usize;
+
+    let mut wave = (CUBE_POS_X as usize) * sw_per_cta;
+    while wave < count {
+        if wave + warp_sw_base < count {
+            let idx = wave + local_sw;
+            bsr_ic0_subwarp_b3_step::<F>(
+                idx < count,
+                start + idx,
+                lr,
+                base_lane,
+                l_row_ptr,
+                entry_meta,
+                dot_pairs,
+                l_vals,
+                diag_inv,
+                level_rows,
+                status,
+            );
+        }
+        wave += total_sw;
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn bsr_ic0_subwarp_b3_fused_kernel<F: Float>(
+    l_row_ptr: &[i32],
+    entry_meta: &[u32],
+    dot_pairs: &[u32],
+    l_vals: &mut [F],
+    diag_inv: &mut [F],
+    level_rows: &[i32],
+    level_offsets: &[u32],
+    status: &mut [i32],
+    lvl_start_u32: u32,
+    lvl_end_u32: u32,
+    #[comptime] need_storage_sync: bool,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lr = tid & 3usize;
+    let local_sw = tid >> 2usize;
+    let warp_sw_base = local_sw - ((UNIT_POS_PLANE as usize) >> 2usize);
+    let num_sw = (CUBE_DIM_X as usize) >> 2usize;
+    let base_lane = UNIT_POS_PLANE & 0xFFFF_FFFCu32;
+    let mut lvl = lvl_start_u32 as usize;
+    let lvl_end = lvl_end_u32 as usize;
+
+    while lvl < lvl_end {
+        let start = level_offsets[lvl] as usize;
+        let end = level_offsets[lvl + 1] as usize;
+        let count = end - start;
+        let mut wave = 0usize;
+        while wave < count {
+            if wave + warp_sw_base < count {
+                let idx = wave + local_sw;
+                bsr_ic0_subwarp_b3_step::<F>(
+                    idx < count,
+                    start + idx,
+                    lr,
+                    base_lane,
+                    l_row_ptr,
+                    entry_meta,
+                    dot_pairs,
+                    l_vals,
+                    diag_inv,
+                    level_rows,
+                    status,
+                );
+            }
+            wave += num_sw;
+        }
+        if comptime!(need_storage_sync) {
+            sync_storage();
+        } else {
+            sync_cube();
+        }
         lvl += 1;
     }
 }
@@ -2389,6 +4012,7 @@ pub struct BsrIc0Preconditioner<F: Float + CubeElement> {
     entry_meta_len: usize,
     dot_pairs: Handle,
     dot_pairs_len: usize,
+    diag_inv: Handle,
     l_analysis: BsrTriangularAnalysis,
     u_analysis: BsrTriangularAnalysis,
     status: Handle,
@@ -2556,6 +4180,7 @@ impl<F: Float + CubeElement + num_traits::Float> BsrIc0Preconditioner<F> {
         } else {
             client.create_from_slice(u32::as_bytes(&dot_pairs))
         };
+        let diag_inv = client.empty((mb * b).max(1) * size_of::<F>());
         let status = client.create_from_slice(i32::as_bytes(&[0i32]));
         let scratch = client.empty((mb * b).max(1) * size_of::<F>());
 
@@ -2571,6 +4196,7 @@ impl<F: Float + CubeElement + num_traits::Float> BsrIc0Preconditioner<F> {
             entry_meta_len,
             dot_pairs: dot_pairs_h,
             dot_pairs_len,
+            diag_inv,
             l_analysis,
             u_analysis,
             status,
@@ -2635,42 +4261,182 @@ impl<F: Float + CubeElement + num_traits::Float> BsrIc0Preconditioner<F> {
             );
         }
 
-        for &grp in &self.l_analysis.groups {
-            match grp {
-                BsrWaveGroup::Fused {
-                    lvl_start,
-                    lvl_end,
-                    threads,
-                } => unsafe {
-                    bsr_ic0_fused_kernel::launch_unchecked::<F>(
-                        client,
-                        CubeCount::Static(1, 1, 1),
-                        CubeDim::new_1d(threads),
-                        self.l.row_ptr_arg(),
-                        BufferArg::from_raw_parts(self.entry_meta.clone(), self.entry_meta_len),
-                        BufferArg::from_raw_parts(self.dot_pairs.clone(), self.dot_pairs_len),
-                        self.l.values_arg(),
-                        BufferArg::from_raw_parts(
-                            self.l_analysis.level_rows.clone(),
-                            self.mb.max(1),
-                        ),
-                        BufferArg::from_raw_parts(
-                            self.l_analysis.level_offsets_dev.clone(),
-                            self.l_analysis.num_levels + 1,
-                        ),
-                        BufferArg::from_raw_parts(self.status.clone(), 1),
-                        self.b as u32,
-                        lvl_start as u32,
-                        lvl_end as u32,
-                    );
-                },
-                BsrWaveGroup::Wide { start, count } => {
-                    let (cc, cd) = launch_config_1d(count);
-                    unsafe {
-                        bsr_ic0_wide_kernel::launch_unchecked::<F>(
+        let need_storage_sync = !crate::context::is_cuda_or_hip(client);
+        let use_subwarp = plane_reduction_dim(client).is_some_and(|p| p >= 4) && l_nnzb > 0;
+        let max_wg = max_fused_workgroup_size(client) as usize;
+        let diag_inv_len = (self.mb * self.b).max(1);
+        let subwarp_groups = if size_of::<F>() > 4 {
+            &self.l_analysis.groups_f64_factor
+        } else {
+            &self.l_analysis.groups
+        };
+
+        if use_subwarp && self.b == 4 {
+            let vec_size = if size_of::<F>() <= 4 { 4usize } else { 2usize };
+            for &grp in subwarp_groups {
+                match grp {
+                    BsrWaveGroup::Fused {
+                        lvl_start,
+                        lvl_end,
+                        max_width,
+                        ..
+                    } => {
+                        let sw_threads = (max_width * 4)
+                            .next_power_of_two()
+                            .clamp(WORKGROUP_SIZE as usize, max_wg)
+                            as u32;
+                        unsafe {
+                            bsr_ic0_subwarp_b4_fused_kernel::launch_unchecked::<F>(
+                                client,
+                                CubeCount::Static(1, 1, 1),
+                                CubeDim::new_1d(sw_threads),
+                                vec_size,
+                                self.l.row_ptr_arg(),
+                                BufferArg::from_raw_parts(
+                                    self.entry_meta.clone(),
+                                    self.entry_meta_len,
+                                ),
+                                BufferArg::from_raw_parts(
+                                    self.dot_pairs.clone(),
+                                    self.dot_pairs_len,
+                                ),
+                                self.l.values_vec_arg(vec_size),
+                                BufferArg::from_raw_parts(self.diag_inv.clone(), diag_inv_len),
+                                BufferArg::from_raw_parts(
+                                    self.l_analysis.level_rows.clone(),
+                                    self.mb.max(1),
+                                ),
+                                BufferArg::from_raw_parts(
+                                    self.l_analysis.level_offsets_dev.clone(),
+                                    self.l_analysis.num_levels + 1,
+                                ),
+                                BufferArg::from_raw_parts(self.status.clone(), 1),
+                                lvl_start as u32,
+                                lvl_end as u32,
+                                vec_size,
+                                need_storage_sync,
+                            );
+                        }
+                    }
+                    BsrWaveGroup::Wide { start, count } => {
+                        let (cc, cd) = launch_config_subwarp_1d(count);
+                        unsafe {
+                            bsr_ic0_subwarp_b4_wide_kernel::launch_unchecked::<F>(
+                                client,
+                                cc,
+                                cd,
+                                vec_size,
+                                self.l.row_ptr_arg(),
+                                BufferArg::from_raw_parts(
+                                    self.entry_meta.clone(),
+                                    self.entry_meta_len,
+                                ),
+                                BufferArg::from_raw_parts(
+                                    self.dot_pairs.clone(),
+                                    self.dot_pairs_len,
+                                ),
+                                self.l.values_vec_arg(vec_size),
+                                BufferArg::from_raw_parts(self.diag_inv.clone(), diag_inv_len),
+                                BufferArg::from_raw_parts(
+                                    self.l_analysis.level_rows.clone(),
+                                    self.mb.max(1),
+                                ),
+                                BufferArg::from_raw_parts(self.status.clone(), 1),
+                                start as u32,
+                                count as u32,
+                                vec_size,
+                            );
+                        }
+                    }
+                }
+            }
+        } else if use_subwarp && self.b == 3 {
+            for &grp in subwarp_groups {
+                match grp {
+                    BsrWaveGroup::Fused {
+                        lvl_start,
+                        lvl_end,
+                        max_width,
+                        ..
+                    } => {
+                        let sw_threads = (max_width * 4)
+                            .next_power_of_two()
+                            .clamp(WORKGROUP_SIZE as usize, max_wg)
+                            as u32;
+                        unsafe {
+                            bsr_ic0_subwarp_b3_fused_kernel::launch_unchecked::<F>(
+                                client,
+                                CubeCount::Static(1, 1, 1),
+                                CubeDim::new_1d(sw_threads),
+                                self.l.row_ptr_arg(),
+                                BufferArg::from_raw_parts(
+                                    self.entry_meta.clone(),
+                                    self.entry_meta_len,
+                                ),
+                                BufferArg::from_raw_parts(
+                                    self.dot_pairs.clone(),
+                                    self.dot_pairs_len,
+                                ),
+                                self.l.values_arg(),
+                                BufferArg::from_raw_parts(self.diag_inv.clone(), diag_inv_len),
+                                BufferArg::from_raw_parts(
+                                    self.l_analysis.level_rows.clone(),
+                                    self.mb.max(1),
+                                ),
+                                BufferArg::from_raw_parts(
+                                    self.l_analysis.level_offsets_dev.clone(),
+                                    self.l_analysis.num_levels + 1,
+                                ),
+                                BufferArg::from_raw_parts(self.status.clone(), 1),
+                                lvl_start as u32,
+                                lvl_end as u32,
+                                need_storage_sync,
+                            );
+                        }
+                    }
+                    BsrWaveGroup::Wide { start, count } => {
+                        let (cc, cd) = launch_config_subwarp_1d(count);
+                        unsafe {
+                            bsr_ic0_subwarp_b3_wide_kernel::launch_unchecked::<F>(
+                                client,
+                                cc,
+                                cd,
+                                self.l.row_ptr_arg(),
+                                BufferArg::from_raw_parts(
+                                    self.entry_meta.clone(),
+                                    self.entry_meta_len,
+                                ),
+                                BufferArg::from_raw_parts(
+                                    self.dot_pairs.clone(),
+                                    self.dot_pairs_len,
+                                ),
+                                self.l.values_arg(),
+                                BufferArg::from_raw_parts(self.diag_inv.clone(), diag_inv_len),
+                                BufferArg::from_raw_parts(
+                                    self.l_analysis.level_rows.clone(),
+                                    self.mb.max(1),
+                                ),
+                                BufferArg::from_raw_parts(self.status.clone(), 1),
+                                start as u32,
+                                count as u32,
+                            );
+                        }
+                    }
+                }
+            }
+        } else {
+            for &grp in &self.l_analysis.groups {
+                match grp {
+                    BsrWaveGroup::Fused {
+                        lvl_start,
+                        lvl_end,
+                        threads,
+                        ..
+                    } => unsafe {
+                        bsr_ic0_fused_kernel::launch_unchecked::<F>(
                             client,
-                            cc,
-                            cd,
+                            CubeCount::Static(1, 1, 1),
+                            CubeDim::new_1d(threads),
                             self.l.row_ptr_arg(),
                             BufferArg::from_raw_parts(self.entry_meta.clone(), self.entry_meta_len),
                             BufferArg::from_raw_parts(self.dot_pairs.clone(), self.dot_pairs_len),
@@ -2679,11 +4445,44 @@ impl<F: Float + CubeElement + num_traits::Float> BsrIc0Preconditioner<F> {
                                 self.l_analysis.level_rows.clone(),
                                 self.mb.max(1),
                             ),
+                            BufferArg::from_raw_parts(
+                                self.l_analysis.level_offsets_dev.clone(),
+                                self.l_analysis.num_levels + 1,
+                            ),
                             BufferArg::from_raw_parts(self.status.clone(), 1),
                             self.b as u32,
-                            start as u32,
-                            count as u32,
+                            lvl_start as u32,
+                            lvl_end as u32,
+                            need_storage_sync,
                         );
+                    },
+                    BsrWaveGroup::Wide { start, count } => {
+                        let (cc, cd) = launch_config_1d(count);
+                        unsafe {
+                            bsr_ic0_wide_kernel::launch_unchecked::<F>(
+                                client,
+                                cc,
+                                cd,
+                                self.l.row_ptr_arg(),
+                                BufferArg::from_raw_parts(
+                                    self.entry_meta.clone(),
+                                    self.entry_meta_len,
+                                ),
+                                BufferArg::from_raw_parts(
+                                    self.dot_pairs.clone(),
+                                    self.dot_pairs_len,
+                                ),
+                                self.l.values_arg(),
+                                BufferArg::from_raw_parts(
+                                    self.l_analysis.level_rows.clone(),
+                                    self.mb.max(1),
+                                ),
+                                BufferArg::from_raw_parts(self.status.clone(), 1),
+                                self.b as u32,
+                                start as u32,
+                                count as u32,
+                            );
+                        }
                     }
                 }
             }
@@ -2937,6 +4736,7 @@ fn bsr_ilu0_fused_kernel<F: Float>(
     b_u32: u32,
     lvl_start_u32: u32,
     lvl_end_u32: u32,
+    #[comptime] need_storage_sync: bool,
 ) {
     let tid = UNIT_POS_X as usize;
     let block_dim = CUBE_DIM_X as usize;
@@ -2955,7 +4755,789 @@ fn bsr_ilu0_fused_kernel<F: Float>(
             );
             idx += block_dim;
         }
-        sync_storage();
+        if comptime!(need_storage_sync) {
+            sync_storage();
+        } else {
+            sync_cube();
+        }
+        lvl += 1;
+    }
+}
+
+/// 4-lane sub-warp step for `b = 4` `BSR-ILU(0)` (128-bit `Vector<F, N>` block rows,
+/// packed `row_info`, cached `diag_inv`, warp-uniform `plane_max` / `plane_shuffle`,
+/// register-resident `4×4` Doolittle LU + cached unit-lower `L_{ii}` for upper-block left-TRSM).
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn bsr_ilu0_subwarp_b4_step<F: Float, N: Size>(
+    active: bool,
+    pos: usize,
+    lr: usize,
+    base_lane: u32,
+    row_info: &[u32],
+    diag_pos: &[i32],
+    entry_meta: &[u32],
+    elim_pairs: &[u32],
+    lu_vals: &mut [Vector<F, N>],
+    diag_inv: &mut [F],
+    status: &mut [i32],
+    #[comptime] vec_size: usize,
+) {
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
+
+    let mut brow = 0usize;
+    let mut row_start = 0usize;
+    let mut row_diag = 0usize;
+    let mut my_n_lower = 0u32;
+    let mut my_n_upper = 0u32;
+    if active {
+        let rbase = pos * 4;
+        brow = row_info[rbase] as usize;
+        row_start = row_info[rbase + 1] as usize;
+        row_diag = row_info[rbase + 2] as usize;
+        let row_end = row_info[rbase + 3] as usize;
+        my_n_lower = (row_diag - row_start) as u32;
+        my_n_upper = (row_end - row_diag - 1) as u32;
+    }
+
+    // 1. Strictly lower blocks: GEMM + right-TRSM L_p * U_{jj} = R_p.
+    let max_lower = plane_max(my_n_lower);
+    let mut off = 0u32;
+    while off < max_lower {
+        let p_active = active && (off < my_n_lower);
+        let mut p = 0usize;
+        let mut r0 = zero;
+        let mut r1 = zero;
+        let mut r2 = zero;
+        let mut r3 = zero;
+        let mut u1 = zero;
+        let mut u2 = zero;
+        let mut u3 = zero;
+        let mut inv_d = zero;
+
+        if p_active {
+            p = row_start + (off as usize);
+            let base = p * 2;
+            let j = entry_meta[base] as usize;
+            let k_start = entry_meta[base + 1] as usize;
+            let k_end = entry_meta[base + 3] as usize;
+            let j_diag = diag_pos[j] as usize;
+
+            let (tr0, tr1, tr2, tr3) = load_b4_row_mut::<F, N>(lu_vals, p, lr, vec_size);
+            r0 = tr0;
+            r1 = tr1;
+            r2 = tr2;
+            r3 = tr3;
+
+            let mut k = k_start;
+            while k < k_end {
+                let pi = elim_pairs[k * 2] as usize;
+                let pj = elim_pairs[k * 2 + 1] as usize;
+                let (a0, a1, a2, a3) = load_b4_row_mut::<F, N>(lu_vals, pi, lr, vec_size);
+                let (b0, b1, b2, b3) = load_b4_row_mut::<F, N>(lu_vals, pj, 0usize, vec_size);
+                r0 -= a0 * b0;
+                r1 -= a0 * b1;
+                r2 -= a0 * b2;
+                r3 -= a0 * b3;
+                let (b0, b1, b2, b3) = load_b4_row_mut::<F, N>(lu_vals, pj, 1usize, vec_size);
+                r0 -= a1 * b0;
+                r1 -= a1 * b1;
+                r2 -= a1 * b2;
+                r3 -= a1 * b3;
+                let (b0, b1, b2, b3) = load_b4_row_mut::<F, N>(lu_vals, pj, 2usize, vec_size);
+                r0 -= a2 * b0;
+                r1 -= a2 * b1;
+                r2 -= a2 * b2;
+                r3 -= a2 * b3;
+                let (b0, b1, b2, b3) = load_b4_row_mut::<F, N>(lu_vals, pj, 3usize, vec_size);
+                r0 -= a3 * b0;
+                r1 -= a3 * b1;
+                r2 -= a3 * b2;
+                r3 -= a3 * b3;
+                k += 1;
+            }
+
+            let (_tu0, tu1, tu2, tu3) = load_b4_row_mut::<F, N>(lu_vals, j_diag, lr, vec_size);
+            u1 = tu1;
+            u2 = tu2;
+            u3 = tu3;
+            inv_d = diag_inv[j * 4 + lr];
+        }
+
+        let inv0 = plane_shuffle(inv_d, base_lane);
+        let u01 = plane_shuffle(u1, base_lane);
+        let u02 = plane_shuffle(u2, base_lane);
+        let u03 = plane_shuffle(u3, base_lane);
+        let inv1 = plane_shuffle(inv_d, base_lane + 1u32);
+        let u12 = plane_shuffle(u2, base_lane + 1u32);
+        let u13 = plane_shuffle(u3, base_lane + 1u32);
+        let inv2 = plane_shuffle(inv_d, base_lane + 2u32);
+        let u23 = plane_shuffle(u3, base_lane + 2u32);
+        let inv3 = plane_shuffle(inv_d, base_lane + 3u32);
+
+        if p_active {
+            r0 *= inv0;
+            r1 = (r1 - r0 * u01) * inv1;
+            r2 = (r2 - r0 * u02 - r1 * u12) * inv2;
+            r3 = (r3 - r0 * u03 - r1 * u13 - r2 * u23) * inv3;
+            store_b4_row::<F, N>(lu_vals, p, lr, r0, r1, r2, r3, vec_size);
+        }
+        off += 1u32;
+    }
+
+    // 2. Diagonal block: GEMM + in-register 4×4 Doolittle LU (keeps L_{ii} row in d0, d1, d2).
+    let mut d0 = zero;
+    let mut d1 = zero;
+    let mut d2 = zero;
+    let mut d3 = zero;
+    if active {
+        let base = row_diag * 2;
+        let k_start = entry_meta[base + 1] as usize;
+        let k_end = entry_meta[base + 3] as usize;
+        let (td0, td1, td2, td3) = load_b4_row_mut::<F, N>(lu_vals, row_diag, lr, vec_size);
+        d0 = td0;
+        d1 = td1;
+        d2 = td2;
+        d3 = td3;
+
+        let mut k = k_start;
+        while k < k_end {
+            let pi = elim_pairs[k * 2] as usize;
+            let pj = elim_pairs[k * 2 + 1] as usize;
+            let (a0, a1, a2, a3) = load_b4_row_mut::<F, N>(lu_vals, pi, lr, vec_size);
+            let (b0, b1, b2, b3) = load_b4_row_mut::<F, N>(lu_vals, pj, 0usize, vec_size);
+            d0 -= a0 * b0;
+            d1 -= a0 * b1;
+            d2 -= a0 * b2;
+            d3 -= a0 * b3;
+            let (b0, b1, b2, b3) = load_b4_row_mut::<F, N>(lu_vals, pj, 1usize, vec_size);
+            d0 -= a1 * b0;
+            d1 -= a1 * b1;
+            d2 -= a1 * b2;
+            d3 -= a1 * b3;
+            let (b0, b1, b2, b3) = load_b4_row_mut::<F, N>(lu_vals, pj, 2usize, vec_size);
+            d0 -= a2 * b0;
+            d1 -= a2 * b1;
+            d2 -= a2 * b2;
+            d3 -= a2 * b3;
+            let (b0, b1, b2, b3) = load_b4_row_mut::<F, N>(lu_vals, pj, 3usize, vec_size);
+            d0 -= a3 * b0;
+            d1 -= a3 * b1;
+            d2 -= a3 * b2;
+            d3 -= a3 * b3;
+            k += 1;
+        }
+    }
+
+    // Pivot k = 0
+    let mut inv = one;
+    let mut my_inv = one;
+    if active && lr == 0 {
+        if d0 == zero {
+            status[0] = (brow * 4 + 1) as i32;
+            d0 = one;
+        } else {
+            inv = one / d0;
+            my_inv = inv;
+        }
+    }
+    let inv0 = plane_shuffle(inv, base_lane);
+    let du01 = plane_shuffle(d1, base_lane);
+    let du02 = plane_shuffle(d2, base_lane);
+    let du03 = plane_shuffle(d3, base_lane);
+    if active && lr > 0 {
+        d0 *= inv0;
+        d1 -= d0 * du01;
+        d2 -= d0 * du02;
+        d3 -= d0 * du03;
+    }
+
+    // Pivot k = 1
+    inv = one;
+    if active && lr == 1 {
+        if d1 == zero {
+            status[0] = (brow * 4 + 2) as i32;
+            d1 = one;
+        } else {
+            inv = one / d1;
+            my_inv = inv;
+        }
+    }
+    let inv1 = plane_shuffle(inv, base_lane + 1u32);
+    let du12 = plane_shuffle(d2, base_lane + 1u32);
+    let du13 = plane_shuffle(d3, base_lane + 1u32);
+    if active && lr > 1 {
+        d1 *= inv1;
+        d2 -= d1 * du12;
+        d3 -= d1 * du13;
+    }
+
+    // Pivot k = 2
+    inv = one;
+    if active && lr == 2 {
+        if d2 == zero {
+            status[0] = (brow * 4 + 3) as i32;
+            d2 = one;
+        } else {
+            inv = one / d2;
+            my_inv = inv;
+        }
+    }
+    let inv2 = plane_shuffle(inv, base_lane + 2u32);
+    let du23 = plane_shuffle(d3, base_lane + 2u32);
+    if active && lr > 2 {
+        d2 *= inv2;
+        d3 -= d2 * du23;
+    }
+
+    // Pivot k = 3
+    if active && lr == 3 {
+        if d3 == zero {
+            status[0] = (brow * 4 + 4) as i32;
+            d3 = one;
+        } else {
+            my_inv = one / d3;
+        }
+    }
+
+    if active {
+        store_b4_row::<F, N>(lu_vals, row_diag, lr, d0, d1, d2, d3, vec_size);
+        diag_inv[brow * 4 + lr] = my_inv;
+    }
+
+    // 3. Strictly upper blocks: GEMM + left-TRSM L_{ii} * U_p = R_p using register-cached d0..d2.
+    let max_upper = plane_max(my_n_upper);
+    off = 0u32;
+    while off < max_upper {
+        let p_active = active && (off < my_n_upper);
+        let mut p = 0usize;
+        let mut r0 = zero;
+        let mut r1 = zero;
+        let mut r2 = zero;
+        let mut r3 = zero;
+
+        if p_active {
+            p = row_diag + 1 + (off as usize);
+            let base = p * 2;
+            let k_start = entry_meta[base + 1] as usize;
+            let k_end = entry_meta[base + 3] as usize;
+            let (tr0, tr1, tr2, tr3) = load_b4_row_mut::<F, N>(lu_vals, p, lr, vec_size);
+            r0 = tr0;
+            r1 = tr1;
+            r2 = tr2;
+            r3 = tr3;
+
+            let mut k = k_start;
+            while k < k_end {
+                let pi = elim_pairs[k * 2] as usize;
+                let pj = elim_pairs[k * 2 + 1] as usize;
+                let (a0, a1, a2, a3) = load_b4_row_mut::<F, N>(lu_vals, pi, lr, vec_size);
+                let (b0, b1, b2, b3) = load_b4_row_mut::<F, N>(lu_vals, pj, 0usize, vec_size);
+                r0 -= a0 * b0;
+                r1 -= a0 * b1;
+                r2 -= a0 * b2;
+                r3 -= a0 * b3;
+                let (b0, b1, b2, b3) = load_b4_row_mut::<F, N>(lu_vals, pj, 1usize, vec_size);
+                r0 -= a1 * b0;
+                r1 -= a1 * b1;
+                r2 -= a1 * b2;
+                r3 -= a1 * b3;
+                let (b0, b1, b2, b3) = load_b4_row_mut::<F, N>(lu_vals, pj, 2usize, vec_size);
+                r0 -= a2 * b0;
+                r1 -= a2 * b1;
+                r2 -= a2 * b2;
+                r3 -= a2 * b3;
+                let (b0, b1, b2, b3) = load_b4_row_mut::<F, N>(lu_vals, pj, 3usize, vec_size);
+                r0 -= a3 * b0;
+                r1 -= a3 * b1;
+                r2 -= a3 * b2;
+                r3 -= a3 * b3;
+                k += 1;
+            }
+        }
+
+        let u00 = plane_shuffle(r0, base_lane);
+        let u01 = plane_shuffle(r1, base_lane);
+        let u02 = plane_shuffle(r2, base_lane);
+        let u03 = plane_shuffle(r3, base_lane);
+        if p_active && lr > 0 {
+            r0 -= d0 * u00;
+            r1 -= d0 * u01;
+            r2 -= d0 * u02;
+            r3 -= d0 * u03;
+        }
+        let u10 = plane_shuffle(r0, base_lane + 1u32);
+        let u11 = plane_shuffle(r1, base_lane + 1u32);
+        let u12 = plane_shuffle(r2, base_lane + 1u32);
+        let u13 = plane_shuffle(r3, base_lane + 1u32);
+        if p_active && lr > 1 {
+            r0 -= d1 * u10;
+            r1 -= d1 * u11;
+            r2 -= d1 * u12;
+            r3 -= d1 * u13;
+        }
+        let u20 = plane_shuffle(r0, base_lane + 2u32);
+        let u21 = plane_shuffle(r1, base_lane + 2u32);
+        let u22 = plane_shuffle(r2, base_lane + 2u32);
+        let u23 = plane_shuffle(r3, base_lane + 2u32);
+        if p_active && lr > 2 {
+            r0 -= d2 * u20;
+            r1 -= d2 * u21;
+            r2 -= d2 * u22;
+            r3 -= d2 * u23;
+        }
+
+        if p_active {
+            store_b4_row::<F, N>(lu_vals, p, lr, r0, r1, r2, r3, vec_size);
+        }
+        off += 1u32;
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn bsr_ilu0_subwarp_b4_wide_kernel<F: Float + CubeElement, N: Size>(
+    row_info: &[u32],
+    diag_pos: &[i32],
+    entry_meta: &[u32],
+    elim_pairs: &[u32],
+    lu_vals: &mut [Vector<F, N>],
+    diag_inv: &mut [F],
+    status: &mut [i32],
+    level_start_u32: u32,
+    level_count_u32: u32,
+    #[comptime] vec_size: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lr = tid & 3usize;
+    let local_sw = tid >> 2usize;
+    let warp_sw_base = local_sw - ((UNIT_POS_PLANE as usize) >> 2usize);
+    let sw_per_cta = (CUBE_DIM_X as usize) >> 2usize;
+    let total_sw = (CUBE_COUNT_X as usize) * sw_per_cta;
+    let base_lane = UNIT_POS_PLANE & 0xFFFF_FFFCu32;
+    let start = level_start_u32 as usize;
+    let count = level_count_u32 as usize;
+
+    let mut wave = (CUBE_POS_X as usize) * sw_per_cta;
+    while wave < count {
+        if wave + warp_sw_base < count {
+            let idx = wave + local_sw;
+            bsr_ilu0_subwarp_b4_step::<F, N>(
+                idx < count,
+                start + idx,
+                lr,
+                base_lane,
+                row_info,
+                diag_pos,
+                entry_meta,
+                elim_pairs,
+                lu_vals,
+                diag_inv,
+                status,
+                vec_size,
+            );
+        }
+        wave += total_sw;
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn bsr_ilu0_subwarp_b4_fused_kernel<F: Float + CubeElement, N: Size>(
+    row_info: &[u32],
+    diag_pos: &[i32],
+    entry_meta: &[u32],
+    elim_pairs: &[u32],
+    lu_vals: &mut [Vector<F, N>],
+    diag_inv: &mut [F],
+    level_offsets: &[u32],
+    status: &mut [i32],
+    lvl_start_u32: u32,
+    lvl_end_u32: u32,
+    #[comptime] vec_size: usize,
+    #[comptime] need_storage_sync: bool,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lr = tid & 3usize;
+    let local_sw = tid >> 2usize;
+    let warp_sw_base = local_sw - ((UNIT_POS_PLANE as usize) >> 2usize);
+    let num_sw = (CUBE_DIM_X as usize) >> 2usize;
+    let base_lane = UNIT_POS_PLANE & 0xFFFF_FFFCu32;
+    let mut lvl = lvl_start_u32 as usize;
+    let lvl_end = lvl_end_u32 as usize;
+
+    while lvl < lvl_end {
+        let start = level_offsets[lvl] as usize;
+        let end = level_offsets[lvl + 1] as usize;
+        let count = end - start;
+        let mut wave = 0usize;
+        while wave < count {
+            if wave + warp_sw_base < count {
+                let idx = wave + local_sw;
+                bsr_ilu0_subwarp_b4_step::<F, N>(
+                    idx < count,
+                    start + idx,
+                    lr,
+                    base_lane,
+                    row_info,
+                    diag_pos,
+                    entry_meta,
+                    elim_pairs,
+                    lu_vals,
+                    diag_inv,
+                    status,
+                    vec_size,
+                );
+            }
+            wave += num_sw;
+        }
+        if comptime!(need_storage_sync) {
+            sync_storage();
+        } else {
+            sync_cube();
+        }
+        lvl += 1;
+    }
+}
+
+/// 4-lane sub-warp step (`lr < 3` active) for `b = 3` `BSR-ILU(0)`.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn bsr_ilu0_subwarp_b3_step<F: Float>(
+    active: bool,
+    pos: usize,
+    lr: usize,
+    base_lane: u32,
+    row_info: &[u32],
+    diag_pos: &[i32],
+    entry_meta: &[u32],
+    elim_pairs: &[u32],
+    lu_vals: &mut [F],
+    diag_inv: &mut [F],
+    status: &mut [i32],
+) {
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
+    let lane_active = active && (lr < 3usize);
+
+    let mut brow = 0usize;
+    let mut row_start = 0usize;
+    let mut row_diag = 0usize;
+    let mut my_n_lower = 0u32;
+    let mut my_n_upper = 0u32;
+    if active {
+        let rbase = pos * 4;
+        brow = row_info[rbase] as usize;
+        row_start = row_info[rbase + 1] as usize;
+        row_diag = row_info[rbase + 2] as usize;
+        let row_end = row_info[rbase + 3] as usize;
+        my_n_lower = (row_diag - row_start) as u32;
+        my_n_upper = (row_end - row_diag - 1) as u32;
+    }
+
+    // 1. Strictly lower blocks: GEMM + right-TRSM L_p * U_{jj} = R_p.
+    let max_lower = plane_max(my_n_lower);
+    let mut off = 0u32;
+    while off < max_lower {
+        let p_lane_active = lane_active && (off < my_n_lower);
+        let mut p_row = 0usize;
+        let mut r0 = zero;
+        let mut r1 = zero;
+        let mut r2 = zero;
+        let mut u1 = zero;
+        let mut u2 = zero;
+        let mut inv_d = zero;
+
+        if p_lane_active {
+            let p = row_start + (off as usize);
+            let base = p * 2;
+            let j = entry_meta[base] as usize;
+            let k_start = entry_meta[base + 1] as usize;
+            let k_end = entry_meta[base + 3] as usize;
+            let j_diag = diag_pos[j] as usize;
+
+            p_row = p * 9 + lr * 3;
+            r0 = lu_vals[p_row];
+            r1 = lu_vals[p_row + 1];
+            r2 = lu_vals[p_row + 2];
+
+            let mut k = k_start;
+            while k < k_end {
+                let pi_r = (elim_pairs[k * 2] as usize) * 9 + lr * 3;
+                let pj_b = (elim_pairs[k * 2 + 1] as usize) * 9;
+                let a0 = lu_vals[pi_r];
+                let a1 = lu_vals[pi_r + 1];
+                let a2 = lu_vals[pi_r + 2];
+                r0 -= a0 * lu_vals[pj_b] + a1 * lu_vals[pj_b + 3] + a2 * lu_vals[pj_b + 6];
+                r1 -= a0 * lu_vals[pj_b + 1] + a1 * lu_vals[pj_b + 4] + a2 * lu_vals[pj_b + 7];
+                r2 -= a0 * lu_vals[pj_b + 2] + a1 * lu_vals[pj_b + 5] + a2 * lu_vals[pj_b + 8];
+                k += 1;
+            }
+
+            let jd_r = j_diag * 9 + lr * 3;
+            u1 = lu_vals[jd_r + 1];
+            u2 = lu_vals[jd_r + 2];
+            inv_d = diag_inv[j * 3 + lr];
+        }
+
+        let inv0 = plane_shuffle(inv_d, base_lane);
+        let u01 = plane_shuffle(u1, base_lane);
+        let u02 = plane_shuffle(u2, base_lane);
+        let inv1 = plane_shuffle(inv_d, base_lane + 1u32);
+        let u12 = plane_shuffle(u2, base_lane + 1u32);
+        let inv2 = plane_shuffle(inv_d, base_lane + 2u32);
+
+        if p_lane_active {
+            r0 *= inv0;
+            r1 = (r1 - r0 * u01) * inv1;
+            r2 = (r2 - r0 * u02 - r1 * u12) * inv2;
+            lu_vals[p_row] = r0;
+            lu_vals[p_row + 1] = r1;
+            lu_vals[p_row + 2] = r2;
+        }
+        off += 1u32;
+    }
+
+    // 2. Diagonal block: GEMM + 3×3 Doolittle LU.
+    let mut d0 = zero;
+    let mut d1 = zero;
+    let mut d2 = zero;
+    let mut d_row = 0usize;
+    if lane_active {
+        let base = row_diag * 2;
+        let k_start = entry_meta[base + 1] as usize;
+        let k_end = entry_meta[base + 3] as usize;
+        d_row = row_diag * 9 + lr * 3;
+        d0 = lu_vals[d_row];
+        d1 = lu_vals[d_row + 1];
+        d2 = lu_vals[d_row + 2];
+
+        let mut k = k_start;
+        while k < k_end {
+            let pi_r = (elim_pairs[k * 2] as usize) * 9 + lr * 3;
+            let pj_b = (elim_pairs[k * 2 + 1] as usize) * 9;
+            let a0 = lu_vals[pi_r];
+            let a1 = lu_vals[pi_r + 1];
+            let a2 = lu_vals[pi_r + 2];
+            d0 -= a0 * lu_vals[pj_b] + a1 * lu_vals[pj_b + 3] + a2 * lu_vals[pj_b + 6];
+            d1 -= a0 * lu_vals[pj_b + 1] + a1 * lu_vals[pj_b + 4] + a2 * lu_vals[pj_b + 7];
+            d2 -= a0 * lu_vals[pj_b + 2] + a1 * lu_vals[pj_b + 5] + a2 * lu_vals[pj_b + 8];
+            k += 1;
+        }
+    }
+
+    let mut inv = one;
+    let mut my_inv = one;
+    if active && lr == 0 {
+        if d0 == zero {
+            status[0] = (brow * 3 + 1) as i32;
+            d0 = one;
+        } else {
+            inv = one / d0;
+            my_inv = inv;
+        }
+    }
+    let inv0 = plane_shuffle(inv, base_lane);
+    let du01 = plane_shuffle(d1, base_lane);
+    let du02 = plane_shuffle(d2, base_lane);
+    if lane_active && lr > 0 {
+        d0 *= inv0;
+        d1 -= d0 * du01;
+        d2 -= d0 * du02;
+    }
+
+    inv = one;
+    if active && lr == 1 {
+        if d1 == zero {
+            status[0] = (brow * 3 + 2) as i32;
+            d1 = one;
+        } else {
+            inv = one / d1;
+            my_inv = inv;
+        }
+    }
+    let inv1 = plane_shuffle(inv, base_lane + 1u32);
+    let du12 = plane_shuffle(d2, base_lane + 1u32);
+    if lane_active && lr == 2 {
+        d1 *= inv1;
+        d2 -= d1 * du12;
+    }
+
+    if active && lr == 2 {
+        if d2 == zero {
+            status[0] = (brow * 3 + 3) as i32;
+            d2 = one;
+        } else {
+            my_inv = one / d2;
+        }
+    }
+
+    if lane_active {
+        lu_vals[d_row] = d0;
+        lu_vals[d_row + 1] = d1;
+        lu_vals[d_row + 2] = d2;
+        diag_inv[brow * 3 + lr] = my_inv;
+    }
+
+    // 3. Strictly upper blocks: GEMM + left-TRSM L_{ii} * U_p = R_p.
+    let max_upper = plane_max(my_n_upper);
+    off = 0u32;
+    while off < max_upper {
+        let p_lane_active = lane_active && (off < my_n_upper);
+        let mut p_row = 0usize;
+        let mut r0 = zero;
+        let mut r1 = zero;
+        let mut r2 = zero;
+
+        if p_lane_active {
+            let p = row_diag + 1 + (off as usize);
+            let base = p * 2;
+            let k_start = entry_meta[base + 1] as usize;
+            let k_end = entry_meta[base + 3] as usize;
+            p_row = p * 9 + lr * 3;
+            r0 = lu_vals[p_row];
+            r1 = lu_vals[p_row + 1];
+            r2 = lu_vals[p_row + 2];
+
+            let mut k = k_start;
+            while k < k_end {
+                let pi_r = (elim_pairs[k * 2] as usize) * 9 + lr * 3;
+                let pj_b = (elim_pairs[k * 2 + 1] as usize) * 9;
+                let a0 = lu_vals[pi_r];
+                let a1 = lu_vals[pi_r + 1];
+                let a2 = lu_vals[pi_r + 2];
+                r0 -= a0 * lu_vals[pj_b] + a1 * lu_vals[pj_b + 3] + a2 * lu_vals[pj_b + 6];
+                r1 -= a0 * lu_vals[pj_b + 1] + a1 * lu_vals[pj_b + 4] + a2 * lu_vals[pj_b + 7];
+                r2 -= a0 * lu_vals[pj_b + 2] + a1 * lu_vals[pj_b + 5] + a2 * lu_vals[pj_b + 8];
+                k += 1;
+            }
+        }
+
+        let u00 = plane_shuffle(r0, base_lane);
+        let u01 = plane_shuffle(r1, base_lane);
+        let u02 = plane_shuffle(r2, base_lane);
+        if p_lane_active && lr > 0 {
+            r0 -= d0 * u00;
+            r1 -= d0 * u01;
+            r2 -= d0 * u02;
+        }
+        let u10 = plane_shuffle(r0, base_lane + 1u32);
+        let u11 = plane_shuffle(r1, base_lane + 1u32);
+        let u12 = plane_shuffle(r2, base_lane + 1u32);
+        if p_lane_active && lr == 2 {
+            r0 -= d1 * u10;
+            r1 -= d1 * u11;
+            r2 -= d1 * u12;
+        }
+
+        if p_lane_active {
+            lu_vals[p_row] = r0;
+            lu_vals[p_row + 1] = r1;
+            lu_vals[p_row + 2] = r2;
+        }
+        off += 1u32;
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn bsr_ilu0_subwarp_b3_wide_kernel<F: Float>(
+    row_info: &[u32],
+    diag_pos: &[i32],
+    entry_meta: &[u32],
+    elim_pairs: &[u32],
+    lu_vals: &mut [F],
+    diag_inv: &mut [F],
+    status: &mut [i32],
+    level_start_u32: u32,
+    level_count_u32: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lr = tid & 3usize;
+    let local_sw = tid >> 2usize;
+    let warp_sw_base = local_sw - ((UNIT_POS_PLANE as usize) >> 2usize);
+    let sw_per_cta = (CUBE_DIM_X as usize) >> 2usize;
+    let total_sw = (CUBE_COUNT_X as usize) * sw_per_cta;
+    let base_lane = UNIT_POS_PLANE & 0xFFFF_FFFCu32;
+    let start = level_start_u32 as usize;
+    let count = level_count_u32 as usize;
+
+    let mut wave = (CUBE_POS_X as usize) * sw_per_cta;
+    while wave < count {
+        if wave + warp_sw_base < count {
+            let idx = wave + local_sw;
+            bsr_ilu0_subwarp_b3_step::<F>(
+                idx < count,
+                start + idx,
+                lr,
+                base_lane,
+                row_info,
+                diag_pos,
+                entry_meta,
+                elim_pairs,
+                lu_vals,
+                diag_inv,
+                status,
+            );
+        }
+        wave += total_sw;
+    }
+}
+
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn bsr_ilu0_subwarp_b3_fused_kernel<F: Float>(
+    row_info: &[u32],
+    diag_pos: &[i32],
+    entry_meta: &[u32],
+    elim_pairs: &[u32],
+    lu_vals: &mut [F],
+    diag_inv: &mut [F],
+    level_offsets: &[u32],
+    status: &mut [i32],
+    lvl_start_u32: u32,
+    lvl_end_u32: u32,
+    #[comptime] need_storage_sync: bool,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lr = tid & 3usize;
+    let local_sw = tid >> 2usize;
+    let warp_sw_base = local_sw - ((UNIT_POS_PLANE as usize) >> 2usize);
+    let num_sw = (CUBE_DIM_X as usize) >> 2usize;
+    let base_lane = UNIT_POS_PLANE & 0xFFFF_FFFCu32;
+    let mut lvl = lvl_start_u32 as usize;
+    let lvl_end = lvl_end_u32 as usize;
+
+    while lvl < lvl_end {
+        let start = level_offsets[lvl] as usize;
+        let end = level_offsets[lvl + 1] as usize;
+        let count = end - start;
+        let mut wave = 0usize;
+        while wave < count {
+            if wave + warp_sw_base < count {
+                let idx = wave + local_sw;
+                bsr_ilu0_subwarp_b3_step::<F>(
+                    idx < count,
+                    start + idx,
+                    lr,
+                    base_lane,
+                    row_info,
+                    diag_pos,
+                    entry_meta,
+                    elim_pairs,
+                    lu_vals,
+                    diag_inv,
+                    status,
+                );
+            }
+            wave += num_sw;
+        }
+        if comptime!(need_storage_sync) {
+            sync_storage();
+        } else {
+            sync_cube();
+        }
         lvl += 1;
     }
 }
@@ -2987,10 +5569,12 @@ pub struct BsrIlu0Preconditioner<F: Float + CubeElement> {
     lu: BsrMatrix<F>,
     src_block_map: Handle,
     diag_pos: Handle,
+    row_info: Handle,
     entry_meta: Handle,
     entry_meta_len: usize,
     elim_pairs: Handle,
     elim_pairs_len: usize,
+    diag_inv: Handle,
     l_analysis: BsrTriangularAnalysis,
     u_analysis: BsrTriangularAnalysis,
     status: Handle,
@@ -3123,6 +5707,17 @@ impl<F: Float + CubeElement + num_traits::Float> BsrIlu0Preconditioner<F> {
         let u_analysis =
             BsrTriangularAnalysis::analyze(client, mb, b, &lu_rp, &lu_ci, Uplo::Upper)?;
 
+        // Level-packed `[brow, row_start, row_diag, row_end]` indexed by wavefront position so
+        // sub-warp kernels need only 8 storage buffers (including `diag_inv`) and avoid 3 indirect loads.
+        let mut row_info_host = Vec::with_capacity(mb * 4);
+        for &brow_i32 in &l_analysis.rows_packed_host {
+            let brow = brow_i32 as usize;
+            row_info_host.push(brow as u32);
+            row_info_host.push(lu_rp[brow] as u32);
+            row_info_host.push(diag_pos_host[brow] as u32);
+            row_info_host.push(lu_rp[brow + 1] as u32);
+        }
+
         let src_block_map = if nnzb == 0 {
             client.empty(size_of::<i32>())
         } else {
@@ -3133,12 +5728,18 @@ impl<F: Float + CubeElement + num_traits::Float> BsrIlu0Preconditioner<F> {
         } else {
             client.create_from_slice(i32::as_bytes(&diag_pos_host))
         };
+        let row_info = if row_info_host.is_empty() {
+            client.create_from_slice(u32::as_bytes(&[0u32; 4]))
+        } else {
+            client.create_from_slice(u32::as_bytes(&row_info_host))
+        };
         let entry_meta_h = client.create_from_slice(u32::as_bytes(&entry_meta));
         let elim_pairs_h = if elim_pairs.is_empty() {
             client.create_from_slice(u32::as_bytes(&[0u32, 0u32]))
         } else {
             client.create_from_slice(u32::as_bytes(&elim_pairs))
         };
+        let diag_inv = client.empty((mb * b).max(1) * size_of::<F>());
         let status = client.create_from_slice(i32::as_bytes(&[0i32]));
         let scratch = client.empty((mb * b).max(1) * size_of::<F>());
 
@@ -3149,10 +5750,12 @@ impl<F: Float + CubeElement + num_traits::Float> BsrIlu0Preconditioner<F> {
             lu,
             src_block_map,
             diag_pos,
+            row_info,
             entry_meta: entry_meta_h,
             entry_meta_len,
             elim_pairs: elim_pairs_h,
             elim_pairs_len,
+            diag_inv,
             l_analysis,
             u_analysis,
             status,
@@ -3216,43 +5819,171 @@ impl<F: Float + CubeElement + num_traits::Float> BsrIlu0Preconditioner<F> {
             );
         }
 
-        for &grp in &self.l_analysis.groups {
-            match grp {
-                BsrWaveGroup::Fused {
-                    lvl_start,
-                    lvl_end,
-                    threads,
-                } => unsafe {
-                    bsr_ilu0_fused_kernel::launch_unchecked::<F>(
-                        client,
-                        CubeCount::Static(1, 1, 1),
-                        CubeDim::new_1d(threads),
-                        self.lu.row_ptr_arg(),
-                        BufferArg::from_raw_parts(self.diag_pos.clone(), self.mb.max(1)),
-                        BufferArg::from_raw_parts(self.entry_meta.clone(), self.entry_meta_len),
-                        BufferArg::from_raw_parts(self.elim_pairs.clone(), self.elim_pairs_len),
-                        self.lu.values_arg(),
-                        BufferArg::from_raw_parts(
-                            self.l_analysis.level_rows.clone(),
-                            self.mb.max(1),
-                        ),
-                        BufferArg::from_raw_parts(
-                            self.l_analysis.level_offsets_dev.clone(),
-                            self.l_analysis.num_levels + 1,
-                        ),
-                        BufferArg::from_raw_parts(self.status.clone(), 1),
-                        self.b as u32,
-                        lvl_start as u32,
-                        lvl_end as u32,
-                    );
-                },
-                BsrWaveGroup::Wide { start, count } => {
-                    let (cc, cd) = launch_config_1d(count);
-                    unsafe {
-                        bsr_ilu0_wide_kernel::launch_unchecked::<F>(
+        let need_storage_sync = !crate::context::is_cuda_or_hip(client);
+        let use_subwarp = plane_reduction_dim(client).is_some_and(|p| p >= 4) && nnzb > 0;
+        let max_wg = max_fused_workgroup_size(client) as usize;
+        let row_info_len = (self.mb * 4).max(4);
+        let diag_inv_len = (self.mb * self.b).max(1);
+        let subwarp_groups = if size_of::<F>() > 4 {
+            &self.l_analysis.groups_f64_factor
+        } else {
+            &self.l_analysis.groups
+        };
+
+        if use_subwarp && self.b == 4 {
+            let vec_size = if size_of::<F>() <= 4 { 4usize } else { 2usize };
+            for &grp in subwarp_groups {
+                match grp {
+                    BsrWaveGroup::Fused {
+                        lvl_start,
+                        lvl_end,
+                        max_width,
+                        ..
+                    } => {
+                        let sw_threads = (max_width * 4)
+                            .next_power_of_two()
+                            .clamp(WORKGROUP_SIZE as usize, max_wg)
+                            as u32;
+                        unsafe {
+                            bsr_ilu0_subwarp_b4_fused_kernel::launch_unchecked::<F>(
+                                client,
+                                CubeCount::Static(1, 1, 1),
+                                CubeDim::new_1d(sw_threads),
+                                vec_size,
+                                BufferArg::from_raw_parts(self.row_info.clone(), row_info_len),
+                                BufferArg::from_raw_parts(self.diag_pos.clone(), self.mb.max(1)),
+                                BufferArg::from_raw_parts(
+                                    self.entry_meta.clone(),
+                                    self.entry_meta_len,
+                                ),
+                                BufferArg::from_raw_parts(
+                                    self.elim_pairs.clone(),
+                                    self.elim_pairs_len,
+                                ),
+                                self.lu.values_vec_arg(vec_size),
+                                BufferArg::from_raw_parts(self.diag_inv.clone(), diag_inv_len),
+                                BufferArg::from_raw_parts(
+                                    self.l_analysis.level_offsets_dev.clone(),
+                                    self.l_analysis.num_levels + 1,
+                                ),
+                                BufferArg::from_raw_parts(self.status.clone(), 1),
+                                lvl_start as u32,
+                                lvl_end as u32,
+                                vec_size,
+                                need_storage_sync,
+                            );
+                        }
+                    }
+                    BsrWaveGroup::Wide { start, count } => {
+                        let (cc, cd) = launch_config_subwarp_1d(count);
+                        unsafe {
+                            bsr_ilu0_subwarp_b4_wide_kernel::launch_unchecked::<F>(
+                                client,
+                                cc,
+                                cd,
+                                vec_size,
+                                BufferArg::from_raw_parts(self.row_info.clone(), row_info_len),
+                                BufferArg::from_raw_parts(self.diag_pos.clone(), self.mb.max(1)),
+                                BufferArg::from_raw_parts(
+                                    self.entry_meta.clone(),
+                                    self.entry_meta_len,
+                                ),
+                                BufferArg::from_raw_parts(
+                                    self.elim_pairs.clone(),
+                                    self.elim_pairs_len,
+                                ),
+                                self.lu.values_vec_arg(vec_size),
+                                BufferArg::from_raw_parts(self.diag_inv.clone(), diag_inv_len),
+                                BufferArg::from_raw_parts(self.status.clone(), 1),
+                                start as u32,
+                                count as u32,
+                                vec_size,
+                            );
+                        }
+                    }
+                }
+            }
+        } else if use_subwarp && self.b == 3 {
+            for &grp in subwarp_groups {
+                match grp {
+                    BsrWaveGroup::Fused {
+                        lvl_start,
+                        lvl_end,
+                        max_width,
+                        ..
+                    } => {
+                        let sw_threads = (max_width * 4)
+                            .next_power_of_two()
+                            .clamp(WORKGROUP_SIZE as usize, max_wg)
+                            as u32;
+                        unsafe {
+                            bsr_ilu0_subwarp_b3_fused_kernel::launch_unchecked::<F>(
+                                client,
+                                CubeCount::Static(1, 1, 1),
+                                CubeDim::new_1d(sw_threads),
+                                BufferArg::from_raw_parts(self.row_info.clone(), row_info_len),
+                                BufferArg::from_raw_parts(self.diag_pos.clone(), self.mb.max(1)),
+                                BufferArg::from_raw_parts(
+                                    self.entry_meta.clone(),
+                                    self.entry_meta_len,
+                                ),
+                                BufferArg::from_raw_parts(
+                                    self.elim_pairs.clone(),
+                                    self.elim_pairs_len,
+                                ),
+                                self.lu.values_arg(),
+                                BufferArg::from_raw_parts(self.diag_inv.clone(), diag_inv_len),
+                                BufferArg::from_raw_parts(
+                                    self.l_analysis.level_offsets_dev.clone(),
+                                    self.l_analysis.num_levels + 1,
+                                ),
+                                BufferArg::from_raw_parts(self.status.clone(), 1),
+                                lvl_start as u32,
+                                lvl_end as u32,
+                                need_storage_sync,
+                            );
+                        }
+                    }
+                    BsrWaveGroup::Wide { start, count } => {
+                        let (cc, cd) = launch_config_subwarp_1d(count);
+                        unsafe {
+                            bsr_ilu0_subwarp_b3_wide_kernel::launch_unchecked::<F>(
+                                client,
+                                cc,
+                                cd,
+                                BufferArg::from_raw_parts(self.row_info.clone(), row_info_len),
+                                BufferArg::from_raw_parts(self.diag_pos.clone(), self.mb.max(1)),
+                                BufferArg::from_raw_parts(
+                                    self.entry_meta.clone(),
+                                    self.entry_meta_len,
+                                ),
+                                BufferArg::from_raw_parts(
+                                    self.elim_pairs.clone(),
+                                    self.elim_pairs_len,
+                                ),
+                                self.lu.values_arg(),
+                                BufferArg::from_raw_parts(self.diag_inv.clone(), diag_inv_len),
+                                BufferArg::from_raw_parts(self.status.clone(), 1),
+                                start as u32,
+                                count as u32,
+                            );
+                        }
+                    }
+                }
+            }
+        } else {
+            for &grp in &self.l_analysis.groups {
+                match grp {
+                    BsrWaveGroup::Fused {
+                        lvl_start,
+                        lvl_end,
+                        threads,
+                        ..
+                    } => unsafe {
+                        bsr_ilu0_fused_kernel::launch_unchecked::<F>(
                             client,
-                            cc,
-                            cd,
+                            CubeCount::Static(1, 1, 1),
+                            CubeDim::new_1d(threads),
                             self.lu.row_ptr_arg(),
                             BufferArg::from_raw_parts(self.diag_pos.clone(), self.mb.max(1)),
                             BufferArg::from_raw_parts(self.entry_meta.clone(), self.entry_meta_len),
@@ -3262,11 +5993,45 @@ impl<F: Float + CubeElement + num_traits::Float> BsrIlu0Preconditioner<F> {
                                 self.l_analysis.level_rows.clone(),
                                 self.mb.max(1),
                             ),
+                            BufferArg::from_raw_parts(
+                                self.l_analysis.level_offsets_dev.clone(),
+                                self.l_analysis.num_levels + 1,
+                            ),
                             BufferArg::from_raw_parts(self.status.clone(), 1),
                             self.b as u32,
-                            start as u32,
-                            count as u32,
+                            lvl_start as u32,
+                            lvl_end as u32,
+                            need_storage_sync,
                         );
+                    },
+                    BsrWaveGroup::Wide { start, count } => {
+                        let (cc, cd) = launch_config_1d(count);
+                        unsafe {
+                            bsr_ilu0_wide_kernel::launch_unchecked::<F>(
+                                client,
+                                cc,
+                                cd,
+                                self.lu.row_ptr_arg(),
+                                BufferArg::from_raw_parts(self.diag_pos.clone(), self.mb.max(1)),
+                                BufferArg::from_raw_parts(
+                                    self.entry_meta.clone(),
+                                    self.entry_meta_len,
+                                ),
+                                BufferArg::from_raw_parts(
+                                    self.elim_pairs.clone(),
+                                    self.elim_pairs_len,
+                                ),
+                                self.lu.values_arg(),
+                                BufferArg::from_raw_parts(
+                                    self.l_analysis.level_rows.clone(),
+                                    self.mb.max(1),
+                                ),
+                                BufferArg::from_raw_parts(self.status.clone(), 1),
+                                self.b as u32,
+                                start as u32,
+                                count as u32,
+                            );
+                        }
                     }
                 }
             }

@@ -63,7 +63,7 @@ fn build_lower_wavefront_schedule(
     n: usize,
     row_ptr: &[i32],
     col_ind: &[i32],
-) -> (usize, Handle, Handle, Vec<FactorWaveGroup>) {
+) -> (usize, Vec<i32>, Handle, Handle, Vec<FactorWaveGroup>) {
     let mut row_level = vec![0usize; n];
     let mut max_level = 0usize;
     for row in 0..n {
@@ -153,7 +153,13 @@ fn build_lower_wavefront_schedule(
         client.create_from_slice(i32::as_bytes(&rows_packed))
     };
     let level_offsets_dev = client.create_from_slice(u32::as_bytes(&level_offsets_u32));
-    (num_levels, level_rows, level_offsets_dev, groups)
+    (
+        num_levels,
+        rows_packed,
+        level_rows,
+        level_offsets_dev,
+        groups,
+    )
 }
 
 /// Gather values from source CSR `a.values` into pre-sorted factor CSR values buffer and reset
@@ -270,6 +276,7 @@ fn ic0_fused_levels_kernel<F: Float>(
     status: &mut [i32],
     lvl_start_u32: u32,
     lvl_end_u32: u32,
+    #[comptime] need_storage_sync: bool,
 ) {
     let tid = UNIT_POS_X as usize;
     let block_dim = CUBE_DIM_X as usize;
@@ -288,7 +295,11 @@ fn ic0_fused_levels_kernel<F: Float>(
             );
             idx += block_dim;
         }
-        sync_storage();
+        if comptime!(need_storage_sync) {
+            sync_storage();
+        } else {
+            sync_cube();
+        }
         lvl += 1;
     }
 }
@@ -486,7 +497,7 @@ impl<F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<F> {
         };
         let inv_diag = client.empty(n.max(1) * size_of::<F>());
 
-        let (num_levels, level_rows, level_offsets_dev, groups) =
+        let (num_levels, _rows_packed, level_rows, level_offsets_dev, groups) =
             build_lower_wavefront_schedule(client, n, &l_row_ptr, &l_col_ind);
 
         let l_packed = LevelPackedTriangular::<F>::from_csr_pattern(
@@ -611,6 +622,7 @@ impl<F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<F> {
             );
         }
 
+        let need_storage_sync = !crate::context::is_cuda_or_hip(client);
         for &group in &self.groups {
             match group {
                 FactorWaveGroup::Fused {
@@ -635,6 +647,7 @@ impl<F: Float + CubeElement + num_traits::Float> Ic0Preconditioner<F> {
                         BufferArg::from_raw_parts(self.status.clone(), 1),
                         lvl_start as u32,
                         lvl_end as u32,
+                        need_storage_sync,
                     );
                 },
                 FactorWaveGroup::Wide { start, count } => {
@@ -798,8 +811,8 @@ impl<F: Float + CubeElement + num_traits::Float> Preconditioner<F> for Ic0Precon
 // ============================================================================
 
 #[cube]
-fn ilu0_factorize_row<F: Float>(
-    row: usize,
+fn ilu0_factorize_pos<F: Float>(
+    pos: usize,
     row_info: &[u32],
     lower_meta: &[u32],
     upd_pairs: &[u32],
@@ -807,10 +820,11 @@ fn ilu0_factorize_row<F: Float>(
     inv_diag: &mut [F],
     status: &mut [i32],
 ) {
-    let rb = row * 3;
-    let mut e = row_info[rb] as usize;
-    let e_end = row_info[rb + 1] as usize;
-    let diag_i = row_info[rb + 2] as usize;
+    let rb = pos * 4;
+    let row = row_info[rb] as usize;
+    let mut e = row_info[rb + 1] as usize;
+    let e_end = row_info[rb + 2] as usize;
+    let diag_i = row_info[rb + 3] as usize;
 
     while e < e_end {
         let eb = e * 3;
@@ -850,7 +864,6 @@ fn ilu0_wide_level_kernel<F: Float>(
     upd_pairs: &[u32],
     lu_vals: &mut [F],
     inv_diag: &mut [F],
-    level_rows: &[i32],
     status: &mut [i32],
     level_start_u32: u32,
     level_count_u32: u32,
@@ -860,9 +873,14 @@ fn ilu0_wide_level_kernel<F: Float>(
     let start = level_start_u32 as usize;
     let count = level_count_u32 as usize;
     while idx < count {
-        let row = level_rows[start + idx] as usize;
-        ilu0_factorize_row::<F>(
-            row, row_info, lower_meta, upd_pairs, lu_vals, inv_diag, status,
+        ilu0_factorize_pos::<F>(
+            start + idx,
+            row_info,
+            lower_meta,
+            upd_pairs,
+            lu_vals,
+            inv_diag,
+            status,
         );
         idx += stride;
     }
@@ -876,11 +894,11 @@ fn ilu0_fused_levels_kernel<F: Float>(
     upd_pairs: &[u32],
     lu_vals: &mut [F],
     inv_diag: &mut [F],
-    level_rows: &[i32],
     level_offsets: &[u32],
     status: &mut [i32],
     lvl_start_u32: u32,
     lvl_end_u32: u32,
+    #[comptime] need_storage_sync: bool,
 ) {
     let tid = UNIT_POS_X as usize;
     let block_dim = CUBE_DIM_X as usize;
@@ -893,13 +911,22 @@ fn ilu0_fused_levels_kernel<F: Float>(
         let count = end - start;
         let mut idx = tid;
         while idx < count {
-            let row = level_rows[start + idx] as usize;
-            ilu0_factorize_row::<F>(
-                row, row_info, lower_meta, upd_pairs, lu_vals, inv_diag, status,
+            ilu0_factorize_pos::<F>(
+                start + idx,
+                row_info,
+                lower_meta,
+                upd_pairs,
+                lu_vals,
+                inv_diag,
+                status,
             );
             idx += block_dim;
         }
-        sync_storage();
+        if comptime!(need_storage_sync) {
+            sync_storage();
+        } else {
+            sync_cube();
+        }
         lvl += 1;
     }
 }
@@ -946,7 +973,6 @@ pub struct Ilu0Preconditioner<F: Float> {
     upd_pairs: Handle,
     upd_pairs_len: usize,
     inv_diag: Handle,
-    level_rows: Handle,
     level_offsets_dev: Handle,
     num_levels: usize,
     groups: Vec<FactorWaveGroup>,
@@ -1032,17 +1058,21 @@ impl<F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<F> {
             lu_row_ptr.push(lu_col_ind.len() as i32);
         }
 
-        // Precompute zero-branch elimination schedule:
-        // row_info[3*r..3*r+3] = [lower_start, lower_end, diag_i]
-        // lower_meta[3*e..3*e+3] = [pk, k, upd_start] (plus sentinel)
-        // upd_pairs[2*u..2*u+2] = [pi, pj] where col_ind[pi] == col_ind[pj] > k.
-        let mut row_info = Vec::with_capacity(3 * n);
+        let (num_levels, rows_packed, _level_rows, level_offsets_dev, groups) =
+            build_lower_wavefront_schedule(client, n, &lu_row_ptr, &lu_col_ind);
+
+        // Precompute zero-branch elimination schedule in coalesced wavefront-level order:
+        // row_info[4*pos..4*pos+4] = [row, lower_start, lower_end, diag_i]
+        // lower_meta[3*e..3*e+3]   = [pk, k, upd_start] (plus sentinel)
+        // upd_pairs[2*u..2*u+2]    = [pi, pj] where col_ind[pi] == col_ind[pj] > k.
+        let mut row_info = Vec::with_capacity(4 * n);
         let mut lower_meta: Vec<u32> = Vec::new();
         let mut upd_pairs: Vec<u32> = Vec::new();
-        for (row, &dp_i) in diag_ptr.iter().enumerate() {
+        for &row_i32 in &rows_packed {
+            let row = row_i32 as usize;
             let row_start = lu_row_ptr[row] as usize;
             let row_end = lu_row_ptr[row + 1] as usize;
-            let diag_i = dp_i as usize;
+            let diag_i = diag_ptr[row] as usize;
             let lower_start = (lower_meta.len() / 3) as u32;
             for pk in row_start..diag_i {
                 let k = lu_col_ind[pk] as usize;
@@ -1070,6 +1100,7 @@ impl<F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<F> {
                 lower_meta.push(upd_start);
             }
             let lower_end = (lower_meta.len() / 3) as u32;
+            row_info.push(row as u32);
             row_info.push(lower_start);
             row_info.push(lower_end);
             row_info.push(diag_i as u32);
@@ -1078,7 +1109,7 @@ impl<F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<F> {
         lower_meta.push(0u32);
         lower_meta.push((upd_pairs.len() / 2) as u32);
 
-        let row_info_len = row_info.len().max(3);
+        let row_info_len = row_info.len().max(4);
         let lower_meta_len = lower_meta.len();
         let upd_pairs_len = upd_pairs.len().max(2);
 
@@ -1098,7 +1129,7 @@ impl<F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<F> {
             client.create_from_slice(i32::as_bytes(&src_map))
         };
         let row_info_h = if row_info.is_empty() {
-            client.empty(3 * size_of::<u32>())
+            client.empty(4 * size_of::<u32>())
         } else {
             client.create_from_slice(u32::as_bytes(&row_info))
         };
@@ -1110,8 +1141,6 @@ impl<F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<F> {
         };
         let inv_diag = client.empty(n.max(1) * size_of::<F>());
 
-        let (num_levels, level_rows, level_offsets_dev, groups) =
-            build_lower_wavefront_schedule(client, n, &lu_row_ptr, &lu_col_ind);
         let l_packed = LevelPackedTriangular::<F>::from_csr_pattern(
             client,
             n,
@@ -1158,7 +1187,6 @@ impl<F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<F> {
             upd_pairs: upd_pairs_h,
             upd_pairs_len,
             inv_diag,
-            level_rows,
             level_offsets_dev,
             num_levels,
             groups,
@@ -1231,6 +1259,7 @@ impl<F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<F> {
             );
         }
 
+        let need_storage_sync = !crate::context::is_cuda_or_hip(client);
         for &group in &self.groups {
             match group {
                 FactorWaveGroup::Fused {
@@ -1247,7 +1276,6 @@ impl<F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<F> {
                         BufferArg::from_raw_parts(self.upd_pairs.clone(), self.upd_pairs_len),
                         self.lu.values_arg(),
                         BufferArg::from_raw_parts(self.inv_diag.clone(), self.n),
-                        BufferArg::from_raw_parts(self.level_rows.clone(), self.n),
                         BufferArg::from_raw_parts(
                             self.level_offsets_dev.clone(),
                             self.num_levels + 1,
@@ -1255,6 +1283,7 @@ impl<F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<F> {
                         BufferArg::from_raw_parts(self.status.clone(), 1),
                         lvl_start as u32,
                         lvl_end as u32,
+                        need_storage_sync,
                     );
                 },
                 FactorWaveGroup::Wide { start, count } => {
@@ -1269,7 +1298,6 @@ impl<F: Float + CubeElement + num_traits::Float> Ilu0Preconditioner<F> {
                             BufferArg::from_raw_parts(self.upd_pairs.clone(), self.upd_pairs_len),
                             self.lu.values_arg(),
                             BufferArg::from_raw_parts(self.inv_diag.clone(), self.n),
-                            BufferArg::from_raw_parts(self.level_rows.clone(), self.n),
                             BufferArg::from_raw_parts(self.status.clone(), 1),
                             start as u32,
                             count as u32,
