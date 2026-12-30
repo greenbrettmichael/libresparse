@@ -61,6 +61,22 @@ Switch between the **All 4 Platforms Summary** and each individual platform deep
   <img src="/figures/cross_hardware_overview.svg" alt="Cross-hardware GPU benchmark coverage and performance overview" />
 </div>
 
+## Backend Runtime & Parity Notes
+
+### Apple Silicon: `metal_native` vs `wgpu_msl`
+
+On multi-dispatch solver workloads (`dense_cholesky_2048`, `dense_lu_2048`, `sparse_cholesky_2d_128`), CubeCL 0.11.4's native Metal backend (`cubecl-metal`) can trail `wgpu_msl` on Apple Silicon for two runtime-level reasons unrelated to `libresparse` kernels:
+
+1. **Aggressive per-batch memory flush threshold**: `cubecl-metal` flushes the active `MTLCommandBuffer` (allocating an `MTLSharedEvent` + completion block) whenever cumulative bound buffer bytes in a batch exceed a hardcoded `max_mb_per_batch` cap (`50 MB` on M4 Max/Ultra, `40 MB` on Base/Pro). Large blocked dense factorizations (`potrf`/`getrf` on `2048 × 2048` panels) cross this threshold repeatedly, incurring 20–50+ mid-factorization command-buffer commits and CPU submission stalls.
+2. **No command-graph replay**: `cubecl-metal` does not yet implement command-graph capture/replay, whereas `wgpu_msl` executes `sparse_cholesky_2d_128` via `WgpuGraph` command-buffer replay (`1.857 ms` vs `2.947 ms` CPU re-encoding on `metal_native`).
+
+### NVIDIA: `wgpu-spirv` & `wgpu-wgsl` vs `cuda`
+
+Profiling on NVIDIA RTX 4090 with GPU hardware timestamps (`CUBECL_DEBUG_LOG`) separates two distinct effects:
+
+1. **Single-kernel workloads are already at silicon parity**: On `dense_gemm_2048`, `blas1_dot_16m`, `csr_spmv_3d_80`, `csr_spmm_2d_256_k32`, and `batched_gemm_4096x16`, GPU hardware kernel execution times on `wgpu-spirv` and `wgpu-wgsl` match or slightly beat native CubeCL `cuda` (e.g. `dense_gemm_2048 f32`: `708 µs` SPIR-V / `688 µs` WGSL vs `~750 µs` CUDA; `csr_spmv_3d_80 f32`: `17.9 µs` / `17.2 µs` vs `22.4 µs` CUDA). Wall-clock deltas on sub-millisecond single-dispatch benchmarks reflect `cubecl-wgpu`'s per-`sync()` host round-trip (`push_error_scope` + `vkQueueSubmit` + background `WgpuPoll` wakeup, ~50–120 µs vs ~10–15 µs for `cuStreamSynchronize`).
+2. **Multi-dispatch command batching (`tasks_max = 128`)**: CubeCL 0.11.4 defaulted `RuntimeOptions::tasks_max` to `32`, causing multi-dispatch pipelines (`dense_lu_2048`, `sparse_cholesky_2d_128`, `pcg_jacobi_2d_256`, `dense_qr_2048`) to flush `vkQueueSubmit` every 32 commands and hit `SubmissionLoad::regulate` synchronous `device.poll(Wait)` stalls mid-algorithm. `libresparse` now initializes WGPU devices with `DEFAULT_WGPU_MAX_TASKS = 128` in `GpuContext` (honoring `CUBECL_WGPU_MAX_TASKS` if explicitly set), speeding up `dense_lu_2048` by **4.37×** (`27.41 → 6.28 ms` on `wgpu-spirv`, within **1.05×** of CUDA `5.96 ms`), `sparse_cholesky_2d_128` by **2.54×–3.08×** (`3.78 → 1.49 ms` SPIR-V / `4.26 → 1.38 ms` WGSL), and `pcg_jacobi_2d_256` by **1.61×–2.58×**.
+
 ## Reproducing & Updating Results
 
 Trigger the manual [`Hardware Verification (Self-Hosted Multi-GPU)`](https://github.com/greenbrettmichael/libresparse/actions/workflows/hardware-verify.yml) workflow with `run_benchmarks: true`, `benchmark_suite: all` (or `core` / `deep`), and `publish_to_pages: true` to run all selected self-hosted GPU runners, merge `hw_*.json` into `benches/data/cross_hardware.json` (and `hw_*_deep.json` into `benches/data/cross_hardware_deep.json`), regenerate all 4 per-device SVG graphics, commit the updates, and automatically trigger a GitHub Pages deployment.

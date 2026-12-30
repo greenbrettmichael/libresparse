@@ -2,7 +2,7 @@
 
 This page tracks **`libresparse`'s 99-workload Deep Cross-Hardware Suite** across all **4 GPU hardware platforms** (**NVIDIA CUDA**, **AMD ROCm / Mesa RADV**, **Intel Mesa ANV**, and **Apple Silicon Metal**) and both precisions (`f32` and `f64`).
 
-Combined with the [12-workload Core Cross-Hardware Suite](/benchmarks/cross-hardware) (which pairs `libresparse` against native `CUDA`, `ROCm`, `oneMKL`, `MPSMatrix`, and `Accelerate` baselines), this brings full cross-hardware coverage to **111 standardized workloads** spanning every solver domain in `libresparse`.
+Combined with the [12-workload Core Cross-Hardware Suite](/benchmarks/cross-hardware), this brings full cross-hardware coverage to **111 standardized workloads** spanning every solver domain in `libresparse`. Both the core and deep suites pair `libresparse` against native vendor baselines (`CUDA`/`cuBLAS`/`cuSPARSE`/`cuSOLVER`/`cuDSS`, `ROCm`/`rocBLAS`/`rocSPARSE`/`rocSOLVER`, Intel `oneMKL` SYCL/Level-Zero GPU, and Apple `MPSMatrix` + `Accelerate`) whenever a vendor library supports the operation, and explicitly mark unsupported vendor cells.
 
 ## Domain Coverage (99 Deep Workloads)
 

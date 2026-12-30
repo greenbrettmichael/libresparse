@@ -47,7 +47,7 @@ def summarize_platform(pdata: dict[str, Any]) -> dict[str, Any]:
 
 
 def seed_pending_deep_platform(pid: str, core_plat: dict[str, Any]) -> dict[str, Any]:
-    libre_contenders = [c for c in core_plat.get("contenders", []) if c.get("kind") == "libresparse"]
+    all_contenders = list(core_plat.get("contenders", []))
     reason = "Pending deep suite run (trigger hardware-verify.yml with run_benchmarks=true, benchmark_suite=deep or all)"
     results: dict[str, dict[str, dict[str, Any]]] = {}
     for w in DEEP_WORKLOADS:
@@ -55,7 +55,7 @@ def seed_pending_deep_platform(pid: str, core_plat: dict[str, Any]) -> dict[str,
         results[wid] = {
             prec: {
                 c["id"]: {"status": "unavailable", "reason": reason}
-                for c in libre_contenders
+                for c in all_contenders
             }
             for prec in ("f32", "f64")
         }
@@ -65,7 +65,7 @@ def seed_pending_deep_platform(pid: str, core_plat: dict[str, Any]) -> dict[str,
         "short_label": core_plat.get("short_label", PLATFORM_META[pid]["short_label"]),
         "gpu_class": core_plat.get("gpu_class", PLATFORM_META[pid]["gpu_class"]),
         "hardware": core_plat["hardware"],
-        "contenders": libre_contenders,
+        "contenders": all_contenders,
         "results": results,
     }
     entry["summary"] = summarize_platform(entry)

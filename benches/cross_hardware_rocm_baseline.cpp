@@ -55,7 +55,7 @@ using cross_hw::ResultTable;
         }                                                                             \
     } while (0)
 
-// Wrapper keeping compatibility with both ROCm 6.x and ROCm 7.x without deprecation warnings.
+// Wrappers keeping compatibility with both ROCm 6.x and ROCm 7.x without deprecation warnings.
 static inline rocsparse_status spmv_compat(rocsparse_handle handle, rocsparse_operation trans,
                                            const void* alpha, rocsparse_const_spmat_descr mat,
                                            rocsparse_const_dnvec_descr x, const void* beta,
@@ -69,6 +69,45 @@ static inline rocsparse_status spmv_compat(rocsparse_handle handle, rocsparse_op
 #endif
     rocsparse_status st = rocsparse_spmv(handle, trans, alpha, mat, x, beta, y, compute_type, alg,
                                          stage, buffer_size, temp_buffer);
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+    return st;
+}
+
+static inline rocsparse_status spsv_compat(rocsparse_handle handle, rocsparse_operation trans,
+                                           const void* alpha, rocsparse_const_spmat_descr mat,
+                                           rocsparse_const_dnvec_descr x,
+                                           const rocsparse_dnvec_descr y,
+                                           rocsparse_datatype compute_type, rocsparse_spsv_alg alg,
+                                           rocsparse_spsv_stage stage, size_t* buffer_size,
+                                           void* temp_buffer) {
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+    rocsparse_status st = rocsparse_spsv(handle, trans, alpha, mat, x, y, compute_type, alg, stage,
+                                         buffer_size, temp_buffer);
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+    return st;
+}
+
+static inline rocsparse_status spsm_compat(rocsparse_handle handle, rocsparse_operation trans_a,
+                                           rocsparse_operation trans_b, const void* alpha,
+                                           rocsparse_const_spmat_descr mat_a,
+                                           rocsparse_const_dnmat_descr mat_b,
+                                           const rocsparse_dnmat_descr mat_c,
+                                           rocsparse_datatype compute_type, rocsparse_spsm_alg alg,
+                                           rocsparse_spsm_stage stage, size_t* buffer_size,
+                                           void* temp_buffer) {
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+    rocsparse_status st = rocsparse_spsm(handle, trans_a, trans_b, alpha, mat_a, mat_b, mat_c,
+                                         compute_type, alg, stage, buffer_size, temp_buffer);
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
@@ -89,6 +128,20 @@ struct RocmTraits<float> {
                                const float* a, rocblas_int lda, const float* b, rocblas_int ldb,
                                const float* beta, float* c, rocblas_int ldc) {
         return rocblas_sgemm(h, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
+    }
+
+    static rocblas_status gemv(rocblas_handle h, rocblas_operation trans, rocblas_int m,
+                               rocblas_int n, const float* alpha, const float* a, rocblas_int lda,
+                               const float* x, rocblas_int incx, const float* beta, float* y,
+                               rocblas_int incy) {
+        return rocblas_sgemv(h, trans, m, n, alpha, a, lda, x, incx, beta, y, incy);
+    }
+
+    static rocblas_status trsm(rocblas_handle h, rocblas_side side, rocblas_fill uplo,
+                               rocblas_operation trans, rocblas_diagonal diag, rocblas_int m,
+                               rocblas_int n, const float* alpha, const float* a, rocblas_int lda,
+                               float* b, rocblas_int ldb) {
+        return rocblas_strsm(h, side, uplo, trans, diag, m, n, alpha, a, lda, b, ldb);
     }
 
     static rocblas_status syrk(rocblas_handle h, rocblas_fill uplo, rocblas_operation trans,
@@ -124,9 +177,79 @@ struct RocmTraits<float> {
         return rocsolver_sgeqrf(h, m, n, a, lda, tau);
     }
 
+    static rocblas_status syevd(rocblas_handle h, rocblas_evect evect, rocblas_fill uplo,
+                                rocblas_int n, float* a, rocblas_int lda, float* d, float* e,
+                                rocblas_int* info) {
+        return rocsolver_ssyevd(h, evect, uplo, n, a, lda, d, e, info);
+    }
+
+    static rocblas_status sygvd(rocblas_handle h, rocblas_eform itype, rocblas_evect evect,
+                                rocblas_fill uplo, rocblas_int n, float* a, rocblas_int lda,
+                                float* b, rocblas_int ldb, float* d, float* e, rocblas_int* info) {
+        return rocsolver_ssygvd(h, itype, evect, uplo, n, a, lda, b, ldb, d, e, info);
+    }
+
+    static rocblas_status gesvd(rocblas_handle h, rocblas_svect left_sv, rocblas_svect right_sv,
+                                rocblas_int m, rocblas_int n, float* a, rocblas_int lda, float* s,
+                                float* u, rocblas_int ldu, float* v, rocblas_int ldv, float* e,
+                                rocblas_workmode fast_alg, rocblas_int* info) {
+        return rocsolver_sgesvd(h, left_sv, right_sv, m, n, a, lda, s, u, ldu, v, ldv, e, fast_alg,
+                                info);
+    }
+
+    static rocblas_status potrf_strided_batched(rocblas_handle h, rocblas_fill uplo, rocblas_int n,
+                                                float* a, rocblas_int lda, rocblas_stride sa,
+                                                rocblas_int* info, rocblas_int batch) {
+        return rocsolver_spotrf_strided_batched(h, uplo, n, a, lda, sa, info, batch);
+    }
+
+    static rocblas_status potrs_strided_batched(rocblas_handle h, rocblas_fill uplo, rocblas_int n,
+                                                rocblas_int nrhs, float* a, rocblas_int lda,
+                                                rocblas_stride sa, float* b, rocblas_int ldb,
+                                                rocblas_stride sb, rocblas_int batch) {
+        return rocsolver_spotrs_strided_batched(h, uplo, n, nrhs, a, lda, sa, b, ldb, sb, batch);
+    }
+
+    static rocblas_status getrf_strided_batched(rocblas_handle h, rocblas_int m, rocblas_int n,
+                                                float* a, rocblas_int lda, rocblas_stride sa,
+                                                rocblas_int* ipiv, rocblas_stride sp,
+                                                rocblas_int* info, rocblas_int batch) {
+        return rocsolver_sgetrf_strided_batched(h, m, n, a, lda, sa, ipiv, sp, info, batch);
+    }
+
+    static rocblas_status getrs_strided_batched(rocblas_handle h, rocblas_operation trans,
+                                                rocblas_int n, rocblas_int nrhs, float* a,
+                                                rocblas_int lda, rocblas_stride sa,
+                                                const rocblas_int* ipiv, rocblas_stride sp,
+                                                float* b, rocblas_int ldb, rocblas_stride sb,
+                                                rocblas_int batch) {
+        return rocsolver_sgetrs_strided_batched(h, trans, n, nrhs, a, lda, sa, ipiv, sp, b, ldb, sb,
+                                                batch);
+    }
+
+    static rocblas_status geqrf_strided_batched(rocblas_handle h, rocblas_int m, rocblas_int n,
+                                                float* a, rocblas_int lda, rocblas_stride sa,
+                                                float* tau, rocblas_stride sp, rocblas_int batch) {
+        return rocsolver_sgeqrf_strided_batched(h, m, n, a, lda, sa, tau, sp, batch);
+    }
+
+    static rocblas_status gels_strided_batched(rocblas_handle h, rocblas_operation trans,
+                                               rocblas_int m, rocblas_int n, rocblas_int nrhs,
+                                               float* a, rocblas_int lda, rocblas_stride sa,
+                                               float* b, rocblas_int ldb, rocblas_stride sb,
+                                               rocblas_int* info, rocblas_int batch) {
+        return rocsolver_sgels_strided_batched(h, trans, m, n, nrhs, a, lda, sa, b, ldb, sb, info,
+                                               batch);
+    }
+
     static rocblas_status dot(rocblas_handle h, rocblas_int n, const float* x, rocblas_int incx,
                               const float* y, rocblas_int incy, float* res) {
         return rocblas_sdot(h, n, x, incx, y, incy, res);
+    }
+
+    static rocblas_status nrm2(rocblas_handle h, rocblas_int n, const float* x, rocblas_int incx,
+                               float* res) {
+        return rocblas_snrm2(h, n, x, incx, res);
     }
 
     static rocblas_status axpy(rocblas_handle h, rocblas_int n, const float* alpha, const float* x,
@@ -170,6 +293,20 @@ struct RocmTraits<double> {
         return rocblas_dgemm(h, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
     }
 
+    static rocblas_status gemv(rocblas_handle h, rocblas_operation trans, rocblas_int m,
+                               rocblas_int n, const double* alpha, const double* a, rocblas_int lda,
+                               const double* x, rocblas_int incx, const double* beta, double* y,
+                               rocblas_int incy) {
+        return rocblas_dgemv(h, trans, m, n, alpha, a, lda, x, incx, beta, y, incy);
+    }
+
+    static rocblas_status trsm(rocblas_handle h, rocblas_side side, rocblas_fill uplo,
+                               rocblas_operation trans, rocblas_diagonal diag, rocblas_int m,
+                               rocblas_int n, const double* alpha, const double* a, rocblas_int lda,
+                               double* b, rocblas_int ldb) {
+        return rocblas_dtrsm(h, side, uplo, trans, diag, m, n, alpha, a, lda, b, ldb);
+    }
+
     static rocblas_status syrk(rocblas_handle h, rocblas_fill uplo, rocblas_operation trans,
                                rocblas_int n, rocblas_int k, const double* alpha, const double* a,
                                rocblas_int lda, const double* beta, double* c, rocblas_int ldc) {
@@ -203,9 +340,80 @@ struct RocmTraits<double> {
         return rocsolver_dgeqrf(h, m, n, a, lda, tau);
     }
 
+    static rocblas_status syevd(rocblas_handle h, rocblas_evect evect, rocblas_fill uplo,
+                                rocblas_int n, double* a, rocblas_int lda, double* d, double* e,
+                                rocblas_int* info) {
+        return rocsolver_dsyevd(h, evect, uplo, n, a, lda, d, e, info);
+    }
+
+    static rocblas_status sygvd(rocblas_handle h, rocblas_eform itype, rocblas_evect evect,
+                                rocblas_fill uplo, rocblas_int n, double* a, rocblas_int lda,
+                                double* b, rocblas_int ldb, double* d, double* e,
+                                rocblas_int* info) {
+        return rocsolver_dsygvd(h, itype, evect, uplo, n, a, lda, b, ldb, d, e, info);
+    }
+
+    static rocblas_status gesvd(rocblas_handle h, rocblas_svect left_sv, rocblas_svect right_sv,
+                                rocblas_int m, rocblas_int n, double* a, rocblas_int lda, double* s,
+                                double* u, rocblas_int ldu, double* v, rocblas_int ldv, double* e,
+                                rocblas_workmode fast_alg, rocblas_int* info) {
+        return rocsolver_dgesvd(h, left_sv, right_sv, m, n, a, lda, s, u, ldu, v, ldv, e, fast_alg,
+                                info);
+    }
+
+    static rocblas_status potrf_strided_batched(rocblas_handle h, rocblas_fill uplo, rocblas_int n,
+                                                double* a, rocblas_int lda, rocblas_stride sa,
+                                                rocblas_int* info, rocblas_int batch) {
+        return rocsolver_dpotrf_strided_batched(h, uplo, n, a, lda, sa, info, batch);
+    }
+
+    static rocblas_status potrs_strided_batched(rocblas_handle h, rocblas_fill uplo, rocblas_int n,
+                                                rocblas_int nrhs, double* a, rocblas_int lda,
+                                                rocblas_stride sa, double* b, rocblas_int ldb,
+                                                rocblas_stride sb, rocblas_int batch) {
+        return rocsolver_dpotrs_strided_batched(h, uplo, n, nrhs, a, lda, sa, b, ldb, sb, batch);
+    }
+
+    static rocblas_status getrf_strided_batched(rocblas_handle h, rocblas_int m, rocblas_int n,
+                                                double* a, rocblas_int lda, rocblas_stride sa,
+                                                rocblas_int* ipiv, rocblas_stride sp,
+                                                rocblas_int* info, rocblas_int batch) {
+        return rocsolver_dgetrf_strided_batched(h, m, n, a, lda, sa, ipiv, sp, info, batch);
+    }
+
+    static rocblas_status getrs_strided_batched(rocblas_handle h, rocblas_operation trans,
+                                                rocblas_int n, rocblas_int nrhs, double* a,
+                                                rocblas_int lda, rocblas_stride sa,
+                                                const rocblas_int* ipiv, rocblas_stride sp,
+                                                double* b, rocblas_int ldb, rocblas_stride sb,
+                                                rocblas_int batch) {
+        return rocsolver_dgetrs_strided_batched(h, trans, n, nrhs, a, lda, sa, ipiv, sp, b, ldb, sb,
+                                                batch);
+    }
+
+    static rocblas_status geqrf_strided_batched(rocblas_handle h, rocblas_int m, rocblas_int n,
+                                                double* a, rocblas_int lda, rocblas_stride sa,
+                                                double* tau, rocblas_stride sp, rocblas_int batch) {
+        return rocsolver_dgeqrf_strided_batched(h, m, n, a, lda, sa, tau, sp, batch);
+    }
+
+    static rocblas_status gels_strided_batched(rocblas_handle h, rocblas_operation trans,
+                                               rocblas_int m, rocblas_int n, rocblas_int nrhs,
+                                               double* a, rocblas_int lda, rocblas_stride sa,
+                                               double* b, rocblas_int ldb, rocblas_stride sb,
+                                               rocblas_int* info, rocblas_int batch) {
+        return rocsolver_dgels_strided_batched(h, trans, m, n, nrhs, a, lda, sa, b, ldb, sb, info,
+                                               batch);
+    }
+
     static rocblas_status dot(rocblas_handle h, rocblas_int n, const double* x, rocblas_int incx,
                               const double* y, rocblas_int incy, double* res) {
         return rocblas_ddot(h, n, x, incx, y, incy, res);
+    }
+
+    static rocblas_status nrm2(rocblas_handle h, rocblas_int n, const double* x, rocblas_int incx,
+                               double* res) {
+        return rocblas_dnrm2(h, n, x, incx, res);
     }
 
     static rocblas_status axpy(rocblas_handle h, rocblas_int n, const double* alpha,
@@ -262,6 +470,7 @@ static CellResult guarded(Fn&& fn) {
 template <typename T>
 static void run_rocm_precision(rocblas_handle blas, rocsparse_handle sp, const CliArgs& cli,
                                ResultTable& table) {
+    if (!cli.run_core()) return;
     using Tr = RocmTraits<T>;
     using Clock = std::chrono::steady_clock;
     const std::string prec = Tr::prec;
@@ -906,9 +1115,669 @@ static void run_rocm_precision(rocblas_handle blas, rocsparse_handle sp, const C
     }
 }
 
+template <typename T>
+static void run_rocm_deep_precision(rocblas_handle blas, rocsparse_handle sp, const CliArgs& cli,
+                                    ResultTable& table) {
+    if (!cli.run_deep()) return;
+    using Tr = RocmTraits<T>;
+    using Clock = std::chrono::steady_clock;
+    const std::string prec = Tr::prec;
+    const int iters_fast = 7;
+    const int iters_heavy = 5;
+    const int iters_slow = 3;
+    const T one = static_cast<T>(1.0);
+    const T zero = static_cast<T>(0.0);
+
+    // 1. blas1_axpy_16m
+    if (cli.should_run("blas1_axpy_16m")) {
+        auto cell = guarded([&]() {
+            const int n = 16777216;
+            std::vector<T> x_h(n), y_h(n);
+            for (int i = 0; i < n; ++i) {
+                x_h[i] = static_cast<T>((i % 97) * 0.01);
+                y_h[i] = static_cast<T>((i % 89) * 0.01);
+            }
+            T* d_x = hip_alloc_copy(x_h);
+            T* d_y = hip_alloc_copy(y_h);
+            const T alpha = static_cast<T>(1.25);
+            CHECK_ROCBLAS(Tr::axpy(blas, n, &alpha, d_x, 1, d_y, 1));
+            CHECK_HIP(hipDeviceSynchronize());
+            std::vector<double> times;
+            for (int it = 0; it < iters_fast; ++it) {
+                auto t0 = Clock::now();
+                CHECK_ROCBLAS(Tr::axpy(blas, n, &alpha, d_x, 1, d_y, 1));
+                CHECK_HIP(hipDeviceSynchronize());
+                times.push_back(std::chrono::duration<double>(Clock::now() - t0).count());
+            }
+            hip_free_safe(d_x);
+            hip_free_safe(d_y);
+            double s = cross_hw::median_secs(times);
+            return CellResult::ok(s * 1e3, std::nullopt, (3.0 * double(n) * sizeof(T)) / s / 1e9);
+        });
+        cross_hw::record_and_print(table, "blas1_axpy_16m", prec, cell);
+    }
+
+    // 2. blas1_nrm2_16m
+    if (cli.should_run("blas1_nrm2_16m")) {
+        auto cell = guarded([&]() {
+            const int n = 16777216;
+            std::vector<T> x_h(n);
+            for (int i = 0; i < n; ++i) x_h[i] = static_cast<T>((i % 97) * 0.01);
+            T* d_x = hip_alloc_copy(x_h);
+            T res = 0;
+            CHECK_ROCBLAS(Tr::nrm2(blas, n, d_x, 1, &res));
+            CHECK_HIP(hipDeviceSynchronize());
+            std::vector<double> times;
+            for (int it = 0; it < iters_fast; ++it) {
+                auto t0 = Clock::now();
+                CHECK_ROCBLAS(Tr::nrm2(blas, n, d_x, 1, &res));
+                CHECK_HIP(hipDeviceSynchronize());
+                times.push_back(std::chrono::duration<double>(Clock::now() - t0).count());
+            }
+            hip_free_safe(d_x);
+            double s = cross_hw::median_secs(times);
+            return CellResult::ok(s * 1e3, std::nullopt, (double(n) * sizeof(T)) / s / 1e9);
+        });
+        cross_hw::record_and_print(table, "blas1_nrm2_16m", prec, cell);
+    }
+
+    // 3. blas2_gemv_4096
+    if (cli.should_run("blas2_gemv_4096")) {
+        auto cell = guarded([&]() {
+            const int n = 4096;
+            auto a_h = cross_hw::make_nonsym_dense<T>(n, n, 7);
+            auto x_h = cross_hw::make_nonsym_dense<T>(n, 1, 8);
+            T* d_a = hip_alloc_copy(a_h);
+            T* d_x = hip_alloc_copy(x_h);
+            T* d_y = nullptr;
+            CHECK_HIP(hipMalloc(&d_y, static_cast<size_t>(n) * sizeof(T)));
+            CHECK_ROCBLAS(
+                Tr::gemv(blas, rocblas_operation_none, n, n, &one, d_a, n, d_x, 1, &zero, d_y, 1));
+            CHECK_HIP(hipDeviceSynchronize());
+            std::vector<double> times;
+            for (int it = 0; it < iters_fast; ++it) {
+                auto t0 = Clock::now();
+                CHECK_ROCBLAS(Tr::gemv(blas, rocblas_operation_none, n, n, &one, d_a, n, d_x, 1,
+                                       &zero, d_y, 1));
+                CHECK_HIP(hipDeviceSynchronize());
+                times.push_back(std::chrono::duration<double>(Clock::now() - t0).count());
+            }
+            hip_free_safe(d_a);
+            hip_free_safe(d_x);
+            hip_free_safe(d_y);
+            double s = cross_hw::median_secs(times);
+            return CellResult::ok(s * 1e3, std::nullopt,
+                                  (double(size_t(n) * n + 2 * n) * sizeof(T)) / s / 1e9);
+        });
+        cross_hw::record_and_print(table, "blas2_gemv_4096", prec, cell);
+    }
+
+    // 4. blas3_trsm_2048
+    if (cli.should_run("blas3_trsm_2048")) {
+        auto cell = guarded([&]() {
+            const int n = 2048;
+            auto a_h = cross_hw::make_diag_dom_dense<T>(n, 11);
+            auto b_h = cross_hw::make_nonsym_dense<T>(n, n, 12);
+            T* d_a = hip_alloc_copy(a_h);
+            T* d_b_src = hip_alloc_copy(b_h);
+            T* d_b = nullptr;
+            CHECK_HIP(hipMalloc(&d_b, static_cast<size_t>(n) * n * sizeof(T)));
+            auto run_once = [&]() {
+                CHECK_HIP(hipMemcpy(d_b, d_b_src, static_cast<size_t>(n) * n * sizeof(T),
+                                    hipMemcpyDeviceToDevice));
+                CHECK_HIP(hipDeviceSynchronize());
+                auto t0 = Clock::now();
+                CHECK_ROCBLAS(Tr::trsm(blas, rocblas_side_left, rocblas_fill_lower,
+                                       rocblas_operation_none, rocblas_diagonal_non_unit, n, n,
+                                       &one, d_a, n, d_b, n));
+                CHECK_HIP(hipDeviceSynchronize());
+                return std::chrono::duration<double>(Clock::now() - t0).count();
+            };
+            (void)run_once();
+            std::vector<double> times;
+            for (int it = 0; it < iters_heavy; ++it) times.push_back(run_once());
+            hip_free_safe(d_a);
+            hip_free_safe(d_b_src);
+            hip_free_safe(d_b);
+            double s = cross_hw::median_secs(times);
+            return CellResult::ok(s * 1e3, (double(n) * double(n) * double(n)) / s / 1e9);
+        });
+        cross_hw::record_and_print(table, "blas3_trsm_2048", prec, cell);
+    }
+
+    // 5. blas3_gemm_view_1024
+    if (cli.should_run("blas3_gemm_view_1024")) {
+        auto cell = guarded([&]() {
+            const int big = 1536, n = 1024;
+            const size_t off = 128 + static_cast<size_t>(128) * big;
+            auto a_h = cross_hw::make_nonsym_dense<T>(big, big, 15);
+            auto b_h = cross_hw::make_nonsym_dense<T>(big, big, 16);
+            T* d_a = hip_alloc_copy(a_h);
+            T* d_b = hip_alloc_copy(b_h);
+            T* d_c = nullptr;
+            CHECK_HIP(hipMalloc(&d_c, static_cast<size_t>(big) * big * sizeof(T)));
+            CHECK_ROCBLAS(Tr::gemm(blas, rocblas_operation_none, rocblas_operation_none, n, n, n,
+                                   &one, d_a + off, big, d_b + off, big, &zero, d_c + off, big));
+            CHECK_HIP(hipDeviceSynchronize());
+            std::vector<double> times;
+            for (int it = 0; it < iters_heavy; ++it) {
+                auto t0 = Clock::now();
+                CHECK_ROCBLAS(Tr::gemm(blas, rocblas_operation_none, rocblas_operation_none, n, n,
+                                       n, &one, d_a + off, big, d_b + off, big, &zero, d_c + off,
+                                       big));
+                CHECK_HIP(hipDeviceSynchronize());
+                times.push_back(std::chrono::duration<double>(Clock::now() - t0).count());
+            }
+            hip_free_safe(d_a);
+            hip_free_safe(d_b);
+            hip_free_safe(d_c);
+            double s = cross_hw::median_secs(times);
+            return CellResult::ok(s * 1e3, (2.0 * double(n) * double(n) * double(n)) / s / 1e9);
+        });
+        cross_hw::record_and_print(table, "blas3_gemm_view_1024", prec, cell);
+    }
+
+    // 13. dense_syevd_512
+    if (cli.should_run("dense_syevd_512")) {
+        auto cell = guarded([&]() {
+            const int n = 512;
+            auto a_h = cross_hw::make_spd_dense<T>(n);
+            T* d_a_src = hip_alloc_copy(a_h);
+            T* d_a = nullptr;
+            T* d_w = nullptr;
+            T* d_e = nullptr;
+            rocblas_int* d_info = nullptr;
+            CHECK_HIP(hipMalloc(&d_a, static_cast<size_t>(n) * n * sizeof(T)));
+            CHECK_HIP(hipMalloc(&d_w, static_cast<size_t>(n) * sizeof(T)));
+            CHECK_HIP(hipMalloc(&d_e, static_cast<size_t>(n) * sizeof(T)));
+            CHECK_HIP(hipMalloc(&d_info, sizeof(rocblas_int)));
+            auto run_once = [&]() {
+                CHECK_HIP(hipMemcpy(d_a, d_a_src, static_cast<size_t>(n) * n * sizeof(T),
+                                    hipMemcpyDeviceToDevice));
+                CHECK_HIP(hipDeviceSynchronize());
+                auto t0 = Clock::now();
+                CHECK_ROCBLAS(Tr::syevd(blas, rocblas_evect_original, rocblas_fill_lower, n, d_a, n,
+                                        d_w, d_e, d_info));
+                CHECK_HIP(hipDeviceSynchronize());
+                return std::chrono::duration<double>(Clock::now() - t0).count();
+            };
+            (void)run_once();
+            std::vector<double> times;
+            for (int it = 0; it < iters_slow; ++it) times.push_back(run_once());
+            hip_free_safe(d_a_src);
+            hip_free_safe(d_a);
+            hip_free_safe(d_w);
+            hip_free_safe(d_e);
+            hip_free_safe(d_info);
+            return CellResult::ok(cross_hw::median_secs(times) * 1e3);
+        });
+        cross_hw::record_and_print(table, "dense_syevd_512", prec, cell);
+    }
+
+    // 14. dense_sygvd_512
+    if (cli.should_run("dense_sygvd_512")) {
+        auto cell = guarded([&]() {
+            const int n = 512;
+            auto a_h = cross_hw::make_spd_dense<T>(n);
+            T* d_a_src = hip_alloc_copy(a_h);
+            T* d_a = nullptr;
+            T* d_b = nullptr;
+            T* d_w = nullptr;
+            T* d_e = nullptr;
+            rocblas_int* d_info = nullptr;
+            CHECK_HIP(hipMalloc(&d_a, static_cast<size_t>(n) * n * sizeof(T)));
+            CHECK_HIP(hipMalloc(&d_b, static_cast<size_t>(n) * n * sizeof(T)));
+            CHECK_HIP(hipMalloc(&d_w, static_cast<size_t>(n) * sizeof(T)));
+            CHECK_HIP(hipMalloc(&d_e, static_cast<size_t>(n) * sizeof(T)));
+            CHECK_HIP(hipMalloc(&d_info, sizeof(rocblas_int)));
+            auto run_once = [&]() {
+                CHECK_HIP(hipMemcpy(d_a, d_a_src, static_cast<size_t>(n) * n * sizeof(T),
+                                    hipMemcpyDeviceToDevice));
+                CHECK_HIP(hipMemcpy(d_b, d_a_src, static_cast<size_t>(n) * n * sizeof(T),
+                                    hipMemcpyDeviceToDevice));
+                CHECK_HIP(hipDeviceSynchronize());
+                auto t0 = Clock::now();
+                CHECK_ROCBLAS(Tr::sygvd(blas, rocblas_eform_ax, rocblas_evect_original,
+                                        rocblas_fill_lower, n, d_a, n, d_b, n, d_w, d_e, d_info));
+                CHECK_HIP(hipDeviceSynchronize());
+                return std::chrono::duration<double>(Clock::now() - t0).count();
+            };
+            (void)run_once();
+            std::vector<double> times;
+            for (int it = 0; it < iters_slow; ++it) times.push_back(run_once());
+            hip_free_safe(d_a_src);
+            hip_free_safe(d_a);
+            hip_free_safe(d_b);
+            hip_free_safe(d_w);
+            hip_free_safe(d_e);
+            hip_free_safe(d_info);
+            return CellResult::ok(cross_hw::median_secs(times) * 1e3);
+        });
+        cross_hw::record_and_print(table, "dense_sygvd_512", prec, cell);
+    }
+
+    // 15. dense_gesvd_512
+    if (cli.should_run("dense_gesvd_512")) {
+        auto cell = guarded([&]() {
+            const int n = 512;
+            auto a_h = cross_hw::make_nonsym_dense<T>(n, n, 41);
+            T* d_a_src = hip_alloc_copy(a_h);
+            T* d_a = nullptr;
+            T* d_s = nullptr;
+            T* d_u = nullptr;
+            T* d_vt = nullptr;
+            T* d_e = nullptr;
+            rocblas_int* d_info = nullptr;
+            CHECK_HIP(hipMalloc(&d_a, static_cast<size_t>(n) * n * sizeof(T)));
+            CHECK_HIP(hipMalloc(&d_s, static_cast<size_t>(n) * sizeof(T)));
+            CHECK_HIP(hipMalloc(&d_u, static_cast<size_t>(n) * n * sizeof(T)));
+            CHECK_HIP(hipMalloc(&d_vt, static_cast<size_t>(n) * n * sizeof(T)));
+            CHECK_HIP(hipMalloc(&d_e, static_cast<size_t>(n) * sizeof(T)));
+            CHECK_HIP(hipMalloc(&d_info, sizeof(rocblas_int)));
+            auto run_once = [&]() {
+                CHECK_HIP(hipMemcpy(d_a, d_a_src, static_cast<size_t>(n) * n * sizeof(T),
+                                    hipMemcpyDeviceToDevice));
+                CHECK_HIP(hipDeviceSynchronize());
+                auto t0 = Clock::now();
+                CHECK_ROCBLAS(Tr::gesvd(blas, rocblas_svect_singular, rocblas_svect_singular, n, n,
+                                        d_a, n, d_s, d_u, n, d_vt, n, d_e, rocblas_outofplace,
+                                        d_info));
+                CHECK_HIP(hipDeviceSynchronize());
+                return std::chrono::duration<double>(Clock::now() - t0).count();
+            };
+            (void)run_once();
+            std::vector<double> times;
+            for (int it = 0; it < iters_slow; ++it) times.push_back(run_once());
+            hip_free_safe(d_a_src);
+            hip_free_safe(d_a);
+            hip_free_safe(d_s);
+            hip_free_safe(d_u);
+            hip_free_safe(d_vt);
+            hip_free_safe(d_e);
+            hip_free_safe(d_info);
+            return CellResult::ok(cross_hw::median_secs(times) * 1e3);
+        });
+        cross_hw::record_and_print(table, "dense_gesvd_512", prec, cell);
+    }
+
+    // 18. batched_cholesky_4096x16
+    if (cli.should_run("batched_cholesky_4096x16")) {
+        auto cell = guarded([&]() {
+            const int batch = 4096, n = 16, nrhs = 4;
+            const rocblas_stride sa = static_cast<rocblas_stride>(n) * n;
+            const rocblas_stride sb = static_cast<rocblas_stride>(n) * nrhs;
+            auto one_spd = cross_hw::make_spd_dense<T>(n);
+            std::vector<T> all_a;
+            all_a.reserve(static_cast<size_t>(batch) * static_cast<size_t>(sa));
+            for (int b = 0; b < batch; ++b)
+                all_a.insert(all_a.end(), one_spd.begin(), one_spd.end());
+            std::vector<T> all_b(static_cast<size_t>(batch) * static_cast<size_t>(sb));
+            for (size_t i = 0; i < all_b.size(); ++i)
+                all_b[i] = static_cast<T>(cross_hw::det_val(static_cast<uint64_t>(i) + 51));
+            T* d_a_src = hip_alloc_copy(all_a);
+            T* d_b_src = hip_alloc_copy(all_b);
+            T* d_a = nullptr;
+            T* d_b = nullptr;
+            rocblas_int* d_info = nullptr;
+            CHECK_HIP(hipMalloc(&d_a, all_a.size() * sizeof(T)));
+            CHECK_HIP(hipMalloc(&d_b, all_b.size() * sizeof(T)));
+            CHECK_HIP(hipMalloc(&d_info, static_cast<size_t>(batch) * sizeof(rocblas_int)));
+            auto run_once = [&]() {
+                CHECK_HIP(
+                    hipMemcpy(d_a, d_a_src, all_a.size() * sizeof(T), hipMemcpyDeviceToDevice));
+                CHECK_HIP(
+                    hipMemcpy(d_b, d_b_src, all_b.size() * sizeof(T), hipMemcpyDeviceToDevice));
+                CHECK_HIP(hipDeviceSynchronize());
+                auto t0 = Clock::now();
+                CHECK_ROCBLAS(Tr::potrf_strided_batched(blas, rocblas_fill_lower, n, d_a, n, sa,
+                                                        d_info, batch));
+                CHECK_ROCBLAS(Tr::potrs_strided_batched(blas, rocblas_fill_lower, n, nrhs, d_a, n,
+                                                        sa, d_b, n, sb, batch));
+                CHECK_HIP(hipDeviceSynchronize());
+                return std::chrono::duration<double>(Clock::now() - t0).count();
+            };
+            (void)run_once();
+            std::vector<double> times;
+            for (int it = 0; it < iters_heavy; ++it) times.push_back(run_once());
+            hip_free_safe(d_a_src);
+            hip_free_safe(d_b_src);
+            hip_free_safe(d_a);
+            hip_free_safe(d_b);
+            hip_free_safe(d_info);
+            return CellResult::ok(cross_hw::median_secs(times) * 1e3);
+        });
+        cross_hw::record_and_print(table, "batched_cholesky_4096x16", prec, cell);
+    }
+
+    // 19. batched_lu_4096x16
+    if (cli.should_run("batched_lu_4096x16")) {
+        auto cell = guarded([&]() {
+            const int batch = 4096, n = 16, nrhs = 4;
+            const rocblas_stride sa = static_cast<rocblas_stride>(n) * n;
+            const rocblas_stride sb = static_cast<rocblas_stride>(n) * nrhs;
+            auto one_dd = cross_hw::make_diag_dom_dense<T>(n, 52);
+            std::vector<T> all_a;
+            all_a.reserve(static_cast<size_t>(batch) * static_cast<size_t>(sa));
+            for (int b = 0; b < batch; ++b)
+                all_a.insert(all_a.end(), one_dd.begin(), one_dd.end());
+            std::vector<T> all_b(static_cast<size_t>(batch) * static_cast<size_t>(sb));
+            for (size_t i = 0; i < all_b.size(); ++i)
+                all_b[i] = static_cast<T>(cross_hw::det_val(static_cast<uint64_t>(i) + 53));
+            T* d_a_src = hip_alloc_copy(all_a);
+            T* d_b_src = hip_alloc_copy(all_b);
+            T* d_a = nullptr;
+            T* d_b = nullptr;
+            rocblas_int* d_piv = nullptr;
+            rocblas_int* d_info = nullptr;
+            CHECK_HIP(hipMalloc(&d_a, all_a.size() * sizeof(T)));
+            CHECK_HIP(hipMalloc(&d_b, all_b.size() * sizeof(T)));
+            CHECK_HIP(hipMalloc(&d_piv, static_cast<size_t>(batch) * n * sizeof(rocblas_int)));
+            CHECK_HIP(hipMalloc(&d_info, static_cast<size_t>(batch) * sizeof(rocblas_int)));
+            auto run_once = [&]() {
+                CHECK_HIP(
+                    hipMemcpy(d_a, d_a_src, all_a.size() * sizeof(T), hipMemcpyDeviceToDevice));
+                CHECK_HIP(
+                    hipMemcpy(d_b, d_b_src, all_b.size() * sizeof(T), hipMemcpyDeviceToDevice));
+                CHECK_HIP(hipDeviceSynchronize());
+                auto t0 = Clock::now();
+                CHECK_ROCBLAS(
+                    Tr::getrf_strided_batched(blas, n, n, d_a, n, sa, d_piv, n, d_info, batch));
+                CHECK_ROCBLAS(Tr::getrs_strided_batched(blas, rocblas_operation_none, n, nrhs, d_a,
+                                                        n, sa, d_piv, n, d_b, n, sb, batch));
+                CHECK_HIP(hipDeviceSynchronize());
+                return std::chrono::duration<double>(Clock::now() - t0).count();
+            };
+            (void)run_once();
+            std::vector<double> times;
+            for (int it = 0; it < iters_heavy; ++it) times.push_back(run_once());
+            hip_free_safe(d_a_src);
+            hip_free_safe(d_b_src);
+            hip_free_safe(d_a);
+            hip_free_safe(d_b);
+            hip_free_safe(d_piv);
+            hip_free_safe(d_info);
+            return CellResult::ok(cross_hw::median_secs(times) * 1e3);
+        });
+        cross_hw::record_and_print(table, "batched_lu_4096x16", prec, cell);
+    }
+
+    // 20. batched_qr_1024x16 (geqrf_strided_batched + gels_strided_batched)
+    if (cli.should_run("batched_qr_1024x16")) {
+        auto cell = guarded([&]() {
+            const int batch = 1024, n = 16, nrhs = 2;
+            const rocblas_stride sa = static_cast<rocblas_stride>(n) * n;
+            const rocblas_stride sb = static_cast<rocblas_stride>(n) * nrhs;
+            auto one_dd = cross_hw::make_diag_dom_dense<T>(n, 54);
+            std::vector<T> all_a;
+            all_a.reserve(static_cast<size_t>(batch) * static_cast<size_t>(sa));
+            for (int b = 0; b < batch; ++b)
+                all_a.insert(all_a.end(), one_dd.begin(), one_dd.end());
+            std::vector<T> all_b(static_cast<size_t>(batch) * static_cast<size_t>(sb));
+            for (size_t i = 0; i < all_b.size(); ++i)
+                all_b[i] = static_cast<T>(cross_hw::det_val(static_cast<uint64_t>(i) + 55));
+            T* d_a_src = hip_alloc_copy(all_a);
+            T* d_b_src = hip_alloc_copy(all_b);
+            T* d_a = nullptr;
+            T* d_a2 = nullptr;
+            T* d_b = nullptr;
+            T* d_tau = nullptr;
+            rocblas_int* d_info = nullptr;
+            CHECK_HIP(hipMalloc(&d_a, all_a.size() * sizeof(T)));
+            CHECK_HIP(hipMalloc(&d_a2, all_a.size() * sizeof(T)));
+            CHECK_HIP(hipMalloc(&d_b, all_b.size() * sizeof(T)));
+            CHECK_HIP(hipMalloc(&d_tau, static_cast<size_t>(batch) * n * sizeof(T)));
+            CHECK_HIP(hipMalloc(&d_info, static_cast<size_t>(batch) * sizeof(rocblas_int)));
+            auto run_once = [&]() {
+                CHECK_HIP(
+                    hipMemcpy(d_a, d_a_src, all_a.size() * sizeof(T), hipMemcpyDeviceToDevice));
+                CHECK_HIP(
+                    hipMemcpy(d_a2, d_a_src, all_a.size() * sizeof(T), hipMemcpyDeviceToDevice));
+                CHECK_HIP(
+                    hipMemcpy(d_b, d_b_src, all_b.size() * sizeof(T), hipMemcpyDeviceToDevice));
+                CHECK_HIP(hipDeviceSynchronize());
+                auto t0 = Clock::now();
+                CHECK_ROCBLAS(
+                    Tr::geqrf_strided_batched(blas, n, n, d_a, n, sa, d_tau, n, batch));
+                CHECK_ROCBLAS(Tr::gels_strided_batched(blas, rocblas_operation_none, n, n, nrhs,
+                                                       d_a2, n, sa, d_b, n, sb, d_info, batch));
+                CHECK_HIP(hipDeviceSynchronize());
+                return std::chrono::duration<double>(Clock::now() - t0).count();
+            };
+            (void)run_once();
+            std::vector<double> times;
+            for (int it = 0; it < iters_heavy; ++it) times.push_back(run_once());
+            hip_free_safe(d_a_src);
+            hip_free_safe(d_b_src);
+            hip_free_safe(d_a);
+            hip_free_safe(d_a2);
+            hip_free_safe(d_b);
+            hip_free_safe(d_tau);
+            hip_free_safe(d_info);
+            return CellResult::ok(cross_hw::median_secs(times) * 1e3);
+        });
+        cross_hw::record_and_print(table, "batched_qr_1024x16", prec, cell);
+    }
+
+    // 30. csr_sptrsv_2d_128
+    if (cli.should_run("csr_sptrsv_2d_128")) {
+        auto cell = guarded([&]() {
+            std::vector<int> rp, ci;
+            std::vector<T> vals;
+            cross_hw::build_lower_tri_2d<T>(128, rp, ci, vals);
+            int n = static_cast<int>(rp.size()) - 1;
+            int nnz = static_cast<int>(vals.size());
+            std::vector<T> b_h(n, one);
+            int* d_rp = hip_alloc_copy(rp);
+            int* d_ci = hip_alloc_copy(ci);
+            T* d_vals = hip_alloc_copy(vals);
+            T* d_b = hip_alloc_copy(b_h);
+            T* d_x = nullptr;
+            CHECK_HIP(hipMalloc(&d_x, static_cast<size_t>(n) * sizeof(T)));
+
+            rocsparse_spmat_descr matL = nullptr;
+            rocsparse_dnvec_descr vecB = nullptr, vecX = nullptr;
+            CHECK_ROCSPARSE(rocsparse_create_csr_descr(
+                &matL, n, n, nnz, d_rp, d_ci, d_vals, rocsparse_indextype_i32,
+                rocsparse_indextype_i32, rocsparse_index_base_zero, Tr::sp_dtype));
+            rocsparse_fill_mode fill = rocsparse_fill_mode_lower;
+            rocsparse_diag_type diag = rocsparse_diag_type_non_unit;
+            CHECK_ROCSPARSE(
+                rocsparse_spmat_set_attribute(matL, rocsparse_spmat_fill_mode, &fill, sizeof(fill)));
+            CHECK_ROCSPARSE(
+                rocsparse_spmat_set_attribute(matL, rocsparse_spmat_diag_type, &diag, sizeof(diag)));
+            CHECK_ROCSPARSE(rocsparse_create_dnvec_descr(&vecB, n, d_b, Tr::sp_dtype));
+            CHECK_ROCSPARSE(rocsparse_create_dnvec_descr(&vecX, n, d_x, Tr::sp_dtype));
+
+            size_t buf_sz = 0;
+            CHECK_ROCSPARSE(spsv_compat(sp, rocsparse_operation_none, &one, matL, vecB, vecX,
+                                        Tr::sp_dtype, rocsparse_spsv_alg_default,
+                                        rocsparse_spsv_stage_buffer_size, &buf_sz, nullptr));
+            void* d_buf = nullptr;
+            if (buf_sz > 0) CHECK_HIP(hipMalloc(&d_buf, buf_sz));
+            CHECK_ROCSPARSE(spsv_compat(sp, rocsparse_operation_none, &one, matL, vecB, vecX,
+                                        Tr::sp_dtype, rocsparse_spsv_alg_default,
+                                        rocsparse_spsv_stage_preprocess, &buf_sz, d_buf));
+            CHECK_ROCSPARSE(spsv_compat(sp, rocsparse_operation_none, &one, matL, vecB, vecX,
+                                        Tr::sp_dtype, rocsparse_spsv_alg_default,
+                                        rocsparse_spsv_stage_compute, &buf_sz, d_buf));
+            CHECK_HIP(hipDeviceSynchronize());
+
+            std::vector<double> times;
+            for (int it = 0; it < iters_heavy; ++it) {
+                auto t0 = Clock::now();
+                CHECK_ROCSPARSE(spsv_compat(sp, rocsparse_operation_none, &one, matL, vecB, vecX,
+                                            Tr::sp_dtype, rocsparse_spsv_alg_default,
+                                            rocsparse_spsv_stage_compute, &buf_sz, d_buf));
+                CHECK_HIP(hipDeviceSynchronize());
+                times.push_back(std::chrono::duration<double>(Clock::now() - t0).count());
+            }
+            rocsparse_destroy_spmat_descr(matL);
+            rocsparse_destroy_dnvec_descr(vecB);
+            rocsparse_destroy_dnvec_descr(vecX);
+            if (d_buf) hip_free_safe(d_buf);
+            hip_free_safe(d_rp);
+            hip_free_safe(d_ci);
+            hip_free_safe(d_vals);
+            hip_free_safe(d_b);
+            hip_free_safe(d_x);
+            return CellResult::ok(cross_hw::median_secs(times) * 1e3);
+        });
+        cross_hw::record_and_print(table, "csr_sptrsv_2d_128", prec, cell);
+    }
+
+    // 31. csr_spsm_2d_128_k16
+    if (cli.should_run("csr_spsm_2d_128_k16")) {
+        auto cell = guarded([&]() {
+            std::vector<int> rp, ci;
+            std::vector<T> vals;
+            cross_hw::build_lower_tri_2d<T>(128, rp, ci, vals);
+            int n = static_cast<int>(rp.size()) - 1;
+            int nnz = static_cast<int>(vals.size());
+            const int nrhs = 16;
+            auto b_h = cross_hw::make_nonsym_dense<T>(n, nrhs, 91);
+            int* d_rp = hip_alloc_copy(rp);
+            int* d_ci = hip_alloc_copy(ci);
+            T* d_vals = hip_alloc_copy(vals);
+            T* d_b = hip_alloc_copy(b_h);
+            T* d_x = nullptr;
+            CHECK_HIP(hipMalloc(&d_x, static_cast<size_t>(n) * nrhs * sizeof(T)));
+
+            rocsparse_spmat_descr matL = nullptr;
+            rocsparse_dnmat_descr matB = nullptr, matX = nullptr;
+            CHECK_ROCSPARSE(rocsparse_create_csr_descr(
+                &matL, n, n, nnz, d_rp, d_ci, d_vals, rocsparse_indextype_i32,
+                rocsparse_indextype_i32, rocsparse_index_base_zero, Tr::sp_dtype));
+            rocsparse_fill_mode fill = rocsparse_fill_mode_lower;
+            rocsparse_diag_type diag = rocsparse_diag_type_non_unit;
+            CHECK_ROCSPARSE(
+                rocsparse_spmat_set_attribute(matL, rocsparse_spmat_fill_mode, &fill, sizeof(fill)));
+            CHECK_ROCSPARSE(
+                rocsparse_spmat_set_attribute(matL, rocsparse_spmat_diag_type, &diag, sizeof(diag)));
+            CHECK_ROCSPARSE(rocsparse_create_dnmat_descr(
+                &matB, n, nrhs, n, d_b, Tr::sp_dtype, rocsparse_order_column));
+            CHECK_ROCSPARSE(rocsparse_create_dnmat_descr(
+                &matX, n, nrhs, n, d_x, Tr::sp_dtype, rocsparse_order_column));
+
+            size_t buf_sz = 0;
+            CHECK_ROCSPARSE(spsm_compat(sp, rocsparse_operation_none, rocsparse_operation_none, &one,
+                                        matL, matB, matX, Tr::sp_dtype, rocsparse_spsm_alg_default,
+                                        rocsparse_spsm_stage_buffer_size, &buf_sz, nullptr));
+            void* d_buf = nullptr;
+            if (buf_sz > 0) CHECK_HIP(hipMalloc(&d_buf, buf_sz));
+            CHECK_ROCSPARSE(spsm_compat(sp, rocsparse_operation_none, rocsparse_operation_none, &one,
+                                        matL, matB, matX, Tr::sp_dtype, rocsparse_spsm_alg_default,
+                                        rocsparse_spsm_stage_preprocess, &buf_sz, d_buf));
+            CHECK_ROCSPARSE(spsm_compat(sp, rocsparse_operation_none, rocsparse_operation_none, &one,
+                                        matL, matB, matX, Tr::sp_dtype, rocsparse_spsm_alg_default,
+                                        rocsparse_spsm_stage_compute, &buf_sz, d_buf));
+            CHECK_HIP(hipDeviceSynchronize());
+
+            std::vector<double> times;
+            for (int it = 0; it < iters_heavy; ++it) {
+                auto t0 = Clock::now();
+                CHECK_ROCSPARSE(spsm_compat(sp, rocsparse_operation_none, rocsparse_operation_none,
+                                            &one, matL, matB, matX, Tr::sp_dtype,
+                                            rocsparse_spsm_alg_default,
+                                            rocsparse_spsm_stage_compute, &buf_sz, d_buf));
+                CHECK_HIP(hipDeviceSynchronize());
+                times.push_back(std::chrono::duration<double>(Clock::now() - t0).count());
+            }
+            rocsparse_destroy_spmat_descr(matL);
+            rocsparse_destroy_dnmat_descr(matB);
+            rocsparse_destroy_dnmat_descr(matX);
+            if (d_buf) hip_free_safe(d_buf);
+            hip_free_safe(d_rp);
+            hip_free_safe(d_ci);
+            hip_free_safe(d_vals);
+            hip_free_safe(d_b);
+            hip_free_safe(d_x);
+            return CellResult::ok(cross_hw::median_secs(times) * 1e3);
+        });
+        cross_hw::record_and_print(table, "csr_spsm_2d_128_k16", prec, cell);
+    }
+
+    // 32. csr_sddmm_2d_128_k64
+    if (cli.should_run("csr_sddmm_2d_128_k64")) {
+        auto cell = guarded([&]() {
+            std::vector<int> rp, ci;
+            std::vector<T> vals;
+            cross_hw::build_poisson_2d<T>(128, 0.01, rp, ci, vals);
+            int n = static_cast<int>(rp.size()) - 1;
+            int nnz = static_cast<int>(vals.size());
+            const int k = 64;
+            auto a_h = cross_hw::make_nonsym_dense<T>(n, k, 92);
+            auto b_h = cross_hw::make_nonsym_dense<T>(k, n, 93);
+            int* d_rp = hip_alloc_copy(rp);
+            int* d_ci = hip_alloc_copy(ci);
+            T* d_vals = hip_alloc_copy(vals);
+            T* d_a = hip_alloc_copy(a_h);
+            T* d_b = hip_alloc_copy(b_h);
+
+            rocsparse_dnmat_descr matA = nullptr, matB = nullptr;
+            rocsparse_spmat_descr matC = nullptr;
+            CHECK_ROCSPARSE(rocsparse_create_dnmat_descr(
+                &matA, n, k, n, d_a, Tr::sp_dtype, rocsparse_order_column));
+            CHECK_ROCSPARSE(rocsparse_create_dnmat_descr(
+                &matB, k, n, k, d_b, Tr::sp_dtype, rocsparse_order_column));
+            CHECK_ROCSPARSE(rocsparse_create_csr_descr(
+                &matC, n, n, nnz, d_rp, d_ci, d_vals, rocsparse_indextype_i32,
+                rocsparse_indextype_i32, rocsparse_index_base_zero, Tr::sp_dtype));
+
+            size_t buf_sz = 0;
+            CHECK_ROCSPARSE(rocsparse_sddmm_buffer_size(
+                sp, rocsparse_operation_none, rocsparse_operation_none, &one, matA, matB, &zero,
+                matC, Tr::sp_dtype, rocsparse_sddmm_alg_default, &buf_sz));
+            void* d_buf = nullptr;
+            if (buf_sz > 0) CHECK_HIP(hipMalloc(&d_buf, buf_sz));
+            CHECK_ROCSPARSE(rocsparse_sddmm_preprocess(
+                sp, rocsparse_operation_none, rocsparse_operation_none, &one, matA, matB, &zero,
+                matC, Tr::sp_dtype, rocsparse_sddmm_alg_default, d_buf));
+            CHECK_ROCSPARSE(rocsparse_sddmm(
+                sp, rocsparse_operation_none, rocsparse_operation_none, &one, matA, matB, &zero,
+                matC, Tr::sp_dtype, rocsparse_sddmm_alg_default, d_buf));
+            CHECK_HIP(hipDeviceSynchronize());
+
+            std::vector<double> times;
+            for (int it = 0; it < iters_heavy; ++it) {
+                auto t0 = Clock::now();
+                CHECK_ROCSPARSE(rocsparse_sddmm(
+                    sp, rocsparse_operation_none, rocsparse_operation_none, &one, matA, matB, &zero,
+                    matC, Tr::sp_dtype, rocsparse_sddmm_alg_default, d_buf));
+                CHECK_HIP(hipDeviceSynchronize());
+                times.push_back(std::chrono::duration<double>(Clock::now() - t0).count());
+            }
+            rocsparse_destroy_dnmat_descr(matA);
+            rocsparse_destroy_dnmat_descr(matB);
+            rocsparse_destroy_spmat_descr(matC);
+            if (d_buf) hip_free_safe(d_buf);
+            hip_free_safe(d_rp);
+            hip_free_safe(d_ci);
+            hip_free_safe(d_vals);
+            hip_free_safe(d_a);
+            hip_free_safe(d_b);
+            return CellResult::ok(cross_hw::median_secs(times) * 1e3);
+        });
+        cross_hw::record_and_print(table, "csr_sddmm_2d_128_k64", prec, cell);
+    }
+
+    // Explicit GPU-sparse-direct notes on AMD ROCm
+    for (const char* wid : {"sparse_ldlt_2d_96", "sparse_lu_2d_96", "sparse_qr_2d_64"}) {
+        if (cli.should_run(wid)) {
+            cross_hw::record_and_print(
+                table, wid, prec,
+                CellResult::unsupported(
+                    "AMD ROCm has no native GPU sparse direct LDL^T/LU/QR solver"));
+        }
+    }
+
+    cross_hw::fill_unrecorded_deep_unsupported(
+        cli, table, prec,
+        "No direct single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) equivalent in deep baseline");
+}
+
 static void run_suitesparse_cpu(const CliArgs& cli, ResultTable& table) {
     using Clock = std::chrono::steady_clock;
-    for (const auto& wid : cross_hw::all_workload_ids()) {
+    for (const auto& wid : cross_hw::suite_workload_ids(cli.suite)) {
         if (!cli.should_run(wid)) continue;
         if (wid != "sparse_cholesky_2d_128") {
             cross_hw::record_and_print(
@@ -999,7 +1868,8 @@ int main(int argc, char** argv) {
 
     ResultTable table;
     if (cli.mode == "suitesparse") {
-        std::printf("=== Native CPU Reference: SuiteSparse CHOLMOD ===\n");
+        std::printf("=== Native CPU Reference: SuiteSparse CHOLMOD (suite=%s) ===\n",
+                    cli.suite.c_str());
         run_suitesparse_cpu(cli, table);
         cross_hw::write_json_result(cli.json_path, "native_suitesparse_cpu",
                                     "Native SuiteSparse CHOLMOD (CPU)", "native", "cpu",
@@ -1009,16 +1879,22 @@ int main(int argc, char** argv) {
 
     hipDeviceProp_t prop{};
     CHECK_HIP(hipGetDeviceProperties(&prop, 0));
-    std::printf("=== Native AMD ROCm baseline (rocBLAS/rocSPARSE/rocSOLVER) on %s ===\n",
-                prop.name);
+    std::printf("=== Native AMD ROCm baseline (rocBLAS/rocSPARSE/rocSOLVER, suite=%s) on %s ===\n",
+                cli.suite.c_str(), prop.name);
 
     rocblas_handle blas = nullptr;
     rocsparse_handle sp = nullptr;
     CHECK_ROCBLAS(rocblas_create_handle(&blas));
     CHECK_ROCSPARSE(rocsparse_create_handle(&sp));
 
-    run_rocm_precision<float>(blas, sp, cli, table);
-    run_rocm_precision<double>(blas, sp, cli, table);
+    if (cli.run_core()) {
+        run_rocm_precision<float>(blas, sp, cli, table);
+        run_rocm_precision<double>(blas, sp, cli, table);
+    }
+    if (cli.run_deep()) {
+        run_rocm_deep_precision<float>(blas, sp, cli, table);
+        run_rocm_deep_precision<double>(blas, sp, cli, table);
+    }
 
     cross_hw::write_json_result(cli.json_path, "native_rocm",
                                 "Native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER)", "native", "gpu",

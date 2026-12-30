@@ -716,6 +716,47 @@ impl GpuContext {
     }
 }
 
+/// Default WGPU command-buffer batch size (`tasks_max`) for `libresparse`.
+///
+/// CubeCL 0.11 defaults to `32` dispatches per queue submission, which forces frequent
+/// `vkQueueSubmit` / Metal command-buffer flushes and triggers `SubmissionLoad` blocking polls on
+/// multi-dispatch linear algebra workloads (dense LU/QR, multifrontal sparse Cholesky/LDLᵀ/LU,
+/// and iterative solvers issuing 100–600 dispatches per solve). Raising the default to `128`
+/// eliminates 3×–5× command-submission overhead on Vulkan SPIR-V and WebGPU/WGSL while preserving
+/// CPU/GPU pipelining and honoring any explicit `CUBECL_WGPU_MAX_TASKS` environment override.
+#[cfg(feature = "wgpu")]
+const DEFAULT_WGPU_MAX_TASKS: usize = 128;
+
+#[cfg(feature = "wgpu")]
+fn default_wgpu_runtime_options() -> cubecl::wgpu::RuntimeOptions {
+    #[cfg(not(target_family = "wasm"))]
+    if std::env::var_os("CUBECL_WGPU_MAX_TASKS").is_some() {
+        return cubecl::wgpu::RuntimeOptions::default();
+    }
+    cubecl::wgpu::RuntimeOptions::with_tasks_max(Some(DEFAULT_WGPU_MAX_TASKS))
+        .unwrap_or_else(|_| cubecl::wgpu::RuntimeOptions::default())
+}
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+fn ensure_wgpu_device_initialized(device: &cubecl::wgpu::WgpuDevice) {
+    use std::sync::{Mutex, OnceLock};
+
+    if matches!(device.kind, cubecl::wgpu::WgpuDeviceKind::Existing(_)) {
+        return;
+    }
+    static INITIALIZED: OnceLock<Mutex<Vec<cubecl::wgpu::WgpuDevice>>> = OnceLock::new();
+    let seen = INITIALIZED.get_or_init(|| Mutex::new(Vec::new()));
+    let mut guard = seen.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.contains(device) {
+        return;
+    }
+    let _ = cubecl::wgpu::try_init_setup::<cubecl::wgpu::AutoGraphicsApi>(
+        device,
+        default_wgpu_runtime_options(),
+    );
+    guard.push(device.clone());
+}
+
 #[cfg(feature = "wgpu")]
 impl GpuContext {
     /// Initializes a WebGPU / Vulkan SPIR-V / Metal / DX12 [`GpuContext`] on the default adapter.
@@ -736,6 +777,9 @@ impl GpuContext {
 
     /// Initializes a WGPU [`GpuContext`] on an explicit [`cubecl::wgpu::WgpuDevice`].
     ///
+    /// Registers the device with `tasks_max = 128` unless `CUBECL_WGPU_MAX_TASKS` is set or the
+    /// device was already registered directly via CubeCL.
+    ///
     /// # Parameters
     /// - `device`: Target [`cubecl::wgpu::WgpuDevice`] selector (e.g., discrete GPU, integrated
     ///   GPU, or explicit adapter index).
@@ -743,6 +787,8 @@ impl GpuContext {
     /// # Returns
     /// A WGPU [`GpuContext`] bound to `device`.
     pub fn wgpu_device(device: cubecl::wgpu::WgpuDevice) -> Self {
+        #[cfg(not(target_family = "wasm"))]
+        ensure_wgpu_device_initialized(&device);
         Self::from_client(cubecl::wgpu::WgpuRuntime::<cubecl::wgpu::AutoCompiler>::client(&device))
     }
 
@@ -760,7 +806,7 @@ impl GpuContext {
     /// # Returns
     /// A WGPU [`GpuContext`] executing on the caller's `wgpu::Device` / `wgpu::Queue`.
     pub fn wgpu_from_setup(setup: cubecl::wgpu::WgpuSetup) -> Self {
-        let dev = cubecl::wgpu::init_device(setup, cubecl::wgpu::RuntimeOptions::default());
+        let dev = cubecl::wgpu::init_device(setup, default_wgpu_runtime_options());
         Self::from_client(cubecl::wgpu::WgpuRuntime::<cubecl::wgpu::AutoCompiler>::client(&dev))
     }
 
@@ -779,7 +825,7 @@ impl GpuContext {
         let dev = cubecl::wgpu::WgpuDevice::default();
         let setup = cubecl::wgpu::init_setup::<cubecl::wgpu::AutoGraphicsApi>(
             &dev,
-            cubecl::wgpu::RuntimeOptions::default(),
+            default_wgpu_runtime_options(),
         );
         let ctx = Self::from_client(
             cubecl::wgpu::WgpuRuntime::<cubecl::wgpu::AutoCompiler>::client(&dev),

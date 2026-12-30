@@ -418,10 +418,63 @@ def run_rust_contender(
     return meta, make_uniform_table(wids, "error", reason)
 
 
+def _suite_wids(only: list[str] | None, suite: str) -> list[str]:
+    if only:
+        return only
+    return DEEP_WORKLOAD_IDS if suite == "deep" else WORKLOAD_IDS
+
+
+def discover_oneapi_env() -> tuple[str | None, dict[str, str]]:
+    """Locate Intel oneAPI `icpx` and capture the sourced `setvars.sh` environment if available."""
+    env = os.environ.copy()
+    direct = shutil.which("icpx", path=env.get("PATH", ""))
+    if direct:
+        return direct, env
+
+    candidates: list[Path] = []
+    if env.get("ONEAPI_ROOT"):
+        candidates.append(Path(env["ONEAPI_ROOT"]) / "setvars.sh")
+    candidates.extend(
+        [
+            Path("/opt/intel/oneapi/setvars.sh"),
+            Path.home() / "intel" / "oneapi" / "setvars.sh",
+            Path("/usr/local/intel/oneapi/setvars.sh"),
+        ]
+    )
+    for setvars in candidates:
+        if not setvars.is_file():
+            continue
+        proc = subprocess.run(
+            ["bash", "-c", f'source "{setvars}" --force >/dev/null 2>&1 && env -0'],
+            env=env,
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            captured: dict[str, str] = {}
+            for item in proc.stdout.decode("utf-8", errors="replace").split("\0"):
+                if "=" in item:
+                    k, v = item.split("=", 1)
+                    captured[k] = v
+            icpx = shutil.which("icpx", path=captured.get("PATH", ""))
+            if icpx:
+                print(f">>> Discovered Intel oneAPI via {setvars} (icpx={icpx})", flush=True)
+                return icpx, captured
+
+    for fallback in (
+        Path("/opt/intel/oneapi/compiler/latest/bin/icpx"),
+        Path.home() / "intel" / "oneapi" / "compiler" / "latest" / "bin" / "icpx",
+    ):
+        if fallback.is_file():
+            return str(fallback), env
+
+    return None, env
+
+
 def run_native_nvidia(
-    only: list[str] | None, tmp_dir: Path
+    only: list[str] | None, tmp_dir: Path, suite: str = "core"
 ) -> list[tuple[dict[str, Any], dict[str, dict[str, dict[str, Any]]]]]:
-    wids = only if only else WORKLOAD_IDS
+    wids = _suite_wids(only, suite)
     meta = {
         "id": "native_cuda",
         "label": "Native NVIDIA CUDA (cuBLAS/cuSPARSE/cuSOLVER/cuDSS)",
@@ -490,8 +543,8 @@ def run_native_nvidia(
         reason = f"Failed to compile native CUDA baseline: {err.strip().splitlines()[-1] if err.strip() else rc}"
         return [(meta, make_uniform_table(wids, "error", reason))]
 
-    out_file = tmp_dir / "native_cuda.json"
-    run_cmd = [str(exe), "--json", str(out_file)]
+    out_file = tmp_dir / f"native_cuda_{suite}.json"
+    run_cmd = [str(exe), "--suite", suite, "--json", str(out_file)]
     if only:
         run_cmd.extend(["--only", ",".join(only)])
     env = os.environ.copy()
@@ -504,9 +557,9 @@ def run_native_nvidia(
 
 
 def run_native_amd(
-    only: list[str] | None, tmp_dir: Path, gpu_name: str
+    only: list[str] | None, tmp_dir: Path, gpu_name: str, suite: str = "core"
 ) -> list[tuple[dict[str, Any], dict[str, dict[str, dict[str, Any]]]]]:
-    wids = only if only else WORKLOAD_IDS
+    wids = _suite_wids(only, suite)
     rocm_meta = {
         "id": "native_rocm",
         "label": "Native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER)",
@@ -567,8 +620,8 @@ def run_native_amd(
     ):
         env["HSA_OVERRIDE_GFX_VERSION"] = "11.0.0"
 
-    out_rocm = tmp_dir / "native_rocm.json"
-    cmd_rocm = [str(exe), "--mode", "rocm", "--json", str(out_rocm)]
+    out_rocm = tmp_dir / f"native_rocm_{suite}.json"
+    cmd_rocm = [str(exe), "--mode", "rocm", "--suite", suite, "--json", str(out_rocm)]
     if only:
         cmd_rocm.extend(["--only", ",".join(only)])
 
@@ -605,9 +658,9 @@ def run_native_amd(
 
 
 def run_native_intel(
-    only: list[str] | None, tmp_dir: Path
+    only: list[str] | None, tmp_dir: Path, suite: str = "core"
 ) -> list[tuple[dict[str, Any], dict[str, dict[str, dict[str, Any]]]]]:
-    wids = only if only else WORKLOAD_IDS
+    wids = _suite_wids(only, suite)
     meta = {
         "id": "native_onemkl_gpu",
         "label": "Native Intel oneMKL (SYCL / Level-Zero GPU)",
@@ -617,7 +670,7 @@ def run_native_intel(
         "color": CONTENDER_COLORS["native_onemkl_gpu"],
     }
 
-    icpx = shutil.which("icpx")
+    icpx, oneapi_env = discover_oneapi_env()
     if not icpx:
         reason = (
             "Intel oneAPI Base Toolkit / oneMKL SYCL (icpx + Level-Zero) not installed on this host; "
@@ -625,12 +678,13 @@ def run_native_intel(
         )
         print(f"\n>>> Skipping native_onemkl_gpu: {reason}", flush=True)
         table = make_uniform_table(wids, "unavailable", reason)
-        if "sparse_cholesky_2d_128" in table:
-            for prec in ("f32", "f64"):
-                table["sparse_cholesky_2d_128"][prec] = {
-                    "status": "unsupported",
-                    "reason": "Intel oneMKL GPU (SYCL/Level-Zero) has no GPU sparse direct Cholesky/LDLT solver (PARDISO is CPU-only)",
-                }
+        for sp_wid in ("sparse_cholesky_2d_128", "sparse_ldlt_2d_96", "sparse_lu_2d_96", "sparse_qr_2d_64"):
+            if sp_wid in table:
+                for prec in ("f32", "f64"):
+                    table[sp_wid][prec] = {
+                        "status": "unsupported",
+                        "reason": "Intel oneMKL GPU (SYCL/Level-Zero) has no GPU sparse direct solver (PARDISO is CPU-only)",
+                    }
         return [(meta, table)]
 
     exe = tmp_dir / "cross_hardware_intel_baseline"
@@ -647,16 +701,17 @@ def run_native_intel(
         str(exe),
     ]
     print(f"\n>>> Building native_onemkl_gpu: {' '.join(build_cmd)}", flush=True)
-    rc, _, err = run_capture(build_cmd)
+    rc, _, err = run_capture(build_cmd, env=oneapi_env)
     if rc != 0:
         reason = f"Failed to compile Intel oneMKL SYCL baseline: {err.strip().splitlines()[-1] if err.strip() else rc}"
         return [(meta, make_uniform_table(wids, "error", reason))]
 
-    out_file = tmp_dir / "native_onemkl.json"
-    run_cmd = [str(exe), "--json", str(out_file)]
+    out_file = tmp_dir / f"native_onemkl_{suite}.json"
+    run_cmd = [str(exe), "--suite", suite, "--json", str(out_file)]
     if only:
         run_cmd.extend(["--only", ",".join(only)])
-    proc = subprocess.run(run_cmd, cwd=str(ROOT), check=False)
+    print(f"\n>>> Running native_onemkl_gpu: {' '.join(run_cmd)}", flush=True)
+    proc = subprocess.run(run_cmd, cwd=str(ROOT), env=oneapi_env, check=False)
     if proc.returncode == 0 and out_file.exists():
         return [(meta, json.loads(out_file.read_text(encoding="utf-8"))["results"])]
     return [
@@ -668,9 +723,9 @@ def run_native_intel(
 
 
 def run_native_apple(
-    only: list[str] | None, tmp_dir: Path
+    only: list[str] | None, tmp_dir: Path, suite: str = "core"
 ) -> list[tuple[dict[str, Any], dict[str, dict[str, dict[str, Any]]]]]:
-    wids = only if only else WORKLOAD_IDS
+    wids = _suite_wids(only, suite)
     mps_meta = {
         "id": "native_mps",
         "label": "Native Apple MPSMatrix (Metal GPU)",
@@ -727,8 +782,8 @@ def run_native_apple(
 
     outputs: list[tuple[dict[str, Any], dict[str, dict[str, dict[str, Any]]]]] = []
     for mode, meta in (("mps", mps_meta), ("accelerate", acc_meta)):
-        out_file = tmp_dir / f"native_{mode}.json"
-        cmd = [str(exe), "--mode", mode, "--json", str(out_file)]
+        out_file = tmp_dir / f"native_{mode}_{suite}.json"
+        cmd = [str(exe), "--mode", mode, "--suite", suite, "--json", str(out_file)]
         if only:
             cmd.extend(["--only", ",".join(only)])
         print(f"\n>>> Running {meta['id']}: {' '.join(cmd)}", flush=True)
@@ -857,20 +912,22 @@ def run_suite_capture(
                         *run_rust_contender(cid, lbl, feat, {}, wids if only else None, tmp_dir, suite=suite_name)
                     )
 
-        # Native vendor baselines (cuBLAS/cuSPARSE/cuSOLVER, rocBLAS/rocSOLVER, oneMKL, MPS/Accelerate)
-        # cover the 12 core workloads; deep suite measures all 99 libresparse solver domains across all 4 GPUs.
-        if suite_name == "core" and not skip_native:
+        # Native vendor baselines (cuBLAS/cuSPARSE/cuSOLVER/cuDSS, rocBLAS/rocSPARSE/rocSOLVER,
+        # oneMKL SYCL, MPS/Accelerate) run on both core (12 workloads) and deep (99 workloads,
+        # timing native-comparable BLAS/LAPACK/SpBLAS/Batched/Sparse Direct workloads and marking
+        # libresparse-exclusive algorithms explicitly as unsupported).
+        if suite_name in ("core", "deep") and not skip_native:
             if platform_id == "nvidia":
-                for pair in run_native_nvidia(wids if only else None, tmp_dir):
+                for pair in run_native_nvidia(wids if only else None, tmp_dir, suite=suite_name):
                     merge_contender(*pair)
             elif platform_id == "amd":
-                for pair in run_native_amd(wids if only else None, tmp_dir, hw["gpu"]):
+                for pair in run_native_amd(wids if only else None, tmp_dir, hw["gpu"], suite=suite_name):
                     merge_contender(*pair)
             elif platform_id == "intel":
-                for pair in run_native_intel(wids if only else None, tmp_dir):
+                for pair in run_native_intel(wids if only else None, tmp_dir, suite=suite_name):
                     merge_contender(*pair)
             elif platform_id == "apple":
-                for pair in run_native_apple(wids if only else None, tmp_dir):
+                for pair in run_native_apple(wids if only else None, tmp_dir, suite=suite_name):
                     merge_contender(*pair)
 
     payload = {

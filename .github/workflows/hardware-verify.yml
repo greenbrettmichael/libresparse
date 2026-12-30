@@ -266,6 +266,30 @@ jobs:
           rustc --version
           cargo --version
 
+      - name: Configure Intel oneAPI / oneMKL environment (if installed)
+        run: |
+          SETVARS=""
+          for cand in "${ONEAPI_ROOT:-}/setvars.sh" "/opt/intel/oneapi/setvars.sh" "$HOME/intel/oneapi/setvars.sh" "/usr/local/intel/oneapi/setvars.sh"; do
+            if [ -n "$cand" ] && [ -f "$cand" ]; then
+              SETVARS="$cand"
+              break
+            fi
+          done
+          if [ -n "$SETVARS" ]; then
+            echo "Found Intel oneAPI environment script: $SETVARS"
+            # shellcheck disable=SC1090
+            source "$SETVARS" --force >/dev/null 2>&1 || true
+            for var in PATH LD_LIBRARY_PATH MKLROOT ONEAPI_ROOT CMPLR_ROOT CPATH LIBRARY_PATH OCL_ICD_FILENAMES SYCL_CACHE_PERSISTENT; do
+              if [ -n "${!var:-}" ]; then
+                echo "$var=${!var}" >> "$GITHUB_ENV"
+              fi
+            done
+            icpx --version || true
+            sycl-ls || true
+          else
+            echo "::notice::Intel oneAPI Base Toolkit (setvars.sh / icpx) not found on this runner; native_onemkl_gpu will be reported as unavailable."
+          fi
+
       - name: Select Mesa ANV Vulkan ICD
         run: |
           ANV_ICD=$(ls /usr/share/vulkan/icd.d/intel_icd*.json 2>/dev/null | head -n 1 || true)
