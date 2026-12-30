@@ -13,8 +13,8 @@
     "os": "Linux 7.0.0-56-generic",
     "arch": "x86_64",
     "driver": "ROCm 7.1.0-0ubuntu2",
-    "timestamp": "2026-12-28T04:09:26Z",
-    "git_sha": "82c1430"
+    "timestamp": "2026-12-30T02:14:34Z",
+    "git_sha": "c01bb21"
   },
   "workloads": [
     {
@@ -940,30 +940,29 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 5.9871,
-          "gb_s": 33.627
+          "time_ms": 5.9906,
+          "gb_s": 33.607
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 6.4529,
-          "gb_s": 31.2
+          "time_ms": 6.4758,
+          "gb_s": 31.089
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 6.3772,
-          "gb_s": 31.57
+          "time_ms": 6.3687,
+          "gb_s": 31.612
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 11.9423,
-          "gb_s": 33.717
+          "status": "error",
+          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 12.6364,
-          "gb_s": 31.865
+          "time_ms": 12.489,
+          "gb_s": 32.241
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -975,30 +974,29 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 1.816,
-          "gb_s": 36.955
+          "time_ms": 1.806,
+          "gb_s": 37.159
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 2.2399,
-          "gb_s": 29.96
+          "time_ms": 2.0784,
+          "gb_s": 32.289
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 2.2321,
-          "gb_s": 30.066
+          "time_ms": 2.0746,
+          "gb_s": 32.348
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 3.5976,
-          "gb_s": 37.308
+          "status": "error",
+          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 4.0685,
-          "gb_s": 32.989
+          "time_ms": 4.0778,
+          "gb_s": 32.915
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -1010,30 +1008,29 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 1.8257,
-          "gb_s": 36.777
+          "time_ms": 1.8143,
+          "gb_s": 37.007
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 2.0794,
-          "gb_s": 32.289
+          "time_ms": 2.0397,
+          "gb_s": 32.917
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 2.2474,
-          "gb_s": 29.876
+          "time_ms": 2.0651,
+          "gb_s": 32.512
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 3.796,
-          "gb_s": 35.375
+          "status": "error",
+          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 4.0656,
-          "gb_s": 33.029
+          "time_ms": 4.0638,
+          "gb_s": 33.043
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -1045,30 +1042,29 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 15.5431,
-          "gflops": 552.651
+          "time_ms": 15.7322,
+          "gflops": 546.009
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 42.3177,
-          "gflops": 202.987
+          "time_ms": 42.8491,
+          "gflops": 200.469
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 42.436,
-          "gflops": 202.421
+          "time_ms": 43.1794,
+          "gflops": 198.936
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 121.6868,
-          "gflops": 70.591
+          "status": "error",
+          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 134.7524,
-          "gflops": 63.746
+          "time_ms": 134.9483,
+          "gflops": 63.654
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -1080,30 +1076,29 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 2.7539,
-          "gflops": 779.796
+          "time_ms": 2.7611,
+          "gflops": 777.756
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 3.249,
-          "gflops": 660.969
+          "time_ms": 3.0813,
+          "gflops": 696.943
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 3.3418,
-          "gflops": 642.606
+          "time_ms": 3.4195,
+          "gflops": 628.011
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 26.4493,
-          "gflops": 81.192
+          "status": "error",
+          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 26.9284,
-          "gflops": 79.748
+          "time_ms": 26.912,
+          "gflops": 79.797
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -1115,25 +1110,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 22.7606
+          "time_ms": 22.5936
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 37.4395
+          "time_ms": 32.3203
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 34.573
+          "time_ms": 31.6544
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 33.8143
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #207636, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 46.9356
+          "time_ms": 45.3861
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -1145,25 +1140,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 19.9247
+          "time_ms": 20.1577
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 26.1567
+          "time_ms": 38.1669
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 26.5915
+          "time_ms": 39.525
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 28.3388
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #207648, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 31.569
+          "time_ms": 46.05
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -1175,25 +1170,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 30.2512
+          "time_ms": 26.0248
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 43.5381
+          "time_ms": 48.8462
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 44.1614
+          "time_ms": 50.3792
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 43.9736
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #209271, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 54.2581
+          "time_ms": 66.7733
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -1205,25 +1200,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 2.371
+          "time_ms": 2.3749
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 2.3824
+          "time_ms": 2.4676
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 2.3811
+          "time_ms": 2.4955
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 4.7901
+          "status": "error",
+          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 2.9879
+          "time_ms": 4.5834
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -1235,25 +1230,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 2.6875
+          "time_ms": 2.7506
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 4.203
+          "time_ms": 3.8931
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 4.2498
+          "time_ms": 3.9288
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 5.2672
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #210399, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 4.0285
+          "time_ms": 6.0368
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -1265,25 +1260,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 1.1614
+          "time_ms": 1.2715
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 1.7387
+          "time_ms": 1.4963
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 1.7054
+          "time_ms": 1.7882
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 2.6616
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #210580, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 1.6723
+          "time_ms": 2.556
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -1295,25 +1290,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 1.9858
+          "time_ms": 1.9814
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 2.7073
+          "time_ms": 2.5867
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 2.5271
+          "time_ms": 2.6249
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 3.4661
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #210681, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 3.1767
+          "time_ms": 4.0433
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -1325,25 +1320,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 21.5121
+          "time_ms": 21.7978
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 42.8742
+          "time_ms": 37.0617
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 43.5547
+          "time_ms": 37.1148
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 33.3688
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #210784, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 59.1366
+          "time_ms": 59.8363
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -1355,25 +1350,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 24.286
+          "time_ms": 24.0547
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 41.4855
+          "time_ms": 43.9659
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 40.5046
+          "time_ms": 43.5618
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 41.9913
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #211590, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 66.7167
+          "time_ms": 56.2379
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -1385,25 +1380,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 43.4592
+          "time_ms": 48.7015
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 72.3725
+          "time_ms": 92.8283
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 71.3706
+          "time_ms": 94.8235
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 70.9514
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #211616, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 103.1912
+          "time_ms": 113.937
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -1415,25 +1410,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 29.9395
+          "time_ms": 30.8543
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 30.3924
+          "time_ms": 30.3282
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 30.6498
+          "time_ms": 30.6656
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 45.8139
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #213697, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 45.2702
+          "time_ms": 44.9939
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -1445,25 +1440,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 31.7087
+          "time_ms": 32.3541
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 31.9499
+          "time_ms": 31.5808
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 31.9347
+          "time_ms": 32.2865
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 47.4546
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #213698, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 46.5057
+          "time_ms": 45.7558
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -1475,25 +1470,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 1.6183
+          "time_ms": 1.6337
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 1.872
+          "time_ms": 1.7644
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 1.7981
+          "time_ms": 1.8195
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 5.8987
+          "status": "error",
+          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 5.8086
+          "time_ms": 5.8371
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -1505,25 +1500,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 1.5228
+          "time_ms": 1.182
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 2.3355
+          "time_ms": 2.1837
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 2.3199
+          "time_ms": 2.2797
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 5.6502
+          "status": "error",
+          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 6.0321
+          "time_ms": 6.1471
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -1535,25 +1530,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 0.876
+          "time_ms": 0.8768
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 1.2962
+          "time_ms": 1.2155
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 1.4746
+          "time_ms": 1.2928
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 3.8087
+          "status": "error",
+          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 3.9608
+          "time_ms": 3.9369
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -1565,25 +1560,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 8.2635
+          "time_ms": 4.7501
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 6.0094
+          "time_ms": 5.4126
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 5.969
+          "time_ms": 5.3119
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 38.6762
+          "status": "error",
+          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 35.9984
+          "time_ms": 23.2108
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -1595,25 +1590,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 0.1469
+          "time_ms": 0.1363
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.3419
+          "time_ms": 0.2589
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.3343
+          "time_ms": 0.3624
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 0.5206
+          "status": "error",
+          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.7072
+          "time_ms": 0.8316
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -1638,12 +1633,12 @@
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 5.3257
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #213795, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 13.8329
+          "time_ms": 15.726
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -1668,12 +1663,12 @@
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 14.6031
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #213803, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 20.3416
+          "time_ms": 21.8562
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -1685,18 +1680,18 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 9.4336,
-          "gflops": 1821.14
+          "time_ms": 9.6557,
+          "gflops": 1779.252
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 14.6947,
-          "gflops": 1169.12
+          "time_ms": 14.7848,
+          "gflops": 1161.999
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 14.6865,
-          "gflops": 1169.769
+          "time_ms": 14.6419,
+          "gflops": 1173.338
         }
       },
       "f64": {
@@ -1718,18 +1713,18 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 9.7015,
-          "gflops": 1770.845
+          "time_ms": 9.5563,
+          "gflops": 1797.748
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 15.5009,
-          "gflops": 1108.314
+          "time_ms": 15.416,
+          "gflops": 1114.419
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 18.282,
-          "gflops": 939.715
+          "time_ms": 18.0192,
+          "gflops": 953.42
         }
       },
       "f64": {
@@ -1751,15 +1746,15 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 0.8379
+          "time_ms": 0.8355
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.3196
+          "time_ms": 0.3446
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.4593
+          "time_ms": 0.4544
         }
       },
       "f64": {
@@ -1781,25 +1776,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 0.7315
+          "time_ms": 0.7493
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.8796
+          "time_ms": 0.8819
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.8986
+          "time_ms": 0.925
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 0.9452
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #213943, still claiming 1 buffer(s))\\n  skipped `ScanAddOffsetsU32Kernel`: it needed memory ManagedMemoryId { value: 204420 }, which carried the failure\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 1.9367
+          "time_ms": 2.0307
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -1811,25 +1806,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 1.0862
+          "time_ms": 1.0841
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.9797
+          "time_ms": 0.9271
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 1.2037
+          "time_ms": 1.0088
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 1.1731
+          "status": "error",
+          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.9038
+          "time_ms": 0.9899
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -1841,25 +1836,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 1.1025
+          "time_ms": 0.8893
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 1.1559
+          "time_ms": 0.9559
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 1.3694
+          "time_ms": 0.9689
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 1.254
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #213980, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.8682
+          "time_ms": 0.9961
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -1871,25 +1866,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 1.6793
+          "time_ms": 1.9483
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 2.2244
+          "time_ms": 2.3759
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 2.2849
+          "time_ms": 2.4893
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 2.0008
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #213983, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 2.0181
+          "time_ms": 3.0576
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -1901,25 +1896,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 0.9008
+          "time_ms": 0.5419
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.7138
+          "time_ms": 0.5329
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.5938
+          "time_ms": 0.4767
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 1.5299
+          "status": "error",
+          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 1.446
+          "time_ms": 1.6373
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -1931,25 +1926,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 14.3875
+          "time_ms": 14.4015
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 9.0408
+          "time_ms": 9.303
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 9.226
+          "time_ms": 9.4271
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 14.5038
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214066, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 8.8887
+          "time_ms": 9.3003
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -1961,25 +1956,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 13.761
+          "time_ms": 13.157
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 10.9537
+          "time_ms": 10.6107
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 12.019
+          "time_ms": 10.7905
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 15.7071
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214070, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 12.6742
+          "time_ms": 12.0325
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -1991,25 +1986,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 12.682
+          "time_ms": 12.7313
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 9.4592
+          "time_ms": 9.4955
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 10.0254
+          "time_ms": 9.8043
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 14.1563
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214098, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 11.2437
+          "time_ms": 11.0776
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -2021,25 +2016,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 0.2113
+          "time_ms": 0.2134
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.4948
+          "time_ms": 0.3761
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.4383
+          "time_ms": 0.3736
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 0.6626
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214100, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.7518
+          "time_ms": 0.8286
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -2051,25 +2046,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 2.7813
+          "time_ms": 2.471
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 3.1437
+          "time_ms": 2.9604
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 3.5629
+          "time_ms": 3.4138
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 3.6131
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214103, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 3.9019
+          "time_ms": 3.8393
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -2081,25 +2076,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 0.1395
+          "time_ms": 0.1408
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.2634
+          "time_ms": 0.2275
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.3637
+          "time_ms": 0.2466
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 0.2104
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214116, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.3336
+          "time_ms": 0.3286
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -2111,25 +2106,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 0.808
+          "time_ms": 0.7924
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.9188
+          "time_ms": 0.848
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.9101
+          "time_ms": 0.849
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 1.2651
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214137, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 1.3842
+          "time_ms": 1.4415
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -2141,25 +2136,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 0.5372
+          "time_ms": 0.5285
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.6799
+          "time_ms": 0.6456
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.6713
+          "time_ms": 0.6483
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 1.0499
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214140, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 5.254
+          "time_ms": 5.1451
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -2171,21 +2166,21 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 0.6336
+          "time_ms": 0.6356
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.8416
+          "time_ms": 0.7729
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.8229
+          "time_ms": 0.7858
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 1.1189
+          "status": "error",
+          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
@@ -2201,25 +2196,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 4.3512
+          "time_ms": 4.3811
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 4.7882
+          "time_ms": 4.9164
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 5.1811
+          "time_ms": 5.1558
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 5.2353
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214156, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 5.7001
+          "time_ms": 5.3987
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -2231,25 +2226,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 2.6721
+          "time_ms": 2.574
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 3.3829
+          "time_ms": 3.2782
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 3.3805
+          "time_ms": 3.1102
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 3.1284
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214159, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 3.9316
+          "time_ms": 3.9081
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -2261,25 +2256,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 155.9023
+          "time_ms": 154.9189
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 115.5925
+          "time_ms": 128.0017
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 117.5516
+          "time_ms": 134.5365
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 161.5433
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214162, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 154.4348
+          "time_ms": 168.4127
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -2291,25 +2286,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 8.4785
+          "time_ms": 8.4616
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 5.2189
+          "time_ms": 4.961
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 5.9241
+          "time_ms": 5.1008
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 11.3056
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214168, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 7.2049
+          "time_ms": 6.863
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -2321,25 +2316,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 11.961
+          "time_ms": 11.2976
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 8.7448
+          "time_ms": 7.9018
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 10.0564
+          "time_ms": 8.5471
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 13.5363
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214174, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 11.2104
+          "time_ms": 9.9125
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -2351,25 +2346,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 112.8166
+          "time_ms": 104.1851
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 107.8044
+          "time_ms": 118.2486
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 110.0506
+          "time_ms": 126.8261
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 115.5963
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214180, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 143.5202
+          "time_ms": 157.4596
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -2381,25 +2376,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 24.456
+          "time_ms": 23.3591
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 38.6468
+          "time_ms": 28.3654
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 43.1794
+          "time_ms": 29.5452
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 26.5635
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214186, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 45.4795
+          "time_ms": 34.4133
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -2411,25 +2406,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 12.4145
+          "time_ms": 7.2565
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 15.6777
+          "time_ms": 8.1128
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 16.0239
+          "time_ms": 8.4044
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 25.0611
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214282, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 22.1763
+          "time_ms": 13.9706
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -2454,12 +2449,12 @@
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 9.178
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214288, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 11.3014
+          "time_ms": 12.5463
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -2471,25 +2466,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 1.3691
+          "time_ms": 1.4682
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 2.1607
+          "time_ms": 2.4077
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 2.1909
+          "time_ms": 2.1849
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 2.6802
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214309, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 3.95
+          "time_ms": 3.8087
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -2501,29 +2496,28 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 32.3517,
+          "time_ms": 32.3461,
           "iterations": 156
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 71.23,
+          "time_ms": 71.7996,
           "iterations": 156
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 76.9251,
+          "time_ms": 75.7253,
           "iterations": 156
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 72.7504,
-          "iterations": 200
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214334, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 127.4372,
+          "time_ms": 127.4204,
           "iterations": 200
         },
         "libresparse_wgpu_wgsl": {
@@ -2536,29 +2530,28 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 32.724,
+          "time_ms": 32.3105,
           "iterations": 156
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 73.8959,
+          "time_ms": 73.8222,
           "iterations": 156
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 78.09,
+          "time_ms": 75.6569,
           "iterations": 156
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 74.6737,
-          "iterations": 200
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214342, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 126.6924,
+          "time_ms": 129.863,
           "iterations": 200
         },
         "libresparse_wgpu_wgsl": {
@@ -2571,29 +2564,28 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 5.9948,
+          "time_ms": 5.9936,
           "iterations": 15
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 10.9483,
+          "time_ms": 10.8069,
           "iterations": 15
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 12.5088,
+          "time_ms": 11.7936,
           "iterations": 15
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 12.071,
-          "iterations": 23
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214350, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 20.677,
+          "time_ms": 19.2853,
           "iterations": 23
         },
         "libresparse_wgpu_wgsl": {
@@ -2606,29 +2598,28 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 10.5813,
+          "time_ms": 10.5756,
           "iterations": 56
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 18.905,
+          "time_ms": 18.0604,
           "iterations": 56
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 22.1574,
+          "time_ms": 20.3347,
           "iterations": 56
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 21.0948,
-          "iterations": 83
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214358, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 31.5826,
+          "time_ms": 33.4688,
           "iterations": 83
         },
         "libresparse_wgpu_wgsl": {
@@ -2641,29 +2632,28 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 20.0636,
+          "time_ms": 20.009,
           "iterations": 60
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 31.6037,
+          "time_ms": 32.2639,
           "iterations": 60
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 36.1505,
+          "time_ms": 35.8106,
           "iterations": 60
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 31.2843,
-          "iterations": 85
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214366, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 58.0692,
+          "time_ms": 59.8921,
           "iterations": 85
         },
         "libresparse_wgpu_wgsl": {
@@ -2676,25 +2666,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 51.9226
+          "time_ms": 51.7644
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 115.4186
+          "time_ms": 114.8789
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 123.1779
+          "time_ms": 128.8679
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 64.9077
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214394, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 146.5544
+          "time_ms": 157.1873
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -2706,29 +2696,28 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 43.4647,
+          "time_ms": 45.0327,
           "iterations": 193
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 112.2316,
+          "time_ms": 112.1399,
           "iterations": 200
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 122.0344,
+          "time_ms": 123.6298,
           "iterations": 200
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 68.0508,
-          "iterations": 247
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214434, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 172.1074,
+          "time_ms": 174.0405,
           "iterations": 247
         },
         "libresparse_wgpu_wgsl": {
@@ -2741,29 +2730,28 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 14.1357,
+          "time_ms": 14.0102,
           "iterations": 10
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 17.7394,
+          "time_ms": 18.2467,
           "iterations": 10
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 18.0691,
+          "time_ms": 19.1627,
           "iterations": 10
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 22.4147,
-          "iterations": 10
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214445, still claiming 1 buffer(s))\\n  skipped `ScanAddOffsetsU32Kernel`: it needed memory ManagedMemoryId { value: 204839 }, which carried the failure\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 30.8003,
+          "time_ms": 30.8401,
           "iterations": 10
         },
         "libresparse_wgpu_wgsl": {
@@ -2776,29 +2764,28 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 33.456,
+          "time_ms": 21.9017,
           "iterations": 14
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 56.131,
+          "time_ms": 34.2356,
           "iterations": 14
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 55.6328,
+          "time_ms": 36.9802,
           "iterations": 14
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 47.4399,
-          "iterations": 20
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214451, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 88.3564,
+          "time_ms": 52.0402,
           "iterations": 20
         },
         "libresparse_wgpu_wgsl": {
@@ -2811,29 +2798,28 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 23.6289,
+          "time_ms": 22.6674,
           "iterations": 40
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 23.9927,
+          "time_ms": 30.872,
           "iterations": 40
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 24.4496,
+          "time_ms": 34.3835,
           "iterations": 40
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 31.1798,
-          "iterations": 50
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214454, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 34.285,
+          "time_ms": 37.8519,
           "iterations": 50
         },
         "libresparse_wgpu_wgsl": {
@@ -2846,29 +2832,28 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 23.4476,
+          "time_ms": 23.3582,
           "iterations": 29
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 26.422,
+          "time_ms": 27.842,
           "iterations": 29
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 27.8325,
+          "time_ms": 31.4372,
           "iterations": 29
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 36.6104,
-          "iterations": 43
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214457, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 46.4879,
+          "time_ms": 47.395,
           "iterations": 43
         },
         "libresparse_wgpu_wgsl": {
@@ -2881,25 +2866,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 4.1282
+          "time_ms": 4.4697
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 4.0479
+          "time_ms": 4.802
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 4.9907
+          "time_ms": 5.4968
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 5.5018
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214460, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 4.6425
+          "time_ms": 4.6013
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -2911,25 +2896,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 7.7956
+          "time_ms": 7.7405
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 8.179
+          "time_ms": 8.7646
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 9.0482
+          "time_ms": 9.1316
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 8.473
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214466, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 9.1733
+          "time_ms": 8.8497
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -2941,25 +2926,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 3.8788
+          "time_ms": 3.0031
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 4.7222
+          "time_ms": 3.9477
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 4.7429
+          "time_ms": 3.8849
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 6.5874
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214472, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 7.2035
+          "time_ms": 5.9721
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -2971,25 +2956,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 16.4235
+          "time_ms": 2.0787
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 23.1182
+          "time_ms": 22.575
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 17.3873
+          "time_ms": 18.3547
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 18.6768
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214475, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 24.406
+          "time_ms": 25.8071
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3001,25 +2986,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 1.4395
+          "time_ms": 1.4439
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 2.7394
+          "time_ms": 2.8139
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 2.9498
+          "time_ms": 3.101
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 1.6566
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214484, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 3.1865
+          "time_ms": 3.2941
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3031,25 +3016,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 14.8821
+          "time_ms": 14.824
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 16.3881
+          "time_ms": 16.5028
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 16.0886
+          "time_ms": 16.7123
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 15.4717
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214489, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 15.8641
+          "time_ms": 16.3022
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3061,25 +3046,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 1.6033
+          "time_ms": 1.8562
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 2.7954
+          "time_ms": 2.594
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 2.6026
+          "time_ms": 2.8545
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 1.978
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214513, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 2.844
+          "time_ms": 3.0923
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3091,25 +3076,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 49.4954
+          "time_ms": 48.545
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 83.8177
+          "time_ms": 84.3528
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 88.7255
+          "time_ms": 92.1558
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 126.0079
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214522, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 157.2931
+          "time_ms": 135.9869
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3121,25 +3106,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 35.5323
+          "time_ms": 25.7778
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 53.1512
+          "time_ms": 44.9168
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 56.8859
+          "time_ms": 48.1613
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 47.6883
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214545, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 66.9695
+          "time_ms": 58.7282
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3151,25 +3136,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 26.1245
+          "time_ms": 19.5819
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 40.5686
+          "time_ms": 33.49
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 42.5551
+          "time_ms": 35.5824
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 36.1728
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214565, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 59.9032
+          "time_ms": 45.346
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3181,25 +3166,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 58.2171
+          "time_ms": 47.4467
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 101.5508
+          "time_ms": 74.544
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 109.9692
+          "time_ms": 80.5435
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 55.0315
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214579, still claiming 1 buffer(s))\\n  skipped `ScanAddOffsetsU32Kernel`: it needed memory ManagedMemoryId { value: 204947 }, which carried the failure\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 105.3757
+          "time_ms": 83.5161
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3211,25 +3196,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 19.33
+          "time_ms": 19.3827
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 19.7485
+          "time_ms": 19.8996
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 19.9514
+          "time_ms": 20.2984
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 45.7034
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214594, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 52.533
+          "time_ms": 45.8506
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3241,25 +3226,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 2.0944
+          "time_ms": 2.0882
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 3.7838
+          "time_ms": 3.6191
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 4.0251
+          "time_ms": 4.0378
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 8.9411
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214653, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 5.323
+          "time_ms": 4.6869
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3271,29 +3256,28 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 0.887,
+          "time_ms": 0.8917,
           "iterations": 10
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 1.3531,
+          "time_ms": 1.6116,
           "iterations": 10
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 1.5273,
+          "time_ms": 1.7728,
           "iterations": 10
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 1.7169,
-          "iterations": 10
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214660, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 1.6751,
+          "time_ms": 1.5612,
           "iterations": 10
         },
         "libresparse_wgpu_wgsl": {
@@ -3306,25 +3290,25 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 5.7147
+          "time_ms": 5.7276
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 8.6048
+          "time_ms": 9.0795
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 9.4699
+          "time_ms": 9.6553
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 16.9562
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214669, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 12.2076
+          "time_ms": 12.015
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3335,26 +3319,26 @@
     "tensor_hosvd_hooi_64": {
       "f32": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 71.0925
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"The device is poisoned\\nCaused by:\\n  hipEventSynchronize failed with status 700\\nBacktrace:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 135.8432
+          "time_ms": 231.0682
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 136.7407
+          "time_ms": 236.1373
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 90.2707
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214674, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 151.5386
+          "time_ms": 237.5965
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3365,26 +3349,26 @@
     "tensor_cp_als_tt_64": {
       "f32": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 36.5503
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #206776, still claiming 4 buffer(s))\\n  skipped `ReduceSumSqrtFinalKernel`: it needed memory ManagedMemoryId { value: 202972 }, which carried the failure\\n  skipped `Nrm2Stage1Kernel`: it needed memory ManagedMemoryId { value: 202965 }, which carried the failure\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMemcpyHtoDAsync failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 48.8752
+          "time_ms": 43.5064
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 46.8242
+          "time_ms": 46.6774
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 39.0605
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214687, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 47.6382
+          "time_ms": 70.6355
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3395,26 +3379,26 @@
     "trace_hutchpp_slq_2d_64": {
       "f32": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 7599.1758
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #206782, still claiming 4 buffer(s))\\n  skipped `SplitkReduceVec4Kernel`: it needed memory ManagedMemoryId { value: 202999 }, which carried the failure\\n  skipped `GemmTile64x32Vec4Kernel`: it needed memory ManagedMemoryId { value: 202997 }, which carried the failure\\n  skipped `CsrSpmmCol8Kernel`: it needed memory ManagedMemoryId { value: 202993 }, which carried the failure\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMemcpyHtoDAsync failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 1565.7663
+          "time_ms": 1601.6439
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 1707.7715
+          "time_ms": 1734.8558
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 7706.1669
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214698, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 1688.1754
+          "time_ms": 1696.7976
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3425,26 +3409,26 @@
     "trace_xtrace_xdiag_2d_64": {
       "f32": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 2.5466
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #206795, still claiming 1 buffer(s))\\nCaused by:\\n  A launch error happened\\nCaused by:\\n  A compilation error happened during launch\\nCaused by:\\n  The device is poisoned, the kernel could not be loaded\\nCaused by:\\n  hipModuleLoadData failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 3.8909
+          "time_ms": 3.7339
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 3.9825
+          "time_ms": 4.054
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 6.8947
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214725, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 8.9764
+          "time_ms": 7.0589
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3455,26 +3439,26 @@
     "matfun_expm_expmv_256": {
       "f32": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 172.6379
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #206803, still claiming 1 buffer(s))\\nCaused by:\\n  A launch error happened\\nCaused by:\\n  A compilation error happened during launch\\nCaused by:\\n  The device is poisoned, the kernel could not be loaded\\nCaused by:\\n  hipModuleLoadData failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 183.6953
+          "time_ms": 190.8854
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 204.9822
+          "time_ms": 201.8375
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 197.0468
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214734, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 222.6731
+          "time_ms": 228.6089
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3485,26 +3469,26 @@
     "matfun_sqrtm_polar_logm_powm_128": {
       "f32": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 40.4659
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #206825, still claiming 2 buffer(s))\\nCaused by:\\n  A launch error happened\\nCaused by:\\n  A compilation error happened during launch\\nCaused by:\\n  The device is poisoned, the kernel could not be loaded\\nCaused by:\\n  hipModuleLoadData failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 103.8061
+          "time_ms": 84.9252
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 124.3866
+          "time_ms": 83.6193
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 59.8336
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214746, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 154.2764
+          "time_ms": 106.5937
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3515,26 +3499,26 @@
     "control_sylv_lyap_riccati_128": {
       "f32": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 19.3582
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #206827, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMemcpyHtoDAsync failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 29.1538
+          "time_ms": 22.5301
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 30.1665
+          "time_ms": 23.7041
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 23.9881
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214796, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 40.7595
+          "time_ms": 30.3612
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3545,26 +3529,26 @@
     "control_sparse_lyap_2d_32": {
       "f32": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 61.8245
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #206841, still claiming 1 buffer(s))\\nCaused by:\\n  A launch error happened\\nCaused by:\\n  A compilation error happened during launch\\nCaused by:\\n  The device is poisoned, the kernel could not be loaded\\nCaused by:\\n  hipModuleLoadData failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 102.9062
+          "time_ms": 93.7098
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 116.3306
+          "time_ms": 106.78
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 93.3594
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214813, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 220.3312
+          "time_ms": 205.2326
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3575,26 +3559,26 @@
     "opt_lm_dogleg_nlls_256": {
       "f32": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 9.0145
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #206856, still claiming 2 buffer(s))\\nCaused by:\\n  A launch error happened\\nCaused by:\\n  A compilation error happened during launch\\nCaused by:\\n  The device is poisoned, the kernel could not be loaded\\nCaused by:\\n  hipModuleLoadData failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 18.1988
+          "time_ms": 21.9929
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 21.309
+          "time_ms": 23.3375
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 10.7271
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214841, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 20.1192
+          "time_ms": 20.5127
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3605,26 +3589,26 @@
     "opt_jfnk_anderson_2d_32": {
       "f32": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 18.432
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #206881, still claiming 2 buffer(s))\\n  skipped `Nrm2Stage1Kernel`: it needed memory ManagedMemoryId { value: 203309 }, which carried the failure\\nCaused by:\\n  A launch error happened\\nCaused by:\\n  A compilation error happened during launch\\nCaused by:\\n  The device is poisoned, the kernel could not be loaded\\nCaused by:\\n  hipModuleLoadData failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 33.8618
+          "time_ms": 31.9621
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 35.0099
+          "time_ms": 36.0548
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 25.9427
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214891, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 41.6896
+          "time_ms": 40.3638
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3635,26 +3619,26 @@
     "opt_admm_qp_256": {
       "f32": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 6.4783
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #206882, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMemcpyHtoDAsync failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 7.2566
+          "time_ms": 6.5949
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 7.5816
+          "time_ms": 7.1603
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 6.9308
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214895, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 8.002
+          "time_ms": 7.9788
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3665,26 +3649,26 @@
     "complex_blas12_gemm_1024": {
       "f32": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 25.8976
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #206903, still claiming 1 buffer(s))\\nCaused by:\\n  A launch error happened\\nCaused by:\\n  A compilation error happened during launch\\nCaused by:\\n  The device is poisoned, the kernel could not be loaded\\nCaused by:\\n  hipModuleLoadData failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 26.2458
+          "time_ms": 26.1965
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 26.4114
+          "time_ms": 27.2055
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 197.1031
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214928, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 198.0258
+          "time_ms": 196.3217
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3695,26 +3679,26 @@
     "complex_dense_direct_1024": {
       "f32": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 27.0329
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #206916, still claiming 3 buffer(s))\\nCaused by:\\n  A launch error happened\\nCaused by:\\n  A compilation error happened during launch\\nCaused by:\\n  The device is poisoned, the kernel could not be loaded\\nCaused by:\\n  hipModuleLoadData failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 29.9736
+          "time_ms": 34.7706
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 30.5921
+          "time_ms": 36.9509
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 41.6066
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214942, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 50.6019
+          "time_ms": 57.1104
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3725,26 +3709,26 @@
     "complex_dense_spectral_256": {
       "f32": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 54.0728
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #207449, still claiming 7 buffer(s))\\nCaused by:\\n  A launch error happened\\nCaused by:\\n  A compilation error happened during launch\\nCaused by:\\n  The device is poisoned, the kernel could not be loaded\\nCaused by:\\n  hipModuleLoadData failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 65.6525
+          "time_ms": 105.2856
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 68.206
+          "time_ms": 120.2699
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 74.8402
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #215025, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 99.8185
+          "time_ms": 143.6527
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3755,26 +3739,26 @@
     "complex_csr_spmv_spmm_2d_128": {
       "f32": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 6.4849
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #207451, still claiming 9 buffer(s))\\n  skipped `ScanAddOffsetsToI32SummaryKernel`: it needed memory ManagedMemoryId { value: 203677 }, which carried the failure\\n  skipped `ScanBlockU32Kernel`: it needed memory ManagedMemoryId { value: 203672 }, which carried the failure\\n  skipped `SpgemmSymbolicCountSmemKernel`: it needed memory ManagedMemoryId { value: 203645 }, which carried the failure\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMemcpyHtoDAsync failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 4.5583
+          "time_ms": 4.4031
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 4.6259
+          "time_ms": 4.5179
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 7.8953
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #215591, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 5.4095
+          "time_ms": 5.1422
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3785,26 +3769,26 @@
     "complex_formats_bsr_csc_i64": {
       "f32": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 0.5477
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #207481, still claiming 2 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMemcpyHtoDAsync failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.8176
+          "time_ms": 0.7867
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.9142
+          "time_ms": 1.0751
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 0.6534
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #215597, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.9393
+          "time_ms": 0.8993
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3815,26 +3799,26 @@
     "complex_sparse_direct_2d_48": {
       "f32": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 31.978
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #207492, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMemcpyHtoDAsync failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 33.559
+          "time_ms": 31.3362
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 31.7084
+          "time_ms": 34.6485
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 42.2709
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #215621, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 40.0283
+          "time_ms": 40.9123
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3845,26 +3829,26 @@
     "complex_sparse_direct_64_2d_32": {
       "f32": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 10.5499
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #207500, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMemcpyHtoDAsync failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 11.4023
+          "time_ms": 21.4974
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 12.7916
+          "time_ms": 21.9134
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 15.7747
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #215631, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 13.5469
+          "time_ms": 22.8418
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3875,26 +3859,26 @@
     "complex_krylov_2d_64": {
       "f32": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 31.3832
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #207504, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMemcpyHtoDAsync failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 47.9384
+          "time_ms": 49.3192
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 55.4239
+          "time_ms": 58.0784
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 50.8539
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #215635, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 95.1759
+          "time_ms": 97.2669
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3905,26 +3889,26 @@
     "complex_banded_zgtsv2_zgpsv": {
       "f32": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 4.5114
+          "status": "error",
+          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 5.5975
+          "time_ms": 5.6221
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 5.5915
+          "time_ms": 5.6575
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 15.8382
+          "status": "error",
+          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 9.3949
+          "time_ms": 11.8067
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3935,26 +3919,26 @@
     "complex_matfun_128": {
       "f32": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 255.9391
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #207558, still claiming 1 buffer(s))\\nCaused by:\\n  A launch error happened\\nCaused by:\\n  A compilation error happened during launch\\nCaused by:\\n  The device is poisoned, the kernel could not be loaded\\nCaused by:\\n  hipModuleLoadData failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 238.8943
+          "time_ms": 232.33
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 250.8549
+          "time_ms": 242.3948
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 333.0088
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #215705, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 387.5893
+          "time_ms": 358.172
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
@@ -3965,26 +3949,26 @@
     "distributed_single_rank_2d_128": {
       "f32": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 39.083
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #207559, still claiming 4 buffer(s))\\n  skipped `InvertDiagKernel`: it needed memory ManagedMemoryId { value: 204124 }, which carried the failure\\n  skipped `ExtractDiagKernel`: it needed memory ManagedMemoryId { value: 204118 }, which carried the failure\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMemcpyHtoDAsync failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 52.5815
+          "time_ms": 53.8326
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 58.7562
+          "time_ms": 61.5106
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "ok",
-          "time_ms": 77.6172
+          "status": "error",
+          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #215717, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 108.1011
+          "time_ms": 110.0455
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",

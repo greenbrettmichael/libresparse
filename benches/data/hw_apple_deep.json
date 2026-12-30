@@ -13,8 +13,8 @@
     "os": "Darwin 25.3.0",
     "arch": "arm64",
     "driver": "macOS 26.3.1 / Metal 4",
-    "timestamp": "2026-12-28T04:09:28Z",
-    "git_sha": "82c1430"
+    "timestamp": "2026-12-30T02:14:34Z",
+    "git_sha": "c01bb21"
   },
   "workloads": [
     {
@@ -939,3024 +939,2970 @@
     "blas1_axpy_16m": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 0.875,
-          "gb_s": 230.098
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 0.7143,
-          "gb_s": 281.839
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 0.8467,
-          "gb_s": 237.776
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "blas1_nrm2_16m": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 0.5592,
-          "gb_s": 120.016
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 0.8887,
-          "gb_s": 75.513
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 0.4752,
-          "gb_s": 141.207
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "blas2_gemv_4096": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 0.3528,
-          "gb_s": 190.338
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 0.3239,
-          "gb_s": 207.307
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 0.3297,
-          "gb_s": 203.666
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "blas3_trsm_2048": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 2.9596,
-          "gflops": 2902.414
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 3.1643,
-          "gflops": 2714.611
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 3.1624,
-          "gflops": 2716.256
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "blas3_gemm_view_1024": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 1.2221,
-          "gflops": 1757.232
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 1.2684,
-          "gflops": 1693.044
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 0.6211,
-          "gflops": 3457.638
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "dense_ldlt_1024": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 12.2701
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 12.9934
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 14.2144
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "dense_geqp3_512": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 9.5977
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 12.0192
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 12.2145
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "dense_gelsd_512": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 14.4447
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 14.0051
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 13.7501
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "rank_cholupdate_1024": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 3.1235
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 1.0702
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 1.5082
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "rank_qrupdate_512": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 2.3355
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 2.5023
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 2.616
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "rank_qr_insert_delete_col_512": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 0.5842
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 0.4251
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 0.429
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "rank_qr_append_delete_row_512": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 2.3117
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 2.0974
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 2.2504
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "dense_syevd_512": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 11.6155
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 13.1536
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 12.3568
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "dense_sygvd_512": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 13.1028
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 13.2346
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 13.0828
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "dense_gesvd_512": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 28.5046
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 27.0869
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 29.3508
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "dense_gees_256": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 20.4265
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 20.9334
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 20.7777
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "dense_geev_256": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 20.6726
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 21.4971
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 22.3018
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "batched_cholesky_4096x16": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 0.301
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 0.863
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 0.878
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "batched_lu_4096x16": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 0.3059
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 0.9647
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 0.8722
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "batched_qr_1024x16": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 0.2961
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 1.0399
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 0.8622
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "batched_syevd_256x32": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 1.0079
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 3.274
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 1.4473
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "vbatched_gemm_256": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 0.2165
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 0.2876
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 0.2879
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "mixed_ir_dense_cholesky_1024": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Mixed-precision f32->f64 iterative refinement targets f64 precision only"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Mixed-precision f32->f64 iterative refinement targets f64 precision only"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "Mixed-precision f32->f64 iterative refinement targets f64 precision only"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "mixed_ir_dense_lu_1024": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Mixed-precision f32->f64 iterative refinement targets f64 precision only"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Mixed-precision f32->f64 iterative refinement targets f64 precision only"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "Mixed-precision f32->f64 iterative refinement targets f64 precision only"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "tc_gemm_f16_2048": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 2.0491,
-          "gflops": 8384.003
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 2.0731,
-          "gflops": 8286.943
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 3.3884,
-          "gflops": 5070.238
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "tc_gemm_bf16_2048": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 2.5712,
-          "gflops": 6681.74
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 2.6475,
-          "gflops": 6488.988
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 4.1806,
-          "gflops": 4109.443
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "tc_spmm_sddmm_f16_2048": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 0.1602
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 0.1869
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 0.1893
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "csr_geam_2d_256": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 0.8087
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 1.5097
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 1.5232
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "csr_transpose_2d_256": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 0.7067
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 0.5885
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 0.7772
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "csr_sptrsv_2d_128": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 0.7004
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 2.2538
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 0.5645
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "csr_spsm_2d_128_k16": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 1.0249
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 0.8448
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 1.1813
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "csr_sddmm_2d_128_k64": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 0.2209
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 0.2034
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 0.2076
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "coo_to_csr_sort_2d_256": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 1.6923
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 1.9426
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 1.8193
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "coo_csc_spmv_2d_256": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 3.2556
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 2.981
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 2.6322
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "csr_prune_sort_2d_256": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 3.1652
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 3.1086
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 2.7165
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "bsr_spmv_spmm_b4": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 0.2045
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 0.2613
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 0.5791
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "bsr_spgemm_sptrsv_b4": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 4.2033
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 4.2333
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 4.6726
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "vbsr_block_schur_256": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 0.6997
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 0.7469
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 0.7172
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "sellcs_spmv_spmm_2d_256": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 0.2529
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 0.5859
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 0.2811
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "blocked_ell_spmv_spmm_b4": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 0.2364
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 0.5553
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 0.5113
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "csr64_spmv_spmm_2d_256": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 0.3144
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 0.5817
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 0.2973
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "csr64_spgemm_geam_2d_128": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 2.4577
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 4.8376
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 5.1152
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "csr64_sptrsv_spsm_2d_128": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 1.2176
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 1.8882
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 3.346
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "csr64_sparse_direct_2d_64": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 48.7234
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 44.5127
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 49.2998
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "sparse_ldlt_2d_96": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 4.2341
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 4.2016
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 4.7934
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "sparse_lu_2d_96": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 6.6695
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 6.6467
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 7.1951
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "sparse_qr_2d_64": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 39.0904
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 37.7651
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 41.7418
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "batched_sparse_direct_32x32": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 18.945
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 21.0059
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 22.3249
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "sparse_schur_hybrid_2d_64": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 5.341
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 7.5964
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 4.9361
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "mixed_ir_sparse_cholesky_2d_128": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Mixed-precision f32->f64 sparse iterative refinement targets f64 precision only"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Mixed-precision f32->f64 sparse iterative refinement targets f64 precision only"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "Mixed-precision f32->f64 sparse iterative refinement targets f64 precision only"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "banded_gtsv2_gpsv_64k": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 2.1494
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 2.0984
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 2.2726
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "krylov_gmres_2d_128": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 40.4552,
-          "iterations": 156
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 57.9788,
-          "iterations": 156
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 58.6901,
-          "iterations": 156
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "krylov_fgmres_2d_128": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 42.8639,
-          "iterations": 156
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 58.7014,
-          "iterations": 156
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 59.7308,
-          "iterations": 156
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "krylov_bicgstab_2d_128": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 10.7542,
-          "iterations": 15
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 14.5294,
-          "iterations": 15
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 14.4378,
-          "iterations": 15
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "krylov_minres_2d_128": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 15.7738,
-          "iterations": 56
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 22.5484,
-          "iterations": 56
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 22.5989,
-          "iterations": 56
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "krylov_fcg_2d_128": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 30.6111,
-          "iterations": 60
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 43.2129,
-          "iterations": 60
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 43.0239,
-          "iterations": 60
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "krylov_lsqr_lsmr_2d_64": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 89.0465
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 154.3193
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 156.4142
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "krylov_idrs_2d_128": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 69.2193,
-          "iterations": 198
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 107.6215,
-          "iterations": 194
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 124.764,
-          "iterations": 219
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "precond_amg_pcg_2d_256": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 3.602,
-          "iterations": 10
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 2.554,
-          "iterations": 10
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 3.3815,
-          "iterations": 10
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "precond_schwarz_ras_2d_128": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 36.4592,
-          "iterations": 14
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 35.8569,
-          "iterations": 14
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 38.0958,
-          "iterations": 14
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "precond_ic0_pcg_2d_128": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 17.1315,
-          "iterations": 40
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 17.7423,
-          "iterations": 40
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 19.2731,
-          "iterations": 40
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "precond_ilu0_gmres_2d_128": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 25.4655,
-          "iterations": 29
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 25.003,
-          "iterations": 29
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 26.0376,
-          "iterations": 29
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "precond_par_ic0_ilu0_2d_128": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 3.8128
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 4.5793
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 4.7881
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "precond_ick_iluk_ilut_2d_64": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 6.9916
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 6.24
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 5.998
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "precond_spai_ainv_2d_64": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 3.2937
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 3.4972
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 3.3173
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "precond_block_jacobi_bsr_2d_64": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 7.8625
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 9.0143
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 7.2802
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "smoothers_cheb_l1_mcgs_2d_128": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 2.1785
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 2.7115
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 2.7743
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "ordering_rcm_mc_kway_2d_128": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 13.4654
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 14.2301
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 13.8853
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "equilibration_ruiz_mc64_2d_64": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 2.7241
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 3.2952
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 3.4848
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "sparse_lobpcg_2d_64": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 67.5498
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 64.4049
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 62.2015
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "sparse_lanczos_2d_64": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 46.9914
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 66.5612
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 67.1423
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "sparse_arnoldi_2d_64": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 35.2818
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 49.4471
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 49.8604
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "sparse_shift_invert_2d_48": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 61.0528
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 56.1159
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 58.8009
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "rand_rsvd_dense_csr_1024": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 6.2885
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 6.4428
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 7.8994
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "rand_nystrom_dense_csr_512": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 3.986
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 4.2235
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 3.8788
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "rand_nystrom_pcg_512": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 1.6016,
-          "iterations": 10
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 1.5706,
-          "iterations": 10
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 0.852,
-          "iterations": 10
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "rand_id_cur_512": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 7.2144
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 12.8293
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 8.2064
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "tensor_hosvd_hooi_64": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 75.6737
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 74.8288
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 75.9
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "tensor_cp_als_tt_64": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 30.8897
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 30.197
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 33.1369
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "trace_hutchpp_slq_2d_64": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 1626.0204
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 2410.5964
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 2396.0295
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "trace_xtrace_xdiag_2d_64": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 3.4816
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 4.3736
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 4.3556
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "matfun_expm_expmv_256": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 194.0673
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 271.1539
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 275.8148
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "matfun_sqrtm_polar_logm_powm_128": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 60.9331
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 57.5504
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 57.6664
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "control_sylv_lyap_riccati_128": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 16.3607
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 17.9587
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 17.861
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "control_sparse_lyap_2d_32": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 81.7602
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 82.2879
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 81.7945
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "opt_lm_dogleg_nlls_256": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 21.8962
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 29.2058
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 26.6302
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "opt_jfnk_anderson_2d_32": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 37.8338
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 49.8901
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 50.1749
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "opt_admm_qp_256": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 4.9476
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 5.0963
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 5.2262
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "complex_blas12_gemm_1024": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 6.6182
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 4.0143
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 5.4135
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "complex_dense_direct_1024": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 13.8811
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 13.138
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 13.5945
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "complex_dense_spectral_256": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 42.2644
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 52.4808
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 48.0507
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "complex_csr_spmv_spmm_2d_128": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 4.3115
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 4.5302
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 4.6415
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "complex_formats_bsr_csc_i64": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 0.5082
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 0.9247
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 0.9325
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "complex_sparse_direct_2d_48": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 15.249
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 14.602
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 15.066
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "complex_sparse_direct_64_2d_32": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 7.4844
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 7.304
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 7.808
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "complex_krylov_2d_64": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 43.1027
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 65.1228
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 47.158
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "complex_banded_zgtsv2_zgpsv": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 2.1308
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 3.417
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 2.7387
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "complex_matfun_128": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 179.7572
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 271.6417
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 271.4322
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     },
     "distributed_single_rank_2d_128": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "ok",
-          "time_ms": 52.2198
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "ok",
-          "time_ms": 77.0841
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "ok",
-          "time_ms": 67.6805
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal-native (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_msl": {
-          "status": "unsupported",
-          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features metal (suite=deep) exited with code 101"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "unsupported",
-          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+          "status": "error",
+          "reason": "cargo bench --features webgpu (suite=deep) exited with code 101"
         }
       }
     }

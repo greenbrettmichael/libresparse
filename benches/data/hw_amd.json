@@ -13,8 +13,8 @@
     "os": "Linux 7.0.0-56-generic",
     "arch": "x86_64",
     "driver": "ROCm 7.1.0-0ubuntu2",
-    "timestamp": "2026-12-28T04:09:26Z",
-    "git_sha": "82c1430"
+    "timestamp": "2026-12-30T02:14:34Z",
+    "git_sha": "c01bb21"
   },
   "workloads": [
     {
@@ -165,44 +165,42 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 10.9593,
-          "gflops": 1567.599
+          "time_ms": 10.9958,
+          "gflops": 1562.408
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 10.9081,
-          "gflops": 1574.964
+          "time_ms": 10.9247,
+          "gflops": 1572.578
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 10.9908,
-          "gflops": 1563.115
+          "time_ms": 10.9464,
+          "gflops": 1569.448
         },
         "native_rocm": {
-          "status": "ok",
-          "time_ms": 17.2766,
-          "gflops": 994.399
+          "status": "error",
+          "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
         }
       },
       "f64": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 211.0984,
-          "gflops": 81.383
+          "time_ms": 209.5405,
+          "gflops": 81.988
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 211.2625,
-          "gflops": 81.32
+          "time_ms": 211.2972,
+          "gflops": 81.307
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_rocm": {
-          "status": "ok",
-          "time_ms": 212.3701,
-          "gflops": 80.896
+          "status": "error",
+          "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
         }
       }
     },
@@ -210,44 +208,42 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 7.3718,
-          "gflops": 1165.246
+          "time_ms": 7.2836,
+          "gflops": 1179.36
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 8.1825,
-          "gflops": 1049.792
+          "time_ms": 8.1037,
+          "gflops": 1060.0
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 8.1436,
-          "gflops": 1054.803
+          "time_ms": 8.1051,
+          "gflops": 1059.821
         },
         "native_rocm": {
-          "status": "ok",
-          "time_ms": 12.0889,
-          "gflops": 710.562
+          "status": "error",
+          "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
         }
       },
       "f64": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 107.9336,
-          "gflops": 79.585
+          "time_ms": 107.7158,
+          "gflops": 79.746
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 108.8079,
-          "gflops": 78.946
+          "time_ms": 108.5686,
+          "gflops": 79.12
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_rocm": {
-          "status": "ok",
-          "time_ms": 108.0186,
-          "gflops": 79.523
+          "status": "error",
+          "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
         }
       }
     },
@@ -255,44 +251,42 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 9.5319,
-          "gflops": 328.555
+          "time_ms": 9.5336,
+          "gflops": 328.495
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 17.6567,
-          "gflops": 177.369
+          "time_ms": 17.9626,
+          "gflops": 174.348
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 17.9214,
-          "gflops": 174.749
+          "time_ms": 18.8053,
+          "gflops": 166.536
         },
         "native_rocm": {
-          "status": "ok",
-          "time_ms": 28.2404,
-          "gflops": 110.896
+          "status": "error",
+          "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
         }
       },
       "f64": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 50.8813,
-          "gflops": 61.55
+          "time_ms": 51.0504,
+          "gflops": 61.346
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 60.6479,
-          "gflops": 51.638
+          "time_ms": 61.0192,
+          "gflops": 51.324
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_rocm": {
-          "status": "ok",
-          "time_ms": 110.2311,
-          "gflops": 28.411
+          "status": "error",
+          "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
         }
       }
     },
@@ -300,44 +294,42 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 14.9129,
-          "gflops": 402.006
+          "time_ms": 15.7574,
+          "gflops": 380.461
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 26.1857,
-          "gflops": 228.944
+          "time_ms": 29.7162,
+          "gflops": 201.744
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 27.2031,
-          "gflops": 220.381
+          "time_ms": 32.2635,
+          "gflops": 185.816
         },
         "native_rocm": {
-          "status": "ok",
-          "time_ms": 27.6365,
-          "gflops": 216.926
+          "status": "error",
+          "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
         }
       },
       "f64": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 89.7749,
-          "gflops": 66.779
+          "time_ms": 87.3885,
+          "gflops": 68.602
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 103.0161,
-          "gflops": 58.195
+          "time_ms": 108.5094,
+          "gflops": 55.249
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_rocm": {
-          "status": "ok",
-          "time_ms": 108.6388,
-          "gflops": 55.183
+          "status": "error",
+          "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
         }
       }
     },
@@ -345,44 +337,42 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 67.0975,
-          "gflops": 170.696
+          "time_ms": 36.2676,
+          "gflops": 315.798
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 91.452,
-          "gflops": 125.238
+          "time_ms": 55.3122,
+          "gflops": 207.065
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 92.972,
-          "gflops": 123.19
+          "time_ms": 55.2993,
+          "gflops": 207.114
         },
         "native_rocm": {
-          "status": "ok",
-          "time_ms": 61.1598,
-          "gflops": 187.268
+          "status": "error",
+          "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
         }
       },
       "f64": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 216.48,
-          "gflops": 52.907
+          "time_ms": 177.5996,
+          "gflops": 64.489
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 260.928,
-          "gflops": 43.894
+          "time_ms": 209.7,
+          "gflops": 54.617
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_rocm": {
-          "status": "ok",
-          "time_ms": 240.155,
-          "gflops": 47.691
+          "status": "error",
+          "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
         }
       }
     },
@@ -390,44 +380,42 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 3.5922,
-          "gb_s": 37.363
+          "time_ms": 3.6102,
+          "gb_s": 37.177
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 4.1639,
-          "gb_s": 32.234
+          "time_ms": 4.1881,
+          "gb_s": 32.047
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 3.8961,
-          "gb_s": 34.45
+          "time_ms": 3.9571,
+          "gb_s": 33.918
         },
         "native_rocm": {
-          "status": "ok",
-          "time_ms": 5.4807,
-          "gb_s": 24.489
+          "status": "error",
+          "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
         }
       },
       "f64": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 7.2011,
-          "gb_s": 37.277
+          "time_ms": 7.1618,
+          "gb_s": 37.482
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 7.9897,
-          "gb_s": 33.598
+          "time_ms": 8.0413,
+          "gb_s": 33.382
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_rocm": {
-          "status": "ok",
-          "time_ms": 9.7246,
-          "gb_s": 27.604
+          "status": "error",
+          "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
         }
       }
     },
@@ -435,44 +423,42 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 1.0699,
-          "gb_s": 32.253
+          "time_ms": 1.0429,
+          "gb_s": 33.09
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 1.1673,
-          "gb_s": 29.563
+          "time_ms": 1.2075,
+          "gb_s": 28.578
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 1.169,
-          "gb_s": 29.519
+          "time_ms": 1.2864,
+          "gb_s": 26.826
         },
         "native_rocm": {
-          "status": "ok",
-          "time_ms": 1.0225,
-          "gb_s": 33.75
+          "status": "error",
+          "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
         }
       },
       "f64": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 1.6193,
-          "gb_s": 32.6
+          "time_ms": 1.6476,
+          "gb_s": 32.039
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 1.7952,
-          "gb_s": 29.405
+          "time_ms": 1.7507,
+          "gb_s": 30.152
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_rocm": {
-          "status": "ok",
-          "time_ms": 1.6122,
-          "gb_s": 32.742
+          "status": "error",
+          "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
         }
       }
     },
@@ -480,44 +466,42 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 0.9691,
-          "gflops": 21.574
+          "time_ms": 0.9605,
+          "gflops": 21.765
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 1.1676,
-          "gflops": 17.904
+          "time_ms": 1.1971,
+          "gflops": 17.464
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 1.1848,
-          "gflops": 17.646
+          "time_ms": 1.1912,
+          "gflops": 17.55
         },
         "native_rocm": {
-          "status": "ok",
-          "time_ms": 1.359,
-          "gflops": 15.384
+          "status": "error",
+          "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
         }
       },
       "f64": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 1.9475,
-          "gflops": 10.735
+          "time_ms": 1.9642,
+          "gflops": 10.644
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 2.9674,
-          "gflops": 7.045
+          "time_ms": 2.8213,
+          "gflops": 7.41
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_rocm": {
-          "status": "ok",
-          "time_ms": 2.388,
-          "gflops": 8.755
+          "status": "error",
+          "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
         }
       }
     },
@@ -525,37 +509,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 3.835
+          "time_ms": 0.5922
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 2.8627
+          "time_ms": 0.7474
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 2.9913
+          "time_ms": 0.8244
         },
         "native_rocm": {
-          "status": "ok",
-          "time_ms": 1.0066
+          "status": "error",
+          "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
         }
       },
       "f64": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 4.0898
+          "time_ms": 0.7849
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 3.731
+          "time_ms": 0.9655
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_rocm": {
-          "status": "ok",
-          "time_ms": 0.9815
+          "status": "error",
+          "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
         }
       }
     },
@@ -563,37 +547,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 6.111
+          "time_ms": 6.1332
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 6.839
+          "time_ms": 7.0879
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 7.0238
+          "time_ms": 7.07
         },
         "native_rocm": {
-          "status": "unsupported",
-          "reason": "AMD ROCm has no native GPU sparse direct Cholesky/LDLT solver (no cuDSS equivalent)"
+          "status": "error",
+          "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
         }
       },
       "f64": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 13.3334
+          "time_ms": 13.2941
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 15.5363
+          "time_ms": 15.2938
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_rocm": {
-          "status": "unsupported",
-          "reason": "AMD ROCm has no native GPU sparse direct Cholesky/LDLT solver (no cuDSS equivalent)"
+          "status": "error",
+          "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
         }
       }
     },
@@ -601,34 +585,33 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 29.3994,
+          "time_ms": 29.3878,
           "iterations": 150
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 38.5756,
+          "time_ms": 43.574,
           "iterations": 150
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 42.0475,
+          "time_ms": 46.0645,
           "iterations": 150
         },
         "native_rocm": {
-          "status": "ok",
-          "time_ms": 46.9597,
-          "iterations": 150
+          "status": "error",
+          "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
         }
       },
       "f64": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 61.9819,
+          "time_ms": 61.7481,
           "iterations": 180
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 73.1145,
+          "time_ms": 77.2558,
           "iterations": 180
         },
         "libresparse_wgpu_wgsl": {
@@ -636,9 +619,8 @@
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_rocm": {
-          "status": "ok",
-          "time_ms": 78.4591,
-          "iterations": 180
+          "status": "error",
+          "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
         }
       }
     },
@@ -646,44 +628,42 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 0.4923,
-          "gflops": 68.158
+          "time_ms": 0.4087,
+          "gflops": 82.098
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.5299,
-          "gflops": 63.32
+          "time_ms": 0.5431,
+          "gflops": 61.784
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.546,
-          "gflops": 61.451
+          "time_ms": 0.5296,
+          "gflops": 63.355
         },
         "native_rocm": {
-          "status": "ok",
-          "time_ms": 0.3862,
-          "gflops": 86.873
+          "status": "error",
+          "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
         }
       },
       "f64": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 1.7082,
-          "gflops": 19.643
+          "time_ms": 1.6141,
+          "gflops": 20.789
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.953,
-          "gflops": 35.211
+          "time_ms": 1.9424,
+          "gflops": 17.275
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_rocm": {
-          "status": "ok",
-          "time_ms": 1.7666,
-          "gflops": 18.993
+          "status": "error",
+          "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
         }
       }
     }
