@@ -3284,10 +3284,9 @@ pub fn csr_bandwidth_and_profile(
 /// (`n` vertices, no self-loops).
 ///
 /// Returns `true` when multilevel [`Ordering::NestedDissection`] is expected to outperform
-/// [`Ordering::Amd`] on GPU supernodal factorization:
-/// - large 2D / general sparse meshes (`n ≥ 16,384` and average off-diagonal degree `≥ 3.0`), or
-/// - medium-to-large 3D / higher-order FEM graphs (`n ≥ 8,000` and average off-diagonal degree
-///   `≥ 5.5`).
+/// [`Ordering::Amd`] on GPU supernodal factorization: medium-to-large 2D, 3D, or general sparse
+/// meshes (`n ≥ 8,000` and average off-diagonal degree `≥ 3.0`) where balanced separators roughly
+/// halve elimination-tree depth without increasing fill.
 ///
 /// Graphs dominated by a global dense hub (`max_deg * 4 ≥ n`) or ultra-sparse 1D/tree structures
 /// (`avg_deg < 3.0`) always select [`Ordering::Amd`].
@@ -3307,10 +3306,7 @@ pub(crate) fn should_use_nested_dissection(n: usize, adj: &[Vec<usize>]) -> bool
     if max_deg.saturating_mul(4) >= n {
         return false;
     }
-    if two_e.saturating_mul(2) >= n.saturating_mul(11) {
-        return true;
-    }
-    n >= 16_384 && two_e >= n.saturating_mul(3)
+    two_e >= n.saturating_mul(3)
 }
 
 /// Compute a fill-reducing permutation on an undirected adjacency graph using the
@@ -3622,7 +3618,9 @@ mod tests {
         let adj_3d_16 = grid_3d_adj(16);
         assert!(!should_use_nested_dissection(adj_3d_16.len(), &adj_3d_16));
 
-        // Large 2D (128^2 = 16,384) and medium 3D (24^3 = 13,824) -> NestedDissection.
+        // Medium-to-large 2D (96^2 = 9,216; 128^2 = 16,384) and 3D (24^3 = 13,824) -> NestedDissection.
+        let adj_2d_96 = grid_2d_adj(96);
+        assert!(should_use_nested_dissection(adj_2d_96.len(), &adj_2d_96));
         let adj_2d_128 = grid_2d_adj(128);
         assert!(should_use_nested_dissection(adj_2d_128.len(), &adj_2d_128));
         let adj_3d_24 = grid_3d_adj(24);

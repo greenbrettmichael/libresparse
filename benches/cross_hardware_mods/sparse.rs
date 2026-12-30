@@ -554,7 +554,7 @@ pub fn run<F: BenchFloat>(
             let mut x = DeviceVec::<F>::zeros(client, n);
             let mut solver = SparseLdlt::analyze_csr(client, &a, Ordering::Auto).unwrap();
             let ms = time_median_ms(client, 1, 5, || {
-                solver.factorize(client, &a).unwrap();
+                solver.factorize_device_status(client, &a).unwrap();
                 solver.solve(client, &b, &mut x).unwrap();
             });
             CellResult::Ok {
@@ -577,7 +577,7 @@ pub fn run<F: BenchFloat>(
             let mut x = DeviceVec::<F>::zeros(client, n);
             let mut solver = SparseLu::analyze_csr(client, &a, Ordering::Auto).unwrap();
             let ms = time_median_ms(client, 1, 5, || {
-                solver.factorize(client, &a).unwrap();
+                solver.factorize_device_status(client, &a).unwrap();
                 solver.solve(client, &b, &mut x).unwrap();
             });
             CellResult::Ok {
