@@ -25,6 +25,12 @@ Combined with the [12-workload Core Cross-Hardware Suite](/benchmarks/cross-hard
 
 Use the search bar, domain filter chips, precision toggle (`f32` / `f64`), and per-platform tabs to inspect every workload across NVIDIA, AMD, Intel, and Apple Silicon:
 
+::: info Apple Silicon Baseline Note (Metal GPU vs. Accelerate CPU/AMX)
+On Apple Silicon, `libresparse` executes exclusively on the **Metal GPU** (`metal-native`, `wgpu-msl`, `wgpu-wgsl`). Where Apple's GPU library (`MPSMatrix` / `native_mps`) does not provide an operation, the table includes Apple **Accelerate (`native_accelerate`)** as a **CPU + AMX coprocessor reference baseline** (labeled `CPU` execution).
+
+For small-to-medium latency-sensitive dense direct, spectral, and sparse-direct workloads (`n = 256–1024`, `64²–96²` grids — such as `dense_geqp3_512`, `dense_gelsd_512`, `dense_gees_256`, `dense_geev_256`, `dense_ldlt_1024`, `sparse_qr_2d_64`, and `sparse_ldlt_2d_96`), CPU/AMX enjoys near-zero dispatch and synchronization latency compared to GPU command-buffer submission. Parity with CPU/AMX on those small-`N` GPU-vs-CPU pairs is therefore out of scope; true Apple GPU-vs-GPU comparisons are those paired against **`native_mps`**.
+:::
+
 <CrossHardwareBench dataset="deep" />
 
 ## Reproducing & Updating Deep Results
