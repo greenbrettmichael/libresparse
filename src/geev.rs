@@ -1432,8 +1432,7 @@ fn apply_givens_sim_range(
 fn has_avx2_fma() -> bool {
     static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *HAS.get_or_init(|| {
-        std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
     })
 }
 
@@ -3852,10 +3851,8 @@ fn accumulate_bulge_u_cpu<F: Float + CubeElement + num_traits::Float>(
             unsafe {
                 let loc_f32 =
                     std::slice::from_raw_parts_mut(local.as_mut_ptr() as *mut f32, nr_s * w);
-                let coeff_f32 = std::slice::from_raw_parts(
-                    ref_coeffs.as_ptr() as *const f32,
-                    ref_coeffs.len(),
-                );
+                let coeff_f32 =
+                    std::slice::from_raw_parts(ref_coeffs.as_ptr() as *const f32, ref_coeffs.len());
                 accum_strip32_f32_avx2(loc_f32, ref_meta, coeff_f32, r_start, r_end);
             }
             true
@@ -3863,10 +3860,8 @@ fn accumulate_bulge_u_cpu<F: Float + CubeElement + num_traits::Float>(
             unsafe {
                 let loc_f64 =
                     std::slice::from_raw_parts_mut(local.as_mut_ptr() as *mut f64, nr_s * w);
-                let coeff_f64 = std::slice::from_raw_parts(
-                    ref_coeffs.as_ptr() as *const f64,
-                    ref_coeffs.len(),
-                );
+                let coeff_f64 =
+                    std::slice::from_raw_parts(ref_coeffs.as_ptr() as *const f64, ref_coeffs.len());
                 accum_strip16_f64_avx2(loc_f64, ref_meta, coeff_f64, r_start, r_end);
             }
             true

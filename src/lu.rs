@@ -1923,63 +1923,69 @@ fn getrf_device_status_impl<F: Float + CubeElement + num_traits::Float>(
     let a_buf = a.raw_buf();
     let status_buf = RawBuf::new(status.handle(), 1);
 
+    let max_smem = client.properties().hardware.max_shared_memory_size;
+    let smem_bytes = |mm: usize, mn: usize| -> usize {
+        ((mm + 1) * mn + 8) * size_of::<F>() + 8 * size_of::<u32>()
+    };
+    let can_smem_64x64 = use_plane && smem_bytes(64, 64) <= max_smem;
+    let can_smem_96x96 = use_plane && is_f32 && smem_bytes(96, 96) <= max_smem;
+    let can_smem_128x64 = use_plane && is_f32 && smem_bytes(128, 64) <= max_smem;
+
     // Single-launch 100%-SMEM fast path for small matrices (eliminates all blocking/laswp overhead).
-    if use_plane {
-        if m <= 64 && n <= 64 {
-            unsafe {
-                getrf_small_smem_kernel::launch_unchecked::<F>(
-                    client,
-                    CubeCount::Static(1, 1, 1),
-                    CubeDim::new_2d(32, 8),
-                    a_buf.as_arg(),
-                    BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
-                    status_buf.as_arg(),
-                    m as u32,
-                    n as u32,
-                    lda as u32,
-                    0u32,
-                    64usize,
-                    64usize,
-                );
-            }
-            return Ok((ipiv, status));
-        } else if is_f32 && m <= 96 && n <= 96 {
-            unsafe {
-                getrf_small_smem_kernel::launch_unchecked::<F>(
-                    client,
-                    CubeCount::Static(1, 1, 1),
-                    CubeDim::new_2d(32, 8),
-                    a_buf.as_arg(),
-                    BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
-                    status_buf.as_arg(),
-                    m as u32,
-                    n as u32,
-                    lda as u32,
-                    0u32,
-                    96usize,
-                    96usize,
-                );
-            }
-            return Ok((ipiv, status));
-        } else if is_f32 && m <= 128 && n <= 64 {
-            unsafe {
-                getrf_small_smem_kernel::launch_unchecked::<F>(
-                    client,
-                    CubeCount::Static(1, 1, 1),
-                    CubeDim::new_2d(32, 8),
-                    a_buf.as_arg(),
-                    BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
-                    status_buf.as_arg(),
-                    m as u32,
-                    n as u32,
-                    lda as u32,
-                    0u32,
-                    128usize,
-                    64usize,
-                );
-            }
-            return Ok((ipiv, status));
+    if can_smem_64x64 && m <= 64 && n <= 64 {
+        unsafe {
+            getrf_small_smem_kernel::launch_unchecked::<F>(
+                client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_2d(32, 8),
+                a_buf.as_arg(),
+                BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
+                status_buf.as_arg(),
+                m as u32,
+                n as u32,
+                lda as u32,
+                0u32,
+                64usize,
+                64usize,
+            );
         }
+        return Ok((ipiv, status));
+    } else if can_smem_96x96 && m <= 96 && n <= 96 {
+        unsafe {
+            getrf_small_smem_kernel::launch_unchecked::<F>(
+                client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_2d(32, 8),
+                a_buf.as_arg(),
+                BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
+                status_buf.as_arg(),
+                m as u32,
+                n as u32,
+                lda as u32,
+                0u32,
+                96usize,
+                96usize,
+            );
+        }
+        return Ok((ipiv, status));
+    } else if can_smem_128x64 && m <= 128 && n <= 64 {
+        unsafe {
+            getrf_small_smem_kernel::launch_unchecked::<F>(
+                client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_2d(32, 8),
+                a_buf.as_arg(),
+                BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
+                status_buf.as_arg(),
+                m as u32,
+                n as u32,
+                lda as u32,
+                0u32,
+                128usize,
+                64usize,
+            );
+        }
+        return Ok((ipiv, status));
     }
 
     // Enable 2-stream lookahead for f64 (where trailing GEMM dominates and hides the panel).
@@ -2005,62 +2011,60 @@ fn getrf_device_status_impl<F: Float + CubeElement + num_traits::Float>(
 
     let factor_panel = |c: &Client, j0: usize, jb: usize| {
         let pm = m - j0;
-        if use_plane {
-            if pm <= 64 && jb <= 64 {
-                unsafe {
-                    getrf_small_smem_kernel::launch_unchecked::<F>(
-                        c,
-                        CubeCount::Static(1, 1, 1),
-                        CubeDim::new_2d(32, 8),
-                        a_buf.as_arg(),
-                        BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
-                        status_buf.as_arg(),
-                        pm as u32,
-                        jb as u32,
-                        lda as u32,
-                        j0 as u32,
-                        64usize,
-                        64usize,
-                    );
-                }
-                return;
-            } else if is_f32 && pm <= 128 && jb <= 64 {
-                unsafe {
-                    getrf_small_smem_kernel::launch_unchecked::<F>(
-                        c,
-                        CubeCount::Static(1, 1, 1),
-                        CubeDim::new_2d(32, 8),
-                        a_buf.as_arg(),
-                        BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
-                        status_buf.as_arg(),
-                        pm as u32,
-                        jb as u32,
-                        lda as u32,
-                        j0 as u32,
-                        128usize,
-                        64usize,
-                    );
-                }
-                return;
-            } else if is_f32 && pm <= 96 && jb <= 96 {
-                unsafe {
-                    getrf_small_smem_kernel::launch_unchecked::<F>(
-                        c,
-                        CubeCount::Static(1, 1, 1),
-                        CubeDim::new_2d(32, 8),
-                        a_buf.as_arg(),
-                        BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
-                        status_buf.as_arg(),
-                        pm as u32,
-                        jb as u32,
-                        lda as u32,
-                        j0 as u32,
-                        96usize,
-                        96usize,
-                    );
-                }
-                return;
+        if can_smem_64x64 && pm <= 64 && jb <= 64 {
+            unsafe {
+                getrf_small_smem_kernel::launch_unchecked::<F>(
+                    c,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_2d(32, 8),
+                    a_buf.as_arg(),
+                    BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
+                    status_buf.as_arg(),
+                    pm as u32,
+                    jb as u32,
+                    lda as u32,
+                    j0 as u32,
+                    64usize,
+                    64usize,
+                );
             }
+            return;
+        } else if can_smem_128x64 && pm <= 128 && jb <= 64 {
+            unsafe {
+                getrf_small_smem_kernel::launch_unchecked::<F>(
+                    c,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_2d(32, 8),
+                    a_buf.as_arg(),
+                    BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
+                    status_buf.as_arg(),
+                    pm as u32,
+                    jb as u32,
+                    lda as u32,
+                    j0 as u32,
+                    128usize,
+                    64usize,
+                );
+            }
+            return;
+        } else if can_smem_96x96 && pm <= 96 && jb <= 96 {
+            unsafe {
+                getrf_small_smem_kernel::launch_unchecked::<F>(
+                    c,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_2d(32, 8),
+                    a_buf.as_arg(),
+                    BufferArg::from_raw_parts(ipiv.handle().clone(), k_min),
+                    status_buf.as_arg(),
+                    pm as u32,
+                    jb as u32,
+                    lda as u32,
+                    j0 as u32,
+                    96usize,
+                    96usize,
+                );
+            }
+            return;
         }
 
         // Two-level panel LU on A[j0..m, j0..j0+jb] using `ib` micro-panels.
@@ -2438,8 +2442,8 @@ fn getrf_device_status_impl<F: Float + CubeElement + num_traits::Float>(
             let rem_m = m - j0;
             let rem_n = n - j0;
             // Terminate bottom-right corner in 1–2 SMEM launches when it fits inside a macro-panel.
-            if use_plane && rem_m <= nb && rem_n <= nb {
-                if rem_m <= 64 && rem_n <= 64 {
+            if rem_m <= nb && rem_n <= nb {
+                if can_smem_64x64 && rem_m <= 64 && rem_n <= 64 {
                     unsafe {
                         getrf_small_smem_kernel::launch_unchecked::<F>(
                             client,
@@ -2457,7 +2461,7 @@ fn getrf_device_status_impl<F: Float + CubeElement + num_traits::Float>(
                         );
                     }
                     break;
-                } else if is_f32 && rem_m <= 96 && rem_n <= 96 {
+                } else if can_smem_96x96 && rem_m <= 96 && rem_n <= 96 {
                     unsafe {
                         getrf_small_smem_kernel::launch_unchecked::<F>(
                             client,
@@ -2475,7 +2479,12 @@ fn getrf_device_status_impl<F: Float + CubeElement + num_traits::Float>(
                         );
                     }
                     break;
-                } else if is_f32 && rem_m <= 128 && rem_n <= 128 && k_min - j0 > 64 {
+                } else if can_smem_128x64
+                    && can_smem_64x64
+                    && rem_m <= 128
+                    && rem_n <= 128
+                    && k_min - j0 > 64
+                {
                     unsafe {
                         getrf_small_smem_kernel::launch_unchecked::<F>(
                             client,
