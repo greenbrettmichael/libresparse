@@ -452,9 +452,34 @@ jobs:
           mkdir -p merged-benchmarks
           ALL_INPUTS=$(find downloaded-benchmarks -maxdepth 2 -name 'hw_*.json' | sort || true)
           if [ -n "$ALL_INPUTS" ]; then
-            for f in $ALL_INPUTS; do
-              cp "$f" "benches/data/$(basename "$f")"
-            done
+            python3 -W error - $ALL_INPUTS <<'PY'
+          import json, shutil, sys
+          from pathlib import Path
+
+          def count_status(p: Path):
+              d = json.loads(p.read_text(encoding="utf-8"))
+              ok = err = 0
+              for precs in d.get("results", {}).values():
+                  for conts in precs.values():
+                      for cell in conts.values():
+                          st = cell.get("status", "error")
+                          if st == "ok":
+                              ok += 1
+                          elif st == "error":
+                              err += 1
+              return ok, err
+
+          for src_str in sys.argv[1:]:
+              src = Path(src_str)
+              dst = Path("benches/data") / src.name
+              inc_ok, inc_err = count_status(src)
+              if dst.exists():
+                  prev_ok, _ = count_status(dst)
+                  if inc_ok == 0 and inc_err > 0 and prev_ok > 0:
+                      print(f"WARNING: skipping overwrite of {dst} (incoming ok=0, error={inc_err}; existing ok={prev_ok})")
+                      continue
+              shutil.copy2(src, dst)
+          PY
           fi
 
           CORE_INPUTS=$(find downloaded-benchmarks -maxdepth 2 -name 'hw_*.json' ! -name '*_deep.json' | sort || true)

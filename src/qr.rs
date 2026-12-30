@@ -5221,7 +5221,15 @@ pub fn geqrf<F: Float + CubeElement + num_traits::Float>(
                     let packed_handle =
                         client.create_from_slice(F::as_bytes(&chol_host_work.packed_f));
                     let packed_buf = RawBuf::new(&packed_handle, chol_host_work.packed_f.len());
-                    let t_target_buf = if need_macro_t { t_macro_buf } else { t_sub_buf };
+                    // cholqr_scatter_top_kernel always writes jb_macro * jb_macro entries into
+                    // t_target_buf, even when trailing_cols == 0 (need_macro_t == false). Route
+                    // any jb_macro > QR_BLOCK_SIZE into t_macro_buf (nb * nb) so we never
+                    // overflow the 32x32 t_sub_buf.
+                    let t_target_buf = if jb_macro > QR_BLOCK_SIZE {
+                        t_macro_buf
+                    } else {
+                        t_sub_buf
+                    };
 
                     // Scatter A_top, Y_1, T, and tau onto device in a single coalesced launch.
                     unsafe {

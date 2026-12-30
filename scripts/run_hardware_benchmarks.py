@@ -540,6 +540,8 @@ def run_native_nvidia(
     print(f"\n>>> Building native_cuda: {' '.join(build_cmd)}", flush=True)
     rc, _, err = run_capture(build_cmd)
     if rc != 0:
+        if err.strip():
+            print(err, file=sys.stderr, flush=True)
         reason = f"Failed to compile native CUDA baseline: {err.strip().splitlines()[-1] if err.strip() else rc}"
         return [(meta, make_uniform_table(wids, "error", reason))]
 
@@ -609,6 +611,8 @@ def run_native_amd(
     print(f"\n>>> Building native_rocm: {' '.join(build_cmd)}", flush=True)
     rc, _, err = run_capture(build_cmd)
     if rc != 0:
+        if err.strip():
+            print(err, file=sys.stderr, flush=True)
         reason = f"Failed to compile native ROCm baseline: {err.strip().splitlines()[-1] if err.strip() else rc}"
         return [(rocm_meta, make_uniform_table(wids, "error", reason))]
 
@@ -703,6 +707,8 @@ def run_native_intel(
     print(f"\n>>> Building native_onemkl_gpu: {' '.join(build_cmd)}", flush=True)
     rc, _, err = run_capture(build_cmd, env=oneapi_env)
     if rc != 0:
+        if err.strip():
+            print(err, file=sys.stderr, flush=True)
         reason = f"Failed to compile Intel oneMKL SYCL baseline: {err.strip().splitlines()[-1] if err.strip() else rc}"
         return [(meta, make_uniform_table(wids, "error", reason))]
 
@@ -774,6 +780,8 @@ def run_native_apple(
     print(f"\n>>> Building Apple Metal/Accelerate baseline: {' '.join(build_cmd)}", flush=True)
     rc, _, err = run_capture(build_cmd)
     if rc != 0:
+        if err.strip():
+            print(err, file=sys.stderr, flush=True)
         reason = f"Failed to compile Apple baseline: {err.strip().splitlines()[-1] if err.strip() else rc}"
         return [
             (mps_meta, make_uniform_table(wids, "error", reason)),
@@ -1014,7 +1022,7 @@ def main() -> int:
             else:
                 deep_out = ROOT / "benches" / "data" / f"hw_{args.platform}_deep.json"
         run_suite_capture(
-            args.platform, "deep", deep_out, hw, only, args.skip_rust, skip_native=True
+            args.platform, "deep", deep_out, hw, only, args.skip_rust, args.skip_native
         )
 
     return 0

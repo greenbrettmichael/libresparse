@@ -1225,6 +1225,30 @@ fn test_qr<F: TestFloat>(client: &Client) {
         );
     }
 
+    // Tall-skinny single-macro-panel CholeskyQR2 regression test (m = 512 >= CHOLQR_MIN_M,
+    // n = 64 == macro_nb > QR_BLOCK_SIZE, trailing_cols == 0 => need_macro_t == false).
+    {
+        let (m, n) = (512usize, 64usize);
+        let (a64, af) = gen_col_major::<F>(m, n, 2850);
+        let mut qr_dev = DenseMatrix::from_col_major(client, m, n, &af).unwrap();
+        let tau = geqrf(client, &mut qr_dev).unwrap();
+
+        let qr_host = qr_dev.to_col_major_vec(client).unwrap();
+        let mut r_mat = vec![F::from_f64_lossy(0.0); m * n];
+        for col in 0..n {
+            for row in 0..=col {
+                r_mat[row + col * m] = qr_host[row + col * m];
+            }
+        }
+        let mut recon_dev = DenseMatrix::from_col_major(client, m, n, &r_mat).unwrap();
+        ormqr(client, Transpose::NoTrans, &qr_dev, &tau, &mut recon_dev).unwrap();
+        let recon_err = rel_inf_err(&recon_dev.to_col_major_vec(client).unwrap(), &a64);
+        assert!(
+            recon_err < tol,
+            "tall-skinny CholeskyQR2 (512x64) ||Q R - A|| err={recon_err:e}"
+        );
+    }
+
     // Zero column & rank-deficient edge cases (both small and tall TSQR paths).
     for &(m, n) in &[(40usize, 35usize), (1600, 64)] {
         let mut z_col = vec![F::from_f64_lossy(0.0); m * n];

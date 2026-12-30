@@ -1771,8 +1771,7 @@ static void run_rocm_deep_precision(rocblas_handle blas, rocsparse_handle sp, co
     }
 
     cross_hw::fill_unrecorded_deep_unsupported(
-        cli, table, prec,
-        "No direct single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) equivalent in deep baseline");
+        table, cli, prec, "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER)");
 }
 
 static void run_suitesparse_cpu(const CliArgs& cli, ResultTable& table) {

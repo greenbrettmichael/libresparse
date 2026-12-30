@@ -2635,20 +2635,14 @@ fn swap_schur_blocks(n: usize, s: &mut [f64], q: &mut [f64], j1: usize, n1: usiz
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 fn sc_has_avx2_fma() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *HAS.get_or_init(|| {
-            std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma")
-        })
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| {
+        std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+    })
 }
 
 #[cfg(target_arch = "x86_64")]

@@ -1427,20 +1427,14 @@ fn apply_givens_sim_range(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 fn has_avx2_fma() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *HAS.get_or_init(|| {
-            std::arch::is_x86_feature_detected!("avx2")
-                && std::arch::is_x86_feature_detected!("fma")
-        })
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| {
+        std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+    })
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -3841,6 +3835,7 @@ fn accumulate_bulge_u_cpu<F: Float + CubeElement + num_traits::Float>(
         u_pad[c * w4..(c + 1) * w4].fill(zero_f);
     }
 
+    #[cfg(target_arch = "x86_64")]
     let avx2 = has_avx2_fma();
     for s_idx in 0..n_strips {
         let r_start = s_idx * strip;
@@ -3852,33 +3847,34 @@ fn accumulate_bulge_u_cpu<F: Float + CubeElement + num_traits::Float>(
             local[(r - r_start) + r * nr_s] = one_f;
         }
 
-        let mut handled_avx2 = false;
         #[cfg(target_arch = "x86_64")]
-        if avx2 {
-            if size_of::<F>() == 4 && nr_s == 32 {
-                unsafe {
-                    let loc_f32 =
-                        std::slice::from_raw_parts_mut(local.as_mut_ptr() as *mut f32, nr_s * w);
-                    let coeff_f32 = std::slice::from_raw_parts(
-                        ref_coeffs.as_ptr() as *const f32,
-                        ref_coeffs.len(),
-                    );
-                    accum_strip32_f32_avx2(loc_f32, ref_meta, coeff_f32, r_start, r_end);
-                }
-                handled_avx2 = true;
-            } else if size_of::<F>() == 8 && nr_s == 16 {
-                unsafe {
-                    let loc_f64 =
-                        std::slice::from_raw_parts_mut(local.as_mut_ptr() as *mut f64, nr_s * w);
-                    let coeff_f64 = std::slice::from_raw_parts(
-                        ref_coeffs.as_ptr() as *const f64,
-                        ref_coeffs.len(),
-                    );
-                    accum_strip16_f64_avx2(loc_f64, ref_meta, coeff_f64, r_start, r_end);
-                }
-                handled_avx2 = true;
+        let handled_avx2 = if avx2 && size_of::<F>() == 4 && nr_s == 32 {
+            unsafe {
+                let loc_f32 =
+                    std::slice::from_raw_parts_mut(local.as_mut_ptr() as *mut f32, nr_s * w);
+                let coeff_f32 = std::slice::from_raw_parts(
+                    ref_coeffs.as_ptr() as *const f32,
+                    ref_coeffs.len(),
+                );
+                accum_strip32_f32_avx2(loc_f32, ref_meta, coeff_f32, r_start, r_end);
             }
-        }
+            true
+        } else if avx2 && size_of::<F>() == 8 && nr_s == 16 {
+            unsafe {
+                let loc_f64 =
+                    std::slice::from_raw_parts_mut(local.as_mut_ptr() as *mut f64, nr_s * w);
+                let coeff_f64 = std::slice::from_raw_parts(
+                    ref_coeffs.as_ptr() as *const f64,
+                    ref_coeffs.len(),
+                );
+                accum_strip16_f64_avx2(loc_f64, ref_meta, coeff_f64, r_start, r_end);
+            }
+            true
+        } else {
+            false
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let handled_avx2 = false;
         if !handled_avx2 {
             for t in 0..num_refs {
                 let lohi = ref_meta[2 * t + 1];

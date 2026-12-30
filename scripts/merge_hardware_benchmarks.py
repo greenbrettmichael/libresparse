@@ -72,6 +72,46 @@ def seed_pending_deep_platform(pid: str, core_plat: dict[str, Any]) -> dict[str,
     return entry
 
 
+def summarize_contender(pdata: dict[str, Any], cid: str) -> dict[str, int]:
+    counts = {"ok": 0, "unsupported": 0, "unavailable": 0, "error": 0}
+    for precs in pdata.get("results", {}).values():
+        for contenders in precs.values():
+            if cid in contenders:
+                st = contenders[cid].get("status", "error")
+                counts[st] = counts.get(st, 0) + 1
+    return counts
+
+
+def preserve_broken_contenders(
+    pid: str,
+    existing_plat: dict[str, Any],
+    incoming_plat: dict[str, Any],
+) -> dict[str, Any]:
+    """Keep prior contender cells if an incoming contender suffered a total build/launch error."""
+    existing_results = existing_plat.get("results", {})
+    incoming_results = incoming_plat.get("results", {})
+    for c in incoming_plat.get("contenders", []):
+        cid = c["id"]
+        inc_sum = summarize_contender(incoming_plat, cid)
+        if inc_sum["ok"] == 0 and inc_sum["error"] > 0:
+            prev_sum = summarize_contender(existing_plat, cid)
+            if prev_sum["ok"] > 0:
+                print(
+                    f"WARNING: preserving prior results for {pid}/{cid} "
+                    f"(incoming had ok=0, error={inc_sum['error']}; existing had ok={prev_sum['ok']})"
+                )
+                for wid, precs in incoming_results.items():
+                    prev_precs = existing_results.get(wid)
+                    if not prev_precs:
+                        continue
+                    for prec, contenders in precs.items():
+                        prev_cell = prev_precs.get(prec, {}).get(cid)
+                        if prev_cell is not None:
+                            contenders[cid] = prev_cell
+    incoming_plat["summary"] = summarize_platform(incoming_plat)
+    return incoming_plat
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -128,7 +168,7 @@ def main() -> int:
             continue
         data = json.loads(path.read_text(encoding="utf-8"))
         pid = data["platform"]["id"]
-        platforms[pid] = {
+        incoming = {
             "id": pid,
             "label": data["platform"]["label"],
             "short_label": data["platform"].get("short_label", PLATFORM_META[pid]["short_label"]),
@@ -138,6 +178,18 @@ def main() -> int:
             "results": data["results"],
             "summary": summarize_platform(data),
         }
+        if args.preserve_existing and pid in platforms:
+            prev = platforms[pid]
+            prev_sum = prev.get("summary") or summarize_platform(prev)
+            inc_sum = incoming["summary"]
+            if inc_sum["ok"] == 0 and inc_sum["error"] > 0 and prev_sum.get("ok", 0) > 0:
+                print(
+                    f"WARNING: skipping all-error input for {pid} ({path.name}: "
+                    f"ok=0, error={inc_sum['error']}); preserving existing data (ok={prev_sum['ok']})"
+                )
+                continue
+            incoming = preserve_broken_contenders(pid, prev, incoming)
+        platforms[pid] = incoming
 
     if args.suite == "deep" and args.seed_pending and DEFAULT_OUT.exists():
         core_data = json.loads(DEFAULT_OUT.read_text(encoding="utf-8"))

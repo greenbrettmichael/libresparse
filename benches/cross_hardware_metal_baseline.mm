@@ -605,8 +605,7 @@ static void run_mps_gpu(const CliArgs& cli, ResultTable& table) {
             }
 
             cross_hw::fill_unrecorded_deep_unsupported(
-                cli, table, "f32",
-                "Apple Metal / MPSMatrix has no equivalent GPU kernel for this deep workload");
+                table, cli, "f32", "Apple Metal / MPSMatrix");
         }
 
         // All f64 workloads are unsupported on Metal / MPSMatrix
@@ -1488,7 +1487,7 @@ static void run_accelerate_deep_precision(const CliArgs& cli, ResultTable& table
     if (cli.should_run("dense_ldlt_1024")) {
         auto cell = guarded([&]() {
             const int n = 1024, nrhs = 16;
-            auto a_src = cross_hw::make_sym_indef_dense<T>(n, 31);
+            auto a_src = cross_hw::make_sym_indef_dense<T>(n);
             auto b_src = cross_hw::make_nonsym_dense<T>(n, nrhs, 32);
             auto a = a_src, b = b_src;
             std::vector<__LAPACK_int> piv(static_cast<size_t>(n));
@@ -1772,12 +1771,12 @@ static void run_accelerate_deep_precision(const CliArgs& cli, ResultTable& table
         cross_hw::record_and_print(table, "sparse_ldlt_2d_96", prec, cell);
     }
 
-    // 47. sparse_qr_2d_64 (Accelerate SparseFactorizationQR on CSC-transposed unsymmetric 2D grid)
+    // 47. sparse_qr_2d_64 (Accelerate SparseFactorizationQR on 2D grid matching Rust sparse_qr_2d_64)
     if (cli.should_run("sparse_qr_2d_64")) {
         auto cell = guarded([&]() {
             std::vector<int> rp, ci;
             std::vector<T> vals;
-            cross_hw::build_unsym_2d<T>(64, rp, ci, vals);
+            cross_hw::build_poisson_2d<T>(64, 0.05, rp, ci, vals);
             int n = static_cast<int>(rp.size()) - 1;
             int nnz = static_cast<int>(vals.size());
             // Convert CSR -> CSC for Accelerate SparseMatrixStructure
@@ -1821,8 +1820,7 @@ static void run_accelerate_deep_precision(const CliArgs& cli, ResultTable& table
     }
 
     cross_hw::fill_unrecorded_deep_unsupported(
-        cli, table, prec,
-        "No direct single-call native Apple Accelerate equivalent in deep baseline");
+        table, cli, prec, "Apple Accelerate (AMX/CPU)");
 }
 
 int main(int argc, char** argv) {

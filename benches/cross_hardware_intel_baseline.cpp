@@ -550,44 +550,10 @@ static void run_onemkl_deep_precision(sycl::queue& q, const std::string& prec, c
 
     // 6. dense_ldlt_1024
     if (cli.should_run("dense_ldlt_1024")) {
-        auto cell = guarded([&]() {
-            const std::int64_t n = 1024, nrhs = 16;
-            auto a_h = cross_hw::make_sym_indef_dense<T>(n);
-            auto b_h = cross_hw::make_nonsym_dense<T>(n, nrhs, 21);
-            T* d_a_src = sycl_alloc_copy(q, a_h);
-            T* d_b_src = sycl_alloc_copy(q, b_h);
-            T* d_a = sycl::malloc_device<T>(static_cast<size_t>(n) * n, q);
-            T* d_b = sycl::malloc_device<T>(static_cast<size_t>(n) * nrhs, q);
-            std::int64_t* d_piv = sycl::malloc_device<std::int64_t>(static_cast<size_t>(n), q);
-            std::int64_t s1 = oneapi::mkl::lapack::sytrf_scratchpad_size<T>(
-                q, oneapi::mkl::uplo::lower, n, n);
-            std::int64_t s2 = oneapi::mkl::lapack::sytrs_scratchpad_size<T>(
-                q, oneapi::mkl::uplo::lower, n, nrhs, n, n);
-            std::int64_t sc = std::max(s1, s2);
-            T* d_sc = sycl::malloc_device<T>(static_cast<size_t>(sc), q);
-            auto run_once = [&]() {
-                q.memcpy(d_a, d_a_src, static_cast<size_t>(n) * n * sizeof(T));
-                q.memcpy(d_b, d_b_src, static_cast<size_t>(n) * nrhs * sizeof(T)).wait();
-                auto t0 = Clock::now();
-                oneapi::mkl::lapack::sytrf(q, oneapi::mkl::uplo::lower, n, d_a, n, d_piv, d_sc, sc)
-                    .wait();
-                oneapi::mkl::lapack::sytrs(q, oneapi::mkl::uplo::lower, n, nrhs, d_a, n, d_piv, d_b,
-                                           n, d_sc, sc)
-                    .wait();
-                return std::chrono::duration<double>(Clock::now() - t0).count();
-            };
-            (void)run_once();
-            std::vector<double> times;
-            for (int it = 0; it < iters_slow; ++it) times.push_back(run_once());
-            sycl::free(d_a_src, q);
-            sycl::free(d_b_src, q);
-            sycl::free(d_a, q);
-            sycl::free(d_b, q);
-            sycl::free(d_piv, q);
-            sycl::free(d_sc, q);
-            return CellResult::ok(cross_hw::median_secs(times) * 1e3);
-        });
-        cross_hw::record_and_print(table, "dense_ldlt_1024", prec, cell);
+        cross_hw::record_and_print(
+            table, "dense_ldlt_1024", prec,
+            CellResult::unsupported(
+                "Intel oneMKL SYCL LAPACK does not expose a GPU sytrf/sytrs (symmetric indefinite LDL^T) solver"));
     }
 
     // 13. dense_syevd_512
@@ -815,14 +781,14 @@ static void run_onemkl_deep_precision(sycl::queue& q, const std::string& prec, c
                                                oneapi::mkl::diag::nonunit, h)
                 .wait();
             oneapi::mkl::sparse::trsv(q, oneapi::mkl::uplo::lower, oneapi::mkl::transpose::nontrans,
-                                      oneapi::mkl::diag::nonunit, h, d_b, d_x)
+                                      oneapi::mkl::diag::nonunit, T(1), h, d_b, d_x)
                 .wait();
             std::vector<double> times;
             for (int it = 0; it < iters_heavy; ++it) {
                 auto t0 = Clock::now();
                 oneapi::mkl::sparse::trsv(q, oneapi::mkl::uplo::lower,
                                           oneapi::mkl::transpose::nontrans,
-                                          oneapi::mkl::diag::nonunit, h, d_b, d_x)
+                                          oneapi::mkl::diag::nonunit, T(1), h, d_b, d_x)
                     .wait();
                 times.push_back(std::chrono::duration<double>(Clock::now() - t0).count());
             }
