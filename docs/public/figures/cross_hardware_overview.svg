@@ -46,21 +46,25 @@
   <rect x="165" y="171" width="285.0" height="12" rx="3" fill="#2563eb"/>
   <text x="455.0" y="181" class="val">12/12</text>
   <rect x="165" y="189" width="285" height="12" rx="3" fill="#f1f5f9"/>
-  <text x="171" y="199" class="label-muted">Unsupported</text>
+  <rect x="165" y="189" width="261.2" height="12" rx="3" fill="#76b900"/>
+  <text x="431.2" y="199" class="val">11/12</text>
   <text x="157" y="234" text-anchor="end" class="label">Intel Integrated</text>
   <text x="157" y="248" text-anchor="end" class="label-muted">Intel Corporation Ald…</text>
   <rect x="165" y="223" width="285" height="12" rx="3" fill="#f1f5f9"/>
   <rect x="165" y="223" width="285.0" height="12" rx="3" fill="#2563eb"/>
   <text x="455.0" y="233" class="val">12/12</text>
   <rect x="165" y="241" width="285" height="12" rx="3" fill="#f1f5f9"/>
-  <text x="171" y="251" class="label-muted">Unsupported</text>
+  <rect x="165" y="241" width="213.8" height="12" rx="3" fill="#76b900"/>
+  <text x="383.8" y="251" class="val">9/12</text>
   <rect x="25" y="268" width="460" height="46" rx="4" fill="#f8fafc"/>
   <text x="157" y="286" text-anchor="end" class="label">Apple Metal</text>
   <text x="157" y="300" text-anchor="end" class="label-muted">Apple M4 Max (40-core…</text>
   <rect x="165" y="275" width="285" height="12" rx="3" fill="#f1f5f9"/>
-  <text x="171" y="285" class="label-muted">Unsupported</text>
+  <rect x="165" y="275" width="285.0" height="12" rx="3" fill="#2563eb"/>
+  <text x="455.0" y="285" class="val">12/12</text>
   <rect x="165" y="293" width="285" height="12" rx="3" fill="#f1f5f9"/>
-  <text x="171" y="303" class="label-muted">Unsupported</text>
+  <rect x="165" y="293" width="118.8" height="12" rx="3" fill="#76b900"/>
+  <text x="288.8" y="303" class="val">5/12</text>
   <text x="490" y="98" class="panel-title">Double-Precision (f64) GPU Coverage</text>
   <line x1="625.0" y1="112" x2="625.0" y2="320" stroke="#e2e8f0"/>
   <text x="625.0" y="336" text-anchor="middle" class="tick">0/12</text>
@@ -87,7 +91,8 @@
   <rect x="625" y="171" width="285.0" height="12" rx="3" fill="#2563eb"/>
   <text x="915.0" y="181" class="val">12/12</text>
   <rect x="625" y="189" width="285" height="12" rx="3" fill="#f1f5f9"/>
-  <text x="631" y="199" class="label-muted">Unsupported</text>
+  <rect x="625" y="189" width="261.2" height="12" rx="3" fill="#76b900"/>
+  <text x="891.2" y="199" class="val">11/12</text>
   <text x="617" y="234" text-anchor="end" class="label">Intel Integrated</text>
   <text x="617" y="248" text-anchor="end" class="label-muted">Intel Corporation Ald…</text>
   <rect x="625" y="223" width="285" height="12" rx="3" fill="#f1f5f9"/>
@@ -101,5 +106,5 @@
   <text x="631" y="285" class="label-muted">Unsupported</text>
   <rect x="625" y="293" width="285" height="12" rx="3" fill="#f1f5f9"/>
   <text x="631" y="303" class="label-muted">Unsupported</text>
-  <text x="24" y="356" class="footnote">Source: benches/data/cross_hardware.json · Generated 2026-12-30T02:44:34Z · Unsupported &amp; unavailable native options explicitly recorded</text>
+  <text x="24" y="356" class="footnote">Source: benches/data/cross_hardware.json · Generated 2026-12-30T04:11:20Z · Unsupported &amp; unavailable native options explicitly recorded</text>
 </svg>

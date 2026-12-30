@@ -13,8 +13,8 @@
     "os": "Darwin 25.3.0",
     "arch": "arm64",
     "driver": "macOS 26.3.1 / Metal 4",
-    "timestamp": "2026-12-30T02:14:34Z",
-    "git_sha": "c01bb21"
+    "timestamp": "2026-12-30T03:42:54Z",
+    "git_sha": "350a7e9"
   },
   "workloads": [
     {
@@ -172,552 +172,608 @@
     "dense_gemm_2048": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "error",
-          "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 1.587,
+          "gflops": 10825.374
         },
         "libresparse_wgpu_msl": {
-          "status": "error",
-          "reason": "cargo bench --features metal (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 1.6322,
+          "gflops": 10525.268
         },
         "libresparse_wgpu_wgsl": {
-          "status": "error",
-          "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 2.931,
+          "gflops": 5861.436
         },
         "native_mps": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "ok",
+          "time_ms": 1.5025,
+          "gflops": 11434.189
         },
         "native_accelerate": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "ok",
+          "time_ms": 5.192,
+          "gflops": 3308.938
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "error",
-          "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
         },
         "libresparse_wgpu_msl": {
-          "status": "error",
-          "reason": "cargo bench --features metal (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "error",
-          "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_mps": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
         },
         "native_accelerate": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "ok",
+          "time_ms": 21.334,
+          "gflops": 805.28
         }
       }
     },
     "dense_syrk_2048": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "error",
-          "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 1.3132,
+          "gflops": 6541.393
         },
         "libresparse_wgpu_msl": {
-          "status": "error",
-          "reason": "cargo bench --features metal (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 1.3429,
+          "gflops": 6396.475
         },
         "libresparse_wgpu_wgsl": {
-          "status": "error",
-          "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 2.0497,
+          "gflops": 4190.893
         },
         "native_mps": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "ok",
+          "time_ms": 1.6906,
+          "gflops": 5080.922,
+          "notes": "via MPSMatrixMultiplication A*A^T (no dedicated SYRK)"
         },
         "native_accelerate": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "ok",
+          "time_ms": 6.843,
+          "gflops": 1255.288
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "error",
-          "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
         },
         "libresparse_wgpu_msl": {
-          "status": "error",
-          "reason": "cargo bench --features metal (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "error",
-          "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_mps": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
         },
         "native_accelerate": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "ok",
+          "time_ms": 11.7636,
+          "gflops": 730.214
         }
       }
     },
     "dense_cholesky_2048": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "error",
-          "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 3.3039,
+          "gflops": 947.901
         },
         "libresparse_wgpu_msl": {
-          "status": "error",
-          "reason": "cargo bench --features metal (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 2.6778,
+          "gflops": 1169.508
         },
         "libresparse_wgpu_wgsl": {
-          "status": "error",
-          "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 3.3286,
+          "gflops": 940.865
         },
         "native_mps": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "ok",
+          "time_ms": 156.0143,
+          "gflops": 20.073
         },
         "native_accelerate": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "ok",
+          "time_ms": 2.1517,
+          "gflops": 1455.498
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "error",
-          "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
         },
         "libresparse_wgpu_msl": {
-          "status": "error",
-          "reason": "cargo bench --features metal (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "error",
-          "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_mps": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
         },
         "native_accelerate": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "ok",
+          "time_ms": 8.4384,
+          "gflops": 371.132
         }
       }
     },
     "dense_lu_2048": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "error",
-          "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 9.025,
+          "gflops": 664.272
         },
         "libresparse_wgpu_msl": {
-          "status": "error",
-          "reason": "cargo bench --features metal (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 7.2237,
+          "gflops": 829.914
         },
         "libresparse_wgpu_wgsl": {
-          "status": "error",
-          "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 8.1221,
+          "gflops": 738.118
         },
         "native_mps": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "ok",
+          "time_ms": 41.4682,
+          "gflops": 144.57
         },
         "native_accelerate": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "ok",
+          "time_ms": 9.2809,
+          "gflops": 645.958
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "error",
-          "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
         },
         "libresparse_wgpu_msl": {
-          "status": "error",
-          "reason": "cargo bench --features metal (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "error",
-          "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_mps": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
         },
         "native_accelerate": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "ok",
+          "time_ms": 17.1778,
+          "gflops": 349.0
         }
       }
     },
     "dense_qr_2048": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "error",
-          "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 22.4008,
+          "gflops": 511.287
         },
         "libresparse_wgpu_msl": {
-          "status": "error",
-          "reason": "cargo bench --features metal (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 23.3619,
+          "gflops": 490.254
         },
         "libresparse_wgpu_wgsl": {
-          "status": "error",
-          "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 19.9582,
+          "gflops": 573.863
         },
         "native_mps": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "unsupported",
+          "reason": "Apple MPSMatrix provides Cholesky and LU decompositions, but has no QR factorization API"
         },
         "native_accelerate": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "ok",
+          "time_ms": 40.6446,
+          "gflops": 281.79
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "error",
-          "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
         },
         "libresparse_wgpu_msl": {
-          "status": "error",
-          "reason": "cargo bench --features metal (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "error",
-          "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_mps": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
         },
         "native_accelerate": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "ok",
+          "time_ms": 103.2392,
+          "gflops": 110.939
         }
       }
     },
     "blas1_dot_16m": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "error",
-          "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 0.7286,
+          "gb_s": 184.207
         },
         "libresparse_wgpu_msl": {
-          "status": "error",
-          "reason": "cargo bench --features metal (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 0.6977,
+          "gb_s": 192.358
         },
         "libresparse_wgpu_wgsl": {
-          "status": "error",
-          "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 0.4806,
+          "gb_s": 279.257
         },
         "native_mps": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "unsupported",
+          "reason": "Apple MPSMatrix has no standalone BLAS-1 vector dot product kernel"
         },
         "native_accelerate": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "ok",
+          "time_ms": 0.7285,
+          "gb_s": 184.249
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "error",
-          "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
         },
         "libresparse_wgpu_msl": {
-          "status": "error",
-          "reason": "cargo bench --features metal (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "error",
-          "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_mps": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
         },
         "native_accelerate": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "ok",
+          "time_ms": 1.5166,
+          "gb_s": 176.995
         }
       }
     },
     "csr_spmv_3d_80": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "error",
-          "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 0.2647,
+          "gb_s": 130.386
         },
         "libresparse_wgpu_msl": {
-          "status": "error",
-          "reason": "cargo bench --features metal (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 0.2944,
+          "gb_s": 117.227
         },
         "libresparse_wgpu_wgsl": {
-          "status": "error",
-          "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 0.2855,
+          "gb_s": 120.871
         },
         "native_mps": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "unsupported",
+          "reason": "Apple Metal / MPSMatrix has no GPU sparse matrix (CSR/BSR) SpMV API"
         },
         "native_accelerate": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "ok",
+          "time_ms": 5.3342,
+          "gb_s": 6.469
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "error",
-          "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
         },
         "libresparse_wgpu_msl": {
-          "status": "error",
-          "reason": "cargo bench --features metal (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "error",
-          "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_mps": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
         },
         "native_accelerate": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "ok",
+          "time_ms": 5.2564,
+          "gb_s": 10.042
         }
       }
     },
     "csr_spmm_2d_256_k32": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "error",
-          "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 0.2812,
+          "gflops": 74.332
         },
         "libresparse_wgpu_msl": {
-          "status": "error",
-          "reason": "cargo bench --features metal (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 0.291,
+          "gflops": 71.832
         },
         "libresparse_wgpu_wgsl": {
-          "status": "error",
-          "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 0.3018,
+          "gflops": 69.273
         },
         "native_mps": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "unsupported",
+          "reason": "Apple Metal / MPSMatrix has no GPU sparse\u00d7dense SpMM API"
         },
         "native_accelerate": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "ok",
+          "time_ms": 49.5613,
+          "gflops": 0.422
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "error",
-          "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
         },
         "libresparse_wgpu_msl": {
-          "status": "error",
-          "reason": "cargo bench --features metal (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "error",
-          "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_mps": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
         },
         "native_accelerate": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "ok",
+          "time_ms": 54.6253,
+          "gflops": 0.383
         }
       }
     },
     "csr_spgemm_2d_128": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "error",
-          "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 0.7437
         },
         "libresparse_wgpu_msl": {
-          "status": "error",
-          "reason": "cargo bench --features metal (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 0.8313
         },
         "libresparse_wgpu_wgsl": {
-          "status": "error",
-          "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 0.8801
         },
         "native_mps": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "unsupported",
+          "reason": "Apple Metal / MPSMatrix has no GPU sparse\u00d7sparse SpGEMM API"
         },
         "native_accelerate": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "unsupported",
+          "reason": "Apple Accelerate Sparse Solvers framework does not provide a sparse\u00d7sparse SpGEMM API"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "error",
-          "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
         },
         "libresparse_wgpu_msl": {
-          "status": "error",
-          "reason": "cargo bench --features metal (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "error",
-          "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_mps": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
         },
         "native_accelerate": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "unsupported",
+          "reason": "Apple Accelerate Sparse Solvers framework does not provide a sparse\u00d7sparse SpGEMM API"
         }
       }
     },
     "sparse_cholesky_2d_128": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "error",
-          "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 3.0385
         },
         "libresparse_wgpu_msl": {
-          "status": "error",
-          "reason": "cargo bench --features metal (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 2.6443
         },
         "libresparse_wgpu_wgsl": {
-          "status": "error",
-          "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 2.8146
         },
         "native_mps": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "unsupported",
+          "reason": "Apple Metal / MPSMatrix has no GPU sparse direct solver (Accelerate Sparse is CPU-only)"
         },
         "native_accelerate": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "ok",
+          "time_ms": 4.0169
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "error",
-          "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
         },
         "libresparse_wgpu_msl": {
-          "status": "error",
-          "reason": "cargo bench --features metal (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "error",
-          "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_mps": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
         },
         "native_accelerate": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "ok",
+          "time_ms": 4.2884
         }
       }
     },
     "pcg_jacobi_2d_256": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "error",
-          "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 6.1449,
+          "iterations": 150
         },
         "libresparse_wgpu_msl": {
-          "status": "error",
-          "reason": "cargo bench --features metal (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 7.196,
+          "iterations": 150
         },
         "libresparse_wgpu_wgsl": {
-          "status": "error",
-          "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 7.4432,
+          "iterations": 150
         },
         "native_mps": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "unsupported",
+          "reason": "Apple Metal / MPSMatrix has no GPU sparse iterative Krylov solver API"
         },
         "native_accelerate": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "ok",
+          "time_ms": 105.791
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "error",
-          "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
         },
         "libresparse_wgpu_msl": {
-          "status": "error",
-          "reason": "cargo bench --features metal (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "error",
-          "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_mps": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
         },
         "native_accelerate": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "ok",
+          "time_ms": 132.2046
         }
       }
     },
     "batched_gemm_4096x16": {
       "f32": {
         "libresparse_metal_native": {
-          "status": "error",
-          "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 0.2181,
+          "gflops": 153.861
         },
         "libresparse_wgpu_msl": {
-          "status": "error",
-          "reason": "cargo bench --features metal (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 0.2362,
+          "gflops": 142.055
         },
         "libresparse_wgpu_wgsl": {
-          "status": "error",
-          "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+          "status": "ok",
+          "time_ms": 0.2877,
+          "gflops": 116.627
         },
         "native_mps": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "ok",
+          "time_ms": 0.1974,
+          "gflops": 170.003
         },
         "native_accelerate": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "ok",
+          "time_ms": 0.9158,
+          "gflops": 36.64,
+          "notes": "looped cblas_gemm (AMX/CPU)"
         }
       },
       "f64": {
         "libresparse_metal_native": {
-          "status": "error",
-          "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
         },
         "libresparse_wgpu_msl": {
-          "status": "error",
-          "reason": "cargo bench --features metal (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
         },
         "libresparse_wgpu_wgsl": {
-          "status": "error",
-          "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+          "status": "unsupported",
+          "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_mps": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "unsupported",
+          "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
         },
         "native_accelerate": {
-          "status": "error",
-          "reason": "Failed to compile Apple baseline: 6 errors generated."
+          "status": "ok",
+          "time_ms": 0.9719,
+          "gflops": 34.525,
+          "notes": "looped cblas_gemm (AMX/CPU)"
         }
       }
     }

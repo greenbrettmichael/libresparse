@@ -13,8 +13,8 @@
     "os": "Linux 7.0.0-56-generic",
     "arch": "x86_64",
     "driver": "ROCm 7.1.0-0ubuntu2",
-    "timestamp": "2026-12-30T02:14:34Z",
-    "git_sha": "c01bb21"
+    "timestamp": "2026-12-30T03:42:54Z",
+    "git_sha": "350a7e9"
   },
   "workloads": [
     {
@@ -933,6 +933,14 @@
       "execution": "gpu",
       "backend": "wgpu",
       "color": "#9333ea"
+    },
+    {
+      "id": "native_rocm",
+      "label": "Native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER)",
+      "kind": "native",
+      "execution": "gpu",
+      "backend": "rocm",
+      "color": "#b91c1c"
     }
   ],
   "results": {
@@ -940,33 +948,44 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 5.9906,
-          "gb_s": 33.607
+          "time_ms": 5.9954,
+          "gb_s": 33.58
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 6.4758,
-          "gb_s": 31.089
+          "time_ms": 6.2772,
+          "gb_s": 32.072
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 6.3687,
-          "gb_s": 31.612
+          "time_ms": 6.3961,
+          "gb_s": 31.477
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 5.8261,
+          "gb_s": 34.556
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
+          "status": "ok",
+          "time_ms": 11.9471,
+          "gb_s": 33.703
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 12.489,
-          "gb_s": 32.241
+          "time_ms": 12.4769,
+          "gb_s": 32.272
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 11.6377,
+          "gb_s": 34.599
         }
       }
     },
@@ -974,33 +993,44 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 1.806,
-          "gb_s": 37.159
+          "time_ms": 1.8059,
+          "gb_s": 37.161
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 2.0784,
-          "gb_s": 32.289
+          "time_ms": 2.0318,
+          "gb_s": 33.029
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 2.0746,
-          "gb_s": 32.348
+          "time_ms": 2.0735,
+          "gb_s": 32.366
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 4.7275,
+          "gb_s": 14.195
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
+          "status": "ok",
+          "time_ms": 3.5761,
+          "gb_s": 37.532
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 4.0778,
-          "gb_s": 32.915
+          "time_ms": 4.0785,
+          "gb_s": 32.908
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 9.1377,
+          "gb_s": 14.688
         }
       }
     },
@@ -1008,33 +1038,44 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 1.8143,
-          "gb_s": 37.007
+          "time_ms": 1.8196,
+          "gb_s": 36.899
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 2.0397,
-          "gb_s": 32.917
+          "time_ms": 2.2154,
+          "gb_s": 30.307
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 2.0651,
-          "gb_s": 32.512
+          "time_ms": 2.2495,
+          "gb_s": 29.847
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 1.9758,
+          "gb_s": 33.983
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
+          "status": "ok",
+          "time_ms": 3.7865,
+          "gb_s": 35.464
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 4.0638,
-          "gb_s": 33.043
+          "time_ms": 4.0647,
+          "gb_s": 33.037
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 3.5604,
+          "gb_s": 37.715
         }
       }
     },
@@ -1042,33 +1083,44 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 15.7322,
-          "gflops": 546.009
+          "time_ms": 15.5913,
+          "gflops": 550.943
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 42.8491,
-          "gflops": 200.469
+          "time_ms": 43.0258,
+          "gflops": 199.646
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 43.1794,
-          "gflops": 198.936
+          "time_ms": 43.1205,
+          "gflops": 199.208
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 18.9343,
+          "gflops": 453.671
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
+          "status": "ok",
+          "time_ms": 118.6594,
+          "gflops": 72.392
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 134.9483,
-          "gflops": 63.654
+          "time_ms": 135.1135,
+          "gflops": 63.576
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 116.9058,
+          "gflops": 73.477
         }
       }
     },
@@ -1076,33 +1128,44 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 2.7611,
-          "gflops": 777.756
+          "time_ms": 2.7964,
+          "gflops": 767.956
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 3.0813,
-          "gflops": 696.943
+          "time_ms": 3.2609,
+          "gflops": 658.546
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 3.4195,
-          "gflops": 628.011
+          "time_ms": 3.4488,
+          "gflops": 622.682
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 1.4243,
+          "gflops": 1507.703
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
+          "status": "ok",
+          "time_ms": 26.4266,
+          "gflops": 81.262
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 26.912,
-          "gflops": 79.797
+          "time_ms": 26.8912,
+          "gflops": 79.858
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 26.4338,
+          "gflops": 81.24
         }
       }
     },
@@ -1110,29 +1173,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 22.5936
+          "time_ms": 22.5757
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 32.3203
+          "time_ms": 33.2618
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 31.6544
+          "time_ms": 34.7429
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for dense_ldlt_1024"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #207636, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 33.842
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 45.3861
+          "time_ms": 43.1961
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for dense_ldlt_1024"
         }
       }
     },
@@ -1140,29 +1211,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 20.1577
+          "time_ms": 20.1608
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 38.1669
+          "time_ms": 39.2434
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 39.525
+          "time_ms": 38.9174
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for dense_geqp3_512"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #207648, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 28.3718
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 46.05
+          "time_ms": 43.1593
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for dense_geqp3_512"
         }
       }
     },
@@ -1170,29 +1249,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 26.0248
+          "time_ms": 26.43
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 48.8462
+          "time_ms": 47.9883
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 50.3792
+          "time_ms": 50.6871
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for dense_gelsd_512"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #209271, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 42.0992
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 66.7733
+          "time_ms": 64.6554
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for dense_gelsd_512"
         }
       }
     },
@@ -1200,29 +1287,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 2.3749
+          "time_ms": 2.3694
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 2.4676
+          "time_ms": 2.399
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 2.4955
+          "time_ms": 2.6108
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native dense rank-1 / column / row QR or Cholesky update API"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
+          "status": "ok",
+          "time_ms": 4.8077
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 4.5834
+          "time_ms": 4.1434
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native dense rank-1 / column / row QR or Cholesky update API"
         }
       }
     },
@@ -1230,29 +1325,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 2.7506
+          "time_ms": 2.6895
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 3.8931
+          "time_ms": 3.9949
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 3.9288
+          "time_ms": 3.9542
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native dense rank-1 / column / row QR or Cholesky update API"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #210399, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 5.2558
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 6.0368
+          "time_ms": 5.9109
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native dense rank-1 / column / row QR or Cholesky update API"
         }
       }
     },
@@ -1260,29 +1363,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 1.2715
+          "time_ms": 1.1404
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 1.4963
+          "time_ms": 1.5412
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 1.7882
+          "time_ms": 1.8197
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native dense rank-1 / column / row QR or Cholesky update API"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #210580, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 2.6352
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 2.556
+          "time_ms": 2.2569
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native dense rank-1 / column / row QR or Cholesky update API"
         }
       }
     },
@@ -1290,29 +1401,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 1.9814
+          "time_ms": 1.9867
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 2.5867
+          "time_ms": 2.6558
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 2.6249
+          "time_ms": 2.6951
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native dense rank-1 / column / row QR or Cholesky update API"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #210681, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 3.4641
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 4.0433
+          "time_ms": 4.0236
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native dense rank-1 / column / row QR or Cholesky update API"
         }
       }
     },
@@ -1320,29 +1439,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 21.7978
+          "time_ms": 21.7444
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 37.0617
+          "time_ms": 35.4814
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 37.1148
+          "time_ms": 36.8312
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 54.3015
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #210784, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 38.435
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 59.8363
+          "time_ms": 54.4242
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 80.4607
         }
       }
     },
@@ -1350,29 +1477,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 24.0547
+          "time_ms": 24.4753
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 43.9659
+          "time_ms": 43.7818
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 43.5618
+          "time_ms": 44.9519
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 67.5915
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #211590, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 43.2963
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 56.2379
+          "time_ms": 53.2214
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 97.368
         }
       }
     },
@@ -1380,29 +1515,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 48.7015
+          "time_ms": 49.8059
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 92.8283
+          "time_ms": 86.8634
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 94.8235
+          "time_ms": 92.0571
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 540.4746
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #211616, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 68.3052
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 113.937
+          "time_ms": 114.0577
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 1281.5521
         }
       }
     },
@@ -1410,29 +1553,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 30.8543
+          "time_ms": 30.8271
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 30.3282
+          "time_ms": 31.2893
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 30.6656
+          "time_ms": 32.3507
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for dense_gees_256"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #213697, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 46.8465
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 44.9939
+          "time_ms": 45.9214
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for dense_gees_256"
         }
       }
     },
@@ -1440,29 +1591,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 32.3541
+          "time_ms": 32.3033
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 31.5808
+          "time_ms": 32.4167
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 32.2865
+          "time_ms": 32.5036
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for dense_geev_256"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #213698, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 47.9613
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 45.7558
+          "time_ms": 46.6742
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for dense_geev_256"
         }
       }
     },
@@ -1470,29 +1629,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 1.6337
+          "time_ms": 1.6187
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 1.7644
+          "time_ms": 1.7751
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 1.8195
+          "time_ms": 1.7989
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 8.474
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
+          "status": "ok",
+          "time_ms": 5.9149
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 5.8371
+          "time_ms": 5.8086
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 31.609
         }
       }
     },
@@ -1500,29 +1667,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 1.182
+          "time_ms": 1.1723
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 2.1837
+          "time_ms": 2.3272
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 2.2797
+          "time_ms": 2.2615
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 13.0865
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
+          "status": "ok",
+          "time_ms": 4.0937
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 6.1471
+          "time_ms": 6.0845
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 28.5266
         }
       }
     },
@@ -1530,29 +1705,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 0.8768
+          "time_ms": 0.8749
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 1.2155
+          "time_ms": 1.2197
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 1.2928
+          "time_ms": 1.5185
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 10.076
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
+          "status": "ok",
+          "time_ms": 3.8765
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 3.9369
+          "time_ms": 3.9574
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 19.7179
         }
       }
     },
@@ -1560,29 +1743,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 4.7501
+          "time_ms": 4.762
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 5.4126
+          "time_ms": 5.4411
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 5.3119
+          "time_ms": 5.3079
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for batched_syevd_256x32"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
+          "status": "ok",
+          "time_ms": 24.2563
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 23.2108
+          "time_ms": 23.1804
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for batched_syevd_256x32"
         }
       }
     },
@@ -1590,29 +1781,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 0.1363
+          "time_ms": 0.141
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.2589
+          "time_ms": 0.2744
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.3624
+          "time_ms": 0.367
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for vbatched_gemm_256"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
+          "status": "ok",
+          "time_ms": 0.5172
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.8316
+          "time_ms": 0.7865
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for vbatched_gemm_256"
         }
       }
     },
@@ -1629,20 +1828,28 @@
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "Mixed-precision f32->f64 iterative refinement targets f64 precision only"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not expose a drop-in mixed-precision iterative refinement API matching mixed_ir_dense_cholesky_1024"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #213795, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 4.954
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 15.726
+          "time_ms": 15.2676
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not expose a drop-in mixed-precision iterative refinement API matching mixed_ir_dense_cholesky_1024"
         }
       }
     },
@@ -1659,20 +1866,28 @@
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "Mixed-precision f32->f64 iterative refinement targets f64 precision only"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not expose a drop-in mixed-precision iterative refinement API matching mixed_ir_dense_lu_1024"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #213803, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 11.3972
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 21.8562
+          "time_ms": 21.4597
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not expose a drop-in mixed-precision iterative refinement API matching mixed_ir_dense_lu_1024"
         }
       }
     },
@@ -1680,18 +1895,22 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 9.6557,
-          "gflops": 1779.252
+          "time_ms": 9.8804,
+          "gflops": 1738.789
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 14.7848,
-          "gflops": 1161.999
+          "time_ms": 14.8563,
+          "gflops": 1156.402
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 14.6419,
-          "gflops": 1173.338
+          "time_ms": 14.6052,
+          "gflops": 1176.286
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for tc_gemm_f16_2048"
         }
       },
       "f64": {
@@ -1706,6 +1925,10 @@
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for tc_gemm_f16_2048"
         }
       }
     },
@@ -1713,18 +1936,22 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 9.5563,
-          "gflops": 1797.748
+          "time_ms": 9.5622,
+          "gflops": 1796.648
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 15.416,
-          "gflops": 1114.419
+          "time_ms": 15.3668,
+          "gflops": 1117.987
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 18.0192,
-          "gflops": 953.42
+          "time_ms": 18.2772,
+          "gflops": 939.964
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for tc_gemm_bf16_2048"
         }
       },
       "f64": {
@@ -1739,6 +1966,10 @@
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for tc_gemm_bf16_2048"
         }
       }
     },
@@ -1746,15 +1977,19 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 0.8355
+          "time_ms": 0.835
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.3446
+          "time_ms": 0.4273
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.4544
+          "time_ms": 0.4303
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for tc_spmm_sddmm_f16_2048"
         }
       },
       "f64": {
@@ -1769,6 +2004,10 @@
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for tc_spmm_sddmm_f16_2048"
         }
       }
     },
@@ -1776,29 +2015,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 0.7493
+          "time_ms": 0.7377
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.8819
+          "time_ms": 0.9832
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.925
+          "time_ms": 0.9164
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for csr_geam_2d_256"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #213943, still claiming 1 buffer(s))\\n  skipped `ScanAddOffsetsU32Kernel`: it needed memory ManagedMemoryId { value: 204420 }, which carried the failure\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 0.9321
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 2.0307
+          "time_ms": 1.5522
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for csr_geam_2d_256"
         }
       }
     },
@@ -1806,29 +2053,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 1.0841
+          "time_ms": 1.0893
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.9271
+          "time_ms": 0.9994
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 1.0088
+          "time_ms": 1.0098
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for csr_transpose_2d_256"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
+          "status": "ok",
+          "time_ms": 1.1691
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.9899
+          "time_ms": 0.9339
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for csr_transpose_2d_256"
         }
       }
     },
@@ -1836,29 +2091,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 0.8893
+          "time_ms": 0.884
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.9559
+          "time_ms": 0.9101
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.9689
+          "time_ms": 0.8799
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 0.6811
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #213980, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 0.9946
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.9961
+          "time_ms": 0.8607
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 0.5731
         }
       }
     },
@@ -1866,29 +2129,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 1.9483
+          "time_ms": 1.9473
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 2.3759
+          "time_ms": 2.5317
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 2.4893
+          "time_ms": 2.616
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 2.9652
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #213983, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 2.2556
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 3.0576
+          "time_ms": 2.33
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 1.7837
         }
       }
     },
@@ -1896,29 +2167,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 0.5419
+          "time_ms": 0.5405
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.5329
+          "time_ms": 0.6171
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.4767
+          "time_ms": 0.5676
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 0.8458
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
+          "status": "ok",
+          "time_ms": 1.4988
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 1.6373
+          "time_ms": 1.5852
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "ok",
+          "time_ms": 0.6771
         }
       }
     },
@@ -1926,29 +2205,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 14.4015
+          "time_ms": 14.3783
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 9.303
+          "time_ms": 9.3709
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 9.4271
+          "time_ms": 9.5146
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for coo_to_csr_sort_2d_256"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214066, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 14.349
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 9.3003
+          "time_ms": 9.4199
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for coo_to_csr_sort_2d_256"
         }
       }
     },
@@ -1956,29 +2243,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 13.157
+          "time_ms": 13.1423
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 10.6107
+          "time_ms": 10.7623
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 10.7905
+          "time_ms": 10.3651
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for coo_csc_spmv_2d_256"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214070, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 15.23
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 12.0325
+          "time_ms": 11.9294
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for coo_csc_spmv_2d_256"
         }
       }
     },
@@ -1986,29 +2281,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 12.7313
+          "time_ms": 12.7056
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 9.4955
+          "time_ms": 9.5779
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 9.8043
+          "time_ms": 9.7769
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for csr_prune_sort_2d_256"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214098, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 14.5136
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 11.0776
+          "time_ms": 10.9559
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for csr_prune_sort_2d_256"
         }
       }
     },
@@ -2016,29 +2319,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 0.2134
+          "time_ms": 0.2221
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.3761
+          "time_ms": 0.3947
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.3736
+          "time_ms": 0.4053
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for bsr_spmv_spmm_b4"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214100, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 0.6606
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.8286
+          "time_ms": 0.9372
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for bsr_spmv_spmm_b4"
         }
       }
     },
@@ -2046,29 +2357,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 2.471
+          "time_ms": 2.4729
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 2.9604
+          "time_ms": 2.9584
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 3.4138
+          "time_ms": 3.4162
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for bsr_spgemm_sptrsv_b4"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214103, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 3.1319
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 3.8393
+          "time_ms": 4.0083
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for bsr_spgemm_sptrsv_b4"
         }
       }
     },
@@ -2076,29 +2395,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 0.1408
+          "time_ms": 0.1426
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.2275
+          "time_ms": 0.31
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.2466
+          "time_ms": 0.2875
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a matching native API for composite format workload vbsr_block_schur_256"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214116, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 0.2141
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.3286
+          "time_ms": 0.3274
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a matching native API for composite format workload vbsr_block_schur_256"
         }
       }
     },
@@ -2106,29 +2433,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 0.7924
+          "time_ms": 0.8033
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.848
+          "time_ms": 0.8786
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.849
+          "time_ms": 0.9268
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a matching native API for composite format workload sellcs_spmv_spmm_2d_256"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214137, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 1.3079
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 1.4415
+          "time_ms": 1.3618
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a matching native API for composite format workload sellcs_spmv_spmm_2d_256"
         }
       }
     },
@@ -2136,29 +2471,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 0.5285
+          "time_ms": 0.5261
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.6456
+          "time_ms": 0.6643
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.6483
+          "time_ms": 0.6783
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a matching native API for composite format workload blocked_ell_spmv_spmm_b4"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214140, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 1.052
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 5.1451
+          "time_ms": 5.1918
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a matching native API for composite format workload blocked_ell_spmv_spmm_b4"
         }
       }
     },
@@ -2166,29 +2509,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 0.6356
+          "time_ms": 0.6188
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.7729
+          "time_ms": 0.8297
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 0.7858
+          "time_ms": 0.7804
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for csr64_spmv_spmm_2d_256"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
+          "status": "ok",
+          "time_ms": 1.106
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 1.4925
+          "time_ms": 1.5343
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for csr64_spmv_spmm_2d_256"
         }
       }
     },
@@ -2196,29 +2547,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 4.3811
+          "time_ms": 4.3894
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 4.9164
+          "time_ms": 4.6968
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 5.1558
+          "time_ms": 5.2042
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for csr64_spgemm_geam_2d_128"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214156, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 5.2142
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 5.3987
+          "time_ms": 5.6258
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for csr64_spgemm_geam_2d_128"
         }
       }
     },
@@ -2226,29 +2585,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 2.574
+          "time_ms": 2.5904
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 3.2782
+          "time_ms": 3.3603
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 3.1102
+          "time_ms": 3.3097
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for csr64_sptrsv_spsm_2d_128"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214159, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 3.0368
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 3.9081
+          "time_ms": 3.9073
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for csr64_sptrsv_spsm_2d_128"
         }
       }
     },
@@ -2256,29 +2623,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 154.9189
+          "time_ms": 156.4476
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 128.0017
+          "time_ms": 130.4239
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 134.5365
+          "time_ms": 133.4295
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for csr64_sparse_direct_2d_64"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214162, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 164.6109
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 168.4127
+          "time_ms": 168.8229
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for csr64_sparse_direct_2d_64"
         }
       }
     },
@@ -2286,29 +2661,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 8.4616
+          "time_ms": 8.4748
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 4.961
+          "time_ms": 4.924
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 5.1008
+          "time_ms": 5.2441
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm has no native GPU sparse direct LDL^T/LU/QR solver"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214168, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 11.4051
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 6.863
+          "time_ms": 7.0842
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm has no native GPU sparse direct LDL^T/LU/QR solver"
         }
       }
     },
@@ -2316,29 +2699,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 11.2976
+          "time_ms": 11.3636
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 7.9018
+          "time_ms": 8.0032
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 8.5471
+          "time_ms": 8.7511
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm has no native GPU sparse direct LDL^T/LU/QR solver"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214174, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 13.6582
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 9.9125
+          "time_ms": 10.388
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm has no native GPU sparse direct LDL^T/LU/QR solver"
         }
       }
     },
@@ -2346,29 +2737,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 104.1851
+          "time_ms": 104.2196
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 118.2486
+          "time_ms": 120.1428
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 126.8261
+          "time_ms": 125.6882
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm has no native GPU sparse direct LDL^T/LU/QR solver"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214180, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 106.4403
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 157.4596
+          "time_ms": 158.3143
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm has no native GPU sparse direct LDL^T/LU/QR solver"
         }
       }
     },
@@ -2376,29 +2775,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 23.3591
+          "time_ms": 23.4423
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 28.3654
+          "time_ms": 28.1303
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 29.5452
+          "time_ms": 30.1781
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for batched_sparse_direct_32x32"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214186, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 25.718
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 34.4133
+          "time_ms": 35.1178
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for batched_sparse_direct_32x32"
         }
       }
     },
@@ -2406,29 +2813,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 7.2565
+          "time_ms": 7.0913
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 8.1128
+          "time_ms": 8.1855
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 8.4044
+          "time_ms": 8.3311
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for sparse_schur_hybrid_2d_64"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214282, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 10.5416
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 13.9706
+          "time_ms": 14.1951
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for sparse_schur_hybrid_2d_64"
         }
       }
     },
@@ -2445,20 +2860,28 @@
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "Mixed-precision f32->f64 sparse iterative refinement targets f64 precision only"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not expose a drop-in mixed-precision iterative refinement API matching mixed_ir_sparse_cholesky_2d_128"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214288, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 9.1543
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 12.5463
+          "time_ms": 12.1413
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not expose a drop-in mixed-precision iterative refinement API matching mixed_ir_sparse_cholesky_2d_128"
         }
       }
     },
@@ -2466,29 +2889,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 1.4682
+          "time_ms": 1.4835
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 2.4077
+          "time_ms": 2.2657
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 2.1849
+          "time_ms": 2.2435
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for banded_gtsv2_gpsv_64k"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214309, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 2.2947
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 3.8087
+          "time_ms": 3.8293
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for banded_gtsv2_gpsv_64k"
         }
       }
     },
@@ -2496,33 +2927,42 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 32.3461,
+          "time_ms": 32.3669,
           "iterations": 156
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 71.7996,
+          "time_ms": 70.1146,
           "iterations": 156
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 75.7253,
+          "time_ms": 75.2589,
           "iterations": 156
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a built-in GPU Krylov iterative solver API for krylov_gmres_2d_128"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214334, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 71.9731,
+          "iterations": 200
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 127.4204,
+          "time_ms": 125.5545,
           "iterations": 200
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a built-in GPU Krylov iterative solver API for krylov_gmres_2d_128"
         }
       }
     },
@@ -2530,33 +2970,42 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 32.3105,
+          "time_ms": 32.6471,
           "iterations": 156
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 73.8222,
+          "time_ms": 72.5733,
           "iterations": 156
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 75.6569,
+          "time_ms": 76.0994,
           "iterations": 156
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a built-in GPU Krylov iterative solver API for krylov_fgmres_2d_128"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214342, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 74.5618,
+          "iterations": 200
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 129.863,
+          "time_ms": 125.787,
           "iterations": 200
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a built-in GPU Krylov iterative solver API for krylov_fgmres_2d_128"
         }
       }
     },
@@ -2564,33 +3013,42 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 5.9936,
+          "time_ms": 6.0322,
           "iterations": 15
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 10.8069,
+          "time_ms": 10.9688,
           "iterations": 15
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 11.7936,
+          "time_ms": 11.495,
           "iterations": 15
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a built-in GPU Krylov iterative solver API for krylov_bicgstab_2d_128"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214350, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 12.3859,
+          "iterations": 23
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 19.2853,
+          "time_ms": 18.8946,
           "iterations": 23
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a built-in GPU Krylov iterative solver API for krylov_bicgstab_2d_128"
         }
       }
     },
@@ -2598,33 +3056,42 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 10.5756,
+          "time_ms": 10.5299,
           "iterations": 56
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 18.0604,
+          "time_ms": 18.0913,
           "iterations": 56
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 20.3347,
+          "time_ms": 20.3209,
           "iterations": 56
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a built-in GPU Krylov iterative solver API for krylov_minres_2d_128"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214358, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 21.5728,
+          "iterations": 83
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 33.4688,
+          "time_ms": 33.4024,
           "iterations": 83
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a built-in GPU Krylov iterative solver API for krylov_minres_2d_128"
         }
       }
     },
@@ -2632,33 +3099,42 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 20.009,
+          "time_ms": 19.9481,
           "iterations": 60
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 32.2639,
+          "time_ms": 35.7287,
           "iterations": 60
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 35.8106,
+          "time_ms": 35.8352,
           "iterations": 60
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a built-in GPU Krylov iterative solver API for krylov_fcg_2d_128"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214366, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 31.3379,
+          "iterations": 85
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 59.8921,
+          "time_ms": 56.9474,
           "iterations": 85
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a built-in GPU Krylov iterative solver API for krylov_fcg_2d_128"
         }
       }
     },
@@ -2666,29 +3142,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 51.7644
+          "time_ms": 51.7652
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 114.8789
+          "time_ms": 112.0578
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 128.8679
+          "time_ms": 126.9501
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a built-in GPU Krylov iterative solver API for krylov_lsqr_lsmr_2d_64"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214394, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 61.4363
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 157.1873
+          "time_ms": 156.272
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a built-in GPU Krylov iterative solver API for krylov_lsqr_lsmr_2d_64"
         }
       }
     },
@@ -2696,33 +3180,42 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 45.0327,
+          "time_ms": 44.1973,
           "iterations": 193
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 112.1399,
+          "time_ms": 112.9483,
           "iterations": 200
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 123.6298,
+          "time_ms": 121.04,
           "iterations": 200
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a built-in GPU Krylov iterative solver API for krylov_idrs_2d_128"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214434, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 67.7685,
+          "iterations": 247
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 174.0405,
+          "time_ms": 174.0039,
           "iterations": 247
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a built-in GPU Krylov iterative solver API for krylov_idrs_2d_128"
         }
       }
     },
@@ -2730,33 +3223,42 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 14.0102,
+          "time_ms": 14.1576,
           "iterations": 10
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 18.2467,
+          "time_ms": 17.9502,
           "iterations": 10
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 19.1627,
+          "time_ms": 18.4062,
           "iterations": 10
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a matching native GPU preconditioner / AMG / smoother API for precond_amg_pcg_2d_256"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214445, still claiming 1 buffer(s))\\n  skipped `ScanAddOffsetsU32Kernel`: it needed memory ManagedMemoryId { value: 204839 }, which carried the failure\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 22.2202,
+          "iterations": 10
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 30.8401,
+          "time_ms": 31.3314,
           "iterations": 10
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a matching native GPU preconditioner / AMG / smoother API for precond_amg_pcg_2d_256"
         }
       }
     },
@@ -2764,33 +3266,42 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 21.9017,
+          "time_ms": 22.0745,
           "iterations": 14
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 34.2356,
+          "time_ms": 33.0935,
           "iterations": 14
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 36.9802,
+          "time_ms": 35.5659,
           "iterations": 14
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a matching native GPU preconditioner / AMG / smoother API for precond_schwarz_ras_2d_128"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214451, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 34.787,
+          "iterations": 20
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 52.0402,
+          "time_ms": 50.431,
           "iterations": 20
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a matching native GPU preconditioner / AMG / smoother API for precond_schwarz_ras_2d_128"
         }
       }
     },
@@ -2798,33 +3309,42 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 22.6674,
+          "time_ms": 22.7998,
           "iterations": 40
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 30.872,
+          "time_ms": 31.0867,
           "iterations": 40
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 34.3835,
+          "time_ms": 34.2736,
           "iterations": 40
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a matching native GPU preconditioner / AMG / smoother API for precond_ic0_pcg_2d_128"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214454, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 31.3791,
+          "iterations": 50
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 37.8519,
+          "time_ms": 37.2241,
           "iterations": 50
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a matching native GPU preconditioner / AMG / smoother API for precond_ic0_pcg_2d_128"
         }
       }
     },
@@ -2832,33 +3352,42 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 23.3582,
+          "time_ms": 23.7794,
           "iterations": 29
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 27.842,
+          "time_ms": 28.6004,
           "iterations": 29
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 31.4372,
+          "time_ms": 31.1799,
           "iterations": 29
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a matching native GPU preconditioner / AMG / smoother API for precond_ilu0_gmres_2d_128"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214457, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 35.9603,
+          "iterations": 43
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 47.395,
+          "time_ms": 46.5399,
           "iterations": 43
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a matching native GPU preconditioner / AMG / smoother API for precond_ilu0_gmres_2d_128"
         }
       }
     },
@@ -2866,29 +3395,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 4.4697
+          "time_ms": 4.255
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 4.802
+          "time_ms": 4.0068
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 5.4968
+          "time_ms": 6.2026
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a matching native GPU preconditioner / AMG / smoother API for precond_par_ic0_ilu0_2d_128"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214460, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 5.4905
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 4.6013
+          "time_ms": 4.3843
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a matching native GPU preconditioner / AMG / smoother API for precond_par_ic0_ilu0_2d_128"
         }
       }
     },
@@ -2896,29 +3433,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 7.7405
+          "time_ms": 7.7767
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 8.7646
+          "time_ms": 8.6553
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 9.1316
+          "time_ms": 9.3447
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a matching native GPU preconditioner / AMG / smoother API for precond_ick_iluk_ilut_2d_64"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214466, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 8.6199
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 8.8497
+          "time_ms": 7.8838
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a matching native GPU preconditioner / AMG / smoother API for precond_ick_iluk_ilut_2d_64"
         }
       }
     },
@@ -2926,29 +3471,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 3.0031
+          "time_ms": 3.0978
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 3.9477
+          "time_ms": 3.3736
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 3.8849
+          "time_ms": 4.333
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a matching native GPU preconditioner / AMG / smoother API for precond_spai_ainv_2d_64"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214472, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 5.7343
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 5.9721
+          "time_ms": 6.071
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a matching native GPU preconditioner / AMG / smoother API for precond_spai_ainv_2d_64"
         }
       }
     },
@@ -2956,29 +3509,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 2.0787
+          "time_ms": 2.1154
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 22.575
+          "time_ms": 23.7592
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 18.3547
+          "time_ms": 18.1216
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a matching native GPU preconditioner / AMG / smoother API for precond_block_jacobi_bsr_2d_64"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214475, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 3.1504
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 25.8071
+          "time_ms": 24.2083
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a matching native GPU preconditioner / AMG / smoother API for precond_block_jacobi_bsr_2d_64"
         }
       }
     },
@@ -2986,29 +3547,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 1.4439
+          "time_ms": 1.4619
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 2.8139
+          "time_ms": 2.7067
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 3.101
+          "time_ms": 2.979
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a matching native GPU preconditioner / AMG / smoother API for smoothers_cheb_l1_mcgs_2d_128"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214484, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 1.635
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 3.2941
+          "time_ms": 3.3505
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a matching native GPU preconditioner / AMG / smoother API for smoothers_cheb_l1_mcgs_2d_128"
         }
       }
     },
@@ -3016,29 +3585,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 14.824
+          "time_ms": 15.0419
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 16.5028
+          "time_ms": 16.4362
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 16.7123
+          "time_ms": 16.3923
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not expose a standalone native GPU graph ordering or equilibration API for ordering_rcm_mc_kway_2d_128"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214489, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 15.515
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 16.3022
+          "time_ms": 15.875
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not expose a standalone native GPU graph ordering or equilibration API for ordering_rcm_mc_kway_2d_128"
         }
       }
     },
@@ -3046,29 +3623,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 1.8562
+          "time_ms": 1.6204
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 2.594
+          "time_ms": 2.739
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 2.8545
+          "time_ms": 2.9839
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not expose a standalone native GPU graph ordering or equilibration API for equilibration_ruiz_mc64_2d_64"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214513, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 2.2536
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 3.0923
+          "time_ms": 2.8271
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not expose a standalone native GPU graph ordering or equilibration API for equilibration_ruiz_mc64_2d_64"
         }
       }
     },
@@ -3076,29 +3661,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 48.545
+          "time_ms": 48.9651
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 84.3528
+          "time_ms": 84.7327
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 92.1558
+          "time_ms": 92.6052
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a built-in sparse iterative eigensolver API for sparse_lobpcg_2d_64"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214522, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 78.1749
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 135.9869
+          "time_ms": 142.8002
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a built-in sparse iterative eigensolver API for sparse_lobpcg_2d_64"
         }
       }
     },
@@ -3106,29 +3699,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 25.7778
+          "time_ms": 25.7823
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 44.9168
+          "time_ms": 44.8002
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 48.1613
+          "time_ms": 47.6971
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a built-in sparse iterative eigensolver API for sparse_lanczos_2d_64"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214545, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 36.2428
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 58.7282
+          "time_ms": 59.9899
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a built-in sparse iterative eigensolver API for sparse_lanczos_2d_64"
         }
       }
     },
@@ -3136,29 +3737,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 19.5819
+          "time_ms": 19.6145
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 33.49
+          "time_ms": 31.9653
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 35.5824
+          "time_ms": 35.202
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a built-in sparse iterative eigensolver API for sparse_arnoldi_2d_64"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214565, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 26.4756
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 45.346
+          "time_ms": 45.3101
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a built-in sparse iterative eigensolver API for sparse_arnoldi_2d_64"
         }
       }
     },
@@ -3166,29 +3775,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 47.4467
+          "time_ms": 47.099
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 74.544
+          "time_ms": 74.7545
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 80.5435
+          "time_ms": 80.9226
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a built-in sparse iterative eigensolver API for sparse_shift_invert_2d_48"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214579, still claiming 1 buffer(s))\\n  skipped `ScanAddOffsetsU32Kernel`: it needed memory ManagedMemoryId { value: 204947 }, which carried the failure\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 46.5194
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 83.5161
+          "time_ms": 81.7
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not ship a built-in sparse iterative eigensolver API for sparse_shift_invert_2d_48"
         }
       }
     },
@@ -3196,29 +3813,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 19.3827
+          "time_ms": 19.3579
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 19.8996
+          "time_ms": 19.9561
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 20.2984
+          "time_ms": 20.0652
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native randomized low-rank, tensor decomposition, or stochastic trace API"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214594, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 37.1816
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 45.8506
+          "time_ms": 44.2699
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native randomized low-rank, tensor decomposition, or stochastic trace API"
         }
       }
     },
@@ -3226,29 +3851,37 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 2.0882
+          "time_ms": 2.0847
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 3.6191
+          "time_ms": 3.6048
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 4.0378
+          "time_ms": 3.9264
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native randomized low-rank, tensor decomposition, or stochastic trace API"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214653, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 7.316
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 4.6869
+          "time_ms": 4.5151
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native randomized low-rank, tensor decomposition, or stochastic trace API"
         }
       }
     },
@@ -3256,33 +3889,42 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 0.8917,
+          "time_ms": 0.8962,
           "iterations": 10
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 1.6116,
+          "time_ms": 1.6351,
           "iterations": 10
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 1.7728,
+          "time_ms": 1.6701,
           "iterations": 10
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native randomized low-rank, tensor decomposition, or stochastic trace API"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214660, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 1.7339,
+          "iterations": 10
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 1.5612,
+          "time_ms": 1.631,
           "iterations": 10
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native randomized low-rank, tensor decomposition, or stochastic trace API"
         }
       }
     },
@@ -3290,689 +3932,873 @@
       "f32": {
         "libresparse_hip": {
           "status": "ok",
-          "time_ms": 5.7276
+          "time_ms": 6.1252
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 9.0795
+          "time_ms": 8.9595
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 9.6553
+          "time_ms": 9.9709
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native randomized low-rank, tensor decomposition, or stochastic trace API"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214669, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 17.1709
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 12.015
+          "time_ms": 11.5156
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native randomized low-rank, tensor decomposition, or stochastic trace API"
         }
       }
     },
     "tensor_hosvd_hooi_64": {
       "f32": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"The device is poisoned\\nCaused by:\\n  hipEventSynchronize failed with status 700\\nBacktrace:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 108.9886
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 231.0682
+          "time_ms": 226.9982
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 236.1373
+          "time_ms": 241.0587
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native randomized low-rank, tensor decomposition, or stochastic trace API"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214674, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 118.3677
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 237.5965
+          "time_ms": 230.9076
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native randomized low-rank, tensor decomposition, or stochastic trace API"
         }
       }
     },
     "tensor_cp_als_tt_64": {
       "f32": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #206776, still claiming 4 buffer(s))\\n  skipped `ReduceSumSqrtFinalKernel`: it needed memory ManagedMemoryId { value: 202972 }, which carried the failure\\n  skipped `Nrm2Stage1Kernel`: it needed memory ManagedMemoryId { value: 202965 }, which carried the failure\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMemcpyHtoDAsync failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 29.362
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 43.5064
+          "time_ms": 44.8074
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 46.6774
+          "time_ms": 46.113
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native randomized low-rank, tensor decomposition, or stochastic trace API"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214687, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 47.9423
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 70.6355
+          "time_ms": 64.1524
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native randomized low-rank, tensor decomposition, or stochastic trace API"
         }
       }
     },
     "trace_hutchpp_slq_2d_64": {
       "f32": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #206782, still claiming 4 buffer(s))\\n  skipped `SplitkReduceVec4Kernel`: it needed memory ManagedMemoryId { value: 202999 }, which carried the failure\\n  skipped `GemmTile64x32Vec4Kernel`: it needed memory ManagedMemoryId { value: 202997 }, which carried the failure\\n  skipped `CsrSpmmCol8Kernel`: it needed memory ManagedMemoryId { value: 202993 }, which carried the failure\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMemcpyHtoDAsync failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 7300.4936
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 1601.6439
+          "time_ms": 1578.2889
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 1734.8558
+          "time_ms": 1702.7719
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native randomized low-rank, tensor decomposition, or stochastic trace API"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214698, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 7554.7352
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 1696.7976
+          "time_ms": 1675.9654
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native randomized low-rank, tensor decomposition, or stochastic trace API"
         }
       }
     },
     "trace_xtrace_xdiag_2d_64": {
       "f32": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #206795, still claiming 1 buffer(s))\\nCaused by:\\n  A launch error happened\\nCaused by:\\n  A compilation error happened during launch\\nCaused by:\\n  The device is poisoned, the kernel could not be loaded\\nCaused by:\\n  hipModuleLoadData failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 2.5507
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 3.7339
+          "time_ms": 3.637
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 4.054
+          "time_ms": 3.8463
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native randomized low-rank, tensor decomposition, or stochastic trace API"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214725, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 5.2547
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 7.0589
+          "time_ms": 7.2023
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native randomized low-rank, tensor decomposition, or stochastic trace API"
         }
       }
     },
     "matfun_expm_expmv_256": {
       "f32": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #206803, still claiming 1 buffer(s))\\nCaused by:\\n  A launch error happened\\nCaused by:\\n  A compilation error happened during launch\\nCaused by:\\n  The device is poisoned, the kernel could not be loaded\\nCaused by:\\n  hipModuleLoadData failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 164.9172
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 190.8854
+          "time_ms": 187.2918
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 201.8375
+          "time_ms": 202.7275
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native matrix function, control equation, or nonlinear optimization solver API"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214734, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 195.0081
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 228.6089
+          "time_ms": 219.6741
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native matrix function, control equation, or nonlinear optimization solver API"
         }
       }
     },
     "matfun_sqrtm_polar_logm_powm_128": {
       "f32": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #206825, still claiming 2 buffer(s))\\nCaused by:\\n  A launch error happened\\nCaused by:\\n  A compilation error happened during launch\\nCaused by:\\n  The device is poisoned, the kernel could not be loaded\\nCaused by:\\n  hipModuleLoadData failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 28.9468
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 84.9252
+          "time_ms": 71.2543
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 83.6193
+          "time_ms": 98.5927
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native matrix function, control equation, or nonlinear optimization solver API"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214746, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 46.35
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 106.5937
+          "time_ms": 112.3832
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native matrix function, control equation, or nonlinear optimization solver API"
         }
       }
     },
     "control_sylv_lyap_riccati_128": {
       "f32": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #206827, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMemcpyHtoDAsync failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 13.7749
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 22.5301
+          "time_ms": 23.918
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 23.7041
+          "time_ms": 23.8491
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native matrix function, control equation, or nonlinear optimization solver API"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214796, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 19.6214
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 30.3612
+          "time_ms": 28.5
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native matrix function, control equation, or nonlinear optimization solver API"
         }
       }
     },
     "control_sparse_lyap_2d_32": {
       "f32": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #206841, still claiming 1 buffer(s))\\nCaused by:\\n  A launch error happened\\nCaused by:\\n  A compilation error happened during launch\\nCaused by:\\n  The device is poisoned, the kernel could not be loaded\\nCaused by:\\n  hipModuleLoadData failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 64.3269
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 93.7098
+          "time_ms": 97.2763
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 106.78
+          "time_ms": 104.4572
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native matrix function, control equation, or nonlinear optimization solver API"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214813, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 102.7604
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 205.2326
+          "time_ms": 204.0055
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native matrix function, control equation, or nonlinear optimization solver API"
         }
       }
     },
     "opt_lm_dogleg_nlls_256": {
       "f32": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #206856, still claiming 2 buffer(s))\\nCaused by:\\n  A launch error happened\\nCaused by:\\n  A compilation error happened during launch\\nCaused by:\\n  The device is poisoned, the kernel could not be loaded\\nCaused by:\\n  hipModuleLoadData failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 9.1719
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 21.9929
+          "time_ms": 21.9137
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 23.3375
+          "time_ms": 23.4454
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native matrix function, control equation, or nonlinear optimization solver API"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214841, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 10.3458
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 20.5127
+          "time_ms": 20.0554
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native matrix function, control equation, or nonlinear optimization solver API"
         }
       }
     },
     "opt_jfnk_anderson_2d_32": {
       "f32": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #206881, still claiming 2 buffer(s))\\n  skipped `Nrm2Stage1Kernel`: it needed memory ManagedMemoryId { value: 203309 }, which carried the failure\\nCaused by:\\n  A launch error happened\\nCaused by:\\n  A compilation error happened during launch\\nCaused by:\\n  The device is poisoned, the kernel could not be loaded\\nCaused by:\\n  hipModuleLoadData failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 17.0598
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 31.9621
+          "time_ms": 32.077
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 36.0548
+          "time_ms": 35.7651
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native matrix function, control equation, or nonlinear optimization solver API"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214891, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 22.4607
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 40.3638
+          "time_ms": 39.125
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native matrix function, control equation, or nonlinear optimization solver API"
         }
       }
     },
     "opt_admm_qp_256": {
       "f32": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #206882, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMemcpyHtoDAsync failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 6.4464
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 6.5949
+          "time_ms": 6.9288
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 7.1603
+          "time_ms": 7.158
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native matrix function, control equation, or nonlinear optimization solver API"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214895, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 6.9439
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 7.9788
+          "time_ms": 8.1638
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) does not provide a native matrix function, control equation, or nonlinear optimization solver API"
         }
       }
     },
     "complex_blas12_gemm_1024": {
       "f32": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #206903, still claiming 1 buffer(s))\\nCaused by:\\n  A launch error happened\\nCaused by:\\n  A compilation error happened during launch\\nCaused by:\\n  The device is poisoned, the kernel could not be loaded\\nCaused by:\\n  hipModuleLoadData failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 25.6422
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 26.1965
+          "time_ms": 26.0863
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 27.2055
+          "time_ms": 26.6493
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for complex_blas12_gemm_1024"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214928, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 197.3572
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 196.3217
+          "time_ms": 196.5715
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for complex_blas12_gemm_1024"
         }
       }
     },
     "complex_dense_direct_1024": {
       "f32": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #206916, still claiming 3 buffer(s))\\nCaused by:\\n  A launch error happened\\nCaused by:\\n  A compilation error happened during launch\\nCaused by:\\n  The device is poisoned, the kernel could not be loaded\\nCaused by:\\n  hipModuleLoadData failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 21.7154
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 34.7706
+          "time_ms": 34.5994
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 36.9509
+          "time_ms": 36.8541
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for complex_dense_direct_1024"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #214942, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 45.5332
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 57.1104
+          "time_ms": 58.1749
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for complex_dense_direct_1024"
         }
       }
     },
     "complex_dense_spectral_256": {
       "f32": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #207449, still claiming 7 buffer(s))\\nCaused by:\\n  A launch error happened\\nCaused by:\\n  A compilation error happened during launch\\nCaused by:\\n  The device is poisoned, the kernel could not be loaded\\nCaused by:\\n  hipModuleLoadData failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 48.9679
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 105.2856
+          "time_ms": 107.0573
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 120.2699
+          "time_ms": 116.4497
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for complex_dense_spectral_256"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #215025, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 73.4595
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 143.6527
+          "time_ms": 143.5851
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for complex_dense_spectral_256"
         }
       }
     },
     "complex_csr_spmv_spmm_2d_128": {
       "f32": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #207451, still claiming 9 buffer(s))\\n  skipped `ScanAddOffsetsToI32SummaryKernel`: it needed memory ManagedMemoryId { value: 203677 }, which carried the failure\\n  skipped `ScanBlockU32Kernel`: it needed memory ManagedMemoryId { value: 203672 }, which carried the failure\\n  skipped `SpgemmSymbolicCountSmemKernel`: it needed memory ManagedMemoryId { value: 203645 }, which carried the failure\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMemcpyHtoDAsync failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 3.4573
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 4.4031
+          "time_ms": 4.2862
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 4.5179
+          "time_ms": 4.6535
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for complex_csr_spmv_spmm_2d_128"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #215591, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 4.9555
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 5.1422
+          "time_ms": 4.3352
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for complex_csr_spmv_spmm_2d_128"
         }
       }
     },
     "complex_formats_bsr_csc_i64": {
       "f32": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #207481, still claiming 2 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMemcpyHtoDAsync failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 0.5332
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.7867
+          "time_ms": 0.832
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 1.0751
+          "time_ms": 0.8552
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for complex_formats_bsr_csc_i64"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #215597, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 0.6412
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 0.8993
+          "time_ms": 0.9314
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for complex_formats_bsr_csc_i64"
         }
       }
     },
     "complex_sparse_direct_2d_48": {
       "f32": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #207492, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMemcpyHtoDAsync failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 30.8533
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 31.3362
+          "time_ms": 32.0655
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 34.6485
+          "time_ms": 34.6311
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for complex_sparse_direct_2d_48"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #215621, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 40.377
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 40.9123
+          "time_ms": 40.6541
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for complex_sparse_direct_2d_48"
         }
       }
     },
     "complex_sparse_direct_64_2d_32": {
       "f32": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #207500, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMemcpyHtoDAsync failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 17.7769
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 21.4974
+          "time_ms": 18.3787
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 21.9134
+          "time_ms": 19.8619
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for complex_sparse_direct_64_2d_32"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #215631, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 23.324
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 22.8418
+          "time_ms": 19.7606
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for complex_sparse_direct_64_2d_32"
         }
       }
     },
     "complex_krylov_2d_64": {
       "f32": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #207504, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMemcpyHtoDAsync failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 30.5347
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 49.3192
+          "time_ms": 50.2454
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 58.0784
+          "time_ms": 54.9946
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for complex_krylov_2d_64"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #215635, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 49.8931
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 97.2669
+          "time_ms": 97.2182
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for complex_krylov_2d_64"
         }
       }
     },
     "complex_banded_zgtsv2_zgpsv": {
       "f32": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
+          "status": "ok",
+          "time_ms": 4.4442
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 5.6221
+          "time_ms": 5.6804
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 5.6575
+          "time_ms": 5.7227
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for complex_banded_zgtsv2_zgpsv"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "device sync failed: The device is poisoned\nCaused by:\n  hipStreamSynchronize failed with status 700\nBacktrace:\nNo backtrace available"
+          "status": "ok",
+          "time_ms": 16.0703
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 11.8067
+          "time_ms": 10.0769
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for complex_banded_zgtsv2_zgpsv"
         }
       }
     },
     "complex_matfun_128": {
       "f32": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #207558, still claiming 1 buffer(s))\\nCaused by:\\n  A launch error happened\\nCaused by:\\n  A compilation error happened during launch\\nCaused by:\\n  The device is poisoned, the kernel could not be loaded\\nCaused by:\\n  hipModuleLoadData failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 227.2551
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 232.33
+          "time_ms": 229.3286
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 242.3948
+          "time_ms": 243.9348
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for complex_matfun_128"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #215705, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 315.1497
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 358.172
+          "time_ms": 360.6471
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "No single-call native AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) API equivalent for complex_matfun_128"
         }
       }
     },
     "distributed_single_rank_2d_128": {
       "f32": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #207559, still claiming 4 buffer(s))\\n  skipped `InvertDiagKernel`: it needed memory ManagedMemoryId { value: 204124 }, which carried the failure\\n  skipped `ExtractDiagKernel`: it needed memory ManagedMemoryId { value: 204118 }, which carried the failure\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMemcpyHtoDAsync failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 39.9502
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 53.8326
+          "time_ms": 54.2625
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 61.5106
+          "time_ms": 60.8
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) single-node math library does not provide a native distributed Krylov communicator API"
         }
       },
       "f64": {
         "libresparse_hip": {
-          "status": "error",
-          "reason": "called `Result::unwrap()` on an `Err` value: DeviceError(\"Several failures at once\\nCaused by:\\n  The bytes were never written (failure #215717, still claiming 1 buffer(s))\\nCaused by:\\n  An IO error happened\\nCaused by:\\n  The device is poisoned: hipMalloc failed with status 700\\nBacktrace:\\nNo backtrace available\\nAsked at:\\nNo backtrace available\")"
+          "status": "ok",
+          "time_ms": 78.2876
         },
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 110.0455
+          "time_ms": 106.8019
         },
         "libresparse_wgpu_wgsl": {
           "status": "unsupported",
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
+        },
+        "native_rocm": {
+          "status": "unsupported",
+          "reason": "AMD ROCm (rocBLAS/rocSPARSE/rocSOLVER) single-node math library does not provide a native distributed Krylov communicator API"
         }
       }
     }

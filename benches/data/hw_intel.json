@@ -13,8 +13,8 @@
     "os": "Linux 7.0.0-56-generic",
     "arch": "x86_64",
     "driver": "Mesa ANV 26.2.4-1ubuntu1~26.04.1",
-    "timestamp": "2026-12-30T02:31:24Z",
-    "git_sha": "c01bb21"
+    "timestamp": "2026-12-30T03:42:53Z",
+    "git_sha": "350a7e9"
   },
   "workloads": [
     {
@@ -157,17 +157,18 @@
       "f32": {
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 80.9194,
-          "gflops": 212.308
+          "time_ms": 80.9843,
+          "gflops": 212.138
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 78.4183,
-          "gflops": 219.08
+          "time_ms": 78.9914,
+          "gflops": 217.49
         },
         "native_onemkl_gpu": {
-          "status": "error",
-          "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+          "status": "ok",
+          "time_ms": 24.0703,
+          "gflops": 713.738
         }
       },
       "f64": {
@@ -180,8 +181,8 @@
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_onemkl_gpu": {
-          "status": "error",
-          "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+          "status": "unsupported",
+          "reason": "Intel GPU device does not expose hardware sycl::aspect::fp64"
         }
       }
     },
@@ -189,17 +190,18 @@
       "f32": {
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 62.9402,
-          "gflops": 136.478
+          "time_ms": 62.8375,
+          "gflops": 136.701
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 65.0461,
-          "gflops": 132.059
+          "time_ms": 65.3518,
+          "gflops": 131.441
         },
         "native_onemkl_gpu": {
-          "status": "error",
-          "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+          "status": "ok",
+          "time_ms": 12.1239,
+          "gflops": 708.511
         }
       },
       "f64": {
@@ -212,8 +214,8 @@
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_onemkl_gpu": {
-          "status": "error",
-          "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+          "status": "unsupported",
+          "reason": "Intel GPU device does not expose hardware sycl::aspect::fp64"
         }
       }
     },
@@ -221,17 +223,18 @@
       "f32": {
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 42.1013,
-          "gflops": 74.386
+          "time_ms": 42.0374,
+          "gflops": 74.499
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 40.202,
-          "gflops": 77.9
+          "time_ms": 40.1742,
+          "gflops": 77.954
         },
         "native_onemkl_gpu": {
-          "status": "error",
-          "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+          "status": "ok",
+          "time_ms": 16.9259,
+          "gflops": 185.027
         }
       },
       "f64": {
@@ -244,8 +247,8 @@
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_onemkl_gpu": {
-          "status": "error",
-          "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+          "status": "unsupported",
+          "reason": "Intel GPU device does not expose hardware sycl::aspect::fp64"
         }
       }
     },
@@ -253,17 +256,18 @@
       "f32": {
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 83.2875,
-          "gflops": 71.98
+          "time_ms": 83.11,
+          "gflops": 72.134
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 78.2915,
-          "gflops": 76.574
+          "time_ms": 78.5775,
+          "gflops": 76.295
         },
         "native_onemkl_gpu": {
-          "status": "error",
-          "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+          "status": "ok",
+          "time_ms": 28.0027,
+          "gflops": 214.089
         }
       },
       "f64": {
@@ -276,8 +280,8 @@
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_onemkl_gpu": {
-          "status": "error",
-          "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+          "status": "unsupported",
+          "reason": "Intel GPU device does not expose hardware sycl::aspect::fp64"
         }
       }
     },
@@ -285,17 +289,18 @@
       "f32": {
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 115.3776,
-          "gflops": 99.267
+          "time_ms": 115.3151,
+          "gflops": 99.321
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 103.8872,
-          "gflops": 110.247
+          "time_ms": 102.9502,
+          "gflops": 111.25
         },
         "native_onemkl_gpu": {
-          "status": "error",
-          "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+          "status": "ok",
+          "time_ms": 39.5493,
+          "gflops": 289.594
         }
       },
       "f64": {
@@ -308,8 +313,8 @@
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_onemkl_gpu": {
-          "status": "error",
-          "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+          "status": "unsupported",
+          "reason": "Intel GPU device does not expose hardware sycl::aspect::fp64"
         }
       }
     },
@@ -317,17 +322,18 @@
       "f32": {
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 2.8893,
-          "gb_s": 46.454
+          "time_ms": 2.9504,
+          "gb_s": 45.492
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 2.9986,
-          "gb_s": 44.76
+          "time_ms": 3.0106,
+          "gb_s": 44.581
         },
         "native_onemkl_gpu": {
-          "status": "error",
-          "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+          "status": "ok",
+          "time_ms": 2.8657,
+          "gb_s": 46.835
         }
       },
       "f64": {
@@ -340,8 +346,8 @@
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_onemkl_gpu": {
-          "status": "error",
-          "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+          "status": "unsupported",
+          "reason": "Intel GPU device does not expose hardware sycl::aspect::fp64"
         }
       }
     },
@@ -349,17 +355,18 @@
       "f32": {
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 1.8847,
-          "gb_s": 18.31
+          "time_ms": 1.4169,
+          "gb_s": 24.355
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 1.6357,
-          "gb_s": 21.097
+          "time_ms": 1.5644,
+          "gb_s": 22.059
         },
         "native_onemkl_gpu": {
-          "status": "error",
-          "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+          "status": "ok",
+          "time_ms": 0.9512,
+          "gb_s": 36.278
         }
       },
       "f64": {
@@ -372,8 +379,8 @@
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_onemkl_gpu": {
-          "status": "error",
-          "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+          "status": "unsupported",
+          "reason": "Intel GPU device does not expose hardware sycl::aspect::fp64"
         }
       }
     },
@@ -381,17 +388,18 @@
       "f32": {
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 1.6975,
-          "gflops": 12.316
+          "time_ms": 1.3309,
+          "gflops": 15.708
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 1.7221,
-          "gflops": 12.14
+          "time_ms": 2.1411,
+          "gflops": 9.764
         },
         "native_onemkl_gpu": {
-          "status": "error",
-          "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+          "status": "ok",
+          "time_ms": 2.1105,
+          "gflops": 9.906
         }
       },
       "f64": {
@@ -404,8 +412,8 @@
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_onemkl_gpu": {
-          "status": "error",
-          "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+          "status": "unsupported",
+          "reason": "Intel GPU device does not expose hardware sycl::aspect::fp64"
         }
       }
     },
@@ -413,15 +421,15 @@
       "f32": {
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 1.5939
+          "time_ms": 1.5721
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 2.9262
+          "time_ms": 2.4418
         },
         "native_onemkl_gpu": {
-          "status": "error",
-          "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+          "status": "unsupported",
+          "reason": "oneMKL SYCL GPU matmat (SpGEMM) requires separate matmat_descr staging; not enabled on this runner"
         }
       },
       "f64": {
@@ -434,8 +442,8 @@
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_onemkl_gpu": {
-          "status": "error",
-          "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+          "status": "unsupported",
+          "reason": "Intel GPU device does not expose hardware sycl::aspect::fp64"
         }
       }
     },
@@ -443,15 +451,15 @@
       "f32": {
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 8.0216
+          "time_ms": 8.1462
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 7.2741
+          "time_ms": 7.3233
         },
         "native_onemkl_gpu": {
-          "status": "error",
-          "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+          "status": "unsupported",
+          "reason": "Intel oneMKL GPU (SYCL/Level-Zero) has no GPU sparse direct Cholesky/LDLT solver (PARDISO is CPU-only)"
         }
       },
       "f64": {
@@ -464,8 +472,8 @@
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_onemkl_gpu": {
-          "status": "error",
-          "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+          "status": "unsupported",
+          "reason": "Intel GPU device does not expose hardware sycl::aspect::fp64"
         }
       }
     },
@@ -473,17 +481,17 @@
       "f32": {
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 55.6346,
+          "time_ms": 63.4888,
           "iterations": 150
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 65.8604,
+          "time_ms": 61.4155,
           "iterations": 150
         },
         "native_onemkl_gpu": {
-          "status": "error",
-          "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+          "status": "unsupported",
+          "reason": "Intel oneMKL SYCL GPU has no built-in GPU Krylov PCG solver API (RCI ISS is CPU-only)"
         }
       },
       "f64": {
@@ -496,8 +504,8 @@
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_onemkl_gpu": {
-          "status": "error",
-          "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+          "status": "unsupported",
+          "reason": "Intel GPU device does not expose hardware sycl::aspect::fp64"
         }
       }
     },
@@ -505,17 +513,18 @@
       "f32": {
         "libresparse_wgpu_spirv": {
           "status": "ok",
-          "time_ms": 1.6115,
-          "gflops": 20.822
+          "time_ms": 1.8558,
+          "gflops": 18.081
         },
         "libresparse_wgpu_wgsl": {
           "status": "ok",
-          "time_ms": 1.8435,
-          "gflops": 18.201
+          "time_ms": 1.7068,
+          "gflops": 19.659
         },
         "native_onemkl_gpu": {
-          "status": "error",
-          "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+          "status": "ok",
+          "time_ms": 1.9588,
+          "gflops": 17.13
         }
       },
       "f64": {
@@ -528,8 +537,8 @@
           "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
         },
         "native_onemkl_gpu": {
-          "status": "error",
-          "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+          "status": "unsupported",
+          "reason": "Intel GPU device does not expose hardware sycl::aspect::fp64"
         }
       }
     }

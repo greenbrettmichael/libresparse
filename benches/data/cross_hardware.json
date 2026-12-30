@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "suite": "core",
-  "generated_at": "2026-12-30T02:44:34Z",
-  "git_sha": "c01bb21",
+  "generated_at": "2026-12-30T04:11:20Z",
+  "git_sha": "350a7e9",
   "platform_order": [
     "nvidia",
     "amd",
@@ -131,8 +131,8 @@
         "os": "Linux 7.0.0-56-generic",
         "arch": "x86_64",
         "driver": "NVIDIA 595.112.07",
-        "timestamp": "2026-12-30T02:14:34Z",
-        "git_sha": "c01bb21"
+        "timestamp": "2026-12-30T03:54:41Z",
+        "git_sha": "350a7e9"
       },
       "contenders": [
         {
@@ -173,35 +173,35 @@
           "f32": {
             "libresparse_cuda": {
               "status": "ok",
-              "time_ms": 0.3218,
-              "gflops": 53383.141
+              "time_ms": 0.3211,
+              "gflops": 53500.175
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 0.4085,
-              "gflops": 42057.528
+              "time_ms": 0.4089,
+              "gflops": 42017.514
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 0.3992,
-              "gflops": 43033.804
+              "time_ms": 0.3592,
+              "gflops": 47831.739
             },
             "native_cuda": {
               "status": "ok",
-              "time_ms": 0.3152,
-              "gflops": 54506.909
+              "time_ms": 0.3168,
+              "gflops": 54233.665
             }
           },
           "f64": {
             "libresparse_cuda": {
               "status": "ok",
-              "time_ms": 13.4268,
-              "gflops": 1279.523
+              "time_ms": 13.4287,
+              "gflops": 1279.337
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 13.5646,
-              "gflops": 1266.523
+              "time_ms": 13.5677,
+              "gflops": 1266.232
             },
             "libresparse_wgpu_wgsl": {
               "status": "unsupported",
@@ -209,8 +209,8 @@
             },
             "native_cuda": {
               "status": "ok",
-              "time_ms": 14.1833,
-              "gflops": 1211.278
+              "time_ms": 15.2203,
+              "gflops": 1128.749
             }
           }
         },
@@ -218,35 +218,35 @@
           "f32": {
             "libresparse_cuda": {
               "status": "ok",
-              "time_ms": 0.3283,
-              "gflops": 26167.843
+              "time_ms": 0.3285,
+              "gflops": 26151.83
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 0.407,
-              "gflops": 21105.49
+              "time_ms": 0.41,
+              "gflops": 20951.827
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 0.4106,
-              "gflops": 20918.101
+              "time_ms": 0.3757,
+              "gflops": 22865.456
             },
             "native_cuda": {
               "status": "ok",
-              "time_ms": 0.3456,
-              "gflops": 24855.854
+              "time_ms": 0.346,
+              "gflops": 24826.329
             }
           },
           "f64": {
             "libresparse_cuda": {
               "status": "ok",
-              "time_ms": 7.82,
-              "gflops": 1098.451
+              "time_ms": 7.8226,
+              "gflops": 1098.098
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 7.9884,
-              "gflops": 1075.308
+              "time_ms": 7.976,
+              "gflops": 1076.976
             },
             "libresparse_wgpu_wgsl": {
               "status": "unsupported",
@@ -254,8 +254,8 @@
             },
             "native_cuda": {
               "status": "ok",
-              "time_ms": 14.1354,
-              "gflops": 607.688
+              "time_ms": 15.2134,
+              "gflops": 564.629
             }
           }
         },
@@ -263,35 +263,35 @@
           "f32": {
             "libresparse_cuda": {
               "status": "ok",
-              "time_ms": 1.2811,
-              "gflops": 2444.613
+              "time_ms": 1.282,
+              "gflops": 2442.897
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 1.3741,
-              "gflops": 2279.098
+              "time_ms": 1.316,
+              "gflops": 2379.79
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 1.5634,
-              "gflops": 2003.218
+              "time_ms": 1.524,
+              "gflops": 2054.983
             },
             "native_cuda": {
               "status": "ok",
-              "time_ms": 1.4872,
-              "gflops": 2105.782
+              "time_ms": 1.4976,
+              "gflops": 2091.166
             }
           },
           "f64": {
             "libresparse_cuda": {
               "status": "ok",
-              "time_ms": 6.037,
-              "gflops": 518.756
+              "time_ms": 6.0337,
+              "gflops": 519.044
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 7.1531,
-              "gflops": 437.818
+              "time_ms": 7.1684,
+              "gflops": 436.881
             },
             "libresparse_wgpu_wgsl": {
               "status": "unsupported",
@@ -299,8 +299,8 @@
             },
             "native_cuda": {
               "status": "ok",
-              "time_ms": 10.7607,
-              "gflops": 291.035
+              "time_ms": 10.7591,
+              "gflops": 291.078
             }
           }
         },
@@ -308,35 +308,35 @@
           "f32": {
             "libresparse_cuda": {
               "status": "ok",
-              "time_ms": 4.3518,
-              "gflops": 1377.616
+              "time_ms": 4.3549,
+              "gflops": 1376.61
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 13.2367,
-              "gflops": 452.913
+              "time_ms": 4.5119,
+              "gflops": 1328.717
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 15.0355,
-              "gflops": 398.726
+              "time_ms": 5.6495,
+              "gflops": 1061.158
             },
             "native_cuda": {
               "status": "ok",
-              "time_ms": 4.5201,
-              "gflops": 1326.312
+              "time_ms": 4.5195,
+              "gflops": 1326.498
             }
           },
           "f64": {
             "libresparse_cuda": {
               "status": "ok",
-              "time_ms": 14.6648,
-              "gflops": 408.807
+              "time_ms": 13.6175,
+              "gflops": 440.246
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 17.4776,
-              "gflops": 343.014
+              "time_ms": 16.0406,
+              "gflops": 373.743
             },
             "libresparse_wgpu_wgsl": {
               "status": "unsupported",
@@ -344,8 +344,8 @@
             },
             "native_cuda": {
               "status": "ok",
-              "time_ms": 16.2715,
-              "gflops": 368.439
+              "time_ms": 16.2711,
+              "gflops": 368.449
             }
           }
         },
@@ -353,35 +353,35 @@
           "f32": {
             "libresparse_cuda": {
               "status": "ok",
-              "time_ms": 5.6256,
-              "gflops": 2035.925
+              "time_ms": 5.5239,
+              "gflops": 2073.404
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 11.8468,
-              "gflops": 966.781
+              "time_ms": 8.6572,
+              "gflops": 1322.98
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 13.4068,
-              "gflops": 854.287
+              "time_ms": 8.804,
+              "gflops": 1300.909
             },
             "native_cuda": {
               "status": "ok",
-              "time_ms": 7.2184,
-              "gflops": 1586.669
+              "time_ms": 7.219,
+              "gflops": 1586.548
             }
           },
           "f64": {
             "libresparse_cuda": {
               "status": "ok",
-              "time_ms": 19.746,
-              "gflops": 580.03
+              "time_ms": 19.7352,
+              "gflops": 580.345
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 23.8269,
-              "gflops": 480.685
+              "time_ms": 22.8814,
+              "gflops": 500.549
             },
             "libresparse_wgpu_wgsl": {
               "status": "unsupported",
@@ -389,8 +389,8 @@
             },
             "native_cuda": {
               "status": "ok",
-              "time_ms": 30.6499,
-              "gflops": 373.68
+              "time_ms": 30.648,
+              "gflops": 373.702
             }
           }
         },
@@ -398,35 +398,35 @@
           "f32": {
             "libresparse_cuda": {
               "status": "ok",
-              "time_ms": 0.1601,
-              "gb_s": 838.394
+              "time_ms": 0.1554,
+              "gb_s": 863.647
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 2.6133,
-              "gb_s": 51.36
+              "time_ms": 0.2866,
+              "gb_s": 468.279
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 2.6025,
-              "gb_s": 51.573
+              "time_ms": 0.2551,
+              "gb_s": 526.185
             },
             "native_cuda": {
               "status": "ok",
               "time_ms": 0.1576,
-              "gb_s": 851.414
+              "gb_s": 851.398
             }
           },
           "f64": {
             "libresparse_cuda": {
               "status": "ok",
-              "time_ms": 0.3088,
-              "gb_s": 869.351
+              "time_ms": 0.3075,
+              "gb_s": 873.066
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 0.3983,
-              "gb_s": 673.955
+              "time_ms": 0.4433,
+              "gb_s": 605.603
             },
             "libresparse_wgpu_wgsl": {
               "status": "unsupported",
@@ -434,8 +434,8 @@
             },
             "native_cuda": {
               "status": "ok",
-              "time_ms": 0.2947,
-              "gb_s": 910.831
+              "time_ms": 0.2959,
+              "gb_s": 907.171
             }
           }
         },
@@ -443,35 +443,35 @@
           "f32": {
             "libresparse_cuda": {
               "status": "ok",
-              "time_ms": 0.0203,
-              "gb_s": 1695.848
+              "time_ms": 0.0199,
+              "gb_s": 1730.979
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 0.1208,
-              "gb_s": 285.577
+              "time_ms": 0.1189,
+              "gb_s": 290.351
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 0.1447,
-              "gb_s": 238.434
+              "time_ms": 0.0561,
+              "gb_s": 615.152
             },
             "native_cuda": {
               "status": "ok",
-              "time_ms": 0.0224,
-              "gb_s": 1541.879
+              "time_ms": 0.0236,
+              "gb_s": 1461.247
             }
           },
           "f64": {
             "libresparse_cuda": {
               "status": "ok",
-              "time_ms": 0.029,
-              "gb_s": 1817.178
+              "time_ms": 0.0288,
+              "gb_s": 1834.418
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 0.1014,
-              "gb_s": 520.794
+              "time_ms": 0.114,
+              "gb_s": 462.891
             },
             "libresparse_wgpu_wgsl": {
               "status": "unsupported",
@@ -479,8 +479,8 @@
             },
             "native_cuda": {
               "status": "ok",
-              "time_ms": 0.0398,
-              "gb_s": 1326.078
+              "time_ms": 0.0397,
+              "gb_s": 1329.318
             }
           }
         },
@@ -488,35 +488,35 @@
           "f32": {
             "libresparse_cuda": {
               "status": "ok",
-              "time_ms": 0.0207,
-              "gflops": 1011.613
+              "time_ms": 0.0212,
+              "gflops": 983.996
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 0.1254,
-              "gflops": 166.777
+              "time_ms": 0.0924,
+              "gflops": 226.307
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 0.1386,
-              "gflops": 150.841
+              "time_ms": 0.0515,
+              "gflops": 405.721
             },
             "native_cuda": {
               "status": "ok",
-              "time_ms": 0.0417,
-              "gflops": 501.258
+              "time_ms": 0.0446,
+              "gflops": 468.355
             }
           },
           "f64": {
             "libresparse_cuda": {
               "status": "ok",
-              "time_ms": 0.0434,
-              "gflops": 481.317
+              "time_ms": 0.0436,
+              "gflops": 479.616
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 0.1192,
-              "gflops": 175.315
+              "time_ms": 0.1072,
+              "gflops": 194.942
             },
             "libresparse_wgpu_wgsl": {
               "status": "unsupported",
@@ -525,7 +525,7 @@
             "native_cuda": {
               "status": "ok",
               "time_ms": 0.1595,
-              "gflops": 131.107
+              "gflops": 131.06
             }
           }
         },
@@ -533,29 +533,29 @@
           "f32": {
             "libresparse_cuda": {
               "status": "ok",
-              "time_ms": 0.1168
+              "time_ms": 0.1176
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 0.2912
+              "time_ms": 0.1419
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 0.3952
+              "time_ms": 0.1479
             },
             "native_cuda": {
               "status": "ok",
-              "time_ms": 0.4996
+              "time_ms": 0.5118
             }
           },
           "f64": {
             "libresparse_cuda": {
               "status": "ok",
-              "time_ms": 0.1243
+              "time_ms": 0.1204
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 0.2212
+              "time_ms": 0.1382
             },
             "libresparse_wgpu_wgsl": {
               "status": "unsupported",
@@ -563,7 +563,7 @@
             },
             "native_cuda": {
               "status": "ok",
-              "time_ms": 0.5598
+              "time_ms": 0.5573
             }
           }
         },
@@ -571,29 +571,29 @@
           "f32": {
             "libresparse_cuda": {
               "status": "ok",
-              "time_ms": 0.9039
+              "time_ms": 0.9051
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 2.825
+              "time_ms": 1.0216
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 2.7567
+              "time_ms": 0.9801
             },
             "native_cuda": {
               "status": "ok",
-              "time_ms": 0.6282
+              "time_ms": 0.6713
             }
           },
           "f64": {
             "libresparse_cuda": {
               "status": "ok",
-              "time_ms": 1.6603
+              "time_ms": 1.6596
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 1.964
+              "time_ms": 1.9874
             },
             "libresparse_wgpu_wgsl": {
               "status": "unsupported",
@@ -601,7 +601,7 @@
             },
             "native_cuda": {
               "status": "ok",
-              "time_ms": 1.0143
+              "time_ms": 1.0105
             }
           }
         },
@@ -609,34 +609,34 @@
           "f32": {
             "libresparse_cuda": {
               "status": "ok",
-              "time_ms": 2.5739,
+              "time_ms": 2.7808,
               "iterations": 150
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 8.6727,
+              "time_ms": 4.8561,
               "iterations": 150
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 11.0303,
+              "time_ms": 5.6421,
               "iterations": 150
             },
             "native_cuda": {
               "status": "ok",
-              "time_ms": 6.1846,
+              "time_ms": 7.3066,
               "iterations": 150
             }
           },
           "f64": {
             "libresparse_cuda": {
               "status": "ok",
-              "time_ms": 3.4439,
+              "time_ms": 3.4764,
               "iterations": 180
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 6.2684,
+              "time_ms": 6.3115,
               "iterations": 180
             },
             "libresparse_wgpu_wgsl": {
@@ -645,7 +645,7 @@
             },
             "native_cuda": {
               "status": "ok",
-              "time_ms": 8.7816,
+              "time_ms": 8.7764,
               "iterations": 180
             }
           }
@@ -654,35 +654,35 @@
           "f32": {
             "libresparse_cuda": {
               "status": "ok",
-              "time_ms": 0.0138,
-              "gflops": 2437.84
+              "time_ms": 0.0139,
+              "gflops": 2405.853
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 0.1058,
-              "gflops": 317.084
+              "time_ms": 0.0494,
+              "gflops": 678.992
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 0.0786,
-              "gflops": 426.646
+              "time_ms": 0.0832,
+              "gflops": 403.395
             },
             "native_cuda": {
               "status": "ok",
-              "time_ms": 0.0239,
-              "gflops": 1402.132
+              "time_ms": 0.026,
+              "gflops": 1289.761
             }
           },
           "f64": {
             "libresparse_cuda": {
               "status": "ok",
-              "time_ms": 0.0427,
-              "gflops": 786.334
+              "time_ms": 0.04,
+              "gflops": 839.113
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 0.1176,
-              "gflops": 285.334
+              "time_ms": 0.1172,
+              "gflops": 286.352
             },
             "libresparse_wgpu_wgsl": {
               "status": "unsupported",
@@ -690,8 +690,8 @@
             },
             "native_cuda": {
               "status": "ok",
-              "time_ms": 0.1346,
-              "gflops": 249.24
+              "time_ms": 0.1345,
+              "gflops": 249.477
             }
           }
         }
@@ -714,8 +714,8 @@
         "os": "Linux 7.0.0-56-generic",
         "arch": "x86_64",
         "driver": "ROCm 7.1.0-0ubuntu2",
-        "timestamp": "2026-12-30T02:14:34Z",
-        "git_sha": "c01bb21"
+        "timestamp": "2026-12-30T03:42:54Z",
+        "git_sha": "350a7e9"
       },
       "contenders": [
         {
@@ -756,42 +756,44 @@
           "f32": {
             "libresparse_hip": {
               "status": "ok",
-              "time_ms": 10.9958,
-              "gflops": 1562.408
+              "time_ms": 10.827,
+              "gflops": 1586.757
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 10.9247,
-              "gflops": 1572.578
+              "time_ms": 10.9195,
+              "gflops": 1573.325
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 10.9464,
-              "gflops": 1569.448
+              "time_ms": 10.9375,
+              "gflops": 1570.734
             },
             "native_rocm": {
-              "status": "error",
-              "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
+              "status": "ok",
+              "time_ms": 17.2161,
+              "gflops": 997.898
             }
           },
           "f64": {
             "libresparse_hip": {
               "status": "ok",
-              "time_ms": 209.5405,
-              "gflops": 81.988
+              "time_ms": 210.3387,
+              "gflops": 81.677
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 211.2972,
-              "gflops": 81.307
+              "time_ms": 211.2061,
+              "gflops": 81.342
             },
             "libresparse_wgpu_wgsl": {
               "status": "unsupported",
               "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_rocm": {
-              "status": "error",
-              "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
+              "status": "ok",
+              "time_ms": 210.2517,
+              "gflops": 81.711
             }
           }
         },
@@ -799,42 +801,44 @@
           "f32": {
             "libresparse_hip": {
               "status": "ok",
-              "time_ms": 7.2836,
-              "gflops": 1179.36
+              "time_ms": 7.4036,
+              "gflops": 1160.241
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 8.1037,
-              "gflops": 1060.0
+              "time_ms": 8.1664,
+              "gflops": 1051.866
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 8.1051,
-              "gflops": 1059.821
+              "time_ms": 8.2461,
+              "gflops": 1041.703
             },
             "native_rocm": {
-              "status": "error",
-              "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
+              "status": "ok",
+              "time_ms": 11.9989,
+              "gflops": 715.892
             }
           },
           "f64": {
             "libresparse_hip": {
               "status": "ok",
-              "time_ms": 107.7158,
-              "gflops": 79.746
+              "time_ms": 108.0827,
+              "gflops": 79.476
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 108.5686,
-              "gflops": 79.12
+              "time_ms": 108.759,
+              "gflops": 78.981
             },
             "libresparse_wgpu_wgsl": {
               "status": "unsupported",
               "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_rocm": {
-              "status": "error",
-              "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
+              "status": "ok",
+              "time_ms": 107.129,
+              "gflops": 80.183
             }
           }
         },
@@ -842,42 +846,44 @@
           "f32": {
             "libresparse_hip": {
               "status": "ok",
-              "time_ms": 9.5336,
-              "gflops": 328.495
+              "time_ms": 9.4954,
+              "gflops": 329.819
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 17.9626,
-              "gflops": 174.348
+              "time_ms": 18.3111,
+              "gflops": 171.03
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 18.8053,
-              "gflops": 166.536
+              "time_ms": 18.5966,
+              "gflops": 168.404
             },
             "native_rocm": {
-              "status": "error",
-              "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
+              "status": "ok",
+              "time_ms": 28.3472,
+              "gflops": 110.478
             }
           },
           "f64": {
             "libresparse_hip": {
               "status": "ok",
-              "time_ms": 51.0504,
-              "gflops": 61.346
+              "time_ms": 51.0938,
+              "gflops": 61.294
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 61.0192,
-              "gflops": 51.324
+              "time_ms": 61.2143,
+              "gflops": 51.16
             },
             "libresparse_wgpu_wgsl": {
               "status": "unsupported",
               "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_rocm": {
-              "status": "error",
-              "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
+              "status": "ok",
+              "time_ms": 110.0457,
+              "gflops": 28.459
             }
           }
         },
@@ -885,42 +891,44 @@
           "f32": {
             "libresparse_hip": {
               "status": "ok",
-              "time_ms": 15.7574,
-              "gflops": 380.461
+              "time_ms": 15.7281,
+              "gflops": 381.17
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 29.7162,
-              "gflops": 201.744
+              "time_ms": 30.2589,
+              "gflops": 198.126
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 32.2635,
-              "gflops": 185.816
+              "time_ms": 31.0863,
+              "gflops": 192.852
             },
             "native_rocm": {
-              "status": "error",
-              "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
+              "status": "ok",
+              "time_ms": 27.7504,
+              "gflops": 216.035
             }
           },
           "f64": {
             "libresparse_hip": {
               "status": "ok",
-              "time_ms": 87.3885,
-              "gflops": 68.602
+              "time_ms": 87.5616,
+              "gflops": 68.467
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 108.5094,
-              "gflops": 55.249
+              "time_ms": 108.9486,
+              "gflops": 55.026
             },
             "libresparse_wgpu_wgsl": {
               "status": "unsupported",
               "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_rocm": {
-              "status": "error",
-              "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
+              "status": "ok",
+              "time_ms": 108.3086,
+              "gflops": 55.352
             }
           }
         },
@@ -928,42 +936,44 @@
           "f32": {
             "libresparse_hip": {
               "status": "ok",
-              "time_ms": 36.2676,
-              "gflops": 315.798
+              "time_ms": 35.6162,
+              "gflops": 321.574
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 55.3122,
-              "gflops": 207.065
+              "time_ms": 52.0428,
+              "gflops": 220.074
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 55.2993,
-              "gflops": 207.114
+              "time_ms": 61.4902,
+              "gflops": 186.261
             },
             "native_rocm": {
-              "status": "error",
-              "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
+              "status": "ok",
+              "time_ms": 61.2773,
+              "gflops": 186.908
             }
           },
           "f64": {
             "libresparse_hip": {
               "status": "ok",
-              "time_ms": 177.5996,
-              "gflops": 64.489
+              "time_ms": 178.0376,
+              "gflops": 64.331
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 209.7,
-              "gflops": 54.617
+              "time_ms": 209.6766,
+              "gflops": 54.623
             },
             "libresparse_wgpu_wgsl": {
               "status": "unsupported",
               "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_rocm": {
-              "status": "error",
-              "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
+              "status": "ok",
+              "time_ms": 240.1045,
+              "gflops": 47.701
             }
           }
         },
@@ -971,42 +981,44 @@
           "f32": {
             "libresparse_hip": {
               "status": "ok",
-              "time_ms": 3.6102,
-              "gb_s": 37.177
+              "time_ms": 3.6047,
+              "gb_s": 37.234
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 4.1881,
-              "gb_s": 32.047
+              "time_ms": 4.1709,
+              "gb_s": 32.18
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 3.9571,
-              "gb_s": 33.918
+              "time_ms": 4.1285,
+              "gb_s": 32.51
             },
             "native_rocm": {
-              "status": "error",
-              "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
+              "status": "ok",
+              "time_ms": 5.8045,
+              "gb_s": 23.123
             }
           },
           "f64": {
             "libresparse_hip": {
               "status": "ok",
-              "time_ms": 7.1618,
-              "gb_s": 37.482
+              "time_ms": 7.1925,
+              "gb_s": 37.322
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 8.0413,
-              "gb_s": 33.382
+              "time_ms": 7.9961,
+              "gb_s": 33.571
             },
             "libresparse_wgpu_wgsl": {
               "status": "unsupported",
               "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_rocm": {
-              "status": "error",
-              "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
+              "status": "ok",
+              "time_ms": 10.5017,
+              "gb_s": 25.561
             }
           }
         },
@@ -1014,42 +1026,44 @@
           "f32": {
             "libresparse_hip": {
               "status": "ok",
-              "time_ms": 1.0429,
-              "gb_s": 33.09
+              "time_ms": 1.0703,
+              "gb_s": 32.244
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 1.2075,
-              "gb_s": 28.578
+              "time_ms": 1.2908,
+              "gb_s": 26.734
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 1.2864,
-              "gb_s": 26.826
+              "time_ms": 1.1803,
+              "gb_s": 29.236
             },
             "native_rocm": {
-              "status": "error",
-              "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
+              "status": "ok",
+              "time_ms": 1.014,
+              "gb_s": 34.031
             }
           },
           "f64": {
             "libresparse_hip": {
               "status": "ok",
-              "time_ms": 1.6476,
-              "gb_s": 32.039
+              "time_ms": 1.6091,
+              "gb_s": 32.806
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 1.7507,
-              "gb_s": 30.152
+              "time_ms": 1.7945,
+              "gb_s": 29.416
             },
             "libresparse_wgpu_wgsl": {
               "status": "unsupported",
               "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_rocm": {
-              "status": "error",
-              "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
+              "status": "ok",
+              "time_ms": 1.6099,
+              "gb_s": 32.789
             }
           }
         },
@@ -1057,42 +1071,44 @@
           "f32": {
             "libresparse_hip": {
               "status": "ok",
-              "time_ms": 0.9605,
-              "gflops": 21.765
+              "time_ms": 0.9459,
+              "gflops": 22.101
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 1.1971,
-              "gflops": 17.464
+              "time_ms": 1.3451,
+              "gflops": 15.543
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 1.1912,
-              "gflops": 17.55
+              "time_ms": 1.1684,
+              "gflops": 17.892
             },
             "native_rocm": {
-              "status": "error",
-              "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
+              "status": "ok",
+              "time_ms": 1.3787,
+              "gflops": 15.164
             }
           },
           "f64": {
             "libresparse_hip": {
               "status": "ok",
-              "time_ms": 1.9642,
-              "gflops": 10.644
+              "time_ms": 2.0002,
+              "gflops": 10.452
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 2.8213,
-              "gflops": 7.41
+              "time_ms": 2.9848,
+              "gflops": 7.004
             },
             "libresparse_wgpu_wgsl": {
               "status": "unsupported",
               "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_rocm": {
-              "status": "error",
-              "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
+              "status": "ok",
+              "time_ms": 2.4381,
+              "gflops": 8.575
             }
           }
         },
@@ -1100,37 +1116,37 @@
           "f32": {
             "libresparse_hip": {
               "status": "ok",
-              "time_ms": 0.5922
+              "time_ms": 0.5884
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 0.7474
+              "time_ms": 0.8519
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 0.8244
+              "time_ms": 0.7854
             },
             "native_rocm": {
-              "status": "error",
-              "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
+              "status": "ok",
+              "time_ms": 1.0084
             }
           },
           "f64": {
             "libresparse_hip": {
               "status": "ok",
-              "time_ms": 0.7849
+              "time_ms": 0.7884
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 0.9655
+              "time_ms": 0.9929
             },
             "libresparse_wgpu_wgsl": {
               "status": "unsupported",
               "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_rocm": {
-              "status": "error",
-              "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
+              "status": "ok",
+              "time_ms": 0.9811
             }
           }
         },
@@ -1138,37 +1154,37 @@
           "f32": {
             "libresparse_hip": {
               "status": "ok",
-              "time_ms": 6.1332
+              "time_ms": 6.1137
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 7.0879
+              "time_ms": 7.0787
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 7.07
+              "time_ms": 7.0592
             },
             "native_rocm": {
-              "status": "error",
-              "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
+              "status": "unsupported",
+              "reason": "AMD ROCm has no native GPU sparse direct Cholesky/LDLT solver (no cuDSS equivalent)"
             }
           },
           "f64": {
             "libresparse_hip": {
               "status": "ok",
-              "time_ms": 13.2941
+              "time_ms": 13.3715
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 15.2938
+              "time_ms": 15.1854
             },
             "libresparse_wgpu_wgsl": {
               "status": "unsupported",
               "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_rocm": {
-              "status": "error",
-              "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
+              "status": "unsupported",
+              "reason": "AMD ROCm has no native GPU sparse direct Cholesky/LDLT solver (no cuDSS equivalent)"
             }
           }
         },
@@ -1176,33 +1192,34 @@
           "f32": {
             "libresparse_hip": {
               "status": "ok",
-              "time_ms": 29.3878,
+              "time_ms": 29.5271,
               "iterations": 150
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 43.574,
+              "time_ms": 41.7624,
               "iterations": 150
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 46.0645,
+              "time_ms": 47.2438,
               "iterations": 150
             },
             "native_rocm": {
-              "status": "error",
-              "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
+              "status": "ok",
+              "time_ms": 47.0598,
+              "iterations": 150
             }
           },
           "f64": {
             "libresparse_hip": {
               "status": "ok",
-              "time_ms": 61.7481,
+              "time_ms": 62.0358,
               "iterations": 180
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 77.2558,
+              "time_ms": 75.8342,
               "iterations": 180
             },
             "libresparse_wgpu_wgsl": {
@@ -1210,8 +1227,9 @@
               "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_rocm": {
-              "status": "error",
-              "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
+              "status": "ok",
+              "time_ms": 78.4231,
+              "iterations": 180
             }
           }
         },
@@ -1219,51 +1237,53 @@
           "f32": {
             "libresparse_hip": {
               "status": "ok",
-              "time_ms": 0.4087,
-              "gflops": 82.098
+              "time_ms": 0.4066,
+              "gflops": 82.529
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 0.5431,
-              "gflops": 61.784
+              "time_ms": 0.5223,
+              "gflops": 64.25
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 0.5296,
-              "gflops": 63.355
+              "time_ms": 0.5428,
+              "gflops": 61.815
             },
             "native_rocm": {
-              "status": "error",
-              "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
+              "status": "ok",
+              "time_ms": 0.3889,
+              "gflops": 86.282
             }
           },
           "f64": {
             "libresparse_hip": {
               "status": "ok",
-              "time_ms": 1.6141,
-              "gflops": 20.789
+              "time_ms": 1.6237,
+              "gflops": 20.665
             },
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 1.9424,
-              "gflops": 17.275
+              "time_ms": 1.826,
+              "gflops": 18.376
             },
             "libresparse_wgpu_wgsl": {
               "status": "unsupported",
               "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_rocm": {
-              "status": "error",
-              "reason": "Failed to compile native ROCm baseline:       |                                              ~~~~~~~~~~~~~^~~~~"
+              "status": "ok",
+              "time_ms": 1.7875,
+              "gflops": 18.771
             }
           }
         }
       },
       "summary": {
-        "ok": 60,
-        "unsupported": 12,
+        "ok": 82,
+        "unsupported": 14,
         "unavailable": 0,
-        "error": 24
+        "error": 0
       }
     },
     "intel": {
@@ -1277,8 +1297,8 @@
         "os": "Linux 7.0.0-56-generic",
         "arch": "x86_64",
         "driver": "Mesa ANV 26.2.4-1ubuntu1~26.04.1",
-        "timestamp": "2026-12-30T02:31:24Z",
-        "git_sha": "c01bb21"
+        "timestamp": "2026-12-30T03:42:53Z",
+        "git_sha": "350a7e9"
       },
       "contenders": [
         {
@@ -1311,17 +1331,18 @@
           "f32": {
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 80.9194,
-              "gflops": 212.308
+              "time_ms": 80.9843,
+              "gflops": 212.138
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 78.4183,
-              "gflops": 219.08
+              "time_ms": 78.9914,
+              "gflops": 217.49
             },
             "native_onemkl_gpu": {
-              "status": "error",
-              "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+              "status": "ok",
+              "time_ms": 24.0703,
+              "gflops": 713.738
             }
           },
           "f64": {
@@ -1334,8 +1355,8 @@
               "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_onemkl_gpu": {
-              "status": "error",
-              "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+              "status": "unsupported",
+              "reason": "Intel GPU device does not expose hardware sycl::aspect::fp64"
             }
           }
         },
@@ -1343,17 +1364,18 @@
           "f32": {
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 62.9402,
-              "gflops": 136.478
+              "time_ms": 62.8375,
+              "gflops": 136.701
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 65.0461,
-              "gflops": 132.059
+              "time_ms": 65.3518,
+              "gflops": 131.441
             },
             "native_onemkl_gpu": {
-              "status": "error",
-              "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+              "status": "ok",
+              "time_ms": 12.1239,
+              "gflops": 708.511
             }
           },
           "f64": {
@@ -1366,8 +1388,8 @@
               "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_onemkl_gpu": {
-              "status": "error",
-              "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+              "status": "unsupported",
+              "reason": "Intel GPU device does not expose hardware sycl::aspect::fp64"
             }
           }
         },
@@ -1375,17 +1397,18 @@
           "f32": {
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 42.1013,
-              "gflops": 74.386
+              "time_ms": 42.0374,
+              "gflops": 74.499
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 40.202,
-              "gflops": 77.9
+              "time_ms": 40.1742,
+              "gflops": 77.954
             },
             "native_onemkl_gpu": {
-              "status": "error",
-              "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+              "status": "ok",
+              "time_ms": 16.9259,
+              "gflops": 185.027
             }
           },
           "f64": {
@@ -1398,8 +1421,8 @@
               "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_onemkl_gpu": {
-              "status": "error",
-              "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+              "status": "unsupported",
+              "reason": "Intel GPU device does not expose hardware sycl::aspect::fp64"
             }
           }
         },
@@ -1407,17 +1430,18 @@
           "f32": {
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 83.2875,
-              "gflops": 71.98
+              "time_ms": 83.11,
+              "gflops": 72.134
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 78.2915,
-              "gflops": 76.574
+              "time_ms": 78.5775,
+              "gflops": 76.295
             },
             "native_onemkl_gpu": {
-              "status": "error",
-              "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+              "status": "ok",
+              "time_ms": 28.0027,
+              "gflops": 214.089
             }
           },
           "f64": {
@@ -1430,8 +1454,8 @@
               "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_onemkl_gpu": {
-              "status": "error",
-              "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+              "status": "unsupported",
+              "reason": "Intel GPU device does not expose hardware sycl::aspect::fp64"
             }
           }
         },
@@ -1439,17 +1463,18 @@
           "f32": {
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 115.3776,
-              "gflops": 99.267
+              "time_ms": 115.3151,
+              "gflops": 99.321
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 103.8872,
-              "gflops": 110.247
+              "time_ms": 102.9502,
+              "gflops": 111.25
             },
             "native_onemkl_gpu": {
-              "status": "error",
-              "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+              "status": "ok",
+              "time_ms": 39.5493,
+              "gflops": 289.594
             }
           },
           "f64": {
@@ -1462,8 +1487,8 @@
               "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_onemkl_gpu": {
-              "status": "error",
-              "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+              "status": "unsupported",
+              "reason": "Intel GPU device does not expose hardware sycl::aspect::fp64"
             }
           }
         },
@@ -1471,17 +1496,18 @@
           "f32": {
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 2.8893,
-              "gb_s": 46.454
+              "time_ms": 2.9504,
+              "gb_s": 45.492
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 2.9986,
-              "gb_s": 44.76
+              "time_ms": 3.0106,
+              "gb_s": 44.581
             },
             "native_onemkl_gpu": {
-              "status": "error",
-              "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+              "status": "ok",
+              "time_ms": 2.8657,
+              "gb_s": 46.835
             }
           },
           "f64": {
@@ -1494,8 +1520,8 @@
               "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_onemkl_gpu": {
-              "status": "error",
-              "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+              "status": "unsupported",
+              "reason": "Intel GPU device does not expose hardware sycl::aspect::fp64"
             }
           }
         },
@@ -1503,17 +1529,18 @@
           "f32": {
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 1.8847,
-              "gb_s": 18.31
+              "time_ms": 1.4169,
+              "gb_s": 24.355
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 1.6357,
-              "gb_s": 21.097
+              "time_ms": 1.5644,
+              "gb_s": 22.059
             },
             "native_onemkl_gpu": {
-              "status": "error",
-              "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+              "status": "ok",
+              "time_ms": 0.9512,
+              "gb_s": 36.278
             }
           },
           "f64": {
@@ -1526,8 +1553,8 @@
               "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_onemkl_gpu": {
-              "status": "error",
-              "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+              "status": "unsupported",
+              "reason": "Intel GPU device does not expose hardware sycl::aspect::fp64"
             }
           }
         },
@@ -1535,17 +1562,18 @@
           "f32": {
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 1.6975,
-              "gflops": 12.316
+              "time_ms": 1.3309,
+              "gflops": 15.708
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 1.7221,
-              "gflops": 12.14
+              "time_ms": 2.1411,
+              "gflops": 9.764
             },
             "native_onemkl_gpu": {
-              "status": "error",
-              "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+              "status": "ok",
+              "time_ms": 2.1105,
+              "gflops": 9.906
             }
           },
           "f64": {
@@ -1558,8 +1586,8 @@
               "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_onemkl_gpu": {
-              "status": "error",
-              "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+              "status": "unsupported",
+              "reason": "Intel GPU device does not expose hardware sycl::aspect::fp64"
             }
           }
         },
@@ -1567,15 +1595,15 @@
           "f32": {
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 1.5939
+              "time_ms": 1.5721
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 2.9262
+              "time_ms": 2.4418
             },
             "native_onemkl_gpu": {
-              "status": "error",
-              "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+              "status": "unsupported",
+              "reason": "oneMKL SYCL GPU matmat (SpGEMM) requires separate matmat_descr staging; not enabled on this runner"
             }
           },
           "f64": {
@@ -1588,8 +1616,8 @@
               "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_onemkl_gpu": {
-              "status": "error",
-              "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+              "status": "unsupported",
+              "reason": "Intel GPU device does not expose hardware sycl::aspect::fp64"
             }
           }
         },
@@ -1597,15 +1625,15 @@
           "f32": {
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 8.0216
+              "time_ms": 8.1462
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 7.2741
+              "time_ms": 7.3233
             },
             "native_onemkl_gpu": {
-              "status": "error",
-              "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+              "status": "unsupported",
+              "reason": "Intel oneMKL GPU (SYCL/Level-Zero) has no GPU sparse direct Cholesky/LDLT solver (PARDISO is CPU-only)"
             }
           },
           "f64": {
@@ -1618,8 +1646,8 @@
               "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_onemkl_gpu": {
-              "status": "error",
-              "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+              "status": "unsupported",
+              "reason": "Intel GPU device does not expose hardware sycl::aspect::fp64"
             }
           }
         },
@@ -1627,17 +1655,17 @@
           "f32": {
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 55.6346,
+              "time_ms": 63.4888,
               "iterations": 150
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 65.8604,
+              "time_ms": 61.4155,
               "iterations": 150
             },
             "native_onemkl_gpu": {
-              "status": "error",
-              "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+              "status": "unsupported",
+              "reason": "Intel oneMKL SYCL GPU has no built-in GPU Krylov PCG solver API (RCI ISS is CPU-only)"
             }
           },
           "f64": {
@@ -1650,8 +1678,8 @@
               "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_onemkl_gpu": {
-              "status": "error",
-              "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+              "status": "unsupported",
+              "reason": "Intel GPU device does not expose hardware sycl::aspect::fp64"
             }
           }
         },
@@ -1659,17 +1687,18 @@
           "f32": {
             "libresparse_wgpu_spirv": {
               "status": "ok",
-              "time_ms": 1.6115,
-              "gflops": 20.822
+              "time_ms": 1.8558,
+              "gflops": 18.081
             },
             "libresparse_wgpu_wgsl": {
               "status": "ok",
-              "time_ms": 1.8435,
-              "gflops": 18.201
+              "time_ms": 1.7068,
+              "gflops": 19.659
             },
             "native_onemkl_gpu": {
-              "status": "error",
-              "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+              "status": "ok",
+              "time_ms": 1.9588,
+              "gflops": 17.13
             }
           },
           "f64": {
@@ -1682,17 +1711,17 @@
               "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_onemkl_gpu": {
-              "status": "error",
-              "reason": "Failed to compile Intel oneMKL SYCL baseline: 6 warnings and 7 errors generated."
+              "status": "unsupported",
+              "reason": "Intel GPU device does not expose hardware sycl::aspect::fp64"
             }
           }
         }
       },
       "summary": {
-        "ok": 24,
-        "unsupported": 24,
+        "ok": 33,
+        "unsupported": 39,
         "unavailable": 0,
-        "error": 24
+        "error": 0
       }
     },
     "apple": {
@@ -1706,8 +1735,8 @@
         "os": "Darwin 25.3.0",
         "arch": "arm64",
         "driver": "macOS 26.3.1 / Metal 4",
-        "timestamp": "2026-12-30T02:14:34Z",
-        "git_sha": "c01bb21"
+        "timestamp": "2026-12-30T03:42:54Z",
+        "git_sha": "350a7e9"
       },
       "contenders": [
         {
@@ -1755,561 +1784,617 @@
         "dense_gemm_2048": {
           "f32": {
             "libresparse_metal_native": {
-              "status": "error",
-              "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 1.587,
+              "gflops": 10825.374
             },
             "libresparse_wgpu_msl": {
-              "status": "error",
-              "reason": "cargo bench --features metal (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 1.6322,
+              "gflops": 10525.268
             },
             "libresparse_wgpu_wgsl": {
-              "status": "error",
-              "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 2.931,
+              "gflops": 5861.436
             },
             "native_mps": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "ok",
+              "time_ms": 1.5025,
+              "gflops": 11434.189
             },
             "native_accelerate": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "ok",
+              "time_ms": 5.192,
+              "gflops": 3308.938
             }
           },
           "f64": {
             "libresparse_metal_native": {
-              "status": "error",
-              "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
             },
             "libresparse_wgpu_msl": {
-              "status": "error",
-              "reason": "cargo bench --features metal (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
             },
             "libresparse_wgpu_wgsl": {
-              "status": "error",
-              "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_mps": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
             },
             "native_accelerate": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "ok",
+              "time_ms": 21.334,
+              "gflops": 805.28
             }
           }
         },
         "dense_syrk_2048": {
           "f32": {
             "libresparse_metal_native": {
-              "status": "error",
-              "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 1.3132,
+              "gflops": 6541.393
             },
             "libresparse_wgpu_msl": {
-              "status": "error",
-              "reason": "cargo bench --features metal (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 1.3429,
+              "gflops": 6396.475
             },
             "libresparse_wgpu_wgsl": {
-              "status": "error",
-              "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 2.0497,
+              "gflops": 4190.893
             },
             "native_mps": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "ok",
+              "time_ms": 1.6906,
+              "gflops": 5080.922,
+              "notes": "via MPSMatrixMultiplication A*A^T (no dedicated SYRK)"
             },
             "native_accelerate": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "ok",
+              "time_ms": 6.843,
+              "gflops": 1255.288
             }
           },
           "f64": {
             "libresparse_metal_native": {
-              "status": "error",
-              "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
             },
             "libresparse_wgpu_msl": {
-              "status": "error",
-              "reason": "cargo bench --features metal (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
             },
             "libresparse_wgpu_wgsl": {
-              "status": "error",
-              "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_mps": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
             },
             "native_accelerate": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "ok",
+              "time_ms": 11.7636,
+              "gflops": 730.214
             }
           }
         },
         "dense_cholesky_2048": {
           "f32": {
             "libresparse_metal_native": {
-              "status": "error",
-              "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 3.3039,
+              "gflops": 947.901
             },
             "libresparse_wgpu_msl": {
-              "status": "error",
-              "reason": "cargo bench --features metal (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 2.6778,
+              "gflops": 1169.508
             },
             "libresparse_wgpu_wgsl": {
-              "status": "error",
-              "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 3.3286,
+              "gflops": 940.865
             },
             "native_mps": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "ok",
+              "time_ms": 156.0143,
+              "gflops": 20.073
             },
             "native_accelerate": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "ok",
+              "time_ms": 2.1517,
+              "gflops": 1455.498
             }
           },
           "f64": {
             "libresparse_metal_native": {
-              "status": "error",
-              "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
             },
             "libresparse_wgpu_msl": {
-              "status": "error",
-              "reason": "cargo bench --features metal (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
             },
             "libresparse_wgpu_wgsl": {
-              "status": "error",
-              "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_mps": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
             },
             "native_accelerate": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "ok",
+              "time_ms": 8.4384,
+              "gflops": 371.132
             }
           }
         },
         "dense_lu_2048": {
           "f32": {
             "libresparse_metal_native": {
-              "status": "error",
-              "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 9.025,
+              "gflops": 664.272
             },
             "libresparse_wgpu_msl": {
-              "status": "error",
-              "reason": "cargo bench --features metal (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 7.2237,
+              "gflops": 829.914
             },
             "libresparse_wgpu_wgsl": {
-              "status": "error",
-              "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 8.1221,
+              "gflops": 738.118
             },
             "native_mps": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "ok",
+              "time_ms": 41.4682,
+              "gflops": 144.57
             },
             "native_accelerate": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "ok",
+              "time_ms": 9.2809,
+              "gflops": 645.958
             }
           },
           "f64": {
             "libresparse_metal_native": {
-              "status": "error",
-              "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
             },
             "libresparse_wgpu_msl": {
-              "status": "error",
-              "reason": "cargo bench --features metal (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
             },
             "libresparse_wgpu_wgsl": {
-              "status": "error",
-              "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_mps": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
             },
             "native_accelerate": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "ok",
+              "time_ms": 17.1778,
+              "gflops": 349.0
             }
           }
         },
         "dense_qr_2048": {
           "f32": {
             "libresparse_metal_native": {
-              "status": "error",
-              "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 22.4008,
+              "gflops": 511.287
             },
             "libresparse_wgpu_msl": {
-              "status": "error",
-              "reason": "cargo bench --features metal (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 23.3619,
+              "gflops": 490.254
             },
             "libresparse_wgpu_wgsl": {
-              "status": "error",
-              "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 19.9582,
+              "gflops": 573.863
             },
             "native_mps": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "unsupported",
+              "reason": "Apple MPSMatrix provides Cholesky and LU decompositions, but has no QR factorization API"
             },
             "native_accelerate": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "ok",
+              "time_ms": 40.6446,
+              "gflops": 281.79
             }
           },
           "f64": {
             "libresparse_metal_native": {
-              "status": "error",
-              "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
             },
             "libresparse_wgpu_msl": {
-              "status": "error",
-              "reason": "cargo bench --features metal (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
             },
             "libresparse_wgpu_wgsl": {
-              "status": "error",
-              "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_mps": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
             },
             "native_accelerate": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "ok",
+              "time_ms": 103.2392,
+              "gflops": 110.939
             }
           }
         },
         "blas1_dot_16m": {
           "f32": {
             "libresparse_metal_native": {
-              "status": "error",
-              "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 0.7286,
+              "gb_s": 184.207
             },
             "libresparse_wgpu_msl": {
-              "status": "error",
-              "reason": "cargo bench --features metal (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 0.6977,
+              "gb_s": 192.358
             },
             "libresparse_wgpu_wgsl": {
-              "status": "error",
-              "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 0.4806,
+              "gb_s": 279.257
             },
             "native_mps": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "unsupported",
+              "reason": "Apple MPSMatrix has no standalone BLAS-1 vector dot product kernel"
             },
             "native_accelerate": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "ok",
+              "time_ms": 0.7285,
+              "gb_s": 184.249
             }
           },
           "f64": {
             "libresparse_metal_native": {
-              "status": "error",
-              "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
             },
             "libresparse_wgpu_msl": {
-              "status": "error",
-              "reason": "cargo bench --features metal (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
             },
             "libresparse_wgpu_wgsl": {
-              "status": "error",
-              "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_mps": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
             },
             "native_accelerate": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "ok",
+              "time_ms": 1.5166,
+              "gb_s": 176.995
             }
           }
         },
         "csr_spmv_3d_80": {
           "f32": {
             "libresparse_metal_native": {
-              "status": "error",
-              "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 0.2647,
+              "gb_s": 130.386
             },
             "libresparse_wgpu_msl": {
-              "status": "error",
-              "reason": "cargo bench --features metal (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 0.2944,
+              "gb_s": 117.227
             },
             "libresparse_wgpu_wgsl": {
-              "status": "error",
-              "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 0.2855,
+              "gb_s": 120.871
             },
             "native_mps": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "unsupported",
+              "reason": "Apple Metal / MPSMatrix has no GPU sparse matrix (CSR/BSR) SpMV API"
             },
             "native_accelerate": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "ok",
+              "time_ms": 5.3342,
+              "gb_s": 6.469
             }
           },
           "f64": {
             "libresparse_metal_native": {
-              "status": "error",
-              "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
             },
             "libresparse_wgpu_msl": {
-              "status": "error",
-              "reason": "cargo bench --features metal (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
             },
             "libresparse_wgpu_wgsl": {
-              "status": "error",
-              "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_mps": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
             },
             "native_accelerate": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "ok",
+              "time_ms": 5.2564,
+              "gb_s": 10.042
             }
           }
         },
         "csr_spmm_2d_256_k32": {
           "f32": {
             "libresparse_metal_native": {
-              "status": "error",
-              "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 0.2812,
+              "gflops": 74.332
             },
             "libresparse_wgpu_msl": {
-              "status": "error",
-              "reason": "cargo bench --features metal (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 0.291,
+              "gflops": 71.832
             },
             "libresparse_wgpu_wgsl": {
-              "status": "error",
-              "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 0.3018,
+              "gflops": 69.273
             },
             "native_mps": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "unsupported",
+              "reason": "Apple Metal / MPSMatrix has no GPU sparse\u00d7dense SpMM API"
             },
             "native_accelerate": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "ok",
+              "time_ms": 49.5613,
+              "gflops": 0.422
             }
           },
           "f64": {
             "libresparse_metal_native": {
-              "status": "error",
-              "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
             },
             "libresparse_wgpu_msl": {
-              "status": "error",
-              "reason": "cargo bench --features metal (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
             },
             "libresparse_wgpu_wgsl": {
-              "status": "error",
-              "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_mps": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
             },
             "native_accelerate": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "ok",
+              "time_ms": 54.6253,
+              "gflops": 0.383
             }
           }
         },
         "csr_spgemm_2d_128": {
           "f32": {
             "libresparse_metal_native": {
-              "status": "error",
-              "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 0.7437
             },
             "libresparse_wgpu_msl": {
-              "status": "error",
-              "reason": "cargo bench --features metal (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 0.8313
             },
             "libresparse_wgpu_wgsl": {
-              "status": "error",
-              "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 0.8801
             },
             "native_mps": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "unsupported",
+              "reason": "Apple Metal / MPSMatrix has no GPU sparse\u00d7sparse SpGEMM API"
             },
             "native_accelerate": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "unsupported",
+              "reason": "Apple Accelerate Sparse Solvers framework does not provide a sparse\u00d7sparse SpGEMM API"
             }
           },
           "f64": {
             "libresparse_metal_native": {
-              "status": "error",
-              "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
             },
             "libresparse_wgpu_msl": {
-              "status": "error",
-              "reason": "cargo bench --features metal (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
             },
             "libresparse_wgpu_wgsl": {
-              "status": "error",
-              "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_mps": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
             },
             "native_accelerate": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "unsupported",
+              "reason": "Apple Accelerate Sparse Solvers framework does not provide a sparse\u00d7sparse SpGEMM API"
             }
           }
         },
         "sparse_cholesky_2d_128": {
           "f32": {
             "libresparse_metal_native": {
-              "status": "error",
-              "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 3.0385
             },
             "libresparse_wgpu_msl": {
-              "status": "error",
-              "reason": "cargo bench --features metal (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 2.6443
             },
             "libresparse_wgpu_wgsl": {
-              "status": "error",
-              "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 2.8146
             },
             "native_mps": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "unsupported",
+              "reason": "Apple Metal / MPSMatrix has no GPU sparse direct solver (Accelerate Sparse is CPU-only)"
             },
             "native_accelerate": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "ok",
+              "time_ms": 4.0169
             }
           },
           "f64": {
             "libresparse_metal_native": {
-              "status": "error",
-              "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
             },
             "libresparse_wgpu_msl": {
-              "status": "error",
-              "reason": "cargo bench --features metal (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
             },
             "libresparse_wgpu_wgsl": {
-              "status": "error",
-              "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_mps": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
             },
             "native_accelerate": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "ok",
+              "time_ms": 4.2884
             }
           }
         },
         "pcg_jacobi_2d_256": {
           "f32": {
             "libresparse_metal_native": {
-              "status": "error",
-              "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 6.1449,
+              "iterations": 150
             },
             "libresparse_wgpu_msl": {
-              "status": "error",
-              "reason": "cargo bench --features metal (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 7.196,
+              "iterations": 150
             },
             "libresparse_wgpu_wgsl": {
-              "status": "error",
-              "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 7.4432,
+              "iterations": 150
             },
             "native_mps": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "unsupported",
+              "reason": "Apple Metal / MPSMatrix has no GPU sparse iterative Krylov solver API"
             },
             "native_accelerate": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "ok",
+              "time_ms": 105.791
             }
           },
           "f64": {
             "libresparse_metal_native": {
-              "status": "error",
-              "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
             },
             "libresparse_wgpu_msl": {
-              "status": "error",
-              "reason": "cargo bench --features metal (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
             },
             "libresparse_wgpu_wgsl": {
-              "status": "error",
-              "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_mps": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
             },
             "native_accelerate": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "ok",
+              "time_ms": 132.2046
             }
           }
         },
         "batched_gemm_4096x16": {
           "f32": {
             "libresparse_metal_native": {
-              "status": "error",
-              "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 0.2181,
+              "gflops": 153.861
             },
             "libresparse_wgpu_msl": {
-              "status": "error",
-              "reason": "cargo bench --features metal (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 0.2362,
+              "gflops": 142.055
             },
             "libresparse_wgpu_wgsl": {
-              "status": "error",
-              "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+              "status": "ok",
+              "time_ms": 0.2877,
+              "gflops": 116.627
             },
             "native_mps": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "ok",
+              "time_ms": 0.1974,
+              "gflops": 170.003
             },
             "native_accelerate": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "ok",
+              "time_ms": 0.9158,
+              "gflops": 36.64,
+              "notes": "looped cblas_gemm (AMX/CPU)"
             }
           },
           "f64": {
             "libresparse_metal_native": {
-              "status": "error",
-              "reason": "cargo bench --features metal-native (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
             },
             "libresparse_wgpu_msl": {
-              "status": "error",
-              "reason": "cargo bench --features metal (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MSL do not support 64-bit floating-point (f64)"
             },
             "libresparse_wgpu_wgsl": {
-              "status": "error",
-              "reason": "cargo bench --features webgpu (suite=core) exited with code 101"
+              "status": "unsupported",
+              "reason": "WebGPU WGSL specification does not support 64-bit floating-point (f64)"
             },
             "native_mps": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "unsupported",
+              "reason": "Apple Metal GPU hardware and MPSMatrix do not support 64-bit floating-point (f64)"
             },
             "native_accelerate": {
-              "status": "error",
-              "reason": "Failed to compile Apple baseline: 6 errors generated."
+              "status": "ok",
+              "time_ms": 0.9719,
+              "gflops": 34.525,
+              "notes": "looped cblas_gemm (AMX/CPU)"
             }
           }
         }
       },
       "summary": {
-        "ok": 0,
-        "unsupported": 0,
+        "ok": 63,
+        "unsupported": 57,
         "unavailable": 0,
-        "error": 120
+        "error": 0
       }
     }
   }
