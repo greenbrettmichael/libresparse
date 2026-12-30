@@ -2807,14 +2807,17 @@ fn batched_zchol_fwd_snode_kernel<F: Float>(
 
     let mut c = 0usize;
     while c < k_s {
+        let c_safe = if c < SMALL_SOLVE_K { c } else { 0usize };
         if tid == 0 {
-            let d = l_re[val_off + c + c * nrows];
-            sy_re[c] = sy_re[c] / d;
-            sy_im[c] = sy_im[c] / d;
+            let d_raw = val_off + c_safe + c_safe * nrows;
+            let d_idx = if d_raw < l_re.len() { d_raw } else { 0usize };
+            let d = l_re[d_idx];
+            sy_re[c_safe] = sy_re[c_safe] / d;
+            sy_im[c_safe] = sy_im[c_safe] / d;
         }
         sync_cube();
-        let xcr = sy_re[c];
-        let xci = sy_im[c];
+        let xcr = sy_re[c_safe];
+        let xci = sy_im[c_safe];
         let r = c + 1usize + tid;
         if r < k_s {
             let g = val_off + r + c * nrows;
@@ -2900,9 +2903,19 @@ fn batched_zchol_bwd_snode_kernel<F: Float>(
             let l_col = val_off + k_s + c_idx * nrows;
             let mut r = lane;
             while r < m_off {
-                let glob_r = snode_rows[row_off + k_s + r] as usize;
-                let yr = y_re[y_col_off + glob_r];
-                let yi = y_im[y_col_off + glob_r];
+                let sr_idx = if row_off + k_s + r < snode_rows.len() {
+                    row_off + k_s + r
+                } else {
+                    0usize
+                };
+                let glob_r = snode_rows[sr_idx] as usize;
+                let y_idx = if y_col_off + glob_r < y_re.len() {
+                    y_col_off + glob_r
+                } else {
+                    0usize
+                };
+                let yr = y_re[y_idx];
+                let yi = y_im[y_idx];
                 let lr = l_re[l_col + r];
                 let li = l_im[l_col + r];
                 acc_r += lr * yr + li * yi;
@@ -2917,9 +2930,19 @@ fn batched_zchol_bwd_snode_kernel<F: Float>(
             let l_col = val_off + k_s + tid * nrows;
             let mut r = 0usize;
             while r < m_off {
-                let glob_r = snode_rows[row_off + k_s + r] as usize;
-                let yr = y_re[y_col_off + glob_r];
-                let yi = y_im[y_col_off + glob_r];
+                let sr_idx = if row_off + k_s + r < snode_rows.len() {
+                    row_off + k_s + r
+                } else {
+                    0usize
+                };
+                let glob_r = snode_rows[sr_idx] as usize;
+                let y_idx = if y_col_off + glob_r < y_re.len() {
+                    y_col_off + glob_r
+                } else {
+                    0usize
+                };
+                let yr = y_re[y_idx];
+                let yi = y_im[y_idx];
                 let lr = l_re[l_col + r];
                 let li = l_im[l_col + r];
                 acc_r += lr * yr + li * yi;
@@ -2944,9 +2967,16 @@ fn batched_zchol_bwd_snode_kernel<F: Float>(
     // 2. Solve L_11^H * z = sy in SMEM (column-oriented backward substitution).
     let mut step = 0usize;
     while step < k_s {
-        let col = k_s - 1usize - step;
+        let col_raw = k_s - 1usize - step;
+        let col = if step < k_s && col_raw < SMALL_SOLVE_K {
+            col_raw
+        } else {
+            0usize
+        };
         if tid == 0 {
-            let d = l_re[val_off + col + col * nrows];
+            let d_raw = val_off + col + col * nrows;
+            let d_idx = if d_raw < l_re.len() { d_raw } else { 0usize };
+            let d = l_re[d_idx];
             sy_re[col] = sy_re[col] / d;
             sy_im[col] = sy_im[col] / d;
         }
@@ -3016,14 +3046,17 @@ fn batched_zchol_fwd_small_kernel<F: Float>(
 
     let mut c = 0usize;
     while c < k_s {
+        let c_safe = if c < ZSOLVE_SMALL_K { c } else { 0usize };
         if tid == 0 {
-            let d = l_re[val_off + c + c * nrows];
-            sy_re[c] = sy_re[c] / d;
-            sy_im[c] = sy_im[c] / d;
+            let d_raw = val_off + c_safe + c_safe * nrows;
+            let d_idx = if d_raw < l_re.len() { d_raw } else { 0usize };
+            let d = l_re[d_idx];
+            sy_re[c_safe] = sy_re[c_safe] / d;
+            sy_im[c_safe] = sy_im[c_safe] / d;
         }
         sync_cube();
-        let xcr = sy_re[c];
-        let xci = sy_im[c];
+        let xcr = sy_re[c_safe];
+        let xci = sy_im[c_safe];
         if tid > c && tid < k_s {
             let g = val_off + tid + c * nrows;
             let lr = l_re[g];
@@ -3137,9 +3170,16 @@ fn batched_zchol_bwd_small_kernel<F: Float>(
 
     let mut step = 0usize;
     while step < k_s {
-        let col = k_s - 1usize - step;
+        let col_raw = k_s - 1usize - step;
+        let col = if step < k_s && col_raw < ZSOLVE_SMALL_K {
+            col_raw
+        } else {
+            0usize
+        };
         if tid == 0 {
-            let d = l_re[val_off + col + col * nrows];
+            let d_raw = val_off + col + col * nrows;
+            let d_idx = if d_raw < l_re.len() { d_raw } else { 0usize };
+            let d = l_re[d_idx];
             sy_re[col] = sy_re[col] / d;
             sy_im[col] = sy_im[col] / d;
         }
@@ -3281,17 +3321,23 @@ fn batched_zchol_med_trsv_kernel<F: Float>(
             } else {
                 let mut k = 0usize;
                 while k < jb {
+                    let k_safe = if k < ZSOLVE_TRSV_PANEL { k } else { 0usize };
+                    let sy_idx = if c0 + k_safe < ZSOLVE_MED_K {
+                        c0 + k_safe
+                    } else {
+                        0usize
+                    };
                     if tid == k {
-                        let d = sa_re[k * ZSOLVE_TRSV_SMEM_STRIDE + k];
-                        sy_re[c0 + k] = sy_re[c0 + k] / d;
-                        sy_im[c0 + k] = sy_im[c0 + k] / d;
+                        let d = sa_re[k_safe * ZSOLVE_TRSV_SMEM_STRIDE + k_safe];
+                        sy_re[sy_idx] = sy_re[sy_idx] / d;
+                        sy_im[sy_idx] = sy_im[sy_idx] / d;
                     }
                     sync_cube();
-                    let xkr = sy_re[c0 + k];
-                    let xki = sy_im[c0 + k];
+                    let xkr = sy_re[sy_idx];
+                    let xki = sy_im[sy_idx];
                     if tid > k && tid < jb {
-                        let lr = sa_re[k * ZSOLVE_TRSV_SMEM_STRIDE + tid];
-                        let li = sa_im[k * ZSOLVE_TRSV_SMEM_STRIDE + tid];
+                        let lr = sa_re[k_safe * ZSOLVE_TRSV_SMEM_STRIDE + tid];
+                        let li = sa_im[k_safe * ZSOLVE_TRSV_SMEM_STRIDE + tid];
                         sy_re[c0 + tid] -= lr * xkr - li * xki;
                         sy_im[c0 + tid] -= lr * xki + li * xkr;
                     }
@@ -3329,7 +3375,11 @@ fn batched_zchol_med_trsv_kernel<F: Float>(
         let num_panels = (k_s + ZSOLVE_TRSV_PANEL - 1usize) / ZSOLVE_TRSV_PANEL;
         let mut p_step = 0usize;
         while p_step < num_panels {
-            let p = num_panels - 1usize - p_step;
+            let p = if p_step < num_panels {
+                num_panels - 1usize - p_step
+            } else {
+                0usize
+            };
             let c0 = p * ZSOLVE_TRSV_PANEL;
             let rem = k_s - c0;
             let mut jb = rem;
@@ -3466,7 +3516,11 @@ fn batched_zchol_med_trsv_kernel<F: Float>(
                     };
                     let mut step = 0usize;
                     while step < jb {
-                        let k = jb - 1usize - step;
+                        let k = if step < jb {
+                            jb - 1usize - step
+                        } else {
+                            0usize
+                        };
                         if lane == k {
                             xr *= inv_d;
                             xi *= inv_d;
@@ -3490,15 +3544,25 @@ fn batched_zchol_med_trsv_kernel<F: Float>(
             } else {
                 let mut step = 0usize;
                 while step < jb {
-                    let k = jb - 1usize - step;
+                    let k_raw = jb - 1usize - step;
+                    let k = if step < jb && k_raw < ZSOLVE_TRSV_PANEL {
+                        k_raw
+                    } else {
+                        0usize
+                    };
+                    let sy_idx = if c0 + k < ZSOLVE_MED_K {
+                        c0 + k
+                    } else {
+                        0usize
+                    };
                     if tid == k {
                         let d = sa_re[k * ZSOLVE_TRSV_SMEM_STRIDE + k];
-                        sy_re[c0 + k] = sy_re[c0 + k] / d;
-                        sy_im[c0 + k] = sy_im[c0 + k] / d;
+                        sy_re[sy_idx] = sy_re[sy_idx] / d;
+                        sy_im[sy_idx] = sy_im[sy_idx] / d;
                     }
                     sync_cube();
-                    let xkr = sy_re[c0 + k];
-                    let xki = sy_im[c0 + k];
+                    let xkr = sy_re[sy_idx];
+                    let xki = sy_im[sy_idx];
                     if tid < k {
                         let lr = sa_re[k * ZSOLVE_TRSV_SMEM_STRIDE + tid];
                         let li = sa_im[k * ZSOLVE_TRSV_SMEM_STRIDE + tid];
@@ -6606,11 +6670,13 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
         }
 
         if tid == 0 {
-            let djr = l_re[val_off + j + j * nrows];
+            let dj_raw = val_off + j + j * nrows;
+            let dj_idx = if dj_raw < l_re.len() { dj_raw } else { 0usize };
+            let djr = l_re[dj_idx];
             let dji = if comptime!(is_herm) {
                 F::new(0.0_f32)
             } else {
-                l_im[val_off + j + j * nrows]
+                l_im[dj_idx]
             };
             let ajj = if comptime!(is_herm) {
                 F::abs(djr)
@@ -6683,11 +6749,13 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
             }
 
             if tid == 0 {
-                let drr = l_re[val_off + r_idx + r_idx * nrows];
+                let dr_raw = val_off + r_idx + r_idx * nrows;
+                let dr_idx = if dr_raw < l_re.len() { dr_raw } else { 0usize };
+                let drr = l_re[dr_idx];
                 let dri = if comptime!(is_herm) {
                     F::new(0.0_f32)
                 } else {
-                    l_im[val_off + r_idx + r_idx * nrows]
+                    l_im[dr_idx]
                 };
                 let arr = if comptime!(is_herm) {
                     F::abs(drr)
@@ -6723,7 +6791,9 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
         if mode == 0u32 {
             if tid == 0 {
                 let gcol = col_start + j;
-                let orig_r = l_re[val_off + j + j * nrows];
+                let dj_raw = val_off + j + j * nrows;
+                let dj_idx = if dj_raw < l_re.len() { dj_raw } else { 0usize };
+                let orig_r = l_re[dj_idx];
                 if static_reg > F::new(0.0_f32) {
                     let reg = if orig_r < F::new(0.0_f32) {
                         F::new(0.0_f32) - static_reg
@@ -6750,8 +6820,8 @@ fn batched_zldlt_large_diag_kernel<F: Float + CubeElement>(
                     p_meta[gcol * 2usize] = 0u32;
                     s_ctrl[5] += 1u32;
                 }
-                l_re[val_off + j + j * nrows] = F::new(1.0_f32);
-                l_im[val_off + j + j * nrows] = F::new(0.0_f32);
+                l_re[dj_idx] = F::new(1.0_f32);
+                l_im[dj_idx] = F::new(0.0_f32);
             }
             let mut r = j + 1usize + tid;
             while r < k_s {
@@ -7432,9 +7502,19 @@ fn batched_zldlt_bwd_snode_kernel<F: Float>(
             let l_col = val_off + k_s + c_idx * nrows;
             let mut r = lane;
             while r < m_off {
-                let glob_r = snode_rows[row_off + k_s + r] as usize;
-                let yr = y_re[y_col_off + glob_r];
-                let yi = y_im[y_col_off + glob_r];
+                let sr_idx = if row_off + k_s + r < snode_rows.len() {
+                    row_off + k_s + r
+                } else {
+                    0usize
+                };
+                let glob_r = snode_rows[sr_idx] as usize;
+                let y_idx = if y_col_off + glob_r < y_re.len() {
+                    y_col_off + glob_r
+                } else {
+                    0usize
+                };
+                let yr = y_re[y_idx];
+                let yi = y_im[y_idx];
                 let lr = l_re[l_col + r];
                 let mut li = l_im[l_col + r];
                 if comptime!(is_herm) {
@@ -7452,9 +7532,19 @@ fn batched_zldlt_bwd_snode_kernel<F: Float>(
             let l_col = val_off + k_s + tid * nrows;
             let mut r = 0usize;
             while r < m_off {
-                let glob_r = snode_rows[row_off + k_s + r] as usize;
-                let yr = y_re[y_col_off + glob_r];
-                let yi = y_im[y_col_off + glob_r];
+                let sr_idx = if row_off + k_s + r < snode_rows.len() {
+                    row_off + k_s + r
+                } else {
+                    0usize
+                };
+                let glob_r = snode_rows[sr_idx] as usize;
+                let y_idx = if y_col_off + glob_r < y_re.len() {
+                    y_col_off + glob_r
+                } else {
+                    0usize
+                };
+                let yr = y_re[y_idx];
+                let yi = y_im[y_idx];
                 let lr = l_re[l_col + r];
                 let mut li = l_im[l_col + r];
                 if comptime!(is_herm) {
@@ -7482,7 +7572,12 @@ fn batched_zldlt_bwd_snode_kernel<F: Float>(
     // Unit-upper backward substitution L_11^* * z = sy.
     let mut step = 0usize;
     while step < k_s {
-        let col = k_s - 1usize - step;
+        let col_raw = k_s - 1usize - step;
+        let col = if step < k_s && col_raw < SMALL_SOLVE_K {
+            col_raw
+        } else {
+            0usize
+        };
         let xcr = sy_re[col];
         let xci = sy_im[col];
         if tid < col {
@@ -12495,9 +12590,19 @@ fn batched_zlu_bwd_snode_kernel<F: Float>(
         if c_idx < k_s && m_off > 0usize {
             let mut r = lane;
             while r < m_off {
-                let glob_r = snode_rows[row_off + k_s + r] as usize;
-                let yr = y_re[y_col_off + glob_r];
-                let yi = y_im[y_col_off + glob_r];
+                let sr_idx = if row_off + k_s + r < snode_rows.len() {
+                    row_off + k_s + r
+                } else {
+                    0usize
+                };
+                let glob_r = snode_rows[sr_idx] as usize;
+                let y_idx = if y_col_off + glob_r < y_re.len() {
+                    y_col_off + glob_r
+                } else {
+                    0usize
+                };
+                let yr = y_re[y_idx];
+                let yi = y_im[y_idx];
                 if comptime!(op_mode == 0u32) {
                     let g = u_off + c_idx + r * k_s;
                     let ur = u_re[g];
@@ -12523,9 +12628,19 @@ fn batched_zlu_bwd_snode_kernel<F: Float>(
         if m_off > 0usize {
             let mut r = 0usize;
             while r < m_off {
-                let glob_r = snode_rows[row_off + k_s + r] as usize;
-                let yr = y_re[y_col_off + glob_r];
-                let yi = y_im[y_col_off + glob_r];
+                let sr_idx = if row_off + k_s + r < snode_rows.len() {
+                    row_off + k_s + r
+                } else {
+                    0usize
+                };
+                let glob_r = snode_rows[sr_idx] as usize;
+                let y_idx = if y_col_off + glob_r < y_re.len() {
+                    y_col_off + glob_r
+                } else {
+                    0usize
+                };
+                let yr = y_re[y_idx];
+                let yi = y_im[y_idx];
                 if comptime!(op_mode == 0u32) {
                     let g = u_off + tid + r * k_s;
                     let ur = u_re[g];
@@ -12699,12 +12814,23 @@ fn batched_zlu_fwd_small_kernel<F: Float>(
         if tid == 0 {
             let mut i = 0usize;
             while i < k_s {
-                let p = pivots[col_start + i] as usize;
-                if p != i {
-                    let tr = sy_re[i];
-                    let ti = sy_im[i];
-                    sy_re[i] = sy_re[p];
-                    sy_im[i] = sy_im[p];
+                let piv_idx = if col_start + i < pivots.len() {
+                    col_start + i
+                } else {
+                    0usize
+                };
+                let i_safe = if i < ZSOLVE_SMALL_K { i } else { 0usize };
+                let p_raw = pivots[piv_idx] as usize;
+                let p = if p_raw < ZSOLVE_SMALL_K {
+                    p_raw
+                } else {
+                    0usize
+                };
+                if p != i_safe {
+                    let tr = sy_re[i_safe];
+                    let ti = sy_im[i_safe];
+                    sy_re[i_safe] = sy_re[p];
+                    sy_im[i_safe] = sy_im[p];
                     sy_re[p] = tr;
                     sy_im[p] = ti;
                 }
@@ -12714,8 +12840,9 @@ fn batched_zlu_fwd_small_kernel<F: Float>(
         sync_cube();
         let mut c = 0usize;
         while c < k_s {
-            let xcr = sy_re[c];
-            let xci = sy_im[c];
+            let c_safe = if c < ZSOLVE_SMALL_K { c } else { 0usize };
+            let xcr = sy_re[c_safe];
+            let xci = sy_im[c_safe];
             if tid > c && tid < k_s {
                 let g = val_off + tid + c * nrows;
                 let lr = l_re[g];
@@ -12729,8 +12856,10 @@ fn batched_zlu_fwd_small_kernel<F: Float>(
     } else {
         let mut c = 0usize;
         while c < k_s {
+            let c_safe = if c < ZSOLVE_SMALL_K { c } else { 0usize };
             if tid == 0 {
-                let g = val_off + c + c * nrows;
+                let g_raw = val_off + c_safe + c_safe * nrows;
+                let g = if g_raw < l_re.len() { g_raw } else { 0usize };
                 let dr = l_re[g];
                 let mut di = l_im[g];
                 if comptime!(op_mode == 2u32) {
@@ -12738,14 +12867,14 @@ fn batched_zlu_fwd_small_kernel<F: Float>(
                 }
                 let ir = zinv_re::<F>(dr, di);
                 let ii = zinv_im::<F>(dr, di);
-                let xr = sy_re[c];
-                let xi = sy_im[c];
-                sy_re[c] = xr * ir - xi * ii;
-                sy_im[c] = xr * ii + xi * ir;
+                let xr = sy_re[c_safe];
+                let xi = sy_im[c_safe];
+                sy_re[c_safe] = xr * ir - xi * ii;
+                sy_im[c_safe] = xr * ii + xi * ir;
             }
             sync_cube();
-            let xcr = sy_re[c];
-            let xci = sy_im[c];
+            let xcr = sy_re[c_safe];
+            let xci = sy_im[c_safe];
             if tid > c && tid < k_s {
                 let g = val_off + c + tid * nrows;
                 let ur = l_re[g];
@@ -12890,9 +13019,15 @@ fn batched_zlu_bwd_small_kernel<F: Float>(
     if comptime!(op_mode == 0u32) {
         let mut step = 0usize;
         while step < k_s {
-            let col = k_s - 1usize - step;
+            let col_raw = k_s - 1usize - step;
+            let col = if step < k_s && col_raw < ZSOLVE_SMALL_K {
+                col_raw
+            } else {
+                0usize
+            };
             if tid == 0 {
-                let g = val_off + col + col * nrows;
+                let g_raw = val_off + col + col * nrows;
+                let g = if g_raw < l_re.len() { g_raw } else { 0usize };
                 let dr = l_re[g];
                 let di = l_im[g];
                 let ir = zinv_re::<F>(dr, di);
@@ -12918,7 +13053,12 @@ fn batched_zlu_bwd_small_kernel<F: Float>(
     } else {
         let mut step = 0usize;
         while step < k_s {
-            let col = k_s - 1usize - step;
+            let col_raw = k_s - 1usize - step;
+            let col = if step < k_s && col_raw < ZSOLVE_SMALL_K {
+                col_raw
+            } else {
+                0usize
+            };
             let xcr = sy_re[col];
             let xci = sy_im[col];
             if tid < col {
@@ -12937,8 +13077,23 @@ fn batched_zlu_bwd_small_kernel<F: Float>(
         if tid == 0 {
             let mut step = 0usize;
             while step < k_s {
-                let i = k_s - 1usize - step;
-                let p = pivots[col_start + i] as usize;
+                let i_raw = k_s - 1usize - step;
+                let i = if step < k_s && i_raw < ZSOLVE_SMALL_K {
+                    i_raw
+                } else {
+                    0usize
+                };
+                let piv_idx = if col_start + i < pivots.len() {
+                    col_start + i
+                } else {
+                    0usize
+                };
+                let p_raw = pivots[piv_idx] as usize;
+                let p = if p_raw < ZSOLVE_SMALL_K {
+                    p_raw
+                } else {
+                    0usize
+                };
                 if p != i {
                     let tr = sy_re[i];
                     let ti = sy_im[i];
@@ -13020,12 +13175,19 @@ fn batched_zlu_med_trsv_kernel<F: Float>(
             if tid == 0 {
                 let mut i = 0usize;
                 while i < k_s {
-                    let p = pivots[col_start + i] as usize;
-                    if p != i {
-                        let tr = sy_re[i];
-                        let ti = sy_im[i];
-                        sy_re[i] = sy_re[p];
-                        sy_im[i] = sy_im[p];
+                    let piv_idx = if col_start + i < pivots.len() {
+                        col_start + i
+                    } else {
+                        0usize
+                    };
+                    let i_safe = if i < ZSOLVE_MED_K { i } else { 0usize };
+                    let p_raw = pivots[piv_idx] as usize;
+                    let p = if p_raw < ZSOLVE_MED_K { p_raw } else { 0usize };
+                    if p != i_safe {
+                        let tr = sy_re[i_safe];
+                        let ti = sy_im[i_safe];
+                        sy_re[i_safe] = sy_re[p];
+                        sy_im[i_safe] = sy_im[p];
                         sy_re[p] = tr;
                         sy_im[p] = ti;
                     }
@@ -13087,11 +13249,17 @@ fn batched_zlu_med_trsv_kernel<F: Float>(
                 } else {
                     let mut k = 0usize;
                     while k < jb {
-                        let xkr = sy_re[c0 + k];
-                        let xki = sy_im[c0 + k];
+                        let k_safe = if k < ZSOLVE_TRSV_PANEL { k } else { 0usize };
+                        let sy_idx = if c0 + k_safe < ZSOLVE_MED_K {
+                            c0 + k_safe
+                        } else {
+                            0usize
+                        };
+                        let xkr = sy_re[sy_idx];
+                        let xki = sy_im[sy_idx];
                         if tid > k && tid < jb {
-                            let lr = sa_re[k * ZSOLVE_TRSV_SMEM_STRIDE + tid];
-                            let li = sa_im[k * ZSOLVE_TRSV_SMEM_STRIDE + tid];
+                            let lr = sa_re[k_safe * ZSOLVE_TRSV_SMEM_STRIDE + tid];
+                            let li = sa_im[k_safe * ZSOLVE_TRSV_SMEM_STRIDE + tid];
                             sy_re[c0 + tid] -= lr * xkr - li * xki;
                             sy_im[c0 + tid] -= lr * xki + li * xkr;
                         }
@@ -13317,25 +13485,31 @@ fn batched_zlu_med_trsv_kernel<F: Float>(
                 } else {
                     let mut k = 0usize;
                     while k < jb {
+                        let k_safe = if k < ZSOLVE_TRSV_PANEL { k } else { 0usize };
+                        let sy_idx = if c0 + k_safe < ZSOLVE_MED_K {
+                            c0 + k_safe
+                        } else {
+                            0usize
+                        };
                         if tid == k {
-                            let dr = sa_re[k * ZSOLVE_TRSV_SMEM_STRIDE + k];
-                            let mut di = sa_im[k * ZSOLVE_TRSV_SMEM_STRIDE + k];
+                            let dr = sa_re[k_safe * ZSOLVE_TRSV_SMEM_STRIDE + k_safe];
+                            let mut di = sa_im[k_safe * ZSOLVE_TRSV_SMEM_STRIDE + k_safe];
                             if comptime!(op_mode == 2u32) {
                                 di = -di;
                             }
                             let ir = zinv_re::<F>(dr, di);
                             let ii = zinv_im::<F>(dr, di);
-                            let xr = sy_re[c0 + k];
-                            let xi = sy_im[c0 + k];
-                            sy_re[c0 + k] = xr * ir - xi * ii;
-                            sy_im[c0 + k] = xr * ii + xi * ir;
+                            let xr = sy_re[sy_idx];
+                            let xi = sy_im[sy_idx];
+                            sy_re[sy_idx] = xr * ir - xi * ii;
+                            sy_im[sy_idx] = xr * ii + xi * ir;
                         }
                         sync_cube();
-                        let xkr = sy_re[c0 + k];
-                        let xki = sy_im[c0 + k];
+                        let xkr = sy_re[sy_idx];
+                        let xki = sy_im[sy_idx];
                         if tid > k && tid < jb {
-                            let ur = sa_re[k * ZSOLVE_TRSV_SMEM_STRIDE + tid];
-                            let mut ui = sa_im[k * ZSOLVE_TRSV_SMEM_STRIDE + tid];
+                            let ur = sa_re[k_safe * ZSOLVE_TRSV_SMEM_STRIDE + tid];
+                            let mut ui = sa_im[k_safe * ZSOLVE_TRSV_SMEM_STRIDE + tid];
                             if comptime!(op_mode == 2u32) {
                                 ui = -ui;
                             }
@@ -13355,7 +13529,11 @@ fn batched_zlu_med_trsv_kernel<F: Float>(
         let num_panels = (k_s + ZSOLVE_TRSV_PANEL - 1usize) / ZSOLVE_TRSV_PANEL;
         let mut p_step = 0usize;
         while p_step < num_panels {
-            let p = num_panels - 1usize - p_step;
+            let p = if p_step < num_panels {
+                num_panels - 1usize - p_step
+            } else {
+                0usize
+            };
             let c0 = p * ZSOLVE_TRSV_PANEL;
             let rem = k_s - c0;
             let mut jb = rem;
@@ -13399,7 +13577,11 @@ fn batched_zlu_med_trsv_kernel<F: Float>(
                     }
                     let mut step = 0usize;
                     while step < jb {
-                        let k = jb - 1usize - step;
+                        let k = if step < jb {
+                            jb - 1usize - step
+                        } else {
+                            0usize
+                        };
                         if lane == k {
                             let nr = xr * inv_dr - xi * inv_di;
                             let ni = xr * inv_di + xi * inv_dr;
@@ -13425,20 +13607,30 @@ fn batched_zlu_med_trsv_kernel<F: Float>(
             } else {
                 let mut step = 0usize;
                 while step < jb {
-                    let k = jb - 1usize - step;
+                    let k_raw = jb - 1usize - step;
+                    let k = if step < jb && k_raw < ZSOLVE_TRSV_PANEL {
+                        k_raw
+                    } else {
+                        0usize
+                    };
+                    let sy_idx = if c0 + k < ZSOLVE_MED_K {
+                        c0 + k
+                    } else {
+                        0usize
+                    };
                     if tid == k {
                         let dr = sa_re[k * ZSOLVE_TRSV_SMEM_STRIDE + k];
                         let di = sa_im[k * ZSOLVE_TRSV_SMEM_STRIDE + k];
                         let ir = zinv_re::<F>(dr, di);
                         let ii = zinv_im::<F>(dr, di);
-                        let xr = sy_re[c0 + k];
-                        let xi = sy_im[c0 + k];
-                        sy_re[c0 + k] = xr * ir - xi * ii;
-                        sy_im[c0 + k] = xr * ii + xi * ir;
+                        let xr = sy_re[sy_idx];
+                        let xi = sy_im[sy_idx];
+                        sy_re[sy_idx] = xr * ir - xi * ii;
+                        sy_im[sy_idx] = xr * ii + xi * ir;
                     }
                     sync_cube();
-                    let xkr = sy_re[c0 + k];
-                    let xki = sy_im[c0 + k];
+                    let xkr = sy_re[sy_idx];
+                    let xki = sy_im[sy_idx];
                     if tid < k {
                         let ur = sa_re[k * ZSOLVE_TRSV_SMEM_STRIDE + tid];
                         let ui = sa_im[k * ZSOLVE_TRSV_SMEM_STRIDE + tid];
@@ -13479,7 +13671,11 @@ fn batched_zlu_med_trsv_kernel<F: Float>(
         let num_panels = (k_s + ZSOLVE_TRSV_PANEL - 1usize) / ZSOLVE_TRSV_PANEL;
         let mut p_step = 0usize;
         while p_step < num_panels {
-            let p = num_panels - 1usize - p_step;
+            let p = if p_step < num_panels {
+                num_panels - 1usize - p_step
+            } else {
+                0usize
+            };
             let c0 = p * ZSOLVE_TRSV_PANEL;
             let rem = k_s - c0;
             let mut jb = rem;
@@ -13617,7 +13813,11 @@ fn batched_zlu_med_trsv_kernel<F: Float>(
                     };
                     let mut step = 0usize;
                     while step < jb {
-                        let k = jb - 1usize - step;
+                        let k = if step < jb {
+                            jb - 1usize - step
+                        } else {
+                            0usize
+                        };
                         let xkr = plane_shuffle(xr, k as u32);
                         let xki = plane_shuffle(xi, k as u32);
                         if lane < k {
@@ -13640,9 +13840,19 @@ fn batched_zlu_med_trsv_kernel<F: Float>(
             } else {
                 let mut step = 0usize;
                 while step < jb {
-                    let k = jb - 1usize - step;
-                    let xkr = sy_re[c0 + k];
-                    let xki = sy_im[c0 + k];
+                    let k_raw = jb - 1usize - step;
+                    let k = if step < jb && k_raw < ZSOLVE_TRSV_PANEL {
+                        k_raw
+                    } else {
+                        0usize
+                    };
+                    let sy_idx = if c0 + k < ZSOLVE_MED_K {
+                        c0 + k
+                    } else {
+                        0usize
+                    };
+                    let xkr = sy_re[sy_idx];
+                    let xki = sy_im[sy_idx];
                     if tid < k {
                         let lr = sa_re[k * ZSOLVE_TRSV_SMEM_STRIDE + tid];
                         let mut li = sa_im[k * ZSOLVE_TRSV_SMEM_STRIDE + tid];
@@ -13663,8 +13873,19 @@ fn batched_zlu_med_trsv_kernel<F: Float>(
         if tid == 0 {
             let mut step = 0usize;
             while step < k_s {
-                let i = k_s - 1usize - step;
-                let p = pivots[col_start + i] as usize;
+                let i_raw = k_s - 1usize - step;
+                let i = if step < k_s && i_raw < ZSOLVE_MED_K {
+                    i_raw
+                } else {
+                    0usize
+                };
+                let piv_idx = if col_start + i < pivots.len() {
+                    col_start + i
+                } else {
+                    0usize
+                };
+                let p_raw = pivots[piv_idx] as usize;
+                let p = if p_raw < ZSOLVE_MED_K { p_raw } else { 0usize };
                 if p != i {
                     let tr = sy_re[i];
                     let ti = sy_im[i];
@@ -13990,11 +14211,21 @@ fn batched_zlu_bwd_gemv_nt_kernel<F: Float>(
         let mut u_idx = u_off + row + ty * ncols;
         let col_step = ZSOLVE_GEMV_KSLICES * ncols;
         while col < m_off {
-            let glob_r = snode_rows[row_off + ncols + col] as usize;
+            let sr_idx = if row_off + ncols + col < snode_rows.len() {
+                row_off + ncols + col
+            } else {
+                0usize
+            };
+            let glob_r = snode_rows[sr_idx] as usize;
+            let y_idx = if y_col + glob_r < y_re.len() {
+                y_col + glob_r
+            } else {
+                0usize
+            };
             let ur = u_re[u_idx];
             let ui = u_im[u_idx];
-            let yr = y_re[y_col + glob_r];
-            let yi = y_im[y_col + glob_r];
+            let yr = y_re[y_idx];
+            let yi = y_im[y_idx];
             acc_r += ur * yr - ui * yi;
             acc_i += ur * yi + ui * yr;
             u_idx += col_step;
@@ -17517,9 +17748,19 @@ fn batched_zqr_bwd_small_kernel<F: Float>(
         let mut acc_i = rhs_im[r_idx];
         let mut q = 0usize;
         while q < m_off {
-            let glob_col = snode_cols[row_off + k_s + q] as usize;
-            let yr = y_re[glob_col + y_col_off];
-            let yi = y_im[glob_col + y_col_off];
+            let sc_idx = if row_off + k_s + q < snode_cols.len() {
+                row_off + k_s + q
+            } else {
+                0usize
+            };
+            let glob_col = snode_cols[sc_idx] as usize;
+            let y_idx = if glob_col + y_col_off < y_re.len() {
+                glob_col + y_col_off
+            } else {
+                0usize
+            };
+            let yr = y_re[y_idx];
+            let yi = y_im[y_idx];
             let r_pos = front_off + tid + (k_s + q) * h_s;
             let rr = front_re[r_pos];
             let ri = front_im[r_pos];
@@ -17534,9 +17775,19 @@ fn batched_zqr_bwd_small_kernel<F: Float>(
 
     let mut jj = 0usize;
     while jj < k_s {
-        let j = k_s - 1usize - jj;
+        let j_raw = k_s - 1usize - jj;
+        let j = if jj < k_s && j_raw < SMALL_QR_BWD_K {
+            j_raw
+        } else {
+            0usize
+        };
         if tid == j {
-            let d_pos = front_off + j + j * h_s;
+            let d_pos_raw = front_off + j + j * h_s;
+            let d_pos = if d_pos_raw < front_re.len() {
+                d_pos_raw
+            } else {
+                0usize
+            };
             let dr = front_re[d_pos];
             let di = front_im[d_pos];
             let inv_r = zinv_re::<F>(dr, di);

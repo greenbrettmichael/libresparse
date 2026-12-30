@@ -3346,7 +3346,11 @@ fn batched_ldlt_trsv_kernel<F: Float>(
         let num_panels = (ncols + SOLVE_TRSV_PANEL - 1) / SOLVE_TRSV_PANEL;
         let mut p_step = 0usize;
         while p_step < num_panels {
-            let p = num_panels - 1 - p_step;
+            let p = if p_step < num_panels {
+                num_panels - 1 - p_step
+            } else {
+                0usize
+            };
             let c0 = p * SOLVE_TRSV_PANEL;
             let rem = ncols - c0;
             let mut jb = rem;
@@ -3427,7 +3431,7 @@ fn batched_ldlt_trsv_kernel<F: Float>(
                     };
                     let mut step = 0usize;
                     while step < jb {
-                        let k = jb - 1 - step;
+                        let k = if step < jb { jb - 1 - step } else { 0usize };
                         let xk = plane_shuffle(xi, k as u32);
                         if lane < k {
                             xi -= sa[k * SOLVE_TRSV_SMEM_STRIDE + lane] * xk;
@@ -3442,8 +3446,18 @@ fn batched_ldlt_trsv_kernel<F: Float>(
             } else {
                 let mut step = 0usize;
                 while step < jb {
-                    let k = jb - 1 - step;
-                    let xk = sx[c0 + k];
+                    let k_raw = jb - 1 - step;
+                    let k = if step < jb && k_raw < SOLVE_TRSV_PANEL {
+                        k_raw
+                    } else {
+                        0usize
+                    };
+                    let sx_idx = if c0 + k < SOLVE_TRSV_MAX_COLS {
+                        c0 + k
+                    } else {
+                        0usize
+                    };
+                    let xk = sx[sx_idx];
                     if tid < k {
                         sx[c0 + tid] -= sa[k * SOLVE_TRSV_SMEM_STRIDE + tid] * xk;
                     }

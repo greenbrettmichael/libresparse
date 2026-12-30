@@ -2367,7 +2367,13 @@ fn batched_fwd_snode_kernel<F: Float>(
         let mut k = 0usize;
         while k < ncols {
             if tid == 0 {
-                s_y[k] = s_y[k] / l_values[val_off + k + k * nrows];
+                let d_raw = val_off + k + k * nrows;
+                let d_idx = if d_raw < l_values.len() {
+                    d_raw
+                } else {
+                    0usize
+                };
+                s_y[k] = s_y[k] / l_values[d_idx];
             }
             sync_cube();
             let yk = s_y[k];
@@ -2607,7 +2613,11 @@ fn batched_bwd_snode_kernel<F: Float>(
         };
         let mut step = 0usize;
         while step < ncols {
-            let k = ncols - 1 - step;
+            let k = if step < ncols {
+                ncols - 1 - step
+            } else {
+                0usize
+            };
             if tid == k {
                 zi *= inv_d;
             }
@@ -2673,7 +2683,12 @@ fn batched_bwd_snode_kernel<F: Float>(
         // 2. Solve L_11^T * z_1 = s_z (2 barriers per step instead of 6).
         let mut step = 0usize;
         while step < ncols {
-            let k = ncols - 1 - step;
+            let k_raw = ncols - 1 - step;
+            let k = if step < ncols && k_raw < SMALL_SNODE_COLS {
+                k_raw
+            } else {
+                0usize
+            };
             if tid == k {
                 s_z[k] = s_z[k] / l_values[col_base + k];
             }
@@ -2849,7 +2864,11 @@ fn batched_snode_trsv_kernel<F: Float>(
         let num_panels = (ncols + SOLVE_TRSV_PANEL - 1) / SOLVE_TRSV_PANEL;
         let mut p_step = 0usize;
         while p_step < num_panels {
-            let p = num_panels - 1 - p_step;
+            let p = if p_step < num_panels {
+                num_panels - 1 - p_step
+            } else {
+                0usize
+            };
             let c0 = p * SOLVE_TRSV_PANEL;
             let rem = ncols - c0;
             let mut jb = rem;
@@ -2964,7 +2983,7 @@ fn batched_snode_trsv_kernel<F: Float>(
                     };
                     let mut step = 0usize;
                     while step < jb {
-                        let k = jb - 1 - step;
+                        let k = if step < jb { jb - 1 - step } else { 0usize };
                         if lane == k {
                             xi *= inv_d;
                         }
@@ -2982,12 +3001,22 @@ fn batched_snode_trsv_kernel<F: Float>(
             } else {
                 let mut step = 0usize;
                 while step < jb {
-                    let k = jb - 1 - step;
+                    let k_raw = jb - 1 - step;
+                    let k = if step < jb && k_raw < SOLVE_TRSV_PANEL {
+                        k_raw
+                    } else {
+                        0usize
+                    };
+                    let sx_idx = if c0 + k < SOLVE_TRSV_MAX_COLS {
+                        c0 + k
+                    } else {
+                        0usize
+                    };
                     if tid == k {
-                        sx[c0 + k] = sx[c0 + k] / sa[k * SOLVE_TRSV_SMEM_STRIDE + k];
+                        sx[sx_idx] = sx[sx_idx] / sa[k * SOLVE_TRSV_SMEM_STRIDE + k];
                     }
                     sync_cube();
-                    let xk = sx[c0 + k];
+                    let xk = sx[sx_idx];
                     if tid < k {
                         sx[c0 + tid] -= sa[k * SOLVE_TRSV_SMEM_STRIDE + tid] * xk;
                     }
@@ -3275,7 +3304,12 @@ fn batched_subtree_factorize_kernel<F: Float>(
 
     let mut node_idx = node_start;
     while node_idx < node_end {
-        let nb = node_idx * 4;
+        let nb_raw = node_idx * 4;
+        let nb = if nb_raw + 3 < subtree_nodes.len() {
+            nb_raw
+        } else {
+            0usize
+        };
         let p = subtree_nodes[nb] as usize;
         let w1 = subtree_nodes[nb + 1];
         let w2 = subtree_nodes[nb + 2];
@@ -3285,7 +3319,12 @@ fn batched_subtree_factorize_kernel<F: Float>(
         let is_root = (w2 & 0x8000_0000u32) != 0u32;
         let c_end = (w2 & 0x7fff_ffffu32) as usize;
 
-        let pbase = p * 8;
+        let pbase_raw = p * 8;
+        let pbase = if pbase_raw + 7 < snode_meta.len() {
+            pbase_raw
+        } else {
+            0usize
+        };
         let col_start = snode_meta[pbase] as usize;
         let ncols = snode_meta[pbase + 1] as usize;
         let nrows = snode_meta[pbase + 2] as usize;
@@ -3315,9 +3354,20 @@ fn batched_subtree_factorize_kernel<F: Float>(
         if c_start < c_end {
             let mut e = c_start;
             while e < c_end {
-                let c = subtree_children[e * 2] as usize;
-                let c_cb_off = subtree_children[e * 2 + 1] as usize;
-                let cbase = c * 8;
+                let e_raw = e * 2;
+                let e_off = if e_raw + 1 < subtree_children.len() {
+                    e_raw
+                } else {
+                    0usize
+                };
+                let c = subtree_children[e_off] as usize;
+                let c_cb_off = subtree_children[e_off + 1] as usize;
+                let cbase_raw = c * 8;
+                let cbase = if cbase_raw + 7 < snode_meta.len() {
+                    cbase_raw
+                } else {
+                    0usize
+                };
                 let c_ncols = snode_meta[cbase + 1] as usize;
                 let c_nrows = snode_meta[cbase + 2] as usize;
                 let c_rel_off = snode_meta[cbase + 6] as usize;
@@ -3379,7 +3429,8 @@ fn batched_subtree_factorize_kernel<F: Float>(
                 } else {
                     let mut j = 0usize;
                     while j < m_off_c {
-                        let pj = s_rel[j] as usize;
+                        let j_safe = if j < SMALL_CB_MOFF { j } else { 0usize };
+                        let pj = s_rel[j_safe] as usize;
                         let src_col = c_cb_off + j * m_off_c;
                         if pj < ncols {
                             let dst_col = val_off + pj * nrows;
@@ -3662,10 +3713,11 @@ fn batched_subtree_factorize_kernel<F: Float>(
             let mut k = 0usize;
             while k < ncols {
                 if tid == 0usize {
-                    let diag = smem[k * SMALL_SMEM_STRIDE + k];
+                    let k_safe = if k < SMALL_SNODE_COLS { k } else { 0usize };
+                    let diag = smem[k_safe * SMALL_SMEM_STRIDE + k_safe];
                     if diag > zero {
                         let r = F::sqrt(diag);
-                        smem[k * SMALL_SMEM_STRIDE + k] = r;
+                        smem[k_safe * SMALL_SMEM_STRIDE + k_safe] = r;
                         s_inv[0] = one / r;
                     } else {
                         status[0] = (col_start + k + 1usize) as i32;

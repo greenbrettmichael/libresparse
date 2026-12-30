@@ -1385,14 +1385,20 @@ fn large_lu_panel_kernel<F: Float + CubeElement>(
             let best = s_val[0];
             s_piv[0] = piv as u32;
             pivots[c0 + k] = piv as u32;
-            let mut diag = l_values[l_off + piv + k * m_s];
+            let d_raw = l_off + piv + k * m_s;
+            let d_idx = if d_raw < l_values.len() {
+                d_raw
+            } else {
+                0usize
+            };
+            let mut diag = l_values[d_idx];
             if pivot_eps > F::new(0.0_f32) && best < pivot_eps {
                 diag = if diag >= F::new(0.0_f32) {
                     pivot_eps
                 } else {
                     -pivot_eps
                 };
-                l_values[l_off + piv + k * m_s] = diag;
+                l_values[d_idx] = diag;
                 s_inv[0] = F::new(1.0_f32) / diag;
             } else if best == F::new(0.0_f32) {
                 s_inv[0] = F::new(0.0_f32);
@@ -1903,8 +1909,10 @@ fn batched_lu_fwd_small_kernel<F: Float>(
         if tid == 0 {
             let mut k = 0usize;
             while k < k_s {
-                let p = pivots[c0 + k] as usize;
-                if p != k {
+                let p_raw = c0 + k;
+                let p_idx = if p_raw < pivots.len() { p_raw } else { 0usize };
+                let p = pivots[p_idx] as usize;
+                if p != k && k < LU_SMALL_SNODE_COLS && p < LU_SMALL_SNODE_COLS {
                     let tmp = s_y[k];
                     s_y[k] = s_y[p];
                     s_y[p] = tmp;
@@ -1927,7 +1935,13 @@ fn batched_lu_fwd_small_kernel<F: Float>(
         let mut i = 0usize;
         while i < k_s {
             if tid == 0 {
-                s_y[i] = s_y[i] / l_values[l_off + i + i * m_s];
+                let d_raw = l_off + i + i * m_s;
+                let d_idx = if d_raw < l_values.len() {
+                    d_raw
+                } else {
+                    0usize
+                };
+                s_y[i] = s_y[i] / l_values[d_idx];
             }
             sync_cube();
             let yi = s_y[i];
@@ -2031,9 +2045,20 @@ fn batched_lu_bwd_small_kernel<F: Float>(
     if comptime!(!is_trans) {
         let mut step = 0usize;
         while step < k_s {
-            let col = k_s - 1 - step;
+            let col_raw = k_s - 1 - step;
+            let col = if step < k_s && col_raw < LU_SMALL_SNODE_COLS {
+                col_raw
+            } else {
+                0usize
+            };
             if tid == 0 {
-                s_y[col] = s_y[col] / l_values[l_off + col + col * m_s];
+                let d_raw = l_off + col + col * m_s;
+                let d_idx = if d_raw < l_values.len() {
+                    d_raw
+                } else {
+                    0usize
+                };
+                s_y[col] = s_y[col] / l_values[d_idx];
             }
             sync_cube();
             let yc = s_y[col];
@@ -2046,7 +2071,12 @@ fn batched_lu_bwd_small_kernel<F: Float>(
     } else {
         let mut step = 0usize;
         while step < k_s {
-            let col = k_s - 1 - step;
+            let col_raw = k_s - 1 - step;
+            let col = if step < k_s && col_raw < LU_SMALL_SNODE_COLS {
+                col_raw
+            } else {
+                0usize
+            };
             let yc = s_y[col];
             if tid < col {
                 // (L_11^T)[tid, col] = L_11[col, tid]
@@ -2058,9 +2088,16 @@ fn batched_lu_bwd_small_kernel<F: Float>(
         if tid == 0 {
             let mut step = 0usize;
             while step < k_s {
-                let k = k_s - 1 - step;
-                let p = pivots[c0 + k] as usize;
-                if p != k {
+                let k_raw = k_s - 1 - step;
+                let k = if step < k_s && k_raw < LU_SMALL_SNODE_COLS {
+                    k_raw
+                } else {
+                    0usize
+                };
+                let p_raw = c0 + k;
+                let p_idx = if p_raw < pivots.len() { p_raw } else { 0usize };
+                let p = pivots[p_idx] as usize;
+                if p != k && p < LU_SMALL_SNODE_COLS {
                     let tmp = s_y[k];
                     s_y[k] = s_y[p];
                     s_y[p] = tmp;
@@ -2116,8 +2153,10 @@ fn batched_lu_med_trsv_kernel<F: Float>(
             if tid == 0 {
                 let mut k = 0usize;
                 while k < k_s {
-                    let p = pivots[c0 + k] as usize;
-                    if p != k {
+                    let p_raw = c0 + k;
+                    let p_idx = if p_raw < pivots.len() { p_raw } else { 0usize };
+                    let p = pivots[p_idx] as usize;
+                    if p != k && k < LU_SOLVE_MED_MAX_COLS && p < LU_SOLVE_MED_MAX_COLS {
                         let tmp = s_y[k];
                         s_y[k] = s_y[p];
                         s_y[p] = tmp;
@@ -2139,7 +2178,13 @@ fn batched_lu_med_trsv_kernel<F: Float>(
             let mut i = 0usize;
             while i < k_s {
                 if tid == 0 {
-                    s_y[i] = s_y[i] / l_values[l_off + i + i * m_s];
+                    let d_raw = l_off + i + i * m_s;
+                    let d_idx = if d_raw < l_values.len() {
+                        d_raw
+                    } else {
+                        0usize
+                    };
+                    s_y[i] = s_y[i] / l_values[d_idx];
                 }
                 sync_cube();
                 let yi = s_y[i];
@@ -2153,9 +2198,20 @@ fn batched_lu_med_trsv_kernel<F: Float>(
     } else if comptime!(!is_trans) {
         let mut step = 0usize;
         while step < k_s {
-            let col = k_s - 1 - step;
+            let col_raw = k_s - 1 - step;
+            let col = if step < k_s && col_raw < LU_SOLVE_MED_MAX_COLS {
+                col_raw
+            } else {
+                0usize
+            };
             if tid == 0 {
-                s_y[col] = s_y[col] / l_values[l_off + col + col * m_s];
+                let d_raw = l_off + col + col * m_s;
+                let d_idx = if d_raw < l_values.len() {
+                    d_raw
+                } else {
+                    0usize
+                };
+                s_y[col] = s_y[col] / l_values[d_idx];
             }
             sync_cube();
             let yc = s_y[col];
@@ -2168,7 +2224,12 @@ fn batched_lu_med_trsv_kernel<F: Float>(
     } else {
         let mut step = 0usize;
         while step < k_s {
-            let col = k_s - 1 - step;
+            let col_raw = k_s - 1 - step;
+            let col = if step < k_s && col_raw < LU_SOLVE_MED_MAX_COLS {
+                col_raw
+            } else {
+                0usize
+            };
             let yc = s_y[col];
             if tid < col {
                 s_y[tid] -= l_values[l_off + col + tid * m_s] * yc;
@@ -2179,9 +2240,16 @@ fn batched_lu_med_trsv_kernel<F: Float>(
         if tid == 0 {
             let mut step = 0usize;
             while step < k_s {
-                let k = k_s - 1 - step;
-                let p = pivots[c0 + k] as usize;
-                if p != k {
+                let k_raw = k_s - 1 - step;
+                let k = if step < k_s && k_raw < LU_SOLVE_MED_MAX_COLS {
+                    k_raw
+                } else {
+                    0usize
+                };
+                let p_raw = c0 + k;
+                let p_idx = if p_raw < pivots.len() { p_raw } else { 0usize };
+                let p = pivots[p_idx] as usize;
+                if p != k && p < LU_SOLVE_MED_MAX_COLS {
                     let tmp = s_y[k];
                     s_y[k] = s_y[p];
                     s_y[p] = tmp;
@@ -2453,16 +2521,46 @@ fn batched_lu_bwd_gemv_nt_kernel<F: Float>(
         let r_step2 = 2 * r_step;
         let rows_base = row_off + k_s;
         while r + LU_SOLVE_GEMV_KSLICES < m_off {
-            let g0 = snode_rows[rows_base + r] as usize;
-            let g1 = snode_rows[rows_base + r + LU_SOLVE_GEMV_KSLICES] as usize;
-            acc0 += u_values[u_idx] * y[y_base + g0];
-            acc1 += u_values[u_idx + r_step] * y[y_base + g1];
+            let sr0 = if rows_base + r < snode_rows.len() {
+                rows_base + r
+            } else {
+                0usize
+            };
+            let sr1 = if rows_base + r + LU_SOLVE_GEMV_KSLICES < snode_rows.len() {
+                rows_base + r + LU_SOLVE_GEMV_KSLICES
+            } else {
+                0usize
+            };
+            let g0 = snode_rows[sr0] as usize;
+            let g1 = snode_rows[sr1] as usize;
+            let y0 = if y_base + g0 < y.len() {
+                y_base + g0
+            } else {
+                0usize
+            };
+            let y1 = if y_base + g1 < y.len() {
+                y_base + g1
+            } else {
+                0usize
+            };
+            acc0 += u_values[u_idx] * y[y0];
+            acc1 += u_values[u_idx + r_step] * y[y1];
             u_idx += r_step2;
             r += 2 * LU_SOLVE_GEMV_KSLICES;
         }
         while r < m_off {
-            let g0 = snode_rows[rows_base + r] as usize;
-            acc0 += u_values[u_idx] * y[y_base + g0];
+            let sr0 = if rows_base + r < snode_rows.len() {
+                rows_base + r
+            } else {
+                0usize
+            };
+            let g0 = snode_rows[sr0] as usize;
+            let y0 = if y_base + g0 < y.len() {
+                y_base + g0
+            } else {
+                0usize
+            };
+            acc0 += u_values[u_idx] * y[y0];
             u_idx += r_step;
             r += LU_SOLVE_GEMV_KSLICES;
         }
