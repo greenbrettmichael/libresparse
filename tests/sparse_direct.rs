@@ -344,6 +344,39 @@ mod sparse_ldlt_suite {
             helm_err < helm_tol,
             "Helmholtz 48x48 solve rel_err={helm_err} (tol={helm_tol})"
         );
+
+        // 6e. 96x96 indefinite 2D Helmholtz (n = 9216) exercising packed-triangle SMEM BK,
+        // fused ext_smem_panel, extended small_ext_panel Schur fusion, and single-CTA upper_solve.
+        let (n96, rp96, ci96, vals96) = build_poisson_2d::<F>(96, 96, -0.5);
+        let a96 = CsrMatrix::from_host(client, n96, n96, &rp96, &ci96, &vals96).unwrap();
+        let mut ldlt96 = SparseLdlt::<F>::analyze_csr(client, &a96, Ordering::Auto).unwrap();
+        let inertia96 = ldlt96.factorize(client, &a96).unwrap();
+        assert_eq!(
+            inertia96.positive + inertia96.negative + inertia96.zero,
+            n96
+        );
+        let x96_true: Vec<F> = (0..n96)
+            .map(|i| F::from_f64_lossy(det_val(i as u64 + 9601)))
+            .collect();
+        let x96_dev = DeviceVec::from_slice(client, &x96_true);
+        let mut b96 = DeviceVec::zeros(client, n96);
+        csr_spmv(
+            client,
+            F::from_f64_lossy(1.0),
+            &a96,
+            &x96_dev,
+            F::from_f64_lossy(0.0),
+            &mut b96,
+        )
+        .unwrap();
+        let mut x96_sol = DeviceVec::zeros(client, n96);
+        ldlt96.solve(client, &b96, &mut x96_sol).unwrap();
+        let err96 = rel_err(&x96_sol.to_vec(client).unwrap(), &x96_true);
+        let tol96 = if F::is_f64() { 1e-8 } else { 5e-2 };
+        assert!(
+            err96 < tol96,
+            "Helmholtz 96x96 solve rel_err={err96} (tol={tol96})"
+        );
     }
 
     pub fn check_sparse_ldlt<F: TestFloat>(client: &Client) {
@@ -799,6 +832,47 @@ mod sparse_lu_qr_suite {
                     "SparseLu {label} {ord:?} multi-RHS Trans err={err_mt:e}"
                 );
             }
+        }
+
+        // 4b2. 96x96 nonsymmetric 2D convection-diffusion (n = 9216) exercising fused ext_smem_panel,
+        // ext_step_panel, fused swp_trsm_gemm, schur16, extended small_ext_panel, and single-CTA upper_solve.
+        {
+            let (n, rp, ci, vals_f64) = build_convdiff_2d(96, 96, 0.25, -0.15);
+            let vals_f: Vec<F> = vals_f64.iter().map(|&v| F::from_f64_lossy(v)).collect();
+            let a = CsrMatrix::from_host(client, n, n, &rp, &ci, &vals_f).unwrap();
+            let mut solver = SparseLu::<F>::analyze_csr(client, &a, Ordering::Auto).unwrap();
+            solver.factorize(client, &a).unwrap();
+
+            let x_true_f64: Vec<f64> = (0..n).map(|i| det_val(i as u64 * 17 + 9607)).collect();
+            let x_true_f: Vec<F> = x_true_f64.iter().map(|&v| F::from_f64_lossy(v)).collect();
+            let b_nt_f: Vec<F> = csr_matvec_host(n, &rp, &ci, &vals_f64, &x_true_f64)
+                .into_iter()
+                .map(F::from_f64_lossy)
+                .collect();
+            let b_t_f: Vec<F> = csr_matvec_trans_host(n, n, &rp, &ci, &vals_f64, &x_true_f64)
+                .into_iter()
+                .map(F::from_f64_lossy)
+                .collect();
+
+            let b_nt_dev = DeviceVec::from_slice(client, &b_nt_f);
+            let mut x_dev = DeviceVec::zeros(client, n);
+            solver.solve(client, &b_nt_dev, &mut x_dev).unwrap();
+            let err_nt = rel_err(&x_dev.to_vec(client).unwrap(), &x_true_f);
+            let tol96 = if F::is_f64() { 1e-9 } else { 5e-3 };
+            assert!(
+                err_nt < tol96,
+                "SparseLu 2d_96x96 NoTrans err={err_nt:e} (tol={tol96:e})"
+            );
+
+            let b_t_dev = DeviceVec::from_slice(client, &b_t_f);
+            solver
+                .solve_op(client, Transpose::Trans, &b_t_dev, &mut x_dev)
+                .unwrap();
+            let err_t = rel_err(&x_dev.to_vec(client).unwrap(), &x_true_f);
+            assert!(
+                err_t < tol96,
+                "SparseLu 2d_96x96 Trans err={err_t:e} (tol={tol96:e})"
+            );
         }
 
         // 4c. Zero-diagonal row-permuted matrix requiring Hopcroft-Karp matching!
