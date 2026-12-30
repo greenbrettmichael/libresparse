@@ -303,8 +303,15 @@ impl SymbolicCholesky {
         let col_cnt = column_counts(n, &parent, &lower_adj);
         let nnz_l_true: usize = col_cnt.iter().sum();
 
-        // Fundamental supernode grouping: merge j with j+1 when parent[j] == j+1 and
-        // col_cnt[j] == col_cnt[j+1] + 1 (zero extra fill).
+        // Fundamental supernode grouping (Liu–Ng–Peyton): merge j with j+1 when parent[j] == j+1,
+        // col_cnt[j] == col_cnt[j+1] + 1 (zero extra fill), and j+1 has only one elimination-tree
+        // child (so a branching separator is never merged into its rightmost subtree).
+        let mut etree_nchild = vec![0usize; n];
+        for &p in &parent {
+            if p != NONE {
+                etree_nchild[p] += 1;
+            }
+        }
         let mut snode_of_col = vec![0usize; n];
         let mut raw_starts = Vec::new();
         let mut raw_ncols = Vec::new();
@@ -314,7 +321,11 @@ impl SymbolicCholesky {
                 let s = raw_starts.len();
                 let start = j;
                 snode_of_col[j] = s;
-                while j + 1 < n && parent[j] == j + 1 && col_cnt[j] == col_cnt[j + 1] + 1 {
+                while j + 1 < n
+                    && parent[j] == j + 1
+                    && col_cnt[j] == col_cnt[j + 1] + 1
+                    && etree_nchild[j + 1] == 1
+                {
                     j += 1;
                     snode_of_col[j] = s;
                 }
@@ -543,8 +554,14 @@ impl SymbolicCholesky {
         let col_cnt = column_counts_prefix(n, n1, &parent, &lower_adj);
         let nnz_l_true: usize = col_cnt.iter().sum::<usize>() + n2 * (n2 + 1) / 2;
 
-        // Fundamental supernodes strictly within 0..n1, plus one forced uneliminated root
-        // supernode covering [n1..n).
+        // Fundamental supernodes strictly within 0..n1 (Liu–Ng–Peyton), plus one forced
+        // uneliminated root supernode covering [n1..n).
+        let mut etree_nchild = vec![0usize; n1];
+        for &p in &parent[..n1] {
+            if p < n1 {
+                etree_nchild[p] += 1;
+            }
+        }
         let mut snode_of_col = vec![0usize; n];
         let mut raw_starts = Vec::new();
         let mut raw_ncols = Vec::new();
@@ -554,7 +571,11 @@ impl SymbolicCholesky {
                 let s = raw_starts.len();
                 let start = j;
                 snode_of_col[j] = s;
-                while j + 1 < n1 && parent[j] == j + 1 && col_cnt[j] == col_cnt[j + 1] + 1 {
+                while j + 1 < n1
+                    && parent[j] == j + 1
+                    && col_cnt[j] == col_cnt[j + 1] + 1
+                    && etree_nchild[j + 1] == 1
+                {
                     j += 1;
                     snode_of_col[j] = s;
                 }
@@ -1441,6 +1462,16 @@ fn amalgamate_supernodes(
     let mut ncols = raw_ncols;
     let mut parent = raw_parent;
     let mut rows = raw_rows;
+    let mut child_cnt = vec![0usize; num_raw];
+    for &p in &parent {
+        if p != NONE {
+            child_cnt[p] += 1;
+        }
+    }
+    // Cap relaxed amalgamation into branching parents (num_children > 1): small leaf-level merges
+    // still coalesce tiny panels, while large sub-separators stay separate instead of serializing
+    // into their parent separator and inflating root-panel FLOPs / blowing SMEM limits.
+    let branch_amalg_cap = (config.relax_cols.saturating_mul(4)).max(32);
     // Exact lower-triangular nonzeros per supernode (used to bound cumulative explicit-zero
     // bloat across chained merges instead of only checking the last incremental step).
     let mut true_nz: Vec<usize> = (0..num_raw)
@@ -1486,6 +1517,9 @@ fn amalgamate_supernodes(
         if merged_cols > config.max_snode_cols {
             continue;
         }
+        if child_cnt[p] > 1 && merged_cols > branch_amalg_cap {
+            continue;
+        }
 
         // Since U_s = rows[s][ncols[s]..] ⊆ rows[p], merged row set is simply
         // pivots(s) ++ rows[p], with size ncols[s] + rows[p].len().
@@ -1508,6 +1542,7 @@ fn amalgamate_supernodes(
             starts[p] = starts[s];
             ncols[p] = merged_cols;
             true_nz[p] = merged_true_nz;
+            child_cnt[p] = child_cnt[p] - 1 + child_cnt[s];
 
             alive[s] = false;
             rows[s].clear();

@@ -48,17 +48,20 @@ use crate::types::{CsrMatrix, DeviceVec, WORKGROUP_SIZE, launch_config_1d};
 const SMALL_SNODE_COLS: usize = 32;
 const SMALL_SMEM_STRIDE: usize = SMALL_SNODE_COLS + 1;
 const BK_SMEM_THREADS: usize = 256;
-const BK_SMEM_COLS_F32_HI: usize = 148;
-const BK_SMEM_COLS_F32_LO: usize = 114;
-const BK_SMEM_COLS_F32_MIN: usize = 76;
-const BK_SMEM_COLS_F64_HI: usize = 102;
-const BK_SMEM_COLS_F64_LO: usize = 80;
-const BK_SMEM_COLS_F64_MIN: usize = 52;
+const BK_SMEM_COLS_F32_HI: usize = 106;
+const BK_SMEM_COLS_F32_LO: usize = 86;
+const BK_SMEM_COLS_F32_MIN: usize = 56;
+const BK_SMEM_COLS_F64_HI: usize = 74;
+const BK_SMEM_COLS_F64_LO: usize = 60;
+const BK_SMEM_COLS_F64_MIN: usize = 48;
 const BK_PANEL_NB_F64_LO: usize = 16;
-const BK_PANEL_NB_F64_HI: usize = 44;
+const BK_PANEL_NB_F64_HI: usize = 24;
 const BK_PANEL_NB_F32: usize = 40;
 const BK_TRAIL16_MAX_TRAIL: usize = 192;
 const BK_TRAIL16_SMEM: usize = 16 * 17; // 272 elements (16 x 16 padded, <= 4.4 KB total in f64)
+const SCHUR16_TILE: usize = 16;
+const SCHUR16_STRIDE: usize = SCHUR16_TILE + 1;
+const SCHUR16_SMEM: usize = 16 * SCHUR16_STRIDE; // 272 elements (16 x 16 padded, <= 4.4 KB total in f64)
 const SCHUR_HALF_SMEM: usize = 16 * SMALL_SMEM_STRIDE; // 528 elements (32 x 16 padded)
 const SCHUR64_TILE: usize = 64;
 const SCHUR64_STRIDE: usize = SCHUR64_TILE + 1;
@@ -66,13 +69,11 @@ const SCHUR64_K: usize = 16;
 const SCHUR64_SMEM: usize = SCHUR64_K * SCHUR64_STRIDE; // 1040 elements (64 x 16 padded, 16.6 KB total in f64)
 const BATCHED_SCHUR_MAX_MOFF: usize = 384;
 const SMALL_CB_MOFF: usize = 64;
-const PARENT_EXTEND_MAX_MOFF: usize = 128;
-const SUBTREE_MAX_NODES: usize = 24;
+const PARENT_EXTEND_MAX_MOFF: usize = 192;
+const SUBTREE_MAX_NODES: usize = 48;
 const SUBTREE_MIN_ROOTS: usize = 64;
-const SOLVE_SUBTREE_MAX_NODES: usize = 48;
-const SOLVE_SUBTREE_MIN_ROOTS: usize = 128;
-const UPPER_SOLVE_MAX_COLS: usize = 256;
-const UPPER_SOLVE_MAX_SNODES: usize = 280;
+const SOLVE_SUBTREE_MAX_NODES: usize = 128;
+const SOLVE_SUBTREE_MIN_ROOTS: usize = 32;
 const SOLVE_TRSV_MAX_COLS: usize = 512;
 const SOLVE_TRSV_PANEL: usize = 32;
 const SOLVE_TRSV_SMEM_STRIDE: usize = SOLVE_TRSV_PANEL + 1;
@@ -2193,42 +2194,74 @@ fn global_sym_swap<F: Float>(
 ///
 /// Uses 7 storage buffers (`<= 8` WebGPU limit) and `<= 47.7 KB` (`HI`), `<= 32.0 KB` (`LO`,
 /// Metal-safe), or `<= 15.0 KB` (`MIN`, WebGPU-safe) SMEM.
-#[cube]
-fn packed_lt_off(c: usize, #[comptime] n: usize) -> usize {
-    (c * (comptime!(2 * n - 1) - c)) >> 1usize
-}
-
-/// Shared-memory all-in-SMEM Bunch–Kaufman factorization ($P_s A P_s^T = L_s D_s L_s^T$) on a
-/// packed column-major lower triangle `s_a[0..smem_cols*(smem_cols+1)/2]` with 256 threads.
+/// Shared all-in-SMEM Bunch–Kaufman panel body (256 threads / 8 warps) used by both
+/// `batched_snode_bk_smem_panel_kernel` and `batched_ldlt_ext_smem_panel_kernel`.
 #[cube]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
-fn smem_bk_packed_factorize<F: Float>(
-    s_a: &mut Shared<[F]>,
-    s_wcol: &mut Shared<[F]>,
-    s_perm: &mut Shared<[u32]>,
-    s_max_val: &mut Shared<[F]>,
-    s_max_idx: &mut Shared<[u32]>,
-    s_ctrl: &mut Shared<[u32]>,
-    s_inv_d: &mut Shared<[F]>,
+fn bk_smem_panel_body<F: Float>(
+    l_values: &mut [F],
     d_data: &mut [F],
     p_meta: &mut [u32],
+    inertia: &mut [Atomic<u32>],
     col_start: usize,
+    k: usize,
+    nrows: usize,
+    val_off: usize,
     j_start: usize,
-    m: usize,
-    tid: usize,
-    lane: usize,
-    warp: usize,
     alpha: F,
     zero_tol: F,
     static_reg: F,
     #[comptime] smem_cols: usize,
     #[comptime] use_plane: bool,
+    #[comptime] red_len: usize,
+    #[comptime] has_j0: bool,
 ) {
+    let m = k - j_start;
+
+    let tid = UNIT_POS_X as usize;
+    let lane = tid & 31usize;
+    let warp = tid >> 5usize;
+    let stride = comptime!(smem_cols + 1);
     let zero = F::new(0.0_f32);
     let one = F::new(1.0_f32);
+
+    let mut s_a = Shared::<[F]>::new_slice(comptime!(smem_cols * (smem_cols + 1)));
+    let mut s_wcol = Shared::<[F]>::new_slice(smem_cols);
+    let mut s_perm = Shared::<[u32]>::new_slice(smem_cols);
+    let mut s_orig_perm = Shared::<[u32]>::new_slice(comptime!(if has_j0 { smem_cols } else { 1 }));
+    let mut s_max_val = Shared::<[F]>::new_slice(red_len);
+    let mut s_max_idx = Shared::<[u32]>::new_slice(red_len);
+    // [0]=mode, [1]=sw_a, [2]=sw_b, [3]=pos, [4]=neg, [5]=zero, [6]=need_r, [7]=any_swapped
+    let mut s_ctrl = Shared::<[u32]>::new_slice(8usize);
+    let mut s_inv_d = Shared::<[F]>::new_slice(1usize);
+
+    // 1. Load lower triangle of F[j_start..k, j_start..k] into s_a[0..m, 0..m].
+    let mut lc = warp;
+    while lc < m {
+        let g_col = val_off + j_start + (j_start + lc) * nrows;
+        let s_col = lc * stride;
+        let mut r = lc + lane;
+        while r < m {
+            s_a[s_col + r] = l_values[g_col + r];
+            r += 32usize;
+        }
+        lc += 8usize;
+    }
+    if tid < m {
+        s_perm[tid] = tid as u32;
+        if comptime!(has_j0) {
+            s_orig_perm[tid] = p_meta[(col_start + j_start + tid) * 2 + 1];
+        }
+    }
+    if tid < 8usize {
+        s_ctrl[tid] = 0u32;
+    }
+    sync_cube();
+
+    // 2. All-in-SMEM Bunch-Kaufman factorization on s_a[0..m, 0..m].
     let mut j = 0usize;
     while j < m {
-        let j_col = packed_lt_off(j, smem_cols);
+        let j_col = j * stride;
         let r_arg = j + tid;
         let mut best_v = F::new(-1.0_f32);
         let mut best_r = m as u32;
@@ -2252,7 +2285,7 @@ fn smem_bk_packed_factorize<F: Float>(
             let wmax = plane_max(best_v);
             let cand = if best_v == wmax { best_r } else { m as u32 };
             let widx = plane_min(cand);
-            if lane == 0usize {
+            if warp < 4usize && lane == 0usize {
                 s_max_val[warp] = wmax;
                 s_max_idx[warp] = widx;
             }
@@ -2261,7 +2294,7 @@ fn smem_bk_packed_factorize<F: Float>(
             let mut mv = s_max_val[0];
             let mut mi = s_max_idx[0];
             #[unroll]
-            for w in 1usize..8usize {
+            for w in 1usize..4usize {
                 let wv = s_max_val[w];
                 let wi = s_max_idx[w];
                 if wv > mv || (wv == mv && wi < mi) {
@@ -2294,11 +2327,11 @@ fn smem_bk_packed_factorize<F: Float>(
                     s_a[j_col + r_arg] = s_wcol[r_arg] * inv_d;
                 }
 
-                // 8-warp coalesced lower-triangle rank-1 update directly in packed SMEM.
+                // 8-warp coalesced lower-triangle rank-1 update directly in SMEM.
                 let mut col = j + 1 + warp;
                 while col < m {
                     let lc_v = s_wcol[col] * inv_d;
-                    let c_off = packed_lt_off(col, smem_cols);
+                    let c_off = col * stride;
                     let mut r = col + lane;
                     while r < m {
                         s_a[c_off + r] -= s_wcol[r] * lc_v;
@@ -2323,11 +2356,13 @@ fn smem_bk_packed_factorize<F: Float>(
                 sync_cube();
             }
         } else {
-            s_max_val[tid] = best_v;
-            s_max_idx[tid] = best_r;
+            if tid < 128usize {
+                s_max_val[tid] = best_v;
+                s_max_idx[tid] = best_r;
+            }
             sync_cube();
 
-            let mut step = 128usize;
+            let mut step = 64usize;
             while step > 0usize {
                 if tid < step {
                     let va = s_max_val[tid];
@@ -2369,34 +2404,33 @@ fn smem_bk_packed_factorize<F: Float>(
         if !handled_fast {
             if s_ctrl[6] == 1u32 {
                 let r = s_ctrl[2] as usize;
-                let r_col = packed_lt_off(r, smem_cols);
                 let ii = j + tid;
                 let mut best_vr = zero;
                 if ii < m && ii != r {
                     let val = if ii > r {
-                        s_a[r_col + ii]
+                        s_a[r * stride + ii]
                     } else {
-                        s_a[packed_lt_off(ii, smem_cols) + r]
+                        s_a[ii * stride + r]
                     };
                     best_vr = F::abs(val);
                 }
 
                 if comptime!(use_plane) {
                     let wmax = plane_max(best_vr);
-                    if lane == 0usize {
+                    if warp < 4usize && lane == 0usize {
                         s_max_val[warp] = wmax;
                     }
                     sync_cube();
                     if tid == 0usize {
                         let mut omega_r = s_max_val[0];
                         #[unroll]
-                        for w in 1usize..8usize {
+                        for w in 1usize..4usize {
                             let wv = s_max_val[w];
                             if wv > omega_r {
                                 omega_r = wv;
                             }
                         }
-                        let d_rr = s_a[r_col + r];
+                        let d_rr = s_a[r * stride + r];
                         let arr = F::abs(d_rr);
                         if arr >= alpha * omega_r && arr > zero_tol {
                             s_ctrl[0] = 1u32;
@@ -2414,9 +2448,11 @@ fn smem_bk_packed_factorize<F: Float>(
                     }
                     sync_cube();
                 } else {
-                    s_max_val[tid] = best_vr;
+                    if tid < 128usize {
+                        s_max_val[tid] = best_vr;
+                    }
                     sync_cube();
-                    let mut step = 128usize;
+                    let mut step = 64usize;
                     while step > 0usize {
                         if tid < step {
                             let va = s_max_val[tid];
@@ -2430,7 +2466,7 @@ fn smem_bk_packed_factorize<F: Float>(
                     }
                     if tid == 0usize {
                         let omega_r = s_max_val[0];
-                        let d_rr = s_a[r_col + r];
+                        let d_rr = s_a[r * stride + r];
                         let arr = F::abs(d_rr);
                         if arr >= alpha * omega_r && arr > zero_tol {
                             s_ctrl[0] = 1u32;
@@ -2454,13 +2490,11 @@ fn smem_bk_packed_factorize<F: Float>(
             let sw_a = s_ctrl[1] as usize;
             let sw_b = s_ctrl[2] as usize;
 
-            // Symmetric swap (sw_a, sw_b) directly inside packed SMEM s_a[0..m, 0..m].
+            // Symmetric swap (sw_a, sw_b) directly inside SMEM s_a[0..m, 0..m].
             if sw_a != sw_b {
-                let sw_a_col = packed_lt_off(sw_a, smem_cols);
-                let sw_b_col = packed_lt_off(sw_b, smem_cols);
                 if tid == 0usize {
-                    let pa = sw_a_col + sw_a;
-                    let pb = sw_b_col + sw_b;
+                    let pa = sw_a * stride + sw_a;
+                    let pb = sw_b * stride + sw_b;
                     let da = s_a[pa];
                     let db = s_a[pb];
                     s_a[pa] = db;
@@ -2473,9 +2507,8 @@ fn smem_bk_packed_factorize<F: Float>(
                     s_ctrl[7] = 1u32;
                 }
                 if tid < sw_a {
-                    let t_col = packed_lt_off(tid, smem_cols);
-                    let pa = t_col + sw_a;
-                    let pb = t_col + sw_b;
+                    let pa = tid * stride + sw_a;
+                    let pb = tid * stride + sw_b;
                     let la = s_a[pa];
                     let lb = s_a[pb];
                     s_a[pa] = lb;
@@ -2483,8 +2516,8 @@ fn smem_bk_packed_factorize<F: Float>(
                 }
                 let ii = sw_a + 1 + tid;
                 if ii < sw_b {
-                    let pa = sw_a_col + ii;
-                    let pb = packed_lt_off(ii, smem_cols) + sw_b;
+                    let pa = sw_a * stride + ii;
+                    let pb = ii * stride + sw_b;
                     let va = s_a[pa];
                     let vb = s_a[pb];
                     s_a[pa] = vb;
@@ -2492,8 +2525,8 @@ fn smem_bk_packed_factorize<F: Float>(
                 }
                 let rr = sw_b + 1 + tid;
                 if rr < m {
-                    let pa = sw_a_col + rr;
-                    let pb = sw_b_col + rr;
+                    let pa = sw_a * stride + rr;
+                    let pb = sw_b * stride + rr;
                     let va = s_a[pa];
                     let vb = s_a[pb];
                     s_a[pa] = vb;
@@ -2559,7 +2592,7 @@ fn smem_bk_packed_factorize<F: Float>(
                 let mut col = j + 1 + warp;
                 while col < m {
                     let lc_v = s_wcol[col] * inv_d;
-                    let c_off = packed_lt_off(col, smem_cols);
+                    let c_off = col * stride;
                     let mut r = col + lane;
                     while r < m {
                         s_a[c_off + r] -= s_wcol[r] * lc_v;
@@ -2570,7 +2603,7 @@ fn smem_bk_packed_factorize<F: Float>(
                 sync_cube();
                 j += 1;
             } else {
-                let j1_col = packed_lt_off(j + 1, smem_cols);
+                let j1_col = (j + 1) * stride;
                 let a = s_a[j_col + j];
                 let b = s_a[j_col + j + 1];
                 let c_val = s_a[j1_col + j + 1];
@@ -2604,6 +2637,9 @@ fn smem_bk_packed_factorize<F: Float>(
                     } else {
                         s_ctrl[5] += 2u32;
                     }
+                    s_a[j_col + j] = one;
+                    s_a[j_col + j + 1] = zero;
+                    s_a[j1_col + j + 1] = one;
                 }
                 let r2 = j + 2 + tid;
                 if r2 < m {
@@ -2613,11 +2649,6 @@ fn smem_bk_packed_factorize<F: Float>(
                     s_a[j1_col + r2] = (a * w1 - b * w0) * inv_det;
                 }
                 sync_cube();
-                if tid == 0usize {
-                    s_a[j_col + j] = one;
-                    s_a[j_col + j + 1] = zero;
-                    s_a[j1_col + j + 1] = one;
-                }
 
                 let mut col = j + 2 + warp;
                 while col < m {
@@ -2625,7 +2656,7 @@ fn smem_bk_packed_factorize<F: Float>(
                     let lc1 = s_a[j1_col + col];
                     let wc0 = a * lc0 + b * lc1;
                     let wc1 = b * lc0 + c_val * lc1;
-                    let c_off = packed_lt_off(col, smem_cols);
+                    let c_off = col * stride;
                     let mut r = col + lane;
                     while r < m {
                         let l0 = s_a[j_col + r];
@@ -2640,13 +2671,107 @@ fn smem_bk_packed_factorize<F: Float>(
             }
         }
     }
+
+    // 3. Write factored lower triangle s_a[0..m, 0..m], p_meta, and inertia back to global memory.
+    let mut wc = warp;
+    while wc < m {
+        let g_col = val_off + j_start + (j_start + wc) * nrows;
+        let s_col = wc * stride;
+        let mut r = wc + lane;
+        while r < m {
+            l_values[g_col + r] = s_a[s_col + r];
+            r += 32usize;
+        }
+        wc += 8usize;
+    }
+    if tid < m {
+        p_meta[(col_start + j_start + tid) * 2 + 1] = if comptime!(has_j0) {
+            s_orig_perm[s_perm[tid] as usize]
+        } else {
+            s_perm[tid]
+        };
+    }
+    if tid == 0usize {
+        if s_ctrl[3] > 0u32 {
+            inertia[0].fetch_add(s_ctrl[3]);
+        }
+        if s_ctrl[4] > 0u32 {
+            inertia[1].fetch_add(s_ctrl[4]);
+        }
+        if s_ctrl[5] > 0u32 {
+            inertia[2].fetch_add(s_ctrl[5]);
+        }
+    }
+
+    // 4. Fused left-column row permutations for 0..j_start if any swap occurred in the tail block.
+    if comptime!(has_j0) {
+        if j_start > 0usize {
+            sync_cube();
+            if comptime!(use_plane) {
+                if s_ctrl[7] != 0u32 {
+                    let mut col0 = 0usize;
+                    while col0 < j_start {
+                        let col = col0 + warp;
+                        if col < j_start {
+                            let g_col = val_off + j_start + col * nrows;
+                            let s_col = warp * stride;
+                            let mut r = lane;
+                            while r < m {
+                                s_a[s_col + r] = l_values[g_col + r];
+                                r += 32usize;
+                            }
+                        }
+                        sync_cube();
+                        if col < j_start {
+                            let g_col = val_off + j_start + col * nrows;
+                            let s_col = warp * stride;
+                            let mut r = lane;
+                            while r < m {
+                                let src_r = s_perm[r] as usize;
+                                l_values[g_col + r] = s_a[s_col + src_r];
+                                r += 32usize;
+                            }
+                        }
+                        sync_cube();
+                        col0 += 8usize;
+                    }
+                }
+            } else {
+                let do_lswap = s_ctrl[7] != 0u32;
+                let mut col0 = 0usize;
+                while col0 < j_start {
+                    let col = col0 + warp;
+                    if do_lswap && col < j_start {
+                        let g_col = val_off + j_start + col * nrows;
+                        let s_col = warp * stride;
+                        let mut r = lane;
+                        while r < m {
+                            s_a[s_col + r] = l_values[g_col + r];
+                            r += 32usize;
+                        }
+                    }
+                    sync_cube();
+                    if do_lswap && col < j_start {
+                        let g_col = val_off + j_start + col * nrows;
+                        let s_col = warp * stride;
+                        let mut r = lane;
+                        while r < m {
+                            let src_r = s_perm[r] as usize;
+                            l_values[g_col + r] = s_a[s_col + src_r];
+                            r += 32usize;
+                        }
+                    }
+                    sync_cube();
+                    col0 += 8usize;
+                }
+            }
+        }
+    }
 }
 
-/// Level-batched all-in-SMEM packed lower-triangle Bunch–Kaufman diagonal panel factorization
-/// (`k <= smem_cols`, or tail finish `k - j_start <= smem_cols` for `bk_large` supernodes).
-///
-/// Uses 7 storage buffers (`<= 8`) and `<= 47.9 KB` (`HI`, CUDA/Vulkan), `<= 30.5 KB` (`LO`,
-/// Metal-safe), or `<= 15.3 KB` (`MIN`, WebGPU-safe) SMEM.
+/// Level-batched all-in-SMEM Bunch–Kaufman panel factorization kernel (256 threads / 8 warps).
+/// Uses 7 storage buffers (`<= 8` WebGPU limit) and `<= 47.7 KB` (`HI`), `<= 32.0 KB` (`LO`,
+/// Metal-safe), or `<= 15.0 KB` (`MIN`, WebGPU-safe) SMEM.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn batched_snode_bk_smem_panel_kernel<F: Float + CubeElement>(
@@ -2696,184 +2821,29 @@ fn batched_snode_bk_smem_panel_kernel<F: Float + CubeElement>(
             terminate!();
         }
     }
-    let m = k - j_start;
-
-    let tid = UNIT_POS_X as usize;
-    let lane = tid & 31usize;
-    let warp = tid >> 5usize;
-
-    let mut s_a = Shared::<[F]>::new_slice(comptime!(smem_cols * (smem_cols + 1) / 2));
-    let mut s_wcol = Shared::<[F]>::new_slice(smem_cols);
-    let mut s_perm = Shared::<[u32]>::new_slice(smem_cols);
-    let mut s_orig_perm = Shared::<[u32]>::new_slice(comptime!(if has_j0 { smem_cols } else { 1 }));
-    let mut s_max_val = Shared::<[F]>::new_slice(red_len);
-    let mut s_max_idx = Shared::<[u32]>::new_slice(red_len);
-    // [0]=mode, [1]=sw_a, [2]=sw_b, [3]=pos, [4]=neg, [5]=zero, [6]=need_r, [7]=any_swapped
-    let mut s_ctrl = Shared::<[u32]>::new_slice(8usize);
-    let mut s_inv_d = Shared::<[F]>::new_slice(1usize);
-
-    // 1. Load lower triangle of F[j_start..k, j_start..k] into packed s_a[0..m, 0..m].
-    let mut lc = warp;
-    while lc < m {
-        let g_col = val_off + j_start + (j_start + lc) * nrows;
-        let s_col = packed_lt_off(lc, smem_cols);
-        let mut r = lc + lane;
-        while r < m {
-            s_a[s_col + r] = l_values[g_col + r];
-            r += 32usize;
-        }
-        lc += 8usize;
-    }
-    if tid < m {
-        s_perm[tid] = tid as u32;
-        if comptime!(has_j0) {
-            s_orig_perm[tid] = p_meta[(col_start + j_start + tid) * 2 + 1];
-        }
-    }
-    if tid < 8usize {
-        s_ctrl[tid] = 0u32;
-    }
-    sync_cube();
-
-    // 2. All-in-SMEM packed Bunch-Kaufman factorization.
-    smem_bk_packed_factorize(
-        &mut s_a,
-        &mut s_wcol,
-        &mut s_perm,
-        &mut s_max_val,
-        &mut s_max_idx,
-        &mut s_ctrl,
-        &mut s_inv_d,
-        d_data,
-        p_meta,
-        col_start,
-        j_start,
-        m,
-        tid,
-        lane,
-        warp,
-        alpha,
-        zero_tol,
-        static_reg,
-        smem_cols,
-        use_plane,
+    bk_smem_panel_body::<F>(
+        l_values, d_data, p_meta, inertia, col_start, k, nrows, val_off, j_start, alpha, zero_tol,
+        static_reg, smem_cols, use_plane, red_len, has_j0,
     );
-
-    // 3. Write factored lower triangle s_a[0..m, 0..m], p_meta, and inertia back to global memory.
-    let mut wc = warp;
-    while wc < m {
-        let g_col = val_off + j_start + (j_start + wc) * nrows;
-        let s_col = packed_lt_off(wc, smem_cols);
-        let mut r = wc + lane;
-        while r < m {
-            l_values[g_col + r] = s_a[s_col + r];
-            r += 32usize;
-        }
-        wc += 8usize;
-    }
-    if tid < m {
-        p_meta[(col_start + j_start + tid) * 2 + 1] = if comptime!(has_j0) {
-            s_orig_perm[s_perm[tid] as usize]
-        } else {
-            s_perm[tid]
-        };
-    }
-    if tid == 0usize {
-        if s_ctrl[3] > 0u32 {
-            inertia[0].fetch_add(s_ctrl[3]);
-        }
-        if s_ctrl[4] > 0u32 {
-            inertia[1].fetch_add(s_ctrl[4]);
-        }
-        if s_ctrl[5] > 0u32 {
-            inertia[2].fetch_add(s_ctrl[5]);
-        }
-    }
-
-    // 4. Fused left-column row permutations for 0..j_start if any swap occurred in the tail block.
-    // Reuses `s_a` as an 8 x smem_cols scratch buffer (safe since smem_cols*(smem_cols+1)/2 >= 8*smem_cols).
-    if comptime!(has_j0) {
-        if j_start > 0usize {
-            sync_cube();
-            if comptime!(use_plane) {
-                if s_ctrl[7] != 0u32 {
-                    let mut col0 = 0usize;
-                    while col0 < j_start {
-                        let col = col0 + warp;
-                        if col < j_start {
-                            let g_col = val_off + j_start + col * nrows;
-                            let s_col = warp * smem_cols;
-                            let mut r = lane;
-                            while r < m {
-                                s_a[s_col + r] = l_values[g_col + r];
-                                r += 32usize;
-                            }
-                        }
-                        sync_cube();
-                        if col < j_start {
-                            let g_col = val_off + j_start + col * nrows;
-                            let s_col = warp * smem_cols;
-                            let mut r = lane;
-                            while r < m {
-                                let src_r = s_perm[r] as usize;
-                                l_values[g_col + r] = s_a[s_col + src_r];
-                                r += 32usize;
-                            }
-                        }
-                        sync_cube();
-                        col0 += 8usize;
-                    }
-                }
-            } else {
-                let do_lswap = s_ctrl[7] != 0u32;
-                let mut col0 = 0usize;
-                while col0 < j_start {
-                    let col = col0 + warp;
-                    if do_lswap && col < j_start {
-                        let g_col = val_off + j_start + col * nrows;
-                        let s_col = warp * smem_cols;
-                        let mut r = lane;
-                        while r < m {
-                            s_a[s_col + r] = l_values[g_col + r];
-                            r += 32usize;
-                        }
-                    }
-                    sync_cube();
-                    if do_lswap && col < j_start {
-                        let g_col = val_off + j_start + col * nrows;
-                        let s_col = warp * smem_cols;
-                        let mut r = lane;
-                        while r < m {
-                            let src_r = s_perm[r] as usize;
-                            l_values[g_col + r] = s_a[s_col + src_r];
-                            r += 32usize;
-                        }
-                    }
-                    sync_cube();
-                    col0 += 8usize;
-                }
-            }
-        }
-    }
 }
 
-/// Fused parent CB zero + parent-centric extend-add + all-in-SMEM packed Bunch–Kaufman diagonal
-/// factorization + optional fused off-diagonal `W_10` / `L_10` solve (`fuse_offdiag` for `f32`,
-/// `m_off <= 128`).
+/// Fused CB-zero + parent-centric child extend-add + all-in-SMEM Bunch–Kaufman panel kernel
+/// (256 threads / 8 warps) for upper levels where every supernode fits in `bk_smem_cols` and
+/// every child has `c_moff <= PARENT_EXTEND_MAX_MOFF`.
 ///
-/// Uses 8 storage buffers (`<= 8` WebGPU limit) and the same SMEM budget as
-/// `batched_snode_bk_smem_panel_kernel`.
+/// Streams child relative row maps directly from packed `ext_tables` via L1 cache (**zero extra
+/// SMEM** beyond `batched_snode_bk_smem_panel_kernel`) and uses 7 storage buffers (`<= 8` WebGPU
+/// limit).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn batched_ldlt_ext_smem_panel_kernel<F: Float + CubeElement>(
     l_values: &mut [F],
-    w_values: &mut [F],
     cb: &mut [F],
     d_data: &mut [F],
     p_meta: &mut [u32],
     inertia: &mut [Atomic<u32>],
     snode_meta: &[u32],
-    ext_tables: &[u32], // [parent_meta (4*count) | child_pairs (2*num_kids) | rel_maps_slice]
+    ext_tables: &[u32], // [parent_meta (3*count) | child_pairs (2*num_kids) | rel_maps_slice]
     kids_base_u32: u32,
     count: u32,
     alpha: InputScalar,
@@ -2881,9 +2851,8 @@ fn batched_ldlt_ext_smem_panel_kernel<F: Float + CubeElement>(
     static_reg: InputScalar,
     #[comptime] smem_cols: usize,
     #[comptime] use_plane: bool,
-    #[comptime] red_len: usize,
     #[comptime] need_storage_sync: bool,
-    #[comptime] fuse_offdiag: bool,
+    #[comptime] red_len: usize,
 ) {
     let alpha = alpha.get::<F>();
     let zero_tol = zero_tol.get::<F>();
@@ -2892,16 +2861,19 @@ fn batched_ldlt_ext_smem_panel_kernel<F: Float + CubeElement>(
     if idx >= count as usize {
         terminate!();
     }
-    let pm_off = idx * 4;
+    let pm_off = idx * 3;
     let w0 = ext_tables[pm_off];
     let cb_touched = (w0 & 0x8000_0000u32) != 0u32;
     let s = (w0 & 0x7fff_ffffu32) as usize;
     let c_start = ext_tables[pm_off + 1] as usize;
     let c_end = ext_tables[pm_off + 2] as usize;
-    let w_off = ext_tables[pm_off + 3] as usize;
     let kids_base = kids_base_u32 as usize;
 
-    let base = s * 8;
+    let base = if s * 8 + 7 < snode_meta.len() {
+        s * 8
+    } else {
+        0usize
+    };
     let col_start = snode_meta[base] as usize;
     let k = snode_meta[base + 1] as usize;
     let nrows = snode_meta[base + 2] as usize;
@@ -2913,18 +2885,8 @@ fn batched_ldlt_ext_smem_panel_kernel<F: Float + CubeElement>(
     let lane = tid & 31usize;
     let warp = tid >> 5usize;
     let zero = F::new(0.0_f32);
-    let one = F::new(1.0_f32);
 
-    let mut s_a = Shared::<[F]>::new_slice(comptime!(smem_cols * (smem_cols + 1) / 2));
-    let mut s_wcol = Shared::<[F]>::new_slice(smem_cols);
-    let mut s_perm = Shared::<[u32]>::new_slice(smem_cols);
-    let mut s_rel = Shared::<[u32]>::new_slice(PARENT_EXTEND_MAX_MOFF);
-    let mut s_max_val = Shared::<[F]>::new_slice(red_len);
-    let mut s_max_idx = Shared::<[u32]>::new_slice(red_len);
-    let mut s_ctrl = Shared::<[u32]>::new_slice(8usize);
-    let mut s_inv_d = Shared::<[F]>::new_slice(1usize);
-
-    // 1. Zero CB_p if touched by any child.
+    // 0a. Zero CB_s when touched by at least one child.
     if cb_touched && m_off > 0usize {
         let total = m_off * m_off;
         let mut zi = tid;
@@ -2938,170 +2900,97 @@ fn batched_ldlt_ext_smem_panel_kernel<F: Float + CubeElement>(
         sync_cube();
     }
 
-    // 2. Parent-centric extend-add for all children of `s`.
-    let mut e = c_start;
-    while e < c_end {
-        let k_off = kids_base + e * 2;
-        let c = ext_tables[k_off] as usize;
-        let rel_off = ext_tables[k_off + 1] as usize;
-        let cbase = c * 8;
-        let c_ncols = snode_meta[cbase + 1] as usize;
-        let c_nrows = snode_meta[cbase + 2] as usize;
-        let c_cb_off = snode_meta[cbase + 4] as usize;
+    // 0b. Parent-centric child extend-add (L1-streamed rel_maps, zero extra SMEM).
+    let ext_len = ext_tables.len();
+    let mut ci = c_start;
+    while ci < c_end {
+        let pair_raw = kids_base + ci * 2;
+        let pair_safe = if pair_raw + 1 < ext_len {
+            pair_raw
+        } else {
+            0usize
+        };
+        let c = ext_tables[pair_safe] as usize;
+        let rel_off = ext_tables[pair_safe + 1] as usize;
+        let c_base_raw = c * 8;
+        let c_base = if c_base_raw + 7 < snode_meta.len() {
+            c_base_raw
+        } else {
+            0usize
+        };
+        let c_ncols = snode_meta[c_base + 1] as usize;
+        let c_nrows = snode_meta[c_base + 2] as usize;
+        let c_cb_off = snode_meta[c_base + 4] as usize;
         let c_moff = c_nrows - c_ncols;
 
-        if tid < c_moff {
-            s_rel[tid] = ext_tables[rel_off + tid];
-        }
-        sync_cube();
-
-        let mut j = warp;
-        while j < c_moff {
-            let pj = s_rel[j] as usize;
-            let src_col = c_cb_off + j * c_moff;
-            let mut r = j + lane;
-            while r < c_moff {
-                let pr = s_rel[r] as usize;
-                let v = cb[src_col + r];
-                let r_dst = if pr >= pj { pr } else { pj };
-                let c_dst = if pr >= pj { pj } else { pr };
-                if c_dst < k {
-                    l_values[val_off + c_dst * nrows + r_dst] += v;
+        if c_moff <= 16usize {
+            let ic = tid & 15usize;
+            let jc = tid >> 4usize;
+            if ic < c_moff && jc < c_moff && ic >= jc {
+                let ip_idx = if rel_off + ic < ext_len {
+                    rel_off + ic
                 } else {
-                    cb[cb_off + (c_dst - k) * m_off + (r_dst - k)] += v;
+                    0usize
+                };
+                let jp_idx = if rel_off + jc < ext_len {
+                    rel_off + jc
+                } else {
+                    0usize
+                };
+                let ip = ext_tables[ip_idx] as usize;
+                let jp = ext_tables[jp_idx] as usize;
+                let val = cb[c_cb_off + ic + jc * c_moff];
+                let r_dst = if ip >= jp { ip } else { jp };
+                let c_dst = if ip >= jp { jp } else { ip };
+                if c_dst < k {
+                    l_values[val_off + r_dst + c_dst * nrows] += val;
+                } else {
+                    cb[cb_off + (r_dst - k) + (c_dst - k) * m_off] += val;
                 }
-                r += 32usize;
             }
-            j += 8usize;
+        } else {
+            let mut jc = warp;
+            while jc < c_moff {
+                let jp_idx = if rel_off + jc < ext_len {
+                    rel_off + jc
+                } else {
+                    0usize
+                };
+                let jp = ext_tables[jp_idx] as usize;
+                let col_off = c_cb_off + jc * c_moff;
+                let mut ic = jc + lane;
+                while ic < c_moff {
+                    let ip_idx = if rel_off + ic < ext_len {
+                        rel_off + ic
+                    } else {
+                        0usize
+                    };
+                    let ip = ext_tables[ip_idx] as usize;
+                    let val = cb[col_off + ic];
+                    let r_dst = if ip >= jp { ip } else { jp };
+                    let c_dst = if ip >= jp { jp } else { ip };
+                    if c_dst < k {
+                        l_values[val_off + r_dst + c_dst * nrows] += val;
+                    } else {
+                        cb[cb_off + (r_dst - k) + (c_dst - k) * m_off] += val;
+                    }
+                    ic += 32usize;
+                }
+                jc += 8usize;
+            }
         }
         if comptime!(need_storage_sync) {
             sync_storage();
         }
         sync_cube();
-        e += 1;
+        ci += 1;
     }
 
-    // 3. Load lower triangle of F[0..k, 0..k] into packed s_a[0..k, 0..k].
-    let mut lc = warp;
-    while lc < k {
-        let g_col = val_off + lc * nrows;
-        let s_col = packed_lt_off(lc, smem_cols);
-        let mut r = lc + lane;
-        while r < k {
-            s_a[s_col + r] = l_values[g_col + r];
-            r += 32usize;
-        }
-        lc += 8usize;
-    }
-    if tid < k {
-        s_perm[tid] = tid as u32;
-    }
-    if tid < 8usize {
-        s_ctrl[tid] = 0u32;
-    }
-    sync_cube();
-
-    // 4. All-in-SMEM packed Bunch-Kaufman factorization.
-    smem_bk_packed_factorize(
-        &mut s_a,
-        &mut s_wcol,
-        &mut s_perm,
-        &mut s_max_val,
-        &mut s_max_idx,
-        &mut s_ctrl,
-        &mut s_inv_d,
-        d_data,
-        p_meta,
-        col_start,
-        0usize,
-        k,
-        tid,
-        lane,
-        warp,
-        alpha,
-        zero_tol,
-        static_reg,
-        smem_cols,
-        use_plane,
+    // 1-3. All-in-SMEM Bunch-Kaufman factorization on F[0..k, 0..k].
+    bk_smem_panel_body::<F>(
+        l_values, d_data, p_meta, inertia, col_start, k, nrows, val_off, 0usize, alpha, zero_tol,
+        static_reg, smem_cols, use_plane, red_len, false,
     );
-
-    // 5. Write factored lower triangle s_a, p_meta, and inertia back to global memory.
-    let mut wc = warp;
-    while wc < k {
-        let g_col = val_off + wc * nrows;
-        let s_col = packed_lt_off(wc, smem_cols);
-        let mut r = wc + lane;
-        while r < k {
-            l_values[g_col + r] = s_a[s_col + r];
-            r += 32usize;
-        }
-        wc += 8usize;
-    }
-    if tid < k {
-        p_meta[(col_start + tid) * 2 + 1] = s_perm[tid];
-    }
-    if tid == 0usize {
-        if s_ctrl[3] > 0u32 {
-            inertia[0].fetch_add(s_ctrl[3]);
-        }
-        if s_ctrl[4] > 0u32 {
-            inertia[1].fetch_add(s_ctrl[4]);
-        }
-        if s_ctrl[5] > 0u32 {
-            inertia[2].fetch_add(s_ctrl[5]);
-        }
-    }
-
-    // 6. Optional fused off-diagonal solve (W_10 <- (F_10 * P_s^T) * L_s^{-T}, L_10 <- W_10 * D_s^{-1})
-    // using packed L_s already resident in SMEM s_a (m_off <= 128 in f32).
-    if comptime!(fuse_offdiag) {
-        if m_off > 0usize {
-            if comptime!(need_storage_sync) {
-                sync_storage();
-            }
-            sync_cube();
-            if tid < m_off {
-                let mut j = 0usize;
-                while j < k {
-                    let orig_c = s_perm[j] as usize;
-                    let mut acc = l_values[val_off + (k + tid) + orig_c * nrows];
-                    let mut c = 0usize;
-                    while c < j {
-                        let c_off = packed_lt_off(c, smem_cols);
-                        acc -= w_values[w_off + tid + c * m_off] * s_a[c_off + j];
-                        c += 1;
-                    }
-                    w_values[w_off + tid + j * m_off] = acc;
-                    j += 1;
-                }
-                let mut j2 = 0usize;
-                while j2 < k {
-                    let gcol = col_start + j2;
-                    let dt = p_meta[gcol * 2];
-                    if dt == 1u32 {
-                        l_values[val_off + (k + tid) + j2 * nrows] =
-                            w_values[w_off + tid + j2 * m_off] / d_data[gcol * 2];
-                        j2 += 1;
-                    } else if dt == 2u32 {
-                        let a = d_data[gcol * 2];
-                        let b = d_data[gcol * 2 + 1];
-                        let c_val = d_data[(gcol + 1) * 2];
-                        let inv_det = one / (a * c_val - b * b);
-                        let w0_v = w_values[w_off + tid + j2 * m_off];
-                        let w1_v = w_values[w_off + tid + (j2 + 1) * m_off];
-                        l_values[val_off + (k + tid) + j2 * nrows] =
-                            (c_val * w0_v - b * w1_v) * inv_det;
-                        l_values[val_off + (k + tid) + (j2 + 1) * nrows] =
-                            (a * w1_v - b * w0_v) * inv_det;
-                        j2 += 2;
-                    } else {
-                        l_values[val_off + (k + tid) + j2 * nrows] = zero;
-                        j2 += 1;
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// Level-batched blocked Bunch–Kaufman (`lasyf`-style) panel factorization kernel for all large
@@ -4198,6 +4087,131 @@ fn batched_snode_offdiag_tiled_kernel<F: Float>(
         }
         sync_cube();
         je += SMALL_SNODE_COLS;
+    }
+}
+
+/// Batched lower-triangular `16x16` register-blocked Schur complement update
+/// `U <- U - L_10 * W_10^T` (or overwrite `-L_10 * W_10^T` when bit 31 is set) for upper
+/// levels with low tile counts where `32x32` tiles under-utilize the GPU's SMs.
+/// Uses `8x8` threads (`2x2` outputs/thread), `<= 4.4 KB` SMEM in `f64`, and 6 storage buffers.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn batched_ldlt_schur_16_kernel<F: Float>(
+    l_values: &[F],
+    w_values: &[F],
+    cb: &mut [F],
+    snode_meta: &[u32],
+    snode_w_off: &[u32],
+    tiles: &[u32], // [s, bi, bj]
+    num_tiles: u32,
+) {
+    let tidx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    if tidx >= num_tiles as usize {
+        terminate!();
+    }
+    let s_raw = tiles[tidx * 3];
+    let overwrite = (s_raw & 0x8000_0000u32) != 0u32;
+    let s = (s_raw & 0x7fff_ffffu32) as usize;
+    let row_base = (tiles[tidx * 3 + 1] as usize) * SCHUR16_TILE;
+    let col_base = (tiles[tidx * 3 + 2] as usize) * SCHUR16_TILE;
+
+    let base = s * 8;
+    let k = snode_meta[base + 1] as usize;
+    let nrows = snode_meta[base + 2] as usize;
+    let val_off = snode_meta[base + 3] as usize;
+    let cb_off = snode_meta[base + 4] as usize;
+    let m_off = nrows - k;
+    let w_off = snode_w_off[s] as usize;
+
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let tid = ty * 8usize + tx;
+    let zero = F::new(0.0_f32);
+
+    let mut sa = Shared::<[F]>::new_slice(SCHUR16_SMEM);
+    let mut sb = Shared::<[F]>::new_slice(SCHUR16_SMEM);
+
+    let mut c00 = zero;
+    let mut c10 = zero;
+    let mut c01 = zero;
+    let mut c11 = zero;
+
+    let load_r = tid & 15usize;
+    let load_k_base = tid >> 4usize; // 0..4
+    let g_r = row_base + load_r;
+    let g_c = col_base + load_r;
+
+    let mut k0 = 0usize;
+    while k0 < k {
+        #[unroll]
+        for t in 0usize..4usize {
+            let lk = load_k_base + t * 4usize;
+            let gk = k0 + lk;
+            sa[lk * SCHUR16_STRIDE + load_r] = if g_r < m_off && gk < k {
+                l_values[val_off + (k + g_r) + gk * nrows]
+            } else {
+                zero
+            };
+            sb[lk * SCHUR16_STRIDE + load_r] = if g_c < m_off && gk < k {
+                w_values[w_off + g_c + gk * m_off]
+            } else {
+                zero
+            };
+        }
+        sync_cube();
+
+        let rem = k - k0;
+        let mut k_len = 16usize;
+        if rem < 16usize {
+            k_len = rem;
+        }
+        let mut kk = 0usize;
+        while kk < k_len {
+            let col_off = kk * SCHUR16_STRIDE;
+            let a0 = sa[col_off + tx];
+            let a1 = sa[col_off + tx + 8usize];
+            let b0 = sb[col_off + ty];
+            let b1 = sb[col_off + ty + 8usize];
+            c00 += a0 * b0;
+            c10 += a1 * b0;
+            c01 += a0 * b1;
+            c11 += a1 * b1;
+            kk += 1;
+        }
+        sync_cube();
+        k0 += 16usize;
+    }
+
+    let r_a = row_base + tx;
+    let r_b = r_a + 8usize;
+    let c_a = col_base + ty;
+    let c_b = c_a + 8usize;
+    if overwrite {
+        if r_a < m_off && c_a <= r_a {
+            cb[cb_off + r_a + c_a * m_off] = zero - c00;
+        }
+        if r_b < m_off && c_a <= r_b {
+            cb[cb_off + r_b + c_a * m_off] = zero - c10;
+        }
+        if r_a < m_off && c_b <= r_a {
+            cb[cb_off + r_a + c_b * m_off] = zero - c01;
+        }
+        if r_b < m_off && c_b <= r_b {
+            cb[cb_off + r_b + c_b * m_off] = zero - c11;
+        }
+    } else {
+        if r_a < m_off && c_a <= r_a {
+            cb[cb_off + r_a + c_a * m_off] -= c00;
+        }
+        if r_b < m_off && c_a <= r_b {
+            cb[cb_off + r_b + c_a * m_off] -= c10;
+        }
+        if r_a < m_off && c_b <= r_a {
+            cb[cb_off + r_a + c_b * m_off] -= c01;
+        }
+        if r_b < m_off && c_b <= r_b {
+            cb[cb_off + r_b + c_b * m_off] -= c11;
+        }
     }
 }
 
@@ -6302,874 +6316,6 @@ fn batched_ldlt_root_fwd_bwd_kernel<F: Float>(
     }
 }
 
-/// Single-CTA fused upper-tree solve covering forward sweep (`upper_start..num_levels-1`),
-/// root `L_11^{-1} -> D^{-1} -> L_11^{-T}`, and backward sweep (`num_levels-2..=upper_start`)
-/// in a single 256-thread launch.
-///
-/// Replaces `2 * (num_upper_levels - 1) + 1` sequential launches with 1 launch.
-/// Uses 7 storage buffers (`<= 8` WebGPU limit) and `<= 12.4 KB` SMEM in `f64` (`<= 6.2 KB` in `f32`).
-#[cube(launch_unchecked)]
-#[allow(
-    clippy::too_many_arguments,
-    clippy::collapsible_if,
-    clippy::manual_div_ceil
-)]
-fn batched_ldlt_upper_solve_kernel<F: Float>(
-    l_values: &[F],
-    d_data: &[F],
-    p_meta: &[u32],
-    y_work: &mut [F],
-    z_buf: &mut [F],
-    fwd_work: &mut [F],
-    upper_tables: &[u32], // [level_meta (3*L) | compact_meta (7*S) | off_rows | pull_ptr | pull_srcs]
-    num_upper_levels_u32: u32,
-    meta_base_u32: u32,
-    pull_src_base_u32: u32,
-    #[comptime] use_plane: bool,
-    #[comptime] need_storage_sync: bool,
-    #[comptime] sred_len: usize,
-) {
-    let num_upper_levels = num_upper_levels_u32 as usize;
-    let meta_base = meta_base_u32 as usize;
-    let pull_src_base = pull_src_base_u32 as usize;
-
-    let tid = UNIT_POS_X as usize;
-    let lane = tid & 31usize;
-    let warp = tid >> 5usize;
-    let zero = F::new(0.0_f32);
-    let one = F::new(1.0_f32);
-
-    let mut sx = Shared::<[F]>::new_slice(UPPER_SOLVE_MAX_COLS);
-    let mut sa = Shared::<[F]>::new_slice(SOLVE_TRSV_PANEL * SOLVE_TRSV_SMEM_STRIDE);
-    let mut sred = Shared::<[F]>::new_slice(sred_len);
-
-    let num_nonroot = num_upper_levels - 1usize;
-
-    // 1. Bottom-up forward sweep across upper levels `0..num_nonroot`.
-    let mut u = 0usize;
-    while u < num_nonroot {
-        let s_start = upper_tables[u * 3] as usize;
-        let s_count = upper_tables[u * 3 + 1] as usize;
-        let max_k_lvl = upper_tables[u * 3 + 2] as usize;
-
-        if max_k_lvl <= SMALL_SNODE_COLS {
-            let mut base_idx = 0usize;
-            while base_idx < s_count {
-                let active = base_idx + warp < s_count;
-                let mut col_start = 0usize;
-                let mut ncols = 0usize;
-                let mut nrows = 0usize;
-                let mut val_off = 0usize;
-                let mut fwd_off = 0usize;
-                let mut m_off = 0usize;
-                let mut xi = zero;
-                if active {
-                    let mb = meta_base + (s_start + base_idx + warp) * 7;
-                    col_start = upper_tables[mb] as usize;
-                    ncols = upper_tables[mb + 1] as usize;
-                    nrows = upper_tables[mb + 2] as usize;
-                    val_off = upper_tables[mb + 3] as usize;
-                    fwd_off = upper_tables[mb + 4] as usize;
-                    let pull_ptr_off = upper_tables[mb + 6] as usize;
-                    m_off = nrows - ncols;
-                    if lane < ncols {
-                        let orig = p_meta[(col_start + lane) * 2 + 1] as usize;
-                        let mut val = y_work[col_start + orig];
-                        let ps = upper_tables[pull_ptr_off + orig] as usize;
-                        let pe = upper_tables[pull_ptr_off + orig + 1] as usize;
-                        let mut pp = ps;
-                        while pp < pe {
-                            val -= fwd_work[upper_tables[pull_src_base + pp] as usize];
-                            pp += 1;
-                        }
-                        xi = val;
-                    }
-                }
-
-                if comptime!(use_plane) {
-                    if active {
-                        let mut c = 0usize;
-                        while c < ncols {
-                            let x_c = plane_shuffle(xi, c as u32);
-                            if lane > c && lane < ncols {
-                                xi -= l_values[val_off + lane + c * nrows] * x_c;
-                            }
-                            c += 1;
-                        }
-                        if lane < ncols {
-                            z_buf[col_start + lane] = xi;
-                            sx[warp * SMALL_SNODE_COLS + lane] = xi;
-                        }
-                    }
-                    sync_cube();
-                } else {
-                    if active && lane < ncols {
-                        sx[warp * SMALL_SNODE_COLS + lane] = xi;
-                    }
-                    sync_cube();
-                    let mut c = 0usize;
-                    while c < max_k_lvl {
-                        let x_c = sx[warp * SMALL_SNODE_COLS + c];
-                        if active && c < ncols && lane > c && lane < ncols {
-                            sx[warp * SMALL_SNODE_COLS + lane] -=
-                                l_values[val_off + lane + c * nrows] * x_c;
-                        }
-                        sync_cube();
-                        c += 1;
-                    }
-                    if active && lane < ncols {
-                        z_buf[col_start + lane] = sx[warp * SMALL_SNODE_COLS + lane];
-                    }
-                }
-
-                if active && m_off > 0usize {
-                    let mut r = lane;
-                    while r < m_off {
-                        let mut acc = zero;
-                        let row_base = val_off + ncols + r;
-                        let mut c = 0usize;
-                        while c < ncols {
-                            acc += l_values[row_base + c * nrows] * sx[warp * SMALL_SNODE_COLS + c];
-                            c += 1;
-                        }
-                        fwd_work[fwd_off + r] = acc;
-                        r += 32usize;
-                    }
-                }
-                sync_cube();
-                base_idx += 8usize;
-            }
-        } else {
-            let mut ui = s_start;
-            let u_end = s_start + s_count;
-            while ui < u_end {
-                let mb = meta_base + ui * 7;
-                let col_start = upper_tables[mb] as usize;
-                let ncols = upper_tables[mb + 1] as usize;
-                let nrows = upper_tables[mb + 2] as usize;
-                let val_off = upper_tables[mb + 3] as usize;
-                let fwd_off = upper_tables[mb + 4] as usize;
-                let pull_ptr_off = upper_tables[mb + 6] as usize;
-                let m_off = nrows - ncols;
-
-                if tid < ncols {
-                    let orig = p_meta[(col_start + tid) * 2 + 1] as usize;
-                    let mut val = y_work[col_start + orig];
-                    let ps = upper_tables[pull_ptr_off + orig] as usize;
-                    let pe = upper_tables[pull_ptr_off + orig + 1] as usize;
-                    let mut pp = ps;
-                    while pp < pe {
-                        val -= fwd_work[upper_tables[pull_src_base + pp] as usize];
-                        pp += 1;
-                    }
-                    sx[tid] = val;
-                }
-                sync_cube();
-
-                let mut c0 = 0usize;
-                while c0 < ncols {
-                    let rem = ncols - c0;
-                    let mut jb = rem;
-                    if jb > SOLVE_TRSV_PANEL {
-                        jb = SOLVE_TRSV_PANEL;
-                    }
-                    if lane < jb {
-                        let mut c = warp;
-                        while c < jb {
-                            sa[c * SOLVE_TRSV_SMEM_STRIDE + lane] =
-                                l_values[val_off + (c0 + lane) + (c0 + c) * nrows];
-                            c += 8usize;
-                        }
-                    }
-                    sync_cube();
-
-                    if comptime!(use_plane) {
-                        if warp == 0usize {
-                            let mut xi = if lane < jb { sx[c0 + lane] } else { zero };
-                            let mut k = 0usize;
-                            while k < jb {
-                                let xk = plane_shuffle(xi, k as u32);
-                                if lane > k && lane < jb {
-                                    xi -= sa[k * SOLVE_TRSV_SMEM_STRIDE + lane] * xk;
-                                }
-                                k += 1;
-                            }
-                            if lane < jb {
-                                sx[c0 + lane] = xi;
-                            }
-                        }
-                        sync_cube();
-                    } else {
-                        let mut k = 0usize;
-                        while k < jb {
-                            let xk = sx[c0 + k];
-                            if tid > k && tid < jb {
-                                sx[c0 + tid] -= sa[k * SOLVE_TRSV_SMEM_STRIDE + tid] * xk;
-                            }
-                            sync_cube();
-                            k += 1;
-                        }
-                    }
-
-                    let r = c0 + jb + tid;
-                    if r < ncols {
-                        let mut acc = sx[r];
-                        let col_base = val_off + r + c0 * nrows;
-                        if jb == SOLVE_TRSV_PANEL {
-                            #[unroll]
-                            for k in 0usize..SOLVE_TRSV_PANEL {
-                                acc -= l_values[col_base + k * nrows] * sx[c0 + k];
-                            }
-                        } else {
-                            let mut k = 0usize;
-                            while k < jb {
-                                acc -= l_values[col_base + k * nrows] * sx[c0 + k];
-                                k += 1;
-                            }
-                        }
-                        sx[r] = acc;
-                    }
-                    sync_cube();
-                    c0 += jb;
-                }
-
-                if tid < ncols {
-                    z_buf[col_start + tid] = sx[tid];
-                }
-                if m_off > 0usize && tid < m_off {
-                    let mut acc = zero;
-                    let row_base = val_off + ncols + tid;
-                    let mut c = 0usize;
-                    while c + 4 <= ncols {
-                        acc += l_values[row_base + c * nrows] * sx[c];
-                        acc += l_values[row_base + (c + 1) * nrows] * sx[c + 1];
-                        acc += l_values[row_base + (c + 2) * nrows] * sx[c + 2];
-                        acc += l_values[row_base + (c + 3) * nrows] * sx[c + 3];
-                        c += 4;
-                    }
-                    while c < ncols {
-                        acc += l_values[row_base + c * nrows] * sx[c];
-                        c += 1;
-                    }
-                    fwd_work[fwd_off + tid] = acc;
-                }
-                sync_cube();
-                ui += 1;
-            }
-        }
-
-        if comptime!(need_storage_sync) {
-            sync_storage();
-        }
-        sync_cube();
-        u += 1;
-    }
-
-    // 2. Root level (`u = num_nonroot`): fused pull-gather + L_11^{-1} + D^{-1} + L_11^{-T} -> y_work.
-    let root_start = upper_tables[num_nonroot * 3] as usize;
-    let root_count = upper_tables[num_nonroot * 3 + 1] as usize;
-    let mut rui = root_start;
-    let r_end = root_start + root_count;
-    while rui < r_end {
-        let mb = meta_base + rui * 7;
-        let col_start = upper_tables[mb] as usize;
-        let ncols = upper_tables[mb + 1] as usize;
-        let nrows = upper_tables[mb + 2] as usize;
-        let val_off = upper_tables[mb + 3] as usize;
-        let pull_ptr_off = upper_tables[mb + 6] as usize;
-
-        if tid < ncols {
-            let orig = p_meta[(col_start + tid) * 2 + 1] as usize;
-            let mut val = y_work[col_start + orig];
-            let ps = upper_tables[pull_ptr_off + orig] as usize;
-            let pe = upper_tables[pull_ptr_off + orig + 1] as usize;
-            let mut pp = ps;
-            while pp < pe {
-                val -= fwd_work[upper_tables[pull_src_base + pp] as usize];
-                pp += 1;
-            }
-            sx[tid] = val;
-        }
-        sync_cube();
-
-        // Forward L_11^{-1}
-        let mut c0 = 0usize;
-        while c0 < ncols {
-            let rem = ncols - c0;
-            let mut jb = rem;
-            if jb > SOLVE_TRSV_PANEL {
-                jb = SOLVE_TRSV_PANEL;
-            }
-            if lane < jb {
-                let mut c = warp;
-                while c < jb {
-                    sa[c * SOLVE_TRSV_SMEM_STRIDE + lane] =
-                        l_values[val_off + (c0 + lane) + (c0 + c) * nrows];
-                    c += 8usize;
-                }
-            }
-            sync_cube();
-
-            if comptime!(use_plane) {
-                if warp == 0usize {
-                    let mut xi = if lane < jb { sx[c0 + lane] } else { zero };
-                    let mut k = 0usize;
-                    while k < jb {
-                        let xk = plane_shuffle(xi, k as u32);
-                        if lane > k && lane < jb {
-                            xi -= sa[k * SOLVE_TRSV_SMEM_STRIDE + lane] * xk;
-                        }
-                        k += 1;
-                    }
-                    if lane < jb {
-                        sx[c0 + lane] = xi;
-                    }
-                }
-                sync_cube();
-            } else {
-                let mut k = 0usize;
-                while k < jb {
-                    let xk = sx[c0 + k];
-                    if tid > k && tid < jb {
-                        sx[c0 + tid] -= sa[k * SOLVE_TRSV_SMEM_STRIDE + tid] * xk;
-                    }
-                    sync_cube();
-                    k += 1;
-                }
-            }
-
-            let r = c0 + jb + tid;
-            if r < ncols {
-                let mut acc = sx[r];
-                let col_base = val_off + r + c0 * nrows;
-                if jb == SOLVE_TRSV_PANEL {
-                    #[unroll]
-                    for k in 0usize..SOLVE_TRSV_PANEL {
-                        acc -= l_values[col_base + k * nrows] * sx[c0 + k];
-                    }
-                } else {
-                    let mut k = 0usize;
-                    while k < jb {
-                        acc -= l_values[col_base + k * nrows] * sx[c0 + k];
-                        k += 1;
-                    }
-                }
-                sx[r] = acc;
-            }
-            sync_cube();
-            c0 += jb;
-        }
-
-        // In-place D_s^{-1} via sa[0..ncols]
-        if tid < ncols {
-            let gi = col_start + tid;
-            let dt = p_meta[gi * 2];
-            let mut val = zero;
-            if dt == 1u32 {
-                val = sx[tid] / d_data[gi * 2];
-            } else if dt == 2u32 {
-                let a = d_data[gi * 2];
-                let b = d_data[gi * 2 + 1];
-                let c_val = d_data[(gi + 1) * 2];
-                let inv_det = one / (a * c_val - b * b);
-                val = (c_val * sx[tid] - b * sx[tid + 1]) * inv_det;
-            } else if dt == 3u32 {
-                let a = d_data[(gi - 1) * 2];
-                let b = d_data[(gi - 1) * 2 + 1];
-                let c_val = d_data[gi * 2];
-                let inv_det = one / (a * c_val - b * b);
-                val = (a * sx[tid] - b * sx[tid - 1]) * inv_det;
-            }
-            sa[tid] = val;
-        }
-        sync_cube();
-        if tid < ncols {
-            sx[tid] = sa[tid];
-        }
-        sync_cube();
-
-        // Backward L_11^{-T}
-        let num_panels = (ncols + SOLVE_TRSV_PANEL - 1) / SOLVE_TRSV_PANEL;
-        let mut p_step = 0usize;
-        while p_step < num_panels {
-            let p = num_panels - 1 - p_step;
-            let pc0 = p * SOLVE_TRSV_PANEL;
-            let rem = ncols - pc0;
-            let mut jb = rem;
-            if jb > SOLVE_TRSV_PANEL {
-                jb = SOLVE_TRSV_PANEL;
-            }
-            let tail_start = pc0 + jb;
-            if tail_start < ncols {
-                let mut step = 0usize;
-                while step < 4usize {
-                    let k = warp + step * 8usize;
-                    let mut acc = zero;
-                    if k < jb {
-                        let col_base = val_off + (pc0 + k) * nrows;
-                        let mut r = tail_start + lane;
-                        while r + 32 < ncols {
-                            acc += l_values[col_base + r] * sx[r];
-                            acc += l_values[col_base + r + 32] * sx[r + 32];
-                            r += 64;
-                        }
-                        while r < ncols {
-                            acc += l_values[col_base + r] * sx[r];
-                            r += 32;
-                        }
-                    }
-                    if comptime!(use_plane) {
-                        let dot = plane_sum(acc);
-                        if k < jb && lane == 0usize {
-                            sx[pc0 + k] -= dot;
-                        }
-                    } else {
-                        let wbase = warp * 32usize;
-                        sred[wbase + lane] = acc;
-                        sync_cube();
-                        if lane < 16usize {
-                            sred[wbase + lane] = sred[wbase + lane] + sred[wbase + lane + 16];
-                        }
-                        sync_cube();
-                        if lane < 8usize {
-                            sred[wbase + lane] = sred[wbase + lane] + sred[wbase + lane + 8];
-                        }
-                        sync_cube();
-                        if lane < 4usize {
-                            sred[wbase + lane] = sred[wbase + lane] + sred[wbase + lane + 4];
-                        }
-                        sync_cube();
-                        if lane < 2usize {
-                            sred[wbase + lane] = sred[wbase + lane] + sred[wbase + lane + 2];
-                        }
-                        sync_cube();
-                        if k < jb && lane == 0usize {
-                            sx[pc0 + k] -= sred[wbase] + sred[wbase + 1];
-                        }
-                        sync_cube();
-                    }
-                    step += 1;
-                }
-                sync_cube();
-            }
-
-            if lane < jb {
-                let mut r = warp;
-                while r < jb {
-                    sa[lane * SOLVE_TRSV_SMEM_STRIDE + r] =
-                        l_values[val_off + (pc0 + lane) + (pc0 + r) * nrows];
-                    r += 8usize;
-                }
-            }
-            sync_cube();
-
-            if comptime!(use_plane) {
-                if warp == 0usize {
-                    let mut xi = if lane < jb { sx[pc0 + lane] } else { zero };
-                    let mut step = 0usize;
-                    while step < jb {
-                        let k = jb - 1 - step;
-                        let xk = plane_shuffle(xi, k as u32);
-                        if lane < k {
-                            xi -= sa[k * SOLVE_TRSV_SMEM_STRIDE + lane] * xk;
-                        }
-                        step += 1;
-                    }
-                    if lane < jb {
-                        sx[pc0 + lane] = xi;
-                    }
-                }
-                sync_cube();
-            } else {
-                let mut step = 0usize;
-                while step < jb {
-                    let k = jb - 1 - step;
-                    let sx_idx = if pc0 + k < UPPER_SOLVE_MAX_COLS {
-                        pc0 + k
-                    } else {
-                        0usize
-                    };
-                    let xk = sx[sx_idx];
-                    if tid < k {
-                        sx[pc0 + tid] -= sa[k * SOLVE_TRSV_SMEM_STRIDE + tid] * xk;
-                    }
-                    sync_cube();
-                    step += 1;
-                }
-            }
-            p_step += 1;
-        }
-
-        if tid < ncols {
-            let orig = p_meta[(col_start + tid) * 2 + 1] as usize;
-            y_work[col_start + orig] = sx[tid];
-        }
-        sync_cube();
-        rui += 1;
-    }
-
-    if comptime!(need_storage_sync) {
-        sync_storage();
-    }
-    sync_cube();
-
-    // 3. Top-down backward sweep with fused D^{-1} across `num_nonroot - 1` down to `0`.
-    let mut b_step = 0usize;
-    while b_step < num_nonroot {
-        let bu = num_nonroot - 1 - b_step;
-        let s_start = upper_tables[bu * 3] as usize;
-        let s_count = upper_tables[bu * 3 + 1] as usize;
-        let max_k_lvl = upper_tables[bu * 3 + 2] as usize;
-
-        if max_k_lvl <= SMALL_SNODE_COLS {
-            let mut base_idx = 0usize;
-            while base_idx < s_count {
-                let active = base_idx + warp < s_count;
-                let mut col_start = 0usize;
-                let mut ncols = 0usize;
-                let mut nrows = 0usize;
-                let mut val_off = 0usize;
-                let mut xi = zero;
-                if active {
-                    let mb = meta_base + (s_start + base_idx + warp) * 7;
-                    col_start = upper_tables[mb] as usize;
-                    ncols = upper_tables[mb + 1] as usize;
-                    nrows = upper_tables[mb + 2] as usize;
-                    val_off = upper_tables[mb + 3] as usize;
-                    let local_row_off = upper_tables[mb + 5] as usize;
-                    let m_off = nrows - ncols;
-                    if lane < ncols {
-                        let gi = col_start + lane;
-                        let dt = p_meta[gi * 2];
-                        let mut val = zero;
-                        if dt == 1u32 {
-                            val = z_buf[gi] / d_data[gi * 2];
-                        } else if dt == 2u32 {
-                            let a = d_data[gi * 2];
-                            let b = d_data[gi * 2 + 1];
-                            let c_val = d_data[(gi + 1) * 2];
-                            let inv_det = one / (a * c_val - b * b);
-                            val = (c_val * z_buf[gi] - b * z_buf[gi + 1]) * inv_det;
-                        } else if dt == 3u32 {
-                            let a = d_data[(gi - 1) * 2];
-                            let b = d_data[(gi - 1) * 2 + 1];
-                            let c_val = d_data[gi * 2];
-                            let inv_det = one / (a * c_val - b * b);
-                            val = (a * z_buf[gi] - b * z_buf[gi - 1]) * inv_det;
-                        }
-                        if m_off > 0usize {
-                            let col_base = val_off + ncols + lane * nrows;
-                            let mut r = 0usize;
-                            while r < m_off {
-                                let g_row = upper_tables[local_row_off + r] as usize;
-                                val -= l_values[col_base + r] * y_work[g_row];
-                                r += 1;
-                            }
-                        }
-                        xi = val;
-                    }
-                }
-
-                if comptime!(use_plane) {
-                    if active {
-                        let mut step = 0usize;
-                        while step < ncols {
-                            let c = ncols - 1 - step;
-                            let x_c = plane_shuffle(xi, c as u32);
-                            if lane < c {
-                                xi -= l_values[val_off + c + lane * nrows] * x_c;
-                            }
-                            step += 1;
-                        }
-                        if lane < ncols {
-                            let orig = p_meta[(col_start + lane) * 2 + 1] as usize;
-                            y_work[col_start + orig] = xi;
-                        }
-                    }
-                } else {
-                    if active && lane < ncols {
-                        sx[warp * SMALL_SNODE_COLS + lane] = xi;
-                    }
-                    sync_cube();
-                    let mut step = 0usize;
-                    while step < max_k_lvl {
-                        let c = max_k_lvl - 1 - step;
-                        let x_c = sx[warp * SMALL_SNODE_COLS + c];
-                        if active && c < ncols && lane < c {
-                            sx[warp * SMALL_SNODE_COLS + lane] -=
-                                l_values[val_off + c + lane * nrows] * x_c;
-                        }
-                        sync_cube();
-                        step += 1;
-                    }
-                    if active && lane < ncols {
-                        let orig = p_meta[(col_start + lane) * 2 + 1] as usize;
-                        y_work[col_start + orig] = sx[warp * SMALL_SNODE_COLS + lane];
-                    }
-                    sync_cube();
-                }
-                base_idx += 8usize;
-            }
-        } else {
-            let mut ui = s_start;
-            let u_end = s_start + s_count;
-            while ui < u_end {
-                let mb = meta_base + ui * 7;
-                let col_start = upper_tables[mb] as usize;
-                let ncols = upper_tables[mb + 1] as usize;
-                let nrows = upper_tables[mb + 2] as usize;
-                let val_off = upper_tables[mb + 3] as usize;
-                let local_row_off = upper_tables[mb + 5] as usize;
-                let m_off = nrows - ncols;
-
-                if tid < ncols {
-                    let gi = col_start + tid;
-                    let dt = p_meta[gi * 2];
-                    let mut val = zero;
-                    if dt == 1u32 {
-                        val = z_buf[gi] / d_data[gi * 2];
-                    } else if dt == 2u32 {
-                        let a = d_data[gi * 2];
-                        let b = d_data[gi * 2 + 1];
-                        let c_val = d_data[(gi + 1) * 2];
-                        let inv_det = one / (a * c_val - b * b);
-                        val = (c_val * z_buf[gi] - b * z_buf[gi + 1]) * inv_det;
-                    } else if dt == 3u32 {
-                        let a = d_data[(gi - 1) * 2];
-                        let b = d_data[(gi - 1) * 2 + 1];
-                        let c_val = d_data[gi * 2];
-                        let inv_det = one / (a * c_val - b * b);
-                        val = (a * z_buf[gi] - b * z_buf[gi - 1]) * inv_det;
-                    }
-                    sx[tid] = val;
-                }
-                sync_cube();
-
-                if m_off > 0usize {
-                    if tid < m_off {
-                        let g_row = upper_tables[local_row_off + tid] as usize;
-                        sa[tid] = y_work[g_row];
-                    }
-                    sync_cube();
-
-                    let mut c0 = 0usize;
-                    while c0 < ncols {
-                        let col0 = c0 + warp * 2usize;
-                        let col1 = col0 + 1usize;
-                        let mut acc0 = zero;
-                        let mut acc1 = zero;
-                        if col1 < ncols {
-                            let col0_base = val_off + ncols + col0 * nrows;
-                            let col1_base = val_off + ncols + col1 * nrows;
-                            let mut r = lane;
-                            while r < m_off {
-                                let xv = sa[r];
-                                acc0 += l_values[col0_base + r] * xv;
-                                acc1 += l_values[col1_base + r] * xv;
-                                r += 32usize;
-                            }
-                        } else if col0 < ncols {
-                            let col0_base = val_off + ncols + col0 * nrows;
-                            let mut r = lane;
-                            while r < m_off {
-                                acc0 += l_values[col0_base + r] * sa[r];
-                                r += 32usize;
-                            }
-                        }
-                        if comptime!(use_plane) {
-                            let sum0 = plane_sum(acc0);
-                            let sum1 = plane_sum(acc1);
-                            if lane == 0usize && col0 < ncols {
-                                sx[col0] -= sum0;
-                            }
-                            if lane == 0usize && col1 < ncols {
-                                sx[col1] -= sum1;
-                            }
-                        } else {
-                            let wbase = warp * 32usize;
-                            sred[wbase + lane] = acc0;
-                            sync_cube();
-                            if lane < 16usize {
-                                sred[wbase + lane] = sred[wbase + lane] + sred[wbase + lane + 16];
-                            }
-                            sync_cube();
-                            if lane < 8usize {
-                                sred[wbase + lane] = sred[wbase + lane] + sred[wbase + lane + 8];
-                            }
-                            sync_cube();
-                            if lane < 4usize {
-                                sred[wbase + lane] = sred[wbase + lane] + sred[wbase + lane + 4];
-                            }
-                            sync_cube();
-                            if lane < 2usize {
-                                sred[wbase + lane] = sred[wbase + lane] + sred[wbase + lane + 2];
-                            }
-                            sync_cube();
-                            if lane == 0usize && col0 < ncols {
-                                sx[col0] -= sred[wbase] + sred[wbase + 1];
-                            }
-                            sync_cube();
-
-                            sred[wbase + lane] = acc1;
-                            sync_cube();
-                            if lane < 16usize {
-                                sred[wbase + lane] = sred[wbase + lane] + sred[wbase + lane + 16];
-                            }
-                            sync_cube();
-                            if lane < 8usize {
-                                sred[wbase + lane] = sred[wbase + lane] + sred[wbase + lane + 8];
-                            }
-                            sync_cube();
-                            if lane < 4usize {
-                                sred[wbase + lane] = sred[wbase + lane] + sred[wbase + lane + 4];
-                            }
-                            sync_cube();
-                            if lane < 2usize {
-                                sred[wbase + lane] = sred[wbase + lane] + sred[wbase + lane + 2];
-                            }
-                            sync_cube();
-                            if lane == 0usize && col1 < ncols {
-                                sx[col1] -= sred[wbase] + sred[wbase + 1];
-                            }
-                            sync_cube();
-                        }
-                        c0 += 16usize;
-                    }
-                    sync_cube();
-                }
-
-                let num_panels = (ncols + SOLVE_TRSV_PANEL - 1) / SOLVE_TRSV_PANEL;
-                let mut p_step = 0usize;
-                while p_step < num_panels {
-                    let p = num_panels - 1 - p_step;
-                    let pc0 = p * SOLVE_TRSV_PANEL;
-                    let rem = ncols - pc0;
-                    let mut jb = rem;
-                    if jb > SOLVE_TRSV_PANEL {
-                        jb = SOLVE_TRSV_PANEL;
-                    }
-                    let tail_start = pc0 + jb;
-                    if tail_start < ncols {
-                        let mut step = 0usize;
-                        while step < 4usize {
-                            let k = warp + step * 8usize;
-                            let mut acc = zero;
-                            if k < jb {
-                                let col_base = val_off + (pc0 + k) * nrows;
-                                let mut r = tail_start + lane;
-                                while r + 32 < ncols {
-                                    acc += l_values[col_base + r] * sx[r];
-                                    acc += l_values[col_base + r + 32] * sx[r + 32];
-                                    r += 64;
-                                }
-                                while r < ncols {
-                                    acc += l_values[col_base + r] * sx[r];
-                                    r += 32;
-                                }
-                            }
-                            if comptime!(use_plane) {
-                                let dot = plane_sum(acc);
-                                if k < jb && lane == 0usize {
-                                    sx[pc0 + k] -= dot;
-                                }
-                            } else {
-                                let wbase = warp * 32usize;
-                                sred[wbase + lane] = acc;
-                                sync_cube();
-                                if lane < 16usize {
-                                    sred[wbase + lane] =
-                                        sred[wbase + lane] + sred[wbase + lane + 16];
-                                }
-                                sync_cube();
-                                if lane < 8usize {
-                                    sred[wbase + lane] =
-                                        sred[wbase + lane] + sred[wbase + lane + 8];
-                                }
-                                sync_cube();
-                                if lane < 4usize {
-                                    sred[wbase + lane] =
-                                        sred[wbase + lane] + sred[wbase + lane + 4];
-                                }
-                                sync_cube();
-                                if lane < 2usize {
-                                    sred[wbase + lane] =
-                                        sred[wbase + lane] + sred[wbase + lane + 2];
-                                }
-                                sync_cube();
-                                if k < jb && lane == 0usize {
-                                    sx[pc0 + k] -= sred[wbase] + sred[wbase + 1];
-                                }
-                                sync_cube();
-                            }
-                            step += 1;
-                        }
-                        sync_cube();
-                    }
-
-                    if lane < jb {
-                        let mut r = warp;
-                        while r < jb {
-                            sa[lane * SOLVE_TRSV_SMEM_STRIDE + r] =
-                                l_values[val_off + (pc0 + lane) + (pc0 + r) * nrows];
-                            r += 8usize;
-                        }
-                    }
-                    sync_cube();
-
-                    if comptime!(use_plane) {
-                        if warp == 0usize {
-                            let mut xi = if lane < jb { sx[pc0 + lane] } else { zero };
-                            let mut step = 0usize;
-                            while step < jb {
-                                let k = jb - 1 - step;
-                                let xk = plane_shuffle(xi, k as u32);
-                                if lane < k {
-                                    xi -= sa[k * SOLVE_TRSV_SMEM_STRIDE + lane] * xk;
-                                }
-                                step += 1;
-                            }
-                            if lane < jb {
-                                sx[pc0 + lane] = xi;
-                            }
-                        }
-                        sync_cube();
-                    } else {
-                        let mut step = 0usize;
-                        while step < jb {
-                            let k = jb - 1 - step;
-                            let sx_idx = if pc0 + k < UPPER_SOLVE_MAX_COLS {
-                                pc0 + k
-                            } else {
-                                0usize
-                            };
-                            let xk = sx[sx_idx];
-                            if tid < k {
-                                sx[pc0 + tid] -= sa[k * SOLVE_TRSV_SMEM_STRIDE + tid] * xk;
-                            }
-                            sync_cube();
-                            step += 1;
-                        }
-                    }
-                    p_step += 1;
-                }
-
-                if tid < ncols {
-                    let orig = p_meta[(col_start + tid) * 2 + 1] as usize;
-                    y_work[col_start + orig] = sx[tid];
-                }
-                sync_cube();
-                ui += 1;
-            }
-        }
-
-        if comptime!(need_storage_sync) {
-            sync_storage();
-        }
-        sync_cube();
-        b_step += 1;
-    }
-}
-
 /// Level-batched forward off-diagonal GEMV (`fwd_work = L_10 * z_1`) across all large supernodes
 /// (`ncols > 32, m_off > 0`) at a tree level (5 storage buffers, 128 threads/CTA).
 #[cube(launch_unchecked)]
@@ -7398,11 +6544,10 @@ struct LdltSmallExtPanelPlan {
 }
 
 struct LdltExtSmemPanelPlan {
-    ext_tables: Handle, // [parent_meta (4*count) | child_pairs (2*num_kids) | rel_maps_slice]
+    ext_tables: Handle, // [parent_meta (3*count) | child_pairs (2*num_kids) | rel_maps_slice]
     tables_len: usize,
     kids_base: usize,
     count: usize,
-    fuse_offdiag: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -7442,15 +6587,6 @@ struct DeviceLdltSolveSubtreeSchedule {
     fwd_src_len: usize,
 }
 
-struct DeviceLdltUpperSolveSchedule {
-    start_level: usize,
-    num_upper_levels: usize,
-    meta_base: usize,
-    pull_src_base: usize,
-    tables_len: usize,
-    upper_tables: Handle,
-}
-
 struct LdltLevelPlan {
     small_ext_panel: Option<LdltSmallExtPanelPlan>,
     ext_smem_panel: Option<LdltExtSmemPanelPlan>,
@@ -7461,6 +6597,7 @@ struct LdltLevelPlan {
     bk_smem_panel: Option<(Handle, usize)>,
     bk_large: Option<BkLargeLevelPlan>,
     offdiag_tiled: Option<(Handle, usize)>,
+    schur16_batched: Option<(Handle, usize)>,
     schur_batched: Option<(Handle, usize)>,
     schur64_batched: Option<(Handle, usize)>,
     schur_large: Vec<(usize, usize, bool)>, // (snode_id, w_off, overwrite)
@@ -7476,12 +6613,12 @@ struct LdltLevelPlan {
     fwd_src_len: usize,
 }
 
-fn bk_smem_cols_for<F: Float>(client: &Client, _use_plane: bool) -> usize {
+fn bk_smem_cols_for<F: Float>(client: &Client, use_plane: bool) -> usize {
     let max_smem = client.properties().hardware.max_shared_memory_size;
     if size_of::<F>() == 8 {
         if max_smem >= 47_500 {
             BK_SMEM_COLS_F64_HI
-        } else if max_smem >= 32_200 {
+        } else if max_smem >= 32_500 && (use_plane || max_smem >= 35_000) {
             BK_SMEM_COLS_F64_LO
         } else {
             BK_SMEM_COLS_F64_MIN
@@ -7524,12 +6661,17 @@ fn bk_small_threads_for<F: Float>(client: &Client, max_moff: usize) -> usize {
     }
 }
 
-fn small_ext_can_128<F: Float>(client: &Client) -> bool {
-    let max_smem = client.properties().hardware.max_shared_memory_size;
-    if size_of::<F>() == 4 {
-        max_smem >= 24_000
+fn small_ext_threads_for<F: Float>(client: &Client, fuse_schur: bool) -> usize {
+    if fuse_schur {
+        64
     } else {
-        max_smem >= 45_500
+        let max_smem = client.properties().hardware.max_shared_memory_size;
+        let can_128 = if size_of::<F>() == 4 {
+            max_smem >= 24_000
+        } else {
+            max_smem >= 45_500
+        };
+        if can_128 { 128 } else { 64 }
     }
 }
 
@@ -7573,7 +6715,6 @@ pub struct SparseLdlt<F: Float + CubeElement> {
     a_to_l_count: usize,
     subtree: Option<DeviceLdltSubtreeSchedule>,
     solve_subtree: Option<DeviceLdltSolveSubtreeSchedule>,
-    solve_upper: Option<DeviceLdltUpperSolveSchedule>,
     solve_fast_fused: bool,
     solve_root_fused: bool,
     solve_root_ids: Option<(Handle, usize)>,
@@ -8267,6 +7408,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                     bk_smem_panel: None,
                     bk_large: None,
                     offdiag_tiled: None,
+                    schur16_batched: None,
                     schur_batched: None,
                     schur64_batched: None,
                     schur_large: Vec::new(),
@@ -8287,9 +7429,9 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
             let snodes_in_lvl = &symbolic.level_snodes[lvl_idx];
             let is_schur_root_lvl = symbolic.schur_dim > 0 && lvl_idx + 1 == num_levels;
 
-            // Partition extend-add into small parent-centric (c_moff <= PARENT_EXTEND_MAX_MOFF = 128)
-            // vs tiled large rank batches first, so CB zeroing can be fused into parent extend-add
-            // or mega-fused into `batched_ldlt_small_ext_panel_kernel`.
+            // Partition extend-add into small parent-centric (c_moff <= PARENT_EXTEND_MAX_MOFF)
+            // vs tiled large rank batches first, so CB zeroing can be fused into parent extend-add,
+            // `batched_ldlt_small_ext_panel_kernel`, or `batched_ldlt_ext_smem_panel_kernel`.
             let mut small_by_parent: BTreeMap<usize, (bool, Vec<u32>)> = BTreeMap::new();
             let mut extend_large_batches = Vec::new();
             for batch in &symbolic.level_extend_batches[lvl_idx] {
@@ -8335,31 +7477,38 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                 && snodes_in_lvl
                     .iter()
                     .all(|&s| symbolic.snodes[s].ncols <= SMALL_SNODE_COLS);
-
-            let all_fit_smem = !snodes_in_lvl.is_empty()
+            let has_gt_small = snodes_in_lvl
+                .iter()
+                .any(|&s| symbolic.snodes[s].ncols > SMALL_SNODE_COLS);
+            let all_le_smem_cols = !snodes_in_lvl.is_empty()
                 && snodes_in_lvl
                     .iter()
                     .all(|&s| symbolic.snodes[s].ncols <= bk_smem_cols);
 
-            // Mega-fuse CB zero + parent extend-add + BK32 + offdiag (+ Schur when max_moff <= cap)
-            // whenever every supernode on the level has ncols <= 32, every child has c_moff <= 128,
-            // and level_max_moff <= 256.
+            // Mega-fuse CB zero + parent extend-add + BK32 + offdiag (+ Schur when max_moff <= 64)
+            // whenever every supernode on the level has ncols <= 32, every child has
+            // c_moff <= PARENT_EXTEND_MAX_MOFF, and level_max_moff <= 256.
             let can_small_ext_panel = !is_schur_root_lvl
                 && all_small_ncols
                 && extend_large_batches.is_empty()
                 && level_max_moff <= 256;
 
-            // Mega-fuse CB zero + parent extend-add + packed BK SMEM panel (+ offdiag in f32 when
-            // max_moff <= 128) whenever all supernodes on a medium level fit in `bk_smem_cols`.
-            let can_ext_smem_panel = !is_schur_root_lvl
-                && !can_small_ext_panel
-                && all_fit_smem
+            // Fuse CB zero + parent extend-add + all-in-SMEM BK panel for upper levels where
+            // every supernode fits in `bk_smem_cols`, every child fits in `PARENT_EXTEND_MAX_MOFF`,
+            // and at least one child contributes to the level.
+            let can_ext_smem_panel = !can_small_ext_panel
+                && !is_schur_root_lvl
+                && has_gt_small
+                && all_le_smem_cols
                 && extend_large_batches.is_empty()
-                && level_max_moff <= 256;
+                && !small_by_parent.is_empty()
+                && level_max_moff <= BATCHED_SCHUR_MAX_MOFF;
 
             let (small_ext_panel, ext_smem_panel, zero_chunks, extend_small) =
-                if can_small_ext_panel || can_ext_smem_panel {
+                if can_small_ext_panel {
                     let count = snodes_in_lvl.len();
+                    let fuse_schur = level_max_moff <= SMALL_CB_MOFF;
+                    let num_threads = small_ext_threads_for::<F>(client, fuse_schur);
                     let kids_base = count * 4;
                     let mut parent_meta_vec = Vec::with_capacity(kids_base);
                     let mut child_pairs_raw: Vec<(u32, usize, usize)> = Vec::new();
@@ -8399,52 +7548,70 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                     ext_tables_vec.extend_from_slice(&pairs_vec);
                     ext_tables_vec.extend_from_slice(&rel_vec);
                     let tables_len = ext_tables_vec.len();
-                    let ext_tables = upload_u32_slice(client, &ext_tables_vec);
-
-                    if can_small_ext_panel {
-                        let can_128 = small_ext_can_128::<F>(client);
-                        let max_fuse_schur_moff = if can_128 {
-                            if size_of::<F>() == 4 { 128 } else { 96 }
-                        } else {
-                            SMALL_CB_MOFF
-                        };
-                        let fuse_schur = level_max_moff <= max_fuse_schur_moff;
-                        let num_threads = if fuse_schur {
-                            if level_max_moff <= 64 { 64 } else { 128 }
-                        } else if can_128 {
-                            128
-                        } else {
-                            64
-                        };
-                        (
-                            Some(LdltSmallExtPanelPlan {
-                                ext_tables,
-                                tables_len,
-                                kids_base,
-                                count,
-                                num_threads,
-                                fuse_schur,
-                            }),
-                            None,
-                            None,
-                            None,
-                        )
-                    } else {
-                        let fuse_offdiag =
-                            size_of::<F>() == 4 && level_max_moff > 0 && level_max_moff <= 128;
-                        (
-                            None,
-                            Some(LdltExtSmemPanelPlan {
-                                ext_tables,
-                                tables_len,
-                                kids_base,
-                                count,
-                                fuse_offdiag,
-                            }),
-                            None,
-                            None,
-                        )
+                    (
+                        Some(LdltSmallExtPanelPlan {
+                            ext_tables: upload_u32_slice(client, &ext_tables_vec),
+                            tables_len,
+                            kids_base,
+                            count,
+                            num_threads,
+                            fuse_schur,
+                        }),
+                        None,
+                        None,
+                        None,
+                    )
+                } else if can_ext_smem_panel {
+                    let count = snodes_in_lvl.len();
+                    let kids_base = count * 3;
+                    let mut parent_meta_vec = Vec::with_capacity(kids_base);
+                    let mut child_pairs_raw: Vec<(u32, usize, usize)> = Vec::new();
+                    for &s in snodes_in_lvl {
+                        let c_start = child_pairs_raw.len() as u32;
+                        if let Some((_, kids)) = small_by_parent.get(&s) {
+                            for &c_u32 in kids {
+                                let cm = &symbolic.snodes[c_u32 as usize];
+                                let c_moff = cm.nrows - cm.ncols;
+                                child_pairs_raw.push((c_u32, cm.rel_map_offset, c_moff));
+                            }
+                        }
+                        let c_end = child_pairs_raw.len() as u32;
+                        parent_meta_vec
+                            .push((s as u32) | if cb_touched[s] { 0x8000_0000u32 } else { 0u32 });
+                        parent_meta_vec.push(c_start);
+                        parent_meta_vec.push(c_end);
                     }
+                    let num_kids = child_pairs_raw.len();
+                    let rel_base = kids_base + num_kids.max(1) * 2;
+                    let mut pairs_vec = Vec::with_capacity(num_kids.max(1) * 2);
+                    let mut rel_vec = Vec::new();
+                    for (c_u32, src_off, c_moff) in child_pairs_raw {
+                        let dst_rel_off = rel_base + rel_vec.len();
+                        pairs_vec.push(c_u32);
+                        pairs_vec.push(dst_rel_off as u32);
+                        rel_vec.extend_from_slice(
+                            &symbolic.child_rel_maps_flat[src_off..src_off + c_moff],
+                        );
+                    }
+                    if pairs_vec.is_empty() {
+                        pairs_vec.extend_from_slice(&[0u32, 0u32]);
+                    }
+                    let mut ext_tables_vec = Vec::with_capacity(rel_base + rel_vec.len());
+                    ext_tables_vec.extend_from_slice(&parent_meta_vec);
+                    ext_tables_vec.extend_from_slice(&pairs_vec);
+                    ext_tables_vec.extend_from_slice(&rel_vec);
+                    let tables_len = ext_tables_vec.len();
+                    (
+                        None,
+                        Some(LdltExtSmemPanelPlan {
+                            ext_tables: upload_u32_slice(client, &ext_tables_vec),
+                            tables_len,
+                            kids_base,
+                            count,
+                        }),
+                        None,
+                        None,
+                    )
                 } else {
                     // Coalesce remaining contribution-block zero ranges for touched supernodes that were
                     // not fused into `extend_small`. Untouched supernodes use overwrite mode in Schur.
@@ -8507,13 +7674,13 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                 };
 
             let schur_fused_in_ext = small_ext_panel.as_ref().is_some_and(|p| p.fuse_schur);
-            let offdiag_fused_in_ext_smem = ext_smem_panel.as_ref().is_some_and(|p| p.fuse_offdiag);
 
             let mut bk_small_ids = Vec::new();
             let mut bk_small_max_moff = 0usize;
             let mut bk_smem_panel_ids = Vec::new();
             let mut bk_large_ids = Vec::new();
             let mut offdiag_tiled_flat = Vec::new();
+            let mut schur16_tiles = Vec::new();
             let mut schur_tiles = Vec::new();
             let mut schur64_tiles = Vec::new();
             let mut schur_large = Vec::new();
@@ -8524,6 +7691,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
             let mut solve_bwd_gemv_flat = Vec::new();
 
             if !is_schur_root_lvl {
+                let mut level_schur32_tiles = 0usize;
                 let mut level_schur64_tiles = 0usize;
                 let mut has_large_batched_schur = false;
                 let mut all_batched_gt_64 = true;
@@ -8531,6 +7699,8 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                     let sm = &symbolic.snodes[s];
                     let m_off = sm.nrows - sm.ncols;
                     if m_off > 0 && m_off <= BATCHED_SCHUR_MAX_MOFF {
+                        let nb32 = m_off.div_ceil(SMALL_SNODE_COLS);
+                        level_schur32_tiles += nb32 * (nb32 + 1) / 2;
                         if m_off <= SCHUR64_TILE {
                             all_batched_gt_64 = false;
                         } else {
@@ -8542,20 +7712,10 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                         }
                     }
                 }
-                let schur64_min_tiles = if size_of::<F>() == 4 {
-                    12usize
-                } else {
-                    48usize
-                };
-                let use_schur64_lvl = (level_schur64_tiles >= schur64_min_tiles
-                    && all_batched_gt_64)
-                    || has_large_batched_schur;
+                let use_schur64_lvl =
+                    (level_schur64_tiles >= 64 && all_batched_gt_64) || has_large_batched_schur;
+                let use_schur16_lvl = !use_schur64_lvl && level_schur32_tiles <= 64;
 
-                // Promote small supernodes on mixed levels (`has_gt_small`) into `bk_smem_panel` +
-                // `offdiag_tiled` + `solve_med_trsv` to avoid a separate small-kernel launch.
-                let has_gt_small = snodes_in_lvl
-                    .iter()
-                    .any(|&s| symbolic.snodes[s].ncols > SMALL_SNODE_COLS);
                 let build_solve = lvl_idx >= solve_start_lvl;
 
                 for &s in snodes_in_lvl {
@@ -8563,16 +7723,18 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                     let m_off = sm.nrows - sm.ncols;
                     let w_off = snode_w_off_vec[s] as usize;
 
-                    // Factorize panel + offdiag classification (skipped when handled by fused kernels).
-                    if small_ext_panel.is_none() && ext_smem_panel.is_none() {
+                    // Factorize panel + offdiag classification (skipped when handled by small_ext_panel).
+                    if small_ext_panel.is_none() {
                         if !has_gt_small && sm.ncols <= SMALL_SNODE_COLS {
                             bk_small_ids.push(s as u32);
                             bk_small_max_moff = bk_small_max_moff.max(m_off);
                         } else {
-                            if sm.ncols <= bk_smem_cols {
-                                bk_smem_panel_ids.push(s as u32);
-                            } else {
-                                bk_large_ids.push(s);
+                            if ext_smem_panel.is_none() {
+                                if sm.ncols <= bk_smem_cols {
+                                    bk_smem_panel_ids.push(s as u32);
+                                } else {
+                                    bk_large_ids.push(s);
+                                }
                             }
                             if m_off > 0 {
                                 let mut r0 = 0usize;
@@ -8582,13 +7744,6 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                                     r0 += 16;
                                 }
                             }
-                        }
-                    } else if ext_smem_panel.is_some() && !offdiag_fused_in_ext_smem && m_off > 0 {
-                        let mut r0 = 0usize;
-                        while r0 < m_off {
-                            offdiag_tiled_flat.push(s as u32);
-                            offdiag_tiled_flat.push(r0 as u32);
-                            r0 += 16;
                         }
                     }
 
@@ -8644,6 +7799,15 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                                         schur64_tiles.push(s_enc);
                                         schur64_tiles.push(bi as u32);
                                         schur64_tiles.push(bj as u32);
+                                    }
+                                }
+                            } else if use_schur16_lvl {
+                                let nb = m_off.div_ceil(SCHUR16_TILE);
+                                for bi in 0..nb {
+                                    for bj in 0..=bi {
+                                        schur16_tiles.push(s_enc);
+                                        schur16_tiles.push(bi as u32);
+                                        schur16_tiles.push(bj as u32);
                                     }
                                 }
                             } else {
@@ -8758,6 +7922,12 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                 let nt = offdiag_tiled_flat.len() / 2;
                 Some((upload_u32_slice(client, &offdiag_tiled_flat), nt))
             };
+            let schur16_batched = if schur16_tiles.is_empty() {
+                None
+            } else {
+                let nt = schur16_tiles.len() / 3;
+                Some((upload_u32_slice(client, &schur16_tiles), nt))
+            };
             let schur_batched = if schur_tiles.is_empty() {
                 None
             } else {
@@ -8825,6 +7995,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                 bk_smem_panel,
                 bk_large,
                 offdiag_tiled,
+                schur16_batched,
                 schur_batched,
                 schur64_batched,
                 schur_large,
@@ -8867,177 +8038,47 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
             };
 
         let mut pull_fwd_cursor = subtree_bnd_len;
-        let (fwd_pull_tables, fwd_pull_src_base, fwd_pull_tables_len, solve_upper) =
-            if solve_fast_fused {
-                let mut pull_by_row: Vec<Vec<u32>> = vec![Vec::new(); n];
-                for (&row, srcs) in &subtree_bnd_by_target {
-                    pull_by_row[row as usize].extend_from_slice(srcs);
-                }
-                for lvl_idx in solve_start_lvl..num_levels {
-                    for &s in &symbolic.level_snodes[lvl_idx] {
-                        let sm = &symbolic.snodes[s];
-                        let m_off = sm.nrows - sm.ncols;
-                        if m_off > 0 {
-                            let fwd_off = pull_fwd_cursor;
-                            meta_flat[s * 8 + 7] = fwd_off as u32;
-                            let off_rows = &symbolic.snode_rows_flat
-                                [sm.row_offset + sm.ncols..sm.row_offset + sm.nrows];
-                            for (r, &g_row) in off_rows.iter().enumerate() {
-                                pull_by_row[g_row as usize].push((fwd_off + r) as u32);
-                            }
-                            pull_fwd_cursor += m_off;
+        let (fwd_pull_tables, fwd_pull_src_base, fwd_pull_tables_len) = if solve_fast_fused {
+            let mut pull_by_row: Vec<Vec<u32>> = vec![Vec::new(); n];
+            for (&row, srcs) in &subtree_bnd_by_target {
+                pull_by_row[row as usize].extend_from_slice(srcs);
+            }
+            for lvl_idx in solve_start_lvl..num_levels {
+                for &s in &symbolic.level_snodes[lvl_idx] {
+                    let sm = &symbolic.snodes[s];
+                    let m_off = sm.nrows - sm.ncols;
+                    if m_off > 0 {
+                        let fwd_off = pull_fwd_cursor;
+                        meta_flat[s * 8 + 7] = fwd_off as u32;
+                        let off_rows = &symbolic.snode_rows_flat
+                            [sm.row_offset + sm.ncols..sm.row_offset + sm.nrows];
+                        for (r, &g_row) in off_rows.iter().enumerate() {
+                            pull_by_row[g_row as usize].push((fwd_off + r) as u32);
                         }
+                        pull_fwd_cursor += m_off;
                     }
                 }
-
-                // Single-CTA upper-tree solve schedule (fuses `upper_start..num_levels` fwd + root + bwd).
-                let max_upper_l_elems = if size_of::<F>() == 4 {
-                    260_000usize
-                } else {
-                    220_000usize
-                };
-                let solve_upper = if solve_root_fused && num_levels >= solve_start_lvl + 2 {
-                    let mut upper_start = num_levels;
-                    let mut u_snodes = 0usize;
-                    let mut u_l_elems = 0usize;
-                    for lvl_idx in (solve_start_lvl..num_levels).rev() {
-                        let snodes = &symbolic.level_snodes[lvl_idx];
-                        let fits = !snodes.is_empty()
-                            && snodes.iter().all(|&s| {
-                                let sm = &symbolic.snodes[s];
-                                sm.ncols >= 1
-                                    && sm.ncols <= UPPER_SOLVE_MAX_COLS
-                                    && (sm.nrows - sm.ncols) <= UPPER_SOLVE_MAX_COLS
-                            });
-                        if !fits {
-                            break;
-                        }
-                        let lvl_l: usize = snodes
-                            .iter()
-                            .map(|&s| {
-                                let sm = &symbolic.snodes[s];
-                                sm.nrows * sm.ncols
-                            })
-                            .sum();
-                        if u_snodes + snodes.len() > UPPER_SOLVE_MAX_SNODES
-                            || u_l_elems + lvl_l > max_upper_l_elems
-                        {
-                            break;
-                        }
-                        u_snodes += snodes.len();
-                        u_l_elems += lvl_l;
-                        upper_start = lvl_idx;
-                    }
-                    if num_levels - upper_start >= 2 {
-                        let num_upper_levels = num_levels - upper_start;
-                        let meta_base = num_upper_levels * 3;
-                        let mut level_meta = Vec::with_capacity(meta_base);
-                        let mut upper_snodes_flat = Vec::with_capacity(u_snodes);
-                        for lvl_idx in upper_start..num_levels {
-                            let snodes = &symbolic.level_snodes[lvl_idx];
-                            let s_start = upper_snodes_flat.len() as u32;
-                            let max_k_lvl = snodes
-                                .iter()
-                                .map(|&s| symbolic.snodes[s].ncols)
-                                .max()
-                                .unwrap_or(0) as u32;
-                            level_meta.push(s_start);
-                            level_meta.push(snodes.len() as u32);
-                            level_meta.push(max_k_lvl);
-                            upper_snodes_flat.extend_from_slice(snodes);
-                        }
-                        let rows_base = meta_base + upper_snodes_flat.len() * 7;
-                        let mut off_rows_vec: Vec<u32> = Vec::new();
-                        let mut snode_row_offs = Vec::with_capacity(upper_snodes_flat.len());
-                        for &s in &upper_snodes_flat {
-                            let sm = &symbolic.snodes[s];
-                            let m_off = sm.nrows - sm.ncols;
-                            snode_row_offs.push((rows_base + off_rows_vec.len()) as u32);
-                            if m_off > 0 {
-                                off_rows_vec.extend_from_slice(
-                                    &symbolic.snode_rows_flat
-                                        [sm.row_offset + sm.ncols..sm.row_offset + sm.nrows],
-                                );
-                            }
-                        }
-                        let pull_ptr_base = rows_base + off_rows_vec.len();
-                        let mut pull_ptr_vec: Vec<u32> = Vec::new();
-                        let mut pull_src_vec: Vec<u32> = Vec::new();
-                        let mut snode_pull_offs = Vec::with_capacity(upper_snodes_flat.len());
-                        for &s in &upper_snodes_flat {
-                            let sm = &symbolic.snodes[s];
-                            snode_pull_offs.push((pull_ptr_base + pull_ptr_vec.len()) as u32);
-                            for c in 0..sm.ncols {
-                                pull_ptr_vec.push(pull_src_vec.len() as u32);
-                                pull_src_vec.extend_from_slice(&pull_by_row[sm.col_start + c]);
-                            }
-                        }
-                        pull_ptr_vec.push(pull_src_vec.len() as u32);
-                        let pull_src_base = pull_ptr_base + pull_ptr_vec.len();
-                        if pull_src_vec.is_empty() {
-                            pull_src_vec.push(0u32);
-                        }
-
-                        let mut compact_meta = Vec::with_capacity(upper_snodes_flat.len() * 7);
-                        for (i, &s) in upper_snodes_flat.iter().enumerate() {
-                            let sm = &symbolic.snodes[s];
-                            compact_meta.push(sm.col_start as u32);
-                            compact_meta.push(sm.ncols as u32);
-                            compact_meta.push(sm.nrows as u32);
-                            compact_meta.push(sm.val_offset as u32);
-                            compact_meta.push(meta_flat[s * 8 + 7]);
-                            compact_meta.push(snode_row_offs[i]);
-                            compact_meta.push(snode_pull_offs[i]);
-                        }
-
-                        let mut upper_tables_vec =
-                            Vec::with_capacity(pull_src_base + pull_src_vec.len());
-                        upper_tables_vec.extend_from_slice(&level_meta);
-                        upper_tables_vec.extend_from_slice(&compact_meta);
-                        upper_tables_vec.extend_from_slice(&off_rows_vec);
-                        upper_tables_vec.extend_from_slice(&pull_ptr_vec);
-                        upper_tables_vec.extend_from_slice(&pull_src_vec);
-                        let tables_len = upper_tables_vec.len();
-                        Some(DeviceLdltUpperSolveSchedule {
-                            start_level: upper_start,
-                            num_upper_levels,
-                            meta_base,
-                            pull_src_base,
-                            tables_len,
-                            upper_tables: upload_u32_slice(client, &upper_tables_vec),
-                        })
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                let total_srcs: usize = pull_by_row.iter().map(|v| v.len()).sum();
-                let src_base = n + 1;
-                let mut tables = Vec::with_capacity(src_base + total_srcs.max(1));
-                let mut acc = 0u32;
+            }
+            let total_srcs: usize = pull_by_row.iter().map(|v| v.len()).sum();
+            let src_base = n + 1;
+            let mut tables = Vec::with_capacity(src_base + total_srcs.max(1));
+            let mut acc = 0u32;
+            tables.push(0u32);
+            for srcs in &pull_by_row {
+                acc += srcs.len() as u32;
+                tables.push(acc);
+            }
+            for srcs in &pull_by_row {
+                tables.extend_from_slice(srcs);
+            }
+            if total_srcs == 0 {
                 tables.push(0u32);
-                for srcs in &pull_by_row {
-                    acc += srcs.len() as u32;
-                    tables.push(acc);
-                }
-                for srcs in &pull_by_row {
-                    tables.extend_from_slice(srcs);
-                }
-                if total_srcs == 0 {
-                    tables.push(0u32);
-                }
-                let len = tables.len();
-                (
-                    upload_u32_slice(client, &tables),
-                    src_base,
-                    len,
-                    solve_upper,
-                )
-            } else {
-                (empty_u32.clone(), 0, 1, None)
-            };
+            }
+            let len = tables.len();
+            (upload_u32_slice(client, &tables), src_base, len)
+        } else {
+            (empty_u32.clone(), 0, 1)
+        };
         let snode_meta = upload_u32_slice(client, &meta_flat);
 
         let elem_f = size_of::<F>();
@@ -9067,7 +8108,9 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                 || (lvl.bk_small.is_some() && lvl.bk_smem_panel.is_some())
                 || lvl.schur_large.len() >= 2
                 || (!lvl.schur_large.is_empty()
-                    && (lvl.schur_batched.is_some() || lvl.schur64_batched.is_some()))
+                    && (lvl.schur16_batched.is_some()
+                        || lvl.schur_batched.is_some()
+                        || lvl.schur64_batched.is_some()))
         });
         let streams = StreamPool::new(client, if has_parallel_work { 7 } else { 0 });
 
@@ -9092,7 +8135,6 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
             a_to_l_count,
             subtree,
             solve_subtree,
-            solve_upper,
             solve_fast_fused,
             solve_root_fused,
             solve_root_ids,
@@ -9389,7 +8431,6 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
         }
         match (plan.num_threads, plan.fuse_schur) {
             (64, true) => go!(64, true),
-            (128, true) => go!(128, true),
             (128, false) => go!(128, false),
             _ => go!(64, false),
         }
@@ -9447,6 +8488,61 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn launch_ext_smem_panel(
+        &self,
+        client: &Client,
+        plan: &LdltExtSmemPanelPlan,
+        l_buf: RawBuf<'_>,
+        cb_buf: RawBuf<'_>,
+        alpha: F,
+        zero_tol: F,
+        static_reg: F,
+        use_plane: bool,
+        need_storage_sync: bool,
+    ) {
+        let n = self.symbolic.n;
+        let meta_len = (self.symbolic.snodes.len() * 8).max(1);
+        let red_len: usize = if use_plane { 4 } else { 128 };
+        let cc = grid_2d_for_blocks(plan.count, 1);
+        let cd = CubeDim::new_1d(BK_SMEM_THREADS as u32);
+        macro_rules! go {
+            ($cols:expr) => {
+                unsafe {
+                    batched_ldlt_ext_smem_panel_kernel::launch_unchecked::<F>(
+                        client,
+                        cc,
+                        cd,
+                        l_buf.as_arg(),
+                        cb_buf.as_arg(),
+                        BufferArg::from_raw_parts(self.d_data.clone(), n * 2),
+                        BufferArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                        BufferArg::from_raw_parts(self.status.handle().clone(), 3),
+                        BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                        BufferArg::from_raw_parts(plan.ext_tables.clone(), plan.tables_len),
+                        plan.kids_base as u32,
+                        plan.count as u32,
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(zero_tol, F::elem_type_native()),
+                        InputScalar::new(static_reg, F::elem_type_native()),
+                        $cols,
+                        use_plane,
+                        need_storage_sync,
+                        red_len,
+                    );
+                }
+            };
+        }
+        match self.bk_smem_cols {
+            BK_SMEM_COLS_F32_HI => go!(BK_SMEM_COLS_F32_HI),
+            BK_SMEM_COLS_F32_LO => go!(BK_SMEM_COLS_F32_LO),
+            BK_SMEM_COLS_F32_MIN => go!(BK_SMEM_COLS_F32_MIN),
+            BK_SMEM_COLS_F64_HI => go!(BK_SMEM_COLS_F64_HI),
+            BK_SMEM_COLS_F64_LO => go!(BK_SMEM_COLS_F64_LO),
+            _ => go!(BK_SMEM_COLS_F64_MIN),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn launch_bk_smem_panel(
         &self,
         client: &Client,
@@ -9463,7 +8559,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
     ) {
         let n = self.symbolic.n;
         let meta_len = (self.symbolic.snodes.len() * 8).max(1);
-        let red_len: usize = if use_plane { 8 } else { 256 };
+        let red_len: usize = if use_plane { 4 } else { 128 };
         let cc = grid_2d_for_blocks(count, 1);
         let cd = CubeDim::new_1d(BK_SMEM_THREADS as u32);
         macro_rules! go {
@@ -9494,70 +8590,6 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
             };
         }
         match (self.bk_smem_cols, has_j0) {
-            (BK_SMEM_COLS_F32_HI, false) => go!(BK_SMEM_COLS_F32_HI, false),
-            (BK_SMEM_COLS_F32_HI, true) => go!(BK_SMEM_COLS_F32_HI, true),
-            (BK_SMEM_COLS_F32_LO, false) => go!(BK_SMEM_COLS_F32_LO, false),
-            (BK_SMEM_COLS_F32_LO, true) => go!(BK_SMEM_COLS_F32_LO, true),
-            (BK_SMEM_COLS_F32_MIN, false) => go!(BK_SMEM_COLS_F32_MIN, false),
-            (BK_SMEM_COLS_F32_MIN, true) => go!(BK_SMEM_COLS_F32_MIN, true),
-            (BK_SMEM_COLS_F64_HI, false) => go!(BK_SMEM_COLS_F64_HI, false),
-            (BK_SMEM_COLS_F64_HI, true) => go!(BK_SMEM_COLS_F64_HI, true),
-            (BK_SMEM_COLS_F64_LO, false) => go!(BK_SMEM_COLS_F64_LO, false),
-            (BK_SMEM_COLS_F64_LO, true) => go!(BK_SMEM_COLS_F64_LO, true),
-            (_, false) => go!(BK_SMEM_COLS_F64_MIN, false),
-            (_, true) => go!(BK_SMEM_COLS_F64_MIN, true),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn launch_ext_smem_panel(
-        &self,
-        client: &Client,
-        plan: &LdltExtSmemPanelPlan,
-        l_buf: RawBuf<'_>,
-        w_buf: RawBuf<'_>,
-        cb_buf: RawBuf<'_>,
-        alpha: F,
-        zero_tol: F,
-        static_reg: F,
-        use_plane: bool,
-        need_storage_sync: bool,
-    ) {
-        let n = self.symbolic.n;
-        let meta_len = (self.symbolic.snodes.len() * 8).max(1);
-        let red_len: usize = if use_plane { 8 } else { 256 };
-        let cc = grid_2d_for_blocks(plan.count, 1);
-        let cd = CubeDim::new_1d(BK_SMEM_THREADS as u32);
-        macro_rules! go {
-            ($cols:expr, $fo:expr) => {
-                unsafe {
-                    batched_ldlt_ext_smem_panel_kernel::launch_unchecked::<F>(
-                        client,
-                        cc,
-                        cd,
-                        l_buf.as_arg(),
-                        w_buf.as_arg(),
-                        cb_buf.as_arg(),
-                        BufferArg::from_raw_parts(self.d_data.clone(), n * 2),
-                        BufferArg::from_raw_parts(self.p_meta.clone(), n * 2),
-                        BufferArg::from_raw_parts(self.status.handle().clone(), 3),
-                        BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        BufferArg::from_raw_parts(plan.ext_tables.clone(), plan.tables_len),
-                        plan.kids_base as u32,
-                        plan.count as u32,
-                        InputScalar::new(alpha, F::elem_type_native()),
-                        InputScalar::new(zero_tol, F::elem_type_native()),
-                        InputScalar::new(static_reg, F::elem_type_native()),
-                        $cols,
-                        use_plane,
-                        red_len,
-                        need_storage_sync,
-                        $fo,
-                    );
-                }
-            };
-        }
-        match (self.bk_smem_cols, plan.fuse_offdiag) {
             (BK_SMEM_COLS_F32_HI, false) => go!(BK_SMEM_COLS_F32_HI, false),
             (BK_SMEM_COLS_F32_HI, true) => go!(BK_SMEM_COLS_F32_HI, true),
             (BK_SMEM_COLS_F32_LO, false) => go!(BK_SMEM_COLS_F32_LO, false),
@@ -9762,197 +8794,203 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                     use_plane,
                     need_storage_sync,
                 );
-            } else if let Some(ref plan) = lvl.ext_smem_panel {
-                self.launch_ext_smem_panel(
-                    client,
-                    plan,
-                    l_buf,
-                    w_buf,
-                    cb_buf,
-                    alpha,
-                    zero_tol,
-                    static_reg,
-                    use_plane,
-                    need_storage_sync,
-                );
             } else {
-                if let Some((ref chunks, num_chunks)) = lvl.zero_chunks {
-                    unsafe {
-                        batched_zero_chunks_kernel::launch_unchecked::<F>(
-                            client,
-                            grid_2d_for_blocks(num_chunks, 1),
-                            CubeDim::new_1d(WORKGROUP_SIZE),
-                            cb_buf.as_arg(),
-                            BufferArg::from_raw_parts(chunks.clone(), num_chunks * 2),
-                            num_chunks as u32,
-                        );
+                if let Some(ref plan) = lvl.ext_smem_panel {
+                    self.launch_ext_smem_panel(
+                        client,
+                        plan,
+                        l_buf,
+                        cb_buf,
+                        alpha,
+                        zero_tol,
+                        static_reg,
+                        use_plane,
+                        need_storage_sync,
+                    );
+                } else {
+                    if let Some((ref chunks, num_chunks)) = lvl.zero_chunks {
+                        unsafe {
+                            batched_zero_chunks_kernel::launch_unchecked::<F>(
+                                client,
+                                grid_2d_for_blocks(num_chunks, 1),
+                                CubeDim::new_1d(WORKGROUP_SIZE),
+                                cb_buf.as_arg(),
+                                BufferArg::from_raw_parts(chunks.clone(), num_chunks * 2),
+                                num_chunks as u32,
+                            );
+                        }
+                    }
+
+                    if let Some(ref ext) = lvl.extend_small {
+                        unsafe {
+                            ldlt_parent_extend_add_kernel::launch_unchecked::<F>(
+                                client,
+                                grid_2d_for_blocks(ext.num_parents, 1),
+                                CubeDim::new_1d(WORKGROUP_SIZE),
+                                l_buf.as_arg(),
+                                cb_buf.as_arg(),
+                                BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                                BufferArg::from_raw_parts(self.child_rel_maps.clone(), rel_len),
+                                BufferArg::from_raw_parts(
+                                    ext.parent_meta.clone(),
+                                    ext.num_parents * 3,
+                                ),
+                                BufferArg::from_raw_parts(
+                                    ext.child_ids.clone(),
+                                    ext.num_children.max(1),
+                                ),
+                                ext.num_parents as u32,
+                                need_storage_sync,
+                            );
+                        }
+                    }
+                    for &(ref tiles, num_tiles) in &lvl.extend_large_batches {
+                        unsafe {
+                            ldlt_large_extend_add_kernel::launch_unchecked::<F>(
+                                client,
+                                grid_2d_for_blocks(num_tiles, 1),
+                                CubeDim::new_2d(16, 16),
+                                l_buf.as_arg(),
+                                cb_buf.as_arg(),
+                                BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                                BufferArg::from_raw_parts(self.child_rel_maps.clone(), rel_len),
+                                BufferArg::from_raw_parts(tiles.clone(), num_tiles * 4),
+                                num_tiles as u32,
+                            );
+                        }
+                    }
+
+                    // Diagonal block Bunch-Kaufman factorization (small supernodes fuse BK + offdiag).
+                    let bk_w_raw = RawBuf::new(&self.bk_w_buf, self.bk_w_elems);
+                    let has_bk_small_med = lvl.bk_small.is_some() || lvl.bk_smem_panel.is_some();
+                    if lvl.bk_large.is_some() && has_bk_small_med && can_stream {
+                        streams.wait_worker_on_primary(0);
+                        let bk_large_client = streams.worker(0);
+                        if let Some(ref bkl) = lvl.bk_large {
+                            self.launch_bk_large(
+                                bk_large_client,
+                                bkl,
+                                l_buf,
+                                bk_w_raw,
+                                alpha,
+                                zero_tol,
+                                static_reg,
+                                use_plane,
+                                large_red_len,
+                            );
+                        }
+                        if let Some((ref ids, count, num_threads)) = lvl.bk_small {
+                            self.launch_bk_small(
+                                client,
+                                ids,
+                                count,
+                                num_threads,
+                                l_buf,
+                                w_buf,
+                                alpha,
+                                zero_tol,
+                                static_reg,
+                                use_plane,
+                            );
+                        }
+                        if let Some((ref ids, count)) = lvl.bk_smem_panel {
+                            self.launch_bk_smem_panel(
+                                client, ids, count, count, 0, false, l_buf, alpha, zero_tol,
+                                static_reg, use_plane,
+                            );
+                        }
+                        streams.wait_primary_on_worker(0);
+                    } else if lvl.bk_large.is_none()
+                        && lvl.bk_small.is_some()
+                        && lvl.bk_smem_panel.is_some()
+                        && can_stream
+                    {
+                        streams.wait_worker_on_primary(0);
+                        let small_client = streams.worker(0);
+                        if let Some((ref ids, count, num_threads)) = lvl.bk_small {
+                            self.launch_bk_small(
+                                small_client,
+                                ids,
+                                count,
+                                num_threads,
+                                l_buf,
+                                w_buf,
+                                alpha,
+                                zero_tol,
+                                static_reg,
+                                use_plane,
+                            );
+                        }
+                        if let Some((ref ids, count)) = lvl.bk_smem_panel {
+                            self.launch_bk_smem_panel(
+                                client, ids, count, count, 0, false, l_buf, alpha, zero_tol,
+                                static_reg, use_plane,
+                            );
+                        }
+                        streams.wait_primary_on_worker(0);
+                    } else {
+                        if let Some((ref ids, count, num_threads)) = lvl.bk_small {
+                            self.launch_bk_small(
+                                client,
+                                ids,
+                                count,
+                                num_threads,
+                                l_buf,
+                                w_buf,
+                                alpha,
+                                zero_tol,
+                                static_reg,
+                                use_plane,
+                            );
+                        }
+                        if let Some((ref ids, count)) = lvl.bk_smem_panel {
+                            self.launch_bk_smem_panel(
+                                client, ids, count, count, 0, false, l_buf, alpha, zero_tol,
+                                static_reg, use_plane,
+                            );
+                        }
+                        if let Some(ref bkl) = lvl.bk_large {
+                            self.launch_bk_large(
+                                client,
+                                bkl,
+                                l_buf,
+                                bk_w_raw,
+                                alpha,
+                                zero_tol,
+                                static_reg,
+                                use_plane,
+                                large_red_len,
+                            );
+                        }
                     }
                 }
 
-                if let Some(ref ext) = lvl.extend_small {
+                // Off-diagonal panel for medium/large supernodes: W_10 <- (F_10 * P_s^T) * L_s^{-T}, L_10 <- W_10 * D_s^{-1}.
+                if let Some((ref tiles, num_tiles)) = lvl.offdiag_tiled {
                     unsafe {
-                        ldlt_parent_extend_add_kernel::launch_unchecked::<F>(
+                        batched_snode_offdiag_tiled_kernel::launch_unchecked::<F>(
                             client,
-                            grid_2d_for_blocks(ext.num_parents, 1),
-                            CubeDim::new_1d(WORKGROUP_SIZE),
+                            grid_2d_for_blocks(num_tiles, 1),
+                            CubeDim::new_2d(SMALL_SNODE_COLS as u32, 8),
                             l_buf.as_arg(),
-                            cb_buf.as_arg(),
+                            w_buf.as_arg(),
+                            BufferArg::from_raw_parts(self.d_data.clone(), n * 2),
+                            BufferArg::from_raw_parts(self.p_meta.clone(), n * 2),
                             BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                            BufferArg::from_raw_parts(self.child_rel_maps.clone(), rel_len),
-                            BufferArg::from_raw_parts(ext.parent_meta.clone(), ext.num_parents * 3),
-                            BufferArg::from_raw_parts(
-                                ext.child_ids.clone(),
-                                ext.num_children.max(1),
-                            ),
-                            ext.num_parents as u32,
+                            BufferArg::from_raw_parts(self.snode_w_off.clone(), snode_cnt),
+                            BufferArg::from_raw_parts(tiles.clone(), num_tiles * 2),
+                            num_tiles as u32,
+                            use_plane,
                             need_storage_sync,
                         );
                     }
                 }
-                for &(ref tiles, num_tiles) in &lvl.extend_large_batches {
-                    unsafe {
-                        ldlt_large_extend_add_kernel::launch_unchecked::<F>(
-                            client,
-                            grid_2d_for_blocks(num_tiles, 1),
-                            CubeDim::new_2d(16, 16),
-                            l_buf.as_arg(),
-                            cb_buf.as_arg(),
-                            BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                            BufferArg::from_raw_parts(self.child_rel_maps.clone(), rel_len),
-                            BufferArg::from_raw_parts(tiles.clone(), num_tiles * 4),
-                            num_tiles as u32,
-                        );
-                    }
-                }
-
-                // Diagonal block Bunch-Kaufman factorization (small supernodes fuse BK + offdiag).
-                let bk_w_raw = RawBuf::new(&self.bk_w_buf, self.bk_w_elems);
-                let has_bk_small_med = lvl.bk_small.is_some() || lvl.bk_smem_panel.is_some();
-                if lvl.bk_large.is_some() && has_bk_small_med && can_stream {
-                    streams.wait_worker_on_primary(0);
-                    let bk_large_client = streams.worker(0);
-                    if let Some(ref bkl) = lvl.bk_large {
-                        self.launch_bk_large(
-                            bk_large_client,
-                            bkl,
-                            l_buf,
-                            bk_w_raw,
-                            alpha,
-                            zero_tol,
-                            static_reg,
-                            use_plane,
-                            large_red_len,
-                        );
-                    }
-                    if let Some((ref ids, count, num_threads)) = lvl.bk_small {
-                        self.launch_bk_small(
-                            client,
-                            ids,
-                            count,
-                            num_threads,
-                            l_buf,
-                            w_buf,
-                            alpha,
-                            zero_tol,
-                            static_reg,
-                            use_plane,
-                        );
-                    }
-                    if let Some((ref ids, count)) = lvl.bk_smem_panel {
-                        self.launch_bk_smem_panel(
-                            client, ids, count, count, 0, false, l_buf, alpha, zero_tol,
-                            static_reg, use_plane,
-                        );
-                    }
-                    streams.wait_primary_on_worker(0);
-                } else if lvl.bk_large.is_none()
-                    && lvl.bk_small.is_some()
-                    && lvl.bk_smem_panel.is_some()
-                    && can_stream
-                {
-                    streams.wait_worker_on_primary(0);
-                    let small_client = streams.worker(0);
-                    if let Some((ref ids, count, num_threads)) = lvl.bk_small {
-                        self.launch_bk_small(
-                            small_client,
-                            ids,
-                            count,
-                            num_threads,
-                            l_buf,
-                            w_buf,
-                            alpha,
-                            zero_tol,
-                            static_reg,
-                            use_plane,
-                        );
-                    }
-                    if let Some((ref ids, count)) = lvl.bk_smem_panel {
-                        self.launch_bk_smem_panel(
-                            client, ids, count, count, 0, false, l_buf, alpha, zero_tol,
-                            static_reg, use_plane,
-                        );
-                    }
-                    streams.wait_primary_on_worker(0);
-                } else {
-                    if let Some((ref ids, count, num_threads)) = lvl.bk_small {
-                        self.launch_bk_small(
-                            client,
-                            ids,
-                            count,
-                            num_threads,
-                            l_buf,
-                            w_buf,
-                            alpha,
-                            zero_tol,
-                            static_reg,
-                            use_plane,
-                        );
-                    }
-                    if let Some((ref ids, count)) = lvl.bk_smem_panel {
-                        self.launch_bk_smem_panel(
-                            client, ids, count, count, 0, false, l_buf, alpha, zero_tol,
-                            static_reg, use_plane,
-                        );
-                    }
-                    if let Some(ref bkl) = lvl.bk_large {
-                        self.launch_bk_large(
-                            client,
-                            bkl,
-                            l_buf,
-                            bk_w_raw,
-                            alpha,
-                            zero_tol,
-                            static_reg,
-                            use_plane,
-                            large_red_len,
-                        );
-                    }
-                }
-            }
-
-            // Off-diagonal panel for medium/large supernodes (also when ext_smem_panel has !fuse_offdiag).
-            if let Some((ref tiles, num_tiles)) = lvl.offdiag_tiled {
-                unsafe {
-                    batched_snode_offdiag_tiled_kernel::launch_unchecked::<F>(
-                        client,
-                        grid_2d_for_blocks(num_tiles, 1),
-                        CubeDim::new_2d(SMALL_SNODE_COLS as u32, 8),
-                        l_buf.as_arg(),
-                        w_buf.as_arg(),
-                        BufferArg::from_raw_parts(self.d_data.clone(), n * 2),
-                        BufferArg::from_raw_parts(self.p_meta.clone(), n * 2),
-                        BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                        BufferArg::from_raw_parts(self.snode_w_off.clone(), snode_cnt),
-                        BufferArg::from_raw_parts(tiles.clone(), num_tiles * 2),
-                        num_tiles as u32,
-                        use_plane,
-                        need_storage_sync,
-                    );
-                }
             }
 
             // Schur complement update: U <- U - L_10 * W_10^T (or overwrite -L_10 * W_10^T).
-            let has_schur_batched = lvl.schur_batched.is_some() || lvl.schur64_batched.is_some();
+            let has_schur_batched = lvl.schur16_batched.is_some()
+                || lvl.schur_batched.is_some()
+                || lvl.schur64_batched.is_some();
             if !lvl.schur_large.is_empty()
                 && (lvl.schur_large.len() >= 2 || has_schur_batched)
                 && can_stream
@@ -9960,6 +8998,22 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                 let total_jobs = lvl.schur_large.len() + usize::from(has_schur_batched);
                 streams.fork_join_indexed(total_jobs, |c, idx| {
                     if has_schur_batched && idx == lvl.schur_large.len() {
+                        if let Some((ref tiles, num_tiles)) = lvl.schur16_batched {
+                            unsafe {
+                                batched_ldlt_schur_16_kernel::launch_unchecked::<F>(
+                                    c,
+                                    grid_2d_for_blocks(num_tiles, 1),
+                                    CubeDim::new_2d(8, 8),
+                                    l_buf.as_arg(),
+                                    w_buf.as_arg(),
+                                    cb_buf.as_arg(),
+                                    BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                                    BufferArg::from_raw_parts(self.snode_w_off.clone(), snode_cnt),
+                                    BufferArg::from_raw_parts(tiles.clone(), num_tiles * 3),
+                                    num_tiles as u32,
+                                );
+                            }
+                        }
                         if let Some((ref tiles, num_tiles)) = lvl.schur_batched {
                             unsafe {
                                 batched_ldlt_schur_32_kernel::launch_unchecked::<F>(
@@ -10019,6 +9073,22 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                     }
                 });
             } else {
+                if let Some((ref tiles, num_tiles)) = lvl.schur16_batched {
+                    unsafe {
+                        batched_ldlt_schur_16_kernel::launch_unchecked::<F>(
+                            client,
+                            grid_2d_for_blocks(num_tiles, 1),
+                            CubeDim::new_2d(8, 8),
+                            l_buf.as_arg(),
+                            w_buf.as_arg(),
+                            cb_buf.as_arg(),
+                            BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                            BufferArg::from_raw_parts(self.snode_w_off.clone(), snode_cnt),
+                            BufferArg::from_raw_parts(tiles.clone(), num_tiles * 3),
+                            num_tiles as u32,
+                        );
+                    }
+                }
                 if let Some((ref tiles, num_tiles)) = lvl.schur_batched {
                     unsafe {
                         batched_ldlt_schur_32_kernel::launch_unchecked::<F>(
@@ -10305,9 +9375,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
 
         // 2. Forward sweep with fused descendant pull-gather (zero fwd_gather launches).
         let solve_start_lvl = self.solve_subtree.as_ref().map_or(0, |s| s.cutoff_level);
-        let fwd_end_lvl = if let Some(ref upper) = self.solve_upper {
-            upper.start_level
-        } else if self.solve_root_fused {
+        let fwd_end_lvl = if self.solve_root_fused {
             self.levels.len() - 1
         } else {
             self.levels.len()
@@ -10357,29 +9425,8 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
             }
         }
 
-        // 3. Single-CTA fused upper-tree solve (fwd + root + bwd) or fused root-level solve.
-        if let Some(ref upper) = self.solve_upper {
-            unsafe {
-                batched_ldlt_upper_solve_kernel::launch_unchecked::<F>(
-                    client,
-                    CubeCount::Static(1, 1, 1),
-                    CubeDim::new_1d(WORKGROUP_SIZE),
-                    BufferArg::from_raw_parts(self.l_values.clone(), l_len),
-                    BufferArg::from_raw_parts(self.d_data.clone(), n * 2),
-                    BufferArg::from_raw_parts(self.p_meta.clone(), n * 2),
-                    BufferArg::from_raw_parts(self.y_work.clone(), n),
-                    BufferArg::from_raw_parts(self.z_buf.clone(), n),
-                    BufferArg::from_raw_parts(self.fwd_work.clone(), fwd_len),
-                    BufferArg::from_raw_parts(upper.upper_tables.clone(), upper.tables_len),
-                    upper.num_upper_levels as u32,
-                    upper.meta_base as u32,
-                    upper.pull_src_base as u32,
-                    use_plane,
-                    need_storage_sync,
-                    trsv_sred_len,
-                );
-            }
-        } else if let Some((ref root_ids, cnt)) = self.solve_root_ids {
+        // 3. Fused root-level pull-gather + L_11^{-1} + D_s^{-1} + L_11^{-T} -> y_work.
+        if let Some((ref root_ids, cnt)) = self.solve_root_ids {
             unsafe {
                 batched_ldlt_root_fwd_bwd_kernel::launch_unchecked::<F>(
                     client,
