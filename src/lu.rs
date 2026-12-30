@@ -1925,7 +1925,7 @@ fn getrf_device_status_impl<F: Float + CubeElement + num_traits::Float>(
 
     let max_smem = client.properties().hardware.max_shared_memory_size;
     let smem_bytes = |mm: usize, mn: usize| -> usize {
-        ((mm + 1) * mn + 8) * size_of::<F>() + 8 * size_of::<u32>()
+        ((mm + 1) * mn + 8) * size_of::<F>() + size_of::<[u32; 8]>()
     };
     let can_smem_64x64 = use_plane && smem_bytes(64, 64) <= max_smem;
     let can_smem_96x96 = use_plane && is_f32 && smem_bytes(96, 96) <= max_smem;
