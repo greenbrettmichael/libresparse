@@ -71,7 +71,7 @@ const SCHUR64_SMEM: usize = SCHUR64_K * SCHUR64_STRIDE; // 1040 elements (64 x 1
 const BATCHED_SCHUR_MAX_MOFF: usize = 384;
 const SMALL_CB_MOFF: usize = 64;
 const PARENT_EXTEND_MAX_MOFF: usize = 192;
-const SUBTREE_MAX_NODES: usize = 12;
+const SUBTREE_MAX_NODES: usize = 24;
 const SUBTREE_MIN_ROOTS: usize = 64;
 const SOLVE_SUBTREE_MAX_NODES: usize = 32;
 const SOLVE_SUBTREE_MIN_ROOTS: usize = 32;
@@ -501,7 +501,7 @@ fn ldlt_large_extend_add_kernel<F: Float>(
     }
 }
 
-/// Helper: symmetric swap of rows/cols `(a, b)` (`a < b`) in lower-triangular SMEM `s[c * 33 + r]`,
+/// Helper: symmetric swap of rows/cols `(a, b)` (`a < b`) in lower-triangular SMEM `s[c * smem_stride + r]`,
 /// including already-factored unit-lower columns `0..a` and `s_perm[a] <-> s_perm[b]`.
 #[cube]
 fn smem_sym_swap<F: Float>(
@@ -511,13 +511,14 @@ fn smem_sym_swap<F: Float>(
     b: usize,
     k: usize,
     tid: usize,
+    #[comptime] smem_stride: usize,
 ) {
     if tid == 0 {
         // Swap diagonals.
-        let da = s[a * SMALL_SMEM_STRIDE + a];
-        let db = s[b * SMALL_SMEM_STRIDE + b];
-        s[a * SMALL_SMEM_STRIDE + a] = db;
-        s[b * SMALL_SMEM_STRIDE + b] = da;
+        let da = s[a * smem_stride + a];
+        let db = s[b * smem_stride + b];
+        s[a * smem_stride + a] = db;
+        s[b * smem_stride + b] = da;
         // Swap permutation entries.
         let pa = s_perm[a];
         let pb = s_perm[b];
@@ -526,30 +527,30 @@ fn smem_sym_swap<F: Float>(
     }
     // Swap already-factored L rows a and b for columns 0..a.
     if tid < a {
-        let la = s[tid * SMALL_SMEM_STRIDE + a];
-        let lb = s[tid * SMALL_SMEM_STRIDE + b];
-        s[tid * SMALL_SMEM_STRIDE + a] = lb;
-        s[tid * SMALL_SMEM_STRIDE + b] = la;
+        let la = s[tid * smem_stride + a];
+        let lb = s[tid * smem_stride + b];
+        s[tid * smem_stride + a] = lb;
+        s[tid * smem_stride + b] = la;
     }
     // Swap between a+1..b: F[i, a] <-> F[b, i].
     if tid > a && tid < b {
-        let va = s[a * SMALL_SMEM_STRIDE + tid];
-        let vb = s[tid * SMALL_SMEM_STRIDE + b];
-        s[a * SMALL_SMEM_STRIDE + tid] = vb;
-        s[tid * SMALL_SMEM_STRIDE + b] = va;
+        let va = s[a * smem_stride + tid];
+        let vb = s[tid * smem_stride + b];
+        s[a * smem_stride + tid] = vb;
+        s[tid * smem_stride + b] = va;
     }
     // Swap below b (b+1..k): F[i, a] <-> F[i, b].
     if tid > b && tid < k {
-        let va = s[a * SMALL_SMEM_STRIDE + tid];
-        let vb = s[b * SMALL_SMEM_STRIDE + tid];
-        s[a * SMALL_SMEM_STRIDE + tid] = vb;
-        s[b * SMALL_SMEM_STRIDE + tid] = va;
+        let va = s[a * smem_stride + tid];
+        let vb = s[b * smem_stride + tid];
+        s[a * smem_stride + tid] = vb;
+        s[b * smem_stride + tid] = va;
     }
 }
 
-/// Shared-memory `<= 32x32` Bunch–Kaufman helper ($P_s F_{00} P_s^T = L_s D_s L_s^T$) for 1 warp
-/// (32 threads). Accumulates inertia counts into `s_ctrl[3..6]` (caller zeroes once per CTA) and
-/// pre-populates `s_inv_d[0..k]` with `1 / d` (1x1) or `1 / det` (2x2 first col).
+/// Shared-memory `<= max_k x max_k` (`max_k <= 32`) Bunch–Kaufman helper ($P_s F_{00} P_s^T = L_s D_s L_s^T$)
+/// for 1 warp (32 threads). Accumulates inertia counts into `s_ctrl[3..6]` (caller zeroes once per CTA)
+/// and pre-populates `s_inv_d[0..k]` with `1 / d` (1x1) or `1 / det` (2x2 first col).
 #[cube]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn smem_bk_factorize_32<F: Float>(
@@ -567,26 +568,24 @@ fn smem_bk_factorize_32<F: Float>(
     static_reg: F,
     #[comptime] use_plane: bool,
     #[comptime] multi_warp: bool,
+    #[comptime] max_k: usize,
+    #[comptime] smem_stride: usize,
 ) {
     let zero = F::new(0.0_f32);
     let one = F::new(1.0_f32);
     let mut j = 0usize;
     while j < k {
-        let j_safe = if j < SMALL_SNODE_COLS { j } else { 0usize };
-        let j1_safe = if j + 1 < SMALL_SNODE_COLS {
-            j + 1
-        } else {
-            0usize
-        };
+        let j_safe = if j < max_k { j } else { 0usize };
+        let j1_safe = if j + 1 < max_k { j + 1 } else { 0usize };
         let mut mode = 0u32;
         let mut sw_a = j;
         let mut sw_b = j;
 
         if comptime!(use_plane) {
-            let d_jj = sm[j_safe * SMALL_SMEM_STRIDE + j_safe];
+            let d_jj = sm[j_safe * smem_stride + j_safe];
             let ajj = F::abs(d_jj);
             let v = if tid > j && tid < k {
-                F::abs(sm[j_safe * SMALL_SMEM_STRIDE + tid])
+                F::abs(sm[j_safe * smem_stride + tid])
             } else {
                 F::new(-1.0_f32)
             };
@@ -599,7 +598,7 @@ fn smem_bk_factorize_32<F: Float>(
             let r_u32 = plane_min(cand);
             let omega1 = if j + 1 < k { wmax } else { zero };
             let r = if j + 1 < k { r_u32 as usize } else { j };
-            let r_safe = if r < SMALL_SNODE_COLS { r } else { 0usize };
+            let r_safe = if r < max_k { r } else { 0usize };
             let max_col = if omega1 > ajj { omega1 } else { ajj };
 
             if max_col > zero_tol {
@@ -608,15 +607,15 @@ fn smem_bk_factorize_32<F: Float>(
                 } else {
                     let vr = if tid >= j && tid < k && tid != r {
                         if tid > r {
-                            F::abs(sm[r_safe * SMALL_SMEM_STRIDE + tid])
+                            F::abs(sm[r_safe * smem_stride + tid])
                         } else {
-                            F::abs(sm[tid * SMALL_SMEM_STRIDE + r_safe])
+                            F::abs(sm[tid * smem_stride + r_safe])
                         }
                     } else {
                         zero
                     };
                     let omega_r = plane_max(vr);
-                    let d_rr = sm[r_safe * SMALL_SMEM_STRIDE + r_safe];
+                    let d_rr = sm[r_safe * smem_stride + r_safe];
                     let arr = F::abs(d_rr);
                     if arr >= alpha * omega_r && arr > zero_tol {
                         mode = 1u32;
@@ -642,14 +641,14 @@ fn smem_bk_factorize_32<F: Float>(
             }
         } else {
             if tid == 0 {
-                let d_jj = sm[j_safe * SMALL_SMEM_STRIDE + j_safe];
+                let d_jj = sm[j_safe * smem_stride + j_safe];
                 let ajj = F::abs(d_jj);
                 let mut omega1 = zero;
                 let mut r = j;
                 let mut i = j + 1;
                 while i < k {
-                    let i_safe = if i < SMALL_SNODE_COLS { i } else { 0usize };
-                    let v = F::abs(sm[j_safe * SMALL_SMEM_STRIDE + i_safe]);
+                    let i_safe = if i < max_k { i } else { 0usize };
+                    let v = F::abs(sm[j_safe * smem_stride + i_safe]);
                     if v > omega1 {
                         omega1 = v;
                         r = i;
@@ -672,18 +671,18 @@ fn smem_bk_factorize_32<F: Float>(
                     s_ctrl[2] = j as u32;
                     s_inv_d[0] = one / d_jj;
                 } else {
-                    let r_safe = if r < SMALL_SNODE_COLS { r } else { 0usize };
-                    let d_rr = sm[r_safe * SMALL_SMEM_STRIDE + r_safe];
+                    let r_safe = if r < max_k { r } else { 0usize };
+                    let d_rr = sm[r_safe * smem_stride + r_safe];
                     let arr = F::abs(d_rr);
                     let mut omega_r = zero;
                     let mut ii = j;
                     while ii < k {
                         if ii != r {
-                            let ii_safe = if ii < SMALL_SNODE_COLS { ii } else { 0usize };
+                            let ii_safe = if ii < max_k { ii } else { 0usize };
                             let v = if ii > r {
-                                F::abs(sm[r_safe * SMALL_SMEM_STRIDE + ii_safe])
+                                F::abs(sm[r_safe * smem_stride + ii_safe])
                             } else {
-                                F::abs(sm[ii_safe * SMALL_SMEM_STRIDE + r_safe])
+                                F::abs(sm[ii_safe * smem_stride + r_safe])
                             };
                             if v > omega_r {
                                 omega_r = v;
@@ -698,7 +697,7 @@ fn smem_bk_factorize_32<F: Float>(
                         s_ctrl[2] = r as u32;
                         s_inv_d[0] = one / d_rr;
                     } else {
-                        let b_jr = sm[j_safe * SMALL_SMEM_STRIDE + r_safe];
+                        let b_jr = sm[j_safe * smem_stride + r_safe];
                         s_ctrl[0] = 2u32;
                         s_ctrl[1] = (j + 1) as u32;
                         s_ctrl[2] = r as u32;
@@ -713,13 +712,13 @@ fn smem_bk_factorize_32<F: Float>(
         }
 
         if sw_a != sw_b {
-            smem_sym_swap(sm, s_perm, sw_a, sw_b, k, tid);
+            smem_sym_swap(sm, s_perm, sw_a, sw_b, k, tid, smem_stride);
             sync_cube();
         }
 
         if mode == 0u32 {
             if tid == 0 {
-                let diag_orig = sm[j_safe * SMALL_SMEM_STRIDE + j_safe];
+                let diag_orig = sm[j_safe * smem_stride + j_safe];
                 if static_reg > zero {
                     let reg = if diag_orig < zero {
                         zero - static_reg
@@ -740,15 +739,15 @@ fn smem_bk_factorize_32<F: Float>(
                     s_d_type[j_safe] = 0u32;
                     s_ctrl[5] += 1u32;
                 }
-                sm[j_safe * SMALL_SMEM_STRIDE + j_safe] = one;
+                sm[j_safe * smem_stride + j_safe] = one;
             }
             if tid > j && tid < k {
-                sm[j_safe * SMALL_SMEM_STRIDE + tid] = zero;
+                sm[j_safe * smem_stride + tid] = zero;
             }
             sync_cube();
             j += 1;
         } else if mode == 1u32 {
-            let d = sm[j_safe * SMALL_SMEM_STRIDE + j_safe];
+            let d = sm[j_safe * smem_stride + j_safe];
             let inv_d = if comptime!(use_plane) {
                 let inv0 = if tid == 0 { one / d } else { zero };
                 plane_shuffle(inv0, 0u32)
@@ -767,21 +766,21 @@ fn smem_bk_factorize_32<F: Float>(
             }
             if comptime!(use_plane) {
                 let w_r = if tid > j && tid < k {
-                    sm[j_safe * SMALL_SMEM_STRIDE + tid]
+                    sm[j_safe * smem_stride + tid]
                 } else {
                     zero
                 };
                 let l_r = w_r * inv_d;
                 if tid == 0 {
-                    sm[j_safe * SMALL_SMEM_STRIDE + j_safe] = one;
+                    sm[j_safe * smem_stride + j_safe] = one;
                 } else if tid > j && tid < k {
-                    sm[j_safe * SMALL_SMEM_STRIDE + tid] = l_r;
+                    sm[j_safe * smem_stride + tid] = l_r;
                 }
                 let mut c = j + 1;
                 while c < k {
                     let l_c = plane_shuffle(l_r, c as u32);
                     if tid > j && tid < k && c <= tid {
-                        let pos = c * SMALL_SMEM_STRIDE + tid;
+                        let pos = c * smem_stride + tid;
                         let cur = sm[pos];
                         sm[pos] = cur - w_r * l_c;
                     }
@@ -790,21 +789,21 @@ fn smem_bk_factorize_32<F: Float>(
                 sync_cube();
             } else {
                 if tid > j && tid < k {
-                    let w_i = sm[j_safe * SMALL_SMEM_STRIDE + tid];
-                    sm[j_safe * SMALL_SMEM_STRIDE + tid] = w_i * inv_d;
+                    let w_i = sm[j_safe * smem_stride + tid];
+                    sm[j_safe * smem_stride + tid] = w_i * inv_d;
                 }
                 sync_cube();
 
                 if tid == 0 {
-                    sm[j_safe * SMALL_SMEM_STRIDE + j_safe] = one;
+                    sm[j_safe * smem_stride + j_safe] = one;
                 }
                 if tid > j && tid < k {
-                    let l_r = sm[j_safe * SMALL_SMEM_STRIDE + tid];
+                    let l_r = sm[j_safe * smem_stride + tid];
                     let w_r = l_r * d;
                     let mut c = j + 1;
                     while c <= tid {
-                        let l_c = sm[j_safe * SMALL_SMEM_STRIDE + c];
-                        let pos = c * SMALL_SMEM_STRIDE + tid;
+                        let l_c = sm[j_safe * smem_stride + c];
+                        let pos = c * smem_stride + tid;
                         let cur = sm[pos];
                         sm[pos] = cur - w_r * l_c;
                         c += 1;
@@ -814,9 +813,9 @@ fn smem_bk_factorize_32<F: Float>(
             }
             j += 1;
         } else {
-            let a = sm[j_safe * SMALL_SMEM_STRIDE + j_safe];
-            let b = sm[j_safe * SMALL_SMEM_STRIDE + j1_safe];
-            let c_val = sm[j1_safe * SMALL_SMEM_STRIDE + j1_safe];
+            let a = sm[j_safe * smem_stride + j_safe];
+            let b = sm[j_safe * smem_stride + j1_safe];
+            let c_val = sm[j1_safe * smem_stride + j1_safe];
             let det = a * c_val - b * b;
             let inv_det = if comptime!(use_plane) {
                 let inv0 = if tid == 0 { one / det } else { zero };
@@ -853,28 +852,28 @@ fn smem_bk_factorize_32<F: Float>(
             }
 
             if tid > j + 1 && tid < k {
-                let w0 = sm[j_safe * SMALL_SMEM_STRIDE + tid];
-                let w1 = sm[j1_safe * SMALL_SMEM_STRIDE + tid];
-                sm[j_safe * SMALL_SMEM_STRIDE + tid] = (c_val * w0 - b * w1) * inv_det;
-                sm[j1_safe * SMALL_SMEM_STRIDE + tid] = (a * w1 - b * w0) * inv_det;
+                let w0 = sm[j_safe * smem_stride + tid];
+                let w1 = sm[j1_safe * smem_stride + tid];
+                sm[j_safe * smem_stride + tid] = (c_val * w0 - b * w1) * inv_det;
+                sm[j1_safe * smem_stride + tid] = (a * w1 - b * w0) * inv_det;
             }
             sync_cube();
 
             if tid == 0 {
-                sm[j_safe * SMALL_SMEM_STRIDE + j_safe] = one;
-                sm[j_safe * SMALL_SMEM_STRIDE + j1_safe] = zero;
-                sm[j1_safe * SMALL_SMEM_STRIDE + j1_safe] = one;
+                sm[j_safe * smem_stride + j_safe] = one;
+                sm[j_safe * smem_stride + j1_safe] = zero;
+                sm[j1_safe * smem_stride + j1_safe] = one;
             }
             if tid > j + 1 && tid < k {
-                let l0 = sm[j_safe * SMALL_SMEM_STRIDE + tid];
-                let l1 = sm[j1_safe * SMALL_SMEM_STRIDE + tid];
+                let l0 = sm[j_safe * smem_stride + tid];
+                let l1 = sm[j1_safe * smem_stride + tid];
                 let w0 = a * l0 + b * l1;
                 let w1 = b * l0 + c_val * l1;
                 let mut col = j + 2;
                 while col <= tid {
-                    let lc0 = sm[j_safe * SMALL_SMEM_STRIDE + col];
-                    let lc1 = sm[j1_safe * SMALL_SMEM_STRIDE + col];
-                    let pos = col * SMALL_SMEM_STRIDE + tid;
+                    let lc0 = sm[j_safe * smem_stride + col];
+                    let lc1 = sm[j1_safe * smem_stride + col];
+                    let pos = col * smem_stride + tid;
                     let cur = sm[pos];
                     sm[pos] = cur - (w0 * lc0 + w1 * lc1);
                     col += 1;
@@ -888,11 +887,7 @@ fn smem_bk_factorize_32<F: Float>(
     // Pre-invert 1/d and 1/det once per column for downstream off-diagonal solve.
     if tid < k {
         let dt = s_d_type[tid];
-        let tid1 = if tid + 1 < SMALL_SNODE_COLS {
-            tid + 1
-        } else {
-            0usize
-        };
+        let tid1 = if tid + 1 < max_k { tid + 1 } else { 0usize };
         s_inv_d[tid] = if dt == 1u32 {
             one / s_d_diag[tid]
         } else if dt == 2u32 {
@@ -992,6 +987,8 @@ fn batched_snode_bk_small_fused_kernel<F: Float + CubeElement>(
         static_reg,
         use_plane,
         comptime!(num_threads > SMALL_SNODE_COLS),
+        SMALL_SNODE_COLS,
+        SMALL_SMEM_STRIDE,
     );
 
     if tid < k {
@@ -1095,6 +1092,7 @@ fn batched_ldlt_small_ext_panel_kernel<F: Float + CubeElement>(
     #[comptime] need_storage_sync: bool,
     #[comptime] num_threads: usize,
     #[comptime] fuse_schur: bool,
+    #[comptime] max_k: usize,
 ) {
     let alpha = alpha.get::<F>();
     let zero_tol = zero_tol.get::<F>();
@@ -1125,24 +1123,25 @@ fn batched_ldlt_small_ext_panel_kernel<F: Float + CubeElement>(
     let warp = tid >> 5usize;
     let num_warps = comptime!(num_threads >> 5);
     let zero = F::new(0.0_f32);
+    let smem_stride = comptime!(max_k + 1);
     let w_stride = comptime!(if fuse_schur {
         SMALL_CB_MOFF + 1
     } else {
         num_threads + 1
     });
 
-    let mut sm = Shared::<[F]>::new_slice(SMALL_SNODE_COLS * SMALL_SMEM_STRIDE);
-    let mut s_w = Shared::<[F]>::new_slice(comptime!(SMALL_SNODE_COLS * w_stride));
+    let mut sm = Shared::<[F]>::new_slice(comptime!(max_k * smem_stride));
+    let mut s_w = Shared::<[F]>::new_slice(comptime!(max_k * w_stride));
     let mut s_l10 = Shared::<[F]>::new_slice(comptime!(if fuse_schur && num_threads >= 128 {
-        SMALL_SNODE_COLS * w_stride
+        max_k * w_stride
     } else {
         1usize
     }));
-    let mut s_perm = Shared::<[u32]>::new_slice(SMALL_SNODE_COLS);
-    let mut s_d_diag = Shared::<[F]>::new_slice(SMALL_SNODE_COLS);
-    let mut s_d_sub = Shared::<[F]>::new_slice(SMALL_SNODE_COLS);
-    let mut s_d_type = Shared::<[u32]>::new_slice(SMALL_SNODE_COLS);
-    let mut s_inv_d = Shared::<[F]>::new_slice(SMALL_SNODE_COLS);
+    let mut s_perm = Shared::<[u32]>::new_slice(comptime!(max_k));
+    let mut s_d_diag = Shared::<[F]>::new_slice(comptime!(max_k));
+    let mut s_d_sub = Shared::<[F]>::new_slice(comptime!(max_k));
+    let mut s_d_type = Shared::<[u32]>::new_slice(comptime!(max_k));
+    let mut s_inv_d = Shared::<[F]>::new_slice(comptime!(max_k));
     let mut s_rel = Shared::<[u32]>::new_slice(PARENT_EXTEND_MAX_MOFF);
     let mut s_ctrl = Shared::<[u32]>::new_slice(6usize);
 
@@ -1235,7 +1234,7 @@ fn batched_ldlt_small_ext_panel_kernel<F: Float + CubeElement>(
         s_d_type[tid] = 0u32;
         let mut c = 0usize;
         while c <= tid {
-            sm[c * SMALL_SMEM_STRIDE + tid] = l_values[val_off + tid + c * nrows];
+            sm[c * smem_stride + tid] = l_values[val_off + tid + c * nrows];
             c += 1;
         }
     }
@@ -1259,6 +1258,8 @@ fn batched_ldlt_small_ext_panel_kernel<F: Float + CubeElement>(
         static_reg,
         use_plane,
         comptime!(num_threads > SMALL_SNODE_COLS),
+        max_k,
+        smem_stride,
     );
 
     if tid < k {
@@ -1269,7 +1270,7 @@ fn batched_ldlt_small_ext_panel_kernel<F: Float + CubeElement>(
         p_meta[gcol * 2 + 1] = s_perm[tid];
         let mut c = 0usize;
         while c <= tid {
-            l_values[val_off + tid + c * nrows] = sm[c * SMALL_SMEM_STRIDE + tid];
+            l_values[val_off + tid + c * nrows] = sm[c * smem_stride + tid];
             c += 1;
         }
     }
@@ -1295,7 +1296,7 @@ fn batched_ldlt_small_ext_panel_kernel<F: Float + CubeElement>(
                     let mut acc = l_values[val_off + (k + tid) + orig_c * nrows];
                     let mut c = 0usize;
                     while c < j {
-                        acc -= s_w[c * w_stride + tid] * sm[c * SMALL_SMEM_STRIDE + j];
+                        acc -= s_w[c * w_stride + tid] * sm[c * smem_stride + j];
                         c += 1;
                     }
                     s_w[j * w_stride + tid] = acc;
@@ -1339,7 +1340,7 @@ fn batched_ldlt_small_ext_panel_kernel<F: Float + CubeElement>(
             sync_cube();
 
             // Lower-triangle Schur complement CB_p = (cb_touched ? CB_p : 0) - L_10 * W_10^T
-            // directly from SMEM (4-column register blocking, zero w_values traffic).
+            // directly from SMEM (branch-free 4-column register blocking, zero w_values traffic).
             if comptime!(num_threads >= 128) {
                 let r = tid & 63usize;
                 if r < m_off {
@@ -1352,6 +1353,9 @@ fn batched_ldlt_small_ext_panel_kernel<F: Float + CubeElement>(
                             let has1 = c1 <= r;
                             let has2 = c2 <= r;
                             let has3 = c3 <= r;
+                            let c1_s = if has1 { c1 } else { c0 };
+                            let c2_s = if has2 { c2 } else { c0 };
+                            let c3_s = if has3 { c3 } else { c0 };
                             let mut a0 = zero;
                             let mut a1 = zero;
                             let mut a2 = zero;
@@ -1361,15 +1365,9 @@ fn batched_ldlt_small_ext_panel_kernel<F: Float + CubeElement>(
                                 let j_off = jj * w_stride;
                                 let lr = s_l10[j_off + r];
                                 a0 += lr * s_w[j_off + c0];
-                                if has1 {
-                                    a1 += lr * s_w[j_off + c1];
-                                }
-                                if has2 {
-                                    a2 += lr * s_w[j_off + c2];
-                                }
-                                if has3 {
-                                    a3 += lr * s_w[j_off + c3];
-                                }
+                                a1 += lr * s_w[j_off + c1_s];
+                                a2 += lr * s_w[j_off + c2_s];
+                                a3 += lr * s_w[j_off + c3_s];
                                 jj += 1;
                             }
                             let dst0 = cb_off + c0 * m_off + r;
@@ -1416,6 +1414,9 @@ fn batched_ldlt_small_ext_panel_kernel<F: Float + CubeElement>(
                         let has1 = c1 <= tid;
                         let has2 = c2 <= tid;
                         let has3 = c3 <= tid;
+                        let c1_s = if has1 { c1 } else { c0 };
+                        let c2_s = if has2 { c2 } else { c0 };
+                        let c3_s = if has3 { c3 } else { c0 };
                         let mut a0 = zero;
                         let mut a1 = zero;
                         let mut a2 = zero;
@@ -1427,15 +1428,9 @@ fn batched_ldlt_small_ext_panel_kernel<F: Float + CubeElement>(
                                 let j_off = jj * w_stride;
                                 let lr = s_w[j_off + tid] * s_inv_d[jj];
                                 a0 += lr * s_w[j_off + c0];
-                                if has1 {
-                                    a1 += lr * s_w[j_off + c1];
-                                }
-                                if has2 {
-                                    a2 += lr * s_w[j_off + c2];
-                                }
-                                if has3 {
-                                    a3 += lr * s_w[j_off + c3];
-                                }
+                                a1 += lr * s_w[j_off + c1_s];
+                                a2 += lr * s_w[j_off + c2_s];
+                                a3 += lr * s_w[j_off + c3_s];
                                 jj += 1;
                             } else if dt == 2u32 {
                                 let j0_off = jj * w_stride;
@@ -1449,15 +1444,9 @@ fn batched_ldlt_small_ext_panel_kernel<F: Float + CubeElement>(
                                 let lr0 = (dc * w0_v - db * w1_v) * inv_det;
                                 let lr1 = (da * w1_v - db * w0_v) * inv_det;
                                 a0 += lr0 * s_w[j0_off + c0] + lr1 * s_w[j1_off + c0];
-                                if has1 {
-                                    a1 += lr0 * s_w[j0_off + c1] + lr1 * s_w[j1_off + c1];
-                                }
-                                if has2 {
-                                    a2 += lr0 * s_w[j0_off + c2] + lr1 * s_w[j1_off + c2];
-                                }
-                                if has3 {
-                                    a3 += lr0 * s_w[j0_off + c3] + lr1 * s_w[j1_off + c3];
-                                }
+                                a1 += lr0 * s_w[j0_off + c1_s] + lr1 * s_w[j1_off + c1_s];
+                                a2 += lr0 * s_w[j0_off + c2_s] + lr1 * s_w[j1_off + c2_s];
+                                a3 += lr0 * s_w[j0_off + c3_s] + lr1 * s_w[j1_off + c3_s];
                                 jj += 2;
                             } else {
                                 jj += 1;
@@ -1506,7 +1495,7 @@ fn batched_ldlt_small_ext_panel_kernel<F: Float + CubeElement>(
                     let mut acc = l_values[val_off + (k + r) + orig_c * nrows];
                     let mut c = 0usize;
                     while c < j {
-                        acc -= s_w[c * w_stride + tid] * sm[c * SMALL_SMEM_STRIDE + j];
+                        acc -= s_w[c * w_stride + tid] * sm[c * smem_stride + j];
                         c += 1;
                     }
                     s_w[j * w_stride + tid] = acc;
@@ -1569,6 +1558,8 @@ fn batched_ldlt_subtree_factorize_kernel<F: Float + CubeElement>(
     static_reg: InputScalar,
     #[comptime] use_plane: bool,
     #[comptime] need_storage_sync: bool,
+    #[comptime] max_k: usize,
+    #[comptime] max_moff: usize,
 ) {
     let alpha = alpha.get::<F>();
     let zero_tol = zero_tol.get::<F>();
@@ -1582,14 +1573,14 @@ fn batched_ldlt_subtree_factorize_kernel<F: Float + CubeElement>(
     let nodes_base = nodes_base_u32 as usize;
     let children_base = children_base_u32 as usize;
 
-    let mut sm = Shared::<[F]>::new_slice(SMALL_SNODE_COLS * SMALL_SMEM_STRIDE);
-    let mut s_w = Shared::<[F]>::new_slice(SMALL_SNODE_COLS * SMALL_SMEM_STRIDE);
-    let mut s_perm = Shared::<[u32]>::new_slice(SMALL_SNODE_COLS);
-    let mut s_d_diag = Shared::<[F]>::new_slice(SMALL_SNODE_COLS);
-    let mut s_d_sub = Shared::<[F]>::new_slice(SMALL_SNODE_COLS);
-    let mut s_d_type = Shared::<[u32]>::new_slice(SMALL_SNODE_COLS);
-    let mut s_inv_d = Shared::<[F]>::new_slice(SMALL_SNODE_COLS);
-    let mut s_rel = Shared::<[u32]>::new_slice(SMALL_CB_MOFF);
+    let mut sm = Shared::<[F]>::new_slice(comptime!(max_k * SMALL_SMEM_STRIDE));
+    let mut s_w = Shared::<[F]>::new_slice(comptime!(max_k * SMALL_SMEM_STRIDE));
+    let mut s_perm = Shared::<[u32]>::new_slice(comptime!(max_k));
+    let mut s_d_diag = Shared::<[F]>::new_slice(comptime!(max_k));
+    let mut s_d_sub = Shared::<[F]>::new_slice(comptime!(max_k));
+    let mut s_d_type = Shared::<[u32]>::new_slice(comptime!(max_k));
+    let mut s_inv_d = Shared::<[F]>::new_slice(comptime!(max_k));
+    let mut s_rel = Shared::<[u32]>::new_slice(comptime!(max_moff));
     let mut s_ctrl = Shared::<[u32]>::new_slice(6usize);
 
     if tid < 6 {
@@ -1714,7 +1705,7 @@ fn batched_ldlt_subtree_factorize_kernel<F: Float + CubeElement>(
                 } else {
                     let mut j = 0usize;
                     while j < m_off_c {
-                        let j_safe = if j < SMALL_CB_MOFF { j } else { 0usize };
+                        let j_safe = if j < max_moff { j } else { 0usize };
                         let pj = s_rel[j_safe] as usize;
                         let mut r = j + tid;
                         while r < m_off_c {
@@ -1769,6 +1760,8 @@ fn batched_ldlt_subtree_factorize_kernel<F: Float + CubeElement>(
             static_reg,
             use_plane,
             false,
+            max_k,
+            SMALL_SMEM_STRIDE,
         );
 
         // Write L_s, d_data, p_meta back to global memory.
@@ -1847,6 +1840,9 @@ fn batched_ldlt_subtree_factorize_kernel<F: Float + CubeElement>(
                             let has1 = c1 <= tid;
                             let has2 = c2 <= tid;
                             let has3 = c3 <= tid;
+                            let c1_s = if has1 { c1 } else { c0 };
+                            let c2_s = if has2 { c2 } else { c0 };
+                            let c3_s = if has3 { c3 } else { c0 };
                             let mut a0 = zero;
                             let mut a1 = zero;
                             let mut a2 = zero;
@@ -1856,15 +1852,9 @@ fn batched_ldlt_subtree_factorize_kernel<F: Float + CubeElement>(
                                 let j_off = jj * SMALL_SMEM_STRIDE;
                                 let lr = sm[j_off + tid];
                                 a0 += lr * s_w[j_off + c0];
-                                if has1 {
-                                    a1 += lr * s_w[j_off + c1];
-                                }
-                                if has2 {
-                                    a2 += lr * s_w[j_off + c2];
-                                }
-                                if has3 {
-                                    a3 += lr * s_w[j_off + c3];
-                                }
+                                a1 += lr * s_w[j_off + c1_s];
+                                a2 += lr * s_w[j_off + c2_s];
+                                a3 += lr * s_w[j_off + c3_s];
                                 jj += 1;
                             }
                             let dst0 = dst_cb_off + c0 * m_off + tid;
@@ -1901,7 +1891,7 @@ fn batched_ldlt_subtree_factorize_kernel<F: Float + CubeElement>(
                         c0 += 4usize;
                     }
                 }
-            } else {
+            } else if comptime!(max_moff > SMALL_SNODE_COLS) {
                 // 32 < m_off <= 64: solve strip 0 (0..32) and strip 1 (32..m_off) of L_10,
                 // keep L_10[0..32] in sm and L_10[32..m_off] in s_w, then compute Schur via
                 // row-side W_r = L_r * D_s (1x mul per 4 columns).
@@ -7739,6 +7729,7 @@ struct LdltSmallExtPanelPlan {
     count: usize,
     num_threads: usize,
     fuse_schur: bool,
+    max_k: usize,
 }
 
 struct LdltExtSmemPanelPlan {
@@ -7773,6 +7764,8 @@ struct DeviceLdltSubtreeSchedule {
     children_base: usize,
     tables_len: usize,
     subtree_tables: Handle,
+    max_k: usize,
+    max_moff: usize,
 }
 
 struct DeviceLdltSolveSubtreeSchedule {
@@ -7871,10 +7864,15 @@ fn bk_small_threads_for<F: Float>(client: &Client, max_moff: usize) -> usize {
     }
 }
 
-fn small_ext_threads_for<F: Float>(client: &Client) -> usize {
+fn small_ext_threads_for<F: Float>(client: &Client, use_plane: bool, max_k: usize) -> usize {
+    if !use_plane {
+        return 64;
+    }
     let max_smem = client.properties().hardware.max_shared_memory_size;
     let can_128 = if size_of::<F>() == 4 {
         max_smem >= 24_000
+    } else if max_k <= 16 {
+        max_smem >= 22_000
     } else {
         max_smem >= 45_500
     };
@@ -8464,6 +8462,26 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
             }
             let tables_len = subtree_tables_vec.len();
 
+            let mut st_max_k = 0usize;
+            let mut st_max_moff = 0usize;
+            for l in 0..best_k {
+                for &s in &symbolic.level_snodes[l] {
+                    let sm = &symbolic.snodes[s];
+                    st_max_k = st_max_k.max(sm.ncols);
+                    st_max_moff = st_max_moff.max(sm.nrows - sm.ncols);
+                }
+            }
+            let max_k = if st_max_k <= 16 {
+                16usize
+            } else {
+                SMALL_SNODE_COLS
+            };
+            let max_moff = if st_max_moff <= SMALL_SNODE_COLS {
+                SMALL_SNODE_COLS
+            } else {
+                SMALL_CB_MOFF
+            };
+
             Some(DeviceLdltSubtreeSchedule {
                 cutoff_level: best_k,
                 num_subtrees,
@@ -8471,6 +8489,8 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                 children_base,
                 tables_len,
                 subtree_tables: upload_u32_slice(client, &subtree_tables_vec),
+                max_k,
+                max_moff,
             })
         } else {
             None
@@ -8748,8 +8768,18 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
             let (small_ext_panel, ext_smem_panel, zero_chunks, extend_small) =
                 if can_small_ext_panel {
                     let count = snodes_in_lvl.len();
+                    let level_max_k = snodes_in_lvl
+                        .iter()
+                        .map(|&s| symbolic.snodes[s].ncols)
+                        .max()
+                        .unwrap_or(0);
+                    let max_k = if level_max_k <= 16 {
+                        16usize
+                    } else {
+                        SMALL_SNODE_COLS
+                    };
                     let fuse_schur = level_max_moff <= SMALL_CB_MOFF;
-                    let num_threads = small_ext_threads_for::<F>(client);
+                    let num_threads = small_ext_threads_for::<F>(client, use_plane, max_k);
                     let kids_base = count * 4;
                     let mut parent_meta_vec = Vec::with_capacity(kids_base);
                     let mut child_pairs_raw: Vec<(u32, usize, usize)> = Vec::new();
@@ -8797,6 +8827,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                             count,
                             num_threads,
                             fuse_schur,
+                            max_k,
                         }),
                         None,
                         None,
@@ -8848,18 +8879,11 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                         .map(|&s| symbolic.snodes[s].ncols)
                         .max()
                         .unwrap_or(0);
-                    let max_moff = snodes_in_lvl
-                        .iter()
-                        .map(|&s| symbolic.snodes[s].nrows - symbolic.snodes[s].ncols)
-                        .max()
-                        .unwrap_or(0);
                     let sc = choose_bk_smem_cols(max_k, bk_smem_cols);
-                    let max_smem = client.properties().hardware.max_shared_memory_size;
-                    let fuse_offdiag = use_plane
-                        && sc <= 64
-                        && max_moff > 0
-                        && max_moff <= 128
-                        && (size_of::<F>() <= 4 || max_smem >= 32_000);
+                    // Upper levels only have 1-4 supernodes, so keeping off-diagonal solve in
+                    // `batched_snode_offdiag_tiled_kernel` (12-56 CTAs with 16-row tiles) beats
+                    // fusing off-diagonal work into 1-4 CTAs.
+                    let fuse_offdiag = false;
                     (
                         None,
                         Some(LdltExtSmemPanelPlan {
@@ -9356,9 +9380,9 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                 {
                     let is_f64 = size_of::<F>() >= 8;
                     let (max_level_snodes, max_nodes, max_cum_nnz, per_launch_budget) = (
-                        2usize,
-                        16usize,
-                        if is_f64 { 40_000usize } else { 80_000usize },
+                        8usize,
+                        24usize,
+                        if is_f64 { 64_000usize } else { 128_000usize },
                         if is_f64 { 8_000usize } else { 20_000usize },
                     );
 
@@ -9388,7 +9412,11 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                         let mut has_small = false;
                         let mut has_med = false;
                         let mut lvl_nnz = 0usize;
-                        let mut max_node_nnz = 0usize;
+                        let mut small_cnt = 0usize;
+                        let mut small_nnz = 0usize;
+                        let mut max_small_nnz = 0usize;
+                        let mut med_nnz = 0usize;
+                        let mut max_med_nnz = 0usize;
                         for &s in snodes {
                             let sm = &symbolic.snodes[s];
                             let k = sm.ncols;
@@ -9397,25 +9425,38 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                                 ok = false;
                                 break;
                             }
+                            let node_nnz = k * (k + 1) / 2 + k * m_off;
                             if k <= SMALL_SNODE_COLS {
                                 has_small = true;
+                                small_cnt += 1;
+                                small_nnz += node_nnz;
+                                if node_nnz > max_small_nnz {
+                                    max_small_nnz = node_nnz;
+                                }
                             } else {
                                 if m_off > SOLVE_MED_FUSE_MAX_MOFF {
                                     ok = false;
                                     break;
                                 }
                                 has_med = true;
+                                med_nnz += node_nnz;
+                                if node_nnz > max_med_nnz {
+                                    max_med_nnz = node_nnz;
+                                }
                             }
-                            let node_nnz = k * (k + 1) / 2 + k * m_off;
                             lvl_nnz += node_nnz;
-                            if node_nnz > max_node_nnz {
-                                max_node_nnz = node_nnz;
-                            }
                         }
                         if !ok {
                             break;
                         }
-                        let extra_nnz = lvl_nnz.saturating_sub(max_node_nnz);
+                        // Up to 8 small supernodes run in parallel across the apex CTA's 8 warps.
+                        let small_extra = if small_cnt <= 8 {
+                            0usize
+                        } else {
+                            small_nnz.saturating_sub(max_small_nnz)
+                        };
+                        let med_extra = med_nnz.saturating_sub(max_med_nnz);
+                        let extra_nnz = small_extra + med_extra;
                         let launches_saved = (if has_small { 2usize } else { 0 })
                             + (if has_med { 2usize } else { 0 });
                         if cum_nodes + snodes.len() > max_nodes
@@ -9851,7 +9892,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
         let cc = grid_2d_for_blocks(plan.count, 1);
         let cd = CubeDim::new_1d(plan.num_threads as u32);
         macro_rules! go {
-            ($nt:expr, $fs:expr) => {
+            ($nt:expr, $fs:expr, $mk:expr) => {
                 unsafe {
                     batched_ldlt_small_ext_panel_kernel::launch_unchecked::<F>(
                         client,
@@ -9874,15 +9915,20 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                         need_storage_sync,
                         $nt,
                         $fs,
+                        $mk,
                     );
                 }
             };
         }
-        match (plan.num_threads, plan.fuse_schur) {
-            (64, true) => go!(64, true),
-            (128, true) => go!(128, true),
-            (128, false) => go!(128, false),
-            _ => go!(64, false),
+        match (plan.num_threads, plan.fuse_schur, plan.max_k) {
+            (64, true, 16) => go!(64, true, 16),
+            (64, true, _) => go!(64, true, SMALL_SNODE_COLS),
+            (128, true, 16) => go!(128, true, 16),
+            (128, true, _) => go!(128, true, SMALL_SNODE_COLS),
+            (128, false, 16) => go!(128, false, 16),
+            (128, false, _) => go!(128, false, SMALL_SNODE_COLS),
+            (_, false, 16) => go!(64, false, 16),
+            _ => go!(64, false, SMALL_SNODE_COLS),
         }
     }
 
@@ -10215,28 +10261,40 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
 
         // 1a. Fused bottom-subtree multifrontal L D L^T factorization across levels `0..start_lvl`.
         if let Some(ref st) = self.subtree {
-            unsafe {
-                batched_ldlt_subtree_factorize_kernel::launch_unchecked::<F>(
-                    client,
-                    grid_2d_for_blocks(st.num_subtrees, 1),
-                    CubeDim::new_1d(SMALL_SNODE_COLS as u32),
-                    l_buf.as_arg(),
-                    cb_buf.as_arg(),
-                    BufferArg::from_raw_parts(self.d_data.clone(), n * 2),
-                    BufferArg::from_raw_parts(self.p_meta.clone(), n * 2),
-                    BufferArg::from_raw_parts(status.handle().clone(), 3),
-                    BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
-                    BufferArg::from_raw_parts(self.child_rel_maps.clone(), rel_len),
-                    BufferArg::from_raw_parts(st.subtree_tables.clone(), st.tables_len),
-                    st.num_subtrees as u32,
-                    st.nodes_base as u32,
-                    st.children_base as u32,
-                    InputScalar::new(alpha, F::elem_type_native()),
-                    InputScalar::new(zero_tol, F::elem_type_native()),
-                    InputScalar::new(static_reg, F::elem_type_native()),
-                    use_plane,
-                    need_storage_sync,
-                );
+            macro_rules! launch_st {
+                ($mk:expr, $mm:expr) => {
+                    unsafe {
+                        batched_ldlt_subtree_factorize_kernel::launch_unchecked::<F>(
+                            client,
+                            grid_2d_for_blocks(st.num_subtrees, 1),
+                            CubeDim::new_1d(SMALL_SNODE_COLS as u32),
+                            l_buf.as_arg(),
+                            cb_buf.as_arg(),
+                            BufferArg::from_raw_parts(self.d_data.clone(), n * 2),
+                            BufferArg::from_raw_parts(self.p_meta.clone(), n * 2),
+                            BufferArg::from_raw_parts(status.handle().clone(), 3),
+                            BufferArg::from_raw_parts(self.snode_meta.clone(), meta_len),
+                            BufferArg::from_raw_parts(self.child_rel_maps.clone(), rel_len),
+                            BufferArg::from_raw_parts(st.subtree_tables.clone(), st.tables_len),
+                            st.num_subtrees as u32,
+                            st.nodes_base as u32,
+                            st.children_base as u32,
+                            InputScalar::new(alpha, F::elem_type_native()),
+                            InputScalar::new(zero_tol, F::elem_type_native()),
+                            InputScalar::new(static_reg, F::elem_type_native()),
+                            use_plane,
+                            need_storage_sync,
+                            $mk,
+                            $mm,
+                        );
+                    }
+                };
+            }
+            match (st.max_k, st.max_moff) {
+                (16, SMALL_SNODE_COLS) => launch_st!(16, SMALL_SNODE_COLS),
+                (16, _) => launch_st!(16, SMALL_CB_MOFF),
+                (_, SMALL_SNODE_COLS) => launch_st!(SMALL_SNODE_COLS, SMALL_SNODE_COLS),
+                _ => launch_st!(SMALL_SNODE_COLS, SMALL_CB_MOFF),
             }
         }
 
