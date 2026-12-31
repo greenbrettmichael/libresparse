@@ -4424,6 +4424,11 @@ fn syevd_impl<F: Float + CubeElement + num_traits::Float>(
                 (vals, None)
             }
             EigJob::ValuesAndVectors => {
+                let uploaded_bt = bt.as_ref().map(|back| {
+                    let up = crate::two_stage::upload_band_back_transform::<F>(client, back);
+                    let _ = client.flush();
+                    up
+                });
                 let t_stedc_0 = std::time::Instant::now();
                 let (vals, q_dev) = tridiag_stedc_gpu::<F>(client, &d_f64, &e_f64);
                 let t_stedc = if prof {
@@ -4432,10 +4437,16 @@ fn syevd_impl<F: Float + CubeElement + num_traits::Float>(
                 } else {
                     0.0
                 };
-                // Stage 2 back-transform: Q <- Q_2 * Q (wavefront-batched SMEM-fused).
+                // Stage 2 back-transform: Q <- Q_2 * Q (wavefront-batched / single-launch SMEM-fused).
                 let t_ormsb_0 = std::time::Instant::now();
-                if let Some(ref back) = bt {
-                    crate::two_stage::ormsb_gpu::<F>(client, back, q_dev.raw_buf(), n, n);
+                if let Some(ref uploaded) = uploaded_bt {
+                    crate::two_stage::ormsb_uploaded_gpu::<F>(
+                        client,
+                        uploaded,
+                        q_dev.raw_buf(),
+                        n,
+                        n,
+                    );
                 }
                 let t_ormsb = if prof {
                     let _ = crate::context::sync_device(client);

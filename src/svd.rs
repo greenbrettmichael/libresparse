@@ -41,7 +41,10 @@ use crate::descriptors::Transpose;
 use crate::eigen::{StedcTopKResult, tridiag_ql, tridiag_stedc, tridiag_stedc_top_k_gpu};
 use crate::error::{LibreSparseError, Result};
 use crate::qr::{geqrf, ormqr, ormqr_submatrix, prepare_ormqr_wide_panels};
-use crate::two_stage::{GE2GB_MIN_N, TWO_STAGE_BAND, gb2bd_cpu, ge2gb_gpu, ormsb_gpu};
+use crate::two_stage::{
+    GE2GB_MIN_N, TWO_STAGE_BAND, gb2bd_cpu, ge2gb_gpu, ormsb_uploaded_gpu,
+    upload_band_back_transform,
+};
 use crate::types::{DeviceVec, launch_config_1d};
 
 /// Panel width for blocked Golub–Kahan bidiagonalization (`gebrd` / `labrd`).
@@ -1550,6 +1553,14 @@ fn gesvd_tall_or_square<F: Float + CubeElement + num_traits::Float>(
             0.0
         };
 
+        // Upload Stage-2 back-transform schedules before CPU bidiag SVD so H2D transfer overlaps.
+        let uploaded_bt = bt_opt.as_ref().map(|(bt_left, bt_right)| {
+            let up_l = upload_band_back_transform::<F>(client, bt_left);
+            let up_r = upload_band_back_transform::<F>(client, bt_right);
+            let _ = client.flush();
+            (up_l, up_r)
+        });
+
         // Bidiagonal SVD via GPU-resident half-spectrum Jordan-Wielandt Cuppen D&C.
         let t_bsvd_0 = std::time::Instant::now();
         let (singular_values, vecs_opt) =
@@ -1570,11 +1581,11 @@ fn gesvd_tall_or_square<F: Float + CubeElement + num_traits::Float>(
         }
 
         let (u_dev, v_dev) = vecs_opt.expect("compute_vecs produces (U, V)");
-        let (bt_left, bt_right) = bt_opt.expect("compute_vecs produces (bt_left, bt_right)");
+        let (up_left, up_right) = uploaded_bt.expect("compute_vecs produces (up_left, up_right)");
 
         // Stage 3a (Left): U <- Q_1 * (Q_2 * [U_B; 0]).
         let t_ormsb_l_0 = std::time::Instant::now();
-        ormsb_gpu::<F>(client, &bt_left, u_dev.raw_buf(), m, n);
+        ormsb_uploaded_gpu::<F>(client, &up_left, u_dev.raw_buf(), m, n);
         let t_ormsb_l = if prof {
             let _ = crate::context::sync_device(client);
             t_ormsb_l_0.elapsed().as_secs_f64() * 1e3
@@ -1611,7 +1622,7 @@ fn gesvd_tall_or_square<F: Float + CubeElement + num_traits::Float>(
 
         // Stage 3b (Right): V <- P_1 * (P_2 * V_B), then Vt = V^T.
         let t_ormsb_r_0 = std::time::Instant::now();
-        ormsb_gpu::<F>(client, &bt_right, v_dev.raw_buf(), n, n);
+        ormsb_uploaded_gpu::<F>(client, &up_right, v_dev.raw_buf(), n, n);
         let t_ormsb_r = if prof {
             let _ = crate::context::sync_device(client);
             t_ormsb_r_0.elapsed().as_secs_f64() * 1e3

@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cubecl::prelude::*;
 
-use crate::blas1::{REDUCE_BLOCK_SIZE, block_reduce_max, block_reduce_sum, plane_reduce_params};
+use crate::blas1::REDUCE_BLOCK_SIZE;
 use crate::blas3::{gemm_submatrix, gemm_tri_submatrix};
 use crate::dense::{DenseMatrix, RawBuf};
 use crate::descriptors::{Transpose, Uplo};
@@ -36,22 +36,6 @@ const BAND_STRIDE: usize = TWO_STAGE_BAND + 1; // 33 (avoids SMEM bank conflicts
 /// Below this size, single-CTA `sytrd_l2_kernel` completes in 1 launch.
 pub(crate) const SY2SB_MIN_N: usize = 97;
 
-// ============================================================================
-// Portable 8-lane subgroup sum helper (plane-accelerated on plane_dim >= 8 GPUs
-// including Intel Mesa ANV SIMD8/16/32, NVIDIA/AMD/Apple; 3-barrier SMEM on WGSL)
-// ============================================================================
-
-#[inline]
-fn supports_plane8(client: &Client) -> bool {
-    let hw = &client.properties().hardware;
-    client
-        .features()
-        .plane
-        .contains(cubecl::features::Plane::Ops)
-        && hw.plane_size_min >= 32
-        && hw.plane_size_min == hw.plane_size_max
-}
-
 /// Runtime toggle (set only during one-shot benchmark stage profiling) for detailed per-stage
 /// timing breakdown of `sy2sb_gpu`, `sb2st_cpu`, `ormsb_gpu`, `ge2gb_gpu`, and `gb2bd_cpu`.
 pub(crate) static SPECTRAL_PROFILE: std::sync::atomic::AtomicBool =
@@ -62,38 +46,292 @@ pub(crate) fn spectral_profile_on() -> bool {
     SPECTRAL_PROFILE.load(Ordering::Relaxed)
 }
 
-#[cube]
-fn group8_reduce_sum<F: Float>(
-    val: F,
-    tid: usize,
-    sred: &mut Shared<[F]>,
-    #[comptime] use_plane8: bool,
-) -> F {
-    if comptime!(use_plane8) {
-        let p = UNIT_POS_PLANE;
-        let mut v = val;
-        v = v + plane_shuffle(v, p ^ 4u32);
-        v = v + plane_shuffle(v, p ^ 2u32);
-        v = v + plane_shuffle(v, p ^ 1u32);
-        v
+// ============================================================================
+// Register-resident 1-warp-per-column panel QR + fused Gram helpers
+// ============================================================================
+
+#[inline]
+fn supports_reg_panel32(client: &Client) -> bool {
+    let hw = &client.properties().hardware;
+    client
+        .features()
+        .plane
+        .contains(cubecl::features::Plane::Ops)
+        && hw.plane_size_min == 32
+        && hw.plane_size_max == 32
+        && hw.max_units_per_cube >= 1024
+        && hw.max_cube_dim.0 >= 32
+        && hw.max_cube_dim.1 >= 32
+}
+
+/// Maximum panel height `h` supported by the 1024-thread 1-warp-per-column register-resident
+/// panel QR/LQ kernels on this device and precision (`0` if unsupported).
+#[inline]
+fn reg_panel_max_h<F: Float>(client: &Client) -> usize {
+    if !supports_reg_panel32(client) {
+        return 0;
+    }
+    let max_smem = client.properties().hardware.max_shared_memory_size as usize;
+    let elem = size_of::<F>();
+    // SMEM: sv (2*max_h) + s_tau (32) + s_g (32*33) + s_t (32*33) = 2*max_h + 2144 elems.
+    let fixed = TWO_STAGE_BAND + 2 * TWO_STAGE_BAND * BAND_STRIDE;
+    if elem == 4 && max_smem >= (2 * 1024 + fixed) * elem {
+        1024
+    } else if max_smem >= (2 * 512 + fixed) * elem {
+        512
+    } else if max_smem >= (2 * 256 + fixed) * elem {
+        256
+    } else if max_smem >= (2 * 128 + fixed) * elem {
+        128
     } else {
-        let sub = tid & 7usize;
-        let base = (tid >> 3usize) << 3usize;
-        sred[tid] = val;
-        sync_cube();
-        if sub < 4usize {
-            sred[tid] = sred[tid] + sred[tid + 4usize];
+        0
+    }
+}
+
+#[inline]
+fn reg_r_per_lane(h: usize) -> usize {
+    if h <= 128 {
+        4
+    } else if h <= 256 {
+        8
+    } else if h <= 512 {
+        16
+    } else {
+        32
+    }
+}
+
+#[inline]
+fn portable_sv_cap<F: Float>(h: usize) -> usize {
+    if h <= 512 {
+        512
+    } else if size_of::<F>() == 4 && h <= 1024 {
+        1024
+    } else {
+        1
+    }
+}
+
+/// One-warp-per-column register-resident Householder QR factorization + fused strictly-upper
+/// Gram `G = V^T V` builder for an `h x n_cols` panel (`jb <= n_cols <= 32`, `h <= r_per_lane * 32`,
+/// `CubeDim::new_2d(32, 32)` = 1024 threads).
+///
+/// Warp `w` owns column `w` in `reg[0..r_per_lane]`, and lane `l` owns rows `r = l + i * 32`.
+/// Double-buffering `sv` yields **1 `sync_cube()` per column** with warps `w < c` accumulating
+/// `s_g[c * BAND_STRIDE + w] = V[:, w]^T v_c` simultaneously while warps `w > c` apply `H_c`
+/// to the remaining panel columns.
+#[cube]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn two_stage_reg_qr_and_gram<F: Float>(
+    reg: &Sequence<RuntimeCell<F>>,
+    sv: &mut Shared<[F]>,
+    s_tau: &mut Shared<[F]>,
+    s_g: &mut Shared<[F]>,
+    h: usize,
+    n_cols: usize,
+    jb: usize,
+    #[comptime] r_per_lane: usize,
+) {
+    let lane = UNIT_POS_X as usize;
+    let warp = UNIT_POS_Y as usize;
+    let max_h = comptime!(r_per_lane * 32usize);
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
+
+    let mut c = 0usize;
+    while c < jb {
+        let buf_off = (c & 1usize) * max_h;
+
+        if warp == c {
+            let v0 = reg.index(0usize).read();
+            let alpha = plane_shuffle(v0, c as u32);
+            let mut max_v = select(lane >= c && lane < h, F::abs(v0), zero);
+            let mut raw_sq = select(lane > c && lane < h, v0 * v0, zero);
+            #[unroll]
+            for i in 1..r_per_lane {
+                let r = lane + i * 32usize;
+                let val = reg.index(i).read();
+                let valid = r < h;
+                max_v = F::max(max_v, select(valid, F::abs(val), zero));
+                raw_sq += select(valid, val * val, zero);
+            }
+
+            let blk_max = plane_max(max_v);
+            let blk_raw_sq = plane_sum(raw_sq);
+
+            let mut tau_c = zero;
+            let mut v_scale = zero;
+            let mut beta = alpha;
+
+            if blk_max != zero {
+                if blk_max >= F::new(1e-12_f32) && blk_max <= F::new(1e12_f32) {
+                    if blk_raw_sq != zero {
+                        let norm = F::sqrt(alpha * alpha + blk_raw_sq);
+                        beta = select(alpha >= zero, zero - norm, norm);
+                        tau_c = (beta - alpha) / beta;
+                        v_scale = one / (alpha - beta);
+                    }
+                } else {
+                    let inv_scale = one / blk_max;
+                    let s0 = v0 * inv_scale;
+                    let mut scaled_sq = select(lane > c && lane < h, s0 * s0, zero);
+                    #[unroll]
+                    for i in 1..r_per_lane {
+                        let r = lane + i * 32usize;
+                        let s = reg.index(i).read() * inv_scale;
+                        scaled_sq += select(r < h, s * s, zero);
+                    }
+                    let blk_sq = plane_sum(scaled_sq);
+                    if blk_sq != zero {
+                        let alpha_s = alpha * inv_scale;
+                        let norm = blk_max * F::sqrt(alpha_s * alpha_s + blk_sq);
+                        beta = select(alpha >= zero, zero - norm, norm);
+                        tau_c = (beta - alpha) / beta;
+                        v_scale = one / (alpha - beta);
+                    }
+                }
+            }
+
+            if lane == 0usize {
+                s_tau[c] = tau_c;
+            }
+
+            if tau_c != zero {
+                let scaled0 = v0 * v_scale;
+                let nv0 = select(lane == c, beta, select(lane > c && lane < h, scaled0, v0));
+                reg.index(0usize).store(nv0);
+                sv[buf_off + lane] =
+                    select(lane == c, one, select(lane > c && lane < h, scaled0, zero));
+                #[unroll]
+                for i in 1..r_per_lane {
+                    let r = lane + i * 32usize;
+                    let scaled = reg.index(i).read() * v_scale;
+                    reg.index(i).store(scaled);
+                    if r < h {
+                        sv[buf_off + r] = scaled;
+                    }
+                }
+            } else {
+                let nv0 = select(lane > c && lane < h, zero, v0);
+                reg.index(0usize).store(nv0);
+                #[unroll]
+                for i in 1..r_per_lane {
+                    reg.index(i).store(zero);
+                }
+            }
         }
+
         sync_cube();
-        if sub < 2usize {
-            sred[tid] = sred[tid] + sred[tid + 2usize];
+
+        let tau_c = s_tau[c];
+        if tau_c != zero {
+            if warp < c {
+                // Since warp < c, every row r >= c satisfies r > warp, so `reg` already holds the
+                // exact reflector tail V[r, warp] on rows c..h.
+                let v0 = reg.index(0usize).read();
+                let mut acc = select(lane >= c && lane < h, v0 * sv[buf_off + lane], zero);
+                #[unroll]
+                for i in 1..r_per_lane {
+                    let r = lane + i * 32usize;
+                    if r < h {
+                        acc = fma(reg.index(i).read(), sv[buf_off + r], acc);
+                    }
+                }
+                let dot = plane_sum(acc);
+                if lane == 0usize {
+                    s_g[c * BAND_STRIDE + warp] = dot;
+                }
+            } else if warp > c && warp < n_cols {
+                let v0 = reg.index(0usize).read();
+                let top = plane_shuffle(v0, c as u32);
+                let mut acc = select(lane > c && lane < h, sv[buf_off + lane] * v0, zero);
+                #[unroll]
+                for i in 1..r_per_lane {
+                    let r = lane + i * 32usize;
+                    if r < h {
+                        acc = fma(sv[buf_off + r], reg.index(i).read(), acc);
+                    }
+                }
+                let factor = tau_c * (top + plane_sum(acc));
+                let new_v0 = select(
+                    lane == c,
+                    top - factor,
+                    select(
+                        lane > c && lane < h,
+                        fma(zero - factor, sv[buf_off + lane], v0),
+                        v0,
+                    ),
+                );
+                reg.index(0usize).store(new_v0);
+                #[unroll]
+                for i in 1..r_per_lane {
+                    let r = lane + i * 32usize;
+                    if r < h {
+                        let cur = reg.index(i).read();
+                        reg.index(i).store(fma(zero - factor, sv[buf_off + r], cur));
+                    }
+                }
+            }
         }
-        sync_cube();
-        if sub == 0usize {
-            sred[tid] = sred[tid] + sred[tid + 1usize];
+
+        c += 1usize;
+    }
+}
+
+/// Warp-0 compact-WY upper-triangular `T` builder from fused `s_tau` and `s_g` (0 barriers).
+#[cube]
+#[allow(clippy::collapsible_if)]
+fn two_stage_reg_build_t<F: Float>(
+    s_tau: &Shared<[F]>,
+    s_g: &Shared<[F]>,
+    s_t: &mut Shared<[F]>,
+    t_out: &mut [F],
+    jb: usize,
+    jb_pad: usize,
+) {
+    let lane = UNIT_POS_X as usize;
+    let warp = UNIT_POS_Y as usize;
+    let zero = F::new(0.0_f32);
+
+    if warp == 0usize && lane < jb_pad {
+        if lane < jb {
+            let mut cz = 0usize;
+            while cz < lane {
+                t_out[lane + cz * jb_pad] = zero;
+                cz += 1usize;
+            }
+            let mut ct = lane;
+            while ct < jb {
+                let tc = s_tau[ct];
+                let val = if tc == zero {
+                    zero
+                } else if ct == lane {
+                    tc
+                } else {
+                    let mut acc = zero;
+                    let mut q = lane;
+                    while q < ct {
+                        acc = fma(s_t[q * BAND_STRIDE + lane], s_g[ct * BAND_STRIDE + q], acc);
+                        q += 1usize;
+                    }
+                    (zero - tc) * acc
+                };
+                s_t[ct * BAND_STRIDE + lane] = val;
+                t_out[lane + ct * jb_pad] = val;
+                ct += 1usize;
+            }
+            let mut cp = jb;
+            while cp < jb_pad {
+                t_out[lane + cp * jb_pad] = zero;
+                cp += 1usize;
+            }
+        } else {
+            let mut cp = 0usize;
+            while cp < jb_pad {
+                t_out[lane + cp * jb_pad] = zero;
+                cp += 1usize;
+            }
         }
-        sync_cube();
-        sred[base]
     }
 }
 
@@ -141,17 +379,126 @@ fn copy_sym_full_pad_kernel<F: Float>(
     }
 }
 
-/// Fused 1-CTA panel Householder QR + compact-WY `T` builder for `sy2sb` (5 storage buffers).
+/// Register-resident 1-warp-per-column panel Householder QR + fused Gram + compact-WY `T` builder
+/// for `sy2sb` (5 storage buffers, `CubeDim::new_2d(32, 32)` = 1024 threads, 1 barrier/column).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn sy2sb_panel_qr_reg_kernel<F: Float>(
+    a: &mut [F],
+    vw_panel: &mut [F],
+    wv_panel: &mut [F],
+    t_out: &mut [F],
+    tau_out: &mut [F],
+    m_p_u32: u32,
+    pm_pad_u32: u32,
+    lda_u32: u32,
+    k_u32: u32,
+    r0_u32: u32,
+    b_u32: u32,
+    jb_u32: u32,
+    jb_pad_u32: u32,
+    #[comptime] r_per_lane: usize,
+) {
+    let lane = UNIT_POS_X as usize;
+    let warp = UNIT_POS_Y as usize;
+    let tid = warp * 32usize + lane;
+    let max_h = comptime!(r_per_lane * 32usize);
+
+    let m_p = m_p_u32 as usize;
+    let pm_pad = pm_pad_u32 as usize;
+    let lda = lda_u32 as usize;
+    let k0 = k_u32 as usize;
+    let r0 = r0_u32 as usize;
+    let b_cols = b_u32 as usize;
+    let jb = jb_u32 as usize;
+    let jb_pad = jb_pad_u32 as usize;
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
+
+    let mut sv = Shared::<[F]>::new_slice(comptime!(2usize * max_h));
+    let mut s_tau = Shared::<[F]>::new_slice(TWO_STAGE_BAND);
+    let mut s_g = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
+    let mut s_t = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
+
+    // 1. Coalesced load of A[r0..r0+m_p, k0..k0+b_cols] into 1-warp-per-column registers.
+    let col_base = (k0 + warp) * lda;
+    let mut reg = Sequence::<RuntimeCell<F>>::new();
+    #[unroll]
+    for i in 0..r_per_lane {
+        let r = lane + i * 32usize;
+        let val = if warp < b_cols && r < m_p {
+            a[(r0 + r) + col_base]
+        } else {
+            zero
+        };
+        reg.push(RuntimeCell::new(val));
+    }
+
+    // 2. Register-resident 1-barrier/column Householder QR + fused Gram G = V^T V.
+    two_stage_reg_qr_and_gram::<F>(
+        &reg, &mut sv, &mut s_tau, &mut s_g, m_p, b_cols, jb, r_per_lane,
+    );
+    sync_cube();
+
+    // 3. Coalesced store of tau, A, and unit-lower V (including padded rows/cols).
+    if tid < jb {
+        tau_out[k0 + tid] = s_tau[tid];
+    }
+    if warp < b_cols {
+        #[unroll]
+        for i in 0..r_per_lane {
+            let r = lane + i * 32usize;
+            if r < m_p {
+                a[(r0 + r) + col_base] = reg.index(i).read();
+            }
+        }
+    }
+    if warp < jb {
+        let v_col_vw = warp * pm_pad;
+        let v_col_wv = (jb_pad + warp) * pm_pad;
+        #[unroll]
+        for i in 0..r_per_lane {
+            let r = lane + i * 32usize;
+            if r < pm_pad {
+                let val = if r >= m_p {
+                    zero
+                } else if comptime!(i == 0) {
+                    select(
+                        lane < warp,
+                        zero,
+                        select(lane == warp, one, reg.index(0usize).read()),
+                    )
+                } else {
+                    reg.index(i).read()
+                };
+                vw_panel[v_col_vw + r] = val;
+                wv_panel[v_col_wv + r] = val;
+            }
+        }
+    } else if warp < jb_pad {
+        let v_col_vw = warp * pm_pad;
+        let v_col_wv = (jb_pad + warp) * pm_pad;
+        #[unroll]
+        for i in 0..r_per_lane {
+            let r = lane + i * 32usize;
+            if r < pm_pad {
+                vw_panel[v_col_vw + r] = zero;
+                wv_panel[v_col_wv + r] = zero;
+            }
+        }
+    }
+
+    // 4. Warp 0 builds upper-triangular T from s_g & s_tau and stores t_out.
+    two_stage_reg_build_t::<F>(&s_tau, &s_g, &mut s_t, t_out, jb, jb_pad);
+}
+
+/// Portable 1-CTA 256-thread (`32 x 8`) panel Householder QR + compact-WY `T` builder for `sy2sb`
+/// (5 storage buffers, `<= 9.5 KB` `f32` SMEM, **5 `sync_cube()` barriers per column**).
 ///
-/// Factorizes `a[r0..r0+m_p, k..k+b]` (`jb = min(b, m_p - 1)` reflectors), leaving the upper
-/// band `R` in `a` (`r <= c`), storing reflector tails in `a` (`r > c`), packing unit-lower
-/// `V` (`pm_pad x jb_pad`) into `vw_panel[:, 0..jb_pad]` and `wv_panel[:, jb_pad..2*jb_pad]`,
-/// writing `tau[k..k+jb]`, and writing upper-triangular `T` (`jb_pad x jb_pad`) to `t_out`.
-///
-/// Uses a fused 32×8 single-pass dot product for all remaining panel columns (`c+1..b`) and
-/// compact-WY `V[:, 0..c]^T v_c` simultaneously (0 barriers on `plane_dim >= 8` GPUs including
-/// Intel Mesa ANV SIMD8/16/32; 4 barriers on WGSL). All `sync_cube()` calls are unconditionally
-/// workgroup-uniform for strict WGSL compliance.
+/// Caches the active reflector `v_c` in SMEM `s_v`, fuses next-column `(max_abs, raw_sq)` prefetch
+/// directly into the Step-4 trailing update, and reduces 8-lane partial sums serially in SMEM
+/// (1 barrier instead of 4/9) with a workgroup-uniform fallback for extreme scales (`< 1e-12` or
+/// `> 1e12`). All `sync_cube()` calls are strictly workgroup-uniform for WGSL compliance.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn sy2sb_panel_qr_and_t_kernel<F: Float>(
@@ -168,10 +515,7 @@ fn sy2sb_panel_qr_and_t_kernel<F: Float>(
     b_u32: u32,
     jb_u32: u32,
     jb_pad_u32: u32,
-    #[comptime] use_plane: bool,
-    #[comptime] num_warps: usize,
-    #[comptime] use_plane8: bool,
-    #[comptime] sred_len: usize,
+    #[comptime] sv_cap: usize,
 ) {
     let tid = UNIT_POS_X as usize;
     let sub_lane = tid & 7usize;
@@ -189,14 +533,34 @@ fn sy2sb_panel_qr_and_t_kernel<F: Float>(
 
     let mut s_t = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
     let mut s_dots = Shared::<[F]>::new_slice(TWO_STAGE_BAND);
-    let mut s_scalar = Shared::<[F]>::new_slice(4usize);
-    let mut s_red = Shared::<[F]>::new_slice(sred_len);
+    let mut s_scalar = Shared::<[F]>::new_slice(8usize);
+    let mut s_red = Shared::<[F]>::new_slice(256usize);
+    let mut s_v = Shared::<[F]>::new_slice(sv_cap);
 
-    // Zero s_t.
+    // Zero s_t and prefetch column 0's (max_abs, raw_sq) in col_grp == 0.
     let mut iz = tid;
     while iz < comptime!(TWO_STAGE_BAND * BAND_STRIDE) {
         s_t[iz] = zero;
         iz += 256usize;
+    }
+    if jb > 0usize && col_grp == 0usize {
+        let col0_base = k0 * lda;
+        let mut n_max = zero;
+        let mut n_sq = zero;
+        let mut r = sub_lane;
+        while r < m_p {
+            let val = a[(r0 + r) + col0_base];
+            let av = F::abs(val);
+            if av > n_max {
+                n_max = av;
+            }
+            if r > 0usize {
+                n_sq = fma(val, val, n_sq);
+            }
+            r += 8usize;
+        }
+        s_red[sub_lane] = n_max;
+        s_red[8usize + sub_lane] = n_sq;
     }
     sync_cube();
 
@@ -204,56 +568,93 @@ fn sy2sb_panel_qr_and_t_kernel<F: Float>(
     while c < jb {
         let col_base = (k0 + c) * lda;
 
-        // 1. Householder norm & parameters for column k0 + c in rows r0 + c .. r0 + m_p.
-        let mut local_max = zero;
-        let mut r = c + tid;
-        while r < m_p {
-            let av = F::abs(a[(r0 + r) + col_base]);
-            if av > local_max {
-                local_max = av;
+        // 1. Reduce prefetched 8-way (max_abs, raw_sq) in tid == 0 -> Householder parameters.
+        if tid == 0usize {
+            let mut max_val = zero;
+            let mut raw_sq = zero;
+            let mut i = 0usize;
+            while i < 8usize {
+                let mv = s_red[i];
+                if mv > max_val {
+                    max_val = mv;
+                }
+                raw_sq += s_red[8usize + i];
+                i += 1usize;
             }
-            r += 256usize;
-        }
-        let max_abs = block_reduce_max::<F>(local_max, 256usize, use_plane, num_warps);
-        if tid == 0usize {
-            s_scalar[0] = max_abs;
-        }
-        sync_cube();
-        let max_val = s_scalar[0];
-        let inv_max = if max_val > zero { one / max_val } else { zero };
-
-        let mut local_sq = zero;
-        let mut r2 = c + 1usize + tid;
-        while r2 < m_p {
-            let s = a[(r0 + r2) + col_base] * inv_max;
-            local_sq += s * s;
-            r2 += 256usize;
-        }
-        let tail_sq = block_reduce_sum::<F>(local_sq, 256usize, use_plane, num_warps);
-
-        if tid == 0usize {
             let alpha = a[(r0 + c) + col_base];
-            if max_val == zero || tail_sq == zero {
+            s_scalar[4] = zero;
+            if max_val == zero {
                 tau_out[k0 + c] = zero;
                 s_scalar[1] = zero;
                 s_scalar[2] = zero;
+            } else if max_val >= F::new(1e-12_f32) && max_val <= F::new(1e12_f32) {
+                if raw_sq == zero {
+                    tau_out[k0 + c] = zero;
+                    s_scalar[1] = zero;
+                    s_scalar[2] = zero;
+                } else {
+                    let norm = F::sqrt(alpha * alpha + raw_sq);
+                    let beta = if alpha >= zero { zero - norm } else { norm };
+                    let tau = (beta - alpha) / beta;
+                    let inv_denom = one / (alpha - beta);
+                    a[(r0 + c) + col_base] = beta;
+                    tau_out[k0 + c] = tau;
+                    s_scalar[1] = inv_denom;
+                    s_scalar[2] = tau;
+                }
             } else {
-                let alpha_s = alpha * inv_max;
-                let norm = max_val * F::sqrt(alpha_s * alpha_s + tail_sq);
-                let beta = if alpha >= zero { -norm } else { norm };
-                let tau = (beta - alpha) / beta;
-                let inv_denom = one / (alpha - beta);
-                a[(r0 + c) + col_base] = beta;
-                tau_out[k0 + c] = tau;
-                s_scalar[1] = inv_denom;
-                s_scalar[2] = tau;
+                s_scalar[0] = max_val;
+                s_scalar[4] = one;
             }
         }
         sync_cube();
+
+        // Workgroup-uniform scaled norm fallback for extreme-scale columns (< 1e-12 or > 1e12).
+        if s_scalar[4] != zero {
+            let max_val = s_scalar[0];
+            let inv_max = one / max_val;
+            if col_grp == 0usize {
+                let mut lsq = zero;
+                let mut r2 = c + 1usize + sub_lane;
+                while r2 < m_p {
+                    let s = a[(r0 + r2) + col_base] * inv_max;
+                    lsq = fma(s, s, lsq);
+                    r2 += 8usize;
+                }
+                s_red[8usize + sub_lane] = lsq;
+            }
+            sync_cube();
+            if tid == 0usize {
+                let mut tail_sq = zero;
+                let mut i = 0usize;
+                while i < 8usize {
+                    tail_sq += s_red[8usize + i];
+                    i += 1usize;
+                }
+                let alpha = a[(r0 + c) + col_base];
+                if tail_sq == zero {
+                    tau_out[k0 + c] = zero;
+                    s_scalar[1] = zero;
+                    s_scalar[2] = zero;
+                } else {
+                    let alpha_s = alpha * inv_max;
+                    let norm = max_val * F::sqrt(alpha_s * alpha_s + tail_sq);
+                    let beta = if alpha >= zero { zero - norm } else { norm };
+                    let tau = (beta - alpha) / beta;
+                    let inv_denom = one / (alpha - beta);
+                    a[(r0 + c) + col_base] = beta;
+                    tau_out[k0 + c] = tau;
+                    s_scalar[1] = inv_denom;
+                    s_scalar[2] = tau;
+                }
+            }
+            sync_cube();
+        }
+
         let inv_denom = s_scalar[1];
         let tau_c = s_scalar[2];
 
-        // 2. Write V[:, c] into vw_panel[:, c] and wv_panel[:, jb_pad + c] and reflector tail into A.
+        // 2. Write V[:, c] into vw_panel, wv_panel, A, and cache into SMEM s_v.
         let v_col_vw = c * pm_pad;
         let v_col_wv = (jb_pad + c) * pm_pad;
         let mut rr = tid;
@@ -271,67 +672,107 @@ fn sy2sb_panel_qr_and_t_kernel<F: Float>(
             };
             vw_panel[v_col_vw + rr] = val;
             wv_panel[v_col_wv + rr] = val;
+            if comptime!(sv_cap > 1usize) {
+                if rr < m_p {
+                    s_v[rr] = val;
+                }
+            }
             rr += 256usize;
         }
         sync_cube();
 
-        // 3. Fused single-pass 32×8 dot products for BOTH:
-        //    - col_grp < c:       V[:, col_grp]^T * v_c  (compact-WY T build)
-        //    - col_grp in c+1..b: v_c^T * A[:, k0 + col_grp] (panel trailing update)
+        // 3. Fused single-pass 32 x 8 dot products for BOTH V[:, 0..c]^T v_c AND v_c^T A[:, c+1..b]
+        //    with 1-barrier serial 8-sum in sub_lane == 0.
         let mut acc = zero;
         if tau_c != zero && col_grp < b_cols && col_grp != c {
             if col_grp < c {
                 let vq_base = col_grp * pm_pad;
                 let mut r3 = c + sub_lane;
                 while r3 < m_p {
-                    acc = fma(vw_panel[vq_base + r3], vw_panel[v_col_vw + r3], acc);
+                    let vc = if comptime!(sv_cap > 1usize) {
+                        s_v[r3]
+                    } else {
+                        vw_panel[v_col_vw + r3]
+                    };
+                    acc = fma(vw_panel[vq_base + r3], vc, acc);
                     r3 += 8usize;
                 }
             } else {
                 let target_base = (k0 + col_grp) * lda;
                 let mut r3 = c + sub_lane;
                 while r3 < m_p {
-                    acc = fma(vw_panel[v_col_vw + r3], a[(r0 + r3) + target_base], acc);
+                    let vc = if comptime!(sv_cap > 1usize) {
+                        s_v[r3]
+                    } else {
+                        vw_panel[v_col_vw + r3]
+                    };
+                    acc = fma(vc, a[(r0 + r3) + target_base], acc);
                     r3 += 8usize;
                 }
             }
         }
-        let d = group8_reduce_sum::<F>(acc, tid, &mut s_red, use_plane8);
+        s_red[tid] = acc;
+        sync_cube();
+
         if sub_lane == 0usize && col_grp < b_cols {
+            let base = col_grp * 8usize;
+            let d = (s_red[base] + s_red[base + 1usize])
+                + (s_red[base + 2usize] + s_red[base + 3usize])
+                + (s_red[base + 4usize] + s_red[base + 5usize])
+                + (s_red[base + 6usize] + s_red[base + 7usize]);
             s_dots[col_grp] = if col_grp > c { tau_c * d } else { d };
         }
         sync_cube();
 
-        // 4. Simultaneously apply (I - tau_c * v_c * v_c^T) to A[:, k0+c+1..k0+b] AND
-        //    update column c of compact-WY upper-triangular factor T in s_t.
-        let rem_cols = b_cols - (c + 1usize);
-        if tau_c != zero && rem_cols > 0usize {
-            let rows_rem = m_p - c;
-            if rows_rem >= 128usize {
-                let mut r_loc = c + tid;
+        // 4. Simultaneously apply H_c to A[:, k0+c+1..k0+b], prefetch column c+1's (max, raw_sq)
+        //    into s_red[0..16], and update column c of compact-WY T in s_t.
+        let next_c = c + 1usize;
+        if col_grp > c && col_grp < b_cols {
+            let dot_dc = s_dots[col_grp];
+            let dst_col = (k0 + col_grp) * lda;
+            if col_grp == next_c && next_c < jb {
+                let mut n_max = zero;
+                let mut n_sq = zero;
+                let mut r_loc = c + sub_lane;
                 while r_loc < m_p {
-                    let v_r = vw_panel[v_col_vw + r_loc];
-                    let row_g = r0 + r_loc;
-                    let mut dc = c + 1usize;
-                    while dc < b_cols {
-                        a[row_g + (k0 + dc) * lda] -= v_r * s_dots[dc];
-                        dc += 1usize;
+                    let idx = (r0 + r_loc) + dst_col;
+                    let cur = a[idx];
+                    let new_val = if tau_c != zero {
+                        let vr = if comptime!(sv_cap > 1usize) {
+                            s_v[r_loc]
+                        } else {
+                            vw_panel[v_col_vw + r_loc]
+                        };
+                        let nv = fma(zero - dot_dc, vr, cur);
+                        a[idx] = nv;
+                        nv
+                    } else {
+                        cur
+                    };
+                    if r_loc >= next_c {
+                        let av = F::abs(new_val);
+                        if av > n_max {
+                            n_max = av;
+                        }
                     }
-                    r_loc += 256usize;
+                    if r_loc > next_c {
+                        n_sq = fma(new_val, new_val, n_sq);
+                    }
+                    r_loc += 8usize;
                 }
-            } else {
-                let r_lane = tid & 31usize;
-                let c_grp = tid >> 5usize;
-                let mut dc = c + 1usize + c_grp;
-                while dc < b_cols {
-                    let dot_dc = s_dots[dc];
-                    let dst_col = (k0 + dc) * lda;
-                    let mut r_loc = c + r_lane;
-                    while r_loc < m_p {
-                        a[(r0 + r_loc) + dst_col] -= vw_panel[v_col_vw + r_loc] * dot_dc;
-                        r_loc += 32usize;
-                    }
-                    dc += 8usize;
+                s_red[sub_lane] = n_max;
+                s_red[8usize + sub_lane] = n_sq;
+            } else if tau_c != zero {
+                let mut r_loc = c + sub_lane;
+                while r_loc < m_p {
+                    let vr = if comptime!(sv_cap > 1usize) {
+                        s_v[r_loc]
+                    } else {
+                        vw_panel[v_col_vw + r_loc]
+                    };
+                    let idx = (r0 + r_loc) + dst_col;
+                    a[idx] = fma(zero - dot_dc, vr, a[idx]);
+                    r_loc += 8usize;
                 }
             }
         }
@@ -384,163 +825,286 @@ fn sy2sb_panel_qr_and_t_kernel<F: Float>(
     }
 }
 
-/// Fused 1-CTA `sy2sb` W-builder (4 storage buffers, `<= 12.8 KB` SMEM in `f32`):
-/// Given `V = vw_panel[:, 0..jb_pad]`, `P = A_trail * V`, and upper-triangular `T`,
-/// computes in a single launch:
-///   1. `X = P * T` (cached into `vw_panel[:, jb_pad..2*jb_pad]`)
-///   2. `G = V^T * X` (accumulated in registers from 16-row SMEM tiles)
-///   3. `M = -0.5 * T^T * G`
-///   4. `W = X + V * M` (written to both `vw_panel[:, jb_pad..2*jb_pad]` and `wv_panel[:, 0..jb_pad]`).
+/// Multi-CTA `sy2sb` W-builder pass 1 (4 storage buffers, `12.67 KB` `f32` SMEM, 3 barriers):
+/// Each CTA owns a 32-row tile: computes `X_tile = P_tile * T`, stores `X_tile` to
+/// `vw_panel[:, jb_pad..2*jb_pad]`, and writes its `32 x 32` partial Gram `V_tile^T * X_tile`
+/// into `g_partials[tile_idx * 1024 ..]`.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn sy2sb_finish_w_kernel<F: Float>(
+fn sy2sb_xt_and_g_partial_kernel<F: Float>(
     vw_panel: &mut [F],
-    wv_panel: &mut [F],
     p_panel: &[F],
     t_in: &[F],
+    g_partials: &mut [F],
     m_p_u32: u32,
     pm_pad_u32: u32,
     jb_u32: u32,
     jb_pad_u32: u32,
 ) {
     let tid = UNIT_POS_X as usize;
+    let tile_idx = CUBE_POS_X as usize;
+    let row0 = tile_idx * 32usize;
     let m_p = m_p_u32 as usize;
     let pm_pad = pm_pad_u32 as usize;
     let jb = jb_u32 as usize;
     let jb_pad = jb_pad_u32 as usize;
     let zero = F::new(0.0_f32);
-    let neg_half = F::new(-0.5_f32);
 
-    // SMEM: s_t (32*33) + s_g (32*33) + s_v (32*17) + s_x (32*17) = 3200 elems = 12.8 KB (f32).
+    // SMEM: s_t (32*33) + s_v (32*33) + s_x (32*33) = 3168 elems = 12.67 KB (f32).
     let mut s_t = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
-    let mut s_g = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
-    let mut s_v = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * 17usize));
-    let mut s_x = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * 17usize));
+    let mut s_v = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
+    let mut s_x = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
 
-    // Load T into s_t.
-    let mut it = tid;
-    while it < comptime!(TWO_STAGE_BAND * TWO_STAGE_BAND) {
-        let r = it & 31usize;
-        let c = it >> 5usize;
-        s_t[c * BAND_STRIDE + r] = if r <= c && c < jb {
-            t_in[r + c * jb_pad]
-        } else {
-            zero
-        };
-        it += 256usize;
+    let rx = tid & 31usize;
+    let ty = tid >> 5usize;
+    let r_g = row0 + rx;
+    let r_ok = r_g < m_p;
+    let c0 = ty;
+    let c1 = ty + 8usize;
+    let c2 = ty + 16usize;
+    let c3 = ty + 24usize;
+
+    // 1. Load T into s_t, V_tile into s_v, and P_tile into s_x (coalesced along rx).
+    s_t[c0 * BAND_STRIDE + rx] = if rx <= c0 && c0 < jb {
+        t_in[rx + c0 * jb_pad]
+    } else {
+        zero
+    };
+    s_t[c1 * BAND_STRIDE + rx] = if rx <= c1 && c1 < jb {
+        t_in[rx + c1 * jb_pad]
+    } else {
+        zero
+    };
+    s_t[c2 * BAND_STRIDE + rx] = if rx <= c2 && c2 < jb {
+        t_in[rx + c2 * jb_pad]
+    } else {
+        zero
+    };
+    s_t[c3 * BAND_STRIDE + rx] = if rx <= c3 && c3 < jb {
+        t_in[rx + c3 * jb_pad]
+    } else {
+        zero
+    };
+
+    s_v[c0 * BAND_STRIDE + rx] = if r_ok && c0 < jb {
+        vw_panel[c0 * pm_pad + r_g]
+    } else {
+        zero
+    };
+    s_v[c1 * BAND_STRIDE + rx] = if r_ok && c1 < jb {
+        vw_panel[c1 * pm_pad + r_g]
+    } else {
+        zero
+    };
+    s_v[c2 * BAND_STRIDE + rx] = if r_ok && c2 < jb {
+        vw_panel[c2 * pm_pad + r_g]
+    } else {
+        zero
+    };
+    s_v[c3 * BAND_STRIDE + rx] = if r_ok && c3 < jb {
+        vw_panel[c3 * pm_pad + r_g]
+    } else {
+        zero
+    };
+
+    s_x[c0 * BAND_STRIDE + rx] = if r_ok && c0 < jb {
+        p_panel[c0 * pm_pad + r_g]
+    } else {
+        zero
+    };
+    s_x[c1 * BAND_STRIDE + rx] = if r_ok && c1 < jb {
+        p_panel[c1 * pm_pad + r_g]
+    } else {
+        zero
+    };
+    s_x[c2 * BAND_STRIDE + rx] = if r_ok && c2 < jb {
+        p_panel[c2 * pm_pad + r_g]
+    } else {
+        zero
+    };
+    s_x[c3 * BAND_STRIDE + rx] = if r_ok && c3 < jb {
+        p_panel[c3 * pm_pad + r_g]
+    } else {
+        zero
+    };
+    sync_cube();
+
+    // 2. Compute X_tile[rx, c] = sum_{q = 0..=c} P_tile[rx, q] * T[q, c] for 4 columns/thread.
+    let mut x0 = zero;
+    if r_ok && c0 < jb {
+        let t_base = c0 * BAND_STRIDE;
+        let mut q = 0usize;
+        while q <= c0 {
+            x0 = fma(s_x[q * BAND_STRIDE + rx], s_t[t_base + q], x0);
+            q += 1usize;
+        }
+    }
+    let mut x1 = zero;
+    if r_ok && c1 < jb {
+        let t_base = c1 * BAND_STRIDE;
+        let mut q = 0usize;
+        while q <= c1 {
+            x1 = fma(s_x[q * BAND_STRIDE + rx], s_t[t_base + q], x1);
+            q += 1usize;
+        }
+    }
+    let mut x2 = zero;
+    if r_ok && c2 < jb {
+        let t_base = c2 * BAND_STRIDE;
+        let mut q = 0usize;
+        while q <= c2 {
+            x2 = fma(s_x[q * BAND_STRIDE + rx], s_t[t_base + q], x2);
+            q += 1usize;
+        }
+    }
+    let mut x3 = zero;
+    if r_ok && c3 < jb {
+        let t_base = c3 * BAND_STRIDE;
+        let mut q = 0usize;
+        while q <= c3 {
+            x3 = fma(s_x[q * BAND_STRIDE + rx], s_t[t_base + q], x3);
+            q += 1usize;
+        }
     }
     sync_cube();
 
-    // Thread (tx, ty) in 16 x 16 owns 4 entries of G (32 x 32):
-    // (i0, j0), (i1, j0), (i0, j1), (i1, j1) where i0=tx, i1=tx+16, j0=ty, j1=ty+16.
+    // 3. Store X_tile back to s_x and to vw_panel[:, jb_pad..2*jb_pad].
+    s_x[c0 * BAND_STRIDE + rx] = x0;
+    s_x[c1 * BAND_STRIDE + rx] = x1;
+    s_x[c2 * BAND_STRIDE + rx] = x2;
+    s_x[c3 * BAND_STRIDE + rx] = x3;
+    if r_ok {
+        if c0 < jb {
+            vw_panel[(jb_pad + c0) * pm_pad + r_g] = x0;
+        }
+        if c1 < jb {
+            vw_panel[(jb_pad + c1) * pm_pad + r_g] = x1;
+        }
+        if c2 < jb {
+            vw_panel[(jb_pad + c2) * pm_pad + r_g] = x2;
+        }
+        if c3 < jb {
+            vw_panel[(jb_pad + c3) * pm_pad + r_g] = x3;
+        }
+    }
+    sync_cube();
+
+    // 4. Compute 32 x 32 partial Gram G_partial = V_tile^T * X_tile (16 x 16 grid, 2 x 2 / thread).
+    let tx = tid & 15usize;
+    let gy = tid >> 4usize;
+    let i0 = tx;
+    let i1 = tx + 16usize;
+    let j0 = gy;
+    let j1 = gy + 16usize;
+    let mut tile_h = m_p - row0;
+    if tile_h > 32usize {
+        tile_h = 32usize;
+    }
+
+    let mut g00 = zero;
+    let mut g10 = zero;
+    let mut g01 = zero;
+    let mut g11 = zero;
+    let vi0_base = i0 * BAND_STRIDE;
+    let vi1_base = i1 * BAND_STRIDE;
+    let xj0_base = j0 * BAND_STRIDE;
+    let xj1_base = j1 * BAND_STRIDE;
+    let mut p = 0usize;
+    while p < tile_h {
+        let v0 = s_v[vi0_base + p];
+        let v1 = s_v[vi1_base + p];
+        let xv0 = s_x[xj0_base + p];
+        let xv1 = s_x[xj1_base + p];
+        g00 = fma(v0, xv0, g00);
+        g10 = fma(v1, xv0, g10);
+        g01 = fma(v0, xv1, g01);
+        g11 = fma(v1, xv1, g11);
+        p += 1usize;
+    }
+
+    let g_base = tile_idx * comptime!(TWO_STAGE_BAND * TWO_STAGE_BAND);
+    g_partials[g_base + j0 * TWO_STAGE_BAND + i0] = g00;
+    g_partials[g_base + j0 * TWO_STAGE_BAND + i1] = g10;
+    g_partials[g_base + j1 * TWO_STAGE_BAND + i0] = g01;
+    g_partials[g_base + j1 * TWO_STAGE_BAND + i1] = g11;
+}
+
+/// Multi-CTA `sy2sb` W-builder pass 2 (1 CTA, 3 storage buffers, `8.45 KB` `f32` SMEM, 1 barrier):
+/// Sums `g_partials[0..num_tiles]` into `G` and computes `M = -0.5 * T^T * G` into `m_out`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn sy2sb_reduce_g_and_m_kernel<F: Float>(
+    g_partials: &[F],
+    t_in: &[F],
+    m_out: &mut [F],
+    num_tiles_u32: u32,
+    jb_u32: u32,
+    jb_pad_u32: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let num_tiles = num_tiles_u32 as usize;
+    let jb = jb_u32 as usize;
+    let jb_pad = jb_pad_u32 as usize;
+    let zero = F::new(0.0_f32);
+    let neg_half = F::new(-0.5_f32);
+
+    let mut s_t = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
+    let mut s_g = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
+
     let tx = tid & 15usize;
     let ty = tid >> 4usize;
     let i0 = tx;
     let i1 = tx + 16usize;
     let j0 = ty;
     let j1 = ty + 16usize;
+
+    // Load T into s_t.
+    s_t[j0 * BAND_STRIDE + i0] = if i0 <= j0 && j0 < jb {
+        t_in[i0 + j0 * jb_pad]
+    } else {
+        zero
+    };
+    s_t[j0 * BAND_STRIDE + i1] = if i1 <= j0 && j0 < jb {
+        t_in[i1 + j0 * jb_pad]
+    } else {
+        zero
+    };
+    s_t[j1 * BAND_STRIDE + i0] = if i0 <= j1 && j1 < jb {
+        t_in[i0 + j1 * jb_pad]
+    } else {
+        zero
+    };
+    s_t[j1 * BAND_STRIDE + i1] = if i1 <= j1 && j1 < jb {
+        t_in[i1 + j1 * jb_pad]
+    } else {
+        zero
+    };
+
+    // Reduce G partials across all tiles.
     let mut g00 = zero;
     let mut g10 = zero;
     let mut g01 = zero;
     let mut g11 = zero;
-
-    // Pass 1: Tile rows in strips of 16 -> load P & V, compute X = P * T, accumulate G = V^T * X.
-    let mut row0 = 0usize;
-    while row0 < m_p {
-        let mut tile_h = m_p - row0;
-        if tile_h > 16usize {
-            tile_h = 16usize;
-        }
-
-        // Load P_tile into s_x temporarily, and V_tile into s_v (2 elems/thread, coalesced along rows).
-        // tid -> (rr = tid & 15, c0 = tid >> 4, c1 = c0 + 16).
-        let rr = tx;
-        let c0 = ty;
-        let c1 = ty + 16usize;
-        let r_g = row0 + rr;
-        let r_ok = rr < tile_h;
-        s_v[c0 * 17usize + rr] = if r_ok && c0 < jb {
-            vw_panel[c0 * pm_pad + r_g]
-        } else {
-            zero
-        };
-        s_v[c1 * 17usize + rr] = if r_ok && c1 < jb {
-            vw_panel[c1 * pm_pad + r_g]
-        } else {
-            zero
-        };
-        s_x[c0 * 17usize + rr] = if r_ok && c0 < jb {
-            p_panel[c0 * pm_pad + r_g]
-        } else {
-            zero
-        };
-        s_x[c1 * 17usize + rr] = if r_ok && c1 < jb {
-            p_panel[c1 * pm_pad + r_g]
-        } else {
-            zero
-        };
-        sync_cube();
-
-        // Compute X_tile[rr, c] = sum_{q = 0..=c} P_tile[rr, q] * T[q, c] for c0 and c1.
-        let mut x_c0 = zero;
-        if r_ok && c0 < jb {
-            let mut q = 0usize;
-            while q <= c0 {
-                x_c0 = fma(s_x[q * 17usize + rr], s_t[c0 * BAND_STRIDE + q], x_c0);
-                q += 1usize;
-            }
-        }
-        let mut x_c1 = zero;
-        if r_ok && c1 < jb {
-            let mut q = 0usize;
-            while q <= c1 {
-                x_c1 = fma(s_x[q * 17usize + rr], s_t[c1 * BAND_STRIDE + q], x_c1);
-                q += 1usize;
-            }
-        }
-        sync_cube();
-
-        // Store X_tile back to s_x and to vw_panel[:, jb_pad..2*jb_pad].
-        s_x[c0 * 17usize + rr] = x_c0;
-        s_x[c1 * 17usize + rr] = x_c1;
-        if r_ok && c0 < jb {
-            vw_panel[(jb_pad + c0) * pm_pad + r_g] = x_c0;
-        }
-        if r_ok && c1 < jb {
-            vw_panel[(jb_pad + c1) * pm_pad + r_g] = x_c1;
-        }
-        sync_cube();
-
-        // Accumulate G += V_tile^T * X_tile (16-step inner loop).
-        let vi0_base = i0 * 17usize;
-        let vi1_base = i1 * 17usize;
-        let xj0_base = j0 * 17usize;
-        let xj1_base = j1 * 17usize;
-        let mut p = 0usize;
-        while p < tile_h {
-            let v0 = s_v[vi0_base + p];
-            let v1 = s_v[vi1_base + p];
-            let x0 = s_x[xj0_base + p];
-            let x1 = s_x[xj1_base + p];
-            g00 = fma(v0, x0, g00);
-            g10 = fma(v1, x0, g10);
-            g01 = fma(v0, x1, g01);
-            g11 = fma(v1, x1, g11);
-            p += 1usize;
-        }
-        sync_cube();
-
-        row0 += 16usize;
+    let off00 = j0 * TWO_STAGE_BAND + i0;
+    let off10 = j0 * TWO_STAGE_BAND + i1;
+    let off01 = j1 * TWO_STAGE_BAND + i0;
+    let off11 = j1 * TWO_STAGE_BAND + i1;
+    let mut t = 0usize;
+    while t < num_tiles {
+        let base = t * comptime!(TWO_STAGE_BAND * TWO_STAGE_BAND);
+        g00 += g_partials[base + off00];
+        g10 += g_partials[base + off10];
+        g01 += g_partials[base + off01];
+        g11 += g_partials[base + off11];
+        t += 1usize;
     }
-
-    // Write G into s_g.
     s_g[j0 * BAND_STRIDE + i0] = g00;
     s_g[j0 * BAND_STRIDE + i1] = g10;
     s_g[j1 * BAND_STRIDE + i0] = g01;
     s_g[j1 * BAND_STRIDE + i1] = g11;
     sync_cube();
 
-    // Pass 2: Compute M = -0.5 * T^T * G (T^T[i, q] = T[q, i], non-zero for q <= i).
+    // Compute M = -0.5 * T^T * G (T^T[i, q] = T[q, i], non-zero for q <= i).
     let mut m00 = zero;
     let mut m10 = zero;
     let mut m01 = zero;
@@ -565,76 +1129,140 @@ fn sy2sb_finish_w_kernel<F: Float>(
             q += 1usize;
         }
     }
-    sync_cube();
 
-    // Store M into s_t.
-    s_t[j0 * BAND_STRIDE + i0] = neg_half * m00;
-    s_t[j0 * BAND_STRIDE + i1] = neg_half * m10;
-    s_t[j1 * BAND_STRIDE + i0] = neg_half * m01;
-    s_t[j1 * BAND_STRIDE + i1] = neg_half * m11;
-    sync_cube();
+    m_out[off00] = neg_half * m00;
+    m_out[off10] = neg_half * m10;
+    m_out[off01] = neg_half * m01;
+    m_out[off11] = neg_half * m11;
+}
 
-    // Pass 3: Compute W = X + V * M in 16-row tiles and write to both vw_panel and wv_panel.
-    let rr = tx;
+/// Multi-CTA `sy2sb` W-builder pass 3 (3 storage buffers, `8.45 KB` `f32` SMEM, 1 barrier):
+/// Each CTA owns a 32-row tile of `pm_pad`: computes `W_tile = X_tile + V_tile * M` and writes to
+/// both `vw_panel[:, jb_pad..2*jb_pad]` and `wv_panel[:, 0..jb_pad]`, zeroing padding rows/cols.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn sy2sb_apply_m_kernel<F: Float>(
+    vw_panel: &mut [F],
+    wv_panel: &mut [F],
+    m_in: &[F],
+    m_p_u32: u32,
+    pm_pad_u32: u32,
+    jb_u32: u32,
+    jb_pad_u32: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let row0 = (CUBE_POS_X as usize) * 32usize;
+    let m_p = m_p_u32 as usize;
+    let pm_pad = pm_pad_u32 as usize;
+    let jb = jb_u32 as usize;
+    let jb_pad = jb_pad_u32 as usize;
+    let zero = F::new(0.0_f32);
+
+    let mut s_m = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
+    let mut s_v = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
+
+    let rx = tid & 31usize;
+    let ty = tid >> 5usize;
+    let r_g = row0 + rx;
+    let r_ok = r_g < m_p;
     let c0 = ty;
-    let c1 = ty + 16usize;
-    let mut row1 = 0usize;
-    while row1 < m_p {
-        let mut tile_h = m_p - row1;
-        if tile_h > 16usize {
-            tile_h = 16usize;
-        }
-        let r_g = row1 + rr;
-        let r_ok = rr < tile_h;
-        s_v[c0 * 17usize + rr] = if r_ok && c0 < jb {
-            vw_panel[c0 * pm_pad + r_g]
-        } else {
-            zero
-        };
-        s_v[c1 * 17usize + rr] = if r_ok && c1 < jb {
-            vw_panel[c1 * pm_pad + r_g]
-        } else {
-            zero
-        };
-        sync_cube();
+    let c1 = ty + 8usize;
+    let c2 = ty + 16usize;
+    let c3 = ty + 24usize;
 
-        if r_ok && c0 < jb {
-            let mut acc = vw_panel[(jb_pad + c0) * pm_pad + r_g];
-            let m_base = c0 * BAND_STRIDE;
-            let mut q = 0usize;
-            while q < jb {
-                acc = fma(s_v[q * 17usize + rr], s_t[m_base + q], acc);
-                q += 1usize;
-            }
-            vw_panel[(jb_pad + c0) * pm_pad + r_g] = acc;
-            wv_panel[c0 * pm_pad + r_g] = acc;
-        }
-        if r_ok && c1 < jb {
-            let mut acc = vw_panel[(jb_pad + c1) * pm_pad + r_g];
-            let m_base = c1 * BAND_STRIDE;
-            let mut q = 0usize;
-            while q < jb {
-                acc = fma(s_v[q * 17usize + rr], s_t[m_base + q], acc);
-                q += 1usize;
-            }
-            vw_panel[(jb_pad + c1) * pm_pad + r_g] = acc;
-            wv_panel[c1 * pm_pad + r_g] = acc;
-        }
-        sync_cube();
-        row1 += 16usize;
-    }
+    // Load M into s_m and V_tile into s_v (coalesced along rx).
+    s_m[c0 * BAND_STRIDE + rx] = m_in[c0 * TWO_STAGE_BAND + rx];
+    s_m[c1 * BAND_STRIDE + rx] = m_in[c1 * TWO_STAGE_BAND + rx];
+    s_m[c2 * BAND_STRIDE + rx] = m_in[c2 * TWO_STAGE_BAND + rx];
+    s_m[c3 * BAND_STRIDE + rx] = m_in[c3 * TWO_STAGE_BAND + rx];
 
-    // Zero any padded rows m_p..pm_pad and padded cols jb..jb_pad in W.
-    let total_w = pm_pad * jb_pad;
-    let mut iz = tid;
-    while iz < total_w {
-        let r = iz % pm_pad;
-        let c = iz / pm_pad;
-        if r >= m_p || c >= jb {
-            vw_panel[(jb_pad + c) * pm_pad + r] = zero;
-            wv_panel[c * pm_pad + r] = zero;
+    s_v[c0 * BAND_STRIDE + rx] = if r_ok && c0 < jb {
+        vw_panel[c0 * pm_pad + r_g]
+    } else {
+        zero
+    };
+    s_v[c1 * BAND_STRIDE + rx] = if r_ok && c1 < jb {
+        vw_panel[c1 * pm_pad + r_g]
+    } else {
+        zero
+    };
+    s_v[c2 * BAND_STRIDE + rx] = if r_ok && c2 < jb {
+        vw_panel[c2 * pm_pad + r_g]
+    } else {
+        zero
+    };
+    s_v[c3 * BAND_STRIDE + rx] = if r_ok && c3 < jb {
+        vw_panel[c3 * pm_pad + r_g]
+    } else {
+        zero
+    };
+    sync_cube();
+
+    if r_g < pm_pad {
+        if c0 < jb_pad {
+            let val = if r_ok && c0 < jb {
+                let mut acc = vw_panel[(jb_pad + c0) * pm_pad + r_g];
+                let m_base = c0 * BAND_STRIDE;
+                let mut q = 0usize;
+                while q < jb {
+                    acc = fma(s_v[q * BAND_STRIDE + rx], s_m[m_base + q], acc);
+                    q += 1usize;
+                }
+                acc
+            } else {
+                zero
+            };
+            vw_panel[(jb_pad + c0) * pm_pad + r_g] = val;
+            wv_panel[c0 * pm_pad + r_g] = val;
         }
-        iz += 256usize;
+        if c1 < jb_pad {
+            let val = if r_ok && c1 < jb {
+                let mut acc = vw_panel[(jb_pad + c1) * pm_pad + r_g];
+                let m_base = c1 * BAND_STRIDE;
+                let mut q = 0usize;
+                while q < jb {
+                    acc = fma(s_v[q * BAND_STRIDE + rx], s_m[m_base + q], acc);
+                    q += 1usize;
+                }
+                acc
+            } else {
+                zero
+            };
+            vw_panel[(jb_pad + c1) * pm_pad + r_g] = val;
+            wv_panel[c1 * pm_pad + r_g] = val;
+        }
+        if c2 < jb_pad {
+            let val = if r_ok && c2 < jb {
+                let mut acc = vw_panel[(jb_pad + c2) * pm_pad + r_g];
+                let m_base = c2 * BAND_STRIDE;
+                let mut q = 0usize;
+                while q < jb {
+                    acc = fma(s_v[q * BAND_STRIDE + rx], s_m[m_base + q], acc);
+                    q += 1usize;
+                }
+                acc
+            } else {
+                zero
+            };
+            vw_panel[(jb_pad + c2) * pm_pad + r_g] = val;
+            wv_panel[c2 * pm_pad + r_g] = val;
+        }
+        if c3 < jb_pad {
+            let val = if r_ok && c3 < jb {
+                let mut acc = vw_panel[(jb_pad + c3) * pm_pad + r_g];
+                let m_base = c3 * BAND_STRIDE;
+                let mut q = 0usize;
+                while q < jb {
+                    acc = fma(s_v[q * BAND_STRIDE + rx], s_m[m_base + q], acc);
+                    q += 1usize;
+                }
+                acc
+            } else {
+                zero
+            };
+            vw_panel[(jb_pad + c3) * pm_pad + r_g] = val;
+            wv_panel[c3 * pm_pad + r_g] = val;
+        }
     }
 }
 
@@ -731,15 +1359,16 @@ pub(crate) fn sy2sb_gpu<F: Float + CubeElement + num_traits::Float>(
     let tau_len = (n - b).next_multiple_of(4).max(1);
     let tau_dev = DeviceVec::<F>::zeros(client, tau_len);
 
-    let (use_plane, num_warps) = plane_reduce_params(client);
-    let use_plane8 = supports_plane8(client);
-    let sred_len = if use_plane8 { 1usize } else { 256usize };
+    let reg_max_h = reg_panel_max_h::<F>(client);
 
     let max_pm_pad = (n - b).next_multiple_of(4);
+    let max_tiles = (n - b).div_ceil(32).max(1);
     let vw_panel = DeviceVec::<F>::uninit(client, max_pm_pad * 2 * b);
     let wv_panel = DeviceVec::<F>::uninit(client, max_pm_pad * 2 * b);
     let p_panel = DeviceVec::<F>::uninit(client, max_pm_pad * b);
     let t_panel = DeviceVec::<F>::uninit(client, b * b);
+    let g_partials = DeviceVec::<F>::uninit(client, max_tiles * b * b);
+    let m_panel = DeviceVec::<F>::uninit(client, b * b);
 
     if prof {
         let _ = crate::context::sync_device(client);
@@ -751,6 +1380,8 @@ pub(crate) fn sy2sb_gpu<F: Float + CubeElement + num_traits::Float>(
     let wv_buf = RawBuf::new(wv_panel.handle(), wv_panel.len());
     let p_buf = RawBuf::new(p_panel.handle(), p_panel.len());
     let t_buf = RawBuf::new(t_panel.handle(), t_panel.len());
+    let g_buf = RawBuf::new(g_partials.handle(), g_partials.len());
+    let m_buf = RawBuf::new(m_panel.handle(), m_panel.len());
     let tau_buf = RawBuf::new(tau_dev.handle(), tau_dev.len());
 
     let one = F::new(1.0);
@@ -769,29 +1400,52 @@ pub(crate) fn sy2sb_gpu<F: Float + CubeElement + num_traits::Float>(
 
         // 1. Panel QR + T build in 1 CTA launch.
         let tp0 = std::time::Instant::now();
-        unsafe {
-            sy2sb_panel_qr_and_t_kernel::launch_unchecked::<F>(
-                client,
-                CubeCount::Static(1, 1, 1),
-                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
-                a_buf.as_arg(),
-                vw_buf.as_arg(),
-                wv_buf.as_arg(),
-                t_buf.as_arg(),
-                tau_buf.as_arg(),
-                m_p as u32,
-                pm_pad as u32,
-                ld_work as u32,
-                k as u32,
-                r0 as u32,
-                b as u32,
-                jb as u32,
-                jb_pad as u32,
-                use_plane,
-                num_warps,
-                use_plane8,
-                sred_len,
-            );
+        if m_p <= reg_max_h {
+            let r_per_lane = reg_r_per_lane(m_p);
+            unsafe {
+                sy2sb_panel_qr_reg_kernel::launch_unchecked::<F>(
+                    client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_2d(32, 32),
+                    a_buf.as_arg(),
+                    vw_buf.as_arg(),
+                    wv_buf.as_arg(),
+                    t_buf.as_arg(),
+                    tau_buf.as_arg(),
+                    m_p as u32,
+                    pm_pad as u32,
+                    ld_work as u32,
+                    k as u32,
+                    r0 as u32,
+                    b as u32,
+                    jb as u32,
+                    jb_pad as u32,
+                    r_per_lane,
+                );
+            }
+        } else {
+            let sv_cap = portable_sv_cap::<F>(m_p);
+            unsafe {
+                sy2sb_panel_qr_and_t_kernel::launch_unchecked::<F>(
+                    client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                    a_buf.as_arg(),
+                    vw_buf.as_arg(),
+                    wv_buf.as_arg(),
+                    t_buf.as_arg(),
+                    tau_buf.as_arg(),
+                    m_p as u32,
+                    pm_pad as u32,
+                    ld_work as u32,
+                    k as u32,
+                    r0 as u32,
+                    b as u32,
+                    jb as u32,
+                    jb_pad as u32,
+                    sv_cap,
+                );
+            }
         }
         if prof {
             let _ = crate::context::sync_device(client);
@@ -825,17 +1479,42 @@ pub(crate) fn sy2sb_gpu<F: Float + CubeElement + num_traits::Float>(
             t_gemm_p += tp1.elapsed().as_secs_f64() * 1e3;
         }
 
-        // 3. Fused W = P*T - 0.5 * V * (T^T * V^T * P * T) in 1 CTA launch.
+        // 3. Multi-CTA W = P*T - 0.5 * V * (T^T * V^T * P * T) (3 tiny parallel passes).
         let tp2 = std::time::Instant::now();
+        let num_tiles = m_p.div_ceil(32) as u32;
+        let num_pad_tiles = pm_pad.div_ceil(32) as u32;
         unsafe {
-            sy2sb_finish_w_kernel::launch_unchecked::<F>(
+            sy2sb_xt_and_g_partial_kernel::launch_unchecked::<F>(
+                client,
+                CubeCount::Static(num_tiles, 1, 1),
+                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                vw_buf.as_arg(),
+                p_buf.as_arg(),
+                t_buf.as_arg(),
+                g_buf.as_arg(),
+                m_p as u32,
+                pm_pad as u32,
+                jb as u32,
+                jb_pad as u32,
+            );
+            sy2sb_reduce_g_and_m_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(1, 1, 1),
                 CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                g_buf.as_arg(),
+                t_buf.as_arg(),
+                m_buf.as_arg(),
+                num_tiles,
+                jb as u32,
+                jb_pad as u32,
+            );
+            sy2sb_apply_m_kernel::launch_unchecked::<F>(
+                client,
+                CubeCount::Static(num_pad_tiles, 1, 1),
+                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
                 vw_buf.as_arg(),
                 wv_buf.as_arg(),
-                p_buf.as_arg(),
-                t_buf.as_arg(),
+                m_buf.as_arg(),
                 m_p as u32,
                 pm_pad as u32,
                 jb as u32,
@@ -931,7 +1610,7 @@ pub(crate) fn sy2sb_gpu<F: Float + CubeElement + num_traits::Float>(
         let tot = t_copy + t_panel_qr + t_gemm_p + t_finish_w + t_trail + t_extract;
         let prec = if size_of::<F>() == 4 { "f32" } else { "f64" };
         println!(
-            "[SPECTRAL_PROFILE] sy2sb({prec}, n={n}, iters={n_iters}, plane={use_plane}, plane8={use_plane8}): total={tot:.3}ms | copy={t_copy:.3} panel_qr={t_panel_qr:.3} gemm_p={t_gemm_p:.3} finish_w={t_finish_w:.3} trail={t_trail:.3} extract={t_extract:.3}"
+            "[SPECTRAL_PROFILE] sy2sb({prec}, n={n}, iters={n_iters}, reg_max_h={reg_max_h}): total={tot:.3}ms | copy={t_copy:.3} panel_qr={t_panel_qr:.3} gemm_p={t_gemm_p:.3} finish_w={t_finish_w:.3} trail={t_trail:.3} extract={t_extract:.3}"
         );
     }
 
@@ -2879,38 +3558,31 @@ pub(crate) fn sb2st_cpu<F: Float + num_traits::Float>(
 }
 
 // ============================================================================
-// Shared GPU Stage-2 Wave Back-Transform (`ormsb_wave_kernel`)
+// Shared GPU Stage-2 Wave Back-Transform (`ormsb_wave_kernel` / `ormsb_single_launch_kernel`)
 // ============================================================================
 
-/// SMEM-fused register-tiled batched wavefront back-transform kernel: applies
-/// `Z_sub -= V * (T * (V^T * Z_sub))` for all disjoint Stage-2 bulge blocks in a wave
-/// simultaneously (3 storage buffers).
-///
-/// Grid: `(ceil(ncols / col_tile), num_blocks_in_wave, 1)`, Workgroup: `128` threads (`32 × 4`).
-/// Each thread owns `col_tile / 4` columns (`4` in `f32`, `2` in `f64`), cutting `s_v`/`s_t` SMEM
-/// reads by 4× in `f32`, broadcasting `s_w` across all 32 warp lanes, and fusing rows `rx` and
-/// `rx + 32` in Step 5 so every thread executes exactly `m` active iterations (zero divergence).
-/// Shared memory:
-/// - `f32` (`col_tile = 16`): `32*33 + 32*32 + 64*16 + 32*16 = 3616` floats = `14.1 KB <= 16 KB` WGSL.
-/// - `f64` (`col_tile = 8`):  `32*33 + 32*32 + 64*8  + 32*8  = 2848` doubles = `22.25 KB <= 32 KB`.
-#[cube(launch_unchecked)]
+/// Inner SMEM-fused register-tiled Stage-2 block application `Z_sub -= V * (T * (V^T * Z_sub))`
+/// shared by both [`ormsb_wave_kernel`] (multi-wave, high-SM GPUs) and
+/// [`ormsb_single_launch_kernel`] (single-launch, low-CU iGPUs).
+#[cube]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
-fn ormsb_wave_kernel<F: Float>(
+fn ormsb_apply_block<F: Float>(
     z: &mut [F],
     vt_data: &[F],
     meta: &[u32],
-    ldz_u32: u32,
-    ncols_u32: u32,
-    wave_meta_off_u32: u32,
+    s_v: &mut Shared<[F]>,
+    s_t: &mut Shared<[F]>,
+    s_z: &mut Shared<[F]>,
+    s_w: &mut Shared<[F]>,
+    c0: usize,
+    bi: usize,
+    ldz: usize,
+    ncols: usize,
     #[comptime] col_tile: usize,
 ) {
     let tid = UNIT_POS_X as usize;
     let rx = tid & 31usize;
     let ty = tid >> 5usize;
-    let c0 = (CUBE_POS_X as usize) * col_tile;
-    let bi = (wave_meta_off_u32 as usize) + (CUBE_POS_Y as usize);
-    let ldz = ldz_u32 as usize;
-    let ncols = ncols_u32 as usize;
     let zero = F::new(0.0_f32);
 
     let m_base = bi * 4usize;
@@ -2921,12 +3593,6 @@ fn ormsb_wave_kernel<F: Float>(
 
     let bb = comptime!(TWO_STAGE_BAND * TWO_STAGE_BAND);
     let vt_base = blk_idx * 2usize * bb;
-
-    // Pad s_v columns to BAND_STRIDE (33) to eliminate 32-way SMEM bank conflicts.
-    let mut s_v = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
-    let mut s_t = Shared::<[F]>::new_slice(bb);
-    let mut s_z = Shared::<[F]>::new_slice(comptime!(2usize * TWO_STAGE_BAND * col_tile));
-    let mut s_w = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * col_tile));
 
     // 1. Load V_packed (32 x 32) into padded s_v (32 x 33) and T (32 x 32) into s_t.
     let mut i = tid;
@@ -3164,12 +3830,116 @@ fn ormsb_wave_kernel<F: Float>(
     }
 }
 
-/// Apply a Stage-2 [`BandBackTransform`] (`Q_2`) in place to column-major matrix `z`
-/// (`nrows x ncols`, leading dimension `ldz`) on GPU via wavefront-batched SMEM-fused
-/// [`ormsb_wave_kernel`] dispatches.
-pub(crate) fn ormsb_gpu<F: Float + CubeElement + num_traits::Float>(
+/// SMEM-fused register-tiled batched wavefront back-transform kernel (3 storage buffers).
+///
+/// Grid: `(ceil(ncols / col_tile), num_blocks_in_wave, 1)`, Workgroup: `128` threads (`32 × 4`).
+/// Shared memory:
+/// - `f32` (`col_tile = 16`): `32*33 + 32*32 + 64*16 + 32*16 = 3616` floats = `14.1 KB <= 16 KB` WGSL.
+/// - `f64` (`col_tile = 8`):  `32*33 + 32*32 + 64*8  + 32*8  = 2848` doubles = `22.25 KB <= 32 KB`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn ormsb_wave_kernel<F: Float>(
+    z: &mut [F],
+    vt_data: &[F],
+    meta: &[u32],
+    ldz_u32: u32,
+    ncols_u32: u32,
+    wave_meta_off_u32: u32,
+    #[comptime] col_tile: usize,
+) {
+    let c0 = (CUBE_POS_X as usize) * col_tile;
+    let bi = (wave_meta_off_u32 as usize) + (CUBE_POS_Y as usize);
+    let ldz = ldz_u32 as usize;
+    let ncols = ncols_u32 as usize;
+    let bb = comptime!(TWO_STAGE_BAND * TWO_STAGE_BAND);
+
+    let mut s_v = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
+    let mut s_t = Shared::<[F]>::new_slice(bb);
+    let mut s_z = Shared::<[F]>::new_slice(comptime!(2usize * TWO_STAGE_BAND * col_tile));
+    let mut s_w = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * col_tile));
+
+    ormsb_apply_block::<F>(
+        z, vt_data, meta, &mut s_v, &mut s_t, &mut s_z, &mut s_w, c0, bi, ldz, ncols, col_tile,
+    );
+}
+
+/// Single-launch Stage-2 back-transform kernel for low-CU iGPUs (3 storage buffers, `14.1 KB` `f32`
+/// SMEM): each CTA owns a disjoint `col_tile`-column slice of `Z` and loops through all blocks in
+/// topological `wave_meta` order, eliminating 31+ wave launch barriers and keeping each CTA's `Z`
+/// slice resident in L1/L2 cache.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn ormsb_single_launch_kernel<F: Float>(
+    z: &mut [F],
+    vt_data: &[F],
+    meta: &[u32],
+    ldz_u32: u32,
+    ncols_u32: u32,
+    total_blks_u32: u32,
+    #[comptime] col_tile: usize,
+) {
+    let c0 = (CUBE_POS_X as usize) * col_tile;
+    let ldz = ldz_u32 as usize;
+    let ncols = ncols_u32 as usize;
+    let total_blks = total_blks_u32 as usize;
+    let bb = comptime!(TWO_STAGE_BAND * TWO_STAGE_BAND);
+
+    let mut s_v = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
+    let mut s_t = Shared::<[F]>::new_slice(bb);
+    let mut s_z = Shared::<[F]>::new_slice(comptime!(2usize * TWO_STAGE_BAND * col_tile));
+    let mut s_w = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * col_tile));
+
+    let mut bi = 0usize;
+    while bi < total_blks {
+        ormsb_apply_block::<F>(
+            z, vt_data, meta, &mut s_v, &mut s_t, &mut s_z, &mut s_w, c0, bi, ldz, ncols, col_tile,
+        );
+        sync_cube();
+        bi += 1usize;
+    }
+}
+
+/// GPU-resident uploaded [`BandBackTransform`] allowing H2D upload to be issued before CPU
+/// `stedc` / `bidiag_svd` so PCIe transfer overlaps with CPU eigensolver execution.
+pub(crate) struct UploadedBandBackTransform {
+    vt_handle: cubecl::server::Handle,
+    vt_len: usize,
+    meta_handle: cubecl::server::Handle,
+    meta_len: usize,
+    waves: Vec<(usize, usize)>,
+}
+
+/// Upload a Stage-2 [`BandBackTransform`] to GPU memory so it can be applied later via
+/// [`ormsb_uploaded_gpu`].
+pub(crate) fn upload_band_back_transform<F: Float>(
     client: &Client,
     bt: &BandBackTransform,
+) -> UploadedBandBackTransform {
+    let (vt_handle, vt_len) = match &bt.vt_data {
+        BandVtData::F32(v) => {
+            debug_assert!(size_of::<F>() == 4);
+            (client.create_from_slice(f32::as_bytes(v)), v.len())
+        }
+        BandVtData::F64(v) => {
+            debug_assert!(size_of::<F>() == 8);
+            (client.create_from_slice(f64::as_bytes(v)), v.len())
+        }
+    };
+    let meta_handle = client.create_from_slice(u32::as_bytes(&bt.wave_meta));
+    UploadedBandBackTransform {
+        vt_handle,
+        vt_len,
+        meta_handle,
+        meta_len: bt.wave_meta.len(),
+        waves: bt.waves.clone(),
+    }
+}
+
+/// Apply an already-uploaded Stage-2 [`UploadedBandBackTransform`] (`Q_2`) in place to column-major
+/// matrix `z` (`nrows x ncols`, leading dimension `ldz`) on GPU.
+pub(crate) fn ormsb_uploaded_gpu<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    bt: &UploadedBandBackTransform,
     z_buf: RawBuf<'_>,
     ldz: usize,
     ncols: usize,
@@ -3181,57 +3951,62 @@ pub(crate) fn ormsb_gpu<F: Float + CubeElement + num_traits::Float>(
     if prof {
         let _ = crate::context::sync_device(client);
     }
-    let t0 = std::time::Instant::now();
     let is_f32 = size_of::<F>() == 4;
-    let (vt_handle, vt_len) = match &bt.vt_data {
-        BandVtData::F32(v) => {
-            debug_assert!(is_f32);
-            (client.create_from_slice(f32::as_bytes(v)), v.len())
-        }
-        BandVtData::F64(v) => {
-            debug_assert!(!is_f32);
-            (client.create_from_slice(f64::as_bytes(v)), v.len())
-        }
-    };
-    let meta_handle = client.create_from_slice(u32::as_bytes(&bt.wave_meta));
-    let vt_buf = RawBuf::new(&vt_handle, vt_len);
-    let meta_buf = RawBuf::new(&meta_handle, bt.wave_meta.len());
-    let t_upload = if prof {
-        let _ = crate::context::sync_device(client);
-        t0.elapsed().as_secs_f64() * 1e3
-    } else {
-        0.0
-    };
+    let vt_buf = RawBuf::new(&bt.vt_handle, bt.vt_len);
+    let meta_buf = RawBuf::new(&bt.meta_handle, bt.meta_len);
+    let total_blks = bt.meta_len / 4;
 
     let col_tile: usize = if is_f32 { 16 } else { 8 };
     let num_col_tiles = ncols.div_ceil(col_tile) as u32;
+    let hw = &client.properties().hardware;
+    let use_single_launch = (hw.plane_size_min < 32
+        || hw.num_streaming_multiprocessors.is_some_and(|sm| sm <= 16))
+        && bt.waves.len() > 1;
 
     let t1 = std::time::Instant::now();
-    for &(wave_off, wave_cnt) in &bt.waves {
+    if use_single_launch {
         unsafe {
-            ormsb_wave_kernel::launch_unchecked::<F>(
+            ormsb_single_launch_kernel::launch_unchecked::<F>(
                 client,
-                CubeCount::Static(num_col_tiles, wave_cnt as u32, 1),
+                CubeCount::Static(num_col_tiles, 1, 1),
                 CubeDim::new_1d(128),
                 z_buf.as_arg(),
                 vt_buf.as_arg(),
                 meta_buf.as_arg(),
                 ldz as u32,
                 ncols as u32,
-                wave_off as u32,
+                total_blks as u32,
                 col_tile,
             );
+        }
+    } else {
+        for &(wave_off, wave_cnt) in &bt.waves {
+            unsafe {
+                ormsb_wave_kernel::launch_unchecked::<F>(
+                    client,
+                    CubeCount::Static(num_col_tiles, wave_cnt as u32, 1),
+                    CubeDim::new_1d(128),
+                    z_buf.as_arg(),
+                    vt_buf.as_arg(),
+                    meta_buf.as_arg(),
+                    ldz as u32,
+                    ncols as u32,
+                    wave_off as u32,
+                    col_tile,
+                );
+            }
         }
     }
     if prof {
         let _ = crate::context::sync_device(client);
         let t_waves = t1.elapsed().as_secs_f64() * 1e3;
         let prec = if is_f32 { "f32" } else { "f64" };
+        let mode = if use_single_launch { "single" } else { "waves" };
         println!(
-            "[SPECTRAL_PROFILE] ormsb({prec}, ncols={ncols}, waves={}, blks={}, col_tile={col_tile}): total={:.3}ms | upload={t_upload:.3} waves={t_waves:.3}",
+            "[SPECTRAL_PROFILE] ormsb({prec}, ncols={ncols}, mode={mode}, pmin={}, sms={:?}, waves={}, blks={total_blks}, col_tile={col_tile}): compute={t_waves:.3}ms",
+            hw.plane_size_min,
+            hw.num_streaming_multiprocessors,
             bt.waves.len(),
-            bt.wave_meta.len() / 4,
-            t_upload + t_waves,
         );
     }
 }
@@ -3271,12 +4046,99 @@ fn copy_general_pad_kernel<F: Float>(
     }
 }
 
-/// Fused 1-CTA left panel Householder QR + compact-WY `T` builder for `ge2gb` (4 storage buffers).
-///
-/// Factorizes `a[k0..k0+m_p, k0..k0+jb]`, storing upper-triangular `R` in `a` (`r <= c`) and
-/// reflector tails in `a` (`r > c`), packing unit-lower `V_L` (`pm_pad x jb_pad`) into `v_out`,
-/// writing `tau_q[k0..k0+jb]`, and writing upper-triangular `T_L` (`jb_pad x jb_pad`, stride
-/// `jb_pad`) into `t_out`.
+/// Register-resident 1-warp-per-column left panel Householder QR + fused Gram + compact-WY `T`
+/// builder for `ge2gb` (4 storage buffers, `CubeDim::new_2d(32, 32)` = 1024 threads, 1 barrier/col).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn ge2gb_panel_qr_reg_kernel<F: Float>(
+    a: &mut [F],
+    v_out: &mut [F],
+    t_out: &mut [F],
+    tau_out: &mut [F],
+    m_p_u32: u32,
+    pm_pad_u32: u32,
+    lda_u32: u32,
+    k_u32: u32,
+    jb_u32: u32,
+    jb_pad_u32: u32,
+    #[comptime] r_per_lane: usize,
+) {
+    let lane = UNIT_POS_X as usize;
+    let warp = UNIT_POS_Y as usize;
+    let tid = warp * 32usize + lane;
+    let max_h = comptime!(r_per_lane * 32usize);
+
+    let m_p = m_p_u32 as usize;
+    let pm_pad = pm_pad_u32 as usize;
+    let lda = lda_u32 as usize;
+    let k0 = k_u32 as usize;
+    let jb = jb_u32 as usize;
+    let jb_pad = jb_pad_u32 as usize;
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
+
+    let mut sv = Shared::<[F]>::new_slice(comptime!(2usize * max_h));
+    let mut s_tau = Shared::<[F]>::new_slice(TWO_STAGE_BAND);
+    let mut s_g = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
+    let mut s_t = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
+
+    // 1. Coalesced load of A[k0..k0+m_p, k0..k0+jb] into 1-warp-per-column registers.
+    let col_base = (k0 + warp) * lda;
+    let mut reg = Sequence::<RuntimeCell<F>>::new();
+    #[unroll]
+    for i in 0..r_per_lane {
+        let r = lane + i * 32usize;
+        let val = if warp < jb && r < m_p {
+            a[(k0 + r) + col_base]
+        } else {
+            zero
+        };
+        reg.push(RuntimeCell::new(val));
+    }
+
+    // 2. Register-resident 1-barrier/column Householder QR + fused Gram G = V^T V.
+    two_stage_reg_qr_and_gram::<F>(&reg, &mut sv, &mut s_tau, &mut s_g, m_p, jb, jb, r_per_lane);
+    sync_cube();
+
+    // 3. Store tau, A, and unit-lower V_L (including padded rows/cols).
+    if tid < jb {
+        tau_out[k0 + tid] = s_tau[tid];
+    }
+    if warp < jb {
+        let v_col = warp * pm_pad;
+        #[unroll]
+        for i in 0..r_per_lane {
+            let r = lane + i * 32usize;
+            if r < m_p {
+                let val = reg.index(i).read();
+                a[(k0 + r) + col_base] = val;
+                let vv = if comptime!(i == 0) {
+                    select(lane < warp, zero, select(lane == warp, one, val))
+                } else {
+                    val
+                };
+                v_out[v_col + r] = vv;
+            } else if r < pm_pad {
+                v_out[v_col + r] = zero;
+            }
+        }
+    } else if warp < jb_pad {
+        let v_col = warp * pm_pad;
+        #[unroll]
+        for i in 0..r_per_lane {
+            let r = lane + i * 32usize;
+            if r < pm_pad {
+                v_out[v_col + r] = zero;
+            }
+        }
+    }
+
+    // 4. Warp 0 builds upper-triangular T_L from s_g & s_tau and stores t_out.
+    two_stage_reg_build_t::<F>(&s_tau, &s_g, &mut s_t, t_out, jb, jb_pad);
+}
+
+/// Portable 1-CTA 256-thread (`32 x 8`) left panel Householder QR + compact-WY `T` builder for
+/// `ge2gb` (4 storage buffers, `<= 9.5 KB` `f32` SMEM, **5 `sync_cube()` barriers per column**).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn ge2gb_panel_qr_and_t_kernel<F: Float>(
@@ -3290,10 +4152,7 @@ fn ge2gb_panel_qr_and_t_kernel<F: Float>(
     k_u32: u32,
     jb_u32: u32,
     jb_pad_u32: u32,
-    #[comptime] use_plane: bool,
-    #[comptime] num_warps: usize,
-    #[comptime] use_plane8: bool,
-    #[comptime] sred_len: usize,
+    #[comptime] sv_cap: usize,
 ) {
     let tid = UNIT_POS_X as usize;
     let sub_lane = tid & 7usize;
@@ -3309,13 +4168,34 @@ fn ge2gb_panel_qr_and_t_kernel<F: Float>(
 
     let mut s_t = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
     let mut s_dots = Shared::<[F]>::new_slice(TWO_STAGE_BAND);
-    let mut s_scalar = Shared::<[F]>::new_slice(4usize);
-    let mut s_red = Shared::<[F]>::new_slice(sred_len);
+    let mut s_scalar = Shared::<[F]>::new_slice(8usize);
+    let mut s_red = Shared::<[F]>::new_slice(256usize);
+    let mut s_v = Shared::<[F]>::new_slice(sv_cap);
 
+    // Zero s_t and prefetch column 0's (max_abs, raw_sq) in col_grp == 0.
     let mut iz = tid;
     while iz < comptime!(TWO_STAGE_BAND * BAND_STRIDE) {
         s_t[iz] = zero;
         iz += 256usize;
+    }
+    if jb > 0usize && col_grp == 0usize {
+        let col0_base = k0 * lda;
+        let mut n_max = zero;
+        let mut n_sq = zero;
+        let mut r = sub_lane;
+        while r < m_p {
+            let val = a[(k0 + r) + col0_base];
+            let av = F::abs(val);
+            if av > n_max {
+                n_max = av;
+            }
+            if r > 0usize {
+                n_sq = fma(val, val, n_sq);
+            }
+            r += 8usize;
+        }
+        s_red[sub_lane] = n_max;
+        s_red[8usize + sub_lane] = n_sq;
     }
     sync_cube();
 
@@ -3323,55 +4203,93 @@ fn ge2gb_panel_qr_and_t_kernel<F: Float>(
     while c < jb {
         let col_base = (k0 + c) * lda;
 
-        let mut local_max = zero;
-        let mut r = c + tid;
-        while r < m_p {
-            let av = F::abs(a[(k0 + r) + col_base]);
-            if av > local_max {
-                local_max = av;
+        // 1. Reduce prefetched 8-way (max_abs, raw_sq) in tid == 0 -> Householder parameters.
+        if tid == 0usize {
+            let mut max_val = zero;
+            let mut raw_sq = zero;
+            let mut i = 0usize;
+            while i < 8usize {
+                let mv = s_red[i];
+                if mv > max_val {
+                    max_val = mv;
+                }
+                raw_sq += s_red[8usize + i];
+                i += 1usize;
             }
-            r += 256usize;
-        }
-        let max_abs = block_reduce_max::<F>(local_max, 256usize, use_plane, num_warps);
-        if tid == 0usize {
-            s_scalar[0] = max_abs;
-        }
-        sync_cube();
-        let max_val = s_scalar[0];
-        let inv_max = if max_val > zero { one / max_val } else { zero };
-
-        let mut local_sq = zero;
-        let mut r2 = c + 1usize + tid;
-        while r2 < m_p {
-            let s = a[(k0 + r2) + col_base] * inv_max;
-            local_sq += s * s;
-            r2 += 256usize;
-        }
-        let tail_sq = block_reduce_sum::<F>(local_sq, 256usize, use_plane, num_warps);
-
-        if tid == 0usize {
             let alpha = a[(k0 + c) + col_base];
-            if max_val == zero || tail_sq == zero {
+            s_scalar[4] = zero;
+            if max_val == zero {
                 tau_out[k0 + c] = zero;
                 s_scalar[1] = zero;
                 s_scalar[2] = zero;
+            } else if max_val >= F::new(1e-12_f32) && max_val <= F::new(1e12_f32) {
+                if raw_sq == zero {
+                    tau_out[k0 + c] = zero;
+                    s_scalar[1] = zero;
+                    s_scalar[2] = zero;
+                } else {
+                    let norm = F::sqrt(alpha * alpha + raw_sq);
+                    let beta = if alpha >= zero { zero - norm } else { norm };
+                    let tau = (beta - alpha) / beta;
+                    let inv_denom = one / (alpha - beta);
+                    a[(k0 + c) + col_base] = beta;
+                    tau_out[k0 + c] = tau;
+                    s_scalar[1] = inv_denom;
+                    s_scalar[2] = tau;
+                }
             } else {
-                let alpha_s = alpha * inv_max;
-                let norm = max_val * F::sqrt(alpha_s * alpha_s + tail_sq);
-                let beta = if alpha >= zero { -norm } else { norm };
-                let tau = (beta - alpha) / beta;
-                let inv_denom = one / (alpha - beta);
-                a[(k0 + c) + col_base] = beta;
-                tau_out[k0 + c] = tau;
-                s_scalar[1] = inv_denom;
-                s_scalar[2] = tau;
+                s_scalar[0] = max_val;
+                s_scalar[4] = one;
             }
         }
         sync_cube();
+
+        // Workgroup-uniform scaled norm fallback for extreme-scale columns.
+        if s_scalar[4] != zero {
+            let max_val = s_scalar[0];
+            let inv_max = one / max_val;
+            if col_grp == 0usize {
+                let mut lsq = zero;
+                let mut r2 = c + 1usize + sub_lane;
+                while r2 < m_p {
+                    let s = a[(k0 + r2) + col_base] * inv_max;
+                    lsq = fma(s, s, lsq);
+                    r2 += 8usize;
+                }
+                s_red[8usize + sub_lane] = lsq;
+            }
+            sync_cube();
+            if tid == 0usize {
+                let mut tail_sq = zero;
+                let mut i = 0usize;
+                while i < 8usize {
+                    tail_sq += s_red[8usize + i];
+                    i += 1usize;
+                }
+                let alpha = a[(k0 + c) + col_base];
+                if tail_sq == zero {
+                    tau_out[k0 + c] = zero;
+                    s_scalar[1] = zero;
+                    s_scalar[2] = zero;
+                } else {
+                    let alpha_s = alpha * inv_max;
+                    let norm = max_val * F::sqrt(alpha_s * alpha_s + tail_sq);
+                    let beta = if alpha >= zero { zero - norm } else { norm };
+                    let tau = (beta - alpha) / beta;
+                    let inv_denom = one / (alpha - beta);
+                    a[(k0 + c) + col_base] = beta;
+                    tau_out[k0 + c] = tau;
+                    s_scalar[1] = inv_denom;
+                    s_scalar[2] = tau;
+                }
+            }
+            sync_cube();
+        }
+
         let inv_denom = s_scalar[1];
         let tau_c = s_scalar[2];
 
-        // Pack V[:, c] into v_out[:, c] and store reflector tail into A.
+        // 2. Pack V[:, c] into v_out[:, c], store reflector tail into A, and cache into SMEM s_v.
         let v_col = c * pm_pad;
         let mut rr = tid;
         while rr < pm_pad {
@@ -3379,70 +4297,115 @@ fn ge2gb_panel_qr_and_t_kernel<F: Float>(
                 zero
             } else if rr == c {
                 one
-            } else {
+            } else if inv_denom != zero {
                 let vr = a[(k0 + rr) + col_base] * inv_denom;
                 a[(k0 + rr) + col_base] = vr;
                 vr
+            } else {
+                zero
             };
             v_out[v_col + rr] = val;
+            if comptime!(sv_cap > 1usize) {
+                if rr < m_p {
+                    s_v[rr] = val;
+                }
+            }
             rr += 256usize;
         }
         sync_cube();
 
-        // Fused single-pass 32×8 dot products for BOTH V[:, 0..c]^T v_c AND v_c^T A[:, k0+c+1..k0+jb].
+        // 3. Fused single-pass 32 x 8 dot products for BOTH V[:, 0..c]^T v_c AND v_c^T A[:, c+1..jb]
+        //    with 1-barrier serial 8-sum in sub_lane == 0.
         let mut acc = zero;
         if tau_c != zero && col_grp < jb && col_grp != c {
             if col_grp < c {
                 let q_col = col_grp * pm_pad;
                 let mut r3 = c + sub_lane;
                 while r3 < m_p {
-                    acc = fma(v_out[q_col + r3], v_out[v_col + r3], acc);
+                    let vc = if comptime!(sv_cap > 1usize) {
+                        s_v[r3]
+                    } else {
+                        v_out[v_col + r3]
+                    };
+                    acc = fma(v_out[q_col + r3], vc, acc);
                     r3 += 8usize;
                 }
             } else {
                 let j_base = (k0 + col_grp) * lda;
                 let mut r3 = c + sub_lane;
                 while r3 < m_p {
-                    acc = fma(v_out[v_col + r3], a[(k0 + r3) + j_base], acc);
+                    let vc = if comptime!(sv_cap > 1usize) {
+                        s_v[r3]
+                    } else {
+                        v_out[v_col + r3]
+                    };
+                    acc = fma(vc, a[(k0 + r3) + j_base], acc);
                     r3 += 8usize;
                 }
             }
         }
-        let d = group8_reduce_sum::<F>(acc, tid, &mut s_red, use_plane8);
+        s_red[tid] = acc;
+        sync_cube();
+
         if sub_lane == 0usize && col_grp < jb {
+            let base = col_grp * 8usize;
+            let d = (s_red[base] + s_red[base + 1usize])
+                + (s_red[base + 2usize] + s_red[base + 3usize])
+                + (s_red[base + 4usize] + s_red[base + 5usize])
+                + (s_red[base + 6usize] + s_red[base + 7usize]);
             s_dots[col_grp] = if col_grp > c { tau_c * d } else { d };
         }
         sync_cube();
 
-        // Simultaneously apply H_c to A[:, k0+c+1..k0+jb] AND update column c of compact-WY T.
-        let rem_cols = jb - (c + 1usize);
-        if tau_c != zero && rem_cols > 0usize {
-            let rows_rem = m_p - c;
-            if rows_rem >= 128usize {
-                let mut r_loc = c + tid;
+        // 4. Simultaneously apply H_c to A[:, k0+c+1..k0+jb], prefetch column c+1's (max, raw_sq)
+        //    into s_red[0..16], and update column c of compact-WY T in s_t.
+        let next_c = c + 1usize;
+        if col_grp > c && col_grp < jb {
+            let dot_dc = s_dots[col_grp];
+            let j_base = (k0 + col_grp) * lda;
+            if col_grp == next_c {
+                let mut n_max = zero;
+                let mut n_sq = zero;
+                let mut r_loc = c + sub_lane;
                 while r_loc < m_p {
-                    let v_r = v_out[v_col + r_loc];
-                    let row_g = k0 + r_loc;
-                    let mut dc = c + 1usize;
-                    while dc < jb {
-                        a[row_g + (k0 + dc) * lda] -= v_r * s_dots[dc];
-                        dc += 1usize;
+                    let idx = (k0 + r_loc) + j_base;
+                    let cur = a[idx];
+                    let new_val = if tau_c != zero {
+                        let vr = if comptime!(sv_cap > 1usize) {
+                            s_v[r_loc]
+                        } else {
+                            v_out[v_col + r_loc]
+                        };
+                        let nv = fma(zero - dot_dc, vr, cur);
+                        a[idx] = nv;
+                        nv
+                    } else {
+                        cur
+                    };
+                    if r_loc >= next_c {
+                        let av = F::abs(new_val);
+                        if av > n_max {
+                            n_max = av;
+                        }
                     }
-                    r_loc += 256usize;
+                    if r_loc > next_c {
+                        n_sq = fma(new_val, new_val, n_sq);
+                    }
+                    r_loc += 8usize;
                 }
-            } else {
-                let r_lane = tid & 31usize;
-                let c_grp = tid >> 5usize;
-                let mut dc = c + 1usize + c_grp;
-                while dc < jb {
-                    let dot_dc = s_dots[dc];
-                    let j_base = (k0 + dc) * lda;
-                    let mut r_loc = c + r_lane;
-                    while r_loc < m_p {
-                        a[(k0 + r_loc) + j_base] -= v_out[v_col + r_loc] * dot_dc;
-                        r_loc += 32usize;
-                    }
-                    dc += 8usize;
+                s_red[sub_lane] = n_max;
+                s_red[8usize + sub_lane] = n_sq;
+            } else if tau_c != zero {
+                let mut r_loc = c + sub_lane;
+                while r_loc < m_p {
+                    let vr = if comptime!(sv_cap > 1usize) {
+                        s_v[r_loc]
+                    } else {
+                        v_out[v_col + r_loc]
+                    };
+                    let idx = (k0 + r_loc) + j_base;
+                    a[idx] = fma(zero - dot_dc, vr, a[idx]);
+                    r_loc += 8usize;
                 }
             }
         }
@@ -3455,7 +4418,7 @@ fn ge2gb_panel_qr_and_t_kernel<F: Float>(
                     q += 1usize;
                 }
             }
-            s_t[c * BAND_STRIDE + tid] = -tau_c * t_acc;
+            s_t[c * BAND_STRIDE + tid] = (zero - tau_c) * t_acc;
         } else if tid == c {
             s_t[c * BAND_STRIDE + c] = tau_c;
         }
@@ -3483,7 +4446,7 @@ fn ge2gb_panel_qr_and_t_kernel<F: Float>(
     while it < total_t {
         let r = it % jb_pad;
         let col = it / jb_pad;
-        t_out[it] = if r < jb && col < jb {
+        t_out[it] = if r <= col && col < jb {
             s_t[col * BAND_STRIDE + r]
         } else {
             zero
@@ -3492,14 +4455,114 @@ fn ge2gb_panel_qr_and_t_kernel<F: Float>(
     }
 }
 
-/// Fused 1-CTA right panel Householder LQ + compact-WY `T` builder for `ge2gb` (5 storage buffers).
-///
-/// Factorizes `R_blk = a[k0..k0+jr, c0..c0+n_p]` (`c0 = k0 + b`) by running Householder QR on
-/// `M = R_blk^T` (`n_p x jr`) directly inside `v_out`, storing lower-triangular `L_R` back into
-/// `a[k0..k0+jr, c0..c0+n_p]` (zeroing strict upper entries `r > col`), storing right Householder
-/// reflector tails into `p_work[(k0 + r) + (k0 + col) * ld_p]` (`r > col`), packing unit-lower
-/// `V_R` (`pn_pad x jr_pad`) into `v_out`, writing `tau_p[k0..k0+jr]`, and writing upper-triangular
-/// `T_R` (`jr_pad x jr_pad`, stride `jr_pad`) into `t_out`.
+/// Register-resident 1-warp-per-column right panel Householder LQ + fused Gram + compact-WY `T_R`
+/// builder for `ge2gb` (5 storage buffers, `CubeDim::new_2d(32, 32)` = 1024 threads, 1 barrier/col).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn ge2gb_panel_lq_reg_kernel<F: Float>(
+    a: &mut [F],
+    p_work: &mut [F],
+    v_out: &mut [F],
+    t_out: &mut [F],
+    tau_p: &mut [F],
+    n_p_u32: u32,
+    pn_pad_u32: u32,
+    lda_u32: u32,
+    ld_p_u32: u32,
+    k_u32: u32,
+    c0_u32: u32,
+    jr_u32: u32,
+    jr_pad_u32: u32,
+    #[comptime] r_per_lane: usize,
+) {
+    let lane = UNIT_POS_X as usize;
+    let warp = UNIT_POS_Y as usize;
+    let tid = warp * 32usize + lane;
+    let max_h = comptime!(r_per_lane * 32usize);
+
+    let n_p = n_p_u32 as usize;
+    let pn_pad = pn_pad_u32 as usize;
+    let lda = lda_u32 as usize;
+    let ld_p = ld_p_u32 as usize;
+    let k0 = k_u32 as usize;
+    let c0 = c0_u32 as usize;
+    let jr = jr_u32 as usize;
+    let jr_pad = jr_pad_u32 as usize;
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
+
+    let mut sv = Shared::<[F]>::new_slice(comptime!(2usize * max_h));
+    let mut s_tau = Shared::<[F]>::new_slice(TWO_STAGE_BAND);
+    let mut s_g = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
+    let mut s_t = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
+
+    // 1. Load M = A[k0..k0+jr, c0..c0+n_p]^T (n_p x jr) directly into 1-warp-per-column registers.
+    let mut reg = Sequence::<RuntimeCell<F>>::new();
+    #[unroll]
+    for i in 0..r_per_lane {
+        let r = lane + i * 32usize;
+        let val = if warp < jr && r < n_p {
+            a[(k0 + warp) + (c0 + r) * lda]
+        } else {
+            zero
+        };
+        reg.push(RuntimeCell::new(val));
+    }
+
+    // 2. Register-resident 1-barrier/column Householder QR on M + fused Gram G = V_R^T V_R.
+    two_stage_reg_qr_and_gram::<F>(&reg, &mut sv, &mut s_tau, &mut s_g, n_p, jr, jr, r_per_lane);
+    sync_cube();
+
+    // 3. Write tau_p, lower-triangular L_R into A, reflector tails into p_work, and V_R into v_out.
+    if tid < jr {
+        tau_p[k0 + tid] = s_tau[tid];
+    }
+    if warp < jr {
+        let v_col = warp * pn_pad;
+        let p_col_base = (k0 + warp) * ld_p;
+        #[unroll]
+        for i in 0..r_per_lane {
+            let r = lane + i * 32usize;
+            if r < n_p {
+                let val = reg.index(i).read();
+                if comptime!(i == 0) {
+                    if lane < warp {
+                        a[(k0 + warp) + (c0 + r) * lda] = val;
+                        v_out[v_col + r] = zero;
+                    } else if lane == warp {
+                        a[(k0 + warp) + (c0 + r) * lda] = val;
+                        v_out[v_col + r] = one;
+                    } else {
+                        a[(k0 + warp) + (c0 + r) * lda] = zero;
+                        p_work[(k0 + r) + p_col_base] = val;
+                        v_out[v_col + r] = val;
+                    }
+                } else {
+                    a[(k0 + warp) + (c0 + r) * lda] = zero;
+                    p_work[(k0 + r) + p_col_base] = val;
+                    v_out[v_col + r] = val;
+                }
+            } else if r < pn_pad {
+                v_out[v_col + r] = zero;
+            }
+        }
+    } else if warp < jr_pad {
+        let v_col = warp * pn_pad;
+        #[unroll]
+        for i in 0..r_per_lane {
+            let r = lane + i * 32usize;
+            if r < pn_pad {
+                v_out[v_col + r] = zero;
+            }
+        }
+    }
+
+    // 4. Warp 0 builds upper-triangular T_R from s_g & s_tau and stores t_out.
+    two_stage_reg_build_t::<F>(&s_tau, &s_g, &mut s_t, t_out, jr, jr_pad);
+}
+
+/// Portable 1-CTA 256-thread (`32 x 8`) right panel Householder LQ + compact-WY `T_R` builder for
+/// `ge2gb` (5 storage buffers, `<= 9.5 KB` `f32` SMEM, **5 `sync_cube()` barriers per column**).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn ge2gb_panel_lq_and_t_kernel<F: Float>(
@@ -3516,10 +4579,7 @@ fn ge2gb_panel_lq_and_t_kernel<F: Float>(
     c0_u32: u32,
     jr_u32: u32,
     jr_pad_u32: u32,
-    #[comptime] use_plane: bool,
-    #[comptime] num_warps: usize,
-    #[comptime] use_plane8: bool,
-    #[comptime] sred_len: usize,
+    #[comptime] sv_cap: usize,
 ) {
     let tid = UNIT_POS_X as usize;
     let sub_lane = tid & 7usize;
@@ -3537,8 +4597,9 @@ fn ge2gb_panel_lq_and_t_kernel<F: Float>(
 
     let mut s_t = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
     let mut s_dots = Shared::<[F]>::new_slice(TWO_STAGE_BAND);
-    let mut s_scalar = Shared::<[F]>::new_slice(4usize);
-    let mut s_red = Shared::<[F]>::new_slice(sred_len);
+    let mut s_scalar = Shared::<[F]>::new_slice(8usize);
+    let mut s_red = Shared::<[F]>::new_slice(256usize);
+    let mut s_v = Shared::<[F]>::new_slice(sv_cap);
 
     // Zero s_t.
     let mut iz = tid;
@@ -3560,130 +4621,228 @@ fn ge2gb_panel_lq_and_t_kernel<F: Float>(
         };
         iv += 256usize;
     }
+
+    // Prefetch column 0's (max_abs, raw_sq) directly from A[k0, c0..c0+n_p] in col_grp == 0.
+    if jr > 0usize && col_grp == 0usize {
+        let mut n_max = zero;
+        let mut n_sq = zero;
+        let mut r = sub_lane;
+        while r < n_p {
+            let val = a[k0 + (c0 + r) * lda];
+            let av = F::abs(val);
+            if av > n_max {
+                n_max = av;
+            }
+            if r > 0usize {
+                n_sq = fma(val, val, n_sq);
+            }
+            r += 8usize;
+        }
+        s_red[sub_lane] = n_max;
+        s_red[8usize + sub_lane] = n_sq;
+    }
     sync_cube();
 
     let mut c = 0usize;
     while c < jr {
         let col_off = c * pn_pad;
 
-        // 1. Householder norm & parameters for column c of M in rows c..n_p.
-        let mut local_max = zero;
-        let mut r = c + tid;
-        while r < n_p {
-            let av = F::abs(v_out[col_off + r]);
-            if av > local_max {
-                local_max = av;
+        // 1. Reduce prefetched 8-way (max_abs, raw_sq) in tid == 0 -> Householder parameters.
+        if tid == 0usize {
+            let mut max_val = zero;
+            let mut raw_sq = zero;
+            let mut i = 0usize;
+            while i < 8usize {
+                let mv = s_red[i];
+                if mv > max_val {
+                    max_val = mv;
+                }
+                raw_sq += s_red[8usize + i];
+                i += 1usize;
             }
-            r += 256usize;
-        }
-        let max_abs = block_reduce_max::<F>(local_max, 256usize, use_plane, num_warps);
-        if tid == 0usize {
-            s_scalar[0] = max_abs;
-        }
-        sync_cube();
-        let max_val = s_scalar[0];
-        let inv_max = if max_val > zero { one / max_val } else { zero };
-
-        let mut local_sq = zero;
-        let mut r2 = c + 1usize + tid;
-        while r2 < n_p {
-            let s = v_out[col_off + r2] * inv_max;
-            local_sq += s * s;
-            r2 += 256usize;
-        }
-        let tail_sq = block_reduce_sum::<F>(local_sq, 256usize, use_plane, num_warps);
-
-        if tid == 0usize {
             let alpha = v_out[col_off + c];
-            if max_val == zero || tail_sq == zero {
+            s_scalar[4] = zero;
+            if max_val == zero {
                 tau_p[k0 + c] = zero;
                 s_scalar[1] = zero;
                 s_scalar[2] = zero;
                 s_scalar[3] = alpha;
+            } else if max_val >= F::new(1e-12_f32) && max_val <= F::new(1e12_f32) {
+                if raw_sq == zero {
+                    tau_p[k0 + c] = zero;
+                    s_scalar[1] = zero;
+                    s_scalar[2] = zero;
+                    s_scalar[3] = alpha;
+                } else {
+                    let norm = F::sqrt(alpha * alpha + raw_sq);
+                    let beta = if alpha >= zero { zero - norm } else { norm };
+                    let tau = (beta - alpha) / beta;
+                    let inv_denom = one / (alpha - beta);
+                    tau_p[k0 + c] = tau;
+                    s_scalar[1] = inv_denom;
+                    s_scalar[2] = tau;
+                    s_scalar[3] = beta;
+                }
             } else {
-                let alpha_s = alpha * inv_max;
-                let norm = max_val * F::sqrt(alpha_s * alpha_s + tail_sq);
-                let beta = if alpha >= zero { -norm } else { norm };
-                let tau = (beta - alpha) / beta;
-                let inv_denom = one / (alpha - beta);
-                tau_p[k0 + c] = tau;
-                s_scalar[1] = inv_denom;
-                s_scalar[2] = tau;
-                s_scalar[3] = beta;
+                s_scalar[0] = max_val;
+                s_scalar[4] = one;
             }
         }
         sync_cube();
+
+        // Workgroup-uniform scaled norm fallback for extreme-scale columns.
+        if s_scalar[4] != zero {
+            let max_val = s_scalar[0];
+            let inv_max = one / max_val;
+            if col_grp == 0usize {
+                let mut lsq = zero;
+                let mut r2 = c + 1usize + sub_lane;
+                while r2 < n_p {
+                    let s = v_out[col_off + r2] * inv_max;
+                    lsq = fma(s, s, lsq);
+                    r2 += 8usize;
+                }
+                s_red[8usize + sub_lane] = lsq;
+            }
+            sync_cube();
+            if tid == 0usize {
+                let mut tail_sq = zero;
+                let mut i = 0usize;
+                while i < 8usize {
+                    tail_sq += s_red[8usize + i];
+                    i += 1usize;
+                }
+                let alpha = v_out[col_off + c];
+                if tail_sq == zero {
+                    tau_p[k0 + c] = zero;
+                    s_scalar[1] = zero;
+                    s_scalar[2] = zero;
+                    s_scalar[3] = alpha;
+                } else {
+                    let alpha_s = alpha * inv_max;
+                    let norm = max_val * F::sqrt(alpha_s * alpha_s + tail_sq);
+                    let beta = if alpha >= zero { zero - norm } else { norm };
+                    let tau = (beta - alpha) / beta;
+                    let inv_denom = one / (alpha - beta);
+                    tau_p[k0 + c] = tau;
+                    s_scalar[1] = inv_denom;
+                    s_scalar[2] = tau;
+                    s_scalar[3] = beta;
+                }
+            }
+            sync_cube();
+        }
+
         let inv_denom = s_scalar[1];
         let tau_c = s_scalar[2];
         let diag_r = s_scalar[3];
 
-        // 2. Write row (k0 + c) of lower-triangular L_R back into A[k0 + c, c0 .. c0 + n_p]
-        //    (keeping r < c from earlier columns, diag_r at r == c, and 0 for r > c),
-        //    store reflector tail into p_work[k0 + r, k0 + c], and normalize V_R[:, c] in v_out.
+        // 2. Write row (k0 + c) of lower-triangular L_R back into A[k0 + c, c0..c0+n_p],
+        //    store reflector tail into p_work, normalize V_R[:, c] in v_out, and cache in s_v.
         let p_col_base = (k0 + c) * ld_p;
         let mut rr = tid;
         while rr < n_p {
             let m_val = v_out[col_off + rr];
-            if rr < c {
+            let v_val = if rr < c {
                 a[(k0 + c) + (c0 + rr) * lda] = m_val;
-                v_out[col_off + rr] = zero;
+                zero
             } else if rr == c {
                 a[(k0 + c) + (c0 + rr) * lda] = diag_r;
-                v_out[col_off + rr] = one;
+                one
             } else {
-                let vr = m_val * inv_denom;
+                let vr = if inv_denom != zero {
+                    m_val * inv_denom
+                } else {
+                    zero
+                };
                 a[(k0 + c) + (c0 + rr) * lda] = zero;
                 p_work[(k0 + rr) + p_col_base] = vr;
-                v_out[col_off + rr] = vr;
+                vr
+            };
+            v_out[col_off + rr] = v_val;
+            if comptime!(sv_cap > 1usize) {
+                s_v[rr] = v_val;
             }
             rr += 256usize;
         }
         sync_cube();
 
-        // 3. Fused single-pass 32×8 dot products for BOTH V_R[:, 0..c]^T v_c AND v_c^T M[:, c+1..jr].
+        // 3. Fused single-pass 32 x 8 dot products for BOTH V_R[:, 0..c]^T v_c AND v_c^T M[:, c+1..jr]
+        //    with 1-barrier serial 8-sum in sub_lane == 0.
         let mut acc = zero;
         if tau_c != zero && col_grp < jr && col_grp != c {
             let g_off = col_grp * pn_pad;
             let mut r3 = c + sub_lane;
             while r3 < n_p {
-                acc = fma(v_out[g_off + r3], v_out[col_off + r3], acc);
+                let vc = if comptime!(sv_cap > 1usize) {
+                    s_v[r3]
+                } else {
+                    v_out[col_off + r3]
+                };
+                acc = fma(v_out[g_off + r3], vc, acc);
                 r3 += 8usize;
             }
         }
-        let d = group8_reduce_sum::<F>(acc, tid, &mut s_red, use_plane8);
+        s_red[tid] = acc;
+        sync_cube();
+
         if sub_lane == 0usize && col_grp < jr {
+            let base = col_grp * 8usize;
+            let d = (s_red[base] + s_red[base + 1usize])
+                + (s_red[base + 2usize] + s_red[base + 3usize])
+                + (s_red[base + 4usize] + s_red[base + 5usize])
+                + (s_red[base + 6usize] + s_red[base + 7usize]);
             s_dots[col_grp] = if col_grp > c { tau_c * d } else { d };
         }
         sync_cube();
 
-        // 4. Simultaneously apply H_c to M[:, c+1..jr] in v_out AND update column c of T_R in s_t.
-        let rem_cols = jr - (c + 1usize);
-        if tau_c != zero && rem_cols > 0usize {
-            let rows_rem = n_p - c;
-            if rows_rem >= 128usize {
-                let mut r_loc = c + tid;
+        // 4. Simultaneously apply H_c to M[:, c+1..jr] in v_out, prefetch column c+1's (max, raw_sq)
+        //    into s_red[0..16], and update column c of T_R in s_t.
+        let next_c = c + 1usize;
+        if col_grp > c && col_grp < jr {
+            let dot_dc = s_dots[col_grp];
+            let j_off = col_grp * pn_pad;
+            if col_grp == next_c {
+                let mut n_max = zero;
+                let mut n_sq = zero;
+                let mut r_loc = c + sub_lane;
                 while r_loc < n_p {
-                    let v_r = v_out[col_off + r_loc];
-                    let mut dc = c + 1usize;
-                    while dc < jr {
-                        v_out[dc * pn_pad + r_loc] -= v_r * s_dots[dc];
-                        dc += 1usize;
+                    let cur = v_out[j_off + r_loc];
+                    let new_val = if tau_c != zero {
+                        let vr = if comptime!(sv_cap > 1usize) {
+                            s_v[r_loc]
+                        } else {
+                            v_out[col_off + r_loc]
+                        };
+                        let nv = fma(zero - dot_dc, vr, cur);
+                        v_out[j_off + r_loc] = nv;
+                        nv
+                    } else {
+                        cur
+                    };
+                    if r_loc >= next_c {
+                        let av = F::abs(new_val);
+                        if av > n_max {
+                            n_max = av;
+                        }
                     }
-                    r_loc += 256usize;
+                    if r_loc > next_c {
+                        n_sq = fma(new_val, new_val, n_sq);
+                    }
+                    r_loc += 8usize;
                 }
-            } else {
-                let r_lane = tid & 31usize;
-                let c_grp = tid >> 5usize;
-                let mut dc = c + 1usize + c_grp;
-                while dc < jr {
-                    let dot_dc = s_dots[dc];
-                    let j_off = dc * pn_pad;
-                    let mut r_loc = c + r_lane;
-                    while r_loc < n_p {
-                        v_out[j_off + r_loc] -= v_out[col_off + r_loc] * dot_dc;
-                        r_loc += 32usize;
-                    }
-                    dc += 8usize;
+                s_red[sub_lane] = n_max;
+                s_red[8usize + sub_lane] = n_sq;
+            } else if tau_c != zero {
+                let mut r_loc = c + sub_lane;
+                while r_loc < n_p {
+                    let vr = if comptime!(sv_cap > 1usize) {
+                        s_v[r_loc]
+                    } else {
+                        v_out[col_off + r_loc]
+                    };
+                    v_out[j_off + r_loc] = fma(zero - dot_dc, vr, v_out[j_off + r_loc]);
+                    r_loc += 8usize;
                 }
             }
         }
@@ -3696,7 +4855,7 @@ fn ge2gb_panel_lq_and_t_kernel<F: Float>(
                     q += 1usize;
                 }
             }
-            s_t[c * BAND_STRIDE + tid] = -tau_c * t_acc;
+            s_t[c * BAND_STRIDE + tid] = (zero - tau_c) * t_acc;
         } else if tid == c {
             s_t[c * BAND_STRIDE + c] = tau_c;
         }
@@ -3711,7 +4870,7 @@ fn ge2gb_panel_lq_and_t_kernel<F: Float>(
     while it < total_t {
         let r = it % jr_pad;
         let col = it / jr_pad;
-        t_out[it] = if r < jr && col < jr {
+        t_out[it] = if r <= col && col < jr {
             s_t[col * BAND_STRIDE + r]
         } else {
             zero
@@ -3813,9 +4972,7 @@ pub(crate) fn ge2gb_gpu<F: Float + CubeElement + num_traits::Float>(
     let taup_dev = DeviceVec::<F>::zeros(client, n_p_total.next_multiple_of(4));
     let n_ref_p = n - b - 1;
 
-    let (use_plane, num_warps) = plane_reduce_params(client);
-    let use_plane8 = supports_plane8(client);
-    let sred_len = if use_plane8 { 1usize } else { 256usize };
+    let reg_max_h = reg_panel_max_h::<F>(client);
 
     let max_m_pad = m.next_multiple_of(4);
     let v_panel = DeviceVec::<F>::uninit(client, max_m_pad * b);
@@ -3852,26 +5009,46 @@ pub(crate) fn ge2gb_gpu<F: Float + CubeElement + num_traits::Float>(
 
         // 1. Left panel QR on A[k..m, k..k+jb].
         let tp0 = std::time::Instant::now();
-        unsafe {
-            ge2gb_panel_qr_and_t_kernel::launch_unchecked::<F>(
-                client,
-                CubeCount::Static(1, 1, 1),
-                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
-                a_buf.as_arg(),
-                v_buf.as_arg(),
-                t_buf.as_arg(),
-                tauq_buf.as_arg(),
-                m_p as u32,
-                pm_pad as u32,
-                ld_work as u32,
-                k as u32,
-                jb as u32,
-                jb_pad as u32,
-                use_plane,
-                num_warps,
-                use_plane8,
-                sred_len,
-            );
+        if m_p <= reg_max_h {
+            let r_per_lane = reg_r_per_lane(m_p);
+            unsafe {
+                ge2gb_panel_qr_reg_kernel::launch_unchecked::<F>(
+                    client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_2d(32, 32),
+                    a_buf.as_arg(),
+                    v_buf.as_arg(),
+                    t_buf.as_arg(),
+                    tauq_buf.as_arg(),
+                    m_p as u32,
+                    pm_pad as u32,
+                    ld_work as u32,
+                    k as u32,
+                    jb as u32,
+                    jb_pad as u32,
+                    r_per_lane,
+                );
+            }
+        } else {
+            let sv_cap = portable_sv_cap::<F>(m_p);
+            unsafe {
+                ge2gb_panel_qr_and_t_kernel::launch_unchecked::<F>(
+                    client,
+                    CubeCount::Static(1, 1, 1),
+                    CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                    a_buf.as_arg(),
+                    v_buf.as_arg(),
+                    t_buf.as_arg(),
+                    tauq_buf.as_arg(),
+                    m_p as u32,
+                    pm_pad as u32,
+                    ld_work as u32,
+                    k as u32,
+                    jb as u32,
+                    jb_pad as u32,
+                    sv_cap,
+                );
+            }
         }
         if prof {
             let _ = crate::context::sync_device(client);
@@ -3953,29 +5130,52 @@ pub(crate) fn ge2gb_gpu<F: Float + CubeElement + num_traits::Float>(
             let jr_pad = jr.next_multiple_of(4);
             let pn_pad = n_rem.next_multiple_of(4);
             let tp2 = std::time::Instant::now();
-            unsafe {
-                ge2gb_panel_lq_and_t_kernel::launch_unchecked::<F>(
-                    client,
-                    CubeCount::Static(1, 1, 1),
-                    CubeDim::new_1d(REDUCE_BLOCK_SIZE),
-                    a_buf.as_arg(),
-                    p_buf.as_arg(),
-                    v_buf.as_arg(),
-                    t_buf.as_arg(),
-                    taup_buf.as_arg(),
-                    n_rem as u32,
-                    pn_pad as u32,
-                    ld_work as u32,
-                    ld_p as u32,
-                    k as u32,
-                    c0 as u32,
-                    jr as u32,
-                    jr_pad as u32,
-                    use_plane,
-                    num_warps,
-                    use_plane8,
-                    sred_len,
-                );
+            if n_rem <= reg_max_h {
+                let r_per_lane = reg_r_per_lane(n_rem);
+                unsafe {
+                    ge2gb_panel_lq_reg_kernel::launch_unchecked::<F>(
+                        client,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_2d(32, 32),
+                        a_buf.as_arg(),
+                        p_buf.as_arg(),
+                        v_buf.as_arg(),
+                        t_buf.as_arg(),
+                        taup_buf.as_arg(),
+                        n_rem as u32,
+                        pn_pad as u32,
+                        ld_work as u32,
+                        ld_p as u32,
+                        k as u32,
+                        c0 as u32,
+                        jr as u32,
+                        jr_pad as u32,
+                        r_per_lane,
+                    );
+                }
+            } else {
+                let sv_cap = portable_sv_cap::<F>(n_rem);
+                unsafe {
+                    ge2gb_panel_lq_and_t_kernel::launch_unchecked::<F>(
+                        client,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                        a_buf.as_arg(),
+                        p_buf.as_arg(),
+                        v_buf.as_arg(),
+                        t_buf.as_arg(),
+                        taup_buf.as_arg(),
+                        n_rem as u32,
+                        pn_pad as u32,
+                        ld_work as u32,
+                        ld_p as u32,
+                        k as u32,
+                        c0 as u32,
+                        jr as u32,
+                        jr_pad as u32,
+                        sv_cap,
+                    );
+                }
             }
             if prof {
                 let _ = crate::context::sync_device(client);
@@ -4078,7 +5278,7 @@ pub(crate) fn ge2gb_gpu<F: Float + CubeElement + num_traits::Float>(
         let tot = t_copy + t_panel_qr + t_trail_l + t_panel_lq + t_trail_r + t_extract;
         let prec = if size_of::<F>() == 4 { "f32" } else { "f64" };
         println!(
-            "[SPECTRAL_PROFILE] ge2gb({prec}, {m}x{n}, iters={n_iters}, plane={use_plane}, plane8={use_plane8}): total={tot:.3}ms | copy={t_copy:.3} panel_qr={t_panel_qr:.3} trail_l={t_trail_l:.3} panel_lq={t_panel_lq:.3} trail_r={t_trail_r:.3} extract={t_extract:.3}"
+            "[SPECTRAL_PROFILE] ge2gb({prec}, {m}x{n}, iters={n_iters}, reg_max_h={reg_max_h}): total={tot:.3}ms | copy={t_copy:.3} panel_qr={t_panel_qr:.3} trail_l={t_trail_l:.3} panel_lq={t_panel_lq:.3} trail_r={t_trail_r:.3} extract={t_extract:.3}"
         );
     }
 
