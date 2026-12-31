@@ -1481,9 +1481,26 @@ fn gesvd_tall_or_square<F: Float + CubeElement + num_traits::Float>(
     // `ormqr`) for `n >= GE2GB_MIN_N`: replaces ~2*n sequential GEMV launches with O(n/32)
     // BLAS-3 GEMM trailing updates and keeps singular vector extraction 100% GPU-resident.
     if n >= GE2GB_MIN_N {
+        let prof = crate::two_stage::spectral_profile_on();
+        if prof {
+            let _ = crate::context::sync_device(client);
+        }
+        let t_ge2gb_0 = std::time::Instant::now();
         // Stage 1 (GPU BLAS-3): A = Q_1 * B_band * P_1^T.
         let out = ge2gb_gpu(client, a)?;
+        let t_ge2gb = if prof {
+            let _ = crate::context::sync_device(client);
+            t_ge2gb_0.elapsed().as_secs_f64() * 1e3
+        } else {
+            0.0
+        };
+        let t_d2h_0 = std::time::Instant::now();
         let band_host = out.band_dev.to_vec(client)?;
+        let t_d2h = if prof {
+            t_d2h_0.elapsed().as_secs_f64() * 1e3
+        } else {
+            0.0
+        };
 
         let b = TWO_STAGE_BAND;
         let n_p = n - b;
@@ -1497,6 +1514,7 @@ fn gesvd_tall_or_square<F: Float + CubeElement + num_traits::Float>(
 
         // Overlap GPU Stage-1 `ormqr` panel prep (`extract_y` + `syrk` + `larft`) for BOTH Q_1
         // and P_1 with CPU Stage-2 `gb2bd_cpu` so the GPU runs while the CPU chases bulges.
+        let t_prep_0 = std::time::Instant::now();
         let (prep_left, prep_right) = if compute_vecs {
             let work_buf = RawBuf::new(out.work.handle(), out.work.len());
             let tauq_buf = RawBuf::new(out.tauq_dev.handle(), n);
@@ -1516,13 +1534,32 @@ fn gesvd_tall_or_square<F: Float + CubeElement + num_traits::Float>(
         } else {
             (None, None)
         };
+        let t_prep = if prof {
+            let _ = crate::context::sync_device(client);
+            t_prep_0.elapsed().as_secs_f64() * 1e3
+        } else {
+            0.0
+        };
 
         // Stage 2 (pipelined multi-threaded CPU AVX2): B_band = Q_2 * B * P_2^T.
+        let t_gb2bd_0 = std::time::Instant::now();
         let (d_f64, e_f64, bt_opt) = gb2bd_cpu(&band_host, n, b, compute_vecs);
+        let t_gb2bd = if prof {
+            t_gb2bd_0.elapsed().as_secs_f64() * 1e3
+        } else {
+            0.0
+        };
 
         // Bidiagonal SVD via GPU-resident half-spectrum Jordan-Wielandt Cuppen D&C.
+        let t_bsvd_0 = std::time::Instant::now();
         let (singular_values, vecs_opt) =
             bidiag_svd_gpu::<F>(client, m, &d_f64, &e_f64, compute_vecs)?;
+        let t_bsvd = if prof {
+            let _ = crate::context::sync_device(client);
+            t_bsvd_0.elapsed().as_secs_f64() * 1e3
+        } else {
+            0.0
+        };
 
         if !compute_vecs {
             return Ok(SvdResult {
@@ -1536,7 +1573,15 @@ fn gesvd_tall_or_square<F: Float + CubeElement + num_traits::Float>(
         let (bt_left, bt_right) = bt_opt.expect("compute_vecs produces (bt_left, bt_right)");
 
         // Stage 3a (Left): U <- Q_1 * (Q_2 * [U_B; 0]).
+        let t_ormsb_l_0 = std::time::Instant::now();
         ormsb_gpu::<F>(client, &bt_left, u_dev.raw_buf(), m, n);
+        let t_ormsb_l = if prof {
+            let _ = crate::context::sync_device(client);
+            t_ormsb_l_0.elapsed().as_secs_f64() * 1e3
+        } else {
+            0.0
+        };
+        let t_ormqr_l_0 = std::time::Instant::now();
         if let Some(ref prep) = prep_left {
             prep.apply(client, Transpose::NoTrans, u_dev.raw_buf(), 0, m, n);
         } else {
@@ -1557,9 +1602,23 @@ fn gesvd_tall_or_square<F: Float + CubeElement + num_traits::Float>(
                 m,
             );
         }
+        let t_ormqr_l = if prof {
+            let _ = crate::context::sync_device(client);
+            t_ormqr_l_0.elapsed().as_secs_f64() * 1e3
+        } else {
+            0.0
+        };
 
         // Stage 3b (Right): V <- P_1 * (P_2 * V_B), then Vt = V^T.
+        let t_ormsb_r_0 = std::time::Instant::now();
         ormsb_gpu::<F>(client, &bt_right, v_dev.raw_buf(), n, n);
+        let t_ormsb_r = if prof {
+            let _ = crate::context::sync_device(client);
+            t_ormsb_r_0.elapsed().as_secs_f64() * 1e3
+        } else {
+            0.0
+        };
+        let t_ormqr_r_0 = std::time::Instant::now();
         if let Some(ref prep) = prep_right {
             prep.apply(client, Transpose::NoTrans, v_dev.raw_buf(), b, n, n);
         } else if k_p > 0 {
@@ -1580,7 +1639,14 @@ fn gesvd_tall_or_square<F: Float + CubeElement + num_traits::Float>(
                 n,
             );
         }
+        let t_ormqr_r = if prof {
+            let _ = crate::context::sync_device(client);
+            t_ormqr_r_0.elapsed().as_secs_f64() * 1e3
+        } else {
+            0.0
+        };
 
+        let t_tr_0 = std::time::Instant::now();
         let vt_dev = DenseMatrix::<F>::uninit(client, n, n);
         let (gt, dt) = launch_config_1d(n * n);
         unsafe {
@@ -1593,6 +1659,30 @@ fn gesvd_tall_or_square<F: Float + CubeElement + num_traits::Float>(
                 n as u32,
                 n as u32,
                 n as u32,
+            );
+        }
+        if prof {
+            let _ = crate::context::sync_device(client);
+            let t_tr = t_tr_0.elapsed().as_secs_f64() * 1e3;
+            let tot = t_ge2gb
+                + t_d2h
+                + t_prep
+                + t_gb2bd
+                + t_bsvd
+                + t_ormsb_l
+                + t_ormqr_l
+                + t_ormsb_r
+                + t_ormqr_r
+                + t_tr;
+            let prec = if core::mem::size_of::<F>() == 4 {
+                "f32"
+            } else {
+                "f64"
+            };
+            println!(
+                "[SPECTRAL_PROFILE] gesvd({prec}, {m}x{n}, prep=({},{})): sum={tot:.3}ms | ge2gb={t_ge2gb:.3} d2h={t_d2h:.3} ormqr_prep={t_prep:.3} gb2bd={t_gb2bd:.3} bidiag_svd={t_bsvd:.3} ormsb_l={t_ormsb_l:.3} ormqr_l={t_ormqr_l:.3} ormsb_r={t_ormsb_r:.3} ormqr_r={t_ormqr_r:.3} tr={t_tr:.3}",
+                prep_left.is_some(),
+                prep_right.is_some(),
             );
         }
 

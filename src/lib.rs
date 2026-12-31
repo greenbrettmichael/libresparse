@@ -703,3 +703,9 @@ pub mod low_level {
     };
     pub use cubecl;
 }
+
+/// Temporary doc-hidden profiling toggle for capturing per-stage hardware breakdowns.
+#[doc(hidden)]
+pub fn set_spectral_profile(on: bool) {
+    two_stage::SPECTRAL_PROFILE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
