@@ -1,11 +1,9 @@
 /target
-Cargo.lock
 **/*.rs.bk
 *.pdb
 .DS_Store
 python/.venv/
 python/target/
-python/Cargo.lock
 **/__pycache__/
 *.pyc
 *.so

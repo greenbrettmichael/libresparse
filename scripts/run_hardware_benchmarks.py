@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import glob
+import hashlib
 import json
 import os
 import platform as py_platform
@@ -471,6 +472,72 @@ def discover_oneapi_env() -> tuple[str | None, dict[str, str]]:
     return None, env
 
 
+_COMPILER_VERSION_CACHE: dict[str, str] = {}
+
+
+def _compiler_version_fingerprint(compiler: str, env: dict[str, str] | None = None) -> str:
+    if compiler in _COMPILER_VERSION_CACHE:
+        return _COMPILER_VERSION_CACHE[compiler]
+    rc, out, err = run_capture([compiler, "--version"], env=env)
+    ver = (out or err).strip() if rc == 0 else "unknown"
+    _COMPILER_VERSION_CACHE[compiler] = ver
+    return ver
+
+
+def build_cached_native_exe(
+    label: str,
+    exe_name: str,
+    build_cmd_no_out: list[str],
+    source_files: list[Path],
+    tmp_dir: Path,
+    env: dict[str, str] | None = None,
+) -> tuple[Path | None, str | None]:
+    """Compile a native C++/ObjC++ baseline binary, reusing LIBRESPARSE_NATIVE_CACHE_DIR when set."""
+    cache_dir_env = os.environ.get("LIBRESPARSE_NATIVE_CACHE_DIR", "").strip()
+    if cache_dir_env:
+        cache_dir = Path(cache_dir_env)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        h = hashlib.sha256()
+        h.update(exe_name.encode("utf-8"))
+        h.update(b"\0")
+        h.update(_compiler_version_fingerprint(build_cmd_no_out[0], env=env).encode("utf-8"))
+        for arg in build_cmd_no_out:
+            h.update(b"\0")
+            h.update(arg.encode("utf-8"))
+        for src in source_files:
+            h.update(b"\0")
+            h.update(str(src.name).encode("utf-8"))
+            h.update(b"\0")
+            if src.exists():
+                h.update(src.read_bytes())
+        cached_exe = cache_dir / f"{exe_name}-{h.hexdigest()[:16]}"
+        if cached_exe.is_file() and os.access(cached_exe, os.X_OK):
+            print(f"\n>>> Reusing cached {label}: {cached_exe}", flush=True)
+            return cached_exe, None
+
+        tmp_exe = cache_dir / f".{cached_exe.name}.{os.getpid()}.tmp"
+        build_cmd = [*build_cmd_no_out, "-o", str(tmp_exe)]
+        print(f"\n>>> Building {label} (cache miss): {' '.join(build_cmd)}", flush=True)
+        rc, _, err = run_capture(build_cmd, env=env)
+        if rc != 0:
+            tmp_exe.unlink(missing_ok=True)
+            if err.strip():
+                print(err, file=sys.stderr, flush=True)
+            return None, err.strip().splitlines()[-1] if err.strip() else str(rc)
+        os.replace(tmp_exe, cached_exe)
+        return cached_exe, None
+
+    exe = tmp_dir / exe_name
+    build_cmd = [*build_cmd_no_out, "-o", str(exe)]
+    print(f"\n>>> Building {label}: {' '.join(build_cmd)}", flush=True)
+    rc, _, err = run_capture(build_cmd, env=env)
+    if rc != 0:
+        if err.strip():
+            print(err, file=sys.stderr, flush=True)
+        return None, err.strip().splitlines()[-1] if err.strip() else str(rc)
+    return exe, None
+
+
 def run_native_nvidia(
     only: list[str] | None, tmp_dir: Path, suite: str = "core"
 ) -> list[tuple[dict[str, Any], dict[str, dict[str, dict[str, Any]]]]]:
@@ -516,8 +583,8 @@ def run_native_nvidia(
         return [(meta, make_uniform_table(wids, "unavailable", reason))]
 
     has_cudss = Path("/usr/local/include/cudss.h").exists() or Path(f"{inc_dir}/cudss.h").exists()
-    exe = tmp_dir / "cross_hardware_cuda_baseline"
-    build_cmd = [
+    src_file = ROOT / "benches" / "cross_hardware_cuda_baseline.cpp"
+    build_cmd_no_out = [
         cxx,
         "-O3",
         "-std=c++17",
@@ -526,24 +593,26 @@ def run_native_nvidia(
         f"-I{inc_dir}",
         f"-L{lib_dir}",
         f"-Wl,-rpath,{lib_dir}",
-        str(ROOT / "benches" / "cross_hardware_cuda_baseline.cpp"),
+        str(src_file),
         "-lcudart",
         "-lcublas",
         "-lcusparse",
         "-lcusolver",
-        "-o",
-        str(exe),
     ]
     if has_cudss:
-        build_cmd.extend(["-DHAVE_CUDSS", "-I/usr/local/include", "-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib", "-lcudss"])
+        build_cmd_no_out.extend(
+            ["-DHAVE_CUDSS", "-I/usr/local/include", "-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib", "-lcudss"]
+        )
 
-    print(f"\n>>> Building native_cuda: {' '.join(build_cmd)}", flush=True)
-    rc, _, err = run_capture(build_cmd)
-    if rc != 0:
-        if err.strip():
-            print(err, file=sys.stderr, flush=True)
-        reason = f"Failed to compile native CUDA baseline: {err.strip().splitlines()[-1] if err.strip() else rc}"
-        return [(meta, make_uniform_table(wids, "error", reason))]
+    exe, err_msg = build_cached_native_exe(
+        "native_cuda",
+        "cross_hardware_cuda_baseline",
+        build_cmd_no_out,
+        [src_file, ROOT / "benches" / "cross_hardware_common.hpp"],
+        tmp_dir,
+    )
+    if exe is None:
+        return [(meta, make_uniform_table(wids, "error", f"Failed to compile native CUDA baseline: {err_msg}"))]
 
     out_file = tmp_dir / f"native_cuda_{suite}.json"
     run_cmd = [str(exe), "--suite", suite, "--json", str(out_file)]
@@ -588,8 +657,8 @@ def run_native_amd(
         print(f"\n>>> Skipping native_rocm: {reason}", flush=True)
         return [(rocm_meta, make_uniform_table(wids, "unavailable", reason))]
 
-    exe = tmp_dir / "cross_hardware_rocm_baseline"
-    build_cmd = [
+    src_file = ROOT / "benches" / "cross_hardware_rocm_baseline.cpp"
+    build_cmd_no_out = [
         cxx,
         "-O3",
         "-std=c++17",
@@ -597,24 +666,23 @@ def run_native_amd(
         "-Wextra",
         "-D__HIP_PLATFORM_AMD__",
         f"-I{rocm_inc}",
-        str(ROOT / "benches" / "cross_hardware_rocm_baseline.cpp"),
+        *(["-L/opt/rocm/lib"] if rocm_inc == Path("/opt/rocm/include") else []),
+        str(src_file),
         "-lamdhip64",
         "-lrocblas",
         "-lrocsparse",
         "-lrocsolver",
-        "-o",
-        str(exe),
     ]
-    if rocm_inc == Path("/opt/rocm/include"):
-        build_cmd.insert(-2, "-L/opt/rocm/lib")
 
-    print(f"\n>>> Building native_rocm: {' '.join(build_cmd)}", flush=True)
-    rc, _, err = run_capture(build_cmd)
-    if rc != 0:
-        if err.strip():
-            print(err, file=sys.stderr, flush=True)
-        reason = f"Failed to compile native ROCm baseline: {err.strip().splitlines()[-1] if err.strip() else rc}"
-        return [(rocm_meta, make_uniform_table(wids, "error", reason))]
+    exe, err_msg = build_cached_native_exe(
+        "native_rocm",
+        "cross_hardware_rocm_baseline",
+        build_cmd_no_out,
+        [src_file, ROOT / "benches" / "cross_hardware_common.hpp"],
+        tmp_dir,
+    )
+    if exe is None:
+        return [(rocm_meta, make_uniform_table(wids, "error", f"Failed to compile native ROCm baseline: {err_msg}"))]
 
     env = os.environ.copy()
     # RDNA3 APUs (gfx1103: Radeon 760M/780M) use gfx1100 Tensile kernels in Ubuntu ROCm rocBLAS packages.
@@ -691,8 +759,8 @@ def run_native_intel(
                     }
         return [(meta, table)]
 
-    exe = tmp_dir / "cross_hardware_intel_baseline"
-    build_cmd = [
+    src_file = ROOT / "benches" / "cross_hardware_intel_baseline.cpp"
+    build_cmd_no_out = [
         icpx,
         "-fsycl",
         "-O3",
@@ -700,17 +768,18 @@ def run_native_intel(
         "-Wall",
         "-Wextra",
         "-qmkl",
-        str(ROOT / "benches" / "cross_hardware_intel_baseline.cpp"),
-        "-o",
-        str(exe),
+        str(src_file),
     ]
-    print(f"\n>>> Building native_onemkl_gpu: {' '.join(build_cmd)}", flush=True)
-    rc, _, err = run_capture(build_cmd, env=oneapi_env)
-    if rc != 0:
-        if err.strip():
-            print(err, file=sys.stderr, flush=True)
-        reason = f"Failed to compile Intel oneMKL SYCL baseline: {err.strip().splitlines()[-1] if err.strip() else rc}"
-        return [(meta, make_uniform_table(wids, "error", reason))]
+    exe, err_msg = build_cached_native_exe(
+        "native_onemkl_gpu",
+        "cross_hardware_intel_baseline",
+        build_cmd_no_out,
+        [src_file, ROOT / "benches" / "cross_hardware_common.hpp"],
+        tmp_dir,
+        env=oneapi_env,
+    )
+    if exe is None:
+        return [(meta, make_uniform_table(wids, "error", f"Failed to compile Intel oneMKL SYCL baseline: {err_msg}"))]
 
     out_file = tmp_dir / f"native_onemkl_{suite}.json"
     run_cmd = [str(exe), "--suite", suite, "--json", str(out_file)]
@@ -757,8 +826,8 @@ def run_native_apple(
             (acc_meta, make_uniform_table(wids, "unavailable", reason)),
         ]
 
-    exe = tmp_dir / "cross_hardware_metal_baseline"
-    build_cmd = [
+    src_file = ROOT / "benches" / "cross_hardware_metal_baseline.mm"
+    build_cmd_no_out = [
         clangxx,
         "-O3",
         "-std=c++17",
@@ -773,16 +842,17 @@ def run_native_apple(
         "Foundation",
         "-framework",
         "Accelerate",
-        str(ROOT / "benches" / "cross_hardware_metal_baseline.mm"),
-        "-o",
-        str(exe),
+        str(src_file),
     ]
-    print(f"\n>>> Building Apple Metal/Accelerate baseline: {' '.join(build_cmd)}", flush=True)
-    rc, _, err = run_capture(build_cmd)
-    if rc != 0:
-        if err.strip():
-            print(err, file=sys.stderr, flush=True)
-        reason = f"Failed to compile Apple baseline: {err.strip().splitlines()[-1] if err.strip() else rc}"
+    exe, err_msg = build_cached_native_exe(
+        "Apple Metal/Accelerate baseline",
+        "cross_hardware_metal_baseline",
+        build_cmd_no_out,
+        [src_file, ROOT / "benches" / "cross_hardware_common.hpp"],
+        tmp_dir,
+    )
+    if exe is None:
+        reason = f"Failed to compile Apple baseline: {err_msg}"
         return [
             (mps_meta, make_uniform_table(wids, "error", reason)),
             (acc_meta, make_uniform_table(wids, "error", reason)),
