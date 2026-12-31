@@ -73,7 +73,7 @@ const SMALL_CB_MOFF: usize = 64;
 const PARENT_EXTEND_MAX_MOFF: usize = 192;
 const SUBTREE_MAX_NODES: usize = 24;
 const SUBTREE_MIN_ROOTS: usize = 64;
-const SOLVE_APEX_SMALL_COLS: usize = 64;
+const SOLVE_APEX_SMALL_COLS: usize = SMALL_SNODE_COLS;
 const SOLVE_TRSV_MAX_COLS: usize = 512;
 const SOLVE_TRSV_PANEL: usize = 32;
 const SOLVE_TRSV_SMEM_STRIDE: usize = SOLVE_TRSV_PANEL + 1;
@@ -548,8 +548,11 @@ fn smem_sym_swap<F: Float>(
 }
 
 /// Shared-memory `<= max_k x max_k` (`max_k <= 32`) Bunch–Kaufman helper ($P_s F_{00} P_s^T = L_s D_s L_s^T$)
-/// for 1 warp (32 threads). Accumulates inertia counts into `s_ctrl[3..6]` (caller zeroes once per CTA)
-/// and pre-populates `s_inv_d[0..k]` with `1 / d` (1x1) or `1 / det` (2x2 first col).
+/// for 1 warp (32 threads). When `use_plane` is enabled, the caller loads full symmetric `F_00`
+/// into `sm` (own row `tid`) and this helper runs exclusively in warp 0 (`tid < 32`) with strictly
+/// own-row SMEM accesses and warp shuffles — **zero `sync_cube()` barriers** inside the `j` loop,
+/// followed by one final `sync_cube()`. Accumulates inertia counts into `s_ctrl[3..6]` (caller
+/// zeroes once per CTA) and pre-populates `s_inv_d[0..k]` with `1 / d` (1x1) or `1 / det` (2x2).
 #[cube]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn smem_bk_factorize_32<F: Float>(
@@ -566,79 +569,298 @@ fn smem_bk_factorize_32<F: Float>(
     zero_tol: F,
     static_reg: F,
     #[comptime] use_plane: bool,
-    #[comptime] multi_warp: bool,
     #[comptime] max_k: usize,
     #[comptime] smem_stride: usize,
 ) {
     let zero = F::new(0.0_f32);
     let one = F::new(1.0_f32);
-    let mut j = 0usize;
-    while j < k {
-        let j_safe = if j < max_k { j } else { 0usize };
-        let j1_safe = if j + 1 < max_k { j + 1 } else { 0usize };
-        let mut mode = 0u32;
-        let mut sw_a = j;
-        let mut sw_b = j;
+    if comptime!(use_plane) {
+        if tid < 32usize {
+            let mut my_perm = tid as u32;
+            let mut my_d_diag = zero;
+            let mut my_d_sub = zero;
+            let mut my_d_type = 0u32;
+            let mut my_inv_d = zero;
+            let mut pos_cnt = 0u32;
+            let mut neg_cnt = 0u32;
+            let mut zero_cnt = 0u32;
 
-        if comptime!(use_plane) {
-            let d_jj = sm[j_safe * smem_stride + j_safe];
-            let ajj = F::abs(d_jj);
-            let v = if tid > j && tid < k {
-                F::abs(sm[j_safe * smem_stride + tid])
-            } else {
-                F::new(-1.0_f32)
-            };
-            let wmax = plane_max(v);
-            let cand = if v == wmax && tid > j && tid < k {
-                tid as u32
-            } else {
-                k as u32
-            };
-            let r_u32 = plane_min(cand);
-            let omega1 = if j + 1 < k { wmax } else { zero };
-            let r = if j + 1 < k { r_u32 as usize } else { j };
-            let r_safe = if r < max_k { r } else { 0usize };
-            let max_col = if omega1 > ajj { omega1 } else { ajj };
+            let mut j = 0usize;
+            while j < k {
+                let j_safe = if j < max_k { j } else { 0usize };
+                let j1_safe = if j + 1 < max_k { j + 1 } else { 0usize };
+                let mut mode = 0u32;
+                let mut sw_a = j;
+                let mut sw_b = j;
 
-            if max_col > zero_tol {
-                if ajj >= alpha * omega1 && ajj > zero_tol {
-                    mode = 1u32;
+                let col_j_val = if tid < k {
+                    sm[j_safe * smem_stride + tid]
                 } else {
-                    let vr = if tid >= j && tid < k && tid != r {
-                        if tid > r {
-                            F::abs(sm[r_safe * smem_stride + tid])
+                    zero
+                };
+                let d_jj = plane_shuffle(col_j_val, j as u32);
+                let ajj = F::abs(d_jj);
+                let v = if tid > j && tid < k {
+                    F::abs(col_j_val)
+                } else {
+                    F::new(-1.0_f32)
+                };
+                let wmax = plane_max(v);
+                let cand = if v == wmax && tid > j && tid < k {
+                    tid as u32
+                } else {
+                    k as u32
+                };
+                let r_u32 = plane_min(cand);
+                let omega1 = if j + 1 < k { wmax } else { zero };
+                let r = if j + 1 < k { r_u32 as usize } else { j };
+                let r_safe = if r < max_k { r } else { 0usize };
+                let max_col = if omega1 > ajj { omega1 } else { ajj };
+
+                if max_col > zero_tol {
+                    if ajj >= alpha * omega1 && ajj > zero_tol {
+                        mode = 1u32;
+                    } else {
+                        let col_r_val = if tid < k {
+                            sm[r_safe * smem_stride + tid]
                         } else {
-                            F::abs(sm[tid * smem_stride + r_safe])
+                            zero
+                        };
+                        let vr = if tid >= j && tid < k && tid != r {
+                            F::abs(col_r_val)
+                        } else {
+                            zero
+                        };
+                        let omega_r = plane_max(vr);
+                        let d_rr = plane_shuffle(col_r_val, r as u32);
+                        let arr = F::abs(d_rr);
+                        if arr >= alpha * omega_r && arr > zero_tol {
+                            mode = 1u32;
+                            sw_a = j;
+                            sw_b = r;
+                        } else {
+                            mode = 2u32;
+                            sw_a = j + 1;
+                            sw_b = r;
                         }
+                    }
+                }
+
+                if sw_a != sw_b {
+                    // Own-row symmetric permutation P * A * P^T (rows a <-> b across all cols 0..k,
+                    // then cols a <-> b locally within own row tid >= j) + my_perm swap.
+                    let mut c = 0usize;
+                    while c < k {
+                        let val = if tid < k {
+                            sm[c * smem_stride + tid]
+                        } else {
+                            zero
+                        };
+                        let va = plane_shuffle(val, sw_a as u32);
+                        let vb = plane_shuffle(val, sw_b as u32);
+                        if tid == sw_a {
+                            sm[c * smem_stride + tid] = vb;
+                        } else if tid == sw_b {
+                            sm[c * smem_stride + tid] = va;
+                        }
+                        c += 1;
+                    }
+                    if tid >= j && tid < k {
+                        let pa = sw_a * smem_stride + tid;
+                        let pb = sw_b * smem_stride + tid;
+                        let tmp = sm[pa];
+                        sm[pa] = sm[pb];
+                        sm[pb] = tmp;
+                    }
+                    let pa = plane_shuffle(my_perm, sw_a as u32);
+                    let pb = plane_shuffle(my_perm, sw_b as u32);
+                    if tid == sw_a {
+                        my_perm = pb;
+                    } else if tid == sw_b {
+                        my_perm = pa;
+                    }
+                }
+
+                if mode == 0u32 {
+                    let col_j = if tid < k {
+                        sm[j_safe * smem_stride + tid]
                     } else {
                         zero
                     };
-                    let omega_r = plane_max(vr);
-                    let d_rr = sm[r_safe * smem_stride + r_safe];
-                    let arr = F::abs(d_rr);
-                    if arr >= alpha * omega_r && arr > zero_tol {
-                        mode = 1u32;
-                        sw_a = j;
-                        sw_b = r;
+                    let diag_orig = plane_shuffle(col_j, j as u32);
+                    if static_reg > zero {
+                        let reg = if diag_orig < zero {
+                            zero - static_reg
+                        } else {
+                            static_reg
+                        };
+                        if tid == j {
+                            my_d_diag = reg;
+                            my_d_sub = zero;
+                            my_d_type = 1u32;
+                            my_inv_d = one / reg;
+                        }
+                        if tid == 0 {
+                            if reg > zero {
+                                pos_cnt += 1u32;
+                            } else {
+                                neg_cnt += 1u32;
+                            }
+                        }
                     } else {
-                        mode = 2u32;
-                        sw_a = j + 1;
-                        sw_b = r;
+                        if tid == j {
+                            my_d_diag = zero;
+                            my_d_sub = zero;
+                            my_d_type = 0u32;
+                            my_inv_d = zero;
+                        }
+                        if tid == 0 {
+                            zero_cnt += 1u32;
+                        }
                     }
+                    if tid == j {
+                        sm[j_safe * smem_stride + j_safe] = one;
+                    } else if tid > j && tid < k {
+                        sm[j_safe * smem_stride + tid] = zero;
+                    }
+                    j += 1;
+                } else if mode == 1u32 {
+                    let col_j = if tid < k {
+                        sm[j_safe * smem_stride + tid]
+                    } else {
+                        zero
+                    };
+                    let d = plane_shuffle(col_j, j as u32);
+                    let inv0 = if tid == 0 { one / d } else { zero };
+                    let inv_d = plane_shuffle(inv0, 0u32);
+                    if tid == j {
+                        my_d_diag = d;
+                        my_d_sub = zero;
+                        my_d_type = 1u32;
+                        my_inv_d = inv_d;
+                    }
+                    if tid == 0 {
+                        if d > zero {
+                            pos_cnt += 1u32;
+                        } else {
+                            neg_cnt += 1u32;
+                        }
+                    }
+                    let w_r = if tid > j && tid < k { col_j } else { zero };
+                    let l_r = w_r * inv_d;
+                    if tid == j {
+                        sm[j_safe * smem_stride + j_safe] = one;
+                    } else if tid > j && tid < k {
+                        sm[j_safe * smem_stride + tid] = l_r;
+                    }
+                    // Update full symmetric trailing submatrix [j+1..k, j+1..k] in own row.
+                    let mut c = j + 1;
+                    while c < k {
+                        let l_c = plane_shuffle(l_r, c as u32);
+                        if tid > j && tid < k {
+                            let pos = c * smem_stride + tid;
+                            sm[pos] -= w_r * l_c;
+                        }
+                        c += 1;
+                    }
+                    j += 1;
+                } else {
+                    let col_j0 = if tid < k {
+                        sm[j_safe * smem_stride + tid]
+                    } else {
+                        zero
+                    };
+                    let col_j1 = if tid < k {
+                        sm[j1_safe * smem_stride + tid]
+                    } else {
+                        zero
+                    };
+                    let a = plane_shuffle(col_j0, j as u32);
+                    let b = plane_shuffle(col_j0, (j + 1) as u32);
+                    let c_val = plane_shuffle(col_j1, (j + 1) as u32);
+                    let det = a * c_val - b * b;
+                    let inv0 = if tid == 0 { one / det } else { zero };
+                    let inv_det = plane_shuffle(inv0, 0u32);
+
+                    if tid == j {
+                        my_d_diag = a;
+                        my_d_sub = b;
+                        my_d_type = 2u32;
+                        my_inv_d = inv_det;
+                    } else if tid == j + 1 {
+                        my_d_diag = c_val;
+                        my_d_sub = b;
+                        my_d_type = 3u32;
+                        my_inv_d = zero;
+                    }
+                    if tid == 0 {
+                        if det < zero {
+                            pos_cnt += 1u32;
+                            neg_cnt += 1u32;
+                        } else if det > zero {
+                            if a + c_val > zero {
+                                pos_cnt += 2u32;
+                            } else {
+                                neg_cnt += 2u32;
+                            }
+                        } else if a + c_val > zero {
+                            pos_cnt += 1u32;
+                            zero_cnt += 1u32;
+                        } else if a + c_val < zero {
+                            neg_cnt += 1u32;
+                            zero_cnt += 1u32;
+                        } else {
+                            zero_cnt += 2u32;
+                        }
+                    }
+
+                    let w0 = if tid > j + 1 && tid < k { col_j0 } else { zero };
+                    let w1 = if tid > j + 1 && tid < k { col_j1 } else { zero };
+                    let l0 = (c_val * w0 - b * w1) * inv_det;
+                    let l1 = (a * w1 - b * w0) * inv_det;
+                    if tid == j {
+                        sm[j_safe * smem_stride + j_safe] = one;
+                    } else if tid == j + 1 {
+                        sm[j_safe * smem_stride + j1_safe] = zero;
+                        sm[j1_safe * smem_stride + j1_safe] = one;
+                    } else if tid > j + 1 && tid < k {
+                        sm[j_safe * smem_stride + tid] = l0;
+                        sm[j1_safe * smem_stride + tid] = l1;
+                    }
+                    // Update full symmetric trailing submatrix [j+2..k, j+2..k] in own row.
+                    let mut col = j + 2;
+                    while col < k {
+                        let lc0 = plane_shuffle(l0, col as u32);
+                        let lc1 = plane_shuffle(l1, col as u32);
+                        if tid > j + 1 && tid < k {
+                            let pos = col * smem_stride + tid;
+                            sm[pos] -= w0 * lc0 + w1 * lc1;
+                        }
+                        col += 1;
+                    }
+                    j += 2;
                 }
             }
-            if comptime!(multi_warp) {
-                if tid == 0 {
-                    s_ctrl[0] = mode;
-                    s_ctrl[1] = sw_a as u32;
-                    s_ctrl[2] = sw_b as u32;
-                }
-                sync_cube();
-                mode = s_ctrl[0];
-                sw_a = s_ctrl[1] as usize;
-                sw_b = s_ctrl[2] as usize;
+
+            if tid < k {
+                s_perm[tid] = my_perm;
+                s_d_diag[tid] = my_d_diag;
+                s_d_sub[tid] = my_d_sub;
+                s_d_type[tid] = my_d_type;
+                s_inv_d[tid] = my_inv_d;
             }
-        } else {
+            if tid == 0 {
+                s_ctrl[3] += pos_cnt;
+                s_ctrl[4] += neg_cnt;
+                s_ctrl[5] += zero_cnt;
+            }
+        }
+        sync_cube();
+    } else {
+        let mut j = 0usize;
+        while j < k {
+            let j_safe = if j < max_k { j } else { 0usize };
+            let j1_safe = if j + 1 < max_k { j + 1 } else { 0usize };
             if tid == 0 {
                 let d_jj = sm[j_safe * smem_stride + j_safe];
                 let ajj = F::abs(d_jj);
@@ -705,88 +927,58 @@ fn smem_bk_factorize_32<F: Float>(
                 }
             }
             sync_cube();
-            mode = s_ctrl[0];
-            sw_a = s_ctrl[1] as usize;
-            sw_b = s_ctrl[2] as usize;
-        }
+            let mode = s_ctrl[0];
+            let sw_a = s_ctrl[1] as usize;
+            let sw_b = s_ctrl[2] as usize;
 
-        if sw_a != sw_b {
-            smem_sym_swap(sm, s_perm, sw_a, sw_b, k, tid, smem_stride);
-            sync_cube();
-        }
+            if sw_a != sw_b {
+                smem_sym_swap(sm, s_perm, sw_a, sw_b, k, tid, smem_stride);
+                sync_cube();
+            }
 
-        if mode == 0u32 {
-            if tid == 0 {
-                let diag_orig = sm[j_safe * smem_stride + j_safe];
-                if static_reg > zero {
-                    let reg = if diag_orig < zero {
-                        zero - static_reg
+            if mode == 0u32 {
+                if tid == 0 {
+                    let diag_orig = sm[j_safe * smem_stride + j_safe];
+                    if static_reg > zero {
+                        let reg = if diag_orig < zero {
+                            zero - static_reg
+                        } else {
+                            static_reg
+                        };
+                        s_d_diag[j_safe] = reg;
+                        s_d_sub[j_safe] = zero;
+                        s_d_type[j_safe] = 1u32;
+                        if reg > zero {
+                            s_ctrl[3] += 1u32;
+                        } else {
+                            s_ctrl[4] += 1u32;
+                        }
                     } else {
-                        static_reg
-                    };
-                    s_d_diag[j_safe] = reg;
+                        s_d_diag[j_safe] = zero;
+                        s_d_sub[j_safe] = zero;
+                        s_d_type[j_safe] = 0u32;
+                        s_ctrl[5] += 1u32;
+                    }
+                    sm[j_safe * smem_stride + j_safe] = one;
+                }
+                if tid > j && tid < k {
+                    sm[j_safe * smem_stride + tid] = zero;
+                }
+                sync_cube();
+                j += 1;
+            } else if mode == 1u32 {
+                let d = sm[j_safe * smem_stride + j_safe];
+                let inv_d = s_inv_d[0];
+                if tid == 0 {
+                    s_d_diag[j_safe] = d;
                     s_d_sub[j_safe] = zero;
                     s_d_type[j_safe] = 1u32;
-                    if reg > zero {
+                    if d > zero {
                         s_ctrl[3] += 1u32;
                     } else {
                         s_ctrl[4] += 1u32;
                     }
-                } else {
-                    s_d_diag[j_safe] = zero;
-                    s_d_sub[j_safe] = zero;
-                    s_d_type[j_safe] = 0u32;
-                    s_ctrl[5] += 1u32;
                 }
-                sm[j_safe * smem_stride + j_safe] = one;
-            }
-            if tid > j && tid < k {
-                sm[j_safe * smem_stride + tid] = zero;
-            }
-            sync_cube();
-            j += 1;
-        } else if mode == 1u32 {
-            let d = sm[j_safe * smem_stride + j_safe];
-            let inv_d = if comptime!(use_plane) {
-                let inv0 = if tid == 0 { one / d } else { zero };
-                plane_shuffle(inv0, 0u32)
-            } else {
-                s_inv_d[0]
-            };
-            if tid == 0 {
-                s_d_diag[j_safe] = d;
-                s_d_sub[j_safe] = zero;
-                s_d_type[j_safe] = 1u32;
-                if d > zero {
-                    s_ctrl[3] += 1u32;
-                } else {
-                    s_ctrl[4] += 1u32;
-                }
-            }
-            if comptime!(use_plane) {
-                let w_r = if tid > j && tid < k {
-                    sm[j_safe * smem_stride + tid]
-                } else {
-                    zero
-                };
-                let l_r = w_r * inv_d;
-                if tid == 0 {
-                    sm[j_safe * smem_stride + j_safe] = one;
-                } else if tid > j && tid < k {
-                    sm[j_safe * smem_stride + tid] = l_r;
-                }
-                let mut c = j + 1;
-                while c < k {
-                    let l_c = plane_shuffle(l_r, c as u32);
-                    if tid > j && tid < k && c <= tid {
-                        let pos = c * smem_stride + tid;
-                        let cur = sm[pos];
-                        sm[pos] = cur - w_r * l_c;
-                    }
-                    c += 1;
-                }
-                sync_cube();
-            } else {
                 if tid > j && tid < k {
                     let w_i = sm[j_safe * smem_stride + tid];
                     sm[j_safe * smem_stride + tid] = w_i * inv_d;
@@ -809,96 +1001,91 @@ fn smem_bk_factorize_32<F: Float>(
                     }
                 }
                 sync_cube();
-            }
-            j += 1;
-        } else {
-            let a = sm[j_safe * smem_stride + j_safe];
-            let b = sm[j_safe * smem_stride + j1_safe];
-            let c_val = sm[j1_safe * smem_stride + j1_safe];
-            let det = a * c_val - b * b;
-            let inv_det = if comptime!(use_plane) {
-                let inv0 = if tid == 0 { one / det } else { zero };
-                plane_shuffle(inv0, 0u32)
+                j += 1;
             } else {
-                s_inv_d[0]
-            };
+                let a = sm[j_safe * smem_stride + j_safe];
+                let b = sm[j_safe * smem_stride + j1_safe];
+                let c_val = sm[j1_safe * smem_stride + j1_safe];
+                let det = a * c_val - b * b;
+                let inv_det = s_inv_d[0];
 
-            if tid == 0 {
-                s_d_diag[j_safe] = a;
-                s_d_sub[j_safe] = b;
-                s_d_type[j_safe] = 2u32;
-                s_d_diag[j1_safe] = c_val;
-                s_d_sub[j1_safe] = b;
-                s_d_type[j1_safe] = 3u32;
-                if det < zero {
-                    s_ctrl[3] += 1u32;
-                    s_ctrl[4] += 1u32;
-                } else if det > zero {
-                    if a + c_val > zero {
-                        s_ctrl[3] += 2u32;
+                if tid == 0 {
+                    s_d_diag[j_safe] = a;
+                    s_d_sub[j_safe] = b;
+                    s_d_type[j_safe] = 2u32;
+                    s_d_diag[j1_safe] = c_val;
+                    s_d_sub[j1_safe] = b;
+                    s_d_type[j1_safe] = 3u32;
+                    if det < zero {
+                        s_ctrl[3] += 1u32;
+                        s_ctrl[4] += 1u32;
+                    } else if det > zero {
+                        if a + c_val > zero {
+                            s_ctrl[3] += 2u32;
+                        } else {
+                            s_ctrl[4] += 2u32;
+                        }
+                    } else if a + c_val > zero {
+                        s_ctrl[3] += 1u32;
+                        s_ctrl[5] += 1u32;
+                    } else if a + c_val < zero {
+                        s_ctrl[4] += 1u32;
+                        s_ctrl[5] += 1u32;
                     } else {
-                        s_ctrl[4] += 2u32;
+                        s_ctrl[5] += 2u32;
                     }
-                } else if a + c_val > zero {
-                    s_ctrl[3] += 1u32;
-                    s_ctrl[5] += 1u32;
-                } else if a + c_val < zero {
-                    s_ctrl[4] += 1u32;
-                    s_ctrl[5] += 1u32;
-                } else {
-                    s_ctrl[5] += 2u32;
                 }
-            }
 
-            if tid > j + 1 && tid < k {
-                let w0 = sm[j_safe * smem_stride + tid];
-                let w1 = sm[j1_safe * smem_stride + tid];
-                sm[j_safe * smem_stride + tid] = (c_val * w0 - b * w1) * inv_det;
-                sm[j1_safe * smem_stride + tid] = (a * w1 - b * w0) * inv_det;
-            }
-            sync_cube();
-
-            if tid == 0 {
-                sm[j_safe * smem_stride + j_safe] = one;
-                sm[j_safe * smem_stride + j1_safe] = zero;
-                sm[j1_safe * smem_stride + j1_safe] = one;
-            }
-            if tid > j + 1 && tid < k {
-                let l0 = sm[j_safe * smem_stride + tid];
-                let l1 = sm[j1_safe * smem_stride + tid];
-                let w0 = a * l0 + b * l1;
-                let w1 = b * l0 + c_val * l1;
-                let mut col = j + 2;
-                while col <= tid {
-                    let lc0 = sm[j_safe * smem_stride + col];
-                    let lc1 = sm[j1_safe * smem_stride + col];
-                    let pos = col * smem_stride + tid;
-                    let cur = sm[pos];
-                    sm[pos] = cur - (w0 * lc0 + w1 * lc1);
-                    col += 1;
+                if tid > j + 1 && tid < k {
+                    let w0 = sm[j_safe * smem_stride + tid];
+                    let w1 = sm[j1_safe * smem_stride + tid];
+                    sm[j_safe * smem_stride + tid] = (c_val * w0 - b * w1) * inv_det;
+                    sm[j1_safe * smem_stride + tid] = (a * w1 - b * w0) * inv_det;
                 }
+                sync_cube();
+
+                if tid == 0 {
+                    sm[j_safe * smem_stride + j_safe] = one;
+                    sm[j_safe * smem_stride + j1_safe] = zero;
+                    sm[j1_safe * smem_stride + j1_safe] = one;
+                }
+                if tid > j + 1 && tid < k {
+                    let l0 = sm[j_safe * smem_stride + tid];
+                    let l1 = sm[j1_safe * smem_stride + tid];
+                    let w0 = a * l0 + b * l1;
+                    let w1 = b * l0 + c_val * l1;
+                    let mut col = j + 2;
+                    while col <= tid {
+                        let lc0 = sm[j_safe * smem_stride + col];
+                        let lc1 = sm[j1_safe * smem_stride + col];
+                        let pos = col * smem_stride + tid;
+                        let cur = sm[pos];
+                        sm[pos] = cur - (w0 * lc0 + w1 * lc1);
+                        col += 1;
+                    }
+                }
+                sync_cube();
+                j += 2;
             }
-            sync_cube();
-            j += 2;
         }
-    }
 
-    // Pre-invert 1/d and 1/det once per column for downstream off-diagonal solve.
-    if tid < k {
-        let dt = s_d_type[tid];
-        let tid1 = if tid + 1 < max_k { tid + 1 } else { 0usize };
-        s_inv_d[tid] = if dt == 1u32 {
-            one / s_d_diag[tid]
-        } else if dt == 2u32 {
-            let da = s_d_diag[tid];
-            let db = s_d_sub[tid];
-            let dc = s_d_diag[tid1];
-            one / (da * dc - db * db)
-        } else {
-            zero
-        };
+        // Pre-invert 1/d and 1/det once per column for downstream off-diagonal solve.
+        if tid < k {
+            let dt = s_d_type[tid];
+            let tid1 = if tid + 1 < max_k { tid + 1 } else { 0usize };
+            s_inv_d[tid] = if dt == 1u32 {
+                one / s_d_diag[tid]
+            } else if dt == 2u32 {
+                let da = s_d_diag[tid];
+                let db = s_d_sub[tid];
+                let dc = s_d_diag[tid1];
+                one / (da * dc - db * db)
+            } else {
+                zero
+            };
+        }
+        sync_cube();
     }
-    sync_cube();
 }
 
 /// Fused small-supernode (`ncols <= 32`) Bunch–Kaufman factorization + off-diagonal solve:
@@ -955,21 +1142,41 @@ fn batched_snode_bk_small_fused_kernel<F: Float + CubeElement>(
     let mut s_inv_d = Shared::<[F]>::new_slice(SMALL_SNODE_COLS);
     let mut s_ctrl = Shared::<[u32]>::new_slice(6usize);
 
-    if tid < k {
-        s_perm[tid] = tid as u32;
-        s_d_diag[tid] = zero;
-        s_d_sub[tid] = zero;
-        s_d_type[tid] = 0u32;
-        let mut c = 0usize;
-        while c <= tid {
-            sm[c * SMALL_SMEM_STRIDE + tid] = l_values[val_off + tid + c * nrows];
-            c += 1;
+    if comptime!(use_plane) {
+        if tid < k {
+            let mut c = 0usize;
+            while c < k {
+                let v = if c <= tid {
+                    l_values[val_off + tid + c * nrows]
+                } else {
+                    l_values[val_off + c + tid * nrows]
+                };
+                sm[c * SMALL_SMEM_STRIDE + tid] = v;
+                c += 1;
+            }
         }
+        if tid == 0 {
+            s_ctrl[3] = 0u32;
+            s_ctrl[4] = 0u32;
+            s_ctrl[5] = 0u32;
+        }
+    } else {
+        if tid < k {
+            s_perm[tid] = tid as u32;
+            s_d_diag[tid] = zero;
+            s_d_sub[tid] = zero;
+            s_d_type[tid] = 0u32;
+            let mut c = 0usize;
+            while c <= tid {
+                sm[c * SMALL_SMEM_STRIDE + tid] = l_values[val_off + tid + c * nrows];
+                c += 1;
+            }
+        }
+        if tid < 6 {
+            s_ctrl[tid] = 0u32;
+        }
+        sync_cube();
     }
-    if tid < 6 {
-        s_ctrl[tid] = 0u32;
-    }
-    sync_cube();
 
     smem_bk_factorize_32(
         &mut sm,
@@ -985,7 +1192,6 @@ fn batched_snode_bk_small_fused_kernel<F: Float + CubeElement>(
         zero_tol,
         static_reg,
         use_plane,
-        comptime!(num_threads > SMALL_SNODE_COLS),
         SMALL_SNODE_COLS,
         SMALL_SMEM_STRIDE,
     );
@@ -1125,6 +1331,8 @@ fn batched_ldlt_small_ext_panel_kernel<F: Float + CubeElement>(
     let smem_stride = comptime!(max_k + 1);
     let w_stride = comptime!(if fuse_schur {
         SMALL_CB_MOFF + 1
+    } else if num_threads > 128usize {
+        129usize
     } else {
         num_threads + 1
     });
@@ -1225,22 +1433,42 @@ fn batched_ldlt_small_ext_panel_kernel<F: Float + CubeElement>(
         e += 1;
     }
 
-    // 3. Load lower triangle of F_00 into SMEM and run Bunch-Kaufman factorization.
-    if tid < k {
-        s_perm[tid] = tid as u32;
-        s_d_diag[tid] = zero;
-        s_d_sub[tid] = zero;
-        s_d_type[tid] = 0u32;
-        let mut c = 0usize;
-        while c <= tid {
-            sm[c * smem_stride + tid] = l_values[val_off + tid + c * nrows];
-            c += 1;
+    // 3. Load F_00 into SMEM (full symmetric when use_plane, lower triangle otherwise) and run BK.
+    if comptime!(use_plane) {
+        if tid < k {
+            let mut c = 0usize;
+            while c < k {
+                let v = if c <= tid {
+                    l_values[val_off + tid + c * nrows]
+                } else {
+                    l_values[val_off + c + tid * nrows]
+                };
+                sm[c * smem_stride + tid] = v;
+                c += 1;
+            }
         }
+        if tid == 0 {
+            s_ctrl[3] = 0u32;
+            s_ctrl[4] = 0u32;
+            s_ctrl[5] = 0u32;
+        }
+    } else {
+        if tid < k {
+            s_perm[tid] = tid as u32;
+            s_d_diag[tid] = zero;
+            s_d_sub[tid] = zero;
+            s_d_type[tid] = 0u32;
+            let mut c = 0usize;
+            while c <= tid {
+                sm[c * smem_stride + tid] = l_values[val_off + tid + c * nrows];
+                c += 1;
+            }
+        }
+        if tid < 6 {
+            s_ctrl[tid] = 0u32;
+        }
+        sync_cube();
     }
-    if tid < 6 {
-        s_ctrl[tid] = 0u32;
-    }
-    sync_cube();
 
     smem_bk_factorize_32(
         &mut sm,
@@ -1256,7 +1484,6 @@ fn batched_ldlt_small_ext_panel_kernel<F: Float + CubeElement>(
         zero_tol,
         static_reg,
         use_plane,
-        comptime!(num_threads > SMALL_SNODE_COLS),
         max_k,
         smem_stride,
     );
@@ -1485,7 +1712,12 @@ fn batched_ldlt_small_ext_panel_kernel<F: Float + CubeElement>(
                     c0 += 4usize;
                 }
             }
-        } else {
+        } else if comptime!(num_threads <= 128usize) || tid < 128usize {
+            let r_step = comptime!(if num_threads > 128usize {
+                128usize
+            } else {
+                num_threads
+            });
             let mut r = tid;
             while r < m_off {
                 let mut j = 0usize;
@@ -1525,7 +1757,7 @@ fn batched_ldlt_small_ext_panel_kernel<F: Float + CubeElement>(
                         j2 += 1;
                     }
                 }
-                r += num_threads;
+                r += r_step;
             }
         }
     }
@@ -1730,19 +1962,34 @@ fn batched_ldlt_subtree_factorize_kernel<F: Float + CubeElement>(
             }
         }
 
-        // 3. Load lower triangle of F_00 into SMEM and run Bunch-Kaufman factorization.
-        if tid < k {
-            s_perm[tid] = tid as u32;
-            s_d_diag[tid] = zero;
-            s_d_sub[tid] = zero;
-            s_d_type[tid] = 0u32;
-            let mut c = 0usize;
-            while c <= tid {
-                sm[c * SMALL_SMEM_STRIDE + tid] = l_values[val_off + tid + c * nrows];
-                c += 1;
+        // 3. Load F_00 into SMEM (full symmetric when use_plane, lower triangle otherwise) and run BK.
+        if comptime!(use_plane) {
+            if tid < k {
+                let mut c = 0usize;
+                while c < k {
+                    let v = if c <= tid {
+                        l_values[val_off + tid + c * nrows]
+                    } else {
+                        l_values[val_off + c + tid * nrows]
+                    };
+                    sm[c * SMALL_SMEM_STRIDE + tid] = v;
+                    c += 1;
+                }
             }
+        } else {
+            if tid < k {
+                s_perm[tid] = tid as u32;
+                s_d_diag[tid] = zero;
+                s_d_sub[tid] = zero;
+                s_d_type[tid] = 0u32;
+                let mut c = 0usize;
+                while c <= tid {
+                    sm[c * SMALL_SMEM_STRIDE + tid] = l_values[val_off + tid + c * nrows];
+                    c += 1;
+                }
+            }
+            sync_cube();
         }
-        sync_cube();
 
         smem_bk_factorize_32(
             &mut sm,
@@ -1758,7 +2005,6 @@ fn batched_ldlt_subtree_factorize_kernel<F: Float + CubeElement>(
             zero_tol,
             static_reg,
             use_plane,
-            false,
             max_k,
             SMALL_SMEM_STRIDE,
         );
@@ -6947,7 +7193,7 @@ fn batched_ldlt_apex_fwd_bwd_kernel<F: Float>(
         let small_end = apex_tables[lvl * 3 + 1] as usize;
         let med_end = apex_tables[lvl * 3 + 2] as usize;
 
-        // 1a. Small supernodes (k <= 64): 8 warps process 8 independent supernodes in parallel.
+        // 1a. Small supernodes (k <= 32): 8 warps process 8 independent supernodes in parallel.
         let mut ni = small_start + warp;
         while ni < small_end {
             let s = apex_tables[node_meta_base + ni * 2] as usize;
@@ -6960,25 +7206,8 @@ fn batched_ldlt_apex_fwd_bwd_kernel<F: Float>(
             let fwd_off = snode_meta[base + 7] as usize;
             let m_off = nrows - k;
 
-            let r0 = lane;
-            let r1 = lane + 32usize;
-            let mut z0 = if r0 < k {
-                let orig = p_meta[(col_start + r0) * 2 + 1] as usize;
-                let mut v = y_work[col_start + orig];
-                let ps = apex_tables[pull_ptr_base + ptr_off + orig] as usize;
-                let pe = apex_tables[pull_ptr_base + ptr_off + orig + 1] as usize;
-                let mut pp = ps;
-                while pp < pe {
-                    let src_i = apex_tables[pull_src_base + pp] as usize;
-                    v -= fwd_work[src_i];
-                    pp += 1;
-                }
-                v
-            } else {
-                zero
-            };
-            let mut z1 = if r1 < k {
-                let orig = p_meta[(col_start + r1) * 2 + 1] as usize;
+            let mut z = if lane < k {
+                let orig = p_meta[(col_start + lane) * 2 + 1] as usize;
                 let mut v = y_work[col_start + orig];
                 let ps = apex_tables[pull_ptr_base + ptr_off + orig] as usize;
                 let pe = apex_tables[pull_ptr_base + ptr_off + orig + 1] as usize;
@@ -6993,30 +7222,16 @@ fn batched_ldlt_apex_fwd_bwd_kernel<F: Float>(
                 zero
             };
 
-            let k0 = if k < 32usize { k } else { 32usize };
             let mut c = 0usize;
-            while c < k0 {
-                let zc = plane_shuffle(z0, c as u32);
-                if r0 > c && r0 < k {
-                    z0 -= l_values[val_off + r0 + c * nrows] * zc;
-                }
-                if r1 < k {
-                    z1 -= l_values[val_off + r1 + c * nrows] * zc;
-                }
-                c += 1;
-            }
             while c < k {
-                let zc = plane_shuffle(z1, (c - 32usize) as u32);
-                if r1 > c && r1 < k {
-                    z1 -= l_values[val_off + r1 + c * nrows] * zc;
+                let zc = plane_shuffle(z, c as u32);
+                if lane > c && lane < k {
+                    z -= l_values[val_off + lane + c * nrows] * zc;
                 }
                 c += 1;
             }
-            if r0 < k {
-                y_work[col_start + r0] = z0;
-            }
-            if r1 < k {
-                y_work[col_start + r1] = z1;
+            if lane < k {
+                y_work[col_start + lane] = z;
             }
 
             let mut off_r0 = 0usize;
@@ -7024,15 +7239,8 @@ fn batched_ldlt_apex_fwd_bwd_kernel<F: Float>(
                 let r = off_r0 + lane;
                 let mut acc = zero;
                 let mut col = 0usize;
-                while col < k0 {
-                    let zc = plane_shuffle(z0, col as u32);
-                    if r < m_off {
-                        acc += l_values[val_off + (k + r) + col * nrows] * zc;
-                    }
-                    col += 1;
-                }
                 while col < k {
-                    let zc = plane_shuffle(z1, (col - 32usize) as u32);
+                    let zc = plane_shuffle(z, col as u32);
                     if r < m_off {
                         acc += l_values[val_off + (k + r) + col * nrows] * zc;
                     }
@@ -7534,7 +7742,7 @@ fn batched_ldlt_apex_fwd_bwd_kernel<F: Float>(
             mi += 1;
         }
 
-        // 3b. Small supernodes (k <= 64): 8 warps in parallel, register + plane_shuffle only.
+        // 3b. Small supernodes (k <= 32): 8 warps in parallel, register + plane_shuffle only.
         let mut ni = small_start + warp;
         while ni < small_end {
             let s = apex_tables[node_meta_base + ni * 2] as usize;
@@ -7546,10 +7754,11 @@ fn batched_ldlt_apex_fwd_bwd_kernel<F: Float>(
             let row_off = snode_meta[base + 5] as usize;
             let m_off = nrows - k;
 
-            let r0 = lane;
-            let r1 = lane + 32usize;
-            let z0 = if r0 < k { y_work[col_start + r0] } else { zero };
-            let z1 = if r1 < k { y_work[col_start + r1] } else { zero };
+            let z = if lane < k {
+                y_work[col_start + lane]
+            } else {
+                zero
+            };
             let next_lane = if lane + 1usize < 32usize {
                 (lane + 1usize) as u32
             } else {
@@ -7560,53 +7769,27 @@ fn batched_ldlt_apex_fwd_bwd_kernel<F: Float>(
             } else {
                 0u32
             };
-            let z0_next_w = plane_shuffle(z0, next_lane);
-            let z1_first = plane_shuffle(z1, 0u32);
-            let z0_next = if lane == 31usize { z1_first } else { z0_next_w };
-            let z0_prev = plane_shuffle(z0, prev_lane);
-            let z1_next = plane_shuffle(z1, next_lane);
-            let z1_prev_w = plane_shuffle(z1, prev_lane);
-            let z0_last = plane_shuffle(z0, 31u32);
-            let z1_prev = if lane == 0usize { z0_last } else { z1_prev_w };
+            let z_next = plane_shuffle(z, next_lane);
+            let z_prev = plane_shuffle(z, prev_lane);
 
-            let mut acc0 = zero;
-            if r0 < k {
-                let gi = col_start + r0;
+            let mut acc = zero;
+            if lane < k {
+                let gi = col_start + lane;
                 let dt = p_meta[gi * 2];
                 if dt == 1u32 {
-                    acc0 = z0 / d_data[gi * 2];
+                    acc = z / d_data[gi * 2];
                 } else if dt == 2u32 {
                     let a = d_data[gi * 2];
                     let b = d_data[gi * 2 + 1];
                     let c_val = d_data[(gi + 1) * 2];
                     let inv_det = one / (a * c_val - b * b);
-                    acc0 = (c_val * z0 - b * z0_next) * inv_det;
+                    acc = (c_val * z - b * z_next) * inv_det;
                 } else if dt == 3u32 {
                     let a = d_data[(gi - 1) * 2];
                     let b = d_data[(gi - 1) * 2 + 1];
                     let c_val = d_data[gi * 2];
                     let inv_det = one / (a * c_val - b * b);
-                    acc0 = (a * z0 - b * z0_prev) * inv_det;
-                }
-            }
-            let mut acc1 = zero;
-            if r1 < k {
-                let gi = col_start + r1;
-                let dt = p_meta[gi * 2];
-                if dt == 1u32 {
-                    acc1 = z1 / d_data[gi * 2];
-                } else if dt == 2u32 {
-                    let a = d_data[gi * 2];
-                    let b = d_data[gi * 2 + 1];
-                    let c_val = d_data[(gi + 1) * 2];
-                    let inv_det = one / (a * c_val - b * b);
-                    acc1 = (c_val * z1 - b * z1_next) * inv_det;
-                } else if dt == 3u32 {
-                    let a = d_data[(gi - 1) * 2];
-                    let b = d_data[(gi - 1) * 2 + 1];
-                    let c_val = d_data[gi * 2];
-                    let inv_det = one / (a * c_val - b * b);
-                    acc1 = (a * z1 - b * z1_prev) * inv_det;
+                    acc = (a * z - b * z_prev) * inv_det;
                 }
             }
 
@@ -7623,52 +7806,30 @@ fn batched_ldlt_apex_fwd_bwd_kernel<F: Float>(
                 if r_end > 32usize {
                     r_end = 32usize;
                 }
-                let col_off0 = val_off + (k + off_r0) + r0 * nrows;
-                let col_off1 = val_off + (k + off_r0) + r1 * nrows;
+                let col_off = val_off + (k + off_r0) + lane * nrows;
                 let mut dr = 0usize;
                 while dr < r_end {
                     let xv = plane_shuffle(x_val, dr as u32);
-                    if r0 < k {
-                        acc0 -= l_values[col_off0 + dr] * xv;
-                    }
-                    if r1 < k {
-                        acc1 -= l_values[col_off1 + dr] * xv;
+                    if lane < k {
+                        acc -= l_values[col_off + dr] * xv;
                     }
                     dr += 1;
                 }
                 off_r0 += 32usize;
             }
 
-            let k0 = if k < 32usize { k } else { 32usize };
-            if k > 32usize {
-                let k_hi = k - 32usize;
-                let mut cstep = 0usize;
-                while cstep < k_hi {
-                    let c = k - 1usize - cstep;
-                    let vc = plane_shuffle(acc1, (c - 32usize) as u32);
-                    if r1 < c {
-                        acc1 -= l_values[val_off + c + r1 * nrows] * vc;
-                    }
-                    acc0 -= l_values[val_off + c + r0 * nrows] * vc;
-                    cstep += 1;
-                }
-            }
             let mut cstep = 0usize;
-            while cstep < k0 {
-                let c = k0 - 1usize - cstep;
-                let vc = plane_shuffle(acc0, c as u32);
-                if r0 < c {
-                    acc0 -= l_values[val_off + c + r0 * nrows] * vc;
+            while cstep < k {
+                let c = k - 1usize - cstep;
+                let vc = plane_shuffle(acc, c as u32);
+                if lane < c {
+                    acc -= l_values[val_off + c + lane * nrows] * vc;
                 }
                 cstep += 1;
             }
-            if r0 < k {
-                let orig = p_meta[(col_start + r0) * 2 + 1] as usize;
-                y_work[col_start + orig] = acc0;
-            }
-            if r1 < k {
-                let orig = p_meta[(col_start + r1) * 2 + 1] as usize;
-                y_work[col_start + orig] = acc1;
+            if lane < k {
+                let orig = p_meta[(col_start + lane) * 2 + 1] as usize;
+                y_work[col_start + orig] = acc;
             }
 
             ni += 8usize;
@@ -8404,14 +8565,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
         let bk_smem_cols = bk_smem_cols_for::<F>(client, use_plane);
         let bk_panel_nb = bk_panel_nb_for::<F>(client);
 
-        let use_graph = default_graph_capture(client);
-        let (solve_max_nodes, solve_min_roots) = if !use_graph {
-            (160usize, 48usize)
-        } else if size_of::<F>() >= 8 {
-            (48usize, 64usize)
-        } else {
-            (96usize, 64usize)
-        };
+        let (solve_max_nodes, solve_min_roots) = (32usize, 32usize);
         let (fact_max_nodes, fact_min_roots) = (SUBTREE_MAX_NODES, SUBTREE_MIN_ROOTS);
 
         // Choose largest bottom cutoff K in 2..num_levels (strictly < num_levels so Schur root
@@ -8964,7 +9118,13 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                         SMALL_SNODE_COLS
                     };
                     let fuse_schur = level_max_moff <= SMALL_CB_MOFF;
-                    let num_threads = small_ext_threads_for::<F>(client, use_plane, max_k);
+                    let base_threads = small_ext_threads_for::<F>(client, use_plane, max_k);
+                    let num_threads =
+                        if !fuse_schur && use_plane && count <= 64 && base_threads == 128 {
+                            256usize
+                        } else {
+                            base_threads
+                        };
                     let kids_base = count * 4;
                     let mut parent_meta_vec = Vec::with_capacity(kids_base);
                     let mut child_pairs_raw: Vec<(u32, usize, usize)> = Vec::new();
@@ -9576,20 +9736,11 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                     && solve_start_lvl + 1 < num_levels
                 {
                     let is_f64 = size_of::<F>() >= 8;
-                    let use_graph = default_graph_capture(client);
-                    let (max_level_snodes, max_nodes, max_cum_nnz, per_launch_budget) =
-                        if !use_graph {
-                            (
-                                24usize,
-                                64usize,
-                                if is_f64 { 140_000usize } else { 200_000usize },
-                                if is_f64 { 12_000usize } else { 24_000usize },
-                            )
-                        } else if is_f64 {
-                            (2usize, 8usize, 32_000usize, 4_000usize)
-                        } else {
-                            (8usize, 24usize, 128_000usize, 20_000usize)
-                        };
+                    let (max_level_snodes, max_nodes, max_cum_nnz, per_launch_budget) = if is_f64 {
+                        (2usize, 16usize, 40_000usize, 8_000usize)
+                    } else {
+                        (8usize, 24usize, 128_000usize, 20_000usize)
+                    };
 
                     let mut apex_start = num_levels - 1;
                     let root_snodes = &symbolic.level_snodes[num_levels - 1];
@@ -9654,11 +9805,11 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                         if !ok {
                             break;
                         }
-                        // Up to 8 small supernodes (k <= 64) run in parallel across the apex CTA's 8 warps.
+                        // Up to 8 small supernodes (k <= 32) run in parallel across the apex CTA's 8 warps.
                         let small_extra = if small_cnt <= 8 {
                             0usize
                         } else {
-                            small_nnz.saturating_sub(max_small_nnz) / 8
+                            small_nnz.saturating_sub(max_small_nnz)
                         };
                         let med_extra = med_nnz.saturating_sub(max_med_nnz);
                         let extra_nnz = small_extra + med_extra;
@@ -10132,6 +10283,9 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
             (128, true, 16) => go!(128, true, 16),
             (128, true, 24) => go!(128, true, 24),
             (128, true, _) => go!(128, true, SMALL_SNODE_COLS),
+            (256, false, 16) => go!(256, false, 16),
+            (256, false, 24) => go!(256, false, 24),
+            (256, false, _) => go!(256, false, SMALL_SNODE_COLS),
             (128, false, 16) => go!(128, false, 16),
             (128, false, 24) => go!(128, false, 24),
             (128, false, _) => go!(128, false, SMALL_SNODE_COLS),
