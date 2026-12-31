@@ -947,43 +947,41 @@ mod cuda_tests {
 #[cfg(feature = "wgpu")]
 mod wgpu_tests {
     use super::*;
-    use cubecl::__private::Runtime as _;
-    use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
 
     #[test]
     fn wgpu_f32_device_containers() {
-        let client = <WgpuRuntime>::client(&WgpuDevice::default());
+        let client = crate::common::shared_wgpu_client();
         suite_device_containers::<f32>(&client);
     }
 
     #[test]
     fn wgpu_f32_blas1() {
-        let client = <WgpuRuntime>::client(&WgpuDevice::default());
+        let client = crate::common::shared_wgpu_client();
         suite_blas1::<f32>(&client);
     }
 
     #[test]
     fn wgpu_f32_csr_spmv() {
-        let client = <WgpuRuntime>::client(&WgpuDevice::default());
+        let client = crate::common::shared_wgpu_client();
         suite_csr_spmv::<f32>(&client);
     }
 
     #[test]
     fn wgpu_f32_pcg() {
-        let client = <WgpuRuntime>::client(&WgpuDevice::default());
+        let client = crate::common::shared_wgpu_client();
         suite_pcg::<f32>(&client);
     }
 
     #[test]
     fn wgpu_f32_error_handling() {
-        let client = <WgpuRuntime>::client(&WgpuDevice::default());
+        let client = crate::common::shared_wgpu_client();
         suite_error_handling::<f32>(&client);
     }
 
     #[cfg(feature = "wgpu-spirv")]
     #[test]
     fn wgpu_spirv_f64_pcg_and_blas1() {
-        let client = <WgpuRuntime>::client(&WgpuDevice::default());
+        let client = crate::common::shared_wgpu_client();
         suite_blas1::<f64>(&client);
         suite_csr_spmv::<f64>(&client);
         suite_pcg::<f64>(&client);

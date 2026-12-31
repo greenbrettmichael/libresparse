@@ -738,23 +738,28 @@ fn default_wgpu_runtime_options() -> cubecl::wgpu::RuntimeOptions {
 }
 
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
-fn ensure_wgpu_device_initialized(device: &cubecl::wgpu::WgpuDevice) {
+fn ensure_wgpu_device_initialized(
+    device: &cubecl::wgpu::WgpuDevice,
+) -> Option<cubecl::wgpu::WgpuSetup> {
     use std::sync::{Mutex, OnceLock};
 
     if matches!(device.kind, cubecl::wgpu::WgpuDeviceKind::Existing(_)) {
-        return;
+        return None;
     }
-    static INITIALIZED: OnceLock<Mutex<Vec<cubecl::wgpu::WgpuDevice>>> = OnceLock::new();
+    type Cache = Vec<(cubecl::wgpu::WgpuDevice, Option<cubecl::wgpu::WgpuSetup>)>;
+    static INITIALIZED: OnceLock<Mutex<Cache>> = OnceLock::new();
     let seen = INITIALIZED.get_or_init(|| Mutex::new(Vec::new()));
     let mut guard = seen.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.contains(device) {
-        return;
+    if let Some((_, setup)) = guard.iter().find(|(d, _)| d == device) {
+        return setup.clone();
     }
-    let _ = cubecl::wgpu::try_init_setup::<cubecl::wgpu::AutoGraphicsApi>(
+    let setup = cubecl::wgpu::try_init_setup::<cubecl::wgpu::AutoGraphicsApi>(
         device,
         default_wgpu_runtime_options(),
-    );
-    guard.push(device.clone());
+    )
+    .ok();
+    guard.push((device.clone(), setup.clone()));
+    setup
 }
 
 #[cfg(feature = "wgpu")]
@@ -788,7 +793,7 @@ impl GpuContext {
     /// A WGPU [`GpuContext`] bound to `device`.
     pub fn wgpu_device(device: cubecl::wgpu::WgpuDevice) -> Self {
         #[cfg(not(target_family = "wasm"))]
-        ensure_wgpu_device_initialized(&device);
+        let _ = ensure_wgpu_device_initialized(&device);
         Self::from_client(cubecl::wgpu::WgpuRuntime::<cubecl::wgpu::AutoCompiler>::client(&device))
     }
 
@@ -810,8 +815,9 @@ impl GpuContext {
         Self::from_client(cubecl::wgpu::WgpuRuntime::<cubecl::wgpu::AutoCompiler>::client(&dev))
     }
 
-    /// Initializes a fresh WGPU [`GpuContext`] and returns both the context and its underlying
-    /// [`cubecl::wgpu::WgpuSetup`] exposing the shared `wgpu::Device` and `wgpu::Queue`.
+    /// Initializes (or reuses) the default WGPU [`GpuContext`] and returns both the context and
+    /// its underlying [`cubecl::wgpu::WgpuSetup`] exposing the shared `wgpu::Device` and
+    /// `wgpu::Queue`.
     ///
     /// Commonly used when an application lets `libresparse` select the default graphics adapter
     /// and then needs `&setup.device` / `&setup.queue` for zero-copy `wgpu::Buffer` interop
@@ -823,10 +829,12 @@ impl GpuContext {
     #[cfg(not(target_family = "wasm"))]
     pub fn wgpu_with_setup() -> (Self, cubecl::wgpu::WgpuSetup) {
         let dev = cubecl::wgpu::WgpuDevice::default();
-        let setup = cubecl::wgpu::init_setup::<cubecl::wgpu::AutoGraphicsApi>(
-            &dev,
-            default_wgpu_runtime_options(),
-        );
+        let setup = ensure_wgpu_device_initialized(&dev).unwrap_or_else(|| {
+            cubecl::wgpu::init_setup::<cubecl::wgpu::AutoGraphicsApi>(
+                &dev,
+                default_wgpu_runtime_options(),
+            )
+        });
         let ctx = Self::from_client(
             cubecl::wgpu::WgpuRuntime::<cubecl::wgpu::AutoCompiler>::client(&dev),
         );
