@@ -64,28 +64,52 @@ fn supports_reg_panel32(client: &Client) -> bool {
         && hw.max_cube_dim.1 >= 32
 }
 
-/// Maximum panel height `h` supported by the 1024-thread 1-warp-per-column register-resident
-/// panel QR/LQ kernels on this device and precision (`0` if unsupported).
+/// Maximum panel height `h` and mode (`use_plane32`) supported by the 1024-thread 1-warp-per-column
+/// register-resident panel QR/LQ kernels on this device and precision (`(0, false)` if unsupported).
+///
+/// - When `use_plane32 == true` (fixed 32-lane warps such as NVIDIA/Apple): 1 `sync_cube()`/col.
+/// - When `use_plane32 == false` (portable 1024-thread SMEM reduction, e.g. Intel Mesa ANV SIMD8/16
+///   or AMD wave64): 3 `sync_cube()`/col, zero `plane_*` ops, zero global memory traffic across
+///   all 32 columns, `<= 12.8 KB` `f32` SMEM.
 #[inline]
-fn reg_panel_max_h<F: Float>(client: &Client) -> usize {
-    if !supports_reg_panel32(client) {
-        return 0;
-    }
-    let max_smem = client.properties().hardware.max_shared_memory_size as usize;
+fn reg_panel_config<F: Float>(client: &Client) -> (usize, bool) {
+    let hw = &client.properties().hardware;
+    let max_smem = hw.max_shared_memory_size as usize;
     let elem = size_of::<F>();
-    // SMEM: sv (2*max_h) + s_tau (32) + s_g (32*33) + s_t (32*33) = 2*max_h + 2144 elems.
-    let fixed = TWO_STAGE_BAND + 2 * TWO_STAGE_BAND * BAND_STRIDE;
-    if elem == 4 && max_smem >= (2 * 1024 + fixed) * elem {
-        1024
-    } else if max_smem >= (2 * 512 + fixed) * elem {
-        512
-    } else if max_smem >= (2 * 256 + fixed) * elem {
-        256
-    } else if max_smem >= (2 * 128 + fixed) * elem {
-        128
-    } else {
-        0
+    if supports_reg_panel32(client) {
+        // SMEM: sv (2*max_h) + s_tau (32) + s_g (32*33) + s_t (32*33) = 2*max_h + 2144 elems.
+        let fixed = TWO_STAGE_BAND + 2 * TWO_STAGE_BAND * BAND_STRIDE;
+        let max_h = if elem == 4 && max_smem >= (2 * 1024 + fixed) * elem {
+            1024
+        } else if max_smem >= (2 * 512 + fixed) * elem {
+            512
+        } else if max_smem >= (2 * 256 + fixed) * elem {
+            256
+        } else if max_smem >= (2 * 128 + fixed) * elem {
+            128
+        } else {
+            0
+        };
+        return (max_h, max_h > 0);
     }
+    if hw.max_units_per_cube >= 1024 && hw.max_cube_dim.0 >= 32 && hw.max_cube_dim.1 >= 32 {
+        // SMEM: sv (max_h) + s_dot_or_t (32*33) + s_g (32*33) + s_tau/s_top/s_c/s_c2 (4*32) + s_scalar (8)
+        //     = max_h + 2248 elems (`10.78 KB` for f32 max_h=512, `12.78 KB` for f32 max_h=1024).
+        let fixed = 4 * TWO_STAGE_BAND + 8 + 2 * TWO_STAGE_BAND * BAND_STRIDE;
+        let max_h = if elem == 4 && max_smem >= (1024 + fixed) * elem {
+            1024
+        } else if max_smem >= (512 + fixed) * elem {
+            512
+        } else if max_smem >= (256 + fixed) * elem {
+            256
+        } else if max_smem >= (128 + fixed) * elem {
+            128
+        } else {
+            0
+        };
+        return (max_h, false);
+    }
+    (0, false)
 }
 
 #[inline]
@@ -278,6 +302,297 @@ fn two_stage_reg_qr_and_gram<F: Float>(
     }
 }
 
+/// Portable 1024-thread (`32 x 32`) register-resident Householder QR + fused Gram `G = V^T V`
+/// builder with **zero `plane_*` operations** and **zero global memory traffic across all 32
+/// columns** (3 `sync_cube()` barriers/col, `10.8 KB` `f32` SMEM at `h <= 512`).
+///
+/// Safe on dynamic-subgroup GPUs such as Intel Mesa ANV (SIMD8/16/32) and AMD wave64.
+/// Reuses `s_dot` (`32 x 33`) as `s_t` after the loop finishes.
+#[cube]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
+fn two_stage_reg_qr_and_gram_portable<F: Float>(
+    reg: &Sequence<RuntimeCell<F>>,
+    sv: &mut Shared<[F]>,
+    s_tau: &mut Shared<[F]>,
+    s_g: &mut Shared<[F]>,
+    s_dot: &mut Shared<[F]>,
+    h: usize,
+    n_cols: usize,
+    jb: usize,
+    #[comptime] r_per_lane: usize,
+) {
+    let lane = UNIT_POS_X as usize;
+    let warp = UNIT_POS_Y as usize;
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
+
+    let mut s_top = Shared::<[F]>::new_slice(TWO_STAGE_BAND);
+    let mut s_c = Shared::<[F]>::new_slice(TWO_STAGE_BAND);
+    let mut s_c2 = Shared::<[F]>::new_slice(TWO_STAGE_BAND);
+    let mut s_scalar = Shared::<[F]>::new_slice(8usize);
+
+    // 0. Prefetch column 0's (alpha, max_abs, raw_sq) from warp 0's registers.
+    if jb > 0usize && warp == 0usize {
+        let v0 = reg.index(0usize).read();
+        if lane == 0usize {
+            s_scalar[0] = v0;
+        }
+        let mut n_max = select(lane < h, F::abs(v0), zero);
+        let mut n_sq = select(lane > 0usize && lane < h, v0 * v0, zero);
+        #[unroll]
+        for i in 1..r_per_lane {
+            let r = lane + i * 32usize;
+            let val = reg.index(i).read();
+            let valid = r < h;
+            n_max = F::max(n_max, select(valid, F::abs(val), zero));
+            n_sq += select(valid, val * val, zero);
+        }
+        s_c[lane] = n_max;
+        s_c2[lane] = n_sq;
+    }
+    sync_cube();
+
+    let mut c = 0usize;
+    while c < jb {
+        // 1. Warp c computes Householder (beta, tau, v_scale) from prefetched s_c/s_c2,
+        //    scales its registers, and writes v_c into sv[0..h].
+        if warp == c {
+            let mut blk_max = zero;
+            let mut sq0 = zero;
+            let mut sq1 = zero;
+            let mut sq2 = zero;
+            let mut sq3 = zero;
+            let mut q = 0usize;
+            while q < 32usize {
+                let m0 = F::max(s_c[q], s_c[q + 1usize]);
+                let m1 = F::max(s_c[q + 2usize], s_c[q + 3usize]);
+                blk_max = F::max(blk_max, F::max(m0, m1));
+                sq0 += s_c2[q];
+                sq1 += s_c2[q + 1usize];
+                sq2 += s_c2[q + 2usize];
+                sq3 += s_c2[q + 3usize];
+                q += 4usize;
+            }
+            let blk_raw_sq = (sq0 + sq1) + (sq2 + sq3);
+            let alpha = s_scalar[0];
+
+            if blk_max == zero || (blk_max >= F::new(1e-12_f32) && blk_max <= F::new(1e12_f32)) {
+                let mut tau_c = zero;
+                let mut v_scale = zero;
+                let mut beta = alpha;
+                if blk_max != zero && blk_raw_sq != zero {
+                    let norm = F::sqrt(alpha * alpha + blk_raw_sq);
+                    beta = select(alpha >= zero, zero - norm, norm);
+                    tau_c = (beta - alpha) / beta;
+                    v_scale = one / (alpha - beta);
+                }
+                if lane == 0usize {
+                    s_tau[c] = tau_c;
+                    s_scalar[4] = zero;
+                }
+                let v0 = reg.index(0usize).read();
+                if tau_c != zero {
+                    let scaled0 = v0 * v_scale;
+                    let nv0 = select(lane == c, beta, select(lane > c && lane < h, scaled0, v0));
+                    reg.index(0usize).store(nv0);
+                    sv[lane] = select(lane == c, one, select(lane > c && lane < h, scaled0, zero));
+                    #[unroll]
+                    for i in 1..r_per_lane {
+                        let r = lane + i * 32usize;
+                        let scaled = reg.index(i).read() * v_scale;
+                        reg.index(i).store(scaled);
+                        if r < h {
+                            sv[r] = scaled;
+                        }
+                    }
+                } else {
+                    let nv0 = select(lane > c && lane < h, zero, v0);
+                    reg.index(0usize).store(nv0);
+                    #[unroll]
+                    for i in 1..r_per_lane {
+                        reg.index(i).store(zero);
+                    }
+                }
+            } else if lane == 0usize {
+                s_scalar[1] = blk_max;
+                s_scalar[4] = one;
+            }
+        }
+        sync_cube();
+
+        // Workgroup-uniform extreme-scale fallback (rarely taken).
+        if s_scalar[4] != zero {
+            let blk_max = s_scalar[1];
+            let inv_scale = one / blk_max;
+            if warp == c {
+                let v0 = reg.index(0usize).read();
+                let s0 = v0 * inv_scale;
+                let mut scaled_sq = select(lane > c && lane < h, s0 * s0, zero);
+                #[unroll]
+                for i in 1..r_per_lane {
+                    let r = lane + i * 32usize;
+                    let s = reg.index(i).read() * inv_scale;
+                    scaled_sq += select(r < h, s * s, zero);
+                }
+                s_c2[lane] = scaled_sq;
+            }
+            sync_cube();
+            if warp == c {
+                let mut blk_sq = zero;
+                let mut q = 0usize;
+                while q < 32usize {
+                    blk_sq += s_c2[q];
+                    q += 1usize;
+                }
+                let alpha = s_scalar[0];
+                let mut tau_c = zero;
+                let mut v_scale = zero;
+                let mut beta = alpha;
+                if blk_sq != zero {
+                    let alpha_s = alpha * inv_scale;
+                    let norm = blk_max * F::sqrt(alpha_s * alpha_s + blk_sq);
+                    beta = select(alpha >= zero, zero - norm, norm);
+                    tau_c = (beta - alpha) / beta;
+                    v_scale = one / (alpha - beta);
+                }
+                if lane == 0usize {
+                    s_tau[c] = tau_c;
+                }
+                let v0 = reg.index(0usize).read();
+                if tau_c != zero {
+                    let scaled0 = v0 * v_scale;
+                    let nv0 = select(lane == c, beta, select(lane > c && lane < h, scaled0, v0));
+                    reg.index(0usize).store(nv0);
+                    sv[lane] = select(lane == c, one, select(lane > c && lane < h, scaled0, zero));
+                    #[unroll]
+                    for i in 1..r_per_lane {
+                        let r = lane + i * 32usize;
+                        let scaled = reg.index(i).read() * v_scale;
+                        reg.index(i).store(scaled);
+                        if r < h {
+                            sv[r] = scaled;
+                        }
+                    }
+                } else {
+                    let nv0 = select(lane > c && lane < h, zero, v0);
+                    reg.index(0usize).store(nv0);
+                    #[unroll]
+                    for i in 1..r_per_lane {
+                        reg.index(i).store(zero);
+                    }
+                }
+            }
+            sync_cube();
+        }
+
+        // 2. All warps w != c compute partial dot products into s_dot[w * 33 + lane].
+        let tau_c = s_tau[c];
+        if tau_c != zero {
+            if warp < c {
+                let v0 = reg.index(0usize).read();
+                let mut acc = select(lane >= c && lane < h, v0 * sv[lane], zero);
+                #[unroll]
+                for i in 1..r_per_lane {
+                    let r = lane + i * 32usize;
+                    if r < h {
+                        acc = fma(reg.index(i).read(), sv[r], acc);
+                    }
+                }
+                s_dot[warp * BAND_STRIDE + lane] = acc;
+            } else if warp > c && warp < n_cols {
+                let v0 = reg.index(0usize).read();
+                if lane == c {
+                    s_top[warp] = v0;
+                }
+                let mut acc = select(lane > c && lane < h, sv[lane] * v0, zero);
+                #[unroll]
+                for i in 1..r_per_lane {
+                    let r = lane + i * 32usize;
+                    if r < h {
+                        acc = fma(sv[r], reg.index(i).read(), acc);
+                    }
+                }
+                s_dot[warp * BAND_STRIDE + lane] = acc;
+            }
+        }
+        sync_cube();
+
+        // 3. Reduce dots in SMEM, write s_g[c, w], apply H_c to reg, and prefetch column c + 1.
+        let next_c = c + 1usize;
+        if tau_c != zero && warp < c {
+            if lane == 0usize {
+                let base = warp * BAND_STRIDE;
+                let mut d0 = zero;
+                let mut d1 = zero;
+                let mut d2 = zero;
+                let mut d3 = zero;
+                let mut q = 0usize;
+                while q < 32usize {
+                    d0 += s_dot[base + q];
+                    d1 += s_dot[base + q + 1usize];
+                    d2 += s_dot[base + q + 2usize];
+                    d3 += s_dot[base + q + 3usize];
+                    q += 4usize;
+                }
+                s_g[c * BAND_STRIDE + warp] = (d0 + d1) + (d2 + d3);
+            }
+        } else if warp > c && warp < n_cols {
+            if tau_c != zero {
+                let base = warp * BAND_STRIDE;
+                let mut d0 = zero;
+                let mut d1 = zero;
+                let mut d2 = zero;
+                let mut d3 = zero;
+                let mut q = 0usize;
+                while q < 32usize {
+                    d0 += s_dot[base + q];
+                    d1 += s_dot[base + q + 1usize];
+                    d2 += s_dot[base + q + 2usize];
+                    d3 += s_dot[base + q + 3usize];
+                    q += 4usize;
+                }
+                let factor = tau_c * (s_top[warp] + ((d0 + d1) + (d2 + d3)));
+                let v0 = reg.index(0usize).read();
+                let new_v0 = select(
+                    lane == c,
+                    v0 - factor,
+                    select(lane > c && lane < h, fma(zero - factor, sv[lane], v0), v0),
+                );
+                reg.index(0usize).store(new_v0);
+                #[unroll]
+                for i in 1..r_per_lane {
+                    let r = lane + i * 32usize;
+                    if r < h {
+                        let cur = reg.index(i).read();
+                        reg.index(i).store(fma(zero - factor, sv[r], cur));
+                    }
+                }
+            }
+            if warp == next_c && next_c < jb {
+                let nv0 = reg.index(0usize).read();
+                if lane == next_c {
+                    s_scalar[0] = nv0;
+                }
+                let mut n_max = select(lane >= next_c && lane < h, F::abs(nv0), zero);
+                let mut n_sq = select(lane > next_c && lane < h, nv0 * nv0, zero);
+                #[unroll]
+                for i in 1..r_per_lane {
+                    let r = lane + i * 32usize;
+                    let val = reg.index(i).read();
+                    let valid = r < h;
+                    n_max = F::max(n_max, select(valid, F::abs(val), zero));
+                    n_sq += select(valid, val * val, zero);
+                }
+                s_c[lane] = n_max;
+                s_c2[lane] = n_sq;
+            }
+        }
+        sync_cube();
+
+        c += 1usize;
+    }
+}
+
 /// Warp-0 compact-WY upper-triangular `T` builder from fused `s_tau` and `s_g` (0 barriers).
 #[cube]
 #[allow(clippy::collapsible_if)]
@@ -380,7 +695,9 @@ fn copy_sym_full_pad_kernel<F: Float>(
 }
 
 /// Register-resident 1-warp-per-column panel Householder QR + fused Gram + compact-WY `T` builder
-/// for `sy2sb` (5 storage buffers, `CubeDim::new_2d(32, 32)` = 1024 threads, 1 barrier/column).
+/// for `sy2sb` (5 storage buffers, `CubeDim::new_2d(32, 32)` = 1024 threads):
+/// - `use_plane32 == true`: 1 barrier/col via warp-32 plane ops.
+/// - `use_plane32 == false`: 3 barriers/col via SMEM reduction (0 plane ops, 0 global bounce).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn sy2sb_panel_qr_reg_kernel<F: Float>(
@@ -398,6 +715,7 @@ fn sy2sb_panel_qr_reg_kernel<F: Float>(
     jb_u32: u32,
     jb_pad_u32: u32,
     #[comptime] r_per_lane: usize,
+    #[comptime] use_plane32: bool,
 ) {
     let lane = UNIT_POS_X as usize;
     let warp = UNIT_POS_Y as usize;
@@ -415,7 +733,8 @@ fn sy2sb_panel_qr_reg_kernel<F: Float>(
     let zero = F::new(0.0_f32);
     let one = F::new(1.0_f32);
 
-    let mut sv = Shared::<[F]>::new_slice(comptime!(2usize * max_h));
+    let sv_len = comptime!(if use_plane32 { 2usize * max_h } else { max_h });
+    let mut sv = Shared::<[F]>::new_slice(sv_len);
     let mut s_tau = Shared::<[F]>::new_slice(TWO_STAGE_BAND);
     let mut s_g = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
     let mut s_t = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
@@ -434,11 +753,17 @@ fn sy2sb_panel_qr_reg_kernel<F: Float>(
         reg.push(RuntimeCell::new(val));
     }
 
-    // 2. Register-resident 1-barrier/column Householder QR + fused Gram G = V^T V.
-    two_stage_reg_qr_and_gram::<F>(
-        &reg, &mut sv, &mut s_tau, &mut s_g, m_p, b_cols, jb, r_per_lane,
-    );
-    sync_cube();
+    // 2. Register-resident Householder QR + fused Gram G = V^T V.
+    if comptime!(use_plane32) {
+        two_stage_reg_qr_and_gram::<F>(
+            &reg, &mut sv, &mut s_tau, &mut s_g, m_p, b_cols, jb, r_per_lane,
+        );
+        sync_cube();
+    } else {
+        two_stage_reg_qr_and_gram_portable::<F>(
+            &reg, &mut sv, &mut s_tau, &mut s_g, &mut s_t, m_p, b_cols, jb, r_per_lane,
+        );
+    }
 
     // 3. Coalesced store of tau, A, and unit-lower V (including padded rows/cols).
     if tid < jb {
@@ -1359,7 +1684,7 @@ pub(crate) fn sy2sb_gpu<F: Float + CubeElement + num_traits::Float>(
     let tau_len = (n - b).next_multiple_of(4).max(1);
     let tau_dev = DeviceVec::<F>::zeros(client, tau_len);
 
-    let reg_max_h = reg_panel_max_h::<F>(client);
+    let (reg_max_h, reg_plane32) = reg_panel_config::<F>(client);
 
     let max_pm_pad = (n - b).next_multiple_of(4);
     let max_tiles = (n - b).div_ceil(32).max(1);
@@ -1421,6 +1746,7 @@ pub(crate) fn sy2sb_gpu<F: Float + CubeElement + num_traits::Float>(
                     jb as u32,
                     jb_pad as u32,
                     r_per_lane,
+                    reg_plane32,
                 );
             }
         } else {
@@ -1609,8 +1935,9 @@ pub(crate) fn sy2sb_gpu<F: Float + CubeElement + num_traits::Float>(
         t_extract += tp4.elapsed().as_secs_f64() * 1e3;
         let tot = t_copy + t_panel_qr + t_gemm_p + t_finish_w + t_trail + t_extract;
         let prec = if size_of::<F>() == 4 { "f32" } else { "f64" };
+        let max_u = client.properties().hardware.max_units_per_cube;
         println!(
-            "[SPECTRAL_PROFILE] sy2sb({prec}, n={n}, iters={n_iters}, reg_max_h={reg_max_h}): total={tot:.3}ms | copy={t_copy:.3} panel_qr={t_panel_qr:.3} gemm_p={t_gemm_p:.3} finish_w={t_finish_w:.3} trail={t_trail:.3} extract={t_extract:.3}"
+            "[SPECTRAL_PROFILE] sy2sb({prec}, n={n}, iters={n_iters}, reg_max_h={reg_max_h}, plane32={reg_plane32}, max_u={max_u}): total={tot:.3}ms | copy={t_copy:.3} panel_qr={t_panel_qr:.3} gemm_p={t_gemm_p:.3} finish_w={t_finish_w:.3} trail={t_trail:.3} extract={t_extract:.3}"
         );
     }
 
@@ -3564,6 +3891,10 @@ pub(crate) fn sb2st_cpu<F: Float + num_traits::Float>(
 /// Inner SMEM-fused register-tiled Stage-2 block application `Z_sub -= V * (T * (V^T * Z_sub))`
 /// shared by both [`ormsb_wave_kernel`] (multi-wave, high-SM GPUs) and
 /// [`ormsb_single_launch_kernel`] (single-launch, low-CU iGPUs).
+///
+/// Loads `V` (`32 x 33`) and `T` (`32 x 33`) into bank-conflict-free SMEM once and reuses them
+/// across `sub_tiles` consecutive `sub_col_tile`-column slabs (`col_tile = sub_tiles * sub_col_tile`),
+/// cutting global `V+T` bandwidth by `sub_tiles`x while staying within `14.4 KB` `f32` SMEM.
 #[cube]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn ormsb_apply_block<F: Float>(
@@ -3578,12 +3909,14 @@ fn ormsb_apply_block<F: Float>(
     bi: usize,
     ldz: usize,
     ncols: usize,
-    #[comptime] col_tile: usize,
+    #[comptime] sub_col_tile: usize,
+    #[comptime] sub_tiles: usize,
 ) {
     let tid = UNIT_POS_X as usize;
     let rx = tid & 31usize;
     let ty = tid >> 5usize;
     let zero = F::new(0.0_f32);
+    let z_stride = comptime!(2usize * TWO_STAGE_BAND + 1usize); // 65 (bank-conflict-free)
 
     let m_base = bi * 4usize;
     let r0 = meta[m_base] as usize;
@@ -3594,248 +3927,252 @@ fn ormsb_apply_block<F: Float>(
     let bb = comptime!(TWO_STAGE_BAND * TWO_STAGE_BAND);
     let vt_base = blk_idx * 2usize * bb;
 
-    // 1. Load V_packed (32 x 32) into padded s_v (32 x 33) and T (32 x 32) into s_t.
+    // 1. Load V_packed (32 x 32) and T (32 x 32) ONCE into bank-conflict-free padded SMEM (32 x 33).
     let mut i = tid;
     while i < bb {
         let j_v = i & 31usize;
         let t_v = i >> 5usize;
-        s_v[t_v * BAND_STRIDE + j_v] = vt_data[vt_base + i];
-        s_t[i] = vt_data[vt_base + bb + i];
+        let pad_idx = t_v * BAND_STRIDE + j_v;
+        s_v[pad_idx] = vt_data[vt_base + i];
+        s_t[pad_idx] = vt_data[vt_base + bb + i];
         i += 128usize;
     }
 
-    // 2. Load Z[r0..r0+h, c0..c0+col_tile] into s_z (coalesced along rows).
-    let z_total = comptime!(2usize * TWO_STAGE_BAND * col_tile);
-    let mut iz = tid;
-    while iz < z_total {
-        let r = iz & 63usize;
-        let dc = iz >> 6usize;
-        let col = c0 + dc;
-        s_z[iz] = if r < h && col < ncols {
-            z[(r0 + r) + col * ldz]
+    let z_total = comptime!(2usize * TWO_STAGE_BAND * sub_col_tile);
+    let t_split = if rx + 1usize < m { rx + 1usize } else { m };
+    let r_a = rx;
+    let r_b = rx + 32usize;
+
+    let mut st = 0usize;
+    while st < sub_tiles {
+        let c_sub = c0 + st * sub_col_tile;
+
+        // 2. Load Z[r0..r0+h, c_sub..c_sub+sub_col_tile] into padded s_z (coalesced along rows).
+        let mut iz = tid;
+        while iz < z_total {
+            let r = iz & 63usize;
+            let dc = iz >> 6usize;
+            let col = c_sub + dc;
+            s_z[dc * z_stride + r] = if r < h && col < ncols {
+                z[(r0 + r) + col * ldz]
+            } else {
+                zero
+            };
+            iz += 128usize;
+        }
+        sync_cube();
+
+        if comptime!(sub_col_tile == 16usize) {
+            let dc0 = ty * 4usize;
+            let dc1 = dc0 + 1usize;
+            let dc2 = dc0 + 2usize;
+            let dc3 = dc0 + 3usize;
+            let z0_base = dc0 * z_stride;
+            let z1_base = dc1 * z_stride;
+            let z2_base = dc2 * z_stride;
+            let z3_base = dc3 * z_stride;
+            let w0_base = dc0 * BAND_STRIDE;
+            let w1_base = dc1 * BAND_STRIDE;
+            let w2_base = dc2 * BAND_STRIDE;
+            let w3_base = dc3 * BAND_STRIDE;
+
+            // 3. W = V^T * Z_tile (`m x 16`), 4 columns per thread (4× reuse of s_v).
+            let mut w0 = zero;
+            let mut w1 = zero;
+            let mut w2 = zero;
+            let mut w3 = zero;
+            if rx < m {
+                let v_col = rx * BAND_STRIDE;
+                let mut j = 0usize;
+                while j < TWO_STAGE_BAND {
+                    let v = s_v[v_col + j];
+                    let r = rx + j;
+                    w0 = fma(v, s_z[z0_base + r], w0);
+                    w1 = fma(v, s_z[z1_base + r], w1);
+                    w2 = fma(v, s_z[z2_base + r], w2);
+                    w3 = fma(v, s_z[z3_base + r], w3);
+                    j += 1usize;
+                }
+            }
+            s_w[w0_base + rx] = w0;
+            s_w[w1_base + rx] = w1;
+            s_w[w2_base + rx] = w2;
+            s_w[w3_base + rx] = w3;
+            sync_cube();
+
+            // 4. Y = T * W (`m x 16`, upper-triangular T), 4 columns per thread (4× reuse of s_t).
+            let mut y0 = zero;
+            let mut y1 = zero;
+            let mut y2 = zero;
+            let mut y3 = zero;
+            if rx < m {
+                let mut q = rx;
+                while q < m {
+                    let tv = s_t[q * BAND_STRIDE + rx];
+                    y0 = fma(tv, s_w[w0_base + q], y0);
+                    y1 = fma(tv, s_w[w1_base + q], y1);
+                    y2 = fma(tv, s_w[w2_base + q], y2);
+                    y3 = fma(tv, s_w[w3_base + q], y3);
+                    q += 1usize;
+                }
+            }
+            sync_cube();
+            s_w[w0_base + rx] = y0;
+            s_w[w1_base + rx] = y1;
+            s_w[w2_base + rx] = y2;
+            s_w[w3_base + rx] = y3;
+            sync_cube();
+
+            // 5. Branchless Z_tile -= V * Y split into [0..t_split) for r_a and [t_split..m) for r_b.
+            let mut za0 = s_z[z0_base + r_a];
+            let mut za1 = s_z[z1_base + r_a];
+            let mut za2 = s_z[z2_base + r_a];
+            let mut za3 = s_z[z3_base + r_a];
+            let mut zb0 = s_z[z0_base + r_b];
+            let mut zb1 = s_z[z1_base + r_b];
+            let mut zb2 = s_z[z2_base + r_b];
+            let mut zb3 = s_z[z3_base + r_b];
+            let mut t = 0usize;
+            while t < t_split {
+                let nv = zero - s_v[t * BAND_STRIDE + (rx - t)];
+                za0 = fma(nv, s_w[w0_base + t], za0);
+                za1 = fma(nv, s_w[w1_base + t], za1);
+                za2 = fma(nv, s_w[w2_base + t], za2);
+                za3 = fma(nv, s_w[w3_base + t], za3);
+                t += 1usize;
+            }
+            while t < m {
+                let nv = zero - s_v[t * BAND_STRIDE + (r_b - t)];
+                zb0 = fma(nv, s_w[w0_base + t], zb0);
+                zb1 = fma(nv, s_w[w1_base + t], zb1);
+                zb2 = fma(nv, s_w[w2_base + t], zb2);
+                zb3 = fma(nv, s_w[w3_base + t], zb3);
+                t += 1usize;
+            }
+            let col0 = c_sub + dc0;
+            let col1 = c_sub + dc1;
+            let col2 = c_sub + dc2;
+            let col3 = c_sub + dc3;
+            if r_a < h {
+                if col0 < ncols {
+                    z[(r0 + r_a) + col0 * ldz] = za0;
+                }
+                if col1 < ncols {
+                    z[(r0 + r_a) + col1 * ldz] = za1;
+                }
+                if col2 < ncols {
+                    z[(r0 + r_a) + col2 * ldz] = za2;
+                }
+                if col3 < ncols {
+                    z[(r0 + r_a) + col3 * ldz] = za3;
+                }
+            }
+            if r_b < h {
+                if col0 < ncols {
+                    z[(r0 + r_b) + col0 * ldz] = zb0;
+                }
+                if col1 < ncols {
+                    z[(r0 + r_b) + col1 * ldz] = zb1;
+                }
+                if col2 < ncols {
+                    z[(r0 + r_b) + col2 * ldz] = zb2;
+                }
+                if col3 < ncols {
+                    z[(r0 + r_b) + col3 * ldz] = zb3;
+                }
+            }
         } else {
-            zero
-        };
-        iz += 128usize;
-    }
-    sync_cube();
+            // f64 path (sub_col_tile = 8): 2 columns per thread.
+            let dc0 = ty * 2usize;
+            let dc1 = dc0 + 1usize;
+            let z0_base = dc0 * z_stride;
+            let z1_base = dc1 * z_stride;
+            let w0_base = dc0 * BAND_STRIDE;
+            let w1_base = dc1 * BAND_STRIDE;
 
-    if comptime!(col_tile == 16usize) {
-        let dc0 = ty * 4usize;
-        let dc1 = dc0 + 1usize;
-        let dc2 = dc0 + 2usize;
-        let dc3 = dc0 + 3usize;
-        let z0_base = dc0 * 64usize;
-        let z1_base = dc1 * 64usize;
-        let z2_base = dc2 * 64usize;
-        let z3_base = dc3 * 64usize;
-        let w0_base = dc0 * TWO_STAGE_BAND;
-        let w1_base = dc1 * TWO_STAGE_BAND;
-        let w2_base = dc2 * TWO_STAGE_BAND;
-        let w3_base = dc3 * TWO_STAGE_BAND;
-
-        // 3. W = V^T * Z_tile (`m x 16`), 4 columns per thread (4× reuse of s_v).
-        let mut w0 = zero;
-        let mut w1 = zero;
-        let mut w2 = zero;
-        let mut w3 = zero;
-        if rx < m {
-            let v_col = rx * BAND_STRIDE;
-            let mut j = 0usize;
-            while j < TWO_STAGE_BAND {
-                let v = s_v[v_col + j];
-                let r = rx + j;
-                w0 = fma(v, s_z[z0_base + r], w0);
-                w1 = fma(v, s_z[z1_base + r], w1);
-                w2 = fma(v, s_z[z2_base + r], w2);
-                w3 = fma(v, s_z[z3_base + r], w3);
-                j += 1usize;
+            let mut w0 = zero;
+            let mut w1 = zero;
+            if rx < m {
+                let v_col = rx * BAND_STRIDE;
+                let mut j = 0usize;
+                while j < TWO_STAGE_BAND {
+                    let v = s_v[v_col + j];
+                    let r = rx + j;
+                    w0 = fma(v, s_z[z0_base + r], w0);
+                    w1 = fma(v, s_z[z1_base + r], w1);
+                    j += 1usize;
+                }
             }
-        }
-        s_w[w0_base + rx] = w0;
-        s_w[w1_base + rx] = w1;
-        s_w[w2_base + rx] = w2;
-        s_w[w3_base + rx] = w3;
-        sync_cube();
+            s_w[w0_base + rx] = w0;
+            s_w[w1_base + rx] = w1;
+            sync_cube();
 
-        // 4. Y = T * W (`m x 16`, upper-triangular T), 4 columns per thread (4× reuse of s_t).
-        let mut y0 = zero;
-        let mut y1 = zero;
-        let mut y2 = zero;
-        let mut y3 = zero;
-        if rx < m {
-            let mut q = rx;
-            while q < m {
-                let tv = s_t[q * TWO_STAGE_BAND + rx];
-                y0 = fma(tv, s_w[w0_base + q], y0);
-                y1 = fma(tv, s_w[w1_base + q], y1);
-                y2 = fma(tv, s_w[w2_base + q], y2);
-                y3 = fma(tv, s_w[w3_base + q], y3);
-                q += 1usize;
+            let mut y0 = zero;
+            let mut y1 = zero;
+            if rx < m {
+                let mut q = rx;
+                while q < m {
+                    let tv = s_t[q * BAND_STRIDE + rx];
+                    y0 = fma(tv, s_w[w0_base + q], y0);
+                    y1 = fma(tv, s_w[w1_base + q], y1);
+                    q += 1usize;
+                }
             }
-        }
-        sync_cube();
-        s_w[w0_base + rx] = y0;
-        s_w[w1_base + rx] = y1;
-        s_w[w2_base + rx] = y2;
-        s_w[w3_base + rx] = y3;
-        sync_cube();
+            sync_cube();
+            s_w[w0_base + rx] = y0;
+            s_w[w1_base + rx] = y1;
+            sync_cube();
 
-        // 5. Z_tile -= V * Y fusing complementary rows r_a = rx and r_b = rx + 32:
-        //    t <= rx updates r_a, t > rx updates r_b -> every lane does m active iterations.
-        let r_a = rx;
-        let r_b = rx + 32usize;
-        let mut za0 = s_z[z0_base + r_a];
-        let mut za1 = s_z[z1_base + r_a];
-        let mut za2 = s_z[z2_base + r_a];
-        let mut za3 = s_z[z3_base + r_a];
-        let mut zb0 = s_z[z0_base + r_b];
-        let mut zb1 = s_z[z1_base + r_b];
-        let mut zb2 = s_z[z2_base + r_b];
-        let mut zb3 = s_z[z3_base + r_b];
-        let mut t = 0usize;
-        while t < m {
-            let yt0 = s_w[w0_base + t];
-            let yt1 = s_w[w1_base + t];
-            let yt2 = s_w[w2_base + t];
-            let yt3 = s_w[w3_base + t];
-            if t <= rx {
+            let mut za0 = s_z[z0_base + r_a];
+            let mut za1 = s_z[z1_base + r_a];
+            let mut zb0 = s_z[z0_base + r_b];
+            let mut zb1 = s_z[z1_base + r_b];
+            let mut t = 0usize;
+            while t < t_split {
                 let nv = zero - s_v[t * BAND_STRIDE + (rx - t)];
-                za0 = fma(nv, yt0, za0);
-                za1 = fma(nv, yt1, za1);
-                za2 = fma(nv, yt2, za2);
-                za3 = fma(nv, yt3, za3);
-            } else {
+                za0 = fma(nv, s_w[w0_base + t], za0);
+                za1 = fma(nv, s_w[w1_base + t], za1);
+                t += 1usize;
+            }
+            while t < m {
                 let nv = zero - s_v[t * BAND_STRIDE + (r_b - t)];
-                zb0 = fma(nv, yt0, zb0);
-                zb1 = fma(nv, yt1, zb1);
-                zb2 = fma(nv, yt2, zb2);
-                zb3 = fma(nv, yt3, zb3);
+                zb0 = fma(nv, s_w[w0_base + t], zb0);
+                zb1 = fma(nv, s_w[w1_base + t], zb1);
+                t += 1usize;
             }
-            t += 1usize;
-        }
-        let col0 = c0 + dc0;
-        let col1 = c0 + dc1;
-        let col2 = c0 + dc2;
-        let col3 = c0 + dc3;
-        if r_a < h {
-            if col0 < ncols {
-                z[(r0 + r_a) + col0 * ldz] = za0;
+            let col0 = c_sub + dc0;
+            let col1 = c_sub + dc1;
+            if r_a < h {
+                if col0 < ncols {
+                    z[(r0 + r_a) + col0 * ldz] = za0;
+                }
+                if col1 < ncols {
+                    z[(r0 + r_a) + col1 * ldz] = za1;
+                }
             }
-            if col1 < ncols {
-                z[(r0 + r_a) + col1 * ldz] = za1;
-            }
-            if col2 < ncols {
-                z[(r0 + r_a) + col2 * ldz] = za2;
-            }
-            if col3 < ncols {
-                z[(r0 + r_a) + col3 * ldz] = za3;
+            if r_b < h {
+                if col0 < ncols {
+                    z[(r0 + r_b) + col0 * ldz] = zb0;
+                }
+                if col1 < ncols {
+                    z[(r0 + r_b) + col1 * ldz] = zb1;
+                }
             }
         }
-        if r_b < h {
-            if col0 < ncols {
-                z[(r0 + r_b) + col0 * ldz] = zb0;
-            }
-            if col1 < ncols {
-                z[(r0 + r_b) + col1 * ldz] = zb1;
-            }
-            if col2 < ncols {
-                z[(r0 + r_b) + col2 * ldz] = zb2;
-            }
-            if col3 < ncols {
-                z[(r0 + r_b) + col3 * ldz] = zb3;
-            }
-        }
-    } else {
-        // f64 path (col_tile = 8): 2 columns per thread.
-        let dc0 = ty * 2usize;
-        let dc1 = dc0 + 1usize;
-        let z0_base = dc0 * 64usize;
-        let z1_base = dc1 * 64usize;
-        let w0_base = dc0 * TWO_STAGE_BAND;
-        let w1_base = dc1 * TWO_STAGE_BAND;
 
-        let mut w0 = zero;
-        let mut w1 = zero;
-        if rx < m {
-            let v_col = rx * BAND_STRIDE;
-            let mut j = 0usize;
-            while j < TWO_STAGE_BAND {
-                let v = s_v[v_col + j];
-                let r = rx + j;
-                w0 = fma(v, s_z[z0_base + r], w0);
-                w1 = fma(v, s_z[z1_base + r], w1);
-                j += 1usize;
-            }
+        if st + 1usize < sub_tiles {
+            sync_cube();
         }
-        s_w[w0_base + rx] = w0;
-        s_w[w1_base + rx] = w1;
-        sync_cube();
-
-        let mut y0 = zero;
-        let mut y1 = zero;
-        if rx < m {
-            let mut q = rx;
-            while q < m {
-                let tv = s_t[q * TWO_STAGE_BAND + rx];
-                y0 = fma(tv, s_w[w0_base + q], y0);
-                y1 = fma(tv, s_w[w1_base + q], y1);
-                q += 1usize;
-            }
-        }
-        sync_cube();
-        s_w[w0_base + rx] = y0;
-        s_w[w1_base + rx] = y1;
-        sync_cube();
-
-        let r_a = rx;
-        let r_b = rx + 32usize;
-        let mut za0 = s_z[z0_base + r_a];
-        let mut za1 = s_z[z1_base + r_a];
-        let mut zb0 = s_z[z0_base + r_b];
-        let mut zb1 = s_z[z1_base + r_b];
-        let mut t = 0usize;
-        while t < m {
-            let yt0 = s_w[w0_base + t];
-            let yt1 = s_w[w1_base + t];
-            if t <= rx {
-                let nv = zero - s_v[t * BAND_STRIDE + (rx - t)];
-                za0 = fma(nv, yt0, za0);
-                za1 = fma(nv, yt1, za1);
-            } else {
-                let nv = zero - s_v[t * BAND_STRIDE + (r_b - t)];
-                zb0 = fma(nv, yt0, zb0);
-                zb1 = fma(nv, yt1, zb1);
-            }
-            t += 1usize;
-        }
-        let col0 = c0 + dc0;
-        let col1 = c0 + dc1;
-        if r_a < h {
-            if col0 < ncols {
-                z[(r0 + r_a) + col0 * ldz] = za0;
-            }
-            if col1 < ncols {
-                z[(r0 + r_a) + col1 * ldz] = za1;
-            }
-        }
-        if r_b < h {
-            if col0 < ncols {
-                z[(r0 + r_b) + col0 * ldz] = zb0;
-            }
-            if col1 < ncols {
-                z[(r0 + r_b) + col1 * ldz] = zb1;
-            }
-        }
+        st += 1usize;
     }
 }
 
 /// SMEM-fused register-tiled batched wavefront back-transform kernel (3 storage buffers).
 ///
-/// Grid: `(ceil(ncols / col_tile), num_blocks_in_wave, 1)`, Workgroup: `128` threads (`32 × 4`).
+/// Grid: `(ceil(ncols / (sub_col_tile * sub_tiles)), num_blocks_in_wave, 1)`, Workgroup: `128`.
 /// Shared memory:
-/// - `f32` (`col_tile = 16`): `32*33 + 32*32 + 64*16 + 32*16 = 3616` floats = `14.1 KB <= 16 KB` WGSL.
-/// - `f64` (`col_tile = 8`):  `32*33 + 32*32 + 64*8  + 32*8  = 2848` doubles = `22.25 KB <= 32 KB`.
+/// - `f32` (`sub_col_tile = 16`): `32*33 + 32*33 + 16*65 + 16*33 = 3680` floats = `14.38 KB <= 16 KB`.
+/// - `f64` (`sub_col_tile = 8`):  `32*33 + 32*33 + 8*65  + 8*33  = 2896` doubles = `22.63 KB <= 32 KB`.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn ormsb_wave_kernel<F: Float>(
@@ -3845,28 +4182,42 @@ fn ormsb_wave_kernel<F: Float>(
     ldz_u32: u32,
     ncols_u32: u32,
     wave_meta_off_u32: u32,
-    #[comptime] col_tile: usize,
+    #[comptime] sub_col_tile: usize,
+    #[comptime] sub_tiles: usize,
 ) {
+    let col_tile = comptime!(sub_col_tile * sub_tiles);
     let c0 = (CUBE_POS_X as usize) * col_tile;
     let bi = (wave_meta_off_u32 as usize) + (CUBE_POS_Y as usize);
     let ldz = ldz_u32 as usize;
     let ncols = ncols_u32 as usize;
-    let bb = comptime!(TWO_STAGE_BAND * TWO_STAGE_BAND);
 
     let mut s_v = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
-    let mut s_t = Shared::<[F]>::new_slice(bb);
-    let mut s_z = Shared::<[F]>::new_slice(comptime!(2usize * TWO_STAGE_BAND * col_tile));
-    let mut s_w = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * col_tile));
+    let mut s_t = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
+    let mut s_z =
+        Shared::<[F]>::new_slice(comptime!((2usize * TWO_STAGE_BAND + 1usize) * sub_col_tile));
+    let mut s_w = Shared::<[F]>::new_slice(comptime!(BAND_STRIDE * sub_col_tile));
 
     ormsb_apply_block::<F>(
-        z, vt_data, meta, &mut s_v, &mut s_t, &mut s_z, &mut s_w, c0, bi, ldz, ncols, col_tile,
+        z,
+        vt_data,
+        meta,
+        &mut s_v,
+        &mut s_t,
+        &mut s_z,
+        &mut s_w,
+        c0,
+        bi,
+        ldz,
+        ncols,
+        sub_col_tile,
+        sub_tiles,
     );
 }
 
-/// Single-launch Stage-2 back-transform kernel for low-CU iGPUs (3 storage buffers, `14.1 KB` `f32`
-/// SMEM): each CTA owns a disjoint `col_tile`-column slice of `Z` and loops through all blocks in
-/// topological `wave_meta` order, eliminating 31+ wave launch barriers and keeping each CTA's `Z`
-/// slice resident in L1/L2 cache.
+/// Single-launch Stage-2 back-transform kernel for low-CU iGPUs (3 storage buffers, `14.38 KB`
+/// `f32` SMEM): each CTA owns a disjoint `sub_col_tile * sub_tiles`-column slice of `Z` and loops
+/// through all blocks in topological `wave_meta` order, eliminating 31+ wave barriers and cutting
+/// `V+T` global memory bandwidth by `sub_tiles`x.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn ormsb_single_launch_kernel<F: Float>(
@@ -3876,23 +4227,37 @@ fn ormsb_single_launch_kernel<F: Float>(
     ldz_u32: u32,
     ncols_u32: u32,
     total_blks_u32: u32,
-    #[comptime] col_tile: usize,
+    #[comptime] sub_col_tile: usize,
+    #[comptime] sub_tiles: usize,
 ) {
+    let col_tile = comptime!(sub_col_tile * sub_tiles);
     let c0 = (CUBE_POS_X as usize) * col_tile;
     let ldz = ldz_u32 as usize;
     let ncols = ncols_u32 as usize;
     let total_blks = total_blks_u32 as usize;
-    let bb = comptime!(TWO_STAGE_BAND * TWO_STAGE_BAND);
 
     let mut s_v = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
-    let mut s_t = Shared::<[F]>::new_slice(bb);
-    let mut s_z = Shared::<[F]>::new_slice(comptime!(2usize * TWO_STAGE_BAND * col_tile));
-    let mut s_w = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * col_tile));
+    let mut s_t = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
+    let mut s_z =
+        Shared::<[F]>::new_slice(comptime!((2usize * TWO_STAGE_BAND + 1usize) * sub_col_tile));
+    let mut s_w = Shared::<[F]>::new_slice(comptime!(BAND_STRIDE * sub_col_tile));
 
     let mut bi = 0usize;
     while bi < total_blks {
         ormsb_apply_block::<F>(
-            z, vt_data, meta, &mut s_v, &mut s_t, &mut s_z, &mut s_w, c0, bi, ldz, ncols, col_tile,
+            z,
+            vt_data,
+            meta,
+            &mut s_v,
+            &mut s_t,
+            &mut s_z,
+            &mut s_w,
+            c0,
+            bi,
+            ldz,
+            ncols,
+            sub_col_tile,
+            sub_tiles,
         );
         sync_cube();
         bi += 1usize;
@@ -3956,12 +4321,20 @@ pub(crate) fn ormsb_uploaded_gpu<F: Float + CubeElement + num_traits::Float>(
     let meta_buf = RawBuf::new(&bt.meta_handle, bt.meta_len);
     let total_blks = bt.meta_len / 4;
 
-    let col_tile: usize = if is_f32 { 16 } else { 8 };
-    let num_col_tiles = ncols.div_ceil(col_tile) as u32;
+    let sub_col_tile: usize = if is_f32 { 16 } else { 8 };
     let hw = &client.properties().hardware;
-    let use_single_launch = (hw.plane_size_min < 32
-        || hw.num_streaming_multiprocessors.is_some_and(|sm| sm <= 16))
-        && bt.waves.len() > 1;
+    let low_cu =
+        hw.plane_size_min < 32 || hw.num_streaming_multiprocessors.is_some_and(|sm| sm <= 16);
+    let use_single_launch = low_cu && bt.waves.len() > 1;
+    let sub_tiles: usize = if use_single_launch {
+        if is_f32 && ncols >= 256 { 4 } else { 2 }
+    } else if ncols >= 256 {
+        2
+    } else {
+        1
+    };
+    let col_tile = sub_col_tile * sub_tiles;
+    let num_col_tiles = ncols.div_ceil(col_tile) as u32;
 
     let t1 = std::time::Instant::now();
     if use_single_launch {
@@ -3976,7 +4349,8 @@ pub(crate) fn ormsb_uploaded_gpu<F: Float + CubeElement + num_traits::Float>(
                 ldz as u32,
                 ncols as u32,
                 total_blks as u32,
-                col_tile,
+                sub_col_tile,
+                sub_tiles,
             );
         }
     } else {
@@ -3992,7 +4366,8 @@ pub(crate) fn ormsb_uploaded_gpu<F: Float + CubeElement + num_traits::Float>(
                     ldz as u32,
                     ncols as u32,
                     wave_off as u32,
-                    col_tile,
+                    sub_col_tile,
+                    sub_tiles,
                 );
             }
         }
@@ -4047,7 +4422,9 @@ fn copy_general_pad_kernel<F: Float>(
 }
 
 /// Register-resident 1-warp-per-column left panel Householder QR + fused Gram + compact-WY `T`
-/// builder for `ge2gb` (4 storage buffers, `CubeDim::new_2d(32, 32)` = 1024 threads, 1 barrier/col).
+/// builder for `ge2gb` (4 storage buffers, `CubeDim::new_2d(32, 32)` = 1024 threads):
+/// - `use_plane32 == true`: 1 barrier/col via warp-32 plane ops.
+/// - `use_plane32 == false`: 3 barriers/col via SMEM reduction (0 plane ops, 0 global bounce).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn ge2gb_panel_qr_reg_kernel<F: Float>(
@@ -4062,6 +4439,7 @@ fn ge2gb_panel_qr_reg_kernel<F: Float>(
     jb_u32: u32,
     jb_pad_u32: u32,
     #[comptime] r_per_lane: usize,
+    #[comptime] use_plane32: bool,
 ) {
     let lane = UNIT_POS_X as usize;
     let warp = UNIT_POS_Y as usize;
@@ -4077,7 +4455,8 @@ fn ge2gb_panel_qr_reg_kernel<F: Float>(
     let zero = F::new(0.0_f32);
     let one = F::new(1.0_f32);
 
-    let mut sv = Shared::<[F]>::new_slice(comptime!(2usize * max_h));
+    let sv_len = comptime!(if use_plane32 { 2usize * max_h } else { max_h });
+    let mut sv = Shared::<[F]>::new_slice(sv_len);
     let mut s_tau = Shared::<[F]>::new_slice(TWO_STAGE_BAND);
     let mut s_g = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
     let mut s_t = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
@@ -4096,9 +4475,17 @@ fn ge2gb_panel_qr_reg_kernel<F: Float>(
         reg.push(RuntimeCell::new(val));
     }
 
-    // 2. Register-resident 1-barrier/column Householder QR + fused Gram G = V^T V.
-    two_stage_reg_qr_and_gram::<F>(&reg, &mut sv, &mut s_tau, &mut s_g, m_p, jb, jb, r_per_lane);
-    sync_cube();
+    // 2. Register-resident Householder QR + fused Gram G = V^T V.
+    if comptime!(use_plane32) {
+        two_stage_reg_qr_and_gram::<F>(
+            &reg, &mut sv, &mut s_tau, &mut s_g, m_p, jb, jb, r_per_lane,
+        );
+        sync_cube();
+    } else {
+        two_stage_reg_qr_and_gram_portable::<F>(
+            &reg, &mut sv, &mut s_tau, &mut s_g, &mut s_t, m_p, jb, jb, r_per_lane,
+        );
+    }
 
     // 3. Store tau, A, and unit-lower V_L (including padded rows/cols).
     if tid < jb {
@@ -4456,7 +4843,9 @@ fn ge2gb_panel_qr_and_t_kernel<F: Float>(
 }
 
 /// Register-resident 1-warp-per-column right panel Householder LQ + fused Gram + compact-WY `T_R`
-/// builder for `ge2gb` (5 storage buffers, `CubeDim::new_2d(32, 32)` = 1024 threads, 1 barrier/col).
+/// builder for `ge2gb` (5 storage buffers, `CubeDim::new_2d(32, 32)` = 1024 threads):
+/// - `use_plane32 == true`: 1 barrier/col via warp-32 plane ops.
+/// - `use_plane32 == false`: 3 barriers/col via SMEM reduction (0 plane ops, 0 global bounce).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn ge2gb_panel_lq_reg_kernel<F: Float>(
@@ -4474,6 +4863,7 @@ fn ge2gb_panel_lq_reg_kernel<F: Float>(
     jr_u32: u32,
     jr_pad_u32: u32,
     #[comptime] r_per_lane: usize,
+    #[comptime] use_plane32: bool,
 ) {
     let lane = UNIT_POS_X as usize;
     let warp = UNIT_POS_Y as usize;
@@ -4491,7 +4881,8 @@ fn ge2gb_panel_lq_reg_kernel<F: Float>(
     let zero = F::new(0.0_f32);
     let one = F::new(1.0_f32);
 
-    let mut sv = Shared::<[F]>::new_slice(comptime!(2usize * max_h));
+    let sv_len = comptime!(if use_plane32 { 2usize * max_h } else { max_h });
+    let mut sv = Shared::<[F]>::new_slice(sv_len);
     let mut s_tau = Shared::<[F]>::new_slice(TWO_STAGE_BAND);
     let mut s_g = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
     let mut s_t = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
@@ -4509,9 +4900,17 @@ fn ge2gb_panel_lq_reg_kernel<F: Float>(
         reg.push(RuntimeCell::new(val));
     }
 
-    // 2. Register-resident 1-barrier/column Householder QR on M + fused Gram G = V_R^T V_R.
-    two_stage_reg_qr_and_gram::<F>(&reg, &mut sv, &mut s_tau, &mut s_g, n_p, jr, jr, r_per_lane);
-    sync_cube();
+    // 2. Register-resident Householder QR on M + fused Gram G = V_R^T V_R.
+    if comptime!(use_plane32) {
+        two_stage_reg_qr_and_gram::<F>(
+            &reg, &mut sv, &mut s_tau, &mut s_g, n_p, jr, jr, r_per_lane,
+        );
+        sync_cube();
+    } else {
+        two_stage_reg_qr_and_gram_portable::<F>(
+            &reg, &mut sv, &mut s_tau, &mut s_g, &mut s_t, n_p, jr, jr, r_per_lane,
+        );
+    }
 
     // 3. Write tau_p, lower-triangular L_R into A, reflector tails into p_work, and V_R into v_out.
     if tid < jr {
@@ -4972,7 +5371,7 @@ pub(crate) fn ge2gb_gpu<F: Float + CubeElement + num_traits::Float>(
     let taup_dev = DeviceVec::<F>::zeros(client, n_p_total.next_multiple_of(4));
     let n_ref_p = n - b - 1;
 
-    let reg_max_h = reg_panel_max_h::<F>(client);
+    let (reg_max_h, reg_plane32) = reg_panel_config::<F>(client);
 
     let max_m_pad = m.next_multiple_of(4);
     let v_panel = DeviceVec::<F>::uninit(client, max_m_pad * b);
@@ -5027,6 +5426,7 @@ pub(crate) fn ge2gb_gpu<F: Float + CubeElement + num_traits::Float>(
                     jb as u32,
                     jb_pad as u32,
                     r_per_lane,
+                    reg_plane32,
                 );
             }
         } else {
@@ -5151,6 +5551,7 @@ pub(crate) fn ge2gb_gpu<F: Float + CubeElement + num_traits::Float>(
                         jr as u32,
                         jr_pad as u32,
                         r_per_lane,
+                        reg_plane32,
                     );
                 }
             } else {
@@ -5278,7 +5679,7 @@ pub(crate) fn ge2gb_gpu<F: Float + CubeElement + num_traits::Float>(
         let tot = t_copy + t_panel_qr + t_trail_l + t_panel_lq + t_trail_r + t_extract;
         let prec = if size_of::<F>() == 4 { "f32" } else { "f64" };
         println!(
-            "[SPECTRAL_PROFILE] ge2gb({prec}, {m}x{n}, iters={n_iters}, reg_max_h={reg_max_h}): total={tot:.3}ms | copy={t_copy:.3} panel_qr={t_panel_qr:.3} trail_l={t_trail_l:.3} panel_lq={t_panel_lq:.3} trail_r={t_trail_r:.3} extract={t_extract:.3}"
+            "[SPECTRAL_PROFILE] ge2gb({prec}, {m}x{n}, iters={n_iters}, reg_max_h={reg_max_h}, plane32={reg_plane32}): total={tot:.3}ms | copy={t_copy:.3} panel_qr={t_panel_qr:.3} trail_l={t_trail_l:.3} panel_lq={t_panel_lq:.3} trail_r={t_trail_r:.3} extract={t_extract:.3}"
         );
     }
 

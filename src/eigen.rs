@@ -53,6 +53,21 @@ const SYTRD_BLOCK_SIZE: usize = 32;
 /// and slow consumer-GPU FP64 secular division while `n = 1024` Jordan–Wielandt still runs GPU
 /// top-k root merge).
 const STEDC_GPU_GEMM_THRESHOLD: usize = 256;
+/// Adaptive Cuppen GPU-GEMM half-size threshold (`n1 >= threshold`):
+/// - Discrete GPUs (NVIDIA/AMD): `STEDC_GPU_GEMM_THRESHOLD` (`256`, i.e., `n >= 512`).
+/// - Low-CU iGPUs (e.g., Intel UHD 770 Mesa ANV with `plane_size_min < 32` or `<= 16` SMs/CUs):
+///   `1024` (i.e., `n >= 2048`), keeping `n = 512` (`syevd`/`sygvd`) and `n = 1024` top-k
+///   (`gesvd` Jordan–Wielandt) on the multi-core AVX2 host CPU with a single unified-memory upload.
+fn stedc_gpu_gemm_threshold(client: &Client) -> usize {
+    let hw = &client.properties().hardware;
+    let low_cu =
+        hw.plane_size_min < 32 || hw.num_streaming_multiprocessors.is_some_and(|sm| sm <= 16);
+    if low_cu {
+        1024
+    } else {
+        STEDC_GPU_GEMM_THRESHOLD
+    }
+}
 /// Leaf threshold below which `stedc` switches to implicit QL (`tql2`).
 const STEDC_LEAF_SIZE: usize = 32;
 
@@ -2860,7 +2875,12 @@ fn build_cuppen_tree(
     (id, height)
 }
 
-/// Host CPU Cuppen merge for small subtrees (`n1 < STEDC_GPU_GEMM_THRESHOLD`).
+/// Host CPU Cuppen merge for small subtrees (`n1 < stedc_gpu_gemm_threshold(client)`).
+///
+/// When `top_k_cfg = Some((top_k, min_pos_ratio))` is passed at the root merge and the `top_k`-th
+/// largest eigenvalue satisfies `val > min_pos_ratio * |val_max| > 0`, only the top `top_k`
+/// eigenvector columns (`n x top_k`) are formed (`cols_out = top_k`), halving CPU U-build and
+/// AVX2 GEMM work for Jordan–Wielandt bidiagonal SVD on low-CU iGPUs.
 #[allow(clippy::too_many_arguments)]
 fn cuppen_merge_cpu(
     n1: usize,
@@ -2870,8 +2890,9 @@ fn cuppen_merge_cpu(
     q1: &[f64],
     d2: &[f64],
     q2: &[f64],
+    top_k_cfg: Option<(usize, f64)>,
     pool: Option<&StedcPool>,
-) -> (Vec<f64>, Vec<f64>) {
+) -> (Vec<f64>, Vec<f64>, usize) {
     let n = n1 + n2;
 
     if rho == 0.0 {
@@ -2884,10 +2905,26 @@ fn cuppen_merge_cpu(
         }
         combined.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-        let mut d_out = Vec::with_capacity(n);
-        let mut q_out = vec![0.0f64; n * n];
-        for (col, &(val, is_first, src_col)) in combined.iter().enumerate() {
-            d_out.push(val);
+        let d_out: Vec<f64> = combined.iter().map(|&(val, _, _)| val).collect();
+        let use_top_k = if let Some((top_k, min_pos_ratio)) = top_k_cfg
+            && top_k > 0
+            && top_k < n
+        {
+            let sigma_max = d_out[n - 1].abs();
+            let sigma_min = d_out[n - top_k];
+            sigma_max > 0.0 && sigma_min > min_pos_ratio * sigma_max
+        } else {
+            false
+        };
+        let (cols_out, sel_start) = if use_top_k {
+            let top_k = top_k_cfg.unwrap().0;
+            (top_k, n - top_k)
+        } else {
+            (n, 0)
+        };
+
+        let mut q_out = vec![0.0f64; n * cols_out];
+        for (col, &(_, is_first, src_col)) in combined[sel_start..].iter().enumerate() {
             if is_first {
                 q_out[col * n..col * n + n1].copy_from_slice(&q1[src_col * n1..(src_col + 1) * n1]);
             } else {
@@ -2895,7 +2932,7 @@ fn cuppen_merge_cpu(
                     .copy_from_slice(&q2[src_col * n2..(src_col + 1) * n2]);
             }
         }
-        return (d_out, q_out);
+        return (d_out, q_out, cols_out);
     }
 
     let sigma_raw = rho.abs();
@@ -2979,7 +3016,22 @@ fn cuppen_merge_cpu(
 
     let k = active.len();
     if k == 0 {
-        return (d_p, q_p);
+        let use_top_k = if let Some((top_k, min_pos_ratio)) = top_k_cfg
+            && top_k > 0
+            && top_k < n
+        {
+            let sigma_max = d_p[n - 1].abs();
+            let sigma_min = d_p[n - top_k];
+            sigma_max > 0.0 && sigma_min > min_pos_ratio * sigma_max
+        } else {
+            false
+        };
+        if use_top_k {
+            let top_k = top_k_cfg.unwrap().0;
+            let sel_start = n - top_k;
+            return (d_p, q_p[sel_start * n..].to_vec(), top_k);
+        }
+        return (d_p, q_p, n);
     }
 
     let mut d_act = Vec::with_capacity(k);
@@ -3017,9 +3069,70 @@ fn cuppen_merge_cpu(
         }
     }
 
-    let root_d_orig: Vec<f64> = roots.iter().map(|&(o, _, _)| d_act[o]).collect();
-    let root_tau: Vec<f64> = roots.iter().map(|&(_, t, _)| t).collect();
-    let z_tilde = compute_loewner_z_tilde(&d_act, &z_act, &root_d_orig, &root_tau, sigma_hat, pool);
+    let root_d_orig_all: Vec<f64> = roots.iter().map(|&(o, _, _)| d_act[o]).collect();
+    let root_tau_all: Vec<f64> = roots.iter().map(|&(_, t, _)| t).collect();
+    let z_tilde = compute_loewner_z_tilde(
+        &d_act,
+        &z_act,
+        &root_d_orig_all,
+        &root_tau_all,
+        sigma_hat,
+        pool,
+    );
+
+    // Combine deflated + active eigenvalues and sort ascending BEFORE building U_top/U_bot so
+    // an optional root top-k filter halves both U-build and AVX2 GEMM work.
+    let mut final_entries: Vec<(f64, bool, usize)> = Vec::with_capacity(n);
+    for (i, &defl) in is_deflated.iter().enumerate() {
+        if defl {
+            final_entries.push((d_p[i], true, i));
+        }
+    }
+    for (ac, &(_, _, lam)) in roots.iter().enumerate() {
+        final_entries.push((lam * scale, false, ac));
+    }
+    final_entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let d_out: Vec<f64> = final_entries.iter().map(|&(val, _, _)| val).collect();
+    let use_top_k = if let Some((top_k, min_pos_ratio)) = top_k_cfg
+        && top_k > 0
+        && top_k < n
+    {
+        let sigma_max = d_out[n - 1].abs();
+        let sigma_min = d_out[n - top_k];
+        sigma_max > 0.0 && sigma_min > min_pos_ratio * sigma_max
+    } else {
+        false
+    };
+    let (cols_out, sel_start) = if use_top_k {
+        let top_k = top_k_cfg.unwrap().0;
+        (top_k, n - top_k)
+    } else {
+        (n, 0)
+    };
+
+    let mut sel_entries: Vec<(bool, usize)> = Vec::with_capacity(cols_out);
+    let (root_d_orig, root_tau, k_out) = if use_top_k {
+        let mut rd = Vec::with_capacity(cols_out);
+        let mut rt = Vec::with_capacity(cols_out);
+        for &(_, is_defl, src) in &final_entries[sel_start..] {
+            if is_defl {
+                sel_entries.push((true, src));
+            } else {
+                let compact = rd.len();
+                rd.push(root_d_orig_all[src]);
+                rt.push(root_tau_all[src]);
+                sel_entries.push((false, compact));
+            }
+        }
+        let k_sel = rd.len();
+        (rd, rt, k_sel)
+    } else {
+        for &(_, is_defl, src) in &final_entries {
+            sel_entries.push((is_defl, src));
+        }
+        (root_d_orig_all, root_tau_all, k)
+    };
 
     let mut top_rows: Vec<usize> = Vec::with_capacity(k);
     let mut bot_rows: Vec<usize> = Vec::with_capacity(k);
@@ -3035,114 +3148,109 @@ fn cuppen_merge_cpu(
     let k_top = top_rows.len();
     let k_bot = bot_rows.len();
 
-    let mut u_top = vec![0.0f64; k_top * k];
-    let mut u_bot = vec![0.0f64; k_bot * k];
-    if let Some(pool) = pool.filter(|p| p.n_workers > 1 && k >= 64) {
-        let d_ref = &d_act;
-        let zt_ref = &z_tilde;
-        let rd_ref = &root_d_orig;
-        let rt_ref = &root_tau;
-        let top_ref = &top_rows;
-        let bot_ref = &bot_rows;
-        let ut_ptr = u_top.as_mut_ptr() as usize;
-        let ub_ptr = u_bot.as_mut_ptr() as usize;
-        let n_chunks = (pool.n_workers * 4).min(k / 8).max(1);
-        let cols_per = k.div_ceil(n_chunks);
-        pool.parallel_for(k.div_ceil(cols_per), |ci| {
-            let col_start = ci * cols_per;
-            let col_end = (col_start + cols_per).min(k);
+    let (q_new_top, q_new_bot) = if k_out > 0 {
+        let mut u_top = vec![0.0f64; k_top * k_out];
+        let mut u_bot = vec![0.0f64; k_bot * k_out];
+        if let Some(pool) = pool.filter(|p| p.n_workers > 1 && k_out >= 64) {
+            let d_ref = &d_act;
+            let zt_ref = &z_tilde;
+            let rd_ref = &root_d_orig;
+            let rt_ref = &root_tau;
+            let top_ref = &top_rows;
+            let bot_ref = &bot_rows;
+            let ut_ptr = u_top.as_mut_ptr() as usize;
+            let ub_ptr = u_bot.as_mut_ptr() as usize;
+            let n_chunks = (pool.n_workers * 4).min(k_out / 8).max(1);
+            let cols_per = k_out.div_ceil(n_chunks);
+            pool.parallel_for(k_out.div_ceil(cols_per), |ci| {
+                let col_start = ci * cols_per;
+                let col_end = (col_start + cols_per).min(k_out);
+                let mut col_buf = vec![0.0f64; k];
+                for col in col_start..col_end {
+                    let d_orig = rd_ref[col];
+                    let tau_c = rt_ref[col];
+                    let mut norm_sq = 0.0f64;
+                    for j in 0..k {
+                        let diff = (d_ref[j] - d_orig) - tau_c;
+                        let val = if diff == 0.0 { 1.0 } else { zt_ref[j] / diff };
+                        col_buf[j] = val;
+                        norm_sq += val * val;
+                    }
+                    let inv_n = 1.0 / norm_sq.sqrt().max(1e-300);
+                    // SAFETY: distinct `col` slabs across chunks `ci`.
+                    unsafe {
+                        if k_top > 0 {
+                            let dst = (ut_ptr as *mut f64).add(col * k_top);
+                            for (p, &j) in top_ref.iter().enumerate() {
+                                *dst.add(p) = col_buf[j] * inv_n;
+                            }
+                        }
+                        if k_bot > 0 {
+                            let dst = (ub_ptr as *mut f64).add(col * k_bot);
+                            for (p, &j) in bot_ref.iter().enumerate() {
+                                *dst.add(p) = col_buf[j] * inv_n;
+                            }
+                        }
+                    }
+                }
+            });
+        } else {
             let mut col_buf = vec![0.0f64; k];
-            for col in col_start..col_end {
-                let d_orig = rd_ref[col];
-                let tau_c = rt_ref[col];
+            for col in 0..k_out {
+                let d_orig = root_d_orig[col];
+                let tau_c = root_tau[col];
                 let mut norm_sq = 0.0f64;
                 for j in 0..k {
-                    let diff = (d_ref[j] - d_orig) - tau_c;
-                    let val = if diff == 0.0 { 1.0 } else { zt_ref[j] / diff };
+                    let diff = (d_act[j] - d_orig) - tau_c;
+                    let val = if diff == 0.0 { 1.0 } else { z_tilde[j] / diff };
                     col_buf[j] = val;
                     norm_sq += val * val;
                 }
                 let inv_n = 1.0 / norm_sq.sqrt().max(1e-300);
-                // SAFETY: distinct `col` slabs across chunks `ci`.
-                unsafe {
-                    if k_top > 0 {
-                        let dst = (ut_ptr as *mut f64).add(col * k_top);
-                        for (p, &j) in top_ref.iter().enumerate() {
-                            *dst.add(p) = col_buf[j] * inv_n;
-                        }
-                    }
-                    if k_bot > 0 {
-                        let dst = (ub_ptr as *mut f64).add(col * k_bot);
-                        for (p, &j) in bot_ref.iter().enumerate() {
-                            *dst.add(p) = col_buf[j] * inv_n;
-                        }
-                    }
+                let ut_base = col * k_top;
+                for (p, &j) in top_rows.iter().enumerate() {
+                    u_top[ut_base + p] = col_buf[j] * inv_n;
+                }
+                let ub_base = col * k_bot;
+                for (p, &j) in bot_rows.iter().enumerate() {
+                    u_bot[ub_base + p] = col_buf[j] * inv_n;
                 }
             }
-        });
+        }
+
+        let mut q_top = vec![0.0f64; n1 * k_top];
+        for (p, &j) in top_rows.iter().enumerate() {
+            let orig_col = active[j];
+            q_top[p * n1..(p + 1) * n1].copy_from_slice(&q_p[orig_col * n..orig_col * n + n1]);
+        }
+        let mut q_bot = vec![0.0f64; n2 * k_bot];
+        for (p, &j) in bot_rows.iter().enumerate() {
+            let orig_col = active[j];
+            q_bot[p * n2..(p + 1) * n2]
+                .copy_from_slice(&q_p[orig_col * n + n1..(orig_col + 1) * n]);
+        }
+
+        (
+            matmul_cpu(n1, k_out, k_top, &q_top, &u_top, pool),
+            matmul_cpu(n2, k_out, k_bot, &q_bot, &u_bot, pool),
+        )
     } else {
-        let mut col_buf = vec![0.0f64; k];
-        for col in 0..k {
-            let d_orig = root_d_orig[col];
-            let tau_c = root_tau[col];
-            let mut norm_sq = 0.0f64;
-            for j in 0..k {
-                let diff = (d_act[j] - d_orig) - tau_c;
-                let val = if diff == 0.0 { 1.0 } else { z_tilde[j] / diff };
-                col_buf[j] = val;
-                norm_sq += val * val;
-            }
-            let inv_n = 1.0 / norm_sq.sqrt().max(1e-300);
-            let ut_base = col * k_top;
-            for (p, &j) in top_rows.iter().enumerate() {
-                u_top[ut_base + p] = col_buf[j] * inv_n;
-            }
-            let ub_base = col * k_bot;
-            for (p, &j) in bot_rows.iter().enumerate() {
-                u_bot[ub_base + p] = col_buf[j] * inv_n;
-            }
-        }
-    }
+        (Vec::new(), Vec::new())
+    };
 
-    let mut q_top = vec![0.0f64; n1 * k_top];
-    for (p, &j) in top_rows.iter().enumerate() {
-        let orig_col = active[j];
-        q_top[p * n1..(p + 1) * n1].copy_from_slice(&q_p[orig_col * n..orig_col * n + n1]);
-    }
-    let mut q_bot = vec![0.0f64; n2 * k_bot];
-    for (p, &j) in bot_rows.iter().enumerate() {
-        let orig_col = active[j];
-        q_bot[p * n2..(p + 1) * n2].copy_from_slice(&q_p[orig_col * n + n1..(orig_col + 1) * n]);
-    }
-
-    let q_new_top = matmul_cpu(n1, k, k_top, &q_top, &u_top, pool);
-    let q_new_bot = matmul_cpu(n2, k, k_bot, &q_bot, &u_bot, pool);
-
-    let mut final_entries: Vec<(f64, bool, usize)> = Vec::with_capacity(n);
-    for (i, &defl) in is_deflated.iter().enumerate() {
-        if defl {
-            final_entries.push((d_p[i], true, i));
-        }
-    }
-    for (ac, &(_, _, lam)) in roots.iter().enumerate() {
-        final_entries.push((lam * scale, false, ac));
-    }
-    final_entries.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-    let d_out: Vec<f64> = final_entries.iter().map(|&(val, _, _)| val).collect();
-    let mut q_out = vec![0.0f64; n * n];
-    if let Some(pool) = pool.filter(|p| p.n_workers > 1 && n >= 256) {
-        let entries_ref = &final_entries;
+    let mut q_out = vec![0.0f64; n * cols_out];
+    if let Some(pool) = pool.filter(|p| p.n_workers > 1 && n >= 256 && cols_out >= 16) {
+        let entries_ref = &sel_entries;
         let qp_ref = &q_p;
         let qnt_ref = &q_new_top;
         let qnb_ref = &q_new_bot;
-        let cols_per = n.div_ceil(pool.n_workers * 2).max(8);
+        let cols_per = cols_out.div_ceil(pool.n_workers * 2).max(8);
         pool.parallel_chunks_mut(&mut q_out, cols_per * n, |elem_start, chunk| {
             let col_start = elem_start / n;
             let col_count = chunk.len() / n;
             for lc in 0..col_count {
                 let col = col_start + lc;
-                let (_, is_defl, src) = entries_ref[col];
+                let (is_defl, src) = entries_ref[col];
                 let dst = &mut chunk[lc * n..(lc + 1) * n];
                 if is_defl {
                     dst.copy_from_slice(&qp_ref[src * n..(src + 1) * n]);
@@ -3153,7 +3261,7 @@ fn cuppen_merge_cpu(
             }
         });
     } else {
-        for (col, &(_, is_defl, src)) in final_entries.iter().enumerate() {
+        for (col, &(is_defl, src)) in sel_entries.iter().enumerate() {
             let dst = &mut q_out[col * n..(col + 1) * n];
             if is_defl {
                 dst.copy_from_slice(&q_p[src * n..(src + 1) * n]);
@@ -3163,16 +3271,17 @@ fn cuppen_merge_cpu(
             }
         }
     }
-    (d_out, q_out)
+    (d_out, q_out, cols_out)
 }
 
 /// Eigenvector representation for a Cuppen subtree node: host `f64` for small subtrees
-/// (`n < 2 * STEDC_GPU_GEMM_THRESHOLD`), and GPU-resident `Handle` + host boundary rows
+/// (`n < 2 * stedc_gpu_gemm_threshold(client)`), and GPU-resident `Handle` + host boundary rows
 /// (`first_row`, `last_row` in `f64`) for all large levels so `Q` never crosses PCIe again.
 enum SubtreeResult {
     Host {
         d: Vec<f64>,
         q: Vec<f64>,
+        cols_out: usize,
     },
     Device {
         d: Vec<f64>,
@@ -3199,7 +3308,7 @@ fn ensure_device_subtree<F: Float + CubeElement + num_traits::Float>(
             last_row,
             ..
         } => (d, q, first_row, last_row),
-        SubtreeResult::Host { d, q } => {
+        SubtreeResult::Host { d, q, .. } => {
             let mut first_row = Vec::with_capacity(n);
             let mut last_row = Vec::with_capacity(n);
             for col in 0..n {
@@ -3512,6 +3621,10 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
         None
     };
 
+    // Kick the GPU command queue now so `stedc_build_qp` + `stedc_gather_q_half` overlap with
+    // host secular root-finding and Loewner `z_tilde`.
+    let _ = client.flush();
+
     // Solve active scaled secular subproblem in f64 on host worker pool.
     let mut d_act = Vec::with_capacity(k);
     let mut z_act = Vec::with_capacity(k);
@@ -3732,6 +3845,7 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
         }
         // While GPU builds U_top/U_bot, compute the two scalar boundary rows on CPU if non-root.
         if need_boundary_rows {
+            let _ = client.flush();
             let d_ref = &d_act;
             let zt_ref = &z_tilde;
             let rd_ref = &root_d_orig;
@@ -4029,11 +4143,16 @@ fn run_cuppen_tree<F: Float + CubeElement + num_traits::Float>(
                 &[]
             };
             let (dl, ql) = tridiag_ql(&d_ref[node.start..node.start + node.len], e_slice, true);
-            *res_ref[id].lock().unwrap() = Some(SubtreeResult::Host { d: dl, q: ql });
+            *res_ref[id].lock().unwrap() = Some(SubtreeResult::Host {
+                d: dl,
+                q: ql,
+                cols_out: node.len,
+            });
         });
     }
 
     // Internal levels 1 ..= root_height.
+    let gpu_gemm_threshold = stedc_gpu_gemm_threshold(client);
     for (lvl_idx, level_nodes) in levels.iter().enumerate().skip(1) {
         let is_root_level = lvl_idx == root_height;
         let max_n1 = level_nodes
@@ -4041,7 +4160,7 @@ fn run_cuppen_tree<F: Float + CubeElement + num_traits::Float>(
             .map(|&id| nodes[id].len / 2)
             .max()
             .unwrap_or(0);
-        if max_n1 < STEDC_GPU_GEMM_THRESHOLD {
+        if max_n1 < gpu_gemm_threshold {
             if level_nodes.len() >= 4 {
                 // Coarse-grained node parallelism on CPU (zero nested parallelism, zero GPU syncs).
                 let nodes_ref = &nodes;
@@ -4054,18 +4173,23 @@ fn run_cuppen_tree<F: Float + CubeElement + num_traits::Float>(
                     let left = res_ref[node.left].lock().unwrap().take().unwrap();
                     let right = res_ref[node.right].lock().unwrap().take().unwrap();
                     let (
-                        SubtreeResult::Host { d: d1, q: q1 },
-                        SubtreeResult::Host { d: d2, q: q2 },
+                        SubtreeResult::Host { d: d1, q: q1, .. },
+                        SubtreeResult::Host { d: d2, q: q2, .. },
                     ) = (left, right)
                     else {
                         unreachable!();
                     };
-                    let (d_out, q_out) =
-                        cuppen_merge_cpu(n1, n2, node.rho, &d1, &q1, &d2, &q2, None);
-                    *res_ref[id].lock().unwrap() = Some(SubtreeResult::Host { d: d_out, q: q_out });
+                    let (d_out, q_out, cols_out) =
+                        cuppen_merge_cpu(n1, n2, node.rho, &d1, &q1, &d2, &q2, None, None);
+                    *res_ref[id].lock().unwrap() = Some(SubtreeResult::Host {
+                        d: d_out,
+                        q: q_out,
+                        cols_out,
+                    });
                 });
             } else {
                 // Fine-grained intra-node CPU parallelism.
+                let root_top_k = if is_root_level { top_k_cfg } else { None };
                 for &id in level_nodes {
                     let node = &nodes[id];
                     let n1 = node.len / 2;
@@ -4073,15 +4197,28 @@ fn run_cuppen_tree<F: Float + CubeElement + num_traits::Float>(
                     let left = results[node.left].lock().unwrap().take().unwrap();
                     let right = results[node.right].lock().unwrap().take().unwrap();
                     let (
-                        SubtreeResult::Host { d: d1, q: q1 },
-                        SubtreeResult::Host { d: d2, q: q2 },
+                        SubtreeResult::Host { d: d1, q: q1, .. },
+                        SubtreeResult::Host { d: d2, q: q2, .. },
                     ) = (left, right)
                     else {
                         unreachable!();
                     };
-                    let (d_out, q_out) =
-                        cuppen_merge_cpu(n1, n2, node.rho, &d1, &q1, &d2, &q2, Some(pool));
-                    *results[id].lock().unwrap() = Some(SubtreeResult::Host { d: d_out, q: q_out });
+                    let (d_out, q_out, cols_out) = cuppen_merge_cpu(
+                        n1,
+                        n2,
+                        node.rho,
+                        &d1,
+                        &q1,
+                        &d2,
+                        &q2,
+                        root_top_k,
+                        Some(pool),
+                    );
+                    *results[id].lock().unwrap() = Some(SubtreeResult::Host {
+                        d: d_out,
+                        q: q_out,
+                        cols_out,
+                    });
                 }
             }
         } else {
@@ -4135,7 +4272,7 @@ pub(crate) fn tridiag_stedc<F: Float + CubeElement + num_traits::Float>(
     }
     let pool = stedc_pool();
     match run_cuppen_tree::<F>(client, d, e, None, pool) {
-        SubtreeResult::Host { d, q } => (d, q),
+        SubtreeResult::Host { d, q, .. } => (d, q),
         SubtreeResult::Device { d, q, .. } => {
             let q_host = download_handle_as_f64::<F>(client, q, Some(pool));
             (d, q_host)
@@ -4158,7 +4295,7 @@ pub(crate) fn tridiag_stedc_gpu<F: Float + CubeElement + num_traits::Float>(
     }
     let pool = stedc_pool();
     match run_cuppen_tree::<F>(client, d, e, None, pool) {
-        SubtreeResult::Host { d, q } => {
+        SubtreeResult::Host { d, q, .. } => {
             let q_h = upload_f64_as_handle::<F>(client, &q, Some(pool));
             (d, DenseMatrix::from_raw_handle(q_h, n, n))
         }
@@ -4176,9 +4313,9 @@ pub(crate) enum StedcTopKResult {
 }
 
 /// GPU-resident half-spectrum variant of [`tridiag_stedc`] for Jordan–Wielandt bidiagonal SVD:
-/// when the root merge runs on GPU and the top `top_k` eigenvalues are strictly separated from
-/// zero (`vals[n - top_k] > min_pos_ratio * |vals[n - 1]| > 0`), computes only the top `top_k`
-/// eigenvector columns directly in GPU VRAM (2x less root U-build and GEMM work, zero D2H!).
+/// when the top `top_k` eigenvalues are strictly separated from zero
+/// (`vals[n - top_k] > min_pos_ratio * |vals[n - 1]| > 0`), computes only the top `top_k`
+/// eigenvector columns (2x less root U-build and GEMM work) and returns them on device.
 pub(crate) fn tridiag_stedc_top_k_gpu<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     d: &[f64],
@@ -4193,7 +4330,14 @@ pub(crate) fn tridiag_stedc_top_k_gpu<F: Float + CubeElement + num_traits::Float
     }
     let pool = stedc_pool();
     match run_cuppen_tree::<F>(client, d, e, Some((top_k, min_pos_ratio)), pool) {
-        SubtreeResult::Host { d, q } => StedcTopKResult::FullHost { vals: d, q_host: q },
+        SubtreeResult::Host { d, q, cols_out } => {
+            if cols_out == top_k {
+                let q_dev = upload_f64_as_handle::<F>(client, &q, Some(pool));
+                StedcTopKResult::TopKDevice { vals: d, q_dev }
+            } else {
+                StedcTopKResult::FullHost { vals: d, q_host: q }
+            }
+        }
         SubtreeResult::Device { d, q, cols_out, .. } => {
             if cols_out == top_k {
                 StedcTopKResult::TopKDevice { vals: d, q_dev: q }
