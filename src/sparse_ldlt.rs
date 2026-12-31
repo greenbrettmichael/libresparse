@@ -1576,70 +1576,332 @@ fn batched_ldlt_small_ext_panel_kernel<F: Float + CubeElement>(
             sync_cube();
 
             // Lower-triangle Schur complement CB_p = (cb_touched ? CB_p : 0) - L_10 * W_10^T
-            // directly from SMEM (branch-free 4-column register blocking, zero w_values traffic).
+            // directly from SMEM (2x4 for m_off <= 32, 4x4 for m_off > 32 across 16x8 threads).
             if comptime!(num_threads >= 128) {
-                let mut r = tid & 63usize;
-                while r < m_off {
-                    let mut c0 = (tid >> 6usize) * 4usize;
-                    while c0 < m_off {
-                        if r >= c0 {
-                            let c1 = c0 + 1;
-                            let c2 = c0 + 2;
-                            let c3 = c0 + 3;
-                            let has1 = c1 <= r;
-                            let has2 = c2 <= r;
-                            let has3 = c3 <= r;
-                            let c1_s = if has1 { c1 } else { c0 };
-                            let c2_s = if has2 { c2 } else { c0 };
-                            let c3_s = if has3 { c3 } else { c0 };
-                            let mut a0 = zero;
-                            let mut a1 = zero;
-                            let mut a2 = zero;
-                            let mut a3 = zero;
+                let tx = tid & 15usize;
+                let ty = tid >> 4usize;
+                if m_off <= 32usize {
+                    let r0 = tx;
+                    let r1 = tx + 16usize;
+                    let c0 = ty;
+                    let c1 = ty + 8usize;
+                    let c2 = ty + 16usize;
+                    let c3 = ty + 24usize;
+                    let has_r0 = r0 < m_off;
+                    let has_r1 = r1 < m_off;
+                    let has_c0 = c0 < m_off;
+                    let has_c1 = c1 < m_off;
+                    let has_c2 = c2 < m_off;
+                    let has_c3 = c3 < m_off;
+                    let r0_s = if has_r0 { r0 } else { 0usize };
+                    let r1_s = if has_r1 { r1 } else { 0usize };
+                    let c0_s = if has_c0 { c0 } else { 0usize };
+                    let c1_s = if has_c1 { c1 } else { 0usize };
+                    let c2_s = if has_c2 { c2 } else { 0usize };
+                    let c3_s = if has_c3 { c3 } else { 0usize };
+                    let mut a00 = zero;
+                    let mut a10 = zero;
+                    let mut a01 = zero;
+                    let mut a11 = zero;
+                    let mut a02 = zero;
+                    let mut a12 = zero;
+                    let mut a03 = zero;
+                    let mut a13 = zero;
+                    let mut jj = 0usize;
+                    while jj < k {
+                        let j_off = jj * w_stride;
+                        let l0 = s_l10[j_off + r0_s];
+                        let l1 = s_l10[j_off + r1_s];
+                        let w0 = s_w[j_off + c0_s];
+                        let w1 = s_w[j_off + c1_s];
+                        let w2 = s_w[j_off + c2_s];
+                        let w3 = s_w[j_off + c3_s];
+                        a00 += l0 * w0;
+                        a10 += l1 * w0;
+                        a01 += l0 * w1;
+                        a11 += l1 * w1;
+                        a02 += l0 * w2;
+                        a12 += l1 * w2;
+                        a03 += l0 * w3;
+                        a13 += l1 * w3;
+                        jj += 1;
+                    }
+                    if cb_touched {
+                        if has_c0 {
+                            let off = cb_off + c0 * m_off;
+                            if has_r0 && r0 >= c0 {
+                                cb[off + r0] -= a00;
+                            }
+                            if has_r1 && r1 >= c0 {
+                                cb[off + r1] -= a10;
+                            }
+                        }
+                        if has_c1 {
+                            let off = cb_off + c1 * m_off;
+                            if has_r0 && r0 >= c1 {
+                                cb[off + r0] -= a01;
+                            }
+                            if has_r1 && r1 >= c1 {
+                                cb[off + r1] -= a11;
+                            }
+                        }
+                        if has_c2 {
+                            let off = cb_off + c2 * m_off;
+                            if has_r0 && r0 >= c2 {
+                                cb[off + r0] -= a02;
+                            }
+                            if has_r1 && r1 >= c2 {
+                                cb[off + r1] -= a12;
+                            }
+                        }
+                        if has_c3 {
+                            let off = cb_off + c3 * m_off;
+                            if has_r0 && r0 >= c3 {
+                                cb[off + r0] -= a03;
+                            }
+                            if has_r1 && r1 >= c3 {
+                                cb[off + r1] -= a13;
+                            }
+                        }
+                    } else {
+                        if has_c0 {
+                            let off = cb_off + c0 * m_off;
+                            if has_r0 && r0 >= c0 {
+                                cb[off + r0] = zero - a00;
+                            }
+                            if has_r1 && r1 >= c0 {
+                                cb[off + r1] = zero - a10;
+                            }
+                        }
+                        if has_c1 {
+                            let off = cb_off + c1 * m_off;
+                            if has_r0 && r0 >= c1 {
+                                cb[off + r0] = zero - a01;
+                            }
+                            if has_r1 && r1 >= c1 {
+                                cb[off + r1] = zero - a11;
+                            }
+                        }
+                        if has_c2 {
+                            let off = cb_off + c2 * m_off;
+                            if has_r0 && r0 >= c2 {
+                                cb[off + r0] = zero - a02;
+                            }
+                            if has_r1 && r1 >= c2 {
+                                cb[off + r1] = zero - a12;
+                            }
+                        }
+                        if has_c3 {
+                            let off = cb_off + c3 * m_off;
+                            if has_r0 && r0 >= c3 {
+                                cb[off + r0] = zero - a03;
+                            }
+                            if has_r1 && r1 >= c3 {
+                                cb[off + r1] = zero - a13;
+                            }
+                        }
+                    }
+                } else {
+                    let mut c_base = 0usize;
+                    while c_base < m_off {
+                        let c0 = c_base + ty;
+                        let c1 = c0 + 8usize;
+                        let c2 = c0 + 16usize;
+                        let c3 = c0 + 24usize;
+                        let has_c0 = c0 < m_off;
+                        let has_c1 = c1 < m_off;
+                        let has_c2 = c2 < m_off;
+                        let has_c3 = c3 < m_off;
+                        let c0_s = if has_c0 { c0 } else { 0usize };
+                        let c1_s = if has_c1 { c1 } else { 0usize };
+                        let c2_s = if has_c2 { c2 } else { 0usize };
+                        let c3_s = if has_c3 { c3 } else { 0usize };
+                        let mut r_base = c_base;
+                        while r_base < m_off {
+                            let r0 = r_base + tx;
+                            let r1 = r0 + 16usize;
+                            let r2 = r0 + 32usize;
+                            let r3 = r0 + 48usize;
+                            let has_r0 = r0 < m_off;
+                            let has_r1 = r1 < m_off;
+                            let has_r2 = r2 < m_off;
+                            let has_r3 = r3 < m_off;
+                            let r0_s = if has_r0 { r0 } else { 0usize };
+                            let r1_s = if has_r1 { r1 } else { 0usize };
+                            let r2_s = if has_r2 { r2 } else { 0usize };
+                            let r3_s = if has_r3 { r3 } else { 0usize };
+                            let mut a00 = zero;
+                            let mut a10 = zero;
+                            let mut a20 = zero;
+                            let mut a30 = zero;
+                            let mut a01 = zero;
+                            let mut a11 = zero;
+                            let mut a21 = zero;
+                            let mut a31 = zero;
+                            let mut a02 = zero;
+                            let mut a12 = zero;
+                            let mut a22 = zero;
+                            let mut a32 = zero;
+                            let mut a03 = zero;
+                            let mut a13 = zero;
+                            let mut a23 = zero;
+                            let mut a33 = zero;
                             let mut jj = 0usize;
                             while jj < k {
                                 let j_off = jj * w_stride;
-                                let lr = s_l10[j_off + r];
-                                a0 += lr * s_w[j_off + c0];
-                                a1 += lr * s_w[j_off + c1_s];
-                                a2 += lr * s_w[j_off + c2_s];
-                                a3 += lr * s_w[j_off + c3_s];
+                                let l0 = s_l10[j_off + r0_s];
+                                let l1 = s_l10[j_off + r1_s];
+                                let l2 = s_l10[j_off + r2_s];
+                                let l3 = s_l10[j_off + r3_s];
+                                let w0 = s_w[j_off + c0_s];
+                                let w1 = s_w[j_off + c1_s];
+                                let w2 = s_w[j_off + c2_s];
+                                let w3 = s_w[j_off + c3_s];
+                                a00 += l0 * w0;
+                                a10 += l1 * w0;
+                                a20 += l2 * w0;
+                                a30 += l3 * w0;
+                                a01 += l0 * w1;
+                                a11 += l1 * w1;
+                                a21 += l2 * w1;
+                                a31 += l3 * w1;
+                                a02 += l0 * w2;
+                                a12 += l1 * w2;
+                                a22 += l2 * w2;
+                                a32 += l3 * w2;
+                                a03 += l0 * w3;
+                                a13 += l1 * w3;
+                                a23 += l2 * w3;
+                                a33 += l3 * w3;
                                 jj += 1;
                             }
-                            let dst0 = cb_off + c0 * m_off + r;
                             if cb_touched {
-                                cb[dst0] -= a0;
+                                if has_c0 {
+                                    let off = cb_off + c0 * m_off;
+                                    if has_r0 && r0 >= c0 {
+                                        cb[off + r0] -= a00;
+                                    }
+                                    if has_r1 && r1 >= c0 {
+                                        cb[off + r1] -= a10;
+                                    }
+                                    if has_r2 && r2 >= c0 {
+                                        cb[off + r2] -= a20;
+                                    }
+                                    if has_r3 && r3 >= c0 {
+                                        cb[off + r3] -= a30;
+                                    }
+                                }
+                                if has_c1 {
+                                    let off = cb_off + c1 * m_off;
+                                    if has_r0 && r0 >= c1 {
+                                        cb[off + r0] -= a01;
+                                    }
+                                    if has_r1 && r1 >= c1 {
+                                        cb[off + r1] -= a11;
+                                    }
+                                    if has_r2 && r2 >= c1 {
+                                        cb[off + r2] -= a21;
+                                    }
+                                    if has_r3 && r3 >= c1 {
+                                        cb[off + r3] -= a31;
+                                    }
+                                }
+                                if has_c2 {
+                                    let off = cb_off + c2 * m_off;
+                                    if has_r0 && r0 >= c2 {
+                                        cb[off + r0] -= a02;
+                                    }
+                                    if has_r1 && r1 >= c2 {
+                                        cb[off + r1] -= a12;
+                                    }
+                                    if has_r2 && r2 >= c2 {
+                                        cb[off + r2] -= a22;
+                                    }
+                                    if has_r3 && r3 >= c2 {
+                                        cb[off + r3] -= a32;
+                                    }
+                                }
+                                if has_c3 {
+                                    let off = cb_off + c3 * m_off;
+                                    if has_r0 && r0 >= c3 {
+                                        cb[off + r0] -= a03;
+                                    }
+                                    if has_r1 && r1 >= c3 {
+                                        cb[off + r1] -= a13;
+                                    }
+                                    if has_r2 && r2 >= c3 {
+                                        cb[off + r2] -= a23;
+                                    }
+                                    if has_r3 && r3 >= c3 {
+                                        cb[off + r3] -= a33;
+                                    }
+                                }
                             } else {
-                                cb[dst0] = zero - a0;
-                            }
-                            if has1 {
-                                let dst1 = dst0 + m_off;
-                                if cb_touched {
-                                    cb[dst1] -= a1;
-                                } else {
-                                    cb[dst1] = zero - a1;
+                                if has_c0 {
+                                    let off = cb_off + c0 * m_off;
+                                    if has_r0 && r0 >= c0 {
+                                        cb[off + r0] = zero - a00;
+                                    }
+                                    if has_r1 && r1 >= c0 {
+                                        cb[off + r1] = zero - a10;
+                                    }
+                                    if has_r2 && r2 >= c0 {
+                                        cb[off + r2] = zero - a20;
+                                    }
+                                    if has_r3 && r3 >= c0 {
+                                        cb[off + r3] = zero - a30;
+                                    }
+                                }
+                                if has_c1 {
+                                    let off = cb_off + c1 * m_off;
+                                    if has_r0 && r0 >= c1 {
+                                        cb[off + r0] = zero - a01;
+                                    }
+                                    if has_r1 && r1 >= c1 {
+                                        cb[off + r1] = zero - a11;
+                                    }
+                                    if has_r2 && r2 >= c1 {
+                                        cb[off + r2] = zero - a21;
+                                    }
+                                    if has_r3 && r3 >= c1 {
+                                        cb[off + r3] = zero - a31;
+                                    }
+                                }
+                                if has_c2 {
+                                    let off = cb_off + c2 * m_off;
+                                    if has_r0 && r0 >= c2 {
+                                        cb[off + r0] = zero - a02;
+                                    }
+                                    if has_r1 && r1 >= c2 {
+                                        cb[off + r1] = zero - a12;
+                                    }
+                                    if has_r2 && r2 >= c2 {
+                                        cb[off + r2] = zero - a22;
+                                    }
+                                    if has_r3 && r3 >= c2 {
+                                        cb[off + r3] = zero - a32;
+                                    }
+                                }
+                                if has_c3 {
+                                    let off = cb_off + c3 * m_off;
+                                    if has_r0 && r0 >= c3 {
+                                        cb[off + r0] = zero - a03;
+                                    }
+                                    if has_r1 && r1 >= c3 {
+                                        cb[off + r1] = zero - a13;
+                                    }
+                                    if has_r2 && r2 >= c3 {
+                                        cb[off + r2] = zero - a23;
+                                    }
+                                    if has_r3 && r3 >= c3 {
+                                        cb[off + r3] = zero - a33;
+                                    }
                                 }
                             }
-                            if has2 {
-                                let dst2 = dst0 + 2 * m_off;
-                                if cb_touched {
-                                    cb[dst2] -= a2;
-                                } else {
-                                    cb[dst2] = zero - a2;
-                                }
-                            }
-                            if has3 {
-                                let dst3 = dst0 + 3 * m_off;
-                                if cb_touched {
-                                    cb[dst3] -= a3;
-                                } else {
-                                    cb[dst3] = zero - a3;
-                                }
-                            }
+                            r_base += 64usize;
                         }
-                        c0 += 8usize;
+                        c_base += 32usize;
                     }
-                    r += 64usize;
                 }
             } else if tid < m_off {
                 let mut c0 = 0usize;
@@ -2649,6 +2911,92 @@ fn bk_syrk_flush_smem<F: Float>(
             }
             if has_r1 && sr1 >= sc1 {
                 s_a[off1 + sr1] -= a11;
+            }
+        }
+    } else if n_trail <= 48usize {
+        let r0 = tx;
+        let r1 = tx + 16usize;
+        let r2 = tx + 32usize;
+        let c0 = ty;
+        let c1 = ty + 16usize;
+        let c2 = ty + 32usize;
+        let has_r0 = r0 < n_trail;
+        let has_r1 = r1 < n_trail;
+        let has_r2 = r2 < n_trail;
+        let has_c0 = c0 < n_trail;
+        let has_c1 = c1 < n_trail;
+        let has_c2 = c2 < n_trail;
+        let sr0 = if has_r0 { j_lim + r0 } else { 0usize };
+        let sr1 = if has_r1 { j_lim + r1 } else { 0usize };
+        let sr2 = if has_r2 { j_lim + r2 } else { 0usize };
+        let sc0 = if has_c0 { j_lim + c0 } else { 0usize };
+        let sc1 = if has_c1 { j_lim + c1 } else { 0usize };
+        let sc2 = if has_c2 { j_lim + c2 } else { 0usize };
+        let mut a00 = zero;
+        let mut a10 = zero;
+        let mut a20 = zero;
+        let mut a01 = zero;
+        let mut a11 = zero;
+        let mut a21 = zero;
+        let mut a02 = zero;
+        let mut a12 = zero;
+        let mut a22 = zero;
+        let mut kp = 0usize;
+        while kp < b_cnt {
+            let p = j0 + kp;
+            let po = (p * (m2_1 - p)) >> 1usize;
+            let dp = s_bd[kp];
+            let l0 = s_a[po + sr0];
+            let l1 = s_a[po + sr1];
+            let l2 = s_a[po + sr2];
+            let w0 = s_a[po + sc0] * dp;
+            let w1 = s_a[po + sc1] * dp;
+            let w2 = s_a[po + sc2] * dp;
+            a00 += l0 * w0;
+            a10 += l1 * w0;
+            a20 += l2 * w0;
+            a01 += l0 * w1;
+            a11 += l1 * w1;
+            a21 += l2 * w1;
+            a02 += l0 * w2;
+            a12 += l1 * w2;
+            a22 += l2 * w2;
+            kp += 1;
+        }
+        if has_c0 {
+            let off0 = (sc0 * (m2_1 - sc0)) >> 1usize;
+            if has_r0 && sr0 >= sc0 {
+                s_a[off0 + sr0] -= a00;
+            }
+            if has_r1 && sr1 >= sc0 {
+                s_a[off0 + sr1] -= a10;
+            }
+            if has_r2 && sr2 >= sc0 {
+                s_a[off0 + sr2] -= a20;
+            }
+        }
+        if has_c1 {
+            let off1 = (sc1 * (m2_1 - sc1)) >> 1usize;
+            if has_r0 && sr0 >= sc1 {
+                s_a[off1 + sr0] -= a01;
+            }
+            if has_r1 && sr1 >= sc1 {
+                s_a[off1 + sr1] -= a11;
+            }
+            if has_r2 && sr2 >= sc1 {
+                s_a[off1 + sr2] -= a21;
+            }
+        }
+        if has_c2 {
+            let off2 = (sc2 * (m2_1 - sc2)) >> 1usize;
+            if has_r0 && sr0 >= sc2 {
+                s_a[off2 + sr0] -= a02;
+            }
+            if has_r1 && sr1 >= sc2 {
+                s_a[off2 + sr1] -= a12;
+            }
+            if has_r2 && sr2 >= sc2 {
+                s_a[off2 + sr2] -= a22;
             }
         }
     } else {
@@ -7537,24 +7885,54 @@ fn batched_ldlt_apex_fwd_bwd_kernel<F: Float>(
             let mut off_r0 = 0usize;
             while off_r0 < m_off {
                 let r = off_r0 + lane;
+                let in_r = r < m_off;
+                let l_row = val_off + k + r;
                 let mut acc = zero;
                 let mut col = 0usize;
+                while col + 4usize <= k0 {
+                    let zc0 = plane_shuffle(z0, col as u32);
+                    let zc1 = plane_shuffle(z0, (col + 1usize) as u32);
+                    let zc2 = plane_shuffle(z0, (col + 2usize) as u32);
+                    let zc3 = plane_shuffle(z0, (col + 3usize) as u32);
+                    if in_r {
+                        let base_c = l_row + col * nrows;
+                        acc += l_values[base_c] * zc0
+                            + l_values[base_c + nrows] * zc1
+                            + l_values[base_c + 2usize * nrows] * zc2
+                            + l_values[base_c + 3usize * nrows] * zc3;
+                    }
+                    col += 4usize;
+                }
                 while col < k0 {
                     let zc = plane_shuffle(z0, col as u32);
-                    if r < m_off {
-                        acc += l_values[val_off + (k + r) + col * nrows] * zc;
+                    if in_r {
+                        acc += l_values[l_row + col * nrows] * zc;
                     }
                     col += 1;
                 }
                 let mut col2 = 0usize;
+                while col2 + 4usize <= k1 {
+                    let zc0 = plane_shuffle(z1, col2 as u32);
+                    let zc1 = plane_shuffle(z1, (col2 + 1usize) as u32);
+                    let zc2 = plane_shuffle(z1, (col2 + 2usize) as u32);
+                    let zc3 = plane_shuffle(z1, (col2 + 3usize) as u32);
+                    if in_r {
+                        let base_c = l_row + (32usize + col2) * nrows;
+                        acc += l_values[base_c] * zc0
+                            + l_values[base_c + nrows] * zc1
+                            + l_values[base_c + 2usize * nrows] * zc2
+                            + l_values[base_c + 3usize * nrows] * zc3;
+                    }
+                    col2 += 4usize;
+                }
                 while col2 < k1 {
                     let zc = plane_shuffle(z1, col2 as u32);
-                    if r < m_off {
-                        acc += l_values[val_off + (k + r) + (32usize + col2) * nrows] * zc;
+                    if in_r {
+                        acc += l_values[l_row + (32usize + col2) * nrows] * zc;
                     }
                     col2 += 1;
                 }
-                if r < m_off {
+                if in_r {
                     fwd_work[fwd_off + r] = acc;
                 }
                 off_r0 += 32usize;
@@ -8151,6 +8529,25 @@ fn batched_ldlt_apex_fwd_bwd_kernel<F: Float>(
                 let col0_off = val_off + (k + off_r0) + lane * nrows;
                 let col1_off = val_off + (k + off_r0) + (32usize + lane) * nrows;
                 let mut dr = 0usize;
+                while dr + 4usize <= r_end {
+                    let xv0 = plane_shuffle(x_val, dr as u32);
+                    let xv1 = plane_shuffle(x_val, (dr + 1usize) as u32);
+                    let xv2 = plane_shuffle(x_val, (dr + 2usize) as u32);
+                    let xv3 = plane_shuffle(x_val, (dr + 3usize) as u32);
+                    if lane < k0 {
+                        acc0 -= l_values[col0_off + dr] * xv0
+                            + l_values[col0_off + dr + 1usize] * xv1
+                            + l_values[col0_off + dr + 2usize] * xv2
+                            + l_values[col0_off + dr + 3usize] * xv3;
+                    }
+                    if lane < k1 {
+                        acc1 -= l_values[col1_off + dr] * xv0
+                            + l_values[col1_off + dr + 1usize] * xv1
+                            + l_values[col1_off + dr + 2usize] * xv2
+                            + l_values[col1_off + dr + 3usize] * xv3;
+                    }
+                    dr += 4usize;
+                }
                 while dr < r_end {
                     let xv = plane_shuffle(x_val, dr as u32);
                     if lane < k0 {
@@ -10092,9 +10489,9 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                 {
                     let is_f64 = size_of::<F>() >= 8;
                     let (max_level_snodes, max_nodes, max_cum_nnz, per_launch_budget) = if is_f64 {
-                        (4usize, 16usize, 64_000usize, 12_000usize)
+                        (16usize, 40usize, 140_000usize, 16_000usize)
                     } else {
-                        (8usize, 24usize, 128_000usize, 20_000usize)
+                        (16usize, 40usize, 180_000usize, 24_000usize)
                     };
 
                     let mut apex_start = num_levels - 1;
@@ -10124,11 +10521,10 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                         let mut has_med = false;
                         let mut lvl_nnz = 0usize;
                         let mut small_cnt = 0usize;
-                        let mut small_nnz = 0usize;
                         let mut max_small_nnz = 0usize;
                         let mut med_nnz = 0usize;
                         let mut max_med_nnz = 0usize;
-                        let level_small_cap = if snodes.len() >= 5 {
+                        let level_small_cap = if snodes.len() >= 4 {
                             SOLVE_APEX_SMALL_COLS
                         } else {
                             SMALL_SNODE_COLS
@@ -10145,7 +10541,6 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                             if k <= level_small_cap {
                                 has_small = true;
                                 small_cnt += 1;
-                                small_nnz += node_nnz;
                                 if node_nnz > max_small_nnz {
                                     max_small_nnz = node_nnz;
                                 }
@@ -10166,10 +10561,11 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                             break;
                         }
                         // Up to 8 small supernodes run in parallel across the apex CTA's 8 warps.
-                        let small_extra = if small_cnt <= 8 {
+                        let small_waves = small_cnt.div_ceil(8);
+                        let small_extra = if small_waves <= 1 {
                             0usize
                         } else {
-                            small_nnz.saturating_sub(max_small_nnz)
+                            (small_waves - 1) * max_small_nnz
                         };
                         let med_extra = med_nnz.saturating_sub(max_med_nnz);
                         let extra_nnz = small_extra + med_extra;
@@ -10197,7 +10593,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                         for lvl_idx in apex_start..num_levels {
                             let is_root = lvl_idx + 1 == num_levels;
                             let lvl_snodes = &symbolic.level_snodes[lvl_idx];
-                            let level_small_cap = if lvl_snodes.len() >= 5 {
+                            let level_small_cap = if lvl_snodes.len() >= 4 {
                                 SOLVE_APEX_SMALL_COLS
                             } else {
                                 SMALL_SNODE_COLS
