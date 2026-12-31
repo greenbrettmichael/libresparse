@@ -875,6 +875,68 @@ mod sparse_lu_qr_suite {
             );
         }
 
+        // 4b3. Dense 112x112 non-diagonally-dominant matrix (`k_s = 112, m_off = 0`) exercising
+        // multi-step `batched_snode_lu_ext_root_panel_kernel` (`j0 = 0, 32` + finish `j0 = 64`)
+        // with heavy partial pivoting across left and trailing columns.
+        {
+            let n = 112usize;
+            let mut rp = Vec::with_capacity(n + 1);
+            let mut ci = Vec::with_capacity(n * n);
+            let mut vals_f64 = Vec::with_capacity(n * n);
+            rp.push(0);
+            for i in 0..n {
+                for j in 0..n {
+                    ci.push(j as i32);
+                    // Non-diagonally-dominant pseudo-random entries with strong off-diagonal pivots.
+                    let base = det_val((i * 131 + j * 17 + 7) as u64);
+                    let v = if j == (i + 37) % n {
+                        base + 4.5
+                    } else if i == j {
+                        base * 0.2
+                    } else {
+                        base * 0.5
+                    };
+                    vals_f64.push(v);
+                }
+                rp.push(ci.len() as i32);
+            }
+            let vals_f: Vec<F> = vals_f64.iter().map(|&v| F::from_f64_lossy(v)).collect();
+            let a = CsrMatrix::from_host(client, n, n, &rp, &ci, &vals_f).unwrap();
+            let mut solver = SparseLu::<F>::analyze_csr(client, &a, Ordering::Natural).unwrap();
+            solver.factorize(client, &a).unwrap();
+
+            let x_true_f64: Vec<f64> = (0..n).map(|i| det_val(i as u64 * 23 + 1121)).collect();
+            let x_true_f: Vec<F> = x_true_f64.iter().map(|&v| F::from_f64_lossy(v)).collect();
+            let b_nt_f: Vec<F> = csr_matvec_host(n, &rp, &ci, &vals_f64, &x_true_f64)
+                .into_iter()
+                .map(F::from_f64_lossy)
+                .collect();
+            let b_t_f: Vec<F> = csr_matvec_trans_host(n, n, &rp, &ci, &vals_f64, &x_true_f64)
+                .into_iter()
+                .map(F::from_f64_lossy)
+                .collect();
+
+            let b_nt_dev = DeviceVec::from_slice(client, &b_nt_f);
+            let mut x_dev = DeviceVec::zeros(client, n);
+            solver.solve(client, &b_nt_dev, &mut x_dev).unwrap();
+            let err_nt = rel_err(&x_dev.to_vec(client).unwrap(), &x_true_f);
+            let tol112 = if F::is_f64() { 1e-10 } else { 1e-3 };
+            assert!(
+                err_nt < tol112,
+                "SparseLu dense 112x112 NoTrans err={err_nt:e} (tol={tol112:e})"
+            );
+
+            let b_t_dev = DeviceVec::from_slice(client, &b_t_f);
+            solver
+                .solve_op(client, Transpose::Trans, &b_t_dev, &mut x_dev)
+                .unwrap();
+            let err_t = rel_err(&x_dev.to_vec(client).unwrap(), &x_true_f);
+            assert!(
+                err_t < tol112,
+                "SparseLu dense 112x112 Trans err={err_t:e} (tol={tol112:e})"
+            );
+        }
+
         // 4c. Zero-diagonal row-permuted matrix requiring Hopcroft-Karp matching!
         //     Take 2D 10x10 convdiff and cyclically shift every row by +1 so diagonal is identically 0.
         {

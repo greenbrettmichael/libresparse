@@ -70,6 +70,7 @@ const SCHUR64_K: usize = 16;
 const SCHUR64_SMEM: usize = SCHUR64_K * SCHUR64_STRIDE; // 1040 elements (64 x 16 padded, 16.6 KB total in f64)
 const BATCHED_SCHUR_MAX_MOFF: usize = 384;
 const SMALL_CB_MOFF: usize = 64;
+const SMALL_CB_MOFF_K16: usize = 80;
 const PARENT_EXTEND_MAX_MOFF: usize = 192;
 const SUBTREE_MAX_NODES: usize = 24;
 const SUBTREE_MIN_ROOTS: usize = 64;
@@ -145,7 +146,12 @@ impl Default for LdltConfig {
             pivot_threshold: 0.01,
             zero_pivot_tol: 1e-13,
             static_reg: 0.0,
-            supernode: SupernodeConfig::default(),
+            supernode: SupernodeConfig {
+                max_amalg_zeros: 16,
+                relax_cols: 12,
+                max_snode_cols: 256,
+                max_fill_ratio: 0.10,
+            },
             equilibration: EquilibrationMethod::None,
         }
     }
@@ -1330,7 +1336,11 @@ fn batched_ldlt_small_ext_panel_kernel<F: Float + CubeElement>(
     let zero = F::new(0.0_f32);
     let smem_stride = comptime!(max_k + 1);
     let w_stride = comptime!(if fuse_schur {
-        SMALL_CB_MOFF + 1
+        if max_k <= 16usize {
+            SMALL_CB_MOFF_K16 + 1
+        } else {
+            SMALL_CB_MOFF + 1
+        }
     } else if num_threads > 128usize {
         129usize
     } else {
@@ -1568,8 +1578,8 @@ fn batched_ldlt_small_ext_panel_kernel<F: Float + CubeElement>(
             // Lower-triangle Schur complement CB_p = (cb_touched ? CB_p : 0) - L_10 * W_10^T
             // directly from SMEM (branch-free 4-column register blocking, zero w_values traffic).
             if comptime!(num_threads >= 128) {
-                let r = tid & 63usize;
-                if r < m_off {
+                let mut r = tid & 63usize;
+                while r < m_off {
                     let mut c0 = (tid >> 6usize) * 4usize;
                     while c0 < m_off {
                         if r >= c0 {
@@ -1629,6 +1639,7 @@ fn batched_ldlt_small_ext_panel_kernel<F: Float + CubeElement>(
                         }
                         c0 += 8usize;
                     }
+                    r += 64usize;
                 }
             } else if tid < m_off {
                 let mut c0 = 0usize;
@@ -8211,7 +8222,7 @@ fn small_ext_threads_for<F: Float>(client: &Client, use_plane: bool, max_k: usiz
     let can_128 = if size_of::<F>() == 4 {
         max_smem >= 24_000
     } else if max_k <= 16 {
-        max_smem >= 22_000
+        max_smem >= 25_000
     } else if max_k <= 24 {
         max_smem >= 32_000
     } else {
@@ -8565,7 +8576,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
         let bk_smem_cols = bk_smem_cols_for::<F>(client, use_plane);
         let bk_panel_nb = bk_panel_nb_for::<F>(client);
 
-        let (solve_max_nodes, solve_min_roots) = (32usize, 32usize);
+        let (solve_max_nodes, solve_min_roots) = (64usize, 100usize);
         let (fact_max_nodes, fact_min_roots) = (SUBTREE_MAX_NODES, SUBTREE_MIN_ROOTS);
 
         // Choose largest bottom cutoff K in 2..num_levels (strictly < num_levels so Schur root
@@ -9117,8 +9128,11 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                     } else {
                         SMALL_SNODE_COLS
                     };
-                    let fuse_schur = level_max_moff <= SMALL_CB_MOFF;
                     let base_threads = small_ext_threads_for::<F>(client, use_plane, max_k);
+                    let fuse_schur = level_max_moff <= SMALL_CB_MOFF
+                        || (max_k <= 16
+                            && base_threads >= 128
+                            && level_max_moff <= SMALL_CB_MOFF_K16);
                     let num_threads =
                         if !fuse_schur && use_plane && count <= 64 && base_threads == 128 {
                             256usize
@@ -9225,22 +9239,9 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                         .max()
                         .unwrap_or(0);
                     let sc = choose_bk_smem_cols(max_k, bk_smem_cols);
-                    let max_moff_ext = snodes_in_lvl
-                        .iter()
-                        .map(|&s| symbolic.snodes[s].nrows - symbolic.snodes[s].ncols)
-                        .max()
-                        .unwrap_or(0);
-                    // On non-graph-capture backends (CUDA/HIP) in f32, fusing small off-diagonal
-                    // solves (k <= 64, m_off <= 128) saves a separate launch per upper level;
-                    // in f64 or graph-captured Vulkan, keeping the tiled offdiag launch preserves
-                    // multi-SM throughput.
-                    let fuse_offdiag = size_of::<F>() <= 4
-                        && !default_graph_capture(client)
-                        && use_plane
-                        && max_k <= BK_SMEM_COLS_F64_MED
-                        && sc <= BK_SMEM_COLS_F64_MED
-                        && max_moff_ext > 0
-                        && max_moff_ext <= 128;
+                    // Keep multi-CTA tiled offdiag (`batched_ldlt_offdiag_tiled_kernel`) on upper
+                    // levels: fusing 96-128 row TRSMs onto 1-4 CTAs serializes across SMs.
+                    let fuse_offdiag = false;
                     (
                         None,
                         Some(LdltExtSmemPanelPlan {
@@ -9737,7 +9738,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                 {
                     let is_f64 = size_of::<F>() >= 8;
                     let (max_level_snodes, max_nodes, max_cum_nnz, per_launch_budget) = if is_f64 {
-                        (2usize, 16usize, 40_000usize, 8_000usize)
+                        (4usize, 16usize, 64_000usize, 12_000usize)
                     } else {
                         (8usize, 24usize, 128_000usize, 20_000usize)
                     };
