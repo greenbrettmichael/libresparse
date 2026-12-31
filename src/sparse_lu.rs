@@ -1411,6 +1411,7 @@ fn batched_lu_small_ext_panel_kernel<F: Float + CubeElement>(
     #[comptime] num_threads: usize,
     #[comptime] fuse_schur: bool,
     #[comptime] max_k: usize,
+    #[comptime] use_4x4: bool,
 ) {
     let pivot_eps = pivot_eps.get::<F>();
     let idx = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
@@ -1593,13 +1594,26 @@ fn batched_lu_small_ext_panel_kernel<F: Float + CubeElement>(
         }
         sync_cube();
     } else if comptime!(fuse_schur && num_threads >= 64usize) {
-        // Overlap coalesced U_12 -> s_buf load on warps 1.. with warp-0 panel LU below.
+        // Overlap coalesced U_12 + L_21 -> s_buf loads on warps 1.. with warp-0 panel LU below.
         if m_off > 0usize && tid >= 32usize {
             let u_elems = k_s * m_off;
             let mut ui = tid - 32usize;
             while ui < u_elems {
                 s_buf[ui] = u_values[u_off + ui];
                 ui += comptime!(num_threads - 32usize);
+            }
+            if comptime!(num_threads >= 128usize) {
+                let mut r_l = tid - 32usize;
+                while r_l < m_off {
+                    let row_idx = k_s + r_l;
+                    let sb = (l_buf_base + r_l) * smem_stride;
+                    let mut c = 0usize;
+                    while c < k_s {
+                        s_buf[sb + c] = l_values[l_off + row_idx + c * m_s];
+                        c += 1;
+                    }
+                    r_l += comptime!(num_threads - 32usize);
+                }
             }
         }
     }
@@ -1777,7 +1791,11 @@ fn batched_lu_small_ext_panel_kernel<F: Float + CubeElement>(
                         let sb = (l_buf_base + r_l) * smem_stride;
                         let mut c = 0usize;
                         while c < k_s {
-                            let mut sum = l_values[l_off + row_idx + c * m_s];
+                            let mut sum = if comptime!(use_plane) {
+                                s_buf[sb + c]
+                            } else {
+                                l_values[l_off + row_idx + c * m_s]
+                            };
                             let mut j = 0usize;
                             while j < c {
                                 sum -= s_buf[sb + j] * s_f11[c * smem_stride + j];
@@ -1972,7 +1990,7 @@ fn batched_lu_small_ext_panel_kernel<F: Float + CubeElement>(
                             }
                         }
                     }
-                } else {
+                } else if comptime!(use_4x4) {
                     let mut c_base = 0usize;
                     while c_base < m_off {
                         let c0 = c_base + ty;
@@ -2169,6 +2187,134 @@ fn batched_lu_small_ext_panel_kernel<F: Float + CubeElement>(
                                 }
                             }
                             r_base += 64usize;
+                        }
+                        c_base += 32usize;
+                    }
+                } else {
+                    let mut c_base = 0usize;
+                    while c_base < m_off {
+                        let c0 = c_base + ty;
+                        let c1 = c0 + 8usize;
+                        let c2 = c0 + 16usize;
+                        let c3 = c0 + 24usize;
+                        let has_c0 = c0 < m_off;
+                        let has_c1 = c1 < m_off;
+                        let has_c2 = c2 < m_off;
+                        let has_c3 = c3 < m_off;
+                        let ub0 = if has_c0 { c0 * k_s } else { 0usize };
+                        let ub1 = if has_c1 { c1 * k_s } else { 0usize };
+                        let ub2 = if has_c2 { c2 * k_s } else { 0usize };
+                        let ub3 = if has_c3 { c3 * k_s } else { 0usize };
+                        let mut r_base = 0usize;
+                        while r_base < m_off {
+                            let r0 = r_base + tx;
+                            let r1 = r0 + 16usize;
+                            let has_r0 = r0 < m_off;
+                            let has_r1 = r1 < m_off;
+                            let lb0 = (l_buf_base + if has_r0 { r0 } else { 0usize }) * smem_stride;
+                            let lb1 = (l_buf_base + if has_r1 { r1 } else { 0usize }) * smem_stride;
+                            let mut a00 = zero;
+                            let mut a10 = zero;
+                            let mut a01 = zero;
+                            let mut a11 = zero;
+                            let mut a02 = zero;
+                            let mut a12 = zero;
+                            let mut a03 = zero;
+                            let mut a13 = zero;
+                            let mut kk = 0usize;
+                            while kk < k_s {
+                                let l0 = s_buf[lb0 + kk];
+                                let l1 = s_buf[lb1 + kk];
+                                let u0 = s_buf[ub0 + kk];
+                                let u1 = s_buf[ub1 + kk];
+                                let u2 = s_buf[ub2 + kk];
+                                let u3 = s_buf[ub3 + kk];
+                                a00 += l0 * u0;
+                                a10 += l1 * u0;
+                                a01 += l0 * u1;
+                                a11 += l1 * u1;
+                                a02 += l0 * u2;
+                                a12 += l1 * u2;
+                                a03 += l0 * u3;
+                                a13 += l1 * u3;
+                                kk += 1;
+                            }
+                            if cb_touched {
+                                if has_c0 {
+                                    let off = cb_off + c0 * m_off;
+                                    if has_r0 {
+                                        cb[off + r0] -= a00;
+                                    }
+                                    if has_r1 {
+                                        cb[off + r1] -= a10;
+                                    }
+                                }
+                                if has_c1 {
+                                    let off = cb_off + c1 * m_off;
+                                    if has_r0 {
+                                        cb[off + r0] -= a01;
+                                    }
+                                    if has_r1 {
+                                        cb[off + r1] -= a11;
+                                    }
+                                }
+                                if has_c2 {
+                                    let off = cb_off + c2 * m_off;
+                                    if has_r0 {
+                                        cb[off + r0] -= a02;
+                                    }
+                                    if has_r1 {
+                                        cb[off + r1] -= a12;
+                                    }
+                                }
+                                if has_c3 {
+                                    let off = cb_off + c3 * m_off;
+                                    if has_r0 {
+                                        cb[off + r0] -= a03;
+                                    }
+                                    if has_r1 {
+                                        cb[off + r1] -= a13;
+                                    }
+                                }
+                            } else {
+                                if has_c0 {
+                                    let off = cb_off + c0 * m_off;
+                                    if has_r0 {
+                                        cb[off + r0] = zero - a00;
+                                    }
+                                    if has_r1 {
+                                        cb[off + r1] = zero - a10;
+                                    }
+                                }
+                                if has_c1 {
+                                    let off = cb_off + c1 * m_off;
+                                    if has_r0 {
+                                        cb[off + r0] = zero - a01;
+                                    }
+                                    if has_r1 {
+                                        cb[off + r1] = zero - a11;
+                                    }
+                                }
+                                if has_c2 {
+                                    let off = cb_off + c2 * m_off;
+                                    if has_r0 {
+                                        cb[off + r0] = zero - a02;
+                                    }
+                                    if has_r1 {
+                                        cb[off + r1] = zero - a12;
+                                    }
+                                }
+                                if has_c3 {
+                                    let off = cb_off + c3 * m_off;
+                                    if has_r0 {
+                                        cb[off + r0] = zero - a03;
+                                    }
+                                    if has_r1 {
+                                        cb[off + r1] = zero - a13;
+                                    }
+                                }
+                            }
+                            r_base += 32usize;
                         }
                         c_base += 32usize;
                     }
@@ -3050,461 +3196,543 @@ fn lu_smem_blocked_panel_body<F: Float>(
 
     let mut j0 = 0usize;
     while j0 < n_rem {
-        let mut jb = n_rem - j0;
-        if jb > nb {
-            jb = nb;
-        }
-        let j_end = j0 + jb;
-
-        // a. Factor panel `j0..j_end` in SMEM, applying row swaps across all `0..n_rem` columns.
-        let mut k = j0;
-        while k < j_end {
-            let k_safe = if k < smem_cols { k } else { 0usize };
-            let col_k = k_safe * stride;
-
-            let r_arg = k + tid;
-            let local_best = if r_arg < n_rem {
-                F::abs(s_a[col_k + r_arg])
-            } else {
-                F::new(-1.0_f32)
-            };
-            let local_idx = if r_arg < n_rem {
-                r_arg as u32
-            } else {
-                n_rem as u32
-            };
-
-            let wmax = plane_max(local_best);
-            let cand = if local_best == wmax {
-                local_idx
-            } else {
-                n_rem as u32
-            };
-            let widx = plane_min(cand);
-            if warp < n_piv_warps && lane == 0 {
-                s_max_v[warp] = wmax;
-                s_max_i[warp] = widx;
-            }
-            if tid == 0 {
-                let d0 = s_a[col_k + k_safe];
-                s_inv[0] = if d0 != zero { one / d0 } else { zero };
+        let rem = n_rem - j0;
+        if rem <= 32usize {
+            // Fast warp-0 zero-barrier finish for the final <= 32x32 block:
+            // lane `lane` exclusively owns row `j0 + lane` of columns `j0..n_rem`,
+            // eliminating ~50-65 CTA barriers (`sync_cube`) with zero data races.
+            if warp == 0usize {
+                let r_my = j0 + lane;
+                let has_r = lane < rem;
+                let mut any_swap = 0u32;
+                let mut sing0 = 0u32;
+                let mut kk = 0usize;
+                while kk < rem {
+                    let k = j0 + kk;
+                    let k_safe = if k < smem_cols { k } else { 0usize };
+                    let col_k = k_safe * stride;
+                    let col_k_val = if has_r { s_a[col_k + r_my] } else { zero };
+                    let v = if lane >= kk && has_r {
+                        F::abs(col_k_val)
+                    } else {
+                        F::new(-1.0_f32)
+                    };
+                    let best = plane_max(v);
+                    let cand = if lane >= kk && has_r && v == best {
+                        lane as u32
+                    } else {
+                        rem as u32
+                    };
+                    let piv_rel_raw = plane_min(cand) as usize;
+                    let piv_rel = if piv_rel_raw < rem { piv_rel_raw } else { kk };
+                    let piv = j0 + piv_rel;
+                    let perturbed = pivot_eps > zero && best < pivot_eps;
+                    let diag_raw = plane_shuffle(col_k_val, piv_rel as u32);
+                    let diag_pert = if perturbed {
+                        if diag_raw >= zero {
+                            pivot_eps
+                        } else {
+                            -pivot_eps
+                        }
+                    } else {
+                        zero
+                    };
+                    let mut inv0 = zero;
+                    if lane == 0usize {
+                        if c0 + j0_global + k < pivots.len() {
+                            pivots[c0 + j0_global + k] = (j0_global + piv) as u32;
+                        }
+                        s_piv_out[k_safe] = piv as u32;
+                        if piv != k {
+                            any_swap = 1u32;
+                        }
+                        if perturbed {
+                            inv0 = one / diag_pert;
+                        } else if best == zero {
+                            inv0 = zero;
+                            if sing0 == 0u32 {
+                                sing0 = (c0 + j0_global + k + 1) as u32;
+                            }
+                        } else {
+                            inv0 = one / diag_raw;
+                        }
+                    }
+                    let inv_d = plane_shuffle(inv0, 0u32);
+                    if piv != k {
+                        let mut c = j0;
+                        while c < n_rem {
+                            let c_safe = if c < smem_cols { c } else { 0usize };
+                            let co = c_safe * stride;
+                            let val = if has_r { s_a[co + r_my] } else { zero };
+                            let vk = plane_shuffle(val, kk as u32);
+                            let vp = plane_shuffle(val, piv_rel as u32);
+                            if lane == kk {
+                                s_a[co + r_my] = if perturbed && c == k { diag_pert } else { vp };
+                            } else if lane == piv_rel {
+                                s_a[co + r_my] = vk;
+                            }
+                            c += 1;
+                        }
+                    } else if perturbed && lane == kk {
+                        s_a[col_k + r_my] = diag_pert;
+                    }
+                    if inv_d != zero {
+                        let a_tk = if lane > kk && has_r {
+                            s_a[col_k + r_my]
+                        } else {
+                            zero
+                        };
+                        let l_ik = a_tk * inv_d;
+                        if lane > kk && has_r {
+                            s_a[col_k + r_my] = l_ik;
+                        }
+                        let mut c = k + 1usize;
+                        while c + 4usize <= n_rem {
+                            let co0 = c * stride;
+                            let co1 = (c + 1usize) * stride;
+                            let co2 = (c + 2usize) * stride;
+                            let co3 = (c + 3usize) * stride;
+                            let v0 = if has_r { s_a[co0 + r_my] } else { zero };
+                            let v1 = if has_r { s_a[co1 + r_my] } else { zero };
+                            let v2 = if has_r { s_a[co2 + r_my] } else { zero };
+                            let v3 = if has_r { s_a[co3 + r_my] } else { zero };
+                            let u0 = plane_shuffle(v0, kk as u32);
+                            let u1 = plane_shuffle(v1, kk as u32);
+                            let u2 = plane_shuffle(v2, kk as u32);
+                            let u3 = plane_shuffle(v3, kk as u32);
+                            if lane > kk && has_r {
+                                s_a[co0 + r_my] = v0 - l_ik * u0;
+                                s_a[co1 + r_my] = v1 - l_ik * u1;
+                                s_a[co2 + r_my] = v2 - l_ik * u2;
+                                s_a[co3 + r_my] = v3 - l_ik * u3;
+                            }
+                            c += 4usize;
+                        }
+                        while c < n_rem {
+                            let co = c * stride;
+                            let cur_val = if has_r { s_a[co + r_my] } else { zero };
+                            let u_kc = plane_shuffle(cur_val, kk as u32);
+                            if lane > kk && has_r {
+                                s_a[co + r_my] = cur_val - l_ik * u_kc;
+                            }
+                            c += 1;
+                        }
+                    }
+                    kk += 1;
+                }
+                if lane == 0usize {
+                    if sing0 != 0u32 {
+                        status[0] = sing0 as i32;
+                    }
+                    s_max_i[0] = any_swap;
+                }
             }
             sync_cube();
-
-            let mut best = s_max_v[0];
-            let mut piv_u32 = s_max_i[0];
-            if comptime!(smem_cols <= 64) {
-                let wv = s_max_v[1];
-                let wi = s_max_i[1];
-                if wv > best || (wv == best && wi < piv_u32) {
-                    best = wv;
-                    piv_u32 = wi;
+            if s_max_i[0] != 0u32 && j0 > 0usize {
+                if tid < j0 {
+                    let sc = tid * stride;
+                    let mut k = j0;
+                    while k < n_rem {
+                        let k_safe = if k < smem_cols { k } else { 0usize };
+                        let piv = s_piv_out[k_safe] as usize;
+                        if piv != k && piv < smem_cols {
+                            let tmp = s_a[sc + k_safe];
+                            s_a[sc + k_safe] = s_a[sc + piv];
+                            s_a[sc + piv] = tmp;
+                        }
+                        k += 1;
+                    }
                 }
-            } else {
-                #[unroll]
-                for w in 1usize..4usize {
-                    let wv = s_max_v[w];
-                    let wi = s_max_i[w];
+                sync_cube();
+            }
+            j0 = n_rem;
+        } else {
+            let mut jb = rem;
+            if jb > nb {
+                jb = nb;
+            }
+            let j_end = j0 + jb;
+
+            // a. Factor panel `j0..j_end` in SMEM, applying row swaps across all `0..n_rem` columns.
+            let mut k = j0;
+            while k < j_end {
+                let k_safe = if k < smem_cols { k } else { 0usize };
+                let col_k = k_safe * stride;
+
+                let r_arg = k + tid;
+                let local_best = if r_arg < n_rem {
+                    F::abs(s_a[col_k + r_arg])
+                } else {
+                    F::new(-1.0_f32)
+                };
+                let local_idx = if r_arg < n_rem {
+                    r_arg as u32
+                } else {
+                    n_rem as u32
+                };
+
+                let wmax = plane_max(local_best);
+                let cand = if local_best == wmax {
+                    local_idx
+                } else {
+                    n_rem as u32
+                };
+                let widx = plane_min(cand);
+                if warp < n_piv_warps && lane == 0 {
+                    s_max_v[warp] = wmax;
+                    s_max_i[warp] = widx;
+                }
+                if tid == 0 {
+                    let d0 = s_a[col_k + k_safe];
+                    s_inv[0] = if d0 != zero { one / d0 } else { zero };
+                }
+                sync_cube();
+
+                let mut best = s_max_v[0];
+                let mut piv_u32 = s_max_i[0];
+                if comptime!(smem_cols <= 64) {
+                    let wv = s_max_v[1];
+                    let wi = s_max_i[1];
                     if wv > best || (wv == best && wi < piv_u32) {
                         best = wv;
                         piv_u32 = wi;
                     }
-                }
-            }
-            let piv = if (piv_u32 as usize) < n_rem {
-                piv_u32 as usize
-            } else {
-                k
-            };
-            let perturbed = pivot_eps > zero && best < pivot_eps;
-            if tid == 0 {
-                if c0 + j0_global + k < pivots.len() {
-                    pivots[c0 + j0_global + k] = (j0_global + piv) as u32;
-                }
-                if comptime!(write_s_piv_out) {
-                    s_piv_out[k_safe] = piv as u32;
-                }
-                if !perturbed && best == zero {
-                    status[0] = (c0 + j0_global + k + 1) as i32;
-                }
-            }
-
-            let inv_d: F;
-            if piv != k {
-                if tid < n_rem {
-                    let piv_safe = if piv < smem_cols { piv } else { 0usize };
-                    let sc = tid * stride;
-                    let tmp = s_a[sc + k_safe];
-                    let raw = s_a[sc + piv_safe];
-                    if tid == k {
-                        let diag = if perturbed {
-                            if raw >= zero { pivot_eps } else { -pivot_eps }
-                        } else {
-                            raw
-                        };
-                        s_a[sc + k_safe] = diag;
-                        s_inv[0] = if perturbed || best > zero {
-                            one / diag
-                        } else {
-                            zero
-                        };
-                    } else {
-                        s_a[sc + k_safe] = raw;
+                } else {
+                    #[unroll]
+                    for w in 1usize..4usize {
+                        let wv = s_max_v[w];
+                        let wi = s_max_i[w];
+                        if wv > best || (wv == best && wi < piv_u32) {
+                            best = wv;
+                            piv_u32 = wi;
+                        }
                     }
-                    s_a[sc + piv_safe] = tmp;
                 }
-                sync_cube();
-                inv_d = s_inv[0];
-            } else if perturbed {
+                let piv = if (piv_u32 as usize) < n_rem {
+                    piv_u32 as usize
+                } else {
+                    k
+                };
+                let perturbed = pivot_eps > zero && best < pivot_eps;
                 if tid == 0 {
-                    let raw = s_a[col_k + k_safe];
-                    let diag = if raw >= zero { pivot_eps } else { -pivot_eps };
-                    s_a[col_k + k_safe] = diag;
-                    s_inv[0] = one / diag;
+                    if c0 + j0_global + k < pivots.len() {
+                        pivots[c0 + j0_global + k] = (j0_global + piv) as u32;
+                    }
+                    if comptime!(write_s_piv_out) {
+                        s_piv_out[k_safe] = piv as u32;
+                    }
+                    if !perturbed && best == zero {
+                        status[0] = (c0 + j0_global + k + 1) as i32;
+                    }
                 }
-                sync_cube();
-                inv_d = s_inv[0];
-            } else {
-                inv_d = if best > zero { s_inv[0] } else { zero };
-            }
 
-            let r0 = k + 1 + lane;
-            let r1 = r0 + 32usize;
-            let has0 = inv_d != zero && r0 < n_rem;
-            let has1 = inv_d != zero && r1 < n_rem;
-            let lv0 = if has0 { s_a[col_k + r0] * inv_d } else { zero };
-            let lv1 = if has1 { s_a[col_k + r1] * inv_d } else { zero };
+                let inv_d: F;
+                if piv != k {
+                    if tid < n_rem {
+                        let piv_safe = if piv < smem_cols { piv } else { 0usize };
+                        let sc = tid * stride;
+                        let tmp = s_a[sc + k_safe];
+                        let raw = s_a[sc + piv_safe];
+                        if tid == k {
+                            let diag = if perturbed {
+                                if raw >= zero { pivot_eps } else { -pivot_eps }
+                            } else {
+                                raw
+                            };
+                            s_a[sc + k_safe] = diag;
+                            s_inv[0] = if perturbed || best > zero {
+                                one / diag
+                            } else {
+                                zero
+                            };
+                        } else {
+                            s_a[sc + k_safe] = raw;
+                        }
+                        s_a[sc + piv_safe] = tmp;
+                    }
+                    sync_cube();
+                    inv_d = s_inv[0];
+                } else if perturbed {
+                    if tid == 0 {
+                        let raw = s_a[col_k + k_safe];
+                        let diag = if raw >= zero { pivot_eps } else { -pivot_eps };
+                        s_a[col_k + k_safe] = diag;
+                        s_inv[0] = one / diag;
+                    }
+                    sync_cube();
+                    inv_d = s_inv[0];
+                } else {
+                    inv_d = if best > zero { s_inv[0] } else { zero };
+                }
 
-            if comptime!(smem_cols <= 64) {
-                if inv_d != zero && k + 1 < j_end {
-                    let mut c = k + 1 + warp;
-                    while c < j_end {
-                        let co = c * stride;
-                        let u_kc = s_a[co + k_safe];
+                let r0 = k + 1 + lane;
+                let r1 = r0 + 32usize;
+                let has0 = inv_d != zero && r0 < n_rem;
+                let has1 = inv_d != zero && r1 < n_rem;
+                let lv0 = if has0 { s_a[col_k + r0] * inv_d } else { zero };
+                let lv1 = if has1 { s_a[col_k + r1] * inv_d } else { zero };
+
+                if comptime!(smem_cols <= 64) {
+                    if inv_d != zero && k + 1 < j_end {
+                        let mut c = k + 1 + warp;
+                        while c < j_end {
+                            let co = c * stride;
+                            let u_kc = s_a[co + k_safe];
+                            if has0 {
+                                s_a[co + r0] -= lv0 * u_kc;
+                            }
+                            if has1 {
+                                s_a[co + r1] -= lv1 * u_kc;
+                            }
+                            c += 8usize;
+                        }
+                    }
+                    sync_cube();
+                    if warp == 0 {
                         if has0 {
-                            s_a[co + r0] -= lv0 * u_kc;
+                            s_a[col_k + r0] = lv0;
                         }
                         if has1 {
-                            s_a[co + r1] -= lv1 * u_kc;
+                            s_a[col_k + r1] = lv1;
                         }
-                        c += 8usize;
                     }
-                }
-                sync_cube();
-                if warp == 0 {
-                    if has0 {
-                        s_a[col_k + r0] = lv0;
+                } else if comptime!(smem_cols > 96) {
+                    let r2 = r0 + 64usize;
+                    let r3 = r0 + 96usize;
+                    let has2 = inv_d != zero && r2 < n_rem;
+                    let has3 = inv_d != zero && r3 < n_rem;
+                    let lv2 = if has2 { s_a[col_k + r2] * inv_d } else { zero };
+                    let lv3 = if has3 { s_a[col_k + r3] * inv_d } else { zero };
+                    if inv_d != zero && k + 1 < j_end {
+                        let mut c = k + 1 + warp;
+                        while c < j_end {
+                            let co = c * stride;
+                            let u_kc = s_a[co + k_safe];
+                            if has0 {
+                                s_a[co + r0] -= lv0 * u_kc;
+                            }
+                            if has1 {
+                                s_a[co + r1] -= lv1 * u_kc;
+                            }
+                            if has2 {
+                                s_a[co + r2] -= lv2 * u_kc;
+                            }
+                            if has3 {
+                                s_a[co + r3] -= lv3 * u_kc;
+                            }
+                            c += 8usize;
+                        }
                     }
-                    if has1 {
-                        s_a[col_k + r1] = lv1;
-                    }
-                }
-            } else if comptime!(smem_cols > 96) {
-                let r2 = r0 + 64usize;
-                let r3 = r0 + 96usize;
-                let has2 = inv_d != zero && r2 < n_rem;
-                let has3 = inv_d != zero && r3 < n_rem;
-                let lv2 = if has2 { s_a[col_k + r2] * inv_d } else { zero };
-                let lv3 = if has3 { s_a[col_k + r3] * inv_d } else { zero };
-                if inv_d != zero && k + 1 < j_end {
-                    let mut c = k + 1 + warp;
-                    while c < j_end {
-                        let co = c * stride;
-                        let u_kc = s_a[co + k_safe];
+                    sync_cube();
+                    if warp == 0 {
                         if has0 {
-                            s_a[co + r0] -= lv0 * u_kc;
+                            s_a[col_k + r0] = lv0;
                         }
                         if has1 {
-                            s_a[co + r1] -= lv1 * u_kc;
+                            s_a[col_k + r1] = lv1;
                         }
                         if has2 {
-                            s_a[co + r2] -= lv2 * u_kc;
+                            s_a[col_k + r2] = lv2;
                         }
                         if has3 {
-                            s_a[co + r3] -= lv3 * u_kc;
+                            s_a[col_k + r3] = lv3;
                         }
-                        c += 8usize;
                     }
-                }
-                sync_cube();
-                if warp == 0 {
-                    if has0 {
-                        s_a[col_k + r0] = lv0;
+                } else {
+                    let r2 = r0 + 64usize;
+                    let has2 = inv_d != zero && r2 < n_rem;
+                    let lv2 = if has2 { s_a[col_k + r2] * inv_d } else { zero };
+                    if inv_d != zero && k + 1 < j_end {
+                        let mut c = k + 1 + warp;
+                        while c < j_end {
+                            let co = c * stride;
+                            let u_kc = s_a[co + k_safe];
+                            if has0 {
+                                s_a[co + r0] -= lv0 * u_kc;
+                            }
+                            if has1 {
+                                s_a[co + r1] -= lv1 * u_kc;
+                            }
+                            if has2 {
+                                s_a[co + r2] -= lv2 * u_kc;
+                            }
+                            c += 8usize;
+                        }
                     }
-                    if has1 {
-                        s_a[col_k + r1] = lv1;
-                    }
-                    if has2 {
-                        s_a[col_k + r2] = lv2;
-                    }
-                    if has3 {
-                        s_a[col_k + r3] = lv3;
-                    }
-                }
-            } else {
-                let r2 = r0 + 64usize;
-                let has2 = inv_d != zero && r2 < n_rem;
-                let lv2 = if has2 { s_a[col_k + r2] * inv_d } else { zero };
-                if inv_d != zero && k + 1 < j_end {
-                    let mut c = k + 1 + warp;
-                    while c < j_end {
-                        let co = c * stride;
-                        let u_kc = s_a[co + k_safe];
+                    sync_cube();
+                    if warp == 0 {
                         if has0 {
-                            s_a[co + r0] -= lv0 * u_kc;
+                            s_a[col_k + r0] = lv0;
                         }
                         if has1 {
-                            s_a[co + r1] -= lv1 * u_kc;
+                            s_a[col_k + r1] = lv1;
                         }
                         if has2 {
-                            s_a[co + r2] -= lv2 * u_kc;
+                            s_a[col_k + r2] = lv2;
                         }
-                        c += 8usize;
                     }
                 }
-                sync_cube();
-                if warp == 0 {
-                    if has0 {
-                        s_a[col_k + r0] = lv0;
-                    }
-                    if has1 {
-                        s_a[col_k + r1] = lv1;
-                    }
-                    if has2 {
-                        s_a[col_k + r2] = lv2;
-                    }
-                }
-            }
-            k += 1;
-        }
-        sync_cube();
-
-        if j_end < n_rem {
-            // b. Trailing TRSM `L_11 * U_12 = A_12` in SMEM (zero barriers).
-            if comptime!(smem_cols > 64) {
-                let mut c0_t = j_end + warp * 2usize;
-                while c0_t < n_rem {
-                    let c1_t = c0_t + 1usize;
-                    let has_c1 = c1_t < n_rem;
-                    let sc0 = c0_t * stride;
-                    let sc1 = if has_c1 { c1_t * stride } else { 0usize };
-                    let mut v0 = s_a[sc0 + j0 + lane];
-                    let mut v1 = if has_c1 { s_a[sc1 + j0 + lane] } else { zero };
-                    let mut p = 0usize;
-                    while p < 32usize {
-                        let vp0 = plane_shuffle(v0, p as u32);
-                        let vp1 = plane_shuffle(v1, p as u32);
-                        if lane > p {
-                            let lv = s_a[(j0 + p) * stride + j0 + lane];
-                            v0 -= lv * vp0;
-                            v1 -= lv * vp1;
-                        }
-                        p += 1;
-                    }
-                    s_a[sc0 + j0 + lane] = v0;
-                    if has_c1 {
-                        s_a[sc1 + j0 + lane] = v1;
-                    }
-                    c0_t += 16usize;
-                }
-            } else {
-                // nb == 16: two half-warps per warp -> 4 cols/warp (32 cols/pass across 8 warps).
-                let half = lane >> 4usize;
-                let hlane = lane & 15usize;
-                let hbase = half * 16usize;
-                let mut c_base_t = j_end + warp * 4usize;
-                while c_base_t < n_rem {
-                    let c0_t = c_base_t + half * 2usize;
-                    let c1_t = c0_t + 1usize;
-                    let has_c0 = c0_t < n_rem;
-                    let has_c1 = c1_t < n_rem;
-                    let sc0 = if has_c0 { c0_t * stride } else { 0usize };
-                    let sc1 = if has_c1 { c1_t * stride } else { 0usize };
-                    let mut v0 = if has_c0 { s_a[sc0 + j0 + hlane] } else { zero };
-                    let mut v1 = if has_c1 { s_a[sc1 + j0 + hlane] } else { zero };
-                    let mut p = 0usize;
-                    while p < 16usize {
-                        let src = (hbase + p) as u32;
-                        let vp0 = plane_shuffle(v0, src);
-                        let vp1 = plane_shuffle(v1, src);
-                        if hlane > p {
-                            let lv = s_a[(j0 + p) * stride + j0 + hlane];
-                            v0 -= lv * vp0;
-                            v1 -= lv * vp1;
-                        }
-                        p += 1;
-                    }
-                    if has_c0 {
-                        s_a[sc0 + j0 + hlane] = v0;
-                    }
-                    if has_c1 {
-                        s_a[sc1 + j0 + hlane] = v1;
-                    }
-                    c_base_t += 32usize;
-                }
+                k += 1;
             }
             sync_cube();
 
-            // c. Register-blocked trailing GEMM `A_22 -= L_21 * U_12` in SMEM.
-            let n_trail = n_rem - j_end;
-            if n_trail <= 32usize {
-                let r0 = tx;
-                let r1 = tx + 16usize;
-                let c0_g = ty;
-                let c1_g = ty + 16usize;
-                let has_r0 = r0 < n_trail;
-                let has_r1 = r1 < n_trail;
-                let has_c0 = c0_g < n_trail;
-                let has_c1 = c1_g < n_trail;
-                let sr0 = if has_r0 { j_end + r0 } else { 0usize };
-                let sr1 = if has_r1 { j_end + r1 } else { 0usize };
-                let sc0 = if has_c0 {
-                    (j_end + c0_g) * stride
+            if j_end < n_rem {
+                // b. Trailing TRSM `L_11 * U_12 = A_12` in SMEM (zero barriers).
+                if comptime!(smem_cols > 64) {
+                    let mut c0_t = j_end + warp * 2usize;
+                    while c0_t < n_rem {
+                        let c1_t = c0_t + 1usize;
+                        let has_c1 = c1_t < n_rem;
+                        let sc0 = c0_t * stride;
+                        let sc1 = if has_c1 { c1_t * stride } else { 0usize };
+                        let mut v0 = s_a[sc0 + j0 + lane];
+                        let mut v1 = if has_c1 { s_a[sc1 + j0 + lane] } else { zero };
+                        let mut p = 0usize;
+                        while p < 32usize {
+                            let vp0 = plane_shuffle(v0, p as u32);
+                            let vp1 = plane_shuffle(v1, p as u32);
+                            if lane > p {
+                                let lv = s_a[(j0 + p) * stride + j0 + lane];
+                                v0 -= lv * vp0;
+                                v1 -= lv * vp1;
+                            }
+                            p += 1;
+                        }
+                        s_a[sc0 + j0 + lane] = v0;
+                        if has_c1 {
+                            s_a[sc1 + j0 + lane] = v1;
+                        }
+                        c0_t += 16usize;
+                    }
                 } else {
-                    0usize
-                };
-                let sc1 = if has_c1 {
-                    (j_end + c1_g) * stride
-                } else {
-                    0usize
-                };
-                let mut a00 = zero;
-                let mut a10 = zero;
-                let mut a01 = zero;
-                let mut a11 = zero;
-                let mut kp = 0usize;
-                while kp < nb {
-                    let po = (j0 + kp) * stride;
-                    let l0 = s_a[po + sr0];
-                    let l1 = s_a[po + sr1];
-                    let u0 = s_a[sc0 + j0 + kp];
-                    let u1 = s_a[sc1 + j0 + kp];
-                    a00 += l0 * u0;
-                    a10 += l1 * u0;
-                    a01 += l0 * u1;
-                    a11 += l1 * u1;
-                    kp += 1;
-                }
-                if has_c0 {
-                    if has_r0 {
-                        s_a[sc0 + sr0] -= a00;
-                    }
-                    if has_r1 {
-                        s_a[sc0 + sr1] -= a10;
-                    }
-                }
-                if has_c1 {
-                    if has_r0 {
-                        s_a[sc1 + sr0] -= a01;
-                    }
-                    if has_r1 {
-                        s_a[sc1 + sr1] -= a11;
+                    // nb == 16: two half-warps per warp -> 4 cols/warp (32 cols/pass across 8 warps).
+                    let half = lane >> 4usize;
+                    let hlane = lane & 15usize;
+                    let hbase = half * 16usize;
+                    let mut c_base_t = j_end + warp * 4usize;
+                    while c_base_t < n_rem {
+                        let c0_t = c_base_t + half * 2usize;
+                        let c1_t = c0_t + 1usize;
+                        let has_c0 = c0_t < n_rem;
+                        let has_c1 = c1_t < n_rem;
+                        let sc0 = if has_c0 { c0_t * stride } else { 0usize };
+                        let sc1 = if has_c1 { c1_t * stride } else { 0usize };
+                        let mut v0 = if has_c0 { s_a[sc0 + j0 + hlane] } else { zero };
+                        let mut v1 = if has_c1 { s_a[sc1 + j0 + hlane] } else { zero };
+                        let mut p = 0usize;
+                        while p < 16usize {
+                            let src = (hbase + p) as u32;
+                            let vp0 = plane_shuffle(v0, src);
+                            let vp1 = plane_shuffle(v1, src);
+                            if hlane > p {
+                                let lv = s_a[(j0 + p) * stride + j0 + hlane];
+                                v0 -= lv * vp0;
+                                v1 -= lv * vp1;
+                            }
+                            p += 1;
+                        }
+                        if has_c0 {
+                            s_a[sc0 + j0 + hlane] = v0;
+                        }
+                        if has_c1 {
+                            s_a[sc1 + j0 + hlane] = v1;
+                        }
+                        c_base_t += 32usize;
                     }
                 }
-            } else if n_trail <= 48usize {
-                let r0 = tx;
-                let r1 = tx + 16usize;
-                let r2 = tx + 32usize;
-                let c0_g = ty;
-                let c1_g = ty + 16usize;
-                let c2_g = ty + 32usize;
-                let has_r0 = r0 < n_trail;
-                let has_r1 = r1 < n_trail;
-                let has_r2 = r2 < n_trail;
-                let has_c0 = c0_g < n_trail;
-                let has_c1 = c1_g < n_trail;
-                let has_c2 = c2_g < n_trail;
-                let sr0 = if has_r0 { j_end + r0 } else { 0usize };
-                let sr1 = if has_r1 { j_end + r1 } else { 0usize };
-                let sr2 = if has_r2 { j_end + r2 } else { 0usize };
-                let sc0 = if has_c0 {
-                    (j_end + c0_g) * stride
-                } else {
-                    0usize
-                };
-                let sc1 = if has_c1 {
-                    (j_end + c1_g) * stride
-                } else {
-                    0usize
-                };
-                let sc2 = if has_c2 {
-                    (j_end + c2_g) * stride
-                } else {
-                    0usize
-                };
-                let mut a00 = zero;
-                let mut a10 = zero;
-                let mut a20 = zero;
-                let mut a01 = zero;
-                let mut a11 = zero;
-                let mut a21 = zero;
-                let mut a02 = zero;
-                let mut a12 = zero;
-                let mut a22 = zero;
-                let mut kp = 0usize;
-                while kp < nb {
-                    let po = (j0 + kp) * stride;
-                    let l0 = s_a[po + sr0];
-                    let l1 = s_a[po + sr1];
-                    let l2 = s_a[po + sr2];
-                    let u0 = s_a[sc0 + j0 + kp];
-                    let u1 = s_a[sc1 + j0 + kp];
-                    let u2 = s_a[sc2 + j0 + kp];
-                    a00 += l0 * u0;
-                    a10 += l1 * u0;
-                    a20 += l2 * u0;
-                    a01 += l0 * u1;
-                    a11 += l1 * u1;
-                    a21 += l2 * u1;
-                    a02 += l0 * u2;
-                    a12 += l1 * u2;
-                    a22 += l2 * u2;
-                    kp += 1;
-                }
-                if has_c0 {
-                    if has_r0 {
-                        s_a[sc0 + sr0] -= a00;
+                sync_cube();
+
+                // c. Register-blocked trailing GEMM `A_22 -= L_21 * U_12` in SMEM.
+                let n_trail = n_rem - j_end;
+                if n_trail <= 32usize {
+                    let r0 = tx;
+                    let r1 = tx + 16usize;
+                    let c0_g = ty;
+                    let c1_g = ty + 16usize;
+                    let has_r0 = r0 < n_trail;
+                    let has_r1 = r1 < n_trail;
+                    let has_c0 = c0_g < n_trail;
+                    let has_c1 = c1_g < n_trail;
+                    let sr0 = if has_r0 { j_end + r0 } else { 0usize };
+                    let sr1 = if has_r1 { j_end + r1 } else { 0usize };
+                    let sc0 = if has_c0 {
+                        (j_end + c0_g) * stride
+                    } else {
+                        0usize
+                    };
+                    let sc1 = if has_c1 {
+                        (j_end + c1_g) * stride
+                    } else {
+                        0usize
+                    };
+                    let mut a00 = zero;
+                    let mut a10 = zero;
+                    let mut a01 = zero;
+                    let mut a11 = zero;
+                    if comptime!(smem_cols <= 64) {
+                        #[unroll]
+                        for kp in 0usize..16usize {
+                            let po = (j0 + kp) * stride;
+                            let l0 = s_a[po + sr0];
+                            let l1 = s_a[po + sr1];
+                            let u0 = s_a[sc0 + j0 + kp];
+                            let u1 = s_a[sc1 + j0 + kp];
+                            a00 += l0 * u0;
+                            a10 += l1 * u0;
+                            a01 += l0 * u1;
+                            a11 += l1 * u1;
+                        }
+                    } else {
+                        let mut kp = 0usize;
+                        while kp < 32usize {
+                            #[unroll]
+                            for q in 0usize..4usize {
+                                let kq = kp + q;
+                                let po = (j0 + kq) * stride;
+                                let l0 = s_a[po + sr0];
+                                let l1 = s_a[po + sr1];
+                                let u0 = s_a[sc0 + j0 + kq];
+                                let u1 = s_a[sc1 + j0 + kq];
+                                a00 += l0 * u0;
+                                a10 += l1 * u0;
+                                a01 += l0 * u1;
+                                a11 += l1 * u1;
+                            }
+                            kp += 4usize;
+                        }
                     }
-                    if has_r1 {
-                        s_a[sc0 + sr1] -= a10;
+                    if has_c0 {
+                        if has_r0 {
+                            s_a[sc0 + sr0] -= a00;
+                        }
+                        if has_r1 {
+                            s_a[sc0 + sr1] -= a10;
+                        }
                     }
-                    if has_r2 {
-                        s_a[sc0 + sr2] -= a20;
+                    if has_c1 {
+                        if has_r0 {
+                            s_a[sc1 + sr0] -= a01;
+                        }
+                        if has_r1 {
+                            s_a[sc1 + sr1] -= a11;
+                        }
                     }
-                }
-                if has_c1 {
-                    if has_r0 {
-                        s_a[sc1 + sr0] -= a01;
-                    }
-                    if has_r1 {
-                        s_a[sc1 + sr1] -= a11;
-                    }
-                    if has_r2 {
-                        s_a[sc1 + sr2] -= a21;
-                    }
-                }
-                if has_c2 {
-                    if has_r0 {
-                        s_a[sc2 + sr0] -= a02;
-                    }
-                    if has_r1 {
-                        s_a[sc2 + sr1] -= a12;
-                    }
-                    if has_r2 {
-                        s_a[sc2 + sr2] -= a22;
-                    }
-                }
-            } else {
-                let mut c_base = 0usize;
-                while c_base < n_trail {
-                    let c0_g = c_base + ty;
-                    let c1_g = c0_g + 16usize;
-                    let c2_g = c0_g + 32usize;
-                    let c3_g = c0_g + 48usize;
+                } else if n_trail <= 48usize {
+                    let r0 = tx;
+                    let r1 = tx + 16usize;
+                    let r2 = tx + 32usize;
+                    let c0_g = ty;
+                    let c1_g = ty + 16usize;
+                    let c2_g = ty + 32usize;
+                    let has_r0 = r0 < n_trail;
+                    let has_r1 = r1 < n_trail;
+                    let has_r2 = r2 < n_trail;
                     let has_c0 = c0_g < n_trail;
                     let has_c1 = c1_g < n_trail;
                     let has_c2 = c2_g < n_trail;
-                    let has_c3 = c3_g < n_trail;
+                    let sr0 = if has_r0 { j_end + r0 } else { 0usize };
+                    let sr1 = if has_r1 { j_end + r1 } else { 0usize };
+                    let sr2 = if has_r2 { j_end + r2 } else { 0usize };
                     let sc0 = if has_c0 {
                         (j_end + c0_g) * stride
                     } else {
@@ -3520,134 +3748,253 @@ fn lu_smem_blocked_panel_body<F: Float>(
                     } else {
                         0usize
                     };
-                    let sc3 = if has_c3 {
-                        (j_end + c3_g) * stride
-                    } else {
-                        0usize
-                    };
-                    let mut r_base = 0usize;
-                    while r_base < n_trail {
-                        let r0 = r_base + tx;
-                        let r1 = r0 + 16usize;
-                        let r2 = r0 + 32usize;
-                        let r3 = r0 + 48usize;
-                        let has_r0 = r0 < n_trail;
-                        let has_r1 = r1 < n_trail;
-                        let has_r2 = r2 < n_trail;
-                        let has_r3 = r3 < n_trail;
-                        let sr0 = if has_r0 { j_end + r0 } else { 0usize };
-                        let sr1 = if has_r1 { j_end + r1 } else { 0usize };
-                        let sr2 = if has_r2 { j_end + r2 } else { 0usize };
-                        let sr3 = if has_r3 { j_end + r3 } else { 0usize };
-                        let mut a00 = zero;
-                        let mut a10 = zero;
-                        let mut a20 = zero;
-                        let mut a30 = zero;
-                        let mut a01 = zero;
-                        let mut a11 = zero;
-                        let mut a21 = zero;
-                        let mut a31 = zero;
-                        let mut a02 = zero;
-                        let mut a12 = zero;
-                        let mut a22 = zero;
-                        let mut a32 = zero;
-                        let mut a03 = zero;
-                        let mut a13 = zero;
-                        let mut a23 = zero;
-                        let mut a33 = zero;
-                        let mut kp = 0usize;
-                        while kp < nb {
+                    let mut a00 = zero;
+                    let mut a10 = zero;
+                    let mut a20 = zero;
+                    let mut a01 = zero;
+                    let mut a11 = zero;
+                    let mut a21 = zero;
+                    let mut a02 = zero;
+                    let mut a12 = zero;
+                    let mut a22 = zero;
+                    if comptime!(smem_cols <= 64) {
+                        #[unroll]
+                        for kp in 0usize..16usize {
                             let po = (j0 + kp) * stride;
                             let l0 = s_a[po + sr0];
                             let l1 = s_a[po + sr1];
                             let l2 = s_a[po + sr2];
-                            let l3 = s_a[po + sr3];
                             let u0 = s_a[sc0 + j0 + kp];
                             let u1 = s_a[sc1 + j0 + kp];
                             let u2 = s_a[sc2 + j0 + kp];
-                            let u3 = s_a[sc3 + j0 + kp];
                             a00 += l0 * u0;
                             a10 += l1 * u0;
                             a20 += l2 * u0;
-                            a30 += l3 * u0;
                             a01 += l0 * u1;
                             a11 += l1 * u1;
                             a21 += l2 * u1;
-                            a31 += l3 * u1;
                             a02 += l0 * u2;
                             a12 += l1 * u2;
                             a22 += l2 * u2;
-                            a32 += l3 * u2;
-                            a03 += l0 * u3;
-                            a13 += l1 * u3;
-                            a23 += l2 * u3;
-                            a33 += l3 * u3;
-                            kp += 1;
                         }
-                        if has_c0 {
-                            if has_r0 {
-                                s_a[sc0 + sr0] -= a00;
+                    } else {
+                        let mut kp = 0usize;
+                        while kp < 32usize {
+                            #[unroll]
+                            for q in 0usize..4usize {
+                                let kq = kp + q;
+                                let po = (j0 + kq) * stride;
+                                let l0 = s_a[po + sr0];
+                                let l1 = s_a[po + sr1];
+                                let l2 = s_a[po + sr2];
+                                let u0 = s_a[sc0 + j0 + kq];
+                                let u1 = s_a[sc1 + j0 + kq];
+                                let u2 = s_a[sc2 + j0 + kq];
+                                a00 += l0 * u0;
+                                a10 += l1 * u0;
+                                a20 += l2 * u0;
+                                a01 += l0 * u1;
+                                a11 += l1 * u1;
+                                a21 += l2 * u1;
+                                a02 += l0 * u2;
+                                a12 += l1 * u2;
+                                a22 += l2 * u2;
                             }
-                            if has_r1 {
-                                s_a[sc0 + sr1] -= a10;
-                            }
-                            if has_r2 {
-                                s_a[sc0 + sr2] -= a20;
-                            }
-                            if has_r3 {
-                                s_a[sc0 + sr3] -= a30;
-                            }
+                            kp += 4usize;
                         }
-                        if has_c1 {
-                            if has_r0 {
-                                s_a[sc1 + sr0] -= a01;
-                            }
-                            if has_r1 {
-                                s_a[sc1 + sr1] -= a11;
-                            }
-                            if has_r2 {
-                                s_a[sc1 + sr2] -= a21;
-                            }
-                            if has_r3 {
-                                s_a[sc1 + sr3] -= a31;
-                            }
-                        }
-                        if has_c2 {
-                            if has_r0 {
-                                s_a[sc2 + sr0] -= a02;
-                            }
-                            if has_r1 {
-                                s_a[sc2 + sr1] -= a12;
-                            }
-                            if has_r2 {
-                                s_a[sc2 + sr2] -= a22;
-                            }
-                            if has_r3 {
-                                s_a[sc2 + sr3] -= a32;
-                            }
-                        }
-                        if has_c3 {
-                            if has_r0 {
-                                s_a[sc3 + sr0] -= a03;
-                            }
-                            if has_r1 {
-                                s_a[sc3 + sr1] -= a13;
-                            }
-                            if has_r2 {
-                                s_a[sc3 + sr2] -= a23;
-                            }
-                            if has_r3 {
-                                s_a[sc3 + sr3] -= a33;
-                            }
-                        }
-                        r_base += 64usize;
                     }
-                    c_base += 64usize;
+                    if has_c0 {
+                        if has_r0 {
+                            s_a[sc0 + sr0] -= a00;
+                        }
+                        if has_r1 {
+                            s_a[sc0 + sr1] -= a10;
+                        }
+                        if has_r2 {
+                            s_a[sc0 + sr2] -= a20;
+                        }
+                    }
+                    if has_c1 {
+                        if has_r0 {
+                            s_a[sc1 + sr0] -= a01;
+                        }
+                        if has_r1 {
+                            s_a[sc1 + sr1] -= a11;
+                        }
+                        if has_r2 {
+                            s_a[sc1 + sr2] -= a21;
+                        }
+                    }
+                    if has_c2 {
+                        if has_r0 {
+                            s_a[sc2 + sr0] -= a02;
+                        }
+                        if has_r1 {
+                            s_a[sc2 + sr1] -= a12;
+                        }
+                        if has_r2 {
+                            s_a[sc2 + sr2] -= a22;
+                        }
+                    }
+                } else if comptime!(smem_cols > 80) {
+                    let mut c_base = 0usize;
+                    while c_base < n_trail {
+                        let c0_g = c_base + ty;
+                        let c1_g = c0_g + 16usize;
+                        let c2_g = c0_g + 32usize;
+                        let c3_g = c0_g + 48usize;
+                        let has_c0 = c0_g < n_trail;
+                        let has_c1 = c1_g < n_trail;
+                        let has_c2 = c2_g < n_trail;
+                        let has_c3 = c3_g < n_trail;
+                        let sc0 = if has_c0 {
+                            (j_end + c0_g) * stride
+                        } else {
+                            0usize
+                        };
+                        let sc1 = if has_c1 {
+                            (j_end + c1_g) * stride
+                        } else {
+                            0usize
+                        };
+                        let sc2 = if has_c2 {
+                            (j_end + c2_g) * stride
+                        } else {
+                            0usize
+                        };
+                        let sc3 = if has_c3 {
+                            (j_end + c3_g) * stride
+                        } else {
+                            0usize
+                        };
+                        let mut r_base = 0usize;
+                        while r_base < n_trail {
+                            let r0 = r_base + tx;
+                            let r1 = r0 + 16usize;
+                            let r2 = r0 + 32usize;
+                            let r3 = r0 + 48usize;
+                            let has_r0 = r0 < n_trail;
+                            let has_r1 = r1 < n_trail;
+                            let has_r2 = r2 < n_trail;
+                            let has_r3 = r3 < n_trail;
+                            let sr0 = if has_r0 { j_end + r0 } else { 0usize };
+                            let sr1 = if has_r1 { j_end + r1 } else { 0usize };
+                            let sr2 = if has_r2 { j_end + r2 } else { 0usize };
+                            let sr3 = if has_r3 { j_end + r3 } else { 0usize };
+                            let mut a00 = zero;
+                            let mut a10 = zero;
+                            let mut a20 = zero;
+                            let mut a30 = zero;
+                            let mut a01 = zero;
+                            let mut a11 = zero;
+                            let mut a21 = zero;
+                            let mut a31 = zero;
+                            let mut a02 = zero;
+                            let mut a12 = zero;
+                            let mut a22 = zero;
+                            let mut a32 = zero;
+                            let mut a03 = zero;
+                            let mut a13 = zero;
+                            let mut a23 = zero;
+                            let mut a33 = zero;
+                            let mut kp = 0usize;
+                            while kp < 32usize {
+                                #[unroll]
+                                for q in 0usize..4usize {
+                                    let kq = kp + q;
+                                    let po = (j0 + kq) * stride;
+                                    let l0 = s_a[po + sr0];
+                                    let l1 = s_a[po + sr1];
+                                    let l2 = s_a[po + sr2];
+                                    let l3 = s_a[po + sr3];
+                                    let u0 = s_a[sc0 + j0 + kq];
+                                    let u1 = s_a[sc1 + j0 + kq];
+                                    let u2 = s_a[sc2 + j0 + kq];
+                                    let u3 = s_a[sc3 + j0 + kq];
+                                    a00 += l0 * u0;
+                                    a10 += l1 * u0;
+                                    a20 += l2 * u0;
+                                    a30 += l3 * u0;
+                                    a01 += l0 * u1;
+                                    a11 += l1 * u1;
+                                    a21 += l2 * u1;
+                                    a31 += l3 * u1;
+                                    a02 += l0 * u2;
+                                    a12 += l1 * u2;
+                                    a22 += l2 * u2;
+                                    a32 += l3 * u2;
+                                    a03 += l0 * u3;
+                                    a13 += l1 * u3;
+                                    a23 += l2 * u3;
+                                    a33 += l3 * u3;
+                                }
+                                kp += 4usize;
+                            }
+                            if has_c0 {
+                                if has_r0 {
+                                    s_a[sc0 + sr0] -= a00;
+                                }
+                                if has_r1 {
+                                    s_a[sc0 + sr1] -= a10;
+                                }
+                                if has_r2 {
+                                    s_a[sc0 + sr2] -= a20;
+                                }
+                                if has_r3 {
+                                    s_a[sc0 + sr3] -= a30;
+                                }
+                            }
+                            if has_c1 {
+                                if has_r0 {
+                                    s_a[sc1 + sr0] -= a01;
+                                }
+                                if has_r1 {
+                                    s_a[sc1 + sr1] -= a11;
+                                }
+                                if has_r2 {
+                                    s_a[sc1 + sr2] -= a21;
+                                }
+                                if has_r3 {
+                                    s_a[sc1 + sr3] -= a31;
+                                }
+                            }
+                            if has_c2 {
+                                if has_r0 {
+                                    s_a[sc2 + sr0] -= a02;
+                                }
+                                if has_r1 {
+                                    s_a[sc2 + sr1] -= a12;
+                                }
+                                if has_r2 {
+                                    s_a[sc2 + sr2] -= a22;
+                                }
+                                if has_r3 {
+                                    s_a[sc2 + sr3] -= a32;
+                                }
+                            }
+                            if has_c3 {
+                                if has_r0 {
+                                    s_a[sc3 + sr0] -= a03;
+                                }
+                                if has_r1 {
+                                    s_a[sc3 + sr1] -= a13;
+                                }
+                                if has_r2 {
+                                    s_a[sc3 + sr2] -= a23;
+                                }
+                                if has_r3 {
+                                    s_a[sc3 + sr3] -= a33;
+                                }
+                            }
+                            r_base += 64usize;
+                        }
+                        c_base += 64usize;
+                    }
                 }
+                sync_cube();
             }
-            sync_cube();
+            j0 += nb;
         }
-        j0 += nb;
     }
 }
 
@@ -5667,6 +6014,16 @@ fn batched_lu_step_panel_kernel<F: Float + CubeElement>(
     let mut s_piv = Shared::<[u32]>::new_slice(1usize);
     let mut s_inv = Shared::<[F]>::new_slice(1usize);
 
+    let nthreads = comptime!(if use_plane { 256usize } else { 128usize });
+    let nwarps = comptime!(if use_plane { 8usize } else { 4usize });
+    let n_piv_warps = comptime!(if panel_stride <= LU_STEP_PANEL_STRIDE_96 {
+        3usize
+    } else if panel_stride <= LU_STEP_PANEL_STRIDE_160 {
+        5usize
+    } else {
+        6usize
+    });
+
     // 1. Coalesced load of panel A[j0..k_s, j0..j0+jb] into SMEM.
     let mut pc = warp;
     while pc < jb {
@@ -5677,7 +6034,7 @@ fn batched_lu_step_panel_kernel<F: Float + CubeElement>(
             s_l[sl_col + r] = l_values[col_off + r];
             r += 32usize;
         }
-        pc += 4usize;
+        pc += nwarps;
     }
     sync_cube();
 
@@ -5690,14 +6047,22 @@ fn batched_lu_step_panel_kernel<F: Float + CubeElement>(
 
         let mut local_best = F::new(-1.0_f32);
         let mut local_idx = k as u32;
-        let mut r = k + tid;
-        while r < k_s {
-            let v = F::abs(s_l[sl_base + r]);
-            if v > local_best {
-                local_best = v;
+        if comptime!(use_plane) {
+            let r = k + tid;
+            if r < k_s {
+                local_best = F::abs(s_l[sl_base + r]);
                 local_idx = r as u32;
             }
-            r += 128usize;
+        } else {
+            let mut r = k + tid;
+            while r < k_s {
+                let v = F::abs(s_l[sl_base + r]);
+                if v > local_best {
+                    local_best = v;
+                    local_idx = r as u32;
+                }
+                r += nthreads;
+            }
         }
 
         let piv: usize;
@@ -5712,7 +6077,7 @@ fn batched_lu_step_panel_kernel<F: Float + CubeElement>(
                 k_s as u32
             };
             let widx = plane_min(cand);
-            if lane == 0 {
+            if warp < n_piv_warps && lane == 0 {
                 s_max_v[warp] = wmax;
                 s_max_i[warp] = widx;
             }
@@ -5724,13 +6089,35 @@ fn batched_lu_step_panel_kernel<F: Float + CubeElement>(
 
             let mut best = s_max_v[0];
             let mut piv_u32 = s_max_i[0];
-            #[unroll]
-            for w in 1usize..4usize {
-                let wv = s_max_v[w];
-                let wi = s_max_i[w];
-                if wv > best || (wv == best && wi < piv_u32) {
-                    best = wv;
-                    piv_u32 = wi;
+            if comptime!(panel_stride <= LU_STEP_PANEL_STRIDE_96) {
+                #[unroll]
+                for w in 1usize..3usize {
+                    let wv = s_max_v[w];
+                    let wi = s_max_i[w];
+                    if wv > best || (wv == best && wi < piv_u32) {
+                        best = wv;
+                        piv_u32 = wi;
+                    }
+                }
+            } else if comptime!(panel_stride <= LU_STEP_PANEL_STRIDE_160) {
+                #[unroll]
+                for w in 1usize..5usize {
+                    let wv = s_max_v[w];
+                    let wi = s_max_i[w];
+                    if wv > best || (wv == best && wi < piv_u32) {
+                        best = wv;
+                        piv_u32 = wi;
+                    }
+                }
+            } else {
+                #[unroll]
+                for w in 1usize..6usize {
+                    let wv = s_max_v[w];
+                    let wi = s_max_i[w];
+                    if wv > best || (wv == best && wi < piv_u32) {
+                        best = wv;
+                        piv_u32 = wi;
+                    }
                 }
             }
             piv = if (piv_u32 as usize) < k_s {
@@ -5843,26 +6230,70 @@ fn batched_lu_step_panel_kernel<F: Float + CubeElement>(
             sync_cube();
         }
 
+        let k_safe = if k < max_k { k } else { 0usize };
+        let r0 = k + 1 + lane;
+        let r1 = r0 + 32usize;
+        let r2 = r0 + 64usize;
+        let has0 = inv_d != zero && r0 < k_s;
+        let has1 = inv_d != zero && r1 < k_s;
+        let has2 = inv_d != zero && r2 < k_s;
+        let lv0 = if has0 {
+            s_l[sl_base + r0] * inv_d
+        } else {
+            zero
+        };
+        let lv1 = if has1 {
+            s_l[sl_base + r1] * inv_d
+        } else {
+            zero
+        };
+        let lv2 = if has2 {
+            s_l[sl_base + r2] * inv_d
+        } else {
+            zero
+        };
         if comptime!(panel_stride <= LU_STEP_PANEL_STRIDE_96) {
-            let k_safe = if k < max_k { k } else { 0usize };
-            let r0 = k + 1 + lane;
-            let r1 = r0 + 32usize;
-            let r2 = r0 + 64usize;
-            let has0 = inv_d != zero && r0 < k_s;
-            let has1 = inv_d != zero && r1 < k_s;
-            let has2 = inv_d != zero && r2 < k_s;
-            let lv0 = if has0 {
-                s_l[sl_base + r0] * inv_d
+            if inv_d != zero && jj + 1 < jb {
+                let mut c = jj + 1 + warp;
+                while c < jb {
+                    let co = c * panel_stride;
+                    let u_kc = s_l[co + k_safe];
+                    if has0 {
+                        s_l[co + r0] -= lv0 * u_kc;
+                    }
+                    if has1 {
+                        s_l[co + r1] -= lv1 * u_kc;
+                    }
+                    if has2 {
+                        s_l[co + r2] -= lv2 * u_kc;
+                    }
+                    c += nwarps;
+                }
+            }
+            sync_cube();
+            if warp == 0 {
+                if has0 {
+                    s_l[sl_base + r0] = lv0;
+                }
+                if has1 {
+                    s_l[sl_base + r1] = lv1;
+                }
+                if has2 {
+                    s_l[sl_base + r2] = lv2;
+                }
+            }
+        } else if comptime!(panel_stride <= LU_STEP_PANEL_STRIDE_160) {
+            let r3 = r0 + 96usize;
+            let r4 = r0 + 128usize;
+            let has3 = inv_d != zero && r3 < k_s;
+            let has4 = inv_d != zero && r4 < k_s;
+            let lv3 = if has3 {
+                s_l[sl_base + r3] * inv_d
             } else {
                 zero
             };
-            let lv1 = if has1 {
-                s_l[sl_base + r1] * inv_d
-            } else {
-                zero
-            };
-            let lv2 = if has2 {
-                s_l[sl_base + r2] * inv_d
+            let lv4 = if has4 {
+                s_l[sl_base + r4] * inv_d
             } else {
                 zero
             };
@@ -5880,7 +6311,13 @@ fn batched_lu_step_panel_kernel<F: Float + CubeElement>(
                     if has2 {
                         s_l[co + r2] -= lv2 * u_kc;
                     }
-                    c += 4usize;
+                    if has3 {
+                        s_l[co + r3] -= lv3 * u_kc;
+                    }
+                    if has4 {
+                        s_l[co + r4] -= lv4 * u_kc;
+                    }
+                    c += nwarps;
                 }
             }
             sync_cube();
@@ -5894,25 +6331,82 @@ fn batched_lu_step_panel_kernel<F: Float + CubeElement>(
                 if has2 {
                     s_l[sl_base + r2] = lv2;
                 }
+                if has3 {
+                    s_l[sl_base + r3] = lv3;
+                }
+                if has4 {
+                    s_l[sl_base + r4] = lv4;
+                }
             }
         } else {
-            if inv_d != zero {
-                let k_safe = if k < max_k { k } else { 0usize };
-                let mut r2 = k + 1 + tid;
-                while r2 < k_s {
-                    let lv = s_l[sl_base + r2] * inv_d;
-                    s_l[sl_base + r2] = lv;
-                    let mut c = jj + 1;
-                    while c < jb {
-                        let co = c * panel_stride;
-                        let u_kc = s_l[co + k_safe];
-                        s_l[co + r2] -= lv * u_kc;
-                        c += 1;
+            let r3 = r0 + 96usize;
+            let r4 = r0 + 128usize;
+            let r5 = r0 + 160usize;
+            let has3 = inv_d != zero && r3 < k_s;
+            let has4 = inv_d != zero && r4 < k_s;
+            let has5 = inv_d != zero && r5 < k_s;
+            let lv3 = if has3 {
+                s_l[sl_base + r3] * inv_d
+            } else {
+                zero
+            };
+            let lv4 = if has4 {
+                s_l[sl_base + r4] * inv_d
+            } else {
+                zero
+            };
+            let lv5 = if has5 {
+                s_l[sl_base + r5] * inv_d
+            } else {
+                zero
+            };
+            if inv_d != zero && jj + 1 < jb {
+                let mut c = jj + 1 + warp;
+                while c < jb {
+                    let co = c * panel_stride;
+                    let u_kc = s_l[co + k_safe];
+                    if has0 {
+                        s_l[co + r0] -= lv0 * u_kc;
                     }
-                    r2 += 128usize;
+                    if has1 {
+                        s_l[co + r1] -= lv1 * u_kc;
+                    }
+                    if has2 {
+                        s_l[co + r2] -= lv2 * u_kc;
+                    }
+                    if has3 {
+                        s_l[co + r3] -= lv3 * u_kc;
+                    }
+                    if has4 {
+                        s_l[co + r4] -= lv4 * u_kc;
+                    }
+                    if has5 {
+                        s_l[co + r5] -= lv5 * u_kc;
+                    }
+                    c += nwarps;
                 }
             }
             sync_cube();
+            if warp == 0 {
+                if has0 {
+                    s_l[sl_base + r0] = lv0;
+                }
+                if has1 {
+                    s_l[sl_base + r1] = lv1;
+                }
+                if has2 {
+                    s_l[sl_base + r2] = lv2;
+                }
+                if has3 {
+                    s_l[sl_base + r3] = lv3;
+                }
+                if has4 {
+                    s_l[sl_base + r4] = lv4;
+                }
+                if has5 {
+                    s_l[sl_base + r5] = lv5;
+                }
+            }
         }
         jj += 1;
     }
@@ -5928,7 +6422,7 @@ fn batched_lu_step_panel_kernel<F: Float + CubeElement>(
             l_values[col_off + r] = s_l[sl_col + r];
             r += 32usize;
         }
-        wc += 4usize;
+        wc += nwarps;
     }
 }
 
@@ -6000,13 +6494,23 @@ fn batched_lu_ext_step_panel_kernel<F: Float + CubeElement>(
     let mut s_piv = Shared::<[u32]>::new_slice(1usize);
     let mut s_inv = Shared::<[F]>::new_slice(1usize);
 
+    let nthreads = comptime!(if use_plane { 256usize } else { 128usize });
+    let nwarps = comptime!(if use_plane { 8usize } else { 4usize });
+    let n_piv_warps = comptime!(if panel_stride <= LU_STEP_PANEL_STRIDE_96 {
+        3usize
+    } else if panel_stride <= LU_STEP_PANEL_STRIDE_160 {
+        5usize
+    } else {
+        6usize
+    });
+
     // 0. Zero CB_s when touched by at least one child.
     if cb_touched && m_off > 0usize {
         let total = m_off * m_off;
         let mut zi = tid;
         while zi < total {
             cb[cb_off + zi] = zero;
-            zi += 128usize;
+            zi += nthreads;
         }
         if comptime!(need_storage_sync) {
             sync_storage();
@@ -6040,7 +6544,7 @@ fn batched_lu_ext_step_panel_kernel<F: Float + CubeElement>(
                 0usize
             };
             s_rel[ri] = ext_tables[ri_g];
-            ri += 128usize;
+            ri += nthreads;
         }
         sync_cube();
 
@@ -6085,7 +6589,7 @@ fn batched_lu_ext_step_panel_kernel<F: Float + CubeElement>(
                     p += 32usize;
                 }
             }
-            q += 4usize;
+            q += nwarps;
         }
         if comptime!(need_storage_sync) {
             sync_storage();
@@ -6104,7 +6608,7 @@ fn batched_lu_ext_step_panel_kernel<F: Float + CubeElement>(
             s_l[sl_col + r] = l_values[col_off + r];
             r += 32usize;
         }
-        pc += 4usize;
+        pc += nwarps;
     }
     sync_cube();
 
@@ -6117,14 +6621,22 @@ fn batched_lu_ext_step_panel_kernel<F: Float + CubeElement>(
 
         let mut local_best = F::new(-1.0_f32);
         let mut local_idx = k as u32;
-        let mut r = k + tid;
-        while r < k_s {
-            let v = F::abs(s_l[sl_base + r]);
-            if v > local_best {
-                local_best = v;
+        if comptime!(use_plane) {
+            let r = k + tid;
+            if r < k_s {
+                local_best = F::abs(s_l[sl_base + r]);
                 local_idx = r as u32;
             }
-            r += 128usize;
+        } else {
+            let mut r = k + tid;
+            while r < k_s {
+                let v = F::abs(s_l[sl_base + r]);
+                if v > local_best {
+                    local_best = v;
+                    local_idx = r as u32;
+                }
+                r += nthreads;
+            }
         }
 
         let piv: usize;
@@ -6139,7 +6651,7 @@ fn batched_lu_ext_step_panel_kernel<F: Float + CubeElement>(
                 k_s as u32
             };
             let widx = plane_min(cand);
-            if lane == 0 {
+            if warp < n_piv_warps && lane == 0 {
                 s_max_v[warp] = wmax;
                 s_max_i[warp] = widx;
             }
@@ -6151,13 +6663,35 @@ fn batched_lu_ext_step_panel_kernel<F: Float + CubeElement>(
 
             let mut best = s_max_v[0];
             let mut piv_u32 = s_max_i[0];
-            #[unroll]
-            for w in 1usize..4usize {
-                let wv = s_max_v[w];
-                let wi = s_max_i[w];
-                if wv > best || (wv == best && wi < piv_u32) {
-                    best = wv;
-                    piv_u32 = wi;
+            if comptime!(panel_stride <= LU_STEP_PANEL_STRIDE_96) {
+                #[unroll]
+                for w in 1usize..3usize {
+                    let wv = s_max_v[w];
+                    let wi = s_max_i[w];
+                    if wv > best || (wv == best && wi < piv_u32) {
+                        best = wv;
+                        piv_u32 = wi;
+                    }
+                }
+            } else if comptime!(panel_stride <= LU_STEP_PANEL_STRIDE_160) {
+                #[unroll]
+                for w in 1usize..5usize {
+                    let wv = s_max_v[w];
+                    let wi = s_max_i[w];
+                    if wv > best || (wv == best && wi < piv_u32) {
+                        best = wv;
+                        piv_u32 = wi;
+                    }
+                }
+            } else {
+                #[unroll]
+                for w in 1usize..6usize {
+                    let wv = s_max_v[w];
+                    let wi = s_max_i[w];
+                    if wv > best || (wv == best && wi < piv_u32) {
+                        best = wv;
+                        piv_u32 = wi;
+                    }
                 }
             }
             piv = if (piv_u32 as usize) < k_s {
@@ -6270,26 +6804,70 @@ fn batched_lu_ext_step_panel_kernel<F: Float + CubeElement>(
             sync_cube();
         }
 
+        let k_safe = if k < max_k { k } else { 0usize };
+        let r0 = k + 1 + lane;
+        let r1 = r0 + 32usize;
+        let r2 = r0 + 64usize;
+        let has0 = inv_d != zero && r0 < k_s;
+        let has1 = inv_d != zero && r1 < k_s;
+        let has2 = inv_d != zero && r2 < k_s;
+        let lv0 = if has0 {
+            s_l[sl_base + r0] * inv_d
+        } else {
+            zero
+        };
+        let lv1 = if has1 {
+            s_l[sl_base + r1] * inv_d
+        } else {
+            zero
+        };
+        let lv2 = if has2 {
+            s_l[sl_base + r2] * inv_d
+        } else {
+            zero
+        };
         if comptime!(panel_stride <= LU_STEP_PANEL_STRIDE_96) {
-            let k_safe = if k < max_k { k } else { 0usize };
-            let r0 = k + 1 + lane;
-            let r1 = r0 + 32usize;
-            let r2 = r0 + 64usize;
-            let has0 = inv_d != zero && r0 < k_s;
-            let has1 = inv_d != zero && r1 < k_s;
-            let has2 = inv_d != zero && r2 < k_s;
-            let lv0 = if has0 {
-                s_l[sl_base + r0] * inv_d
+            if inv_d != zero && jj + 1 < jb {
+                let mut c = jj + 1 + warp;
+                while c < jb {
+                    let co = c * panel_stride;
+                    let u_kc = s_l[co + k_safe];
+                    if has0 {
+                        s_l[co + r0] -= lv0 * u_kc;
+                    }
+                    if has1 {
+                        s_l[co + r1] -= lv1 * u_kc;
+                    }
+                    if has2 {
+                        s_l[co + r2] -= lv2 * u_kc;
+                    }
+                    c += nwarps;
+                }
+            }
+            sync_cube();
+            if warp == 0 {
+                if has0 {
+                    s_l[sl_base + r0] = lv0;
+                }
+                if has1 {
+                    s_l[sl_base + r1] = lv1;
+                }
+                if has2 {
+                    s_l[sl_base + r2] = lv2;
+                }
+            }
+        } else if comptime!(panel_stride <= LU_STEP_PANEL_STRIDE_160) {
+            let r3 = r0 + 96usize;
+            let r4 = r0 + 128usize;
+            let has3 = inv_d != zero && r3 < k_s;
+            let has4 = inv_d != zero && r4 < k_s;
+            let lv3 = if has3 {
+                s_l[sl_base + r3] * inv_d
             } else {
                 zero
             };
-            let lv1 = if has1 {
-                s_l[sl_base + r1] * inv_d
-            } else {
-                zero
-            };
-            let lv2 = if has2 {
-                s_l[sl_base + r2] * inv_d
+            let lv4 = if has4 {
+                s_l[sl_base + r4] * inv_d
             } else {
                 zero
             };
@@ -6307,7 +6885,13 @@ fn batched_lu_ext_step_panel_kernel<F: Float + CubeElement>(
                     if has2 {
                         s_l[co + r2] -= lv2 * u_kc;
                     }
-                    c += 4usize;
+                    if has3 {
+                        s_l[co + r3] -= lv3 * u_kc;
+                    }
+                    if has4 {
+                        s_l[co + r4] -= lv4 * u_kc;
+                    }
+                    c += nwarps;
                 }
             }
             sync_cube();
@@ -6321,25 +6905,82 @@ fn batched_lu_ext_step_panel_kernel<F: Float + CubeElement>(
                 if has2 {
                     s_l[sl_base + r2] = lv2;
                 }
+                if has3 {
+                    s_l[sl_base + r3] = lv3;
+                }
+                if has4 {
+                    s_l[sl_base + r4] = lv4;
+                }
             }
         } else {
-            if inv_d != zero {
-                let k_safe = if k < max_k { k } else { 0usize };
-                let mut r2 = k + 1 + tid;
-                while r2 < k_s {
-                    let lv = s_l[sl_base + r2] * inv_d;
-                    s_l[sl_base + r2] = lv;
-                    let mut c = jj + 1;
-                    while c < jb {
-                        let co = c * panel_stride;
-                        let u_kc = s_l[co + k_safe];
-                        s_l[co + r2] -= lv * u_kc;
-                        c += 1;
+            let r3 = r0 + 96usize;
+            let r4 = r0 + 128usize;
+            let r5 = r0 + 160usize;
+            let has3 = inv_d != zero && r3 < k_s;
+            let has4 = inv_d != zero && r4 < k_s;
+            let has5 = inv_d != zero && r5 < k_s;
+            let lv3 = if has3 {
+                s_l[sl_base + r3] * inv_d
+            } else {
+                zero
+            };
+            let lv4 = if has4 {
+                s_l[sl_base + r4] * inv_d
+            } else {
+                zero
+            };
+            let lv5 = if has5 {
+                s_l[sl_base + r5] * inv_d
+            } else {
+                zero
+            };
+            if inv_d != zero && jj + 1 < jb {
+                let mut c = jj + 1 + warp;
+                while c < jb {
+                    let co = c * panel_stride;
+                    let u_kc = s_l[co + k_safe];
+                    if has0 {
+                        s_l[co + r0] -= lv0 * u_kc;
                     }
-                    r2 += 128usize;
+                    if has1 {
+                        s_l[co + r1] -= lv1 * u_kc;
+                    }
+                    if has2 {
+                        s_l[co + r2] -= lv2 * u_kc;
+                    }
+                    if has3 {
+                        s_l[co + r3] -= lv3 * u_kc;
+                    }
+                    if has4 {
+                        s_l[co + r4] -= lv4 * u_kc;
+                    }
+                    if has5 {
+                        s_l[co + r5] -= lv5 * u_kc;
+                    }
+                    c += nwarps;
                 }
             }
             sync_cube();
+            if warp == 0 {
+                if has0 {
+                    s_l[sl_base + r0] = lv0;
+                }
+                if has1 {
+                    s_l[sl_base + r1] = lv1;
+                }
+                if has2 {
+                    s_l[sl_base + r2] = lv2;
+                }
+                if has3 {
+                    s_l[sl_base + r3] = lv3;
+                }
+                if has4 {
+                    s_l[sl_base + r4] = lv4;
+                }
+                if has5 {
+                    s_l[sl_base + r5] = lv5;
+                }
+            }
         }
         jj += 1;
     }
@@ -6355,7 +6996,7 @@ fn batched_lu_ext_step_panel_kernel<F: Float + CubeElement>(
             l_values[col_off + r] = s_l[sl_col + r];
             r += 32usize;
         }
-        wc += 4usize;
+        wc += nwarps;
     }
 }
 
@@ -6404,9 +7045,21 @@ fn batched_lu_step_swp_trsm_gemm_kernel<F: Float>(
     let mut s_l = Shared::<[F]>::new_slice(comptime!(step_nb * (step_nb + 1)));
     let mut s_u = Shared::<[F]>::new_slice(comptime!(strip_w * (step_nb + 1)));
     let mut s_piv = Shared::<[u32]>::new_slice(comptime!(step_nb));
+    let mut s_has_swap = Shared::<[u32]>::new_slice(2usize);
 
+    let mut local_sw = 0u32;
     if tid < step_nb {
-        s_piv[tid] = pivots[c0 + j0 + tid];
+        let pv = pivots[c0 + j0 + tid];
+        s_piv[tid] = pv;
+        if pv != (j0 + tid) as u32 {
+            local_sw = 1u32;
+        }
+    }
+    if comptime!(use_plane) {
+        let w_sw = plane_max(local_sw);
+        if warp < 2usize && lane == 0usize {
+            s_has_swap[warp] = w_sw;
+        }
     }
     if !is_left {
         let mut c = warp;
@@ -6424,43 +7077,46 @@ fn batched_lu_step_swp_trsm_gemm_kernel<F: Float>(
     sync_cube();
 
     if comptime!(use_plane) {
-        if is_left {
-            let col = col_base + tid;
-            if col < j0 {
-                let col_off = l_off + col * m_s;
-                let mut p = 0usize;
-                while p < step_nb {
-                    let piv = s_piv[p] as usize;
-                    let row_k = j0 + p;
-                    if piv != row_k {
-                        let tmp = l_values[col_off + row_k];
-                        l_values[col_off + row_k] = l_values[col_off + piv];
-                        l_values[col_off + piv] = tmp;
+        let has_swap = (s_has_swap[0] | s_has_swap[1]) != 0u32;
+        if has_swap {
+            if is_left {
+                let col = col_base + tid;
+                if col < j0 {
+                    let col_off = l_off + col * m_s;
+                    let mut p = 0usize;
+                    while p < step_nb {
+                        let piv = s_piv[p] as usize;
+                        let row_k = j0 + p;
+                        if piv != row_k {
+                            let tmp = l_values[col_off + row_k];
+                            l_values[col_off + row_k] = l_values[col_off + piv];
+                            l_values[col_off + piv] = tmp;
+                        }
+                        p += 1;
                     }
-                    p += 1;
+                }
+            } else if tid < strip_w {
+                let col = col_base + tid;
+                if col < k_s {
+                    let col_off = l_off + col * m_s;
+                    let mut p = 0usize;
+                    while p < step_nb {
+                        let piv = s_piv[p] as usize;
+                        let row_k = j0 + p;
+                        if piv != row_k {
+                            let tmp = l_values[col_off + row_k];
+                            l_values[col_off + row_k] = l_values[col_off + piv];
+                            l_values[col_off + piv] = tmp;
+                        }
+                        p += 1;
+                    }
                 }
             }
-        } else if tid < strip_w {
-            let col = col_base + tid;
-            if col < k_s {
-                let col_off = l_off + col * m_s;
-                let mut p = 0usize;
-                while p < step_nb {
-                    let piv = s_piv[p] as usize;
-                    let row_k = j0 + p;
-                    if piv != row_k {
-                        let tmp = l_values[col_off + row_k];
-                        l_values[col_off + row_k] = l_values[col_off + piv];
-                        l_values[col_off + piv] = tmp;
-                    }
-                    p += 1;
-                }
+            if comptime!(need_storage_sync) {
+                sync_storage();
             }
+            sync_cube();
         }
-        if comptime!(need_storage_sync) {
-            sync_storage();
-        }
-        sync_cube();
 
         if !is_left {
             let r0 = lane;
@@ -7206,31 +7862,48 @@ fn batched_snode_lu_blocked_offdiag_kernel<F: Float>(
                     let r1 = tx + 16usize;
                     if ty < nt && r0 < rm {
                         let ub = ty * u_stride + b0;
-                        let has_r1 = r1 < rm;
-                        let r1_s = if has_r1 { r1 } else { 0usize };
-                        let mut acc0 = zero;
-                        let mut acc1 = zero;
-                        if bb == 32usize {
-                            #[unroll]
-                            for p in 0usize..32usize {
-                                let uv = s_strip[ub + p];
-                                let po = p * 33usize;
-                                acc0 += s_diag[po + r0] * uv;
-                                acc1 += s_diag[po + r1_s] * uv;
+                        if rm > 16usize {
+                            let has_r1 = r1 < rm;
+                            let r1_s = if has_r1 { r1 } else { 0usize };
+                            let mut acc0 = zero;
+                            let mut acc1 = zero;
+                            if bb == 32usize {
+                                #[unroll]
+                                for p in 0usize..32usize {
+                                    let uv = s_strip[ub + p];
+                                    let po = p * 33usize;
+                                    acc0 += s_diag[po + r0] * uv;
+                                    acc1 += s_diag[po + r1_s] * uv;
+                                }
+                            } else {
+                                let mut p = 0usize;
+                                while p < bb {
+                                    let uv = s_strip[ub + p];
+                                    let po = p * 33usize;
+                                    acc0 += s_diag[po + r0] * uv;
+                                    acc1 += s_diag[po + r1_s] * uv;
+                                    p += 1;
+                                }
+                            }
+                            s_strip[ty * u_stride + rb + r0] -= acc0;
+                            if has_r1 {
+                                s_strip[ty * u_stride + rb + r1] -= acc1;
                             }
                         } else {
-                            let mut p = 0usize;
-                            while p < bb {
-                                let uv = s_strip[ub + p];
-                                let po = p * 33usize;
-                                acc0 += s_diag[po + r0] * uv;
-                                acc1 += s_diag[po + r1_s] * uv;
-                                p += 1;
+                            let mut acc0 = zero;
+                            if bb == 32usize {
+                                #[unroll]
+                                for p in 0usize..32usize {
+                                    acc0 += s_diag[p * 33usize + r0] * s_strip[ub + p];
+                                }
+                            } else {
+                                let mut p = 0usize;
+                                while p < bb {
+                                    acc0 += s_diag[p * 33usize + r0] * s_strip[ub + p];
+                                    p += 1;
+                                }
                             }
-                        }
-                        s_strip[ty * u_stride + rb + r0] -= acc0;
-                        if has_r1 {
-                            s_strip[ty * u_stride + rb + r1] -= acc1;
+                            s_strip[ty * u_stride + rb + r0] -= acc0;
                         }
                     }
                     sync_cube();
@@ -7411,29 +8084,48 @@ fn batched_snode_lu_blocked_offdiag_kernel<F: Float>(
                     let c0_g = ty;
                     let c1_g = ty + 16usize;
                     if tx < nt && c0_g < cm {
-                        let has_c1 = c1_g < cm;
-                        let c1_s = if has_c1 { c1_g } else { 0usize };
-                        let mut acc0 = zero;
-                        let mut acc1 = zero;
-                        if bb == 32usize {
-                            #[unroll]
-                            for p in 0usize..32usize {
-                                let lv = s_strip[(b0 + p) * LU_OFFDIAG_TILE_STRIDE + tx];
-                                acc0 += lv * s_diag[c0_g * 33usize + p];
-                                acc1 += lv * s_diag[c1_s * 33usize + p];
+                        if cm > 16usize {
+                            let has_c1 = c1_g < cm;
+                            let c1_s = if has_c1 { c1_g } else { 0usize };
+                            let mut acc0 = zero;
+                            let mut acc1 = zero;
+                            if bb == 32usize {
+                                #[unroll]
+                                for p in 0usize..32usize {
+                                    let lv = s_strip[(b0 + p) * LU_OFFDIAG_TILE_STRIDE + tx];
+                                    acc0 += lv * s_diag[c0_g * 33usize + p];
+                                    acc1 += lv * s_diag[c1_s * 33usize + p];
+                                }
+                            } else {
+                                let mut p = 0usize;
+                                while p < bb {
+                                    let lv = s_strip[(b0 + p) * LU_OFFDIAG_TILE_STRIDE + tx];
+                                    acc0 += lv * s_diag[c0_g * 33usize + p];
+                                    acc1 += lv * s_diag[c1_s * 33usize + p];
+                                    p += 1;
+                                }
+                            }
+                            s_strip[(cb_col + c0_g) * LU_OFFDIAG_TILE_STRIDE + tx] -= acc0;
+                            if has_c1 {
+                                s_strip[(cb_col + c1_g) * LU_OFFDIAG_TILE_STRIDE + tx] -= acc1;
                             }
                         } else {
-                            let mut p = 0usize;
-                            while p < bb {
-                                let lv = s_strip[(b0 + p) * LU_OFFDIAG_TILE_STRIDE + tx];
-                                acc0 += lv * s_diag[c0_g * 33usize + p];
-                                acc1 += lv * s_diag[c1_s * 33usize + p];
-                                p += 1;
+                            let mut acc0 = zero;
+                            if bb == 32usize {
+                                #[unroll]
+                                for p in 0usize..32usize {
+                                    acc0 += s_strip[(b0 + p) * LU_OFFDIAG_TILE_STRIDE + tx]
+                                        * s_diag[c0_g * 33usize + p];
+                                }
+                            } else {
+                                let mut p = 0usize;
+                                while p < bb {
+                                    acc0 += s_strip[(b0 + p) * LU_OFFDIAG_TILE_STRIDE + tx]
+                                        * s_diag[c0_g * 33usize + p];
+                                    p += 1;
+                                }
                             }
-                        }
-                        s_strip[(cb_col + c0_g) * LU_OFFDIAG_TILE_STRIDE + tx] -= acc0;
-                        if has_c1 {
-                            s_strip[(cb_col + c1_g) * LU_OFFDIAG_TILE_STRIDE + tx] -= acc1;
+                            s_strip[(cb_col + c0_g) * LU_OFFDIAG_TILE_STRIDE + tx] -= acc0;
                         }
                     }
                     sync_cube();
@@ -7616,6 +8308,21 @@ fn batched_snode_lu_schur_16_kernel<F: Float>(
             }
         } else {
             let mut p = 0usize;
+            while p + 4usize <= rem {
+                #[unroll]
+                for q in 0usize..4usize {
+                    let pq = p + q;
+                    let l0 = s_l[pq * 17usize + tx];
+                    let l1 = s_l[pq * 17usize + tx + 8usize];
+                    let u0 = s_u[ty * 17usize + pq];
+                    let u1 = s_u[(ty + 8usize) * 17usize + pq];
+                    acc00 += l0 * u0;
+                    acc10 += l1 * u0;
+                    acc01 += l0 * u1;
+                    acc11 += l1 * u1;
+                }
+                p += 4usize;
+            }
             while p < rem {
                 let l0 = s_l[p * 17usize + tx];
                 let l1 = s_l[p * 17usize + tx + 8usize];
@@ -16149,6 +16856,8 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLu<F> {
         let use_plane_32 = use_plane_raw && num_warps == 8;
         let need_storage_sync = !crate::context::is_cuda_or_hip(client);
         let panel_red_len = if use_plane_32 { 4usize } else { 128usize };
+        let step_panel_threads = if use_plane_32 { 256u32 } else { 128u32 };
+        let step_panel_red_len = if use_plane_32 { 8usize } else { 128usize };
         let step_strip_w = if size_of::<F>() == 4 {
             LU_STEP_STRIP_W_F32
         } else {
@@ -16215,6 +16924,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLu<F> {
                         sep.num_threads,
                         sep.fuse_schur,
                         sep.max_k,
+                        size_of::<F>() <= 4,
                     );
                 }
             } else if let Some(ref esp) = lvl.ext_smem_panel {
@@ -16423,7 +17133,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLu<F> {
                         batched_lu_ext_step_panel_kernel::launch_unchecked::<F>(
                             client,
                             cc,
-                            CubeDim::new_1d(128),
+                            CubeDim::new_1d(step_panel_threads),
                             l_buf.as_arg(),
                             u_buf.as_arg(),
                             cb_buf.as_arg(),
@@ -16441,7 +17151,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLu<F> {
                             lvl.step_panel_stride,
                             use_plane_32,
                             need_storage_sync,
-                            panel_red_len,
+                            step_panel_red_len,
                         );
                     }
                 } else if step.num_panels > 0 {
@@ -16450,7 +17160,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLu<F> {
                         batched_lu_step_panel_kernel::launch_unchecked::<F>(
                             client,
                             cc,
-                            CubeDim::new_1d(128),
+                            CubeDim::new_1d(step_panel_threads),
                             l_buf.as_arg(),
                             BufferArg::from_raw_parts(self.pivots.clone(), n.max(1)),
                             BufferArg::from_raw_parts(self.status_buf.clone(), 1),
@@ -16462,7 +17172,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLu<F> {
                             lvl.step_nb,
                             lvl.step_panel_stride,
                             use_plane_32,
-                            panel_red_len,
+                            step_panel_red_len,
                         );
                     }
                 }

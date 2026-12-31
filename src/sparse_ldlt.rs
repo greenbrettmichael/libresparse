@@ -1304,6 +1304,7 @@ fn batched_ldlt_small_ext_panel_kernel<F: Float + CubeElement>(
     #[comptime] num_threads: usize,
     #[comptime] fuse_schur: bool,
     #[comptime] max_k: usize,
+    #[comptime] use_4x4: bool,
 ) {
     let alpha = alpha.get::<F>();
     let zero_tol = zero_tol.get::<F>();
@@ -1701,7 +1702,7 @@ fn batched_ldlt_small_ext_panel_kernel<F: Float + CubeElement>(
                             }
                         }
                     }
-                } else {
+                } else if comptime!(use_4x4) {
                     let mut c_base = 0usize;
                     while c_base < m_off {
                         let c0 = c_base + ty;
@@ -1899,6 +1900,135 @@ fn batched_ldlt_small_ext_panel_kernel<F: Float + CubeElement>(
                                 }
                             }
                             r_base += 64usize;
+                        }
+                        c_base += 32usize;
+                    }
+                } else {
+                    let mut c_base = 0usize;
+                    while c_base < m_off {
+                        let c0 = c_base + ty;
+                        let c1 = c0 + 8usize;
+                        let c2 = c0 + 16usize;
+                        let c3 = c0 + 24usize;
+                        let has_c0 = c0 < m_off;
+                        let has_c1 = c1 < m_off;
+                        let has_c2 = c2 < m_off;
+                        let has_c3 = c3 < m_off;
+                        let c0_s = if has_c0 { c0 } else { 0usize };
+                        let c1_s = if has_c1 { c1 } else { 0usize };
+                        let c2_s = if has_c2 { c2 } else { 0usize };
+                        let c3_s = if has_c3 { c3 } else { 0usize };
+                        let mut r_base = c_base;
+                        while r_base < m_off {
+                            let r0 = r_base + tx;
+                            let r1 = r0 + 16usize;
+                            let has_r0 = r0 < m_off;
+                            let has_r1 = r1 < m_off;
+                            let r0_s = if has_r0 { r0 } else { 0usize };
+                            let r1_s = if has_r1 { r1 } else { 0usize };
+                            let mut a00 = zero;
+                            let mut a10 = zero;
+                            let mut a01 = zero;
+                            let mut a11 = zero;
+                            let mut a02 = zero;
+                            let mut a12 = zero;
+                            let mut a03 = zero;
+                            let mut a13 = zero;
+                            let mut jj = 0usize;
+                            while jj < k {
+                                let j_off = jj * w_stride;
+                                let l0 = s_l10[j_off + r0_s];
+                                let l1 = s_l10[j_off + r1_s];
+                                let w0 = s_w[j_off + c0_s];
+                                let w1 = s_w[j_off + c1_s];
+                                let w2 = s_w[j_off + c2_s];
+                                let w3 = s_w[j_off + c3_s];
+                                a00 += l0 * w0;
+                                a10 += l1 * w0;
+                                a01 += l0 * w1;
+                                a11 += l1 * w1;
+                                a02 += l0 * w2;
+                                a12 += l1 * w2;
+                                a03 += l0 * w3;
+                                a13 += l1 * w3;
+                                jj += 1;
+                            }
+                            if cb_touched {
+                                if has_c0 {
+                                    let off = cb_off + c0 * m_off;
+                                    if has_r0 && r0 >= c0 {
+                                        cb[off + r0] -= a00;
+                                    }
+                                    if has_r1 && r1 >= c0 {
+                                        cb[off + r1] -= a10;
+                                    }
+                                }
+                                if has_c1 {
+                                    let off = cb_off + c1 * m_off;
+                                    if has_r0 && r0 >= c1 {
+                                        cb[off + r0] -= a01;
+                                    }
+                                    if has_r1 && r1 >= c1 {
+                                        cb[off + r1] -= a11;
+                                    }
+                                }
+                                if has_c2 {
+                                    let off = cb_off + c2 * m_off;
+                                    if has_r0 && r0 >= c2 {
+                                        cb[off + r0] -= a02;
+                                    }
+                                    if has_r1 && r1 >= c2 {
+                                        cb[off + r1] -= a12;
+                                    }
+                                }
+                                if has_c3 {
+                                    let off = cb_off + c3 * m_off;
+                                    if has_r0 && r0 >= c3 {
+                                        cb[off + r0] -= a03;
+                                    }
+                                    if has_r1 && r1 >= c3 {
+                                        cb[off + r1] -= a13;
+                                    }
+                                }
+                            } else {
+                                if has_c0 {
+                                    let off = cb_off + c0 * m_off;
+                                    if has_r0 && r0 >= c0 {
+                                        cb[off + r0] = zero - a00;
+                                    }
+                                    if has_r1 && r1 >= c0 {
+                                        cb[off + r1] = zero - a10;
+                                    }
+                                }
+                                if has_c1 {
+                                    let off = cb_off + c1 * m_off;
+                                    if has_r0 && r0 >= c1 {
+                                        cb[off + r0] = zero - a01;
+                                    }
+                                    if has_r1 && r1 >= c1 {
+                                        cb[off + r1] = zero - a11;
+                                    }
+                                }
+                                if has_c2 {
+                                    let off = cb_off + c2 * m_off;
+                                    if has_r0 && r0 >= c2 {
+                                        cb[off + r0] = zero - a02;
+                                    }
+                                    if has_r1 && r1 >= c2 {
+                                        cb[off + r1] = zero - a12;
+                                    }
+                                }
+                                if has_c3 {
+                                    let off = cb_off + c3 * m_off;
+                                    if has_r0 && r0 >= c3 {
+                                        cb[off + r0] = zero - a03;
+                                    }
+                                    if has_r1 && r1 >= c3 {
+                                        cb[off + r1] = zero - a13;
+                                    }
+                                }
+                            }
+                            r_base += 32usize;
                         }
                         c_base += 32usize;
                     }
@@ -2857,6 +2987,7 @@ fn bk_syrk_flush_smem<F: Float>(
     b_cnt: usize,
     j_lim: usize,
     tid: usize,
+    #[comptime] use_4x4: bool,
 ) {
     let zero = F::new(0.0_f32);
     let tx = tid & 15usize;
@@ -2999,7 +3130,7 @@ fn bk_syrk_flush_smem<F: Float>(
                 s_a[off2 + sr2] -= a22;
             }
         }
-    } else {
+    } else if comptime!(use_4x4) {
         let mut c_base = 0usize;
         while c_base < n_trail {
             let c0 = c_base + ty;
@@ -3140,6 +3271,65 @@ fn bk_syrk_flush_smem<F: Float>(
             }
             c_base += 64usize;
         }
+    } else {
+        let mut c_base = 0usize;
+        while c_base < n_trail {
+            let c0 = c_base + ty;
+            let c1 = c0 + 16usize;
+            let has_c0 = c0 < n_trail;
+            let has_c1 = c1 < n_trail;
+            let sc0 = if has_c0 { j_lim + c0 } else { 0usize };
+            let sc1 = if has_c1 { j_lim + c1 } else { 0usize };
+            let off0 = (sc0 * (m2_1 - sc0)) >> 1usize;
+            let off1 = (sc1 * (m2_1 - sc1)) >> 1usize;
+
+            let mut r_base = c_base;
+            while r_base < n_trail {
+                let r0 = r_base + tx;
+                let r1 = r0 + 16usize;
+                let has_r0 = r0 < n_trail;
+                let has_r1 = r1 < n_trail;
+                let sr0 = if has_r0 { j_lim + r0 } else { 0usize };
+                let sr1 = if has_r1 { j_lim + r1 } else { 0usize };
+                let mut a00 = zero;
+                let mut a10 = zero;
+                let mut a01 = zero;
+                let mut a11 = zero;
+                let mut kp = 0usize;
+                while kp < b_cnt {
+                    let p = j0 + kp;
+                    let po = (p * (m2_1 - p)) >> 1usize;
+                    let dp = s_bd[kp];
+                    let l0 = s_a[po + sr0];
+                    let l1 = s_a[po + sr1];
+                    let w0 = s_a[po + sc0] * dp;
+                    let w1 = s_a[po + sc1] * dp;
+                    a00 += l0 * w0;
+                    a10 += l1 * w0;
+                    a01 += l0 * w1;
+                    a11 += l1 * w1;
+                    kp += 1;
+                }
+                if has_c0 {
+                    if has_r0 && sr0 >= sc0 {
+                        s_a[off0 + sr0] -= a00;
+                    }
+                    if has_r1 && sr1 >= sc0 {
+                        s_a[off0 + sr1] -= a10;
+                    }
+                }
+                if has_c1 {
+                    if has_r0 && sr0 >= sc1 {
+                        s_a[off1 + sr0] -= a01;
+                    }
+                    if has_r1 && sr1 >= sc1 {
+                        s_a[off1 + sr1] -= a11;
+                    }
+                }
+                r_base += 32usize;
+            }
+            c_base += 32usize;
+        }
     }
 }
 
@@ -3166,6 +3356,7 @@ fn bk_smem_panel_body<F: Float>(
     #[comptime] red_len: usize,
     #[comptime] has_j0: bool,
     #[comptime] fuse_offdiag: bool,
+    #[comptime] use_4x4: bool,
 ) {
     let m = k - j_start;
     let m2_1 = 2usize * m - 1usize;
@@ -3351,7 +3542,17 @@ fn bk_smem_panel_body<F: Float>(
                 j += 1;
                 if comptime!(use_plane && smem_cols > 32) {
                     if j == j_lim && j_lim < m {
-                        bk_syrk_flush_smem::<F>(&mut s_a, &s_bd, m, m2_1, j0, j - j0, j_lim, tid);
+                        bk_syrk_flush_smem::<F>(
+                            &mut s_a,
+                            &s_bd,
+                            m,
+                            m2_1,
+                            j0,
+                            j - j0,
+                            j_lim,
+                            tid,
+                            use_4x4,
+                        );
                         sync_cube();
                         j0 = j;
                     }
@@ -3419,7 +3620,17 @@ fn bk_smem_panel_body<F: Float>(
         if !handled_fast {
             if comptime!(use_plane && smem_cols > 32) {
                 if j > j0 && j_lim < m {
-                    bk_syrk_flush_smem::<F>(&mut s_a, &s_bd, m, m2_1, j0, j - j0, j_lim, tid);
+                    bk_syrk_flush_smem::<F>(
+                        &mut s_a,
+                        &s_bd,
+                        m,
+                        m2_1,
+                        j0,
+                        j - j0,
+                        j_lim,
+                        tid,
+                        use_4x4,
+                    );
                     sync_cube();
                 }
             }
@@ -3969,6 +4180,7 @@ fn batched_snode_bk_smem_panel_kernel<F: Float + CubeElement>(
     #[comptime] use_plane: bool,
     #[comptime] red_len: usize,
     #[comptime] has_j0: bool,
+    #[comptime] use_4x4: bool,
 ) {
     let alpha = alpha.get::<F>();
     let zero_tol = zero_tol.get::<F>();
@@ -4001,7 +4213,7 @@ fn batched_snode_bk_smem_panel_kernel<F: Float + CubeElement>(
     }
     bk_smem_panel_body::<F>(
         l_values, w_values, d_data, p_meta, inertia, col_start, k, nrows, val_off, 0usize, j_start,
-        alpha, zero_tol, static_reg, smem_cols, use_plane, false, red_len, has_j0, false,
+        alpha, zero_tol, static_reg, smem_cols, use_plane, false, red_len, has_j0, false, use_4x4,
     );
 }
 
@@ -4033,6 +4245,7 @@ fn batched_ldlt_ext_smem_panel_kernel<F: Float + CubeElement>(
     #[comptime] need_storage_sync: bool,
     #[comptime] red_len: usize,
     #[comptime] fuse_offdiag: bool,
+    #[comptime] use_4x4: bool,
 ) {
     let alpha = alpha.get::<F>();
     let zero_tol = zero_tol.get::<F>();
@@ -4190,6 +4403,7 @@ fn batched_ldlt_ext_smem_panel_kernel<F: Float + CubeElement>(
         red_len,
         false,
         fuse_offdiag,
+        use_4x4,
     );
 }
 
@@ -5094,13 +5308,22 @@ fn batched_snode_offdiag_tiled_kernel<F: Float>(
             };
             sync_cube();
 
-            #[unroll]
-            for kk in 0usize..16usize {
-                let x_val = s_l[SCHUR_HALF_SMEM + kk * SMALL_SMEM_STRIDE + tx];
-                let l0 = s_l[kk * SMALL_SMEM_STRIDE + ty];
-                let l1 = s_l[kk * SMALL_SMEM_STRIDE + ty + 16];
-                acc0 -= x_val * l0;
-                acc1 -= x_val * l1;
+            if jb > 16usize {
+                #[unroll]
+                for kk in 0usize..16usize {
+                    let x_val = s_l[SCHUR_HALF_SMEM + kk * SMALL_SMEM_STRIDE + tx];
+                    let l0 = s_l[kk * SMALL_SMEM_STRIDE + ty];
+                    let l1 = s_l[kk * SMALL_SMEM_STRIDE + ty + 16];
+                    acc0 -= x_val * l0;
+                    acc1 -= x_val * l1;
+                }
+            } else {
+                #[unroll]
+                for kk in 0usize..16usize {
+                    let x_val = s_l[SCHUR_HALF_SMEM + kk * SMALL_SMEM_STRIDE + tx];
+                    let l0 = s_l[kk * SMALL_SMEM_STRIDE + ty];
+                    acc0 -= x_val * l0;
+                }
             }
             sync_cube();
 
@@ -5376,6 +5599,21 @@ fn batched_ldlt_schur_16_kernel<F: Float>(
             }
         } else {
             let mut kk = 0usize;
+            while kk + 4usize <= rem {
+                #[unroll]
+                for q in 0usize..4usize {
+                    let col_off = (kk + q) * SCHUR16_STRIDE;
+                    let a0 = sa[col_off + tx];
+                    let a1 = sa[col_off + tx + 8usize];
+                    let b0 = sb[col_off + ty];
+                    let b1 = sb[col_off + ty + 8usize];
+                    c00 += a0 * b0;
+                    c10 += a1 * b0;
+                    c01 += a0 * b1;
+                    c11 += a1 * b1;
+                }
+                kk += 4usize;
+            }
             while kk < rem {
                 let col_off = kk * SCHUR16_STRIDE;
                 let a0 = sa[col_off + tx];
@@ -11034,6 +11272,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                         $nt,
                         $fs,
                         $mk,
+                        size_of::<F>() <= 4,
                     );
                 }
             };
@@ -11152,6 +11391,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                         need_storage_sync,
                         red_len,
                         $fo,
+                        size_of::<F>() <= 4,
                     );
                 }
             };
@@ -11215,6 +11455,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                         use_plane,
                         red_len,
                         $hj0,
+                        size_of::<F>() <= 4,
                     );
                 }
             };
