@@ -55,10 +55,10 @@ jobs:
         run: |
           cargo doc --no-deps --features cuda,hip,metal,metal-native,spirv,webgpu,all-interop
 
-  clippy-rust:
-    name: Clippy — Rust (${{ matrix.shard.name }})
+  clippy-workspace:
+    name: Clippy — Rust & C API (${{ matrix.shard.name }})
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
     env:
       # Clippy runs metadata/MIR checks without LLVM optimization, so 4 jobs fit comfortably in 16 GB.
       CARGO_BUILD_JOBS: "4"
@@ -66,18 +66,22 @@ jobs:
       fail-fast: false
       matrix:
         shard:
-          - name: native-backends
+          - name: core-wgpu
             commands: |
-              cargo clippy --all-targets --no-default-features -- -D warnings
-              cargo clippy --all-targets --features cuda -- -D warnings
-              cargo clippy --all-targets --features hip -- -D warnings
-              cargo clippy --all-targets --features metal -- -D warnings
-          - name: portable-and-all
+              cargo clippy --workspace --all-targets --no-default-features -- -D warnings
+              cargo clippy --workspace --lib --features webgpu -- -D warnings
+          - name: spirv-metal
             commands: |
-              cargo clippy --all-targets --features metal-native -- -D warnings
-              cargo clippy --all-targets --features spirv,all-interop -- -D warnings
-              cargo clippy --all-targets --features webgpu -- -D warnings
-              cargo clippy --all-targets --features cuda,hip,metal,metal-native,spirv,webgpu,all-interop -- -D warnings
+              cargo clippy --workspace --lib --features metal -- -D warnings
+              cargo clippy --workspace --all-targets --features spirv,libresparse/all-interop -- -D warnings
+          - name: hip-metal-native
+            commands: |
+              cargo clippy --workspace --lib --features hip -- -D warnings
+              cargo clippy --workspace --lib --features metal-native -- -D warnings
+          - name: cuda-all
+            commands: |
+              cargo clippy --workspace --lib --features cuda -- -D warnings
+              cargo clippy --workspace --all-targets --features cuda,hip,metal,metal-native,spirv,webgpu,libresparse/all-interop -- -D warnings
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -90,17 +94,19 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: clippy-rust-${{ matrix.shard.name }}-v1
+          shared-key: clippy-workspace-v1
+          # Save only from the superset shard (cuda-all) so all 4 shards share one dependency cache.
+          save-if: ${{ matrix.shard.name == 'cuda-all' }}
           cache-on-failure: true
 
       - name: Run Clippy (${{ matrix.shard.name }})
         run: |
           ${{ matrix.shard.commands }}
 
-  clippy-bindings:
-    name: Clippy — C API & Python
+  clippy-python:
+    name: Clippy — Python
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
     env:
       CARGO_BUILD_JOBS: "4"
     steps:
@@ -120,19 +126,14 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: clippy-bindings-v1
+          key: clippy-python-v1
           cache-on-failure: true
           workspaces: |
-            . -> target
             python -> target
 
-      - name: Clippy — C API & Python bindings (all flavors)
+      - name: Clippy — Python bindings (minimal & all backends)
         run: |
-          cargo clippy -p libresparse-capi --all-targets --no-default-features -- -D warnings
-          cargo clippy -p libresparse-capi --all-targets --features webgpu -- -D warnings
-          cargo clippy -p libresparse-capi --all-targets --features cuda,hip,metal,metal-native,spirv,webgpu -- -D warnings
           cargo clippy --manifest-path python/Cargo.toml --all-targets --no-default-features -- -D warnings
-          cargo clippy --manifest-path python/Cargo.toml --all-targets --no-default-features --features spirv -- -D warnings
           cargo clippy --manifest-path python/Cargo.toml --all-targets --no-default-features --features cuda,hip,metal,metal-native,spirv,webgpu -- -D warnings
 
   packaging-check:
@@ -359,14 +360,15 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: capi-lavapipe-v3
-          cache-on-failure: true
+          # Reuse the shared SPIR-V ci-test dependency cache populated by rust-lavapipe-spirv.
+          shared-key: lavapipe-spirv-ci-test-v1
+          save-if: false
 
       - name: Build, test & install C99 ABI + C++17 Ceres-style example
         run: |
           cmake -S capi -B capi/build-lvp \
             -DLIBRESPARSE_FEATURES=wgpu-spirv \
-            -DLIBRESPARSE_PROFILE=release \
+            -DLIBRESPARSE_PROFILE=ci-test \
             -DCMAKE_C_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
           cmake --build capi/build-lvp
