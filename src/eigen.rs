@@ -35,7 +35,10 @@ use cubecl::server::Handle;
 
 use crate::blas1::{REDUCE_BLOCK_SIZE, block_reduce_max, block_reduce_sum, plane_reduce_params};
 use crate::blas3::{gemm, gemm_submatrix, gemm_tri_submatrix, trsm};
-use crate::cholesky::potrf_uplo;
+use crate::cholesky::{
+    CholeskyStatus, build_tri_diag_inverses, potrf_uplo_device_status, trsm_left_with_inverses,
+    trsm_right_with_inverses,
+};
 use crate::dense::{DenseMatrix, RawBuf};
 use crate::descriptors::{Diag, Side, Transpose, Uplo};
 use crate::error::{LibreSparseError, Result};
@@ -787,7 +790,12 @@ fn latrd_finish_w_and_next_col_kernel<F: Float>(
 /// Mirror strict lower triangle of trailing submatrix `a[j0..n, j0..n]` (`ld = lda`) into its
 /// strict upper triangle so `sytrd_l2_kernel` performs 100% unit-stride coalesced column loads.
 #[cube(launch_unchecked)]
-fn mirror_lower_to_upper_sub_kernel<F: Float>(a: &mut [F], j0_u32: u32, m_u32: u32, lda_u32: u32) {
+pub(crate) fn mirror_lower_to_upper_sub_kernel<F: Float>(
+    a: &mut [F],
+    j0_u32: u32,
+    m_u32: u32,
+    lda_u32: u32,
+) {
     let j0 = j0_u32 as usize;
     let m = m_u32 as usize;
     let lda = lda_u32 as usize;
@@ -1802,10 +1810,10 @@ struct PoolShared {
     work_cvar: std::sync::Condvar,
 }
 
-struct StedcPool {
+pub(crate) struct StedcPool {
     busy: std::sync::Mutex<()>,
     shared: std::sync::Arc<PoolShared>,
-    n_workers: usize,
+    pub(crate) n_workers: usize,
 }
 
 impl StedcPool {
@@ -1903,7 +1911,7 @@ impl StedcPool {
         }
     }
 
-    fn parallel_for<FnTask: Fn(usize) + Sync>(&self, n_tasks: usize, f: FnTask) {
+    pub(crate) fn parallel_for<FnTask: Fn(usize) + Sync>(&self, n_tasks: usize, f: FnTask) {
         use std::sync::atomic::Ordering;
 
         if n_tasks == 0 {
@@ -2006,7 +2014,7 @@ impl StedcPool {
     }
 }
 
-fn stedc_pool() -> &'static StedcPool {
+pub(crate) fn stedc_pool() -> &'static StedcPool {
     static POOL: std::sync::OnceLock<StedcPool> = std::sync::OnceLock::new();
     POOL.get_or_init(StedcPool::new)
 }
@@ -2482,6 +2490,7 @@ fn stedc_build_u_kernel<F: Float>(
     u_top: &mut [F],
     u_bot: &mut [F],
     k_u32: u32,
+    k_out_u32: u32,
     k_top_u32: u32,
     k_bot_u32: u32,
     #[comptime] use_plane: bool,
@@ -2492,6 +2501,7 @@ fn stedc_build_u_kernel<F: Float>(
     let col = CUBE_POS_X as usize;
     let tid = UNIT_POS_X as usize;
     let k = k_u32 as usize;
+    let k_out = k_out_u32 as usize;
     let k_top = k_top_u32 as usize;
     let k_bot = k_bot_u32 as usize;
 
@@ -2499,7 +2509,7 @@ fn stedc_build_u_kernel<F: Float>(
     let mut s_inv = Shared::<[F]>::new_slice(1usize);
 
     let d_orig = secular[2 * k + col];
-    let tau_c = secular[3 * k + col];
+    let tau_c = secular[2 * k + k_out + col];
 
     let mut local_sq = F::new(0.0_f32);
     let mut j = tid;
@@ -2564,11 +2574,11 @@ fn stedc_build_u_kernel<F: Float>(
     }
 }
 
-/// Build normalized Gu–Eisenstat eigenvector matrices in `f64` directly on GPU from packed `4*k`
+/// Build normalized Gu–Eisenstat eigenvector matrices in `f64` directly on GPU from packed
 /// `secular` and `[top_rows, bot_rows]` buffers and store into 4-aligned zero-padded `f32`
-/// matrices `U_top (k_top_pad x k_pad)` and `U_bot (k_bot_pad x k_pad)`.
+/// matrices `U_top (k_top_pad x k_out_pad)` and `U_bot (k_bot_pad x k_out_pad)`.
 ///
-/// Uses 4 storage buffers (`<= 8` WGSL limit). One 256-thread CTA per column `col = 0..k_pad`.
+/// Uses 4 storage buffers (`<= 8` WGSL limit). One 256-thread CTA per column `col = 0..k_out_pad`.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn stedc_build_u_f64_to_f32_kernel(
@@ -2577,6 +2587,7 @@ fn stedc_build_u_f64_to_f32_kernel(
     u_top: &mut [f32],
     u_bot: &mut [f32],
     k_u32: u32,
+    k_out_u32: u32,
     k_top_u32: u32,
     k_bot_u32: u32,
     k_top_pad_u32: u32,
@@ -2589,6 +2600,7 @@ fn stedc_build_u_f64_to_f32_kernel(
     let col = CUBE_POS_X as usize;
     let tid = UNIT_POS_X as usize;
     let k = k_u32 as usize;
+    let k_out = k_out_u32 as usize;
     let k_top = k_top_u32 as usize;
     let k_bot = k_bot_u32 as usize;
     let k_top_pad = k_top_pad_u32 as usize;
@@ -2597,7 +2609,7 @@ fn stedc_build_u_f64_to_f32_kernel(
     let mut s_u = Shared::<[f64]>::new_slice(smem_u_len);
     let mut s_inv = Shared::<[f64]>::new_slice(1usize);
 
-    if col >= k {
+    if col >= k_out {
         let mut p = tid;
         while p < k_top_pad {
             u_top[p + col * k_top_pad] = 0.0_f32;
@@ -2610,7 +2622,7 @@ fn stedc_build_u_f64_to_f32_kernel(
         }
     } else {
         let d_orig = secular[2 * k + col];
-        let tau_c = secular[3 * k + col];
+        let tau_c = secular[2 * k + k_out + col];
 
         let mut local_sq = 0.0_f64;
         let mut j = tid;
@@ -2686,9 +2698,9 @@ fn stedc_build_u_f64_to_f32_kernel(
     }
 }
 
-/// Assemble merged `stedc` eigenvector matrix `Q_out (n x n)` directly in GPU VRAM from GPU GEMM
-/// outputs `q_new_top (ld_top x k_pad)` and `q_new_bot (ld_bot x k_pad)` plus deflated columns
-/// directly from `q_p`.
+/// Assemble merged `stedc` eigenvector matrix `Q_out (n x n_cols)` directly in GPU VRAM from GPU
+/// GEMM outputs `q_new_top (ld_top x k_out_pad)` and `q_new_bot (ld_bot x k_out_pad)` plus
+/// deflated columns directly from `q_p`.
 ///
 /// `col_src[col] >= 0` selects active column `col_src[col]` from `(q_new_top, q_new_bot)`;
 /// `col_src[col] < 0` selects deflated column `(-1 - col_src[col])` directly from `q_p`.
@@ -2701,6 +2713,7 @@ fn stedc_assemble_q_from_qp_kernel<F: Float>(
     col_src: &[i32],
     q_out: &mut [F],
     n_u32: u32,
+    n_cols_u32: u32,
     n1_u32: u32,
     ld_top_u32: u32,
     ld_bot_u32: u32,
@@ -2708,10 +2721,11 @@ fn stedc_assemble_q_from_qp_kernel<F: Float>(
     #[comptime] has_bot: bool,
 ) {
     let n = n_u32 as usize;
+    let n_cols = n_cols_u32 as usize;
     let n1 = n1_u32 as usize;
     let ld_top = ld_top_u32 as usize;
     let ld_bot = ld_bot_u32 as usize;
-    let total = n * n;
+    let total = n * n_cols;
     let mut idx = ABSOLUTE_POS;
     let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
     while idx < total {
@@ -3094,6 +3108,7 @@ enum SubtreeResult {
     Device {
         d: Vec<f64>,
         q: Handle,
+        cols_out: usize,
         first_row: Vec<f64>,
         last_row: Vec<f64>,
     },
@@ -3113,6 +3128,7 @@ fn ensure_device_subtree<F: Float + CubeElement + num_traits::Float>(
             q,
             first_row,
             last_row,
+            ..
         } => (d, q, first_row, last_row),
         SubtreeResult::Host { d, q } => {
             let mut first_row = Vec::with_capacity(n);
@@ -3131,6 +3147,11 @@ fn ensure_device_subtree<F: Float + CubeElement + num_traits::Float>(
 /// readbacks. Tracks `first_row` and `last_row` in full `f64` precision purely on CPU (`O(k^2)`
 /// vector-matrix update when `need_boundary_rows` is true) while keeping all `Q` permutations,
 /// Givens rotations, gathers, GEMMs, and assembly asynchronously in GPU VRAM.
+///
+/// When `top_k_cfg = Some((top_k, min_pos_ratio))` is passed at the root merge (`!need_boundary_rows`)
+/// and the `top_k`-th largest eigenvalue satisfies `val > min_pos_ratio * |val_max| > 0`, only the
+/// top `top_k` columns (`n x top_k`) are formed and returned (`cols_out = top_k`), halving root
+/// eigenvector build and GEMM work for Jordan–Wielandt bidiagonal SVD.
 #[allow(clippy::too_many_arguments)]
 fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
@@ -3146,6 +3167,7 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
     first2: &[f64],
     last2: &[f64],
     need_boundary_rows: bool,
+    top_k_cfg: Option<(usize, f64)>,
     pool: &StedcPool,
 ) -> SubtreeResult {
     let n = n1 + n2;
@@ -3195,6 +3217,7 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
         return SubtreeResult::Device {
             d: d_out,
             q: q_out_h,
+            cols_out: n,
             first_row,
             last_row,
         };
@@ -3296,7 +3319,7 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
     unsafe {
         stedc_build_qp_kernel::launch_unchecked::<F>(
             client,
-            grid_nn.clone(),
+            grid_nn,
             dim_nn,
             RawBuf::new(q1_h, n1 * n1).as_arg(),
             RawBuf::new(q2_h, n2 * n2).as_arg(),
@@ -3331,6 +3354,7 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
         return SubtreeResult::Device {
             d: d_p,
             q: q_p_h,
+            cols_out: n,
             first_row: first_p,
             last_row: last_p,
         };
@@ -3368,7 +3392,6 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
     } else {
         k_bot
     };
-    let k_pad = if pad4 { k.next_multiple_of(4) } else { k };
 
     let q_top_h = if k_top > 0 {
         let cols_h = client.create_from_slice(u32::as_bytes(&top_cols_u32));
@@ -3456,18 +3479,84 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
         }
     }
 
-    let root_d_orig: Vec<f64> = roots.iter().map(|&(o, _, _)| d_act[o]).collect();
-    let root_tau: Vec<f64> = roots.iter().map(|&(_, t, _)| t).collect();
+    let root_d_orig_all: Vec<f64> = roots.iter().map(|&(o, _, _)| d_act[o]).collect();
+    let root_tau_all: Vec<f64> = roots.iter().map(|&(_, t, _)| t).collect();
     let z_tilde = compute_loewner_z_tilde(
         &d_act,
         &z_act,
-        &root_d_orig,
-        &root_tau,
+        &root_d_orig_all,
+        &root_tau_all,
         sigma_hat,
         Some(pool),
     );
 
-    // Prepare active boundary rows (if non-root) and GPU handles for U_top (k_top x k) & U_bot (k_bot x k).
+    // Combine deflated + active eigenvalues and sort ascending BEFORE building U_top/U_bot so
+    // an optional root top-k filter halves both U-build and root GEMM work!
+    let mut final_entries: Vec<(f64, bool, usize)> = Vec::with_capacity(n);
+    for (i, &defl) in is_deflated.iter().enumerate() {
+        if defl {
+            final_entries.push((d_p[i], true, i));
+        }
+    }
+    for (ac, &(_, _, lam)) in roots.iter().enumerate() {
+        final_entries.push((lam * scale, false, ac));
+    }
+    final_entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let d_out: Vec<f64> = final_entries.iter().map(|&(val, _, _)| val).collect();
+
+    let use_top_k = if let Some((top_k, min_pos_ratio)) = top_k_cfg
+        && !need_boundary_rows
+        && top_k > 0
+        && top_k < n
+    {
+        let sigma_max = d_out[n - 1].abs();
+        let sigma_min = d_out[n - top_k];
+        sigma_max > 0.0 && sigma_min > min_pos_ratio * sigma_max
+    } else {
+        false
+    };
+
+    let (cols_out, sel_start) = if use_top_k {
+        let top_k = top_k_cfg.unwrap().0;
+        (top_k, n - top_k)
+    } else {
+        (n, 0)
+    };
+
+    let mut col_src: Vec<i32> = Vec::with_capacity(cols_out);
+    let (root_d_orig, root_tau, k_out) = if use_top_k {
+        let mut rd = Vec::with_capacity(cols_out);
+        let mut rt = Vec::with_capacity(cols_out);
+        for &(_, is_defl, src) in &final_entries[sel_start..] {
+            if is_defl {
+                col_src.push(-1i32 - (src as i32));
+            } else {
+                let compact = rd.len();
+                rd.push(root_d_orig_all[src]);
+                rt.push(root_tau_all[src]);
+                col_src.push(compact as i32);
+            }
+        }
+        let k_sel = rd.len();
+        (rd, rt, k_sel)
+    } else {
+        for &(_, is_defl, src) in &final_entries {
+            if is_defl {
+                col_src.push(-1i32 - (src as i32));
+            } else {
+                col_src.push(src as i32);
+            }
+        }
+        (root_d_orig_all, root_tau_all, k)
+    };
+    let k_out_pad = if pad4 {
+        k_out.next_multiple_of(4)
+    } else {
+        k_out
+    };
+
+    // Prepare active boundary rows (if non-root) and GPU handles for U_top (k_top x k_out) & U_bot (k_bot x k_out).
     let first_act_src: Vec<f64> = if need_boundary_rows {
         active.iter().map(|&orig| first_p[orig]).collect()
     } else {
@@ -3479,12 +3568,12 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
         Vec::new()
     };
     let mut first_act_out = if need_boundary_rows {
-        vec![0.0f64; k]
+        vec![0.0f64; k_out]
     } else {
         Vec::new()
     };
     let mut last_act_out = if need_boundary_rows {
-        vec![0.0f64; k]
+        vec![0.0f64; k_out]
     } else {
         Vec::new()
     };
@@ -3494,7 +3583,9 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
     let use_gpu_u_build =
         is_f64 || (is_f32 && crate::context::client_supports_float::<f64>(client));
 
-    let (u_top_h, u_bot_h) = if use_gpu_u_build {
+    let (u_top_h, u_bot_h) = if k_out == 0 {
+        (None, None)
+    } else if use_gpu_u_build {
         // Build U_top and U_bot directly in GPU VRAM in f64 (casting to f32 on store when F=f32)
         // from O(k) secular vectors — zero O(k^2) host allocation or PCIe upload!
         let (use_plane, num_warps) = plane_reduce_params(client);
@@ -3507,7 +3598,7 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
         let cache_in_smem = k <= smem_cap;
         let smem_u_len = if cache_in_smem { smem_cap } else { 1usize };
 
-        let mut secular_vec = Vec::with_capacity(4 * k);
+        let mut secular_vec = Vec::with_capacity(2 * k + 2 * k_out);
         secular_vec.extend_from_slice(&d_act);
         secular_vec.extend_from_slice(&z_tilde);
         secular_vec.extend_from_slice(&root_d_orig);
@@ -3525,19 +3616,20 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
             rows_u32.push(0u32);
         }
         let rows_h = client.create_from_slice(u32::as_bytes(&rows_u32));
-        let ut_h = client.empty((k_top_pad * k_pad).max(1) * elem_f);
-        let ub_h = client.empty((k_bot_pad * k_pad).max(1) * elem_f);
+        let ut_h = client.empty((k_top_pad * k_out_pad).max(1) * elem_f);
+        let ub_h = client.empty((k_bot_pad * k_out_pad).max(1) * elem_f);
         if is_f64 {
             unsafe {
                 stedc_build_u_kernel::launch_unchecked::<F>(
                     client,
-                    CubeCount::Static(k as u32, 1, 1),
+                    CubeCount::Static(k_out as u32, 1, 1),
                     CubeDim::new_1d(REDUCE_BLOCK_SIZE),
-                    RawBuf::new(&secular_h, 4 * k).as_arg(),
+                    RawBuf::new(&secular_h, secular_vec.len()).as_arg(),
                     RawBuf::new(&rows_h, rows_u32.len()).as_arg(),
-                    RawBuf::new(&ut_h, (k_top * k).max(1)).as_arg(),
-                    RawBuf::new(&ub_h, (k_bot * k).max(1)).as_arg(),
+                    RawBuf::new(&ut_h, (k_top * k_out).max(1)).as_arg(),
+                    RawBuf::new(&ub_h, (k_bot * k_out).max(1)).as_arg(),
                     k as u32,
+                    k_out as u32,
                     k_top as u32,
                     k_bot as u32,
                     use_plane,
@@ -3550,13 +3642,14 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
             unsafe {
                 stedc_build_u_f64_to_f32_kernel::launch_unchecked(
                     client,
-                    CubeCount::Static(k_pad as u32, 1, 1),
+                    CubeCount::Static(k_out_pad as u32, 1, 1),
                     CubeDim::new_1d(REDUCE_BLOCK_SIZE),
-                    RawBuf::new(&secular_h, 4 * k).as_arg(),
+                    RawBuf::new(&secular_h, secular_vec.len()).as_arg(),
                     RawBuf::new(&rows_h, rows_u32.len()).as_arg(),
-                    RawBuf::new(&ut_h, (k_top_pad * k_pad).max(1)).as_arg(),
-                    RawBuf::new(&ub_h, (k_bot_pad * k_pad).max(1)).as_arg(),
+                    RawBuf::new(&ut_h, (k_top_pad * k_out_pad).max(1)).as_arg(),
+                    RawBuf::new(&ub_h, (k_bot_pad * k_out_pad).max(1)).as_arg(),
                     k as u32,
+                    k_out as u32,
                     k_top as u32,
                     k_bot as u32,
                     k_top_pad as u32,
@@ -3578,10 +3671,10 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
             let la_ref = &last_act_src;
             let fa_ptr = first_act_out.as_mut_ptr() as usize;
             let la_ptr = last_act_out.as_mut_ptr() as usize;
-            let chunk = k.div_ceil(pool.n_workers * 4).max(8);
-            pool.parallel_for(k.div_ceil(chunk), |ci| {
+            let chunk = k_out.div_ceil(pool.n_workers * 4).max(8);
+            pool.parallel_for(k_out.div_ceil(chunk), |ci| {
                 let start = ci * chunk;
-                let end = (start + chunk).min(k);
+                let end = (start + chunk).min(k_out);
                 for col in start..end {
                     let d_orig = rd_ref[col];
                     let tau_c = rt_ref[col];
@@ -3611,8 +3704,8 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
     } else {
         // Fallback for non-f64 GPUs (e.g. WebGPU/WGSL): compute normalized U columns in f64 on
         // host pool and store directly into 4-aligned zero-padded f32 buffers.
-        let mut u_top_f = vec![0.0f32; k_top_pad * k_pad];
-        let mut u_bot_f = vec![0.0f32; k_bot_pad * k_pad];
+        let mut u_top_f = vec![0.0f32; k_top_pad * k_out_pad];
+        let mut u_bot_f = vec![0.0f32; k_bot_pad * k_out_pad];
         let d_ref = &d_act;
         let zt_ref = &z_tilde;
         let rd_ref = &root_d_orig;
@@ -3625,11 +3718,11 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
         let ub_ptr = u_bot_f.as_mut_ptr() as usize;
         let fa_ptr = first_act_out.as_mut_ptr() as usize;
         let la_ptr = last_act_out.as_mut_ptr() as usize;
-        let n_chunks = (pool.n_workers * 4).min(k / 8).max(1);
-        let cols_per = k.div_ceil(n_chunks);
-        pool.parallel_for(k.div_ceil(cols_per), |ci| {
+        let n_chunks = (pool.n_workers * 4).min(k_out / 8).max(1);
+        let cols_per = k_out.div_ceil(n_chunks);
+        pool.parallel_for(k_out.div_ceil(cols_per), |ci| {
             let col_start = ci * cols_per;
-            let col_count = (k - col_start).min(cols_per);
+            let col_count = (k_out - col_start).min(cols_per);
             let mut col_buf = vec![0.0f64; k];
             for lc in 0..col_count {
                 let col = col_start + lc;
@@ -3702,23 +3795,23 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
     // Launch GPU GEMMs: Q_new_top = Q_top * U_top and Q_new_bot = Q_bot * U_bot.
     // All dimensions/leading dimensions are padded to multiples of 4 in f32 for 100% vec4 hits.
     let top_res_h = if let (Some(qt_h), Some(ut_h)) = (&q_top_h, &u_top_h) {
-        let ct_h = client.empty((n1_pad * k_pad).max(1) * elem_f);
+        let ct_h = client.empty((n1_pad * k_out_pad).max(1) * elem_f);
         gemm_submatrix::<F>(
             client,
             Transpose::NoTrans,
             Transpose::NoTrans,
             n1_pad,
-            k_pad,
+            k_out_pad,
             k_top_pad,
             F::new(1.0),
             RawBuf::new(qt_h, n1_pad * k_top_pad),
             0,
             n1_pad,
-            RawBuf::new(ut_h, k_top_pad * k_pad),
+            RawBuf::new(ut_h, k_top_pad * k_out_pad),
             0,
             k_top_pad,
             F::new(0.0),
-            RawBuf::new(&ct_h, n1_pad * k_pad),
+            RawBuf::new(&ct_h, n1_pad * k_out_pad),
             0,
             n1_pad,
         );
@@ -3728,23 +3821,23 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
     };
 
     let bot_res_h = if let (Some(qb_h), Some(ub_h)) = (&q_bot_h, &u_bot_h) {
-        let cb_h = client.empty((n2_pad * k_pad).max(1) * elem_f);
+        let cb_h = client.empty((n2_pad * k_out_pad).max(1) * elem_f);
         gemm_submatrix::<F>(
             client,
             Transpose::NoTrans,
             Transpose::NoTrans,
             n2_pad,
-            k_pad,
+            k_out_pad,
             k_bot_pad,
             F::new(1.0),
             RawBuf::new(qb_h, n2_pad * k_bot_pad),
             0,
             n2_pad,
-            RawBuf::new(ub_h, k_bot_pad * k_pad),
+            RawBuf::new(ub_h, k_bot_pad * k_out_pad),
             0,
             k_bot_pad,
             F::new(0.0),
-            RawBuf::new(&cb_h, n2_pad * k_pad),
+            RawBuf::new(&cb_h, n2_pad * k_out_pad),
             0,
             n2_pad,
         );
@@ -3753,20 +3846,6 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
         None
     };
 
-    // Combine deflated + active eigenvalues and sort ascending.
-    let mut final_entries: Vec<(f64, bool, usize)> = Vec::with_capacity(n);
-    for (i, &defl) in is_deflated.iter().enumerate() {
-        if defl {
-            final_entries.push((d_p[i], true, i));
-        }
-    }
-    for (ac, &(_, _, lam)) in roots.iter().enumerate() {
-        final_entries.push((lam * scale, false, ac));
-    }
-    final_entries.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-    let d_out: Vec<f64> = final_entries.iter().map(|&(val, _, _)| val).collect();
-    let mut col_src: Vec<i32> = Vec::with_capacity(n);
     let mut first_row = if need_boundary_rows {
         Vec::with_capacity(n)
     } else {
@@ -3777,16 +3856,12 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
     } else {
         Vec::new()
     };
-    for &(_, is_defl, src) in &final_entries {
-        if is_defl {
-            col_src.push(-1i32 - (src as i32));
-            if need_boundary_rows {
+    if need_boundary_rows {
+        for &(_, is_defl, src) in &final_entries {
+            if is_defl {
                 first_row.push(first_p[src]);
                 last_row.push(last_p[src]);
-            }
-        } else {
-            col_src.push(src as i32);
-            if need_boundary_rows {
+            } else {
                 first_row.push(first_act_out[src]);
                 last_row.push(last_act_out[src]);
             }
@@ -3809,18 +3884,20 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
     let bot_ref = bot_res_h.as_ref().or(dummy_bot.as_ref()).unwrap();
     let col_src_h = client.create_from_slice(i32::as_bytes(&col_src));
 
-    let q_out_h = client.empty((n * n).max(1) * elem_f);
+    let q_out_h = client.empty((n * cols_out).max(1) * elem_f);
+    let (grid_out, dim_out) = launch_config_1d(n * cols_out);
     unsafe {
         stedc_assemble_q_from_qp_kernel::launch_unchecked::<F>(
             client,
-            grid_nn,
-            dim_nn,
-            RawBuf::new(top_ref, if has_top { n1_pad * k_pad } else { 1 }).as_arg(),
-            RawBuf::new(bot_ref, if has_bot { n2_pad * k_pad } else { 1 }).as_arg(),
+            grid_out,
+            dim_out,
+            RawBuf::new(top_ref, if has_top { n1_pad * k_out_pad } else { 1 }).as_arg(),
+            RawBuf::new(bot_ref, if has_bot { n2_pad * k_out_pad } else { 1 }).as_arg(),
             RawBuf::new(&q_p_h, n * n).as_arg(),
-            RawBuf::new(&col_src_h, n).as_arg(),
-            RawBuf::new(&q_out_h, n * n).as_arg(),
+            RawBuf::new(&col_src_h, cols_out).as_arg(),
+            RawBuf::new(&q_out_h, n * cols_out).as_arg(),
             n as u32,
+            cols_out as u32,
             n1 as u32,
             n1_pad as u32,
             n2_pad as u32,
@@ -3832,6 +3909,7 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
     SubtreeResult::Device {
         d: d_out,
         q: q_out_h,
+        cols_out,
         first_row,
         last_row,
     }
@@ -3845,6 +3923,7 @@ fn run_cuppen_tree<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     d: &[f64],
     e: &[f64],
+    top_k_cfg: Option<(usize, f64)>,
     pool: &StedcPool,
 ) -> SubtreeResult {
     let n = d.len();
@@ -3960,6 +4039,7 @@ fn run_cuppen_tree<F: Float + CubeElement + num_traits::Float>(
                     &first2,
                     &last2,
                     !is_root_level,
+                    if is_root_level { top_k_cfg } else { None },
                     pool,
                 );
                 *results[id].lock().unwrap() = Some(merged);
@@ -3985,7 +4065,7 @@ pub(crate) fn tridiag_stedc<F: Float + CubeElement + num_traits::Float>(
         return tridiag_ql(d, e, true);
     }
     let pool = stedc_pool();
-    match run_cuppen_tree::<F>(client, d, e, pool) {
+    match run_cuppen_tree::<F>(client, d, e, None, pool) {
         SubtreeResult::Host { d, q } => (d, q),
         SubtreeResult::Device { d, q, .. } => {
             let q_host = download_handle_as_f64::<F>(client, q, Some(pool));
@@ -4008,12 +4088,51 @@ pub(crate) fn tridiag_stedc_gpu<F: Float + CubeElement + num_traits::Float>(
         return (vals, DenseMatrix::from_raw_handle(q_h, n, n));
     }
     let pool = stedc_pool();
-    match run_cuppen_tree::<F>(client, d, e, pool) {
+    match run_cuppen_tree::<F>(client, d, e, None, pool) {
         SubtreeResult::Host { d, q } => {
             let q_h = upload_f64_as_handle::<F>(client, &q, Some(pool));
             (d, DenseMatrix::from_raw_handle(q_h, n, n))
         }
         SubtreeResult::Device { d, q, .. } => (d, DenseMatrix::from_raw_handle(q, n, n)),
+    }
+}
+
+/// Result of [`tridiag_stedc_top_k_gpu`] for Jordan–Wielandt bidiagonal SVD.
+pub(crate) enum StedcTopKResult {
+    /// Well-separated positive spectrum: `q_dev` holds ONLY the top `top_k` columns (`n x top_k`
+    /// column-major on device, corresponding to `vals[n - top_k .. n]` ascending).
+    TopKDevice { vals: Vec<f64>, q_dev: Handle },
+    /// Small or near-singular/rank-deficient fallback: full `n x n` `Q` on host for MGS completion.
+    FullHost { vals: Vec<f64>, q_host: Vec<f64> },
+}
+
+/// GPU-resident half-spectrum variant of [`tridiag_stedc`] for Jordan–Wielandt bidiagonal SVD:
+/// when the root merge runs on GPU and the top `top_k` eigenvalues are strictly separated from
+/// zero (`vals[n - top_k] > min_pos_ratio * |vals[n - 1]| > 0`), computes only the top `top_k`
+/// eigenvector columns directly in GPU VRAM (2x less root U-build and GEMM work, zero D2H!).
+pub(crate) fn tridiag_stedc_top_k_gpu<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    d: &[f64],
+    e: &[f64],
+    top_k: usize,
+    min_pos_ratio: f64,
+) -> StedcTopKResult {
+    let n = d.len();
+    if n <= STEDC_LEAF_SIZE {
+        let (vals, q_host) = tridiag_ql(d, e, true);
+        return StedcTopKResult::FullHost { vals, q_host };
+    }
+    let pool = stedc_pool();
+    match run_cuppen_tree::<F>(client, d, e, Some((top_k, min_pos_ratio)), pool) {
+        SubtreeResult::Host { d, q } => StedcTopKResult::FullHost { vals: d, q_host: q },
+        SubtreeResult::Device { d, q, cols_out, .. } => {
+            if cols_out == top_k {
+                StedcTopKResult::TopKDevice { vals: d, q_dev: q }
+            } else {
+                let q_host = download_handle_as_f64::<F>(client, q, Some(pool));
+                StedcTopKResult::FullHost { vals: d, q_host }
+            }
+        }
     }
 }
 
@@ -4113,6 +4232,16 @@ pub fn syevd<F: Float + CubeElement + num_traits::Float>(
     uplo: Uplo,
     a: &DenseMatrix<F>,
 ) -> Result<EigenResult<F>> {
+    syevd_impl(client, job, uplo, a, None)
+}
+
+fn syevd_impl<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    job: EigJob,
+    uplo: Uplo,
+    a: &DenseMatrix<F>,
+    deferred_potrf_check: Option<&CholeskyStatus>,
+) -> Result<EigenResult<F>> {
     crate::context::require_float_support::<F>(client, "syevd")?;
     let n = a.nrows();
     if a.ncols() != n {
@@ -4123,6 +4252,9 @@ pub fn syevd<F: Float + CubeElement + num_traits::Float>(
         )));
     }
     if n == 0 {
+        if let Some(status) = deferred_potrf_check {
+            status.check(client)?;
+        }
         return Ok(EigenResult {
             eigenvalues: DeviceVec::zeros(client, 0),
             eigenvectors: match job {
@@ -4132,6 +4264,9 @@ pub fn syevd<F: Float + CubeElement + num_traits::Float>(
         });
     }
     if n == 1 {
+        if let Some(status) = deferred_potrf_check {
+            status.check(client)?;
+        }
         let a_host = a.to_col_major_vec(client)?;
         let eigenvalues = DeviceVec::from_slice(client, &a_host[..1]);
         let eigenvectors = match job {
@@ -4144,100 +4279,153 @@ pub fn syevd<F: Float + CubeElement + num_traits::Float>(
         });
     }
 
-    // 1. GPU blocked Householder tridiagonalization.
-    let (work, ld_work, de_dev, tau_dev) = sytrd_gpu(client, uplo, a)?;
-
-    // 2. Read packed tridiagonal (d, e) to host in a single D2H sync (2n scalars) and solve in f64.
-    let de_host_f = de_dev.to_vec(client)?;
-    let d_f64: Vec<f64> = de_host_f[..n]
-        .iter()
-        .map(|v| num_traits::ToPrimitive::to_f64(v).unwrap())
-        .collect();
-    let e_f64: Vec<f64> = de_host_f[n..2 * n - 1]
-        .iter()
-        .map(|v| num_traits::ToPrimitive::to_f64(v).unwrap())
-        .collect();
-
-    let (vals_f64, eigenvectors) = match job {
-        EigJob::ValuesOnly => {
-            let (vals, _) = tridiag_ql(&d_f64, &e_f64, false);
-            (vals, None)
+    let (vals_f64, eigenvectors) = if n >= crate::two_stage::SY2SB_MIN_N {
+        // Two-stage BLAS-3 symmetric tridiagonalization:
+        // Stage 1 (GPU BLAS-3): A -> lower band B of half-bandwidth b = 32.
+        let out = crate::two_stage::sy2sb_gpu(client, uplo, a)?;
+        if let Some(status) = deferred_potrf_check {
+            status.check(client)?;
         }
-        EigJob::ValuesAndVectors => {
-            let (vals, q_dev) = tridiag_stedc_gpu::<F>(client, &d_f64, &e_f64);
-
-            // 3. GPU blocked compact-WY back-transformation: Q <- Q_trid * Q.
-            // Reflectors v_j (0 <= j < n - 1) live in work[1..n, 0..n-1] (offset = 1, ld = ld_work)
-            // and act on rows 1..n of q_dev (c_base_offset = 1, ld = n).
-            let work_buf = RawBuf::new(work.handle(), work.len());
-            let m_pad = (n - 1).next_multiple_of(4);
-            let cn_pad = n.next_multiple_of(4);
-            let use_padded_ormtr = core::mem::size_of::<F>() == 4 && n >= 64 && ld_work > m_pad;
-            if use_padded_ormtr {
-                // Pack Q[1..n, 0..n] into a 4-aligned zero-padded `m_pad x cn_pad` buffer so every
-                // Y^T*Y, Y^T*C, and C -= Y*Z GEMM/SYRK inside `ormqr_submatrix` hits `vec4`!
-                // Padding rows `work[n..ld_work, :]` and `tau[n-1..m_pad]` are already zeroed.
-                let k_ormtr = if m_pad <= n { m_pad } else { n - 1 };
-                let q_pad = DeviceVec::<F>::uninit(client, m_pad * cn_pad);
-                let (gp, dp) = launch_config_1d(m_pad * cn_pad);
-                unsafe {
-                    pack_ormtr_c_kernel::launch_unchecked::<F>(
-                        client,
-                        gp,
-                        dp,
-                        q_dev.as_array_arg(),
-                        q_pad.as_array_arg(),
-                        n as u32,
-                        m_pad as u32,
-                        cn_pad as u32,
-                    );
-                }
-                let tau_buf = RawBuf::new(tau_dev.handle(), k_ormtr);
-                let q_pad_buf = RawBuf::new(q_pad.handle(), q_pad.len());
-                ormqr_submatrix::<F>(
-                    client,
-                    Transpose::NoTrans,
-                    m_pad,
-                    k_ormtr,
-                    cn_pad,
-                    work_buf,
-                    1,
-                    ld_work,
-                    tau_buf,
-                    q_pad_buf,
-                    0,
-                    m_pad,
-                );
-                let (gu, du) = launch_config_1d((n - 1) * n);
-                unsafe {
-                    unpack_ormtr_c_kernel::launch_unchecked::<F>(
-                        client,
-                        gu,
-                        du,
-                        q_pad.as_array_arg(),
-                        q_dev.as_array_arg(),
-                        n as u32,
-                        m_pad as u32,
-                    );
-                }
-            } else {
-                let tau_buf = RawBuf::new(tau_dev.handle(), n - 1);
-                ormqr_submatrix::<F>(
-                    client,
-                    Transpose::NoTrans,
-                    n - 1,
-                    n - 1,
-                    n,
-                    work_buf,
-                    1,
-                    ld_work,
-                    tau_buf,
-                    q_dev.raw_buf(),
-                    1,
-                    n,
-                );
+        // Stage 2 (CPU pipelined AVX2 bulge-chasing): B -> tridiagonal (d, e).
+        let band_host = out.band_dev.to_vec(client)?;
+        let (d_f64, e_f64, bt) = crate::two_stage::sb2st_cpu(
+            &band_host,
+            n,
+            crate::two_stage::TWO_STAGE_BAND,
+            job == EigJob::ValuesAndVectors,
+        );
+        match job {
+            EigJob::ValuesOnly => {
+                let (vals, _) = tridiag_ql(&d_f64, &e_f64, false);
+                (vals, None)
             }
-            (vals, Some(q_dev))
+            EigJob::ValuesAndVectors => {
+                let (vals, q_dev) = tridiag_stedc_gpu::<F>(client, &d_f64, &e_f64);
+                // Stage 2 back-transform: Q <- Q_2 * Q (wavefront-batched SMEM-fused).
+                if let Some(ref back) = bt {
+                    crate::two_stage::ormsb_gpu::<F>(client, back, q_dev.raw_buf(), n, n);
+                }
+                // Stage 1 back-transform: Q[b..n, :] <- Q_1 * Q[b..n, :] (4-aligned wide ormqr).
+                let b = crate::two_stage::TWO_STAGE_BAND;
+                let m_sub = n - b;
+                let k_orm = if m_sub.is_multiple_of(4) && n.is_multiple_of(4) {
+                    m_sub
+                } else {
+                    out.n_ref
+                };
+                if k_orm > 0 {
+                    let work_buf = RawBuf::new(out.work.handle(), out.work.len());
+                    let tau_buf = RawBuf::new(out.tau_dev.handle(), k_orm);
+                    ormqr_submatrix::<F>(
+                        client,
+                        Transpose::NoTrans,
+                        m_sub,
+                        k_orm,
+                        n,
+                        work_buf,
+                        b,
+                        out.ld_work,
+                        tau_buf,
+                        q_dev.raw_buf(),
+                        b,
+                        n,
+                    );
+                }
+                (vals, Some(q_dev))
+            }
+        }
+    } else {
+        // Small-n single-stage path (single-CTA L2-resident `sytrd_l2_kernel`).
+        let (work, ld_work, de_dev, tau_dev) = sytrd_gpu(client, uplo, a)?;
+        if let Some(status) = deferred_potrf_check {
+            status.check(client)?;
+        }
+
+        let de_host_f = de_dev.to_vec(client)?;
+        let d_f64: Vec<f64> = de_host_f[..n]
+            .iter()
+            .map(|v| num_traits::ToPrimitive::to_f64(v).unwrap())
+            .collect();
+        let e_f64: Vec<f64> = de_host_f[n..2 * n - 1]
+            .iter()
+            .map(|v| num_traits::ToPrimitive::to_f64(v).unwrap())
+            .collect();
+
+        match job {
+            EigJob::ValuesOnly => {
+                let (vals, _) = tridiag_ql(&d_f64, &e_f64, false);
+                (vals, None)
+            }
+            EigJob::ValuesAndVectors => {
+                let (vals, q_dev) = tridiag_stedc_gpu::<F>(client, &d_f64, &e_f64);
+
+                let work_buf = RawBuf::new(work.handle(), work.len());
+                let m_pad = (n - 1).next_multiple_of(4);
+                let cn_pad = n.next_multiple_of(4);
+                let use_padded_ormtr = core::mem::size_of::<F>() == 4 && n >= 64 && ld_work > m_pad;
+                if use_padded_ormtr {
+                    let k_ormtr = if m_pad <= n { m_pad } else { n - 1 };
+                    let q_pad = DeviceVec::<F>::uninit(client, m_pad * cn_pad);
+                    let (gp, dp) = launch_config_1d(m_pad * cn_pad);
+                    unsafe {
+                        pack_ormtr_c_kernel::launch_unchecked::<F>(
+                            client,
+                            gp,
+                            dp,
+                            q_dev.as_array_arg(),
+                            q_pad.as_array_arg(),
+                            n as u32,
+                            m_pad as u32,
+                            cn_pad as u32,
+                        );
+                    }
+                    let tau_buf = RawBuf::new(tau_dev.handle(), k_ormtr);
+                    let q_pad_buf = RawBuf::new(q_pad.handle(), q_pad.len());
+                    ormqr_submatrix::<F>(
+                        client,
+                        Transpose::NoTrans,
+                        m_pad,
+                        k_ormtr,
+                        cn_pad,
+                        work_buf,
+                        1,
+                        ld_work,
+                        tau_buf,
+                        q_pad_buf,
+                        0,
+                        m_pad,
+                    );
+                    let (gu, du) = launch_config_1d((n - 1) * n);
+                    unsafe {
+                        unpack_ormtr_c_kernel::launch_unchecked::<F>(
+                            client,
+                            gu,
+                            du,
+                            q_pad.as_array_arg(),
+                            q_dev.as_array_arg(),
+                            n as u32,
+                            m_pad as u32,
+                        );
+                    }
+                } else {
+                    let tau_buf = RawBuf::new(tau_dev.handle(), n - 1);
+                    ormqr_submatrix::<F>(
+                        client,
+                        Transpose::NoTrans,
+                        n - 1,
+                        n - 1,
+                        n,
+                        work_buf,
+                        1,
+                        ld_work,
+                        tau_buf,
+                        q_dev.raw_buf(),
+                        1,
+                        n,
+                    );
+                }
+                (vals, Some(q_dev))
+            }
         }
     };
 
@@ -4426,9 +4614,11 @@ pub fn sygvd<F: Float + CubeElement + num_traits::Float>(
         });
     }
 
-    // 1. Cholesky factorize B: B = L L^T (Lower) or B = U^T U (Upper).
+    // 1. Cholesky factorize B: B = L L^T (Lower) or B = U^T U (Upper), deferring the host
+    //    definiteness check until the sy2sb/sytrd readback sync so potrf + reduction + sy2sb
+    //    execute in one uninterrupted GPU submission with zero mid-pipeline stalls.
     let mut b_fac = b.clone_device(client);
-    potrf_uplo(client, uplo, &mut b_fac)?;
+    let potrf_status = potrf_uplo_device_status(client, uplo, &mut b_fac)?;
 
     let is_lower = uplo == Uplo::Lower;
 
@@ -4450,41 +4640,66 @@ pub fn sygvd<F: Float + CubeElement + num_traits::Float>(
         );
     }
 
+    // Pre-invert diagonal blocks of `b_fac` ONCE and reuse across all triangular solves
+    // (3 solves for ITYPE = 1 with vectors, 1 solve for ITYPE = 2 with vectors).
+    let need_tri_inv = match itype {
+        GenEigType::AxEqLambdaBx => true,
+        GenEigType::AbxEqLambdaX => job == EigJob::ValuesAndVectors,
+        GenEigType::BaxEqLambdaX => false,
+    };
+    let tri_inv = if need_tri_inv {
+        build_tri_diag_inverses(client, uplo, &b_fac)
+    } else {
+        None
+    };
+
     // Optional masked triangular factor (L or U) needed for ITYPE = 2, 3.
     let mut tri_factor: Option<DenseMatrix<F>> = None;
+    let mut tmp_opt: Option<DenseMatrix<F>> = None;
 
     // 2. Reduce pencil to standard symmetric form C Y = Y Lambda.
     match itype {
         GenEigType::AxEqLambdaBx => {
-            if is_lower {
+            let (t_left, t_right) = if is_lower {
                 // C = L^{-1} A L^{-T}
-                trsm(
-                    client,
-                    Side::Left,
-                    Uplo::Lower,
-                    Transpose::NoTrans,
-                    Diag::NonUnit,
-                    F::new(1.0),
-                    &b_fac,
-                    &mut c_mat,
-                )?;
-                trsm(
-                    client,
-                    Side::Right,
-                    Uplo::Lower,
-                    Transpose::Trans,
-                    Diag::NonUnit,
-                    F::new(1.0),
-                    &b_fac,
-                    &mut c_mat,
-                )?;
+                (Transpose::NoTrans, Transpose::Trans)
             } else {
                 // C = U^{-T} A U^{-1}
+                (Transpose::Trans, Transpose::NoTrans)
+            };
+            if let Some(ref inv) = tri_inv {
+                let tmp = DenseMatrix::<F>::uninit(client, n, n);
+                trsm_left_with_inverses(
+                    client,
+                    uplo,
+                    t_left,
+                    &b_fac,
+                    inv,
+                    c_mat.raw_buf(),
+                    n,
+                    tmp.raw_buf(),
+                    n,
+                    n,
+                );
+                trsm_right_with_inverses(
+                    client,
+                    uplo,
+                    t_right,
+                    &b_fac,
+                    inv,
+                    tmp.raw_buf(),
+                    n,
+                    c_mat.raw_buf(),
+                    n,
+                    n,
+                );
+                tmp_opt = Some(tmp);
+            } else {
                 trsm(
                     client,
                     Side::Left,
-                    Uplo::Upper,
-                    Transpose::Trans,
+                    uplo,
+                    t_left,
                     Diag::NonUnit,
                     F::new(1.0),
                     &b_fac,
@@ -4493,8 +4708,8 @@ pub fn sygvd<F: Float + CubeElement + num_traits::Float>(
                 trsm(
                     client,
                     Side::Right,
-                    Uplo::Upper,
-                    Transpose::NoTrans,
+                    uplo,
+                    t_right,
                     Diag::NonUnit,
                     F::new(1.0),
                     &b_fac,
@@ -4563,11 +4778,13 @@ pub fn sygvd<F: Float + CubeElement + num_traits::Float>(
                 )?;
             }
             tri_factor = Some(tri);
+            tmp_opt = Some(tmp);
         }
     }
 
-    // Symmetrize C <- 0.5 * (C + C^T) to eliminate floating-point asymmetry.
-    let c_sym = DenseMatrix::<F>::uninit(client, n, n);
+    // Symmetrize C <- 0.5 * (C + C^T) to eliminate floating-point asymmetry (reusing `tmp` if
+    // already allocated to save an `n x n` GPU buffer allocation).
+    let c_sym = tmp_opt.unwrap_or_else(|| DenseMatrix::<F>::uninit(client, n, n));
     unsafe {
         symmetrize_average_kernel::launch_unchecked::<F>(
             client,
@@ -4579,32 +4796,42 @@ pub fn sygvd<F: Float + CubeElement + num_traits::Float>(
         );
     }
 
-    // 3. Solve standard symmetric eigensystem C Y = Y Lambda.
-    let mut res = syevd(client, job, uplo, &c_sym)?;
+    // 3. Solve standard symmetric eigensystem C Y = Y Lambda (validating `potrf_status` before
+    //    Stage 2 / tridiagonal eigensolve).
+    let mut res = syevd_impl(client, job, uplo, &c_sym, Some(&potrf_status))?;
+    drop(c_sym);
 
     // 4. Back-transform eigenvectors if requested.
     if let Some(ref mut vecs) = res.eigenvectors {
         match itype {
             GenEigType::AxEqLambdaBx | GenEigType::AbxEqLambdaX => {
-                if is_lower {
+                let t_back = if is_lower {
                     // X = L^{-T} Y
-                    trsm(
-                        client,
-                        Side::Left,
-                        Uplo::Lower,
-                        Transpose::Trans,
-                        Diag::NonUnit,
-                        F::new(1.0),
-                        &b_fac,
-                        vecs,
-                    )?;
+                    Transpose::Trans
                 } else {
                     // X = U^{-1} Y
+                    Transpose::NoTrans
+                };
+                if let Some(ref inv) = tri_inv {
+                    trsm_left_with_inverses(
+                        client,
+                        uplo,
+                        t_back,
+                        &b_fac,
+                        inv,
+                        vecs.raw_buf(),
+                        vecs.ld(),
+                        c_mat.raw_buf(),
+                        n,
+                        n,
+                    );
+                    *vecs = c_mat;
+                } else {
                     trsm(
                         client,
                         Side::Left,
-                        Uplo::Upper,
-                        Transpose::NoTrans,
+                        uplo,
+                        t_back,
                         Diag::NonUnit,
                         F::new(1.0),
                         &b_fac,
@@ -4614,7 +4841,6 @@ pub fn sygvd<F: Float + CubeElement + num_traits::Float>(
             }
             GenEigType::BaxEqLambdaX => {
                 let tri = tri_factor.as_ref().expect("tri_factor built for ITYPE=3");
-                let mut x_out = DenseMatrix::<F>::uninit(client, n, n);
                 if is_lower {
                     // X = L Y
                     gemm(
@@ -4625,7 +4851,7 @@ pub fn sygvd<F: Float + CubeElement + num_traits::Float>(
                         tri,
                         vecs,
                         F::new(0.0),
-                        &mut x_out,
+                        &mut c_mat,
                     )?;
                 } else {
                     // X = U^T Y
@@ -4637,10 +4863,10 @@ pub fn sygvd<F: Float + CubeElement + num_traits::Float>(
                         tri,
                         vecs,
                         F::new(0.0),
-                        &mut x_out,
+                        &mut c_mat,
                     )?;
                 }
-                *vecs = x_out;
+                *vecs = c_mat;
             }
         }
     }

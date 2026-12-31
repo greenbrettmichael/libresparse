@@ -38,9 +38,10 @@ use crate::blas2::{gemv, gemv_submatrix};
 use crate::blas3::{gemm, gemm_submatrix};
 use crate::dense::{DenseMatrix, RawBuf};
 use crate::descriptors::Transpose;
-use crate::eigen::{tridiag_ql, tridiag_stedc};
+use crate::eigen::{StedcTopKResult, tridiag_ql, tridiag_stedc, tridiag_stedc_top_k_gpu};
 use crate::error::{LibreSparseError, Result};
 use crate::qr::{geqrf, ormqr, ormqr_submatrix};
+use crate::two_stage::{GE2GB_MIN_N, TWO_STAGE_BAND, gb2bd_cpu, ge2gb_gpu, ormsb_gpu};
 use crate::types::{DeviceVec, launch_config_1d};
 
 /// Panel width for blocked Golub–Kahan bidiagonalization (`gebrd` / `labrd`).
@@ -999,52 +1000,113 @@ fn complete_orthonormal_basis(
     }
 }
 
-/// Solve the upper bidiagonal SVD $B = U_B \operatorname{diag}(\sigma) V_B^T$ (`n x n`) in `f64`
-/// via the Jordan–Wielandt symmetric tridiagonal matrix $T_{2n}$.
+/// Extract normalized left (`U_B` zero-padded to `m x n`) and right (`V_B`, `n x n`) singular
+/// vectors directly on GPU from the top `n` Jordan–Wielandt eigenvectors `q_top (2n x n)`
+/// (ascending eigenvalues `vals[n..2n]`), fixing sign so `u^T (B v) >= 0`.
 ///
-/// Returns `(sigma_desc, U_B_col_major, V_B_col_major)` (empty vecs if `!compute_vecs`).
-pub(crate) fn bidiag_svd<F: Float + CubeElement + num_traits::Float>(
-    client: &Client,
+/// Uses 5 storage buffers (within WebGPU's 8-buffer limit) and unconditionally workgroup-uniform
+/// `sync_cube()`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn extract_jw_uv_kernel<F: Float>(
+    q_top: &[F],
+    d_b: &[F],
+    e_b: &[F],
+    u_out: &mut [F],
+    v_out: &mut [F],
+    m_u32: u32,
+    n_u32: u32,
+    #[comptime] block_size: usize,
+    #[comptime] use_plane: bool,
+    #[comptime] num_warps: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let k = CUBE_POS_X as usize;
+    let m = m_u32 as usize;
+    let n = n_u32 as usize;
+    let n2 = 2usize * n;
+    let src_col = n - 1usize - k;
+    let q_base = src_col * n2;
+    let zero = F::new(0.0_f32);
+    let one = F::new(1.0_f32);
+
+    let mut s_scalar = Shared::<[F]>::new_slice(4usize);
+
+    // 1. Compute ||v||^2 and ||u||^2 for this singular mode.
+    let mut v_sq_loc = zero;
+    let mut u_sq_loc = zero;
+    let mut i = tid;
+    while i < n {
+        let vi = q_top[q_base + 2usize * i];
+        let ui = q_top[q_base + 2usize * i + 1usize];
+        v_sq_loc += vi * vi;
+        u_sq_loc += ui * ui;
+        i += block_size;
+    }
+    let v_sq = block_reduce_sum::<F>(v_sq_loc, block_size, use_plane, num_warps);
+    let u_sq = block_reduce_sum::<F>(u_sq_loc, block_size, use_plane, num_warps);
+    if tid == 0usize {
+        s_scalar[0] = if v_sq > zero {
+            one / F::sqrt(v_sq)
+        } else {
+            zero
+        };
+        s_scalar[1] = if u_sq > zero {
+            one / F::sqrt(u_sq)
+        } else {
+            zero
+        };
+    }
+    sync_cube();
+    let inv_v = s_scalar[0];
+    let inv_u = s_scalar[1];
+
+    // 2. Write normalized v_out[:, k] and compute u^T (B v) to fix sign.
+    let mut u_bv_loc = zero;
+    let v_col_base = k * n;
+    let mut i2 = tid;
+    while i2 < n {
+        let vi = q_top[q_base + 2usize * i2] * inv_v;
+        let ui = q_top[q_base + 2usize * i2 + 1usize] * inv_u;
+        v_out[v_col_base + i2] = vi;
+        let mut bvi = d_b[i2] * vi;
+        if i2 + 1usize < n {
+            let v_next = q_top[q_base + 2usize * (i2 + 1usize)] * inv_v;
+            bvi += e_b[i2] * v_next;
+        }
+        u_bv_loc += ui * bvi;
+        i2 += block_size;
+    }
+    let u_bv = block_reduce_sum::<F>(u_bv_loc, block_size, use_plane, num_warps);
+    if tid == 0usize {
+        s_scalar[2] = if u_bv < zero { -inv_u } else { inv_u };
+    }
+    sync_cube();
+    let signed_inv_u = s_scalar[2];
+
+    // 3. Write sign-corrected u_out[0..m, k], zero-padding rows n..m directly.
+    let u_col_base = k * m;
+    let mut r = tid;
+    while r < m {
+        u_out[u_col_base + r] = if r < n {
+            q_top[q_base + 2usize * r + 1usize] * signed_inv_u
+        } else {
+            zero
+        };
+        r += block_size;
+    }
+}
+
+/// Host extraction of `(sigma_desc, U_B, V_B)` from a full `2n x 2n` Jordan–Wielandt
+/// eigendecomposition `(vals, q)`, with 2-pass MGS nullspace completion for near-zero modes.
+fn extract_jw_uv_host(
     d: &[f64],
     e: &[f64],
-    compute_vecs: bool,
+    vals: &[f64],
+    q: &[f64],
 ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let n = d.len();
-    if n == 0 {
-        return (Vec::new(), Vec::new(), Vec::new());
-    }
-    if n == 1 {
-        let s = d[0].abs();
-        if !compute_vecs {
-            return (vec![s], Vec::new(), Vec::new());
-        }
-        let u0 = if d[0] >= 0.0 { 1.0 } else { -1.0 };
-        return (vec![s], vec![u0], vec![1.0]);
-    }
-
-    // Build 2n x 2n zero-diagonal Jordan-Wielandt tridiagonal matrix T_{2n}.
     let n2 = 2 * n;
-    let td = vec![0.0f64; n2];
-    let mut te = vec![0.0f64; n2 - 1];
-    for i in 0..n {
-        te[2 * i] = d[i];
-        if i + 1 < n {
-            te[2 * i + 1] = e[i];
-        }
-    }
-
-    if !compute_vecs {
-        let (vals, _) = tridiag_ql(&td, &te, false);
-        let sigma: Vec<f64> = (0..n).map(|k| vals[n2 - 1 - k].max(0.0)).collect();
-        return (sigma, Vec::new(), Vec::new());
-    }
-
-    let (vals, q) = if n <= 24 {
-        tridiag_ql(&td, &te, true)
-    } else {
-        tridiag_stedc::<F>(client, &td, &te)
-    };
-
     let sigma_max = vals[n2 - 1].abs();
     let null_thresh = 1e-11 * sigma_max;
 
@@ -1146,6 +1208,200 @@ pub(crate) fn bidiag_svd<F: Float + CubeElement + num_traits::Float>(
     (sigma, u_mat, v_mat)
 }
 
+/// Solve the upper bidiagonal SVD $B = U_B \operatorname{diag}(\sigma) V_B^T$ (`n x n`) in `f64`
+/// via the Jordan–Wielandt symmetric tridiagonal matrix $T_{2n}$.
+///
+/// Returns `(sigma_desc, U_B_col_major, V_B_col_major)` (empty vecs if `!compute_vecs`).
+pub(crate) fn bidiag_svd<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    d: &[f64],
+    e: &[f64],
+    compute_vecs: bool,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let n = d.len();
+    if n == 0 {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    if n == 1 {
+        let s = d[0].abs();
+        if !compute_vecs {
+            return (vec![s], Vec::new(), Vec::new());
+        }
+        let u0 = if d[0] >= 0.0 { 1.0 } else { -1.0 };
+        return (vec![s], vec![u0], vec![1.0]);
+    }
+
+    // Build 2n x 2n zero-diagonal Jordan-Wielandt tridiagonal matrix T_{2n}.
+    let n2 = 2 * n;
+    let td = vec![0.0f64; n2];
+    let mut te = vec![0.0f64; n2 - 1];
+    for i in 0..n {
+        te[2 * i] = d[i];
+        if i + 1 < n {
+            te[2 * i + 1] = e[i];
+        }
+    }
+
+    if !compute_vecs {
+        let (vals, _) = tridiag_ql(&td, &te, false);
+        let sigma: Vec<f64> = (0..n).map(|k| vals[n2 - 1 - k].max(0.0)).collect();
+        return (sigma, Vec::new(), Vec::new());
+    }
+
+    let (vals, q) = if n <= 24 {
+        tridiag_ql(&td, &te, true)
+    } else {
+        tridiag_stedc::<F>(client, &td, &te)
+    };
+
+    extract_jw_uv_host(d, e, &vals, &q)
+}
+
+/// GPU-resident upper bidiagonal SVD $B = U_B \operatorname{diag}(\sigma) V_B^T$ returning
+/// `(singular_values, Option<(U_padded_m_x_n, V_n_x_n)>)` directly in GPU VRAM.
+///
+/// For well-separated positive spectra (`n > 24`), computes only the top `n` Jordan–Wielandt
+/// eigenvectors via [`tridiag_stedc_top_k_gpu`] (halving root U-build and root GEMM work with
+/// zero eigenvector D2H/H2D) and extracts `U_padded` (`m x n`) and `V` (`n x n`) on GPU via
+/// `extract_jw_uv_kernel`. Falls back seamlessly to exact host MGS nullspace completion for
+/// small or rank-deficient matrices.
+#[allow(clippy::type_complexity)]
+fn bidiag_svd_gpu<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    m: usize,
+    d: &[f64],
+    e: &[f64],
+    compute_vecs: bool,
+) -> Result<(DeviceVec<F>, Option<(DenseMatrix<F>, DenseMatrix<F>)>)> {
+    let n = d.len();
+    if n == 0 {
+        return Ok((DeviceVec::zeros(client, 0), None));
+    }
+    if n == 1 {
+        let s: F = num_traits::NumCast::from(d[0].abs()).unwrap();
+        let sv = DeviceVec::from_slice(client, &[s]);
+        if !compute_vecs {
+            return Ok((sv, None));
+        }
+        let mut u_host = vec![F::new(0.0); m];
+        u_host[0] = if d[0] >= 0.0 {
+            F::new(1.0)
+        } else {
+            F::new(-1.0)
+        };
+        let u_dev = DenseMatrix::from_col_major(client, m, 1, &u_host)?;
+        let v_dev = DenseMatrix::from_col_major(client, 1, 1, &[F::new(1.0)])?;
+        return Ok((sv, Some((u_dev, v_dev))));
+    }
+
+    let n2 = 2 * n;
+    let td = vec![0.0f64; n2];
+    let mut te = vec![0.0f64; n2 - 1];
+    for i in 0..n {
+        te[2 * i] = d[i];
+        if i + 1 < n {
+            te[2 * i + 1] = e[i];
+        }
+    }
+
+    if !compute_vecs {
+        let (vals, _) = tridiag_ql(&td, &te, false);
+        let sigma_f: Vec<F> = (0..n)
+            .map(|k| num_traits::NumCast::from(vals[n2 - 1 - k].max(0.0)).unwrap())
+            .collect();
+        return Ok((DeviceVec::from_slice(client, &sigma_f), None));
+    }
+
+    let min_pos_ratio = if size_of::<F>() == 4 { 1e-6 } else { 1e-11 };
+    let stedc_res = if n <= 24 {
+        let (vals, q_host) = tridiag_ql(&td, &te, true);
+        StedcTopKResult::FullHost { vals, q_host }
+    } else {
+        tridiag_stedc_top_k_gpu::<F>(client, &td, &te, n, min_pos_ratio)
+    };
+
+    match stedc_res {
+        StedcTopKResult::TopKDevice { vals, q_dev } => {
+            let sigma_f: Vec<F> = (0..n)
+                .map(|k| num_traits::NumCast::from(vals[n2 - 1 - k].max(0.0)).unwrap())
+                .collect();
+            let singular_values = DeviceVec::from_slice(client, &sigma_f);
+
+            let d_f: Vec<F> = d
+                .iter()
+                .map(|&v| num_traits::NumCast::from(v).unwrap())
+                .collect();
+            let e_f: Vec<F> = if e.is_empty() {
+                vec![F::new(0.0)]
+            } else {
+                e.iter()
+                    .map(|&v| num_traits::NumCast::from(v).unwrap())
+                    .collect()
+            };
+            let d_b_dev = DeviceVec::from_slice(client, &d_f);
+            let e_b_dev = DeviceVec::from_slice(client, &e_f);
+
+            let u_dev = DenseMatrix::<F>::uninit(client, m, n);
+            let v_dev = DenseMatrix::<F>::uninit(client, n, n);
+            let (use_plane, num_warps) = plane_reduce_params(client);
+            let q_buf = RawBuf::new(&q_dev, n2 * n);
+            let db_buf = RawBuf::new(d_b_dev.handle(), d_b_dev.len());
+            let eb_buf = RawBuf::new(e_b_dev.handle(), e_b_dev.len());
+            unsafe {
+                extract_jw_uv_kernel::launch_unchecked::<F>(
+                    client,
+                    CubeCount::Static(n as u32, 1, 1),
+                    CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                    q_buf.as_arg(),
+                    db_buf.as_arg(),
+                    eb_buf.as_arg(),
+                    u_dev.as_array_arg(),
+                    v_dev.as_array_arg(),
+                    m as u32,
+                    n as u32,
+                    REDUCE_BLOCK_SIZE as usize,
+                    use_plane,
+                    num_warps,
+                );
+            }
+
+            Ok((singular_values, Some((u_dev, v_dev))))
+        }
+        StedcTopKResult::FullHost { vals, q_host } => {
+            let (sigma_f64, u_b_f64, v_b_f64) = extract_jw_uv_host(d, e, &vals, &q_host);
+            let sigma_f: Vec<F> = sigma_f64
+                .iter()
+                .map(|&v| num_traits::NumCast::from(v).unwrap())
+                .collect();
+            let singular_values = DeviceVec::from_slice(client, &sigma_f);
+
+            let u_dev = if m == n {
+                let u_b_f: Vec<F> = u_b_f64
+                    .iter()
+                    .map(|&v| num_traits::NumCast::from(v).unwrap())
+                    .collect();
+                DenseMatrix::from_col_major(client, n, n, &u_b_f)?
+            } else {
+                let mut u_pad_f = vec![F::new(0.0); m * n];
+                for c in 0..n {
+                    for r in 0..n {
+                        u_pad_f[r + c * m] = num_traits::NumCast::from(u_b_f64[r + c * n]).unwrap();
+                    }
+                }
+                DenseMatrix::from_col_major(client, m, n, &u_pad_f)?
+            };
+
+            let v_b_f: Vec<F> = v_b_f64
+                .iter()
+                .map(|&v| num_traits::NumCast::from(v).unwrap())
+                .collect();
+            let v_dev = DenseMatrix::from_col_major(client, n, n, &v_b_f)?;
+
+            Ok((singular_values, Some((u_dev, v_dev))))
+        }
+    }
+}
+
 /// Core SVD for `m >= n` (no transposition needed).
 fn gesvd_tall_or_square<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
@@ -1219,6 +1475,106 @@ fn gesvd_tall_or_square<F: Float + CubeElement + num_traits::Float>(
         });
     }
 
+    let compute_vecs = job == SvdJob::Thin;
+
+    // Two-stage BLAS-3 bidiagonalization (`ge2gb` -> `gb2bd` -> `bidiag_svd_gpu` -> `ormsb` +
+    // `ormqr`) for `n >= GE2GB_MIN_N`: replaces ~2*n sequential GEMV launches with O(n/32)
+    // BLAS-3 GEMM trailing updates and keeps singular vector extraction 100% GPU-resident.
+    if n >= GE2GB_MIN_N {
+        // Stage 1 (GPU BLAS-3): A = Q_1 * B_band * P_1^T.
+        let out = ge2gb_gpu(client, a)?;
+        let band_host = out.band_dev.to_vec(client)?;
+
+        // Stage 2 (pipelined multi-threaded CPU AVX2): B_band = Q_2 * B * P_2^T.
+        let (d_f64, e_f64, bt_opt) = gb2bd_cpu(&band_host, n, TWO_STAGE_BAND, compute_vecs);
+
+        // Bidiagonal SVD via GPU-resident half-spectrum Jordan-Wielandt Cuppen D&C.
+        let (singular_values, vecs_opt) =
+            bidiag_svd_gpu::<F>(client, m, &d_f64, &e_f64, compute_vecs)?;
+
+        if !compute_vecs {
+            return Ok(SvdResult {
+                singular_values,
+                u: None,
+                vt: None,
+            });
+        }
+
+        let (u_dev, v_dev) = vecs_opt.expect("compute_vecs produces (U, V)");
+        let (bt_left, bt_right) = bt_opt.expect("compute_vecs produces (bt_left, bt_right)");
+
+        // Stage 3a (Left): U <- Q_1 * (Q_2 * [U_B; 0]).
+        ormsb_gpu::<F>(client, &bt_left, u_dev.raw_buf(), m, n);
+        let work_buf = RawBuf::new(out.work.handle(), out.work.len());
+        let tauq_buf = RawBuf::new(out.tauq_dev.handle(), n);
+        ormqr_submatrix::<F>(
+            client,
+            Transpose::NoTrans,
+            m,
+            n,
+            n,
+            work_buf,
+            0,
+            out.ld_work,
+            tauq_buf,
+            u_dev.raw_buf(),
+            0,
+            m,
+        );
+
+        // Stage 3b (Right): V <- P_1 * (P_2 * V_B), then Vt = V^T.
+        ormsb_gpu::<F>(client, &bt_right, v_dev.raw_buf(), n, n);
+        let b = TWO_STAGE_BAND;
+        let n_p = n - b;
+        // Pad k_p to n_p when 4-aligned (taup_dev[n_p - 1] == 0.0 is a no-op identity reflector)
+        // so ormqr_submatrix hits the 100% vec4 GEMM fast path.
+        let k_p = if n_p.is_multiple_of(4) && n.is_multiple_of(4) {
+            n_p
+        } else {
+            out.n_ref_p
+        };
+        if k_p > 0 {
+            let p_buf = RawBuf::new(out.p_work.handle(), out.p_work.len());
+            let taup_buf = RawBuf::new(out.taup_dev.handle(), k_p);
+            ormqr_submatrix::<F>(
+                client,
+                Transpose::NoTrans,
+                n_p,
+                k_p,
+                n,
+                p_buf,
+                0,
+                out.ld_p,
+                taup_buf,
+                v_dev.raw_buf(),
+                b,
+                n,
+            );
+        }
+
+        let vt_dev = DenseMatrix::<F>::uninit(client, n, n);
+        let (gt, dt) = launch_config_1d(n * n);
+        unsafe {
+            dense_transpose_kernel::launch_unchecked::<F>(
+                client,
+                gt,
+                dt,
+                v_dev.as_array_arg(),
+                vt_dev.as_array_arg(),
+                n as u32,
+                n as u32,
+                n as u32,
+            );
+        }
+
+        return Ok(SvdResult {
+            singular_values,
+            u: Some(u_dev),
+            vt: Some(vt_dev),
+        });
+    }
+
+    // Single-stage path (`n < GE2GB_MIN_N`):
     // 1. Copy A into tightly-packed working matrix (ld = m) and run GPU blocked gebrd.
     let mut work = a.clone_device(client);
     let (d_dev, e_dev, tauq_dev, taup_dev) = gebrd_gpu(client, &mut work);
@@ -1239,14 +1595,7 @@ fn gesvd_tall_or_square<F: Float + CubeElement + num_traits::Float>(
         Vec::new()
     };
 
-    let compute_vecs = job == SvdJob::Thin;
-    let (sigma_f64, u_b_f64, v_b_f64) = bidiag_svd::<F>(client, &d_f64, &e_f64, compute_vecs);
-
-    let sigma_f: Vec<F> = sigma_f64
-        .iter()
-        .map(|&v| num_traits::NumCast::from(v).unwrap())
-        .collect();
-    let singular_values = DeviceVec::from_slice(client, &sigma_f);
+    let (singular_values, vecs_opt) = bidiag_svd_gpu::<F>(client, m, &d_f64, &e_f64, compute_vecs)?;
 
     if !compute_vecs {
         return Ok(SvdResult {
@@ -1256,32 +1605,9 @@ fn gesvd_tall_or_square<F: Float + CubeElement + num_traits::Float>(
         });
     }
 
-    // 3. Back-transform left singular vectors: U = Q_B * [U_B; 0] (m x n).
-    let u_b_f: Vec<F> = u_b_f64
-        .iter()
-        .map(|&v| num_traits::NumCast::from(v).unwrap())
-        .collect();
-    let u_dev = if m == n {
-        DenseMatrix::from_col_major(client, n, n, &u_b_f)?
-    } else {
-        let u_b_dev = DenseMatrix::from_col_major(client, n, n, &u_b_f)?;
-        let u_padded = DenseMatrix::<F>::uninit(client, m, n);
-        let (g, d) = launch_config_1d(m * n);
-        unsafe {
-            pad_top_rows_kernel::launch_unchecked::<F>(
-                client,
-                g,
-                d,
-                u_b_dev.as_array_arg(),
-                u_padded.as_array_arg(),
-                m as u32,
-                n as u32,
-                n as u32,
-            );
-        }
-        u_padded
-    };
+    let (u_dev, v_dev) = vecs_opt.expect("compute_vecs produces (U, V)");
 
+    // 3. Back-transform left singular vectors: U = Q_B * [U_B; 0] (m x n).
     let tauq_buf = RawBuf::new(tauq_dev.handle(), n);
     ormqr_submatrix::<F>(
         client,
@@ -1299,12 +1625,6 @@ fn gesvd_tall_or_square<F: Float + CubeElement + num_traits::Float>(
     );
 
     // 4. Back-transform right singular vectors: V = P_B * V_B, then Vt = V^T (n x n).
-    let v_b_f: Vec<F> = v_b_f64
-        .iter()
-        .map(|&v| num_traits::NumCast::from(v).unwrap())
-        .collect();
-    let v_dev = DenseMatrix::from_col_major(client, n, n, &v_b_f)?;
-
     if n > 1 {
         let nm1 = n - 1;
         let p_ref = DenseMatrix::<F>::uninit(client, nm1, nm1);
