@@ -42,14 +42,17 @@ use crate::cholesky::{
 use crate::dense::{DenseMatrix, RawBuf};
 use crate::descriptors::{Diag, Side, Transpose, Uplo};
 use crate::error::{LibreSparseError, Result};
-use crate::qr::ormqr_submatrix;
+use crate::qr::{ormqr_submatrix, prepare_ormqr_wide_panels};
 use crate::types::{DeviceVec, launch_config_1d};
 
 /// Panel width for blocked Householder tridiagonalization (`sytrd` / `latrd`).
 const SYTRD_BLOCK_SIZE: usize = 32;
 /// Minimum half-matrix dimension (`n1 >= threshold`) for GPU GEMM offloading inside `stedc`.
-/// Subtrees below this run in parallel across CPU threads with zero PCIe round-trips.
-const STEDC_GPU_GEMM_THRESHOLD: usize = 256;
+/// Subtrees below this run in parallel across CPU AVX2 threads with zero PCIe round-trips and
+/// only a single final upload (at `n = 512`, CPU AVX2 merge avoids 7 H2D uploads, 7 launches,
+/// and slow consumer-GPU FP64 secular division while `n = 1024` Jordan–Wielandt still runs GPU
+/// top-k root merge).
+const STEDC_GPU_GEMM_THRESHOLD: usize = 512;
 /// Leaf threshold below which `stedc` switches to implicit QL (`tql2`).
 const STEDC_LEAF_SIZE: usize = 32;
 
@@ -3034,7 +3037,50 @@ fn cuppen_merge_cpu(
 
     let mut u_top = vec![0.0f64; k_top * k];
     let mut u_bot = vec![0.0f64; k_bot * k];
-    {
+    if let Some(pool) = pool.filter(|p| p.n_workers > 1 && k >= 64) {
+        let d_ref = &d_act;
+        let zt_ref = &z_tilde;
+        let rd_ref = &root_d_orig;
+        let rt_ref = &root_tau;
+        let top_ref = &top_rows;
+        let bot_ref = &bot_rows;
+        let ut_ptr = u_top.as_mut_ptr() as usize;
+        let ub_ptr = u_bot.as_mut_ptr() as usize;
+        let n_chunks = (pool.n_workers * 4).min(k / 8).max(1);
+        let cols_per = k.div_ceil(n_chunks);
+        pool.parallel_for(k.div_ceil(cols_per), |ci| {
+            let col_start = ci * cols_per;
+            let col_end = (col_start + cols_per).min(k);
+            let mut col_buf = vec![0.0f64; k];
+            for col in col_start..col_end {
+                let d_orig = rd_ref[col];
+                let tau_c = rt_ref[col];
+                let mut norm_sq = 0.0f64;
+                for j in 0..k {
+                    let diff = (d_ref[j] - d_orig) - tau_c;
+                    let val = if diff == 0.0 { 1.0 } else { zt_ref[j] / diff };
+                    col_buf[j] = val;
+                    norm_sq += val * val;
+                }
+                let inv_n = 1.0 / norm_sq.sqrt().max(1e-300);
+                // SAFETY: distinct `col` slabs across chunks `ci`.
+                unsafe {
+                    if k_top > 0 {
+                        let dst = (ut_ptr as *mut f64).add(col * k_top);
+                        for (p, &j) in top_ref.iter().enumerate() {
+                            *dst.add(p) = col_buf[j] * inv_n;
+                        }
+                    }
+                    if k_bot > 0 {
+                        let dst = (ub_ptr as *mut f64).add(col * k_bot);
+                        for (p, &j) in bot_ref.iter().enumerate() {
+                            *dst.add(p) = col_buf[j] * inv_n;
+                        }
+                    }
+                }
+            }
+        });
+    } else {
         let mut col_buf = vec![0.0f64; k];
         for col in 0..k {
             let d_orig = root_d_orig[col];
@@ -3085,13 +3131,36 @@ fn cuppen_merge_cpu(
 
     let d_out: Vec<f64> = final_entries.iter().map(|&(val, _, _)| val).collect();
     let mut q_out = vec![0.0f64; n * n];
-    for (col, &(_, is_defl, src)) in final_entries.iter().enumerate() {
-        let dst = &mut q_out[col * n..(col + 1) * n];
-        if is_defl {
-            dst.copy_from_slice(&q_p[src * n..(src + 1) * n]);
-        } else {
-            dst[..n1].copy_from_slice(&q_new_top[src * n1..(src + 1) * n1]);
-            dst[n1..].copy_from_slice(&q_new_bot[src * n2..(src + 1) * n2]);
+    if let Some(pool) = pool.filter(|p| p.n_workers > 1 && n >= 256) {
+        let entries_ref = &final_entries;
+        let qp_ref = &q_p;
+        let qnt_ref = &q_new_top;
+        let qnb_ref = &q_new_bot;
+        let cols_per = n.div_ceil(pool.n_workers * 2).max(8);
+        pool.parallel_chunks_mut(&mut q_out, cols_per * n, |elem_start, chunk| {
+            let col_start = elem_start / n;
+            let col_count = chunk.len() / n;
+            for lc in 0..col_count {
+                let col = col_start + lc;
+                let (_, is_defl, src) = entries_ref[col];
+                let dst = &mut chunk[lc * n..(lc + 1) * n];
+                if is_defl {
+                    dst.copy_from_slice(&qp_ref[src * n..(src + 1) * n]);
+                } else {
+                    dst[..n1].copy_from_slice(&qnt_ref[src * n1..(src + 1) * n1]);
+                    dst[n1..].copy_from_slice(&qnb_ref[src * n2..(src + 1) * n2]);
+                }
+            }
+        });
+    } else {
+        for (col, &(_, is_defl, src)) in final_entries.iter().enumerate() {
+            let dst = &mut q_out[col * n..(col + 1) * n];
+            if is_defl {
+                dst.copy_from_slice(&q_p[src * n..(src + 1) * n]);
+            } else {
+                dst[..n1].copy_from_slice(&q_new_top[src * n1..(src + 1) * n1]);
+                dst[n1..].copy_from_slice(&q_new_bot[src * n2..(src + 1) * n2]);
+            }
         }
     }
     (d_out, q_out)
@@ -4288,12 +4357,37 @@ fn syevd_impl<F: Float + CubeElement + num_traits::Float>(
         }
         // Stage 2 (CPU pipelined AVX2 bulge-chasing): B -> tridiagonal (d, e).
         let band_host = out.band_dev.to_vec(client)?;
-        let (d_f64, e_f64, bt) = crate::two_stage::sb2st_cpu(
-            &band_host,
-            n,
-            crate::two_stage::TWO_STAGE_BAND,
-            job == EigJob::ValuesAndVectors,
-        );
+        let b = crate::two_stage::TWO_STAGE_BAND;
+        let m_sub = n - b;
+        let k_orm = if m_sub.is_multiple_of(4) && n.is_multiple_of(4) {
+            m_sub
+        } else {
+            out.n_ref
+        };
+        // Overlap GPU Stage-1 `ormqr` panel prep (`extract_y` + `syrk` + `larft`) with CPU Stage-2
+        // bulge-chasing and `stedc` so the GPU is never idle while the CPU computes `(d, e, Q)`.
+        let prepared_ormqr = if job == EigJob::ValuesAndVectors && k_orm > 0 {
+            let work_buf = RawBuf::new(out.work.handle(), out.work.len());
+            let tau_buf = RawBuf::new(out.tau_dev.handle(), k_orm);
+            let p = prepare_ormqr_wide_panels::<F>(
+                client,
+                m_sub,
+                k_orm,
+                n,
+                work_buf,
+                b,
+                out.ld_work,
+                tau_buf,
+            );
+            if p.is_some() {
+                let _ = client.flush();
+            }
+            p
+        } else {
+            None
+        };
+        let (d_f64, e_f64, bt) =
+            crate::two_stage::sb2st_cpu(&band_host, n, b, job == EigJob::ValuesAndVectors);
         match job {
             EigJob::ValuesOnly => {
                 let (vals, _) = tridiag_ql(&d_f64, &e_f64, false);
@@ -4301,19 +4395,14 @@ fn syevd_impl<F: Float + CubeElement + num_traits::Float>(
             }
             EigJob::ValuesAndVectors => {
                 let (vals, q_dev) = tridiag_stedc_gpu::<F>(client, &d_f64, &e_f64);
-                // Stage 2 back-transform: Q <- Q_2 * Q (wavefront-batched SMEM-fused).
+                // Stage 2 back-transform: Q <- Q_2 * Q (single-launch SMEM-fused for n <= 512).
                 if let Some(ref back) = bt {
                     crate::two_stage::ormsb_gpu::<F>(client, back, q_dev.raw_buf(), n, n);
                 }
                 // Stage 1 back-transform: Q[b..n, :] <- Q_1 * Q[b..n, :] (4-aligned wide ormqr).
-                let b = crate::two_stage::TWO_STAGE_BAND;
-                let m_sub = n - b;
-                let k_orm = if m_sub.is_multiple_of(4) && n.is_multiple_of(4) {
-                    m_sub
-                } else {
-                    out.n_ref
-                };
-                if k_orm > 0 {
+                if let Some(ref prep) = prepared_ormqr {
+                    prep.apply(client, Transpose::NoTrans, q_dev.raw_buf(), b, n, n);
+                } else if k_orm > 0 {
                     let work_buf = RawBuf::new(out.work.handle(), out.work.len());
                     let tau_buf = RawBuf::new(out.tau_dev.handle(), k_orm);
                     ormqr_submatrix::<F>(

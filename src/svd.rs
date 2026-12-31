@@ -40,7 +40,7 @@ use crate::dense::{DenseMatrix, RawBuf};
 use crate::descriptors::Transpose;
 use crate::eigen::{StedcTopKResult, tridiag_ql, tridiag_stedc, tridiag_stedc_top_k_gpu};
 use crate::error::{LibreSparseError, Result};
-use crate::qr::{geqrf, ormqr, ormqr_submatrix};
+use crate::qr::{geqrf, ormqr, ormqr_submatrix, prepare_ormqr_wide_panels};
 use crate::two_stage::{GE2GB_MIN_N, TWO_STAGE_BAND, gb2bd_cpu, ge2gb_gpu, ormsb_gpu};
 use crate::types::{DeviceVec, launch_config_1d};
 
@@ -1485,8 +1485,40 @@ fn gesvd_tall_or_square<F: Float + CubeElement + num_traits::Float>(
         let out = ge2gb_gpu(client, a)?;
         let band_host = out.band_dev.to_vec(client)?;
 
+        let b = TWO_STAGE_BAND;
+        let n_p = n - b;
+        // Pad k_p to n_p when 4-aligned (taup_dev[n_p - 1] == 0.0 is a no-op identity reflector)
+        // so ormqr_submatrix hits the 100% vec4 GEMM fast path.
+        let k_p = if n_p.is_multiple_of(4) && n.is_multiple_of(4) {
+            n_p
+        } else {
+            out.n_ref_p
+        };
+
+        // Overlap GPU Stage-1 `ormqr` panel prep (`extract_y` + `syrk` + `larft`) for BOTH Q_1
+        // and P_1 with CPU Stage-2 `gb2bd_cpu` so the GPU runs while the CPU chases bulges.
+        let (prep_left, prep_right) = if compute_vecs {
+            let work_buf = RawBuf::new(out.work.handle(), out.work.len());
+            let tauq_buf = RawBuf::new(out.tauq_dev.handle(), n);
+            let pl =
+                prepare_ormqr_wide_panels::<F>(client, m, n, n, work_buf, 0, out.ld_work, tauq_buf);
+            let pr = if k_p > 0 {
+                let p_buf = RawBuf::new(out.p_work.handle(), out.p_work.len());
+                let taup_buf = RawBuf::new(out.taup_dev.handle(), k_p);
+                prepare_ormqr_wide_panels::<F>(client, n_p, k_p, n, p_buf, 0, out.ld_p, taup_buf)
+            } else {
+                None
+            };
+            if pl.is_some() || pr.is_some() {
+                let _ = client.flush();
+            }
+            (pl, pr)
+        } else {
+            (None, None)
+        };
+
         // Stage 2 (pipelined multi-threaded CPU AVX2): B_band = Q_2 * B * P_2^T.
-        let (d_f64, e_f64, bt_opt) = gb2bd_cpu(&band_host, n, TWO_STAGE_BAND, compute_vecs);
+        let (d_f64, e_f64, bt_opt) = gb2bd_cpu(&band_host, n, b, compute_vecs);
 
         // Bidiagonal SVD via GPU-resident half-spectrum Jordan-Wielandt Cuppen D&C.
         let (singular_values, vecs_opt) =
@@ -1505,35 +1537,32 @@ fn gesvd_tall_or_square<F: Float + CubeElement + num_traits::Float>(
 
         // Stage 3a (Left): U <- Q_1 * (Q_2 * [U_B; 0]).
         ormsb_gpu::<F>(client, &bt_left, u_dev.raw_buf(), m, n);
-        let work_buf = RawBuf::new(out.work.handle(), out.work.len());
-        let tauq_buf = RawBuf::new(out.tauq_dev.handle(), n);
-        ormqr_submatrix::<F>(
-            client,
-            Transpose::NoTrans,
-            m,
-            n,
-            n,
-            work_buf,
-            0,
-            out.ld_work,
-            tauq_buf,
-            u_dev.raw_buf(),
-            0,
-            m,
-        );
+        if let Some(ref prep) = prep_left {
+            prep.apply(client, Transpose::NoTrans, u_dev.raw_buf(), 0, m, n);
+        } else {
+            let work_buf = RawBuf::new(out.work.handle(), out.work.len());
+            let tauq_buf = RawBuf::new(out.tauq_dev.handle(), n);
+            ormqr_submatrix::<F>(
+                client,
+                Transpose::NoTrans,
+                m,
+                n,
+                n,
+                work_buf,
+                0,
+                out.ld_work,
+                tauq_buf,
+                u_dev.raw_buf(),
+                0,
+                m,
+            );
+        }
 
         // Stage 3b (Right): V <- P_1 * (P_2 * V_B), then Vt = V^T.
         ormsb_gpu::<F>(client, &bt_right, v_dev.raw_buf(), n, n);
-        let b = TWO_STAGE_BAND;
-        let n_p = n - b;
-        // Pad k_p to n_p when 4-aligned (taup_dev[n_p - 1] == 0.0 is a no-op identity reflector)
-        // so ormqr_submatrix hits the 100% vec4 GEMM fast path.
-        let k_p = if n_p.is_multiple_of(4) && n.is_multiple_of(4) {
-            n_p
-        } else {
-            out.n_ref_p
-        };
-        if k_p > 0 {
+        if let Some(ref prep) = prep_right {
+            prep.apply(client, Transpose::NoTrans, v_dev.raw_buf(), b, n, n);
+        } else if k_p > 0 {
             let p_buf = RawBuf::new(out.p_work.handle(), out.p_work.len());
             let taup_buf = RawBuf::new(out.taup_dev.handle(), k_p);
             ormqr_submatrix::<F>(
