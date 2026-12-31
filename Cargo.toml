@@ -68,6 +68,21 @@ nalgebra = { version = "0.35", optional = true }
 sprs = { version = "0.11", optional = true }
 faer = { version = "0.24", optional = true }
 
+# Fast-compile profile for software Vulkan (Lavapipe) CI integration tests.
+# Keeps third-party dependencies at opt-level = 3 (fast host reference math in
+# faer/nalgebra/cubecl) while compiling workspace crates and 32 integration test
+# binaries at opt-level = 1. CubeCL JIT-compiles GPU shaders at runtime regardless
+# of host opt-level, and real `--release` / `cargo bench` builds are unaffected.
+[profile.ci-test]
+inherits = "release"
+opt-level = 1
+debug = 0
+lto = false
+codegen-units = 16
+
+[profile.ci-test.package."*"]
+opt-level = 3
+
 [[bench]]
 name = "blas1_spmv_pcg"
 harness = false

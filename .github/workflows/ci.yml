@@ -183,6 +183,10 @@ jobs:
     name: Rust Lavapipe SPIR-V (${{ matrix.shard.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: "sccache"
+      CARGO_INCREMENTAL: "0"
     strategy:
       fail-fast: false
       matrix:
@@ -252,21 +256,28 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: lavapipe-spirv-v2
+          shared-key: lavapipe-spirv-ci-test-v1
           save-if: ${{ matrix.shard.name == 'core-dense-batched' }}
           cache-on-failure: true
 
       - name: Run Rust integration tests (wgpu-spirv + all-interop)
         run: |
-          cargo test --release --features wgpu-spirv,all-interop ${{ matrix.shard.args }} -- --test-threads=2
+          cargo test --profile ci-test --features wgpu-spirv,all-interop ${{ matrix.shard.args }} -- --test-threads=2
 
   rust-lavapipe-wgsl:
     name: Rust Lavapipe WGSL (f32)
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: "sccache"
+      CARGO_INCREMENTAL: "0"
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -289,15 +300,18 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: lavapipe-wgsl-v2
+          key: lavapipe-wgsl-ci-test-v1
           cache-on-failure: true
 
       - name: Run WGSL (f32) shader smoke suite on Lavapipe
         run: |
-          cargo test --release --features wgpu \
+          cargo test --profile ci-test --features wgpu \
             --test blas1_spmv_pcg \
             --test dense_blas_cholesky_qr \
             --test dense_lu_ldlt_rank \
@@ -313,6 +327,10 @@ jobs:
     name: C / C++ ABI on Lavapipe
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: "sccache"
+      CARGO_INCREMENTAL: "0"
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -335,17 +353,22 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: capi-lavapipe-v2
+          key: capi-lavapipe-v3
           cache-on-failure: true
 
       - name: Build, test & install C99 ABI + C++17 Ceres-style example
         run: |
           cmake -S capi -B capi/build-lvp \
             -DLIBRESPARSE_FEATURES=wgpu-spirv \
-            -DLIBRESPARSE_PROFILE=release
+            -DLIBRESPARSE_PROFILE=release \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
           cmake --build capi/build-lvp
           ctest --test-dir capi/build-lvp --output-on-failure
           ./capi/build-lvp/ceres_style_lm
@@ -358,6 +381,10 @@ jobs:
     name: Python + DLPack on Lavapipe
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: "sccache"
+      CARGO_INCREMENTAL: "0"
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -387,10 +414,13 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: python-lavapipe-v2
+          key: python-lavapipe-v3
           cache-on-failure: true
           workspaces: |
             python -> target
