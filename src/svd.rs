@@ -38,12 +38,15 @@ use crate::blas2::{gemv, gemv_submatrix};
 use crate::blas3::{gemm, gemm_submatrix};
 use crate::dense::{DenseMatrix, RawBuf};
 use crate::descriptors::Transpose;
-use crate::eigen::{StedcTopKResult, tridiag_ql, tridiag_stedc, tridiag_stedc_top_k_gpu};
+use crate::eigen::{
+    StedcTopKResult, stedc_gpu_gemm_threshold, stedc_pool, tridiag_ql, tridiag_stedc,
+    tridiag_stedc_top_k_gpu,
+};
 use crate::error::{LibreSparseError, Result};
 use crate::qr::{geqrf, ormqr, ormqr_submatrix, prepare_ormqr_wide_panels};
 use crate::two_stage::{
-    GE2GB_MIN_N, TWO_STAGE_BAND, gb2bd_cpu, ge2gb_gpu, ormsb_uploaded_gpu,
-    upload_band_back_transform,
+    GE2GB_MIN_N, TWO_STAGE_BAND, gb2bd_cpu, ge2gb_gpu, ormsb_cpu_f32, ormsb_cpu_f64,
+    ormsb_uploaded_gpu, upload_band_back_transform,
 };
 use crate::types::{DeviceVec, launch_config_1d};
 
@@ -1260,22 +1263,139 @@ pub(crate) fn bidiag_svd<F: Float + CubeElement + num_traits::Float>(
     extract_jw_uv_host(d, e, &vals, &q)
 }
 
-/// GPU-resident upper bidiagonal SVD $B = U_B \operatorname{diag}(\sigma) V_B^T$ returning
-/// `(singular_values, Option<(U_padded_m_x_n, V_n_x_n)>)` directly in GPU VRAM.
-///
-/// For well-separated positive spectra (`n > 24`), computes only the top `n` Jordan–Wielandt
-/// eigenvectors via [`tridiag_stedc_top_k_gpu`] (halving root U-build and root GEMM work with
-/// zero eigenvector D2H/H2D) and extracts `U_padded` (`m x n`) and `V` (`n x n`) on GPU via
-/// `extract_jw_uv_kernel`. Falls back seamlessly to exact host MGS nullspace completion for
-/// small or rank-deficient matrices.
-#[allow(clippy::type_complexity)]
-fn bidiag_svd_gpu<F: Float + CubeElement + num_traits::Float>(
+/// Parallel host extraction of `(U_padded_m_x_n, V_n_x_n)` in `f32` from the top `n`
+/// Jordan–Wielandt eigenvectors `q_top` (`2n x n` column-major, ascending eigenvalues).
+fn extract_jw_uv_top_k_f32(m: usize, d: &[f64], e: &[f64], q_top: &[f32]) -> (Vec<f32>, Vec<f32>) {
+    let n = d.len();
+    let n2 = 2 * n;
+    let mut u_out = vec![0.0f32; m * n];
+    let mut v_out = vec![0.0f32; n * n];
+    let pool = stedc_pool();
+    let u_ptr = u_out.as_mut_ptr() as usize;
+    let v_ptr = v_out.as_mut_ptr() as usize;
+    let n_chunks = (pool.n_workers * 2).min(n.div_ceil(8)).max(1);
+    let cols_per = n.div_ceil(n_chunks);
+
+    pool.parallel_for(n.div_ceil(cols_per), |ci| {
+        let col_start = ci * cols_per;
+        let col_end = (col_start + cols_per).min(n);
+        for k in col_start..col_end {
+            let src_col = n - 1 - k;
+            let q_base = src_col * n2;
+            let mut v_sq = 0.0f64;
+            let mut u_sq = 0.0f64;
+            for i in 0..n {
+                let vi = q_top[q_base + 2 * i] as f64;
+                let ui = q_top[q_base + 2 * i + 1] as f64;
+                v_sq += vi * vi;
+                u_sq += ui * ui;
+            }
+            let inv_v = if v_sq > 0.0 { 1.0 / v_sq.sqrt() } else { 0.0 };
+            let inv_u = if u_sq > 0.0 { 1.0 / u_sq.sqrt() } else { 0.0 };
+
+            let mut u_bv = 0.0f64;
+            // SAFETY: distinct `k` columns across disjoint `col_start..col_end` chunks.
+            unsafe {
+                let v_col = (v_ptr as *mut f32).add(k * n);
+                for i in 0..n {
+                    let vi = (q_top[q_base + 2 * i] as f64) * inv_v;
+                    let ui = (q_top[q_base + 2 * i + 1] as f64) * inv_u;
+                    *v_col.add(i) = vi as f32;
+                    let mut bvi = d[i] * vi;
+                    if i + 1 < n {
+                        let v_next = (q_top[q_base + 2 * (i + 1)] as f64) * inv_v;
+                        bvi += e[i] * v_next;
+                    }
+                    u_bv += ui * bvi;
+                }
+                let signed_inv_u = if u_bv < 0.0 { -inv_u } else { inv_u };
+                let u_col = (u_ptr as *mut f32).add(k * m);
+                for r in 0..n {
+                    *u_col.add(r) = ((q_top[q_base + 2 * r + 1] as f64) * signed_inv_u) as f32;
+                }
+            }
+        }
+    });
+
+    (u_out, v_out)
+}
+
+/// Parallel host extraction of `(U_padded_m_x_n, V_n_x_n)` in `f64` from the top `n`
+/// Jordan–Wielandt eigenvectors `q_top` (`2n x n` column-major, ascending eigenvalues).
+fn extract_jw_uv_top_k_f64(m: usize, d: &[f64], e: &[f64], q_top: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let n = d.len();
+    let n2 = 2 * n;
+    let mut u_out = vec![0.0f64; m * n];
+    let mut v_out = vec![0.0f64; n * n];
+    let pool = stedc_pool();
+    let u_ptr = u_out.as_mut_ptr() as usize;
+    let v_ptr = v_out.as_mut_ptr() as usize;
+    let n_chunks = (pool.n_workers * 2).min(n.div_ceil(8)).max(1);
+    let cols_per = n.div_ceil(n_chunks);
+
+    pool.parallel_for(n.div_ceil(cols_per), |ci| {
+        let col_start = ci * cols_per;
+        let col_end = (col_start + cols_per).min(n);
+        for k in col_start..col_end {
+            let src_col = n - 1 - k;
+            let q_base = src_col * n2;
+            let mut v_sq = 0.0f64;
+            let mut u_sq = 0.0f64;
+            for i in 0..n {
+                let vi = q_top[q_base + 2 * i];
+                let ui = q_top[q_base + 2 * i + 1];
+                v_sq += vi * vi;
+                u_sq += ui * ui;
+            }
+            let inv_v = if v_sq > 0.0 { 1.0 / v_sq.sqrt() } else { 0.0 };
+            let inv_u = if u_sq > 0.0 { 1.0 / u_sq.sqrt() } else { 0.0 };
+
+            let mut u_bv = 0.0f64;
+            // SAFETY: distinct `k` columns across disjoint `col_start..col_end` chunks.
+            unsafe {
+                let v_col = (v_ptr as *mut f64).add(k * n);
+                for i in 0..n {
+                    let vi = q_top[q_base + 2 * i] * inv_v;
+                    let ui = q_top[q_base + 2 * i + 1] * inv_u;
+                    *v_col.add(i) = vi;
+                    let mut bvi = d[i] * vi;
+                    if i + 1 < n {
+                        let v_next = q_top[q_base + 2 * (i + 1)] * inv_v;
+                        bvi += e[i] * v_next;
+                    }
+                    u_bv += ui * bvi;
+                }
+                let signed_inv_u = if u_bv < 0.0 { -inv_u } else { inv_u };
+                let u_col = (u_ptr as *mut f64).add(k * m);
+                for r in 0..n {
+                    *u_col.add(r) = q_top[q_base + 2 * r + 1] * signed_inv_u;
+                }
+            }
+        }
+    });
+
+    (u_out, v_out)
+}
+
+/// Singular vector storage returned by [`bidiag_svd_stage2`]: either already device-resident
+/// (after GPU Cuppen D&C) or host-resident (after CPU Cuppen D&C, enabling fused CPU `ormsb`
+/// before a single upload).
+enum BidiagVecs<F: Float + CubeElement + num_traits::Float> {
+    Device(DenseMatrix<F>, DenseMatrix<F>),
+    HostF32(Vec<f32>, Vec<f32>),
+    HostF64(Vec<f64>, Vec<f64>),
+}
+
+/// Solve upper bidiagonal SVD $B = U_B \operatorname{diag}(\sigma) V_B^T$, returning singular
+/// vectors on whichever side (host or device) Cuppen D&C completed so two-stage `gesvd` can
+/// fuse CPU `ormsb` on host-resident vectors before uploading once.
+fn bidiag_svd_stage2<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     m: usize,
     d: &[f64],
     e: &[f64],
     compute_vecs: bool,
-) -> Result<(DeviceVec<F>, Option<(DenseMatrix<F>, DenseMatrix<F>)>)> {
+) -> Result<(DeviceVec<F>, Option<BidiagVecs<F>>)> {
     let n = d.len();
     if n == 0 {
         return Ok((DeviceVec::zeros(client, 0), None));
@@ -1294,7 +1414,7 @@ fn bidiag_svd_gpu<F: Float + CubeElement + num_traits::Float>(
         };
         let u_dev = DenseMatrix::from_col_major(client, m, 1, &u_host)?;
         let v_dev = DenseMatrix::from_col_major(client, 1, 1, &[F::new(1.0)])?;
-        return Ok((sv, Some((u_dev, v_dev))));
+        return Ok((sv, Some(BidiagVecs::Device(u_dev, v_dev))));
     }
 
     let n2 = 2 * n;
@@ -1368,7 +1488,23 @@ fn bidiag_svd_gpu<F: Float + CubeElement + num_traits::Float>(
                 );
             }
 
-            Ok((singular_values, Some((u_dev, v_dev))))
+            Ok((singular_values, Some(BidiagVecs::Device(u_dev, v_dev))))
+        }
+        StedcTopKResult::TopKHostF32 { vals, q_host } => {
+            let sigma_f: Vec<F> = (0..n)
+                .map(|k| num_traits::NumCast::from(vals[n2 - 1 - k].max(0.0)).unwrap())
+                .collect();
+            let singular_values = DeviceVec::from_slice(client, &sigma_f);
+            let (u_host, v_host) = extract_jw_uv_top_k_f32(m, d, e, &q_host);
+            Ok((singular_values, Some(BidiagVecs::HostF32(u_host, v_host))))
+        }
+        StedcTopKResult::TopKHostF64 { vals, q_host } => {
+            let sigma_f: Vec<F> = (0..n)
+                .map(|k| num_traits::NumCast::from(vals[n2 - 1 - k].max(0.0)).unwrap())
+                .collect();
+            let singular_values = DeviceVec::from_slice(client, &sigma_f);
+            let (u_host, v_host) = extract_jw_uv_top_k_f64(m, d, e, &q_host);
+            Ok((singular_values, Some(BidiagVecs::HostF64(u_host, v_host))))
         }
         StedcTopKResult::FullHost { vals, q_host } => {
             let (sigma_f64, u_b_f64, v_b_f64) = extract_jw_uv_host(d, e, &vals, &q_host);
@@ -1378,31 +1514,80 @@ fn bidiag_svd_gpu<F: Float + CubeElement + num_traits::Float>(
                 .collect();
             let singular_values = DeviceVec::from_slice(client, &sigma_f);
 
-            let u_dev = if m == n {
-                let u_b_f: Vec<F> = u_b_f64
-                    .iter()
-                    .map(|&v| num_traits::NumCast::from(v).unwrap())
-                    .collect();
-                DenseMatrix::from_col_major(client, n, n, &u_b_f)?
-            } else {
-                let mut u_pad_f = vec![F::new(0.0); m * n];
-                for c in 0..n {
-                    for r in 0..n {
-                        u_pad_f[r + c * m] = num_traits::NumCast::from(u_b_f64[r + c * n]).unwrap();
+            if size_of::<F>() == 4 {
+                let u_pad = if m == n {
+                    u_b_f64.iter().map(|&v| v as f32).collect()
+                } else {
+                    let mut pad = vec![0.0f32; m * n];
+                    for c in 0..n {
+                        for r in 0..n {
+                            pad[r + c * m] = u_b_f64[r + c * n] as f32;
+                        }
                     }
-                }
-                DenseMatrix::from_col_major(client, m, n, &u_pad_f)?
-            };
-
-            let v_b_f: Vec<F> = v_b_f64
-                .iter()
-                .map(|&v| num_traits::NumCast::from(v).unwrap())
-                .collect();
-            let v_dev = DenseMatrix::from_col_major(client, n, n, &v_b_f)?;
-
-            Ok((singular_values, Some((u_dev, v_dev))))
+                    pad
+                };
+                let v_f32: Vec<f32> = v_b_f64.iter().map(|&v| v as f32).collect();
+                Ok((singular_values, Some(BidiagVecs::HostF32(u_pad, v_f32))))
+            } else {
+                let u_pad = if m == n {
+                    u_b_f64
+                } else {
+                    let mut pad = vec![0.0f64; m * n];
+                    for c in 0..n {
+                        pad[c * m..c * m + n].copy_from_slice(&u_b_f64[c * n..(c + 1) * n]);
+                    }
+                    pad
+                };
+                Ok((singular_values, Some(BidiagVecs::HostF64(u_pad, v_b_f64))))
+            }
         }
     }
+}
+
+/// GPU-resident upper bidiagonal SVD $B = U_B \operatorname{diag}(\sigma) V_B^T$ returning
+/// `(singular_values, Option<(U_padded_m_x_n, V_n_x_n)>)` directly in GPU VRAM.
+#[allow(clippy::type_complexity)]
+fn bidiag_svd_gpu<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    m: usize,
+    d: &[f64],
+    e: &[f64],
+    compute_vecs: bool,
+) -> Result<(DeviceVec<F>, Option<(DenseMatrix<F>, DenseMatrix<F>)>)> {
+    let n = d.len();
+    let (singular_values, vecs_opt) = bidiag_svd_stage2::<F>(client, m, d, e, compute_vecs)?;
+    let dev_vecs = match vecs_opt {
+        None => None,
+        Some(BidiagVecs::Device(u_dev, v_dev)) => Some((u_dev, v_dev)),
+        Some(BidiagVecs::HostF32(u_host, v_host)) => {
+            let u_h = client.create_from_slice(f32::as_bytes(&u_host));
+            let v_h = client.create_from_slice(f32::as_bytes(&v_host));
+            Some((
+                DenseMatrix::from_raw_handle(u_h, m, n),
+                DenseMatrix::from_raw_handle(v_h, n, n),
+            ))
+        }
+        Some(BidiagVecs::HostF64(u_host, v_host)) => {
+            if size_of::<F>() == 4 {
+                let u_f32: Vec<f32> = u_host.iter().map(|&v| v as f32).collect();
+                let v_f32: Vec<f32> = v_host.iter().map(|&v| v as f32).collect();
+                let u_h = client.create_from_slice(f32::as_bytes(&u_f32));
+                let v_h = client.create_from_slice(f32::as_bytes(&v_f32));
+                Some((
+                    DenseMatrix::from_raw_handle(u_h, m, n),
+                    DenseMatrix::from_raw_handle(v_h, n, n),
+                ))
+            } else {
+                let u_h = client.create_from_slice(f64::as_bytes(&u_host));
+                let v_h = client.create_from_slice(f64::as_bytes(&v_host));
+                Some((
+                    DenseMatrix::from_raw_handle(u_h, m, n),
+                    DenseMatrix::from_raw_handle(v_h, n, n),
+                ))
+            }
+        }
+    };
+    Ok((singular_values, dev_vecs))
 }
 
 /// Core SVD for `m >= n` (no transposition needed).
@@ -1553,20 +1738,28 @@ fn gesvd_tall_or_square<F: Float + CubeElement + num_traits::Float>(
             0.0
         };
 
-        // Upload Stage-2 back-transform schedules before CPU bidiag SVD so H2D transfer overlaps.
-        let uploaded_bt = bt_opt.as_ref().map(|(bt_left, bt_right)| {
-            let up_l = upload_band_back_transform::<F>(client, bt_left);
-            let up_r = upload_band_back_transform::<F>(client, bt_right);
-            let _ = client.flush();
-            (up_l, up_r)
-        });
+        // Upload Stage-2 back-transform schedules before bidiag SVD only when Cuppen D&C will run
+        // on GPU (`n >= stedc_gpu_gemm_threshold(client)` since Jordan-Wielandt has `n1 = n`).
+        let will_use_gpu_stedc = n >= stedc_gpu_gemm_threshold(client);
+        let uploaded_bt = if will_use_gpu_stedc {
+            bt_opt.as_ref().map(|(bt_left, bt_right)| {
+                let up_l = upload_band_back_transform::<F>(client, bt_left);
+                let up_r = upload_band_back_transform::<F>(client, bt_right);
+                let _ = client.flush();
+                (up_l, up_r)
+            })
+        } else {
+            None
+        };
 
-        // Bidiagonal SVD via GPU-resident half-spectrum Jordan-Wielandt Cuppen D&C.
+        // Bidiagonal SVD via half-spectrum Jordan-Wielandt Cuppen D&C.
         let t_bsvd_0 = std::time::Instant::now();
         let (singular_values, vecs_opt) =
-            bidiag_svd_gpu::<F>(client, m, &d_f64, &e_f64, compute_vecs)?;
+            bidiag_svd_stage2::<F>(client, m, &d_f64, &e_f64, compute_vecs)?;
         let t_bsvd = if prof {
-            let _ = crate::context::sync_device(client);
+            if matches!(vecs_opt, Some(BidiagVecs::Device(_, _))) {
+                let _ = crate::context::sync_device(client);
+            }
             t_bsvd_0.elapsed().as_secs_f64() * 1e3
         } else {
             0.0
@@ -1580,12 +1773,51 @@ fn gesvd_tall_or_square<F: Float + CubeElement + num_traits::Float>(
             });
         }
 
-        let (u_dev, v_dev) = vecs_opt.expect("compute_vecs produces (U, V)");
-        let (up_left, up_right) = uploaded_bt.expect("compute_vecs produces (up_left, up_right)");
+        let vecs = vecs_opt.expect("compute_vecs produces (U, V)");
+        let (bt_left, bt_right) = bt_opt.expect("compute_vecs produces (bt_left, bt_right)");
+
+        enum PendingV<F: Float + CubeElement + num_traits::Float> {
+            Device(DenseMatrix<F>),
+            HostF32(Vec<f32>),
+            HostF64(Vec<f64>),
+        }
 
         // Stage 3a (Left): U <- Q_1 * (Q_2 * [U_B; 0]).
         let t_ormsb_l_0 = std::time::Instant::now();
-        ormsb_uploaded_gpu::<F>(client, &up_left, u_dev.raw_buf(), m, n);
+        let (u_dev, pending_v, up_right_opt) = match vecs {
+            BidiagVecs::HostF32(mut u_host, v_host) => {
+                ormsb_cpu_f32(&bt_left, &mut u_host, m, n);
+                let u_h = client.create_from_slice(f32::as_bytes(&u_host));
+                (
+                    DenseMatrix::from_raw_handle(u_h, m, n),
+                    PendingV::HostF32(v_host),
+                    None,
+                )
+            }
+            BidiagVecs::HostF64(mut u_host, v_host) => {
+                let u_dev = if size_of::<F>() == 4 {
+                    let mut u_f32: Vec<f32> = u_host.iter().map(|&v| v as f32).collect();
+                    ormsb_cpu_f32(&bt_left, &mut u_f32, m, n);
+                    let u_h = client.create_from_slice(f32::as_bytes(&u_f32));
+                    DenseMatrix::from_raw_handle(u_h, m, n)
+                } else {
+                    ormsb_cpu_f64(&bt_left, &mut u_host, m, n);
+                    let u_h = client.create_from_slice(f64::as_bytes(&u_host));
+                    DenseMatrix::from_raw_handle(u_h, m, n)
+                };
+                (u_dev, PendingV::HostF64(v_host), None)
+            }
+            BidiagVecs::Device(u_dev, v_dev) => {
+                let (up_left, up_right) = uploaded_bt.unwrap_or_else(|| {
+                    (
+                        upload_band_back_transform::<F>(client, &bt_left),
+                        upload_band_back_transform::<F>(client, &bt_right),
+                    )
+                });
+                ormsb_uploaded_gpu::<F>(client, &up_left, u_dev.raw_buf(), m, n);
+                (u_dev, PendingV::Device(v_dev), Some(up_right))
+            }
+        };
         let t_ormsb_l = if prof {
             let _ = crate::context::sync_device(client);
             t_ormsb_l_0.elapsed().as_secs_f64() * 1e3
@@ -1613,6 +1845,11 @@ fn gesvd_tall_or_square<F: Float + CubeElement + num_traits::Float>(
                 m,
             );
         }
+        // When `V` is host-resident, kick `ormqr_l` onto the GPU now so it overlaps 100% with
+        // CPU `ormsb_r`!
+        if !prof && !matches!(pending_v, PendingV::Device(_)) {
+            let _ = client.flush();
+        }
         let t_ormqr_l = if prof {
             let _ = crate::context::sync_device(client);
             t_ormqr_l_0.elapsed().as_secs_f64() * 1e3
@@ -1622,7 +1859,31 @@ fn gesvd_tall_or_square<F: Float + CubeElement + num_traits::Float>(
 
         // Stage 3b (Right): V <- P_1 * (P_2 * V_B), then Vt = V^T.
         let t_ormsb_r_0 = std::time::Instant::now();
-        ormsb_uploaded_gpu::<F>(client, &up_right, v_dev.raw_buf(), n, n);
+        let v_dev = match pending_v {
+            PendingV::HostF32(mut v_host) => {
+                ormsb_cpu_f32(&bt_right, &mut v_host, n, n);
+                let v_h = client.create_from_slice(f32::as_bytes(&v_host));
+                DenseMatrix::from_raw_handle(v_h, n, n)
+            }
+            PendingV::HostF64(mut v_host) => {
+                if size_of::<F>() == 4 {
+                    let mut v_f32: Vec<f32> = v_host.iter().map(|&v| v as f32).collect();
+                    ormsb_cpu_f32(&bt_right, &mut v_f32, n, n);
+                    let v_h = client.create_from_slice(f32::as_bytes(&v_f32));
+                    DenseMatrix::from_raw_handle(v_h, n, n)
+                } else {
+                    ormsb_cpu_f64(&bt_right, &mut v_host, n, n);
+                    let v_h = client.create_from_slice(f64::as_bytes(&v_host));
+                    DenseMatrix::from_raw_handle(v_h, n, n)
+                }
+            }
+            PendingV::Device(v_dev) => {
+                let up_right = up_right_opt
+                    .unwrap_or_else(|| upload_band_back_transform::<F>(client, &bt_right));
+                ormsb_uploaded_gpu::<F>(client, &up_right, v_dev.raw_buf(), n, n);
+                v_dev
+            }
+        };
         let t_ormsb_r = if prof {
             let _ = crate::context::sync_device(client);
             t_ormsb_r_0.elapsed().as_secs_f64() * 1e3

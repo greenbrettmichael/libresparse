@@ -4326,13 +4326,7 @@ pub(crate) fn ormsb_uploaded_gpu<F: Float + CubeElement + num_traits::Float>(
     let low_cu =
         hw.plane_size_min < 32 || hw.num_streaming_multiprocessors.is_some_and(|sm| sm <= 16);
     let use_single_launch = low_cu && bt.waves.len() > 1;
-    let sub_tiles: usize = if use_single_launch {
-        if is_f32 && ncols >= 256 { 4 } else { 2 }
-    } else if ncols >= 256 {
-        2
-    } else {
-        1
-    };
+    let sub_tiles: usize = 1;
     let col_tile = sub_col_tile * sub_tiles;
     let num_col_tiles = ncols.div_ceil(col_tile) as u32;
 
@@ -4382,6 +4376,585 @@ pub(crate) fn ormsb_uploaded_gpu<F: Float + CubeElement + num_traits::Float>(
             hw.plane_size_min,
             hw.num_streaming_multiprocessors,
             bt.waves.len(),
+        );
+    }
+}
+
+/// Apply all Stage-2 Householder blocks (`0..total_blks`) in-place to 4 zero-padded `f32` columns
+/// (`z0..z3`, each length `ldz + 32`) using AVX2 + FMA. Keeps all 4 columns (`~8.7 KB` at `n=512`)
+/// resident in L1D cache across the entire back-transform sweep.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn ormsb_apply_4cols_f32_avx2(
+    z0: &mut [f32],
+    z1: &mut [f32],
+    z2: &mut [f32],
+    z3: &mut [f32],
+    vt_data: &[f32],
+    meta: &[u32],
+    total_blks: usize,
+) {
+    use core::arch::x86_64::*;
+    const BB: usize = TWO_STAGE_BAND * TWO_STAGE_BAND;
+    let mut w = [[0.0f32; 4]; TWO_STAGE_BAND];
+    let mut y = [[0.0f32; 4]; TWO_STAGE_BAND];
+
+    for bi in 0..total_blks {
+        let m_base = bi * 4;
+        let r0 = meta[m_base] as usize;
+        let m = meta[m_base + 2] as usize;
+        let blk_idx = meta[m_base + 3] as usize;
+        if m == 0 {
+            continue;
+        }
+        let vt_base = blk_idx * 2 * BB;
+        let v_ptr = unsafe { vt_data.as_ptr().add(vt_base) };
+        let t_ptr = unsafe { vt_data.as_ptr().add(vt_base + BB) };
+
+        // 1. W = V^T * Z (`m x 4`).
+        for (t, w_t) in w.iter_mut().enumerate().take(m) {
+            unsafe {
+                let vp = v_ptr.add(t * TWO_STAGE_BAND);
+                let v0 = _mm256_loadu_ps(vp);
+                let v1 = _mm256_loadu_ps(vp.add(8));
+                let v2 = _mm256_loadu_ps(vp.add(16));
+                let v3 = _mm256_loadu_ps(vp.add(24));
+                let off = r0 + t;
+
+                let p0 = z0.as_ptr().add(off);
+                let a0 = _mm256_fmadd_ps(
+                    v1,
+                    _mm256_loadu_ps(p0.add(8)),
+                    _mm256_mul_ps(v0, _mm256_loadu_ps(p0)),
+                );
+                let b0 = _mm256_fmadd_ps(
+                    v3,
+                    _mm256_loadu_ps(p0.add(24)),
+                    _mm256_mul_ps(v2, _mm256_loadu_ps(p0.add(16))),
+                );
+                w_t[0] = hsum256_ps(_mm256_add_ps(a0, b0));
+
+                let p1 = z1.as_ptr().add(off);
+                let a1 = _mm256_fmadd_ps(
+                    v1,
+                    _mm256_loadu_ps(p1.add(8)),
+                    _mm256_mul_ps(v0, _mm256_loadu_ps(p1)),
+                );
+                let b1 = _mm256_fmadd_ps(
+                    v3,
+                    _mm256_loadu_ps(p1.add(24)),
+                    _mm256_mul_ps(v2, _mm256_loadu_ps(p1.add(16))),
+                );
+                w_t[1] = hsum256_ps(_mm256_add_ps(a1, b1));
+
+                let p2 = z2.as_ptr().add(off);
+                let a2 = _mm256_fmadd_ps(
+                    v1,
+                    _mm256_loadu_ps(p2.add(8)),
+                    _mm256_mul_ps(v0, _mm256_loadu_ps(p2)),
+                );
+                let b2 = _mm256_fmadd_ps(
+                    v3,
+                    _mm256_loadu_ps(p2.add(24)),
+                    _mm256_mul_ps(v2, _mm256_loadu_ps(p2.add(16))),
+                );
+                w_t[2] = hsum256_ps(_mm256_add_ps(a2, b2));
+
+                let p3 = z3.as_ptr().add(off);
+                let a3 = _mm256_fmadd_ps(
+                    v1,
+                    _mm256_loadu_ps(p3.add(8)),
+                    _mm256_mul_ps(v0, _mm256_loadu_ps(p3)),
+                );
+                let b3 = _mm256_fmadd_ps(
+                    v3,
+                    _mm256_loadu_ps(p3.add(24)),
+                    _mm256_mul_ps(v2, _mm256_loadu_ps(p3.add(16))),
+                );
+                w_t[3] = hsum256_ps(_mm256_add_ps(a3, b3));
+            }
+        }
+
+        // 2. Y = T * W (`m x 4`, upper-triangular column-major T).
+        for y_r in y.iter_mut().take(m) {
+            *y_r = [0.0f32; 4];
+        }
+        for (q, w_q) in w.iter().enumerate().take(m) {
+            unsafe {
+                let wq = _mm_loadu_ps(w_q.as_ptr());
+                let tc = t_ptr.add(q * TWO_STAGE_BAND);
+                for (r, y_r) in y.iter_mut().enumerate().take(q + 1) {
+                    let trq = _mm_set1_ps(*tc.add(r));
+                    let cur = _mm_loadu_ps(y_r.as_ptr());
+                    _mm_storeu_ps(y_r.as_mut_ptr(), _mm_fmadd_ps(trq, wq, cur));
+                }
+            }
+        }
+
+        // 3. Z -= V * Y.
+        for (t, y_t) in y.iter().enumerate().take(m) {
+            unsafe {
+                let vp = v_ptr.add(t * TWO_STAGE_BAND);
+                let v0 = _mm256_loadu_ps(vp);
+                let v1 = _mm256_loadu_ps(vp.add(8));
+                let v2 = _mm256_loadu_ps(vp.add(16));
+                let v3 = _mm256_loadu_ps(vp.add(24));
+                let off = r0 + t;
+
+                let ny0 = _mm256_set1_ps(-y_t[0]);
+                let p0 = z0.as_mut_ptr().add(off);
+                _mm256_storeu_ps(p0, _mm256_fmadd_ps(v0, ny0, _mm256_loadu_ps(p0)));
+                _mm256_storeu_ps(
+                    p0.add(8),
+                    _mm256_fmadd_ps(v1, ny0, _mm256_loadu_ps(p0.add(8))),
+                );
+                _mm256_storeu_ps(
+                    p0.add(16),
+                    _mm256_fmadd_ps(v2, ny0, _mm256_loadu_ps(p0.add(16))),
+                );
+                _mm256_storeu_ps(
+                    p0.add(24),
+                    _mm256_fmadd_ps(v3, ny0, _mm256_loadu_ps(p0.add(24))),
+                );
+
+                let ny1 = _mm256_set1_ps(-y_t[1]);
+                let p1 = z1.as_mut_ptr().add(off);
+                _mm256_storeu_ps(p1, _mm256_fmadd_ps(v0, ny1, _mm256_loadu_ps(p1)));
+                _mm256_storeu_ps(
+                    p1.add(8),
+                    _mm256_fmadd_ps(v1, ny1, _mm256_loadu_ps(p1.add(8))),
+                );
+                _mm256_storeu_ps(
+                    p1.add(16),
+                    _mm256_fmadd_ps(v2, ny1, _mm256_loadu_ps(p1.add(16))),
+                );
+                _mm256_storeu_ps(
+                    p1.add(24),
+                    _mm256_fmadd_ps(v3, ny1, _mm256_loadu_ps(p1.add(24))),
+                );
+
+                let ny2 = _mm256_set1_ps(-y_t[2]);
+                let p2 = z2.as_mut_ptr().add(off);
+                _mm256_storeu_ps(p2, _mm256_fmadd_ps(v0, ny2, _mm256_loadu_ps(p2)));
+                _mm256_storeu_ps(
+                    p2.add(8),
+                    _mm256_fmadd_ps(v1, ny2, _mm256_loadu_ps(p2.add(8))),
+                );
+                _mm256_storeu_ps(
+                    p2.add(16),
+                    _mm256_fmadd_ps(v2, ny2, _mm256_loadu_ps(p2.add(16))),
+                );
+                _mm256_storeu_ps(
+                    p2.add(24),
+                    _mm256_fmadd_ps(v3, ny2, _mm256_loadu_ps(p2.add(24))),
+                );
+
+                let ny3 = _mm256_set1_ps(-y_t[3]);
+                let p3 = z3.as_mut_ptr().add(off);
+                _mm256_storeu_ps(p3, _mm256_fmadd_ps(v0, ny3, _mm256_loadu_ps(p3)));
+                _mm256_storeu_ps(
+                    p3.add(8),
+                    _mm256_fmadd_ps(v1, ny3, _mm256_loadu_ps(p3.add(8))),
+                );
+                _mm256_storeu_ps(
+                    p3.add(16),
+                    _mm256_fmadd_ps(v2, ny3, _mm256_loadu_ps(p3.add(16))),
+                );
+                _mm256_storeu_ps(
+                    p3.add(24),
+                    _mm256_fmadd_ps(v3, ny3, _mm256_loadu_ps(p3.add(24))),
+                );
+            }
+        }
+    }
+}
+
+/// Apply all Stage-2 Householder blocks (`0..total_blks`) in-place to 4 zero-padded `f64` columns
+/// (`z0..z3`, each length `ldz + 32`) using AVX2 + FMA.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn ormsb_apply_4cols_f64_avx2(
+    z0: &mut [f64],
+    z1: &mut [f64],
+    z2: &mut [f64],
+    z3: &mut [f64],
+    vt_data: &[f64],
+    meta: &[u32],
+    total_blks: usize,
+) {
+    use core::arch::x86_64::*;
+    const BB: usize = TWO_STAGE_BAND * TWO_STAGE_BAND;
+    let mut w = [[0.0f64; 4]; TWO_STAGE_BAND];
+    let mut y = [[0.0f64; 4]; TWO_STAGE_BAND];
+
+    for bi in 0..total_blks {
+        let m_base = bi * 4;
+        let r0 = meta[m_base] as usize;
+        let m = meta[m_base + 2] as usize;
+        let blk_idx = meta[m_base + 3] as usize;
+        if m == 0 {
+            continue;
+        }
+        let vt_base = blk_idx * 2 * BB;
+        let v_ptr = unsafe { vt_data.as_ptr().add(vt_base) };
+        let t_ptr = unsafe { vt_data.as_ptr().add(vt_base + BB) };
+
+        // 1. W = V^T * Z (`m x 4`).
+        for (t, w_t) in w.iter_mut().enumerate().take(m) {
+            unsafe {
+                let vp = v_ptr.add(t * TWO_STAGE_BAND);
+                let v0 = _mm256_loadu_pd(vp);
+                let v1 = _mm256_loadu_pd(vp.add(4));
+                let v2 = _mm256_loadu_pd(vp.add(8));
+                let v3 = _mm256_loadu_pd(vp.add(12));
+                let v4 = _mm256_loadu_pd(vp.add(16));
+                let v5 = _mm256_loadu_pd(vp.add(20));
+                let v6 = _mm256_loadu_pd(vp.add(24));
+                let v7 = _mm256_loadu_pd(vp.add(28));
+                let off = r0 + t;
+
+                let ptrs = [
+                    z0.as_ptr().add(off),
+                    z1.as_ptr().add(off),
+                    z2.as_ptr().add(off),
+                    z3.as_ptr().add(off),
+                ];
+                for c in 0..4 {
+                    let p = ptrs[c];
+                    let mut a = _mm256_mul_pd(v0, _mm256_loadu_pd(p));
+                    let mut b = _mm256_mul_pd(v1, _mm256_loadu_pd(p.add(4)));
+                    a = _mm256_fmadd_pd(v2, _mm256_loadu_pd(p.add(8)), a);
+                    b = _mm256_fmadd_pd(v3, _mm256_loadu_pd(p.add(12)), b);
+                    a = _mm256_fmadd_pd(v4, _mm256_loadu_pd(p.add(16)), a);
+                    b = _mm256_fmadd_pd(v5, _mm256_loadu_pd(p.add(20)), b);
+                    a = _mm256_fmadd_pd(v6, _mm256_loadu_pd(p.add(24)), a);
+                    b = _mm256_fmadd_pd(v7, _mm256_loadu_pd(p.add(28)), b);
+                    w_t[c] = hsum256_pd(_mm256_add_pd(a, b));
+                }
+            }
+        }
+
+        // 2. Y = T * W (`m x 4`, upper-triangular column-major T).
+        for y_r in y.iter_mut().take(m) {
+            *y_r = [0.0f64; 4];
+        }
+        for (q, w_q) in w.iter().enumerate().take(m) {
+            unsafe {
+                let wq = _mm256_loadu_pd(w_q.as_ptr());
+                let tc = t_ptr.add(q * TWO_STAGE_BAND);
+                for (r, y_r) in y.iter_mut().enumerate().take(q + 1) {
+                    let trq = _mm256_set1_pd(*tc.add(r));
+                    let cur = _mm256_loadu_pd(y_r.as_ptr());
+                    _mm256_storeu_pd(y_r.as_mut_ptr(), _mm256_fmadd_pd(trq, wq, cur));
+                }
+            }
+        }
+
+        // 3. Z -= V * Y.
+        for (t, y_t) in y.iter().enumerate().take(m) {
+            unsafe {
+                let vp = v_ptr.add(t * TWO_STAGE_BAND);
+                let v0 = _mm256_loadu_pd(vp);
+                let v1 = _mm256_loadu_pd(vp.add(4));
+                let v2 = _mm256_loadu_pd(vp.add(8));
+                let v3 = _mm256_loadu_pd(vp.add(12));
+                let v4 = _mm256_loadu_pd(vp.add(16));
+                let v5 = _mm256_loadu_pd(vp.add(20));
+                let v6 = _mm256_loadu_pd(vp.add(24));
+                let v7 = _mm256_loadu_pd(vp.add(28));
+                let off = r0 + t;
+
+                let ptrs = [
+                    z0.as_mut_ptr().add(off),
+                    z1.as_mut_ptr().add(off),
+                    z2.as_mut_ptr().add(off),
+                    z3.as_mut_ptr().add(off),
+                ];
+                for c in 0..4 {
+                    let ny = _mm256_set1_pd(-y_t[c]);
+                    let p = ptrs[c];
+                    _mm256_storeu_pd(p, _mm256_fmadd_pd(v0, ny, _mm256_loadu_pd(p)));
+                    _mm256_storeu_pd(p.add(4), _mm256_fmadd_pd(v1, ny, _mm256_loadu_pd(p.add(4))));
+                    _mm256_storeu_pd(p.add(8), _mm256_fmadd_pd(v2, ny, _mm256_loadu_pd(p.add(8))));
+                    _mm256_storeu_pd(
+                        p.add(12),
+                        _mm256_fmadd_pd(v3, ny, _mm256_loadu_pd(p.add(12))),
+                    );
+                    _mm256_storeu_pd(
+                        p.add(16),
+                        _mm256_fmadd_pd(v4, ny, _mm256_loadu_pd(p.add(16))),
+                    );
+                    _mm256_storeu_pd(
+                        p.add(20),
+                        _mm256_fmadd_pd(v5, ny, _mm256_loadu_pd(p.add(20))),
+                    );
+                    _mm256_storeu_pd(
+                        p.add(24),
+                        _mm256_fmadd_pd(v6, ny, _mm256_loadu_pd(p.add(24))),
+                    );
+                    _mm256_storeu_pd(
+                        p.add(28),
+                        _mm256_fmadd_pd(v7, ny, _mm256_loadu_pd(p.add(28))),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Scalar fallback: apply all Stage-2 blocks in-place to a single zero-padded `f32` column.
+fn ormsb_apply_1col_f32_scalar(
+    z_col: &mut [f32],
+    vt_data: &[f32],
+    meta: &[u32],
+    total_blks: usize,
+) {
+    const BB: usize = TWO_STAGE_BAND * TWO_STAGE_BAND;
+    let mut w = [0.0f32; TWO_STAGE_BAND];
+    let mut y = [0.0f32; TWO_STAGE_BAND];
+    for bi in 0..total_blks {
+        let m_base = bi * 4;
+        let r0 = meta[m_base] as usize;
+        let m = meta[m_base + 2] as usize;
+        let blk_idx = meta[m_base + 3] as usize;
+        if m == 0 {
+            continue;
+        }
+        let vt_base = blk_idx * 2 * BB;
+        let v_blk = &vt_data[vt_base..vt_base + BB];
+        let t_blk = &vt_data[vt_base + BB..vt_base + 2 * BB];
+        for t in 0..m {
+            let v_row = &v_blk[t * TWO_STAGE_BAND..(t + 1) * TWO_STAGE_BAND];
+            let z_sl = &z_col[r0 + t..r0 + t + TWO_STAGE_BAND];
+            let mut acc = 0.0f32;
+            for j in 0..TWO_STAGE_BAND {
+                acc = v_row[j].mul_add(z_sl[j], acc);
+            }
+            w[t] = acc;
+        }
+        for r in 0..m {
+            let mut acc = 0.0f32;
+            for q in r..m {
+                acc = t_blk[q * TWO_STAGE_BAND + r].mul_add(w[q], acc);
+            }
+            y[r] = acc;
+        }
+        for t in 0..m {
+            let ny = -y[t];
+            let v_row = &v_blk[t * TWO_STAGE_BAND..(t + 1) * TWO_STAGE_BAND];
+            let z_sl = &mut z_col[r0 + t..r0 + t + TWO_STAGE_BAND];
+            for j in 0..TWO_STAGE_BAND {
+                z_sl[j] = v_row[j].mul_add(ny, z_sl[j]);
+            }
+        }
+    }
+}
+
+/// Scalar fallback: apply all Stage-2 blocks in-place to a single zero-padded `f64` column.
+fn ormsb_apply_1col_f64_scalar(
+    z_col: &mut [f64],
+    vt_data: &[f64],
+    meta: &[u32],
+    total_blks: usize,
+) {
+    const BB: usize = TWO_STAGE_BAND * TWO_STAGE_BAND;
+    let mut w = [0.0f64; TWO_STAGE_BAND];
+    let mut y = [0.0f64; TWO_STAGE_BAND];
+    for bi in 0..total_blks {
+        let m_base = bi * 4;
+        let r0 = meta[m_base] as usize;
+        let m = meta[m_base + 2] as usize;
+        let blk_idx = meta[m_base + 3] as usize;
+        if m == 0 {
+            continue;
+        }
+        let vt_base = blk_idx * 2 * BB;
+        let v_blk = &vt_data[vt_base..vt_base + BB];
+        let t_blk = &vt_data[vt_base + BB..vt_base + 2 * BB];
+        for t in 0..m {
+            let v_row = &v_blk[t * TWO_STAGE_BAND..(t + 1) * TWO_STAGE_BAND];
+            let z_sl = &z_col[r0 + t..r0 + t + TWO_STAGE_BAND];
+            let mut acc = 0.0f64;
+            for j in 0..TWO_STAGE_BAND {
+                acc = v_row[j].mul_add(z_sl[j], acc);
+            }
+            w[t] = acc;
+        }
+        for r in 0..m {
+            let mut acc = 0.0f64;
+            for q in r..m {
+                acc = t_blk[q * TWO_STAGE_BAND + r].mul_add(w[q], acc);
+            }
+            y[r] = acc;
+        }
+        for t in 0..m {
+            let ny = -y[t];
+            let v_row = &v_blk[t * TWO_STAGE_BAND..(t + 1) * TWO_STAGE_BAND];
+            let z_sl = &mut z_col[r0 + t..r0 + t + TWO_STAGE_BAND];
+            for j in 0..TWO_STAGE_BAND {
+                z_sl[j] = v_row[j].mul_add(ny, z_sl[j]);
+            }
+        }
+    }
+}
+
+/// Apply a Stage-2 [`BandBackTransform`] (`Q_2`) in-place to column-major host `f32` matrix
+/// `z` (`ldz x ncols`) in parallel across CPU AVX2 cores, avoiding GPU upload of `V+T` and
+/// eliminating low-CU iGPU barrier overhead when `Q` is already host-resident after CPU `stedc`.
+pub(crate) fn ormsb_cpu_f32(bt: &BandBackTransform, z: &mut [f32], ldz: usize, ncols: usize) {
+    let total_blks = bt.wave_meta.len() / 4;
+    if total_blks == 0 || ncols == 0 {
+        return;
+    }
+    let BandVtData::F32(ref vt_data) = bt.vt_data else {
+        unreachable!("ormsb_cpu_f32 requires BandVtData::F32");
+    };
+    let prof = spectral_profile_on();
+    let t0 = std::time::Instant::now();
+    let pool = stedc_pool();
+    let meta = &bt.wave_meta;
+    let use_avx2 = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    };
+
+    let n_chunks = (pool.n_workers * 2).min(ncols.div_ceil(4)).max(1);
+    let cols_per = (ncols.div_ceil(n_chunks)).next_multiple_of(4).max(4);
+    let pad_len = ldz + TWO_STAGE_BAND;
+
+    pool.parallel_chunks_mut(z, cols_per * ldz, |_elem_start, chunk| {
+        let col_count = chunk.len() / ldz;
+        let mut c0 = vec![0.0f32; pad_len];
+        let mut c1 = vec![0.0f32; pad_len];
+        let mut c2 = vec![0.0f32; pad_len];
+        let mut c3 = vec![0.0f32; pad_len];
+
+        let mut lc = 0usize;
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            while lc + 4 <= col_count {
+                c0[..ldz].copy_from_slice(&chunk[lc * ldz..(lc + 1) * ldz]);
+                c1[..ldz].copy_from_slice(&chunk[(lc + 1) * ldz..(lc + 2) * ldz]);
+                c2[..ldz].copy_from_slice(&chunk[(lc + 2) * ldz..(lc + 3) * ldz]);
+                c3[..ldz].copy_from_slice(&chunk[(lc + 3) * ldz..(lc + 4) * ldz]);
+                c0[ldz..].fill(0.0);
+                c1[ldz..].fill(0.0);
+                c2[ldz..].fill(0.0);
+                c3[ldz..].fill(0.0);
+                // SAFETY: runtime check verified AVX2 + FMA.
+                unsafe {
+                    ormsb_apply_4cols_f32_avx2(
+                        &mut c0, &mut c1, &mut c2, &mut c3, vt_data, meta, total_blks,
+                    );
+                }
+                chunk[lc * ldz..(lc + 1) * ldz].copy_from_slice(&c0[..ldz]);
+                chunk[(lc + 1) * ldz..(lc + 2) * ldz].copy_from_slice(&c1[..ldz]);
+                chunk[(lc + 2) * ldz..(lc + 3) * ldz].copy_from_slice(&c2[..ldz]);
+                chunk[(lc + 3) * ldz..(lc + 4) * ldz].copy_from_slice(&c3[..ldz]);
+                lc += 4;
+            }
+        }
+        let _ = use_avx2;
+        while lc < col_count {
+            c0[..ldz].copy_from_slice(&chunk[lc * ldz..(lc + 1) * ldz]);
+            c0[ldz..].fill(0.0);
+            ormsb_apply_1col_f32_scalar(&mut c0, vt_data, meta, total_blks);
+            chunk[lc * ldz..(lc + 1) * ldz].copy_from_slice(&c0[..ldz]);
+            lc += 1;
+        }
+    });
+
+    if prof {
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        println!(
+            "[SPECTRAL_PROFILE] ormsb(f32, ncols={ncols}, mode=cpu_avx2, blks={total_blks}): compute={ms:.3}ms"
+        );
+    }
+}
+
+/// Apply a Stage-2 [`BandBackTransform`] (`Q_2`) in-place to column-major host `f64` matrix
+/// `z` (`ldz x ncols`) in parallel across CPU AVX2 cores.
+pub(crate) fn ormsb_cpu_f64(bt: &BandBackTransform, z: &mut [f64], ldz: usize, ncols: usize) {
+    let total_blks = bt.wave_meta.len() / 4;
+    if total_blks == 0 || ncols == 0 {
+        return;
+    }
+    let BandVtData::F64(ref vt_data) = bt.vt_data else {
+        unreachable!("ormsb_cpu_f64 requires BandVtData::F64");
+    };
+    let prof = spectral_profile_on();
+    let t0 = std::time::Instant::now();
+    let pool = stedc_pool();
+    let meta = &bt.wave_meta;
+    let use_avx2 = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    };
+
+    let n_chunks = (pool.n_workers * 2).min(ncols.div_ceil(4)).max(1);
+    let cols_per = (ncols.div_ceil(n_chunks)).next_multiple_of(4).max(4);
+    let pad_len = ldz + TWO_STAGE_BAND;
+
+    pool.parallel_chunks_mut(z, cols_per * ldz, |_elem_start, chunk| {
+        let col_count = chunk.len() / ldz;
+        let mut c0 = vec![0.0f64; pad_len];
+        let mut c1 = vec![0.0f64; pad_len];
+        let mut c2 = vec![0.0f64; pad_len];
+        let mut c3 = vec![0.0f64; pad_len];
+
+        let mut lc = 0usize;
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            while lc + 4 <= col_count {
+                c0[..ldz].copy_from_slice(&chunk[lc * ldz..(lc + 1) * ldz]);
+                c1[..ldz].copy_from_slice(&chunk[(lc + 1) * ldz..(lc + 2) * ldz]);
+                c2[..ldz].copy_from_slice(&chunk[(lc + 2) * ldz..(lc + 3) * ldz]);
+                c3[..ldz].copy_from_slice(&chunk[(lc + 3) * ldz..(lc + 4) * ldz]);
+                c0[ldz..].fill(0.0);
+                c1[ldz..].fill(0.0);
+                c2[ldz..].fill(0.0);
+                c3[ldz..].fill(0.0);
+                // SAFETY: runtime check verified AVX2 + FMA.
+                unsafe {
+                    ormsb_apply_4cols_f64_avx2(
+                        &mut c0, &mut c1, &mut c2, &mut c3, vt_data, meta, total_blks,
+                    );
+                }
+                chunk[lc * ldz..(lc + 1) * ldz].copy_from_slice(&c0[..ldz]);
+                chunk[(lc + 1) * ldz..(lc + 2) * ldz].copy_from_slice(&c1[..ldz]);
+                chunk[(lc + 2) * ldz..(lc + 3) * ldz].copy_from_slice(&c2[..ldz]);
+                chunk[(lc + 3) * ldz..(lc + 4) * ldz].copy_from_slice(&c3[..ldz]);
+                lc += 4;
+            }
+        }
+        let _ = use_avx2;
+        while lc < col_count {
+            c0[..ldz].copy_from_slice(&chunk[lc * ldz..(lc + 1) * ldz]);
+            c0[ldz..].fill(0.0);
+            ormsb_apply_1col_f64_scalar(&mut c0, vt_data, meta, total_blks);
+            chunk[lc * ldz..(lc + 1) * ldz].copy_from_slice(&c0[..ldz]);
+            lc += 1;
+        }
+    });
+
+    if prof {
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        println!(
+            "[SPECTRAL_PROFILE] ormsb(f64, ncols={ncols}, mode=cpu_avx2, blks={total_blks}): compute={ms:.3}ms"
         );
     }
 }

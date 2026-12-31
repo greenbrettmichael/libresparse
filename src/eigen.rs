@@ -52,13 +52,16 @@ const SYTRD_BLOCK_SIZE: usize = 32;
 /// only a single final upload (at `n = 512`, CPU AVX2 merge avoids 7 H2D uploads, 7 launches,
 /// and slow consumer-GPU FP64 secular division while `n = 1024` Jordan–Wielandt still runs GPU
 /// top-k root merge).
-const STEDC_GPU_GEMM_THRESHOLD: usize = 256;
+const STEDC_GPU_GEMM_THRESHOLD: usize = 512;
 /// Adaptive Cuppen GPU-GEMM half-size threshold (`n1 >= threshold`):
-/// - Discrete GPUs (NVIDIA/AMD): `STEDC_GPU_GEMM_THRESHOLD` (`256`, i.e., `n >= 512`).
+/// - Discrete GPUs (NVIDIA/AMD): `STEDC_GPU_GEMM_THRESHOLD` (`512`, i.e., `n >= 1024`), so
+///   `n <= 512` (`syevd`/`sygvd`) completes `stedc` + `ormsb_cpu` on multi-core AVX2 CPU with a
+///   single `Q` upload (avoiding 1/64-FP64 consumer GPU U-build overhead), while `n >= 1024`
+///   (`gesvd_512` Jordan–Wielandt and large `syevd`) runs GPU-resident Cuppen merges.
 /// - Low-CU iGPUs (e.g., Intel UHD 770 Mesa ANV with `plane_size_min < 32` or `<= 16` SMs/CUs):
 ///   `1024` (i.e., `n >= 2048`), keeping `n = 512` (`syevd`/`sygvd`) and `n = 1024` top-k
-///   (`gesvd` Jordan–Wielandt) on the multi-core AVX2 host CPU with a single unified-memory upload.
-fn stedc_gpu_gemm_threshold(client: &Client) -> usize {
+///   (`gesvd` Jordan–Wielandt) on the multi-core AVX2 host CPU with CPU `ormsb` and a single upload.
+pub(crate) fn stedc_gpu_gemm_threshold(client: &Client) -> usize {
     let hw = &client.properties().hardware;
     let low_cu =
         hw.plane_size_min < 32 || hw.num_streaming_multiprocessors.is_some_and(|sm| sm <= 16);
@@ -2003,7 +2006,7 @@ impl StedcPool {
         }
     }
 
-    fn parallel_chunks_mut<T: Send, FnChunk: Fn(usize, &mut [T]) + Sync>(
+    pub(crate) fn parallel_chunks_mut<T: Send, FnChunk: Fn(usize, &mut [T]) + Sync>(
         &self,
         slice: &mut [T],
         chunk_size: usize,
@@ -2128,129 +2131,110 @@ unsafe fn matmul_cpu_block_avx2(
     use std::arch::x86_64::*;
 
     const KB: usize = 64;
+    let mut a_pack = [0.0f64; 8 * KB];
 
-    let mut lj = 0usize;
-    while lj + 4 <= col_count {
-        let j0 = col_start + lj;
-        let b0 = &b[j0 * k..(j0 + 1) * k];
-        let b1 = &b[(j0 + 1) * k..(j0 + 2) * k];
-        let b2 = &b[(j0 + 2) * k..(j0 + 3) * k];
-        let b3 = &b[(j0 + 3) * k..(j0 + 4) * k];
-
-        let (c0_all, rest) = c_out[lj * m..(lj + 4) * m].split_at_mut(m);
-        let (c1_all, rest) = rest.split_at_mut(m);
-        let (c2_all, c3_all) = rest.split_at_mut(m);
+    let mut p0 = 0usize;
+    while p0 < k {
+        let pb = (k - p0).min(KB);
 
         let mut i = 0usize;
         while i + 8 <= m {
-            let mut v00 = unsafe { _mm256_loadu_pd(c0_all.as_ptr().add(i)) };
-            let mut v10 = unsafe { _mm256_loadu_pd(c0_all.as_ptr().add(i + 4)) };
-            let mut v01 = unsafe { _mm256_loadu_pd(c1_all.as_ptr().add(i)) };
-            let mut v11 = unsafe { _mm256_loadu_pd(c1_all.as_ptr().add(i + 4)) };
-            let mut v02 = unsafe { _mm256_loadu_pd(c2_all.as_ptr().add(i)) };
-            let mut v12 = unsafe { _mm256_loadu_pd(c2_all.as_ptr().add(i + 4)) };
-            let mut v03 = unsafe { _mm256_loadu_pd(c3_all.as_ptr().add(i)) };
-            let mut v13 = unsafe { _mm256_loadu_pd(c3_all.as_ptr().add(i + 4)) };
-
-            for p in 0..k {
-                let a_ptr = unsafe { a.as_ptr().add(p * m + i) };
-                let va0 = unsafe { _mm256_loadu_pd(a_ptr) };
-                let va1 = unsafe { _mm256_loadu_pd(a_ptr.add(4)) };
-                let vb0 = _mm256_set1_pd(b0[p]);
-                let vb1 = _mm256_set1_pd(b1[p]);
-                let vb2 = _mm256_set1_pd(b2[p]);
-                let vb3 = _mm256_set1_pd(b3[p]);
-                v00 = _mm256_fmadd_pd(va0, vb0, v00);
-                v10 = _mm256_fmadd_pd(va1, vb0, v10);
-                v01 = _mm256_fmadd_pd(va0, vb1, v01);
-                v11 = _mm256_fmadd_pd(va1, vb1, v11);
-                v02 = _mm256_fmadd_pd(va0, vb2, v02);
-                v12 = _mm256_fmadd_pd(va1, vb2, v12);
-                v03 = _mm256_fmadd_pd(va0, vb3, v03);
-                v13 = _mm256_fmadd_pd(va1, vb3, v13);
+            for lp in 0..pb {
+                let src = unsafe { a.as_ptr().add((p0 + lp) * m + i) };
+                let dst = unsafe { a_pack.as_mut_ptr().add(lp * 8) };
+                unsafe {
+                    _mm256_storeu_pd(dst, _mm256_loadu_pd(src));
+                    _mm256_storeu_pd(dst.add(4), _mm256_loadu_pd(src.add(4)));
+                }
             }
 
-            unsafe {
-                _mm256_storeu_pd(c0_all.as_mut_ptr().add(i), v00);
-                _mm256_storeu_pd(c0_all.as_mut_ptr().add(i + 4), v10);
-                _mm256_storeu_pd(c1_all.as_mut_ptr().add(i), v01);
-                _mm256_storeu_pd(c1_all.as_mut_ptr().add(i + 4), v11);
-                _mm256_storeu_pd(c2_all.as_mut_ptr().add(i), v02);
-                _mm256_storeu_pd(c2_all.as_mut_ptr().add(i + 4), v12);
-                _mm256_storeu_pd(c3_all.as_mut_ptr().add(i), v03);
-                _mm256_storeu_pd(c3_all.as_mut_ptr().add(i + 4), v13);
+            let mut lj = 0usize;
+            while lj + 4 <= col_count {
+                let j0 = col_start + lj;
+                let b0 = &b[j0 * k + p0..j0 * k + p0 + pb];
+                let b1 = &b[(j0 + 1) * k + p0..(j0 + 1) * k + p0 + pb];
+                let b2 = &b[(j0 + 2) * k + p0..(j0 + 2) * k + p0 + pb];
+                let b3 = &b[(j0 + 3) * k + p0..(j0 + 3) * k + p0 + pb];
+
+                unsafe {
+                    let c0 = c_out.as_mut_ptr().add(lj * m + i);
+                    let c1 = c_out.as_mut_ptr().add((lj + 1) * m + i);
+                    let c2 = c_out.as_mut_ptr().add((lj + 2) * m + i);
+                    let c3 = c_out.as_mut_ptr().add((lj + 3) * m + i);
+
+                    let mut v00 = _mm256_loadu_pd(c0);
+                    let mut v10 = _mm256_loadu_pd(c0.add(4));
+                    let mut v01 = _mm256_loadu_pd(c1);
+                    let mut v11 = _mm256_loadu_pd(c1.add(4));
+                    let mut v02 = _mm256_loadu_pd(c2);
+                    let mut v12 = _mm256_loadu_pd(c2.add(4));
+                    let mut v03 = _mm256_loadu_pd(c3);
+                    let mut v13 = _mm256_loadu_pd(c3.add(4));
+
+                    for lp in 0..pb {
+                        let ap = a_pack.as_ptr().add(lp * 8);
+                        let va0 = _mm256_loadu_pd(ap);
+                        let va1 = _mm256_loadu_pd(ap.add(4));
+                        let vb0 = _mm256_set1_pd(b0[lp]);
+                        let vb1 = _mm256_set1_pd(b1[lp]);
+                        let vb2 = _mm256_set1_pd(b2[lp]);
+                        let vb3 = _mm256_set1_pd(b3[lp]);
+                        v00 = _mm256_fmadd_pd(va0, vb0, v00);
+                        v10 = _mm256_fmadd_pd(va1, vb0, v10);
+                        v01 = _mm256_fmadd_pd(va0, vb1, v01);
+                        v11 = _mm256_fmadd_pd(va1, vb1, v11);
+                        v02 = _mm256_fmadd_pd(va0, vb2, v02);
+                        v12 = _mm256_fmadd_pd(va1, vb2, v12);
+                        v03 = _mm256_fmadd_pd(va0, vb3, v03);
+                        v13 = _mm256_fmadd_pd(va1, vb3, v13);
+                    }
+
+                    _mm256_storeu_pd(c0, v00);
+                    _mm256_storeu_pd(c0.add(4), v10);
+                    _mm256_storeu_pd(c1, v01);
+                    _mm256_storeu_pd(c1.add(4), v11);
+                    _mm256_storeu_pd(c2, v02);
+                    _mm256_storeu_pd(c2.add(4), v12);
+                    _mm256_storeu_pd(c3, v03);
+                    _mm256_storeu_pd(c3.add(4), v13);
+                }
+                lj += 4;
+            }
+            while lj < col_count {
+                let j = col_start + lj;
+                let bj = &b[j * k + p0..j * k + p0 + pb];
+                unsafe {
+                    let cj = c_out.as_mut_ptr().add(lj * m + i);
+                    let mut v0 = _mm256_loadu_pd(cj);
+                    let mut v1 = _mm256_loadu_pd(cj.add(4));
+                    for (lp, &bval) in bj.iter().enumerate() {
+                        let ap = a_pack.as_ptr().add(lp * 8);
+                        let vb = _mm256_set1_pd(bval);
+                        v0 = _mm256_fmadd_pd(_mm256_loadu_pd(ap), vb, v0);
+                        v1 = _mm256_fmadd_pd(_mm256_loadu_pd(ap.add(4)), vb, v1);
+                    }
+                    _mm256_storeu_pd(cj, v0);
+                    _mm256_storeu_pd(cj.add(4), v1);
+                }
+                lj += 1;
             }
             i += 8;
         }
-        while i + 4 <= m {
-            let mut v00 = unsafe { _mm256_loadu_pd(c0_all.as_ptr().add(i)) };
-            let mut v01 = unsafe { _mm256_loadu_pd(c1_all.as_ptr().add(i)) };
-            let mut v02 = unsafe { _mm256_loadu_pd(c2_all.as_ptr().add(i)) };
-            let mut v03 = unsafe { _mm256_loadu_pd(c3_all.as_ptr().add(i)) };
-            for p in 0..k {
-                let va0 = unsafe { _mm256_loadu_pd(a.as_ptr().add(p * m + i)) };
-                v00 = _mm256_fmadd_pd(va0, _mm256_set1_pd(b0[p]), v00);
-                v01 = _mm256_fmadd_pd(va0, _mm256_set1_pd(b1[p]), v01);
-                v02 = _mm256_fmadd_pd(va0, _mm256_set1_pd(b2[p]), v02);
-                v03 = _mm256_fmadd_pd(va0, _mm256_set1_pd(b3[p]), v03);
-            }
-            unsafe {
-                _mm256_storeu_pd(c0_all.as_mut_ptr().add(i), v00);
-                _mm256_storeu_pd(c1_all.as_mut_ptr().add(i), v01);
-                _mm256_storeu_pd(c2_all.as_mut_ptr().add(i), v02);
-                _mm256_storeu_pd(c3_all.as_mut_ptr().add(i), v03);
-            }
-            i += 4;
-        }
-        if i < m {
-            let mut p0 = 0usize;
-            while p0 < k {
-                let pb = (k - p0).min(KB);
-                for p in p0..p0 + pb {
-                    let bp0 = b0[p];
-                    let bp1 = b1[p];
-                    let bp2 = b2[p];
-                    let bp3 = b3[p];
-                    let a_col = &a[p * m..p * m + m];
-                    for ii in i..m {
-                        let av = a_col[ii];
-                        c0_all[ii] += av * bp0;
-                        c1_all[ii] += av * bp1;
-                        c2_all[ii] += av * bp2;
-                        c3_all[ii] += av * bp3;
-                    }
-                }
-                p0 += pb;
-            }
-        }
-        lj += 4;
-    }
 
-    while lj < col_count {
-        let j = col_start + lj;
-        let b_col = &b[j * k..(j + 1) * k];
-        let c_col = &mut c_out[lj * m..(lj + 1) * m];
-        for p in 0..k {
-            let bpj = b_col[p];
-            if bpj != 0.0 {
-                let a_col = &a[p * m..(p + 1) * m];
-                let vb = _mm256_set1_pd(bpj);
-                let mut i = 0usize;
-                while i + 4 <= m {
-                    unsafe {
-                        let va = _mm256_loadu_pd(a_col.as_ptr().add(i));
-                        let vc = _mm256_loadu_pd(c_col.as_ptr().add(i));
-                        _mm256_storeu_pd(c_col.as_mut_ptr().add(i), _mm256_fmadd_pd(va, vb, vc));
+        if i < m {
+            for lj in 0..col_count {
+                let j = col_start + lj;
+                let bj = &b[j * k + p0..j * k + p0 + pb];
+                let cj = &mut c_out[lj * m..lj * m + m];
+                for (lp, &bval) in bj.iter().enumerate() {
+                    let a_col = &a[(p0 + lp) * m..(p0 + lp) * m + m];
+                    for ii in i..m {
+                        cj[ii] += a_col[ii] * bval;
                     }
-                    i += 4;
-                }
-                while i < m {
-                    c_col[i] += a_col[i] * bpj;
-                    i += 1;
                 }
             }
         }
-        lj += 1;
+        p0 += pb;
     }
 }
 
@@ -2364,6 +2348,191 @@ fn matmul_cpu(
         });
     } else {
         matmul_cpu_block(m, k, a, b, 0, n, &mut c);
+    }
+    c
+}
+
+/// L1-packed `16 x 4` AVX2 + FMA `f32` micro-kernel for root `f32` Cuppen merges (2× wider SIMD
+/// and 2× smaller cache footprint than `f64`, with zero power-of-2 L1D cache set aliasing).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn matmul_cpu_f32_block_avx2(
+    m: usize,
+    k: usize,
+    a: &[f32],
+    b: &[f32],
+    col_start: usize,
+    col_count: usize,
+    c_out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+
+    const KB: usize = 64;
+    let mut a_pack = [0.0f32; 16 * KB];
+
+    let mut p0 = 0usize;
+    while p0 < k {
+        let pb = (k - p0).min(KB);
+
+        let mut i = 0usize;
+        while i + 16 <= m {
+            for lp in 0..pb {
+                let src = unsafe { a.as_ptr().add((p0 + lp) * m + i) };
+                let dst = unsafe { a_pack.as_mut_ptr().add(lp * 16) };
+                unsafe {
+                    _mm256_storeu_ps(dst, _mm256_loadu_ps(src));
+                    _mm256_storeu_ps(dst.add(8), _mm256_loadu_ps(src.add(8)));
+                }
+            }
+
+            let mut lj = 0usize;
+            while lj + 4 <= col_count {
+                let j0 = col_start + lj;
+                let b0 = &b[j0 * k + p0..j0 * k + p0 + pb];
+                let b1 = &b[(j0 + 1) * k + p0..(j0 + 1) * k + p0 + pb];
+                let b2 = &b[(j0 + 2) * k + p0..(j0 + 2) * k + p0 + pb];
+                let b3 = &b[(j0 + 3) * k + p0..(j0 + 3) * k + p0 + pb];
+
+                unsafe {
+                    let c0 = c_out.as_mut_ptr().add(lj * m + i);
+                    let c1 = c_out.as_mut_ptr().add((lj + 1) * m + i);
+                    let c2 = c_out.as_mut_ptr().add((lj + 2) * m + i);
+                    let c3 = c_out.as_mut_ptr().add((lj + 3) * m + i);
+
+                    let mut v00 = _mm256_loadu_ps(c0);
+                    let mut v10 = _mm256_loadu_ps(c0.add(8));
+                    let mut v01 = _mm256_loadu_ps(c1);
+                    let mut v11 = _mm256_loadu_ps(c1.add(8));
+                    let mut v02 = _mm256_loadu_ps(c2);
+                    let mut v12 = _mm256_loadu_ps(c2.add(8));
+                    let mut v03 = _mm256_loadu_ps(c3);
+                    let mut v13 = _mm256_loadu_ps(c3.add(8));
+
+                    for lp in 0..pb {
+                        let ap = a_pack.as_ptr().add(lp * 16);
+                        let va0 = _mm256_loadu_ps(ap);
+                        let va1 = _mm256_loadu_ps(ap.add(8));
+                        let vb0 = _mm256_set1_ps(b0[lp]);
+                        let vb1 = _mm256_set1_ps(b1[lp]);
+                        let vb2 = _mm256_set1_ps(b2[lp]);
+                        let vb3 = _mm256_set1_ps(b3[lp]);
+                        v00 = _mm256_fmadd_ps(va0, vb0, v00);
+                        v10 = _mm256_fmadd_ps(va1, vb0, v10);
+                        v01 = _mm256_fmadd_ps(va0, vb1, v01);
+                        v11 = _mm256_fmadd_ps(va1, vb1, v11);
+                        v02 = _mm256_fmadd_ps(va0, vb2, v02);
+                        v12 = _mm256_fmadd_ps(va1, vb2, v12);
+                        v03 = _mm256_fmadd_ps(va0, vb3, v03);
+                        v13 = _mm256_fmadd_ps(va1, vb3, v13);
+                    }
+
+                    _mm256_storeu_ps(c0, v00);
+                    _mm256_storeu_ps(c0.add(8), v10);
+                    _mm256_storeu_ps(c1, v01);
+                    _mm256_storeu_ps(c1.add(8), v11);
+                    _mm256_storeu_ps(c2, v02);
+                    _mm256_storeu_ps(c2.add(8), v12);
+                    _mm256_storeu_ps(c3, v03);
+                    _mm256_storeu_ps(c3.add(8), v13);
+                }
+                lj += 4;
+            }
+            while lj < col_count {
+                let j = col_start + lj;
+                let bj = &b[j * k + p0..j * k + p0 + pb];
+                unsafe {
+                    let cj = c_out.as_mut_ptr().add(lj * m + i);
+                    let mut v0 = _mm256_loadu_ps(cj);
+                    let mut v1 = _mm256_loadu_ps(cj.add(8));
+                    for (lp, &bval) in bj.iter().enumerate() {
+                        let ap = a_pack.as_ptr().add(lp * 16);
+                        let vb = _mm256_set1_ps(bval);
+                        v0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap), vb, v0);
+                        v1 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(8)), vb, v1);
+                    }
+                    _mm256_storeu_ps(cj, v0);
+                    _mm256_storeu_ps(cj.add(8), v1);
+                }
+                lj += 1;
+            }
+            i += 16;
+        }
+
+        if i < m {
+            for lj in 0..col_count {
+                let j = col_start + lj;
+                let bj = &b[j * k + p0..j * k + p0 + pb];
+                let cj = &mut c_out[lj * m..lj * m + m];
+                for (lp, &bval) in bj.iter().enumerate() {
+                    let a_col = &a[(p0 + lp) * m..(p0 + lp) * m + m];
+                    for ii in i..m {
+                        cj[ii] += a_col[ii] * bval;
+                    }
+                }
+            }
+        }
+        p0 += pb;
+    }
+}
+
+fn matmul_cpu_f32_block(
+    m: usize,
+    k: usize,
+    a: &[f32],
+    b: &[f32],
+    col_start: usize,
+    col_count: usize,
+    c_out: &mut [f32],
+) {
+    if m == 0 || k == 0 || col_count == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        // SAFETY: runtime feature check verified AVX2 + FMA support.
+        unsafe {
+            matmul_cpu_f32_block_avx2(m, k, a, b, col_start, col_count, c_out);
+        }
+        return;
+    }
+    for lj in 0..col_count {
+        let j = col_start + lj;
+        let b_col = &b[j * k..(j + 1) * k];
+        let c_col = &mut c_out[lj * m..(lj + 1) * m];
+        for (p, &bpj) in b_col.iter().enumerate() {
+            if bpj != 0.0 {
+                let a_col = &a[p * m..(p + 1) * m];
+                for i in 0..m {
+                    c_col[i] += a_col[i] * bpj;
+                }
+            }
+        }
+    }
+}
+
+/// Column-major CPU `f32` matrix multiply `C (m x n) = A (m x k) * B (k x n)`.
+fn matmul_cpu_f32(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    b: &[f32],
+    pool: Option<&StedcPool>,
+) -> Vec<f32> {
+    let mut c = vec![0.0f32; m * n];
+    if m == 0 || n == 0 || k == 0 {
+        return c;
+    }
+    if let Some(pool) = pool.filter(|p| p.n_workers > 1 && n >= 32 && m * n * k >= 65_536) {
+        let n_chunks = (pool.n_workers * 2).min(n / 8).max(1);
+        let cols_per = n.div_ceil(n_chunks);
+        pool.parallel_chunks_mut(&mut c, cols_per * m, |elem_start, chunk| {
+            let col_start = elem_start / m;
+            let col_count = chunk.len() / m;
+            matmul_cpu_f32_block(m, k, a, b, col_start, col_count, chunk);
+        });
+    } else {
+        matmul_cpu_f32_block(m, k, a, b, 0, n, &mut c);
     }
     c
 }
@@ -2881,6 +3050,10 @@ fn build_cuppen_tree(
 /// largest eigenvalue satisfies `val > min_pos_ratio * |val_max| > 0`, only the top `top_k`
 /// eigenvector columns (`n x top_k`) are formed (`cols_out = top_k`), halving CPU U-build and
 /// AVX2 GEMM work for Jordan–Wielandt bidiagonal SVD on low-CU iGPUs.
+///
+/// When `emit_f32` is true (root merge of an `f32` solver), secular roots, Loewner `z_tilde`,
+/// and `U` column normalization remain in `f64`, while `Q_new = Q_old * U` executes via L1-packed
+/// AVX2 `f32` FMA and returns `SubtreeResult::HostF32` directly for in-place `ormsb_cpu_f32`.
 #[allow(clippy::too_many_arguments)]
 fn cuppen_merge_cpu(
     n1: usize,
@@ -2891,8 +3064,9 @@ fn cuppen_merge_cpu(
     d2: &[f64],
     q2: &[f64],
     top_k_cfg: Option<(usize, f64)>,
+    emit_f32: bool,
     pool: Option<&StedcPool>,
-) -> (Vec<f64>, Vec<f64>, usize) {
+) -> SubtreeResult {
     let n = n1 + n2;
 
     if rho == 0.0 {
@@ -2923,6 +3097,30 @@ fn cuppen_merge_cpu(
             (n, 0)
         };
 
+        if emit_f32 && (top_k_cfg.is_none() || use_top_k) {
+            let mut q_out = vec![0.0f32; n * cols_out];
+            for (col, &(_, is_first, src_col)) in combined[sel_start..].iter().enumerate() {
+                if is_first {
+                    let dst = &mut q_out[col * n..col * n + n1];
+                    let src = &q1[src_col * n1..(src_col + 1) * n1];
+                    for (d_slot, &v) in dst.iter_mut().zip(src.iter()) {
+                        *d_slot = v as f32;
+                    }
+                } else {
+                    let dst = &mut q_out[col * n + n1..(col + 1) * n];
+                    let src = &q2[src_col * n2..(src_col + 1) * n2];
+                    for (d_slot, &v) in dst.iter_mut().zip(src.iter()) {
+                        *d_slot = v as f32;
+                    }
+                }
+            }
+            return SubtreeResult::HostF32 {
+                d: d_out,
+                q: q_out,
+                cols_out,
+            };
+        }
+
         let mut q_out = vec![0.0f64; n * cols_out];
         for (col, &(_, is_first, src_col)) in combined[sel_start..].iter().enumerate() {
             if is_first {
@@ -2932,7 +3130,11 @@ fn cuppen_merge_cpu(
                     .copy_from_slice(&q2[src_col * n2..(src_col + 1) * n2]);
             }
         }
-        return (d_out, q_out, cols_out);
+        return SubtreeResult::Host {
+            d: d_out,
+            q: q_out,
+            cols_out,
+        };
     }
 
     let sigma_raw = rho.abs();
@@ -2962,16 +3164,37 @@ fn cuppen_merge_cpu(
     let tol = 8.0 * f64::EPSILON * scale;
 
     let mut q_p = vec![0.0f64; n * n];
-    let mut col_type = vec![0u8; n];
-    for (new_col, &orig_idx) in perm.iter().enumerate() {
-        if orig_idx < n1 {
-            col_type[new_col] = 0;
-            q_p[new_col * n..new_col * n + n1]
-                .copy_from_slice(&q1[orig_idx * n1..(orig_idx + 1) * n1]);
-        } else {
-            col_type[new_col] = 1;
-            let j2 = orig_idx - n1;
-            q_p[new_col * n + n1..(new_col + 1) * n].copy_from_slice(&q2[j2 * n2..(j2 + 1) * n2]);
+    let mut col_type: Vec<u8> = perm
+        .iter()
+        .map(|&orig_idx| if orig_idx < n1 { 0u8 } else { 1u8 })
+        .collect();
+    if let Some(pool) = pool.filter(|p| p.n_workers > 1 && n >= 256) {
+        let perm_ref = &perm;
+        let cols_per = n.div_ceil(pool.n_workers * 2).max(8);
+        pool.parallel_chunks_mut(&mut q_p, cols_per * n, |elem_start, chunk| {
+            let col_start = elem_start / n;
+            let col_count = chunk.len() / n;
+            for lc in 0..col_count {
+                let orig_idx = perm_ref[col_start + lc];
+                let dst = &mut chunk[lc * n..(lc + 1) * n];
+                if orig_idx < n1 {
+                    dst[..n1].copy_from_slice(&q1[orig_idx * n1..(orig_idx + 1) * n1]);
+                } else {
+                    let j2 = orig_idx - n1;
+                    dst[n1..].copy_from_slice(&q2[j2 * n2..(j2 + 1) * n2]);
+                }
+            }
+        });
+    } else {
+        for (new_col, &orig_idx) in perm.iter().enumerate() {
+            if orig_idx < n1 {
+                q_p[new_col * n..new_col * n + n1]
+                    .copy_from_slice(&q1[orig_idx * n1..(orig_idx + 1) * n1]);
+            } else {
+                let j2 = orig_idx - n1;
+                q_p[new_col * n + n1..(new_col + 1) * n]
+                    .copy_from_slice(&q2[j2 * n2..(j2 + 1) * n2]);
+            }
         }
     }
 
@@ -3026,12 +3249,30 @@ fn cuppen_merge_cpu(
         } else {
             false
         };
-        if use_top_k {
+        let (cols_out, sel_start) = if use_top_k {
             let top_k = top_k_cfg.unwrap().0;
-            let sel_start = n - top_k;
-            return (d_p, q_p[sel_start * n..].to_vec(), top_k);
+            (top_k, n - top_k)
+        } else {
+            (n, 0)
+        };
+        if emit_f32 {
+            let q_f32: Vec<f32> = q_p[sel_start * n..].iter().map(|&v| v as f32).collect();
+            return SubtreeResult::HostF32 {
+                d: d_p,
+                q: q_f32,
+                cols_out,
+            };
         }
-        return (d_p, q_p, n);
+        let q_out = if use_top_k {
+            q_p[sel_start * n..].to_vec()
+        } else {
+            q_p
+        };
+        return SubtreeResult::Host {
+            d: d_p,
+            q: q_out,
+            cols_out,
+        };
     }
 
     let mut d_act = Vec::with_capacity(k);
@@ -3148,6 +3389,187 @@ fn cuppen_merge_cpu(
     let k_top = top_rows.len();
     let k_bot = bot_rows.len();
 
+    if emit_f32 && (top_k_cfg.is_none() || use_top_k) {
+        let (q_new_top, q_new_bot) = if k_out > 0 {
+            let mut u_top = vec![0.0f32; k_top * k_out];
+            let mut u_bot = vec![0.0f32; k_bot * k_out];
+            if let Some(pool) = pool.filter(|p| p.n_workers > 1 && k_out >= 64) {
+                let d_ref = &d_act;
+                let zt_ref = &z_tilde;
+                let rd_ref = &root_d_orig;
+                let rt_ref = &root_tau;
+                let top_ref = &top_rows;
+                let bot_ref = &bot_rows;
+                let ut_ptr = u_top.as_mut_ptr() as usize;
+                let ub_ptr = u_bot.as_mut_ptr() as usize;
+                let n_chunks = (pool.n_workers * 4).min(k_out / 8).max(1);
+                let cols_per = k_out.div_ceil(n_chunks);
+                pool.parallel_for(k_out.div_ceil(cols_per), |ci| {
+                    let col_start = ci * cols_per;
+                    let col_end = (col_start + cols_per).min(k_out);
+                    let mut col_buf = vec![0.0f64; k];
+                    for col in col_start..col_end {
+                        let d_orig = rd_ref[col];
+                        let tau_c = rt_ref[col];
+                        let mut norm_sq = 0.0f64;
+                        for j in 0..k {
+                            let diff = (d_ref[j] - d_orig) - tau_c;
+                            let val = if diff == 0.0 { 1.0 } else { zt_ref[j] / diff };
+                            col_buf[j] = val;
+                            norm_sq += val * val;
+                        }
+                        let inv_n = 1.0 / norm_sq.sqrt().max(1e-300);
+                        // SAFETY: distinct `col` slabs across chunks `ci`.
+                        unsafe {
+                            if k_top > 0 {
+                                let dst = (ut_ptr as *mut f32).add(col * k_top);
+                                for (p, &j) in top_ref.iter().enumerate() {
+                                    *dst.add(p) = (col_buf[j] * inv_n) as f32;
+                                }
+                            }
+                            if k_bot > 0 {
+                                let dst = (ub_ptr as *mut f32).add(col * k_bot);
+                                for (p, &j) in bot_ref.iter().enumerate() {
+                                    *dst.add(p) = (col_buf[j] * inv_n) as f32;
+                                }
+                            }
+                        }
+                    }
+                });
+            } else {
+                let mut col_buf = vec![0.0f64; k];
+                for col in 0..k_out {
+                    let d_orig = root_d_orig[col];
+                    let tau_c = root_tau[col];
+                    let mut norm_sq = 0.0f64;
+                    for j in 0..k {
+                        let diff = (d_act[j] - d_orig) - tau_c;
+                        let val = if diff == 0.0 { 1.0 } else { z_tilde[j] / diff };
+                        col_buf[j] = val;
+                        norm_sq += val * val;
+                    }
+                    let inv_n = 1.0 / norm_sq.sqrt().max(1e-300);
+                    let ut_base = col * k_top;
+                    for (p, &j) in top_rows.iter().enumerate() {
+                        u_top[ut_base + p] = (col_buf[j] * inv_n) as f32;
+                    }
+                    let ub_base = col * k_bot;
+                    for (p, &j) in bot_rows.iter().enumerate() {
+                        u_bot[ub_base + p] = (col_buf[j] * inv_n) as f32;
+                    }
+                }
+            }
+
+            let mut q_top = vec![0.0f32; n1 * k_top];
+            let mut q_bot = vec![0.0f32; n2 * k_bot];
+            if let Some(pool) = pool.filter(|p| p.n_workers > 1 && n >= 256) {
+                let qp_ref = &q_p;
+                let act_ref = &active;
+                if k_top > 0 {
+                    let top_ref = &top_rows;
+                    let cols_per = k_top.div_ceil(pool.n_workers * 2).max(8);
+                    pool.parallel_chunks_mut(&mut q_top, cols_per * n1, |elem_start, chunk| {
+                        let p_start = elem_start / n1;
+                        let p_cnt = chunk.len() / n1;
+                        for lp in 0..p_cnt {
+                            let orig_col = act_ref[top_ref[p_start + lp]];
+                            let src = &qp_ref[orig_col * n..orig_col * n + n1];
+                            let dst = &mut chunk[lp * n1..(lp + 1) * n1];
+                            for (d_slot, &v) in dst.iter_mut().zip(src.iter()) {
+                                *d_slot = v as f32;
+                            }
+                        }
+                    });
+                }
+                if k_bot > 0 {
+                    let bot_ref = &bot_rows;
+                    let cols_per = k_bot.div_ceil(pool.n_workers * 2).max(8);
+                    pool.parallel_chunks_mut(&mut q_bot, cols_per * n2, |elem_start, chunk| {
+                        let p_start = elem_start / n2;
+                        let p_cnt = chunk.len() / n2;
+                        for lp in 0..p_cnt {
+                            let orig_col = act_ref[bot_ref[p_start + lp]];
+                            let src = &qp_ref[orig_col * n + n1..(orig_col + 1) * n];
+                            let dst = &mut chunk[lp * n2..(lp + 1) * n2];
+                            for (d_slot, &v) in dst.iter_mut().zip(src.iter()) {
+                                *d_slot = v as f32;
+                            }
+                        }
+                    });
+                }
+            } else {
+                for (p, &j) in top_rows.iter().enumerate() {
+                    let orig_col = active[j];
+                    let src = &q_p[orig_col * n..orig_col * n + n1];
+                    let dst = &mut q_top[p * n1..(p + 1) * n1];
+                    for (d_slot, &v) in dst.iter_mut().zip(src.iter()) {
+                        *d_slot = v as f32;
+                    }
+                }
+                for (p, &j) in bot_rows.iter().enumerate() {
+                    let orig_col = active[j];
+                    let src = &q_p[orig_col * n + n1..(orig_col + 1) * n];
+                    let dst = &mut q_bot[p * n2..(p + 1) * n2];
+                    for (d_slot, &v) in dst.iter_mut().zip(src.iter()) {
+                        *d_slot = v as f32;
+                    }
+                }
+            }
+
+            (
+                matmul_cpu_f32(n1, k_out, k_top, &q_top, &u_top, pool),
+                matmul_cpu_f32(n2, k_out, k_bot, &q_bot, &u_bot, pool),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        let mut q_out = vec![0.0f32; n * cols_out];
+        if let Some(pool) = pool.filter(|p| p.n_workers > 1 && n >= 256 && cols_out >= 16) {
+            let entries_ref = &sel_entries;
+            let qp_ref = &q_p;
+            let qnt_ref = &q_new_top;
+            let qnb_ref = &q_new_bot;
+            let cols_per = cols_out.div_ceil(pool.n_workers * 2).max(8);
+            pool.parallel_chunks_mut(&mut q_out, cols_per * n, |elem_start, chunk| {
+                let col_start = elem_start / n;
+                let col_count = chunk.len() / n;
+                for lc in 0..col_count {
+                    let col = col_start + lc;
+                    let (is_defl, src) = entries_ref[col];
+                    let dst = &mut chunk[lc * n..(lc + 1) * n];
+                    if is_defl {
+                        let s = &qp_ref[src * n..(src + 1) * n];
+                        for (d_slot, &v) in dst.iter_mut().zip(s.iter()) {
+                            *d_slot = v as f32;
+                        }
+                    } else {
+                        dst[..n1].copy_from_slice(&qnt_ref[src * n1..(src + 1) * n1]);
+                        dst[n1..].copy_from_slice(&qnb_ref[src * n2..(src + 1) * n2]);
+                    }
+                }
+            });
+        } else {
+            for (col, &(is_defl, src)) in sel_entries.iter().enumerate() {
+                let dst = &mut q_out[col * n..(col + 1) * n];
+                if is_defl {
+                    let s = &q_p[src * n..(src + 1) * n];
+                    for (d_slot, &v) in dst.iter_mut().zip(s.iter()) {
+                        *d_slot = v as f32;
+                    }
+                } else {
+                    dst[..n1].copy_from_slice(&q_new_top[src * n1..(src + 1) * n1]);
+                    dst[n1..].copy_from_slice(&q_new_bot[src * n2..(src + 1) * n2]);
+                }
+            }
+        }
+        return SubtreeResult::HostF32 {
+            d: d_out,
+            q: q_out,
+            cols_out,
+        };
+    }
+
     let (q_new_top, q_new_bot) = if k_out > 0 {
         let mut u_top = vec![0.0f64; k_top * k_out];
         let mut u_bot = vec![0.0f64; k_bot * k_out];
@@ -3219,15 +3641,46 @@ fn cuppen_merge_cpu(
         }
 
         let mut q_top = vec![0.0f64; n1 * k_top];
-        for (p, &j) in top_rows.iter().enumerate() {
-            let orig_col = active[j];
-            q_top[p * n1..(p + 1) * n1].copy_from_slice(&q_p[orig_col * n..orig_col * n + n1]);
-        }
         let mut q_bot = vec![0.0f64; n2 * k_bot];
-        for (p, &j) in bot_rows.iter().enumerate() {
-            let orig_col = active[j];
-            q_bot[p * n2..(p + 1) * n2]
-                .copy_from_slice(&q_p[orig_col * n + n1..(orig_col + 1) * n]);
+        if let Some(pool) = pool.filter(|p| p.n_workers > 1 && n >= 256) {
+            let qp_ref = &q_p;
+            let act_ref = &active;
+            if k_top > 0 {
+                let top_ref = &top_rows;
+                let cols_per = k_top.div_ceil(pool.n_workers * 2).max(8);
+                pool.parallel_chunks_mut(&mut q_top, cols_per * n1, |elem_start, chunk| {
+                    let p_start = elem_start / n1;
+                    let p_cnt = chunk.len() / n1;
+                    for lp in 0..p_cnt {
+                        let orig_col = act_ref[top_ref[p_start + lp]];
+                        chunk[lp * n1..(lp + 1) * n1]
+                            .copy_from_slice(&qp_ref[orig_col * n..orig_col * n + n1]);
+                    }
+                });
+            }
+            if k_bot > 0 {
+                let bot_ref = &bot_rows;
+                let cols_per = k_bot.div_ceil(pool.n_workers * 2).max(8);
+                pool.parallel_chunks_mut(&mut q_bot, cols_per * n2, |elem_start, chunk| {
+                    let p_start = elem_start / n2;
+                    let p_cnt = chunk.len() / n2;
+                    for lp in 0..p_cnt {
+                        let orig_col = act_ref[bot_ref[p_start + lp]];
+                        chunk[lp * n2..(lp + 1) * n2]
+                            .copy_from_slice(&qp_ref[orig_col * n + n1..(orig_col + 1) * n]);
+                    }
+                });
+            }
+        } else {
+            for (p, &j) in top_rows.iter().enumerate() {
+                let orig_col = active[j];
+                q_top[p * n1..(p + 1) * n1].copy_from_slice(&q_p[orig_col * n..orig_col * n + n1]);
+            }
+            for (p, &j) in bot_rows.iter().enumerate() {
+                let orig_col = active[j];
+                q_bot[p * n2..(p + 1) * n2]
+                    .copy_from_slice(&q_p[orig_col * n + n1..(orig_col + 1) * n]);
+            }
         }
 
         (
@@ -3271,16 +3724,25 @@ fn cuppen_merge_cpu(
             }
         }
     }
-    (d_out, q_out, cols_out)
+    SubtreeResult::Host {
+        d: d_out,
+        q: q_out,
+        cols_out,
+    }
 }
 
-/// Eigenvector representation for a Cuppen subtree node: host `f64` for small subtrees
-/// (`n < 2 * stedc_gpu_gemm_threshold(client)`), and GPU-resident `Handle` + host boundary rows
-/// (`first_row`, `last_row` in `f64`) for all large levels so `Q` never crosses PCIe again.
+/// Eigenvector representation for a Cuppen subtree node: host `f64` for internal subtrees and
+/// `f64` roots, host `f32` for `f32` roots (`n < 2 * stedc_gpu_gemm_threshold(client)`), and
+/// GPU-resident `Handle` + host boundary rows (`first_row`, `last_row` in `f64`) for large levels.
 enum SubtreeResult {
     Host {
         d: Vec<f64>,
         q: Vec<f64>,
+        cols_out: usize,
+    },
+    HostF32 {
+        d: Vec<f64>,
+        q: Vec<f32>,
         cols_out: usize,
     },
     Device {
@@ -3317,6 +3779,9 @@ fn ensure_device_subtree<F: Float + CubeElement + num_traits::Float>(
             }
             let q_h = upload_f64_as_handle::<F>(client, &q, Some(pool));
             (d, q_h, first_row, last_row)
+        }
+        SubtreeResult::HostF32 { .. } => {
+            unreachable!("HostF32 is only emitted at the root merge")
         }
     }
 }
@@ -3621,10 +4086,6 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
         None
     };
 
-    // Kick the GPU command queue now so `stedc_build_qp` + `stedc_gather_q_half` overlap with
-    // host secular root-finding and Loewner `z_tilde`.
-    let _ = client.flush();
-
     // Solve active scaled secular subproblem in f64 on host worker pool.
     let mut d_act = Vec::with_capacity(k);
     let mut z_act = Vec::with_capacity(k);
@@ -3843,9 +4304,8 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
                 );
             }
         }
-        // While GPU builds U_top/U_bot, compute the two scalar boundary rows on CPU if non-root.
+        // Compute the two scalar boundary rows on CPU if non-root.
         if need_boundary_rows {
-            let _ = client.flush();
             let d_ref = &d_act;
             let zt_ref = &z_tilde;
             let rd_ref = &root_d_orig;
@@ -4101,12 +4561,13 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
 type CuppenResultSlot = std::sync::Mutex<Option<SubtreeResult>>;
 
 /// Execute the full bottom-up flat level-parallel Cuppen tree, keeping all large levels
-/// (`n1 >= STEDC_GPU_GEMM_THRESHOLD`) 100% GPU-resident with zero intermediate PCIe downloads.
+/// (`n1 >= stedc_gpu_gemm_threshold(client)`) 100% GPU-resident with zero intermediate PCIe downloads.
 fn run_cuppen_tree<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     d: &[f64],
     e: &[f64],
     top_k_cfg: Option<(usize, f64)>,
+    allow_root_f32: bool,
     pool: &StedcPool,
 ) -> SubtreeResult {
     let n = d.len();
@@ -4179,17 +4640,14 @@ fn run_cuppen_tree<F: Float + CubeElement + num_traits::Float>(
                     else {
                         unreachable!();
                     };
-                    let (d_out, q_out, cols_out) =
-                        cuppen_merge_cpu(n1, n2, node.rho, &d1, &q1, &d2, &q2, None, None);
-                    *res_ref[id].lock().unwrap() = Some(SubtreeResult::Host {
-                        d: d_out,
-                        q: q_out,
-                        cols_out,
-                    });
+                    let merged =
+                        cuppen_merge_cpu(n1, n2, node.rho, &d1, &q1, &d2, &q2, None, false, None);
+                    *res_ref[id].lock().unwrap() = Some(merged);
                 });
             } else {
                 // Fine-grained intra-node CPU parallelism.
                 let root_top_k = if is_root_level { top_k_cfg } else { None };
+                let emit_f32 = is_root_level && allow_root_f32 && core::mem::size_of::<F>() == 4;
                 for &id in level_nodes {
                     let node = &nodes[id];
                     let n1 = node.len / 2;
@@ -4203,7 +4661,7 @@ fn run_cuppen_tree<F: Float + CubeElement + num_traits::Float>(
                     else {
                         unreachable!();
                     };
-                    let (d_out, q_out, cols_out) = cuppen_merge_cpu(
+                    let merged = cuppen_merge_cpu(
                         n1,
                         n2,
                         node.rho,
@@ -4212,13 +4670,10 @@ fn run_cuppen_tree<F: Float + CubeElement + num_traits::Float>(
                         &d2,
                         &q2,
                         root_top_k,
+                        emit_f32,
                         Some(pool),
                     );
-                    *results[id].lock().unwrap() = Some(SubtreeResult::Host {
-                        d: d_out,
-                        q: q_out,
-                        cols_out,
-                    });
+                    *results[id].lock().unwrap() = Some(merged);
                 }
             }
         } else {
@@ -4271,8 +4726,11 @@ pub(crate) fn tridiag_stedc<F: Float + CubeElement + num_traits::Float>(
         return tridiag_ql(d, e, true);
     }
     let pool = stedc_pool();
-    match run_cuppen_tree::<F>(client, d, e, None, pool) {
+    match run_cuppen_tree::<F>(client, d, e, None, false, pool) {
         SubtreeResult::Host { d, q, .. } => (d, q),
+        SubtreeResult::HostF32 { .. } => {
+            unreachable!("allow_root_f32 is false for tridiag_stedc")
+        }
         SubtreeResult::Device { d, q, .. } => {
             let q_host = download_handle_as_f64::<F>(client, q, Some(pool));
             (d, q_host)
@@ -4294,9 +4752,13 @@ pub(crate) fn tridiag_stedc_gpu<F: Float + CubeElement + num_traits::Float>(
         return (vals, DenseMatrix::from_raw_handle(q_h, n, n));
     }
     let pool = stedc_pool();
-    match run_cuppen_tree::<F>(client, d, e, None, pool) {
+    match run_cuppen_tree::<F>(client, d, e, None, true, pool) {
         SubtreeResult::Host { d, q, .. } => {
             let q_h = upload_f64_as_handle::<F>(client, &q, Some(pool));
+            (d, DenseMatrix::from_raw_handle(q_h, n, n))
+        }
+        SubtreeResult::HostF32 { d, q, .. } => {
+            let q_h = client.create_from_slice(f32::as_bytes(&q));
             (d, DenseMatrix::from_raw_handle(q_h, n, n))
         }
         SubtreeResult::Device { d, q, .. } => (d, DenseMatrix::from_raw_handle(q, n, n)),
@@ -4305,9 +4767,15 @@ pub(crate) fn tridiag_stedc_gpu<F: Float + CubeElement + num_traits::Float>(
 
 /// Result of [`tridiag_stedc_top_k_gpu`] for Jordan–Wielandt bidiagonal SVD.
 pub(crate) enum StedcTopKResult {
-    /// Well-separated positive spectrum: `q_dev` holds ONLY the top `top_k` columns (`n x top_k`
-    /// column-major on device, corresponding to `vals[n - top_k .. n]` ascending).
+    /// Well-separated positive spectrum on device: `q_dev` holds ONLY the top `top_k` columns
+    /// (`n x top_k` column-major on device, corresponding to `vals[n - top_k .. n]` ascending).
     TopKDevice { vals: Vec<f64>, q_dev: Handle },
+    /// Well-separated positive spectrum on host in `f32`: `q_host` holds ONLY the top `top_k`
+    /// columns (`n x top_k` column-major on host), enabling fused CPU UV extraction + CPU `ormsb`.
+    TopKHostF32 { vals: Vec<f64>, q_host: Vec<f32> },
+    /// Well-separated positive spectrum on host in `f64`: `q_host` holds ONLY the top `top_k`
+    /// columns (`n x top_k` column-major on host), enabling fused CPU UV extraction + CPU `ormsb`.
+    TopKHostF64 { vals: Vec<f64>, q_host: Vec<f64> },
     /// Small or near-singular/rank-deficient fallback: full `n x n` `Q` on host for MGS completion.
     FullHost { vals: Vec<f64>, q_host: Vec<f64> },
 }
@@ -4315,7 +4783,9 @@ pub(crate) enum StedcTopKResult {
 /// GPU-resident half-spectrum variant of [`tridiag_stedc`] for Jordan–Wielandt bidiagonal SVD:
 /// when the top `top_k` eigenvalues are strictly separated from zero
 /// (`vals[n - top_k] > min_pos_ratio * |vals[n - 1]| > 0`), computes only the top `top_k`
-/// eigenvector columns (2x less root U-build and GEMM work) and returns them on device.
+/// eigenvector columns (2x less root U-build and GEMM work). Returns host-resident `q_host`
+/// when `n / 2 < stedc_gpu_gemm_threshold(client)` so callers can fuse CPU UV extraction +
+/// CPU `ormsb` before a single upload.
 pub(crate) fn tridiag_stedc_top_k_gpu<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     d: &[f64],
@@ -4329,11 +4799,21 @@ pub(crate) fn tridiag_stedc_top_k_gpu<F: Float + CubeElement + num_traits::Float
         return StedcTopKResult::FullHost { vals, q_host };
     }
     let pool = stedc_pool();
-    match run_cuppen_tree::<F>(client, d, e, Some((top_k, min_pos_ratio)), pool) {
+    match run_cuppen_tree::<F>(client, d, e, Some((top_k, min_pos_ratio)), true, pool) {
+        SubtreeResult::HostF32 { d, q, cols_out } => {
+            if cols_out == top_k {
+                StedcTopKResult::TopKHostF32 { vals: d, q_host: q }
+            } else {
+                let q_f64: Vec<f64> = q.iter().map(|&v| v as f64).collect();
+                StedcTopKResult::FullHost {
+                    vals: d,
+                    q_host: q_f64,
+                }
+            }
+        }
         SubtreeResult::Host { d, q, cols_out } => {
             if cols_out == top_k {
-                let q_dev = upload_f64_as_handle::<F>(client, &q, Some(pool));
-                StedcTopKResult::TopKDevice { vals: d, q_dev }
+                StedcTopKResult::TopKHostF64 { vals: d, q_host: q }
             } else {
                 StedcTopKResult::FullHost { vals: d, q_host: q }
             }
@@ -4568,30 +5048,78 @@ fn syevd_impl<F: Float + CubeElement + num_traits::Float>(
                 (vals, None)
             }
             EigJob::ValuesAndVectors => {
-                let uploaded_bt = bt.as_ref().map(|back| {
-                    let up = crate::two_stage::upload_band_back_transform::<F>(client, back);
-                    let _ = client.flush();
-                    up
-                });
+                let will_use_gpu_stedc = n / 2 >= stedc_gpu_gemm_threshold(client);
+                let uploaded_bt = if will_use_gpu_stedc {
+                    bt.as_ref().map(|back| {
+                        let up = crate::two_stage::upload_band_back_transform::<F>(client, back);
+                        let _ = client.flush();
+                        up
+                    })
+                } else {
+                    None
+                };
                 let t_stedc_0 = std::time::Instant::now();
-                let (vals, q_dev) = tridiag_stedc_gpu::<F>(client, &d_f64, &e_f64);
+                let pool = stedc_pool();
+                let stedc_out = run_cuppen_tree::<F>(client, &d_f64, &e_f64, None, true, pool);
                 let t_stedc = if prof {
-                    let _ = crate::context::sync_device(client);
+                    if matches!(stedc_out, SubtreeResult::Device { .. }) {
+                        let _ = crate::context::sync_device(client);
+                    }
                     t_stedc_0.elapsed().as_secs_f64() * 1e3
                 } else {
                     0.0
                 };
-                // Stage 2 back-transform: Q <- Q_2 * Q (wavefront-batched / single-launch SMEM-fused).
+                // Stage 2 back-transform: Q <- Q_2 * Q. When `stedc` completed on host, apply
+                // AVX2 CPU `ormsb` directly on L3-resident `Q` and upload ONCE to device!
                 let t_ormsb_0 = std::time::Instant::now();
-                if let Some(ref uploaded) = uploaded_bt {
-                    crate::two_stage::ormsb_uploaded_gpu::<F>(
-                        client,
-                        uploaded,
-                        q_dev.raw_buf(),
-                        n,
-                        n,
-                    );
-                }
+                let (vals, q_dev) = match stedc_out {
+                    SubtreeResult::HostF32 { d, mut q, .. } => {
+                        if let Some(ref back) = bt {
+                            crate::two_stage::ormsb_cpu_f32(back, &mut q, n, n);
+                        }
+                        let q_h = client.create_from_slice(f32::as_bytes(&q));
+                        (d, DenseMatrix::from_raw_handle(q_h, n, n))
+                    }
+                    SubtreeResult::Host { d, mut q, .. } => {
+                        if core::mem::size_of::<F>() == 4 {
+                            let mut q_f32: Vec<f32> = q.iter().map(|&v| v as f32).collect();
+                            if let Some(ref back) = bt {
+                                crate::two_stage::ormsb_cpu_f32(back, &mut q_f32, n, n);
+                            }
+                            let q_h = client.create_from_slice(f32::as_bytes(&q_f32));
+                            (d, DenseMatrix::from_raw_handle(q_h, n, n))
+                        } else {
+                            if let Some(ref back) = bt {
+                                crate::two_stage::ormsb_cpu_f64(back, &mut q, n, n);
+                            }
+                            let q_h = upload_f64_as_handle::<F>(client, &q, Some(pool));
+                            (d, DenseMatrix::from_raw_handle(q_h, n, n))
+                        }
+                    }
+                    SubtreeResult::Device { d, q, .. } => {
+                        let q_dev = DenseMatrix::from_raw_handle(q, n, n);
+                        if let Some(ref uploaded) = uploaded_bt {
+                            crate::two_stage::ormsb_uploaded_gpu::<F>(
+                                client,
+                                uploaded,
+                                q_dev.raw_buf(),
+                                n,
+                                n,
+                            );
+                        } else if let Some(ref back) = bt {
+                            let up =
+                                crate::two_stage::upload_band_back_transform::<F>(client, back);
+                            crate::two_stage::ormsb_uploaded_gpu::<F>(
+                                client,
+                                &up,
+                                q_dev.raw_buf(),
+                                n,
+                                n,
+                            );
+                        }
+                        (d, q_dev)
+                    }
+                };
                 let t_ormsb = if prof {
                     let _ = crate::context::sync_device(client);
                     t_ormsb_0.elapsed().as_secs_f64() * 1e3
