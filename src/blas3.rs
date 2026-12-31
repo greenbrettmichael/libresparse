@@ -9200,7 +9200,11 @@ pub(crate) fn gemm_submatrix<F: Float + CubeElement + num_traits::Float>(
         return;
     }
 
-    if blocks64 < 64 || (core::mem::size_of::<F>() == 8 && (m <= 32 || n <= 32)) {
+    let min_blocks64 = if hw.plane_size_min < 32 { 8 } else { 64 };
+    if blocks64 < min_blocks64
+        || (hw.plane_size_min < 32 && (m <= 32 || n <= 32))
+        || (core::mem::size_of::<F>() == 8 && (m <= 32 || n <= 32))
+    {
         let grid_x = m.div_ceil(TILE32) as u32;
         let grid_y = n.div_ceil(TILE32) as u32;
         unsafe {

@@ -37,46 +37,51 @@ const BAND_STRIDE: usize = TWO_STAGE_BAND + 1; // 33 (avoids SMEM bank conflicts
 pub(crate) const SY2SB_MIN_N: usize = 97;
 
 // ============================================================================
-// Portable warp-32 sum helper (plane-accelerated on 32-lane GPUs, SMEM fallback otherwise)
+// Portable 8-lane subgroup sum helper (plane-accelerated on plane_dim >= 8 GPUs
+// including Intel Mesa ANV SIMD8/16/32, NVIDIA/AMD/Apple; 3-barrier SMEM on WGSL)
 // ============================================================================
 
+#[inline]
+fn supports_plane8(client: &Client) -> bool {
+    client
+        .features()
+        .plane
+        .contains(cubecl::features::Plane::Ops)
+        && client.properties().hardware.plane_size_min >= 8
+}
+
 #[cube]
-fn warp32_reduce_sum<F: Float>(
+fn group8_reduce_sum<F: Float>(
     val: F,
-    lane: usize,
-    warp: usize,
+    tid: usize,
     sred: &mut Shared<[F]>,
-    #[comptime] use_plane32: bool,
+    #[comptime] use_plane8: bool,
 ) -> F {
-    if comptime!(use_plane32) {
-        plane_sum(val)
+    if comptime!(use_plane8) {
+        let p = UNIT_POS_PLANE;
+        let mut v = val;
+        v = v + plane_shuffle(v, p ^ 4u32);
+        v = v + plane_shuffle(v, p ^ 2u32);
+        v = v + plane_shuffle(v, p ^ 1u32);
+        v
     } else {
-        let base = warp * 32usize;
-        sred[base + lane] = val;
+        let sub = tid & 7usize;
+        let base = (tid >> 3usize) << 3usize;
+        sred[tid] = val;
         sync_cube();
-        if lane < 16usize {
-            sred[base + lane] = sred[base + lane] + sred[base + lane + 16usize];
+        if sub < 4usize {
+            sred[tid] = sred[tid] + sred[tid + 4usize];
         }
         sync_cube();
-        if lane < 8usize {
-            sred[base + lane] = sred[base + lane] + sred[base + lane + 8usize];
+        if sub < 2usize {
+            sred[tid] = sred[tid] + sred[tid + 2usize];
         }
         sync_cube();
-        if lane < 4usize {
-            sred[base + lane] = sred[base + lane] + sred[base + lane + 4usize];
+        if sub == 0usize {
+            sred[tid] = sred[tid] + sred[tid + 1usize];
         }
         sync_cube();
-        if lane < 2usize {
-            sred[base + lane] = sred[base + lane] + sred[base + lane + 2usize];
-        }
-        sync_cube();
-        if lane == 0usize {
-            sred[base] = sred[base] + sred[base + 1usize];
-        }
-        sync_cube();
-        let res = sred[base];
-        sync_cube();
-        res
+        sred[base]
     }
 }
 
@@ -131,7 +136,10 @@ fn copy_sym_full_pad_kernel<F: Float>(
 /// `V` (`pm_pad x jb_pad`) into `vw_panel[:, 0..jb_pad]` and `wv_panel[:, jb_pad..2*jb_pad]`,
 /// writing `tau[k..k+jb]`, and writing upper-triangular `T` (`jb_pad x jb_pad`) to `t_out`.
 ///
-/// All `sync_cube()` calls are unconditionally workgroup-uniform for strict WGSL compliance.
+/// Uses a fused 32×8 single-pass dot product for all remaining panel columns (`c+1..b`) and
+/// compact-WY `V[:, 0..c]^T v_c` simultaneously (0 barriers on `plane_dim >= 8` GPUs including
+/// Intel Mesa ANV SIMD8/16/32; 4 barriers on WGSL). All `sync_cube()` calls are unconditionally
+/// workgroup-uniform for strict WGSL compliance.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn sy2sb_panel_qr_and_t_kernel<F: Float>(
@@ -150,12 +158,12 @@ fn sy2sb_panel_qr_and_t_kernel<F: Float>(
     jb_pad_u32: u32,
     #[comptime] use_plane: bool,
     #[comptime] num_warps: usize,
-    #[comptime] use_plane32: bool,
+    #[comptime] use_plane8: bool,
     #[comptime] sred_len: usize,
 ) {
     let tid = UNIT_POS_X as usize;
-    let lane = tid & 31usize;
-    let warp = tid >> 5usize;
+    let sub_lane = tid & 7usize;
+    let col_grp = tid >> 3usize;
     let m_p = m_p_u32 as usize;
     let pm_pad = pm_pad_u32 as usize;
     let lda = lda_u32 as usize;
@@ -255,29 +263,36 @@ fn sy2sb_panel_qr_and_t_kernel<F: Float>(
         }
         sync_cube();
 
-        // 3. Apply (I - tau_c * v_c * v_c^T) from the left to remaining panel columns c+1..b_cols.
-        let rem_cols = b_cols - (c + 1usize);
-        let dot_steps = (rem_cols + 7usize) / 8usize;
-        let mut step = 0usize;
-        while step < dot_steps {
-            let idx_c = warp + step * 8usize;
-            let mut acc = zero;
-            if tau_c != zero && idx_c < rem_cols {
-                let target_base = (k0 + c + 1usize + idx_c) * lda;
-                let mut r3 = c + lane;
+        // 3. Fused single-pass 32×8 dot products for BOTH:
+        //    - col_grp < c:       V[:, col_grp]^T * v_c  (compact-WY T build)
+        //    - col_grp in c+1..b: v_c^T * A[:, k0 + col_grp] (panel trailing update)
+        let mut acc = zero;
+        if tau_c != zero && col_grp < b_cols && col_grp != c {
+            if col_grp < c {
+                let vq_base = col_grp * pm_pad;
+                let mut r3 = c + sub_lane;
+                while r3 < m_p {
+                    acc = fma(vw_panel[vq_base + r3], vw_panel[v_col_vw + r3], acc);
+                    r3 += 8usize;
+                }
+            } else {
+                let target_base = (k0 + col_grp) * lda;
+                let mut r3 = c + sub_lane;
                 while r3 < m_p {
                     acc = fma(vw_panel[v_col_vw + r3], a[(r0 + r3) + target_base], acc);
-                    r3 += 32usize;
+                    r3 += 8usize;
                 }
             }
-            let d = warp32_reduce_sum::<F>(acc, lane, warp, &mut s_red, use_plane32);
-            if idx_c < rem_cols && lane == 0usize {
-                s_dots[idx_c] = tau_c * d;
-            }
-            step += 1usize;
+        }
+        let d = group8_reduce_sum::<F>(acc, tid, &mut s_red, use_plane8);
+        if sub_lane == 0usize && col_grp < b_cols {
+            s_dots[col_grp] = if col_grp > c { tau_c * d } else { d };
         }
         sync_cube();
 
+        // 4. Simultaneously apply (I - tau_c * v_c * v_c^T) to A[:, k0+c+1..k0+b] AND
+        //    update column c of compact-WY upper-triangular factor T in s_t.
+        let rem_cols = b_cols - (c + 1usize);
         if tau_c != zero && rem_cols > 0usize {
             let rows_rem = m_p - c;
             let total_upd = rows_rem * rem_cols;
@@ -287,46 +302,22 @@ fn sy2sb_panel_qr_and_t_kernel<F: Float>(
                 let dc = u / rows_rem;
                 let r_loc = c + dr;
                 let col_g = k0 + c + 1usize + dc;
-                a[(r0 + r_loc) + col_g * lda] -= vw_panel[v_col_vw + r_loc] * s_dots[dc];
+                a[(r0 + r_loc) + col_g * lda] -=
+                    vw_panel[v_col_vw + r_loc] * s_dots[c + 1usize + dc];
                 u += 256usize;
             }
         }
-        sync_cube();
-
-        // 4. Build column c of compact-WY upper-triangular factor T:
-        //    T[0..c, c] = -tau_c * T[0..c, 0..c] * (V[:, 0..c]^T * v_c), T[c, c] = tau_c.
-        let g_steps = (c + 7usize) / 8usize;
-        let mut gs = 0usize;
-        while gs < g_steps {
-            let q = warp + gs * 8usize;
-            let mut acc = zero;
-            if tau_c != zero && q < c {
-                let vq_base = q * pm_pad;
-                let mut r4 = c + lane;
-                while r4 < m_p {
-                    acc = fma(vw_panel[vq_base + r4], vw_panel[v_col_vw + r4], acc);
-                    r4 += 32usize;
-                }
-            }
-            let d = warp32_reduce_sum::<F>(acc, lane, warp, &mut s_red, use_plane32);
-            if q < c && lane == 0usize {
-                s_dots[q] = d;
-            }
-            gs += 1usize;
-        }
-        sync_cube();
-
         if tid < c {
             let r_t = tid;
-            let mut acc = zero;
+            let mut t_acc = zero;
             if tau_c != zero {
                 let mut q = r_t;
                 while q < c {
-                    acc = fma(s_t[q * BAND_STRIDE + r_t], s_dots[q], acc);
+                    t_acc = fma(s_t[q * BAND_STRIDE + r_t], s_dots[q], t_acc);
                     q += 1usize;
                 }
             }
-            s_t[c * BAND_STRIDE + r_t] = (zero - tau_c) * acc;
+            s_t[c * BAND_STRIDE + r_t] = (zero - tau_c) * t_acc;
         } else if tid == c {
             s_t[c * BAND_STRIDE + c] = tau_c;
         }
@@ -700,8 +691,8 @@ pub(crate) fn sy2sb_gpu<F: Float + CubeElement + num_traits::Float>(
     let tau_dev = DeviceVec::<F>::zeros(client, tau_len);
 
     let (use_plane, num_warps) = plane_reduce_params(client);
-    let use_plane32 = use_plane && num_warps == 8;
-    let sred_len = if use_plane32 { 1usize } else { 256usize };
+    let use_plane8 = supports_plane8(client);
+    let sred_len = if use_plane8 { 1usize } else { 256usize };
 
     let max_pm_pad = (n - b).next_multiple_of(4);
     let vw_panel = DeviceVec::<F>::uninit(client, max_pm_pad * 2 * b);
@@ -749,7 +740,7 @@ pub(crate) fn sy2sb_gpu<F: Float + CubeElement + num_traits::Float>(
                 jb_pad as u32,
                 use_plane,
                 num_warps,
-                use_plane32,
+                use_plane8,
                 sred_len,
             );
         }
@@ -879,37 +870,145 @@ pub(crate) fn sy2sb_gpu<F: Float + CubeElement + num_traits::Float>(
 // Stage 2 (CPU): Pipelined AVX2 Householder Bulge-Chasing (`sb2st`)
 // ============================================================================
 
+/// Cache-line padded atomic counter to prevent cross-core false sharing during pipelined
+/// Stage-2 bulge-chasing (`sb2st_cpu` / `gb2bd_cpu`).
+#[repr(align(64))]
+struct CachePaddedAtomic(AtomicUsize);
+
+/// Native-precision `(V_packed[b*b], T[b*b])` buffer for GPU Stage-2 back-transformation (`ormsb`),
+/// eliminating redundant `v_store -> vt_data -> vt_f32` copies and `f64 <-> f32` conversions.
+pub(crate) enum BandVtData {
+    F32(Vec<f32>),
+    F64(Vec<f64>),
+}
+
 /// Packed compact-WY wavefront schedule for GPU Stage-2 back-transformation (`ormsb`).
 pub(crate) struct BandBackTransform {
-    /// Flat array of `(V_packed[b*b], T[b*b])` pairs in `f64` (cast to `F` on upload).
+    /// Flat array of `(V_packed[b*b], T[b*b])` pairs in native precision (`f32` or `f64`).
     /// Each block occupies `2 * b * b` entries.
-    pub vt_data: Vec<f64>,
+    pub vt_data: BandVtData,
     /// Flat wave metadata `[r0, h, m, blk_idx]` (4 `u32`s per block, ordered by wave).
     pub wave_meta: Vec<u32>,
     /// `(meta_block_offset, num_blocks)` for each wave in execution order `W = 0..num_waves`.
     pub waves: Vec<(usize, usize)>,
 }
 
-/// Raw Householder reflectors recorded during Stage 2 bulge-chasing, indexed by `(p, s)`.
-struct ReflectorGrid {
-    n: usize,
+/// Precomputed wavefront schedule mapping each active `(p, s)` bulge block directly to its final
+/// compacted `blk_idx` in `vt_data` so Stage-2 workers write Householder vectors directly in place.
+struct Stage2Schedule {
     b: usize,
-    p_count: usize,
     s_max: usize,
-    /// Per `(p, s)` block: `b` slots of `(v[0..b], tau)`.
-    /// Flat index for `(p, s, t)` is `((p * s_max + s) * b + t)`.
-    v_store: Vec<f64>, // length: p_count * s_max * b * b
-    tau_store: Vec<f64>, // length: p_count * s_max * b
-    /// Active reflector count `m` (`0..=b`) in block `(p, s)` (written once or derived analytically).
-    has_block: Vec<bool>,
+    /// Cache-line-aligned per-sweep stride (`>= s_max`, multiple of 8 `f64`s = 64 bytes) for
+    /// `tau_store[k * tau_stride + s]`, eliminating cross-core false sharing during bulge-chasing.
+    tau_stride: usize,
+    /// Maps `p * s_max + s` -> compacted `blk_idx` (`u32::MAX` if inactive).
+    block_map: Vec<u32>,
+    /// Active reflector count `m` per compacted `blk_idx`.
+    block_m: Vec<u32>,
+    /// `(p, s)` coordinates per compacted `blk_idx` for indexing `tau_store`.
+    block_ps: Vec<(u32, u32)>,
+    wave_meta: Vec<u32>,
+    waves: Vec<(usize, usize)>,
+    total_blks: usize,
 }
 
-impl ReflectorGrid {
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn build_t_block_f32_avx2(
+    v_out: &[f32],
+    t_out: &mut [f32],
+    tau_store: &[f64],
+    k0: usize,
+    s: usize,
+    tau_stride: usize,
+    m: usize,
+) {
+    use core::arch::x86_64::*;
+    let b = TWO_STAGE_BAND;
+    let vp = v_out.as_ptr();
+    let tp = t_out.as_mut_ptr();
+    let mut g = [0.0f32; TWO_STAGE_BAND];
+
+    for t in 0..m {
+        let tau_t = tau_store[(k0 + t) * tau_stride + s] as f32;
+        if tau_t == 0.0 {
+            continue;
+        }
+        let vt_ptr = unsafe { vp.add(t * b) };
+        for q in 0..t {
+            let shift = t - q;
+            let ov = b - shift;
+            let vq_ptr = unsafe { vp.add(q * b + shift) };
+            let mut acc = _mm256_setzero_ps();
+            let mut j = 0usize;
+            while j + 8 <= ov {
+                unsafe {
+                    acc = _mm256_fmadd_ps(
+                        _mm256_loadu_ps(vq_ptr.add(j)),
+                        _mm256_loadu_ps(vt_ptr.add(j)),
+                        acc,
+                    );
+                }
+                j += 8;
+            }
+            let mut dot = unsafe { hsum256_ps(acc) };
+            while j < ov {
+                unsafe {
+                    dot = (*vq_ptr.add(j)).mul_add(*vt_ptr.add(j), dot);
+                }
+                j += 1;
+            }
+            g[q] = dot;
+        }
+
+        // Column-oriented AXPY: t_col[0..t] = -tau_t * sum_{q=0..t} g[q] * T[0..=q, q].
+        // Since T is upper-triangular with zeros at r > q, iterating q = 0..t touches contiguous
+        // rows 0..t in 4 AVX2 registers!
+        let mut c0 = _mm256_setzero_ps();
+        let mut c1 = _mm256_setzero_ps();
+        let mut c2 = _mm256_setzero_ps();
+        let mut c3 = _mm256_setzero_ps();
+        for q in 0..t {
+            let gq = _mm256_set1_ps(g[q]);
+            let tq = unsafe { tp.add(q * b) };
+            unsafe {
+                c0 = _mm256_fmadd_ps(gq, _mm256_loadu_ps(tq), c0);
+                if q >= 8 {
+                    c1 = _mm256_fmadd_ps(gq, _mm256_loadu_ps(tq.add(8)), c1);
+                }
+                if q >= 16 {
+                    c2 = _mm256_fmadd_ps(gq, _mm256_loadu_ps(tq.add(16)), c2);
+                }
+                if q >= 24 {
+                    c3 = _mm256_fmadd_ps(gq, _mm256_loadu_ps(tq.add(24)), c3);
+                }
+            }
+        }
+        let ntau = _mm256_set1_ps(-tau_t);
+        let td = unsafe { tp.add(t * b) };
+        unsafe {
+            _mm256_storeu_ps(td, _mm256_mul_ps(ntau, c0));
+            if t >= 8 {
+                _mm256_storeu_ps(td.add(8), _mm256_mul_ps(ntau, c1));
+            }
+            if t >= 16 {
+                _mm256_storeu_ps(td.add(16), _mm256_mul_ps(ntau, c2));
+            }
+            if t >= 24 {
+                _mm256_storeu_ps(td.add(24), _mm256_mul_ps(ntau, c3));
+            }
+            *td.add(t) = tau_t;
+        }
+    }
+}
+
+impl Stage2Schedule {
     fn new(n: usize, b: usize) -> Self {
         let p_count = n.saturating_sub(2).div_ceil(b);
         let s_max = n.saturating_sub(1).div_ceil(b);
-        let num_blks = p_count * s_max;
-        let mut has_block = vec![false; num_blks];
+        let tau_stride = s_max.max(1).next_multiple_of(8);
+        let max_wave = p_count + s_max;
+        let mut wave_blocks: Vec<Vec<(usize, usize)>> = vec![Vec::new(); max_wave];
         for p in 0..p_count {
             let k0 = p * b;
             let k_end = (k0 + b).min(n.saturating_sub(2));
@@ -918,56 +1017,29 @@ impl ReflectorGrid {
                 let max_s = (n - 1 - first_i1).div_ceil(b);
                 for s in 0..max_s {
                     if first_i1 + s * b + 1 < n {
-                        has_block[p * s_max + s] = true;
+                        let w = (p_count - 1 - p) + s;
+                        wave_blocks[w].push((p, s));
                     }
                 }
             }
         }
-        Self {
-            n,
-            b,
-            p_count,
-            s_max,
-            v_store: vec![0.0f64; num_blks * b * b],
-            tau_store: vec![0.0f64; num_blks * b],
-            has_block,
-        }
-    }
 
-    /// Build compact-WY `T` matrices in parallel across all active `(p, s)` blocks and arrange
-    /// them into commuting wavefronts `W(p, s) = (P - 1 - p) + s` (ascending `W`).
-    fn build_back_transform(&self, pool: &StedcPool) -> BandBackTransform {
-        let n = self.n;
-        let b = self.b;
-        let bb = b * b;
-        let p_count = self.p_count;
-        let s_max = self.s_max;
-
-        let max_wave = p_count + s_max;
-        let mut wave_blocks: Vec<Vec<(usize, usize)>> = vec![Vec::new(); max_wave];
-        for p in 0..p_count {
-            for s in 0..s_max {
-                if self.has_block[p * s_max + s] {
-                    let w = (p_count - 1 - p) + s;
-                    wave_blocks[w].push((p, s));
-                }
-            }
-        }
-
-        let mut active_blks: Vec<(usize, usize, u32, u32, u32)> = Vec::new();
-        let mut waves: Vec<(usize, usize)> = Vec::new();
-        let mut wave_meta: Vec<u32> = Vec::new();
+        let mut block_map = vec![u32::MAX; p_count * s_max];
+        let cap = p_count * (p_count + 1) / 2;
+        let mut block_m: Vec<u32> = Vec::with_capacity(cap);
+        let mut block_ps: Vec<(u32, u32)> = Vec::with_capacity(cap);
+        let mut waves: Vec<(usize, usize)> = Vec::with_capacity(max_wave);
+        let mut wave_meta: Vec<u32> = Vec::with_capacity(cap * 4);
 
         for wb in &wave_blocks {
             if wb.is_empty() {
                 continue;
             }
-            let wave_off = active_blks.len();
+            let wave_off = block_m.len();
             for &(p, s) in wb {
                 let k0 = p * b;
                 let k_end = (k0 + b).min(n.saturating_sub(2));
                 let r0 = k0 + 1 + s * b;
-                // Count how many reflectors t in 0..(k_end - k0) actually satisfy r0 + t + 1 < n.
                 let mut m = 0usize;
                 for t in 0..(k_end - k0) {
                     if r0 + t + 1 < n {
@@ -978,60 +1050,134 @@ impl ReflectorGrid {
                     continue;
                 }
                 let h = (n - r0).min(m - 1 + b);
-                let blk_idx = active_blks.len() as u32;
-                active_blks.push((p, s, r0 as u32, h as u32, m as u32));
+                let blk_idx = block_m.len() as u32;
+                block_map[p * s_max + s] = blk_idx;
+                block_m.push(m as u32);
+                block_ps.push((p as u32, s as u32));
                 wave_meta.push(r0 as u32);
                 wave_meta.push(h as u32);
                 wave_meta.push(m as u32);
                 wave_meta.push(blk_idx);
             }
-            let wave_cnt = active_blks.len() - wave_off;
+            let wave_cnt = block_m.len() - wave_off;
             if wave_cnt > 0 {
                 waves.push((wave_off, wave_cnt));
             }
         }
 
-        let total_blks = active_blks.len();
-        let mut vt_data = vec![0.0f64; total_blks * 2 * bb];
-        let vt_ptr = vt_data.as_mut_ptr() as usize;
-        let v_src = &self.v_store;
-        let tau_src = &self.tau_store;
-        let blks_ref = &active_blks;
+        let total_blks = block_m.len();
+        Self {
+            b,
+            s_max,
+            tau_stride,
+            block_map,
+            block_m,
+            block_ps,
+            wave_meta,
+            waves,
+            total_blks,
+        }
+    }
 
-        // Build (V_packed, T) for every block in parallel.
-        // Recall Q_blk = H_0 * H_1 * ... * H_{m-1} = I - V * T * V^T with upper-triangular T:
-        //   T[t, t] = tau_t
-        //   T[0..t, t] = -tau_t * T[0..t, 0..t] * (V[:, 0..t]^T * v_t)
-        // where reflector t lives in local rows [t .. t + b) with packed entries v_t[0..b].
-        pool.parallel_for(total_blks, |bi| {
-            let (p, s, _r0, _h, m_u32) = blks_ref[bi];
-            let m = m_u32 as usize;
-            let blk_base = (p * s_max + s) * b;
+    /// Build compact-WY upper-triangular `T` matrices in place inside `vt_data` (`f32`) from
+    /// already-packed `V_packed` slices and per-sweep `tau_store`.
+    fn build_t_f32(&self, vt_data: &mut [f32], tau_store: &[f64], pool: &StedcPool) {
+        let b = self.b;
+        let bb = b * b;
+        let tau_stride = self.tau_stride;
+        let vt_ptr = vt_data.as_mut_ptr() as usize;
+        let block_m_ref = &self.block_m;
+        let block_ps_ref = &self.block_ps;
+        let use_avx2 = {
+            #[cfg(target_arch = "x86_64")]
+            {
+                b == TWO_STAGE_BAND
+                    && std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("fma")
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                false
+            }
+        };
+        pool.parallel_for(self.total_blks, |bi| {
+            let m = block_m_ref[bi] as usize;
+            let (p, s) = block_ps_ref[bi];
+            let k0 = (p as usize) * b;
+            let s = s as usize;
             let dst_base = bi * 2 * bb;
-            // SAFETY: each `bi` writes to a disjoint `2 * bb` slice of `vt_data`.
+            // SAFETY: each `bi` exclusively accesses its disjoint `2 * bb` slice.
+            let dst = unsafe {
+                core::slice::from_raw_parts_mut((vt_ptr as *mut f32).add(dst_base), 2 * bb)
+            };
+            let (v_out, t_out) = dst.split_at_mut(bb);
+
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                unsafe {
+                    build_t_block_f32_avx2(v_out, t_out, tau_store, k0, s, tau_stride, m);
+                }
+                return;
+            }
+            let _ = use_avx2;
+
+            let mut g = [0.0f32; TWO_STAGE_BAND];
+            for t in 0..m {
+                let tau_t = tau_store[(k0 + t) * tau_stride + s] as f32;
+                if tau_t == 0.0 {
+                    continue;
+                }
+                let vt = &v_out[t * b..(t + 1) * b];
+                for q in 0..t {
+                    let shift = t - q;
+                    let ov = b - shift;
+                    let vq = &v_out[q * b + shift..q * b + b];
+                    let mut dot = 0.0f32;
+                    for j in 0..ov {
+                        dot = vq[j].mul_add(vt[j], dot);
+                    }
+                    g[q] = dot;
+                }
+                for r in 0..t {
+                    let mut acc = 0.0f32;
+                    for q in r..t {
+                        acc = t_out[q * b + r].mul_add(g[q], acc);
+                    }
+                    t_out[t * b + r] = -tau_t * acc;
+                }
+                t_out[t * b + t] = tau_t;
+            }
+        });
+    }
+
+    /// Build compact-WY upper-triangular `T` matrices in place inside `vt_data` (`f64`) from
+    /// already-packed `V_packed` slices and per-sweep `tau_store`.
+    fn build_t_f64(&self, vt_data: &mut [f64], tau_store: &[f64], pool: &StedcPool) {
+        let b = self.b;
+        let bb = b * b;
+        let tau_stride = self.tau_stride;
+        let vt_ptr = vt_data.as_mut_ptr() as usize;
+        let block_m_ref = &self.block_m;
+        let block_ps_ref = &self.block_ps;
+        pool.parallel_for(self.total_blks, |bi| {
+            let m = block_m_ref[bi] as usize;
+            let (p, s) = block_ps_ref[bi];
+            let k0 = (p as usize) * b;
+            let s = s as usize;
+            let dst_base = bi * 2 * bb;
+            // SAFETY: each `bi` exclusively accesses its disjoint `2 * bb` slice.
             let dst = unsafe {
                 core::slice::from_raw_parts_mut((vt_ptr as *mut f64).add(dst_base), 2 * bb)
             };
             let (v_out, t_out) = dst.split_at_mut(bb);
 
-            // Copy V_packed (column-major b x b: col t is reflector t).
-            for t in 0..m {
-                let src_off = (blk_base + t) * b;
-                v_out[t * b..(t + 1) * b].copy_from_slice(&v_src[src_off..src_off + b]);
-            }
-
-            // Compute upper-triangular T (column-major b x b).
             let mut g = [0.0f64; TWO_STAGE_BAND];
             for t in 0..m {
-                let tau_t = tau_src[blk_base + t];
+                let tau_t = tau_store[(k0 + t) * tau_stride + s];
                 if tau_t == 0.0 {
                     continue;
                 }
                 let vt = &v_out[t * b..(t + 1) * b];
-                // Dot products g[q] = V[:, q]^T * V[:, t] for q = 0..t.
-                // V[:, q] spans local rows [q .. q + b), V[:, t] spans [t .. t + b).
-                // Overlap is rows [t .. q + b): local index in q is (t - q) + j, in t is j,
-                // for j = 0 .. b - (t - q).
                 for q in 0..t {
                     let shift = t - q;
                     let ov = b - shift;
@@ -1052,13 +1198,33 @@ impl ReflectorGrid {
                 t_out[t * b + t] = tau_t;
             }
         });
-
-        BandBackTransform {
-            vt_data,
-            wave_meta,
-            waves,
-        }
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn hsum256_ps(v: core::arch::x86_64::__m256) -> f32 {
+    use core::arch::x86_64::*;
+    let hi = _mm256_extractf128_ps::<1>(v);
+    let lo = _mm256_castps256_ps128(v);
+    let s = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(s);
+    let s2 = _mm_add_ps(s, shuf);
+    let hi64 = _mm_movehl_ps(shuf, s2);
+    _mm_cvtss_f32(_mm_add_ss(s2, hi64))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn hsum256_pd(v: core::arch::x86_64::__m256d) -> f64 {
+    use core::arch::x86_64::*;
+    let hi = _mm256_extractf128_pd::<1>(v);
+    let lo = _mm256_castpd256_pd128(v);
+    let s = _mm_add_pd(lo, hi);
+    let hi64 = _mm_unpackhi_pd(s, s);
+    _mm_cvtsd_f64(_mm_add_sd(s, hi64))
 }
 
 /// Core inner step of `sb2st` bulge-chasing in `f64` for sweep `k`, bulge index `s`.
@@ -1076,9 +1242,8 @@ unsafe fn sb2st_step_f64(
     s: usize,
     d_out: *mut f64,
     e_out: *mut f64,
-    v_store_ptr: *mut f64,
-    tau_store_ptr: *mut f64,
-    slot_idx: usize,
+    v_dst_ptr: *mut f64,
+    tau_dst_ptr: *mut f64,
     record_vecs: bool,
 ) {
     let i1 = k + 1 + s * b;
@@ -1086,7 +1251,6 @@ unsafe fn sb2st_step_f64(
         return;
     }
     if s == 0 {
-        // SAFETY: sweep `k` exclusively owns column `k`.
         unsafe {
             *d_out.add(k) = *ab_ptr.add(k * ld_ab);
         }
@@ -1103,9 +1267,8 @@ unsafe fn sb2st_step_f64(
     }
 
     let col_elim = if s == 0 { k } else { i1 - b };
-    let elim_off = i1 - col_elim; // 1 for s==0, b for s>=1
+    let elim_off = i1 - col_elim;
 
-    // 1. Compute Householder reflector (v[0..len], tau) on column `col_elim` rows `i1..i2`.
     let mut v = [0.0f64; TWO_STAGE_BAND];
     let mut p_vec = [0.0f64; TWO_STAGE_BAND];
     let mut w_vec = [0.0f64; TWO_STAGE_BAND];
@@ -1157,22 +1320,18 @@ unsafe fn sb2st_step_f64(
         }
     };
 
-    if record_vecs {
-        unsafe {
-            *tau_store_ptr.add(slot_idx) = tau;
-            let v_dst = core::slice::from_raw_parts_mut(v_store_ptr.add(slot_idx * b), b);
-            v_dst[..len].copy_from_slice(&v[..len]);
-            for slot in &mut v_dst[len..b] {
-                *slot = 0.0;
-            }
-        }
-    }
-
     if tau == 0.0 {
         return;
     }
 
-    // 2. Left Householder update on remaining bulge columns `col_elim + 1 .. i1` (only when s >= 1).
+    if record_vecs {
+        unsafe {
+            *tau_dst_ptr = tau;
+            let v_dst = core::slice::from_raw_parts_mut(v_dst_ptr, len);
+            v_dst.copy_from_slice(&v[..len]);
+        }
+    }
+
     if s >= 1 {
         for c in (col_elim + 1)..i1 {
             let off = i1 - c;
@@ -1188,10 +1347,6 @@ unsafe fn sb2st_step_f64(
         }
     }
 
-    // 3. Two-sided symmetric update on lower diagonal block B[i1..i2, i1..i2].
-    for r in 0..len {
-        p_vec[r] = 0.0;
-    }
     for j in 0..len {
         let col_len = len - j;
         let col = unsafe { core::slice::from_raw_parts(ab_ptr.add((i1 + j) * ld_ab), col_len) };
@@ -1225,13 +1380,9 @@ unsafe fn sb2st_step_f64(
         }
     }
 
-    // 4. Right Householder update on next bulge block B[i2..i3, i1..i2].
     if i2 < n {
         let i3 = (i2 + b).min(n);
         let rows = i3 - i2;
-        for r in 0..rows {
-            y_vec[r] = 0.0;
-        }
         for j in 0..len {
             let c = i1 + j;
             let off = i2 - c;
@@ -1265,31 +1416,352 @@ unsafe fn sb2st_step_f64_avx2(
     s: usize,
     d_out: *mut f64,
     e_out: *mut f64,
-    v_store_ptr: *mut f64,
-    tau_store_ptr: *mut f64,
-    slot_idx: usize,
+    v_dst_ptr: *mut f64,
+    tau_dst_ptr: *mut f64,
     record_vecs: bool,
 ) {
+    use core::arch::x86_64::*;
+
+    let i1 = k + 1 + s * b;
+    if i1 >= n {
+        return;
+    }
+    let i2 = (i1 + b).min(n);
+    let len = i2 - i1;
+    if len != TWO_STAGE_BAND || b != TWO_STAGE_BAND {
+        unsafe {
+            sb2st_step_f64(
+                ab_ptr,
+                ld_ab,
+                n,
+                b,
+                k,
+                s,
+                d_out,
+                e_out,
+                v_dst_ptr,
+                tau_dst_ptr,
+                record_vecs,
+            );
+        }
+        return;
+    }
+    if s == 0 {
+        unsafe {
+            *d_out.add(k) = *ab_ptr.add(k * ld_ab);
+        }
+    }
+
+    let col_elim = if s == 0 { k } else { i1 - 32 };
+    let elim_off = i1 - col_elim;
+    let elim_ptr = unsafe { ab_ptr.add(col_elim * ld_ab + elim_off) };
+
+    let mut v = [0.0f64; 36];
+    let mut p_vec = [0.0f64; 36];
+    let mut w_vec = [0.0f64; 36];
+
+    let mut max_abs = 0.0f64;
+    for r in 0..32 {
+        let a = unsafe { (*elim_ptr.add(r)).abs() };
+        if a > max_abs {
+            max_abs = a;
+        }
+    }
+    let tau = if max_abs == 0.0 {
+        if s == 0 {
+            unsafe { *e_out.add(k) = 0.0 };
+        }
+        0.0
+    } else {
+        let inv_max = 1.0 / max_abs;
+        let mut tail_sq = 0.0f64;
+        for r in 1..32 {
+            let xs = unsafe { *elim_ptr.add(r) } * inv_max;
+            tail_sq = xs.mul_add(xs, tail_sq);
+        }
+        let alpha = unsafe { *elim_ptr };
+        if tail_sq == 0.0 {
+            if s == 0 {
+                unsafe { *e_out.add(k) = alpha };
+            }
+            0.0
+        } else {
+            let alpha_s = alpha * inv_max;
+            let norm = max_abs * (alpha_s * alpha_s + tail_sq).sqrt();
+            let beta = if alpha >= 0.0 { -norm } else { norm };
+            let tau_val = (beta - alpha) / beta;
+            let inv_denom = 1.0 / (alpha - beta);
+            let inv_v = _mm256_set1_pd(inv_denom);
+            let z_v = _mm256_setzero_pd();
+            unsafe {
+                for blk in 0..8 {
+                    let off = blk * 4;
+                    let x = _mm256_loadu_pd(elim_ptr.add(off));
+                    _mm256_storeu_pd(v.as_mut_ptr().add(off), _mm256_mul_pd(x, inv_v));
+                    _mm256_storeu_pd(elim_ptr.add(off), z_v);
+                }
+                *elim_ptr = beta;
+                v[0] = 1.0;
+                if s == 0 {
+                    *e_out.add(k) = beta;
+                }
+            }
+            tau_val
+        }
+    };
+
+    if tau == 0.0 {
+        return;
+    }
+
+    let vp = v.as_ptr();
+    let v0 = unsafe { _mm256_loadu_pd(vp) };
+    let v1 = unsafe { _mm256_loadu_pd(vp.add(4)) };
+    let v2 = unsafe { _mm256_loadu_pd(vp.add(8)) };
+    let v3 = unsafe { _mm256_loadu_pd(vp.add(12)) };
+    let v4 = unsafe { _mm256_loadu_pd(vp.add(16)) };
+    let v5 = unsafe { _mm256_loadu_pd(vp.add(20)) };
+    let v6 = unsafe { _mm256_loadu_pd(vp.add(24)) };
+    let v7 = unsafe { _mm256_loadu_pd(vp.add(28)) };
+
+    if record_vecs {
+        unsafe {
+            *tau_dst_ptr = tau;
+            _mm256_storeu_pd(v_dst_ptr, v0);
+            _mm256_storeu_pd(v_dst_ptr.add(4), v1);
+            _mm256_storeu_pd(v_dst_ptr.add(8), v2);
+            _mm256_storeu_pd(v_dst_ptr.add(12), v3);
+            _mm256_storeu_pd(v_dst_ptr.add(16), v4);
+            _mm256_storeu_pd(v_dst_ptr.add(20), v5);
+            _mm256_storeu_pd(v_dst_ptr.add(24), v6);
+            _mm256_storeu_pd(v_dst_ptr.add(28), v7);
+        }
+    }
+
+    // 2. Left Householder update on remaining bulge columns `col_elim + 1 .. i1`.
+    if s >= 1 {
+        for c in (col_elim + 1)..i1 {
+            let col_p = unsafe { ab_ptr.add(c * ld_ab + (i1 - c)) };
+            unsafe {
+                let c0 = _mm256_loadu_pd(col_p);
+                let c1 = _mm256_loadu_pd(col_p.add(4));
+                let c2 = _mm256_loadu_pd(col_p.add(8));
+                let c3 = _mm256_loadu_pd(col_p.add(12));
+                let c4 = _mm256_loadu_pd(col_p.add(16));
+                let c5 = _mm256_loadu_pd(col_p.add(20));
+                let c6 = _mm256_loadu_pd(col_p.add(24));
+                let c7 = _mm256_loadu_pd(col_p.add(28));
+
+                let mut d0 = _mm256_mul_pd(v0, c0);
+                let mut d1 = _mm256_mul_pd(v1, c1);
+                d0 = _mm256_fmadd_pd(v2, c2, d0);
+                d1 = _mm256_fmadd_pd(v3, c3, d1);
+                d0 = _mm256_fmadd_pd(v4, c4, d0);
+                d1 = _mm256_fmadd_pd(v5, c5, d1);
+                d0 = _mm256_fmadd_pd(v6, c6, d0);
+                d1 = _mm256_fmadd_pd(v7, c7, d1);
+                let dot = hsum256_pd(_mm256_add_pd(d0, d1));
+                let sc = _mm256_set1_pd(-tau * dot);
+
+                _mm256_storeu_pd(col_p, _mm256_fmadd_pd(sc, v0, c0));
+                _mm256_storeu_pd(col_p.add(4), _mm256_fmadd_pd(sc, v1, c1));
+                _mm256_storeu_pd(col_p.add(8), _mm256_fmadd_pd(sc, v2, c2));
+                _mm256_storeu_pd(col_p.add(12), _mm256_fmadd_pd(sc, v3, c3));
+                _mm256_storeu_pd(col_p.add(16), _mm256_fmadd_pd(sc, v4, c4));
+                _mm256_storeu_pd(col_p.add(20), _mm256_fmadd_pd(sc, v5, c5));
+                _mm256_storeu_pd(col_p.add(24), _mm256_fmadd_pd(sc, v6, c6));
+                _mm256_storeu_pd(col_p.add(28), _mm256_fmadd_pd(sc, v7, c7));
+            }
+        }
+    }
+
+    // 3. Two-sided symmetric update on lower diagonal block B[i1..i1+32, i1..i1+32].
+    // `v[32..36]` and `w_vec[32..36]` stay zero so 4-wide loads/updates need no scalar tails.
+    let pp = p_vec.as_mut_ptr();
+    for j in 0..32 {
+        let col_len = 32 - j;
+        let col_p = unsafe { ab_ptr.add((i1 + j) * ld_ab) };
+        let vj = v[j];
+        let vj_v = _mm256_set1_pd(vj);
+        let mut pj_v = _mm256_setzero_pd();
+        let mut pj = unsafe { (*col_p).mul_add(vj, *pp.add(j)) };
+        let mut t = 1usize;
+        while t < col_len {
+            unsafe {
+                let a_v = _mm256_loadu_pd(col_p.add(t));
+                let vv = _mm256_loadu_pd(vp.add(j + t));
+                let pv = _mm256_loadu_pd(pp.add(j + t));
+                pj_v = _mm256_fmadd_pd(a_v, vv, pj_v);
+                _mm256_storeu_pd(pp.add(j + t), _mm256_fmadd_pd(a_v, vj_v, pv));
+            }
+            t += 4;
+        }
+        pj += unsafe { hsum256_pd(pj_v) };
+        unsafe {
+            *pp.add(j) = pj;
+        }
+    }
+
+    let tau_v = _mm256_set1_pd(tau);
     unsafe {
-        sb2st_step_f64(
-            ab_ptr,
-            ld_ab,
-            n,
-            b,
-            k,
-            s,
-            d_out,
-            e_out,
-            v_store_ptr,
-            tau_store_ptr,
-            slot_idx,
-            record_vecs,
-        );
+        let p0 = _mm256_mul_pd(tau_v, _mm256_loadu_pd(pp));
+        let p1 = _mm256_mul_pd(tau_v, _mm256_loadu_pd(pp.add(4)));
+        let p2 = _mm256_mul_pd(tau_v, _mm256_loadu_pd(pp.add(8)));
+        let p3 = _mm256_mul_pd(tau_v, _mm256_loadu_pd(pp.add(12)));
+        let p4 = _mm256_mul_pd(tau_v, _mm256_loadu_pd(pp.add(16)));
+        let p5 = _mm256_mul_pd(tau_v, _mm256_loadu_pd(pp.add(20)));
+        let p6 = _mm256_mul_pd(tau_v, _mm256_loadu_pd(pp.add(24)));
+        let p7 = _mm256_mul_pd(tau_v, _mm256_loadu_pd(pp.add(28)));
+
+        let mut s0 = _mm256_mul_pd(p0, v0);
+        let mut s1 = _mm256_mul_pd(p1, v1);
+        s0 = _mm256_fmadd_pd(p2, v2, s0);
+        s1 = _mm256_fmadd_pd(p3, v3, s1);
+        s0 = _mm256_fmadd_pd(p4, v4, s0);
+        s1 = _mm256_fmadd_pd(p5, v5, s1);
+        s0 = _mm256_fmadd_pd(p6, v6, s0);
+        s1 = _mm256_fmadd_pd(p7, v7, s1);
+        let pv = hsum256_pd(_mm256_add_pd(s0, s1));
+        let aw = _mm256_set1_pd(-0.5 * tau * pv);
+        let wp = w_vec.as_mut_ptr();
+        _mm256_storeu_pd(wp, _mm256_fmadd_pd(aw, v0, p0));
+        _mm256_storeu_pd(wp.add(4), _mm256_fmadd_pd(aw, v1, p1));
+        _mm256_storeu_pd(wp.add(8), _mm256_fmadd_pd(aw, v2, p2));
+        _mm256_storeu_pd(wp.add(12), _mm256_fmadd_pd(aw, v3, p3));
+        _mm256_storeu_pd(wp.add(16), _mm256_fmadd_pd(aw, v4, p4));
+        _mm256_storeu_pd(wp.add(20), _mm256_fmadd_pd(aw, v5, p5));
+        _mm256_storeu_pd(wp.add(24), _mm256_fmadd_pd(aw, v6, p6));
+        _mm256_storeu_pd(wp.add(28), _mm256_fmadd_pd(aw, v7, p7));
+    }
+
+    let wp = w_vec.as_ptr();
+    for j in 0..32 {
+        let col_len = 32 - j;
+        let col_p = unsafe { ab_ptr.add((i1 + j) * ld_ab) };
+        let neg_wj = -w_vec[j];
+        let neg_vj = -v[j];
+        let nwj_v = _mm256_set1_pd(neg_wj);
+        let nvj_v = _mm256_set1_pd(neg_vj);
+        let mut t = 0usize;
+        while t < col_len {
+            unsafe {
+                let cur = _mm256_loadu_pd(col_p.add(t));
+                let vv = _mm256_loadu_pd(vp.add(j + t));
+                let wv = _mm256_loadu_pd(wp.add(j + t));
+                let res = _mm256_fmadd_pd(nvj_v, wv, _mm256_fmadd_pd(nwj_v, vv, cur));
+                _mm256_storeu_pd(col_p.add(t), res);
+            }
+            t += 4;
+        }
+    }
+
+    // 4. Right Householder update on next bulge block B[i2..i3, i1..i2].
+    if i2 < n {
+        let i3 = (i2 + 32).min(n);
+        let rows = i3 - i2;
+        if rows == 32 {
+            let mut y0 = _mm256_setzero_pd();
+            let mut y1 = _mm256_setzero_pd();
+            let mut y2 = _mm256_setzero_pd();
+            let mut y3 = _mm256_setzero_pd();
+            let mut y4 = _mm256_setzero_pd();
+            let mut y5 = _mm256_setzero_pd();
+            let mut y6 = _mm256_setzero_pd();
+            let mut y7 = _mm256_setzero_pd();
+            for j in 0..32 {
+                let col_p = unsafe { ab_ptr.add((i1 + j) * ld_ab + (32 - j)) };
+                let vj = _mm256_set1_pd(v[j]);
+                unsafe {
+                    y0 = _mm256_fmadd_pd(vj, _mm256_loadu_pd(col_p), y0);
+                    y1 = _mm256_fmadd_pd(vj, _mm256_loadu_pd(col_p.add(4)), y1);
+                    y2 = _mm256_fmadd_pd(vj, _mm256_loadu_pd(col_p.add(8)), y2);
+                    y3 = _mm256_fmadd_pd(vj, _mm256_loadu_pd(col_p.add(12)), y3);
+                    y4 = _mm256_fmadd_pd(vj, _mm256_loadu_pd(col_p.add(16)), y4);
+                    y5 = _mm256_fmadd_pd(vj, _mm256_loadu_pd(col_p.add(20)), y5);
+                    y6 = _mm256_fmadd_pd(vj, _mm256_loadu_pd(col_p.add(24)), y6);
+                    y7 = _mm256_fmadd_pd(vj, _mm256_loadu_pd(col_p.add(28)), y7);
+                }
+            }
+            for j in 0..32 {
+                let col_p = unsafe { ab_ptr.add((i1 + j) * ld_ab + (32 - j)) };
+                let ntv = _mm256_set1_pd(-tau * v[j]);
+                unsafe {
+                    _mm256_storeu_pd(col_p, _mm256_fmadd_pd(ntv, y0, _mm256_loadu_pd(col_p)));
+                    _mm256_storeu_pd(
+                        col_p.add(4),
+                        _mm256_fmadd_pd(ntv, y1, _mm256_loadu_pd(col_p.add(4))),
+                    );
+                    _mm256_storeu_pd(
+                        col_p.add(8),
+                        _mm256_fmadd_pd(ntv, y2, _mm256_loadu_pd(col_p.add(8))),
+                    );
+                    _mm256_storeu_pd(
+                        col_p.add(12),
+                        _mm256_fmadd_pd(ntv, y3, _mm256_loadu_pd(col_p.add(12))),
+                    );
+                    _mm256_storeu_pd(
+                        col_p.add(16),
+                        _mm256_fmadd_pd(ntv, y4, _mm256_loadu_pd(col_p.add(16))),
+                    );
+                    _mm256_storeu_pd(
+                        col_p.add(20),
+                        _mm256_fmadd_pd(ntv, y5, _mm256_loadu_pd(col_p.add(20))),
+                    );
+                    _mm256_storeu_pd(
+                        col_p.add(24),
+                        _mm256_fmadd_pd(ntv, y6, _mm256_loadu_pd(col_p.add(24))),
+                    );
+                    _mm256_storeu_pd(
+                        col_p.add(28),
+                        _mm256_fmadd_pd(ntv, y7, _mm256_loadu_pd(col_p.add(28))),
+                    );
+                }
+            }
+        } else {
+            let mut y_vec = [0.0f64; 32];
+            for j in 0..32 {
+                let col_p = unsafe { ab_ptr.add((i1 + j) * ld_ab + (32 - j)) };
+                let vj = v[j];
+                let vj_v = _mm256_set1_pd(vj);
+                let mut r = 0usize;
+                while r + 4 <= rows {
+                    unsafe {
+                        let yv = _mm256_loadu_pd(y_vec.as_ptr().add(r));
+                        let cv = _mm256_loadu_pd(col_p.add(r));
+                        _mm256_storeu_pd(y_vec.as_mut_ptr().add(r), _mm256_fmadd_pd(vj_v, cv, yv));
+                    }
+                    r += 4;
+                }
+                while r < rows {
+                    y_vec[r] = vj.mul_add(unsafe { *col_p.add(r) }, y_vec[r]);
+                    r += 1;
+                }
+            }
+            for j in 0..32 {
+                let col_p = unsafe { ab_ptr.add((i1 + j) * ld_ab + (32 - j)) };
+                let neg_tv = -tau * v[j];
+                let ntv_v = _mm256_set1_pd(neg_tv);
+                let mut r = 0usize;
+                while r + 4 <= rows {
+                    unsafe {
+                        let yv = _mm256_loadu_pd(y_vec.as_ptr().add(r));
+                        let cv = _mm256_loadu_pd(col_p.add(r));
+                        _mm256_storeu_pd(col_p.add(r), _mm256_fmadd_pd(ntv_v, yv, cv));
+                    }
+                    r += 4;
+                }
+                while r < rows {
+                    unsafe {
+                        *col_p.add(r) = neg_tv.mul_add(y_vec[r], *col_p.add(r));
+                    }
+                    r += 1;
+                }
+            }
+        }
     }
 }
 
-/// Core inner step of `sb2st` bulge-chasing in `f32` (8-wide AVX2 FMA) with `f64` Householder
-/// scalar norm/tau, for `f32` `syevd`/`sygvd`.
+/// Core inner step of `sb2st` bulge-chasing in `f32` with `f64` Householder scalar norm/tau.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn sb2st_step_f32(
@@ -1301,9 +1773,8 @@ unsafe fn sb2st_step_f32(
     s: usize,
     d_out: *mut f64,
     e_out: *mut f64,
-    v_store_ptr: *mut f64,
-    tau_store_ptr: *mut f64,
-    slot_idx: usize,
+    v_dst_ptr: *mut f32,
+    tau_dst_ptr: *mut f64,
     record_vecs: bool,
 ) {
     let i1 = k + 1 + s * b;
@@ -1380,22 +1851,18 @@ unsafe fn sb2st_step_f32(
         }
     };
 
-    if record_vecs {
-        unsafe {
-            *tau_store_ptr.add(slot_idx) = tau64;
-            let v_dst = core::slice::from_raw_parts_mut(v_store_ptr.add(slot_idx * b), b);
-            for r in 0..len {
-                v_dst[r] = v[r] as f64;
-            }
-            for slot in &mut v_dst[len..b] {
-                *slot = 0.0;
-            }
-        }
-    }
-
     if tau64 == 0.0 {
         return;
     }
+
+    if record_vecs {
+        unsafe {
+            *tau_dst_ptr = tau64;
+            let v_dst = core::slice::from_raw_parts_mut(v_dst_ptr, len);
+            v_dst.copy_from_slice(&v[..len]);
+        }
+    }
+
     let tau = tau64 as f32;
 
     if s >= 1 {
@@ -1413,9 +1880,6 @@ unsafe fn sb2st_step_f32(
         }
     }
 
-    for r in 0..len {
-        p_vec[r] = 0.0f32;
-    }
     for j in 0..len {
         let col_len = len - j;
         let col = unsafe { core::slice::from_raw_parts(ab_ptr.add((i1 + j) * ld_ab), col_len) };
@@ -1452,9 +1916,6 @@ unsafe fn sb2st_step_f32(
     if i2 < n {
         let i3 = (i2 + b).min(n);
         let rows = i3 - i2;
-        for r in 0..rows {
-            y_vec[r] = 0.0f32;
-        }
         for j in 0..len {
             let c = i1 + j;
             let off = i2 - c;
@@ -1488,32 +1949,523 @@ unsafe fn sb2st_step_f32_avx2(
     s: usize,
     d_out: *mut f64,
     e_out: *mut f64,
-    v_store_ptr: *mut f64,
-    tau_store_ptr: *mut f64,
-    slot_idx: usize,
+    v_dst_ptr: *mut f32,
+    tau_dst_ptr: *mut f64,
     record_vecs: bool,
 ) {
+    use core::arch::x86_64::*;
+
+    let i1 = k + 1 + s * b;
+    if i1 >= n {
+        return;
+    }
+    let i2 = (i1 + b).min(n);
+    let len = i2 - i1;
+    if len != TWO_STAGE_BAND || b != TWO_STAGE_BAND {
+        unsafe {
+            sb2st_step_f32(
+                ab_ptr,
+                ld_ab,
+                n,
+                b,
+                k,
+                s,
+                d_out,
+                e_out,
+                v_dst_ptr,
+                tau_dst_ptr,
+                record_vecs,
+            );
+        }
+        return;
+    }
+    if s == 0 {
+        unsafe {
+            *d_out.add(k) = (*ab_ptr.add(k * ld_ab)) as f64;
+        }
+    }
+
+    let col_elim = if s == 0 { k } else { i1 - 32 };
+    let elim_off = i1 - col_elim;
+    let elim_ptr = unsafe { ab_ptr.add(col_elim * ld_ab + elim_off) };
+
+    let mut v = [0.0f32; 40];
+    let mut p_vec = [0.0f32; 40];
+    let mut w_vec = [0.0f32; 40];
+
+    // 1. Householder reflector (f64 scalar norm/tau, AVX2 vector scale & clear).
+    let sign_mask = _mm256_set1_ps(-0.0f32);
+    let (e0, e1, e2, e3) = unsafe {
+        (
+            _mm256_loadu_ps(elim_ptr),
+            _mm256_loadu_ps(elim_ptr.add(8)),
+            _mm256_loadu_ps(elim_ptr.add(16)),
+            _mm256_loadu_ps(elim_ptr.add(24)),
+        )
+    };
+    let m01 = _mm256_max_ps(
+        _mm256_andnot_ps(sign_mask, e0),
+        _mm256_andnot_ps(sign_mask, e1),
+    );
+    let m23 = _mm256_max_ps(
+        _mm256_andnot_ps(sign_mask, e2),
+        _mm256_andnot_ps(sign_mask, e3),
+    );
+    let m_all = _mm256_max_ps(m01, m23);
+    let m_hi = _mm256_extractf128_ps::<1>(m_all);
+    let m_lo = _mm256_castps256_ps128(m_all);
+    let m4 = _mm_max_ps(m_lo, m_hi);
+    let m2 = _mm_max_ps(m4, _mm_movehdup_ps(m4));
+    let m1 = _mm_max_ss(m2, _mm_movehl_ps(m2, m2));
+    let max_abs = _mm_cvtss_f32(m1) as f64;
+
+    let tau64 = if max_abs == 0.0 {
+        if s == 0 {
+            unsafe { *e_out.add(k) = 0.0 };
+        }
+        0.0
+    } else {
+        let inv_max = 1.0 / max_abs;
+        let inv_f = _mm256_set1_ps(inv_max as f32);
+        let s0 = _mm256_mul_ps(e0, inv_f);
+        let s1 = _mm256_mul_ps(e1, inv_f);
+        let s2 = _mm256_mul_ps(e2, inv_f);
+        let s3 = _mm256_mul_ps(e3, inv_f);
+        let sq0 = _mm256_fmadd_ps(s2, s2, _mm256_mul_ps(s0, s0));
+        let sq1 = _mm256_fmadd_ps(s3, s3, _mm256_mul_ps(s1, s1));
+        let total_sq = unsafe { hsum256_ps(_mm256_add_ps(sq0, sq1)) } as f64;
+        let alpha = unsafe { *elim_ptr } as f64;
+        let alpha_s = alpha * inv_max;
+        let tail_sq = (total_sq - alpha_s * alpha_s).max(0.0);
+        if tail_sq <= 1e-30 {
+            // Recompute exact f64 tail_sq only when near-zero to avoid cancellation.
+            let mut exact_tail = 0.0f64;
+            for r in 1..32 {
+                let xs = (unsafe { *elim_ptr.add(r) } as f64) * inv_max;
+                exact_tail = xs.mul_add(xs, exact_tail);
+            }
+            if exact_tail == 0.0 {
+                if s == 0 {
+                    unsafe { *e_out.add(k) = alpha };
+                }
+                0.0
+            } else {
+                let norm = max_abs * (alpha_s * alpha_s + exact_tail).sqrt();
+                let beta = if alpha >= 0.0 { -norm } else { norm };
+                let tau_val = (beta - alpha) / beta;
+                let inv_denom = (1.0 / (alpha - beta)) as f32;
+                let id_v = _mm256_set1_ps(inv_denom);
+                let z_v = _mm256_setzero_ps();
+                unsafe {
+                    _mm256_storeu_ps(v.as_mut_ptr(), _mm256_mul_ps(e0, id_v));
+                    _mm256_storeu_ps(v.as_mut_ptr().add(8), _mm256_mul_ps(e1, id_v));
+                    _mm256_storeu_ps(v.as_mut_ptr().add(16), _mm256_mul_ps(e2, id_v));
+                    _mm256_storeu_ps(v.as_mut_ptr().add(24), _mm256_mul_ps(e3, id_v));
+                    _mm256_storeu_ps(elim_ptr, z_v);
+                    _mm256_storeu_ps(elim_ptr.add(8), z_v);
+                    _mm256_storeu_ps(elim_ptr.add(16), z_v);
+                    _mm256_storeu_ps(elim_ptr.add(24), z_v);
+                    *elim_ptr = beta as f32;
+                    v[0] = 1.0f32;
+                    if s == 0 {
+                        *e_out.add(k) = beta;
+                    }
+                }
+                tau_val
+            }
+        } else {
+            let norm = max_abs * (alpha_s * alpha_s + tail_sq).sqrt();
+            let beta = if alpha >= 0.0 { -norm } else { norm };
+            let tau_val = (beta - alpha) / beta;
+            let inv_denom = (1.0 / (alpha - beta)) as f32;
+            let id_v = _mm256_set1_ps(inv_denom);
+            let z_v = _mm256_setzero_ps();
+            unsafe {
+                _mm256_storeu_ps(v.as_mut_ptr(), _mm256_mul_ps(e0, id_v));
+                _mm256_storeu_ps(v.as_mut_ptr().add(8), _mm256_mul_ps(e1, id_v));
+                _mm256_storeu_ps(v.as_mut_ptr().add(16), _mm256_mul_ps(e2, id_v));
+                _mm256_storeu_ps(v.as_mut_ptr().add(24), _mm256_mul_ps(e3, id_v));
+                _mm256_storeu_ps(elim_ptr, z_v);
+                _mm256_storeu_ps(elim_ptr.add(8), z_v);
+                _mm256_storeu_ps(elim_ptr.add(16), z_v);
+                _mm256_storeu_ps(elim_ptr.add(24), z_v);
+                *elim_ptr = beta as f32;
+                v[0] = 1.0f32;
+                if s == 0 {
+                    *e_out.add(k) = beta;
+                }
+            }
+            tau_val
+        }
+    };
+
+    if tau64 == 0.0 {
+        return;
+    }
+
+    let vp = v.as_ptr();
+    let v0 = unsafe { _mm256_loadu_ps(vp) };
+    let v1 = unsafe { _mm256_loadu_ps(vp.add(8)) };
+    let v2 = unsafe { _mm256_loadu_ps(vp.add(16)) };
+    let v3 = unsafe { _mm256_loadu_ps(vp.add(24)) };
+
+    if record_vecs {
+        unsafe {
+            *tau_dst_ptr = tau64;
+            _mm256_storeu_ps(v_dst_ptr, v0);
+            _mm256_storeu_ps(v_dst_ptr.add(8), v1);
+            _mm256_storeu_ps(v_dst_ptr.add(16), v2);
+            _mm256_storeu_ps(v_dst_ptr.add(24), v3);
+        }
+    }
+
+    let tau = tau64 as f32;
+
+    // 2. Left Householder update on remaining bulge columns `col_elim + 1 .. i1` (2-way unrolled).
+    if s >= 1 {
+        let mut c = col_elim + 1;
+        while c + 2 <= i1 {
+            unsafe {
+                let pa = ab_ptr.add(c * ld_ab + (i1 - c));
+                let pb = ab_ptr.add((c + 1) * ld_ab + (i1 - (c + 1)));
+                let a0 = _mm256_loadu_ps(pa);
+                let a1 = _mm256_loadu_ps(pa.add(8));
+                let a2 = _mm256_loadu_ps(pa.add(16));
+                let a3 = _mm256_loadu_ps(pa.add(24));
+                let b0 = _mm256_loadu_ps(pb);
+                let b1 = _mm256_loadu_ps(pb.add(8));
+                let b2 = _mm256_loadu_ps(pb.add(16));
+                let b3 = _mm256_loadu_ps(pb.add(24));
+                let da0 = _mm256_fmadd_ps(v2, a2, _mm256_mul_ps(v0, a0));
+                let da1 = _mm256_fmadd_ps(v3, a3, _mm256_mul_ps(v1, a1));
+                let db0 = _mm256_fmadd_ps(v2, b2, _mm256_mul_ps(v0, b0));
+                let db1 = _mm256_fmadd_ps(v3, b3, _mm256_mul_ps(v1, b1));
+                let sca = _mm256_set1_ps(-tau * hsum256_ps(_mm256_add_ps(da0, da1)));
+                let scb = _mm256_set1_ps(-tau * hsum256_ps(_mm256_add_ps(db0, db1)));
+                _mm256_storeu_ps(pa, _mm256_fmadd_ps(sca, v0, a0));
+                _mm256_storeu_ps(pa.add(8), _mm256_fmadd_ps(sca, v1, a1));
+                _mm256_storeu_ps(pa.add(16), _mm256_fmadd_ps(sca, v2, a2));
+                _mm256_storeu_ps(pa.add(24), _mm256_fmadd_ps(sca, v3, a3));
+                _mm256_storeu_ps(pb, _mm256_fmadd_ps(scb, v0, b0));
+                _mm256_storeu_ps(pb.add(8), _mm256_fmadd_ps(scb, v1, b1));
+                _mm256_storeu_ps(pb.add(16), _mm256_fmadd_ps(scb, v2, b2));
+                _mm256_storeu_ps(pb.add(24), _mm256_fmadd_ps(scb, v3, b3));
+            }
+            c += 2;
+        }
+        if c < i1 {
+            let col_p = unsafe { ab_ptr.add(c * ld_ab + (i1 - c)) };
+            unsafe {
+                let c0 = _mm256_loadu_ps(col_p);
+                let c1 = _mm256_loadu_ps(col_p.add(8));
+                let c2 = _mm256_loadu_ps(col_p.add(16));
+                let c3 = _mm256_loadu_ps(col_p.add(24));
+                let d0 = _mm256_fmadd_ps(v2, c2, _mm256_mul_ps(v0, c0));
+                let d1 = _mm256_fmadd_ps(v3, c3, _mm256_mul_ps(v1, c1));
+                let dot = hsum256_ps(_mm256_add_ps(d0, d1));
+                let sc = _mm256_set1_ps(-tau * dot);
+                _mm256_storeu_ps(col_p, _mm256_fmadd_ps(sc, v0, c0));
+                _mm256_storeu_ps(col_p.add(8), _mm256_fmadd_ps(sc, v1, c1));
+                _mm256_storeu_ps(col_p.add(16), _mm256_fmadd_ps(sc, v2, c2));
+                _mm256_storeu_ps(col_p.add(24), _mm256_fmadd_ps(sc, v3, c3));
+            }
+        }
+    }
+
+    // 3. Two-sided symmetric update on lower diagonal block B[i1..i1+32, i1..i1+32].
+    // Keep `p0..p3`, `v0..v3`, and `w0..w3` completely resident in YMM registers to eliminate
+    // overlapping stack store-forwarding stalls on `p_vec`.
+    // Note: `i1 = k + 1 + s * 32 >= 1` and `ld_ab = 64`, so `col_p.sub(r0)` (`r0 <= 7`) is
+    // always strictly inside `ab` and exclusively owned by this thread.
+    static MASK_GT: [[i32; 8]; 8] = [
+        [0, -1, -1, -1, -1, -1, -1, -1],
+        [0, 0, -1, -1, -1, -1, -1, -1],
+        [0, 0, 0, -1, -1, -1, -1, -1],
+        [0, 0, 0, 0, -1, -1, -1, -1],
+        [0, 0, 0, 0, 0, -1, -1, -1],
+        [0, 0, 0, 0, 0, 0, -1, -1],
+        [0, 0, 0, 0, 0, 0, 0, -1],
+        [0, 0, 0, 0, 0, 0, 0, 0],
+    ];
+    static MASK_GE: [[i32; 8]; 8] = [
+        [-1, -1, -1, -1, -1, -1, -1, -1],
+        [0, -1, -1, -1, -1, -1, -1, -1],
+        [0, 0, -1, -1, -1, -1, -1, -1],
+        [0, 0, 0, -1, -1, -1, -1, -1],
+        [0, 0, 0, 0, -1, -1, -1, -1],
+        [0, 0, 0, 0, 0, -1, -1, -1],
+        [0, 0, 0, 0, 0, 0, -1, -1],
+        [0, 0, 0, 0, 0, 0, 0, -1],
+    ];
+
+    let mut p0 = _mm256_setzero_ps();
+    let mut p1 = _mm256_setzero_ps();
+    let mut p2 = _mm256_setzero_ps();
+    let mut p3 = _mm256_setzero_ps();
+    let pp = p_vec.as_mut_ptr();
     unsafe {
-        sb2st_step_f32(
-            ab_ptr,
-            ld_ab,
-            n,
-            b,
-            k,
-            s,
-            d_out,
-            e_out,
-            v_store_ptr,
-            tau_store_ptr,
-            slot_idx,
-            record_vecs,
-        );
+        for j in 0..8usize {
+            let col_p = ab_ptr.add((i1 + j) * ld_ab);
+            let vj = *vp.add(j);
+            let vj_v = _mm256_set1_ps(vj);
+            let m = _mm256_castsi256_ps(_mm256_loadu_si256(MASK_GT[j].as_ptr() as *const __m256i));
+            let a0 = _mm256_and_ps(_mm256_loadu_ps(col_p.sub(j)), m);
+            let a1 = _mm256_loadu_ps(col_p.add(8 - j));
+            let a2 = _mm256_loadu_ps(col_p.add(16 - j));
+            let a3 = _mm256_loadu_ps(col_p.add(24 - j));
+            p0 = _mm256_fmadd_ps(a0, vj_v, p0);
+            p1 = _mm256_fmadd_ps(a1, vj_v, p1);
+            p2 = _mm256_fmadd_ps(a2, vj_v, p2);
+            p3 = _mm256_fmadd_ps(a3, vj_v, p3);
+            let d0 = _mm256_fmadd_ps(a2, v2, _mm256_mul_ps(a0, v0));
+            let d1 = _mm256_fmadd_ps(a3, v3, _mm256_mul_ps(a1, v1));
+            *pp.add(j) = (*col_p).mul_add(vj, hsum256_ps(_mm256_add_ps(d0, d1)));
+        }
+        for j in 8..16usize {
+            let r0 = j - 8;
+            let col_p = ab_ptr.add((i1 + j) * ld_ab);
+            let vj = *vp.add(j);
+            let vj_v = _mm256_set1_ps(vj);
+            let m = _mm256_castsi256_ps(_mm256_loadu_si256(MASK_GT[r0].as_ptr() as *const __m256i));
+            let a1 = _mm256_and_ps(_mm256_loadu_ps(col_p.sub(r0)), m);
+            let a2 = _mm256_loadu_ps(col_p.add(16 - j));
+            let a3 = _mm256_loadu_ps(col_p.add(24 - j));
+            p1 = _mm256_fmadd_ps(a1, vj_v, p1);
+            p2 = _mm256_fmadd_ps(a2, vj_v, p2);
+            p3 = _mm256_fmadd_ps(a3, vj_v, p3);
+            let d0 = _mm256_fmadd_ps(a3, v3, _mm256_mul_ps(a1, v1));
+            let d1 = _mm256_mul_ps(a2, v2);
+            *pp.add(j) = (*col_p).mul_add(vj, hsum256_ps(_mm256_add_ps(d0, d1)));
+        }
+        for j in 16..24usize {
+            let r0 = j - 16;
+            let col_p = ab_ptr.add((i1 + j) * ld_ab);
+            let vj = *vp.add(j);
+            let vj_v = _mm256_set1_ps(vj);
+            let m = _mm256_castsi256_ps(_mm256_loadu_si256(MASK_GT[r0].as_ptr() as *const __m256i));
+            let a2 = _mm256_and_ps(_mm256_loadu_ps(col_p.sub(r0)), m);
+            let a3 = _mm256_loadu_ps(col_p.add(24 - j));
+            p2 = _mm256_fmadd_ps(a2, vj_v, p2);
+            p3 = _mm256_fmadd_ps(a3, vj_v, p3);
+            let d0 = _mm256_fmadd_ps(a3, v3, _mm256_mul_ps(a2, v2));
+            *pp.add(j) = (*col_p).mul_add(vj, hsum256_ps(d0));
+        }
+        for j in 24..31usize {
+            let r0 = j - 24;
+            let col_p = ab_ptr.add((i1 + j) * ld_ab);
+            let vj = *vp.add(j);
+            let vj_v = _mm256_set1_ps(vj);
+            let m = _mm256_castsi256_ps(_mm256_loadu_si256(MASK_GT[r0].as_ptr() as *const __m256i));
+            let a3 = _mm256_and_ps(_mm256_loadu_ps(col_p.sub(r0)), m);
+            p3 = _mm256_fmadd_ps(a3, vj_v, p3);
+            *pp.add(j) = (*col_p).mul_add(vj, hsum256_ps(_mm256_mul_ps(a3, v3)));
+        }
+        {
+            let col_p = ab_ptr.add((i1 + 31) * ld_ab);
+            *pp.add(31) = (*col_p) * (*vp.add(31));
+        }
+    }
+
+    let tau_v = _mm256_set1_ps(tau);
+    let (w0, w1, w2, w3) = unsafe {
+        let p0 = _mm256_mul_ps(tau_v, _mm256_add_ps(p0, _mm256_loadu_ps(pp)));
+        let p1 = _mm256_mul_ps(tau_v, _mm256_add_ps(p1, _mm256_loadu_ps(pp.add(8))));
+        let p2 = _mm256_mul_ps(tau_v, _mm256_add_ps(p2, _mm256_loadu_ps(pp.add(16))));
+        let p3 = _mm256_mul_ps(tau_v, _mm256_add_ps(p3, _mm256_loadu_ps(pp.add(24))));
+        let s0 = _mm256_fmadd_ps(p2, v2, _mm256_mul_ps(p0, v0));
+        let s1 = _mm256_fmadd_ps(p3, v3, _mm256_mul_ps(p1, v1));
+        let pv = hsum256_ps(_mm256_add_ps(s0, s1));
+        let aw = _mm256_set1_ps(-0.5f32 * tau * pv);
+        let w0 = _mm256_fmadd_ps(aw, v0, p0);
+        let w1 = _mm256_fmadd_ps(aw, v1, p1);
+        let w2 = _mm256_fmadd_ps(aw, v2, p2);
+        let w3 = _mm256_fmadd_ps(aw, v3, p3);
+        let wp = w_vec.as_mut_ptr();
+        _mm256_storeu_ps(wp, w0);
+        _mm256_storeu_ps(wp.add(8), w1);
+        _mm256_storeu_ps(wp.add(16), w2);
+        _mm256_storeu_ps(wp.add(24), w3);
+        (w0, w1, w2, w3)
+    };
+
+    let wp = w_vec.as_ptr();
+    unsafe {
+        for j in 0..8usize {
+            let col_p = ab_ptr.add((i1 + j) * ld_ab);
+            let nwj_v = _mm256_set1_ps(-*wp.add(j));
+            let nvj_v = _mm256_set1_ps(-*vp.add(j));
+            let m = _mm256_castsi256_ps(_mm256_loadu_si256(MASK_GE[j].as_ptr() as *const __m256i));
+            let p_self = col_p.sub(j);
+            let c0 = _mm256_loadu_ps(p_self);
+            let u0 = _mm256_fmadd_ps(nvj_v, w0, _mm256_fmadd_ps(nwj_v, v0, c0));
+            _mm256_storeu_ps(p_self, _mm256_blendv_ps(c0, u0, m));
+            let p_1 = col_p.add(8 - j);
+            _mm256_storeu_ps(
+                p_1,
+                _mm256_fmadd_ps(nvj_v, w1, _mm256_fmadd_ps(nwj_v, v1, _mm256_loadu_ps(p_1))),
+            );
+            let p_2 = col_p.add(16 - j);
+            _mm256_storeu_ps(
+                p_2,
+                _mm256_fmadd_ps(nvj_v, w2, _mm256_fmadd_ps(nwj_v, v2, _mm256_loadu_ps(p_2))),
+            );
+            let p_3 = col_p.add(24 - j);
+            _mm256_storeu_ps(
+                p_3,
+                _mm256_fmadd_ps(nvj_v, w3, _mm256_fmadd_ps(nwj_v, v3, _mm256_loadu_ps(p_3))),
+            );
+        }
+        for j in 8..16usize {
+            let r0 = j - 8;
+            let col_p = ab_ptr.add((i1 + j) * ld_ab);
+            let nwj_v = _mm256_set1_ps(-*wp.add(j));
+            let nvj_v = _mm256_set1_ps(-*vp.add(j));
+            let m = _mm256_castsi256_ps(_mm256_loadu_si256(MASK_GE[r0].as_ptr() as *const __m256i));
+            let p_self = col_p.sub(r0);
+            let c1 = _mm256_loadu_ps(p_self);
+            let u1 = _mm256_fmadd_ps(nvj_v, w1, _mm256_fmadd_ps(nwj_v, v1, c1));
+            _mm256_storeu_ps(p_self, _mm256_blendv_ps(c1, u1, m));
+            let p_2 = col_p.add(16 - j);
+            _mm256_storeu_ps(
+                p_2,
+                _mm256_fmadd_ps(nvj_v, w2, _mm256_fmadd_ps(nwj_v, v2, _mm256_loadu_ps(p_2))),
+            );
+            let p_3 = col_p.add(24 - j);
+            _mm256_storeu_ps(
+                p_3,
+                _mm256_fmadd_ps(nvj_v, w3, _mm256_fmadd_ps(nwj_v, v3, _mm256_loadu_ps(p_3))),
+            );
+        }
+        for j in 16..24usize {
+            let r0 = j - 16;
+            let col_p = ab_ptr.add((i1 + j) * ld_ab);
+            let nwj_v = _mm256_set1_ps(-*wp.add(j));
+            let nvj_v = _mm256_set1_ps(-*vp.add(j));
+            let m = _mm256_castsi256_ps(_mm256_loadu_si256(MASK_GE[r0].as_ptr() as *const __m256i));
+            let p_self = col_p.sub(r0);
+            let c2 = _mm256_loadu_ps(p_self);
+            let u2 = _mm256_fmadd_ps(nvj_v, w2, _mm256_fmadd_ps(nwj_v, v2, c2));
+            _mm256_storeu_ps(p_self, _mm256_blendv_ps(c2, u2, m));
+            let p_3 = col_p.add(24 - j);
+            _mm256_storeu_ps(
+                p_3,
+                _mm256_fmadd_ps(nvj_v, w3, _mm256_fmadd_ps(nwj_v, v3, _mm256_loadu_ps(p_3))),
+            );
+        }
+        for j in 24..32usize {
+            let r0 = j - 24;
+            let col_p = ab_ptr.add((i1 + j) * ld_ab);
+            let nwj_v = _mm256_set1_ps(-*wp.add(j));
+            let nvj_v = _mm256_set1_ps(-*vp.add(j));
+            let m = _mm256_castsi256_ps(_mm256_loadu_si256(MASK_GE[r0].as_ptr() as *const __m256i));
+            let p_self = col_p.sub(r0);
+            let c3 = _mm256_loadu_ps(p_self);
+            let u3 = _mm256_fmadd_ps(nvj_v, w3, _mm256_fmadd_ps(nwj_v, v3, c3));
+            _mm256_storeu_ps(p_self, _mm256_blendv_ps(c3, u3, m));
+        }
+    }
+
+    // 4. Right Householder update on next bulge block B[i2..i3, i1..i2].
+    if i2 < n {
+        let i3 = (i2 + 32).min(n);
+        let rows = i3 - i2;
+        if rows == 32 {
+            let mut y0a = _mm256_setzero_ps();
+            let mut y1a = _mm256_setzero_ps();
+            let mut y2a = _mm256_setzero_ps();
+            let mut y3a = _mm256_setzero_ps();
+            let mut y0b = _mm256_setzero_ps();
+            let mut y1b = _mm256_setzero_ps();
+            let mut y2b = _mm256_setzero_ps();
+            let mut y3b = _mm256_setzero_ps();
+            let mut j = 0usize;
+            while j < 32 {
+                unsafe {
+                    let col_a = ab_ptr.add((i1 + j) * ld_ab + (32 - j));
+                    let col_b = ab_ptr.add((i1 + j + 1) * ld_ab + (31 - j));
+                    let vja = _mm256_set1_ps(*vp.add(j));
+                    let vjb = _mm256_set1_ps(*vp.add(j + 1));
+                    y0a = _mm256_fmadd_ps(vja, _mm256_loadu_ps(col_a), y0a);
+                    y1a = _mm256_fmadd_ps(vja, _mm256_loadu_ps(col_a.add(8)), y1a);
+                    y2a = _mm256_fmadd_ps(vja, _mm256_loadu_ps(col_a.add(16)), y2a);
+                    y3a = _mm256_fmadd_ps(vja, _mm256_loadu_ps(col_a.add(24)), y3a);
+                    y0b = _mm256_fmadd_ps(vjb, _mm256_loadu_ps(col_b), y0b);
+                    y1b = _mm256_fmadd_ps(vjb, _mm256_loadu_ps(col_b.add(8)), y1b);
+                    y2b = _mm256_fmadd_ps(vjb, _mm256_loadu_ps(col_b.add(16)), y2b);
+                    y3b = _mm256_fmadd_ps(vjb, _mm256_loadu_ps(col_b.add(24)), y3b);
+                }
+                j += 2;
+            }
+            let y0 = _mm256_add_ps(y0a, y0b);
+            let y1 = _mm256_add_ps(y1a, y1b);
+            let y2 = _mm256_add_ps(y2a, y2b);
+            let y3 = _mm256_add_ps(y3a, y3b);
+            for j in 0..32 {
+                let col_p = unsafe { ab_ptr.add((i1 + j) * ld_ab + (32 - j)) };
+                let ntv = _mm256_set1_ps(-tau * unsafe { *vp.add(j) });
+                unsafe {
+                    _mm256_storeu_ps(col_p, _mm256_fmadd_ps(ntv, y0, _mm256_loadu_ps(col_p)));
+                    _mm256_storeu_ps(
+                        col_p.add(8),
+                        _mm256_fmadd_ps(ntv, y1, _mm256_loadu_ps(col_p.add(8))),
+                    );
+                    _mm256_storeu_ps(
+                        col_p.add(16),
+                        _mm256_fmadd_ps(ntv, y2, _mm256_loadu_ps(col_p.add(16))),
+                    );
+                    _mm256_storeu_ps(
+                        col_p.add(24),
+                        _mm256_fmadd_ps(ntv, y3, _mm256_loadu_ps(col_p.add(24))),
+                    );
+                }
+            }
+        } else {
+            let mut y_vec = [0.0f32; 32];
+            for j in 0..32 {
+                let col_p = unsafe { ab_ptr.add((i1 + j) * ld_ab + (32 - j)) };
+                let vj = v[j];
+                let vj_v = _mm256_set1_ps(vj);
+                let mut r = 0usize;
+                while r + 8 <= rows {
+                    unsafe {
+                        let yv = _mm256_loadu_ps(y_vec.as_ptr().add(r));
+                        let cv = _mm256_loadu_ps(col_p.add(r));
+                        _mm256_storeu_ps(y_vec.as_mut_ptr().add(r), _mm256_fmadd_ps(vj_v, cv, yv));
+                    }
+                    r += 8;
+                }
+                while r < rows {
+                    y_vec[r] = vj.mul_add(unsafe { *col_p.add(r) }, y_vec[r]);
+                    r += 1;
+                }
+            }
+            for j in 0..32 {
+                let col_p = unsafe { ab_ptr.add((i1 + j) * ld_ab + (32 - j)) };
+                let neg_tv = -tau * v[j];
+                let ntv_v = _mm256_set1_ps(neg_tv);
+                let mut r = 0usize;
+                while r + 8 <= rows {
+                    unsafe {
+                        let yv = _mm256_loadu_ps(y_vec.as_ptr().add(r));
+                        let cv = _mm256_loadu_ps(col_p.add(r));
+                        _mm256_storeu_ps(col_p.add(r), _mm256_fmadd_ps(ntv_v, yv, cv));
+                    }
+                    r += 8;
+                }
+                while r < rows {
+                    unsafe {
+                        *col_p.add(r) = neg_tv.mul_add(y_vec[r], *col_p.add(r));
+                    }
+                    r += 1;
+                }
+            }
+        }
     }
 }
 
 /// Stage 2 CPU pipelined multi-threaded Householder bulge-chasing (`sb2st`):
 /// reduces compact lower symmetric band `band_host` (`n x (b + 1)`) to tridiagonal `(d, e)` in
-/// `f64`, optionally recording compact-WY wavefront blocks for GPU back-transformation.
+/// `f64`, optionally recording compact-WY wavefront blocks in native precision for GPU `ormsb`.
 pub(crate) fn sb2st_cpu<F: Float + num_traits::Float>(
     band_host: &[F],
     n: usize,
@@ -1531,17 +2483,25 @@ pub(crate) fn sb2st_cpu<F: Float + num_traits::Float>(
 
     let ld_ab = 2 * b;
     let stride_in = b + 1;
+    let bb = b * b;
     let is_f32 = size_of::<F>() == 4;
     let pool = stedc_pool();
 
-    let mut grid = if compute_vecs {
-        Some(ReflectorGrid::new(n, b))
+    let sched = if compute_vecs {
+        Some(Stage2Schedule::new(n, b))
     } else {
         None
     };
 
     let n_sweeps = n.saturating_sub(2);
-    let max_threads = ((n / b) / 3).clamp(1, pool.n_workers.min(8));
+    // For n <= 512 the band workspace (<= 128 KB f32 / 256 KB f64) stays L2-resident on one
+    // core; pipelining across cores incurs MESI cache-line bouncing that outweighs the small
+    // pipeline speedup at n / b <= 16.
+    let max_threads = if n <= 512 {
+        1
+    } else {
+        ((n / b) / 4).clamp(1, pool.n_workers.min(8))
+    };
     let use_avx2 = {
         #[cfg(target_arch = "x86_64")]
         {
@@ -1554,20 +2514,30 @@ pub(crate) fn sb2st_cpu<F: Float + num_traits::Float>(
         }
     };
 
-    let progress: Vec<AtomicUsize> = (0..n_sweeps).map(|_| AtomicUsize::new(0)).collect();
+    let progress: Vec<CachePaddedAtomic> = if max_threads > 1 {
+        (0..n_sweeps)
+            .map(|_| CachePaddedAtomic(AtomicUsize::new(0)))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let d_ptr = d.as_mut_ptr() as usize;
     let e_ptr = e.as_mut_ptr() as usize;
-    let (v_ptr, tau_ptr, p_s_max) = if let Some(ref mut g) = grid {
-        (
-            g.v_store.as_mut_ptr() as usize,
-            g.tau_store.as_mut_ptr() as usize,
-            g.s_max,
-        )
+
+    let tau_stride = sched.as_ref().map_or(0, |sc| sc.tau_stride);
+    let mut tau_store = if sched.is_some() {
+        vec![0.0f64; n_sweeps * tau_stride]
     } else {
-        (0usize, 0usize, 0usize)
+        Vec::new()
+    };
+    let tau_base_ptr = tau_store.as_mut_ptr() as usize;
+    let (bmap_ptr, p_s_max) = if let Some(ref sc) = sched {
+        (sc.block_map.as_ptr() as usize, sc.s_max)
+    } else {
+        (0usize, 0usize)
     };
 
-    if is_f32 {
+    let bt = if is_f32 {
         let mut ab = vec![0.0f32; n * ld_ab];
         for c in 0..n {
             let src = &band_host[c * stride_in..(c + 1) * stride_in];
@@ -1578,67 +2548,86 @@ pub(crate) fn sb2st_cpu<F: Float + num_traits::Float>(
         }
         let ab_ptr = ab.as_mut_ptr() as usize;
 
+        let mut vt_data = if let Some(ref sc) = sched {
+            vec![0.0f32; sc.total_blks * 2 * bb]
+        } else {
+            Vec::new()
+        };
+        let vt_base_ptr = vt_data.as_mut_ptr() as usize;
+
+        let run_step = |k: usize, s: usize| {
+            let (v_dst, tau_dst, rec) = if compute_vecs {
+                let bi = unsafe { *(bmap_ptr as *const u32).add((k / b) * p_s_max + s) };
+                if bi != u32::MAX {
+                    let bi = bi as usize;
+                    let t = k % b;
+                    (
+                        unsafe { (vt_base_ptr as *mut f32).add(bi * 2 * bb + t * b) },
+                        unsafe { (tau_base_ptr as *mut f64).add(k * tau_stride + s) },
+                        true,
+                    )
+                } else {
+                    (core::ptr::null_mut(), core::ptr::null_mut(), false)
+                }
+            } else {
+                (core::ptr::null_mut(), core::ptr::null_mut(), false)
+            };
+            unsafe {
+                #[cfg(target_arch = "x86_64")]
+                if use_avx2 {
+                    sb2st_step_f32_avx2(
+                        ab_ptr as *mut f32,
+                        ld_ab,
+                        n,
+                        b,
+                        k,
+                        s,
+                        d_ptr as *mut f64,
+                        e_ptr as *mut f64,
+                        v_dst,
+                        tau_dst,
+                        rec,
+                    );
+                } else {
+                    sb2st_step_f32(
+                        ab_ptr as *mut f32,
+                        ld_ab,
+                        n,
+                        b,
+                        k,
+                        s,
+                        d_ptr as *mut f64,
+                        e_ptr as *mut f64,
+                        v_dst,
+                        tau_dst,
+                        rec,
+                    );
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    let _ = use_avx2;
+                    sb2st_step_f32(
+                        ab_ptr as *mut f32,
+                        ld_ab,
+                        n,
+                        b,
+                        k,
+                        s,
+                        d_ptr as *mut f64,
+                        e_ptr as *mut f64,
+                        v_dst,
+                        tau_dst,
+                        rec,
+                    );
+                }
+            }
+        };
+
         if max_threads <= 1 {
             for k in 0..n_sweeps {
                 let mut s = 0usize;
                 while k + 1 + s * b < n {
-                    let slot = if compute_vecs {
-                        ((k / b) * p_s_max + s) * b + (k % b)
-                    } else {
-                        0
-                    };
-                    unsafe {
-                        #[cfg(target_arch = "x86_64")]
-                        if use_avx2 {
-                            sb2st_step_f32_avx2(
-                                ab_ptr as *mut f32,
-                                ld_ab,
-                                n,
-                                b,
-                                k,
-                                s,
-                                d_ptr as *mut f64,
-                                e_ptr as *mut f64,
-                                v_ptr as *mut f64,
-                                tau_ptr as *mut f64,
-                                slot,
-                                compute_vecs,
-                            );
-                        } else {
-                            sb2st_step_f32(
-                                ab_ptr as *mut f32,
-                                ld_ab,
-                                n,
-                                b,
-                                k,
-                                s,
-                                d_ptr as *mut f64,
-                                e_ptr as *mut f64,
-                                v_ptr as *mut f64,
-                                tau_ptr as *mut f64,
-                                slot,
-                                compute_vecs,
-                            );
-                        }
-                        #[cfg(not(target_arch = "x86_64"))]
-                        {
-                            let _ = use_avx2;
-                            sb2st_step_f32(
-                                ab_ptr as *mut f32,
-                                ld_ab,
-                                n,
-                                b,
-                                k,
-                                s,
-                                d_ptr as *mut f64,
-                                e_ptr as *mut f64,
-                                v_ptr as *mut f64,
-                                tau_ptr as *mut f64,
-                                slot,
-                                compute_vecs,
-                            );
-                        }
-                    }
+                    run_step(k, s);
                     s += 1;
                 }
             }
@@ -1651,71 +2640,15 @@ pub(crate) fn sb2st_cpu<F: Float + num_traits::Float>(
                     while k + 1 + s * b < n {
                         if k > 0 {
                             let need = s + 3;
-                            while prog_ref[k - 1].load(Ordering::Acquire) < need {
+                            while prog_ref[k - 1].0.load(Ordering::Acquire) < need {
                                 core::hint::spin_loop();
                             }
                         }
-                        let slot = if compute_vecs {
-                            ((k / b) * p_s_max + s) * b + (k % b)
-                        } else {
-                            0
-                        };
-                        unsafe {
-                            #[cfg(target_arch = "x86_64")]
-                            if use_avx2 {
-                                sb2st_step_f32_avx2(
-                                    ab_ptr as *mut f32,
-                                    ld_ab,
-                                    n,
-                                    b,
-                                    k,
-                                    s,
-                                    d_ptr as *mut f64,
-                                    e_ptr as *mut f64,
-                                    v_ptr as *mut f64,
-                                    tau_ptr as *mut f64,
-                                    slot,
-                                    compute_vecs,
-                                );
-                            } else {
-                                sb2st_step_f32(
-                                    ab_ptr as *mut f32,
-                                    ld_ab,
-                                    n,
-                                    b,
-                                    k,
-                                    s,
-                                    d_ptr as *mut f64,
-                                    e_ptr as *mut f64,
-                                    v_ptr as *mut f64,
-                                    tau_ptr as *mut f64,
-                                    slot,
-                                    compute_vecs,
-                                );
-                            }
-                            #[cfg(not(target_arch = "x86_64"))]
-                            {
-                                let _ = use_avx2;
-                                sb2st_step_f32(
-                                    ab_ptr as *mut f32,
-                                    ld_ab,
-                                    n,
-                                    b,
-                                    k,
-                                    s,
-                                    d_ptr as *mut f64,
-                                    e_ptr as *mut f64,
-                                    v_ptr as *mut f64,
-                                    tau_ptr as *mut f64,
-                                    slot,
-                                    compute_vecs,
-                                );
-                            }
-                        }
+                        run_step(k, s);
                         s += 1;
-                        prog_ref[k].store(s, Ordering::Release);
+                        prog_ref[k].0.store(s, Ordering::Release);
                     }
-                    prog_ref[k].store(usize::MAX, Ordering::Release);
+                    prog_ref[k].0.store(usize::MAX, Ordering::Release);
                     k += max_threads;
                 }
             });
@@ -1724,6 +2657,15 @@ pub(crate) fn sb2st_cpu<F: Float + num_traits::Float>(
         d[n - 2] = ab[(n - 2) * ld_ab] as f64;
         e[n - 2] = ab[(n - 2) * ld_ab + 1] as f64;
         d[n - 1] = ab[(n - 1) * ld_ab] as f64;
+
+        sched.map(|sc| {
+            sc.build_t_f32(&mut vt_data, &tau_store, pool);
+            BandBackTransform {
+                vt_data: BandVtData::F32(vt_data),
+                wave_meta: sc.wave_meta,
+                waves: sc.waves,
+            }
+        })
     } else {
         let mut ab = vec![0.0f64; n * ld_ab];
         for c in 0..n {
@@ -1735,67 +2677,86 @@ pub(crate) fn sb2st_cpu<F: Float + num_traits::Float>(
         }
         let ab_ptr = ab.as_mut_ptr() as usize;
 
+        let mut vt_data = if let Some(ref sc) = sched {
+            vec![0.0f64; sc.total_blks * 2 * bb]
+        } else {
+            Vec::new()
+        };
+        let vt_base_ptr = vt_data.as_mut_ptr() as usize;
+
+        let run_step = |k: usize, s: usize| {
+            let (v_dst, tau_dst, rec) = if compute_vecs {
+                let bi = unsafe { *(bmap_ptr as *const u32).add((k / b) * p_s_max + s) };
+                if bi != u32::MAX {
+                    let bi = bi as usize;
+                    let t = k % b;
+                    (
+                        unsafe { (vt_base_ptr as *mut f64).add(bi * 2 * bb + t * b) },
+                        unsafe { (tau_base_ptr as *mut f64).add(k * tau_stride + s) },
+                        true,
+                    )
+                } else {
+                    (core::ptr::null_mut(), core::ptr::null_mut(), false)
+                }
+            } else {
+                (core::ptr::null_mut(), core::ptr::null_mut(), false)
+            };
+            unsafe {
+                #[cfg(target_arch = "x86_64")]
+                if use_avx2 {
+                    sb2st_step_f64_avx2(
+                        ab_ptr as *mut f64,
+                        ld_ab,
+                        n,
+                        b,
+                        k,
+                        s,
+                        d_ptr as *mut f64,
+                        e_ptr as *mut f64,
+                        v_dst,
+                        tau_dst,
+                        rec,
+                    );
+                } else {
+                    sb2st_step_f64(
+                        ab_ptr as *mut f64,
+                        ld_ab,
+                        n,
+                        b,
+                        k,
+                        s,
+                        d_ptr as *mut f64,
+                        e_ptr as *mut f64,
+                        v_dst,
+                        tau_dst,
+                        rec,
+                    );
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    let _ = use_avx2;
+                    sb2st_step_f64(
+                        ab_ptr as *mut f64,
+                        ld_ab,
+                        n,
+                        b,
+                        k,
+                        s,
+                        d_ptr as *mut f64,
+                        e_ptr as *mut f64,
+                        v_dst,
+                        tau_dst,
+                        rec,
+                    );
+                }
+            }
+        };
+
         if max_threads <= 1 {
             for k in 0..n_sweeps {
                 let mut s = 0usize;
                 while k + 1 + s * b < n {
-                    let slot = if compute_vecs {
-                        ((k / b) * p_s_max + s) * b + (k % b)
-                    } else {
-                        0
-                    };
-                    unsafe {
-                        #[cfg(target_arch = "x86_64")]
-                        if use_avx2 {
-                            sb2st_step_f64_avx2(
-                                ab_ptr as *mut f64,
-                                ld_ab,
-                                n,
-                                b,
-                                k,
-                                s,
-                                d_ptr as *mut f64,
-                                e_ptr as *mut f64,
-                                v_ptr as *mut f64,
-                                tau_ptr as *mut f64,
-                                slot,
-                                compute_vecs,
-                            );
-                        } else {
-                            sb2st_step_f64(
-                                ab_ptr as *mut f64,
-                                ld_ab,
-                                n,
-                                b,
-                                k,
-                                s,
-                                d_ptr as *mut f64,
-                                e_ptr as *mut f64,
-                                v_ptr as *mut f64,
-                                tau_ptr as *mut f64,
-                                slot,
-                                compute_vecs,
-                            );
-                        }
-                        #[cfg(not(target_arch = "x86_64"))]
-                        {
-                            let _ = use_avx2;
-                            sb2st_step_f64(
-                                ab_ptr as *mut f64,
-                                ld_ab,
-                                n,
-                                b,
-                                k,
-                                s,
-                                d_ptr as *mut f64,
-                                e_ptr as *mut f64,
-                                v_ptr as *mut f64,
-                                tau_ptr as *mut f64,
-                                slot,
-                                compute_vecs,
-                            );
-                        }
-                    }
+                    run_step(k, s);
                     s += 1;
                 }
             }
@@ -1808,71 +2769,15 @@ pub(crate) fn sb2st_cpu<F: Float + num_traits::Float>(
                     while k + 1 + s * b < n {
                         if k > 0 {
                             let need = s + 3;
-                            while prog_ref[k - 1].load(Ordering::Acquire) < need {
+                            while prog_ref[k - 1].0.load(Ordering::Acquire) < need {
                                 core::hint::spin_loop();
                             }
                         }
-                        let slot = if compute_vecs {
-                            ((k / b) * p_s_max + s) * b + (k % b)
-                        } else {
-                            0
-                        };
-                        unsafe {
-                            #[cfg(target_arch = "x86_64")]
-                            if use_avx2 {
-                                sb2st_step_f64_avx2(
-                                    ab_ptr as *mut f64,
-                                    ld_ab,
-                                    n,
-                                    b,
-                                    k,
-                                    s,
-                                    d_ptr as *mut f64,
-                                    e_ptr as *mut f64,
-                                    v_ptr as *mut f64,
-                                    tau_ptr as *mut f64,
-                                    slot,
-                                    compute_vecs,
-                                );
-                            } else {
-                                sb2st_step_f64(
-                                    ab_ptr as *mut f64,
-                                    ld_ab,
-                                    n,
-                                    b,
-                                    k,
-                                    s,
-                                    d_ptr as *mut f64,
-                                    e_ptr as *mut f64,
-                                    v_ptr as *mut f64,
-                                    tau_ptr as *mut f64,
-                                    slot,
-                                    compute_vecs,
-                                );
-                            }
-                            #[cfg(not(target_arch = "x86_64"))]
-                            {
-                                let _ = use_avx2;
-                                sb2st_step_f64(
-                                    ab_ptr as *mut f64,
-                                    ld_ab,
-                                    n,
-                                    b,
-                                    k,
-                                    s,
-                                    d_ptr as *mut f64,
-                                    e_ptr as *mut f64,
-                                    v_ptr as *mut f64,
-                                    tau_ptr as *mut f64,
-                                    slot,
-                                    compute_vecs,
-                                );
-                            }
-                        }
+                        run_step(k, s);
                         s += 1;
-                        prog_ref[k].store(s, Ordering::Release);
+                        prog_ref[k].0.store(s, Ordering::Release);
                     }
-                    prog_ref[k].store(usize::MAX, Ordering::Release);
+                    prog_ref[k].0.store(usize::MAX, Ordering::Release);
                     k += max_threads;
                 }
             });
@@ -1881,9 +2786,17 @@ pub(crate) fn sb2st_cpu<F: Float + num_traits::Float>(
         d[n - 2] = ab[(n - 2) * ld_ab];
         e[n - 2] = ab[(n - 2) * ld_ab + 1];
         d[n - 1] = ab[(n - 1) * ld_ab];
-    }
 
-    let bt = grid.map(|g| g.build_back_transform(pool));
+        sched.map(|sc| {
+            sc.build_t_f64(&mut vt_data, &tau_store, pool);
+            BandBackTransform {
+                vt_data: BandVtData::F64(vt_data),
+                wave_meta: sc.wave_meta,
+                waves: sc.waves,
+            }
+        })
+    };
+
     (d, e, bt)
 }
 
@@ -1891,15 +2804,19 @@ pub(crate) fn sb2st_cpu<F: Float + num_traits::Float>(
 // Shared GPU Stage-2 Wave Back-Transform (`ormsb_wave_kernel`)
 // ============================================================================
 
-/// SMEM-fused batched wavefront back-transform kernel: applies `Z_sub -= V * (T * (V^T * Z_sub))`
-/// for all disjoint Stage-2 bulge blocks in a wave simultaneously (3 storage buffers).
+/// SMEM-fused register-tiled batched wavefront back-transform kernel: applies
+/// `Z_sub -= V * (T * (V^T * Z_sub))` for all disjoint Stage-2 bulge blocks in a wave
+/// simultaneously (3 storage buffers).
 ///
-/// Grid: `(ceil(ncols / col_tile), num_blocks_in_wave, 1)`, Workgroup: `256` threads.
+/// Grid: `(ceil(ncols / col_tile), num_blocks_in_wave, 1)`, Workgroup: `128` threads (`32 × 4`).
+/// Each thread owns `col_tile / 4` columns (`4` in `f32`, `2` in `f64`), cutting `s_v`/`s_t` SMEM
+/// reads by 4× in `f32`, broadcasting `s_w` across all 32 warp lanes, and fusing rows `rx` and
+/// `rx + 32` in Step 5 so every thread executes exactly `m` active iterations (zero divergence).
 /// Shared memory:
-/// - `f32` (`col_tile = 16`): `32*32 + 32*32 + 64*16 + 32*16 = 3584` floats = `14.0 KB <= 16 KB` WGSL.
-/// - `f64` (`col_tile = 8`):  `32*32 + 32*32 + 64*8  + 32*8  = 2816` doubles = `22.0 KB <= 32 KB`.
+/// - `f32` (`col_tile = 16`): `32*33 + 32*32 + 64*16 + 32*16 = 3616` floats = `14.1 KB <= 16 KB` WGSL.
+/// - `f64` (`col_tile = 8`):  `32*33 + 32*32 + 64*8  + 32*8  = 2848` doubles = `22.25 KB <= 32 KB`.
 #[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
 fn ormsb_wave_kernel<F: Float>(
     z: &mut [F],
     vt_data: &[F],
@@ -1910,6 +2827,8 @@ fn ormsb_wave_kernel<F: Float>(
     #[comptime] col_tile: usize,
 ) {
     let tid = UNIT_POS_X as usize;
+    let rx = tid & 31usize;
+    let ty = tid >> 5usize;
     let c0 = (CUBE_POS_X as usize) * col_tile;
     let bi = (wave_meta_off_u32 as usize) + (CUBE_POS_Y as usize);
     let ldz = ldz_u32 as usize;
@@ -1925,17 +2844,20 @@ fn ormsb_wave_kernel<F: Float>(
     let bb = comptime!(TWO_STAGE_BAND * TWO_STAGE_BAND);
     let vt_base = blk_idx * 2usize * bb;
 
-    let mut s_v = Shared::<[F]>::new_slice(bb);
+    // Pad s_v columns to BAND_STRIDE (33) to eliminate 32-way SMEM bank conflicts.
+    let mut s_v = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
     let mut s_t = Shared::<[F]>::new_slice(bb);
     let mut s_z = Shared::<[F]>::new_slice(comptime!(2usize * TWO_STAGE_BAND * col_tile));
     let mut s_w = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * col_tile));
 
-    // 1. Load V_packed (32 x 32) and T (32 x 32) into SMEM (4 elems/thread).
+    // 1. Load V_packed (32 x 32) into padded s_v (32 x 33) and T (32 x 32) into s_t.
     let mut i = tid;
     while i < bb {
-        s_v[i] = vt_data[vt_base + i];
+        let j_v = i & 31usize;
+        let t_v = i >> 5usize;
+        s_v[t_v * BAND_STRIDE + j_v] = vt_data[vt_base + i];
         s_t[i] = vt_data[vt_base + bb + i];
-        i += 256usize;
+        i += 128usize;
     }
 
     // 2. Load Z[r0..r0+h, c0..c0+col_tile] into s_z (coalesced along rows).
@@ -1950,97 +2872,217 @@ fn ormsb_wave_kernel<F: Float>(
         } else {
             zero
         };
-        iz += 256usize;
+        iz += 128usize;
     }
     sync_cube();
 
-    // 3. Compute W = V^T * Z_tile (`m x col_tile`):
-    //    W[t, dc] = sum_{j=0..b} V_packed[j, t] * Z_tile[t + j, dc].
-    let w_total = comptime!(TWO_STAGE_BAND * col_tile);
-    let mut iw = tid;
-    while iw < w_total {
-        let t = iw & 31usize;
-        let dc = iw >> 5usize;
-        let mut acc = zero;
-        if t < m && c0 + dc < ncols {
-            let v_col = t * TWO_STAGE_BAND;
-            let z_col = dc * 64usize + t;
+    if comptime!(col_tile == 16usize) {
+        let dc0 = ty * 4usize;
+        let dc1 = dc0 + 1usize;
+        let dc2 = dc0 + 2usize;
+        let dc3 = dc0 + 3usize;
+        let z0_base = dc0 * 64usize;
+        let z1_base = dc1 * 64usize;
+        let z2_base = dc2 * 64usize;
+        let z3_base = dc3 * 64usize;
+        let w0_base = dc0 * TWO_STAGE_BAND;
+        let w1_base = dc1 * TWO_STAGE_BAND;
+        let w2_base = dc2 * TWO_STAGE_BAND;
+        let w3_base = dc3 * TWO_STAGE_BAND;
+
+        // 3. W = V^T * Z_tile (`m x 16`), 4 columns per thread (4× reuse of s_v).
+        let mut w0 = zero;
+        let mut w1 = zero;
+        let mut w2 = zero;
+        let mut w3 = zero;
+        if rx < m {
+            let v_col = rx * BAND_STRIDE;
             let mut j = 0usize;
             while j < TWO_STAGE_BAND {
-                acc = fma(s_v[v_col + j], s_z[z_col + j], acc);
+                let v = s_v[v_col + j];
+                let r = rx + j;
+                w0 = fma(v, s_z[z0_base + r], w0);
+                w1 = fma(v, s_z[z1_base + r], w1);
+                w2 = fma(v, s_z[z2_base + r], w2);
+                w3 = fma(v, s_z[z3_base + r], w3);
                 j += 1usize;
             }
         }
-        s_w[iw] = acc;
-        iw += 256usize;
-    }
-    sync_cube();
+        s_w[w0_base + rx] = w0;
+        s_w[w1_base + rx] = w1;
+        s_w[w2_base + rx] = w2;
+        s_w[w3_base + rx] = w3;
+        sync_cube();
 
-    // 4. Compute Y = T * W (`m x col_tile`, upper-triangular T) into registers, then overwrite s_w.
-    //    Since w_total <= 512 and block_size = 256, each thread owns at most 2 entries!
-    let t0 = tid & 31usize;
-    let dc0 = tid >> 5usize;
-    let mut y0 = zero;
-    if dc0 < col_tile && t0 < m && c0 + dc0 < ncols {
-        let w_col = dc0 * TWO_STAGE_BAND;
-        let mut q = t0;
-        while q < m {
-            y0 = fma(s_t[q * TWO_STAGE_BAND + t0], s_w[w_col + q], y0);
-            q += 1usize;
+        // 4. Y = T * W (`m x 16`, upper-triangular T), 4 columns per thread (4× reuse of s_t).
+        let mut y0 = zero;
+        let mut y1 = zero;
+        let mut y2 = zero;
+        let mut y3 = zero;
+        if rx < m {
+            let mut q = rx;
+            while q < m {
+                let tv = s_t[q * TWO_STAGE_BAND + rx];
+                y0 = fma(tv, s_w[w0_base + q], y0);
+                y1 = fma(tv, s_w[w1_base + q], y1);
+                y2 = fma(tv, s_w[w2_base + q], y2);
+                y3 = fma(tv, s_w[w3_base + q], y3);
+                q += 1usize;
+            }
         }
-    }
-    let idx1 = tid + 256usize;
-    let t1 = idx1 & 31usize;
-    let dc1 = idx1 >> 5usize;
-    let mut y1 = zero;
-    if idx1 < w_total && dc1 < col_tile && t1 < m && c0 + dc1 < ncols {
-        let w_col = dc1 * TWO_STAGE_BAND;
-        let mut q = t1;
-        while q < m {
-            y1 = fma(s_t[q * TWO_STAGE_BAND + t1], s_w[w_col + q], y1);
-            q += 1usize;
-        }
-    }
-    sync_cube();
+        sync_cube();
+        s_w[w0_base + rx] = y0;
+        s_w[w1_base + rx] = y1;
+        s_w[w2_base + rx] = y2;
+        s_w[w3_base + rx] = y3;
+        sync_cube();
 
-    if tid < w_total {
-        s_w[tid] = y0;
-    }
-    if idx1 < w_total {
-        s_w[idx1] = y1;
-    }
-    sync_cube();
-
-    // 5. Update Z_tile -= V * Y and write directly back to global Z (coalesced along rows).
-    let mut io = tid;
-    while io < z_total {
-        let r = io & 63usize;
-        let dc = io >> 6usize;
-        let col = c0 + dc;
-        if r < h && col < ncols {
-            let t_lo = if r >= TWO_STAGE_BAND {
-                r - TWO_STAGE_BAND + 1usize
+        // 5. Z_tile -= V * Y fusing complementary rows r_a = rx and r_b = rx + 32:
+        //    t <= rx updates r_a, t > rx updates r_b -> every lane does m active iterations.
+        let r_a = rx;
+        let r_b = rx + 32usize;
+        let mut za0 = s_z[z0_base + r_a];
+        let mut za1 = s_z[z1_base + r_a];
+        let mut za2 = s_z[z2_base + r_a];
+        let mut za3 = s_z[z3_base + r_a];
+        let mut zb0 = s_z[z0_base + r_b];
+        let mut zb1 = s_z[z1_base + r_b];
+        let mut zb2 = s_z[z2_base + r_b];
+        let mut zb3 = s_z[z3_base + r_b];
+        let mut t = 0usize;
+        while t < m {
+            let yt0 = s_w[w0_base + t];
+            let yt1 = s_w[w1_base + t];
+            let yt2 = s_w[w2_base + t];
+            let yt3 = s_w[w3_base + t];
+            if t <= rx {
+                let nv = zero - s_v[t * BAND_STRIDE + (rx - t)];
+                za0 = fma(nv, yt0, za0);
+                za1 = fma(nv, yt1, za1);
+                za2 = fma(nv, yt2, za2);
+                za3 = fma(nv, yt3, za3);
             } else {
-                0usize
-            };
-            let mut t_hi = r + 1usize;
-            if t_hi > m {
-                t_hi = m;
+                let nv = zero - s_v[t * BAND_STRIDE + (r_b - t)];
+                zb0 = fma(nv, yt0, zb0);
+                zb1 = fma(nv, yt1, zb1);
+                zb2 = fma(nv, yt2, zb2);
+                zb3 = fma(nv, yt3, zb3);
             }
-            let w_col = dc * TWO_STAGE_BAND;
-            let mut acc = s_z[io];
-            let mut t = t_lo;
-            while t < t_hi {
-                acc = fma(
-                    zero - s_v[t * TWO_STAGE_BAND + (r - t)],
-                    s_w[w_col + t],
-                    acc,
-                );
-                t += 1usize;
-            }
-            z[(r0 + r) + col * ldz] = acc;
+            t += 1usize;
         }
-        io += 256usize;
+        let col0 = c0 + dc0;
+        let col1 = c0 + dc1;
+        let col2 = c0 + dc2;
+        let col3 = c0 + dc3;
+        if r_a < h {
+            if col0 < ncols {
+                z[(r0 + r_a) + col0 * ldz] = za0;
+            }
+            if col1 < ncols {
+                z[(r0 + r_a) + col1 * ldz] = za1;
+            }
+            if col2 < ncols {
+                z[(r0 + r_a) + col2 * ldz] = za2;
+            }
+            if col3 < ncols {
+                z[(r0 + r_a) + col3 * ldz] = za3;
+            }
+        }
+        if r_b < h {
+            if col0 < ncols {
+                z[(r0 + r_b) + col0 * ldz] = zb0;
+            }
+            if col1 < ncols {
+                z[(r0 + r_b) + col1 * ldz] = zb1;
+            }
+            if col2 < ncols {
+                z[(r0 + r_b) + col2 * ldz] = zb2;
+            }
+            if col3 < ncols {
+                z[(r0 + r_b) + col3 * ldz] = zb3;
+            }
+        }
+    } else {
+        // f64 path (col_tile = 8): 2 columns per thread.
+        let dc0 = ty * 2usize;
+        let dc1 = dc0 + 1usize;
+        let z0_base = dc0 * 64usize;
+        let z1_base = dc1 * 64usize;
+        let w0_base = dc0 * TWO_STAGE_BAND;
+        let w1_base = dc1 * TWO_STAGE_BAND;
+
+        let mut w0 = zero;
+        let mut w1 = zero;
+        if rx < m {
+            let v_col = rx * BAND_STRIDE;
+            let mut j = 0usize;
+            while j < TWO_STAGE_BAND {
+                let v = s_v[v_col + j];
+                let r = rx + j;
+                w0 = fma(v, s_z[z0_base + r], w0);
+                w1 = fma(v, s_z[z1_base + r], w1);
+                j += 1usize;
+            }
+        }
+        s_w[w0_base + rx] = w0;
+        s_w[w1_base + rx] = w1;
+        sync_cube();
+
+        let mut y0 = zero;
+        let mut y1 = zero;
+        if rx < m {
+            let mut q = rx;
+            while q < m {
+                let tv = s_t[q * TWO_STAGE_BAND + rx];
+                y0 = fma(tv, s_w[w0_base + q], y0);
+                y1 = fma(tv, s_w[w1_base + q], y1);
+                q += 1usize;
+            }
+        }
+        sync_cube();
+        s_w[w0_base + rx] = y0;
+        s_w[w1_base + rx] = y1;
+        sync_cube();
+
+        let r_a = rx;
+        let r_b = rx + 32usize;
+        let mut za0 = s_z[z0_base + r_a];
+        let mut za1 = s_z[z1_base + r_a];
+        let mut zb0 = s_z[z0_base + r_b];
+        let mut zb1 = s_z[z1_base + r_b];
+        let mut t = 0usize;
+        while t < m {
+            let yt0 = s_w[w0_base + t];
+            let yt1 = s_w[w1_base + t];
+            if t <= rx {
+                let nv = zero - s_v[t * BAND_STRIDE + (rx - t)];
+                za0 = fma(nv, yt0, za0);
+                za1 = fma(nv, yt1, za1);
+            } else {
+                let nv = zero - s_v[t * BAND_STRIDE + (r_b - t)];
+                zb0 = fma(nv, yt0, zb0);
+                zb1 = fma(nv, yt1, zb1);
+            }
+            t += 1usize;
+        }
+        let col0 = c0 + dc0;
+        let col1 = c0 + dc1;
+        if r_a < h {
+            if col0 < ncols {
+                z[(r0 + r_a) + col0 * ldz] = za0;
+            }
+            if col1 < ncols {
+                z[(r0 + r_a) + col1 * ldz] = za1;
+            }
+        }
+        if r_b < h {
+            if col0 < ncols {
+                z[(r0 + r_b) + col0 * ldz] = zb0;
+            }
+            if col1 < ncols {
+                z[(r0 + r_b) + col1 * ldz] = zb1;
+            }
+        }
     }
 }
 
@@ -2057,28 +3099,18 @@ pub(crate) fn ormsb_gpu<F: Float + CubeElement + num_traits::Float>(
         return;
     }
     let is_f32 = size_of::<F>() == 4;
-    let vt_handle = if is_f32 {
-        let pool = stedc_pool();
-        let len = bt.vt_data.len();
-        let mut vt_f32 = vec![0.0f32; len];
-        let src_ref = &bt.vt_data;
-        let dst_ptr = vt_f32.as_mut_ptr() as usize;
-        let chunk = len.div_ceil(pool.n_workers).max(16_384);
-        pool.parallel_for(len.div_ceil(chunk), |ci| {
-            let s = ci * chunk;
-            let e = (s + chunk).min(len);
-            let dst =
-                unsafe { core::slice::from_raw_parts_mut((dst_ptr as *mut f32).add(s), e - s) };
-            for (d, &v) in dst.iter_mut().zip(&src_ref[s..e]) {
-                *d = v as f32;
-            }
-        });
-        client.create_from_slice(f32::as_bytes(&vt_f32))
-    } else {
-        client.create_from_slice(f64::as_bytes(&bt.vt_data))
+    let (vt_handle, vt_len) = match &bt.vt_data {
+        BandVtData::F32(v) => {
+            debug_assert!(is_f32);
+            (client.create_from_slice(f32::as_bytes(v)), v.len())
+        }
+        BandVtData::F64(v) => {
+            debug_assert!(!is_f32);
+            (client.create_from_slice(f64::as_bytes(v)), v.len())
+        }
     };
     let meta_handle = client.create_from_slice(u32::as_bytes(&bt.wave_meta));
-    let vt_buf = RawBuf::new(&vt_handle, bt.vt_data.len());
+    let vt_buf = RawBuf::new(&vt_handle, vt_len);
     let meta_buf = RawBuf::new(&meta_handle, bt.wave_meta.len());
 
     let col_tile: usize = if is_f32 { 16 } else { 8 };
@@ -2089,7 +3121,7 @@ pub(crate) fn ormsb_gpu<F: Float + CubeElement + num_traits::Float>(
             ormsb_wave_kernel::launch_unchecked::<F>(
                 client,
                 CubeCount::Static(num_col_tiles, wave_cnt as u32, 1),
-                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                CubeDim::new_1d(128),
                 z_buf.as_arg(),
                 vt_buf.as_arg(),
                 meta_buf.as_arg(),
@@ -2158,12 +3190,12 @@ fn ge2gb_panel_qr_and_t_kernel<F: Float>(
     jb_pad_u32: u32,
     #[comptime] use_plane: bool,
     #[comptime] num_warps: usize,
-    #[comptime] use_plane32: bool,
+    #[comptime] use_plane8: bool,
     #[comptime] sred_len: usize,
 ) {
     let tid = UNIT_POS_X as usize;
-    let lane = tid & 31usize;
-    let warp = tid >> 5usize;
+    let sub_lane = tid & 7usize;
+    let col_grp = tid >> 3usize;
     let m_p = m_p_u32 as usize;
     let pm_pad = pm_pad_u32 as usize;
     let lda = lda_u32 as usize;
@@ -2255,65 +3287,56 @@ fn ge2gb_panel_qr_and_t_kernel<F: Float>(
         }
         sync_cube();
 
-        // Apply H_c to remaining panel columns (c + 1)..jb.
-        let mut pass = 0usize;
-        while pass < 4usize {
-            let j = c + 1usize + pass * 8usize + warp;
-            let active = j < jb;
-            let mut dot = zero;
-            if active {
-                let j_base = (k0 + j) * lda;
-                let mut r3 = c + lane;
+        // Fused single-pass 32×8 dot products for BOTH V[:, 0..c]^T v_c AND v_c^T A[:, k0+c+1..k0+jb].
+        let mut acc = zero;
+        if tau_c != zero && col_grp < jb && col_grp != c {
+            if col_grp < c {
+                let q_col = col_grp * pm_pad;
+                let mut r3 = c + sub_lane;
                 while r3 < m_p {
-                    dot = fma(v_out[v_col + r3], a[(k0 + r3) + j_base], dot);
-                    r3 += 32usize;
+                    acc = fma(v_out[q_col + r3], v_out[v_col + r3], acc);
+                    r3 += 8usize;
+                }
+            } else {
+                let j_base = (k0 + col_grp) * lda;
+                let mut r3 = c + sub_lane;
+                while r3 < m_p {
+                    acc = fma(v_out[v_col + r3], a[(k0 + r3) + j_base], acc);
+                    r3 += 8usize;
                 }
             }
-            let sum = warp32_reduce_sum::<F>(dot, lane, warp, &mut s_red, use_plane32);
-            if active {
-                let scale = -tau_c * sum;
-                let j_base = (k0 + j) * lda;
-                let mut r4 = c + lane;
-                while r4 < m_p {
-                    let idx = (k0 + r4) + j_base;
-                    a[idx] = fma(scale, v_out[v_col + r4], a[idx]);
-                    r4 += 32usize;
-                }
-            }
-            pass += 1usize;
+        }
+        let d = group8_reduce_sum::<F>(acc, tid, &mut s_red, use_plane8);
+        if sub_lane == 0usize && col_grp < jb {
+            s_dots[col_grp] = if col_grp > c { tau_c * d } else { d };
         }
         sync_cube();
 
-        // Update column c of compact-WY T in s_t.
-        let mut p_pass = 0usize;
-        while p_pass < 4usize {
-            let q = p_pass * 8usize + warp;
-            let q_active = q < c;
-            let mut g_part = zero;
-            if q_active {
-                let q_col = q * pm_pad;
-                let mut r5 = c + lane;
-                while r5 < m_p {
-                    g_part = fma(v_out[q_col + r5], v_out[v_col + r5], g_part);
-                    r5 += 32usize;
-                }
+        // Simultaneously apply H_c to A[:, k0+c+1..k0+jb] AND update column c of compact-WY T.
+        let rem_cols = jb - (c + 1usize);
+        if tau_c != zero && rem_cols > 0usize {
+            let rows_rem = m_p - c;
+            let total_upd = rows_rem * rem_cols;
+            let mut u = tid;
+            while u < total_upd {
+                let dr = u % rows_rem;
+                let dc = u / rows_rem;
+                let r_loc = c + dr;
+                let j_base = (k0 + c + 1usize + dc) * lda;
+                a[(k0 + r_loc) + j_base] -= v_out[v_col + r_loc] * s_dots[c + 1usize + dc];
+                u += 256usize;
             }
-            let g_sum = warp32_reduce_sum::<F>(g_part, lane, warp, &mut s_red, use_plane32);
-            if q_active && lane == 0usize {
-                s_dots[q] = g_sum;
-            }
-            p_pass += 1usize;
         }
-        sync_cube();
-
         if tid < c {
-            let mut acc = zero;
-            let mut q = tid;
-            while q < c {
-                acc = fma(s_t[q * BAND_STRIDE + tid], s_dots[q], acc);
-                q += 1usize;
+            let mut t_acc = zero;
+            if tau_c != zero {
+                let mut q = tid;
+                while q < c {
+                    t_acc = fma(s_t[q * BAND_STRIDE + tid], s_dots[q], t_acc);
+                    q += 1usize;
+                }
             }
-            s_t[c * BAND_STRIDE + tid] = -tau_c * acc;
+            s_t[c * BAND_STRIDE + tid] = -tau_c * t_acc;
         } else if tid == c {
             s_t[c * BAND_STRIDE + c] = tau_c;
         }
@@ -2376,12 +3399,12 @@ fn ge2gb_panel_lq_and_t_kernel<F: Float>(
     jr_pad_u32: u32,
     #[comptime] use_plane: bool,
     #[comptime] num_warps: usize,
-    #[comptime] use_plane32: bool,
+    #[comptime] use_plane8: bool,
     #[comptime] sred_len: usize,
 ) {
     let tid = UNIT_POS_X as usize;
-    let lane = tid & 31usize;
-    let warp = tid >> 5usize;
+    let sub_lane = tid & 7usize;
+    let col_grp = tid >> 3usize;
     let n_p = n_p_u32 as usize;
     let pn_pad = pn_pad_u32 as usize;
     let lda = lda_u32 as usize;
@@ -2498,64 +3521,47 @@ fn ge2gb_panel_lq_and_t_kernel<F: Float>(
         }
         sync_cube();
 
-        // 3. Apply H_c to remaining columns (c + 1)..jr of M in v_out.
-        let mut pass = 0usize;
-        while pass < 4usize {
-            let j = c + 1usize + pass * 8usize + warp;
-            let active = j < jr;
-            let mut dot = zero;
-            if active {
-                let j_off = j * pn_pad;
-                let mut r3 = c + lane;
-                while r3 < n_p {
-                    dot = fma(v_out[col_off + r3], v_out[j_off + r3], dot);
-                    r3 += 32usize;
-                }
+        // 3. Fused single-pass 32×8 dot products for BOTH V_R[:, 0..c]^T v_c AND v_c^T M[:, c+1..jr].
+        let mut acc = zero;
+        if tau_c != zero && col_grp < jr && col_grp != c {
+            let g_off = col_grp * pn_pad;
+            let mut r3 = c + sub_lane;
+            while r3 < n_p {
+                acc = fma(v_out[g_off + r3], v_out[col_off + r3], acc);
+                r3 += 8usize;
             }
-            let sum = warp32_reduce_sum::<F>(dot, lane, warp, &mut s_red, use_plane32);
-            if active {
-                let scale = -tau_c * sum;
-                let j_off = j * pn_pad;
-                let mut r4 = c + lane;
-                while r4 < n_p {
-                    v_out[j_off + r4] = fma(scale, v_out[col_off + r4], v_out[j_off + r4]);
-                    r4 += 32usize;
-                }
-            }
-            pass += 1usize;
+        }
+        let d = group8_reduce_sum::<F>(acc, tid, &mut s_red, use_plane8);
+        if sub_lane == 0usize && col_grp < jr {
+            s_dots[col_grp] = if col_grp > c { tau_c * d } else { d };
         }
         sync_cube();
 
-        // 4. Update column c of compact-WY T_R in s_t.
-        let mut p_pass = 0usize;
-        while p_pass < 4usize {
-            let q = p_pass * 8usize + warp;
-            let q_active = q < c;
-            let mut g_part = zero;
-            if q_active {
-                let q_col = q * pn_pad;
-                let mut r5 = c + lane;
-                while r5 < n_p {
-                    g_part = fma(v_out[q_col + r5], v_out[col_off + r5], g_part);
-                    r5 += 32usize;
-                }
+        // 4. Simultaneously apply H_c to M[:, c+1..jr] in v_out AND update column c of T_R in s_t.
+        let rem_cols = jr - (c + 1usize);
+        if tau_c != zero && rem_cols > 0usize {
+            let rows_rem = n_p - c;
+            let total_upd = rows_rem * rem_cols;
+            let mut u = tid;
+            while u < total_upd {
+                let dr = u % rows_rem;
+                let dc = u / rows_rem;
+                let r_loc = c + dr;
+                let j_off = (c + 1usize + dc) * pn_pad;
+                v_out[j_off + r_loc] -= v_out[col_off + r_loc] * s_dots[c + 1usize + dc];
+                u += 256usize;
             }
-            let g_sum = warp32_reduce_sum::<F>(g_part, lane, warp, &mut s_red, use_plane32);
-            if q_active && lane == 0usize {
-                s_dots[q] = g_sum;
-            }
-            p_pass += 1usize;
         }
-        sync_cube();
-
         if tid < c {
-            let mut acc = zero;
-            let mut q = tid;
-            while q < c {
-                acc = fma(s_t[q * BAND_STRIDE + tid], s_dots[q], acc);
-                q += 1usize;
+            let mut t_acc = zero;
+            if tau_c != zero {
+                let mut q = tid;
+                while q < c {
+                    t_acc = fma(s_t[q * BAND_STRIDE + tid], s_dots[q], t_acc);
+                    q += 1usize;
+                }
             }
-            s_t[c * BAND_STRIDE + tid] = -tau_c * acc;
+            s_t[c * BAND_STRIDE + tid] = -tau_c * t_acc;
         } else if tid == c {
             s_t[c * BAND_STRIDE + c] = tau_c;
         }
@@ -2661,8 +3667,8 @@ pub(crate) fn ge2gb_gpu<F: Float + CubeElement + num_traits::Float>(
     let n_ref_p = n - b - 1;
 
     let (use_plane, num_warps) = plane_reduce_params(client);
-    let use_plane32 = use_plane && num_warps == 8;
-    let sred_len = if use_plane32 { 1usize } else { 256usize };
+    let use_plane8 = supports_plane8(client);
+    let sred_len = if use_plane8 { 1usize } else { 256usize };
 
     let max_m_pad = m.next_multiple_of(4);
     let v_panel = DeviceVec::<F>::uninit(client, max_m_pad * b);
@@ -2708,7 +3714,7 @@ pub(crate) fn ge2gb_gpu<F: Float + CubeElement + num_traits::Float>(
                 jb_pad as u32,
                 use_plane,
                 num_warps,
-                use_plane32,
+                use_plane8,
                 sred_len,
             );
         }
@@ -2802,7 +3808,7 @@ pub(crate) fn ge2gb_gpu<F: Float + CubeElement + num_traits::Float>(
                     jr_pad as u32,
                     use_plane,
                     num_warps,
-                    use_plane32,
+                    use_plane8,
                     sred_len,
                 );
             }
@@ -2923,11 +3929,10 @@ unsafe fn gb2bd_step_f64(
     s: usize,
     d_out: *mut f64,
     e_out: *mut f64,
-    vl_store_ptr: *mut f64,
-    taul_store_ptr: *mut f64,
-    vr_store_ptr: *mut f64,
-    taur_store_ptr: *mut f64,
-    slot_idx: usize,
+    vl_dst_ptr: *mut f64,
+    taul_dst_ptr: *mut f64,
+    vr_dst_ptr: *mut f64,
+    taur_dst_ptr: *mut f64,
     record_vecs: bool,
 ) {
     let i1 = k + 1 + s * b;
@@ -2957,7 +3962,6 @@ unsafe fn gb2bd_step_f64(
     let mut vl = [0.0f64; TWO_STAGE_BAND];
     let mut y_vec = [0.0f64; 2 * TWO_STAGE_BAND];
 
-    // 1. Right Householder reflector P_{k,s} on columns i1..i2 eliminating B[row_elim, i1+1..i2].
     let elim_row =
         unsafe { core::slice::from_raw_parts_mut(ab_ptr.add(row_elim * ld_ab + elim_off), len) };
     let mut max_abs = 0.0f64;
@@ -3004,19 +4008,14 @@ unsafe fn gb2bd_step_f64(
         }
     };
 
-    if record_vecs {
-        unsafe {
-            *taur_store_ptr.add(slot_idx) = tau_r;
-            let dst = core::slice::from_raw_parts_mut(vr_store_ptr.add(slot_idx * b), b);
-            dst[..len].copy_from_slice(&vr[..len]);
-            for slot in &mut dst[len..b] {
-                *slot = 0.0;
+    if tau_r != 0.0 {
+        if record_vecs {
+            unsafe {
+                *taur_dst_ptr = tau_r;
+                let dst = core::slice::from_raw_parts_mut(vr_dst_ptr, len);
+                dst.copy_from_slice(&vr[..len]);
             }
         }
-    }
-
-    // 2. Apply P_{k,s} on the RIGHT to rows (row_elim + 1)..i2 (remaining bulge rows + diag block).
-    if tau_r != 0.0 {
         for r in (row_elim + 1)..i2 {
             let off = i1 + b - r;
             let row = unsafe { core::slice::from_raw_parts_mut(ab_ptr.add(r * ld_ab + off), len) };
@@ -3031,7 +4030,6 @@ unsafe fn gb2bd_step_f64(
         }
     }
 
-    // 3. Left Householder reflector Q_{k,s} on rows i1..i2 eliminating column B[i1+1..i2, i1].
     let mut col_buf = [0.0f64; TWO_STAGE_BAND];
     let mut max_l = 0.0f64;
     for r in 0..len {
@@ -3074,24 +4072,16 @@ unsafe fn gb2bd_step_f64(
         }
     };
 
-    if record_vecs {
-        unsafe {
-            *taul_store_ptr.add(slot_idx) = tau_l;
-            let dst = core::slice::from_raw_parts_mut(vl_store_ptr.add(slot_idx * b), b);
-            dst[..len].copy_from_slice(&vl[..len]);
-            for slot in &mut dst[len..b] {
-                *slot = 0.0;
+    if tau_l != 0.0 {
+        if record_vecs {
+            unsafe {
+                *taul_dst_ptr = tau_l;
+                let dst = core::slice::from_raw_parts_mut(vl_dst_ptr, len);
+                dst.copy_from_slice(&vl[..len]);
             }
         }
-    }
-
-    // 4. Apply Q_{k,s} on the LEFT to columns (i1 + 1)..i3 (diag block + next upper band block).
-    if tau_l != 0.0 {
         let i3 = (i2 + b).min(n);
         let ncols = i3 - (i1 + 1);
-        for c in 0..ncols {
-            y_vec[c] = 0.0;
-        }
         for r in 0..len {
             let off = (i1 + 1) + b - (i1 + r);
             let row =
@@ -3126,35 +4116,285 @@ unsafe fn gb2bd_step_f64_avx2(
     s: usize,
     d_out: *mut f64,
     e_out: *mut f64,
-    vl_store_ptr: *mut f64,
-    taul_store_ptr: *mut f64,
-    vr_store_ptr: *mut f64,
-    taur_store_ptr: *mut f64,
-    slot_idx: usize,
+    vl_dst_ptr: *mut f64,
+    taul_dst_ptr: *mut f64,
+    vr_dst_ptr: *mut f64,
+    taur_dst_ptr: *mut f64,
     record_vecs: bool,
 ) {
-    unsafe {
-        gb2bd_step_f64(
-            ab_ptr,
-            ld_ab,
-            n,
-            b,
-            k,
-            s,
-            d_out,
-            e_out,
-            vl_store_ptr,
-            taul_store_ptr,
-            vr_store_ptr,
-            taur_store_ptr,
-            slot_idx,
-            record_vecs,
-        );
+    use core::arch::x86_64::*;
+
+    let i1 = k + 1 + s * b;
+    if i1 >= n {
+        return;
+    }
+    let i2 = (i1 + b).min(n);
+    let len = i2 - i1;
+    if len != TWO_STAGE_BAND || b != TWO_STAGE_BAND {
+        unsafe {
+            gb2bd_step_f64(
+                ab_ptr,
+                ld_ab,
+                n,
+                b,
+                k,
+                s,
+                d_out,
+                e_out,
+                vl_dst_ptr,
+                taul_dst_ptr,
+                vr_dst_ptr,
+                taur_dst_ptr,
+                record_vecs,
+            );
+        }
+        return;
+    }
+    if s == 0 {
+        unsafe {
+            *d_out.add(k) = *ab_ptr.add(k * ld_ab + 32);
+        }
+    }
+
+    let row_elim = if s == 0 { k } else { i1 - 32 };
+    let elim_off = i1 + 32 - row_elim;
+    let elim_ptr = unsafe { ab_ptr.add(row_elim * ld_ab + elim_off) };
+
+    let mut vr = [0.0f64; 32];
+    let mut vl = [0.0f64; 32];
+
+    // 1. Right Householder reflector P_{k,s}.
+    let mut max_abs = 0.0f64;
+    for j in 0..32 {
+        let a = unsafe { (*elim_ptr.add(j)).abs() };
+        if a > max_abs {
+            max_abs = a;
+        }
+    }
+    let tau_r = if max_abs == 0.0 {
+        if s == 0 {
+            unsafe { *e_out.add(k) = 0.0 };
+        }
+        0.0
+    } else {
+        let inv_max = 1.0 / max_abs;
+        let mut tail_sq = 0.0f64;
+        for j in 1..32 {
+            let xs = unsafe { *elim_ptr.add(j) } * inv_max;
+            tail_sq = xs.mul_add(xs, tail_sq);
+        }
+        let alpha = unsafe { *elim_ptr };
+        if tail_sq == 0.0 {
+            if s == 0 {
+                unsafe { *e_out.add(k) = alpha };
+            }
+            0.0
+        } else {
+            let alpha_s = alpha * inv_max;
+            let norm = max_abs * (alpha_s * alpha_s + tail_sq).sqrt();
+            let beta = if alpha >= 0.0 { -norm } else { norm };
+            let tau_val = (beta - alpha) / beta;
+            let inv_v = _mm256_set1_pd(1.0 / (alpha - beta));
+            let z_v = _mm256_setzero_pd();
+            unsafe {
+                for blk in 0..8 {
+                    let off = blk * 4;
+                    let x = _mm256_loadu_pd(elim_ptr.add(off));
+                    _mm256_storeu_pd(vr.as_mut_ptr().add(off), _mm256_mul_pd(x, inv_v));
+                    _mm256_storeu_pd(elim_ptr.add(off), z_v);
+                }
+                *elim_ptr = beta;
+                vr[0] = 1.0;
+                if s == 0 {
+                    *e_out.add(k) = beta;
+                }
+            }
+            tau_val
+        }
+    };
+
+    // 2. Apply P_{k,s} on the RIGHT to rows (row_elim + 1)..i2 (8 YMM registers for vr).
+    if tau_r != 0.0 {
+        let vp = vr.as_ptr();
+        let v0 = unsafe { _mm256_loadu_pd(vp) };
+        let v1 = unsafe { _mm256_loadu_pd(vp.add(4)) };
+        let v2 = unsafe { _mm256_loadu_pd(vp.add(8)) };
+        let v3 = unsafe { _mm256_loadu_pd(vp.add(12)) };
+        let v4 = unsafe { _mm256_loadu_pd(vp.add(16)) };
+        let v5 = unsafe { _mm256_loadu_pd(vp.add(20)) };
+        let v6 = unsafe { _mm256_loadu_pd(vp.add(24)) };
+        let v7 = unsafe { _mm256_loadu_pd(vp.add(28)) };
+
+        if record_vecs {
+            unsafe {
+                *taur_dst_ptr = tau_r;
+                _mm256_storeu_pd(vr_dst_ptr, v0);
+                _mm256_storeu_pd(vr_dst_ptr.add(4), v1);
+                _mm256_storeu_pd(vr_dst_ptr.add(8), v2);
+                _mm256_storeu_pd(vr_dst_ptr.add(12), v3);
+                _mm256_storeu_pd(vr_dst_ptr.add(16), v4);
+                _mm256_storeu_pd(vr_dst_ptr.add(20), v5);
+                _mm256_storeu_pd(vr_dst_ptr.add(24), v6);
+                _mm256_storeu_pd(vr_dst_ptr.add(28), v7);
+            }
+        }
+
+        for r in (row_elim + 1)..i2 {
+            let row_p = unsafe { ab_ptr.add(r * ld_ab + (i1 + 32 - r)) };
+            unsafe {
+                let r0 = _mm256_loadu_pd(row_p);
+                let r1 = _mm256_loadu_pd(row_p.add(4));
+                let r2 = _mm256_loadu_pd(row_p.add(8));
+                let r3 = _mm256_loadu_pd(row_p.add(12));
+                let r4 = _mm256_loadu_pd(row_p.add(16));
+                let r5 = _mm256_loadu_pd(row_p.add(20));
+                let r6 = _mm256_loadu_pd(row_p.add(24));
+                let r7 = _mm256_loadu_pd(row_p.add(28));
+
+                let mut d0 = _mm256_mul_pd(v0, r0);
+                let mut d1 = _mm256_mul_pd(v1, r1);
+                d0 = _mm256_fmadd_pd(v2, r2, d0);
+                d1 = _mm256_fmadd_pd(v3, r3, d1);
+                d0 = _mm256_fmadd_pd(v4, r4, d0);
+                d1 = _mm256_fmadd_pd(v5, r5, d1);
+                d0 = _mm256_fmadd_pd(v6, r6, d0);
+                d1 = _mm256_fmadd_pd(v7, r7, d1);
+                let dot = hsum256_pd(_mm256_add_pd(d0, d1));
+                let sc = _mm256_set1_pd(-tau_r * dot);
+
+                _mm256_storeu_pd(row_p, _mm256_fmadd_pd(sc, v0, r0));
+                _mm256_storeu_pd(row_p.add(4), _mm256_fmadd_pd(sc, v1, r1));
+                _mm256_storeu_pd(row_p.add(8), _mm256_fmadd_pd(sc, v2, r2));
+                _mm256_storeu_pd(row_p.add(12), _mm256_fmadd_pd(sc, v3, r3));
+                _mm256_storeu_pd(row_p.add(16), _mm256_fmadd_pd(sc, v4, r4));
+                _mm256_storeu_pd(row_p.add(20), _mm256_fmadd_pd(sc, v5, r5));
+                _mm256_storeu_pd(row_p.add(24), _mm256_fmadd_pd(sc, v6, r6));
+                _mm256_storeu_pd(row_p.add(28), _mm256_fmadd_pd(sc, v7, r7));
+            }
+        }
+    }
+
+    // 3. Left Householder reflector Q_{k,s}.
+    let mut col_buf = [0.0f64; 32];
+    let mut max_l = 0.0f64;
+    for r in 0..32 {
+        let val = unsafe { *ab_ptr.add((i1 + r) * ld_ab + (32 - r)) };
+        col_buf[r] = val;
+        let a = val.abs();
+        if a > max_l {
+            max_l = a;
+        }
+    }
+    let tau_l = if max_l == 0.0 {
+        0.0
+    } else {
+        let inv_max = 1.0 / max_l;
+        let mut tail_sq = 0.0f64;
+        for &x in &col_buf[1..32] {
+            let xs = x * inv_max;
+            tail_sq = xs.mul_add(xs, tail_sq);
+        }
+        let alpha = col_buf[0];
+        if tail_sq == 0.0 {
+            0.0
+        } else {
+            let alpha_s = alpha * inv_max;
+            let norm = max_l * (alpha_s * alpha_s + tail_sq).sqrt();
+            let beta = if alpha >= 0.0 { -norm } else { norm };
+            let tau_val = (beta - alpha) / beta;
+            let inv_denom = 1.0 / (alpha - beta);
+            unsafe {
+                *ab_ptr.add(i1 * ld_ab + 32) = beta;
+            }
+            vl[0] = 1.0;
+            for r in 1..32 {
+                vl[r] = col_buf[r] * inv_denom;
+                unsafe {
+                    *ab_ptr.add((i1 + r) * ld_ab + (32 - r)) = 0.0;
+                }
+            }
+            tau_val
+        }
+    };
+
+    // 4. Apply Q_{k,s} on the LEFT to columns (i1 + 1)..i3 (AVX2 4-wide FMA).
+    if tau_l != 0.0 {
+        if record_vecs {
+            unsafe {
+                *taul_dst_ptr = tau_l;
+                core::ptr::copy_nonoverlapping(vl.as_ptr(), vl_dst_ptr, 32);
+            }
+        }
+        let i3 = (i2 + 32).min(n);
+        let ncols = i3 - (i1 + 1);
+        let mut y_vec = [0.0f64; 64];
+        let yp = y_vec.as_mut_ptr();
+        for r in 0..32 {
+            let row_p = unsafe { ab_ptr.add((i1 + r) * ld_ab + (33 - r)) };
+            let vr_val = vl[r];
+            let vr_v = _mm256_set1_pd(vr_val);
+            let mut c = 0usize;
+            while c + 8 <= ncols {
+                unsafe {
+                    let y0 = _mm256_loadu_pd(yp.add(c));
+                    let y1 = _mm256_loadu_pd(yp.add(c + 4));
+                    let a0 = _mm256_loadu_pd(row_p.add(c));
+                    let a1 = _mm256_loadu_pd(row_p.add(c + 4));
+                    _mm256_storeu_pd(yp.add(c), _mm256_fmadd_pd(vr_v, a0, y0));
+                    _mm256_storeu_pd(yp.add(c + 4), _mm256_fmadd_pd(vr_v, a1, y1));
+                }
+                c += 8;
+            }
+            while c + 4 <= ncols {
+                unsafe {
+                    let y0 = _mm256_loadu_pd(yp.add(c));
+                    let a0 = _mm256_loadu_pd(row_p.add(c));
+                    _mm256_storeu_pd(yp.add(c), _mm256_fmadd_pd(vr_v, a0, y0));
+                }
+                c += 4;
+            }
+            while c < ncols {
+                unsafe {
+                    *yp.add(c) = vr_val.mul_add(*row_p.add(c), *yp.add(c));
+                }
+                c += 1;
+            }
+        }
+        for r in 0..32 {
+            let row_p = unsafe { ab_ptr.add((i1 + r) * ld_ab + (33 - r)) };
+            let scale = -tau_l * vl[r];
+            let sc_v = _mm256_set1_pd(scale);
+            let mut c = 0usize;
+            while c + 8 <= ncols {
+                unsafe {
+                    let y0 = _mm256_loadu_pd(yp.add(c));
+                    let y1 = _mm256_loadu_pd(yp.add(c + 4));
+                    let a0 = _mm256_loadu_pd(row_p.add(c));
+                    let a1 = _mm256_loadu_pd(row_p.add(c + 4));
+                    _mm256_storeu_pd(row_p.add(c), _mm256_fmadd_pd(sc_v, y0, a0));
+                    _mm256_storeu_pd(row_p.add(c + 4), _mm256_fmadd_pd(sc_v, y1, a1));
+                }
+                c += 8;
+            }
+            while c + 4 <= ncols {
+                unsafe {
+                    let y0 = _mm256_loadu_pd(yp.add(c));
+                    let a0 = _mm256_loadu_pd(row_p.add(c));
+                    _mm256_storeu_pd(row_p.add(c), _mm256_fmadd_pd(sc_v, y0, a0));
+                }
+                c += 4;
+            }
+            while c < ncols {
+                unsafe {
+                    *row_p.add(c) = scale.mul_add(*yp.add(c), *row_p.add(c));
+                }
+                c += 1;
+            }
+        }
     }
 }
 
-/// Core inner step of `gb2bd` bulge-chasing in `f32` (8-wide AVX2 FMA) with `f64` Householder
-/// scalar norm/tau, for `f32` `gesvd`.
+/// Core inner step of `gb2bd` bulge-chasing in `f32` with `f64` Householder scalar norm/tau.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn gb2bd_step_f32(
@@ -3166,11 +4406,10 @@ unsafe fn gb2bd_step_f32(
     s: usize,
     d_out: *mut f64,
     e_out: *mut f64,
-    vl_store_ptr: *mut f64,
-    taul_store_ptr: *mut f64,
-    vr_store_ptr: *mut f64,
-    taur_store_ptr: *mut f64,
-    slot_idx: usize,
+    vl_dst_ptr: *mut f32,
+    taul_dst_ptr: *mut f64,
+    vr_dst_ptr: *mut f32,
+    taur_dst_ptr: *mut f64,
     record_vecs: bool,
 ) {
     let i1 = k + 1 + s * b;
@@ -3200,7 +4439,6 @@ unsafe fn gb2bd_step_f32(
     let mut vl = [0.0f32; TWO_STAGE_BAND];
     let mut y_vec = [0.0f32; 2 * TWO_STAGE_BAND];
 
-    // 1. Right Householder reflector P_{k,s}.
     let elim_row =
         unsafe { core::slice::from_raw_parts_mut(ab_ptr.add(row_elim * ld_ab + elim_off), len) };
     let mut max_abs = 0.0f64;
@@ -3247,20 +4485,14 @@ unsafe fn gb2bd_step_f32(
         }
     };
 
-    if record_vecs {
-        unsafe {
-            *taur_store_ptr.add(slot_idx) = tau_r64;
-            let dst = core::slice::from_raw_parts_mut(vr_store_ptr.add(slot_idx * b), b);
-            for j in 0..len {
-                dst[j] = vr[j] as f64;
-            }
-            for slot in &mut dst[len..b] {
-                *slot = 0.0;
+    if tau_r64 != 0.0 {
+        if record_vecs {
+            unsafe {
+                *taur_dst_ptr = tau_r64;
+                let dst = core::slice::from_raw_parts_mut(vr_dst_ptr, len);
+                dst.copy_from_slice(&vr[..len]);
             }
         }
-    }
-
-    if tau_r64 != 0.0 {
         let tau_r = tau_r64 as f32;
         for r in (row_elim + 1)..i2 {
             let off = i1 + b - r;
@@ -3276,7 +4508,6 @@ unsafe fn gb2bd_step_f32(
         }
     }
 
-    // 3. Left Householder reflector Q_{k,s}.
     let mut col_buf = [0.0f64; TWO_STAGE_BAND];
     let mut max_l = 0.0f64;
     for r in 0..len {
@@ -3319,26 +4550,17 @@ unsafe fn gb2bd_step_f32(
         }
     };
 
-    if record_vecs {
-        unsafe {
-            *taul_store_ptr.add(slot_idx) = tau_l64;
-            let dst = core::slice::from_raw_parts_mut(vl_store_ptr.add(slot_idx * b), b);
-            for r in 0..len {
-                dst[r] = vl[r] as f64;
-            }
-            for slot in &mut dst[len..b] {
-                *slot = 0.0;
+    if tau_l64 != 0.0 {
+        if record_vecs {
+            unsafe {
+                *taul_dst_ptr = tau_l64;
+                let dst = core::slice::from_raw_parts_mut(vl_dst_ptr, len);
+                dst.copy_from_slice(&vl[..len]);
             }
         }
-    }
-
-    if tau_l64 != 0.0 {
         let tau_l = tau_l64 as f32;
         let i3 = (i2 + b).min(n);
         let ncols = i3 - (i1 + 1);
-        for c in 0..ncols {
-            y_vec[c] = 0.0f32;
-        }
         for r in 0..len {
             let off = (i1 + 1) + b - (i1 + r);
             let row =
@@ -3373,37 +4595,349 @@ unsafe fn gb2bd_step_f32_avx2(
     s: usize,
     d_out: *mut f64,
     e_out: *mut f64,
-    vl_store_ptr: *mut f64,
-    taul_store_ptr: *mut f64,
-    vr_store_ptr: *mut f64,
-    taur_store_ptr: *mut f64,
-    slot_idx: usize,
+    vl_dst_ptr: *mut f32,
+    taul_dst_ptr: *mut f64,
+    vr_dst_ptr: *mut f32,
+    taur_dst_ptr: *mut f64,
     record_vecs: bool,
 ) {
-    unsafe {
-        gb2bd_step_f32(
-            ab_ptr,
-            ld_ab,
-            n,
-            b,
-            k,
-            s,
-            d_out,
-            e_out,
-            vl_store_ptr,
-            taul_store_ptr,
-            vr_store_ptr,
-            taur_store_ptr,
-            slot_idx,
-            record_vecs,
-        );
+    use core::arch::x86_64::*;
+
+    let i1 = k + 1 + s * b;
+    if i1 >= n {
+        return;
+    }
+    let i2 = (i1 + b).min(n);
+    let len = i2 - i1;
+    if len != TWO_STAGE_BAND || b != TWO_STAGE_BAND {
+        unsafe {
+            gb2bd_step_f32(
+                ab_ptr,
+                ld_ab,
+                n,
+                b,
+                k,
+                s,
+                d_out,
+                e_out,
+                vl_dst_ptr,
+                taul_dst_ptr,
+                vr_dst_ptr,
+                taur_dst_ptr,
+                record_vecs,
+            );
+        }
+        return;
+    }
+    if s == 0 {
+        unsafe {
+            *d_out.add(k) = (*ab_ptr.add(k * ld_ab + 32)) as f64;
+        }
+    }
+
+    let row_elim = if s == 0 { k } else { i1 - 32 };
+    let elim_off = i1 + 32 - row_elim;
+    let elim_ptr = unsafe { ab_ptr.add(row_elim * ld_ab + elim_off) };
+
+    let mut vr = [0.0f32; 32];
+    let mut vl = [0.0f32; 32];
+
+    // 1. Right Householder reflector P_{k,s}.
+    let sign_mask = _mm256_set1_ps(-0.0f32);
+    let (e0, e1, e2, e3) = unsafe {
+        (
+            _mm256_loadu_ps(elim_ptr),
+            _mm256_loadu_ps(elim_ptr.add(8)),
+            _mm256_loadu_ps(elim_ptr.add(16)),
+            _mm256_loadu_ps(elim_ptr.add(24)),
+        )
+    };
+    let m01 = _mm256_max_ps(
+        _mm256_andnot_ps(sign_mask, e0),
+        _mm256_andnot_ps(sign_mask, e1),
+    );
+    let m23 = _mm256_max_ps(
+        _mm256_andnot_ps(sign_mask, e2),
+        _mm256_andnot_ps(sign_mask, e3),
+    );
+    let m_all = _mm256_max_ps(m01, m23);
+    let m4 = _mm_max_ps(
+        _mm256_castps256_ps128(m_all),
+        _mm256_extractf128_ps::<1>(m_all),
+    );
+    let m2 = _mm_max_ps(m4, _mm_movehdup_ps(m4));
+    let max_abs = _mm_cvtss_f32(_mm_max_ss(m2, _mm_movehl_ps(m2, m2))) as f64;
+
+    let tau_r64 = if max_abs == 0.0 {
+        if s == 0 {
+            unsafe { *e_out.add(k) = 0.0 };
+        }
+        0.0
+    } else {
+        let inv_max = 1.0 / max_abs;
+        let inv_f = _mm256_set1_ps(inv_max as f32);
+        let s0 = _mm256_mul_ps(e0, inv_f);
+        let s1 = _mm256_mul_ps(e1, inv_f);
+        let s2 = _mm256_mul_ps(e2, inv_f);
+        let s3 = _mm256_mul_ps(e3, inv_f);
+        let sq0 = _mm256_fmadd_ps(s2, s2, _mm256_mul_ps(s0, s0));
+        let sq1 = _mm256_fmadd_ps(s3, s3, _mm256_mul_ps(s1, s1));
+        let total_sq = unsafe { hsum256_ps(_mm256_add_ps(sq0, sq1)) } as f64;
+        let alpha = unsafe { *elim_ptr } as f64;
+        let alpha_s = alpha * inv_max;
+        let mut tail_sq = (total_sq - alpha_s * alpha_s).max(0.0);
+        if tail_sq <= 1e-30 {
+            let mut exact = 0.0f64;
+            for j in 1..32 {
+                let xs = (unsafe { *elim_ptr.add(j) } as f64) * inv_max;
+                exact = xs.mul_add(xs, exact);
+            }
+            tail_sq = exact;
+        }
+        if tail_sq == 0.0 {
+            if s == 0 {
+                unsafe { *e_out.add(k) = alpha };
+            }
+            0.0
+        } else {
+            let norm = max_abs * (alpha_s * alpha_s + tail_sq).sqrt();
+            let beta = if alpha >= 0.0 { -norm } else { norm };
+            let tau_val = (beta - alpha) / beta;
+            let id_v = _mm256_set1_ps((1.0 / (alpha - beta)) as f32);
+            let z_v = _mm256_setzero_ps();
+            unsafe {
+                _mm256_storeu_ps(vr.as_mut_ptr(), _mm256_mul_ps(e0, id_v));
+                _mm256_storeu_ps(vr.as_mut_ptr().add(8), _mm256_mul_ps(e1, id_v));
+                _mm256_storeu_ps(vr.as_mut_ptr().add(16), _mm256_mul_ps(e2, id_v));
+                _mm256_storeu_ps(vr.as_mut_ptr().add(24), _mm256_mul_ps(e3, id_v));
+                _mm256_storeu_ps(elim_ptr, z_v);
+                _mm256_storeu_ps(elim_ptr.add(8), z_v);
+                _mm256_storeu_ps(elim_ptr.add(16), z_v);
+                _mm256_storeu_ps(elim_ptr.add(24), z_v);
+                *elim_ptr = beta as f32;
+                vr[0] = 1.0f32;
+                if s == 0 {
+                    *e_out.add(k) = beta;
+                }
+            }
+            tau_val
+        }
+    };
+
+    // 2. Apply P_{k,s} on the RIGHT to rows (row_elim + 1)..i2 (4 YMM registers for vr).
+    if tau_r64 != 0.0 {
+        let vp = vr.as_ptr();
+        let v0 = unsafe { _mm256_loadu_ps(vp) };
+        let v1 = unsafe { _mm256_loadu_ps(vp.add(8)) };
+        let v2 = unsafe { _mm256_loadu_ps(vp.add(16)) };
+        let v3 = unsafe { _mm256_loadu_ps(vp.add(24)) };
+
+        if record_vecs {
+            unsafe {
+                *taur_dst_ptr = tau_r64;
+                _mm256_storeu_ps(vr_dst_ptr, v0);
+                _mm256_storeu_ps(vr_dst_ptr.add(8), v1);
+                _mm256_storeu_ps(vr_dst_ptr.add(16), v2);
+                _mm256_storeu_ps(vr_dst_ptr.add(24), v3);
+            }
+        }
+
+        let tau_r = tau_r64 as f32;
+        for r in (row_elim + 1)..i2 {
+            let row_p = unsafe { ab_ptr.add(r * ld_ab + (i1 + 32 - r)) };
+            unsafe {
+                let r0 = _mm256_loadu_ps(row_p);
+                let r1 = _mm256_loadu_ps(row_p.add(8));
+                let r2 = _mm256_loadu_ps(row_p.add(16));
+                let r3 = _mm256_loadu_ps(row_p.add(24));
+                let d0 = _mm256_fmadd_ps(v2, r2, _mm256_mul_ps(v0, r0));
+                let d1 = _mm256_fmadd_ps(v3, r3, _mm256_mul_ps(v1, r1));
+                let dot = hsum256_ps(_mm256_add_ps(d0, d1));
+                let sc = _mm256_set1_ps(-tau_r * dot);
+                _mm256_storeu_ps(row_p, _mm256_fmadd_ps(sc, v0, r0));
+                _mm256_storeu_ps(row_p.add(8), _mm256_fmadd_ps(sc, v1, r1));
+                _mm256_storeu_ps(row_p.add(16), _mm256_fmadd_ps(sc, v2, r2));
+                _mm256_storeu_ps(row_p.add(24), _mm256_fmadd_ps(sc, v3, r3));
+            }
+        }
+    }
+
+    // 3. Left Householder reflector Q_{k,s}.
+    let mut col_buf = [0.0f64; 32];
+    let mut max_l = 0.0f64;
+    for r in 0..32 {
+        let val = unsafe { (*ab_ptr.add((i1 + r) * ld_ab + (32 - r))) as f64 };
+        col_buf[r] = val;
+        let a = val.abs();
+        if a > max_l {
+            max_l = a;
+        }
+    }
+    let tau_l64 = if max_l == 0.0 {
+        0.0
+    } else {
+        let inv_max = 1.0 / max_l;
+        let mut tail_sq = 0.0f64;
+        for &x in &col_buf[1..32] {
+            let xs = x * inv_max;
+            tail_sq = xs.mul_add(xs, tail_sq);
+        }
+        let alpha = col_buf[0];
+        if tail_sq == 0.0 {
+            0.0
+        } else {
+            let alpha_s = alpha * inv_max;
+            let norm = max_l * (alpha_s * alpha_s + tail_sq).sqrt();
+            let beta = if alpha >= 0.0 { -norm } else { norm };
+            let tau_val = (beta - alpha) / beta;
+            let inv_denom = 1.0 / (alpha - beta);
+            unsafe {
+                *ab_ptr.add(i1 * ld_ab + 32) = beta as f32;
+            }
+            vl[0] = 1.0f32;
+            for r in 1..32 {
+                vl[r] = (col_buf[r] * inv_denom) as f32;
+                unsafe {
+                    *ab_ptr.add((i1 + r) * ld_ab + (32 - r)) = 0.0f32;
+                }
+            }
+            tau_val
+        }
+    };
+
+    // 4. Apply Q_{k,s} on the LEFT to columns (i1 + 1)..i3 (register-resident YMM for ncols == 63).
+    if tau_l64 != 0.0 {
+        if record_vecs {
+            unsafe {
+                *taul_dst_ptr = tau_l64;
+                core::ptr::copy_nonoverlapping(vl.as_ptr(), vl_dst_ptr, 32);
+            }
+        }
+        let tau_l = tau_l64 as f32;
+        let i3 = (i2 + 32).min(n);
+        let ncols = i3 - (i1 + 1);
+        if ncols == 63 {
+            let mut y0 = _mm256_setzero_ps();
+            let mut y1 = _mm256_setzero_ps();
+            let mut y2 = _mm256_setzero_ps();
+            let mut y3 = _mm256_setzero_ps();
+            let mut y4 = _mm256_setzero_ps();
+            let mut y5 = _mm256_setzero_ps();
+            let mut y6 = _mm256_setzero_ps();
+            let mut y7 = _mm_setzero_ps();
+            let mut ys0 = 0.0f32;
+            let mut ys1 = 0.0f32;
+            let mut ys2 = 0.0f32;
+            for r in 0..32 {
+                let row_p = unsafe { ab_ptr.add((i1 + r) * ld_ab + (33 - r)) };
+                let vrv = vl[r];
+                let vr256 = _mm256_set1_ps(vrv);
+                let vr128 = _mm_set1_ps(vrv);
+                unsafe {
+                    y0 = _mm256_fmadd_ps(vr256, _mm256_loadu_ps(row_p), y0);
+                    y1 = _mm256_fmadd_ps(vr256, _mm256_loadu_ps(row_p.add(8)), y1);
+                    y2 = _mm256_fmadd_ps(vr256, _mm256_loadu_ps(row_p.add(16)), y2);
+                    y3 = _mm256_fmadd_ps(vr256, _mm256_loadu_ps(row_p.add(24)), y3);
+                    y4 = _mm256_fmadd_ps(vr256, _mm256_loadu_ps(row_p.add(32)), y4);
+                    y5 = _mm256_fmadd_ps(vr256, _mm256_loadu_ps(row_p.add(40)), y5);
+                    y6 = _mm256_fmadd_ps(vr256, _mm256_loadu_ps(row_p.add(48)), y6);
+                    y7 = _mm_fmadd_ps(vr128, _mm_loadu_ps(row_p.add(56)), y7);
+                    ys0 = vrv.mul_add(*row_p.add(60), ys0);
+                    ys1 = vrv.mul_add(*row_p.add(61), ys1);
+                    ys2 = vrv.mul_add(*row_p.add(62), ys2);
+                }
+            }
+            for r in 0..32 {
+                let row_p = unsafe { ab_ptr.add((i1 + r) * ld_ab + (33 - r)) };
+                let sc = -tau_l * vl[r];
+                let sc256 = _mm256_set1_ps(sc);
+                let sc128 = _mm_set1_ps(sc);
+                unsafe {
+                    _mm256_storeu_ps(row_p, _mm256_fmadd_ps(sc256, y0, _mm256_loadu_ps(row_p)));
+                    _mm256_storeu_ps(
+                        row_p.add(8),
+                        _mm256_fmadd_ps(sc256, y1, _mm256_loadu_ps(row_p.add(8))),
+                    );
+                    _mm256_storeu_ps(
+                        row_p.add(16),
+                        _mm256_fmadd_ps(sc256, y2, _mm256_loadu_ps(row_p.add(16))),
+                    );
+                    _mm256_storeu_ps(
+                        row_p.add(24),
+                        _mm256_fmadd_ps(sc256, y3, _mm256_loadu_ps(row_p.add(24))),
+                    );
+                    _mm256_storeu_ps(
+                        row_p.add(32),
+                        _mm256_fmadd_ps(sc256, y4, _mm256_loadu_ps(row_p.add(32))),
+                    );
+                    _mm256_storeu_ps(
+                        row_p.add(40),
+                        _mm256_fmadd_ps(sc256, y5, _mm256_loadu_ps(row_p.add(40))),
+                    );
+                    _mm256_storeu_ps(
+                        row_p.add(48),
+                        _mm256_fmadd_ps(sc256, y6, _mm256_loadu_ps(row_p.add(48))),
+                    );
+                    _mm_storeu_ps(
+                        row_p.add(56),
+                        _mm_fmadd_ps(sc128, y7, _mm_loadu_ps(row_p.add(56))),
+                    );
+                    *row_p.add(60) = sc.mul_add(ys0, *row_p.add(60));
+                    *row_p.add(61) = sc.mul_add(ys1, *row_p.add(61));
+                    *row_p.add(62) = sc.mul_add(ys2, *row_p.add(62));
+                }
+            }
+        } else {
+            let mut y_vec = [0.0f32; 64];
+            let yp = y_vec.as_mut_ptr();
+            for r in 0..32 {
+                let row_p = unsafe { ab_ptr.add((i1 + r) * ld_ab + (33 - r)) };
+                let vr_val = vl[r];
+                let vr_v = _mm256_set1_ps(vr_val);
+                let mut c = 0usize;
+                while c + 8 <= ncols {
+                    unsafe {
+                        let y0 = _mm256_loadu_ps(yp.add(c));
+                        let a0 = _mm256_loadu_ps(row_p.add(c));
+                        _mm256_storeu_ps(yp.add(c), _mm256_fmadd_ps(vr_v, a0, y0));
+                    }
+                    c += 8;
+                }
+                while c < ncols {
+                    unsafe {
+                        *yp.add(c) = vr_val.mul_add(*row_p.add(c), *yp.add(c));
+                    }
+                    c += 1;
+                }
+            }
+            for r in 0..32 {
+                let row_p = unsafe { ab_ptr.add((i1 + r) * ld_ab + (33 - r)) };
+                let scale = -tau_l * vl[r];
+                let sc_v = _mm256_set1_ps(scale);
+                let mut c = 0usize;
+                while c + 8 <= ncols {
+                    unsafe {
+                        let y0 = _mm256_loadu_ps(yp.add(c));
+                        let a0 = _mm256_loadu_ps(row_p.add(c));
+                        _mm256_storeu_ps(row_p.add(c), _mm256_fmadd_ps(sc_v, y0, a0));
+                    }
+                    c += 8;
+                }
+                while c < ncols {
+                    unsafe {
+                        *row_p.add(c) = scale.mul_add(*yp.add(c), *row_p.add(c));
+                    }
+                    c += 1;
+                }
+            }
+        }
     }
 }
 
 /// Stage 2 CPU pipelined multi-threaded Householder bulge-chasing (`gb2bd`):
 /// reduces compact row-major upper band `band_host` (`n x (b + 1)`) to upper bidiagonal `(d, e)`
 /// in `f64`, optionally recording both left (`Q_2`) and right (`P_2`) compact-WY wavefront
-/// schedules for GPU back-transformation (`ormsb_gpu`).
+/// schedules in native precision for GPU back-transformation (`ormsb_gpu`).
 pub(crate) fn gb2bd_cpu<F: Float + num_traits::Float>(
     band_host: &[F],
     n: usize,
@@ -3425,16 +4959,12 @@ pub(crate) fn gb2bd_cpu<F: Float + num_traits::Float>(
 
     let ld_ab = 3 * b;
     let stride_in = b + 1;
+    let bb = b * b;
     let is_f32 = size_of::<F>() == 4;
     let pool = stedc_pool();
 
-    let mut left_grid = if compute_vecs {
-        Some(ReflectorGrid::new(n, b))
-    } else {
-        None
-    };
-    let mut right_grid = if compute_vecs {
-        Some(ReflectorGrid::new(n, b))
+    let sched = if compute_vecs {
+        Some(Stage2Schedule::new(n, b))
     } else {
         None
     };
@@ -3453,23 +4983,32 @@ pub(crate) fn gb2bd_cpu<F: Float + num_traits::Float>(
         }
     };
 
-    let progress: Vec<AtomicUsize> = (0..n_sweeps).map(|_| AtomicUsize::new(0)).collect();
+    let progress: Vec<CachePaddedAtomic> = (0..n_sweeps)
+        .map(|_| CachePaddedAtomic(AtomicUsize::new(0)))
+        .collect();
     let d_ptr = d.as_mut_ptr() as usize;
     let e_ptr = e.as_mut_ptr() as usize;
-    let (vl_ptr, taul_ptr, vr_ptr, taur_ptr, p_s_max) =
-        if let (Some(lg), Some(rg)) = (left_grid.as_mut(), right_grid.as_mut()) {
-            (
-                lg.v_store.as_mut_ptr() as usize,
-                lg.tau_store.as_mut_ptr() as usize,
-                rg.v_store.as_mut_ptr() as usize,
-                rg.tau_store.as_mut_ptr() as usize,
-                lg.s_max,
-            )
-        } else {
-            (0usize, 0usize, 0usize, 0usize, 0usize)
-        };
 
-    if is_f32 {
+    let tau_stride = sched.as_ref().map_or(0, |sc| sc.tau_stride);
+    let mut taul_store = if sched.is_some() {
+        vec![0.0f64; n_sweeps * tau_stride]
+    } else {
+        Vec::new()
+    };
+    let mut taur_store = if sched.is_some() {
+        vec![0.0f64; n_sweeps * tau_stride]
+    } else {
+        Vec::new()
+    };
+    let taul_base_ptr = taul_store.as_mut_ptr() as usize;
+    let taur_base_ptr = taur_store.as_mut_ptr() as usize;
+    let (bmap_ptr, p_s_max) = if let Some(ref sc) = sched {
+        (sc.block_map.as_ptr() as usize, sc.s_max)
+    } else {
+        (0usize, 0usize)
+    };
+
+    let bt = if is_f32 {
         let mut ab = vec![0.0f32; n * ld_ab];
         for r in 0..n {
             let src = &band_host[r * stride_in..(r + 1) * stride_in];
@@ -3480,73 +5019,114 @@ pub(crate) fn gb2bd_cpu<F: Float + num_traits::Float>(
         }
         let ab_ptr = ab.as_mut_ptr() as usize;
 
+        let mut vtl_data = if let Some(ref sc) = sched {
+            vec![0.0f32; sc.total_blks * 2 * bb]
+        } else {
+            Vec::new()
+        };
+        let mut vtr_data = if let Some(ref sc) = sched {
+            vec![0.0f32; sc.total_blks * 2 * bb]
+        } else {
+            Vec::new()
+        };
+        let vtl_base_ptr = vtl_data.as_mut_ptr() as usize;
+        let vtr_base_ptr = vtr_data.as_mut_ptr() as usize;
+
+        let run_step = |k: usize, s: usize| {
+            let (vl_dst, taul_dst, vr_dst, taur_dst, rec) = if compute_vecs {
+                let bi = unsafe { *(bmap_ptr as *const u32).add((k / b) * p_s_max + s) };
+                if bi != u32::MAX {
+                    let bi = bi as usize;
+                    let t = k % b;
+                    let v_off = bi * 2 * bb + t * b;
+                    let t_off = k * tau_stride + s;
+                    (
+                        unsafe { (vtl_base_ptr as *mut f32).add(v_off) },
+                        unsafe { (taul_base_ptr as *mut f64).add(t_off) },
+                        unsafe { (vtr_base_ptr as *mut f32).add(v_off) },
+                        unsafe { (taur_base_ptr as *mut f64).add(t_off) },
+                        true,
+                    )
+                } else {
+                    (
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        false,
+                    )
+                }
+            } else {
+                (
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    false,
+                )
+            };
+            unsafe {
+                #[cfg(target_arch = "x86_64")]
+                if use_avx2 {
+                    gb2bd_step_f32_avx2(
+                        ab_ptr as *mut f32,
+                        ld_ab,
+                        n,
+                        b,
+                        k,
+                        s,
+                        d_ptr as *mut f64,
+                        e_ptr as *mut f64,
+                        vl_dst,
+                        taul_dst,
+                        vr_dst,
+                        taur_dst,
+                        rec,
+                    );
+                } else {
+                    gb2bd_step_f32(
+                        ab_ptr as *mut f32,
+                        ld_ab,
+                        n,
+                        b,
+                        k,
+                        s,
+                        d_ptr as *mut f64,
+                        e_ptr as *mut f64,
+                        vl_dst,
+                        taul_dst,
+                        vr_dst,
+                        taur_dst,
+                        rec,
+                    );
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    let _ = use_avx2;
+                    gb2bd_step_f32(
+                        ab_ptr as *mut f32,
+                        ld_ab,
+                        n,
+                        b,
+                        k,
+                        s,
+                        d_ptr as *mut f64,
+                        e_ptr as *mut f64,
+                        vl_dst,
+                        taul_dst,
+                        vr_dst,
+                        taur_dst,
+                        rec,
+                    );
+                }
+            }
+        };
+
         if max_threads <= 1 {
             for k in 0..n_sweeps {
                 let mut s = 0usize;
                 while k + 1 + s * b < n {
-                    let slot = if compute_vecs {
-                        ((k / b) * p_s_max + s) * b + (k % b)
-                    } else {
-                        0
-                    };
-                    unsafe {
-                        #[cfg(target_arch = "x86_64")]
-                        if use_avx2 {
-                            gb2bd_step_f32_avx2(
-                                ab_ptr as *mut f32,
-                                ld_ab,
-                                n,
-                                b,
-                                k,
-                                s,
-                                d_ptr as *mut f64,
-                                e_ptr as *mut f64,
-                                vl_ptr as *mut f64,
-                                taul_ptr as *mut f64,
-                                vr_ptr as *mut f64,
-                                taur_ptr as *mut f64,
-                                slot,
-                                compute_vecs,
-                            );
-                        } else {
-                            gb2bd_step_f32(
-                                ab_ptr as *mut f32,
-                                ld_ab,
-                                n,
-                                b,
-                                k,
-                                s,
-                                d_ptr as *mut f64,
-                                e_ptr as *mut f64,
-                                vl_ptr as *mut f64,
-                                taul_ptr as *mut f64,
-                                vr_ptr as *mut f64,
-                                taur_ptr as *mut f64,
-                                slot,
-                                compute_vecs,
-                            );
-                        }
-                        #[cfg(not(target_arch = "x86_64"))]
-                        {
-                            let _ = use_avx2;
-                            gb2bd_step_f32(
-                                ab_ptr as *mut f32,
-                                ld_ab,
-                                n,
-                                b,
-                                k,
-                                s,
-                                d_ptr as *mut f64,
-                                e_ptr as *mut f64,
-                                vl_ptr as *mut f64,
-                                taul_ptr as *mut f64,
-                                vr_ptr as *mut f64,
-                                taur_ptr as *mut f64,
-                                slot,
-                                compute_vecs,
-                            );
-                        }
-                    }
+                    run_step(k, s);
                     s += 1;
                 }
             }
@@ -3559,77 +5139,15 @@ pub(crate) fn gb2bd_cpu<F: Float + num_traits::Float>(
                     while k + 1 + s * b < n {
                         if k > 0 {
                             let need = s + 3;
-                            while prog_ref[k - 1].load(Ordering::Acquire) < need {
+                            while prog_ref[k - 1].0.load(Ordering::Acquire) < need {
                                 core::hint::spin_loop();
                             }
                         }
-                        let slot = if compute_vecs {
-                            ((k / b) * p_s_max + s) * b + (k % b)
-                        } else {
-                            0
-                        };
-                        unsafe {
-                            #[cfg(target_arch = "x86_64")]
-                            if use_avx2 {
-                                gb2bd_step_f32_avx2(
-                                    ab_ptr as *mut f32,
-                                    ld_ab,
-                                    n,
-                                    b,
-                                    k,
-                                    s,
-                                    d_ptr as *mut f64,
-                                    e_ptr as *mut f64,
-                                    vl_ptr as *mut f64,
-                                    taul_ptr as *mut f64,
-                                    vr_ptr as *mut f64,
-                                    taur_ptr as *mut f64,
-                                    slot,
-                                    compute_vecs,
-                                );
-                            } else {
-                                gb2bd_step_f32(
-                                    ab_ptr as *mut f32,
-                                    ld_ab,
-                                    n,
-                                    b,
-                                    k,
-                                    s,
-                                    d_ptr as *mut f64,
-                                    e_ptr as *mut f64,
-                                    vl_ptr as *mut f64,
-                                    taul_ptr as *mut f64,
-                                    vr_ptr as *mut f64,
-                                    taur_ptr as *mut f64,
-                                    slot,
-                                    compute_vecs,
-                                );
-                            }
-                            #[cfg(not(target_arch = "x86_64"))]
-                            {
-                                let _ = use_avx2;
-                                gb2bd_step_f32(
-                                    ab_ptr as *mut f32,
-                                    ld_ab,
-                                    n,
-                                    b,
-                                    k,
-                                    s,
-                                    d_ptr as *mut f64,
-                                    e_ptr as *mut f64,
-                                    vl_ptr as *mut f64,
-                                    taul_ptr as *mut f64,
-                                    vr_ptr as *mut f64,
-                                    taur_ptr as *mut f64,
-                                    slot,
-                                    compute_vecs,
-                                );
-                            }
-                        }
+                        run_step(k, s);
                         s += 1;
-                        prog_ref[k].store(s, Ordering::Release);
+                        prog_ref[k].0.store(s, Ordering::Release);
                     }
-                    prog_ref[k].store(usize::MAX, Ordering::Release);
+                    prog_ref[k].0.store(usize::MAX, Ordering::Release);
                     k += max_threads;
                 }
             });
@@ -3638,6 +5156,22 @@ pub(crate) fn gb2bd_cpu<F: Float + num_traits::Float>(
         d[n - 2] = ab[(n - 2) * ld_ab + b] as f64;
         e[n - 2] = ab[(n - 2) * ld_ab + b + 1] as f64;
         d[n - 1] = ab[(n - 1) * ld_ab + b] as f64;
+
+        sched.map(|sc| {
+            sc.build_t_f32(&mut vtl_data, &taul_store, pool);
+            sc.build_t_f32(&mut vtr_data, &taur_store, pool);
+            let bt_l = BandBackTransform {
+                vt_data: BandVtData::F32(vtl_data),
+                wave_meta: sc.wave_meta.clone(),
+                waves: sc.waves.clone(),
+            };
+            let bt_r = BandBackTransform {
+                vt_data: BandVtData::F32(vtr_data),
+                wave_meta: sc.wave_meta,
+                waves: sc.waves,
+            };
+            (bt_l, bt_r)
+        })
     } else {
         let mut ab = vec![0.0f64; n * ld_ab];
         for r in 0..n {
@@ -3649,73 +5183,114 @@ pub(crate) fn gb2bd_cpu<F: Float + num_traits::Float>(
         }
         let ab_ptr = ab.as_mut_ptr() as usize;
 
+        let mut vtl_data = if let Some(ref sc) = sched {
+            vec![0.0f64; sc.total_blks * 2 * bb]
+        } else {
+            Vec::new()
+        };
+        let mut vtr_data = if let Some(ref sc) = sched {
+            vec![0.0f64; sc.total_blks * 2 * bb]
+        } else {
+            Vec::new()
+        };
+        let vtl_base_ptr = vtl_data.as_mut_ptr() as usize;
+        let vtr_base_ptr = vtr_data.as_mut_ptr() as usize;
+
+        let run_step = |k: usize, s: usize| {
+            let (vl_dst, taul_dst, vr_dst, taur_dst, rec) = if compute_vecs {
+                let bi = unsafe { *(bmap_ptr as *const u32).add((k / b) * p_s_max + s) };
+                if bi != u32::MAX {
+                    let bi = bi as usize;
+                    let t = k % b;
+                    let v_off = bi * 2 * bb + t * b;
+                    let t_off = k * tau_stride + s;
+                    (
+                        unsafe { (vtl_base_ptr as *mut f64).add(v_off) },
+                        unsafe { (taul_base_ptr as *mut f64).add(t_off) },
+                        unsafe { (vtr_base_ptr as *mut f64).add(v_off) },
+                        unsafe { (taur_base_ptr as *mut f64).add(t_off) },
+                        true,
+                    )
+                } else {
+                    (
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        false,
+                    )
+                }
+            } else {
+                (
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    false,
+                )
+            };
+            unsafe {
+                #[cfg(target_arch = "x86_64")]
+                if use_avx2 {
+                    gb2bd_step_f64_avx2(
+                        ab_ptr as *mut f64,
+                        ld_ab,
+                        n,
+                        b,
+                        k,
+                        s,
+                        d_ptr as *mut f64,
+                        e_ptr as *mut f64,
+                        vl_dst,
+                        taul_dst,
+                        vr_dst,
+                        taur_dst,
+                        rec,
+                    );
+                } else {
+                    gb2bd_step_f64(
+                        ab_ptr as *mut f64,
+                        ld_ab,
+                        n,
+                        b,
+                        k,
+                        s,
+                        d_ptr as *mut f64,
+                        e_ptr as *mut f64,
+                        vl_dst,
+                        taul_dst,
+                        vr_dst,
+                        taur_dst,
+                        rec,
+                    );
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    let _ = use_avx2;
+                    gb2bd_step_f64(
+                        ab_ptr as *mut f64,
+                        ld_ab,
+                        n,
+                        b,
+                        k,
+                        s,
+                        d_ptr as *mut f64,
+                        e_ptr as *mut f64,
+                        vl_dst,
+                        taul_dst,
+                        vr_dst,
+                        taur_dst,
+                        rec,
+                    );
+                }
+            }
+        };
+
         if max_threads <= 1 {
             for k in 0..n_sweeps {
                 let mut s = 0usize;
                 while k + 1 + s * b < n {
-                    let slot = if compute_vecs {
-                        ((k / b) * p_s_max + s) * b + (k % b)
-                    } else {
-                        0
-                    };
-                    unsafe {
-                        #[cfg(target_arch = "x86_64")]
-                        if use_avx2 {
-                            gb2bd_step_f64_avx2(
-                                ab_ptr as *mut f64,
-                                ld_ab,
-                                n,
-                                b,
-                                k,
-                                s,
-                                d_ptr as *mut f64,
-                                e_ptr as *mut f64,
-                                vl_ptr as *mut f64,
-                                taul_ptr as *mut f64,
-                                vr_ptr as *mut f64,
-                                taur_ptr as *mut f64,
-                                slot,
-                                compute_vecs,
-                            );
-                        } else {
-                            gb2bd_step_f64(
-                                ab_ptr as *mut f64,
-                                ld_ab,
-                                n,
-                                b,
-                                k,
-                                s,
-                                d_ptr as *mut f64,
-                                e_ptr as *mut f64,
-                                vl_ptr as *mut f64,
-                                taul_ptr as *mut f64,
-                                vr_ptr as *mut f64,
-                                taur_ptr as *mut f64,
-                                slot,
-                                compute_vecs,
-                            );
-                        }
-                        #[cfg(not(target_arch = "x86_64"))]
-                        {
-                            let _ = use_avx2;
-                            gb2bd_step_f64(
-                                ab_ptr as *mut f64,
-                                ld_ab,
-                                n,
-                                b,
-                                k,
-                                s,
-                                d_ptr as *mut f64,
-                                e_ptr as *mut f64,
-                                vl_ptr as *mut f64,
-                                taul_ptr as *mut f64,
-                                vr_ptr as *mut f64,
-                                taur_ptr as *mut f64,
-                                slot,
-                                compute_vecs,
-                            );
-                        }
-                    }
+                    run_step(k, s);
                     s += 1;
                 }
             }
@@ -3728,77 +5303,15 @@ pub(crate) fn gb2bd_cpu<F: Float + num_traits::Float>(
                     while k + 1 + s * b < n {
                         if k > 0 {
                             let need = s + 3;
-                            while prog_ref[k - 1].load(Ordering::Acquire) < need {
+                            while prog_ref[k - 1].0.load(Ordering::Acquire) < need {
                                 core::hint::spin_loop();
                             }
                         }
-                        let slot = if compute_vecs {
-                            ((k / b) * p_s_max + s) * b + (k % b)
-                        } else {
-                            0
-                        };
-                        unsafe {
-                            #[cfg(target_arch = "x86_64")]
-                            if use_avx2 {
-                                gb2bd_step_f64_avx2(
-                                    ab_ptr as *mut f64,
-                                    ld_ab,
-                                    n,
-                                    b,
-                                    k,
-                                    s,
-                                    d_ptr as *mut f64,
-                                    e_ptr as *mut f64,
-                                    vl_ptr as *mut f64,
-                                    taul_ptr as *mut f64,
-                                    vr_ptr as *mut f64,
-                                    taur_ptr as *mut f64,
-                                    slot,
-                                    compute_vecs,
-                                );
-                            } else {
-                                gb2bd_step_f64(
-                                    ab_ptr as *mut f64,
-                                    ld_ab,
-                                    n,
-                                    b,
-                                    k,
-                                    s,
-                                    d_ptr as *mut f64,
-                                    e_ptr as *mut f64,
-                                    vl_ptr as *mut f64,
-                                    taul_ptr as *mut f64,
-                                    vr_ptr as *mut f64,
-                                    taur_ptr as *mut f64,
-                                    slot,
-                                    compute_vecs,
-                                );
-                            }
-                            #[cfg(not(target_arch = "x86_64"))]
-                            {
-                                let _ = use_avx2;
-                                gb2bd_step_f64(
-                                    ab_ptr as *mut f64,
-                                    ld_ab,
-                                    n,
-                                    b,
-                                    k,
-                                    s,
-                                    d_ptr as *mut f64,
-                                    e_ptr as *mut f64,
-                                    vl_ptr as *mut f64,
-                                    taul_ptr as *mut f64,
-                                    vr_ptr as *mut f64,
-                                    taur_ptr as *mut f64,
-                                    slot,
-                                    compute_vecs,
-                                );
-                            }
-                        }
+                        run_step(k, s);
                         s += 1;
-                        prog_ref[k].store(s, Ordering::Release);
+                        prog_ref[k].0.store(s, Ordering::Release);
                     }
-                    prog_ref[k].store(usize::MAX, Ordering::Release);
+                    prog_ref[k].0.store(usize::MAX, Ordering::Release);
                     k += max_threads;
                 }
             });
@@ -3807,13 +5320,22 @@ pub(crate) fn gb2bd_cpu<F: Float + num_traits::Float>(
         d[n - 2] = ab[(n - 2) * ld_ab + b];
         e[n - 2] = ab[(n - 2) * ld_ab + b + 1];
         d[n - 1] = ab[(n - 1) * ld_ab + b];
-    }
 
-    let bt = match (left_grid, right_grid) {
-        (Some(lg), Some(rg)) => {
-            Some((lg.build_back_transform(pool), rg.build_back_transform(pool)))
-        }
-        _ => None,
+        sched.map(|sc| {
+            sc.build_t_f64(&mut vtl_data, &taul_store, pool);
+            sc.build_t_f64(&mut vtr_data, &taur_store, pool);
+            let bt_l = BandBackTransform {
+                vt_data: BandVtData::F64(vtl_data),
+                wave_meta: sc.wave_meta.clone(),
+                waves: sc.waves.clone(),
+            };
+            let bt_r = BandBackTransform {
+                vt_data: BandVtData::F64(vtr_data),
+                wave_meta: sc.wave_meta,
+                waves: sc.waves,
+            };
+            (bt_l, bt_r)
+        })
     };
 
     (d, e, bt)
