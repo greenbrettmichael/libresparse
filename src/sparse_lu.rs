@@ -16518,7 +16518,8 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLu<F> {
                 has_solve_med_on_lvl && num_solve_small_on_lvl > 0 && num_solve_small_on_lvl <= 16;
             let use_schur64_lvl =
                 has_large_batched_schur || (level_schur64_tiles >= 64 && all_batched_gt_64);
-            let use_schur16_lvl = !use_schur64_lvl && level_schur32_tiles <= 128;
+            let schur16_t32_cap = if is_f32 { 256usize } else { 384usize };
+            let use_schur16_lvl = !use_schur64_lvl && level_schur32_tiles <= schur16_t32_cap;
 
             for (pos, &s) in lvl_snodes.iter().enumerate() {
                 let m = &sym.snodes[s];
@@ -16725,14 +16726,18 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLu<F> {
                 && zero_chunks_host.is_empty()
                 && large_schur_snodes.is_empty()
             {
-                let fuse_schur = max_small_moff <= LU_SMALL_CB_MOFF
-                    || (is_f32
-                        && small_ext_max_k <= 16
-                        && small_ext_threads >= 128
-                        && max_small_moff <= LU_SMALL_CB_MOFF_K16);
                 let num_s = small_snodes_host.len();
+                let fuse_schur = if is_f32 {
+                    max_small_moff <= LU_SMALL_CB_MOFF
+                        || (small_ext_max_k <= 16
+                            && small_ext_threads >= 128
+                            && num_s >= 48
+                            && max_small_moff <= LU_SMALL_CB_MOFF_K16)
+                } else {
+                    max_small_moff <= LU_SMALL_CB_MOFF && (max_small_moff <= 48 || num_s >= 96)
+                };
                 let sep_threads =
-                    if !fuse_schur && use_plane_32 && num_s <= 64 && small_ext_threads == 128 {
+                    if !fuse_schur && use_plane_32 && num_s <= 96 && small_ext_threads == 128 {
                         256
                     } else {
                         small_ext_threads
