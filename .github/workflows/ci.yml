@@ -193,46 +193,13 @@ jobs:
       matrix:
         shard:
           - name: core-dense-batched
-            args: >-
-              --lib
-              --test api_ergonomics
-              --test interop
-              --test gpu_interop
-              --test blas1_spmv_pcg
-              --test dense_blas_cholesky_qr
-              --test dense_lu_ldlt_rank
-              --test dense_spectral
-              --test batched
+            args: --lib --test core_dense
           - name: sparse-direct-formats
-            args: >-
-              --test sparse_formats
-              --test sparse_ops
-              --test csr64
-              --test bsr_and_vbsr
-              --test sparse_cholesky
-              --test sparse_direct
-              --test banded
-              --test tensor_core
+            args: --test sparse_direct
           - name: krylov-precond-spectral
-            args: >-
-              --test krylov_and_refinement
-              --test preconditioners
-              --test amg_and_smoothers
-              --test schwarz
-              --test sparse_spectral
-              --test nystrom
-              --test id_cur
-              --test trace
+            args: --test krylov_spectral
           - name: complex-matfun-opt-dist
-            args: >-
-              --test complex
-              --test matfun
-              --test control_equations
-              --test nonlinear
-              --test nlls
-              --test admm_qp
-              --test tensor
-              --test distributed
+            args: --test advanced
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -313,16 +280,21 @@ jobs:
       - name: Run WGSL (f32) shader smoke suite on Lavapipe
         run: |
           cargo test --profile ci-test --features wgpu \
-            --test blas1_spmv_pcg \
-            --test dense_blas_cholesky_qr \
-            --test dense_lu_ldlt_rank \
-            --test sparse_ops \
-            --test sparse_cholesky \
-            --test krylov_and_refinement \
-            --test batched \
-            --test complex \
-            --test distributed \
-            -- --test-threads=2
+            --test core_dense \
+            --test sparse_direct \
+            --test krylov_spectral \
+            --test advanced \
+            -- --test-threads=2 \
+            blas1_spmv_pcg:: \
+            dense_blas_cholesky_qr:: \
+            dense_lu_ldlt_rank:: \
+            batched:: \
+            unsupported_precision:: \
+            sparse_ops:: \
+            sparse_cholesky:: \
+            krylov_and_refinement:: \
+            complex:: \
+            distributed::
 
   capi-lavapipe:
     name: C / C++ ABI on Lavapipe
