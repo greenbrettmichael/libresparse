@@ -73,8 +73,7 @@ const SMALL_CB_MOFF: usize = 64;
 const PARENT_EXTEND_MAX_MOFF: usize = 192;
 const SUBTREE_MAX_NODES: usize = 24;
 const SUBTREE_MIN_ROOTS: usize = 64;
-const SOLVE_SUBTREE_MAX_NODES: usize = 32;
-const SOLVE_SUBTREE_MIN_ROOTS: usize = 32;
+const SOLVE_APEX_SMALL_COLS: usize = 64;
 const SOLVE_TRSV_MAX_COLS: usize = 512;
 const SOLVE_TRSV_PANEL: usize = 32;
 const SOLVE_TRSV_SMEM_STRIDE: usize = SOLVE_TRSV_PANEL + 1;
@@ -3076,8 +3075,10 @@ fn bk_smem_panel_body<F: Float>(
                     }
                     sc += 16usize;
                 }
-                sync_cube();
                 r0 += 16usize;
+                if r0 < m_off {
+                    sync_cube();
+                }
             }
         }
     }
@@ -4497,20 +4498,39 @@ fn batched_ldlt_schur_16_kernel<F: Float>(
         }
         sync_cube();
 
-        #[unroll]
-        for kk in 0usize..16usize {
-            let col_off = kk * SCHUR16_STRIDE;
-            let a0 = sa[col_off + tx];
-            let a1 = sa[col_off + tx + 8usize];
-            let b0 = sb[col_off + ty];
-            let b1 = sb[col_off + ty + 8usize];
-            c00 += a0 * b0;
-            c10 += a1 * b0;
-            c01 += a0 * b1;
-            c11 += a1 * b1;
+        let rem = k - k0;
+        if rem >= 16usize {
+            #[unroll]
+            for kk in 0usize..16usize {
+                let col_off = kk * SCHUR16_STRIDE;
+                let a0 = sa[col_off + tx];
+                let a1 = sa[col_off + tx + 8usize];
+                let b0 = sb[col_off + ty];
+                let b1 = sb[col_off + ty + 8usize];
+                c00 += a0 * b0;
+                c10 += a1 * b0;
+                c01 += a0 * b1;
+                c11 += a1 * b1;
+            }
+        } else {
+            let mut kk = 0usize;
+            while kk < rem {
+                let col_off = kk * SCHUR16_STRIDE;
+                let a0 = sa[col_off + tx];
+                let a1 = sa[col_off + tx + 8usize];
+                let b0 = sb[col_off + ty];
+                let b1 = sb[col_off + ty + 8usize];
+                c00 += a0 * b0;
+                c10 += a1 * b0;
+                c01 += a0 * b1;
+                c11 += a1 * b1;
+                kk += 1;
+            }
         }
-        sync_cube();
         k0 += 16usize;
+        if k0 < k {
+            sync_cube();
+        }
     }
 
     let r_a = row_base + tx;
@@ -4622,20 +4642,39 @@ fn batched_ldlt_schur_32_kernel<F: Float>(
         };
         sync_cube();
 
-        #[unroll]
-        for kk in 0usize..16usize {
-            let col_off = kk * SMALL_SMEM_STRIDE;
-            let a0 = sa[col_off + tx];
-            let a1 = sa[col_off + tx + 16];
-            let b0 = sb[col_off + ty];
-            let b1 = sb[col_off + ty + 16];
-            c00 += a0 * b0;
-            c10 += a1 * b0;
-            c01 += a0 * b1;
-            c11 += a1 * b1;
+        let rem = k - k0;
+        if rem >= 16usize {
+            #[unroll]
+            for kk in 0usize..16usize {
+                let col_off = kk * SMALL_SMEM_STRIDE;
+                let a0 = sa[col_off + tx];
+                let a1 = sa[col_off + tx + 16];
+                let b0 = sb[col_off + ty];
+                let b1 = sb[col_off + ty + 16];
+                c00 += a0 * b0;
+                c10 += a1 * b0;
+                c01 += a0 * b1;
+                c11 += a1 * b1;
+            }
+        } else {
+            let mut kk = 0usize;
+            while kk < rem {
+                let col_off = kk * SMALL_SMEM_STRIDE;
+                let a0 = sa[col_off + tx];
+                let a1 = sa[col_off + tx + 16];
+                let b0 = sb[col_off + ty];
+                let b1 = sb[col_off + ty + 16];
+                c00 += a0 * b0;
+                c10 += a1 * b0;
+                c01 += a0 * b1;
+                c11 += a1 * b1;
+                kk += 1;
+            }
         }
-        sync_cube();
         k0 += 16;
+        if k0 < k {
+            sync_cube();
+        }
     }
 
     let zero = F::new(0.0_f32);
@@ -4807,36 +4846,71 @@ fn batched_ldlt_schur_64_kernel<F: Float>(
         };
         sync_cube();
 
-        #[unroll]
-        for kk in 0usize..SCHUR64_K {
-            let off = kk * SCHUR64_STRIDE;
-            let a0 = sa[off + tx];
-            let a1 = sa[off + tx + 16];
-            let a2 = sa[off + tx + 32];
-            let a3 = sa[off + tx + 48];
-            let b0 = sb[off + ty];
-            let b1 = sb[off + ty + 16];
-            let b2 = sb[off + ty + 32];
-            let b3 = sb[off + ty + 48];
-            c00 += a0 * b0;
-            c10 += a1 * b0;
-            c20 += a2 * b0;
-            c30 += a3 * b0;
-            c01 += a0 * b1;
-            c11 += a1 * b1;
-            c21 += a2 * b1;
-            c31 += a3 * b1;
-            c02 += a0 * b2;
-            c12 += a1 * b2;
-            c22 += a2 * b2;
-            c32 += a3 * b2;
-            c03 += a0 * b3;
-            c13 += a1 * b3;
-            c23 += a2 * b3;
-            c33 += a3 * b3;
+        let rem = k - k0;
+        if rem >= SCHUR64_K {
+            #[unroll]
+            for kk in 0usize..SCHUR64_K {
+                let off = kk * SCHUR64_STRIDE;
+                let a0 = sa[off + tx];
+                let a1 = sa[off + tx + 16];
+                let a2 = sa[off + tx + 32];
+                let a3 = sa[off + tx + 48];
+                let b0 = sb[off + ty];
+                let b1 = sb[off + ty + 16];
+                let b2 = sb[off + ty + 32];
+                let b3 = sb[off + ty + 48];
+                c00 += a0 * b0;
+                c10 += a1 * b0;
+                c20 += a2 * b0;
+                c30 += a3 * b0;
+                c01 += a0 * b1;
+                c11 += a1 * b1;
+                c21 += a2 * b1;
+                c31 += a3 * b1;
+                c02 += a0 * b2;
+                c12 += a1 * b2;
+                c22 += a2 * b2;
+                c32 += a3 * b2;
+                c03 += a0 * b3;
+                c13 += a1 * b3;
+                c23 += a2 * b3;
+                c33 += a3 * b3;
+            }
+        } else {
+            let mut kk = 0usize;
+            while kk < rem {
+                let off = kk * SCHUR64_STRIDE;
+                let a0 = sa[off + tx];
+                let a1 = sa[off + tx + 16];
+                let a2 = sa[off + tx + 32];
+                let a3 = sa[off + tx + 48];
+                let b0 = sb[off + ty];
+                let b1 = sb[off + ty + 16];
+                let b2 = sb[off + ty + 32];
+                let b3 = sb[off + ty + 48];
+                c00 += a0 * b0;
+                c10 += a1 * b0;
+                c20 += a2 * b0;
+                c30 += a3 * b0;
+                c01 += a0 * b1;
+                c11 += a1 * b1;
+                c21 += a2 * b1;
+                c31 += a3 * b1;
+                c02 += a0 * b2;
+                c12 += a1 * b2;
+                c22 += a2 * b2;
+                c32 += a3 * b2;
+                c03 += a0 * b3;
+                c13 += a1 * b3;
+                c23 += a2 * b3;
+                c33 += a3 * b3;
+                kk += 1;
+            }
         }
-        sync_cube();
         k0 += SCHUR64_K;
+        if k0 < k {
+            sync_cube();
+        }
     }
 
     let zero = F::new(0.0_f32);
@@ -5265,7 +5339,8 @@ fn batched_ldlt_subtree_fwd_kernel<F: Float>(
     let tid = UNIT_POS_X as usize;
     let nodes_base = nodes_base_u32 as usize;
     let zero = F::new(0.0_f32);
-    let mut s_z = Shared::<[F]>::new_slice(SMALL_SNODE_COLS);
+    let mut s_z =
+        Shared::<[F]>::new_slice(comptime!(if use_plane { 1usize } else { SMALL_SNODE_COLS }));
 
     let node_start = subtree_solve_tables[bidx * 2] as usize;
     let node_end = subtree_solve_tables[bidx * 2 + 1] as usize;
@@ -5311,10 +5386,31 @@ fn batched_ldlt_subtree_fwd_kernel<F: Float>(
                 c += 1;
             }
             if tid < k {
-                s_z[tid] = zi;
                 z_buf[col_start + tid] = zi;
             }
-            sync_cube();
+
+            let mut r0 = 0usize;
+            while r0 < m_off {
+                let r = r0 + tid;
+                let mut acc = zero;
+                let mut col = 0usize;
+                while col < k {
+                    let zc = plane_shuffle(zi, col as u32);
+                    if r < m_off {
+                        acc += l_values[val_off + (k + r) + col * nrows] * zc;
+                    }
+                    col += 1;
+                }
+                if r < m_off {
+                    if r < internal_count {
+                        let g_row = snode_rows[row_off + k + r] as usize;
+                        y_work[g_row] -= acc;
+                    } else {
+                        fwd_work[bnd_off + (r - internal_count)] = acc;
+                    }
+                }
+                r0 += 32usize;
+            }
         } else {
             if tid < k {
                 let orig = p_meta[(col_start + tid) * 2 + 1] as usize;
@@ -5335,23 +5431,23 @@ fn batched_ldlt_subtree_fwd_kernel<F: Float>(
             if tid < k {
                 z_buf[col_start + tid] = s_z[tid];
             }
-        }
 
-        let mut r = tid;
-        while r < m_off {
-            let mut acc = zero;
-            let mut col = 0usize;
-            while col < k {
-                acc += l_values[val_off + (k + r) + col * nrows] * s_z[col];
-                col += 1;
+            let mut r = tid;
+            while r < m_off {
+                let mut acc = zero;
+                let mut col = 0usize;
+                while col < k {
+                    acc += l_values[val_off + (k + r) + col * nrows] * s_z[col];
+                    col += 1;
+                }
+                if r < internal_count {
+                    let g_row = snode_rows[row_off + k + r] as usize;
+                    y_work[g_row] -= acc;
+                } else {
+                    fwd_work[bnd_off + (r - internal_count)] = acc;
+                }
+                r += 32usize;
             }
-            if r < internal_count {
-                let g_row = snode_rows[row_off + k + r] as usize;
-                y_work[g_row] -= acc;
-            } else {
-                fwd_work[bnd_off + (r - internal_count)] = acc;
-            }
-            r += 32usize;
         }
         if comptime!(need_storage_sync) {
             sync_storage();
@@ -6851,7 +6947,7 @@ fn batched_ldlt_apex_fwd_bwd_kernel<F: Float>(
         let small_end = apex_tables[lvl * 3 + 1] as usize;
         let med_end = apex_tables[lvl * 3 + 2] as usize;
 
-        // 1a. Small supernodes (k <= 32): 8 warps process 8 independent supernodes in parallel.
+        // 1a. Small supernodes (k <= 64): 8 warps process 8 independent supernodes in parallel.
         let mut ni = small_start + warp;
         while ni < small_end {
             let s = apex_tables[node_meta_base + ni * 2] as usize;
@@ -6864,8 +6960,25 @@ fn batched_ldlt_apex_fwd_bwd_kernel<F: Float>(
             let fwd_off = snode_meta[base + 7] as usize;
             let m_off = nrows - k;
 
-            let mut zi = if lane < k {
-                let orig = p_meta[(col_start + lane) * 2 + 1] as usize;
+            let r0 = lane;
+            let r1 = lane + 32usize;
+            let mut z0 = if r0 < k {
+                let orig = p_meta[(col_start + r0) * 2 + 1] as usize;
+                let mut v = y_work[col_start + orig];
+                let ps = apex_tables[pull_ptr_base + ptr_off + orig] as usize;
+                let pe = apex_tables[pull_ptr_base + ptr_off + orig + 1] as usize;
+                let mut pp = ps;
+                while pp < pe {
+                    let src_i = apex_tables[pull_src_base + pp] as usize;
+                    v -= fwd_work[src_i];
+                    pp += 1;
+                }
+                v
+            } else {
+                zero
+            };
+            let mut z1 = if r1 < k {
+                let orig = p_meta[(col_start + r1) * 2 + 1] as usize;
                 let mut v = y_work[col_start + orig];
                 let ps = apex_tables[pull_ptr_base + ptr_off + orig] as usize;
                 let pe = apex_tables[pull_ptr_base + ptr_off + orig + 1] as usize;
@@ -6880,25 +6993,46 @@ fn batched_ldlt_apex_fwd_bwd_kernel<F: Float>(
                 zero
             };
 
+            let k0 = if k < 32usize { k } else { 32usize };
             let mut c = 0usize;
-            while c < k {
-                let zc = plane_shuffle(zi, c as u32);
-                if lane > c && lane < k {
-                    zi -= l_values[val_off + lane + c * nrows] * zc;
+            while c < k0 {
+                let zc = plane_shuffle(z0, c as u32);
+                if r0 > c && r0 < k {
+                    z0 -= l_values[val_off + r0 + c * nrows] * zc;
+                }
+                if r1 < k {
+                    z1 -= l_values[val_off + r1 + c * nrows] * zc;
                 }
                 c += 1;
             }
-            if lane < k {
-                y_work[col_start + lane] = zi;
+            while c < k {
+                let zc = plane_shuffle(z1, (c - 32usize) as u32);
+                if r1 > c && r1 < k {
+                    z1 -= l_values[val_off + r1 + c * nrows] * zc;
+                }
+                c += 1;
+            }
+            if r0 < k {
+                y_work[col_start + r0] = z0;
+            }
+            if r1 < k {
+                y_work[col_start + r1] = z1;
             }
 
-            let mut r0 = 0usize;
-            while r0 < m_off {
-                let r = r0 + lane;
+            let mut off_r0 = 0usize;
+            while off_r0 < m_off {
+                let r = off_r0 + lane;
                 let mut acc = zero;
                 let mut col = 0usize;
+                while col < k0 {
+                    let zc = plane_shuffle(z0, col as u32);
+                    if r < m_off {
+                        acc += l_values[val_off + (k + r) + col * nrows] * zc;
+                    }
+                    col += 1;
+                }
                 while col < k {
-                    let zc = plane_shuffle(zi, col as u32);
+                    let zc = plane_shuffle(z1, (col - 32usize) as u32);
                     if r < m_off {
                         acc += l_values[val_off + (k + r) + col * nrows] * zc;
                     }
@@ -6907,7 +7041,7 @@ fn batched_ldlt_apex_fwd_bwd_kernel<F: Float>(
                 if r < m_off {
                     fwd_work[fwd_off + r] = acc;
                 }
-                r0 += 32usize;
+                off_r0 += 32usize;
             }
 
             ni += 8usize;
@@ -7400,7 +7534,7 @@ fn batched_ldlt_apex_fwd_bwd_kernel<F: Float>(
             mi += 1;
         }
 
-        // 3b. Small supernodes (k <= 32): 8 warps in parallel, register + plane_shuffle only.
+        // 3b. Small supernodes (k <= 64): 8 warps in parallel, register + plane_shuffle only.
         let mut ni = small_start + warp;
         while ni < small_end {
             let s = apex_tables[node_meta_base + ni * 2] as usize;
@@ -7412,85 +7546,129 @@ fn batched_ldlt_apex_fwd_bwd_kernel<F: Float>(
             let row_off = snode_meta[base + 5] as usize;
             let m_off = nrows - k;
 
-            let z_lane = if lane < k {
-                y_work[col_start + lane]
+            let r0 = lane;
+            let r1 = lane + 32usize;
+            let z0 = if r0 < k { y_work[col_start + r0] } else { zero };
+            let z1 = if r1 < k { y_work[col_start + r1] } else { zero };
+            let next_lane = if lane + 1usize < 32usize {
+                (lane + 1usize) as u32
             } else {
-                zero
+                0u32
             };
-            let z_next = plane_shuffle(
-                z_lane,
-                if lane + 1usize < 32usize {
-                    (lane + 1) as u32
-                } else {
-                    0u32
-                },
-            );
-            let z_prev = plane_shuffle(
-                z_lane,
-                if lane > 0usize {
-                    (lane - 1) as u32
-                } else {
-                    0u32
-                },
-            );
-            let mut acc = zero;
-            if lane < k {
-                let gi = col_start + lane;
+            let prev_lane = if lane > 0usize {
+                (lane - 1usize) as u32
+            } else {
+                0u32
+            };
+            let z0_next_w = plane_shuffle(z0, next_lane);
+            let z1_first = plane_shuffle(z1, 0u32);
+            let z0_next = if lane == 31usize { z1_first } else { z0_next_w };
+            let z0_prev = plane_shuffle(z0, prev_lane);
+            let z1_next = plane_shuffle(z1, next_lane);
+            let z1_prev_w = plane_shuffle(z1, prev_lane);
+            let z0_last = plane_shuffle(z0, 31u32);
+            let z1_prev = if lane == 0usize { z0_last } else { z1_prev_w };
+
+            let mut acc0 = zero;
+            if r0 < k {
+                let gi = col_start + r0;
                 let dt = p_meta[gi * 2];
                 if dt == 1u32 {
-                    acc = z_lane / d_data[gi * 2];
+                    acc0 = z0 / d_data[gi * 2];
                 } else if dt == 2u32 {
                     let a = d_data[gi * 2];
                     let b = d_data[gi * 2 + 1];
                     let c_val = d_data[(gi + 1) * 2];
                     let inv_det = one / (a * c_val - b * b);
-                    acc = (c_val * z_lane - b * z_next) * inv_det;
+                    acc0 = (c_val * z0 - b * z0_next) * inv_det;
                 } else if dt == 3u32 {
                     let a = d_data[(gi - 1) * 2];
                     let b = d_data[(gi - 1) * 2 + 1];
                     let c_val = d_data[gi * 2];
                     let inv_det = one / (a * c_val - b * b);
-                    acc = (a * z_lane - b * z_prev) * inv_det;
+                    acc0 = (a * z0 - b * z0_prev) * inv_det;
+                }
+            }
+            let mut acc1 = zero;
+            if r1 < k {
+                let gi = col_start + r1;
+                let dt = p_meta[gi * 2];
+                if dt == 1u32 {
+                    acc1 = z1 / d_data[gi * 2];
+                } else if dt == 2u32 {
+                    let a = d_data[gi * 2];
+                    let b = d_data[gi * 2 + 1];
+                    let c_val = d_data[(gi + 1) * 2];
+                    let inv_det = one / (a * c_val - b * b);
+                    acc1 = (c_val * z1 - b * z1_next) * inv_det;
+                } else if dt == 3u32 {
+                    let a = d_data[(gi - 1) * 2];
+                    let b = d_data[(gi - 1) * 2 + 1];
+                    let c_val = d_data[gi * 2];
+                    let inv_det = one / (a * c_val - b * b);
+                    acc1 = (a * z1 - b * z1_prev) * inv_det;
                 }
             }
 
-            let mut r0 = 0usize;
-            while r0 < m_off {
-                let rr = r0 + lane;
+            let mut off_r0 = 0usize;
+            while off_r0 < m_off {
+                let rr = off_r0 + lane;
                 let x_val = if rr < m_off {
                     let g_row = snode_rows[row_off + k + rr] as usize;
                     y_work[g_row]
                 } else {
                     zero
                 };
-                let mut r_end = m_off - r0;
+                let mut r_end = m_off - off_r0;
                 if r_end > 32usize {
                     r_end = 32usize;
                 }
-                let col_off = val_off + (k + r0) + lane * nrows;
+                let col_off0 = val_off + (k + off_r0) + r0 * nrows;
+                let col_off1 = val_off + (k + off_r0) + r1 * nrows;
                 let mut dr = 0usize;
                 while dr < r_end {
                     let xv = plane_shuffle(x_val, dr as u32);
-                    if lane < k {
-                        acc -= l_values[col_off + dr] * xv;
+                    if r0 < k {
+                        acc0 -= l_values[col_off0 + dr] * xv;
+                    }
+                    if r1 < k {
+                        acc1 -= l_values[col_off1 + dr] * xv;
                     }
                     dr += 1;
                 }
-                r0 += 32usize;
+                off_r0 += 32usize;
             }
 
+            let k0 = if k < 32usize { k } else { 32usize };
+            if k > 32usize {
+                let k_hi = k - 32usize;
+                let mut cstep = 0usize;
+                while cstep < k_hi {
+                    let c = k - 1usize - cstep;
+                    let vc = plane_shuffle(acc1, (c - 32usize) as u32);
+                    if r1 < c {
+                        acc1 -= l_values[val_off + c + r1 * nrows] * vc;
+                    }
+                    acc0 -= l_values[val_off + c + r0 * nrows] * vc;
+                    cstep += 1;
+                }
+            }
             let mut cstep = 0usize;
-            while cstep < k {
-                let c = k - 1 - cstep;
-                let vc = plane_shuffle(acc, c as u32);
-                if lane < c {
-                    acc -= l_values[val_off + c + lane * nrows] * vc;
+            while cstep < k0 {
+                let c = k0 - 1usize - cstep;
+                let vc = plane_shuffle(acc0, c as u32);
+                if r0 < c {
+                    acc0 -= l_values[val_off + c + r0 * nrows] * vc;
                 }
                 cstep += 1;
             }
-            if lane < k {
-                let orig = p_meta[(col_start + lane) * 2 + 1] as usize;
-                y_work[col_start + orig] = acc;
+            if r0 < k {
+                let orig = p_meta[(col_start + r0) * 2 + 1] as usize;
+                y_work[col_start + orig] = acc0;
+            }
+            if r1 < k {
+                let orig = p_meta[(col_start + r1) * 2 + 1] as usize;
+                y_work[col_start + orig] = acc1;
             }
 
             ni += 8usize;
@@ -7873,6 +8051,8 @@ fn small_ext_threads_for<F: Float>(client: &Client, use_plane: bool, max_k: usiz
         max_smem >= 24_000
     } else if max_k <= 16 {
         max_smem >= 22_000
+    } else if max_k <= 24 {
+        max_smem >= 32_000
     } else {
         max_smem >= 45_500
     };
@@ -8224,12 +8404,15 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
         let bk_smem_cols = bk_smem_cols_for::<F>(client, use_plane);
         let bk_panel_nb = bk_panel_nb_for::<F>(client);
 
-        let (fact_max_nodes, fact_min_roots, solve_max_nodes, solve_min_roots) = (
-            SUBTREE_MAX_NODES,
-            SUBTREE_MIN_ROOTS,
-            SOLVE_SUBTREE_MAX_NODES,
-            SOLVE_SUBTREE_MIN_ROOTS,
-        );
+        let use_graph = default_graph_capture(client);
+        let (solve_max_nodes, solve_min_roots) = if !use_graph {
+            (160usize, 48usize)
+        } else if size_of::<F>() >= 8 {
+            (48usize, 64usize)
+        } else {
+            (96usize, 64usize)
+        };
+        let (fact_max_nodes, fact_min_roots) = (SUBTREE_MAX_NODES, SUBTREE_MIN_ROOTS);
 
         // Choose largest bottom cutoff K in 2..num_levels (strictly < num_levels so Schur root
         // level is never fused) for factorize subtrees (`ncols <= 32, m_off <= 64`) and
@@ -8775,6 +8958,8 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                         .unwrap_or(0);
                     let max_k = if level_max_k <= 16 {
                         16usize
+                    } else if level_max_k <= 24 {
+                        24usize
                     } else {
                         SMALL_SNODE_COLS
                     };
@@ -8880,10 +9065,22 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                         .max()
                         .unwrap_or(0);
                     let sc = choose_bk_smem_cols(max_k, bk_smem_cols);
-                    // Upper levels only have 1-4 supernodes, so keeping off-diagonal solve in
-                    // `batched_snode_offdiag_tiled_kernel` (12-56 CTAs with 16-row tiles) beats
-                    // fusing off-diagonal work into 1-4 CTAs.
-                    let fuse_offdiag = false;
+                    let max_moff_ext = snodes_in_lvl
+                        .iter()
+                        .map(|&s| symbolic.snodes[s].nrows - symbolic.snodes[s].ncols)
+                        .max()
+                        .unwrap_or(0);
+                    // On non-graph-capture backends (CUDA/HIP) in f32, fusing small off-diagonal
+                    // solves (k <= 64, m_off <= 128) saves a separate launch per upper level;
+                    // in f64 or graph-captured Vulkan, keeping the tiled offdiag launch preserves
+                    // multi-SM throughput.
+                    let fuse_offdiag = size_of::<F>() <= 4
+                        && !default_graph_capture(client)
+                        && use_plane
+                        && max_k <= BK_SMEM_COLS_F64_MED
+                        && sc <= BK_SMEM_COLS_F64_MED
+                        && max_moff_ext > 0
+                        && max_moff_ext <= 128;
                     (
                         None,
                         Some(LdltExtSmemPanelPlan {
@@ -9379,12 +9576,20 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                     && solve_start_lvl + 1 < num_levels
                 {
                     let is_f64 = size_of::<F>() >= 8;
-                    let (max_level_snodes, max_nodes, max_cum_nnz, per_launch_budget) = (
-                        8usize,
-                        24usize,
-                        if is_f64 { 64_000usize } else { 128_000usize },
-                        if is_f64 { 8_000usize } else { 20_000usize },
-                    );
+                    let use_graph = default_graph_capture(client);
+                    let (max_level_snodes, max_nodes, max_cum_nnz, per_launch_budget) =
+                        if !use_graph {
+                            (
+                                24usize,
+                                64usize,
+                                if is_f64 { 140_000usize } else { 200_000usize },
+                                if is_f64 { 12_000usize } else { 24_000usize },
+                            )
+                        } else if is_f64 {
+                            (2usize, 8usize, 32_000usize, 4_000usize)
+                        } else {
+                            (8usize, 24usize, 128_000usize, 20_000usize)
+                        };
 
                     let mut apex_start = num_levels - 1;
                     let root_snodes = &symbolic.level_snodes[num_levels - 1];
@@ -9426,7 +9631,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                                 break;
                             }
                             let node_nnz = k * (k + 1) / 2 + k * m_off;
-                            if k <= SMALL_SNODE_COLS {
+                            if k <= SOLVE_APEX_SMALL_COLS {
                                 has_small = true;
                                 small_cnt += 1;
                                 small_nnz += node_nnz;
@@ -9449,11 +9654,11 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                         if !ok {
                             break;
                         }
-                        // Up to 8 small supernodes run in parallel across the apex CTA's 8 warps.
+                        // Up to 8 small supernodes (k <= 64) run in parallel across the apex CTA's 8 warps.
                         let small_extra = if small_cnt <= 8 {
                             0usize
                         } else {
-                            small_nnz.saturating_sub(max_small_nnz)
+                            small_nnz.saturating_sub(max_small_nnz) / 8
                         };
                         let med_extra = med_nnz.saturating_sub(max_med_nnz);
                         let extra_nnz = small_extra + med_extra;
@@ -9483,7 +9688,7 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
                             let mut smalls: Vec<usize> = Vec::new();
                             let mut meds: Vec<usize> = Vec::new();
                             for &s in &symbolic.level_snodes[lvl_idx] {
-                                if !is_root && symbolic.snodes[s].ncols <= SMALL_SNODE_COLS {
+                                if !is_root && symbolic.snodes[s].ncols <= SOLVE_APEX_SMALL_COLS {
                                     smalls.push(s);
                                 } else {
                                     meds.push(s);
@@ -9922,12 +10127,16 @@ impl<F: Float + CubeElement + num_traits::Float> SparseLdlt<F> {
         }
         match (plan.num_threads, plan.fuse_schur, plan.max_k) {
             (64, true, 16) => go!(64, true, 16),
+            (64, true, 24) => go!(64, true, 24),
             (64, true, _) => go!(64, true, SMALL_SNODE_COLS),
             (128, true, 16) => go!(128, true, 16),
+            (128, true, 24) => go!(128, true, 24),
             (128, true, _) => go!(128, true, SMALL_SNODE_COLS),
             (128, false, 16) => go!(128, false, 16),
+            (128, false, 24) => go!(128, false, 24),
             (128, false, _) => go!(128, false, SMALL_SNODE_COLS),
             (_, false, 16) => go!(64, false, 16),
+            (_, false, 24) => go!(64, false, 24),
             _ => go!(64, false, SMALL_SNODE_COLS),
         }
     }
