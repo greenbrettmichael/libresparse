@@ -36,6 +36,11 @@ on:
           - all
           - core
           - deep
+      benchmark_only:
+        description: "Optional comma-separated workload IDs to run via --only (skips merge/publish)"
+        required: false
+        default: ""
+        type: string
       run_scale_benches:
         description: "Also run legacy benches/scale.rs logs (disabled by default; large f64 sizes can reset iGPUs)"
         required: false
@@ -122,13 +127,20 @@ jobs:
 
       - name: Capture NVIDIA benchmarks (optional)
         if: ${{ inputs.run_benchmarks }}
+        env:
+          BENCHMARK_ONLY: ${{ inputs.benchmark_only }}
         run: |
           mkdir -p artifacts/nvidia
+          ONLY_ARGS=()
+          if [ -n "$BENCHMARK_ONLY" ]; then
+            ONLY_ARGS=(--only "$BENCHMARK_ONLY")
+          fi
           python3 -W error scripts/run_hardware_benchmarks.py \
             --platform nvidia \
             --suite "${{ inputs.benchmark_suite || 'all' }}" \
             --output artifacts/nvidia/hw_nvidia.json \
-            --deep-output artifacts/nvidia/hw_nvidia_deep.json
+            --deep-output artifacts/nvidia/hw_nvidia_deep.json \
+            "${ONLY_ARGS[@]}"
           if [ "${{ inputs.run_scale_benches }}" = "true" ]; then
             timeout 900 cargo bench --bench scale --features cuda 2>&1 | tee artifacts/nvidia/scale_cuda.log || true
             timeout 900 cargo bench --bench scale --features wgpu-spirv 2>&1 | tee artifacts/nvidia/scale_wgpu_spirv.log || true
@@ -225,13 +237,20 @@ jobs:
 
       - name: Capture AMD benchmarks (optional)
         if: ${{ inputs.run_benchmarks }}
+        env:
+          BENCHMARK_ONLY: ${{ inputs.benchmark_only }}
         run: |
           mkdir -p artifacts/amd
+          ONLY_ARGS=()
+          if [ -n "$BENCHMARK_ONLY" ]; then
+            ONLY_ARGS=(--only "$BENCHMARK_ONLY")
+          fi
           python3 -W error scripts/run_hardware_benchmarks.py \
             --platform amd \
             --suite "${{ inputs.benchmark_suite || 'all' }}" \
             --output artifacts/amd/hw_amd.json \
-            --deep-output artifacts/amd/hw_amd_deep.json
+            --deep-output artifacts/amd/hw_amd_deep.json \
+            "${ONLY_ARGS[@]}"
           if [ "${{ inputs.run_scale_benches }}" = "true" ]; then
             timeout 900 cargo bench --bench scale --features hip 2>&1 | tee artifacts/amd/scale_hip.log || true
             timeout 900 cargo bench --bench scale --features wgpu-spirv 2>&1 | tee artifacts/amd/scale_radv_spirv.log || true
@@ -334,13 +353,20 @@ jobs:
 
       - name: Capture Intel benchmarks (optional)
         if: ${{ inputs.run_benchmarks }}
+        env:
+          BENCHMARK_ONLY: ${{ inputs.benchmark_only }}
         run: |
           mkdir -p artifacts/intel
+          ONLY_ARGS=()
+          if [ -n "$BENCHMARK_ONLY" ]; then
+            ONLY_ARGS=(--only "$BENCHMARK_ONLY")
+          fi
           python3 -W error scripts/run_hardware_benchmarks.py \
             --platform intel \
             --suite "${{ inputs.benchmark_suite || 'all' }}" \
             --output artifacts/intel/hw_intel.json \
-            --deep-output artifacts/intel/hw_intel_deep.json
+            --deep-output artifacts/intel/hw_intel_deep.json \
+            "${ONLY_ARGS[@]}"
           if [ "${{ inputs.run_scale_benches }}" = "true" ]; then
             timeout 900 cargo bench --bench scale --features wgpu-spirv 2>&1 | tee artifacts/intel/scale_anv_spirv.log || true
             timeout 900 cargo bench --bench scale --features wgpu 2>&1 | tee artifacts/intel/scale_anv_wgpu.log || true
@@ -402,13 +428,20 @@ jobs:
 
       - name: Capture Apple Silicon benchmarks (optional)
         if: ${{ inputs.run_benchmarks }}
+        env:
+          BENCHMARK_ONLY: ${{ inputs.benchmark_only }}
         run: |
           mkdir -p artifacts/apple
+          ONLY_ARGS=()
+          if [ -n "$BENCHMARK_ONLY" ]; then
+            ONLY_ARGS=(--only "$BENCHMARK_ONLY")
+          fi
           python3 -W error scripts/run_hardware_benchmarks.py \
             --platform apple \
             --suite "${{ inputs.benchmark_suite || 'all' }}" \
             --output artifacts/apple/hw_apple.json \
-            --deep-output artifacts/apple/hw_apple_deep.json
+            --deep-output artifacts/apple/hw_apple_deep.json \
+            "${ONLY_ARGS[@]}"
           if [ "${{ inputs.run_scale_benches }}" = "true" ]; then
             cargo bench --bench scale --features metal 2>&1 | tee artifacts/apple/scale_metal_msl.log || true
             cargo bench --bench scale --features metal-native 2>&1 | tee artifacts/apple/scale_metal_native.log || true
@@ -429,7 +462,8 @@ jobs:
     if: >-
       always() &&
       github.repository == 'greenbrettmichael/libresparse' &&
-      inputs.run_benchmarks
+      inputs.run_benchmarks &&
+      inputs.benchmark_only == ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
