@@ -3434,24 +3434,27 @@ fn gemm_intel_soa8x8_k16_kernel<F: Float + CubeElement>(
     );
 }
 
-/// Double-buffered 100%-`vec4` `64×128×16` (`8×8` = 64 outputs/thread, `8×16` = 128 threads,
-/// `24.0 KB` SLM, `!trans_a`) overlapped-prefetch SIMD8 GEMM kernel tuned for Intel Xe-LP / UHD
-/// iGPUs (Mesa ANV).
+/// Double-buffered 100%-`vec4` `128×128×16` (`8×8` = 64 outputs/thread, `16×16` = 256 threads,
+/// `32.0 KB` SLM, `!trans_a`) thread-split SIMD8 GEMM kernel tuned for Intel Xe-LP / UHD iGPUs
+/// (Mesa ANV).
 ///
-/// Architectural rationale:
-/// - **Single barrier + 100% hidden global load latency**: uses `2 × (4 KB A + 8 KB B) = 24.0 KB`
-///   SLM (an exact Gen12LP hardware SLM allocation bucket fitting 5 concurrent workgroups = 80/112
-///   HW threads per 128 KB DSS) with only **one `sync_cube()` per 16 K-steps** (vs 2 in the 12 KB
-///   single-buffered fallback).
-/// - **Split A/B register-budgeted prefetch -> zero-spill SIMD8**: prefetches `va0..1` (`+8`
-///   floats) across `kk = 0..8` (peak `88` live floats with both `bv0, bv1` preloaded), retires
-///   `va0..1` to `next_stage`, then prefetches `vb0..3` (`+16` floats) across `kk = 8..16` (peak
-///   `92` live floats with streamed `bv0`/`bv1`) and retires the 4×4 transposed `B` tile into
-///   `next_stage`, hiding both L3/DRAM latency and SLM latency inside Gen12LP's 128-GRF SIMD8 file
-///   without subgroup ops.
+/// Architectural rationale (Intel Gen12LP / Xe-LP PRM + Mesa `brw_compile_cs`):
+/// - **Zero-spill SIMD8 (`<= 84` live floats, zero prefetch registers across compute)**: unlike
+///   register-prefetch double buffering (which pushes live floats to `92+` and spills Gen12LP's
+///   128-GRF SIMD8 register file), this kernel writes `k_next` directly into the disjoint
+///   `next_stage` SLM buffer before computing `stage`, keeping compute live floats at `80` and
+///   load live floats at `<= 84` while still using only **1 `sync_cube()` per 16 K-steps** and
+///   hiding SLM write drain behind 1024 FMAs.
+/// - **Zero-divergence parallel A+B global loading**: `ty < 8` (128 threads, uniform per SIMD8
+///   subgroup) loads all `512 vec4` of `A` while `ty >= 8` (128 threads) simultaneously loads and
+///   4×4-transposes all `512 vec4` of `B` — eliminating A-then-B global-load serialization and
+///   raising arithmetic intensity 1.5× from `21.3` to `32.0 FLOP/B` (`4` loads/thread vs `6`).
+/// - **Exact `32.0 KB` SLM hardware bucket with zero occupancy penalty**: `256` threads = `32`
+///   SIMD8 HW threads/WG -> `3` concurrent WGs/DSS = `96/112` HW threads (`85.7%` occupancy, 6
+///   threads/EU) using `3 × 32 KB = 96 KB <= 128 KB` DSS SLM.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn gemm_intel_db8x8_k16_vec4_kernel<F: Float + CubeElement>(
+fn gemm_intel_db128_k16_vec4_kernel<F: Float + CubeElement>(
     a: &[Vector<F, Const<4>>],
     b: &[Vector<F, Const<4>>],
     c: &mut [Vector<F, Const<4>>],
@@ -3469,9 +3472,10 @@ fn gemm_intel_db8x8_k16_vec4_kernel<F: Float + CubeElement>(
     #[comptime] trans_b: bool,
     #[comptime] beta_is_zero: bool,
 ) {
-    let tx = UNIT_POS_X as usize; // 0..7 -> exact SIMD8 subgroup along M (8 rows/lane = 64 rows)
+    let tx = UNIT_POS_X as usize; // 0..15 -> two SIMD8 subgroups along M (8 rows/lane = 128 rows)
     let ty = UNIT_POS_Y as usize; // 0..15 -> uniform across SIMD8; 8 cols/subgroup = 128 cols
-    let tid = ty * 8usize + tx; // 0..127
+    let tid = ty * 16usize + tx; // 0..255
+    let is_a_loader = ty < 8usize; // Uniform across every SIMD8/SIMD16 subgroup!
 
     let m = m_u32 as usize;
     let m4 = m >> 2usize;
@@ -3497,147 +3501,178 @@ fn gemm_intel_db8x8_k16_vec4_kernel<F: Float + CubeElement>(
     let bm = first_m + (rem % group_m);
     let bn = rem / group_m;
 
-    let row_start4 = bm * 16usize;
+    let row_start4 = bm * 32usize;
     let col_start4 = bn * 32usize;
     let col_start = bn * 128usize;
 
-    // Double-buffered 100%-vec4 SLM: 2×256 vec4 A (8 KB) + 2×512 vec4 B (16 KB) = 24,576 B (24 KB).
-    let mut as_v4 = Shared::<[Vector<F, Const<4>>]>::new_slice(512usize);
+    // Double-buffered 100%-vec4 SLM: 2×512 vec4 A (16 KB) + 2×512 vec4 B (16 KB) = 32,768 B (32 KB).
+    let mut as_v4 = Shared::<[Vector<F, Const<4>>]>::new_slice(1024usize);
     let mut bs_v4 = Shared::<[Vector<F, Const<4>>]>::new_slice(1024usize);
 
     let zero4 = Vector::<F, Const<4>>::new(F::new(0.0_f32));
 
-    // Loader coordinates (128 threads: 2 vec4 of A and 4 vec4 of B per TILE_K = 16 step).
-    let va_m = tid & 15usize; // 0..15 (64 rows)
-    let va_k0 = tid >> 4usize; // 0..7
-    let va_k1 = va_k0 + 8usize; // 8..15
-    let k4_loc = tid & 3usize; // 0..3 (16 K = full 64B cache line)
-    let r_c0 = tid >> 2usize; // 0..31 (col4 group for !trans_b)
-    let col_b0 = r_c0 * 4usize; // 0, 4, 8, ..., 124 (4 consecutive cols for 4×4 in-reg transpose)
-    let tb_n4 = tid & 31usize; // 0..31 (128 cols)
-    let tb_k0 = tid >> 5usize; // 0..3
-    let tb_k1 = tb_k0 + 4usize; // 4..7
-    let tb_k2 = tb_k0 + 8usize; // 8..11
-    let tb_k3 = tb_k0 + 12usize; // 12..15
+    // Unified per-thread loader coordinates (`ty < 8` loads 4 vec4 of A; `ty >= 8` loads 4 vec4 of B).
+    let ltid = tid & 127usize; // 0..127 for both halves
+    let l_lane32 = ltid & 31usize; // va_m (0..31) for A; tb_n4 (0..31) for trans_b
+    let l_k4 = ltid >> 5usize; // va_k0 (0..3) for A; tb_k0 (0..3) for trans_b
+    let k4_loc = ltid & 3usize; // 0..3 (16 K = full 64B cache line) for !trans_b
+    let r_c0 = ltid >> 2usize; // 0..31 (col4 group) for !trans_b
+    let col_b0 = r_c0 * 4usize;
 
-    let full_mn = (row_start4 + 16usize <= m4) && (col_start + 128usize <= n);
+    let full_mn = (row_start4 + 32usize <= m4) && (col_start + 128usize <= n);
 
-    let mut a_idx0 = a_off4 + (row_start4 + va_m) + va_k0 * lda4;
-    let a_stride = 8usize * lda4;
-
-    let mut b_idx0 = if comptime!(trans_b) {
-        b_off4 + (col_start4 + tb_n4) + tb_k0 * ldb4
+    let mut load_idx0 = if is_a_loader {
+        a_off4 + (row_start4 + l_lane32) + l_k4 * lda4
+    } else if comptime!(trans_b) {
+        b_off4 + (col_start4 + l_lane32) + l_k4 * ldb4
     } else {
         b_off4 + k4_loc + (col_start + col_b0) * ldb4
     };
-    let b_stride = if comptime!(trans_b) {
+    let load_stride = if is_a_loader {
+        4usize * lda4
+    } else if comptime!(trans_b) {
         4usize * ldb4
     } else {
         ldb4
     };
-
-    let as_dst0 = va_k0 * 16usize + va_m;
-    let bs_dst0 = if comptime!(trans_b) {
-        tb_k0 * 32usize + tb_n4
+    let mut load_step = 4usize;
+    if is_a_loader {
+        load_step = 16usize * lda4;
+    } else if comptime!(trans_b) {
+        load_step = 16usize * ldb4;
+    }
+    let load_dst0 = if is_a_loader || comptime!(trans_b) {
+        l_k4 * 32usize + l_lane32
     } else {
         (k4_loc * 4usize) * 32usize + r_c0
     };
     let b_col_v4 = ty * 2usize;
 
-    // Prologue: issue all 6 vec4 global loads (A + B) for k0 = 0 in parallel into stage 0.
+    // Prologue: load k0 = 0 into stage 0 (A and B in parallel across the two halves of the WG).
     let full_p = full_mn && (16usize <= k);
-    let (pa0, pa1) = if full_p {
-        (a[a_idx0], a[a_idx0 + a_stride])
+    let idx2_p = load_idx0 + 2usize * load_stride;
+    if is_a_loader {
+        let (v0, v1, v2, v3) = if full_p {
+            (
+                a[load_idx0],
+                a[load_idx0 + load_stride],
+                a[idx2_p],
+                a[idx2_p + load_stride],
+            )
+        } else {
+            let a_ok = row_start4 + l_lane32 < m4;
+            let p0 = if a_ok && l_k4 < k {
+                a[load_idx0]
+            } else {
+                zero4
+            };
+            let p1 = if a_ok && l_k4 + 4usize < k {
+                a[load_idx0 + load_stride]
+            } else {
+                zero4
+            };
+            let p2 = if a_ok && l_k4 + 8usize < k {
+                a[idx2_p]
+            } else {
+                zero4
+            };
+            let p3 = if a_ok && l_k4 + 12usize < k {
+                a[idx2_p + load_stride]
+            } else {
+                zero4
+            };
+            (p0, p1, p2, p3)
+        };
+        as_v4[load_dst0] = v0;
+        as_v4[load_dst0 + 128usize] = v1;
+        as_v4[load_dst0 + 256usize] = v2;
+        as_v4[load_dst0 + 384usize] = v3;
     } else {
-        let a_ok = row_start4 + va_m < m4;
-        let p0 = if a_ok && va_k0 < k { a[a_idx0] } else { zero4 };
-        let p1 = if a_ok && va_k1 < k {
-            a[a_idx0 + a_stride]
+        let (v0, v1, v2, v3) = if full_p {
+            (
+                b[load_idx0],
+                b[load_idx0 + load_stride],
+                b[idx2_p],
+                b[idx2_p + load_stride],
+            )
+        } else if comptime!(trans_b) {
+            let b_ok = col_start4 + l_lane32 < n4;
+            let p0 = if b_ok && l_k4 < k {
+                b[load_idx0]
+            } else {
+                zero4
+            };
+            let p1 = if b_ok && l_k4 + 4usize < k {
+                b[load_idx0 + load_stride]
+            } else {
+                zero4
+            };
+            let p2 = if b_ok && l_k4 + 8usize < k {
+                b[idx2_p]
+            } else {
+                zero4
+            };
+            let p3 = if b_ok && l_k4 + 12usize < k {
+                b[idx2_p + load_stride]
+            } else {
+                zero4
+            };
+            (p0, p1, p2, p3)
         } else {
-            zero4
+            let k_ok = k4_loc < k4;
+            let cb = col_start + col_b0;
+            let p0 = if k_ok && cb < n { b[load_idx0] } else { zero4 };
+            let p1 = if k_ok && cb + 1usize < n {
+                b[load_idx0 + load_stride]
+            } else {
+                zero4
+            };
+            let p2 = if k_ok && cb + 2usize < n {
+                b[idx2_p]
+            } else {
+                zero4
+            };
+            let p3 = if k_ok && cb + 3usize < n {
+                b[idx2_p + load_stride]
+            } else {
+                zero4
+            };
+            (p0, p1, p2, p3)
         };
-        (p0, p1)
-    };
-    let pb_idx2 = b_idx0 + 2usize * b_stride;
-    let (pb0, pb1, pb2, pb3) = if full_p {
-        (
-            b[b_idx0],
-            b[b_idx0 + b_stride],
-            b[pb_idx2],
-            b[pb_idx2 + b_stride],
-        )
-    } else if comptime!(trans_b) {
-        let b_ok = col_start4 + tb_n4 < n4;
-        let p0 = if b_ok && tb_k0 < k { b[b_idx0] } else { zero4 };
-        let p1 = if b_ok && tb_k1 < k {
-            b[b_idx0 + b_stride]
+        if comptime!(trans_b) {
+            bs_v4[load_dst0] = v0;
+            bs_v4[load_dst0 + 128usize] = v1;
+            bs_v4[load_dst0 + 256usize] = v2;
+            bs_v4[load_dst0 + 384usize] = v3;
         } else {
-            zero4
-        };
-        let p2 = if b_ok && tb_k2 < k { b[pb_idx2] } else { zero4 };
-        let p3 = if b_ok && tb_k3 < k {
-            b[pb_idx2 + b_stride]
-        } else {
-            zero4
-        };
-        (p0, p1, p2, p3)
-    } else {
-        let k_ok = k4_loc < k4;
-        let cb = col_start + col_b0;
-        let p0 = if k_ok && cb < n { b[b_idx0] } else { zero4 };
-        let p1 = if k_ok && cb + 1usize < n {
-            b[b_idx0 + b_stride]
-        } else {
-            zero4
-        };
-        let p2 = if k_ok && cb + 2usize < n {
-            b[pb_idx2]
-        } else {
-            zero4
-        };
-        let p3 = if k_ok && cb + 3usize < n {
-            b[pb_idx2 + b_stride]
-        } else {
-            zero4
-        };
-        (p0, p1, p2, p3)
-    };
+            let mut t0 = Vector::<F, Const<4>>::empty();
+            t0.insert(0usize, v0.extract(0usize));
+            t0.insert(1usize, v1.extract(0usize));
+            t0.insert(2usize, v2.extract(0usize));
+            t0.insert(3usize, v3.extract(0usize));
+            bs_v4[load_dst0] = t0;
 
-    as_v4[as_dst0] = pa0;
-    as_v4[as_dst0 + 128usize] = pa1;
-    if comptime!(trans_b) {
-        bs_v4[bs_dst0] = pb0;
-        bs_v4[bs_dst0 + 128usize] = pb1;
-        bs_v4[bs_dst0 + 256usize] = pb2;
-        bs_v4[bs_dst0 + 384usize] = pb3;
-    } else {
-        let mut t0 = Vector::<F, Const<4>>::empty();
-        t0.insert(0usize, pb0.extract(0usize));
-        t0.insert(1usize, pb1.extract(0usize));
-        t0.insert(2usize, pb2.extract(0usize));
-        t0.insert(3usize, pb3.extract(0usize));
-        bs_v4[bs_dst0] = t0;
+            let mut t1 = Vector::<F, Const<4>>::empty();
+            t1.insert(0usize, v0.extract(1usize));
+            t1.insert(1usize, v1.extract(1usize));
+            t1.insert(2usize, v2.extract(1usize));
+            t1.insert(3usize, v3.extract(1usize));
+            bs_v4[load_dst0 + 32usize] = t1;
 
-        let mut t1 = Vector::<F, Const<4>>::empty();
-        t1.insert(0usize, pb0.extract(1usize));
-        t1.insert(1usize, pb1.extract(1usize));
-        t1.insert(2usize, pb2.extract(1usize));
-        t1.insert(3usize, pb3.extract(1usize));
-        bs_v4[bs_dst0 + 32usize] = t1;
+            let mut t2 = Vector::<F, Const<4>>::empty();
+            t2.insert(0usize, v0.extract(2usize));
+            t2.insert(1usize, v1.extract(2usize));
+            t2.insert(2usize, v2.extract(2usize));
+            t2.insert(3usize, v3.extract(2usize));
+            bs_v4[load_dst0 + 64usize] = t2;
 
-        let mut t2 = Vector::<F, Const<4>>::empty();
-        t2.insert(0usize, pb0.extract(2usize));
-        t2.insert(1usize, pb1.extract(2usize));
-        t2.insert(2usize, pb2.extract(2usize));
-        t2.insert(3usize, pb3.extract(2usize));
-        bs_v4[bs_dst0 + 64usize] = t2;
-
-        let mut t3 = Vector::<F, Const<4>>::empty();
-        t3.insert(0usize, pb0.extract(3usize));
-        t3.insert(1usize, pb1.extract(3usize));
-        t3.insert(2usize, pb2.extract(3usize));
-        t3.insert(3usize, pb3.extract(3usize));
-        bs_v4[bs_dst0 + 96usize] = t3;
+            let mut t3 = Vector::<F, Const<4>>::empty();
+            t3.insert(0usize, v0.extract(3usize));
+            t3.insert(1usize, v1.extract(3usize));
+            t3.insert(2usize, v2.extract(3usize));
+            t3.insert(3usize, v3.extract(3usize));
+            bs_v4[load_dst0 + 96usize] = t3;
+        }
     }
     sync_cube();
 
@@ -3662,240 +3697,237 @@ fn gemm_intel_db8x8_k16_vec4_kernel<F: Float + CubeElement>(
     let mut k0 = 0usize;
     while k0 + 16usize < k {
         let next_stage = 1usize - stage;
+        let stage_off = stage * 512usize;
+        let next_off = next_stage * 512usize;
         let k_next = k0 + 16usize;
         let k_next4 = k_next >> 2usize;
-        a_idx0 += 16usize * lda4;
-        if comptime!(trans_b) {
-            b_idx0 += 16usize * ldb4;
-        } else {
-            b_idx0 += 4usize;
-        }
+        load_idx0 += load_step;
         let full_next = full_mn && (k_next + 16usize <= k);
-        let a_base = stage * 256usize;
-        let b_base = stage * 512usize;
-        let next_a_base = next_stage * 256usize;
-        let next_b_base = next_stage * 512usize;
+        let idx2 = load_idx0 + 2usize * load_stride;
+        let dst = next_off + load_dst0;
 
-        // Phase 1: Prefetch next tile's A (+8 floats) across kk = 0..8 (512 FMAs), then retire to SLM.
-        let (va0, va1) = if full_next {
-            (a[a_idx0], a[a_idx0 + a_stride])
+        // 1. Load k_next directly into disjoint `next_stage` SLM (<= 84 live floats; values die
+        //    before entering compute so zero prefetch registers stay live across FMAs).
+        if is_a_loader {
+            let (v0, v1, v2, v3) = if full_next {
+                (
+                    a[load_idx0],
+                    a[load_idx0 + load_stride],
+                    a[idx2],
+                    a[idx2 + load_stride],
+                )
+            } else {
+                let a_ok = row_start4 + l_lane32 < m4;
+                let p0 = if a_ok && k_next + l_k4 < k {
+                    a[load_idx0]
+                } else {
+                    zero4
+                };
+                let p1 = if a_ok && k_next + l_k4 + 4usize < k {
+                    a[load_idx0 + load_stride]
+                } else {
+                    zero4
+                };
+                let p2 = if a_ok && k_next + l_k4 + 8usize < k {
+                    a[idx2]
+                } else {
+                    zero4
+                };
+                let p3 = if a_ok && k_next + l_k4 + 12usize < k {
+                    a[idx2 + load_stride]
+                } else {
+                    zero4
+                };
+                (p0, p1, p2, p3)
+            };
+            as_v4[dst] = v0;
+            as_v4[dst + 128usize] = v1;
+            as_v4[dst + 256usize] = v2;
+            as_v4[dst + 384usize] = v3;
         } else {
-            let a_ok = row_start4 + va_m < m4;
-            let p0 = if a_ok && k_next + va_k0 < k {
-                a[a_idx0]
+            let (v0, v1, v2, v3) = if full_next {
+                (
+                    b[load_idx0],
+                    b[load_idx0 + load_stride],
+                    b[idx2],
+                    b[idx2 + load_stride],
+                )
+            } else if comptime!(trans_b) {
+                let b_ok = col_start4 + l_lane32 < n4;
+                let p0 = if b_ok && k_next + l_k4 < k {
+                    b[load_idx0]
+                } else {
+                    zero4
+                };
+                let p1 = if b_ok && k_next + l_k4 + 4usize < k {
+                    b[load_idx0 + load_stride]
+                } else {
+                    zero4
+                };
+                let p2 = if b_ok && k_next + l_k4 + 8usize < k {
+                    b[idx2]
+                } else {
+                    zero4
+                };
+                let p3 = if b_ok && k_next + l_k4 + 12usize < k {
+                    b[idx2 + load_stride]
+                } else {
+                    zero4
+                };
+                (p0, p1, p2, p3)
             } else {
-                zero4
+                let k_ok = k_next4 + k4_loc < k4;
+                let cb = col_start + col_b0;
+                let p0 = if k_ok && cb < n { b[load_idx0] } else { zero4 };
+                let p1 = if k_ok && cb + 1usize < n {
+                    b[load_idx0 + load_stride]
+                } else {
+                    zero4
+                };
+                let p2 = if k_ok && cb + 2usize < n {
+                    b[idx2]
+                } else {
+                    zero4
+                };
+                let p3 = if k_ok && cb + 3usize < n {
+                    b[idx2 + load_stride]
+                } else {
+                    zero4
+                };
+                (p0, p1, p2, p3)
             };
-            let p1 = if a_ok && k_next + va_k1 < k {
-                a[a_idx0 + a_stride]
+            if comptime!(trans_b) {
+                bs_v4[dst] = v0;
+                bs_v4[dst + 128usize] = v1;
+                bs_v4[dst + 256usize] = v2;
+                bs_v4[dst + 384usize] = v3;
             } else {
-                zero4
-            };
-            (p0, p1)
-        };
+                let mut t0 = Vector::<F, Const<4>>::empty();
+                t0.insert(0usize, v0.extract(0usize));
+                t0.insert(1usize, v1.extract(0usize));
+                t0.insert(2usize, v2.extract(0usize));
+                t0.insert(3usize, v3.extract(0usize));
+                bs_v4[dst] = t0;
 
+                let mut t1 = Vector::<F, Const<4>>::empty();
+                t1.insert(0usize, v0.extract(1usize));
+                t1.insert(1usize, v1.extract(1usize));
+                t1.insert(2usize, v2.extract(1usize));
+                t1.insert(3usize, v3.extract(1usize));
+                bs_v4[dst + 32usize] = t1;
+
+                let mut t2 = Vector::<F, Const<4>>::empty();
+                t2.insert(0usize, v0.extract(2usize));
+                t2.insert(1usize, v1.extract(2usize));
+                t2.insert(2usize, v2.extract(2usize));
+                t2.insert(3usize, v3.extract(2usize));
+                bs_v4[dst + 64usize] = t2;
+
+                let mut t3 = Vector::<F, Const<4>>::empty();
+                t3.insert(0usize, v0.extract(3usize));
+                t3.insert(1usize, v1.extract(3usize));
+                t3.insert(2usize, v2.extract(3usize));
+                t3.insert(3usize, v3.extract(3usize));
+                bs_v4[dst + 96usize] = t3;
+            }
+        }
+
+        // 2. Compute all 16 K-steps from `stage` (peak 80 live floats; zero SLM stalls on bv1;
+        //    overlaps `next_stage` SLM write drain with 1024 FMAs).
         let mut k_it = 0usize;
-        while k_it < 8usize {
+        while k_it < 16usize {
             #[unroll]
             for u in 0..2usize {
                 let kk = k_it + u;
-                let a_row = a_base + kk * 16usize + tx;
+                let a_row = stage_off + kk * 32usize + tx;
                 let a_lo = as_v4[a_row];
-                let a_hi = as_v4[a_row + 8usize];
+                let a_hi = as_v4[a_row + 16usize];
 
-                let b_row = b_base + kk * 32usize + b_col_v4;
+                let b_row = stage_off + kk * 32usize + b_col_v4;
                 let bv0 = bs_v4[b_row];
                 let bv1 = bs_v4[b_row + 1usize];
-                c0_lo = fma(a_lo, Vector::<F, Const<4>>::new(bv0.extract(0usize)), c0_lo);
-                c0_hi = fma(a_hi, Vector::<F, Const<4>>::new(bv0.extract(0usize)), c0_hi);
-                c1_lo = fma(a_lo, Vector::<F, Const<4>>::new(bv0.extract(1usize)), c1_lo);
-                c1_hi = fma(a_hi, Vector::<F, Const<4>>::new(bv0.extract(1usize)), c1_hi);
-                c2_lo = fma(a_lo, Vector::<F, Const<4>>::new(bv0.extract(2usize)), c2_lo);
-                c2_hi = fma(a_hi, Vector::<F, Const<4>>::new(bv0.extract(2usize)), c2_hi);
-                c3_lo = fma(a_lo, Vector::<F, Const<4>>::new(bv0.extract(3usize)), c3_lo);
-                c3_hi = fma(a_hi, Vector::<F, Const<4>>::new(bv0.extract(3usize)), c3_hi);
 
-                c4_lo = fma(a_lo, Vector::<F, Const<4>>::new(bv1.extract(0usize)), c4_lo);
-                c4_hi = fma(a_hi, Vector::<F, Const<4>>::new(bv1.extract(0usize)), c4_hi);
-                c5_lo = fma(a_lo, Vector::<F, Const<4>>::new(bv1.extract(1usize)), c5_lo);
-                c5_hi = fma(a_hi, Vector::<F, Const<4>>::new(bv1.extract(1usize)), c5_hi);
-                c6_lo = fma(a_lo, Vector::<F, Const<4>>::new(bv1.extract(2usize)), c6_lo);
-                c6_hi = fma(a_hi, Vector::<F, Const<4>>::new(bv1.extract(2usize)), c6_hi);
-                c7_lo = fma(a_lo, Vector::<F, Const<4>>::new(bv1.extract(3usize)), c7_lo);
-                c7_hi = fma(a_hi, Vector::<F, Const<4>>::new(bv1.extract(3usize)), c7_hi);
+                let b0 = Vector::<F, Const<4>>::new(bv0.extract(0usize));
+                c0_lo = fma(a_lo, b0, c0_lo);
+                c0_hi = fma(a_hi, b0, c0_hi);
+                let b1 = Vector::<F, Const<4>>::new(bv0.extract(1usize));
+                c1_lo = fma(a_lo, b1, c1_lo);
+                c1_hi = fma(a_hi, b1, c1_hi);
+                let b2 = Vector::<F, Const<4>>::new(bv0.extract(2usize));
+                c2_lo = fma(a_lo, b2, c2_lo);
+                c2_hi = fma(a_hi, b2, c2_hi);
+                let b3 = Vector::<F, Const<4>>::new(bv0.extract(3usize));
+                c3_lo = fma(a_lo, b3, c3_lo);
+                c3_hi = fma(a_hi, b3, c3_hi);
+
+                let b4 = Vector::<F, Const<4>>::new(bv1.extract(0usize));
+                c4_lo = fma(a_lo, b4, c4_lo);
+                c4_hi = fma(a_hi, b4, c4_hi);
+                let b5 = Vector::<F, Const<4>>::new(bv1.extract(1usize));
+                c5_lo = fma(a_lo, b5, c5_lo);
+                c5_hi = fma(a_hi, b5, c5_hi);
+                let b6 = Vector::<F, Const<4>>::new(bv1.extract(2usize));
+                c6_lo = fma(a_lo, b6, c6_lo);
+                c6_hi = fma(a_hi, b6, c6_hi);
+                let b7 = Vector::<F, Const<4>>::new(bv1.extract(3usize));
+                c7_lo = fma(a_lo, b7, c7_lo);
+                c7_hi = fma(a_hi, b7, c7_hi);
             }
             k_it += 2usize;
         }
-        as_v4[next_a_base + as_dst0] = va0;
-        as_v4[next_a_base + as_dst0 + 128usize] = va1;
 
-        // Phase 2: Prefetch next tile's B (+16 floats) across kk = 8..16 (512 FMAs), then retire to SLM.
-        let b_idx2 = b_idx0 + 2usize * b_stride;
-        let (vb0, vb1, vb2, vb3) = if full_next {
-            (
-                b[b_idx0],
-                b[b_idx0 + b_stride],
-                b[b_idx2],
-                b[b_idx2 + b_stride],
-            )
-        } else if comptime!(trans_b) {
-            let b_ok = col_start4 + tb_n4 < n4;
-            let p0 = if b_ok && k_next + tb_k0 < k {
-                b[b_idx0]
-            } else {
-                zero4
-            };
-            let p1 = if b_ok && k_next + tb_k1 < k {
-                b[b_idx0 + b_stride]
-            } else {
-                zero4
-            };
-            let p2 = if b_ok && k_next + tb_k2 < k {
-                b[b_idx2]
-            } else {
-                zero4
-            };
-            let p3 = if b_ok && k_next + tb_k3 < k {
-                b[b_idx2 + b_stride]
-            } else {
-                zero4
-            };
-            (p0, p1, p2, p3)
-        } else {
-            let k_ok = k_next4 + k4_loc < k4;
-            let cb = col_start + col_b0;
-            let p0 = if k_ok && cb < n { b[b_idx0] } else { zero4 };
-            let p1 = if k_ok && cb + 1usize < n {
-                b[b_idx0 + b_stride]
-            } else {
-                zero4
-            };
-            let p2 = if k_ok && cb + 2usize < n {
-                b[b_idx2]
-            } else {
-                zero4
-            };
-            let p3 = if k_ok && cb + 3usize < n {
-                b[b_idx2 + b_stride]
-            } else {
-                zero4
-            };
-            (p0, p1, p2, p3)
-        };
-
-        let mut k_it2 = 8usize;
-        while k_it2 < 16usize {
-            #[unroll]
-            for u in 0..2usize {
-                let kk = k_it2 + u;
-                let a_row = a_base + kk * 16usize + tx;
-                let a_lo = as_v4[a_row];
-                let a_hi = as_v4[a_row + 8usize];
-
-                let b_row = b_base + kk * 32usize + b_col_v4;
-                let bv0 = bs_v4[b_row];
-                c0_lo = fma(a_lo, Vector::<F, Const<4>>::new(bv0.extract(0usize)), c0_lo);
-                c0_hi = fma(a_hi, Vector::<F, Const<4>>::new(bv0.extract(0usize)), c0_hi);
-                c1_lo = fma(a_lo, Vector::<F, Const<4>>::new(bv0.extract(1usize)), c1_lo);
-                c1_hi = fma(a_hi, Vector::<F, Const<4>>::new(bv0.extract(1usize)), c1_hi);
-                c2_lo = fma(a_lo, Vector::<F, Const<4>>::new(bv0.extract(2usize)), c2_lo);
-                c2_hi = fma(a_hi, Vector::<F, Const<4>>::new(bv0.extract(2usize)), c2_hi);
-                c3_lo = fma(a_lo, Vector::<F, Const<4>>::new(bv0.extract(3usize)), c3_lo);
-                c3_hi = fma(a_hi, Vector::<F, Const<4>>::new(bv0.extract(3usize)), c3_hi);
-
-                let bv1 = bs_v4[b_row + 1usize];
-                c4_lo = fma(a_lo, Vector::<F, Const<4>>::new(bv1.extract(0usize)), c4_lo);
-                c4_hi = fma(a_hi, Vector::<F, Const<4>>::new(bv1.extract(0usize)), c4_hi);
-                c5_lo = fma(a_lo, Vector::<F, Const<4>>::new(bv1.extract(1usize)), c5_lo);
-                c5_hi = fma(a_hi, Vector::<F, Const<4>>::new(bv1.extract(1usize)), c5_hi);
-                c6_lo = fma(a_lo, Vector::<F, Const<4>>::new(bv1.extract(2usize)), c6_lo);
-                c6_hi = fma(a_hi, Vector::<F, Const<4>>::new(bv1.extract(2usize)), c6_hi);
-                c7_lo = fma(a_lo, Vector::<F, Const<4>>::new(bv1.extract(3usize)), c7_lo);
-                c7_hi = fma(a_hi, Vector::<F, Const<4>>::new(bv1.extract(3usize)), c7_hi);
-            }
-            k_it2 += 2usize;
-        }
-
-        let nb_dst = next_b_base + bs_dst0;
-        if comptime!(trans_b) {
-            bs_v4[nb_dst] = vb0;
-            bs_v4[nb_dst + 128usize] = vb1;
-            bs_v4[nb_dst + 256usize] = vb2;
-            bs_v4[nb_dst + 384usize] = vb3;
-        } else {
-            let mut t0 = Vector::<F, Const<4>>::empty();
-            t0.insert(0usize, vb0.extract(0usize));
-            t0.insert(1usize, vb1.extract(0usize));
-            t0.insert(2usize, vb2.extract(0usize));
-            t0.insert(3usize, vb3.extract(0usize));
-            bs_v4[nb_dst] = t0;
-
-            let mut t1 = Vector::<F, Const<4>>::empty();
-            t1.insert(0usize, vb0.extract(1usize));
-            t1.insert(1usize, vb1.extract(1usize));
-            t1.insert(2usize, vb2.extract(1usize));
-            t1.insert(3usize, vb3.extract(1usize));
-            bs_v4[nb_dst + 32usize] = t1;
-
-            let mut t2 = Vector::<F, Const<4>>::empty();
-            t2.insert(0usize, vb0.extract(2usize));
-            t2.insert(1usize, vb1.extract(2usize));
-            t2.insert(2usize, vb2.extract(2usize));
-            t2.insert(3usize, vb3.extract(2usize));
-            bs_v4[nb_dst + 64usize] = t2;
-
-            let mut t3 = Vector::<F, Const<4>>::empty();
-            t3.insert(0usize, vb0.extract(3usize));
-            t3.insert(1usize, vb1.extract(3usize));
-            t3.insert(2usize, vb2.extract(3usize));
-            t3.insert(3usize, vb3.extract(3usize));
-            bs_v4[nb_dst + 96usize] = t3;
-        }
-
-        // Single barrier per 16 K-steps!
+        // 3. Single barrier per 16 K-steps!
         sync_cube();
         stage = next_stage;
         k0 = k_next;
     }
 
-    // Epilogue tile: compute final 16 K-steps from `stage` with zero global loads or extra barrier.
-    let a_base_end = stage * 256usize;
-    let b_base_end = stage * 512usize;
+    // Epilogue tile: compute final 16 K-steps from `stage` (zero global loads or extra barrier).
+    let stage_end = stage * 512usize;
     let mut k_end = 0usize;
     while k_end < 16usize {
         #[unroll]
         for u in 0..2usize {
             let kk = k_end + u;
-            let a_row = a_base_end + kk * 16usize + tx;
+            let a_row = stage_end + kk * 32usize + tx;
             let a_lo = as_v4[a_row];
-            let a_hi = as_v4[a_row + 8usize];
+            let a_hi = as_v4[a_row + 16usize];
 
-            let b_row = b_base_end + kk * 32usize + b_col_v4;
+            let b_row = stage_end + kk * 32usize + b_col_v4;
             let bv0 = bs_v4[b_row];
             let bv1 = bs_v4[b_row + 1usize];
-            c0_lo = fma(a_lo, Vector::<F, Const<4>>::new(bv0.extract(0usize)), c0_lo);
-            c0_hi = fma(a_hi, Vector::<F, Const<4>>::new(bv0.extract(0usize)), c0_hi);
-            c1_lo = fma(a_lo, Vector::<F, Const<4>>::new(bv0.extract(1usize)), c1_lo);
-            c1_hi = fma(a_hi, Vector::<F, Const<4>>::new(bv0.extract(1usize)), c1_hi);
-            c2_lo = fma(a_lo, Vector::<F, Const<4>>::new(bv0.extract(2usize)), c2_lo);
-            c2_hi = fma(a_hi, Vector::<F, Const<4>>::new(bv0.extract(2usize)), c2_hi);
-            c3_lo = fma(a_lo, Vector::<F, Const<4>>::new(bv0.extract(3usize)), c3_lo);
-            c3_hi = fma(a_hi, Vector::<F, Const<4>>::new(bv0.extract(3usize)), c3_hi);
 
-            c4_lo = fma(a_lo, Vector::<F, Const<4>>::new(bv1.extract(0usize)), c4_lo);
-            c4_hi = fma(a_hi, Vector::<F, Const<4>>::new(bv1.extract(0usize)), c4_hi);
-            c5_lo = fma(a_lo, Vector::<F, Const<4>>::new(bv1.extract(1usize)), c5_lo);
-            c5_hi = fma(a_hi, Vector::<F, Const<4>>::new(bv1.extract(1usize)), c5_hi);
-            c6_lo = fma(a_lo, Vector::<F, Const<4>>::new(bv1.extract(2usize)), c6_lo);
-            c6_hi = fma(a_hi, Vector::<F, Const<4>>::new(bv1.extract(2usize)), c6_hi);
-            c7_lo = fma(a_lo, Vector::<F, Const<4>>::new(bv1.extract(3usize)), c7_lo);
-            c7_hi = fma(a_hi, Vector::<F, Const<4>>::new(bv1.extract(3usize)), c7_hi);
+            let b0 = Vector::<F, Const<4>>::new(bv0.extract(0usize));
+            c0_lo = fma(a_lo, b0, c0_lo);
+            c0_hi = fma(a_hi, b0, c0_hi);
+            let b1 = Vector::<F, Const<4>>::new(bv0.extract(1usize));
+            c1_lo = fma(a_lo, b1, c1_lo);
+            c1_hi = fma(a_hi, b1, c1_hi);
+            let b2 = Vector::<F, Const<4>>::new(bv0.extract(2usize));
+            c2_lo = fma(a_lo, b2, c2_lo);
+            c2_hi = fma(a_hi, b2, c2_hi);
+            let b3 = Vector::<F, Const<4>>::new(bv0.extract(3usize));
+            c3_lo = fma(a_lo, b3, c3_lo);
+            c3_hi = fma(a_hi, b3, c3_hi);
+
+            let b4 = Vector::<F, Const<4>>::new(bv1.extract(0usize));
+            c4_lo = fma(a_lo, b4, c4_lo);
+            c4_hi = fma(a_hi, b4, c4_hi);
+            let b5 = Vector::<F, Const<4>>::new(bv1.extract(1usize));
+            c5_lo = fma(a_lo, b5, c5_lo);
+            c5_hi = fma(a_hi, b5, c5_hi);
+            let b6 = Vector::<F, Const<4>>::new(bv1.extract(2usize));
+            c6_lo = fma(a_lo, b6, c6_lo);
+            c6_hi = fma(a_hi, b6, c6_hi);
+            let b7 = Vector::<F, Const<4>>::new(bv1.extract(3usize));
+            c7_lo = fma(a_lo, b7, c7_lo);
+            c7_hi = fma(a_hi, b7, c7_hi);
         }
         k_end += 2usize;
     }
 
     let r4_lo = row_start4 + tx;
-    let r4_hi = r4_lo + 8usize;
+    let r4_hi = r4_lo + 16usize;
     let g0 = col_start + ty * 8usize;
     let c_off4 = c_off4_u32 as usize;
     let ldc4 = ldc4_u32 as usize;
@@ -10062,64 +10094,70 @@ pub(crate) fn gemm_submatrix<F: Float + CubeElement + num_traits::Float>(
     {
         if hw.plane_size_min < 32 {
             // Narrow-subgroup / narrow-GRF iGPUs (e.g. Intel UHD / Xe-LP Mesa ANV):
-            // Use 100%-vec4 64×128×16 (`8×8` = 64 outputs/thread, `8×16` = 128 threads, 4 SLM
-            // sends/64 FMAs) SIMD8 kernels with zero subgroup ops so Mesa ANV freely selects
-            // zero-spill SIMD8 (128 GRFs/lane). When SLM >= 28 KB and `!trans_a`, dispatch the
-            // 24.0 KB double-buffered overlapped-prefetch kernel (1 barrier/tile, hidden L3/DRAM
-            // loads); otherwise fall back to the 12.0 KB single-buffered kernel.
-            let gx64 = m.div_ceil(TILE_M);
+            // Use 100%-vec4 `8×8`/thread (4 SLM sends/64 FMAs) SIMD8 kernels with zero subgroup
+            // ops and <= 84 live floats so Mesa ANV freely selects zero-spill SIMD8 (128 GRFs).
+            // Prefer the 128×128×16 32 KB double-buffered thread-split kernel (32 FLOP/B, 1
+            // barrier/tile, parallel A+B loads, 3 WGs/DSS = 85.7% occupancy) when SLM >= 36 KB,
+            // `!trans_a`, and the grid fills at least 1 wave (`blocks128 >= 6`); fall back to the
+            // 12 KB 64×128×16 kernel otherwise.
+            let gx128 = m.div_ceil(TILE128);
             let gy128 = n.div_ceil(TILE128);
+            let blocks128 = gx128 * gy128;
+            if trans_a == Transpose::NoTrans
+                && hw.max_shared_memory_size >= 36 * 1024
+                && blocks128 >= 6
+            {
+                unsafe {
+                    gemm_intel_db128_k16_vec4_kernel::launch_unchecked::<F>(
+                        client,
+                        CubeCount::Static(gx128 as u32, gy128 as u32, 1),
+                        CubeDim::new_2d(16, 16),
+                        a.as_vec4_arg(),
+                        b.as_vec4_arg(),
+                        c.as_vec4_arg(),
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(beta, F::elem_type_native()),
+                        m as u32,
+                        n as u32,
+                        k as u32,
+                        (a_offset >> 2) as u32,
+                        (lda >> 2) as u32,
+                        (b_offset >> 2) as u32,
+                        (ldb >> 2) as u32,
+                        (c_offset >> 2) as u32,
+                        (ldc >> 2) as u32,
+                        trans_b == Transpose::Trans,
+                        beta_is_zero,
+                    );
+                }
+                return;
+            }
+            let gx64 = m.div_ceil(TILE_M);
             let blocks64x128 = gx64 * gy128;
             if blocks64x128 >= 4 {
-                if trans_a == Transpose::NoTrans && hw.max_shared_memory_size >= 28 * 1024 {
-                    unsafe {
-                        gemm_intel_db8x8_k16_vec4_kernel::launch_unchecked::<F>(
-                            client,
-                            CubeCount::Static(gx64 as u32, gy128 as u32, 1),
-                            CubeDim::new_2d(8, 16),
-                            a.as_vec4_arg(),
-                            b.as_vec4_arg(),
-                            c.as_vec4_arg(),
-                            InputScalar::new(alpha, F::elem_type_native()),
-                            InputScalar::new(beta, F::elem_type_native()),
-                            m as u32,
-                            n as u32,
-                            k as u32,
-                            (a_offset >> 2) as u32,
-                            (lda >> 2) as u32,
-                            (b_offset >> 2) as u32,
-                            (ldb >> 2) as u32,
-                            (c_offset >> 2) as u32,
-                            (ldc >> 2) as u32,
-                            trans_b == Transpose::Trans,
-                            beta_is_zero,
-                        );
-                    }
-                } else {
-                    unsafe {
-                        gemm_intel_soa8x8_k16_kernel::launch_unchecked::<F>(
-                            client,
-                            CubeCount::Static(gx64 as u32, gy128 as u32, 1),
-                            CubeDim::new_2d(8, 16),
-                            a.as_vec4_arg(),
-                            b.as_vec4_arg(),
-                            c.as_vec4_arg(),
-                            InputScalar::new(alpha, F::elem_type_native()),
-                            InputScalar::new(beta, F::elem_type_native()),
-                            m as u32,
-                            n as u32,
-                            k as u32,
-                            (a_offset >> 2) as u32,
-                            (lda >> 2) as u32,
-                            (b_offset >> 2) as u32,
-                            (ldb >> 2) as u32,
-                            (c_offset >> 2) as u32,
-                            (ldc >> 2) as u32,
-                            trans_a == Transpose::Trans,
-                            trans_b == Transpose::Trans,
-                            beta_is_zero,
-                        );
-                    }
+                unsafe {
+                    gemm_intel_soa8x8_k16_kernel::launch_unchecked::<F>(
+                        client,
+                        CubeCount::Static(gx64 as u32, gy128 as u32, 1),
+                        CubeDim::new_2d(8, 16),
+                        a.as_vec4_arg(),
+                        b.as_vec4_arg(),
+                        c.as_vec4_arg(),
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(beta, F::elem_type_native()),
+                        m as u32,
+                        n as u32,
+                        k as u32,
+                        (a_offset >> 2) as u32,
+                        (lda >> 2) as u32,
+                        (b_offset >> 2) as u32,
+                        (ldb >> 2) as u32,
+                        (c_offset >> 2) as u32,
+                        (ldc >> 2) as u32,
+                        trans_a == Transpose::Trans,
+                        trans_b == Transpose::Trans,
+                        beta_is_zero,
+                    );
                 }
                 return;
             }
