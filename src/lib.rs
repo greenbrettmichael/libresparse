@@ -229,8 +229,6 @@ pub use blas1::{
     inf_norm_into, nrm2, nrm2_into, scal, scal_device,
 };
 pub use blas2::{gemv, trsv};
-#[doc(hidden)]
-pub use blas3::INTEL_GEMM_VARIANT;
 pub use blas3::{gemm, gemm_view, syrk, syrk_view, trsm, trsm_view};
 pub use radix_sort::{
     coo_to_csr, coo_to_csr_device, radix_sort_u32_pairs, radix_sort_u32_pairs_device,
