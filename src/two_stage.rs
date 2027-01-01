@@ -5965,12 +5965,12 @@ unsafe fn ormsb_cpu_f32_raw(
     pool.parallel_for(tasks, |ti| {
         let col_start = ti * cols_per;
         let col_end = (col_start + cols_per).min(ncols);
-        let col_count = col_end - col_start;
         let in_p = z_in_ptr as *const f32;
         let out_p = z_out_ptr as *mut f32;
 
         #[cfg(target_arch = "x86_64")]
         if use_avx2 {
+            let col_count = col_end - col_start;
             let n_strips = col_count.div_ceil(8);
             let mut z8 = vec![F32x8([0.0f32; 8]); n_strips * pad_len];
 
@@ -6104,13 +6104,13 @@ pub(crate) fn ormsb_cpu_f64(bt: &BandBackTransform, z: &mut [f64], ldz: usize, n
     pool.parallel_chunks_mut(z, cols_per * ldz, |_elem_start, chunk| {
         let col_count = chunk.len() / ldz;
         let mut c0 = vec![0.0f64; pad_len];
-        let mut c1 = vec![0.0f64; pad_len];
-        let mut c2 = vec![0.0f64; pad_len];
-        let mut c3 = vec![0.0f64; pad_len];
 
         let mut lc = 0usize;
         #[cfg(target_arch = "x86_64")]
         if use_avx2 {
+            let mut c1 = vec![0.0f64; pad_len];
+            let mut c2 = vec![0.0f64; pad_len];
+            let mut c3 = vec![0.0f64; pad_len];
             while lc + 4 <= col_count {
                 c0[..ldz].copy_from_slice(&chunk[lc * ldz..(lc + 1) * ldz]);
                 c1[..ldz].copy_from_slice(&chunk[(lc + 1) * ldz..(lc + 2) * ldz]);

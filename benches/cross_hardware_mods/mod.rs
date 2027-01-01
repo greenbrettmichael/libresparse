@@ -285,10 +285,30 @@ pub fn time_median_ms<Func: FnMut()>(
     iters: usize,
     mut f: Func,
 ) -> f64 {
-    for _ in 0..warmup {
+    if warmup > 0 {
+        // Run the first call + sync to isolate one-time JIT shader compilation from GPU clock
+        // warmup (prevents laptop/APU GPUs from starting timed iterations at idle DPM clocks
+        // immediately after a ~200 ms CPU compilation stall).
         f();
+        sync_device(client);
+        if warmup >= 2 {
+            let t_warm = Instant::now();
+            f();
+            sync_device(client);
+            let first_gpu_s = t_warm.elapsed().as_secs_f64();
+            let target = if first_gpu_s < 0.025 {
+                ((0.20 / first_gpu_s.max(0.001)).ceil() as usize).clamp(warmup, 96)
+            } else {
+                warmup
+            };
+            if target > 2 {
+                for _ in 2..target {
+                    f();
+                }
+                sync_device(client);
+            }
+        }
     }
-    sync_device(client);
     let mut times = Vec::with_capacity(iters);
     for _ in 0..iters {
         let t0 = Instant::now();

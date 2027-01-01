@@ -432,7 +432,9 @@ fn test_gemm<F: TestFloat>(client: &Client) {
         (17, 23, 19),
         (64, 64, 64),
         (131, 97, 73),
+        (132, 260, 52),
         (195, 140, 80),
+        (256, 256, 128),
         (33, 29, 0), // k == 0 edge case
     ];
 
@@ -619,78 +621,79 @@ fn test_syrk<F: TestFloat>(client: &Client) {
 
 fn test_trsm<F: TestFloat>(client: &Client) {
     let tol = if F::is_f64() { 1e-11 } else { 5e-4 };
-    let m = 73;
-    let n = 45;
 
-    for &side in &[Side::Left, Side::Right] {
-        let a_dim = match side {
-            Side::Left => m,
-            Side::Right => n,
-        };
-        for &uplo in &[Uplo::Lower, Uplo::Upper] {
-            for &trans in &[Transpose::NoTrans, Transpose::Trans] {
-                for &diag in &[Diag::NonUnit, Diag::Unit] {
-                    let (a64, af) = build_triangular_col_major::<F>(a_dim, uplo, diag, 900);
-                    let (x_true64, _) = gen_col_major::<F>(m, n, 950);
-                    let alpha = -2.25;
+    for &(m, n) in &[(73usize, 45usize), (260usize, 132usize)] {
+        for &side in &[Side::Left, Side::Right] {
+            let a_dim = match side {
+                Side::Left => m,
+                Side::Right => n,
+            };
+            for &uplo in &[Uplo::Lower, Uplo::Upper] {
+                for &trans in &[Transpose::NoTrans, Transpose::Trans] {
+                    for &diag in &[Diag::NonUnit, Diag::Unit] {
+                        let (a64, af) =
+                            build_triangular_col_major::<F>(a_dim, uplo, diag, 900 + a_dim as u64);
+                        let (x_true64, _) = gen_col_major::<F>(m, n, 950 + m as u64);
+                        let alpha = -2.25;
 
-                    // Construct B such that op(A) * X = alpha * B (Left) or X * op(A) = alpha * B (Right)
-                    // => B = (1 / alpha) * (op(A) * X) or (1 / alpha) * (X * op(A)).
-                    let mut b64 = vec![0.0; m * n];
-                    match side {
-                        Side::Left => cpu_gemm(
+                        // Construct B such that op(A) * X = alpha * B (Left) or X * op(A) = alpha * B (Right)
+                        // => B = (1 / alpha) * (op(A) * X) or (1 / alpha) * (X * op(A)).
+                        let mut b64 = vec![0.0; m * n];
+                        match side {
+                            Side::Left => cpu_gemm(
+                                trans,
+                                Transpose::NoTrans,
+                                m,
+                                n,
+                                m,
+                                1.0 / alpha,
+                                &a64,
+                                m,
+                                &x_true64,
+                                m,
+                                0.0,
+                                &mut b64,
+                                m,
+                            ),
+                            Side::Right => cpu_gemm(
+                                Transpose::NoTrans,
+                                trans,
+                                m,
+                                n,
+                                n,
+                                1.0 / alpha,
+                                &x_true64,
+                                m,
+                                &a64,
+                                n,
+                                0.0,
+                                &mut b64,
+                                m,
+                            ),
+                        }
+                        let bf: Vec<F> = b64.iter().map(|&v| F::from_f64_lossy(v)).collect();
+
+                        let a_dev = DenseMatrix::from_col_major(client, a_dim, a_dim, &af).unwrap();
+                        let mut b_dev = DenseMatrix::from_col_major(client, m, n, &bf).unwrap();
+
+                        trsm(
+                            client,
+                            side,
+                            uplo,
                             trans,
-                            Transpose::NoTrans,
-                            m,
-                            n,
-                            m,
-                            1.0 / alpha,
-                            &a64,
-                            m,
-                            &x_true64,
-                            m,
-                            0.0,
-                            &mut b64,
-                            m,
-                        ),
-                        Side::Right => cpu_gemm(
-                            Transpose::NoTrans,
-                            trans,
-                            m,
-                            n,
-                            n,
-                            1.0 / alpha,
-                            &x_true64,
-                            m,
-                            &a64,
-                            n,
-                            0.0,
-                            &mut b64,
-                            m,
-                        ),
+                            diag,
+                            F::from_f64_lossy(alpha),
+                            &a_dev,
+                            &mut b_dev,
+                        )
+                        .unwrap();
+
+                        let err = rel_inf_err(&b_dev.to_col_major_vec(client).unwrap(), &x_true64);
+                        assert!(
+                            err < tol,
+                            "trsm ({m}x{n}) {side:?} {uplo:?} {trans:?} {diag:?} err={err:e}"
+                        );
                     }
-                    let bf: Vec<F> = b64.iter().map(|&v| F::from_f64_lossy(v)).collect();
-
-                    let a_dev = DenseMatrix::from_col_major(client, a_dim, a_dim, &af).unwrap();
-                    let mut b_dev = DenseMatrix::from_col_major(client, m, n, &bf).unwrap();
-
-                    trsm(
-                        client,
-                        side,
-                        uplo,
-                        trans,
-                        diag,
-                        F::from_f64_lossy(alpha),
-                        &a_dev,
-                        &mut b_dev,
-                    )
-                    .unwrap();
-
-                    let err = rel_inf_err(&b_dev.to_col_major_vec(client).unwrap(), &x_true64);
-                    assert!(
-                        err < tol,
-                        "trsm {side:?} {uplo:?} {trans:?} {diag:?} err={err:e}"
-                    );
                 }
             }
         }

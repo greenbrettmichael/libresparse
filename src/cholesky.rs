@@ -38,8 +38,8 @@ use cubecl::server::Handle;
 
 use crate::blas1::plane_reduce_params;
 use crate::blas2::trsv;
-use crate::blas3::{gemm_submatrix, syrk_submatrix, trsm_submatrix};
-use crate::dense::{DenseMatrix, RawBuf};
+use crate::blas3::{gemm_submatrix, gemm_submatrix_tri_a, syrk_submatrix, trsm_submatrix};
+use crate::dense::{DenseMatrix, RawBuf, copy_submatrix_2d};
 use crate::descriptors::{Diag, Side, Transpose, Uplo};
 use crate::error::{LibreSparseError, Result};
 use crate::tensor_core::{LowPrecision, gemm_submatrix_lowp, syrk_submatrix_lowp};
@@ -7035,16 +7035,19 @@ pub fn potrf_uplo<F: Float + CubeElement + num_traits::Float>(
 fn trtri_64_batched_kernel<F: Float>(
     a: &[F],
     inv_out: &mut [F],
+    a_offset_u32: u32,
     m_u32: u32,
     lda_u32: u32,
     macro_blk_u32: u32,
     #[comptime] is_lower: bool,
+    #[comptime] is_unit: bool,
     #[comptime] use_plane: bool,
 ) {
     let lane = UNIT_POS_X as usize;
     let warp = UNIT_POS_Y as usize;
     let tid = warp * POTRF_BLOCK_SIZE + lane;
     let bid = CUBE_POS_X as usize;
+    let a_off = a_offset_u32 as usize;
     let m = m_u32 as usize;
     let lda = lda_u32 as usize;
     let macro_blk = macro_blk_u32 as usize;
@@ -7070,22 +7073,26 @@ fn trtri_64_batched_kernel<F: Float>(
         let r1 = r0 + POTRF_BLOCK_SIZE;
         let c1 = c0 + POTRF_BLOCK_SIZE;
         if lane >= c {
-            s[c * POTRF_SMEM_STRIDE + lane] = if r0 < m && c0 < m {
+            s[c * POTRF_SMEM_STRIDE + lane] = if comptime!(is_unit) && lane == c {
+                one
+            } else if r0 < m && c0 < m {
                 if comptime!(is_lower) {
-                    a[r0 + c0 * lda]
+                    a[a_off + r0 + c0 * lda]
                 } else {
-                    a[c0 + r0 * lda]
+                    a[a_off + c0 + r0 * lda]
                 }
             } else if lane == c {
                 one
             } else {
                 zero
             };
-            s[dst11 + c * POTRF_SMEM_STRIDE + lane] = if r1 < m && c1 < m {
+            s[dst11 + c * POTRF_SMEM_STRIDE + lane] = if comptime!(is_unit) && lane == c {
+                one
+            } else if r1 < m && c1 < m {
                 if comptime!(is_lower) {
-                    a[r1 + c1 * lda]
+                    a[a_off + r1 + c1 * lda]
                 } else {
-                    a[c1 + r1 * lda]
+                    a[a_off + c1 + r1 * lda]
                 }
             } else if lane == c {
                 one
@@ -7095,9 +7102,9 @@ fn trtri_64_batched_kernel<F: Float>(
         }
         s[blk_elems + lane * POTRF_SMEM_STRIDE + c] = if r1 < m && c0 < m {
             if comptime!(is_lower) {
-                a[r1 + c0 * lda]
+                a[a_off + r1 + c0 * lda]
             } else {
-                a[c0 + r1 * lda]
+                a[a_off + c0 + r1 * lda]
             }
         } else {
             zero
@@ -7331,6 +7338,7 @@ fn trtri_combine_step1_kernel<F: Float>(
     a: &[F],
     inv: &[F],
     tmp: &mut [F],
+    a_offset_u32: u32,
     m_u32: u32,
     lda_u32: u32,
     cur_u32: u32,
@@ -7343,6 +7351,7 @@ fn trtri_combine_step1_kernel<F: Float>(
     let col0 = (CUBE_POS_Y as usize) * 32usize;
     let pair = CUBE_POS_Z as usize;
 
+    let a_off = a_offset_u32 as usize;
     let m = m_u32 as usize;
     let lda = lda_u32 as usize;
     let cur = cur_u32 as usize;
@@ -7380,17 +7389,25 @@ fn trtri_combine_step1_kernel<F: Float>(
     let mut c11 = zero;
 
     let mut k0 = 0usize;
-    while k0 < cur {
+    if comptime!(is_lower) {
+        k0 = col0;
+    }
+    let k_end = if comptime!(is_lower) {
+        cur
+    } else {
+        col0 + 32usize
+    };
+    while k0 < k_end {
         let ar0 = a_r_base + row0 + tx;
         let ar1 = ar0 + 16usize;
         let ac = a_c_base + k0 + ty;
         sa[ty * 33usize + tx] = if ar0 < m && ac < m {
-            a[ar0 + ac * lda]
+            a[a_off + ar0 + ac * lda]
         } else {
             zero
         };
         sa[ty * 33usize + tx + 16usize] = if ar1 < m && ac < m {
-            a[ar1 + ac * lda]
+            a[a_off + ar1 + ac * lda]
         } else {
             zero
         };
@@ -7480,7 +7497,15 @@ fn trtri_combine_step2_kernel<F: Float>(
     let mut c11 = zero;
 
     let mut k0 = 0usize;
-    while k0 < cur {
+    if comptime!(!is_lower) {
+        k0 = row0;
+    }
+    let k_end = if comptime!(is_lower) {
+        row0 + 32usize
+    } else {
+        cur
+    };
+    while k0 < k_end {
         let ar0 = row0 + tx;
         let ar1 = ar0 + 16usize;
         let ac = k0 + ty;
@@ -7541,7 +7566,37 @@ pub(crate) fn build_tri_diag_inverses<F: Float + CubeElement>(
     factor: &DenseMatrix<F>,
 ) -> Option<TriDiagInverses> {
     let m = factor.nrows();
-    if m < 128 || factor.ncols() != m {
+    if factor.ncols() != m {
+        return None;
+    }
+    build_tri_diag_inverses_raw::<F>(
+        client,
+        uplo,
+        Diag::NonUnit,
+        m,
+        factor.raw_buf(),
+        0,
+        factor.ld(),
+        None,
+    )
+}
+
+/// Invert all `macro_blk x macro_blk` diagonal blocks of a square `m x m` triangular submatrix
+/// `a[a_offset..]` (`lda`) on GPU in parallel, supporting [`Diag::Unit`] and an optional
+/// `max_macro_blk` cap (e.g., `Some(256)` for single-solve `trsm` to minimize extra diagonal
+/// GEMM FLOPs and combine overhead).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_tri_diag_inverses_raw<F: Float + CubeElement>(
+    client: &Client,
+    uplo: Uplo,
+    diag: Diag,
+    m: usize,
+    a_raw: RawBuf<'_>,
+    a_offset: usize,
+    lda: usize,
+    max_macro_blk: Option<usize>,
+) -> Option<TriDiagInverses> {
+    if m < 128 {
         return None;
     }
     let (use_plane_raw, num_warps) = plane_reduce_params(client);
@@ -7555,12 +7610,17 @@ pub(crate) fn build_tri_diag_inverses<F: Float + CubeElement>(
     }
 
     let is_lower = uplo == Uplo::Lower;
-    let macro_blk = if elem_bytes == 4 && m >= 1024 {
+    let is_unit = diag == Diag::Unit;
+    let default_macro = if elem_bytes == 4 && m >= 1024 {
         512usize
     } else if m >= 256 {
         256usize
     } else {
         128usize
+    };
+    let macro_blk = match max_macro_blk {
+        Some(cap) => default_macro.min(cap).max(128),
+        None => default_macro,
     };
     let num_macro = m.div_ceil(macro_blk);
     let blocks_per_macro = macro_blk / 64;
@@ -7575,9 +7635,6 @@ pub(crate) fn build_tri_diag_inverses<F: Float + CubeElement>(
     let tmp_handle = client.empty(tmp_elems * elem_bytes);
     let tmp_raw = RawBuf::new(&tmp_handle, tmp_elems);
 
-    let a_raw = factor.raw_buf();
-    let lda = factor.ld();
-
     unsafe {
         trtri_64_batched_kernel::launch_unchecked::<F>(
             client,
@@ -7585,10 +7642,12 @@ pub(crate) fn build_tri_diag_inverses<F: Float + CubeElement>(
             CubeDim::new_2d(POTRF_BLOCK_SIZE as u32, 8),
             a_raw.as_arg(),
             inv_raw.as_arg(),
+            a_offset as u32,
             m as u32,
             lda as u32,
             macro_blk as u32,
             is_lower,
+            is_unit,
             use_plane,
         );
     }
@@ -7604,6 +7663,7 @@ pub(crate) fn build_tri_diag_inverses<F: Float + CubeElement>(
                 a_raw.as_arg(),
                 inv_raw.as_arg(),
                 tmp_raw.as_arg(),
+                a_offset as u32,
                 m as u32,
                 lda as u32,
                 cur as u32,
@@ -7900,6 +7960,486 @@ pub(crate) fn trsm_right_with_inverses<F: Float + CubeElement + num_traits::Floa
             }
         }
     }
+}
+
+/// Solve `op(A) * X = B` in place (`B` overwritten with `X`) using pre-inverted diagonal blocks
+/// (`inv`) and recursive binary-split BLAS-3 GEMMs.
+///
+/// Compared to iterative right-looking panel updates, recursive binary splitting executes the
+/// exact same FLOP count and leaf diagonal solves while shrinking trailing `beta = 1` `C`
+/// read+write DRAM traffic from `O((m / macro_blk)^2)` to `O(log2(m / macro_blk))` (3.75× less
+/// memory traffic at `m = 2048, macro_blk = 128`) and concentrating 50% of all FLOPs into a
+/// single `m/2 × n × m/2` peak-throughput GEMM.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn trsm_left_inplace_with_inverses<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    uplo: Uplo,
+    trans: Transpose,
+    m: usize,
+    n: usize,
+    a_raw: RawBuf<'_>,
+    a_offset: usize,
+    lda: usize,
+    inv: &TriDiagInverses,
+    b_raw: RawBuf<'_>,
+    b_offset: usize,
+    ldb: usize,
+) {
+    let inv_raw = RawBuf::new(&inv.inv_handle, inv.inv_elems);
+    let macro_blk = inv.macro_blk;
+    let num_macro = inv.num_macro;
+
+    let tmp_ld = macro_blk;
+    let tmp_elems = tmp_ld * n;
+    let tmp_handle = client.empty(tmp_elems * core::mem::size_of::<F>());
+    let tmp_raw = RawBuf::new(&tmp_handle, tmp_elems);
+
+    let is_lower_op = (uplo == Uplo::Lower && trans == Transpose::NoTrans)
+        || (uplo == Uplo::Upper && trans == Transpose::Trans);
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_rec<F: Float + CubeElement + num_traits::Float>(
+        client: &Client,
+        trans: Transpose,
+        is_lower_op: bool,
+        m: usize,
+        n: usize,
+        macro_blk: usize,
+        a_raw: RawBuf<'_>,
+        a_offset: usize,
+        lda: usize,
+        inv_raw: RawBuf<'_>,
+        b_raw: RawBuf<'_>,
+        b_offset: usize,
+        ldb: usize,
+        tmp_raw: RawBuf<'_>,
+        tmp_ld: usize,
+        start_blk: usize,
+        count: usize,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let k = start_blk * macro_blk;
+        let len = (count * macro_blk).min(m - k);
+        if count == 1 {
+            let jb = len;
+            let inv_off = start_blk * macro_blk * macro_blk;
+            let tri_a_mode = if is_lower_op { 1u32 } else { 2u32 };
+            gemm_submatrix_tri_a(
+                client,
+                trans,
+                Transpose::NoTrans,
+                jb,
+                n,
+                jb,
+                F::new(1.0),
+                inv_raw,
+                inv_off,
+                macro_blk,
+                b_raw,
+                b_offset + k,
+                ldb,
+                F::new(0.0),
+                tmp_raw,
+                0,
+                tmp_ld,
+                tri_a_mode,
+            );
+            copy_submatrix_2d::<F>(client, tmp_raw, 0, tmp_ld, b_raw, b_offset + k, ldb, jb, n);
+            return;
+        }
+
+        let mid = count / 2;
+        let split = mid * macro_blk;
+        let rem = len - split;
+        if is_lower_op {
+            solve_rec::<F>(
+                client,
+                trans,
+                is_lower_op,
+                m,
+                n,
+                macro_blk,
+                a_raw,
+                a_offset,
+                lda,
+                inv_raw,
+                b_raw,
+                b_offset,
+                ldb,
+                tmp_raw,
+                tmp_ld,
+                start_blk,
+                mid,
+            );
+            let a_sub_off = match trans {
+                Transpose::NoTrans => a_offset + (k + split) + k * lda,
+                Transpose::Trans => a_offset + k + (k + split) * lda,
+            };
+            gemm_submatrix(
+                client,
+                trans,
+                Transpose::NoTrans,
+                rem,
+                n,
+                split,
+                F::new(-1.0),
+                a_raw,
+                a_sub_off,
+                lda,
+                b_raw,
+                b_offset + k,
+                ldb,
+                F::new(1.0),
+                b_raw,
+                b_offset + k + split,
+                ldb,
+            );
+            solve_rec::<F>(
+                client,
+                trans,
+                is_lower_op,
+                m,
+                n,
+                macro_blk,
+                a_raw,
+                a_offset,
+                lda,
+                inv_raw,
+                b_raw,
+                b_offset,
+                ldb,
+                tmp_raw,
+                tmp_ld,
+                start_blk + mid,
+                count - mid,
+            );
+        } else {
+            solve_rec::<F>(
+                client,
+                trans,
+                is_lower_op,
+                m,
+                n,
+                macro_blk,
+                a_raw,
+                a_offset,
+                lda,
+                inv_raw,
+                b_raw,
+                b_offset,
+                ldb,
+                tmp_raw,
+                tmp_ld,
+                start_blk + mid,
+                count - mid,
+            );
+            let a_sub_off = match trans {
+                Transpose::NoTrans => a_offset + k + (k + split) * lda,
+                Transpose::Trans => a_offset + (k + split) + k * lda,
+            };
+            gemm_submatrix(
+                client,
+                trans,
+                Transpose::NoTrans,
+                split,
+                n,
+                rem,
+                F::new(-1.0),
+                a_raw,
+                a_sub_off,
+                lda,
+                b_raw,
+                b_offset + k + split,
+                ldb,
+                F::new(1.0),
+                b_raw,
+                b_offset + k,
+                ldb,
+            );
+            solve_rec::<F>(
+                client,
+                trans,
+                is_lower_op,
+                m,
+                n,
+                macro_blk,
+                a_raw,
+                a_offset,
+                lda,
+                inv_raw,
+                b_raw,
+                b_offset,
+                ldb,
+                tmp_raw,
+                tmp_ld,
+                start_blk,
+                mid,
+            );
+        }
+    }
+
+    solve_rec::<F>(
+        client,
+        trans,
+        is_lower_op,
+        m,
+        n,
+        macro_blk,
+        a_raw,
+        a_offset,
+        lda,
+        inv_raw,
+        b_raw,
+        b_offset,
+        ldb,
+        tmp_raw,
+        tmp_ld,
+        0,
+        num_macro,
+    );
+}
+
+/// Solve `X * op(A) = B` in place (`B` overwritten with `X`) using pre-inverted diagonal blocks
+/// (`inv`) and recursive binary-split BLAS-3 GEMMs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn trsm_right_inplace_with_inverses<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    uplo: Uplo,
+    trans: Transpose,
+    m: usize,
+    n: usize,
+    a_raw: RawBuf<'_>,
+    a_offset: usize,
+    lda: usize,
+    inv: &TriDiagInverses,
+    b_raw: RawBuf<'_>,
+    b_offset: usize,
+    ldb: usize,
+) {
+    let inv_raw = RawBuf::new(&inv.inv_handle, inv.inv_elems);
+    let macro_blk = inv.macro_blk;
+    let num_macro = inv.num_macro;
+
+    let tmp_ld = m.div_ceil(4) * 4;
+    let tmp_elems = tmp_ld * macro_blk;
+    let tmp_handle = client.empty(tmp_elems * core::mem::size_of::<F>());
+    let tmp_raw = RawBuf::new(&tmp_handle, tmp_elems);
+
+    let is_upper_op = (uplo == Uplo::Lower && trans == Transpose::Trans)
+        || (uplo == Uplo::Upper && trans == Transpose::NoTrans);
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_rec<F: Float + CubeElement + num_traits::Float>(
+        client: &Client,
+        trans: Transpose,
+        is_upper_op: bool,
+        m: usize,
+        n: usize,
+        macro_blk: usize,
+        a_raw: RawBuf<'_>,
+        a_offset: usize,
+        lda: usize,
+        inv_raw: RawBuf<'_>,
+        b_raw: RawBuf<'_>,
+        b_offset: usize,
+        ldb: usize,
+        tmp_raw: RawBuf<'_>,
+        tmp_ld: usize,
+        start_blk: usize,
+        count: usize,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let k = start_blk * macro_blk;
+        let len = (count * macro_blk).min(n - k);
+        if count == 1 {
+            let jb = len;
+            let inv_off = start_blk * macro_blk * macro_blk;
+            gemm_submatrix(
+                client,
+                Transpose::NoTrans,
+                trans,
+                m,
+                jb,
+                jb,
+                F::new(1.0),
+                b_raw,
+                b_offset + k * ldb,
+                ldb,
+                inv_raw,
+                inv_off,
+                macro_blk,
+                F::new(0.0),
+                tmp_raw,
+                0,
+                tmp_ld,
+            );
+            copy_submatrix_2d::<F>(
+                client,
+                tmp_raw,
+                0,
+                tmp_ld,
+                b_raw,
+                b_offset + k * ldb,
+                ldb,
+                m,
+                jb,
+            );
+            return;
+        }
+
+        let mid = count / 2;
+        let split = mid * macro_blk;
+        let rem = len - split;
+        if is_upper_op {
+            solve_rec::<F>(
+                client,
+                trans,
+                is_upper_op,
+                m,
+                n,
+                macro_blk,
+                a_raw,
+                a_offset,
+                lda,
+                inv_raw,
+                b_raw,
+                b_offset,
+                ldb,
+                tmp_raw,
+                tmp_ld,
+                start_blk,
+                mid,
+            );
+            let a_sub_off = match trans {
+                Transpose::Trans => a_offset + (k + split) + k * lda,
+                Transpose::NoTrans => a_offset + k + (k + split) * lda,
+            };
+            gemm_submatrix(
+                client,
+                Transpose::NoTrans,
+                trans,
+                m,
+                rem,
+                split,
+                F::new(-1.0),
+                b_raw,
+                b_offset + k * ldb,
+                ldb,
+                a_raw,
+                a_sub_off,
+                lda,
+                F::new(1.0),
+                b_raw,
+                b_offset + (k + split) * ldb,
+                ldb,
+            );
+            solve_rec::<F>(
+                client,
+                trans,
+                is_upper_op,
+                m,
+                n,
+                macro_blk,
+                a_raw,
+                a_offset,
+                lda,
+                inv_raw,
+                b_raw,
+                b_offset,
+                ldb,
+                tmp_raw,
+                tmp_ld,
+                start_blk + mid,
+                count - mid,
+            );
+        } else {
+            solve_rec::<F>(
+                client,
+                trans,
+                is_upper_op,
+                m,
+                n,
+                macro_blk,
+                a_raw,
+                a_offset,
+                lda,
+                inv_raw,
+                b_raw,
+                b_offset,
+                ldb,
+                tmp_raw,
+                tmp_ld,
+                start_blk + mid,
+                count - mid,
+            );
+            let a_sub_off = match trans {
+                Transpose::NoTrans => a_offset + (k + split) + k * lda,
+                Transpose::Trans => a_offset + k + (k + split) * lda,
+            };
+            gemm_submatrix(
+                client,
+                Transpose::NoTrans,
+                trans,
+                m,
+                split,
+                rem,
+                F::new(-1.0),
+                b_raw,
+                b_offset + (k + split) * ldb,
+                ldb,
+                a_raw,
+                a_sub_off,
+                lda,
+                F::new(1.0),
+                b_raw,
+                b_offset + k * ldb,
+                ldb,
+            );
+            solve_rec::<F>(
+                client,
+                trans,
+                is_upper_op,
+                m,
+                n,
+                macro_blk,
+                a_raw,
+                a_offset,
+                lda,
+                inv_raw,
+                b_raw,
+                b_offset,
+                ldb,
+                tmp_raw,
+                tmp_ld,
+                start_blk,
+                mid,
+            );
+        }
+    }
+
+    solve_rec::<F>(
+        client,
+        trans,
+        is_upper_op,
+        m,
+        n,
+        macro_blk,
+        a_raw,
+        a_offset,
+        lda,
+        inv_raw,
+        b_raw,
+        b_offset,
+        ldb,
+        tmp_raw,
+        tmp_ld,
+        0,
+        num_macro,
+    );
 }
 
 /// Solve `A X = B` in place for multiple column-major right-hand sides `b` given a Cholesky

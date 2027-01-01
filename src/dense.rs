@@ -55,29 +55,6 @@ fn dense_identity_kernel<F: Float>(out: &mut [F], n: u32, ld: u32) {
 }
 
 #[cube(launch_unchecked)]
-fn dense_copy_strided_kernel<F: Float>(
-    src: &[F],
-    dst: &mut [F],
-    nrows: u32,
-    ncols: u32,
-    src_ld: u32,
-    dst_ld: u32,
-) {
-    let mut idx = ABSOLUTE_POS;
-    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
-    let m = nrows as usize;
-    let total = m * (ncols as usize);
-    let sld = src_ld as usize;
-    let dld = dst_ld as usize;
-    while idx < total {
-        let row = idx % m;
-        let col = idx / m;
-        dst[row + col * dld] = src[row + col * sld];
-        idx += stride;
-    }
-}
-
-#[cube(launch_unchecked)]
 fn dense_scale_submatrix_kernel<F: Float + CubeElement>(
     a: &mut [F],
     alpha: InputScalar,
@@ -695,20 +672,17 @@ impl<F: Float + CubeElement> DenseMatrix<F> {
         if total == 0 {
             return Ok(());
         }
-        let (cube_count, cube_dim) = launch_config_1d(total);
-        unsafe {
-            dense_copy_strided_kernel::launch_unchecked::<F>(
-                client,
-                cube_count,
-                cube_dim,
-                src.as_array_arg(),
-                self.as_array_arg(),
-                self.nrows as u32,
-                self.ncols as u32,
-                src.ld as u32,
-                self.ld as u32,
-            );
-        }
+        copy_submatrix_2d::<F>(
+            client,
+            src.raw_buf(),
+            0,
+            src.ld,
+            self.raw_buf(),
+            0,
+            self.ld,
+            self.nrows,
+            self.ncols,
+        );
         Ok(())
     }
 
@@ -1118,6 +1092,92 @@ fn copy_submatrix_2d_kernel<F: Float + CubeElement>(
         let row = idx - col * nrows;
         dst[dst_off + row + col * dst_ld] = src[src_off + row + col * src_ld];
         idx += stride;
+    }
+}
+
+#[cube(launch_unchecked)]
+fn copy_submatrix_2d_vec4_kernel<F: Float + CubeElement>(
+    src: &[Vector<F, Const<4>>],
+    dst: &mut [Vector<F, Const<4>>],
+    src_off4_u32: u32,
+    src_ld4_u32: u32,
+    dst_off4_u32: u32,
+    dst_ld4_u32: u32,
+    nrows4_u32: u32,
+    ncols_u32: u32,
+) {
+    let row4 = ABSOLUTE_POS_X as usize;
+    let col = ABSOLUTE_POS_Y as usize;
+    let nrows4 = nrows4_u32 as usize;
+    let ncols = ncols_u32 as usize;
+    if row4 < nrows4 && col < ncols {
+        let src_off4 = src_off4_u32 as usize;
+        let src_ld4 = src_ld4_u32 as usize;
+        let dst_off4 = dst_off4_u32 as usize;
+        let dst_ld4 = dst_ld4_u32 as usize;
+        dst[dst_off4 + row4 + col * dst_ld4] = src[src_off4 + row4 + col * src_ld4];
+    }
+}
+
+/// Copies an `nrows × ncols` column-major submatrix between two raw device buffers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn copy_submatrix_2d<F: Float + CubeElement>(
+    client: &Client,
+    src: RawBuf<'_>,
+    src_off: usize,
+    src_ld: usize,
+    dst: RawBuf<'_>,
+    dst_off: usize,
+    dst_ld: usize,
+    nrows: usize,
+    ncols: usize,
+) {
+    let total = nrows * ncols;
+    if total == 0 {
+        return;
+    }
+    if core::mem::size_of::<F>() == 4
+        && (nrows & 3) == 0
+        && (src_off & 3) == 0
+        && (src_ld & 3) == 0
+        && (dst_off & 3) == 0
+        && (dst_ld & 3) == 0
+        && (src.len & 3) == 0
+        && (dst.len & 3) == 0
+    {
+        let nrows4 = nrows >> 2;
+        unsafe {
+            copy_submatrix_2d_vec4_kernel::launch_unchecked::<F>(
+                client,
+                CubeCount::Static(nrows4.div_ceil(16) as u32, ncols.div_ceil(8) as u32, 1),
+                CubeDim::new_2d(16, 8),
+                src.as_vec4_arg(),
+                dst.as_vec4_arg(),
+                (src_off >> 2) as u32,
+                (src_ld >> 2) as u32,
+                (dst_off >> 2) as u32,
+                (dst_ld >> 2) as u32,
+                nrows4 as u32,
+                ncols as u32,
+            );
+        }
+        return;
+    }
+    let (cc, cd) = launch_config_1d(total);
+    unsafe {
+        copy_submatrix_2d_kernel::launch_unchecked::<F>(
+            client,
+            cc,
+            cd,
+            src.as_arg(),
+            dst.as_arg(),
+            src_off as u32,
+            src_ld as u32,
+            dst_off as u32,
+            dst_ld as u32,
+            nrows as u32,
+            ncols as u32,
+        );
     }
 }
 
@@ -1637,11 +1697,6 @@ impl<'a, F: Float> DenseView<'a, F> {
     }
 
     #[inline]
-    pub(crate) fn as_array_arg(&self) -> BufferArg {
-        self.matrix.as_array_arg()
-    }
-
-    #[inline]
     pub(crate) fn raw_buf(&self) -> RawBuf<'_> {
         self.matrix.raw_buf()
     }
@@ -1856,11 +1911,6 @@ impl<'a, F: Float> DenseViewMut<'a, F> {
     }
 
     #[inline]
-    pub(crate) fn as_array_arg(&self) -> BufferArg {
-        self.matrix.as_array_arg()
-    }
-
-    #[inline]
     pub(crate) fn raw_buf(&self) -> RawBuf<'_> {
         self.matrix.raw_buf()
     }
@@ -1952,22 +2002,17 @@ impl<'a, F: Float + CubeElement> DenseViewMut<'a, F> {
         if total == 0 {
             return Ok(());
         }
-        let (cc, cd) = launch_config_1d(total);
-        unsafe {
-            copy_submatrix_2d_kernel::launch_unchecked::<F>(
-                client,
-                cc,
-                cd,
-                src.as_array_arg(),
-                self.as_array_arg(),
-                src.linear_offset() as u32,
-                src.ld() as u32,
-                self.linear_offset() as u32,
-                self.ld() as u32,
-                self.nrows as u32,
-                self.ncols as u32,
-            );
-        }
+        copy_submatrix_2d::<F>(
+            client,
+            src.raw_buf(),
+            src.linear_offset(),
+            src.ld(),
+            self.raw_buf(),
+            self.linear_offset(),
+            self.ld(),
+            self.nrows,
+            self.ncols,
+        );
         Ok(())
     }
 
