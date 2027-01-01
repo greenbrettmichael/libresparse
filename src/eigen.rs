@@ -6456,7 +6456,6 @@ pub fn syevd<F: Float + CubeElement + num_traits::Float>(
 /// Shared Stage-2 (`sb2st`) + `stedc` + `ormsb` + `ormqr` tail for host-resident multi-core AVX2
 /// `f32` symmetric eigensolvers (`n <= 512`). When `job == EigJob::ValuesAndVectors`, returns
 /// eigenvectors with column stride `out_ld` (`>= n`).
-#[allow(clippy::too_many_arguments)]
 fn syevd_cpu_f32_finish<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     job: EigJob,
@@ -6464,18 +6463,10 @@ fn syevd_cpu_f32_finish<F: Float + CubeElement + num_traits::Float>(
     panels: &[crate::two_stage::CpuSy2sbPanel],
     n: usize,
     out_ld: usize,
-    prof: bool,
-    t_sy2sb: f64,
 ) -> Result<(Vec<f64>, Option<Vec<f32>>)> {
     let b = crate::two_stage::TWO_STAGE_BAND;
-    let t_sb2st_0 = std::time::Instant::now();
     let (d_f64, e_f64, bt) =
         crate::two_stage::sb2st_cpu(band_host, n, b, job == EigJob::ValuesAndVectors);
-    let t_sb2st = if prof {
-        t_sb2st_0.elapsed().as_secs_f64() * 1e3
-    } else {
-        0.0
-    };
 
     match job {
         EigJob::ValuesOnly => {
@@ -6483,14 +6474,8 @@ fn syevd_cpu_f32_finish<F: Float + CubeElement + num_traits::Float>(
             Ok((vals, None))
         }
         EigJob::ValuesAndVectors => {
-            let t_stedc_0 = std::time::Instant::now();
             let pool = stedc_pool();
             let stedc_out = run_cuppen_tree::<F>(client, &d_f64, &e_f64, None, true, pool);
-            let t_stedc = if prof {
-                t_stedc_0.elapsed().as_secs_f64() * 1e3
-            } else {
-                0.0
-            };
 
             let (vals, mut q_f32) = match stedc_out {
                 SubtreeResult::HostF32 { d, q, .. } => (d, q),
@@ -6505,7 +6490,6 @@ fn syevd_cpu_f32_finish<F: Float + CubeElement + num_traits::Float>(
                 }
             };
 
-            let t_ormsb_0 = std::time::Instant::now();
             let mut q_out = if out_ld > n {
                 let mut q_pad = vec![0.0f32; out_ld * n];
                 if let Some(ref back) = bt {
@@ -6525,21 +6509,8 @@ fn syevd_cpu_f32_finish<F: Float + CubeElement + num_traits::Float>(
                 }
                 q_f32
             };
-            let t_ormsb = if prof {
-                t_ormsb_0.elapsed().as_secs_f64() * 1e3
-            } else {
-                0.0
-            };
 
-            let t_ormqr_0 = std::time::Instant::now();
             crate::two_stage::ormqr_cpu_f32(panels, &mut q_out, n, out_ld);
-            if prof {
-                let t_ormqr = t_ormqr_0.elapsed().as_secs_f64() * 1e3;
-                let tot = t_sy2sb + t_sb2st + t_stedc + t_ormsb + t_ormqr;
-                println!(
-                    "[SPECTRAL_PROFILE] syevd_cpu_f32_host(n={n}): sum={tot:.3}ms | sy2sb={t_sy2sb:.3} sb2st={t_sb2st:.3} stedc={t_stedc:.3} ormsb={t_ormsb:.3} ormqr={t_ormqr:.3}",
-                );
-            }
             Ok((vals, Some(q_out)))
         }
     }
@@ -6556,15 +6527,8 @@ fn syevd_cpu_f32_host<F: Float + CubeElement + num_traits::Float>(
     n: usize,
     out_ld: usize,
 ) -> Result<(Vec<f64>, Option<Vec<f32>>)> {
-    let prof = crate::two_stage::spectral_profile_on();
-    let t_sy2sb_0 = std::time::Instant::now();
     let (band_host, panels) = crate::two_stage::sy2sb_cpu_f32(a_host_f32, ld_a, n, uplo);
-    let t_sy2sb = if prof {
-        t_sy2sb_0.elapsed().as_secs_f64() * 1e3
-    } else {
-        0.0
-    };
-    syevd_cpu_f32_finish::<F>(client, job, &band_host, &panels, n, out_ld, prof, t_sy2sb)
+    syevd_cpu_f32_finish::<F>(client, job, &band_host, &panels, n, out_ld)
 }
 
 /// Host-resident multi-core AVX2 two-stage symmetric eigensolver (`f32`, `n <= 512`) operating
@@ -6577,15 +6541,8 @@ fn syevd_cpu_f32_host_in_place<F: Float + CubeElement + num_traits::Float>(
     ld: usize,
     out_ld: usize,
 ) -> Result<(Vec<f64>, Option<Vec<f32>>)> {
-    let prof = crate::two_stage::spectral_profile_on();
-    let t_sy2sb_0 = std::time::Instant::now();
     let (band_host, panels) = crate::two_stage::sy2sb_cpu_f32_in_place(work, n, ld);
-    let t_sy2sb = if prof {
-        t_sy2sb_0.elapsed().as_secs_f64() * 1e3
-    } else {
-        0.0
-    };
-    syevd_cpu_f32_finish::<F>(client, job, &band_host, &panels, n, out_ld, prof, t_sy2sb)
+    syevd_cpu_f32_finish::<F>(client, job, &band_host, &panels, n, out_ld)
 }
 
 fn syevd_impl<F: Float + CubeElement + num_traits::Float>(
@@ -6632,8 +6589,7 @@ fn syevd_impl<F: Float + CubeElement + num_traits::Float>(
         });
     }
 
-    let (vals_f64, eigenvectors) = if n >= crate::two_stage::SY2SB_MIN_N
-        && n <= 512
+    let (vals_f64, eigenvectors) = if (crate::two_stage::SY2SB_MIN_N..=512).contains(&n)
         && is_low_cu_igpu(client)
         && core::any::TypeId::of::<F>() == core::any::TypeId::of::<f32>()
     {
@@ -6641,11 +6597,6 @@ fn syevd_impl<F: Float + CubeElement + num_traits::Float>(
         // Avoids 90+ slow Vulkan/WGSL command dispatches on 8-32 EU integrated GPUs by running
         // multi-core L1-packed AVX2 Stage-1 sy2sb, Stage-2 sb2st, Cuppen stedc, ormsb, and ormqr
         // in L2/L3 cache with a single 1 MB download and a single 1 MB upload.
-        let prof = crate::two_stage::spectral_profile_on();
-        if prof {
-            let _ = crate::context::sync_device(client);
-        }
-        let t_all = std::time::Instant::now();
         let a_bytes = client
             .read_one(a.handle().clone())
             .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
@@ -6654,15 +6605,9 @@ fn syevd_impl<F: Float + CubeElement + num_traits::Float>(
         }
         let ld_a = a.ld();
         let a_host_f32 = f32::from_bytes(&a_bytes);
-        let t_d2h = if prof {
-            t_all.elapsed().as_secs_f64() * 1e3
-        } else {
-            0.0
-        };
 
         let ldq = padded_ld_f32(n);
         let (vals, q_opt) = syevd_cpu_f32_host::<F>(client, job, uplo, a_host_f32, ld_a, n, ldq)?;
-        let t_h2d_0 = std::time::Instant::now();
         let pool = stedc_pool();
         let q_dev = q_opt.map(|q_f32| {
             let q_h = if ldq == n {
@@ -6673,41 +6618,16 @@ fn syevd_impl<F: Float + CubeElement + num_traits::Float>(
             };
             DenseMatrix::from_raw_handle(q_h, n, n)
         });
-        if prof {
-            let _ = crate::context::sync_device(client);
-            let t_h2d = t_h2d_0.elapsed().as_secs_f64() * 1e3;
-            let tot = t_all.elapsed().as_secs_f64() * 1e3;
-            println!(
-                "[SPECTRAL_PROFILE] syevd_igpu_cpu(f32, n={n}): total={tot:.3}ms | d2h={t_d2h:.3} h2d={t_h2d:.3}",
-            );
-        }
         (vals, q_dev)
     } else if n >= crate::two_stage::SY2SB_MIN_N {
-        let prof = crate::two_stage::spectral_profile_on();
-        if prof {
-            let _ = crate::context::sync_device(client);
-        }
-        let t_sy2sb_0 = std::time::Instant::now();
         // Two-stage BLAS-3 symmetric tridiagonalization:
         // Stage 1 (GPU BLAS-3): A -> lower band B of half-bandwidth b = 32.
         let out = crate::two_stage::sy2sb_gpu(client, uplo, a)?;
         if let Some(status) = deferred_potrf_check {
             status.check(client)?;
         }
-        let t_sy2sb = if prof {
-            let _ = crate::context::sync_device(client);
-            t_sy2sb_0.elapsed().as_secs_f64() * 1e3
-        } else {
-            0.0
-        };
         // Stage 2 (CPU pipelined AVX2 bulge-chasing): B -> tridiagonal (d, e).
-        let t_d2h_0 = std::time::Instant::now();
         let band_host = out.band_dev.to_vec(client)?;
-        let t_d2h = if prof {
-            t_d2h_0.elapsed().as_secs_f64() * 1e3
-        } else {
-            0.0
-        };
         let b = crate::two_stage::TWO_STAGE_BAND;
         let m_sub = n - b;
         let k_orm = if m_sub.is_multiple_of(4) && n.is_multiple_of(4) {
@@ -6717,7 +6637,6 @@ fn syevd_impl<F: Float + CubeElement + num_traits::Float>(
         };
         // Overlap GPU Stage-1 `ormqr` panel prep (`extract_y` + `syrk` + `larft`) with CPU Stage-2
         // bulge-chasing and `stedc` so the GPU is never idle while the CPU computes `(d, e, Q)`.
-        let t_prep_0 = std::time::Instant::now();
         let prepared_ormqr = if job == EigJob::ValuesAndVectors && k_orm > 0 {
             let work_buf = RawBuf::new(out.work.handle(), out.work.len());
             let tau_buf = RawBuf::new(out.tau_dev.handle(), k_orm);
@@ -6738,20 +6657,8 @@ fn syevd_impl<F: Float + CubeElement + num_traits::Float>(
         } else {
             None
         };
-        let t_prep = if prof {
-            let _ = crate::context::sync_device(client);
-            t_prep_0.elapsed().as_secs_f64() * 1e3
-        } else {
-            0.0
-        };
-        let t_sb2st_0 = std::time::Instant::now();
         let (d_f64, e_f64, bt) =
             crate::two_stage::sb2st_cpu(&band_host, n, b, job == EigJob::ValuesAndVectors);
-        let t_sb2st = if prof {
-            t_sb2st_0.elapsed().as_secs_f64() * 1e3
-        } else {
-            0.0
-        };
         match job {
             EigJob::ValuesOnly => {
                 let (vals, _) = tridiag_ql(&d_f64, &e_f64, false);
@@ -6768,20 +6675,10 @@ fn syevd_impl<F: Float + CubeElement + num_traits::Float>(
                 } else {
                     None
                 };
-                let t_stedc_0 = std::time::Instant::now();
                 let pool = stedc_pool();
                 let stedc_out = run_cuppen_tree::<F>(client, &d_f64, &e_f64, None, true, pool);
-                let t_stedc = if prof {
-                    if matches!(stedc_out, SubtreeResult::Device { .. }) {
-                        let _ = crate::context::sync_device(client);
-                    }
-                    t_stedc_0.elapsed().as_secs_f64() * 1e3
-                } else {
-                    0.0
-                };
                 // Stage 2 back-transform: Q <- Q_2 * Q. When `stedc` completed on host, apply
                 // AVX2 CPU `ormsb` directly on L3-resident `Q` and upload ONCE to device!
-                let t_ormsb_0 = std::time::Instant::now();
                 let (vals, q_dev) = match stedc_out {
                     SubtreeResult::HostF32 { d, mut q, .. } => {
                         if let Some(ref back) = bt {
@@ -6830,14 +6727,7 @@ fn syevd_impl<F: Float + CubeElement + num_traits::Float>(
                         (d, q_dev)
                     }
                 };
-                let t_ormsb = if prof {
-                    let _ = crate::context::sync_device(client);
-                    t_ormsb_0.elapsed().as_secs_f64() * 1e3
-                } else {
-                    0.0
-                };
                 // Stage 1 back-transform: Q[b..n, :] <- Q_1 * Q[b..n, :] (4-aligned wide ormqr).
-                let t_ormqr_0 = std::time::Instant::now();
                 if let Some(ref prep) = prepared_ormqr {
                     prep.apply(client, Transpose::NoTrans, q_dev.raw_buf(), b, n, n);
                 } else if k_orm > 0 {
@@ -6856,20 +6746,6 @@ fn syevd_impl<F: Float + CubeElement + num_traits::Float>(
                         q_dev.raw_buf(),
                         b,
                         n,
-                    );
-                }
-                if prof {
-                    let _ = crate::context::sync_device(client);
-                    let t_ormqr = t_ormqr_0.elapsed().as_secs_f64() * 1e3;
-                    let tot = t_sy2sb + t_d2h + t_prep + t_sb2st + t_stedc + t_ormsb + t_ormqr;
-                    let prec = if core::mem::size_of::<F>() == 4 {
-                        "f32"
-                    } else {
-                        "f64"
-                    };
-                    println!(
-                        "[SPECTRAL_PROFILE] syevd({prec}, n={n}, prep={}): sum={tot:.3}ms | sy2sb={t_sy2sb:.3} d2h={t_d2h:.3} ormqr_prep={t_prep:.3} sb2st={t_sb2st:.3} stedc={t_stedc:.3} ormsb={t_ormsb:.3} ormqr_apply={t_ormqr:.3}",
-                        prepared_ormqr.is_some(),
                     );
                 }
                 (vals, Some(q_dev))
@@ -7053,6 +6929,7 @@ struct F32x8Align([f32; 8]);
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
 unsafe fn potrf_right_trsm_16rows_avx2(
     l_ptr: *mut f32,
     ld: usize,
@@ -7250,6 +7127,7 @@ fn potrf_lower_cpu_f32(l: &mut [f32], n: usize, ld: usize, pool: &StedcPool) -> 
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
 unsafe fn trsm_diag_notrans_16cols_avx2(
     l11_rm: &[f32],
     inv_diag: &[f32],
@@ -7308,6 +7186,7 @@ unsafe fn trsm_diag_notrans_16cols_avx2(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
 unsafe fn trsm_diag_trans_16cols_avx2(
     l11_trm: &[f32],
     inv_diag: &[f32],
@@ -7662,19 +7541,13 @@ pub fn sygvd<F: Float + CubeElement + num_traits::Float>(
         });
     }
 
-    if n >= crate::two_stage::SY2SB_MIN_N
-        && n <= 512
+    if (crate::two_stage::SY2SB_MIN_N..=512).contains(&n)
         && is_low_cu_igpu(client)
         && core::any::TypeId::of::<F>() == core::any::TypeId::of::<f32>()
     {
         // Hybrid low-CU iGPU path for small-to-medium f32 generalized eigensolvers (n <= 512):
         // Batched D2H download of (A, B), cache-padded NB=64 AVX2 potrf + trsm reduction +
         // in-place syevd_cpu_f32_host_in_place + AVX2 back-transform + single upload of X.
-        let prof = crate::two_stage::spectral_profile_on();
-        if prof {
-            let _ = crate::context::sync_device(client);
-        }
-        let t_all = std::time::Instant::now();
         let bufs = client
             .read(vec![a.handle().clone(), b.handle().clone()])
             .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
@@ -7682,13 +7555,7 @@ pub fn sygvd<F: Float + CubeElement + num_traits::Float>(
         let ld_b = b.ld();
         let a_in = f32::from_bytes(&bufs[0]);
         let b_in = f32::from_bytes(&bufs[1]);
-        let t_d2h = if prof {
-            t_all.elapsed().as_secs_f64() * 1e3
-        } else {
-            0.0
-        };
 
-        let t_potrf_0 = std::time::Instant::now();
         let pool = stedc_pool();
         let ld = padded_ld_f32(n);
         let mut a_sym = vec![0.0f32; ld * n];
@@ -7808,13 +7675,7 @@ pub fn sygvd<F: Float + CubeElement + num_traits::Float>(
         }
 
         potrf_lower_cpu_f32(&mut b_low, n, ld, pool)?;
-        let t_potrf = if prof {
-            t_potrf_0.elapsed().as_secs_f64() * 1e3
-        } else {
-            0.0
-        };
 
-        let t_red_0 = std::time::Instant::now();
         let mut c_mat = vec![0.0f32; ld * n];
         match itype {
             GenEigType::AxEqLambdaBx => {
@@ -7864,22 +7725,10 @@ pub fn sygvd<F: Float + CubeElement + num_traits::Float>(
         }
         // Symmetrize C <- 0.5 * (C + C^T) to eliminate floating-point asymmetry.
         symmetrize_cpu_f32(&mut c_mat, n, ld, Some(pool));
-        let t_red = if prof {
-            t_red_0.elapsed().as_secs_f64() * 1e3
-        } else {
-            0.0
-        };
 
-        let t_syevd_0 = std::time::Instant::now();
         let (vals_f64, y_opt) =
             syevd_cpu_f32_host_in_place::<F>(client, job, &mut c_mat, n, ld, ld)?;
-        let t_syevd = if prof {
-            t_syevd_0.elapsed().as_secs_f64() * 1e3
-        } else {
-            0.0
-        };
 
-        let t_back_0 = std::time::Instant::now();
         let eigenvectors = y_opt.map(|mut y_f32| {
             let x_f32 = match itype {
                 GenEigType::AxEqLambdaBx | GenEigType::AbxEqLambdaX => {
@@ -7921,41 +7770,21 @@ pub fn sygvd<F: Float + CubeElement + num_traits::Float>(
             .map(|&v| num_traits::NumCast::from(v).unwrap())
             .collect();
         let eigenvalues = DeviceVec::from_slice(client, &vals_f);
-        if prof {
-            let _ = crate::context::sync_device(client);
-            let t_back = t_back_0.elapsed().as_secs_f64() * 1e3;
-            let tot = t_all.elapsed().as_secs_f64() * 1e3;
-            println!(
-                "[SPECTRAL_PROFILE] sygvd_igpu_cpu(f32, n={n}): total={tot:.3}ms | d2h={t_d2h:.3} potrf={t_potrf:.3} reduce={t_red:.3} syevd={t_syevd:.3} back+h2d={t_back:.3}",
-            );
-        }
         return Ok(EigenResult {
             eigenvalues,
             eigenvectors,
         });
     }
 
-    let prof = crate::two_stage::spectral_profile_on();
-    if prof {
-        let _ = crate::context::sync_device(client);
-    }
-    let t_potrf_0 = std::time::Instant::now();
     // 1. Cholesky factorize B: B = L L^T (Lower) or B = U^T U (Upper), deferring the host
     //    definiteness check until the sy2sb/sytrd readback sync so potrf + reduction + sy2sb
     //    execute in one uninterrupted GPU submission with zero mid-pipeline stalls.
     let mut b_fac = b.clone_device(client);
     let potrf_status = potrf_uplo_device_status(client, uplo, &mut b_fac)?;
-    let t_potrf = if prof {
-        let _ = crate::context::sync_device(client);
-        t_potrf_0.elapsed().as_secs_f64() * 1e3
-    } else {
-        0.0
-    };
 
     let is_lower = uplo == Uplo::Lower;
 
     // Build full symmetric copy of A from triangle `uplo`.
-    let t_inv_0 = std::time::Instant::now();
     let mut c_mat = DenseMatrix::<F>::uninit(client, n, n);
     let total = n * n;
     let (cc, cd) = launch_config_1d(total);
@@ -7985,19 +7814,12 @@ pub fn sygvd<F: Float + CubeElement + num_traits::Float>(
     } else {
         None
     };
-    let t_inv = if prof {
-        let _ = crate::context::sync_device(client);
-        t_inv_0.elapsed().as_secs_f64() * 1e3
-    } else {
-        0.0
-    };
 
     // Optional masked triangular factor (L or U) needed for ITYPE = 2, 3.
     let mut tri_factor: Option<DenseMatrix<F>> = None;
     let mut tmp_opt: Option<DenseMatrix<F>> = None;
 
     // 2. Reduce pencil to standard symmetric form C Y = Y Lambda.
-    let t_red_0 = std::time::Instant::now();
     match itype {
         GenEigType::AxEqLambdaBx => {
             let (t_left, t_right) = if is_lower {
@@ -8135,27 +7957,13 @@ pub fn sygvd<F: Float + CubeElement + num_traits::Float>(
             n as u32,
         );
     }
-    let t_red = if prof {
-        let _ = crate::context::sync_device(client);
-        t_red_0.elapsed().as_secs_f64() * 1e3
-    } else {
-        0.0
-    };
 
     // 3. Solve standard symmetric eigensystem C Y = Y Lambda (validating `potrf_status` before
     //    Stage 2 / tridiagonal eigensolve).
-    let t_syevd_0 = std::time::Instant::now();
     let mut res = syevd_impl(client, job, uplo, &c_sym, Some(&potrf_status))?;
     drop(c_sym);
-    let t_syevd = if prof {
-        let _ = crate::context::sync_device(client);
-        t_syevd_0.elapsed().as_secs_f64() * 1e3
-    } else {
-        0.0
-    };
 
     // 4. Back-transform eigenvectors if requested.
-    let t_back_0 = std::time::Instant::now();
     if let Some(ref mut vecs) = res.eigenvectors {
         match itype {
             GenEigType::AxEqLambdaBx | GenEigType::AbxEqLambdaX => {
@@ -8223,19 +8031,6 @@ pub fn sygvd<F: Float + CubeElement + num_traits::Float>(
                 *vecs = c_mat;
             }
         }
-    }
-    if prof {
-        let _ = crate::context::sync_device(client);
-        let t_back = t_back_0.elapsed().as_secs_f64() * 1e3;
-        let tot = t_potrf + t_inv + t_red + t_syevd + t_back;
-        let prec = if core::mem::size_of::<F>() == 4 {
-            "f32"
-        } else {
-            "f64"
-        };
-        println!(
-            "[SPECTRAL_PROFILE] sygvd({prec}, n={n}): sum={tot:.3}ms | potrf={t_potrf:.3} sym+tri_inv={t_inv:.3} reduce_trsm={t_red:.3} syevd={t_syevd:.3} back_trsm={t_back:.3}"
-        );
     }
 
     Ok(res)

@@ -39,16 +39,6 @@ const BAND_STRIDE: usize = TWO_STAGE_BAND + 1; // 33 (avoids SMEM bank conflicts
 /// Below this size, single-CTA `sytrd_l2_kernel` completes in 1 launch.
 pub(crate) const SY2SB_MIN_N: usize = 97;
 
-/// Runtime toggle (set only during one-shot benchmark stage profiling) for detailed per-stage
-/// timing breakdown of `sy2sb_gpu`, `sb2st_cpu`, `ormsb_gpu`, `ge2gb_gpu`, and `gb2bd_cpu`.
-pub(crate) static SPECTRAL_PROFILE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-#[inline]
-pub(crate) fn spectral_profile_on() -> bool {
-    SPECTRAL_PROFILE.load(Ordering::Relaxed)
-}
-
 // ============================================================================
 // Register-resident 1-warp-per-column panel QR + fused Gram helpers
 // ============================================================================
@@ -77,7 +67,7 @@ fn supports_reg_panel32(client: &Client) -> bool {
 #[inline]
 fn reg_panel_config<F: Float>(client: &Client) -> (usize, bool) {
     let hw = &client.properties().hardware;
-    let max_smem = hw.max_shared_memory_size as usize;
+    let max_smem = hw.max_shared_memory_size;
     let elem = size_of::<F>();
     if supports_reg_panel32(client) {
         // SMEM: sv (2*max_h) + s_tau (32) + s_g (32*33) + s_t (32*33) = 2*max_h + 2144 elems.
@@ -1654,19 +1644,6 @@ pub(crate) fn sy2sb_gpu<F: Float + CubeElement + num_traits::Float>(
     let work_len = (ld_work * n).next_multiple_of(4);
     let work = DeviceVec::<F>::uninit(client, work_len);
 
-    let prof = spectral_profile_on();
-    let mut t_copy = 0.0f64;
-    let mut t_panel_qr = 0.0f64;
-    let mut t_gemm_p = 0.0f64;
-    let mut t_finish_w = 0.0f64;
-    let mut t_trail = 0.0f64;
-    let mut t_extract = 0.0f64;
-
-    if prof {
-        let _ = crate::context::sync_device(client);
-    }
-    let t0 = std::time::Instant::now();
-
     // Copy triangle `uplo` into full symmetric `work`, zeroing padding rows `n..ld_work`.
     let (gc, dc) = launch_config_1d(ld_work * n);
     unsafe {
@@ -1698,11 +1675,6 @@ pub(crate) fn sy2sb_gpu<F: Float + CubeElement + num_traits::Float>(
     let g_partials = DeviceVec::<F>::uninit(client, max_tiles * b * b);
     let m_panel = DeviceVec::<F>::uninit(client, b * b);
 
-    if prof {
-        let _ = crate::context::sync_device(client);
-        t_copy += t0.elapsed().as_secs_f64() * 1e3;
-    }
-
     let a_buf = RawBuf::new(work.handle(), work.len());
     let vw_buf = RawBuf::new(vw_panel.handle(), vw_panel.len());
     let wv_buf = RawBuf::new(wv_panel.handle(), wv_panel.len());
@@ -1717,9 +1689,7 @@ pub(crate) fn sy2sb_gpu<F: Float + CubeElement + num_traits::Float>(
     let neg_one = F::new(-1.0);
 
     let mut k = 0usize;
-    let mut n_iters = 0usize;
     while k + b + 1 < n {
-        n_iters += 1;
         let r0 = k + b;
         let m_p = n - r0;
         let pm_pad = m_p.next_multiple_of(4);
@@ -1727,7 +1697,6 @@ pub(crate) fn sy2sb_gpu<F: Float + CubeElement + num_traits::Float>(
         let jb_pad = jb.next_multiple_of(4);
 
         // 1. Panel QR + T build in 1 CTA launch.
-        let tp0 = std::time::Instant::now();
         if m_p <= reg_max_h {
             let r_per_lane = reg_r_per_lane(m_p);
             unsafe {
@@ -1776,13 +1745,8 @@ pub(crate) fn sy2sb_gpu<F: Float + CubeElement + num_traits::Float>(
                 );
             }
         }
-        if prof {
-            let _ = crate::context::sync_device(client);
-            t_panel_qr += tp0.elapsed().as_secs_f64() * 1e3;
-        }
 
         // 2. P = A_trail * V (BLAS-3 GEMM).
-        let tp1 = std::time::Instant::now();
         let trail_off = r0 + r0 * ld_work;
         gemm_submatrix::<F>(
             client,
@@ -1803,13 +1767,8 @@ pub(crate) fn sy2sb_gpu<F: Float + CubeElement + num_traits::Float>(
             0,
             pm_pad,
         );
-        if prof {
-            let _ = crate::context::sync_device(client);
-            t_gemm_p += tp1.elapsed().as_secs_f64() * 1e3;
-        }
 
         // 3. W = P*T - 0.5 * V * (T^T * V^T * P * T) via 3-pass multi-CTA kernels.
-        let tp2 = std::time::Instant::now();
         let num_tiles = m_p.div_ceil(32) as u32;
         let num_pad_tiles = pm_pad.div_ceil(32) as u32;
         unsafe {
@@ -1850,13 +1809,8 @@ pub(crate) fn sy2sb_gpu<F: Float + CubeElement + num_traits::Float>(
                 jb_pad as u32,
             );
         }
-        if prof {
-            let _ = crate::context::sync_device(client);
-            t_finish_w += tp2.elapsed().as_secs_f64() * 1e3;
-        }
 
         // 4. Symmetric rank-2k trailing update: A_trail -= [V, W] * [W, V]^T.
-        let tp3 = std::time::Instant::now();
         if m_p <= 512 {
             gemm_submatrix::<F>(
                 client,
@@ -1909,16 +1863,11 @@ pub(crate) fn sy2sb_gpu<F: Float + CubeElement + num_traits::Float>(
                 );
             }
         }
-        if prof {
-            let _ = crate::context::sync_device(client);
-            t_trail += tp3.elapsed().as_secs_f64() * 1e3;
-        }
 
         k += b;
     }
 
     // 5. Extract compact lower band (n x (b + 1)) for Stage 2.
-    let tp4 = std::time::Instant::now();
     let band_dev = DeviceVec::<F>::uninit(client, n * (b + 1));
     let (gb, db) = launch_config_1d(n * (b + 1));
     unsafe {
@@ -1931,16 +1880,6 @@ pub(crate) fn sy2sb_gpu<F: Float + CubeElement + num_traits::Float>(
             n as u32,
             ld_work as u32,
             b as u32,
-        );
-    }
-    if prof {
-        let _ = crate::context::sync_device(client);
-        t_extract += tp4.elapsed().as_secs_f64() * 1e3;
-        let tot = t_copy + t_panel_qr + t_gemm_p + t_finish_w + t_trail + t_extract;
-        let prec = if size_of::<F>() == 4 { "f32" } else { "f64" };
-        let max_u = client.properties().hardware.max_units_per_cube;
-        println!(
-            "[SPECTRAL_PROFILE] sy2sb({prec}, n={n}, iters={n_iters}, reg_max_h={reg_max_h}, plane32={reg_plane32}, max_u={max_u}): total={tot:.3}ms | copy={t_copy:.3} panel_qr={t_panel_qr:.3} gemm_p={t_gemm_p:.3} finish_w={t_finish_w:.3} trail={t_trail:.3} extract={t_extract:.3}"
         );
     }
 
@@ -5128,10 +5067,6 @@ pub(crate) fn ormsb_uploaded_gpu<F: Float + CubeElement + num_traits::Float>(
     if bt.waves.is_empty() || ncols == 0 {
         return;
     }
-    let prof = spectral_profile_on();
-    if prof {
-        let _ = crate::context::sync_device(client);
-    }
     let is_f32 = size_of::<F>() == 4;
     let vt_buf = RawBuf::new(&bt.vt_handle, bt.vt_len);
     let meta_buf = RawBuf::new(&bt.meta_handle, bt.meta_len);
@@ -5146,7 +5081,6 @@ pub(crate) fn ormsb_uploaded_gpu<F: Float + CubeElement + num_traits::Float>(
     let col_tile = sub_col_tile * sub_tiles;
     let num_col_tiles = ncols.div_ceil(col_tile) as u32;
 
-    let t1 = std::time::Instant::now();
     if use_single_launch {
         unsafe {
             ormsb_single_launch_kernel::launch_unchecked::<F>(
@@ -5181,18 +5115,6 @@ pub(crate) fn ormsb_uploaded_gpu<F: Float + CubeElement + num_traits::Float>(
                 );
             }
         }
-    }
-    if prof {
-        let _ = crate::context::sync_device(client);
-        let t_waves = t1.elapsed().as_secs_f64() * 1e3;
-        let prec = if is_f32 { "f32" } else { "f64" };
-        let mode = if use_single_launch { "single" } else { "waves" };
-        println!(
-            "[SPECTRAL_PROFILE] ormsb({prec}, ncols={ncols}, mode={mode}, pmin={}, sms={:?}, waves={}, blks={total_blks}, col_tile={col_tile}): compute={t_waves:.3}ms",
-            hw.plane_size_min,
-            hw.num_streaming_multiprocessors,
-            bt.waves.len(),
-        );
     }
 }
 
@@ -6019,8 +5941,6 @@ unsafe fn ormsb_cpu_f32_raw(
     let BandVtData::F32(ref vt_data) = bt.vt_data else {
         unreachable!("ormsb_cpu_f32 requires BandVtData::F32");
     };
-    let prof = spectral_profile_on();
-    let t0 = std::time::Instant::now();
     let pool = stedc_pool();
     let meta = &bt.wave_meta;
     let use_avx2 = {
@@ -6114,13 +6034,6 @@ unsafe fn ormsb_cpu_f32_raw(
             }
         }
     });
-
-    if prof {
-        let ms = t0.elapsed().as_secs_f64() * 1e3;
-        println!(
-            "[SPECTRAL_PROFILE] ormsb(f32, ncols={ncols}, mode=cpu_avx2, blks={total_blks}): compute={ms:.3}ms"
-        );
-    }
 }
 
 /// Apply a Stage-2 [`BandBackTransform`] (`Q_2`) in-place to column-major host `f32` matrix
@@ -6170,8 +6083,6 @@ pub(crate) fn ormsb_cpu_f64(bt: &BandBackTransform, z: &mut [f64], ldz: usize, n
     let BandVtData::F64(ref vt_data) = bt.vt_data else {
         unreachable!("ormsb_cpu_f64 requires BandVtData::F64");
     };
-    let prof = spectral_profile_on();
-    let t0 = std::time::Instant::now();
     let pool = stedc_pool();
     let meta = &bt.wave_meta;
     let use_avx2 = {
@@ -6231,13 +6142,6 @@ pub(crate) fn ormsb_cpu_f64(bt: &BandBackTransform, z: &mut [f64], ldz: usize, n
             lc += 1;
         }
     });
-
-    if prof {
-        let ms = t0.elapsed().as_secs_f64() * 1e3;
-        println!(
-            "[SPECTRAL_PROFILE] ormsb(f64, ncols={ncols}, mode=cpu_avx2, blks={total_blks}): compute={ms:.3}ms"
-        );
-    }
 }
 
 // ============================================================================
@@ -7191,17 +7095,6 @@ pub(crate) fn ge2gb_gpu<F: Float + CubeElement + num_traits::Float>(
         min_ld
     };
     let work = DeviceVec::<F>::uninit(client, (ld_work * n).next_multiple_of(4));
-    let prof = spectral_profile_on();
-    let mut t_copy = 0.0f64;
-    let mut t_panel_qr = 0.0f64;
-    let mut t_trail_l = 0.0f64;
-    let mut t_panel_lq = 0.0f64;
-    let mut t_trail_r = 0.0f64;
-    let mut t_extract = 0.0f64;
-    if prof {
-        let _ = crate::context::sync_device(client);
-    }
-    let t0 = std::time::Instant::now();
 
     let (gc, dc) = launch_config_1d(ld_work * n);
     unsafe {
@@ -7233,11 +7126,6 @@ pub(crate) fn ge2gb_gpu<F: Float + CubeElement + num_traits::Float>(
     let w2_panel = DeviceVec::<F>::uninit(client, max_m_pad * b);
     let t_panel = DeviceVec::<F>::uninit(client, b * b);
 
-    if prof {
-        let _ = crate::context::sync_device(client);
-        t_copy += t0.elapsed().as_secs_f64() * 1e3;
-    }
-
     let a_buf = RawBuf::new(work.handle(), work.len());
     let p_buf = RawBuf::new(p_work.handle(), p_work.len());
     let v_buf = RawBuf::new(v_panel.handle(), v_panel.len());
@@ -7252,16 +7140,13 @@ pub(crate) fn ge2gb_gpu<F: Float + CubeElement + num_traits::Float>(
     let neg_one = F::new(-1.0);
 
     let mut k = 0usize;
-    let mut n_iters = 0usize;
     while k < n {
-        n_iters += 1;
         let jb = b.min(n - k);
         let jb_pad = jb.next_multiple_of(4);
         let m_p = m - k;
         let pm_pad = m_p.next_multiple_of(4);
 
         // 1. Left panel QR on A[k..m, k..k+jb].
-        let tp0 = std::time::Instant::now();
         if m_p <= reg_max_h {
             let r_per_lane = reg_r_per_lane(m_p);
             unsafe {
@@ -7304,15 +7189,10 @@ pub(crate) fn ge2gb_gpu<F: Float + CubeElement + num_traits::Float>(
                 );
             }
         }
-        if prof {
-            let _ = crate::context::sync_device(client);
-            t_panel_qr += tp0.elapsed().as_secs_f64() * 1e3;
-        }
 
         // 2. Left trailing update: A[k..m, k+jb..n] <- (I - V_L * T_L^T * V_L^T) * A[k..m, k+jb..n].
         let c0 = k + jb;
         let n_rem = n - c0;
-        let tp1 = std::time::Instant::now();
         if n_rem > 0 {
             let trail_off = k + c0 * ld_work;
             gemm_submatrix::<F>(
@@ -7373,17 +7253,12 @@ pub(crate) fn ge2gb_gpu<F: Float + CubeElement + num_traits::Float>(
                 ld_work,
             );
         }
-        if prof {
-            let _ = crate::context::sync_device(client);
-            t_trail_l += tp1.elapsed().as_secs_f64() * 1e3;
-        }
 
         // 3. Right panel LQ on A[k..k+jr, c0..n] when n_rem > 1.
         if n_rem > 1 {
             let jr = jb.min(n_rem - 1);
             let jr_pad = jr.next_multiple_of(4);
             let pn_pad = n_rem.next_multiple_of(4);
-            let tp2 = std::time::Instant::now();
             if n_rem <= reg_max_h {
                 let r_per_lane = reg_r_per_lane(n_rem);
                 unsafe {
@@ -7432,15 +7307,10 @@ pub(crate) fn ge2gb_gpu<F: Float + CubeElement + num_traits::Float>(
                     );
                 }
             }
-            if prof {
-                let _ = crate::context::sync_device(client);
-                t_panel_lq += tp2.elapsed().as_secs_f64() * 1e3;
-            }
 
             // 4. Right trailing update: A[k+jr..m, c0..n] <- A[k+jr..m, c0..n] * (I - V_R * T_R * V_R^T).
             let r_start = k + jr;
             let m_rem = m - r_start;
-            let tp3 = std::time::Instant::now();
             if m_rem > 0 {
                 let m_rem_pad = m_rem.next_multiple_of(4);
                 let trail_off = r_start + c0 * ld_work;
@@ -7502,17 +7372,12 @@ pub(crate) fn ge2gb_gpu<F: Float + CubeElement + num_traits::Float>(
                     ld_work,
                 );
             }
-            if prof {
-                let _ = crate::context::sync_device(client);
-                t_trail_r += tp3.elapsed().as_secs_f64() * 1e3;
-            }
         }
 
         k += jb;
     }
 
     // 5. Extract compact upper band (n x (b + 1), row-major) for Stage 2.
-    let tp4 = std::time::Instant::now();
     let band_dev = DeviceVec::<F>::uninit(client, n * (b + 1));
     let (gb, db) = launch_config_1d(n * (b + 1));
     unsafe {
@@ -7525,15 +7390,6 @@ pub(crate) fn ge2gb_gpu<F: Float + CubeElement + num_traits::Float>(
             n as u32,
             ld_work as u32,
             b as u32,
-        );
-    }
-    if prof {
-        let _ = crate::context::sync_device(client);
-        t_extract += tp4.elapsed().as_secs_f64() * 1e3;
-        let tot = t_copy + t_panel_qr + t_trail_l + t_panel_lq + t_trail_r + t_extract;
-        let prec = if size_of::<F>() == 4 { "f32" } else { "f64" };
-        println!(
-            "[SPECTRAL_PROFILE] ge2gb({prec}, {m}x{n}, iters={n_iters}, reg_max_h={reg_max_h}, plane32={reg_plane32}): total={tot:.3}ms | copy={t_copy:.3} panel_qr={t_panel_qr:.3} trail_l={t_trail_l:.3} panel_lq={t_panel_lq:.3} trail_r={t_trail_r:.3} extract={t_extract:.3}"
         );
     }
 

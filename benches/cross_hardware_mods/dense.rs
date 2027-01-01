@@ -411,9 +411,6 @@ pub fn run<F: BenchFloat>(
             let ms = time_median_ms(client, 1, 3, || {
                 let _ = syevd(client, EigJob::ValuesAndVectors, Uplo::Lower, &a).unwrap();
             });
-            libresparse::set_spectral_profile(true);
-            let _ = syevd(client, EigJob::ValuesAndVectors, Uplo::Lower, &a).unwrap();
-            libresparse::set_spectral_profile(false);
             CellResult::Ok {
                 time_ms: ms,
                 gflops: None,
@@ -442,17 +439,6 @@ pub fn run<F: BenchFloat>(
                 )
                 .unwrap();
             });
-            libresparse::set_spectral_profile(true);
-            let _ = sygvd(
-                client,
-                GenEigType::AxEqLambdaBx,
-                EigJob::ValuesAndVectors,
-                Uplo::Lower,
-                &a,
-                &b,
-            )
-            .unwrap();
-            libresparse::set_spectral_profile(false);
             CellResult::Ok {
                 time_ms: ms,
                 gflops: None,
@@ -473,9 +459,6 @@ pub fn run<F: BenchFloat>(
             let ms = time_median_ms(client, 1, 3, || {
                 let _ = gesvd(client, SvdJob::Thin, &a).unwrap();
             });
-            libresparse::set_spectral_profile(true);
-            let _ = gesvd(client, SvdJob::Thin, &a).unwrap();
-            libresparse::set_spectral_profile(false);
             CellResult::Ok {
                 time_ms: ms,
                 gflops: None,
