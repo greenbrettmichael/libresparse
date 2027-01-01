@@ -1121,6 +1121,41 @@ fn copy_submatrix_2d_kernel<F: Float + CubeElement>(
     }
 }
 
+/// Copies an `nrows × ncols` column-major submatrix between two raw device buffers.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn copy_submatrix_2d<F: Float + CubeElement>(
+    client: &Client,
+    src: RawBuf<'_>,
+    src_off: usize,
+    src_ld: usize,
+    dst: RawBuf<'_>,
+    dst_off: usize,
+    dst_ld: usize,
+    nrows: usize,
+    ncols: usize,
+) {
+    let total = nrows * ncols;
+    if total == 0 {
+        return;
+    }
+    let (cc, cd) = launch_config_1d(total);
+    unsafe {
+        copy_submatrix_2d_kernel::launch_unchecked::<F>(
+            client,
+            cc,
+            cd,
+            src.as_arg(),
+            dst.as_arg(),
+            src_off as u32,
+            src_ld as u32,
+            dst_off as u32,
+            dst_ld as u32,
+            nrows as u32,
+            ncols as u32,
+        );
+    }
+}
+
 /// Zero-copy immutable submatrix view over a [`DenseMatrix`] in GPU device memory.
 ///
 /// Represents a contiguous rectangular window `rows[row_offset .. row_offset + nrows]`,

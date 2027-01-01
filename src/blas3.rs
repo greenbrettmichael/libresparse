@@ -16,6 +16,9 @@
 use cubecl::prelude::*;
 
 use crate::blas1::plane_reduce_params;
+use crate::cholesky::{
+    build_tri_diag_inverses_raw, trsm_left_inplace_with_inverses, trsm_right_inplace_with_inverses,
+};
 use crate::dense::{DenseMatrix, DenseView, DenseViewMut, RawBuf, scale_submatrix};
 use crate::descriptors::{Diag, Side, Transpose, Uplo};
 use crate::error::{LibreSparseError, Result};
@@ -2874,6 +2877,387 @@ fn gemm_tile64x128_vec4_kernel<F: Float + CubeElement>(
         write_c_vec4(c, p_base, m4, r4_1, g6, m4, n, one4, zero4, c16, true);
         write_c_vec4(c, p_base, m4, r4_1, g7, m4, n, one4, zero4, c17, true);
     }
+}
+
+/// Single-buffered 128-bit vectorized `64×128×16` (`4×8 = 32` outputs/thread, 256 threads) GEMM
+/// kernel designed for narrow-subgroup / narrow-GRF iGPUs (e.g. Intel UHD / Xe-LP Mesa ANV).
+///
+/// Key properties:
+/// - **Zero GRF spilling at SIMD16**: `8 × vec4` = 32 accumulators + 1 `a_v` (`vec4`) + 8 uniform
+///   subgroup-broadcast `B` scalars fit comfortably within Intel Xe-LP's 64 logical `f32` registers
+///   at SIMD16 (128 GRFs/thread).
+/// - **100% 64-byte cache-line utilization**: `TILE_K = 16` loads 4 contiguous `vec4`s (`64 B`)
+///   along `K` per column of `NoTrans B` (and `Trans A`), and 16 contiguous `vec4`s (`256 B`)
+///   along `M` for `NoTrans A` and `C` (`STG.128`).
+/// - **12.5 KB SLM (`<= 16 KB` WebGPU WGSL limit)** and zero plane/subgroup operations.
+/// - **`GROUP_M = 8` CTA swizzling** for L3 cache reuse across concurrent workgroups.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemm_tile64x128_k16_vec4_kernel<F: Float + CubeElement>(
+    a: &[Vector<F, Const<4>>],
+    b: &[Vector<F, Const<4>>],
+    c: &mut [Vector<F, Const<4>>],
+    alpha: InputScalar,
+    beta: InputScalar,
+    m_u32: u32,
+    n_u32: u32,
+    k_u32: u32,
+    a_off4_u32: u32,
+    lda4_u32: u32,
+    b_off4_u32: u32,
+    ldb4_u32: u32,
+    c_off4_u32: u32,
+    ldc4_u32: u32,
+    #[comptime] trans_a: bool,
+    #[comptime] trans_b: bool,
+    #[comptime] beta_is_zero: bool,
+) {
+    let tid = UNIT_POS_X as usize; // 0..255
+    let tx = tid & 15usize; // 0..15 -> SIMD16 lane along M (4 contiguous rows/lane = 64 rows)
+    let ty = tid >> 4usize; // 0..15 -> 8 columns/subgroup = 128 cols (uniform B across tx)
+
+    let m = m_u32 as usize;
+    let m4 = m >> 2usize;
+    let n = n_u32 as usize;
+    let n4 = n >> 2usize;
+    let k = k_u32 as usize;
+    let k4 = k >> 2usize;
+    let a_off4 = a_off4_u32 as usize;
+    let lda4 = lda4_u32 as usize;
+    let b_off4 = b_off4_u32 as usize;
+    let ldb4 = ldb4_u32 as usize;
+
+    // L3-friendly CTA swizzling: group 8 M-blocks across N-strips for A & B reuse.
+    let gx = CUBE_COUNT_X as usize;
+    let gy = CUBE_COUNT_Y as usize;
+    let linear = (CUBE_POS_Y as usize) * gx + (CUBE_POS_X as usize);
+    let group_size = 8usize * gy;
+    let group_id = linear / group_size;
+    let first_m = group_id * 8usize;
+    let rem_m = gx - first_m;
+    let group_m = if rem_m < 8usize { rem_m } else { 8usize };
+    let rem = linear - group_id * group_size;
+    let bm = first_m + (rem % group_m);
+    let bn = rem / group_m;
+
+    let row_start4 = bm * 16;
+    let row_start = bm * 64;
+    let col_start4 = bn * 32;
+    let col_start = bn * 128;
+
+    // Single-buffered SLM: 16*17 vec4 (4,352 B) + 16*132 F (8,448 B) = 12,800 B (<= 16 KB WGSL).
+    let as_v4_len = comptime!(if !trans_a { 272usize } else { 1usize });
+    let as_f_len = comptime!(if trans_a { 1088usize } else { 1usize });
+    let bs_v4_len = comptime!(if trans_b { 528usize } else { 1usize });
+    let bs_f_len = comptime!(if !trans_b { 2112usize } else { 1usize });
+    let mut as_v4 = Shared::<[Vector<F, Const<4>>]>::new_slice(as_v4_len);
+    let mut as_f = Shared::<[F]>::new_slice(as_f_len);
+    let mut bs_v4 = Shared::<[Vector<F, Const<4>>]>::new_slice(bs_v4_len);
+    let mut bs_f = Shared::<[F]>::new_slice(bs_f_len);
+
+    let zero4 = Vector::<F, Const<4>>::new(F::new(0.0_f32));
+    let mut c0 = zero4;
+    let mut c1 = zero4;
+    let mut c2 = zero4;
+    let mut c3 = zero4;
+    let mut c4 = zero4;
+    let mut c5 = zero4;
+    let mut c6 = zero4;
+    let mut c7 = zero4;
+
+    // Loader coordinates (256 threads: 1 vec4 of A and 2 vec4 of B per TILE_K = 16 step).
+    let va_m = tid & 15usize; // 0..15 (16 vec4 = 64 rows)
+    let va_k = tid >> 4usize; // 0..15 (16 K)
+    let k4_loc = tid & 3usize; // 0..3 (4 contiguous vec4 along K = 16 = full 64B cache line)
+    let rc_t0 = tid >> 2usize; // 0..63
+    let rc_t1 = rc_t0 + 64usize; // 64..127
+    let tb_n4 = tid & 31usize; // 0..31 (32 vec4 = 128 cols)
+    let tb_k0 = tid >> 5usize; // 0..7
+    let tb_k1 = tb_k0 + 8usize; // 8..15
+
+    let a_ok = if comptime!(!trans_a) {
+        row_start4 + va_m < m4
+    } else {
+        row_start + rc_t0 < m
+    };
+    let b0_ok = if comptime!(trans_b) {
+        col_start4 + tb_n4 < n4
+    } else {
+        col_start + rc_t0 < n
+    };
+    let b1_ok = if comptime!(trans_b) {
+        b0_ok
+    } else {
+        col_start + rc_t1 < n
+    };
+    let full_mn = (row_start4 + 16usize <= m4) && (col_start + 128usize <= n);
+
+    let mut a_idx = if comptime!(!trans_a) {
+        a_off4 + (row_start4 + va_m) + va_k * lda4
+    } else {
+        a_off4 + k4_loc + (row_start + rc_t0) * lda4
+    };
+    let a_step_nt = 16usize * lda4;
+
+    let mut b_idx0 = if comptime!(trans_b) {
+        b_off4 + (col_start4 + tb_n4) + tb_k0 * ldb4
+    } else {
+        b_off4 + k4_loc + (col_start + rc_t0) * ldb4
+    };
+    let mut b_idx1 = if comptime!(trans_b) {
+        b_idx0 + 8usize * ldb4
+    } else {
+        b_idx0 + 64usize * ldb4
+    };
+    let b_step_t = 16usize * ldb4;
+
+    let as_dst = if comptime!(!trans_a) {
+        va_k * 17usize + va_m
+    } else {
+        (k4_loc * 4usize) * 68usize + rc_t0
+    };
+    let bs_dst0 = if comptime!(trans_b) {
+        tb_k0 * 33usize + tb_n4
+    } else {
+        (k4_loc * 4usize) * 132usize + rc_t0
+    };
+    let bs_dst1 = if comptime!(trans_b) {
+        tb_k1 * 33usize + tb_n4
+    } else {
+        (k4_loc * 4usize) * 132usize + rc_t1
+    };
+
+    let mut k0 = 0usize;
+    while k0 < k {
+        let full_tile = full_mn && (k0 + 16usize <= k);
+        let (va, vb0, vb1) = if full_tile {
+            (a[a_idx], b[b_idx0], b[b_idx1])
+        } else {
+            let k0_4 = k0 >> 2usize;
+            let pa = if comptime!(!trans_a) {
+                if a_ok && k0 + va_k < k {
+                    a[a_idx]
+                } else {
+                    zero4
+                }
+            } else if a_ok && k0_4 + k4_loc < k4 {
+                a[a_idx]
+            } else {
+                zero4
+            };
+            let pb0 = if comptime!(trans_b) {
+                if b0_ok && k0 + tb_k0 < k {
+                    b[b_idx0]
+                } else {
+                    zero4
+                }
+            } else if b0_ok && k0_4 + k4_loc < k4 {
+                b[b_idx0]
+            } else {
+                zero4
+            };
+            let pb1 = if comptime!(trans_b) {
+                if b0_ok && k0 + tb_k1 < k {
+                    b[b_idx1]
+                } else {
+                    zero4
+                }
+            } else if b1_ok && k0_4 + k4_loc < k4 {
+                b[b_idx1]
+            } else {
+                zero4
+            };
+            (pa, pb0, pb1)
+        };
+
+        if comptime!(!trans_a) {
+            as_v4[as_dst] = va;
+        } else {
+            as_f[as_dst] = va.extract(0usize);
+            as_f[as_dst + 68usize] = va.extract(1usize);
+            as_f[as_dst + 136usize] = va.extract(2usize);
+            as_f[as_dst + 204usize] = va.extract(3usize);
+        }
+        if comptime!(trans_b) {
+            bs_v4[bs_dst0] = vb0;
+            bs_v4[bs_dst1] = vb1;
+        } else {
+            bs_f[bs_dst0] = vb0.extract(0usize);
+            bs_f[bs_dst0 + 132usize] = vb0.extract(1usize);
+            bs_f[bs_dst0 + 264usize] = vb0.extract(2usize);
+            bs_f[bs_dst0 + 396usize] = vb0.extract(3usize);
+            bs_f[bs_dst1] = vb1.extract(0usize);
+            bs_f[bs_dst1 + 132usize] = vb1.extract(1usize);
+            bs_f[bs_dst1 + 264usize] = vb1.extract(2usize);
+            bs_f[bs_dst1 + 396usize] = vb1.extract(3usize);
+        }
+
+        sync_cube();
+
+        let mut kk = 0usize;
+        while kk < 16usize {
+            #[unroll]
+            for u in 0..4usize {
+                let k_idx = kk + u;
+                let a_v = if comptime!(!trans_a) {
+                    as_v4[k_idx * 17usize + tx]
+                } else {
+                    smem_read_vec4(&as_f, k_idx * 17usize + tx, false)
+                };
+                if comptime!(trans_b) {
+                    let b_base4 = k_idx * 33usize + ty * 2usize;
+                    let bv0 = bs_v4[b_base4];
+                    let bv1 = bs_v4[b_base4 + 1usize];
+                    c0 = fma(a_v, Vector::<F, Const<4>>::new(bv0.extract(0usize)), c0);
+                    c1 = fma(a_v, Vector::<F, Const<4>>::new(bv0.extract(1usize)), c1);
+                    c2 = fma(a_v, Vector::<F, Const<4>>::new(bv0.extract(2usize)), c2);
+                    c3 = fma(a_v, Vector::<F, Const<4>>::new(bv0.extract(3usize)), c3);
+                    c4 = fma(a_v, Vector::<F, Const<4>>::new(bv1.extract(0usize)), c4);
+                    c5 = fma(a_v, Vector::<F, Const<4>>::new(bv1.extract(1usize)), c5);
+                    c6 = fma(a_v, Vector::<F, Const<4>>::new(bv1.extract(2usize)), c6);
+                    c7 = fma(a_v, Vector::<F, Const<4>>::new(bv1.extract(3usize)), c7);
+                } else {
+                    let b_base = k_idx * 132usize + ty * 8usize;
+                    c0 = fma(a_v, Vector::<F, Const<4>>::new(bs_f[b_base]), c0);
+                    c1 = fma(a_v, Vector::<F, Const<4>>::new(bs_f[b_base + 1usize]), c1);
+                    c2 = fma(a_v, Vector::<F, Const<4>>::new(bs_f[b_base + 2usize]), c2);
+                    c3 = fma(a_v, Vector::<F, Const<4>>::new(bs_f[b_base + 3usize]), c3);
+                    c4 = fma(a_v, Vector::<F, Const<4>>::new(bs_f[b_base + 4usize]), c4);
+                    c5 = fma(a_v, Vector::<F, Const<4>>::new(bs_f[b_base + 5usize]), c5);
+                    c6 = fma(a_v, Vector::<F, Const<4>>::new(bs_f[b_base + 6usize]), c6);
+                    c7 = fma(a_v, Vector::<F, Const<4>>::new(bs_f[b_base + 7usize]), c7);
+                }
+            }
+            kk += 4usize;
+        }
+
+        sync_cube();
+        if comptime!(!trans_a) {
+            a_idx += a_step_nt;
+        } else {
+            a_idx += 4usize;
+        }
+        if comptime!(trans_b) {
+            b_idx0 += b_step_t;
+            b_idx1 += b_step_t;
+        } else {
+            b_idx0 += 4usize;
+            b_idx1 += 4usize;
+        }
+        k0 += 16usize;
+    }
+
+    let r4 = row_start4 + tx;
+    let g0 = col_start + ty * 8usize;
+    let c_off4 = c_off4_u32 as usize;
+    let ldc4 = ldc4_u32 as usize;
+    let alpha4 = Vector::<F, Const<4>>::new(alpha.get::<F>());
+    let beta4 = Vector::<F, Const<4>>::new(beta.get::<F>());
+
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4,
+        g0,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c0,
+        beta_is_zero,
+    );
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4,
+        g0 + 1usize,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c1,
+        beta_is_zero,
+    );
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4,
+        g0 + 2usize,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c2,
+        beta_is_zero,
+    );
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4,
+        g0 + 3usize,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c3,
+        beta_is_zero,
+    );
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4,
+        g0 + 4usize,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c4,
+        beta_is_zero,
+    );
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4,
+        g0 + 5usize,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c5,
+        beta_is_zero,
+    );
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4,
+        g0 + 6usize,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c6,
+        beta_is_zero,
+    );
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4,
+        g0 + 7usize,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c7,
+        beta_is_zero,
+    );
 }
 
 /// Double-buffered 128-bit vectorized `64×64×16` (`4×4`/thread) GEMM kernel with optional Split-K.
@@ -8810,7 +9194,6 @@ pub(crate) fn gemm_submatrix<F: Float + CubeElement + num_traits::Float>(
     let k_vec4_ok = (trans_a == Transpose::NoTrans && trans_b == Transpose::Trans) || (k & 3) == 0;
     let hw = &client.properties().hardware;
     if core::mem::size_of::<F>() == 4
-        && hw.plane_size_min >= 32
         && k >= 16
         && (m & 3) == 0
         && n_vec4_ok
@@ -8825,157 +9208,284 @@ pub(crate) fn gemm_submatrix<F: Float + CubeElement + num_traits::Float>(
         && (b.len & 3) == 0
         && (c.len & 3) == 0
     {
-        let can_smem_vec4_cast = matches!(client.name(), "cuda" | "hip" | "wgpu<msl>" | "metal");
-        let max_smem = hw.max_shared_memory_size;
-        let gx128 = m.div_ceil(TILE128);
-        let gy128 = n.div_ceil(TILE128);
-        let blocks128 = gx128 * gy128;
-        // Require >= 40 KB SMEM so 2 CTAs of the 16.9 KB 128×128 tile fit concurrently per SM/CU
-        // (NVIDIA 48 KB, AMD 64 KB); 32 KB SMEM devices (e.g. Apple WGSL) stay on the 12.8 KB
-        // 64×128 tile to preserve 2-CTA/core occupancy.
-        let use_tile128 = if max_smem >= 40 * 1024 && k >= 128 {
-            if let Some(sms) = hw.num_streaming_multiprocessors {
-                // 256-thread 128×128 tile runs at 2 CTAs/SM and has 1.5× higher arithmetic
-                // intensity than 64×128 (32 vs 21.3 FLOP/B). Prefer it whenever it fills at least
-                // one full wave without severe tail-wave quantization (e.g., 256 CTAs on 128-SM
-                // RTX 4090 = 100%, or 64..256 CTAs on 8..16-CU AMD APUs = 100%; falls back to
-                // 64×128 on 76-SM mobile GPUs at N=2048 or on 128-SM GPUs at N=1024).
-                let cap = (sms as usize).max(1) * 2;
-                let waves = blocks128.div_ceil(cap);
-                blocks128 >= cap && blocks128 * 100 >= waves * cap * 88
-            } else {
-                // Discrete/APU Vulkan/WGSL backends with >= 40 KB SMEM: 128×128 at N >= 2048,
-                // 64×128 for 1024..1536 where higher CTA count avoids split-K.
-                blocks128 >= 256
+        if hw.plane_size_min < 32 {
+            // Narrow-subgroup / narrow-GRF iGPUs (e.g. Intel UHD / Xe-LP Mesa ANV): use the
+            // single-buffered 64×128×16 vec4 kernel (32 accumulators/thread, 12.5 KB SLM) to
+            // stay strictly under Intel's 64-register SIMD16 budget with zero GRF spilling.
+            let gx64 = m.div_ceil(TILE_M);
+            let gy128 = n.div_ceil(TILE128);
+            let blocks64x128 = gx64 * gy128;
+            if blocks64x128 >= 4 {
+                unsafe {
+                    gemm_tile64x128_k16_vec4_kernel::launch_unchecked::<F>(
+                        client,
+                        CubeCount::Static(gx64 as u32, gy128 as u32, 1),
+                        CubeDim::new_1d(256),
+                        a.as_vec4_arg(),
+                        b.as_vec4_arg(),
+                        c.as_vec4_arg(),
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(beta, F::elem_type_native()),
+                        m as u32,
+                        n as u32,
+                        k as u32,
+                        (a_offset >> 2) as u32,
+                        (lda >> 2) as u32,
+                        (b_offset >> 2) as u32,
+                        (ldb >> 2) as u32,
+                        (c_offset >> 2) as u32,
+                        (ldc >> 2) as u32,
+                        trans_a == Transpose::Trans,
+                        trans_b == Transpose::Trans,
+                        beta_is_zero,
+                    );
+                }
+                return;
             }
         } else {
-            false
-        };
-        if use_tile128 {
-            unsafe {
-                gemm_tile128_vec4_kernel::launch_unchecked::<F>(
-                    client,
-                    CubeCount::Static(gx128 as u32, gy128 as u32, 1),
-                    CubeDim::new_1d(256),
-                    a.as_vec4_arg(),
-                    b.as_vec4_arg(),
-                    c.as_vec4_arg(),
-                    InputScalar::new(alpha, F::elem_type_native()),
-                    InputScalar::new(beta, F::elem_type_native()),
-                    m as u32,
-                    n as u32,
-                    k as u32,
-                    k as u32,
-                    (a_offset >> 2) as u32,
-                    (lda >> 2) as u32,
-                    (b_offset >> 2) as u32,
-                    (ldb >> 2) as u32,
-                    (c_offset >> 2) as u32,
-                    (ldc >> 2) as u32,
-                    trans_a == Transpose::Trans,
-                    trans_b == Transpose::Trans,
-                    beta_is_zero,
-                    false,
-                    can_smem_vec4_cast,
-                );
+            let can_smem_vec4_cast =
+                matches!(client.name(), "cuda" | "hip" | "wgpu<msl>" | "metal");
+            let max_smem = hw.max_shared_memory_size;
+            let gx128 = m.div_ceil(TILE128);
+            let gy128 = n.div_ceil(TILE128);
+            let blocks128 = gx128 * gy128;
+            // Require >= 40 KB SMEM so 2 CTAs of the 16.9 KB 128×128 tile fit concurrently per
+            // SM/CU (NVIDIA 48 KB, AMD 64 KB); 32 KB SMEM devices (e.g. Apple WGSL) stay on the
+            // 12.8 KB 64×128 tile to preserve 2-CTA/core occupancy.
+            let use_tile128 = if max_smem >= 40 * 1024 && k >= 128 {
+                if let Some(sms) = hw.num_streaming_multiprocessors {
+                    // 256-thread 128×128 tile runs at 2 CTAs/SM and has 1.5× higher arithmetic
+                    // intensity than 64×128 (32 vs 21.3 FLOP/B). Prefer it whenever it fills at
+                    // least one full wave without severe tail-wave quantization (e.g., 256 CTAs on
+                    // 128-SM RTX 4090 = 100%, or 64..256 CTAs on 8..16-CU AMD APUs = 100%; falls
+                    // back to 64×128 on 76-SM mobile GPUs at N=2048 or on 128-SM GPUs at N=1024).
+                    let cap = (sms as usize).max(1) * 2;
+                    let waves = blocks128.div_ceil(cap);
+                    blocks128 >= cap && blocks128 * 100 >= waves * cap * 88
+                } else if hw.plane_size_max == 64 {
+                    // AMD RDNA/CDNA Vulkan/WGSL/HIP without reported SM count: 128×128 saturates
+                    // 8..32-CU APUs/GPUs starting at blocks128 >= 32 (e.g. 1024×1024 views and
+                    // 256×2048 TRSM panels) and avoids 64×128 VGPR occupancy loss on RDNA3.
+                    blocks128 >= 32
+                } else {
+                    // Discrete Vulkan/WGSL backends with >= 40 KB SMEM: 128×128 at N >= 2048,
+                    // 64×128 for 1024..1536 where higher CTA count avoids split-K.
+                    blocks128 >= 256
+                }
+            } else {
+                false
+            };
+            if use_tile128 {
+                unsafe {
+                    gemm_tile128_vec4_kernel::launch_unchecked::<F>(
+                        client,
+                        CubeCount::Static(gx128 as u32, gy128 as u32, 1),
+                        CubeDim::new_1d(256),
+                        a.as_vec4_arg(),
+                        b.as_vec4_arg(),
+                        c.as_vec4_arg(),
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(beta, F::elem_type_native()),
+                        m as u32,
+                        n as u32,
+                        k as u32,
+                        k as u32,
+                        (a_offset >> 2) as u32,
+                        (lda >> 2) as u32,
+                        (b_offset >> 2) as u32,
+                        (ldb >> 2) as u32,
+                        (c_offset >> 2) as u32,
+                        (ldc >> 2) as u32,
+                        trans_a == Transpose::Trans,
+                        trans_b == Transpose::Trans,
+                        beta_is_zero,
+                        false,
+                        can_smem_vec4_cast,
+                    );
+                }
+                return;
             }
-            return;
-        }
-        let gx64 = m.div_ceil(TILE_M);
-        let blocks64x128 = gx64 * gy128;
-        if blocks64x128 >= 128 && k >= 128 {
-            unsafe {
-                gemm_tile64x128_vec4_kernel::launch_unchecked::<F>(
-                    client,
-                    CubeCount::Static(gx64 as u32, gy128 as u32, 1),
-                    CubeDim::new_1d(128),
-                    a.as_vec4_arg(),
-                    b.as_vec4_arg(),
-                    c.as_vec4_arg(),
-                    InputScalar::new(alpha, F::elem_type_native()),
-                    InputScalar::new(beta, F::elem_type_native()),
-                    m as u32,
-                    n as u32,
-                    k as u32,
-                    k as u32,
-                    (a_offset >> 2) as u32,
-                    (lda >> 2) as u32,
-                    (b_offset >> 2) as u32,
-                    (ldb >> 2) as u32,
-                    (c_offset >> 2) as u32,
-                    (ldc >> 2) as u32,
-                    trans_a == Transpose::Trans,
-                    trans_b == Transpose::Trans,
-                    beta_is_zero,
-                    false,
-                    can_smem_vec4_cast,
-                );
+            let gx64 = m.div_ceil(TILE_M);
+            let blocks64x128 = gx64 * gy128;
+            if blocks64x128 >= 128 && k >= 128 {
+                unsafe {
+                    gemm_tile64x128_vec4_kernel::launch_unchecked::<F>(
+                        client,
+                        CubeCount::Static(gx64 as u32, gy128 as u32, 1),
+                        CubeDim::new_1d(128),
+                        a.as_vec4_arg(),
+                        b.as_vec4_arg(),
+                        c.as_vec4_arg(),
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(beta, F::elem_type_native()),
+                        m as u32,
+                        n as u32,
+                        k as u32,
+                        k as u32,
+                        (a_offset >> 2) as u32,
+                        (lda >> 2) as u32,
+                        (b_offset >> 2) as u32,
+                        (ldb >> 2) as u32,
+                        (c_offset >> 2) as u32,
+                        (ldc >> 2) as u32,
+                        trans_a == Transpose::Trans,
+                        trans_b == Transpose::Trans,
+                        beta_is_zero,
+                        false,
+                        can_smem_vec4_cast,
+                    );
+                }
+                return;
             }
-            return;
-        }
-        if blocks64x128 >= 64 && k >= 512 {
-            let slices = 3usize.min((k / 128).max(2));
-            let k_chunk = k.div_ceil(slices).div_ceil(TILE128_K) * TILE128_K;
-            let m4 = m >> 2;
-            let mn4 = m4 * n;
-            let partials_len = slices * m * n;
-            let partials_handle = client.empty(partials_len * core::mem::size_of::<F>());
-            let partials = RawBuf::new(&partials_handle, partials_len);
-            unsafe {
-                gemm_tile64x128_vec4_kernel::launch_unchecked::<F>(
-                    client,
-                    CubeCount::Static(gx64 as u32, gy128 as u32, slices as u32),
-                    CubeDim::new_1d(128),
-                    a.as_vec4_arg(),
-                    b.as_vec4_arg(),
-                    partials.as_vec4_arg(),
-                    InputScalar::new(alpha, F::elem_type_native()),
-                    InputScalar::new(beta, F::elem_type_native()),
-                    m as u32,
-                    n as u32,
-                    k as u32,
-                    k_chunk as u32,
-                    (a_offset >> 2) as u32,
-                    (lda >> 2) as u32,
-                    (b_offset >> 2) as u32,
-                    (ldb >> 2) as u32,
-                    0,
-                    m4 as u32,
-                    trans_a == Transpose::Trans,
-                    trans_b == Transpose::Trans,
-                    true,
-                    true,
-                    can_smem_vec4_cast,
-                );
-                splitk_reduce_vec4_kernel::launch_unchecked::<F>(
-                    client,
-                    CubeCount::Static(mn4.div_ceil(256) as u32, 1, 1),
-                    CubeDim::new_1d(256),
-                    partials.as_vec4_arg(),
-                    c.as_vec4_arg(),
-                    InputScalar::new(alpha, F::elem_type_native()),
-                    InputScalar::new(beta, F::elem_type_native()),
-                    m4 as u32,
-                    n as u32,
-                    slices as u32,
-                    (c_offset >> 2) as u32,
-                    (ldc >> 2) as u32,
-                    beta_is_zero,
-                );
+            if blocks64x128 >= 64 && k >= 512 {
+                let slices = 3usize.min((k / 128).max(2));
+                let k_chunk = k.div_ceil(slices).div_ceil(TILE128_K) * TILE128_K;
+                let m4 = m >> 2;
+                let mn4 = m4 * n;
+                let partials_len = slices * m * n;
+                let partials_handle = client.empty(partials_len * core::mem::size_of::<F>());
+                let partials = RawBuf::new(&partials_handle, partials_len);
+                unsafe {
+                    gemm_tile64x128_vec4_kernel::launch_unchecked::<F>(
+                        client,
+                        CubeCount::Static(gx64 as u32, gy128 as u32, slices as u32),
+                        CubeDim::new_1d(128),
+                        a.as_vec4_arg(),
+                        b.as_vec4_arg(),
+                        partials.as_vec4_arg(),
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(beta, F::elem_type_native()),
+                        m as u32,
+                        n as u32,
+                        k as u32,
+                        k_chunk as u32,
+                        (a_offset >> 2) as u32,
+                        (lda >> 2) as u32,
+                        (b_offset >> 2) as u32,
+                        (ldb >> 2) as u32,
+                        0,
+                        m4 as u32,
+                        trans_a == Transpose::Trans,
+                        trans_b == Transpose::Trans,
+                        true,
+                        true,
+                        can_smem_vec4_cast,
+                    );
+                    splitk_reduce_vec4_kernel::launch_unchecked::<F>(
+                        client,
+                        CubeCount::Static(mn4.div_ceil(256) as u32, 1, 1),
+                        CubeDim::new_1d(256),
+                        partials.as_vec4_arg(),
+                        c.as_vec4_arg(),
+                        InputScalar::new(alpha, F::elem_type_native()),
+                        InputScalar::new(beta, F::elem_type_native()),
+                        m4 as u32,
+                        n as u32,
+                        slices as u32,
+                        (c_offset >> 2) as u32,
+                        (ldc >> 2) as u32,
+                        beta_is_zero,
+                    );
+                }
+                return;
             }
-            return;
-        }
-        let needs_shuffle = trans_a == Transpose::Trans || trans_b == Transpose::NoTrans;
-        let (use_plane, num_warps) = plane_reduce_params(client);
-        let vec4_ok = !needs_shuffle || (use_plane && num_warps == 8);
-        if vec4_ok {
-            if n <= 32 {
-                let gx = m.div_ceil(TILE_M);
-                let gy = 1usize;
-                if gx < 128 && k >= 256 {
+            let needs_shuffle = trans_a == Transpose::Trans || trans_b == Transpose::NoTrans;
+            let (use_plane, num_warps) = plane_reduce_params(client);
+            let vec4_ok = !needs_shuffle || (use_plane && num_warps == 8);
+            if vec4_ok {
+                if n <= 32 {
+                    let gx = m.div_ceil(TILE_M);
+                    let gy = 1usize;
+                    if gx < 128 && k >= 256 {
+                        let max_slices = (k / 64).clamp(2, 64);
+                        let target = if m * n <= 262_144 { 256 } else { 152 };
+                        let slices = target.div_ceil(gx).clamp(2, max_slices);
+                        let k_chunk = k.div_ceil(slices).div_ceil(TILE_K) * TILE_K;
+                        let m4 = m >> 2;
+                        let mn4 = m4 * n;
+                        let partials_len = slices * m * n;
+                        let partials_handle =
+                            client.empty(partials_len * core::mem::size_of::<F>());
+                        let partials = RawBuf::new(&partials_handle, partials_len);
+                        unsafe {
+                            gemm_tile64x32_vec4_kernel::launch_unchecked::<F>(
+                                client,
+                                CubeCount::Static(gx as u32, gy as u32, slices as u32),
+                                CubeDim::new_2d(16, 8),
+                                a.as_vec4_arg(),
+                                b.as_vec4_arg(),
+                                partials.as_vec4_arg(),
+                                InputScalar::new(alpha, F::elem_type_native()),
+                                InputScalar::new(beta, F::elem_type_native()),
+                                m as u32,
+                                n as u32,
+                                k as u32,
+                                k_chunk as u32,
+                                (a_offset >> 2) as u32,
+                                (lda >> 2) as u32,
+                                (b_offset >> 2) as u32,
+                                (ldb >> 2) as u32,
+                                0,
+                                m4 as u32,
+                                trans_a == Transpose::Trans,
+                                trans_b == Transpose::Trans,
+                                true,
+                                true,
+                            );
+                            splitk_reduce_vec4_kernel::launch_unchecked::<F>(
+                                client,
+                                CubeCount::Static(mn4.div_ceil(256) as u32, 1, 1),
+                                CubeDim::new_1d(256),
+                                partials.as_vec4_arg(),
+                                c.as_vec4_arg(),
+                                InputScalar::new(alpha, F::elem_type_native()),
+                                InputScalar::new(beta, F::elem_type_native()),
+                                m4 as u32,
+                                n as u32,
+                                slices as u32,
+                                (c_offset >> 2) as u32,
+                                (ldc >> 2) as u32,
+                                beta_is_zero,
+                            );
+                        }
+                        return;
+                    }
+                    if gx >= 8 || k >= 64 {
+                        unsafe {
+                            gemm_tile64x32_vec4_kernel::launch_unchecked::<F>(
+                                client,
+                                CubeCount::Static(gx as u32, gy as u32, 1),
+                                CubeDim::new_2d(16, 8),
+                                a.as_vec4_arg(),
+                                b.as_vec4_arg(),
+                                c.as_vec4_arg(),
+                                InputScalar::new(alpha, F::elem_type_native()),
+                                InputScalar::new(beta, F::elem_type_native()),
+                                m as u32,
+                                n as u32,
+                                k as u32,
+                                k as u32,
+                                (a_offset >> 2) as u32,
+                                (lda >> 2) as u32,
+                                (b_offset >> 2) as u32,
+                                (ldb >> 2) as u32,
+                                (c_offset >> 2) as u32,
+                                (ldc >> 2) as u32,
+                                trans_a == Transpose::Trans,
+                                trans_b == Transpose::Trans,
+                                beta_is_zero,
+                                false,
+                            );
+                        }
+                        return;
+                    }
+                }
+                if (1..128).contains(&blocks64) && k >= 256 {
+                    let gx64 = m.div_ceil(TILE_M);
+                    let gy64 = n.div_ceil(TILE_N);
                     let max_slices = (k / 64).clamp(2, 64);
                     let target = if m * n <= 262_144 { 256 } else { 152 };
-                    let slices = target.div_ceil(gx).clamp(2, max_slices);
+                    let slices = target.div_ceil(blocks64).clamp(2, max_slices);
                     let k_chunk = k.div_ceil(slices).div_ceil(TILE_K) * TILE_K;
                     let m4 = m >> 2;
                     let mn4 = m4 * n;
@@ -8983,10 +9493,10 @@ pub(crate) fn gemm_submatrix<F: Float + CubeElement + num_traits::Float>(
                     let partials_handle = client.empty(partials_len * core::mem::size_of::<F>());
                     let partials = RawBuf::new(&partials_handle, partials_len);
                     unsafe {
-                        gemm_tile64x32_vec4_kernel::launch_unchecked::<F>(
+                        gemm_tile64_vec4_kernel::launch_unchecked::<F>(
                             client,
-                            CubeCount::Static(gx as u32, gy as u32, slices as u32),
-                            CubeDim::new_2d(16, 8),
+                            CubeCount::Static(gx64 as u32, gy64 as u32, slices as u32),
+                            CubeDim::new_2d(WG_DIM, WG_DIM),
                             a.as_vec4_arg(),
                             b.as_vec4_arg(),
                             partials.as_vec4_arg(),
@@ -9025,12 +9535,14 @@ pub(crate) fn gemm_submatrix<F: Float + CubeElement + num_traits::Float>(
                     }
                     return;
                 }
-                if gx >= 8 || k >= 64 {
+                if blocks64 >= 64 || (blocks64 >= 2 && k >= 64) {
+                    let gx64 = m.div_ceil(TILE_M) as u32;
+                    let gy64 = n.div_ceil(TILE_N) as u32;
                     unsafe {
-                        gemm_tile64x32_vec4_kernel::launch_unchecked::<F>(
+                        gemm_tile64_vec4_kernel::launch_unchecked::<F>(
                             client,
-                            CubeCount::Static(gx as u32, gy as u32, 1),
-                            CubeDim::new_2d(16, 8),
+                            CubeCount::Static(gx64, gy64, 1),
+                            CubeDim::new_2d(WG_DIM, WG_DIM),
                             a.as_vec4_arg(),
                             b.as_vec4_arg(),
                             c.as_vec4_arg(),
@@ -9054,70 +9566,12 @@ pub(crate) fn gemm_submatrix<F: Float + CubeElement + num_traits::Float>(
                     }
                     return;
                 }
-            }
-            if (1..128).contains(&blocks64) && k >= 256 {
-                let gx64 = m.div_ceil(TILE_M);
-                let gy64 = n.div_ceil(TILE_N);
-                let max_slices = (k / 64).clamp(2, 64);
-                let target = if m * n <= 262_144 { 256 } else { 152 };
-                let slices = target.div_ceil(blocks64).clamp(2, max_slices);
-                let k_chunk = k.div_ceil(slices).div_ceil(TILE_K) * TILE_K;
-                let m4 = m >> 2;
-                let mn4 = m4 * n;
-                let partials_len = slices * m * n;
-                let partials_handle = client.empty(partials_len * core::mem::size_of::<F>());
-                let partials = RawBuf::new(&partials_handle, partials_len);
+            } else if blocks64x128 >= 8 && k >= 64 {
                 unsafe {
-                    gemm_tile64_vec4_kernel::launch_unchecked::<F>(
+                    gemm_tile64x128_vec4_kernel::launch_unchecked::<F>(
                         client,
-                        CubeCount::Static(gx64 as u32, gy64 as u32, slices as u32),
-                        CubeDim::new_2d(WG_DIM, WG_DIM),
-                        a.as_vec4_arg(),
-                        b.as_vec4_arg(),
-                        partials.as_vec4_arg(),
-                        InputScalar::new(alpha, F::elem_type_native()),
-                        InputScalar::new(beta, F::elem_type_native()),
-                        m as u32,
-                        n as u32,
-                        k as u32,
-                        k_chunk as u32,
-                        (a_offset >> 2) as u32,
-                        (lda >> 2) as u32,
-                        (b_offset >> 2) as u32,
-                        (ldb >> 2) as u32,
-                        0,
-                        m4 as u32,
-                        trans_a == Transpose::Trans,
-                        trans_b == Transpose::Trans,
-                        true,
-                        true,
-                    );
-                    splitk_reduce_vec4_kernel::launch_unchecked::<F>(
-                        client,
-                        CubeCount::Static(mn4.div_ceil(256) as u32, 1, 1),
-                        CubeDim::new_1d(256),
-                        partials.as_vec4_arg(),
-                        c.as_vec4_arg(),
-                        InputScalar::new(alpha, F::elem_type_native()),
-                        InputScalar::new(beta, F::elem_type_native()),
-                        m4 as u32,
-                        n as u32,
-                        slices as u32,
-                        (c_offset >> 2) as u32,
-                        (ldc >> 2) as u32,
-                        beta_is_zero,
-                    );
-                }
-                return;
-            }
-            if blocks64 >= 64 || (blocks64 >= 2 && k >= 64) {
-                let gx64 = m.div_ceil(TILE_M) as u32;
-                let gy64 = n.div_ceil(TILE_N) as u32;
-                unsafe {
-                    gemm_tile64_vec4_kernel::launch_unchecked::<F>(
-                        client,
-                        CubeCount::Static(gx64, gy64, 1),
-                        CubeDim::new_2d(WG_DIM, WG_DIM),
+                        CubeCount::Static(gx64 as u32, gy128 as u32, 1),
+                        CubeDim::new_1d(128),
                         a.as_vec4_arg(),
                         b.as_vec4_arg(),
                         c.as_vec4_arg(),
@@ -9137,6 +9591,7 @@ pub(crate) fn gemm_submatrix<F: Float + CubeElement + num_traits::Float>(
                         trans_b == Transpose::Trans,
                         beta_is_zero,
                         false,
+                        can_smem_vec4_cast,
                     );
                 }
                 return;
@@ -9930,6 +10385,46 @@ pub(crate) fn trsm_submatrix<F: Float + CubeElement + num_traits::Float>(
     let use_warp = use_plane && num_warps == 8;
     let is_f32 = core::mem::size_of::<F>() == 4;
     let max_smem = client.properties().hardware.max_shared_memory_size;
+
+    if !use_warp {
+        match side {
+            Side::Left if m >= 128 && n >= 64 => {
+                if let Some(inv) = build_tri_diag_inverses_raw::<F>(
+                    client,
+                    uplo,
+                    diag,
+                    m,
+                    a,
+                    a_offset,
+                    lda,
+                    Some(256),
+                ) {
+                    trsm_left_inplace_with_inverses::<F>(
+                        client, uplo, trans, m, n, a, a_offset, lda, &inv, b, b_offset, ldb,
+                    );
+                    return;
+                }
+            }
+            Side::Right if n >= 128 && m >= 64 => {
+                if let Some(inv) = build_tri_diag_inverses_raw::<F>(
+                    client,
+                    uplo,
+                    diag,
+                    n,
+                    a,
+                    a_offset,
+                    lda,
+                    Some(256),
+                ) {
+                    trsm_right_inplace_with_inverses::<F>(
+                        client, uplo, trans, m, n, a, a_offset, lda, &inv, b, b_offset, ldb,
+                    );
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
 
     match side {
         Side::Left => {
