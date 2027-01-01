@@ -1053,29 +1053,221 @@ fn csr_spsm_wide_kernel<F: Float + CubeElement>(
     );
 }
 
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn solve_spsm_ring_pos<F: Float>(
+    edge_meta_ring: &[Vector<u32, Const<2>>],
+    row_meta4: &[Vector<u32, Const<4>>],
+    values: &[F],
+    b: &[F],
+    x: &mut [F],
+    ring: &mut Shared<[F]>,
+    alpha: F,
+    pos: usize,
+    off_b0: usize,
+    off_b1: usize,
+    off_b2: usize,
+    off_b3: usize,
+    off_x0: usize,
+    off_x1: usize,
+    off_x2: usize,
+    off_x3: usize,
+    has1: bool,
+    has2: bool,
+    has3: bool,
+    #[comptime] is_unit: bool,
+    #[comptime] col_tile: usize,
+    #[comptime] ring_cap: usize,
+    #[comptime] mask: usize,
+) {
+    let rm = row_meta4[pos];
+    let row = rm.extract(0usize) as usize;
+    let diag_idx = rm.extract(1usize);
+    let p_start = rm.extract(2usize) as usize;
+    let p_end = rm.extract(3usize) as usize;
+
+    let diag_val = if comptime!(is_unit) {
+        F::new(1.0_f32)
+    } else if diag_idx != 0xFFFF_FFFFu32 {
+        values[diag_idx as usize]
+    } else {
+        F::new(1.0_f32)
+    };
+
+    if comptime!(col_tile == 1) {
+        let mut s0 = alpha * b[off_b0 + row];
+        let mut p = p_start;
+        while p + 1usize < p_end {
+            let em0 = edge_meta_ring[p];
+            let em1 = edge_meta_ring[p + 1usize];
+            let c0 = (em0.extract(0usize) as usize) & mask;
+            let vi0 = em0.extract(1usize) as usize;
+            let c1 = (em1.extract(0usize) as usize) & mask;
+            let vi1 = em1.extract(1usize) as usize;
+            let v0 = values[vi0];
+            let v1 = values[vi1];
+            let r0 = ring[c0];
+            let r1 = ring[c1];
+            s0 -= v0 * r0;
+            s0 -= v1 * r1;
+            p += 2usize;
+        }
+        if p < p_end {
+            let em = edge_meta_ring[p];
+            let cslot = (em.extract(0usize) as usize) & mask;
+            let vi = em.extract(1usize) as usize;
+            s0 -= values[vi] * ring[cslot];
+        }
+        if comptime!(!is_unit) {
+            s0 /= diag_val;
+        }
+        ring[pos & mask] = s0;
+        x[off_x0 + row] = s0;
+    } else if comptime!(col_tile == 2) {
+        let mut s0 = alpha * b[off_b0 + row];
+        let mut s1 = if has1 {
+            alpha * b[off_b1 + row]
+        } else {
+            F::new(0.0_f32)
+        };
+        let mut p = p_start;
+        while p + 1usize < p_end {
+            let em0 = edge_meta_ring[p];
+            let em1 = edge_meta_ring[p + 1usize];
+            let c0 = (em0.extract(0usize) as usize) & mask;
+            let vi0 = em0.extract(1usize) as usize;
+            let c1 = (em1.extract(0usize) as usize) & mask;
+            let vi1 = em1.extract(1usize) as usize;
+            let v0 = values[vi0];
+            let v1 = values[vi1];
+            let r00 = ring[c0];
+            let r01 = ring[ring_cap + c0];
+            let r10 = ring[c1];
+            let r11 = ring[ring_cap + c1];
+            s0 -= v0 * r00;
+            s1 -= v0 * r01;
+            s0 -= v1 * r10;
+            s1 -= v1 * r11;
+            p += 2usize;
+        }
+        if p < p_end {
+            let em = edge_meta_ring[p];
+            let cslot = (em.extract(0usize) as usize) & mask;
+            let vi = em.extract(1usize) as usize;
+            let v = values[vi];
+            s0 -= v * ring[cslot];
+            s1 -= v * ring[ring_cap + cslot];
+        }
+        if comptime!(!is_unit) {
+            let inv_d = F::new(1.0_f32) / diag_val;
+            s0 *= inv_d;
+            s1 *= inv_d;
+        }
+        let slot = pos & mask;
+        ring[slot] = s0;
+        ring[ring_cap + slot] = s1;
+        x[off_x0 + row] = s0;
+        if has1 {
+            x[off_x1 + row] = s1;
+        }
+    } else {
+        let mut s0 = alpha * b[off_b0 + row];
+        let mut s1 = if has1 {
+            alpha * b[off_b1 + row]
+        } else {
+            F::new(0.0_f32)
+        };
+        let mut s2 = if has2 {
+            alpha * b[off_b2 + row]
+        } else {
+            F::new(0.0_f32)
+        };
+        let mut s3 = if has3 {
+            alpha * b[off_b3 + row]
+        } else {
+            F::new(0.0_f32)
+        };
+        let mut p = p_start;
+        while p + 1usize < p_end {
+            let em0 = edge_meta_ring[p];
+            let em1 = edge_meta_ring[p + 1usize];
+            let c0 = (em0.extract(0usize) as usize) & mask;
+            let vi0 = em0.extract(1usize) as usize;
+            let c1 = (em1.extract(0usize) as usize) & mask;
+            let vi1 = em1.extract(1usize) as usize;
+            let v0 = values[vi0];
+            let v1 = values[vi1];
+            s0 -= v0 * ring[c0];
+            s1 -= v0 * ring[ring_cap + c0];
+            s2 -= v0 * ring[comptime!(2 * ring_cap) + c0];
+            s3 -= v0 * ring[comptime!(3 * ring_cap) + c0];
+            s0 -= v1 * ring[c1];
+            s1 -= v1 * ring[ring_cap + c1];
+            s2 -= v1 * ring[comptime!(2 * ring_cap) + c1];
+            s3 -= v1 * ring[comptime!(3 * ring_cap) + c1];
+            p += 2usize;
+        }
+        if p < p_end {
+            let em = edge_meta_ring[p];
+            let cslot = (em.extract(0usize) as usize) & mask;
+            let vi = em.extract(1usize) as usize;
+            let v = values[vi];
+            s0 -= v * ring[cslot];
+            s1 -= v * ring[ring_cap + cslot];
+            s2 -= v * ring[comptime!(2 * ring_cap) + cslot];
+            s3 -= v * ring[comptime!(3 * ring_cap) + cslot];
+        }
+        if comptime!(!is_unit) {
+            let inv_d = F::new(1.0_f32) / diag_val;
+            s0 *= inv_d;
+            s1 *= inv_d;
+            s2 *= inv_d;
+            s3 *= inv_d;
+        }
+        let slot = pos & mask;
+        ring[slot] = s0;
+        ring[ring_cap + slot] = s1;
+        ring[comptime!(2 * ring_cap) + slot] = s2;
+        ring[comptime!(3 * ring_cap) + slot] = s3;
+        x[off_x0 + row] = s0;
+        if has1 {
+            x[off_x1 + row] = s1;
+        }
+        if has2 {
+            x[off_x2 + row] = s2;
+        }
+        if has3 {
+            x[off_x3 + row] = s3;
+        }
+    }
+}
+
 /// Fused single-CTA-per-column-tile CSR SpSM kernel using a circular shared-memory ring buffer
 /// (`sync_cube()` only — zero `sync_storage()` global fences and zero global `x` reads across
-/// wavefront levels) with branch-free level-packed `Vector<u32, Const<2>>` metadata.
-/// Storage buffers: 7 (`packed_rp`, `edge_meta_ring`, `row_meta`, `level_offsets`, `values`, `b`, `x`).
+/// wavefront levels) with 128-bit `row_meta4` descriptors, SLM `level_offsets` caching,
+/// pre-issued diagonal loads, and 2× unrolled edge loads.
+/// Storage buffers: 6 (`edge_meta_ring`, `row_meta4`, `level_offsets`, `values`, `b`, `x`).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn csr_spsm_fused_ring_kernel<F: Float + CubeElement>(
-    packed_rp: &[u32],
     edge_meta_ring: &[Vector<u32, Const<2>>],
-    row_meta: &[Vector<u32, Const<2>>],
+    row_meta4: &[Vector<u32, Const<4>>],
     level_offsets: &[u32],
     values: &[F],
     b: &[F],
     x: &mut [F],
     alpha: InputScalar,
-    lvl_start: u32,
-    lvl_end: u32,
+    lvl_start_u32: u32,
+    lvl_end_u32: u32,
     nrhs: u32,
     ldb: u32,
     ldx: u32,
     #[comptime] is_unit: bool,
     #[comptime] col_tile: usize,
     #[comptime] ring_cap: usize,
+    #[comptime] s_off_cap: usize,
+    #[comptime] cache_offsets: bool,
+    #[comptime] single_pass: bool,
 ) {
     let alpha = alpha.get::<F>();
     let c0 = (CUBE_POS_X as usize) * col_tile;
@@ -1084,11 +1276,24 @@ fn csr_spsm_fused_ring_kernel<F: Float + CubeElement>(
         terminate!();
     }
     let mut ring = Shared::<[F]>::new_slice(comptime!(ring_cap * col_tile));
+    let mut s_off = Shared::<[u32]>::new_slice(s_off_cap);
     let mask = comptime!(ring_cap - 1usize);
     let tid = UNIT_POS_X as usize;
     let stride = CUBE_DIM_X as usize;
     let ldb_u = ldb as usize;
     let ldx_u = ldx as usize;
+    let lvl_start = lvl_start_u32 as usize;
+    let lvl_end = lvl_end_u32 as usize;
+    let n_levels = lvl_end - lvl_start;
+
+    if comptime!(cache_offsets) {
+        let mut i = tid;
+        while i <= n_levels {
+            s_off[i] = level_offsets[lvl_start + i];
+            i += stride;
+        }
+        sync_cube();
+    }
 
     let off_b0 = c0 * ldb_u;
     let off_x0 = c0 * ldx_u;
@@ -1105,129 +1310,82 @@ fn csr_spsm_fused_ring_kernel<F: Float + CubeElement>(
     let off_x2 = c2 * ldx_u;
     let off_x3 = c3 * ldx_u;
 
-    let mut lvl = lvl_start as usize;
-    while lvl < lvl_end as usize {
-        let l_start = level_offsets[lvl] as usize;
-        let l_end = level_offsets[lvl + 1] as usize;
+    let mut l_start = if comptime!(cache_offsets) {
+        s_off[0] as usize
+    } else {
+        level_offsets[lvl_start] as usize
+    };
+    let mut step = 0usize;
+    while step < n_levels {
+        let l_end = if comptime!(cache_offsets) {
+            s_off[step + 1usize] as usize
+        } else {
+            level_offsets[lvl_start + step + 1usize] as usize
+        };
         let l_count = l_end - l_start;
 
-        let mut i = tid;
-        while i < l_count {
-            let pos = l_start + i;
-            let rm = row_meta[pos];
-            let row = rm.extract(0usize) as usize;
-            let p_start = packed_rp[pos] as usize;
-            let p_end = packed_rp[pos + 1] as usize;
-
-            if comptime!(col_tile == 1) {
-                let mut s0 = alpha * b[off_b0 + row];
-                let mut p = p_start;
-                while p < p_end {
-                    let em = edge_meta_ring[p];
-                    let cslot = (em.extract(0usize) as usize) & mask;
-                    let vi = em.extract(1usize) as usize;
-                    s0 -= values[vi] * ring[cslot];
-                    p += 1;
-                }
-                if comptime!(!is_unit) {
-                    let diag_idx = rm.extract(1usize);
-                    if diag_idx != 0xFFFF_FFFFu32 {
-                        s0 /= values[diag_idx as usize];
-                    }
-                }
-                ring[pos & mask] = s0;
-                x[off_x0 + row] = s0;
-            } else if comptime!(col_tile == 2) {
-                let mut s0 = alpha * b[off_b0 + row];
-                let mut s1 = if has1 {
-                    alpha * b[off_b1 + row]
-                } else {
-                    F::new(0.0_f32)
-                };
-                let mut p = p_start;
-                while p < p_end {
-                    let em = edge_meta_ring[p];
-                    let cslot = (em.extract(0usize) as usize) & mask;
-                    let vi = em.extract(1usize) as usize;
-                    let v = values[vi];
-                    s0 -= v * ring[cslot];
-                    s1 -= v * ring[ring_cap + cslot];
-                    p += 1;
-                }
-                if comptime!(!is_unit) {
-                    let diag_idx = rm.extract(1usize);
-                    if diag_idx != 0xFFFF_FFFFu32 {
-                        let inv_d = F::new(1.0_f32) / values[diag_idx as usize];
-                        s0 *= inv_d;
-                        s1 *= inv_d;
-                    }
-                }
-                let slot = pos & mask;
-                ring[slot] = s0;
-                ring[ring_cap + slot] = s1;
-                x[off_x0 + row] = s0;
-                if has1 {
-                    x[off_x1 + row] = s1;
-                }
-            } else {
-                let mut s0 = alpha * b[off_b0 + row];
-                let mut s1 = if has1 {
-                    alpha * b[off_b1 + row]
-                } else {
-                    F::new(0.0_f32)
-                };
-                let mut s2 = if has2 {
-                    alpha * b[off_b2 + row]
-                } else {
-                    F::new(0.0_f32)
-                };
-                let mut s3 = if has3 {
-                    alpha * b[off_b3 + row]
-                } else {
-                    F::new(0.0_f32)
-                };
-                let mut p = p_start;
-                while p < p_end {
-                    let em = edge_meta_ring[p];
-                    let cslot = (em.extract(0usize) as usize) & mask;
-                    let vi = em.extract(1usize) as usize;
-                    let v = values[vi];
-                    s0 -= v * ring[cslot];
-                    s1 -= v * ring[ring_cap + cslot];
-                    s2 -= v * ring[comptime!(2 * ring_cap) + cslot];
-                    s3 -= v * ring[comptime!(3 * ring_cap) + cslot];
-                    p += 1;
-                }
-                if comptime!(!is_unit) {
-                    let diag_idx = rm.extract(1usize);
-                    if diag_idx != 0xFFFF_FFFFu32 {
-                        let inv_d = F::new(1.0_f32) / values[diag_idx as usize];
-                        s0 *= inv_d;
-                        s1 *= inv_d;
-                        s2 *= inv_d;
-                        s3 *= inv_d;
-                    }
-                }
-                let slot = pos & mask;
-                ring[slot] = s0;
-                ring[ring_cap + slot] = s1;
-                ring[comptime!(2 * ring_cap) + slot] = s2;
-                ring[comptime!(3 * ring_cap) + slot] = s3;
-                x[off_x0 + row] = s0;
-                if has1 {
-                    x[off_x1 + row] = s1;
-                }
-                if has2 {
-                    x[off_x2 + row] = s2;
-                }
-                if has3 {
-                    x[off_x3 + row] = s3;
-                }
+        if comptime!(single_pass) {
+            if tid < l_count {
+                solve_spsm_ring_pos(
+                    edge_meta_ring,
+                    row_meta4,
+                    values,
+                    b,
+                    x,
+                    &mut ring,
+                    alpha,
+                    l_start + tid,
+                    off_b0,
+                    off_b1,
+                    off_b2,
+                    off_b3,
+                    off_x0,
+                    off_x1,
+                    off_x2,
+                    off_x3,
+                    has1,
+                    has2,
+                    has3,
+                    is_unit,
+                    col_tile,
+                    ring_cap,
+                    mask,
+                );
             }
-            i += stride;
+        } else {
+            let mut i = tid;
+            while i < l_count {
+                solve_spsm_ring_pos(
+                    edge_meta_ring,
+                    row_meta4,
+                    values,
+                    b,
+                    x,
+                    &mut ring,
+                    alpha,
+                    l_start + i,
+                    off_b0,
+                    off_b1,
+                    off_b2,
+                    off_b3,
+                    off_x0,
+                    off_x1,
+                    off_x2,
+                    off_x3,
+                    has1,
+                    has2,
+                    has3,
+                    is_unit,
+                    col_tile,
+                    ring_cap,
+                    mask,
+                );
+                i += stride;
+            }
         }
         sync_cube();
-        lvl += 1;
+        l_start = l_end;
+        step += 1usize;
     }
 }
 
@@ -1532,14 +1690,19 @@ pub fn csr_spsm<F: Float + CubeElement>(
                 if lvl_start == 0
                     && let (Some(ring_cap), Some(ring_h)) = (ring_cap_opt, &analysis.edge_meta_ring)
                 {
+                    let cache_offsets = (lvl_end - lvl_start) <= 512;
+                    let s_off_cap = if cache_offsets { 513usize } else { 1usize };
+                    let single_pass = analysis.max_level_width <= threads as usize;
                     unsafe {
                         csr_spsm_fused_ring_kernel::launch_unchecked::<F>(
                             client,
                             CubeCount::Static(fused_col_tiles as u32, 1, 1),
                             CubeDim::new_1d(threads),
-                            BufferArg::from_raw_parts(analysis.packed_rp.clone(), n + 1),
                             BufferArg::from_raw_parts(ring_h.clone(), edge_meta_vec2_len),
-                            BufferArg::from_raw_parts(analysis.row_meta.clone(), row_meta_vec2_len),
+                            BufferArg::from_raw_parts(
+                                analysis.row_meta4.clone(),
+                                row_meta_vec2_len,
+                            ),
                             BufferArg::from_raw_parts(
                                 analysis.level_offsets_dev.clone(),
                                 offsets_len,
@@ -1556,6 +1719,9 @@ pub fn csr_spsm<F: Float + CubeElement>(
                             is_unit,
                             fused_col_tile,
                             ring_cap,
+                            s_off_cap,
+                            cache_offsets,
+                            single_pass,
                         );
                     }
                 } else {
