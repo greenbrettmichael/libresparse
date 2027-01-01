@@ -62,7 +62,7 @@ use crate::spgemm::{csr_geam, csr_spgemm};
 use crate::spmm::{CsrTransposePlan, csr_spmm, csr_spmv_op, csr_transpose};
 use crate::sptrsv::{CsrTriangularAnalysis, WavefrontGroup};
 use crate::types::{
-    CsrMatrix, CsrMatrix64, DeviceVec, WORKGROUP_SIZE, next_pattern_id, plane_reduction_dim,
+    CsrMatrix, CsrMatrix64, DeviceVec, WORKGROUP_SIZE, next_pattern_id, supports_subplane_xor,
 };
 
 const MAX_GRID_X: usize = 32_768;
@@ -1053,17 +1053,18 @@ fn csr_spsm_wide_kernel<F: Float + CubeElement>(
     );
 }
 
-/// Fused single-CTA-per-column-tile CSR SpSM kernel executing consecutive narrow levels with
-/// workgroup-uniform barrier (`sync_cube()` on CUDA/HIP, `sync_storage()` on Vulkan/WGSL).
-/// Storage buffers: 7 (`row_ptr`, `col_ind`, `values`, `level_rows`, `level_offsets`, `b`, `x`).
+/// Fused single-CTA-per-column-tile CSR SpSM kernel using a circular shared-memory ring buffer
+/// (`sync_cube()` only — zero `sync_storage()` global fences and zero global `x` reads across
+/// wavefront levels) with branch-free level-packed `Vector<u32, Const<2>>` metadata.
+/// Storage buffers: 7 (`packed_rp`, `edge_meta_ring`, `row_meta`, `level_offsets`, `values`, `b`, `x`).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn csr_spsm_fused_kernel<F: Float + CubeElement>(
-    row_ptr: &[i32],
-    col_ind: &[i32],
-    values: &[F],
-    level_rows: &[i32],
+fn csr_spsm_fused_ring_kernel<F: Float + CubeElement>(
+    packed_rp: &[u32],
+    edge_meta_ring: &[Vector<u32, Const<2>>],
+    row_meta: &[Vector<u32, Const<2>>],
     level_offsets: &[u32],
+    values: &[F],
     b: &[F],
     x: &mut [F],
     alpha: InputScalar,
@@ -1072,22 +1073,37 @@ fn csr_spsm_fused_kernel<F: Float + CubeElement>(
     nrhs: u32,
     ldb: u32,
     ldx: u32,
-    #[comptime] is_lower: bool,
     #[comptime] is_unit: bool,
-    #[comptime] is_sorted: bool,
-    #[comptime] need_storage_sync: bool,
     #[comptime] col_tile: usize,
+    #[comptime] ring_cap: usize,
 ) {
     let alpha = alpha.get::<F>();
     let c0 = (CUBE_POS_X as usize) * col_tile;
-    if c0 >= nrhs as usize {
+    let nc = nrhs as usize;
+    if c0 >= nc {
         terminate!();
     }
+    let mut ring = Shared::<[F]>::new_slice(comptime!(ring_cap * col_tile));
+    let mask = comptime!(ring_cap - 1usize);
     let tid = UNIT_POS_X as usize;
     let stride = CUBE_DIM_X as usize;
     let ldb_u = ldb as usize;
     let ldx_u = ldx as usize;
-    let nc = nrhs as usize;
+
+    let off_b0 = c0 * ldb_u;
+    let off_x0 = c0 * ldx_u;
+    let c1 = c0 + 1usize;
+    let c2 = c0 + 2usize;
+    let c3 = c0 + 3usize;
+    let has1 = c1 < nc;
+    let has2 = c2 < nc;
+    let has3 = c3 < nc;
+    let off_b1 = c1 * ldb_u;
+    let off_b2 = c2 * ldb_u;
+    let off_b3 = c3 * ldb_u;
+    let off_x1 = c1 * ldx_u;
+    let off_x2 = c2 * ldx_u;
+    let off_x3 = c3 * ldx_u;
 
     let mut lvl = lvl_start as usize;
     while lvl < lvl_end as usize {
@@ -1097,11 +1113,292 @@ fn csr_spsm_fused_kernel<F: Float + CubeElement>(
 
         let mut i = tid;
         while i < l_count {
-            let row = level_rows[l_start + i] as usize;
-            solve_spsm_row(
-                row_ptr, col_ind, values, b, x, alpha, row, c0, nc, ldb_u, ldx_u, is_lower,
-                is_unit, is_sorted, col_tile,
-            );
+            let pos = l_start + i;
+            let rm = row_meta[pos];
+            let row = rm.extract(0usize) as usize;
+            let p_start = packed_rp[pos] as usize;
+            let p_end = packed_rp[pos + 1] as usize;
+
+            if comptime!(col_tile == 1) {
+                let mut s0 = alpha * b[off_b0 + row];
+                let mut p = p_start;
+                while p < p_end {
+                    let em = edge_meta_ring[p];
+                    let cslot = (em.extract(0usize) as usize) & mask;
+                    let vi = em.extract(1usize) as usize;
+                    s0 -= values[vi] * ring[cslot];
+                    p += 1;
+                }
+                if comptime!(!is_unit) {
+                    let diag_idx = rm.extract(1usize);
+                    if diag_idx != 0xFFFF_FFFFu32 {
+                        s0 /= values[diag_idx as usize];
+                    }
+                }
+                ring[pos & mask] = s0;
+                x[off_x0 + row] = s0;
+            } else if comptime!(col_tile == 2) {
+                let mut s0 = alpha * b[off_b0 + row];
+                let mut s1 = if has1 {
+                    alpha * b[off_b1 + row]
+                } else {
+                    F::new(0.0_f32)
+                };
+                let mut p = p_start;
+                while p < p_end {
+                    let em = edge_meta_ring[p];
+                    let cslot = (em.extract(0usize) as usize) & mask;
+                    let vi = em.extract(1usize) as usize;
+                    let v = values[vi];
+                    s0 -= v * ring[cslot];
+                    s1 -= v * ring[ring_cap + cslot];
+                    p += 1;
+                }
+                if comptime!(!is_unit) {
+                    let diag_idx = rm.extract(1usize);
+                    if diag_idx != 0xFFFF_FFFFu32 {
+                        let inv_d = F::new(1.0_f32) / values[diag_idx as usize];
+                        s0 *= inv_d;
+                        s1 *= inv_d;
+                    }
+                }
+                let slot = pos & mask;
+                ring[slot] = s0;
+                ring[ring_cap + slot] = s1;
+                x[off_x0 + row] = s0;
+                if has1 {
+                    x[off_x1 + row] = s1;
+                }
+            } else {
+                let mut s0 = alpha * b[off_b0 + row];
+                let mut s1 = if has1 {
+                    alpha * b[off_b1 + row]
+                } else {
+                    F::new(0.0_f32)
+                };
+                let mut s2 = if has2 {
+                    alpha * b[off_b2 + row]
+                } else {
+                    F::new(0.0_f32)
+                };
+                let mut s3 = if has3 {
+                    alpha * b[off_b3 + row]
+                } else {
+                    F::new(0.0_f32)
+                };
+                let mut p = p_start;
+                while p < p_end {
+                    let em = edge_meta_ring[p];
+                    let cslot = (em.extract(0usize) as usize) & mask;
+                    let vi = em.extract(1usize) as usize;
+                    let v = values[vi];
+                    s0 -= v * ring[cslot];
+                    s1 -= v * ring[ring_cap + cslot];
+                    s2 -= v * ring[comptime!(2 * ring_cap) + cslot];
+                    s3 -= v * ring[comptime!(3 * ring_cap) + cslot];
+                    p += 1;
+                }
+                if comptime!(!is_unit) {
+                    let diag_idx = rm.extract(1usize);
+                    if diag_idx != 0xFFFF_FFFFu32 {
+                        let inv_d = F::new(1.0_f32) / values[diag_idx as usize];
+                        s0 *= inv_d;
+                        s1 *= inv_d;
+                        s2 *= inv_d;
+                        s3 *= inv_d;
+                    }
+                }
+                let slot = pos & mask;
+                ring[slot] = s0;
+                ring[ring_cap + slot] = s1;
+                ring[comptime!(2 * ring_cap) + slot] = s2;
+                ring[comptime!(3 * ring_cap) + slot] = s3;
+                x[off_x0 + row] = s0;
+                if has1 {
+                    x[off_x1 + row] = s1;
+                }
+                if has2 {
+                    x[off_x2 + row] = s2;
+                }
+                if has3 {
+                    x[off_x3 + row] = s3;
+                }
+            }
+            i += stride;
+        }
+        sync_cube();
+        lvl += 1;
+    }
+}
+
+/// Fused single-CTA-per-column-tile CSR SpSM kernel backed by global `x` using branch-free
+/// level-packed `Vector<u32, Const<2>>` metadata (`sync_cube()` on CUDA/HIP, `sync_storage()`
+/// on Vulkan/WGSL).
+/// Storage buffers: 7 (`packed_rp`, `edge_meta`, `row_meta`, `level_offsets`, `values`, `b`, `x`).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn csr_spsm_fused_packed_kernel<F: Float + CubeElement>(
+    packed_rp: &[u32],
+    edge_meta: &[Vector<u32, Const<2>>],
+    row_meta: &[Vector<u32, Const<2>>],
+    level_offsets: &[u32],
+    values: &[F],
+    b: &[F],
+    x: &mut [F],
+    alpha: InputScalar,
+    lvl_start: u32,
+    lvl_end: u32,
+    nrhs: u32,
+    ldb: u32,
+    ldx: u32,
+    #[comptime] is_unit: bool,
+    #[comptime] need_storage_sync: bool,
+    #[comptime] col_tile: usize,
+) {
+    let alpha = alpha.get::<F>();
+    let c0 = (CUBE_POS_X as usize) * col_tile;
+    let nc = nrhs as usize;
+    if c0 >= nc {
+        terminate!();
+    }
+    let tid = UNIT_POS_X as usize;
+    let stride = CUBE_DIM_X as usize;
+    let ldb_u = ldb as usize;
+    let ldx_u = ldx as usize;
+
+    let off_b0 = c0 * ldb_u;
+    let off_x0 = c0 * ldx_u;
+    let c1 = c0 + 1usize;
+    let c2 = c0 + 2usize;
+    let c3 = c0 + 3usize;
+    let has1 = c1 < nc;
+    let has2 = c2 < nc;
+    let has3 = c3 < nc;
+    let off_b1 = c1 * ldb_u;
+    let off_b2 = c2 * ldb_u;
+    let off_b3 = c3 * ldb_u;
+    let off_x1 = c1 * ldx_u;
+    let off_x2 = c2 * ldx_u;
+    let off_x3 = c3 * ldx_u;
+
+    let mut lvl = lvl_start as usize;
+    while lvl < lvl_end as usize {
+        let l_start = level_offsets[lvl] as usize;
+        let l_end = level_offsets[lvl + 1] as usize;
+        let l_count = l_end - l_start;
+
+        let mut i = tid;
+        while i < l_count {
+            let pos = l_start + i;
+            let rm = row_meta[pos];
+            let row = rm.extract(0usize) as usize;
+            let p_start = packed_rp[pos] as usize;
+            let p_end = packed_rp[pos + 1] as usize;
+
+            if comptime!(col_tile == 1) {
+                let mut s0 = alpha * b[off_b0 + row];
+                let mut p = p_start;
+                while p < p_end {
+                    let em = edge_meta[p];
+                    let col = em.extract(0usize) as usize;
+                    let vi = em.extract(1usize) as usize;
+                    s0 -= values[vi] * x[off_x0 + col];
+                    p += 1;
+                }
+                if comptime!(!is_unit) {
+                    let diag_idx = rm.extract(1usize);
+                    if diag_idx != 0xFFFF_FFFFu32 {
+                        s0 /= values[diag_idx as usize];
+                    }
+                }
+                x[off_x0 + row] = s0;
+            } else if comptime!(col_tile == 2) {
+                let mut s0 = alpha * b[off_b0 + row];
+                let mut s1 = if has1 {
+                    alpha * b[off_b1 + row]
+                } else {
+                    F::new(0.0_f32)
+                };
+                let mut p = p_start;
+                while p < p_end {
+                    let em = edge_meta[p];
+                    let col = em.extract(0usize) as usize;
+                    let vi = em.extract(1usize) as usize;
+                    let v = values[vi];
+                    s0 -= v * x[off_x0 + col];
+                    if has1 {
+                        s1 -= v * x[off_x1 + col];
+                    }
+                    p += 1;
+                }
+                if comptime!(!is_unit) {
+                    let diag_idx = rm.extract(1usize);
+                    if diag_idx != 0xFFFF_FFFFu32 {
+                        let inv_d = F::new(1.0_f32) / values[diag_idx as usize];
+                        s0 *= inv_d;
+                        s1 *= inv_d;
+                    }
+                }
+                x[off_x0 + row] = s0;
+                if has1 {
+                    x[off_x1 + row] = s1;
+                }
+            } else {
+                let mut s0 = alpha * b[off_b0 + row];
+                let mut s1 = if has1 {
+                    alpha * b[off_b1 + row]
+                } else {
+                    F::new(0.0_f32)
+                };
+                let mut s2 = if has2 {
+                    alpha * b[off_b2 + row]
+                } else {
+                    F::new(0.0_f32)
+                };
+                let mut s3 = if has3 {
+                    alpha * b[off_b3 + row]
+                } else {
+                    F::new(0.0_f32)
+                };
+                let mut p = p_start;
+                while p < p_end {
+                    let em = edge_meta[p];
+                    let col = em.extract(0usize) as usize;
+                    let vi = em.extract(1usize) as usize;
+                    let v = values[vi];
+                    s0 -= v * x[off_x0 + col];
+                    if has1 {
+                        s1 -= v * x[off_x1 + col];
+                    }
+                    if has2 {
+                        s2 -= v * x[off_x2 + col];
+                    }
+                    if has3 {
+                        s3 -= v * x[off_x3 + col];
+                    }
+                    p += 1;
+                }
+                if comptime!(!is_unit) {
+                    let diag_idx = rm.extract(1usize);
+                    if diag_idx != 0xFFFF_FFFFu32 {
+                        let inv_d = F::new(1.0_f32) / values[diag_idx as usize];
+                        s0 *= inv_d;
+                        s1 *= inv_d;
+                        s2 *= inv_d;
+                        s3 *= inv_d;
+                    }
+                }
+                x[off_x0 + row] = s0;
+                if has1 {
+                    x[off_x1 + row] = s1;
+                }
+                if has2 {
+                    x[off_x2 + row] = s2;
+                }
+                if has3 {
+                    x[off_x3 + row] = s3;
+                }
+            }
             i += stride;
         }
         if comptime!(need_storage_sync) {
@@ -1121,8 +1418,9 @@ fn csr_spsm_fused_kernel<F: Float + CubeElement>(
 /// 1. Replays the precomputed DAG wavefront schedule stored in [`CsrTriangularAnalysis`],
 ///    fusing `α B` scaling directly into the solve kernels so `X` is written only once.
 /// 2. Dispatches consecutive narrow levels through a fused single-CTA-per-column-tile kernel
-///    (using `sync_cube()` on CUDA/HIP and `sync_storage()` on Vulkan/WGSL) and wide levels
-///    through a 2D multi-block kernel.
+///    using a circular shared-memory ring buffer (`sync_cube()` only, zero global fences and zero
+///    global `X` reads when dependencies fit within `8 KB` SMEM) or level-packed global fallback,
+///    and dispatches wide levels through a 2D multi-block kernel.
 /// 3. Adaptively selects 1-, 2-, or 4-column register tiles per CTA to saturate SMs at moderate
 ///    `nrhs` while amortizing CSR index/value reads at large `nrhs`. Entries outside the triangle
 ///    selected by `analysis` are ignored.
@@ -1211,11 +1509,18 @@ pub fn csr_spsm<F: Float + CubeElement>(
         } else {
             SPSM_COL_TILE
         }
+    } else if nrhs <= 32 {
+        2
     } else {
         SPSM_COL_TILE
     };
     let fused_col_tiles = nrhs.div_ceil(fused_col_tile);
     let wide_col_tiles = nrhs.div_ceil(SPSM_COL_TILE);
+    let offsets_len = analysis.num_levels + 1;
+    let edge_meta_vec2_len = analysis.nnz_strict.max(1);
+    let row_meta_vec2_len = n.max(1);
+    let max_ring_cap = (8192usize / (core::mem::size_of::<F>() * fused_col_tile)).min(2048);
+    let ring_cap_opt = analysis.select_ring_cap(max_ring_cap);
 
     for &group in &analysis.groups {
         match group {
@@ -1223,34 +1528,68 @@ pub fn csr_spsm<F: Float + CubeElement>(
                 lvl_start,
                 lvl_end,
                 threads,
-            } => unsafe {
-                csr_spsm_fused_kernel::launch_unchecked::<F>(
-                    client,
-                    CubeCount::Static(fused_col_tiles as u32, 1, 1),
-                    CubeDim::new_1d(threads),
-                    a.row_ptr_arg(),
-                    a.col_ind_arg(),
-                    a.values_arg(),
-                    BufferArg::from_raw_parts(analysis.level_rows.clone(), n.max(1)),
-                    BufferArg::from_raw_parts(
-                        analysis.level_offsets_dev.clone(),
-                        analysis.num_levels + 1,
-                    ),
-                    b.as_array_arg(),
-                    x.as_array_arg(),
-                    InputScalar::new(alpha, F::elem_type_native()),
-                    lvl_start as u32,
-                    lvl_end as u32,
-                    nrhs as u32,
-                    b.ld() as u32,
-                    x.ld() as u32,
-                    is_lower,
-                    is_unit,
-                    is_sorted,
-                    need_storage_sync,
-                    fused_col_tile,
-                );
-            },
+            } => {
+                if lvl_start == 0
+                    && let (Some(ring_cap), Some(ring_h)) = (ring_cap_opt, &analysis.edge_meta_ring)
+                {
+                    unsafe {
+                        csr_spsm_fused_ring_kernel::launch_unchecked::<F>(
+                            client,
+                            CubeCount::Static(fused_col_tiles as u32, 1, 1),
+                            CubeDim::new_1d(threads),
+                            BufferArg::from_raw_parts(analysis.packed_rp.clone(), n + 1),
+                            BufferArg::from_raw_parts(ring_h.clone(), edge_meta_vec2_len),
+                            BufferArg::from_raw_parts(analysis.row_meta.clone(), row_meta_vec2_len),
+                            BufferArg::from_raw_parts(
+                                analysis.level_offsets_dev.clone(),
+                                offsets_len,
+                            ),
+                            a.values_arg(),
+                            b.as_array_arg(),
+                            x.as_array_arg(),
+                            InputScalar::new(alpha, F::elem_type_native()),
+                            lvl_start as u32,
+                            lvl_end as u32,
+                            nrhs as u32,
+                            b.ld() as u32,
+                            x.ld() as u32,
+                            is_unit,
+                            fused_col_tile,
+                            ring_cap,
+                        );
+                    }
+                } else {
+                    unsafe {
+                        csr_spsm_fused_packed_kernel::launch_unchecked::<F>(
+                            client,
+                            CubeCount::Static(fused_col_tiles as u32, 1, 1),
+                            CubeDim::new_1d(threads),
+                            BufferArg::from_raw_parts(analysis.packed_rp.clone(), n + 1),
+                            BufferArg::from_raw_parts(
+                                analysis.edge_meta.clone(),
+                                edge_meta_vec2_len,
+                            ),
+                            BufferArg::from_raw_parts(analysis.row_meta.clone(), row_meta_vec2_len),
+                            BufferArg::from_raw_parts(
+                                analysis.level_offsets_dev.clone(),
+                                offsets_len,
+                            ),
+                            a.values_arg(),
+                            b.as_array_arg(),
+                            x.as_array_arg(),
+                            InputScalar::new(alpha, F::elem_type_native()),
+                            lvl_start as u32,
+                            lvl_end as u32,
+                            nrhs as u32,
+                            b.ld() as u32,
+                            x.ld() as u32,
+                            is_unit,
+                            need_storage_sync,
+                            fused_col_tile,
+                        );
+                    }
+                }
+            }
             WavefrontGroup::Wide { start, count } => {
                 let row_blocks = count.div_ceil(WORKGROUP_SIZE as usize).max(1);
                 unsafe {
@@ -2952,6 +3291,266 @@ fn csr_sddmm_row_tiled_kernel<F: Float + CubeElement>(
     }
 }
 
+/// 128-bit vectorized (`Vector<F, Const<2>>`) 4-lane row-tiled SMEM SDDMM kernel for `f64`
+/// (`R_TILE = 16`, `K_TILE ∈ {32, 64}`, `128` threads = `32` cooperative 4-lane groups per CTA).
+///
+/// Compared to the 16-lane scalar kernel, 4-lane `vec2<f64>` groups issue 128-bit coalesced
+/// loads (`4 × 16 B = 64 B` = 1 exact RDNA3 L1 cache line / 2 NVIDIA 32B sectors), cut global
+/// and LDS load instructions by `2×`, cut binary searches by `2.5×`, and halve subgroup
+/// butterfly steps (`2` vs `4`), slashing FP64 wave instructions per nonzero by `> 2×` on
+/// 1/32-rate FP64 GPUs.
+/// Storage buffers: 5 (`a`, `b`, `row_ptr`, `col_ind`, `c_vals`).
+#[allow(clippy::manual_div_ceil, clippy::too_many_arguments)]
+#[cube(launch_unchecked)]
+fn csr_sddmm_row_tiled_vec2_kernel<F: Float + CubeElement>(
+    a: &[Vector<F, Const<2>>],
+    b: &[Vector<F, Const<2>>],
+    row_ptr: &[i32],
+    col_ind: &[i32],
+    c_vals: &mut [F],
+    alpha: InputScalar,
+    beta: InputScalar,
+    m_rows: u32,
+    k_dim: u32,
+    lda_v: u32,
+    ldb_v: u32,
+    #[comptime] trans_a: bool,
+    #[comptime] alpha_is_one: bool,
+    #[comptime] beta_is_zero: bool,
+    #[comptime] use_plane: bool,
+    #[comptime] k_tile: usize,
+    #[comptime] k_stride_v: usize,
+) {
+    let alpha = alpha.get::<F>();
+    let beta = beta.get::<F>();
+    let cta_id = (CUBE_POS_Y * CUBE_COUNT_X + CUBE_POS_X) as usize;
+    let m_u = m_rows as usize;
+    let r0 = cta_id * SDDMM_ROW_TILE;
+    if r0 >= m_u {
+        terminate!();
+    }
+    let tid = UNIT_POS_X as usize;
+    let mut rows_in_tile = m_u - r0;
+    if rows_in_tile > SDDMM_ROW_TILE {
+        rows_in_tile = SDDMM_ROW_TILE;
+    }
+
+    let mut s_rp = Shared::<[u32]>::new_slice(SDDMM_ROW_TILE + 1);
+    if tid <= rows_in_tile {
+        s_rp[tid] = row_ptr[r0 + tid] as u32;
+    }
+    sync_cube();
+
+    let nz_start = s_rp[0] as usize;
+    let nz_end = s_rp[rows_in_tile] as usize;
+    if nz_start == nz_end {
+        terminate!();
+    }
+
+    let num_nz = nz_end - nz_start;
+    let num_iters = (num_nz + 31usize) >> 5usize;
+    let k_len = k_dim as usize;
+    let la_v = lda_v as usize;
+    let lb_v = ldb_v as usize;
+    let r0_v = r0 >> 1usize;
+    let rows_v = rows_in_tile >> 1usize;
+
+    let mut s_a =
+        Shared::<[Vector<F, Const<2>>]>::new_slice(comptime!(SDDMM_ROW_TILE * k_stride_v));
+    let red_len = if comptime!(use_plane) {
+        1usize
+    } else {
+        128usize
+    };
+    let mut s_red = Shared::<[F]>::new_slice(red_len);
+
+    let group = tid >> 2usize; // 0..31
+    let lane = tid & 3usize; // 0..3
+
+    let mut k_base = 0usize;
+    while k_base < k_len {
+        let mut k_chunk = k_len - k_base;
+        if k_chunk > k_tile {
+            k_chunk = k_tile;
+        }
+        let k_base_v = k_base >> 1usize;
+        let k_chunk_v = k_chunk >> 1usize;
+
+        // 1. Coalesced 128-bit load of A tile into bank-conflict-free s_a[lr * k_stride_v + p_v].
+        if comptime!(!trans_a) {
+            // A is m x k col-major viewed as (m/2) x k of vec2<F>.
+            // Transpose 2x2 blocks in registers so s_a is row-major along K in vec2<F>.
+            let tx = tid & 7usize; // 0..7 -> rows 2*tx, 2*tx+1
+            let ty = tid >> 3usize; // 0..15 -> vec2 col p_v
+            if tx < rows_v {
+                let mut p_v = ty;
+                while p_v < k_chunk_v {
+                    let k_even = k_base + (p_v << 1usize);
+                    let v_even = a[k_even * la_v + (r0_v + tx)];
+                    let v_odd = a[(k_even + 1usize) * la_v + (r0_v + tx)];
+                    let mut row0 = Vector::<F, Const<2>>::new(v_even.extract(0usize));
+                    row0.insert(1usize, v_odd.extract(0usize));
+                    let mut row1 = Vector::<F, Const<2>>::new(v_even.extract(1usize));
+                    row1.insert(1usize, v_odd.extract(1usize));
+                    let lr0 = tx << 1usize;
+                    s_a[lr0 * k_stride_v + p_v] = row0;
+                    s_a[(lr0 + 1usize) * k_stride_v + p_v] = row1;
+                    p_v += 16usize;
+                }
+            }
+        } else {
+            // A is k x m col-major viewed as (k/2) x m of vec2<F>: direct coalesced copy.
+            let tx = tid & 15usize;
+            let ty = tid >> 4usize; // 0..7
+            let mut lr = ty;
+            while lr < rows_in_tile {
+                let mut p_v = tx;
+                while p_v < k_chunk_v {
+                    s_a[lr * k_stride_v + p_v] = a[(r0 + lr) * la_v + (k_base_v + p_v)];
+                    p_v += 16usize;
+                }
+                lr += 8usize;
+            }
+        }
+        sync_cube();
+
+        // 2. Process all nonzeros in this 16-row tile using 32 cooperative 4-lane vec2 groups.
+        let mut iter = 0usize;
+        while iter < num_iters {
+            let nz = nz_start + (iter << 5usize) + group;
+            let mut acc = F::new(0.0_f32);
+            if nz < nz_end {
+                let nz_u32 = nz as u32;
+                let mut lo = 0usize;
+                let mut hi = rows_in_tile;
+                while lo + 1 < hi {
+                    let mid = (lo + hi) >> 1;
+                    if s_rp[mid] <= nz_u32 {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                let lr = lo;
+                let col = col_ind[nz] as usize;
+                let a_row_off = lr * k_stride_v;
+                let b_col_off = col * lb_v + k_base_v;
+
+                if comptime!(k_tile == 64) && k_chunk_v == 32usize {
+                    let a_base = a_row_off + lane;
+                    let b_base = b_col_off + lane;
+                    let b0 = b[b_base];
+                    let b1 = b[b_base + 4usize];
+                    let b2 = b[b_base + 8usize];
+                    let b3 = b[b_base + 12usize];
+                    let a0 = s_a[a_base];
+                    let a1 = s_a[a_base + 4usize];
+                    let a2 = s_a[a_base + 8usize];
+                    let a3 = s_a[a_base + 12usize];
+                    let mut acc_v = a0 * b0;
+                    acc_v = fma(a1, b1, acc_v);
+                    acc_v = fma(a2, b2, acc_v);
+                    acc_v = fma(a3, b3, acc_v);
+
+                    let b4 = b[b_base + 16usize];
+                    let b5 = b[b_base + 20usize];
+                    let b6 = b[b_base + 24usize];
+                    let b7 = b[b_base + 28usize];
+                    let a4 = s_a[a_base + 16usize];
+                    let a5 = s_a[a_base + 20usize];
+                    let a6 = s_a[a_base + 24usize];
+                    let a7 = s_a[a_base + 28usize];
+                    acc_v = fma(a4, b4, acc_v);
+                    acc_v = fma(a5, b5, acc_v);
+                    acc_v = fma(a6, b6, acc_v);
+                    acc_v = fma(a7, b7, acc_v);
+                    acc = acc_v.extract(0usize) + acc_v.extract(1usize);
+                } else if comptime!(k_tile == 32) && k_chunk_v == 16usize {
+                    let a_base = a_row_off + lane;
+                    let b_base = b_col_off + lane;
+                    let b0 = b[b_base];
+                    let b1 = b[b_base + 4usize];
+                    let b2 = b[b_base + 8usize];
+                    let b3 = b[b_base + 12usize];
+                    let a0 = s_a[a_base];
+                    let a1 = s_a[a_base + 4usize];
+                    let a2 = s_a[a_base + 8usize];
+                    let a3 = s_a[a_base + 12usize];
+                    let mut acc_v = a0 * b0;
+                    acc_v = fma(a1, b1, acc_v);
+                    acc_v = fma(a2, b2, acc_v);
+                    acc_v = fma(a3, b3, acc_v);
+                    acc = acc_v.extract(0usize) + acc_v.extract(1usize);
+                } else {
+                    let mut acc_v = Vector::<F, Const<2>>::new(F::new(0.0_f32));
+                    let mut p_v = lane;
+                    while p_v < k_chunk_v {
+                        acc_v = fma(s_a[a_row_off + p_v], b[b_col_off + p_v], acc_v);
+                        p_v += 4usize;
+                    }
+                    acc = acc_v.extract(0usize) + acc_v.extract(1usize);
+                }
+            }
+
+            if comptime!(use_plane) {
+                acc += plane_shuffle_xor(acc, 2u32);
+                acc += plane_shuffle_xor(acc, 1u32);
+                if lane == 0 && nz < nz_end {
+                    if k_base == 0 {
+                        if comptime!(beta_is_zero) {
+                            if comptime!(alpha_is_one) {
+                                c_vals[nz] = acc;
+                            } else {
+                                c_vals[nz] = alpha * acc;
+                            }
+                        } else {
+                            c_vals[nz] = fma(alpha, acc, beta * c_vals[nz]);
+                        }
+                    } else if comptime!(alpha_is_one) {
+                        c_vals[nz] += acc;
+                    } else {
+                        c_vals[nz] = fma(alpha, acc, c_vals[nz]);
+                    }
+                }
+            } else {
+                s_red[tid] = acc;
+                sync_cube();
+                if lane < 2 {
+                    let v = s_red[tid + 2];
+                    s_red[tid] += v;
+                }
+                sync_cube();
+                if lane == 0 && nz < nz_end {
+                    let sum = s_red[tid] + s_red[tid + 1];
+                    if k_base == 0 {
+                        if comptime!(beta_is_zero) {
+                            if comptime!(alpha_is_one) {
+                                c_vals[nz] = sum;
+                            } else {
+                                c_vals[nz] = alpha * sum;
+                            }
+                        } else {
+                            c_vals[nz] = fma(alpha, sum, beta * c_vals[nz]);
+                        }
+                    } else if comptime!(alpha_is_one) {
+                        c_vals[nz] += sum;
+                    } else {
+                        c_vals[nz] = fma(alpha, sum, c_vals[nz]);
+                    }
+                }
+                sync_cube();
+            }
+            iter += 1;
+        }
+
+        let next_k = k_base + k_tile;
+        if comptime!(use_plane) && next_k < k_len {
+            sync_cube();
+        }
+        k_base = next_k;
+    }
+}
+
 /// Compute GPU Sampled Dense-Dense Matrix Multiplication (`cusparseSDDMM`):
 ///
 /// `C ← α (op(A) op(B)) ⊙ S + β C`
@@ -2969,14 +3568,15 @@ fn csr_sddmm_row_tiled_kernel<F: Float + CubeElement>(
 ///
 /// Dispatches dynamically across four portable GPU kernels depending on transpose layout, inner
 /// dimension `k`, and average row degree:
-/// 1. **Coalesced 16-Lane Row-Tiled SMEM Kernel** (`k ≥ 16`, `nnz ≤ 256 · m`): caches a
-///    `16 × k_tile` (`k_tile ∈ {32, 64}`) tile of `op(A)` in bank-conflict-free shared memory and
-///    evaluates 16 nonzeros concurrently via 16-lane coalesced `B` reads and barrier-free
-///    `plane_shuffle_xor` subgroup reductions (with portable SMEM fallback on WebGPU/WGSL). When
-///    `trans_b == Trans` and `nnz ≥ 2 · n` (each row of `B` is sampled multiple times, scratch
-///    `≤ 256 MiB`), `B` is first transposed once via a coalesced `16 × 16` SMEM transpose kernel
-///    (`n × k → k × n`), turning strided per-element gathers into contiguous 16-lane cache-line
-///    loads (cutting L2/DRAM sector traffic by `4×` in `f64` and `8×` in `f32`).
+/// 1. **Coalesced Row-Tiled SMEM Kernels** (`k ≥ 16`, `nnz ≤ 256 · m`): caches a `16 × k_tile`
+///    (`k_tile ∈ {32, 64}`) tile of `op(A)` in bank-conflict-free shared memory and evaluates
+///    nonzeros concurrently via coalesced `B` reads and barrier-free `plane_shuffle_xor` subgroup
+///    reductions (128-bit 4-lane `vec2<f64>` for aligned `f64`, 16-lane scalar otherwise, with
+///    portable SMEM fallback on WebGPU/WGSL). When `trans_b == Trans` and `nnz ≥ 2 · n` (each row
+///    of `B` is sampled multiple times, scratch `≤ 256 MiB`), `B` is first transposed once via a
+///    coalesced `16 × 16` SMEM transpose kernel (`n × k → k × n`), turning strided per-element
+///    gathers into contiguous cache-line loads (cutting L2/DRAM sector traffic by `4×` in `f64`
+///    and `8×` in `f32`).
 /// 2. **Barrier-Free 1-Thread-Per-Nonzero Row-Tiled SMEM Kernel** (`trans_b == Trans`, `k ≥ 16`,
 ///    `nnz ≤ 256 · m` when `B` is too sparse or large to pre-transpose): assigns 1 thread per
 ///    nonzero with zero inter-thread reductions and 4×-unrolled FMA accumulation.
@@ -3057,8 +3657,10 @@ pub fn csr_sddmm<F: Float + CubeElement + num_traits::Float>(
 
     let ta = matches!(trans_a, Transpose::Trans);
     let tb = matches!(trans_b, Transpose::Trans);
+    let alpha_one = alpha == F::new(1.0);
     let beta_zero = beta == F::new(0.0);
-    let use_plane = plane_reduction_dim(client).is_some_and(|p| p >= SDDMM_WARP_GROUP as u32);
+    let use_plane = supports_subplane_xor(client, SDDMM_WARP_GROUP as u32);
+    let use_plane4 = supports_subplane_xor(client, 4);
 
     // When B is stored n×k column-major (trans_b == Trans) and each row of B is accessed multiple
     // times, pre-transposing B once to k×n column-major converts random strided scalar gathers into
@@ -3074,7 +3676,7 @@ pub fn csr_sddmm<F: Float + CubeElement + num_traits::Float>(
         && b_t_bytes <= MAX_TRANSPOSE_SCRATCH_BYTES;
 
     let _b_t_keepalive;
-    let (b_arg, ldb_eff, tb_eff) = if pretranspose_b {
+    let (b_arg, b_vec2_arg, ldb_eff, tb_eff) = if pretranspose_b {
         let b_t = client.empty(b_t_bytes);
         let tile_rows = n.div_ceil(16).max(1);
         let tile_cols = ka.div_ceil(16).max(1);
@@ -3094,11 +3696,17 @@ pub fn csr_sddmm<F: Float + CubeElement + num_traits::Float>(
             );
         }
         let arg = unsafe { BufferArg::from_raw_parts(b_t.clone(), b_t_len) };
+        let v2_arg = unsafe { BufferArg::from_raw_parts(b_t.clone(), (b_t_len / 2).max(1)) };
         _b_t_keepalive = Some(b_t);
-        (arg, ka as u32, false)
+        (arg, v2_arg, ka as u32, false)
     } else {
         _b_t_keepalive = None;
-        (b.as_array_arg(), b.ld() as u32, tb)
+        (
+            b.as_array_arg(),
+            b.raw_buf().as_vec_arg(2),
+            b.ld() as u32,
+            tb,
+        )
     };
 
     // Fast coalesced SMEM row-tiled kernels (zero row_ind expansion, A loaded once per 16 rows).
@@ -3106,6 +3714,12 @@ pub fn csr_sddmm<F: Float + CubeElement + num_traits::Float>(
         let num_ctas = m.div_ceil(SDDMM_ROW_TILE).max(1);
         let k_tile = if ka <= 32 { 32 } else { SDDMM_K_TILE };
         let k_stride = k_tile + 1;
+        let can_vec2 = core::mem::size_of::<F>() == 8
+            && !tb_eff
+            && ka.is_multiple_of(2)
+            && (ldb_eff as usize).is_multiple_of(2)
+            && a.ld().is_multiple_of(2)
+            && (ta || m.is_multiple_of(2));
         if tb_eff {
             unsafe {
                 csr_sddmm_row_tiled_tb_kernel::launch_unchecked::<F>(
@@ -3127,6 +3741,32 @@ pub fn csr_sddmm<F: Float + CubeElement + num_traits::Float>(
                     beta_zero,
                     k_tile,
                     k_stride,
+                );
+            }
+        } else if can_vec2 {
+            let k_stride_v = (k_tile >> 1) + 1;
+            unsafe {
+                csr_sddmm_row_tiled_vec2_kernel::launch_unchecked::<F>(
+                    client,
+                    grid_2d_for_blocks(num_ctas, 1),
+                    CubeDim::new_1d(128),
+                    a.raw_buf().as_vec_arg(2),
+                    b_vec2_arg,
+                    c.row_ptr_arg(),
+                    c.col_ind_arg(),
+                    c.values_arg(),
+                    InputScalar::new(alpha, F::elem_type_native()),
+                    InputScalar::new(beta, F::elem_type_native()),
+                    m as u32,
+                    ka as u32,
+                    (a.ld() >> 1) as u32,
+                    ldb_eff >> 1,
+                    ta,
+                    alpha_one,
+                    beta_zero,
+                    use_plane4,
+                    k_tile,
+                    k_stride_v,
                 );
             }
         } else {

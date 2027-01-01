@@ -87,6 +87,12 @@ pub struct CsrTriangularAnalysis {
     pub(crate) packed_rp: Handle,
     /// Interleaved `[col, val_idx]` pairs (`2 * nnz_strict` `u32`s) in contiguous level order.
     pub(crate) edge_meta: Handle,
+    /// Interleaved `[cpos = inv_perm[col], val_idx]` pairs (`2 * nnz_strict` `u32`s) in level
+    /// order for circular SMEM ring-buffer fused solves (`Some` when `ring_min_span <= 2048`).
+    pub(crate) edge_meta_ring: Option<Handle>,
+    /// Minimum power-of-two ring capacity bound (`max_{l} (level_offsets[l+1] - min_dep_from[l])`)
+    /// across the initial fused run (`lvl_start == 0`), or `usize::MAX` if unsuitable.
+    pub(crate) ring_min_span: usize,
     /// Interleaved `[row, diag_idx]` pairs (`2 * n` `u32`s, `diag_idx = u32::MAX` if absent).
     pub(crate) row_meta: Handle,
     pub(crate) level_offsets_dev: Handle,
@@ -281,9 +287,11 @@ impl CsrTriangularAnalysis {
 
         let mut cursor = level_offsets[..num_levels].to_vec();
         let mut rows_packed = vec![0u32; n];
+        let mut inv_perm = vec![0u32; n];
         for (row, &lvl) in row_level.iter().enumerate() {
             let pos = cursor[lvl];
             rows_packed[pos] = row as u32;
+            inv_perm[row] = pos as u32;
             cursor[lvl] += 1;
         }
 
@@ -319,6 +327,10 @@ impl CsrTriangularAnalysis {
         let nnz_strict = edge_meta_host.len() / 2;
 
         let max_wg = max_fused_workgroup_size(client) as usize;
+        let min_wg = (client.properties().hardware.plane_size_max as usize)
+            .max(64)
+            .min(WORKGROUP_SIZE as usize)
+            .min(max_wg);
         let fused_max_width = FUSED_LEVEL_MAX_WIDTH;
 
         // Partition levels into fused single-CTA runs (count <= fused_max_width) and
@@ -344,10 +356,7 @@ impl CsrTriangularAnalysis {
                     lvl += 1;
                 }
                 if lvl - run_start >= 2 {
-                    let threads = run_max
-                        .next_power_of_two()
-                        .clamp(WORKGROUP_SIZE as usize, max_wg)
-                        as u32;
+                    let threads = run_max.next_power_of_two().clamp(min_wg, max_wg) as u32;
                     groups.push(WavefrontGroup::Fused {
                         lvl_start: run_start,
                         lvl_end: lvl,
@@ -365,6 +374,48 @@ impl CsrTriangularAnalysis {
                     count,
                 });
                 lvl += 1;
+            }
+        }
+
+        // Compute the minimum circular SMEM ring-buffer span across the initial fused run
+        // (`lvl_start == 0`). When `ring_min_span <= 2048`, fused `csr_sptrsv` / `csr_spsm` can
+        // read every dependency from shared memory with `sync_cube()` only (zero global fences
+        // and zero global `x` reads).
+        let mut ring_min_span = usize::MAX;
+        if let Some(&WavefrontGroup::Fused {
+            lvl_start: 0,
+            lvl_end,
+            ..
+        }) = groups.first()
+        {
+            let mut min_col_lvl = vec![usize::MAX; lvl_end];
+            for (l, slot) in min_col_lvl.iter_mut().enumerate() {
+                let s = level_offsets[l];
+                let e = level_offsets[l + 1];
+                let p0 = packed_rp_host[s] as usize;
+                let p1 = packed_rp_host[e] as usize;
+                let mut m = usize::MAX;
+                for &[col, _] in &edge_meta_host.as_chunks::<2>().0[p0..p1] {
+                    let cp = inv_perm[col as usize] as usize;
+                    if cp < m {
+                        m = cp;
+                    }
+                }
+                *slot = m;
+            }
+            let mut max_span = 0usize;
+            let mut min_from = usize::MAX;
+            for l in (0..lvl_end).rev() {
+                min_from = min_from.min(min_col_lvl[l]);
+                if min_from != usize::MAX {
+                    let span = level_offsets[l + 1].saturating_sub(min_from);
+                    if span > max_span {
+                        max_span = span;
+                    }
+                }
+            }
+            if max_span <= 2048 {
+                ring_min_span = max_span;
             }
         }
 
@@ -390,6 +441,20 @@ impl CsrTriangularAnalysis {
             client.create_from_slice(u32::as_bytes(&[0u32, 0u32]))
         } else {
             client.create_from_slice(u32::as_bytes(&edge_meta_host))
+        };
+        let edge_meta_ring = if ring_min_span <= 2048 {
+            let mut ring_host = Vec::with_capacity(edge_meta_host.len());
+            for &[col, val_idx] in edge_meta_host.as_chunks::<2>().0 {
+                ring_host.push(inv_perm[col as usize]);
+                ring_host.push(val_idx);
+            }
+            if ring_host.is_empty() {
+                Some(client.create_from_slice(u32::as_bytes(&[0u32, 0u32])))
+            } else {
+                Some(client.create_from_slice(u32::as_bytes(&ring_host)))
+            }
+        } else {
+            None
         };
         let row_meta = if row_meta_host.is_empty() {
             client.create_from_slice(u32::as_bytes(&[0u32, 0u32]))
@@ -459,12 +524,25 @@ impl CsrTriangularAnalysis {
             level_rows,
             packed_rp,
             edge_meta,
+            edge_meta_ring,
+            ring_min_span,
             row_meta,
             level_offsets_dev,
             coop,
             groups,
             _marker: PhantomData,
         })
+    }
+
+    /// Returns the smallest power-of-two circular SMEM ring capacity in `[256, max_cap]` that
+    /// safely covers every dependency in the initial fused run (`lvl_start == 0`), or `None`.
+    #[inline]
+    pub(crate) fn select_ring_cap(&self, max_cap: usize) -> Option<usize> {
+        if self.edge_meta_ring.is_none() || self.ring_min_span > max_cap {
+            return None;
+        }
+        let cap = self.ring_min_span.max(256).next_power_of_two();
+        if cap <= max_cap { Some(cap) } else { None }
     }
 
     /// Returns the order `n` of the analyzed square sparse triangular matrix.
@@ -574,6 +652,76 @@ fn csr_sptrsv_fused_packed_kernel<F: Float>(
         } else {
             sync_cube();
         }
+        lvl += 1;
+    }
+}
+
+/// Single-CTA fused level-set SpTRSV using a circular shared-memory ring buffer (`sync_cube()`
+/// only — zero `sync_storage()` global fences and zero global `x` reads across wavefront levels).
+///
+/// Uses `7` storage buffers (WebGPU/Vulkan/CUDA/HIP/Metal safe) with 64-bit `Vector<u32, Const<2>>`
+/// loads for level-packed `[cpos, val_idx]` and `[row, diag_idx]` metadata. Safe whenever
+/// `lvl_start == 0` and `level_offsets[l + 1] - min_dep_from[l] <= ring_cap` for all `l < lvl_end`.
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn csr_sptrsv_fused_ring_kernel<F: Float>(
+    packed_rp: &[u32],
+    edge_meta_ring: &[Vector<u32, Const<2>>],
+    row_meta: &[Vector<u32, Const<2>>],
+    level_offsets: &[u32],
+    values: &[F],
+    b: &[F],
+    x: &mut [F],
+    lvl_start_u32: u32,
+    lvl_end_u32: u32,
+    #[comptime] is_unit: bool,
+    #[comptime] ring_cap: usize,
+) {
+    let mut ring = Shared::<[F]>::new_slice(ring_cap);
+    let mask = comptime!(ring_cap - 1usize);
+    let tid0 = UNIT_POS_X as usize;
+    let stride = CUBE_DIM_X as usize;
+    let mut lvl = lvl_start_u32 as usize;
+    let lvl_end = lvl_end_u32 as usize;
+
+    while lvl < lvl_end {
+        let start = level_offsets[lvl] as usize;
+        let end = level_offsets[lvl + 1] as usize;
+        let count = end - start;
+
+        let mut k = tid0;
+        while k < count {
+            let pos = start + k;
+            let rm = row_meta[pos];
+            let row = rm.extract(0usize) as usize;
+            let p_start = packed_rp[pos] as usize;
+            let p_end = packed_rp[pos + 1] as usize;
+
+            let mut sum = b[row];
+            let mut p = p_start;
+            while p < p_end {
+                let em = edge_meta_ring[p];
+                let cpos = em.extract(0usize) as usize;
+                let vi = em.extract(1usize) as usize;
+                sum -= values[vi] * ring[cpos & mask];
+                p += 1;
+            }
+
+            let val = if comptime!(is_unit) {
+                sum
+            } else {
+                let diag_idx = rm.extract(1usize);
+                if diag_idx != 0xFFFF_FFFFu32 {
+                    sum / values[diag_idx as usize]
+                } else {
+                    sum
+                }
+            };
+            ring[pos & mask] = val;
+            x[row] = val;
+            k += stride;
+        }
+        sync_cube();
         lvl += 1;
     }
 }
@@ -834,30 +982,70 @@ pub fn csr_sptrsv<F: Float + CubeElement>(
         }
     }
 
+    let max_ring_cap = if core::mem::size_of::<F>() <= 4 {
+        2048usize
+    } else {
+        1024usize
+    };
+    let ring_cap_opt = analysis.select_ring_cap(max_ring_cap);
+    let edge_meta_vec2_len = analysis.nnz_strict.max(1);
+    let row_meta_vec2_len = n.max(1);
+
     for &group in &analysis.groups {
         match group {
             WavefrontGroup::Fused {
                 lvl_start,
                 lvl_end,
                 threads,
-            } => unsafe {
-                csr_sptrsv_fused_packed_kernel::launch_unchecked::<F>(
-                    client,
-                    CubeCount::Static(1, 1, 1),
-                    CubeDim::new_1d(threads),
-                    BufferArg::from_raw_parts(analysis.packed_rp.clone(), n + 1),
-                    BufferArg::from_raw_parts(analysis.edge_meta.clone(), edge_meta_len),
-                    BufferArg::from_raw_parts(analysis.row_meta.clone(), row_meta_len),
-                    BufferArg::from_raw_parts(analysis.level_offsets_dev.clone(), offsets_len),
-                    a.values_arg(),
-                    b.as_array_arg(),
-                    x.as_array_arg(),
-                    lvl_start as u32,
-                    lvl_end as u32,
-                    is_unit,
-                    need_storage_sync,
-                );
-            },
+            } => {
+                if lvl_start == 0
+                    && let (Some(ring_cap), Some(ring_h)) = (ring_cap_opt, &analysis.edge_meta_ring)
+                {
+                    unsafe {
+                        csr_sptrsv_fused_ring_kernel::launch_unchecked::<F>(
+                            client,
+                            CubeCount::Static(1, 1, 1),
+                            CubeDim::new_1d(threads),
+                            BufferArg::from_raw_parts(analysis.packed_rp.clone(), n + 1),
+                            BufferArg::from_raw_parts(ring_h.clone(), edge_meta_vec2_len),
+                            BufferArg::from_raw_parts(analysis.row_meta.clone(), row_meta_vec2_len),
+                            BufferArg::from_raw_parts(
+                                analysis.level_offsets_dev.clone(),
+                                offsets_len,
+                            ),
+                            a.values_arg(),
+                            b.as_array_arg(),
+                            x.as_array_arg(),
+                            lvl_start as u32,
+                            lvl_end as u32,
+                            is_unit,
+                            ring_cap,
+                        );
+                    }
+                } else {
+                    unsafe {
+                        csr_sptrsv_fused_packed_kernel::launch_unchecked::<F>(
+                            client,
+                            CubeCount::Static(1, 1, 1),
+                            CubeDim::new_1d(threads),
+                            BufferArg::from_raw_parts(analysis.packed_rp.clone(), n + 1),
+                            BufferArg::from_raw_parts(analysis.edge_meta.clone(), edge_meta_len),
+                            BufferArg::from_raw_parts(analysis.row_meta.clone(), row_meta_len),
+                            BufferArg::from_raw_parts(
+                                analysis.level_offsets_dev.clone(),
+                                offsets_len,
+                            ),
+                            a.values_arg(),
+                            b.as_array_arg(),
+                            x.as_array_arg(),
+                            lvl_start as u32,
+                            lvl_end as u32,
+                            is_unit,
+                            need_storage_sync,
+                        );
+                    }
+                }
+            }
             WavefrontGroup::Wide { start, count } => {
                 let (cc, cd) = launch_config_1d(count);
                 unsafe {
@@ -1232,6 +1420,10 @@ impl<F: Float + CubeElement> LevelPackedTriangular<F> {
             1024usize
         };
         let max_wg = max_fused_workgroup_size(client) as usize;
+        let min_wg = (client.properties().hardware.plane_size_max as usize)
+            .max(64)
+            .min(WORKGROUP_SIZE as usize)
+            .min(max_wg);
         let fused_max_width = FUSED_LEVEL_MAX_WIDTH;
 
         let mut groups = Vec::new();
@@ -1255,10 +1447,7 @@ impl<F: Float + CubeElement> LevelPackedTriangular<F> {
                     lvl += 1;
                 }
                 if lvl - run_start >= 2 {
-                    let threads = run_max
-                        .next_power_of_two()
-                        .clamp(WORKGROUP_SIZE as usize, max_wg)
-                        as u32;
+                    let threads = run_max.next_power_of_two().clamp(min_wg, max_wg) as u32;
                     let can_ring = if run_start == 0 {
                         let mut ok = true;
                         let mut min_from = usize::MAX;

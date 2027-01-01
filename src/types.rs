@@ -120,6 +120,29 @@ pub(crate) fn plane_reduction_dim(client: &Client) -> Option<u32> {
     }
 }
 
+/// Returns `true` when the client supports subgroup (`Plane::Ops`) XOR butterfly reductions
+/// across a fixed power-of-two sub-group width `group_size` (e.g., 4, 8, or 16 lanes).
+///
+/// Unlike [`plane_reduction_dim`], this safely succeeds on backends with variable subgroup widths
+/// (such as AMD Mesa RADV with `32..=64` or Intel ANV with `8..=32`) whenever
+/// `group_size <= hw.plane_size_min`.
+#[inline]
+pub(crate) fn supports_subplane_xor(client: &Client, group_size: u32) -> bool {
+    if !client
+        .features()
+        .plane
+        .contains(cubecl::features::Plane::Ops)
+    {
+        return false;
+    }
+    let hw = &client.properties().hardware;
+    let p_min = hw.plane_size_min;
+    group_size.is_power_of_two()
+        && p_min >= group_size
+        && p_min.is_power_of_two()
+        && hw.plane_size_max.is_power_of_two()
+}
+
 /// Largest power-of-two 1D workgroup size supported by the device up to 1024 threads
 /// (`1024` on CUDA / Vulkan SPIR-V, `256` on WebGPU/WGSL).
 #[inline]
