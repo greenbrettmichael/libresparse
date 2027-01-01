@@ -47,25 +47,24 @@ use crate::types::{DeviceVec, launch_config_1d};
 
 /// Panel width for blocked Householder tridiagonalization (`sytrd` / `latrd`).
 const SYTRD_BLOCK_SIZE: usize = 32;
-/// Minimum half-matrix dimension (`n1 >= threshold`) for GPU GEMM offloading inside `stedc`.
-/// Subtrees below this run in parallel across CPU AVX2 threads with zero PCIe round-trips and
-/// only a single final upload (at `n = 512`, CPU AVX2 merge avoids 7 H2D uploads, 7 launches,
-/// and slow consumer-GPU FP64 secular division while `n = 1024` Jordan–Wielandt still runs GPU
-/// top-k root merge).
-const STEDC_GPU_GEMM_THRESHOLD: usize = 512;
-/// Adaptive Cuppen GPU-GEMM half-size threshold (`n1 >= threshold`):
-/// - Discrete GPUs (NVIDIA/AMD): `STEDC_GPU_GEMM_THRESHOLD` (`512`, i.e., `n >= 1024`), so
-///   `n <= 512` (`syevd`/`sygvd`) completes `stedc` + `ormsb_cpu` on multi-core AVX2 CPU with a
-///   single `Q` upload (avoiding 1/64-FP64 consumer GPU U-build overhead), while `n >= 1024`
-///   (`gesvd_512` Jordan–Wielandt and large `syevd`) runs GPU-resident Cuppen merges.
-/// - Low-CU iGPUs (e.g., Intel UHD 770 Mesa ANV with `plane_size_min < 32` or `<= 16` SMs/CUs):
-///   `1024` (i.e., `n >= 2048`), keeping `n = 512` (`syevd`/`sygvd`) and `n = 1024` top-k
-///   (`gesvd` Jordan–Wielandt) on the multi-core AVX2 host CPU with CPU `ormsb` and a single upload.
-pub(crate) fn stedc_gpu_gemm_threshold(client: &Client) -> usize {
+/// Minimum half-matrix dimension (`n1 >= threshold`) for GPU GEMM offloading inside `stedc`
+/// on discrete GPUs (`n >= 512` runs GPU-resident Cuppen merges + `0.26 ms` GPU `ormsb`).
+const STEDC_GPU_GEMM_THRESHOLD: usize = 256;
+
+/// Returns true on low-CU integrated GPUs (e.g. Intel UHD 770 Mesa ANV with `plane_size_min < 32`
+/// or `<= 16` SMs/CUs) where small/medium spectral workloads benefit from multi-core AVX2 host
+/// execution over high-latency GPU dispatch/barrier paths.
+pub(crate) fn is_low_cu_igpu(client: &Client) -> bool {
     let hw = &client.properties().hardware;
-    let low_cu =
-        hw.plane_size_min < 32 || hw.num_streaming_multiprocessors.is_some_and(|sm| sm <= 16);
-    if low_cu {
+    hw.plane_size_min < 32 || hw.num_streaming_multiprocessors.is_some_and(|sm| sm <= 16)
+}
+
+/// Adaptive Cuppen GPU-GEMM half-size threshold (`n1 >= threshold`):
+/// - Discrete GPUs (NVIDIA/AMD): `STEDC_GPU_GEMM_THRESHOLD` (`256`, i.e., `n >= 512`).
+/// - Low-CU iGPUs (e.g., Intel UHD 770): `1024` (i.e., `n >= 2048`), keeping `n = 512` (`syevd`/`sygvd`)
+///   and `n = 1024` top-k (`gesvd` Jordan–Wielandt) on multi-core AVX2 host CPU with CPU `ormsb`.
+pub(crate) fn stedc_gpu_gemm_threshold(client: &Client) -> usize {
+    if is_low_cu_igpu(client) {
         1024
     } else {
         STEDC_GPU_GEMM_THRESHOLD
@@ -1602,17 +1601,220 @@ pub(crate) fn tridiag_ql(d_in: &[f64], e_in: &[f64], compute_vecs: bool) -> (Vec
 ///
 /// Returns `(origin_idx, tau)` where `lambda = d[origin_idx] + tau`, preserving full 53-bit
 /// relative precision for `d[j] - lambda = (d[j] - d[origin_idx]) - tau`.
-fn solve_secular_root(d: &[f64], z2: &[f64], sigma: f64, i: usize) -> (usize, f64) {
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn hsum256_pd_eigen(v: core::arch::x86_64::__m256d) -> f64 {
+    use core::arch::x86_64::*;
+    let lo = _mm256_castpd256_pd128(v);
+    let hi = _mm256_extractf128_pd(v, 1);
+    let s = _mm_add_pd(lo, hi);
+    let shuf = _mm_unpackhi_pd(s, s);
+    _mm_cvtsd_f64(_mm_add_sd(s, shuf))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn eval_secular_sum_avx2(d: &[f64], z2: &[f64], d_orig: f64, tau: f64) -> (f64, f64) {
+    use core::arch::x86_64::*;
+    let n = d.len();
+    let v_orig = _mm256_set1_pd(d_orig);
+    let v_tau = _mm256_set1_pd(tau);
+    let v_one = _mm256_set1_pd(1.0);
+    let mut v_sum = _mm256_setzero_pd();
+    let mut v_dsum = _mm256_setzero_pd();
+    let dp = d.as_ptr();
+    let zp = z2.as_ptr();
+    let mut j = 0usize;
+    while j + 4 <= n {
+        unsafe {
+            let vd = _mm256_loadu_pd(dp.add(j));
+            let vz = _mm256_loadu_pd(zp.add(j));
+            let diff = _mm256_sub_pd(_mm256_sub_pd(vd, v_orig), v_tau);
+            let inv = _mm256_div_pd(v_one, diff);
+            let t = _mm256_mul_pd(vz, inv);
+            v_sum = _mm256_add_pd(v_sum, t);
+            v_dsum = _mm256_fmadd_pd(t, inv, v_dsum);
+        }
+        j += 4;
+    }
+    let mut sum = unsafe { hsum256_pd_eigen(v_sum) };
+    let mut dsum = unsafe { hsum256_pd_eigen(v_dsum) };
+    while j < n {
+        let inv = 1.0 / ((d[j] - d_orig) - tau);
+        let t = z2[j] * inv;
+        sum += t;
+        dsum += t * inv;
+        j += 1;
+    }
+    (sum, dsum)
+}
+
+#[inline]
+fn eval_secular_sum(d: &[f64], z2: &[f64], d_orig: f64, tau: f64, use_avx2: bool) -> (f64, f64) {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 && d.len() >= 8 {
+        // SAFETY: caller verified AVX2 + FMA.
+        return unsafe { eval_secular_sum_avx2(d, z2, d_orig, tau) };
+    }
+    let _ = use_avx2;
+    let mut sum = 0.0f64;
+    let mut dsum = 0.0f64;
+    for j in 0..d.len() {
+        let inv = 1.0 / ((d[j] - d_orig) - tau);
+        let t = z2[j] * inv;
+        sum += t;
+        dsum += t * inv;
+    }
+    (sum, dsum)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn eval_secular_f_mid_avx2(d: &[f64], z2: &[f64], mid: f64) -> f64 {
+    use core::arch::x86_64::*;
+    let n = d.len();
+    let v_mid = _mm256_set1_pd(mid);
+    let mut v_sum = _mm256_setzero_pd();
+    let dp = d.as_ptr();
+    let zp = z2.as_ptr();
+    let mut j = 0usize;
+    while j + 4 <= n {
+        unsafe {
+            let vd = _mm256_loadu_pd(dp.add(j));
+            let vz = _mm256_loadu_pd(zp.add(j));
+            v_sum = _mm256_add_pd(v_sum, _mm256_div_pd(vz, _mm256_sub_pd(vd, v_mid)));
+        }
+        j += 4;
+    }
+    let mut sum = unsafe { hsum256_pd_eigen(v_sum) };
+    while j < n {
+        sum += z2[j] / (d[j] - mid);
+        j += 1;
+    }
+    sum
+}
+
+/// Fill `col_buf[j] = if diff == 0 { 1.0 } else { z_tilde[j] / diff }` where
+/// `diff = (d_act[j] - d_orig) - tau_c`, returning `sum_j col_buf[j]^2`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn build_u_col_f64_avx2(
+    d_act: &[f64],
+    z_tilde: &[f64],
+    d_orig: f64,
+    tau_c: f64,
+    col_buf: &mut [f64],
+) -> f64 {
+    use core::arch::x86_64::*;
+    let k = d_act.len();
+    let v_orig = _mm256_set1_pd(d_orig);
+    let v_tau = _mm256_set1_pd(tau_c);
+    let v_zero = _mm256_setzero_pd();
+    let v_one = _mm256_set1_pd(1.0);
+    let mut v_nsq = _mm256_setzero_pd();
+    let dp = d_act.as_ptr();
+    let zp = z_tilde.as_ptr();
+    let cp = col_buf.as_mut_ptr();
+    let mut j = 0usize;
+    while j + 4 <= k {
+        unsafe {
+            let vd = _mm256_loadu_pd(dp.add(j));
+            let vz = _mm256_loadu_pd(zp.add(j));
+            let diff = _mm256_sub_pd(_mm256_sub_pd(vd, v_orig), v_tau);
+            let is_zero = _mm256_cmp_pd::<_CMP_EQ_OQ>(diff, v_zero);
+            let safe_diff = _mm256_blendv_pd(diff, v_one, is_zero);
+            let raw = _mm256_div_pd(vz, safe_diff);
+            let val = _mm256_blendv_pd(raw, v_one, is_zero);
+            _mm256_storeu_pd(cp.add(j), val);
+            v_nsq = _mm256_fmadd_pd(val, val, v_nsq);
+        }
+        j += 4;
+    }
+    let mut norm_sq = unsafe { hsum256_pd_eigen(v_nsq) };
+    while j < k {
+        let diff = (d_act[j] - d_orig) - tau_c;
+        let val = if diff == 0.0 { 1.0 } else { z_tilde[j] / diff };
+        col_buf[j] = val;
+        norm_sq += val * val;
+        j += 1;
+    }
+    norm_sq
+}
+
+#[inline]
+fn build_u_col_f64(
+    d_act: &[f64],
+    z_tilde: &[f64],
+    d_orig: f64,
+    tau_c: f64,
+    col_buf: &mut [f64],
+    use_avx2: bool,
+) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 && d_act.len() >= 8 {
+        // SAFETY: caller verified AVX2 + FMA.
+        return unsafe { build_u_col_f64_avx2(d_act, z_tilde, d_orig, tau_c, col_buf) };
+    }
+    let _ = use_avx2;
+    let mut norm_sq = 0.0f64;
+    for j in 0..d_act.len() {
+        let diff = (d_act[j] - d_orig) - tau_c;
+        let val = if diff == 0.0 { 1.0 } else { z_tilde[j] / diff };
+        col_buf[j] = val;
+        norm_sq += val * val;
+    }
+    norm_sq
+}
+
+#[inline]
+fn has_avx2_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+fn solve_secular_root(
+    d: &[f64],
+    z2: &[f64],
+    sigma: f64,
+    i: usize,
+    root_eps: f64,
+    use_avx2: bool,
+) -> (usize, f64) {
     let k = d.len();
-    let eps = f64::EPSILON;
+    let eps = root_eps;
 
     if i + 1 < k {
         // Interior root in (d[i], d[i+1]).
         let mid = 0.5 * (d[i] + d[i + 1]);
-        let mut f_mid = 1.0f64;
-        for j in 0..k {
-            f_mid += sigma * z2[j] / (d[j] - mid);
-        }
+        let mid_sum = {
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 && k >= 8 {
+                // SAFETY: caller verified AVX2 + FMA.
+                unsafe { eval_secular_f_mid_avx2(d, z2, mid) }
+            } else {
+                let mut s = 0.0f64;
+                for j in 0..k {
+                    s += z2[j] / (d[j] - mid);
+                }
+                s
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let mut s = 0.0f64;
+                for j in 0..k {
+                    s += z2[j] / (d[j] - mid);
+                }
+                s
+            }
+        };
+        let f_mid = 1.0 + sigma * mid_sum;
 
         let (origin, mut lo, mut hi) = if f_mid >= 0.0 {
             // Root in (d[i], mid], shift to d[i].
@@ -1648,10 +1850,6 @@ fn solve_secular_root(d: &[f64], z2: &[f64], sigma: f64, i: usize) -> (usize, f6
         } else {
             let c = f_mid - sigma * (z2[i] / (d[i] - mid) + z2[i + 1] / (d[i + 1] - mid));
             let gap = d[i + 1] - d[i];
-            // Shift relative to d[i+1]: u = lambda - d[i+1] in (-gap/2, 0).
-            // c + sigma*z2[i]/(-gap - u) + sigma*z2[i+1]/(-u) = 0
-            // => c*u*(gap + u) - sigma*z2[i]*u - sigma*z2[i+1]*(gap + u) = 0
-            // => c*u^2 + (c*gap - sigma*(z2[i] + z2[i+1]))*u - sigma*z2[i+1]*gap = 0
             let a = c;
             let b = c * gap - sigma * (z2[i] + z2[i + 1]);
             let cc = -sigma * z2[i + 1] * gap;
@@ -1668,26 +1866,14 @@ fn solve_secular_root(d: &[f64], z2: &[f64], sigma: f64, i: usize) -> (usize, f6
             }
         }
 
+        let (d_lo, d_hi) = d.split_at(i + 1);
+        let (z_lo, z_hi) = z2.split_at(i + 1);
         for _ in 0..80 {
-            let mut psi = 0.0f64;
-            let mut dpsi = 0.0f64;
-            for j in 0..=i {
-                let inv = 1.0 / ((d[j] - d_orig) - tau);
-                let t = z2[j] * inv;
-                psi += t;
-                dpsi += t * inv;
-            }
+            let (mut psi, mut dpsi) = eval_secular_sum(d_lo, z_lo, d_orig, tau, use_avx2);
             psi *= sigma;
             dpsi *= sigma;
 
-            let mut phi = 0.0f64;
-            let mut dphi = 0.0f64;
-            for j in (i + 1)..k {
-                let inv = 1.0 / ((d[j] - d_orig) - tau);
-                let t = z2[j] * inv;
-                phi += t;
-                dphi += t * inv;
-            }
+            let (mut phi, mut dphi) = eval_secular_sum(d_hi, z_hi, d_orig, tau, use_avx2);
             phi *= sigma;
             dphi *= sigma;
 
@@ -1710,7 +1896,7 @@ fn solve_secular_root(d: &[f64], z2: &[f64], sigma: f64, i: usize) -> (usize, f6
             let b_rat = d1 * d1 * dphi;
             let c_rat = f - d0 * dpsi - d1 * dphi;
 
-            let qb = c_rat * (d0 + d1) + a_rat + b_rat; // quadratic: c_rat * eta^2 - qb * eta + qc = 0
+            let qb = c_rat * (d0 + d1) + a_rat + b_rat;
             let qc = d0 * d1 * f;
             let disc = (qb * qb - 4.0 * c_rat * qc).max(0.0).sqrt();
             let eta = if c_rat == 0.0 {
@@ -1745,15 +1931,12 @@ fn solve_secular_root(d: &[f64], z2: &[f64], sigma: f64, i: usize) -> (usize, f6
         let d_orig = d[origin];
         let mut lo = (sigma * z2[origin]).max(0.0);
         let mut hi = sigma;
-        // Ensure lo is strictly valid if z2[origin] == 1.0 (k == 1).
         if k == 1 {
             return (origin, sigma);
         }
 
-        // Initial guess from 2-pole model using d[k-2] and d[k-1] if k >= 2.
         let mut tau = 0.5 * (lo + hi);
         let gap = d[k - 1] - d[k - 2];
-        // 1 - sigma*z2[k-1]/u - sigma*(1-z2[k-1])/(u + gap) = 0
         let sum_rest = (1.0 - z2[k - 1]).max(0.0);
         let b = gap - sigma;
         let cc = -sigma * z2[k - 1] * gap;
@@ -1768,14 +1951,7 @@ fn solve_secular_root(d: &[f64], z2: &[f64], sigma: f64, i: usize) -> (usize, f6
         }
 
         for _ in 0..80 {
-            let mut psi = 0.0f64;
-            let mut dpsi = 0.0f64;
-            for j in 0..k {
-                let inv = 1.0 / ((d[j] - d_orig) - tau);
-                let t = z2[j] * inv;
-                psi += t;
-                dpsi += t * inv;
-            }
+            let (mut psi, mut dpsi) = eval_secular_sum(d, z2, d_orig, tau, use_avx2);
             psi *= sigma;
             dpsi *= sigma;
 
@@ -2537,6 +2713,352 @@ fn matmul_cpu_f32(
     c
 }
 
+/// Column-major CPU `f32` BLAS-3 GEMM block:
+/// `C_slab (m x col_count, ld = ldc) = alpha * op(A) * op(B)[:, col_start..col_start+col_count] + beta * C_slab`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gemm_cpu_f32_block_avx2(
+    trans_a: bool,
+    trans_b: bool,
+    m: usize,
+    k: usize,
+    alpha: f32,
+    a: &[f32],
+    lda: usize,
+    b: &[f32],
+    ldb: usize,
+    beta: f32,
+    col_start: usize,
+    col_count: usize,
+    c_out: &mut [f32],
+    ldc: usize,
+) {
+    use std::arch::x86_64::*;
+
+    // Scale or zero C_slab once up front.
+    if beta == 0.0 {
+        for lj in 0..col_count {
+            c_out[lj * ldc..lj * ldc + m].fill(0.0);
+        }
+    } else if beta != 1.0 {
+        let v_beta = _mm256_set1_ps(beta);
+        for lj in 0..col_count {
+            let col = &mut c_out[lj * ldc..lj * ldc + m];
+            let mut i = 0usize;
+            while i + 8 <= m {
+                unsafe {
+                    let ptr = col.as_mut_ptr().add(i);
+                    _mm256_storeu_ps(ptr, _mm256_mul_ps(_mm256_loadu_ps(ptr), v_beta));
+                }
+                i += 8;
+            }
+            while i < m {
+                col[i] *= beta;
+                i += 1;
+            }
+        }
+    }
+    if k == 0 || alpha == 0.0 {
+        return;
+    }
+
+    const KB: usize = 64;
+    const NB: usize = 64;
+    let mut a_pack = [0.0f32; 16 * KB];
+    let mut b_pack = [0.0f32; NB * KB];
+
+    let mut p0 = 0usize;
+    while p0 < k {
+        let pb = (k - p0).min(KB);
+
+        let mut j0_blk = 0usize;
+        while j0_blk < col_count {
+            let jb = (col_count - j0_blk).min(NB);
+            // Pack `alpha * op(B)[p0..p0+pb, col_start+j0_blk..+jb]` into contiguous `b_pack[lj * pb + lp]`.
+            if !trans_b {
+                for lj in 0..jb {
+                    let j = col_start + j0_blk + lj;
+                    let src = &b[j * ldb + p0..j * ldb + p0 + pb];
+                    let dst = &mut b_pack[lj * pb..(lj + 1) * pb];
+                    if alpha == 1.0 {
+                        dst.copy_from_slice(src);
+                    } else {
+                        for lp in 0..pb {
+                            dst[lp] = src[lp] * alpha;
+                        }
+                    }
+                }
+            } else {
+                for lj in 0..jb {
+                    let j = col_start + j0_blk + lj;
+                    let dst = &mut b_pack[lj * pb..(lj + 1) * pb];
+                    for lp in 0..pb {
+                        dst[lp] = b[(p0 + lp) * ldb + j] * alpha;
+                    }
+                }
+            }
+
+            let mut i = 0usize;
+            while i + 16 <= m {
+                if !trans_a {
+                    for lp in 0..pb {
+                        let src = unsafe { a.as_ptr().add((p0 + lp) * lda + i) };
+                        let dst = unsafe { a_pack.as_mut_ptr().add(lp * 16) };
+                        unsafe {
+                            _mm256_storeu_ps(dst, _mm256_loadu_ps(src));
+                            _mm256_storeu_ps(dst.add(8), _mm256_loadu_ps(src.add(8)));
+                        }
+                    }
+                } else {
+                    for lp in 0..pb {
+                        let dst = &mut a_pack[lp * 16..(lp + 1) * 16];
+                        for r in 0..16 {
+                            dst[r] = a[(i + r) * lda + (p0 + lp)];
+                        }
+                    }
+                }
+
+                let mut lj = 0usize;
+                while lj + 4 <= jb {
+                    let b0 = &b_pack[lj * pb..(lj + 1) * pb];
+                    let b1 = &b_pack[(lj + 1) * pb..(lj + 2) * pb];
+                    let b2 = &b_pack[(lj + 2) * pb..(lj + 3) * pb];
+                    let b3 = &b_pack[(lj + 3) * pb..(lj + 4) * pb];
+                    unsafe {
+                        let c0 = c_out.as_mut_ptr().add((j0_blk + lj) * ldc + i);
+                        let c1 = c_out.as_mut_ptr().add((j0_blk + lj + 1) * ldc + i);
+                        let c2 = c_out.as_mut_ptr().add((j0_blk + lj + 2) * ldc + i);
+                        let c3 = c_out.as_mut_ptr().add((j0_blk + lj + 3) * ldc + i);
+
+                        let mut v00 = _mm256_loadu_ps(c0);
+                        let mut v10 = _mm256_loadu_ps(c0.add(8));
+                        let mut v01 = _mm256_loadu_ps(c1);
+                        let mut v11 = _mm256_loadu_ps(c1.add(8));
+                        let mut v02 = _mm256_loadu_ps(c2);
+                        let mut v12 = _mm256_loadu_ps(c2.add(8));
+                        let mut v03 = _mm256_loadu_ps(c3);
+                        let mut v13 = _mm256_loadu_ps(c3.add(8));
+
+                        for lp in 0..pb {
+                            let ap = a_pack.as_ptr().add(lp * 16);
+                            let va0 = _mm256_loadu_ps(ap);
+                            let va1 = _mm256_loadu_ps(ap.add(8));
+                            let vb0 = _mm256_set1_ps(b0[lp]);
+                            let vb1 = _mm256_set1_ps(b1[lp]);
+                            let vb2 = _mm256_set1_ps(b2[lp]);
+                            let vb3 = _mm256_set1_ps(b3[lp]);
+                            v00 = _mm256_fmadd_ps(va0, vb0, v00);
+                            v10 = _mm256_fmadd_ps(va1, vb0, v10);
+                            v01 = _mm256_fmadd_ps(va0, vb1, v01);
+                            v11 = _mm256_fmadd_ps(va1, vb1, v11);
+                            v02 = _mm256_fmadd_ps(va0, vb2, v02);
+                            v12 = _mm256_fmadd_ps(va1, vb2, v12);
+                            v03 = _mm256_fmadd_ps(va0, vb3, v03);
+                            v13 = _mm256_fmadd_ps(va1, vb3, v13);
+                        }
+
+                        _mm256_storeu_ps(c0, v00);
+                        _mm256_storeu_ps(c0.add(8), v10);
+                        _mm256_storeu_ps(c1, v01);
+                        _mm256_storeu_ps(c1.add(8), v11);
+                        _mm256_storeu_ps(c2, v02);
+                        _mm256_storeu_ps(c2.add(8), v12);
+                        _mm256_storeu_ps(c3, v03);
+                        _mm256_storeu_ps(c3.add(8), v13);
+                    }
+                    lj += 4;
+                }
+                while lj < jb {
+                    let bj = &b_pack[lj * pb..(lj + 1) * pb];
+                    unsafe {
+                        let cj = c_out.as_mut_ptr().add((j0_blk + lj) * ldc + i);
+                        let mut v0 = _mm256_loadu_ps(cj);
+                        let mut v1 = _mm256_loadu_ps(cj.add(8));
+                        for (lp, &bval) in bj.iter().enumerate() {
+                            let ap = a_pack.as_ptr().add(lp * 16);
+                            let vb = _mm256_set1_ps(bval);
+                            v0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap), vb, v0);
+                            v1 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(8)), vb, v1);
+                        }
+                        _mm256_storeu_ps(cj, v0);
+                        _mm256_storeu_ps(cj.add(8), v1);
+                    }
+                    lj += 1;
+                }
+                i += 16;
+            }
+
+            if i + 8 <= m {
+                if !trans_a {
+                    for lp in 0..pb {
+                        let src = unsafe { a.as_ptr().add((p0 + lp) * lda + i) };
+                        let dst = unsafe { a_pack.as_mut_ptr().add(lp * 8) };
+                        unsafe {
+                            _mm256_storeu_ps(dst, _mm256_loadu_ps(src));
+                        }
+                    }
+                } else {
+                    for lp in 0..pb {
+                        let dst = &mut a_pack[lp * 8..(lp + 1) * 8];
+                        for r in 0..8 {
+                            dst[r] = a[(i + r) * lda + (p0 + lp)];
+                        }
+                    }
+                }
+                for lj in 0..jb {
+                    let bj = &b_pack[lj * pb..(lj + 1) * pb];
+                    unsafe {
+                        let cj = c_out.as_mut_ptr().add((j0_blk + lj) * ldc + i);
+                        let mut v0 = _mm256_loadu_ps(cj);
+                        for (lp, &bval) in bj.iter().enumerate() {
+                            let ap = a_pack.as_ptr().add(lp * 8);
+                            v0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap), _mm256_set1_ps(bval), v0);
+                        }
+                        _mm256_storeu_ps(cj, v0);
+                    }
+                }
+                i += 8;
+            }
+
+            if i < m {
+                for lj in 0..jb {
+                    let bj = &b_pack[lj * pb..(lj + 1) * pb];
+                    let cj = &mut c_out[(j0_blk + lj) * ldc..(j0_blk + lj) * ldc + m];
+                    if !trans_a {
+                        for (lp, &bval) in bj.iter().enumerate() {
+                            let a_col = &a[(p0 + lp) * lda..(p0 + lp) * lda + m];
+                            for ii in i..m {
+                                cj[ii] += a_col[ii] * bval;
+                            }
+                        }
+                    } else {
+                        for ii in i..m {
+                            let a_row = &a[ii * lda + p0..ii * lda + p0 + pb];
+                            let mut acc = cj[ii];
+                            for lp in 0..pb {
+                                acc += a_row[lp] * bj[lp];
+                            }
+                            cj[ii] = acc;
+                        }
+                    }
+                }
+            }
+
+            j0_blk += jb;
+        }
+        p0 += pb;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemm_cpu_f32_block(
+    trans_a: bool,
+    trans_b: bool,
+    m: usize,
+    k: usize,
+    alpha: f32,
+    a: &[f32],
+    lda: usize,
+    b: &[f32],
+    ldb: usize,
+    beta: f32,
+    col_start: usize,
+    col_count: usize,
+    c_out: &mut [f32],
+    ldc: usize,
+) {
+    if m == 0 || col_count == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        // SAFETY: runtime check verified AVX2 + FMA.
+        unsafe {
+            gemm_cpu_f32_block_avx2(
+                trans_a, trans_b, m, k, alpha, a, lda, b, ldb, beta, col_start, col_count, c_out,
+                ldc,
+            );
+        }
+        return;
+    }
+    for lj in 0..col_count {
+        let j = col_start + lj;
+        let c_col = &mut c_out[lj * ldc..lj * ldc + m];
+        if beta == 0.0 {
+            c_col.fill(0.0);
+        } else if beta != 1.0 {
+            for v in c_col.iter_mut() {
+                *v *= beta;
+            }
+        }
+        if k == 0 || alpha == 0.0 {
+            continue;
+        }
+        for p in 0..k {
+            let bpj = if !trans_b {
+                b[j * ldb + p]
+            } else {
+                b[p * ldb + j]
+            } * alpha;
+            if bpj != 0.0 {
+                if !trans_a {
+                    let a_col = &a[p * lda..p * lda + m];
+                    for i in 0..m {
+                        c_col[i] += a_col[i] * bpj;
+                    }
+                } else {
+                    for i in 0..m {
+                        c_col[i] += a[i * lda + p] * bpj;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Multi-core L1-packed AVX2 column-major `f32` GEMM:
+/// `C (m x n, ld = ldc) = alpha * op(A) * op(B) + beta * C`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_cpu_f32(
+    trans_a: Transpose,
+    trans_b: Transpose,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f32,
+    a: &[f32],
+    lda: usize,
+    b: &[f32],
+    ldb: usize,
+    beta: f32,
+    c: &mut [f32],
+    ldc: usize,
+    pool: Option<&StedcPool>,
+) {
+    if m == 0 || n == 0 {
+        return;
+    }
+    let ta = trans_a != Transpose::NoTrans;
+    let tb = trans_b != Transpose::NoTrans;
+    if let Some(pool) = pool.filter(|p| p.n_workers > 1 && n >= 16 && m * n * k.max(1) >= 65_536) {
+        let n_chunks = (pool.n_workers * 2).min(n / 4).max(1);
+        let cols_per = n.div_ceil(n_chunks);
+        let min_len = (n - 1) * ldc + m;
+        let active_len = min_len.min(c.len());
+        let c_active = &mut c[..active_len];
+        pool.parallel_chunks_mut(c_active, cols_per * ldc, |elem_start, chunk| {
+            let col_start = elem_start / ldc;
+            let col_count = (n - col_start).min(cols_per);
+            gemm_cpu_f32_block(
+                ta, tb, m, k, alpha, a, lda, b, ldb, beta, col_start, col_count, chunk, ldc,
+            );
+        });
+    } else {
+        gemm_cpu_f32_block(ta, tb, m, k, alpha, a, lda, b, ldb, beta, 0, n, c, ldc);
+    }
+}
+
 /// Build permuted block-diagonal `Q_p (n x n)` directly in GPU VRAM from child eigenvector
 /// matrices `q1 (n1 x n1)` and `q2 (n2 x n2)` using column permutation `perm`.
 #[cube(launch_unchecked)]
@@ -2938,8 +3460,78 @@ fn stedc_assemble_q_from_qp_kernel<F: Float>(
     }
 }
 
-/// Compute Gu–Eisenstat Löwner weights `z_tilde[0..k]` with contiguous shifted-root arrays and
-/// pairwise numerator/denominator batching (2x fewer FP64 divisions, zero indirect lookups).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn compute_loewner_z_chunk_avx2(
+    d_act: &[f64],
+    z_act: &[f64],
+    root_d_orig: &[f64],
+    root_tau: &[f64],
+    sigma_hat: f64,
+    start: usize,
+    out: &mut [f64],
+) {
+    use core::arch::x86_64::*;
+    let k = d_act.len();
+    let d_last = root_d_orig[k - 1];
+    let t_last = root_tau[k - 1];
+    let dp = d_act.as_ptr();
+    let rdp = root_d_orig.as_ptr();
+    let rtp = root_tau.as_ptr();
+    let v_one = _mm256_set1_pd(1.0);
+
+    for (local, slot) in out.iter_mut().enumerate() {
+        let j = start + local;
+        let dj = d_act[j];
+        let v_dj = _mm256_set1_pd(dj);
+        let mut prod = ((d_last - dj) + t_last) / sigma_hat;
+        let mut v_prod = v_one;
+
+        let mut r = 0usize;
+        while r + 4 <= j {
+            unsafe {
+                let rd = _mm256_loadu_pd(rdp.add(r));
+                let rt = _mm256_loadu_pd(rtp.add(r));
+                let da = _mm256_loadu_pd(dp.add(r));
+                let num = _mm256_add_pd(_mm256_sub_pd(rd, v_dj), rt);
+                let den = _mm256_sub_pd(da, v_dj);
+                v_prod = _mm256_mul_pd(v_prod, _mm256_div_pd(num, den));
+            }
+            r += 4;
+        }
+        while r < j {
+            prod *= ((root_d_orig[r] - dj) + root_tau[r]) / (d_act[r] - dj);
+            r += 1;
+        }
+
+        let mut r2 = j + 1;
+        while r2 + 4 <= k {
+            unsafe {
+                let rd = _mm256_loadu_pd(rdp.add(r2 - 1));
+                let rt = _mm256_loadu_pd(rtp.add(r2 - 1));
+                let da = _mm256_loadu_pd(dp.add(r2));
+                let num = _mm256_add_pd(_mm256_sub_pd(rd, v_dj), rt);
+                let den = _mm256_sub_pd(da, v_dj);
+                v_prod = _mm256_mul_pd(v_prod, _mm256_div_pd(num, den));
+            }
+            r2 += 4;
+        }
+        while r2 < k {
+            prod *= ((root_d_orig[r2 - 1] - dj) + root_tau[r2 - 1]) / (d_act[r2] - dj);
+            r2 += 1;
+        }
+
+        let lo = _mm256_castpd256_pd128(v_prod);
+        let hi = _mm256_extractf128_pd(v_prod, 1);
+        let p2 = _mm_mul_pd(lo, hi);
+        let p1 = _mm_mul_sd(p2, _mm_unpackhi_pd(p2, p2));
+        prod *= _mm_cvtsd_f64(p1);
+        *slot = prod.max(0.0).sqrt().copysign(z_act[j]);
+    }
+}
+
+/// Compute Gu–Eisenstat Löwner weights `z_tilde[0..k]` with 4-wide AVX2 vectorization (falling
+/// back to pairwise-batched scalar on non-AVX2 targets).
 fn compute_loewner_z_tilde(
     d_act: &[f64],
     z_act: &[f64],
@@ -2950,7 +3542,25 @@ fn compute_loewner_z_tilde(
 ) -> Vec<f64> {
     let k = d_act.len();
     let mut z_tilde = vec![0.0f64; k];
+    let use_avx2 = has_avx2_fma();
     let compute_z_chunk = |start: usize, out: &mut [f64]| {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 && k >= 16 {
+            // SAFETY: runtime feature check verified AVX2 + FMA.
+            unsafe {
+                compute_loewner_z_chunk_avx2(
+                    d_act,
+                    z_act,
+                    root_d_orig,
+                    root_tau,
+                    sigma_hat,
+                    start,
+                    out,
+                );
+            }
+            return;
+        }
+        let _ = use_avx2;
         let d_last = root_d_orig[k - 1];
         let t_last = root_tau[k - 1];
         for (local, slot) in out.iter_mut().enumerate() {
@@ -3158,10 +3768,13 @@ fn cuppen_merge_cpu(
     let mut d_p: Vec<f64> = perm.iter().map(|&idx| d_all[idx]).collect();
     let mut z_p: Vec<f64> = perm.iter().map(|&idx| z_all[idx]).collect();
 
+    let defl_eps = f64::EPSILON;
+    let root_eps = f64::EPSILON;
+    let use_avx2 = has_avx2_fma();
     let max_d = d_p.iter().fold(0.0f64, |acc, &v| acc.max(v.abs()));
     let z_norm = z_p.iter().map(|&v| v * v).sum::<f64>().sqrt();
     let scale = max_d.max(sigma_raw * z_norm * z_norm).max(1e-300);
-    let tol = 8.0 * f64::EPSILON * scale;
+    let tol = 8.0 * defl_eps * scale;
 
     let mut q_p = vec![0.0f64; n * n];
     let mut col_type: Vec<u8> = perm
@@ -3201,7 +3814,7 @@ fn cuppen_merge_cpu(
     let mut is_deflated = vec![false; n];
     let mut active: Vec<usize> = Vec::with_capacity(n);
     for i in 0..n {
-        if (sigma_raw * z_p[i].abs()).abs() <= tol || z_p[i].abs() <= 8.0 * f64::EPSILON * z_norm {
+        if (sigma_raw * z_p[i].abs()).abs() <= tol || z_p[i].abs() <= 8.0 * defl_eps * z_norm {
             is_deflated[i] = true;
             continue;
         }
@@ -3299,13 +3912,14 @@ fn cuppen_merge_cpu(
         pool.parallel_chunks_mut(&mut roots, chunk, |start, out| {
             for (local, slot) in out.iter_mut().enumerate() {
                 let i = start + local;
-                let (orig, tau) = solve_secular_root(d_ref, z2_ref, sigma_hat, i);
+                let (orig, tau) =
+                    solve_secular_root(d_ref, z2_ref, sigma_hat, i, root_eps, use_avx2);
                 *slot = (orig, tau, d_ref[orig] + tau);
             }
         });
     } else {
         for (i, slot) in roots.iter_mut().enumerate() {
-            let (orig, tau) = solve_secular_root(&d_act, &z2_hat, sigma_hat, i);
+            let (orig, tau) = solve_secular_root(&d_act, &z2_hat, sigma_hat, i, root_eps, use_avx2);
             *slot = (orig, tau, d_act[orig] + tau);
         }
     }
@@ -3411,13 +4025,8 @@ fn cuppen_merge_cpu(
                     for col in col_start..col_end {
                         let d_orig = rd_ref[col];
                         let tau_c = rt_ref[col];
-                        let mut norm_sq = 0.0f64;
-                        for j in 0..k {
-                            let diff = (d_ref[j] - d_orig) - tau_c;
-                            let val = if diff == 0.0 { 1.0 } else { zt_ref[j] / diff };
-                            col_buf[j] = val;
-                            norm_sq += val * val;
-                        }
+                        let norm_sq =
+                            build_u_col_f64(d_ref, zt_ref, d_orig, tau_c, &mut col_buf, use_avx2);
                         let inv_n = 1.0 / norm_sq.sqrt().max(1e-300);
                         // SAFETY: distinct `col` slabs across chunks `ci`.
                         unsafe {
@@ -3441,13 +4050,8 @@ fn cuppen_merge_cpu(
                 for col in 0..k_out {
                     let d_orig = root_d_orig[col];
                     let tau_c = root_tau[col];
-                    let mut norm_sq = 0.0f64;
-                    for j in 0..k {
-                        let diff = (d_act[j] - d_orig) - tau_c;
-                        let val = if diff == 0.0 { 1.0 } else { z_tilde[j] / diff };
-                        col_buf[j] = val;
-                        norm_sq += val * val;
-                    }
+                    let norm_sq =
+                        build_u_col_f64(&d_act, &z_tilde, d_orig, tau_c, &mut col_buf, use_avx2);
                     let inv_n = 1.0 / norm_sq.sqrt().max(1e-300);
                     let ut_base = col * k_top;
                     for (p, &j) in top_rows.iter().enumerate() {
@@ -3591,13 +4195,8 @@ fn cuppen_merge_cpu(
                 for col in col_start..col_end {
                     let d_orig = rd_ref[col];
                     let tau_c = rt_ref[col];
-                    let mut norm_sq = 0.0f64;
-                    for j in 0..k {
-                        let diff = (d_ref[j] - d_orig) - tau_c;
-                        let val = if diff == 0.0 { 1.0 } else { zt_ref[j] / diff };
-                        col_buf[j] = val;
-                        norm_sq += val * val;
-                    }
+                    let norm_sq =
+                        build_u_col_f64(d_ref, zt_ref, d_orig, tau_c, &mut col_buf, use_avx2);
                     let inv_n = 1.0 / norm_sq.sqrt().max(1e-300);
                     // SAFETY: distinct `col` slabs across chunks `ci`.
                     unsafe {
@@ -3621,13 +4220,8 @@ fn cuppen_merge_cpu(
             for col in 0..k_out {
                 let d_orig = root_d_orig[col];
                 let tau_c = root_tau[col];
-                let mut norm_sq = 0.0f64;
-                for j in 0..k {
-                    let diff = (d_act[j] - d_orig) - tau_c;
-                    let val = if diff == 0.0 { 1.0 } else { z_tilde[j] / diff };
-                    col_buf[j] = val;
-                    norm_sq += val * val;
-                }
+                let norm_sq =
+                    build_u_col_f64(&d_act, &z_tilde, d_orig, tau_c, &mut col_buf, use_avx2);
                 let inv_n = 1.0 / norm_sq.sqrt().max(1e-300);
                 let ut_base = col * k_top;
                 for (p, &j) in top_rows.iter().enumerate() {
@@ -3904,10 +4498,16 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
         Vec::new()
     };
 
+    let is_f64 = core::any::TypeId::of::<F>() == core::any::TypeId::of::<f64>();
+    let is_f32 = core::any::TypeId::of::<F>() == core::any::TypeId::of::<f32>();
+    let defl_eps = f64::EPSILON;
+    let root_eps = f64::EPSILON;
+    let use_avx2 = has_avx2_fma();
+
     let max_d = d_p.iter().fold(0.0f64, |acc, &v| acc.max(v.abs()));
     let z_norm = z_p.iter().map(|&v| v * v).sum::<f64>().sqrt();
     let scale = max_d.max(sigma_raw * z_norm * z_norm).max(1e-300);
-    let tol = 8.0 * f64::EPSILON * scale;
+    let tol = 8.0 * defl_eps * scale;
 
     // Deflation pass recording Givens rotations `(col_a, col_b, c, s)` for GPU replay.
     let mut is_deflated = vec![false; n];
@@ -3916,7 +4516,7 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
     let mut rot_cs: Vec<f64> = Vec::new();
 
     for i in 0..n {
-        if (sigma_raw * z_p[i].abs()).abs() <= tol || z_p[i].abs() <= 8.0 * f64::EPSILON * z_norm {
+        if (sigma_raw * z_p[i].abs()).abs() <= tol || z_p[i].abs() <= 8.0 * defl_eps * z_norm {
             is_deflated[i] = true;
             continue;
         }
@@ -4086,6 +4686,12 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
         None
     };
 
+    // Kick CUDA/HIP command stream now so `stedc_build_qp` + `stedc_gather_q_half` overlap with
+    // host secular root-finding and Loewner `z_tilde` (avoid splitting Vulkan/WGSL command buffers).
+    if crate::context::is_cuda_or_hip(client) {
+        let _ = client.flush();
+    }
+
     // Solve active scaled secular subproblem in f64 on host worker pool.
     let mut d_act = Vec::with_capacity(k);
     let mut z_act = Vec::with_capacity(k);
@@ -4111,13 +4717,14 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
         pool.parallel_chunks_mut(&mut roots, chunk, |start, out| {
             for (local, slot) in out.iter_mut().enumerate() {
                 let i = start + local;
-                let (orig, tau) = solve_secular_root(d_ref, z2_ref, sigma_hat, i);
+                let (orig, tau) =
+                    solve_secular_root(d_ref, z2_ref, sigma_hat, i, root_eps, use_avx2);
                 *slot = (orig, tau, d_ref[orig] + tau);
             }
         });
     } else {
         for (i, slot) in roots.iter_mut().enumerate() {
-            let (orig, tau) = solve_secular_root(&d_act, &z2_hat, sigma_hat, i);
+            let (orig, tau) = solve_secular_root(&d_act, &z2_hat, sigma_hat, i, root_eps, use_avx2);
             *slot = (orig, tau, d_act[orig] + tau);
         }
     }
@@ -4221,10 +4828,10 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
         Vec::new()
     };
 
-    let is_f64 = core::any::TypeId::of::<F>() == core::any::TypeId::of::<f64>();
-    let is_f32 = core::any::TypeId::of::<F>() == core::any::TypeId::of::<f32>();
+    // Consumer GPUs (e.g. RTX 4090) have 1/64-rate FP64 units; for `f32` merges up to `k <= 1024`,
+    // multi-core 4-wide AVX2 FP64 `build_u_col_f64` + tiny f32 upload beats GPU FP64 U-build by 4-8x!
     let use_gpu_u_build =
-        is_f64 || (is_f32 && crate::context::client_supports_float::<f64>(client));
+        is_f64 || (is_f32 && crate::context::client_supports_float::<f64>(client) && k > 1024);
 
     let (u_top_h, u_bot_h) = if k_out == 0 {
         (None, None)
@@ -4304,8 +4911,11 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
                 );
             }
         }
-        // Compute the two scalar boundary rows on CPU if non-root.
+        // Compute the two scalar boundary rows on CPU if non-root (overlaps with GPU U-build on CUDA/HIP).
         if need_boundary_rows {
+            if crate::context::is_cuda_or_hip(client) {
+                let _ = client.flush();
+            }
             let d_ref = &d_act;
             let zt_ref = &z_tilde;
             let rd_ref = &root_d_orig;
@@ -4318,16 +4928,16 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
             pool.parallel_for(k_out.div_ceil(chunk), |ci| {
                 let start = ci * chunk;
                 let end = (start + chunk).min(k_out);
+                let mut col_buf = vec![0.0f64; k];
                 for col in start..end {
                     let d_orig = rd_ref[col];
                     let tau_c = rt_ref[col];
-                    let mut norm_sq = 0.0f64;
+                    let norm_sq =
+                        build_u_col_f64(d_ref, zt_ref, d_orig, tau_c, &mut col_buf, use_avx2);
                     let mut f_sum = 0.0f64;
                     let mut l_sum = 0.0f64;
                     for j in 0..k {
-                        let diff = (d_ref[j] - d_orig) - tau_c;
-                        let val = if diff == 0.0 { 1.0 } else { zt_ref[j] / diff };
-                        norm_sq += val * val;
+                        let val = col_buf[j];
                         f_sum += fa_ref[j] * val;
                         l_sum += la_ref[j] * val;
                     }
@@ -4345,8 +4955,7 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
             if k_bot > 0 { Some(ub_h) } else { None },
         )
     } else {
-        // Fallback for non-f64 GPUs (e.g. WebGPU/WGSL): compute normalized U columns in f64 on
-        // host pool and store directly into 4-aligned zero-padded f32 buffers.
+        // Multi-core 4-wide AVX2 FP64 U-column build into 4-aligned zero-padded f32 buffers.
         let mut u_top_f = vec![0.0f32; k_top_pad * k_out_pad];
         let mut u_bot_f = vec![0.0f32; k_bot_pad * k_out_pad];
         let d_ref = &d_act;
@@ -4371,13 +4980,7 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
                 let col = col_start + lc;
                 let d_orig = rd_ref[col];
                 let tau_c = rt_ref[col];
-                let mut norm_sq = 0.0f64;
-                for j in 0..k {
-                    let diff = (d_ref[j] - d_orig) - tau_c;
-                    let val = if diff == 0.0 { 1.0 } else { zt_ref[j] / diff };
-                    col_buf[j] = val;
-                    norm_sq += val * val;
-                }
+                let norm_sq = build_u_col_f64(d_ref, zt_ref, d_orig, tau_c, &mut col_buf, use_avx2);
                 let inv_n = 1.0 / norm_sq.sqrt().max(1e-300);
                 // SAFETY: distinct `col` slabs per chunk `ci`.
                 unsafe {
@@ -4614,6 +5217,7 @@ fn run_cuppen_tree<F: Float + CubeElement + num_traits::Float>(
 
     // Internal levels 1 ..= root_height.
     let gpu_gemm_threshold = stedc_gpu_gemm_threshold(client);
+    let is_f32 = core::mem::size_of::<F>() == 4;
     for (lvl_idx, level_nodes) in levels.iter().enumerate().skip(1) {
         let is_root_level = lvl_idx == root_height;
         let max_n1 = level_nodes
@@ -4647,7 +5251,7 @@ fn run_cuppen_tree<F: Float + CubeElement + num_traits::Float>(
             } else {
                 // Fine-grained intra-node CPU parallelism.
                 let root_top_k = if is_root_level { top_k_cfg } else { None };
-                let emit_f32 = is_root_level && allow_root_f32 && core::mem::size_of::<F>() == 4;
+                let emit_f32 = is_root_level && allow_root_f32 && is_f32;
                 for &id in level_nodes {
                     let node = &nodes[id];
                     let n1 = node.len / 2;
@@ -4972,7 +5576,103 @@ fn syevd_impl<F: Float + CubeElement + num_traits::Float>(
         });
     }
 
-    let (vals_f64, eigenvectors) = if n >= crate::two_stage::SY2SB_MIN_N {
+    let (vals_f64, eigenvectors) = if n >= crate::two_stage::SY2SB_MIN_N
+        && n <= 512
+        && is_low_cu_igpu(client)
+        && core::any::TypeId::of::<F>() == core::any::TypeId::of::<f32>()
+    {
+        // Hybrid low-CU iGPU path for small-to-medium f32 symmetric eigensolvers (n <= 512):
+        // Avoids 90+ slow Vulkan/WGSL command dispatches on 8-32 EU integrated GPUs by running
+        // multi-core L1-packed AVX2 Stage-1 sy2sb, Stage-2 sb2st, Cuppen stedc, ormsb, and ormqr
+        // in L2/L3 cache with a single 1 MB download and a single 1 MB upload.
+        let prof = crate::two_stage::spectral_profile_on();
+        if prof {
+            let _ = crate::context::sync_device(client);
+        }
+        let t_d2h_0 = std::time::Instant::now();
+        let a_host_f = a.to_col_major_vec(client)?;
+        if let Some(status) = deferred_potrf_check {
+            status.check(client)?;
+        }
+        let a_host_f32 = f32::from_bytes(F::as_bytes(&a_host_f));
+        let t_d2h = if prof {
+            t_d2h_0.elapsed().as_secs_f64() * 1e3
+        } else {
+            0.0
+        };
+
+        let t_sy2sb_0 = std::time::Instant::now();
+        let (band_host, panels) = crate::two_stage::sy2sb_cpu_f32(a_host_f32, n, uplo);
+        let t_sy2sb = if prof {
+            t_sy2sb_0.elapsed().as_secs_f64() * 1e3
+        } else {
+            0.0
+        };
+
+        let b = crate::two_stage::TWO_STAGE_BAND;
+        let t_sb2st_0 = std::time::Instant::now();
+        let (d_f64, e_f64, bt) =
+            crate::two_stage::sb2st_cpu(&band_host, n, b, job == EigJob::ValuesAndVectors);
+        let t_sb2st = if prof {
+            t_sb2st_0.elapsed().as_secs_f64() * 1e3
+        } else {
+            0.0
+        };
+
+        match job {
+            EigJob::ValuesOnly => {
+                let (vals, _) = tridiag_ql(&d_f64, &e_f64, false);
+                (vals, None)
+            }
+            EigJob::ValuesAndVectors => {
+                let t_stedc_0 = std::time::Instant::now();
+                let pool = stedc_pool();
+                let stedc_out = run_cuppen_tree::<F>(client, &d_f64, &e_f64, None, true, pool);
+                let t_stedc = if prof {
+                    t_stedc_0.elapsed().as_secs_f64() * 1e3
+                } else {
+                    0.0
+                };
+
+                let (vals, mut q_f32) = match stedc_out {
+                    SubtreeResult::HostF32 { d, q, .. } => (d, q),
+                    SubtreeResult::Host { d, q, .. } => {
+                        (d, q.iter().map(|&v| v as f32).collect::<Vec<f32>>())
+                    }
+                    SubtreeResult::Device { d, q, .. } => {
+                        let bytes = client
+                            .read_one(q)
+                            .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
+                        (d, f32::from_bytes(&bytes).to_vec())
+                    }
+                };
+
+                let t_ormsb_0 = std::time::Instant::now();
+                if let Some(ref back) = bt {
+                    crate::two_stage::ormsb_cpu_f32(back, &mut q_f32, n, n);
+                }
+                let t_ormsb = if prof {
+                    t_ormsb_0.elapsed().as_secs_f64() * 1e3
+                } else {
+                    0.0
+                };
+
+                let t_ormqr_0 = std::time::Instant::now();
+                crate::two_stage::ormqr_cpu_f32(&panels, &mut q_f32, n);
+                let q_h = client.create_from_slice(f32::as_bytes(&q_f32));
+                let q_dev = DenseMatrix::from_raw_handle(q_h, n, n);
+                if prof {
+                    let _ = crate::context::sync_device(client);
+                    let t_ormqr = t_ormqr_0.elapsed().as_secs_f64() * 1e3;
+                    let tot = t_d2h + t_sy2sb + t_sb2st + t_stedc + t_ormsb + t_ormqr;
+                    println!(
+                        "[SPECTRAL_PROFILE] syevd_igpu_cpu(f32, n={n}): sum={tot:.3}ms | d2h={t_d2h:.3} sy2sb={t_sy2sb:.3} sb2st={t_sb2st:.3} stedc={t_stedc:.3} ormsb={t_ormsb:.3} ormqr+h2d={t_ormqr:.3}",
+                    );
+                }
+                (vals, Some(q_dev))
+            }
+        }
+    } else if n >= crate::two_stage::SY2SB_MIN_N {
         let prof = crate::two_stage::spectral_profile_on();
         if prof {
             let _ = crate::context::sync_device(client);
