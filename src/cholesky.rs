@@ -38,7 +38,7 @@ use cubecl::server::Handle;
 
 use crate::blas1::plane_reduce_params;
 use crate::blas2::trsv;
-use crate::blas3::{gemm_submatrix, syrk_submatrix, trsm_submatrix};
+use crate::blas3::{gemm_submatrix, gemm_submatrix_tri_a, syrk_submatrix, trsm_submatrix};
 use crate::dense::{DenseMatrix, RawBuf, copy_submatrix_2d};
 use crate::descriptors::{Diag, Side, Transpose, Uplo};
 use crate::error::{LibreSparseError, Result};
@@ -8009,7 +8009,8 @@ pub(crate) fn trsm_left_inplace_with_inverses<F: Float + CubeElement + num_trait
         if count == 1 {
             let jb = len;
             let inv_off = start_blk * macro_blk * macro_blk;
-            gemm_submatrix(
+            let tri_a_mode = if is_lower_op { 1u32 } else { 2u32 };
+            gemm_submatrix_tri_a(
                 client,
                 trans,
                 Transpose::NoTrans,
@@ -8027,6 +8028,7 @@ pub(crate) fn trsm_left_inplace_with_inverses<F: Float + CubeElement + num_trait
                 tmp_raw,
                 0,
                 tmp_ld,
+                tri_a_mode,
             );
             copy_submatrix_2d::<F>(client, tmp_raw, 0, tmp_ld, b_raw, b_offset + k, ldb, jb, n);
             return;

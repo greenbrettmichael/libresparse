@@ -3421,13 +3421,17 @@ fn gemm_intel_soa8x8_k16_kernel<F: Float + CubeElement>(
 /// / UHD iGPUs on Mesa ANV).
 ///
 /// Key microarchitectural choices:
-/// - `6 KB` SLM (`128` `vec4` A + `1024` `f32` B) allows `7` concurrent workgroups per DSS (100%
+/// - `6 KB` SLM (`128` `vec4` A + `256` `vec4` B) allows `7` concurrent workgroups per DSS (100%
 ///   EU thread occupancy on Intel Gen12LP) while staying well under the 16 KB WebGPU limit.
+/// - Storing `B` directly as `vec4` along `K` (`bs_v4`) eliminates the `B` SLM transpose (`8 -> 2`
+///   SLM writes and `8 -> 2` SLM reads per `k = 8` tile).
 /// - Subgroup `plane_broadcast` broadcasts each 8-column `B` slice across an 8-lane SIMD8 plane
-///   from a single scalar SLM load per lane (`1` scalar load + `2` `vec4` A loads per 64 FMAs).
-/// - Passing `tile_k_u32 = 8` as a runtime `u32` triggers Mesa NIR's guarded 8× inner-loop unroll
-///   with zero register spills, while `#[comptime] exact_tiles` removes hot-loop bounds branches
-///   and register-prefetch `phi` merges when `(m % 64 == 0) && (n % 128 == 0) && (k % 8 == 0)`.
+///   from a single `vec4` SLM load per 4 `K`-steps (`1` `vec4` B load + `8` `vec4` A loads per
+///   64 FMAs).
+/// - `#[comptime] exact_tiles` removes hot-loop bounds branches and register-prefetch `phi` merges
+///   when `(m % 64 == 0) && (n % 128 == 0) && (k % 8 == 0)`.
+/// - `#[comptime] tri_mode` (`0` = full, `1` = lower-triangular `A` with LPT reversed `bm`,
+///   `2` = upper-triangular `A`) skips strictly-zero triangular blocks of `A` in TRSM leaf solves.
 /// - `group_n = 2` CTA swizzle minimizes concurrent L3 footprint across active workgroups.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
@@ -3448,7 +3452,7 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
     ldc4_u32: u32,
     tile_k_u32: u32,
     #[comptime] exact_tiles: bool,
-    #[comptime] pad_slm: bool,
+    #[comptime] tri_mode: u32,
     #[comptime] beta_is_zero: bool,
 ) {
     let tid = (UNIT_POS_Y as usize) * 8usize + (UNIT_POS_X as usize);
@@ -3457,7 +3461,7 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
     let ldb4 = ldb4_u32 as usize;
     let a_span = (tile_k_u32 as usize) * 16usize;
 
-    let (mut a_idx0, mut b_idx0, full_mn) = {
+    let (mut a_idx0, mut b_idx0, full_mn, k_start, k_end) = {
         let m4 = (m_u32 as usize) >> 2usize;
         let n = n_u32 as usize;
         let gx = CUBE_COUNT_X as usize;
@@ -3470,23 +3474,49 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
         let group_n = if rem_n < 2usize { rem_n } else { 2usize };
         let rem = linear - group_id * group_size;
         let bn = first_n + (rem % group_n);
-        let bm = rem / group_n;
+        let bm_raw = rem / group_n;
+        let bm = if comptime!(tri_mode == 1u32) {
+            (gx - 1usize) - bm_raw
+        } else {
+            bm_raw
+        };
+        let mut ks = 0usize;
+        if comptime!(tri_mode == 2u32) {
+            ks = bm * 64usize;
+        }
+        let ke = if comptime!(tri_mode == 1u32) {
+            let lim = (bm + 1usize) * 64usize;
+            if lim < k { lim } else { k }
+        } else {
+            k
+        };
         let row_start4 = bm * 16usize;
         let col_start = bn * 128usize;
         let va_m = tid & 15usize;
         let va_k0 = tid >> 4usize;
         let k4_loc = tid >> 6usize;
         let col_b0 = (tid & 63usize) * 2usize;
+        let a_k0 = if comptime!(tri_mode == 2u32) {
+            ks + va_k0
+        } else {
+            va_k0
+        };
+        let b_k4 = if comptime!(tri_mode == 2u32) {
+            (ks >> 2usize) + k4_loc
+        } else {
+            k4_loc
+        };
         (
-            (a_off4_u32 as usize) + (row_start4 + va_m) + va_k0 * lda4,
-            (b_off4_u32 as usize) + k4_loc + (col_start + col_b0) * ldb4,
+            (a_off4_u32 as usize) + (row_start4 + va_m) + a_k0 * lda4,
+            (b_off4_u32 as usize) + b_k4 + (col_start + col_b0) * ldb4,
             (row_start4 + 16usize <= m4) && (col_start + 128usize <= n),
+            ks,
+            ke,
         )
     };
 
     let mut as_v4 = Shared::<[Vector<F, Const<4>>]>::new_slice(128usize);
-    let bs_len = comptime!(if pad_slm { 2048usize } else { 1024usize });
-    let mut bs_f = Shared::<[F]>::new_slice(bs_len);
+    let mut bs_v4 = Shared::<[Vector<F, Const<4>>]>::new_slice(256usize);
     let zero4 = Vector::<F, Const<4>>::new(F::new(0.0_f32));
     let mut c0_lo = zero4;
     let mut c1_lo = zero4;
@@ -3505,11 +3535,11 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
     let mut c6_hi = zero4;
     let mut c7_hi = zero4;
 
-    if k > 0usize {
+    if k_start < k_end {
         let (pa0, pb0, pb1) = if comptime!(exact_tiles) {
             (a[a_idx0], b[b_idx0], b[b_idx0 + ldb4])
         } else {
-            let fast_t = full_mn && (8usize <= k);
+            let fast_t = full_mn && (k_start + 8usize <= k_end);
             if fast_t {
                 (a[a_idx0], b[b_idx0], b[b_idx0 + ldb4])
             } else {
@@ -3525,14 +3555,23 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
                 let group_n = if rem_n < 2usize { rem_n } else { 2usize };
                 let rem = linear - group_id * group_size;
                 let bn = first_n + (rem % group_n);
-                let bm = rem / group_n;
+                let bm_raw = rem / group_n;
+                let bm = if comptime!(tri_mode == 1u32) {
+                    (gx - 1usize) - bm_raw
+                } else {
+                    bm_raw
+                };
                 let va_m = tid & 15usize;
                 let va_k0 = tid >> 4usize;
                 let a_ok = bm * 16usize + va_m < m4;
-                let k_ok = (tid >> 6usize) < (k >> 2usize);
+                let k_ok = (k_start >> 2usize) + (tid >> 6usize) < (k_end >> 2usize);
                 let cb = bn * 128usize + (tid & 63usize) * 2usize;
                 (
-                    if a_ok && va_k0 < k { a[a_idx0] } else { zero4 },
+                    if a_ok && k_start + va_k0 < k_end {
+                        a[a_idx0]
+                    } else {
+                        zero4
+                    },
                     if k_ok && cb < n { b[b_idx0] } else { zero4 },
                     if k_ok && cb + 1usize < n {
                         b[b_idx0 + ldb4]
@@ -3542,26 +3581,20 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
                 )
             }
         };
-        let bs_dst = (tid >> 6usize) * 512usize + (tid & 63usize) * 2usize;
+        let bs_dst = (tid >> 6usize) * 128usize + (tid & 63usize) * 2usize;
         as_v4[tid] = pa0;
-        bs_f[bs_dst] = pb0.extract(0usize);
-        bs_f[bs_dst + 1usize] = pb1.extract(0usize);
-        bs_f[bs_dst + 128usize] = pb0.extract(1usize);
-        bs_f[bs_dst + 129usize] = pb1.extract(1usize);
-        bs_f[bs_dst + 256usize] = pb0.extract(2usize);
-        bs_f[bs_dst + 257usize] = pb1.extract(2usize);
-        bs_f[bs_dst + 384usize] = pb0.extract(3usize);
-        bs_f[bs_dst + 385usize] = pb1.extract(3usize);
+        bs_v4[bs_dst] = pb0;
+        bs_v4[bs_dst + 1usize] = pb1;
         sync_cube();
 
-        let mut k_next = 8usize;
-        while k_next < k {
+        let mut k_next = k_start + 8usize;
+        while k_next < k_end {
             a_idx0 += 8usize * lda4;
             b_idx0 += 2usize;
             let (pa0, pb0, pb1) = if comptime!(exact_tiles) {
                 (a[a_idx0], b[b_idx0], b[b_idx0 + ldb4])
             } else {
-                let fast_t = full_mn && (k_next + 8usize <= k);
+                let fast_t = full_mn && (k_next + 8usize <= k_end);
                 if fast_t {
                     (a[a_idx0], b[b_idx0], b[b_idx0 + ldb4])
                 } else {
@@ -3577,14 +3610,19 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
                     let group_n = if rem_n < 2usize { rem_n } else { 2usize };
                     let rem = linear - group_id * group_size;
                     let bn = first_n + (rem % group_n);
-                    let bm = rem / group_n;
+                    let bm_raw = rem / group_n;
+                    let bm = if comptime!(tri_mode == 1u32) {
+                        (gx - 1usize) - bm_raw
+                    } else {
+                        bm_raw
+                    };
                     let va_m = tid & 15usize;
                     let va_k0 = tid >> 4usize;
                     let a_ok = bm * 16usize + va_m < m4;
-                    let k_ok = (k_next >> 2usize) + (tid >> 6usize) < (k >> 2usize);
+                    let k_ok = (k_next >> 2usize) + (tid >> 6usize) < (k_end >> 2usize);
                     let cb = bn * 128usize + (tid & 63usize) * 2usize;
                     (
-                        if a_ok && k_next + va_k0 < k {
+                        if a_ok && k_next + va_k0 < k_end {
                             a[a_idx0]
                         } else {
                             zero4
@@ -3602,9 +3640,11 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
             let a_end = a_idx + a_span;
             let mut b_idx = tid;
             while a_idx < a_end {
+                let bv = bs_v4[b_idx];
+
                 let a_lo = as_v4[a_idx];
                 let a_hi = as_v4[a_idx + 8usize];
-                let b_lane = bs_f[b_idx];
+                let b_lane = bv.extract(0usize);
                 let s0 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 0u32));
                 c0_lo = fma(a_lo, s0, c0_lo);
                 c0_hi = fma(a_hi, s0, c0_hi);
@@ -3629,20 +3669,99 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
                 let s7 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 7u32));
                 c7_lo = fma(a_lo, s7, c7_lo);
                 c7_hi = fma(a_hi, s7, c7_hi);
-                a_idx += 16usize;
+
+                let a_lo = as_v4[a_idx + 16usize];
+                let a_hi = as_v4[a_idx + 24usize];
+                let b_lane = bv.extract(1usize);
+                let s0 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 0u32));
+                c0_lo = fma(a_lo, s0, c0_lo);
+                c0_hi = fma(a_hi, s0, c0_hi);
+                let s1 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 1u32));
+                c1_lo = fma(a_lo, s1, c1_lo);
+                c1_hi = fma(a_hi, s1, c1_hi);
+                let s2 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 2u32));
+                c2_lo = fma(a_lo, s2, c2_lo);
+                c2_hi = fma(a_hi, s2, c2_hi);
+                let s3 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 3u32));
+                c3_lo = fma(a_lo, s3, c3_lo);
+                c3_hi = fma(a_hi, s3, c3_hi);
+                let s4 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 4u32));
+                c4_lo = fma(a_lo, s4, c4_lo);
+                c4_hi = fma(a_hi, s4, c4_hi);
+                let s5 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 5u32));
+                c5_lo = fma(a_lo, s5, c5_lo);
+                c5_hi = fma(a_hi, s5, c5_hi);
+                let s6 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 6u32));
+                c6_lo = fma(a_lo, s6, c6_lo);
+                c6_hi = fma(a_hi, s6, c6_hi);
+                let s7 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 7u32));
+                c7_lo = fma(a_lo, s7, c7_lo);
+                c7_hi = fma(a_hi, s7, c7_hi);
+
+                let a_lo = as_v4[a_idx + 32usize];
+                let a_hi = as_v4[a_idx + 40usize];
+                let b_lane = bv.extract(2usize);
+                let s0 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 0u32));
+                c0_lo = fma(a_lo, s0, c0_lo);
+                c0_hi = fma(a_hi, s0, c0_hi);
+                let s1 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 1u32));
+                c1_lo = fma(a_lo, s1, c1_lo);
+                c1_hi = fma(a_hi, s1, c1_hi);
+                let s2 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 2u32));
+                c2_lo = fma(a_lo, s2, c2_lo);
+                c2_hi = fma(a_hi, s2, c2_hi);
+                let s3 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 3u32));
+                c3_lo = fma(a_lo, s3, c3_lo);
+                c3_hi = fma(a_hi, s3, c3_hi);
+                let s4 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 4u32));
+                c4_lo = fma(a_lo, s4, c4_lo);
+                c4_hi = fma(a_hi, s4, c4_hi);
+                let s5 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 5u32));
+                c5_lo = fma(a_lo, s5, c5_lo);
+                c5_hi = fma(a_hi, s5, c5_hi);
+                let s6 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 6u32));
+                c6_lo = fma(a_lo, s6, c6_lo);
+                c6_hi = fma(a_hi, s6, c6_hi);
+                let s7 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 7u32));
+                c7_lo = fma(a_lo, s7, c7_lo);
+                c7_hi = fma(a_hi, s7, c7_hi);
+
+                let a_lo = as_v4[a_idx + 48usize];
+                let a_hi = as_v4[a_idx + 56usize];
+                let b_lane = bv.extract(3usize);
+                let s0 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 0u32));
+                c0_lo = fma(a_lo, s0, c0_lo);
+                c0_hi = fma(a_hi, s0, c0_hi);
+                let s1 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 1u32));
+                c1_lo = fma(a_lo, s1, c1_lo);
+                c1_hi = fma(a_hi, s1, c1_hi);
+                let s2 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 2u32));
+                c2_lo = fma(a_lo, s2, c2_lo);
+                c2_hi = fma(a_hi, s2, c2_hi);
+                let s3 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 3u32));
+                c3_lo = fma(a_lo, s3, c3_lo);
+                c3_hi = fma(a_hi, s3, c3_hi);
+                let s4 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 4u32));
+                c4_lo = fma(a_lo, s4, c4_lo);
+                c4_hi = fma(a_hi, s4, c4_hi);
+                let s5 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 5u32));
+                c5_lo = fma(a_lo, s5, c5_lo);
+                c5_hi = fma(a_hi, s5, c5_hi);
+                let s6 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 6u32));
+                c6_lo = fma(a_lo, s6, c6_lo);
+                c6_hi = fma(a_hi, s6, c6_hi);
+                let s7 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 7u32));
+                c7_lo = fma(a_lo, s7, c7_lo);
+                c7_hi = fma(a_hi, s7, c7_hi);
+
+                a_idx += 64usize;
                 b_idx += 128usize;
             }
             sync_cube();
-            let bs_dst = (tid >> 6usize) * 512usize + (tid & 63usize) * 2usize;
+            let bs_dst = (tid >> 6usize) * 128usize + (tid & 63usize) * 2usize;
             as_v4[tid] = pa0;
-            bs_f[bs_dst] = pb0.extract(0usize);
-            bs_f[bs_dst + 1usize] = pb1.extract(0usize);
-            bs_f[bs_dst + 128usize] = pb0.extract(1usize);
-            bs_f[bs_dst + 129usize] = pb1.extract(1usize);
-            bs_f[bs_dst + 256usize] = pb0.extract(2usize);
-            bs_f[bs_dst + 257usize] = pb1.extract(2usize);
-            bs_f[bs_dst + 384usize] = pb0.extract(3usize);
-            bs_f[bs_dst + 385usize] = pb1.extract(3usize);
+            bs_v4[bs_dst] = pb0;
+            bs_v4[bs_dst + 1usize] = pb1;
             sync_cube();
             k_next += 8usize;
         }
@@ -3650,9 +3769,11 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
         let a_end = a_idx + a_span;
         let mut b_idx = tid;
         while a_idx < a_end {
+            let bv = bs_v4[b_idx];
+
             let a_lo = as_v4[a_idx];
             let a_hi = as_v4[a_idx + 8usize];
-            let b_lane = bs_f[b_idx];
+            let b_lane = bv.extract(0usize);
             let s0 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 0u32));
             c0_lo = fma(a_lo, s0, c0_lo);
             c0_hi = fma(a_hi, s0, c0_hi);
@@ -3677,7 +3798,92 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
             let s7 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 7u32));
             c7_lo = fma(a_lo, s7, c7_lo);
             c7_hi = fma(a_hi, s7, c7_hi);
-            a_idx += 16usize;
+
+            let a_lo = as_v4[a_idx + 16usize];
+            let a_hi = as_v4[a_idx + 24usize];
+            let b_lane = bv.extract(1usize);
+            let s0 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 0u32));
+            c0_lo = fma(a_lo, s0, c0_lo);
+            c0_hi = fma(a_hi, s0, c0_hi);
+            let s1 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 1u32));
+            c1_lo = fma(a_lo, s1, c1_lo);
+            c1_hi = fma(a_hi, s1, c1_hi);
+            let s2 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 2u32));
+            c2_lo = fma(a_lo, s2, c2_lo);
+            c2_hi = fma(a_hi, s2, c2_hi);
+            let s3 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 3u32));
+            c3_lo = fma(a_lo, s3, c3_lo);
+            c3_hi = fma(a_hi, s3, c3_hi);
+            let s4 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 4u32));
+            c4_lo = fma(a_lo, s4, c4_lo);
+            c4_hi = fma(a_hi, s4, c4_hi);
+            let s5 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 5u32));
+            c5_lo = fma(a_lo, s5, c5_lo);
+            c5_hi = fma(a_hi, s5, c5_hi);
+            let s6 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 6u32));
+            c6_lo = fma(a_lo, s6, c6_lo);
+            c6_hi = fma(a_hi, s6, c6_hi);
+            let s7 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 7u32));
+            c7_lo = fma(a_lo, s7, c7_lo);
+            c7_hi = fma(a_hi, s7, c7_hi);
+
+            let a_lo = as_v4[a_idx + 32usize];
+            let a_hi = as_v4[a_idx + 40usize];
+            let b_lane = bv.extract(2usize);
+            let s0 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 0u32));
+            c0_lo = fma(a_lo, s0, c0_lo);
+            c0_hi = fma(a_hi, s0, c0_hi);
+            let s1 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 1u32));
+            c1_lo = fma(a_lo, s1, c1_lo);
+            c1_hi = fma(a_hi, s1, c1_hi);
+            let s2 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 2u32));
+            c2_lo = fma(a_lo, s2, c2_lo);
+            c2_hi = fma(a_hi, s2, c2_hi);
+            let s3 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 3u32));
+            c3_lo = fma(a_lo, s3, c3_lo);
+            c3_hi = fma(a_hi, s3, c3_hi);
+            let s4 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 4u32));
+            c4_lo = fma(a_lo, s4, c4_lo);
+            c4_hi = fma(a_hi, s4, c4_hi);
+            let s5 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 5u32));
+            c5_lo = fma(a_lo, s5, c5_lo);
+            c5_hi = fma(a_hi, s5, c5_hi);
+            let s6 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 6u32));
+            c6_lo = fma(a_lo, s6, c6_lo);
+            c6_hi = fma(a_hi, s6, c6_hi);
+            let s7 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 7u32));
+            c7_lo = fma(a_lo, s7, c7_lo);
+            c7_hi = fma(a_hi, s7, c7_hi);
+
+            let a_lo = as_v4[a_idx + 48usize];
+            let a_hi = as_v4[a_idx + 56usize];
+            let b_lane = bv.extract(3usize);
+            let s0 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 0u32));
+            c0_lo = fma(a_lo, s0, c0_lo);
+            c0_hi = fma(a_hi, s0, c0_hi);
+            let s1 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 1u32));
+            c1_lo = fma(a_lo, s1, c1_lo);
+            c1_hi = fma(a_hi, s1, c1_hi);
+            let s2 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 2u32));
+            c2_lo = fma(a_lo, s2, c2_lo);
+            c2_hi = fma(a_hi, s2, c2_hi);
+            let s3 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 3u32));
+            c3_lo = fma(a_lo, s3, c3_lo);
+            c3_hi = fma(a_hi, s3, c3_hi);
+            let s4 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 4u32));
+            c4_lo = fma(a_lo, s4, c4_lo);
+            c4_hi = fma(a_hi, s4, c4_hi);
+            let s5 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 5u32));
+            c5_lo = fma(a_lo, s5, c5_lo);
+            c5_hi = fma(a_hi, s5, c5_hi);
+            let s6 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 6u32));
+            c6_lo = fma(a_lo, s6, c6_lo);
+            c6_hi = fma(a_hi, s6, c6_hi);
+            let s7 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 7u32));
+            c7_lo = fma(a_lo, s7, c7_lo);
+            c7_hi = fma(a_hi, s7, c7_hi);
+
+            a_idx += 64usize;
             b_idx += 128usize;
         }
     }
@@ -3692,7 +3898,12 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
     let grp_n_e = if rem_n_e < 2usize { rem_n_e } else { 2usize };
     let rem_e = lin_e - grp_id_e * grp_sz_e;
     let bn_e = first_n_e + (rem_e % grp_n_e);
-    let bm_e = rem_e / grp_n_e;
+    let bm_e_raw = rem_e / grp_n_e;
+    let bm_e = if comptime!(tri_mode == 1u32) {
+        (gx_e - 1usize) - bm_e_raw
+    } else {
+        bm_e_raw
+    };
 
     let r4_lo = bm_e * 16usize + (tid & 7usize);
     let r4_hi = r4_lo + 8usize;
@@ -9747,6 +9958,63 @@ pub(crate) fn gemm_submatrix<F: Float + CubeElement + num_traits::Float>(
     c_offset: usize,
     ldc: usize,
 ) {
+    gemm_submatrix_impl(
+        client, trans_a, trans_b, m, n, k, alpha, a, a_offset, lda, b, b_offset, ldb, beta, c,
+        c_offset, ldc, 0,
+    );
+}
+
+/// Internal submatrix `gemm` where `op(A)` is known to be triangular with explicit zeros in the
+/// opposite triangle (`tri_a_mode`: `1` = lower triangular, `2` = upper triangular), allowing
+/// kernels that support triangular `K`-bounds to skip zero off-diagonal tile products.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_submatrix_tri_a<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    trans_a: Transpose,
+    trans_b: Transpose,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: F,
+    a: RawBuf<'_>,
+    a_offset: usize,
+    lda: usize,
+    b: RawBuf<'_>,
+    b_offset: usize,
+    ldb: usize,
+    beta: F,
+    c: RawBuf<'_>,
+    c_offset: usize,
+    ldc: usize,
+    tri_a_mode: u32,
+) {
+    gemm_submatrix_impl(
+        client, trans_a, trans_b, m, n, k, alpha, a, a_offset, lda, b, b_offset, ldb, beta, c,
+        c_offset, ldc, tri_a_mode,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gemm_submatrix_impl<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    trans_a: Transpose,
+    trans_b: Transpose,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: F,
+    a: RawBuf<'_>,
+    a_offset: usize,
+    lda: usize,
+    b: RawBuf<'_>,
+    b_offset: usize,
+    ldb: usize,
+    beta: F,
+    c: RawBuf<'_>,
+    c_offset: usize,
+    ldc: usize,
+    tri_a_mode: u32,
+) {
     if m == 0 || n == 0 {
         return;
     }
@@ -9876,9 +10144,6 @@ pub(crate) fn gemm_submatrix<F: Float + CubeElement + num_traits::Float>(
                     if is_nn && has_plane_ops && hw.plane_size_min == 8 {
                         let tile_k_8_u32 = k.min(8) as u32;
                         let exact_tiles_8 = (m & 63) == 0 && (n & 127) == 0 && (k & 7) == 0;
-                        let eff14 = blocks64x128 as f64 / (blocks64x128.div_ceil(14) * 14) as f64;
-                        let eff10 = blocks64x128 as f64 / (blocks64x128.div_ceil(10) * 10) as f64;
-                        let pad_slm = eff10 > eff14 + 0.035;
                         gemm_intel_k8_nn_kernel::launch_unchecked::<F>(
                             client,
                             CubeCount::Static(gx64 as u32, gy128 as u32, 1),
@@ -9899,7 +10164,7 @@ pub(crate) fn gemm_submatrix<F: Float + CubeElement + num_traits::Float>(
                             (ldc >> 2) as u32,
                             tile_k_8_u32,
                             exact_tiles_8,
-                            pad_slm,
+                            tri_a_mode,
                             beta_is_zero,
                         );
                     } else {
@@ -11032,914 +11297,6 @@ pub fn syrk<F: Float + CubeElement + num_traits::Float>(
     Ok(())
 }
 
-/// Load a `32×32` block `op(A)[r0..r0+32, c0..c0+32]` into `4 KB` SLM (`sa_v4` for NoTrans,
-/// `sa_f` for Trans), zero-padding out-of-bounds entries (`>= jb`).
-#[cube]
-#[allow(clippy::too_many_arguments)]
-fn trsm128_load_a32<F: Float + CubeElement>(
-    a: &[Vector<F, Const<4>>],
-    sa_v4: &mut Shared<[Vector<F, Const<4>>]>,
-    sa_f: &mut Shared<[F]>,
-    a_off4: usize,
-    lda4: usize,
-    r0: usize,
-    c0: usize,
-    jb: usize,
-    jb4: usize,
-    tid: usize,
-    #[comptime] is_trans: bool,
-) {
-    let zero4 = Vector::<F, Const<4>>::new(F::new(0.0_f32));
-    if comptime!(!is_trans) {
-        let r4 = tid & 7usize;
-        let c_a = tid >> 3usize;
-        let c_b = c_a + 16usize;
-        let gr4 = (r0 >> 2usize) + r4;
-        let gc_a = c0 + c_a;
-        let gc_b = c0 + c_b;
-        sa_v4[c_a * 8usize + r4] = if gr4 < jb4 && gc_a < jb {
-            a[a_off4 + gr4 + gc_a * lda4]
-        } else {
-            zero4
-        };
-        sa_v4[c_b * 8usize + r4] = if gr4 < jb4 && gc_b < jb {
-            a[a_off4 + gr4 + gc_b * lda4]
-        } else {
-            zero4
-        };
-    } else {
-        let c4 = tid & 7usize;
-        let r_a = tid >> 3usize;
-        let r_b = r_a + 16usize;
-        let gc4 = (c0 >> 2usize) + c4;
-        let gr_a = r0 + r_a;
-        let gr_b = r0 + r_b;
-        let va = if gc4 < jb4 && gr_a < jb {
-            a[a_off4 + gc4 + gr_a * lda4]
-        } else {
-            zero4
-        };
-        let vb = if gc4 < jb4 && gr_b < jb {
-            a[a_off4 + gc4 + gr_b * lda4]
-        } else {
-            zero4
-        };
-        let col_base = c4 * 4usize;
-        sa_f[col_base * 32usize + r_a] = va.extract(0usize);
-        sa_f[(col_base + 1usize) * 32usize + r_a] = va.extract(1usize);
-        sa_f[(col_base + 2usize) * 32usize + r_a] = va.extract(2usize);
-        sa_f[(col_base + 3usize) * 32usize + r_a] = va.extract(3usize);
-        sa_f[col_base * 32usize + r_b] = vb.extract(0usize);
-        sa_f[(col_base + 1usize) * 32usize + r_b] = vb.extract(1usize);
-        sa_f[(col_base + 2usize) * 32usize + r_b] = vb.extract(2usize);
-        sa_f[(col_base + 3usize) * 32usize + r_b] = vb.extract(3usize);
-    }
-}
-
-/// Read column `col_loc` (`0..32`), row-group `tx` (`4*tx..4*tx+4`) from the `32×32` SLM tile.
-#[cube]
-fn trsm128_read_a_col<F: Float + CubeElement>(
-    sa_v4: &Shared<[Vector<F, Const<4>>]>,
-    sa_f: &Shared<[F]>,
-    col_loc: usize,
-    tx: usize,
-    #[comptime] is_trans: bool,
-) -> Vector<F, Const<4>> {
-    if comptime!(!is_trans) {
-        sa_v4[col_loc * 8usize + tx]
-    } else {
-        let base = col_loc * 32usize + tx * 4usize;
-        let mut out = Vector::<F, Const<4>>::empty();
-        out.insert(0usize, sa_f[base]);
-        out.insert(1usize, sa_f[base + 1usize]);
-        out.insert(2usize, sa_f[base + 2usize]);
-        out.insert(3usize, sa_f[base + 3usize]);
-        out
-    }
-}
-
-/// Solve a `32×32` diagonal triangular block in registers across an 8-lane group (`tx = 0..8`)
-/// for 2 columns `(x0, x1)` using `plane_shuffle` with `(UNIT_POS_PLANE >> 3) << 3` (correct for
-/// SIMD8, SIMD16, SIMD32, and SIMD64).
-#[cube]
-#[allow(clippy::too_many_arguments)]
-fn trsm128_solve_diag32<F: Float + CubeElement>(
-    sa_v4: &Shared<[Vector<F, Const<4>>]>,
-    sa_f: &Shared<[F]>,
-    x0: &mut Vector<F, Const<4>>,
-    x1: &mut Vector<F, Const<4>>,
-    tx: usize,
-    base_lane: u32,
-    #[comptime] op_is_lower: bool,
-    #[comptime] is_trans: bool,
-    #[comptime] is_unit: bool,
-) {
-    let zero = F::new(0.0_f32);
-    let one = F::new(1.0_f32);
-    if comptime!(op_is_lower) {
-        #[unroll]
-        for k4 in 0..8usize {
-            let col0 = k4 * 4usize;
-            let a0 = trsm128_read_a_col(sa_v4, sa_f, col0, tx, is_trans);
-            let a1 = trsm128_read_a_col(sa_v4, sa_f, col0 + 1usize, tx, is_trans);
-            let a2 = trsm128_read_a_col(sa_v4, sa_f, col0 + 2usize, tx, is_trans);
-            let a3 = trsm128_read_a_col(sa_v4, sa_f, col0 + 3usize, tx, is_trans);
-
-            let mut s0_0 = (*x0).extract(0usize);
-            let mut s0_1 = (*x1).extract(0usize);
-            let mut s1_0 = (*x0).extract(1usize);
-            let mut s1_1 = (*x1).extract(1usize);
-            let mut s2_0 = (*x0).extract(2usize);
-            let mut s2_1 = (*x1).extract(2usize);
-            let mut s3_0 = (*x0).extract(3usize);
-            let mut s3_1 = (*x1).extract(3usize);
-
-            if tx == k4 {
-                if comptime!(!is_unit) {
-                    let d0 = a0.extract(0usize);
-                    if d0 != zero {
-                        let inv0 = one / d0;
-                        s0_0 *= inv0;
-                        s0_1 *= inv0;
-                    }
-                }
-                s1_0 -= a0.extract(1usize) * s0_0;
-                s1_1 -= a0.extract(1usize) * s0_1;
-                if comptime!(!is_unit) {
-                    let d1 = a1.extract(1usize);
-                    if d1 != zero {
-                        let inv1 = one / d1;
-                        s1_0 *= inv1;
-                        s1_1 *= inv1;
-                    }
-                }
-                s2_0 -= a0.extract(2usize) * s0_0 + a1.extract(2usize) * s1_0;
-                s2_1 -= a0.extract(2usize) * s0_1 + a1.extract(2usize) * s1_1;
-                if comptime!(!is_unit) {
-                    let d2 = a2.extract(2usize);
-                    if d2 != zero {
-                        let inv2 = one / d2;
-                        s2_0 *= inv2;
-                        s2_1 *= inv2;
-                    }
-                }
-                s3_0 -= a0.extract(3usize) * s0_0
-                    + a1.extract(3usize) * s1_0
-                    + a2.extract(3usize) * s2_0;
-                s3_1 -= a0.extract(3usize) * s0_1
-                    + a1.extract(3usize) * s1_1
-                    + a2.extract(3usize) * s2_1;
-                if comptime!(!is_unit) {
-                    let d3 = a3.extract(3usize);
-                    if d3 != zero {
-                        let inv3 = one / d3;
-                        s3_0 *= inv3;
-                        s3_1 *= inv3;
-                    }
-                }
-                let mut nx0 = Vector::<F, Const<4>>::empty();
-                nx0.insert(0usize, s0_0);
-                nx0.insert(1usize, s1_0);
-                nx0.insert(2usize, s2_0);
-                nx0.insert(3usize, s3_0);
-                *x0 = nx0;
-                let mut nx1 = Vector::<F, Const<4>>::empty();
-                nx1.insert(0usize, s0_1);
-                nx1.insert(1usize, s1_1);
-                nx1.insert(2usize, s2_1);
-                nx1.insert(3usize, s3_1);
-                *x1 = nx1;
-            }
-
-            let src = base_lane + (k4 as u32);
-            let b0_0 = plane_shuffle(s0_0, src);
-            let b1_0 = plane_shuffle(s1_0, src);
-            let b2_0 = plane_shuffle(s2_0, src);
-            let b3_0 = plane_shuffle(s3_0, src);
-            let b0_1 = plane_shuffle(s0_1, src);
-            let b1_1 = plane_shuffle(s1_1, src);
-            let b2_1 = plane_shuffle(s2_1, src);
-            let b3_1 = plane_shuffle(s3_1, src);
-
-            if tx > k4 {
-                *x0 = fma(a0, Vector::<F, Const<4>>::new(-b0_0), *x0);
-                *x1 = fma(a0, Vector::<F, Const<4>>::new(-b0_1), *x1);
-                *x0 = fma(a1, Vector::<F, Const<4>>::new(-b1_0), *x0);
-                *x1 = fma(a1, Vector::<F, Const<4>>::new(-b1_1), *x1);
-                *x0 = fma(a2, Vector::<F, Const<4>>::new(-b2_0), *x0);
-                *x1 = fma(a2, Vector::<F, Const<4>>::new(-b2_1), *x1);
-                *x0 = fma(a3, Vector::<F, Const<4>>::new(-b3_0), *x0);
-                *x1 = fma(a3, Vector::<F, Const<4>>::new(-b3_1), *x1);
-            }
-        }
-    } else {
-        #[unroll]
-        for step in 0..8usize {
-            let k4 = comptime!(7usize - step);
-            let col0 = k4 * 4usize;
-            let a0 = trsm128_read_a_col(sa_v4, sa_f, col0, tx, is_trans);
-            let a1 = trsm128_read_a_col(sa_v4, sa_f, col0 + 1usize, tx, is_trans);
-            let a2 = trsm128_read_a_col(sa_v4, sa_f, col0 + 2usize, tx, is_trans);
-            let a3 = trsm128_read_a_col(sa_v4, sa_f, col0 + 3usize, tx, is_trans);
-
-            let mut s0_0 = (*x0).extract(0usize);
-            let mut s0_1 = (*x1).extract(0usize);
-            let mut s1_0 = (*x0).extract(1usize);
-            let mut s1_1 = (*x1).extract(1usize);
-            let mut s2_0 = (*x0).extract(2usize);
-            let mut s2_1 = (*x1).extract(2usize);
-            let mut s3_0 = (*x0).extract(3usize);
-            let mut s3_1 = (*x1).extract(3usize);
-
-            if tx == k4 {
-                if comptime!(!is_unit) {
-                    let d3 = a3.extract(3usize);
-                    if d3 != zero {
-                        let inv3 = one / d3;
-                        s3_0 *= inv3;
-                        s3_1 *= inv3;
-                    }
-                }
-                s2_0 -= a3.extract(2usize) * s3_0;
-                s2_1 -= a3.extract(2usize) * s3_1;
-                if comptime!(!is_unit) {
-                    let d2 = a2.extract(2usize);
-                    if d2 != zero {
-                        let inv2 = one / d2;
-                        s2_0 *= inv2;
-                        s2_1 *= inv2;
-                    }
-                }
-                s1_0 -= a3.extract(1usize) * s3_0 + a2.extract(1usize) * s2_0;
-                s1_1 -= a3.extract(1usize) * s3_1 + a2.extract(1usize) * s2_1;
-                if comptime!(!is_unit) {
-                    let d1 = a1.extract(1usize);
-                    if d1 != zero {
-                        let inv1 = one / d1;
-                        s1_0 *= inv1;
-                        s1_1 *= inv1;
-                    }
-                }
-                s0_0 -= a3.extract(0usize) * s3_0
-                    + a2.extract(0usize) * s2_0
-                    + a1.extract(0usize) * s1_0;
-                s0_1 -= a3.extract(0usize) * s3_1
-                    + a2.extract(0usize) * s2_1
-                    + a1.extract(0usize) * s1_1;
-                if comptime!(!is_unit) {
-                    let d0 = a0.extract(0usize);
-                    if d0 != zero {
-                        let inv0 = one / d0;
-                        s0_0 *= inv0;
-                        s0_1 *= inv0;
-                    }
-                }
-                let mut nx0 = Vector::<F, Const<4>>::empty();
-                nx0.insert(0usize, s0_0);
-                nx0.insert(1usize, s1_0);
-                nx0.insert(2usize, s2_0);
-                nx0.insert(3usize, s3_0);
-                *x0 = nx0;
-                let mut nx1 = Vector::<F, Const<4>>::empty();
-                nx1.insert(0usize, s0_1);
-                nx1.insert(1usize, s1_1);
-                nx1.insert(2usize, s2_1);
-                nx1.insert(3usize, s3_1);
-                *x1 = nx1;
-            }
-
-            let src = base_lane + (k4 as u32);
-            let b0_0 = plane_shuffle(s0_0, src);
-            let b1_0 = plane_shuffle(s1_0, src);
-            let b2_0 = plane_shuffle(s2_0, src);
-            let b3_0 = plane_shuffle(s3_0, src);
-            let b0_1 = plane_shuffle(s0_1, src);
-            let b1_1 = plane_shuffle(s1_1, src);
-            let b2_1 = plane_shuffle(s2_1, src);
-            let b3_1 = plane_shuffle(s3_1, src);
-
-            if tx < k4 {
-                *x0 = fma(a0, Vector::<F, Const<4>>::new(-b0_0), *x0);
-                *x1 = fma(a0, Vector::<F, Const<4>>::new(-b0_1), *x1);
-                *x0 = fma(a1, Vector::<F, Const<4>>::new(-b1_0), *x0);
-                *x1 = fma(a1, Vector::<F, Const<4>>::new(-b1_1), *x1);
-                *x0 = fma(a2, Vector::<F, Const<4>>::new(-b2_0), *x0);
-                *x1 = fma(a2, Vector::<F, Const<4>>::new(-b2_1), *x1);
-                *x0 = fma(a3, Vector::<F, Const<4>>::new(-b3_0), *x0);
-                *x1 = fma(a3, Vector::<F, Const<4>>::new(-b3_1), *x1);
-            }
-        }
-    }
-}
-
-/// Rank-32 off-diagonal update `dst -= A_32x32 * src` in registers across an 8-lane group.
-#[cube]
-#[allow(clippy::too_many_arguments)]
-fn trsm128_update_off32<F: Float + CubeElement>(
-    sa_v4: &Shared<[Vector<F, Const<4>>]>,
-    sa_f: &Shared<[F]>,
-    src0: Vector<F, Const<4>>,
-    src1: Vector<F, Const<4>>,
-    dst0: &mut Vector<F, Const<4>>,
-    dst1: &mut Vector<F, Const<4>>,
-    tx: usize,
-    base_lane: u32,
-    #[comptime] is_trans: bool,
-) {
-    let s0_0 = src0.extract(0usize);
-    let s1_0 = src0.extract(1usize);
-    let s2_0 = src0.extract(2usize);
-    let s3_0 = src0.extract(3usize);
-    let s0_1 = src1.extract(0usize);
-    let s1_1 = src1.extract(1usize);
-    let s2_1 = src1.extract(2usize);
-    let s3_1 = src1.extract(3usize);
-
-    #[unroll]
-    for k4 in 0..8usize {
-        let src = base_lane + (k4 as u32);
-        let col0 = k4 * 4usize;
-
-        let a0 = trsm128_read_a_col(sa_v4, sa_f, col0, tx, is_trans);
-        *dst0 = fma(
-            a0,
-            Vector::<F, Const<4>>::new(-plane_shuffle(s0_0, src)),
-            *dst0,
-        );
-        *dst1 = fma(
-            a0,
-            Vector::<F, Const<4>>::new(-plane_shuffle(s0_1, src)),
-            *dst1,
-        );
-
-        let a1 = trsm128_read_a_col(sa_v4, sa_f, col0 + 1usize, tx, is_trans);
-        *dst0 = fma(
-            a1,
-            Vector::<F, Const<4>>::new(-plane_shuffle(s1_0, src)),
-            *dst0,
-        );
-        *dst1 = fma(
-            a1,
-            Vector::<F, Const<4>>::new(-plane_shuffle(s1_1, src)),
-            *dst1,
-        );
-
-        let a2 = trsm128_read_a_col(sa_v4, sa_f, col0 + 2usize, tx, is_trans);
-        *dst0 = fma(
-            a2,
-            Vector::<F, Const<4>>::new(-plane_shuffle(s2_0, src)),
-            *dst0,
-        );
-        *dst1 = fma(
-            a2,
-            Vector::<F, Const<4>>::new(-plane_shuffle(s2_1, src)),
-            *dst1,
-        );
-
-        let a3 = trsm128_read_a_col(sa_v4, sa_f, col0 + 3usize, tx, is_trans);
-        *dst0 = fma(
-            a3,
-            Vector::<F, Const<4>>::new(-plane_shuffle(s3_0, src)),
-            *dst0,
-        );
-        *dst1 = fma(
-            a3,
-            Vector::<F, Const<4>>::new(-plane_shuffle(s3_1, src)),
-            *dst1,
-        );
-    }
-}
-
-/// Register-resident in-place `jb × 32` (`jb <= 128`, `(jb & 3) == 0`) left-side triangular solve
-/// kernel (`CubeDim(8, 16)`, `4 KB` SLM = `7` WGs/DSS = 100% EU occupancy on Intel Gen12LP).
-///
-/// Holds all `128 × 32` elements of the active panel of `B` directly in `8` `vec4` registers per
-/// thread (`32` GRFs) and streams only `32 × 32` blocks (`4 KB` SLM) of `op(A)` — avoiding
-/// diagonal inversion (`trtri`), temporary `B` copies, and the `2×` dense-leaf FLOP overhead.
-#[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments)]
-fn trsm_left_panel_128_simd8_kernel<F: Float + CubeElement>(
-    a: &[Vector<F, Const<4>>],
-    b: &mut [Vector<F, Const<4>>],
-    a_off4_u32: u32,
-    lda4_u32: u32,
-    b_off4_u32: u32,
-    ldb4_u32: u32,
-    jb_u32: u32,
-    n_u32: u32,
-    #[comptime] op_is_lower: bool,
-    #[comptime] is_trans: bool,
-    #[comptime] is_unit: bool,
-) {
-    let tx = UNIT_POS_X as usize;
-    let ty = UNIT_POS_Y as usize;
-    let tid = ty * 8usize + tx;
-    let base_lane = (UNIT_POS_PLANE >> 3u32) << 3u32;
-
-    let a_off4 = a_off4_u32 as usize;
-    let lda4 = lda4_u32 as usize;
-    let b_off4 = b_off4_u32 as usize;
-    let ldb4 = ldb4_u32 as usize;
-    let jb = jb_u32 as usize;
-    let jb4 = jb >> 2usize;
-    let n = n_u32 as usize;
-
-    let c0 = (CUBE_POS_X as usize) * 32usize + ty * 2usize;
-    let c1 = c0 + 1usize;
-
-    let sa_v4_len = comptime!(if !is_trans { 256usize } else { 1usize });
-    let sa_f_len = comptime!(if is_trans { 1024usize } else { 1usize });
-    let mut sa_v4 = Shared::<[Vector<F, Const<4>>]>::new_slice(sa_v4_len);
-    let mut sa_f = Shared::<[F]>::new_slice(sa_f_len);
-
-    let zero4 = Vector::<F, Const<4>>::new(F::new(0.0_f32));
-    let c0_ok = c0 < n;
-    let c1_ok = c1 < n;
-    let b_c0 = b_off4 + c0 * ldb4;
-    let b_c1 = b_off4 + c1 * ldb4;
-
-    let mut b0_0 = if c0_ok && tx < jb4 {
-        b[b_c0 + tx]
-    } else {
-        zero4
-    };
-    let mut b0_1 = if c1_ok && tx < jb4 {
-        b[b_c1 + tx]
-    } else {
-        zero4
-    };
-    let mut b1_0 = if c0_ok && tx + 8usize < jb4 {
-        b[b_c0 + tx + 8usize]
-    } else {
-        zero4
-    };
-    let mut b1_1 = if c1_ok && tx + 8usize < jb4 {
-        b[b_c1 + tx + 8usize]
-    } else {
-        zero4
-    };
-    let mut b2_0 = if c0_ok && tx + 16usize < jb4 {
-        b[b_c0 + tx + 16usize]
-    } else {
-        zero4
-    };
-    let mut b2_1 = if c1_ok && tx + 16usize < jb4 {
-        b[b_c1 + tx + 16usize]
-    } else {
-        zero4
-    };
-    let mut b3_0 = if c0_ok && tx + 24usize < jb4 {
-        b[b_c0 + tx + 24usize]
-    } else {
-        zero4
-    };
-    let mut b3_1 = if c1_ok && tx + 24usize < jb4 {
-        b[b_c1 + tx + 24usize]
-    } else {
-        zero4
-    };
-
-    if comptime!(op_is_lower) {
-        // Block 0 diagonal (0..32)
-        trsm128_load_a32(
-            a, &mut sa_v4, &mut sa_f, a_off4, lda4, 0usize, 0usize, jb, jb4, tid, is_trans,
-        );
-        sync_cube();
-        trsm128_solve_diag32(
-            &sa_v4, &sa_f, &mut b0_0, &mut b0_1, tx, base_lane, true, is_trans, is_unit,
-        );
-
-        if jb > 32usize {
-            sync_cube();
-            trsm128_load_a32(
-                a, &mut sa_v4, &mut sa_f, a_off4, lda4, 32usize, 0usize, jb, jb4, tid, is_trans,
-            );
-            sync_cube();
-            trsm128_update_off32(
-                &sa_v4, &sa_f, b0_0, b0_1, &mut b1_0, &mut b1_1, tx, base_lane, is_trans,
-            );
-
-            sync_cube();
-            trsm128_load_a32(
-                a, &mut sa_v4, &mut sa_f, a_off4, lda4, 32usize, 32usize, jb, jb4, tid, is_trans,
-            );
-            sync_cube();
-            trsm128_solve_diag32(
-                &sa_v4, &sa_f, &mut b1_0, &mut b1_1, tx, base_lane, true, is_trans, is_unit,
-            );
-        }
-
-        if jb > 64usize {
-            sync_cube();
-            trsm128_load_a32(
-                a, &mut sa_v4, &mut sa_f, a_off4, lda4, 64usize, 0usize, jb, jb4, tid, is_trans,
-            );
-            sync_cube();
-            trsm128_update_off32(
-                &sa_v4, &sa_f, b0_0, b0_1, &mut b2_0, &mut b2_1, tx, base_lane, is_trans,
-            );
-
-            sync_cube();
-            trsm128_load_a32(
-                a, &mut sa_v4, &mut sa_f, a_off4, lda4, 64usize, 32usize, jb, jb4, tid, is_trans,
-            );
-            sync_cube();
-            trsm128_update_off32(
-                &sa_v4, &sa_f, b1_0, b1_1, &mut b2_0, &mut b2_1, tx, base_lane, is_trans,
-            );
-
-            sync_cube();
-            trsm128_load_a32(
-                a, &mut sa_v4, &mut sa_f, a_off4, lda4, 64usize, 64usize, jb, jb4, tid, is_trans,
-            );
-            sync_cube();
-            trsm128_solve_diag32(
-                &sa_v4, &sa_f, &mut b2_0, &mut b2_1, tx, base_lane, true, is_trans, is_unit,
-            );
-        }
-
-        if jb > 96usize {
-            sync_cube();
-            trsm128_load_a32(
-                a, &mut sa_v4, &mut sa_f, a_off4, lda4, 96usize, 0usize, jb, jb4, tid, is_trans,
-            );
-            sync_cube();
-            trsm128_update_off32(
-                &sa_v4, &sa_f, b0_0, b0_1, &mut b3_0, &mut b3_1, tx, base_lane, is_trans,
-            );
-
-            sync_cube();
-            trsm128_load_a32(
-                a, &mut sa_v4, &mut sa_f, a_off4, lda4, 96usize, 32usize, jb, jb4, tid, is_trans,
-            );
-            sync_cube();
-            trsm128_update_off32(
-                &sa_v4, &sa_f, b1_0, b1_1, &mut b3_0, &mut b3_1, tx, base_lane, is_trans,
-            );
-
-            sync_cube();
-            trsm128_load_a32(
-                a, &mut sa_v4, &mut sa_f, a_off4, lda4, 96usize, 64usize, jb, jb4, tid, is_trans,
-            );
-            sync_cube();
-            trsm128_update_off32(
-                &sa_v4, &sa_f, b2_0, b2_1, &mut b3_0, &mut b3_1, tx, base_lane, is_trans,
-            );
-
-            sync_cube();
-            trsm128_load_a32(
-                a, &mut sa_v4, &mut sa_f, a_off4, lda4, 96usize, 96usize, jb, jb4, tid, is_trans,
-            );
-            sync_cube();
-            trsm128_solve_diag32(
-                &sa_v4, &sa_f, &mut b3_0, &mut b3_1, tx, base_lane, true, is_trans, is_unit,
-            );
-        }
-    } else {
-        if jb > 96usize {
-            trsm128_load_a32(
-                a, &mut sa_v4, &mut sa_f, a_off4, lda4, 96usize, 96usize, jb, jb4, tid, is_trans,
-            );
-            sync_cube();
-            trsm128_solve_diag32(
-                &sa_v4, &sa_f, &mut b3_0, &mut b3_1, tx, base_lane, false, is_trans, is_unit,
-            );
-
-            sync_cube();
-            trsm128_load_a32(
-                a, &mut sa_v4, &mut sa_f, a_off4, lda4, 64usize, 96usize, jb, jb4, tid, is_trans,
-            );
-            sync_cube();
-            trsm128_update_off32(
-                &sa_v4, &sa_f, b3_0, b3_1, &mut b2_0, &mut b2_1, tx, base_lane, is_trans,
-            );
-
-            sync_cube();
-            trsm128_load_a32(
-                a, &mut sa_v4, &mut sa_f, a_off4, lda4, 32usize, 96usize, jb, jb4, tid, is_trans,
-            );
-            sync_cube();
-            trsm128_update_off32(
-                &sa_v4, &sa_f, b3_0, b3_1, &mut b1_0, &mut b1_1, tx, base_lane, is_trans,
-            );
-
-            sync_cube();
-            trsm128_load_a32(
-                a, &mut sa_v4, &mut sa_f, a_off4, lda4, 0usize, 96usize, jb, jb4, tid, is_trans,
-            );
-            sync_cube();
-            trsm128_update_off32(
-                &sa_v4, &sa_f, b3_0, b3_1, &mut b0_0, &mut b0_1, tx, base_lane, is_trans,
-            );
-            sync_cube();
-        }
-
-        if jb > 64usize {
-            trsm128_load_a32(
-                a, &mut sa_v4, &mut sa_f, a_off4, lda4, 64usize, 64usize, jb, jb4, tid, is_trans,
-            );
-            sync_cube();
-            trsm128_solve_diag32(
-                &sa_v4, &sa_f, &mut b2_0, &mut b2_1, tx, base_lane, false, is_trans, is_unit,
-            );
-
-            sync_cube();
-            trsm128_load_a32(
-                a, &mut sa_v4, &mut sa_f, a_off4, lda4, 32usize, 64usize, jb, jb4, tid, is_trans,
-            );
-            sync_cube();
-            trsm128_update_off32(
-                &sa_v4, &sa_f, b2_0, b2_1, &mut b1_0, &mut b1_1, tx, base_lane, is_trans,
-            );
-
-            sync_cube();
-            trsm128_load_a32(
-                a, &mut sa_v4, &mut sa_f, a_off4, lda4, 0usize, 64usize, jb, jb4, tid, is_trans,
-            );
-            sync_cube();
-            trsm128_update_off32(
-                &sa_v4, &sa_f, b2_0, b2_1, &mut b0_0, &mut b0_1, tx, base_lane, is_trans,
-            );
-            sync_cube();
-        }
-
-        if jb > 32usize {
-            trsm128_load_a32(
-                a, &mut sa_v4, &mut sa_f, a_off4, lda4, 32usize, 32usize, jb, jb4, tid, is_trans,
-            );
-            sync_cube();
-            trsm128_solve_diag32(
-                &sa_v4, &sa_f, &mut b1_0, &mut b1_1, tx, base_lane, false, is_trans, is_unit,
-            );
-
-            sync_cube();
-            trsm128_load_a32(
-                a, &mut sa_v4, &mut sa_f, a_off4, lda4, 0usize, 32usize, jb, jb4, tid, is_trans,
-            );
-            sync_cube();
-            trsm128_update_off32(
-                &sa_v4, &sa_f, b1_0, b1_1, &mut b0_0, &mut b0_1, tx, base_lane, is_trans,
-            );
-            sync_cube();
-        }
-
-        trsm128_load_a32(
-            a, &mut sa_v4, &mut sa_f, a_off4, lda4, 0usize, 0usize, jb, jb4, tid, is_trans,
-        );
-        sync_cube();
-        trsm128_solve_diag32(
-            &sa_v4, &sa_f, &mut b0_0, &mut b0_1, tx, base_lane, false, is_trans, is_unit,
-        );
-    }
-
-    if c0_ok {
-        if tx < jb4 {
-            b[b_c0 + tx] = b0_0;
-        }
-        if tx + 8usize < jb4 {
-            b[b_c0 + tx + 8usize] = b1_0;
-        }
-        if tx + 16usize < jb4 {
-            b[b_c0 + tx + 16usize] = b2_0;
-        }
-        if tx + 24usize < jb4 {
-            b[b_c0 + tx + 24usize] = b3_0;
-        }
-    }
-    if c1_ok {
-        if tx < jb4 {
-            b[b_c1 + tx] = b0_1;
-        }
-        if tx + 8usize < jb4 {
-            b[b_c1 + tx + 8usize] = b1_1;
-        }
-        if tx + 16usize < jb4 {
-            b[b_c1 + tx + 16usize] = b2_1;
-        }
-        if tx + 24usize < jb4 {
-            b[b_c1 + tx + 24usize] = b3_1;
-        }
-    }
-}
-
-/// Binary-split recursive left-side triangular solve using in-place `128×32` register-resident
-/// leaf panels (`trsm_left_panel_128_simd8_kernel`) and peak-throughput BLAS-3 GEMM updates.
-#[allow(clippy::too_many_arguments)]
-fn trsm_left_recursive_simd8<F: Float + CubeElement + num_traits::Float>(
-    client: &Client,
-    uplo: Uplo,
-    trans: Transpose,
-    diag: Diag,
-    m: usize,
-    n: usize,
-    a: RawBuf<'_>,
-    a_offset: usize,
-    lda: usize,
-    b: RawBuf<'_>,
-    b_offset: usize,
-    ldb: usize,
-) {
-    let is_lower_op = (uplo == Uplo::Lower && trans == Transpose::NoTrans)
-        || (uplo == Uplo::Upper && trans == Transpose::Trans);
-    let is_trans = trans == Transpose::Trans;
-    let is_unit = diag == Diag::Unit;
-    let macro_blk = 128usize;
-    let num_macro = m.div_ceil(macro_blk);
-
-    #[allow(clippy::too_many_arguments)]
-    fn solve_rec<F: Float + CubeElement + num_traits::Float>(
-        client: &Client,
-        trans: Transpose,
-        is_lower_op: bool,
-        is_trans: bool,
-        is_unit: bool,
-        m: usize,
-        n: usize,
-        macro_blk: usize,
-        a: RawBuf<'_>,
-        a_offset: usize,
-        lda: usize,
-        b: RawBuf<'_>,
-        b_offset: usize,
-        ldb: usize,
-        start_blk: usize,
-        count: usize,
-    ) {
-        if count == 0 {
-            return;
-        }
-        let k = start_blk * macro_blk;
-        let len = (count * macro_blk).min(m - k);
-        if count == 1 {
-            let jb = len;
-            let col_blocks = n.div_ceil(32) as u32;
-            unsafe {
-                trsm_left_panel_128_simd8_kernel::launch_unchecked::<F>(
-                    client,
-                    CubeCount::Static(col_blocks, 1, 1),
-                    CubeDim::new_2d(8, 16),
-                    a.as_vec4_arg(),
-                    b.as_vec4_arg(),
-                    ((a_offset + k + k * lda) >> 2) as u32,
-                    (lda >> 2) as u32,
-                    ((b_offset + k) >> 2) as u32,
-                    (ldb >> 2) as u32,
-                    jb as u32,
-                    n as u32,
-                    is_lower_op,
-                    is_trans,
-                    is_unit,
-                );
-            }
-            return;
-        }
-
-        let mid = count / 2;
-        let split = mid * macro_blk;
-        let rem = len - split;
-        if is_lower_op {
-            solve_rec::<F>(
-                client,
-                trans,
-                is_lower_op,
-                is_trans,
-                is_unit,
-                m,
-                n,
-                macro_blk,
-                a,
-                a_offset,
-                lda,
-                b,
-                b_offset,
-                ldb,
-                start_blk,
-                mid,
-            );
-            let a_sub_off = match trans {
-                Transpose::NoTrans => a_offset + (k + split) + k * lda,
-                Transpose::Trans => a_offset + k + (k + split) * lda,
-            };
-            gemm_submatrix(
-                client,
-                trans,
-                Transpose::NoTrans,
-                rem,
-                n,
-                split,
-                F::new(-1.0),
-                a,
-                a_sub_off,
-                lda,
-                b,
-                b_offset + k,
-                ldb,
-                F::new(1.0),
-                b,
-                b_offset + k + split,
-                ldb,
-            );
-            solve_rec::<F>(
-                client,
-                trans,
-                is_lower_op,
-                is_trans,
-                is_unit,
-                m,
-                n,
-                macro_blk,
-                a,
-                a_offset,
-                lda,
-                b,
-                b_offset,
-                ldb,
-                start_blk + mid,
-                count - mid,
-            );
-        } else {
-            solve_rec::<F>(
-                client,
-                trans,
-                is_lower_op,
-                is_trans,
-                is_unit,
-                m,
-                n,
-                macro_blk,
-                a,
-                a_offset,
-                lda,
-                b,
-                b_offset,
-                ldb,
-                start_blk + mid,
-                count - mid,
-            );
-            let a_sub_off = match trans {
-                Transpose::NoTrans => a_offset + k + (k + split) * lda,
-                Transpose::Trans => a_offset + (k + split) + k * lda,
-            };
-            gemm_submatrix(
-                client,
-                trans,
-                Transpose::NoTrans,
-                split,
-                n,
-                rem,
-                F::new(-1.0),
-                a,
-                a_sub_off,
-                lda,
-                b,
-                b_offset + k + split,
-                ldb,
-                F::new(1.0),
-                b,
-                b_offset + k,
-                ldb,
-            );
-            solve_rec::<F>(
-                client,
-                trans,
-                is_lower_op,
-                is_trans,
-                is_unit,
-                m,
-                n,
-                macro_blk,
-                a,
-                a_offset,
-                lda,
-                b,
-                b_offset,
-                ldb,
-                start_blk,
-                mid,
-            );
-        }
-    }
-
-    solve_rec::<F>(
-        client,
-        trans,
-        is_lower_op,
-        is_trans,
-        is_unit,
-        m,
-        n,
-        macro_blk,
-        a,
-        a_offset,
-        lda,
-        b,
-        b_offset,
-        ldb,
-        0,
-        num_macro,
-    );
-}
-
 /// Internal blocked submatrix triangular solve (`trsm`):
 /// - `Side::Left`: $\operatorname{op}(A)\, X = \alpha B$ (`A` is `m x m`, `B` is `m x n`)
 /// - `Side::Right`: $X\, \operatorname{op}(A) = \alpha B$ (`A` is `n x n`, `B` is `m x n`)
@@ -11983,34 +11340,9 @@ pub(crate) fn trsm_submatrix<F: Float + CubeElement + num_traits::Float>(
     let use_warp = use_plane && num_warps == 8;
     let is_f32 = core::mem::size_of::<F>() == 4;
     let max_smem = client.properties().hardware.max_shared_memory_size;
-    let has_plane_ops = client
-        .properties()
-        .features
-        .plane
-        .contains(cubecl::features::Plane::Ops);
 
     if !use_warp {
         let is_sub32_plane = client.properties().hardware.plane_size_min < 32;
-        if side == Side::Left
-            && is_sub32_plane
-            && is_f32
-            && has_plane_ops
-            && m >= 64
-            && n >= 32
-            && (m & 3) == 0
-            && (a_offset & 3) == 0
-            && (lda & 3) == 0
-            && (b_offset & 3) == 0
-            && (ldb & 3) == 0
-            && (a.len & 3) == 0
-            && (b.len & 3) == 0
-        {
-            trsm_left_recursive_simd8::<F>(
-                client, uplo, trans, diag, m, n, a, a_offset, lda, b, b_offset, ldb,
-            );
-            return;
-        }
-        let max_nb = if is_sub32_plane { 128 } else { 256 };
         match side {
             Side::Left if m >= 128 && n >= 64 => {
                 if let Some(inv) = build_tri_diag_inverses_raw::<F>(
@@ -12021,7 +11353,7 @@ pub(crate) fn trsm_submatrix<F: Float + CubeElement + num_traits::Float>(
                     a,
                     a_offset,
                     lda,
-                    Some(max_nb),
+                    Some(256),
                 ) {
                     trsm_left_inplace_with_inverses::<F>(
                         client, uplo, trans, m, n, a, a_offset, lda, &inv, b, b_offset, ldb,
@@ -12030,6 +11362,7 @@ pub(crate) fn trsm_submatrix<F: Float + CubeElement + num_traits::Float>(
                 }
             }
             Side::Right if n >= 128 && m >= 64 => {
+                let max_nb_right = if is_sub32_plane { 128 } else { 256 };
                 if let Some(inv) = build_tri_diag_inverses_raw::<F>(
                     client,
                     uplo,
@@ -12038,7 +11371,7 @@ pub(crate) fn trsm_submatrix<F: Float + CubeElement + num_traits::Float>(
                     a,
                     a_offset,
                     lda,
-                    Some(max_nb),
+                    Some(max_nb_right),
                 ) {
                     trsm_right_inplace_with_inverses::<F>(
                         client, uplo, trans, m, n, a, a_offset, lda, &inv, b, b_offset, ldb,
@@ -12844,97 +12177,98 @@ pub fn trsm_view<F: Float + CubeElement + num_traits::Float>(
 }
 
 #[cfg(all(test, any(feature = "wgpu", feature = "wgpu-spirv")))]
-mod trsm_simd8_tests {
+mod intel_k8_nn_tests {
     use super::*;
 
     #[test]
-    fn trsm_left_recursive_simd8_all_modes() {
+    fn gemm_intel_k8_nn_tri_modes() {
         let ctx = crate::context::GpuContext::wgpu();
         let client = ctx.client();
-        if !client
+        let hw = &client.properties().hardware;
+        let has_plane_ops = client
             .properties()
             .features
             .plane
-            .contains(cubecl::features::Plane::Ops)
-        {
+            .contains(cubecl::features::Plane::Ops);
+        if !has_plane_ops || hw.plane_size_min != 8 {
             return;
         }
-        for &(m, n) in &[(100usize, 33usize), (128, 64), (256, 65), (300, 64)] {
-            let mut a_host = vec![0.0_f32; m * m];
-            for c in 0..m {
-                for r in 0..m {
-                    let v = ((r * 37 + c * 17 + 5) % 19) as f32 * 0.01 - 0.09;
-                    a_host[r + c * m] = if r == c { 2.5 + v.abs() } else { v * 0.15 };
-                }
-            }
-            let mut x_true = vec![0.0_f32; m * n];
+        for &(m, n, k) in &[
+            (256usize, 256usize, 256usize),
+            (132, 133, 132),
+            (196, 140, 196),
+        ] {
+            let mut b_host = vec![0.0_f32; k * n];
             for c in 0..n {
-                for r in 0..m {
-                    x_true[r + c * m] = (((r * 13 + c * 29 + 7) % 23) as f32 - 11.0) * 0.05;
+                for r in 0..k {
+                    b_host[r + c * k] = (((r * 13 + c * 29 + 7) % 23) as f32 - 11.0) * 0.05;
                 }
             }
-            let a_gpu = DenseMatrix::from_col_major(client, m, m, &a_host).unwrap();
+            let b_gpu = DenseMatrix::from_col_major(client, k, n, &b_host).unwrap();
 
-            for &uplo in &[Uplo::Lower, Uplo::Upper] {
-                for &trans in &[Transpose::NoTrans, Transpose::Trans] {
-                    for &diag in &[Diag::NonUnit, Diag::Unit] {
-                        // Compute exact RHS B = op(A) * X_true on CPU.
-                        let mut b_host = vec![0.0_f32; m * n];
-                        for col in 0..n {
-                            for row in 0..m {
-                                let mut acc = 0.0_f32;
-                                for k in 0..m {
-                                    let (ar, ac) = match trans {
-                                        Transpose::NoTrans => (row, k),
-                                        Transpose::Trans => (k, row),
-                                    };
-                                    let in_tri = match uplo {
-                                        Uplo::Lower => ar >= ac,
-                                        Uplo::Upper => ar <= ac,
-                                    };
-                                    if !in_tri {
-                                        continue;
-                                    }
-                                    let a_val = if ar == ac && diag == Diag::Unit {
-                                        1.0_f32
-                                    } else {
-                                        a_host[ar + ac * m]
-                                    };
-                                    acc += a_val * x_true[k + col * m];
-                                }
-                                b_host[row + col * m] = acc;
-                            }
+            for &tri_mode in &[0u32, 1u32, 2u32] {
+                let mut a_host = vec![0.0_f32; m * k];
+                for c in 0..k {
+                    for r in 0..m {
+                        let in_tri = match tri_mode {
+                            1 => r >= c,
+                            2 => r <= c,
+                            _ => true,
+                        };
+                        if in_tri {
+                            a_host[r + c * m] = (((r * 37 + c * 17 + 5) % 19) as f32 - 9.0) * 0.05;
                         }
-
-                        let b_gpu = DenseMatrix::from_col_major(client, m, n, &b_host).unwrap();
-                        trsm_left_recursive_simd8::<f32>(
-                            client,
-                            uplo,
-                            trans,
-                            diag,
-                            m,
-                            n,
-                            a_gpu.raw_buf(),
-                            0,
-                            m,
-                            b_gpu.raw_buf(),
-                            0,
-                            m,
-                        );
-                        let x_got = b_gpu.to_col_major_vec(client).unwrap();
-                        let mut max_err = 0.0_f32;
-                        for (g, t) in x_got.iter().zip(x_true.iter()) {
-                            let e = (g - t).abs();
-                            if e > max_err {
-                                max_err = e;
-                            }
-                        }
-                        assert!(
-                            max_err < 1e-4,
-                            "trsm_left_recursive_simd8 failed for ({m}x{n}, {uplo:?}, {trans:?}, {diag:?}): max_err={max_err:.3e}"
-                        );
                     }
                 }
+                let a_gpu = DenseMatrix::from_col_major(client, m, k, &a_host).unwrap();
+                let c_gpu = DenseMatrix::<f32>::zeros(client, m, n);
+
+                let gx64 = m.div_ceil(TILE_M) as u32;
+                let gy128 = n.div_ceil(TILE128) as u32;
+                let exact_tiles = (m & 63) == 0 && (n & 127) == 0 && (k & 7) == 0;
+                unsafe {
+                    gemm_intel_k8_nn_kernel::launch_unchecked::<f32>(
+                        client,
+                        CubeCount::Static(gx64, gy128, 1),
+                        CubeDim::new_2d(8, 16),
+                        a_gpu.raw_buf().as_vec4_arg(),
+                        b_gpu.raw_buf().as_vec4_arg(),
+                        c_gpu.raw_buf().as_vec4_arg(),
+                        InputScalar::new(1.0_f32, f32::elem_type_native()),
+                        InputScalar::new(0.0_f32, f32::elem_type_native()),
+                        m as u32,
+                        n as u32,
+                        k as u32,
+                        0u32,
+                        (m >> 2) as u32,
+                        0u32,
+                        (k >> 2) as u32,
+                        0u32,
+                        (m >> 2) as u32,
+                        k.min(8) as u32,
+                        exact_tiles,
+                        tri_mode,
+                        true,
+                    );
+                }
+                let c_got = c_gpu.to_col_major_vec(client).unwrap();
+                let mut max_err = 0.0_f32;
+                for col in 0..n {
+                    for row in 0..m {
+                        let mut acc = 0.0_f32;
+                        for p in 0..k {
+                            acc += a_host[row + p * m] * b_host[p + col * k];
+                        }
+                        let e = (c_got[row + col * m] - acc).abs();
+                        if e > max_err {
+                            max_err = e;
+                        }
+                    }
+                }
+                assert!(
+                    max_err < 1e-4,
+                    "gemm_intel_k8_nn_kernel failed for ({m}x{n}x{k}, tri_mode={tri_mode}): max_err={max_err:.3e}"
+                );
             }
         }
     }
