@@ -185,6 +185,53 @@ pub fn run<F: BenchFloat>(
                 )
                 .unwrap();
             });
+            let ms_warm = time_median_ms(client, 20, 9, || {
+                let av = a.submatrix(128, 128, n, n).unwrap();
+                let bv = b.submatrix(128, 128, n, n).unwrap();
+                let mut cv = c.submatrix_mut(128, 128, n, n).unwrap();
+                gemm_view(
+                    client,
+                    Transpose::NoTrans,
+                    Transpose::NoTrans,
+                    one,
+                    av,
+                    bv,
+                    zero,
+                    &mut cv,
+                )
+                .unwrap();
+            });
+            let ap = DenseMatrix::from_col_major(client, n, n, &make_nonsym_dense::<F>(n, n, 15))
+                .unwrap();
+            let bp = DenseMatrix::from_col_major(client, n, n, &make_nonsym_dense::<F>(n, n, 16))
+                .unwrap();
+            let mut cp = DenseMatrix::<F>::zeros(client, n, n);
+            let ms_packed = time_median_ms(client, 20, 9, || {
+                libresparse::gemm(
+                    client,
+                    Transpose::NoTrans,
+                    Transpose::NoTrans,
+                    one,
+                    &ap,
+                    &bp,
+                    zero,
+                    &mut cp,
+                )
+                .unwrap();
+            });
+            let hw = &client.properties().hardware;
+            eprintln!(
+                "[DIAG gemm_view_1024 {}] client={} plane=({}..{}) smem={} sms={:?} | view={:.3}ms warm_view={:.3}ms packed1024={:.3}ms",
+                prec,
+                client.name(),
+                hw.plane_size_min,
+                hw.plane_size_max,
+                hw.max_shared_memory_size,
+                hw.num_streaming_multiprocessors,
+                ms,
+                ms_warm,
+                ms_packed
+            );
             let flops = 2.0 * (n as f64).powi(3);
             let gflops = (flops / 1e9) / (ms * 1e-3);
             CellResult::Ok {
