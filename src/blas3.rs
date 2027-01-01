@@ -3594,7 +3594,7 @@ fn gemm_intel_v1_exact_k8_sb_reg_kernel<F: Float + CubeElement>(
                     )
                 }
             };
-            let mut a_idx = (tid & 7usize);
+            let mut a_idx = tid & 7usize;
             let a_end = a_idx + a_span;
             let mut b_idx = tid;
             while a_idx < a_end {
@@ -3642,7 +3642,7 @@ fn gemm_intel_v1_exact_k8_sb_reg_kernel<F: Float + CubeElement>(
             sync_cube();
             k_next += 8usize;
         }
-        let mut a_idx = (tid & 7usize);
+        let mut a_idx = tid & 7usize;
         let a_end = a_idx + a_span;
         let mut b_idx = tid;
         while a_idx < a_end {
@@ -4155,7 +4155,7 @@ fn gemm_intel_v2_exact_k16_sb_reg_kernel<F: Float + CubeElement>(
                     )
                 }
             };
-            let mut a_idx = (tid & 7usize);
+            let mut a_idx = tid & 7usize;
             let a_end = a_idx + a_span;
             let mut b_idx = tid;
             while a_idx < a_end {
@@ -4212,7 +4212,7 @@ fn gemm_intel_v2_exact_k16_sb_reg_kernel<F: Float + CubeElement>(
             sync_cube();
             k_next += 16usize;
         }
-        let mut a_idx = (tid & 7usize);
+        let mut a_idx = tid & 7usize;
         let a_end = a_idx + a_span;
         let mut b_idx = tid;
         while a_idx < a_end {
@@ -5608,7 +5608,7 @@ fn gemm_intel_v5_exact_k16_sb_base_kernel<F: Float + CubeElement>(
         bs_f[bs_dst + 386usize] = pb2.extract(3usize);
         bs_f[bs_dst + 387usize] = pb3.extract(3usize);
         sync_cube();
-        let mut a_idx = (tid & 7usize);
+        let mut a_idx = tid & 7usize;
         let a_end = a_idx + a_span;
         let mut b_idx = tid;
         while a_idx < a_end {
