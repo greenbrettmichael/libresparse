@@ -271,11 +271,11 @@ pub fn run<F: BenchFloat>(
                 );
                 let names = [
                     "V0_r8_base",
-                    "V1_k16_sb_reg",
-                    "V2_k16_sb_unr2",
-                    "V3_k16_sb_bsv4_unr4",
-                    "V4_k8_db_unr2",
-                    "V5_k8_db_bsv4_unr4",
+                    "V1_k16_sb_reg_opt",
+                    "V2_k16_sb_unr2_trim",
+                    "V3_k16_sb_reg_unr2",
+                    "V4_k8_sb_reg",
+                    "V5_k8_sb_reg_unr2",
                 ];
                 let exe = std::env::current_exe().ok();
                 for (v, name) in names.iter().enumerate() {
