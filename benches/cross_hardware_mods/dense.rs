@@ -262,10 +262,11 @@ pub fn run<F: BenchFloat>(
 
                 let names = [
                     "V0_r8_base",
-                    "V1_unroll16_hoist",
-                    "V2_simd16_4x8",
-                    "V3_8x8_k32",
-                    "V4_simd8_4x16",
+                    "V1_8x8_topdown",
+                    "V2_simd16_4x8_bsv2",
+                    "V3_simd16_4x4_pref",
+                    "V4_simd8_4x16_2loop",
+                    "V5_simd16_4x8_bsv4",
                 ];
                 let exe = std::env::current_exe().ok();
                 for (v, name) in names.iter().enumerate() {
@@ -337,46 +338,60 @@ pub fn run<F: BenchFloat>(
                             .output()
                     {
                         let err = String::from_utf8_lossy(&out.stderr);
-                        let mut summaries = Vec::new();
+                        let mut last_summary = String::new();
                         let mut mad_cnt = 0usize;
                         let mut send_cnt = 0usize;
                         let mut mov_cnt = 0usize;
                         let mut inner_lines = Vec::new();
                         let mut capture_left = 0usize;
+                        let mut prev_lines: Vec<String> = Vec::new();
                         for line in err.lines() {
                             let t = line.trim();
-                            if t.starts_with("CS SIMD")
-                                || t.starts_with("Native code for")
-                                || t.contains("spills")
-                            {
-                                summaries.push(t.to_string());
+                            if t.starts_with("Native code for") {
+                                mad_cnt = 0;
+                                send_cnt = 0;
+                                mov_cnt = 0;
+                                inner_lines.clear();
+                                capture_left = 0;
+                                prev_lines.clear();
+                                last_summary.clear();
+                                continue;
                             }
-                            if t.starts_with("mad(") {
+                            if t.contains("spills:fills") {
+                                last_summary = t.to_string();
+                            }
+                            if t.starts_with("mad ") || t.starts_with("mad(") {
                                 mad_cnt += 1;
                                 if inner_lines.is_empty() {
+                                    let keep = prev_lines.len().saturating_sub(15);
+                                    inner_lines.extend(prev_lines[keep..].iter().cloned());
                                     capture_left = 75;
                                 }
                             } else if t.starts_with("send") {
                                 send_cnt += 1;
-                            } else if t.starts_with("mov(") {
+                            } else if t.starts_with("mov ") || t.starts_with("mov(") {
                                 mov_cnt += 1;
                             }
                             if capture_left > 0 {
                                 inner_lines.push(t.to_string());
                                 capture_left -= 1;
+                            } else if inner_lines.is_empty() {
+                                prev_lines.push(t.to_string());
+                                if prev_lines.len() > 24 {
+                                    prev_lines.remove(0);
+                                }
                             }
                         }
                         eprintln!(
-                            "[ISA {} {}] stderr_bytes={} mad={} send={} mov={} | {}",
+                            "[ISA {} {}] mad={} send={} mov={} | {}",
                             client.name(),
                             name,
-                            err.len(),
                             mad_cnt,
                             send_cnt,
                             mov_cnt,
-                            summaries.join(" || ")
+                            last_summary
                         );
-                        if v == 0 || v == 2 || v == 4 {
+                        if v == 0 || v == 2 || v == 3 || v == 4 || v == 5 {
                             for il in &inner_lines {
                                 eprintln!("[ISA_LOOP {} {}] {}", client.name(), name, il);
                             }
