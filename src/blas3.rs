@@ -3428,9 +3428,9 @@ fn gemm_intel_soa8x8_k16_kernel<F: Float + CubeElement>(
 /// - Passing `tile_k_u32 = 8` as a runtime `u32` triggers Mesa NIR's guarded 8× inner-loop unroll
 ///   with zero register spills, while `#[comptime] exact_tiles` removes hot-loop bounds branches
 ///   and register-prefetch `phi` merges when `(m % 64 == 0) && (n % 128 == 0) && (k % 8 == 0)`.
-/// - `#[comptime] tri_mode` (`0` = full, `1` = lower-triangular `A` with LPT reversed `bm`,
-///   `2` = upper-triangular `A`) skips strictly-zero triangular blocks of `A` in TRSM leaf solves.
-/// - `group_m = 4` CTA swizzle maximizes L3 reuse of `A` tiles across `N` columns.
+/// - `#[comptime] tri_mode` (`0` = full `group_m = 4`, `1` = lower-triangular `A` with LPT reversed `bm`,
+///   `2` = upper-triangular `A`, `3` = full `group_n = 2` for medium `<= 128`-tile GEMMs) skips
+///   strictly-zero triangular blocks of `A` in TRSM leaf solves and tunes L3 CTA reuse by shape.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
 fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
@@ -3457,6 +3457,7 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
     let k = k_u32 as usize;
     let lda4 = lda4_u32 as usize;
     let ldb4 = ldb4_u32 as usize;
+    let ldb4_64 = ldb4 << 6usize;
     let a_span = (tile_k_u32 as usize) * 16usize;
 
     let (mut a_idx0, mut b_idx0, full_mn, k_start, k_end) = {
@@ -3469,6 +3470,17 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
             )
         } else if comptime!(tri_mode == 2u32) {
             (CUBE_POS_Y as usize, CUBE_POS_X as usize)
+        } else if comptime!(tri_mode == 3u32) {
+            let gx = CUBE_COUNT_X as usize;
+            let gy = CUBE_COUNT_Y as usize;
+            let linear = (CUBE_POS_Y as usize) * gx + (CUBE_POS_X as usize);
+            let group_size = 2usize * gx;
+            let group_id = linear / group_size;
+            let first_n = group_id * 2usize;
+            let rem_n = gy - first_n;
+            let group_n = if rem_n < 2usize { rem_n } else { 2usize };
+            let rem = linear - group_id * group_size;
+            (rem / group_n, first_n + (rem % group_n))
         } else {
             let gx = CUBE_COUNT_X as usize;
             let gy = CUBE_COUNT_Y as usize;
@@ -3496,7 +3508,7 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
         let va_m = tid & 15usize;
         let va_k0 = tid >> 4usize;
         let k4_loc = tid >> 6usize;
-        let col_b0 = (tid & 63usize) * 2usize;
+        let col_b0 = tid & 63usize;
         let a_k0 = if comptime!(tri_mode == 2u32) {
             ks + va_k0
         } else {
@@ -3543,7 +3555,7 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
     };
     if has_work {
         let (pa0, pb0, pb1) = if comptime!(exact_tiles) {
-            (a[a_idx0], b[b_idx0], b[b_idx0 + ldb4])
+            (a[a_idx0], b[b_idx0], b[b_idx0 + ldb4_64])
         } else {
             let fast_t = if comptime!(tri_mode == 2u32) {
                 full_mn && (k_start + 8usize <= k_end)
@@ -3551,7 +3563,7 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
                 full_mn && (8usize <= k_end)
             };
             if fast_t {
-                (a[a_idx0], b[b_idx0], b[b_idx0 + ldb4])
+                (a[a_idx0], b[b_idx0], b[b_idx0 + ldb4_64])
             } else {
                 let m4 = (m_u32 as usize) >> 2usize;
                 let n = n_u32 as usize;
@@ -3562,6 +3574,17 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
                     )
                 } else if comptime!(tri_mode == 2u32) {
                     (CUBE_POS_Y as usize, CUBE_POS_X as usize)
+                } else if comptime!(tri_mode == 3u32) {
+                    let gx = CUBE_COUNT_X as usize;
+                    let gy = CUBE_COUNT_Y as usize;
+                    let linear = (CUBE_POS_Y as usize) * gx + (CUBE_POS_X as usize);
+                    let group_size = 2usize * gx;
+                    let group_id = linear / group_size;
+                    let first_n = group_id * 2usize;
+                    let rem_n = gy - first_n;
+                    let group_n = if rem_n < 2usize { rem_n } else { 2usize };
+                    let rem = linear - group_id * group_size;
+                    (rem / group_n, first_n + (rem % group_n))
                 } else {
                     let gx = CUBE_COUNT_X as usize;
                     let gy = CUBE_COUNT_Y as usize;
@@ -3587,28 +3610,28 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
                 } else {
                     va_k0 < k_end
                 };
-                let cb = bn * 128usize + (tid & 63usize) * 2usize;
+                let cb = bn * 128usize + (tid & 63usize);
                 (
                     if a_ok && a_k_ok { a[a_idx0] } else { zero4 },
                     if k_ok && cb < n { b[b_idx0] } else { zero4 },
-                    if k_ok && cb + 1usize < n {
-                        b[b_idx0 + ldb4]
+                    if k_ok && cb + 64usize < n {
+                        b[b_idx0 + ldb4_64]
                     } else {
                         zero4
                     },
                 )
             }
         };
-        let bs_dst = (tid >> 6usize) * 512usize + (tid & 63usize) * 2usize;
+        let bs_dst = (tid >> 6usize) * 512usize + (tid & 63usize);
         as_v4[tid] = pa0;
         bs_f[bs_dst] = pb0.extract(0usize);
-        bs_f[bs_dst + 1usize] = pb1.extract(0usize);
+        bs_f[bs_dst + 64usize] = pb1.extract(0usize);
         bs_f[bs_dst + 128usize] = pb0.extract(1usize);
-        bs_f[bs_dst + 129usize] = pb1.extract(1usize);
+        bs_f[bs_dst + 192usize] = pb1.extract(1usize);
         bs_f[bs_dst + 256usize] = pb0.extract(2usize);
-        bs_f[bs_dst + 257usize] = pb1.extract(2usize);
+        bs_f[bs_dst + 320usize] = pb1.extract(2usize);
         bs_f[bs_dst + 384usize] = pb0.extract(3usize);
-        bs_f[bs_dst + 385usize] = pb1.extract(3usize);
+        bs_f[bs_dst + 448usize] = pb1.extract(3usize);
         sync_cube();
 
         let mut k_next = 8usize;
@@ -3619,11 +3642,11 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
             a_idx0 += 8usize * lda4;
             b_idx0 += 2usize;
             let (pa0, pb0, pb1) = if comptime!(exact_tiles) {
-                (a[a_idx0], b[b_idx0], b[b_idx0 + ldb4])
+                (a[a_idx0], b[b_idx0], b[b_idx0 + ldb4_64])
             } else {
                 let fast_t = full_mn && (k_next + 8usize <= k_end);
                 if fast_t {
-                    (a[a_idx0], b[b_idx0], b[b_idx0 + ldb4])
+                    (a[a_idx0], b[b_idx0], b[b_idx0 + ldb4_64])
                 } else {
                     let m4 = (m_u32 as usize) >> 2usize;
                     let n = n_u32 as usize;
@@ -3636,6 +3659,17 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
                         )
                     } else if comptime!(tri_mode == 2u32) {
                         (CUBE_POS_Y as usize, CUBE_POS_X as usize)
+                    } else if comptime!(tri_mode == 3u32) {
+                        let gx = CUBE_COUNT_X as usize;
+                        let gy = CUBE_COUNT_Y as usize;
+                        let linear = (CUBE_POS_Y as usize) * gx + (CUBE_POS_X as usize);
+                        let group_size = 2usize * gx;
+                        let group_id = linear / group_size;
+                        let first_n = group_id * 2usize;
+                        let rem_n = gy - first_n;
+                        let group_n = if rem_n < 2usize { rem_n } else { 2usize };
+                        let rem = linear - group_id * group_size;
+                        (rem / group_n, first_n + (rem % group_n))
                     } else {
                         let gx = CUBE_COUNT_X as usize;
                         let gy = CUBE_COUNT_Y as usize;
@@ -3652,7 +3686,7 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
                     let va_k0 = tid >> 4usize;
                     let a_ok = bm * 16usize + va_m < m4;
                     let k_ok = (k_next >> 2usize) + (tid >> 6usize) < (k_end >> 2usize);
-                    let cb = bn * 128usize + (tid & 63usize) * 2usize;
+                    let cb = bn * 128usize + (tid & 63usize);
                     (
                         if a_ok && k_next + va_k0 < k_end {
                             a[a_idx0]
@@ -3660,8 +3694,8 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
                             zero4
                         },
                         if k_ok && cb < n { b[b_idx0] } else { zero4 },
-                        if k_ok && cb + 1usize < n {
-                            b[b_idx0 + ldb4]
+                        if k_ok && cb + 64usize < n {
+                            b[b_idx0 + ldb4_64]
                         } else {
                             zero4
                         },
@@ -3703,16 +3737,16 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
                 b_idx += 128usize;
             }
             sync_cube();
-            let bs_dst = (tid >> 6usize) * 512usize + (tid & 63usize) * 2usize;
+            let bs_dst = (tid >> 6usize) * 512usize + (tid & 63usize);
             as_v4[tid] = pa0;
             bs_f[bs_dst] = pb0.extract(0usize);
-            bs_f[bs_dst + 1usize] = pb1.extract(0usize);
+            bs_f[bs_dst + 64usize] = pb1.extract(0usize);
             bs_f[bs_dst + 128usize] = pb0.extract(1usize);
-            bs_f[bs_dst + 129usize] = pb1.extract(1usize);
+            bs_f[bs_dst + 192usize] = pb1.extract(1usize);
             bs_f[bs_dst + 256usize] = pb0.extract(2usize);
-            bs_f[bs_dst + 257usize] = pb1.extract(2usize);
+            bs_f[bs_dst + 320usize] = pb1.extract(2usize);
             bs_f[bs_dst + 384usize] = pb0.extract(3usize);
-            bs_f[bs_dst + 385usize] = pb1.extract(3usize);
+            bs_f[bs_dst + 448usize] = pb1.extract(3usize);
             sync_cube();
             k_next += 8usize;
         }
@@ -3759,6 +3793,17 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
         )
     } else if comptime!(tri_mode == 2u32) {
         (CUBE_POS_Y as usize, CUBE_POS_X as usize)
+    } else if comptime!(tri_mode == 3u32) {
+        let gx_e = CUBE_COUNT_X as usize;
+        let gy_e = CUBE_COUNT_Y as usize;
+        let lin_e = (CUBE_POS_Y as usize) * gx_e + (CUBE_POS_X as usize);
+        let grp_sz_e = 2usize * gx_e;
+        let grp_id_e = lin_e / grp_sz_e;
+        let first_n_e = grp_id_e * 2usize;
+        let rem_n_e = gy_e - first_n_e;
+        let grp_n_e = if rem_n_e < 2usize { rem_n_e } else { 2usize };
+        let rem_e = lin_e - grp_id_e * grp_sz_e;
+        (rem_e / grp_n_e, first_n_e + (rem_e % grp_n_e))
     } else {
         let gx_e = CUBE_COUNT_X as usize;
         let gy_e = CUBE_COUNT_Y as usize;
@@ -3989,348 +4034,6 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
         c7_hi,
         beta_is_zero,
     );
-}
-
-/// Pure Split-K `64×128×8` (`8×8`/thread, `128` threads = `CubeDim(8, 16)`, `6.0 KB` SLM)
-/// Intel SIMD8 NN GEMM kernel used exclusively for the tiny `1..=4`-tile tail corner left by
-/// exact-wave rectangular decomposition on 2-DSS Intel Xe-LP (`14` concurrent WGs).
-///
-/// Grid: `(r_m, r_n, slices)` — writes raw `K`-slice partial sums into a compact `<= 448 KB`
-/// L3-resident `partials` buffer reduced by [`gemm_intel_splitk_reduce_kernel`]. Because the main
-/// `base_blocks` tiles run on the unmodified [`gemm_intel_k8_nn_kernel`], their GRF bank parity
-/// and steady-state throughput are completely preserved.
-#[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments, clippy::if_same_then_else)]
-fn gemm_intel_k8_nn_splitk_kernel<F: Float + CubeElement>(
-    a: &[Vector<F, Const<4>>],
-    b: &[Vector<F, Const<4>>],
-    partials: &mut [Vector<F, Const<4>>],
-    m_u32: u32,
-    n_u32: u32,
-    k_u32: u32,
-    a_off4_u32: u32,
-    lda4_u32: u32,
-    b_off4_u32: u32,
-    ldb4_u32: u32,
-    tile_k_u32: u32,
-    #[comptime] exact_tiles: bool,
-) {
-    let tx = UNIT_POS_X as usize;
-    let ty = UNIT_POS_Y as usize;
-    let tid = ty * 8usize + tx;
-    let k = k_u32 as usize;
-    let lda4 = lda4_u32 as usize;
-    let ldb4 = ldb4_u32 as usize;
-    let a_span = (tile_k_u32 as usize) * 16usize;
-
-    let (mut a_idx0, mut b_idx0, full_mn, k_start, k_end) = {
-        let m4 = (m_u32 as usize) >> 2usize;
-        let n = n_u32 as usize;
-        let bm = CUBE_POS_X as usize;
-        let bn = CUBE_POS_Y as usize;
-        let slice_id = CUBE_POS_Z as usize;
-        let slices = CUBE_COUNT_Z as usize;
-        let k_tiles = k >> 3usize;
-        let q = (k_tiles / slices) << 3usize;
-        let r = k_tiles % slices;
-        let extra_before = if slice_id < r { slice_id } else { r };
-        let ks = slice_id * q + extra_before * 8usize;
-        let ke = if slice_id + 1usize == slices {
-            k
-        } else {
-            ks + q + if slice_id < r { 8usize } else { 0usize }
-        };
-
-        let row_start4 = bm * 16usize;
-        let col_start = bn * 128usize;
-        let va_m = tid & 15usize;
-        let va_k0 = tid >> 4usize;
-        let k4_loc = tid >> 6usize;
-        let col_b0 = (tid & 63usize) * 2usize;
-        (
-            (a_off4_u32 as usize) + (row_start4 + va_m) + (ks + va_k0) * lda4,
-            (b_off4_u32 as usize) + ((ks >> 2usize) + k4_loc) + (col_start + col_b0) * ldb4,
-            (row_start4 + 16usize <= m4) && (col_start + 128usize <= n),
-            ks,
-            ke,
-        )
-    };
-
-    let mut as_v4 = Shared::<[Vector<F, Const<4>>]>::new_slice(128usize);
-    let mut bs_f = Shared::<[F]>::new_slice(1024usize);
-    let zero4 = Vector::<F, Const<4>>::new(F::new(0.0_f32));
-    let mut c0_lo = zero4;
-    let mut c0_hi = zero4;
-    let mut c1_lo = zero4;
-    let mut c1_hi = zero4;
-    let mut c2_lo = zero4;
-    let mut c2_hi = zero4;
-    let mut c3_lo = zero4;
-    let mut c3_hi = zero4;
-    let mut c4_lo = zero4;
-    let mut c4_hi = zero4;
-    let mut c5_lo = zero4;
-    let mut c5_hi = zero4;
-    let mut c6_lo = zero4;
-    let mut c6_hi = zero4;
-    let mut c7_lo = zero4;
-    let mut c7_hi = zero4;
-
-    if k_start < k_end {
-        let (pa0, pb0, pb1) = if comptime!(exact_tiles) {
-            (a[a_idx0], b[b_idx0], b[b_idx0 + ldb4])
-        } else if full_mn && (k_start + 8usize <= k_end) {
-            (a[a_idx0], b[b_idx0], b[b_idx0 + ldb4])
-        } else {
-            let m4 = (m_u32 as usize) >> 2usize;
-            let n = n_u32 as usize;
-            let bm = CUBE_POS_X as usize;
-            let bn = CUBE_POS_Y as usize;
-            let va_m = tid & 15usize;
-            let va_k0 = tid >> 4usize;
-            let a_ok = bm * 16usize + va_m < m4;
-            let k_ok = (k_start >> 2usize) + (tid >> 6usize) < (k_end >> 2usize);
-            let cb = bn * 128usize + (tid & 63usize) * 2usize;
-            (
-                if a_ok && k_start + va_k0 < k_end {
-                    a[a_idx0]
-                } else {
-                    zero4
-                },
-                if k_ok && cb < n { b[b_idx0] } else { zero4 },
-                if k_ok && cb + 1usize < n {
-                    b[b_idx0 + ldb4]
-                } else {
-                    zero4
-                },
-            )
-        };
-        let bs_dst = (tid >> 6usize) * 512usize + (tid & 63usize) * 2usize;
-        as_v4[tid] = pa0;
-        bs_f[bs_dst] = pb0.extract(0usize);
-        bs_f[bs_dst + 1usize] = pb1.extract(0usize);
-        bs_f[bs_dst + 128usize] = pb0.extract(1usize);
-        bs_f[bs_dst + 129usize] = pb1.extract(1usize);
-        bs_f[bs_dst + 256usize] = pb0.extract(2usize);
-        bs_f[bs_dst + 257usize] = pb1.extract(2usize);
-        bs_f[bs_dst + 384usize] = pb0.extract(3usize);
-        bs_f[bs_dst + 385usize] = pb1.extract(3usize);
-        sync_cube();
-
-        let mut k_next = k_start + 8usize;
-        while k_next < k_end {
-            a_idx0 += 8usize * lda4;
-            b_idx0 += 2usize;
-            let (pa0, pb0, pb1) = if comptime!(exact_tiles) {
-                (a[a_idx0], b[b_idx0], b[b_idx0 + ldb4])
-            } else if full_mn && (k_next + 8usize <= k_end) {
-                (a[a_idx0], b[b_idx0], b[b_idx0 + ldb4])
-            } else {
-                let m4 = (m_u32 as usize) >> 2usize;
-                let n = n_u32 as usize;
-                let bm = CUBE_POS_X as usize;
-                let bn = CUBE_POS_Y as usize;
-                let va_m = tid & 15usize;
-                let va_k0 = tid >> 4usize;
-                let a_ok = bm * 16usize + va_m < m4;
-                let k_ok = (k_next >> 2usize) + (tid >> 6usize) < (k_end >> 2usize);
-                let cb = bn * 128usize + (tid & 63usize) * 2usize;
-                (
-                    if a_ok && k_next + va_k0 < k_end {
-                        a[a_idx0]
-                    } else {
-                        zero4
-                    },
-                    if k_ok && cb < n { b[b_idx0] } else { zero4 },
-                    if k_ok && cb + 1usize < n {
-                        b[b_idx0 + ldb4]
-                    } else {
-                        zero4
-                    },
-                )
-            };
-            let mut a_idx = tid & 7usize;
-            let a_end = a_idx + a_span;
-            let mut b_idx = tid;
-            while a_idx < a_end {
-                let a_lo = as_v4[a_idx];
-                let a_hi = as_v4[a_idx + 8usize];
-                let b_lane = bs_f[b_idx];
-                let s0 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 0u32));
-                c0_lo = fma(a_lo, s0, c0_lo);
-                c0_hi = fma(a_hi, s0, c0_hi);
-                let s1 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 1u32));
-                c1_lo = fma(a_lo, s1, c1_lo);
-                c1_hi = fma(a_hi, s1, c1_hi);
-                let s2 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 2u32));
-                c2_lo = fma(a_lo, s2, c2_lo);
-                c2_hi = fma(a_hi, s2, c2_hi);
-                let s3 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 3u32));
-                c3_lo = fma(a_lo, s3, c3_lo);
-                c3_hi = fma(a_hi, s3, c3_hi);
-                let s4 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 4u32));
-                c4_lo = fma(a_lo, s4, c4_lo);
-                c4_hi = fma(a_hi, s4, c4_hi);
-                let s5 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 5u32));
-                c5_lo = fma(a_lo, s5, c5_lo);
-                c5_hi = fma(a_hi, s5, c5_hi);
-                let s6 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 6u32));
-                c6_lo = fma(a_lo, s6, c6_lo);
-                c6_hi = fma(a_hi, s6, c6_hi);
-                let s7 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 7u32));
-                c7_lo = fma(a_lo, s7, c7_lo);
-                c7_hi = fma(a_hi, s7, c7_hi);
-                a_idx += 16usize;
-                b_idx += 128usize;
-            }
-            sync_cube();
-            let bs_dst = (tid >> 6usize) * 512usize + (tid & 63usize) * 2usize;
-            as_v4[tid] = pa0;
-            bs_f[bs_dst] = pb0.extract(0usize);
-            bs_f[bs_dst + 1usize] = pb1.extract(0usize);
-            bs_f[bs_dst + 128usize] = pb0.extract(1usize);
-            bs_f[bs_dst + 129usize] = pb1.extract(1usize);
-            bs_f[bs_dst + 256usize] = pb0.extract(2usize);
-            bs_f[bs_dst + 257usize] = pb1.extract(2usize);
-            bs_f[bs_dst + 384usize] = pb0.extract(3usize);
-            bs_f[bs_dst + 385usize] = pb1.extract(3usize);
-            sync_cube();
-            k_next += 8usize;
-        }
-        let mut a_idx = tid & 7usize;
-        let a_end = a_idx + a_span;
-        let mut b_idx = tid;
-        while a_idx < a_end {
-            let a_lo = as_v4[a_idx];
-            let a_hi = as_v4[a_idx + 8usize];
-            let b_lane = bs_f[b_idx];
-            let s0 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 0u32));
-            c0_lo = fma(a_lo, s0, c0_lo);
-            c0_hi = fma(a_hi, s0, c0_hi);
-            let s1 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 1u32));
-            c1_lo = fma(a_lo, s1, c1_lo);
-            c1_hi = fma(a_hi, s1, c1_hi);
-            let s2 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 2u32));
-            c2_lo = fma(a_lo, s2, c2_lo);
-            c2_hi = fma(a_hi, s2, c2_hi);
-            let s3 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 3u32));
-            c3_lo = fma(a_lo, s3, c3_lo);
-            c3_hi = fma(a_hi, s3, c3_hi);
-            let s4 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 4u32));
-            c4_lo = fma(a_lo, s4, c4_lo);
-            c4_hi = fma(a_hi, s4, c4_hi);
-            let s5 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 5u32));
-            c5_lo = fma(a_lo, s5, c5_lo);
-            c5_hi = fma(a_hi, s5, c5_hi);
-            let s6 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 6u32));
-            c6_lo = fma(a_lo, s6, c6_lo);
-            c6_hi = fma(a_hi, s6, c6_hi);
-            let s7 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 7u32));
-            c7_lo = fma(a_lo, s7, c7_lo);
-            c7_hi = fma(a_hi, s7, c7_hi);
-            a_idx += 16usize;
-            b_idx += 128usize;
-        }
-    }
-
-    let tile_idx = (CUBE_POS_Y as usize) * (CUBE_COUNT_X as usize) + (CUBE_POS_X as usize);
-    let slices = CUBE_COUNT_Z as usize;
-    let slice_id = CUBE_POS_Z as usize;
-    let r_loc = tid & 7usize;
-    let p_base = (tile_idx * slices + slice_id) * 2048usize + (tid >> 3usize) * 128usize + r_loc;
-    partials[p_base] = c0_lo;
-    partials[p_base + 8usize] = c0_hi;
-    partials[p_base + 16usize] = c1_lo;
-    partials[p_base + 24usize] = c1_hi;
-    partials[p_base + 32usize] = c2_lo;
-    partials[p_base + 40usize] = c2_hi;
-    partials[p_base + 48usize] = c3_lo;
-    partials[p_base + 56usize] = c3_hi;
-    partials[p_base + 64usize] = c4_lo;
-    partials[p_base + 72usize] = c4_hi;
-    partials[p_base + 80usize] = c5_lo;
-    partials[p_base + 88usize] = c5_hi;
-    partials[p_base + 96usize] = c6_lo;
-    partials[p_base + 104usize] = c6_hi;
-    partials[p_base + 112usize] = c7_lo;
-    partials[p_base + 120usize] = c7_hi;
-}
-
-/// Coalesced reduction kernel for the corner tiles produced by [`gemm_intel_k8_nn_splitk_kernel`].
-///
-/// Grid: `(r_m, r_n, 8)`, `CubeDim::new_2d(16, 16)` (`1` thread per output `vec4`).
-#[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments)]
-fn gemm_intel_splitk_reduce_kernel<F: Float + CubeElement>(
-    partials: &[Vector<F, Const<4>>],
-    c: &mut [Vector<F, Const<4>>],
-    alpha: InputScalar,
-    beta: InputScalar,
-    m_u32: u32,
-    n_u32: u32,
-    c_off4_u32: u32,
-    ldc4_u32: u32,
-    slices_u32: u32,
-    #[comptime] beta_is_zero: bool,
-) {
-    let bm = CUBE_POS_X as usize;
-    let bn = CUBE_POS_Y as usize;
-    let col_chunk = CUBE_POS_Z as usize;
-    let r_loc = UNIT_POS_X as usize;
-    let c_loc = col_chunk * 16usize + (UNIT_POS_Y as usize);
-
-    let r4 = bm * 16usize + r_loc;
-    let col = bn * 128usize + c_loc;
-    let m4 = (m_u32 as usize) >> 2usize;
-    let n = n_u32 as usize;
-    if r4 < m4 && col < n {
-        let tile_idx = bn * (CUBE_COUNT_X as usize) + bm;
-        let slices = slices_u32 as usize;
-        let mut p_idx = (tile_idx * slices) * 2048usize + c_loc * 16usize + r_loc;
-        let mut acc = Vector::<F, Const<4>>::new(F::new(0.0_f32));
-        let mut s = 0usize;
-        while s < slices {
-            acc += partials[p_idx];
-            p_idx += 2048usize;
-            s += 1usize;
-        }
-        let alpha4 = Vector::<F, Const<4>>::new(alpha.get::<F>());
-        let c_idx = (c_off4_u32 as usize) + r4 + col * (ldc4_u32 as usize);
-        if comptime!(beta_is_zero) {
-            c[c_idx] = alpha4 * acc;
-        } else {
-            let beta4 = Vector::<F, Const<4>>::new(beta.get::<F>());
-            c[c_idx] = fma(alpha4, acc, beta4 * c[c_idx]);
-        }
-    }
-}
-
-/// Finds an exact-wave rectangular decomposition of `(gx, gy)` on 2-DSS Intel Xe-LP (`14` slots):
-/// two exact-wave rectangles (`gx × (gy - r_n)` and `(gx - r_m) × r_n`, both multiples of `14`)
-/// plus a tiny `r_m × r_n` tail corner (`1..=4` tiles) split across `slices = 14 / (r_m * r_n)`
-/// K-slices.
-#[inline]
-fn find_intel_tail_rect(gx: usize, gy: usize) -> Option<(usize, usize, usize)> {
-    let blocks = gx * gy;
-    let rem = blocks % 14;
-    if !(32..=256).contains(&blocks) || !(1..=4).contains(&rem) {
-        return None;
-    }
-    let slices = 14 / rem;
-    for r_n in 1..=rem {
-        if !rem.is_multiple_of(r_n) {
-            continue;
-        }
-        let r_m = rem / r_n;
-        if r_m < gx
-            && r_n < gy
-            && (gx * (gy - r_n)).is_multiple_of(14)
-            && ((gx - r_m) * r_n).is_multiple_of(14)
-        {
-            return Some((r_m, r_n, slices));
-        }
-    }
-    None
 }
 
 /// Double-buffered 128-bit vectorized `64×64×16` (`4×4`/thread) GEMM kernel with optional Split-K.
@@ -10353,138 +10056,39 @@ fn gemm_submatrix_impl<F: Float + CubeElement + num_traits::Float>(
                     if is_nn && has_plane_ops && hw.plane_size_min == 8 {
                         let tile_k_8_u32 = k.min(8) as u32;
                         let exact_tiles_8 = (m & 63) == 0 && (n & 127) == 0 && (k & 7) == 0;
-                        if tri_a_mode == 0
-                            && k >= 512
-                            && let Some((r_m, r_n, slices)) = find_intel_tail_rect(gx64, gy128)
-                        {
-                            let m_main = (gx64 - r_m) * TILE_M;
-                            let n_main = (gy128 - r_n) * TILE128;
-                            let m_tail = m - m_main;
-                            let n_tail = n - n_main;
-                            let exact1 = (m & 63) == 0 && (k & 7) == 0;
-                            let exact2 = (n_tail & 127) == 0 && (k & 7) == 0;
-                            let exact3 = (m_tail & 63) == 0 && (n_tail & 127) == 0 && (k & 7) == 0;
-                            // Exact-wave rectangle 1: `m × n_main` (`gx64 × (gy128 - r_n)` tiles)
-                            gemm_intel_k8_nn_kernel::launch_unchecked::<F>(
-                                client,
-                                CubeCount::Static(gx64 as u32, (gy128 - r_n) as u32, 1),
-                                CubeDim::new_2d(8, 16),
-                                a.as_vec4_arg(),
-                                b.as_vec4_arg(),
-                                c.as_vec4_arg(),
-                                InputScalar::new(alpha, F::elem_type_native()),
-                                InputScalar::new(beta, F::elem_type_native()),
-                                m as u32,
-                                n_main as u32,
-                                k as u32,
-                                (a_offset >> 2) as u32,
-                                (lda >> 2) as u32,
-                                (b_offset >> 2) as u32,
-                                (ldb >> 2) as u32,
-                                (c_offset >> 2) as u32,
-                                (ldc >> 2) as u32,
-                                tile_k_8_u32,
-                                exact1,
-                                0u32,
-                                beta_is_zero,
-                            );
-                            // Exact-wave rectangle 2: `m_main × n_tail` (`(gx64 - r_m) × r_n` tiles)
-                            let b_off2 = b_offset + n_main * ldb;
-                            let c_off2 = c_offset + n_main * ldc;
-                            gemm_intel_k8_nn_kernel::launch_unchecked::<F>(
-                                client,
-                                CubeCount::Static((gx64 - r_m) as u32, r_n as u32, 1),
-                                CubeDim::new_2d(8, 16),
-                                a.as_vec4_arg(),
-                                b.as_vec4_arg(),
-                                c.as_vec4_arg(),
-                                InputScalar::new(alpha, F::elem_type_native()),
-                                InputScalar::new(beta, F::elem_type_native()),
-                                m_main as u32,
-                                n_tail as u32,
-                                k as u32,
-                                (a_offset >> 2) as u32,
-                                (lda >> 2) as u32,
-                                (b_off2 >> 2) as u32,
-                                (ldb >> 2) as u32,
-                                (c_off2 >> 2) as u32,
-                                (ldc >> 2) as u32,
-                                tile_k_8_u32,
-                                exact2,
-                                0u32,
-                                beta_is_zero,
-                            );
-                            // Tail corner: `m_tail × n_tail` (`r_m × r_n` tiles) via Split-K
-                            let partials_len = r_m * r_n * slices * TILE_M * TILE128;
-                            let partials_handle =
-                                client.empty(partials_len * core::mem::size_of::<F>());
-                            let partials = RawBuf::new(&partials_handle, partials_len);
-                            let a_off3 = a_offset + m_main;
-                            let c_off3 = c_off2 + m_main;
-                            gemm_intel_k8_nn_splitk_kernel::launch_unchecked::<F>(
-                                client,
-                                CubeCount::Static(r_m as u32, r_n as u32, slices as u32),
-                                CubeDim::new_2d(8, 16),
-                                a.as_vec4_arg(),
-                                b.as_vec4_arg(),
-                                partials.as_vec4_arg(),
-                                m_tail as u32,
-                                n_tail as u32,
-                                k as u32,
-                                (a_off3 >> 2) as u32,
-                                (lda >> 2) as u32,
-                                (b_off2 >> 2) as u32,
-                                (ldb >> 2) as u32,
-                                tile_k_8_u32,
-                                exact3,
-                            );
-                            gemm_intel_splitk_reduce_kernel::launch_unchecked::<F>(
-                                client,
-                                CubeCount::Static(r_m as u32, r_n as u32, 8),
-                                CubeDim::new_2d(16, 16),
-                                partials.as_vec4_arg(),
-                                c.as_vec4_arg(),
-                                InputScalar::new(alpha, F::elem_type_native()),
-                                InputScalar::new(beta, F::elem_type_native()),
-                                m_tail as u32,
-                                n_tail as u32,
-                                (c_off3 >> 2) as u32,
-                                (ldc >> 2) as u32,
-                                slices as u32,
-                                beta_is_zero,
-                            );
-                            return;
-                        }
-                        {
-                            let grid = if tri_a_mode != 0 {
-                                CubeCount::Static(gy128 as u32, gx64 as u32, 1)
-                            } else {
-                                CubeCount::Static(gx64 as u32, gy128 as u32, 1)
-                            };
-                            gemm_intel_k8_nn_kernel::launch_unchecked::<F>(
-                                client,
-                                grid,
-                                CubeDim::new_2d(8, 16),
-                                a.as_vec4_arg(),
-                                b.as_vec4_arg(),
-                                c.as_vec4_arg(),
-                                InputScalar::new(alpha, F::elem_type_native()),
-                                InputScalar::new(beta, F::elem_type_native()),
-                                m as u32,
-                                n as u32,
-                                k as u32,
-                                (a_offset >> 2) as u32,
-                                (lda >> 2) as u32,
-                                (b_offset >> 2) as u32,
-                                (ldb >> 2) as u32,
-                                (c_offset >> 2) as u32,
-                                (ldc >> 2) as u32,
-                                tile_k_8_u32,
-                                exact_tiles_8,
-                                tri_a_mode,
-                                beta_is_zero,
-                            );
-                        }
+                        let effective_tri_mode = if tri_a_mode == 0 && blocks64x128 <= 128 {
+                            3u32
+                        } else {
+                            tri_a_mode
+                        };
+                        let grid = if tri_a_mode != 0 {
+                            CubeCount::Static(gy128 as u32, gx64 as u32, 1)
+                        } else {
+                            CubeCount::Static(gx64 as u32, gy128 as u32, 1)
+                        };
+                        gemm_intel_k8_nn_kernel::launch_unchecked::<F>(
+                            client,
+                            grid,
+                            CubeDim::new_2d(8, 16),
+                            a.as_vec4_arg(),
+                            b.as_vec4_arg(),
+                            c.as_vec4_arg(),
+                            InputScalar::new(alpha, F::elem_type_native()),
+                            InputScalar::new(beta, F::elem_type_native()),
+                            m as u32,
+                            n as u32,
+                            k as u32,
+                            (a_offset >> 2) as u32,
+                            (lda >> 2) as u32,
+                            (b_offset >> 2) as u32,
+                            (ldb >> 2) as u32,
+                            (c_offset >> 2) as u32,
+                            (ldc >> 2) as u32,
+                            tile_k_8_u32,
+                            exact_tiles_8,
+                            effective_tri_mode,
+                            beta_is_zero,
+                        );
                     } else {
                         gemm_intel_soa8x8_k16_kernel::launch_unchecked::<F>(
                             client,
@@ -12515,6 +12119,7 @@ mod intel_k8_nn_tests {
             (256usize, 256usize, 256usize),
             (132, 133, 132),
             (196, 140, 196),
+            (196, 300, 196),
         ] {
             let mut b_host = vec![0.0_f32; k * n];
             for c in 0..n {
@@ -12524,7 +12129,7 @@ mod intel_k8_nn_tests {
             }
             let b_gpu = DenseMatrix::from_col_major(client, k, n, &b_host).unwrap();
 
-            for &tri_mode in &[0u32, 1u32, 2u32] {
+            for &tri_mode in &[0u32, 1u32, 2u32, 3u32] {
                 let mut a_host = vec![0.0_f32; m * k];
                 for c in 0..k {
                     for r in 0..m {
@@ -12544,7 +12149,7 @@ mod intel_k8_nn_tests {
                 let gx64 = m.div_ceil(TILE_M) as u32;
                 let gy128 = n.div_ceil(TILE128) as u32;
                 let exact_tiles = (m & 63) == 0 && (n & 127) == 0 && (k & 7) == 0;
-                let grid = if tri_mode != 0 {
+                let grid = if tri_mode == 1 || tri_mode == 2 {
                     CubeCount::Static(gy128, gx64, 1)
                 } else {
                     CubeCount::Static(gx64, gy128, 1)
@@ -12593,119 +12198,6 @@ mod intel_k8_nn_tests {
                     "gemm_intel_k8_nn_kernel failed for ({m}x{n}x{k}, tri_mode={tri_mode}): max_err={max_err:.3e}"
                 );
             }
-        }
-    }
-
-    #[test]
-    fn gemm_intel_k8_nn_splitk_corner_shapes() {
-        assert_eq!(find_intel_tail_rect(16, 8), Some((2, 1, 7)));
-        assert_eq!(find_intel_tail_rect(8, 16), Some((1, 2, 7)));
-        assert_eq!(find_intel_tail_rect(16, 16), Some((2, 2, 3)));
-        assert_eq!(find_intel_tail_rect(32, 16), None);
-
-        let ctx = crate::context::GpuContext::wgpu();
-        let client = ctx.client();
-        let hw = &client.properties().hardware;
-        let has_plane_ops = client
-            .properties()
-            .features
-            .plane
-            .contains(cubecl::features::Plane::Ops);
-        if !has_plane_ops || hw.plane_size_min != 8 {
-            return;
-        }
-        // (m, n, k, slices, alpha, beta)
-        let cases: &[(usize, usize, usize, usize, f32, f32)] = &[
-            (128, 128, 128, 7, 1.0, 0.0),
-            (64, 256, 128, 7, 1.25, -0.5),
-            (128, 256, 120, 3, 0.75, 0.25),
-            (64, 128, 128, 14, -1.0, 0.0),
-            (124, 125, 68, 4, 1.1, 0.0),
-            (68, 250, 76, 3, 0.9, -0.35),
-        ];
-        for &(m, n, k, slices, alpha, beta) in cases {
-            let mut a_host = vec![0.0_f32; m * k];
-            for c in 0..k {
-                for r in 0..m {
-                    a_host[r + c * m] = (((r * 37 + c * 17 + 5) % 19) as f32 - 9.0) * 0.05;
-                }
-            }
-            let mut b_host = vec![0.0_f32; k * n];
-            for c in 0..n {
-                for r in 0..k {
-                    b_host[r + c * k] = (((r * 13 + c * 29 + 7) % 23) as f32 - 11.0) * 0.05;
-                }
-            }
-            let mut c_init = vec![0.0_f32; m * n];
-            for c in 0..n {
-                for r in 0..m {
-                    c_init[r + c * m] = (((r * 11 + c * 31 + 3) % 17) as f32 - 8.0) * 0.1;
-                }
-            }
-            let a_gpu = DenseMatrix::from_col_major(client, m, k, &a_host).unwrap();
-            let b_gpu = DenseMatrix::from_col_major(client, k, n, &b_host).unwrap();
-            let c_gpu = DenseMatrix::from_col_major(client, m, n, &c_init).unwrap();
-
-            let r_m = m.div_ceil(TILE_M);
-            let r_n = n.div_ceil(TILE128);
-            let exact_tiles = (m & 63) == 0 && (n & 127) == 0 && (k & 7) == 0;
-            let beta_is_zero = beta == 0.0_f32;
-            let partials_len = r_m * r_n * slices * TILE_M * TILE128;
-            let partials_handle = client.empty(partials_len * core::mem::size_of::<f32>());
-            let partials = RawBuf::new(&partials_handle, partials_len);
-            unsafe {
-                gemm_intel_k8_nn_splitk_kernel::launch_unchecked::<f32>(
-                    client,
-                    CubeCount::Static(r_m as u32, r_n as u32, slices as u32),
-                    CubeDim::new_2d(8, 16),
-                    a_gpu.raw_buf().as_vec4_arg(),
-                    b_gpu.raw_buf().as_vec4_arg(),
-                    partials.as_vec4_arg(),
-                    m as u32,
-                    n as u32,
-                    k as u32,
-                    0u32,
-                    (m >> 2) as u32,
-                    0u32,
-                    (k >> 2) as u32,
-                    k.min(8) as u32,
-                    exact_tiles,
-                );
-                gemm_intel_splitk_reduce_kernel::launch_unchecked::<f32>(
-                    client,
-                    CubeCount::Static(r_m as u32, r_n as u32, 8),
-                    CubeDim::new_2d(16, 16),
-                    partials.as_vec4_arg(),
-                    c_gpu.raw_buf().as_vec4_arg(),
-                    InputScalar::new(alpha, f32::elem_type_native()),
-                    InputScalar::new(beta, f32::elem_type_native()),
-                    m as u32,
-                    n as u32,
-                    0u32,
-                    (m >> 2) as u32,
-                    slices as u32,
-                    beta_is_zero,
-                );
-            }
-            let c_got = c_gpu.to_col_major_vec(client).unwrap();
-            let mut max_err = 0.0_f32;
-            for col in 0..n {
-                for row in 0..m {
-                    let mut acc = 0.0_f32;
-                    for p in 0..k {
-                        acc += a_host[row + p * m] * b_host[p + col * k];
-                    }
-                    let expected = alpha * acc + beta * c_init[row + col * m];
-                    let e = (c_got[row + col * m] - expected).abs();
-                    if e > max_err {
-                        max_err = e;
-                    }
-                }
-            }
-            assert!(
-                max_err < 1e-4,
-                "gemm_intel_k8_nn_splitk_kernel failed for ({m}x{n}x{k}, slices={slices}, alpha={alpha}, beta={beta}): max_err={max_err:.3e}"
-            );
         }
     }
 }
