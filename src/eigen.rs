@@ -2713,15 +2713,22 @@ fn matmul_cpu_f32(
     c
 }
 
-/// Column-major CPU `f32` BLAS-3 GEMM block:
-/// `C_slab (m x col_count, ld = ldc) = alpha * op(A) * op(B)[:, col_start..col_start+col_count] + beta * C_slab`.
+/// Column-major CPU `f32` BLAS-3 GEMM sub-block kernel operating on rows
+/// `row_start..row_start+row_count` and cols `col_start..col_start+col_count` of `C (ld = ldc)`
+/// via raw pointer `c_base` (pointing to `C[0, 0]`) so callers can parallelize either over
+/// disjoint column slabs or disjoint row strips without overlapping `&mut [f32]` borrows.
+///
+/// When `lower_only` is true (`row_start == 0`), only rows `r >= col_slab_start & !15` are
+/// updated for each column slab, cutting symmetric trailing update work in half (callers mirror
+/// `lower -> upper` or only read `r >= c`).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn gemm_cpu_f32_block_avx2(
     trans_a: bool,
     trans_b: bool,
-    m: usize,
+    row_start: usize,
+    row_count: usize,
     k: usize,
     alpha: f32,
     a: &[f32],
@@ -2731,31 +2738,50 @@ unsafe fn gemm_cpu_f32_block_avx2(
     beta: f32,
     col_start: usize,
     col_count: usize,
-    c_out: &mut [f32],
+    c_base: *mut f32,
     ldc: usize,
+    lower_only: bool,
 ) {
     use std::arch::x86_64::*;
 
-    // Scale or zero C_slab once up front.
+    let row_end = row_start + row_count;
+    // Scale or zero active sub-block of C once up front.
     if beta == 0.0 {
         for lj in 0..col_count {
-            c_out[lj * ldc..lj * ldc + m].fill(0.0);
+            let j = col_start + lj;
+            let r0 = if lower_only {
+                (j & !15).max(row_start)
+            } else {
+                row_start
+            };
+            if r0 < row_end {
+                unsafe {
+                    core::ptr::write_bytes(c_base.add(j * ldc + r0), 0, row_end - r0);
+                }
+            }
         }
     } else if beta != 1.0 {
         let v_beta = _mm256_set1_ps(beta);
         for lj in 0..col_count {
-            let col = &mut c_out[lj * ldc..lj * ldc + m];
-            let mut i = 0usize;
-            while i + 8 <= m {
+            let j = col_start + lj;
+            let mut r = if lower_only {
+                j.max(row_start)
+            } else {
+                row_start
+            };
+            let col_ptr = unsafe { c_base.add(j * ldc) };
+            while r + 8 <= row_end {
                 unsafe {
-                    let ptr = col.as_mut_ptr().add(i);
+                    let ptr = col_ptr.add(r);
                     _mm256_storeu_ps(ptr, _mm256_mul_ps(_mm256_loadu_ps(ptr), v_beta));
                 }
-                i += 8;
+                r += 8;
             }
-            while i < m {
-                col[i] *= beta;
-                i += 1;
+            while r < row_end {
+                unsafe {
+                    *col_ptr.add(r) *= beta;
+                }
+                r += 1;
             }
         }
     }
@@ -2764,9 +2790,10 @@ unsafe fn gemm_cpu_f32_block_avx2(
     }
 
     const KB: usize = 64;
-    const NB: usize = 64;
+    const NB_MAX: usize = 64;
+    let nb = if lower_only { 32usize } else { NB_MAX };
     let mut a_pack = [0.0f32; 16 * KB];
-    let mut b_pack = [0.0f32; NB * KB];
+    let mut b_pack = [0.0f32; NB_MAX * KB];
 
     let mut p0 = 0usize;
     while p0 < k {
@@ -2774,11 +2801,12 @@ unsafe fn gemm_cpu_f32_block_avx2(
 
         let mut j0_blk = 0usize;
         while j0_blk < col_count {
-            let jb = (col_count - j0_blk).min(NB);
-            // Pack `alpha * op(B)[p0..p0+pb, col_start+j0_blk..+jb]` into contiguous `b_pack[lj * pb + lp]`.
+            let jb = (col_count - j0_blk).min(nb);
+            let j_abs = col_start + j0_blk;
+            // Pack `alpha * op(B)[p0..p0+pb, j_abs..j_abs+jb]` into contiguous `b_pack[lj * pb + lp]`.
             if !trans_b {
                 for lj in 0..jb {
-                    let j = col_start + j0_blk + lj;
+                    let j = j_abs + lj;
                     let src = &b[j * ldb + p0..j * ldb + p0 + pb];
                     let dst = &mut b_pack[lj * pb..(lj + 1) * pb];
                     if alpha == 1.0 {
@@ -2791,7 +2819,7 @@ unsafe fn gemm_cpu_f32_block_avx2(
                 }
             } else {
                 for lj in 0..jb {
-                    let j = col_start + j0_blk + lj;
+                    let j = j_abs + lj;
                     let dst = &mut b_pack[lj * pb..(lj + 1) * pb];
                     for lp in 0..pb {
                         dst[lp] = b[(p0 + lp) * ldb + j] * alpha;
@@ -2799,8 +2827,12 @@ unsafe fn gemm_cpu_f32_block_avx2(
                 }
             }
 
-            let mut i = 0usize;
-            while i + 16 <= m {
+            let mut i = if lower_only {
+                (j_abs & !15).max(row_start)
+            } else {
+                row_start
+            };
+            while i + 16 <= row_end {
                 if !trans_a {
                     for lp in 0..pb {
                         let src = unsafe { a.as_ptr().add((p0 + lp) * lda + i) };
@@ -2826,10 +2858,10 @@ unsafe fn gemm_cpu_f32_block_avx2(
                     let b2 = &b_pack[(lj + 2) * pb..(lj + 3) * pb];
                     let b3 = &b_pack[(lj + 3) * pb..(lj + 4) * pb];
                     unsafe {
-                        let c0 = c_out.as_mut_ptr().add((j0_blk + lj) * ldc + i);
-                        let c1 = c_out.as_mut_ptr().add((j0_blk + lj + 1) * ldc + i);
-                        let c2 = c_out.as_mut_ptr().add((j0_blk + lj + 2) * ldc + i);
-                        let c3 = c_out.as_mut_ptr().add((j0_blk + lj + 3) * ldc + i);
+                        let c0 = c_base.add((j_abs + lj) * ldc + i);
+                        let c1 = c_base.add((j_abs + lj + 1) * ldc + i);
+                        let c2 = c_base.add((j_abs + lj + 2) * ldc + i);
+                        let c3 = c_base.add((j_abs + lj + 3) * ldc + i);
 
                         let mut v00 = _mm256_loadu_ps(c0);
                         let mut v10 = _mm256_loadu_ps(c0.add(8));
@@ -2872,7 +2904,7 @@ unsafe fn gemm_cpu_f32_block_avx2(
                 while lj < jb {
                     let bj = &b_pack[lj * pb..(lj + 1) * pb];
                     unsafe {
-                        let cj = c_out.as_mut_ptr().add((j0_blk + lj) * ldc + i);
+                        let cj = c_base.add((j_abs + lj) * ldc + i);
                         let mut v0 = _mm256_loadu_ps(cj);
                         let mut v1 = _mm256_loadu_ps(cj.add(8));
                         for (lp, &bval) in bj.iter().enumerate() {
@@ -2889,7 +2921,7 @@ unsafe fn gemm_cpu_f32_block_avx2(
                 i += 16;
             }
 
-            if i + 8 <= m {
+            if i + 8 <= row_end {
                 if !trans_a {
                     for lp in 0..pb {
                         let src = unsafe { a.as_ptr().add((p0 + lp) * lda + i) };
@@ -2909,7 +2941,7 @@ unsafe fn gemm_cpu_f32_block_avx2(
                 for lj in 0..jb {
                     let bj = &b_pack[lj * pb..(lj + 1) * pb];
                     unsafe {
-                        let cj = c_out.as_mut_ptr().add((j0_blk + lj) * ldc + i);
+                        let cj = c_base.add((j_abs + lj) * ldc + i);
                         let mut v0 = _mm256_loadu_ps(cj);
                         for (lp, &bval) in bj.iter().enumerate() {
                             let ap = a_pack.as_ptr().add(lp * 8);
@@ -2921,25 +2953,29 @@ unsafe fn gemm_cpu_f32_block_avx2(
                 i += 8;
             }
 
-            if i < m {
+            if i < row_end {
                 for lj in 0..jb {
                     let bj = &b_pack[lj * pb..(lj + 1) * pb];
-                    let cj = &mut c_out[(j0_blk + lj) * ldc..(j0_blk + lj) * ldc + m];
+                    let cj = unsafe { c_base.add((j_abs + lj) * ldc) };
                     if !trans_a {
                         for (lp, &bval) in bj.iter().enumerate() {
-                            let a_col = &a[(p0 + lp) * lda..(p0 + lp) * lda + m];
-                            for ii in i..m {
-                                cj[ii] += a_col[ii] * bval;
+                            let a_col = &a[(p0 + lp) * lda..(p0 + lp) * lda + row_end];
+                            for ii in i..row_end {
+                                unsafe {
+                                    *cj.add(ii) += a_col[ii] * bval;
+                                }
                             }
                         }
                     } else {
-                        for ii in i..m {
+                        for ii in i..row_end {
                             let a_row = &a[ii * lda + p0..ii * lda + p0 + pb];
-                            let mut acc = cj[ii];
+                            let mut acc = unsafe { *cj.add(ii) };
                             for lp in 0..pb {
                                 acc += a_row[lp] * bj[lp];
                             }
-                            cj[ii] = acc;
+                            unsafe {
+                                *cj.add(ii) = acc;
+                            }
                         }
                     }
                 }
@@ -2952,10 +2988,11 @@ unsafe fn gemm_cpu_f32_block_avx2(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn gemm_cpu_f32_block(
+unsafe fn gemm_cpu_f32_block_raw(
     trans_a: bool,
     trans_b: bool,
-    m: usize,
+    row_start: usize,
+    row_count: usize,
     k: usize,
     alpha: f32,
     a: &[f32],
@@ -2965,31 +3002,44 @@ fn gemm_cpu_f32_block(
     beta: f32,
     col_start: usize,
     col_count: usize,
-    c_out: &mut [f32],
+    c_base: *mut f32,
     ldc: usize,
+    lower_only: bool,
 ) {
-    if m == 0 || col_count == 0 {
+    if row_count == 0 || col_count == 0 {
         return;
     }
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-        // SAFETY: runtime check verified AVX2 + FMA.
+        // SAFETY: runtime check verified AVX2 + FMA; caller guarantees disjoint C sub-block.
         unsafe {
             gemm_cpu_f32_block_avx2(
-                trans_a, trans_b, m, k, alpha, a, lda, b, ldb, beta, col_start, col_count, c_out,
-                ldc,
+                trans_a, trans_b, row_start, row_count, k, alpha, a, lda, b, ldb, beta, col_start,
+                col_count, c_base, ldc, lower_only,
             );
         }
         return;
     }
+    let row_end = row_start + row_count;
     for lj in 0..col_count {
         let j = col_start + lj;
-        let c_col = &mut c_out[lj * ldc..lj * ldc + m];
+        let r0 = if lower_only {
+            j.max(row_start)
+        } else {
+            row_start
+        };
+        let c_col = unsafe { c_base.add(j * ldc) };
         if beta == 0.0 {
-            c_col.fill(0.0);
+            for r in r0..row_end {
+                unsafe {
+                    *c_col.add(r) = 0.0;
+                }
+            }
         } else if beta != 1.0 {
-            for v in c_col.iter_mut() {
-                *v *= beta;
+            for r in r0..row_end {
+                unsafe {
+                    *c_col.add(r) *= beta;
+                }
             }
         }
         if k == 0 || alpha == 0.0 {
@@ -3003,13 +3053,17 @@ fn gemm_cpu_f32_block(
             } * alpha;
             if bpj != 0.0 {
                 if !trans_a {
-                    let a_col = &a[p * lda..p * lda + m];
-                    for i in 0..m {
-                        c_col[i] += a_col[i] * bpj;
+                    let a_col = &a[p * lda..p * lda + row_end];
+                    for r in r0..row_end {
+                        unsafe {
+                            *c_col.add(r) += a_col[r] * bpj;
+                        }
                     }
                 } else {
-                    for i in 0..m {
-                        c_col[i] += a[i * lda + p] * bpj;
+                    for r in r0..row_end {
+                        unsafe {
+                            *c_col.add(r) += a[r * lda + p] * bpj;
+                        }
                     }
                 }
             }
@@ -3019,6 +3073,10 @@ fn gemm_cpu_f32_block(
 
 /// Multi-core L1-packed AVX2 column-major `f32` GEMM:
 /// `C (m x n, ld = ldc) = alpha * op(A) * op(B) + beta * C`.
+///
+/// Automatically selects row-strip parallelism for tall-skinny outputs (`n <= 64 && m >= 128`)
+/// so every worker streams its own disjoint row slice of `A` instead of redundantly packing all
+/// of `A` for 2–4 columns each, and column-slab parallelism for wide outputs.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gemm_cpu_f32(
     trans_a: Transpose,
@@ -3041,21 +3099,172 @@ pub(crate) fn gemm_cpu_f32(
     }
     let ta = trans_a != Transpose::NoTrans;
     let tb = trans_b != Transpose::NoTrans;
-    if let Some(pool) = pool.filter(|p| p.n_workers > 1 && n >= 16 && m * n * k.max(1) >= 65_536) {
-        let n_chunks = (pool.n_workers * 2).min(n / 4).max(1);
-        let cols_per = n.div_ceil(n_chunks);
-        let min_len = (n - 1) * ldc + m;
-        let active_len = min_len.min(c.len());
-        let c_active = &mut c[..active_len];
-        pool.parallel_chunks_mut(c_active, cols_per * ldc, |elem_start, chunk| {
-            let col_start = elem_start / ldc;
-            let col_count = (n - col_start).min(cols_per);
-            gemm_cpu_f32_block(
-                ta, tb, m, k, alpha, a, lda, b, ldb, beta, col_start, col_count, chunk, ldc,
-            );
+    let c_ptr = c.as_mut_ptr() as usize;
+
+    if let Some(pool) = pool.filter(|p| p.n_workers > 1 && m * n * k.max(1) >= 65_536) {
+        if n <= 64 && m >= 128 {
+            // Row-strip parallelism for tall-skinny matrices (e.g. `P = A_trail * V`, `480 x 32`):
+            // each worker owns a 16-row-aligned disjoint row strip across all `n` columns.
+            let n_chunks = (pool.n_workers * 2).min(m / 16).max(1);
+            let rows_per = m.div_ceil(n_chunks).next_multiple_of(16);
+            let tasks = m.div_ceil(rows_per);
+            pool.parallel_for(tasks, |ti| {
+                let row_start = ti * rows_per;
+                let row_count = (m - row_start).min(rows_per);
+                // SAFETY: distinct `ti` address strictly disjoint row ranges `[row_start..+row_count]`
+                // across all columns of `c`, and `parallel_for` joins before returning.
+                unsafe {
+                    gemm_cpu_f32_block_raw(
+                        ta,
+                        tb,
+                        row_start,
+                        row_count,
+                        k,
+                        alpha,
+                        a,
+                        lda,
+                        b,
+                        ldb,
+                        beta,
+                        0,
+                        n,
+                        c_ptr as *mut f32,
+                        ldc,
+                        false,
+                    );
+                }
+            });
+            return;
+        }
+        if n >= 16 {
+            let n_chunks = (pool.n_workers * 2).min(n / 4).max(1);
+            let cols_per = n.div_ceil(n_chunks);
+            let tasks = n.div_ceil(cols_per);
+            pool.parallel_for(tasks, |ti| {
+                let col_start = ti * cols_per;
+                let col_count = (n - col_start).min(cols_per);
+                // SAFETY: distinct `ti` address strictly disjoint column slabs of `c`.
+                unsafe {
+                    gemm_cpu_f32_block_raw(
+                        ta,
+                        tb,
+                        0,
+                        m,
+                        k,
+                        alpha,
+                        a,
+                        lda,
+                        b,
+                        ldb,
+                        beta,
+                        col_start,
+                        col_count,
+                        c_ptr as *mut f32,
+                        ldc,
+                        false,
+                    );
+                }
+            });
+            return;
+        }
+    }
+    // SAFETY: single-threaded access to full `c`.
+    unsafe {
+        gemm_cpu_f32_block_raw(
+            ta,
+            tb,
+            0,
+            m,
+            k,
+            alpha,
+            a,
+            lda,
+            b,
+            ldb,
+            beta,
+            0,
+            n,
+            c_ptr as *mut f32,
+            ldc,
+            false,
+        );
+    }
+}
+
+/// Multi-core L1-packed AVX2 lower-triangle-only column-major `f32` GEMM (`NoTrans / NoTrans`):
+/// computes `C[r, j] = alpha * (A * B)[r, j] + beta * C[r, j]` accurately for all lower-triangle
+/// entries `r >= j` of square `m x m` `C` (`ld = ldc`).
+///
+/// May also update a narrow band (`< 16` rows) immediately above the diagonal of each column slab
+/// for 16-wide SIMD alignment; callers either read only `r >= j` or mirror lower -> upper afterward.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gemm_cpu_f32_lower(
+    m: usize,
+    k: usize,
+    alpha: f32,
+    a: &[f32],
+    lda: usize,
+    b: &[f32],
+    ldb: usize,
+    beta: f32,
+    c: &mut [f32],
+    ldc: usize,
+    pool: Option<&StedcPool>,
+) {
+    if m == 0 {
+        return;
+    }
+    let c_ptr = c.as_mut_ptr() as usize;
+    if let Some(pool) = pool.filter(|p| p.n_workers > 1 && m >= 64 && m * m * k.max(1) >= 131_072) {
+        const SLAB_COLS: usize = 16;
+        let tasks = m.div_ceil(SLAB_COLS);
+        pool.parallel_for(tasks, |ti| {
+            let col_start = ti * SLAB_COLS;
+            let col_count = (m - col_start).min(SLAB_COLS);
+            // SAFETY: distinct `ti` address strictly disjoint column slabs of `c`.
+            unsafe {
+                gemm_cpu_f32_block_raw(
+                    false,
+                    false,
+                    0,
+                    m,
+                    k,
+                    alpha,
+                    a,
+                    lda,
+                    b,
+                    ldb,
+                    beta,
+                    col_start,
+                    col_count,
+                    c_ptr as *mut f32,
+                    ldc,
+                    true,
+                );
+            }
         });
     } else {
-        gemm_cpu_f32_block(ta, tb, m, k, alpha, a, lda, b, ldb, beta, 0, n, c, ldc);
+        // SAFETY: single-threaded access to full `c`.
+        unsafe {
+            gemm_cpu_f32_block_raw(
+                false,
+                false,
+                0,
+                m,
+                k,
+                alpha,
+                a,
+                lda,
+                b,
+                ldb,
+                beta,
+                0,
+                m,
+                c_ptr as *mut f32,
+                ldc,
+                true,
+            );
+        }
     }
 }
 
@@ -3675,6 +3884,7 @@ fn cuppen_merge_cpu(
     q2: &[f64],
     top_k_cfg: Option<(usize, f64)>,
     emit_f32: bool,
+    allow_f32_defl: bool,
     pool: Option<&StedcPool>,
 ) -> SubtreeResult {
     let n = n1 + n2;
@@ -3768,8 +3978,12 @@ fn cuppen_merge_cpu(
     let mut d_p: Vec<f64> = perm.iter().map(|&idx| d_all[idx]).collect();
     let mut z_p: Vec<f64> = perm.iter().map(|&idx| z_all[idx]).collect();
 
-    let defl_eps = f64::EPSILON;
-    let root_eps = f64::EPSILON;
+    let defl_eps = if allow_f32_defl {
+        0.25 * (f32::EPSILON as f64)
+    } else {
+        f64::EPSILON
+    };
+    let root_eps = if allow_f32_defl { 1e-10 } else { f64::EPSILON };
     let use_avx2 = has_avx2_fma();
     let max_d = d_p.iter().fold(0.0f64, |acc, &v| acc.max(v.abs()));
     let z_norm = z_p.iter().map(|&v| v * v).sum::<f64>().sqrt();
@@ -4405,6 +4619,7 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
     last2: &[f64],
     need_boundary_rows: bool,
     top_k_cfg: Option<(usize, f64)>,
+    allow_f32_defl: bool,
     pool: &StedcPool,
 ) -> SubtreeResult {
     let n = n1 + n2;
@@ -4500,8 +4715,12 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
 
     let is_f64 = core::any::TypeId::of::<F>() == core::any::TypeId::of::<f64>();
     let is_f32 = core::any::TypeId::of::<F>() == core::any::TypeId::of::<f32>();
-    let defl_eps = f64::EPSILON;
-    let root_eps = f64::EPSILON;
+    let defl_eps = if allow_f32_defl {
+        0.25 * (f32::EPSILON as f64)
+    } else {
+        f64::EPSILON
+    };
+    let root_eps = if allow_f32_defl { 1e-10 } else { f64::EPSILON };
     let use_avx2 = has_avx2_fma();
 
     let max_d = d_p.iter().fold(0.0f64, |acc, &v| acc.max(v.abs()));
@@ -4828,10 +5047,8 @@ fn cuppen_merge_device<F: Float + CubeElement + num_traits::Float>(
         Vec::new()
     };
 
-    // Consumer GPUs (e.g. RTX 4090) have 1/64-rate FP64 units; for `f32` merges up to `k <= 1024`,
-    // multi-core 4-wide AVX2 FP64 `build_u_col_f64` + tiny f32 upload beats GPU FP64 U-build by 4-8x!
     let use_gpu_u_build =
-        is_f64 || (is_f32 && crate::context::client_supports_float::<f64>(client) && k > 1024);
+        is_f64 || (is_f32 && crate::context::client_supports_float::<f64>(client));
 
     let (u_top_h, u_bot_h) = if k_out == 0 {
         (None, None)
@@ -5218,6 +5435,10 @@ fn run_cuppen_tree<F: Float + CubeElement + num_traits::Float>(
     // Internal levels 1 ..= root_height.
     let gpu_gemm_threshold = stedc_gpu_gemm_threshold(client);
     let is_f32 = core::mem::size_of::<F>() == 4;
+    // Enable f32-scaled deflation (`0.25 * f32::EPSILON`, 4x tighter than LAPACK `slaed2`) for
+    // `syevd`/`sygvd`, while keeping full `f64::EPSILON` for `gesvd` Jordan-Wielandt (`top_k_cfg.is_some()`),
+    // where tiny `+-sigma_k` pairs near `1e-6 * sigma_max` must never deflate together.
+    let allow_f32_defl = is_f32 && top_k_cfg.is_none();
     for (lvl_idx, level_nodes) in levels.iter().enumerate().skip(1) {
         let is_root_level = lvl_idx == root_height;
         let max_n1 = level_nodes
@@ -5244,8 +5465,19 @@ fn run_cuppen_tree<F: Float + CubeElement + num_traits::Float>(
                     else {
                         unreachable!();
                     };
-                    let merged =
-                        cuppen_merge_cpu(n1, n2, node.rho, &d1, &q1, &d2, &q2, None, false, None);
+                    let merged = cuppen_merge_cpu(
+                        n1,
+                        n2,
+                        node.rho,
+                        &d1,
+                        &q1,
+                        &d2,
+                        &q2,
+                        None,
+                        false,
+                        allow_f32_defl,
+                        None,
+                    );
                     *res_ref[id].lock().unwrap() = Some(merged);
                 });
             } else {
@@ -5275,6 +5507,7 @@ fn run_cuppen_tree<F: Float + CubeElement + num_traits::Float>(
                         &q2,
                         root_top_k,
                         emit_f32,
+                        allow_f32_defl,
                         Some(pool),
                     );
                     *results[id].lock().unwrap() = Some(merged);
@@ -5305,6 +5538,7 @@ fn run_cuppen_tree<F: Float + CubeElement + num_traits::Float>(
                     &last2,
                     !is_root_level,
                     if is_root_level { top_k_cfg } else { None },
+                    allow_f32_defl,
                     pool,
                 );
                 *results[id].lock().unwrap() = Some(merged);
@@ -5532,6 +5766,86 @@ pub fn syevd<F: Float + CubeElement + num_traits::Float>(
     syevd_impl(client, job, uplo, a, None)
 }
 
+/// Host-resident multi-core AVX2 two-stage symmetric eigensolver (`f32`, `n <= 512`), shared by
+/// low-CU iGPU hybrid [`syevd`] and [`sygvd`] paths to avoid redundant GPU uploads/downloads.
+fn syevd_cpu_f32_host<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    job: EigJob,
+    uplo: Uplo,
+    a_host_f32: &[f32],
+    n: usize,
+) -> Result<(Vec<f64>, Option<Vec<f32>>)> {
+    let prof = crate::two_stage::spectral_profile_on();
+    let t_sy2sb_0 = std::time::Instant::now();
+    let (band_host, panels) = crate::two_stage::sy2sb_cpu_f32(a_host_f32, n, uplo);
+    let t_sy2sb = if prof {
+        t_sy2sb_0.elapsed().as_secs_f64() * 1e3
+    } else {
+        0.0
+    };
+
+    let b = crate::two_stage::TWO_STAGE_BAND;
+    let t_sb2st_0 = std::time::Instant::now();
+    let (d_f64, e_f64, bt) =
+        crate::two_stage::sb2st_cpu(&band_host, n, b, job == EigJob::ValuesAndVectors);
+    let t_sb2st = if prof {
+        t_sb2st_0.elapsed().as_secs_f64() * 1e3
+    } else {
+        0.0
+    };
+
+    match job {
+        EigJob::ValuesOnly => {
+            let (vals, _) = tridiag_ql(&d_f64, &e_f64, false);
+            Ok((vals, None))
+        }
+        EigJob::ValuesAndVectors => {
+            let t_stedc_0 = std::time::Instant::now();
+            let pool = stedc_pool();
+            let stedc_out = run_cuppen_tree::<F>(client, &d_f64, &e_f64, None, true, pool);
+            let t_stedc = if prof {
+                t_stedc_0.elapsed().as_secs_f64() * 1e3
+            } else {
+                0.0
+            };
+
+            let (vals, mut q_f32) = match stedc_out {
+                SubtreeResult::HostF32 { d, q, .. } => (d, q),
+                SubtreeResult::Host { d, q, .. } => {
+                    (d, q.iter().map(|&v| v as f32).collect::<Vec<f32>>())
+                }
+                SubtreeResult::Device { d, q, .. } => {
+                    let bytes = client
+                        .read_one(q)
+                        .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
+                    (d, f32::from_bytes(&bytes).to_vec())
+                }
+            };
+
+            let t_ormsb_0 = std::time::Instant::now();
+            if let Some(ref back) = bt {
+                crate::two_stage::ormsb_cpu_f32(back, &mut q_f32, n, n);
+            }
+            let t_ormsb = if prof {
+                t_ormsb_0.elapsed().as_secs_f64() * 1e3
+            } else {
+                0.0
+            };
+
+            let t_ormqr_0 = std::time::Instant::now();
+            crate::two_stage::ormqr_cpu_f32(&panels, &mut q_f32, n);
+            if prof {
+                let t_ormqr = t_ormqr_0.elapsed().as_secs_f64() * 1e3;
+                let tot = t_sy2sb + t_sb2st + t_stedc + t_ormsb + t_ormqr;
+                println!(
+                    "[SPECTRAL_PROFILE] syevd_cpu_f32_host(n={n}): sum={tot:.3}ms | sy2sb={t_sy2sb:.3} sb2st={t_sb2st:.3} stedc={t_stedc:.3} ormsb={t_ormsb:.3} ormqr={t_ormqr:.3}",
+                );
+            }
+            Ok((vals, Some(q_f32)))
+        }
+    }
+}
+
 fn syevd_impl<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     job: EigJob,
@@ -5589,89 +5903,33 @@ fn syevd_impl<F: Float + CubeElement + num_traits::Float>(
         if prof {
             let _ = crate::context::sync_device(client);
         }
-        let t_d2h_0 = std::time::Instant::now();
+        let t_all = std::time::Instant::now();
         let a_host_f = a.to_col_major_vec(client)?;
         if let Some(status) = deferred_potrf_check {
             status.check(client)?;
         }
         let a_host_f32 = f32::from_bytes(F::as_bytes(&a_host_f));
         let t_d2h = if prof {
-            t_d2h_0.elapsed().as_secs_f64() * 1e3
+            t_all.elapsed().as_secs_f64() * 1e3
         } else {
             0.0
         };
 
-        let t_sy2sb_0 = std::time::Instant::now();
-        let (band_host, panels) = crate::two_stage::sy2sb_cpu_f32(a_host_f32, n, uplo);
-        let t_sy2sb = if prof {
-            t_sy2sb_0.elapsed().as_secs_f64() * 1e3
-        } else {
-            0.0
-        };
-
-        let b = crate::two_stage::TWO_STAGE_BAND;
-        let t_sb2st_0 = std::time::Instant::now();
-        let (d_f64, e_f64, bt) =
-            crate::two_stage::sb2st_cpu(&band_host, n, b, job == EigJob::ValuesAndVectors);
-        let t_sb2st = if prof {
-            t_sb2st_0.elapsed().as_secs_f64() * 1e3
-        } else {
-            0.0
-        };
-
-        match job {
-            EigJob::ValuesOnly => {
-                let (vals, _) = tridiag_ql(&d_f64, &e_f64, false);
-                (vals, None)
-            }
-            EigJob::ValuesAndVectors => {
-                let t_stedc_0 = std::time::Instant::now();
-                let pool = stedc_pool();
-                let stedc_out = run_cuppen_tree::<F>(client, &d_f64, &e_f64, None, true, pool);
-                let t_stedc = if prof {
-                    t_stedc_0.elapsed().as_secs_f64() * 1e3
-                } else {
-                    0.0
-                };
-
-                let (vals, mut q_f32) = match stedc_out {
-                    SubtreeResult::HostF32 { d, q, .. } => (d, q),
-                    SubtreeResult::Host { d, q, .. } => {
-                        (d, q.iter().map(|&v| v as f32).collect::<Vec<f32>>())
-                    }
-                    SubtreeResult::Device { d, q, .. } => {
-                        let bytes = client
-                            .read_one(q)
-                            .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
-                        (d, f32::from_bytes(&bytes).to_vec())
-                    }
-                };
-
-                let t_ormsb_0 = std::time::Instant::now();
-                if let Some(ref back) = bt {
-                    crate::two_stage::ormsb_cpu_f32(back, &mut q_f32, n, n);
-                }
-                let t_ormsb = if prof {
-                    t_ormsb_0.elapsed().as_secs_f64() * 1e3
-                } else {
-                    0.0
-                };
-
-                let t_ormqr_0 = std::time::Instant::now();
-                crate::two_stage::ormqr_cpu_f32(&panels, &mut q_f32, n);
-                let q_h = client.create_from_slice(f32::as_bytes(&q_f32));
-                let q_dev = DenseMatrix::from_raw_handle(q_h, n, n);
-                if prof {
-                    let _ = crate::context::sync_device(client);
-                    let t_ormqr = t_ormqr_0.elapsed().as_secs_f64() * 1e3;
-                    let tot = t_d2h + t_sy2sb + t_sb2st + t_stedc + t_ormsb + t_ormqr;
-                    println!(
-                        "[SPECTRAL_PROFILE] syevd_igpu_cpu(f32, n={n}): sum={tot:.3}ms | d2h={t_d2h:.3} sy2sb={t_sy2sb:.3} sb2st={t_sb2st:.3} stedc={t_stedc:.3} ormsb={t_ormsb:.3} ormqr+h2d={t_ormqr:.3}",
-                    );
-                }
-                (vals, Some(q_dev))
-            }
+        let (vals, q_opt) = syevd_cpu_f32_host::<F>(client, job, uplo, a_host_f32, n)?;
+        let t_h2d_0 = std::time::Instant::now();
+        let q_dev = q_opt.map(|q_f32| {
+            let q_h = client.create_from_slice(f32::as_bytes(&q_f32));
+            DenseMatrix::from_raw_handle(q_h, n, n)
+        });
+        if prof {
+            let _ = crate::context::sync_device(client);
+            let t_h2d = t_h2d_0.elapsed().as_secs_f64() * 1e3;
+            let tot = t_all.elapsed().as_secs_f64() * 1e3;
+            println!(
+                "[SPECTRAL_PROFILE] syevd_igpu_cpu(f32, n={n}): total={tot:.3}ms | d2h={t_d2h:.3} h2d={t_h2d:.3}",
+            );
         }
+        (vals, q_dev)
     } else if n >= crate::two_stage::SY2SB_MIN_N {
         let prof = crate::two_stage::spectral_profile_on();
         if prof {
@@ -6036,6 +6294,217 @@ fn symmetrize_average_kernel<F: Float>(src: &[F], dst: &mut [F], n_u32: u32) {
     }
 }
 
+/// Blocked multi-core AVX2 in-place lower Cholesky factorization `B = L L^T` (`f32`, column-major,
+/// `n x n`, `ld = n`), zeroing the strict upper triangle on exit.
+fn potrf_lower_cpu_f32(l: &mut [f32], n: usize, pool: &StedcPool) -> Result<()> {
+    const NB: usize = 32;
+    let mut l21_t = vec![0.0f32; NB * n];
+
+    let mut k = 0usize;
+    while k < n {
+        let jb = (n - k).min(NB);
+
+        // 1. Panel Cholesky on L[k..k+jb, k..k+jb] in f64 for maximum pivot accuracy.
+        for j in 0..jb {
+            let mut sum = l[(k + j) + (k + j) * n] as f64;
+            for p in 0..j {
+                let v = l[(k + j) + (k + p) * n] as f64;
+                sum -= v * v;
+            }
+            if sum <= 0.0 || sum.is_nan() {
+                return Err(LibreSparseError::NotPositiveDefinite { pivot: k + j + 1 });
+            }
+            let diag = sum.sqrt();
+            let inv_diag = 1.0 / diag;
+            l[(k + j) + (k + j) * n] = diag as f32;
+            for i in (j + 1)..jb {
+                let mut s = l[(k + i) + (k + j) * n] as f64;
+                for p in 0..j {
+                    s -= (l[(k + i) + (k + p) * n] as f64) * (l[(k + j) + (k + p) * n] as f64);
+                }
+                l[(k + i) + (k + j) * n] = (s * inv_diag) as f32;
+            }
+        }
+
+        let next_k = k + jb;
+        if next_k < n {
+            let m_rem = n - next_k;
+            // 2. Panel right TRSM: L21 <- L21 * L11^{-T}.
+            for j in 0..jb {
+                let inv_diag = 1.0f32 / l[(k + j) + (k + j) * n];
+                let dst_off = next_k + (k + j) * n;
+                for p in 0..j {
+                    let ljp = l[(k + j) + (k + p) * n];
+                    if ljp != 0.0 {
+                        let src_off = next_k + (k + p) * n;
+                        for r in 0..m_rem {
+                            l[dst_off + r] -= ljp * l[src_off + r];
+                        }
+                    }
+                }
+                for r in 0..m_rem {
+                    l[dst_off + r] *= inv_diag;
+                }
+            }
+
+            // 3. Trailing lower-triangle SYRK: L22 <- L22 - L21 * L21^T.
+            for p in 0..jb {
+                let col = &l[next_k + (k + p) * n..next_k + (k + p) * n + m_rem];
+                for r in 0..m_rem {
+                    l21_t[p + r * jb] = col[r];
+                }
+            }
+            let (l_left, l_right) = l.split_at_mut(next_k * n);
+            gemm_cpu_f32_lower(
+                m_rem,
+                jb,
+                -1.0,
+                &l_left[next_k + k * n..],
+                n,
+                &l21_t[..jb * m_rem],
+                jb,
+                1.0,
+                &mut l_right[next_k..],
+                n,
+                Some(pool),
+            );
+        }
+
+        k = next_k;
+    }
+
+    // Zero strict upper triangle so `l` can be multiplied directly as a dense factor (`ITYPE = 2, 3`).
+    for c in 1..n {
+        l[c * n..c * n + c].fill(0.0);
+    }
+    Ok(())
+}
+
+/// Blocked multi-core AVX2 in-place triangular solve `L X = B` (`Side::Left`, `Uplo::Lower`,
+/// `Transpose::NoTrans`, `f32`, column-major `n x n`).
+fn trsm_left_lower_notrans_cpu_f32(l: &[f32], b: &mut [f32], n: usize, pool: &StedcPool) {
+    const NB: usize = 32;
+    let mut b_top = vec![0.0f32; NB * n];
+
+    let mut k = 0usize;
+    while k < n {
+        let jb = (n - k).min(NB);
+        // Solve diagonal block L[k..k+jb, k..k+jb] * B[k..k+jb, :] = B[k..k+jb, :] and pack b_top.
+        let b_ptr = b.as_mut_ptr() as usize;
+        let bt_ptr = b_top.as_mut_ptr() as usize;
+        let cols_per = n.div_ceil(pool.n_workers * 2).max(8);
+        let tasks = n.div_ceil(cols_per);
+        pool.parallel_for(tasks, |ti| {
+            let c0 = ti * cols_per;
+            let c1 = (c0 + cols_per).min(n);
+            for j in c0..c1 {
+                // SAFETY: distinct column slabs `[c0..c1]` across tasks `ti`.
+                unsafe {
+                    let b_col = (b_ptr as *mut f32).add(j * n + k);
+                    let bt_col = (bt_ptr as *mut f32).add(j * jb);
+                    for i in 0..jb {
+                        let mut sum = *b_col.add(i);
+                        for p in 0..i {
+                            sum -= l[(k + i) + (k + p) * n] * *b_col.add(p);
+                        }
+                        let val = sum / l[(k + i) + (k + i) * n];
+                        *b_col.add(i) = val;
+                        *bt_col.add(i) = val;
+                    }
+                }
+            }
+        });
+
+        let next_k = k + jb;
+        if next_k < n {
+            let m_rem = n - next_k;
+            gemm_cpu_f32(
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                m_rem,
+                n,
+                jb,
+                -1.0,
+                &l[next_k + k * n..],
+                n,
+                &b_top[..jb * n],
+                jb,
+                1.0,
+                &mut b[next_k..],
+                n,
+                Some(pool),
+            );
+        }
+        k = next_k;
+    }
+}
+
+/// Blocked multi-core AVX2 in-place triangular solve `L^T X = B` (`Side::Left`, `Uplo::Lower`,
+/// `Transpose::Trans`, `f32`, column-major `n x n`).
+fn trsm_left_lower_trans_cpu_f32(l: &[f32], b: &mut [f32], n: usize, pool: &StedcPool) {
+    const NB: usize = 32;
+    let mut b_bot = vec![0.0f32; NB * n];
+    let mut lt_panel = vec![0.0f32; n * NB];
+
+    let mut k = n;
+    while k > 0 {
+        let jb = k.min(NB);
+        k -= jb;
+
+        // Solve diagonal block L[k..k+jb, k..k+jb]^T * B[k..k+jb, :] = B[k..k+jb, :] and pack b_bot.
+        let b_ptr = b.as_mut_ptr() as usize;
+        let bb_ptr = b_bot.as_mut_ptr() as usize;
+        let cols_per = n.div_ceil(pool.n_workers * 2).max(8);
+        let tasks = n.div_ceil(cols_per);
+        pool.parallel_for(tasks, |ti| {
+            let c0 = ti * cols_per;
+            let c1 = (c0 + cols_per).min(n);
+            for j in c0..c1 {
+                // SAFETY: distinct column slabs `[c0..c1]` across tasks `ti`.
+                unsafe {
+                    let b_col = (b_ptr as *mut f32).add(j * n + k);
+                    let bb_col = (bb_ptr as *mut f32).add(j * jb);
+                    for i in (0..jb).rev() {
+                        let mut sum = *b_col.add(i);
+                        for p in (i + 1)..jb {
+                            sum -= l[(k + p) + (k + i) * n] * *b_col.add(p);
+                        }
+                        let val = sum / l[(k + i) + (k + i) * n];
+                        *b_col.add(i) = val;
+                        *bb_col.add(i) = val;
+                    }
+                }
+            }
+        });
+
+        if k > 0 {
+            // Pre-transpose L[k..k+jb, 0..k] (jb x k) into contiguous lt_panel (k x jb).
+            for p in 0..jb {
+                let dst = &mut lt_panel[p * k..(p + 1) * k];
+                for r in 0..k {
+                    dst[r] = l[(k + p) + r * n];
+                }
+            }
+            gemm_cpu_f32(
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                k,
+                n,
+                jb,
+                -1.0,
+                &lt_panel[..k * jb],
+                k,
+                &b_bot[..jb * n],
+                jb,
+                1.0,
+                b,
+                n,
+                Some(pool),
+            );
+        }
+    }
+}
+
 /// Generalized symmetric-definite eigensolver (`sygvd`): computes all eigenvalues and optionally
 /// eigenvectors of a real symmetric-definite generalized eigenproblem involving symmetric `A` and
 /// symmetric positive-definite `B`:
@@ -6139,6 +6608,195 @@ pub fn sygvd<F: Float + CubeElement + num_traits::Float>(
             EigJob::ValuesOnly => None,
             EigJob::ValuesAndVectors => Some(DenseMatrix::from_col_major(client, 1, 1, &[x0_f])?),
         };
+        return Ok(EigenResult {
+            eigenvalues,
+            eigenvectors,
+        });
+    }
+
+    if n >= crate::two_stage::SY2SB_MIN_N
+        && n <= 512
+        && is_low_cu_igpu(client)
+        && core::any::TypeId::of::<F>() == core::any::TypeId::of::<f32>()
+    {
+        // Hybrid low-CU iGPU path for small-to-medium f32 generalized eigensolvers (n <= 512):
+        // Runs blocked AVX2 potrf + trsm reduction + in-L3 syevd_cpu_f32_host + back-transform
+        // with a single download of (A, B) and a single upload of (eigenvalues, X).
+        let prof = crate::two_stage::spectral_profile_on();
+        if prof {
+            let _ = crate::context::sync_device(client);
+        }
+        let t_all = std::time::Instant::now();
+        let a_host_f = a.to_col_major_vec(client)?;
+        let b_host_f = b.to_col_major_vec(client)?;
+        let a_in = f32::from_bytes(F::as_bytes(&a_host_f));
+        let b_in = f32::from_bytes(F::as_bytes(&b_host_f));
+        let t_d2h = if prof {
+            t_all.elapsed().as_secs_f64() * 1e3
+        } else {
+            0.0
+        };
+
+        let t_potrf_0 = std::time::Instant::now();
+        let mut a_sym = vec![0.0f32; n * n];
+        let mut b_low = vec![0.0f32; n * n];
+        if uplo == Uplo::Lower {
+            for c in 0..n {
+                a_sym[c + c * n] = a_in[c + c * n];
+                b_low[c + c * n] = b_in[c + c * n];
+                for r in (c + 1)..n {
+                    let av = a_in[r + c * n];
+                    a_sym[r + c * n] = av;
+                    a_sym[c + r * n] = av;
+                    b_low[r + c * n] = b_in[r + c * n];
+                }
+            }
+        } else {
+            for c in 0..n {
+                a_sym[c + c * n] = a_in[c + c * n];
+                b_low[c + c * n] = b_in[c + c * n];
+                for r in 0..c {
+                    let av = a_in[r + c * n];
+                    a_sym[r + c * n] = av;
+                    a_sym[c + r * n] = av;
+                    // Transpose upper triangle of symmetric B into lower triangle (`L = U^T`).
+                    b_low[c + r * n] = b_in[r + c * n];
+                }
+            }
+        }
+
+        let pool = stedc_pool();
+        potrf_lower_cpu_f32(&mut b_low, n, pool)?;
+        let t_potrf = if prof {
+            t_potrf_0.elapsed().as_secs_f64() * 1e3
+        } else {
+            0.0
+        };
+
+        let t_red_0 = std::time::Instant::now();
+        let mut c_mat = vec![0.0f32; n * n];
+        match itype {
+            GenEigType::AxEqLambdaBx => {
+                // C = L^{-1} A L^{-T} (identical to U^{-T} A U^{-1} since L = U^T).
+                trsm_left_lower_notrans_cpu_f32(&b_low, &mut a_sym, n, pool);
+                for c in 0..n {
+                    for r in 0..n {
+                        c_mat[c + r * n] = a_sym[r + c * n];
+                    }
+                }
+                trsm_left_lower_notrans_cpu_f32(&b_low, &mut c_mat, n, pool);
+            }
+            GenEigType::AbxEqLambdaX | GenEigType::BaxEqLambdaX => {
+                // C = L^T A L (identical to U A U^T since L = U^T).
+                let mut tmp = vec![0.0f32; n * n];
+                gemm_cpu_f32(
+                    Transpose::NoTrans,
+                    Transpose::NoTrans,
+                    n,
+                    n,
+                    n,
+                    1.0,
+                    &a_sym,
+                    n,
+                    &b_low,
+                    n,
+                    0.0,
+                    &mut tmp,
+                    n,
+                    Some(pool),
+                );
+                let mut lt = vec![0.0f32; n * n];
+                for c in 0..n {
+                    for r in c..n {
+                        lt[c + r * n] = b_low[r + c * n];
+                    }
+                }
+                gemm_cpu_f32(
+                    Transpose::NoTrans,
+                    Transpose::NoTrans,
+                    n,
+                    n,
+                    n,
+                    1.0,
+                    &lt,
+                    n,
+                    &tmp,
+                    n,
+                    0.0,
+                    &mut c_mat,
+                    n,
+                    Some(pool),
+                );
+            }
+        }
+        // Symmetrize C <- 0.5 * (C + C^T) to eliminate floating-point asymmetry.
+        for c in 0..n {
+            for r in (c + 1)..n {
+                let v = 0.5 * (c_mat[r + c * n] + c_mat[c + r * n]);
+                c_mat[r + c * n] = v;
+                c_mat[c + r * n] = v;
+            }
+        }
+        let t_red = if prof {
+            t_red_0.elapsed().as_secs_f64() * 1e3
+        } else {
+            0.0
+        };
+
+        let t_syevd_0 = std::time::Instant::now();
+        let (vals_f64, y_opt) = syevd_cpu_f32_host::<F>(client, job, Uplo::Lower, &c_mat, n)?;
+        let t_syevd = if prof {
+            t_syevd_0.elapsed().as_secs_f64() * 1e3
+        } else {
+            0.0
+        };
+
+        let t_back_0 = std::time::Instant::now();
+        let eigenvectors = y_opt.map(|mut y_f32| {
+            let x_f32 = match itype {
+                GenEigType::AxEqLambdaBx | GenEigType::AbxEqLambdaX => {
+                    // X = L^{-T} Y (identical to U^{-1} Y since L = U^T).
+                    trsm_left_lower_trans_cpu_f32(&b_low, &mut y_f32, n, pool);
+                    y_f32
+                }
+                GenEigType::BaxEqLambdaX => {
+                    // X = L Y (identical to U^T Y since L = U^T).
+                    let mut x_out = vec![0.0f32; n * n];
+                    gemm_cpu_f32(
+                        Transpose::NoTrans,
+                        Transpose::NoTrans,
+                        n,
+                        n,
+                        n,
+                        1.0,
+                        &b_low,
+                        n,
+                        &y_f32,
+                        n,
+                        0.0,
+                        &mut x_out,
+                        n,
+                        Some(pool),
+                    );
+                    x_out
+                }
+            };
+            let x_h = client.create_from_slice(f32::as_bytes(&x_f32));
+            DenseMatrix::from_raw_handle(x_h, n, n)
+        });
+        let vals_f: Vec<F> = vals_f64
+            .iter()
+            .map(|&v| num_traits::NumCast::from(v).unwrap())
+            .collect();
+        let eigenvalues = DeviceVec::from_slice(client, &vals_f);
+        if prof {
+            let _ = crate::context::sync_device(client);
+            let t_back = t_back_0.elapsed().as_secs_f64() * 1e3;
+            let tot = t_all.elapsed().as_secs_f64() * 1e3;
+            println!(
+                "[SPECTRAL_PROFILE] sygvd_igpu_cpu(f32, n={n}): total={tot:.3}ms | d2h={t_d2h:.3} potrf={t_potrf:.3} reduce={t_red:.3} syevd={t_syevd:.3} back+h2d={t_back:.3}",
+            );
+        }
         return Ok(EigenResult {
             eigenvalues,
             eigenvectors,

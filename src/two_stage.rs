@@ -22,7 +22,9 @@ use crate::blas1::REDUCE_BLOCK_SIZE;
 use crate::blas3::{gemm_submatrix, gemm_tri_submatrix};
 use crate::dense::{DenseMatrix, RawBuf};
 use crate::descriptors::{Transpose, Uplo};
-use crate::eigen::{StedcPool, gemm_cpu_f32, mirror_lower_to_upper_sub_kernel, stedc_pool};
+use crate::eigen::{
+    StedcPool, gemm_cpu_f32, gemm_cpu_f32_lower, mirror_lower_to_upper_sub_kernel, stedc_pool,
+};
 use crate::error::Result;
 use crate::types::{DeviceVec, launch_config_1d};
 
@@ -1591,354 +1593,6 @@ fn sy2sb_apply_m_kernel<F: Float>(
     }
 }
 
-/// Fused single-CTA `sy2sb` W-builder (256 threads, 4 storage buffers `<= 8` WGSL limit,
-/// `12.67 KB` `f32` SMEM `<= 16 KB` WebGPU limit, 100% workgroup-uniform barriers):
-/// Computes `X = P * T`, `G = V^T * X`, `M = -0.5 * T^T * G`, and `W = X + V * M` in a single
-/// dispatch, eliminating 2 kernel launches + global `g_partials`/`m_panel` round-trips per panel
-/// for `m_p <= 1024`.
-#[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments, clippy::collapsible_if)]
-fn sy2sb_finish_w_fused_kernel<F: Float>(
-    vw_panel: &mut [F],
-    wv_panel: &mut [F],
-    p_panel: &[F],
-    t_in: &[F],
-    m_p_u32: u32,
-    pm_pad_u32: u32,
-    jb_u32: u32,
-    jb_pad_u32: u32,
-) {
-    let tid = UNIT_POS_X as usize;
-    let m_p = m_p_u32 as usize;
-    let pm_pad = pm_pad_u32 as usize;
-    let jb = jb_u32 as usize;
-    let jb_pad = jb_pad_u32 as usize;
-    let zero = F::new(0.0_f32);
-    let neg_half = F::new(-0.5_f32);
-
-    // 3 * 32 * 33 = 3168 elements (`12.67 KB` f32, `25.34 KB` f64).
-    let mut s_t = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
-    let mut s_gm = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
-    let mut s_px = Shared::<[F]>::new_slice(comptime!(TWO_STAGE_BAND * BAND_STRIDE));
-
-    // 32-row coalesced tile indexing (`rx in 0..32`, `ty in 0..8`, 4 cols/thread).
-    let rx = tid & 31usize;
-    let ty = tid >> 5usize;
-    let c0 = ty;
-    let c1 = ty + 8usize;
-    let c2 = ty + 16usize;
-    let c3 = ty + 24usize;
-
-    // 16 x 16 matrix indexing (`2 x 2` entries/thread for G and M).
-    let tx = tid & 15usize;
-    let gy = tid >> 4usize;
-    let i0 = tx;
-    let i1 = tx + 16usize;
-    let j0 = gy;
-    let j1 = gy + 16usize;
-
-    // 0. Load upper-triangular T into s_t.
-    s_t[c0 * BAND_STRIDE + rx] = if rx <= c0 && c0 < jb {
-        t_in[rx + c0 * jb_pad]
-    } else {
-        zero
-    };
-    s_t[c1 * BAND_STRIDE + rx] = if rx <= c1 && c1 < jb {
-        t_in[rx + c1 * jb_pad]
-    } else {
-        zero
-    };
-    s_t[c2 * BAND_STRIDE + rx] = if rx <= c2 && c2 < jb {
-        t_in[rx + c2 * jb_pad]
-    } else {
-        zero
-    };
-    s_t[c3 * BAND_STRIDE + rx] = if rx <= c3 && c3 < jb {
-        t_in[rx + c3 * jb_pad]
-    } else {
-        zero
-    };
-    sync_cube();
-
-    // 1. Stream 32-row tiles of P and V: compute X = P*T (storing to vw_panel[:, jb_pad..]) and
-    //    accumulate G = V^T * X directly in 4 registers per thread.
-    let mut g00 = zero;
-    let mut g10 = zero;
-    let mut g01 = zero;
-    let mut g11 = zero;
-
-    let vi0_base = i0 * BAND_STRIDE;
-    let vi1_base = i1 * BAND_STRIDE;
-    let xj0_base = j0 * BAND_STRIDE;
-    let xj1_base = j1 * BAND_STRIDE;
-
-    let mut row0 = 0usize;
-    while row0 < m_p {
-        let r_g = row0 + rx;
-        let r_ok = r_g < m_p;
-
-        s_px[c0 * BAND_STRIDE + rx] = if r_ok && c0 < jb {
-            p_panel[c0 * pm_pad + r_g]
-        } else {
-            zero
-        };
-        s_px[c1 * BAND_STRIDE + rx] = if r_ok && c1 < jb {
-            p_panel[c1 * pm_pad + r_g]
-        } else {
-            zero
-        };
-        s_px[c2 * BAND_STRIDE + rx] = if r_ok && c2 < jb {
-            p_panel[c2 * pm_pad + r_g]
-        } else {
-            zero
-        };
-        s_px[c3 * BAND_STRIDE + rx] = if r_ok && c3 < jb {
-            p_panel[c3 * pm_pad + r_g]
-        } else {
-            zero
-        };
-
-        // Reuse s_gm temporarily to hold V_tile while G lives in registers.
-        s_gm[c0 * BAND_STRIDE + rx] = if r_ok && c0 < jb {
-            vw_panel[c0 * pm_pad + r_g]
-        } else {
-            zero
-        };
-        s_gm[c1 * BAND_STRIDE + rx] = if r_ok && c1 < jb {
-            vw_panel[c1 * pm_pad + r_g]
-        } else {
-            zero
-        };
-        s_gm[c2 * BAND_STRIDE + rx] = if r_ok && c2 < jb {
-            vw_panel[c2 * pm_pad + r_g]
-        } else {
-            zero
-        };
-        s_gm[c3 * BAND_STRIDE + rx] = if r_ok && c3 < jb {
-            vw_panel[c3 * pm_pad + r_g]
-        } else {
-            zero
-        };
-        sync_cube();
-
-        let mut x0 = zero;
-        if r_ok && c0 < jb {
-            let t_base = c0 * BAND_STRIDE;
-            let mut q = 0usize;
-            while q <= c0 {
-                x0 = fma(s_px[q * BAND_STRIDE + rx], s_t[t_base + q], x0);
-                q += 1usize;
-            }
-        }
-        let mut x1 = zero;
-        if r_ok && c1 < jb {
-            let t_base = c1 * BAND_STRIDE;
-            let mut q = 0usize;
-            while q <= c1 {
-                x1 = fma(s_px[q * BAND_STRIDE + rx], s_t[t_base + q], x1);
-                q += 1usize;
-            }
-        }
-        let mut x2 = zero;
-        if r_ok && c2 < jb {
-            let t_base = c2 * BAND_STRIDE;
-            let mut q = 0usize;
-            while q <= c2 {
-                x2 = fma(s_px[q * BAND_STRIDE + rx], s_t[t_base + q], x2);
-                q += 1usize;
-            }
-        }
-        let mut x3 = zero;
-        if r_ok && c3 < jb {
-            let t_base = c3 * BAND_STRIDE;
-            let mut q = 0usize;
-            while q <= c3 {
-                x3 = fma(s_px[q * BAND_STRIDE + rx], s_t[t_base + q], x3);
-                q += 1usize;
-            }
-        }
-        sync_cube();
-
-        s_px[c0 * BAND_STRIDE + rx] = x0;
-        s_px[c1 * BAND_STRIDE + rx] = x1;
-        s_px[c2 * BAND_STRIDE + rx] = x2;
-        s_px[c3 * BAND_STRIDE + rx] = x3;
-        if r_ok {
-            if c0 < jb {
-                vw_panel[(jb_pad + c0) * pm_pad + r_g] = x0;
-            }
-            if c1 < jb {
-                vw_panel[(jb_pad + c1) * pm_pad + r_g] = x1;
-            }
-            if c2 < jb {
-                vw_panel[(jb_pad + c2) * pm_pad + r_g] = x2;
-            }
-            if c3 < jb {
-                vw_panel[(jb_pad + c3) * pm_pad + r_g] = x3;
-            }
-        }
-        sync_cube();
-
-        let mut tile_h = m_p - row0;
-        if tile_h > 32usize {
-            tile_h = 32usize;
-        }
-        let mut p = 0usize;
-        while p < tile_h {
-            let v0 = s_gm[vi0_base + p];
-            let v1 = s_gm[vi1_base + p];
-            let xv0 = s_px[xj0_base + p];
-            let xv1 = s_px[xj1_base + p];
-            g00 = fma(v0, xv0, g00);
-            g10 = fma(v1, xv0, g10);
-            g01 = fma(v0, xv1, g01);
-            g11 = fma(v1, xv1, g11);
-            p += 1usize;
-        }
-        sync_cube();
-
-        row0 += 32usize;
-    }
-
-    // 2. Compute M = -0.5 * T^T * G in SMEM (s_gm transitions V_tile -> G -> M).
-    s_gm[j0 * BAND_STRIDE + i0] = g00;
-    s_gm[j0 * BAND_STRIDE + i1] = g10;
-    s_gm[j1 * BAND_STRIDE + i0] = g01;
-    s_gm[j1 * BAND_STRIDE + i1] = g11;
-    sync_cube();
-
-    let mut m00 = zero;
-    let mut m10 = zero;
-    let mut m01 = zero;
-    let mut m11 = zero;
-    if i0 < jb {
-        let t_i0 = i0 * BAND_STRIDE;
-        let mut q = 0usize;
-        while q <= i0 {
-            let tq = s_t[t_i0 + q];
-            m00 = fma(tq, s_gm[j0 * BAND_STRIDE + q], m00);
-            m01 = fma(tq, s_gm[j1 * BAND_STRIDE + q], m01);
-            q += 1usize;
-        }
-    }
-    if i1 < jb {
-        let t_i1 = i1 * BAND_STRIDE;
-        let mut q = 0usize;
-        while q <= i1 {
-            let tq = s_t[t_i1 + q];
-            m10 = fma(tq, s_gm[j0 * BAND_STRIDE + q], m10);
-            m11 = fma(tq, s_gm[j1 * BAND_STRIDE + q], m11);
-            q += 1usize;
-        }
-    }
-    sync_cube();
-
-    s_gm[j0 * BAND_STRIDE + i0] = neg_half * m00;
-    s_gm[j0 * BAND_STRIDE + i1] = neg_half * m10;
-    s_gm[j1 * BAND_STRIDE + i0] = neg_half * m01;
-    s_gm[j1 * BAND_STRIDE + i1] = neg_half * m11;
-    sync_cube();
-
-    // 3. Stream 32-row tiles of pm_pad: compute W = X + V * M and write to both vw_panel & wv_panel.
-    let mut row0_w = 0usize;
-    while row0_w < pm_pad {
-        let r_g = row0_w + rx;
-        let r_ok = r_g < m_p;
-
-        s_px[c0 * BAND_STRIDE + rx] = if r_ok && c0 < jb {
-            vw_panel[c0 * pm_pad + r_g]
-        } else {
-            zero
-        };
-        s_px[c1 * BAND_STRIDE + rx] = if r_ok && c1 < jb {
-            vw_panel[c1 * pm_pad + r_g]
-        } else {
-            zero
-        };
-        s_px[c2 * BAND_STRIDE + rx] = if r_ok && c2 < jb {
-            vw_panel[c2 * pm_pad + r_g]
-        } else {
-            zero
-        };
-        s_px[c3 * BAND_STRIDE + rx] = if r_ok && c3 < jb {
-            vw_panel[c3 * pm_pad + r_g]
-        } else {
-            zero
-        };
-        sync_cube();
-
-        if r_g < pm_pad {
-            if c0 < jb_pad {
-                let val = if r_ok && c0 < jb {
-                    let mut acc = vw_panel[(jb_pad + c0) * pm_pad + r_g];
-                    let m_base = c0 * BAND_STRIDE;
-                    let mut q = 0usize;
-                    while q < jb {
-                        acc = fma(s_px[q * BAND_STRIDE + rx], s_gm[m_base + q], acc);
-                        q += 1usize;
-                    }
-                    acc
-                } else {
-                    zero
-                };
-                vw_panel[(jb_pad + c0) * pm_pad + r_g] = val;
-                wv_panel[c0 * pm_pad + r_g] = val;
-            }
-            if c1 < jb_pad {
-                let val = if r_ok && c1 < jb {
-                    let mut acc = vw_panel[(jb_pad + c1) * pm_pad + r_g];
-                    let m_base = c1 * BAND_STRIDE;
-                    let mut q = 0usize;
-                    while q < jb {
-                        acc = fma(s_px[q * BAND_STRIDE + rx], s_gm[m_base + q], acc);
-                        q += 1usize;
-                    }
-                    acc
-                } else {
-                    zero
-                };
-                vw_panel[(jb_pad + c1) * pm_pad + r_g] = val;
-                wv_panel[c1 * pm_pad + r_g] = val;
-            }
-            if c2 < jb_pad {
-                let val = if r_ok && c2 < jb {
-                    let mut acc = vw_panel[(jb_pad + c2) * pm_pad + r_g];
-                    let m_base = c2 * BAND_STRIDE;
-                    let mut q = 0usize;
-                    while q < jb {
-                        acc = fma(s_px[q * BAND_STRIDE + rx], s_gm[m_base + q], acc);
-                        q += 1usize;
-                    }
-                    acc
-                } else {
-                    zero
-                };
-                vw_panel[(jb_pad + c2) * pm_pad + r_g] = val;
-                wv_panel[c2 * pm_pad + r_g] = val;
-            }
-            if c3 < jb_pad {
-                let val = if r_ok && c3 < jb {
-                    let mut acc = vw_panel[(jb_pad + c3) * pm_pad + r_g];
-                    let m_base = c3 * BAND_STRIDE;
-                    let mut q = 0usize;
-                    while q < jb {
-                        acc = fma(s_px[q * BAND_STRIDE + rx], s_gm[m_base + q], acc);
-                        q += 1usize;
-                    }
-                    acc
-                } else {
-                    zero
-                };
-                vw_panel[(jb_pad + c3) * pm_pad + r_g] = val;
-                wv_panel[c3 * pm_pad + r_g] = val;
-            }
-        }
-        sync_cube();
-
-        row0_w += 32usize;
-    }
-}
-
 /// Extract lower symmetric band `work[c + d, c]` (`0 <= c < n`, `0 <= d <= b`) into compact
 /// column-major `band_out[c * (b + 1) + d]`.
 #[cube(launch_unchecked)]
@@ -2153,67 +1807,47 @@ pub(crate) fn sy2sb_gpu<F: Float + CubeElement + num_traits::Float>(
             t_gemm_p += tp1.elapsed().as_secs_f64() * 1e3;
         }
 
-        // 3. W = P*T - 0.5 * V * (T^T * V^T * P * T): fused single-CTA for m_p <= 1024
-        //    (eliminates 2 launches + global g_partials/m_panel round-trips), 3-pass multi-CTA above.
+        // 3. W = P*T - 0.5 * V * (T^T * V^T * P * T) via 3-pass multi-CTA kernels.
         let tp2 = std::time::Instant::now();
-        let max_smem = client.properties().hardware.max_shared_memory_size as usize;
-        if m_p <= 1024 && (size_of::<F>() == 4 || max_smem >= 28 * 1024) {
-            unsafe {
-                sy2sb_finish_w_fused_kernel::launch_unchecked::<F>(
-                    client,
-                    CubeCount::Static(1, 1, 1),
-                    CubeDim::new_1d(REDUCE_BLOCK_SIZE),
-                    vw_buf.as_arg(),
-                    wv_buf.as_arg(),
-                    p_buf.as_arg(),
-                    t_buf.as_arg(),
-                    m_p as u32,
-                    pm_pad as u32,
-                    jb as u32,
-                    jb_pad as u32,
-                );
-            }
-        } else {
-            let num_tiles = m_p.div_ceil(32) as u32;
-            let num_pad_tiles = pm_pad.div_ceil(32) as u32;
-            unsafe {
-                sy2sb_xt_and_g_partial_kernel::launch_unchecked::<F>(
-                    client,
-                    CubeCount::Static(num_tiles, 1, 1),
-                    CubeDim::new_1d(REDUCE_BLOCK_SIZE),
-                    vw_buf.as_arg(),
-                    p_buf.as_arg(),
-                    t_buf.as_arg(),
-                    g_buf.as_arg(),
-                    m_p as u32,
-                    pm_pad as u32,
-                    jb as u32,
-                    jb_pad as u32,
-                );
-                sy2sb_reduce_g_and_m_kernel::launch_unchecked::<F>(
-                    client,
-                    CubeCount::Static(1, 1, 1),
-                    CubeDim::new_1d(REDUCE_BLOCK_SIZE),
-                    g_buf.as_arg(),
-                    t_buf.as_arg(),
-                    m_buf.as_arg(),
-                    num_tiles,
-                    jb as u32,
-                    jb_pad as u32,
-                );
-                sy2sb_apply_m_kernel::launch_unchecked::<F>(
-                    client,
-                    CubeCount::Static(num_pad_tiles, 1, 1),
-                    CubeDim::new_1d(REDUCE_BLOCK_SIZE),
-                    vw_buf.as_arg(),
-                    wv_buf.as_arg(),
-                    m_buf.as_arg(),
-                    m_p as u32,
-                    pm_pad as u32,
-                    jb as u32,
-                    jb_pad as u32,
-                );
-            }
+        let num_tiles = m_p.div_ceil(32) as u32;
+        let num_pad_tiles = pm_pad.div_ceil(32) as u32;
+        unsafe {
+            sy2sb_xt_and_g_partial_kernel::launch_unchecked::<F>(
+                client,
+                CubeCount::Static(num_tiles, 1, 1),
+                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                vw_buf.as_arg(),
+                p_buf.as_arg(),
+                t_buf.as_arg(),
+                g_buf.as_arg(),
+                m_p as u32,
+                pm_pad as u32,
+                jb as u32,
+                jb_pad as u32,
+            );
+            sy2sb_reduce_g_and_m_kernel::launch_unchecked::<F>(
+                client,
+                CubeCount::Static(1, 1, 1),
+                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                g_buf.as_arg(),
+                t_buf.as_arg(),
+                m_buf.as_arg(),
+                num_tiles,
+                jb as u32,
+                jb_pad as u32,
+            );
+            sy2sb_apply_m_kernel::launch_unchecked::<F>(
+                client,
+                CubeCount::Static(num_pad_tiles, 1, 1),
+                CubeDim::new_1d(REDUCE_BLOCK_SIZE),
+                vw_buf.as_arg(),
+                wv_buf.as_arg(),
+                m_buf.as_arg(),
+                m_p as u32,
+                pm_pad as u32,
+                jb as u32,
+                jb_pad as u32,
+            );
         }
         if prof {
             let _ = crate::context::sync_device(client);
@@ -2318,13 +1952,122 @@ pub(crate) fn sy2sb_gpu<F: Float + CubeElement + num_traits::Float>(
     })
 }
 
-/// Compact-WY Householder panel `(V, T)` recorded during CPU Stage-1 `sy2sb_cpu_f32`.
+/// Compact-WY Householder panel `(V, V^T, T)` recorded during CPU Stage-1 `sy2sb_cpu_f32`.
 pub(crate) struct CpuSy2sbPanel {
     r0: usize,
     m_p: usize,
     jb: usize,
     v: Vec<f32>,
+    vt: Vec<f32>,
     t: Vec<f32>,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let len = a.len();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= len {
+        unsafe {
+            let va0 = _mm256_loadu_ps(a.as_ptr().add(i));
+            let vb0 = _mm256_loadu_ps(b.as_ptr().add(i));
+            let va1 = _mm256_loadu_ps(a.as_ptr().add(i + 8));
+            let vb1 = _mm256_loadu_ps(b.as_ptr().add(i + 8));
+            acc0 = _mm256_fmadd_ps(va0, vb0, acc0);
+            acc1 = _mm256_fmadd_ps(va1, vb1, acc1);
+        }
+        i += 16;
+    }
+    acc0 = _mm256_add_ps(acc0, acc1);
+    while i + 8 <= len {
+        unsafe {
+            let va = _mm256_loadu_ps(a.as_ptr().add(i));
+            let vb = _mm256_loadu_ps(b.as_ptr().add(i));
+            acc0 = _mm256_fmadd_ps(va, vb, acc0);
+        }
+        i += 8;
+    }
+    let hi = _mm256_extractf128_ps(acc0, 1);
+    let lo = _mm256_castps256_ps128(acc0);
+    let sum4 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(sum4);
+    let sum2 = _mm_add_ps(sum4, shuf);
+    let shuf2 = _mm_movehl_ps(sum2, sum2);
+    let mut sum = _mm_cvtss_f32(_mm_add_ss(sum2, shuf2));
+    while i < len {
+        sum += a[i] * b[i];
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy_f32_avx2(alpha: f32, x: &[f32], y: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let len = x.len();
+    let va = _mm256_set1_ps(alpha);
+    let mut i = 0usize;
+    while i + 16 <= len {
+        unsafe {
+            let xp0 = x.as_ptr().add(i);
+            let yp0 = y.as_mut_ptr().add(i);
+            let vx0 = _mm256_loadu_ps(xp0);
+            let vy0 = _mm256_loadu_ps(yp0);
+            let vx1 = _mm256_loadu_ps(xp0.add(8));
+            let vy1 = _mm256_loadu_ps(yp0.add(8));
+            _mm256_storeu_ps(yp0, _mm256_fmadd_ps(va, vx0, vy0));
+            _mm256_storeu_ps(yp0.add(8), _mm256_fmadd_ps(va, vx1, vy1));
+        }
+        i += 16;
+    }
+    while i + 8 <= len {
+        unsafe {
+            let xp = x.as_ptr().add(i);
+            let yp = y.as_mut_ptr().add(i);
+            _mm256_storeu_ps(
+                yp,
+                _mm256_fmadd_ps(va, _mm256_loadu_ps(xp), _mm256_loadu_ps(yp)),
+            );
+        }
+        i += 8;
+    }
+    while i < len {
+        y[i] += alpha * x[i];
+        i += 1;
+    }
+}
+
+#[inline]
+fn dot_f32_fast(a: &[f32], b: &[f32], use_avx2: bool) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        // SAFETY: caller verified AVX2 + FMA runtime support.
+        return unsafe { dot_f32_avx2(a, b) };
+    }
+    let _ = use_avx2;
+    let mut acc = 0.0f32;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        acc += x * y;
+    }
+    acc
+}
+
+#[inline]
+fn axpy_f32_fast(alpha: f32, x: &[f32], y: &mut [f32], use_avx2: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        // SAFETY: caller verified AVX2 + FMA runtime support.
+        unsafe { axpy_f32_avx2(alpha, x, y) };
+        return;
+    }
+    let _ = use_avx2;
+    for (yi, &xi) in y.iter_mut().zip(x.iter()) {
+        *yi += alpha * xi;
+    }
 }
 
 /// Multi-core L1-packed AVX2 CPU Stage-1 symmetric-to-band reduction (`f32`, bandwidth `b = 32`).
@@ -2339,6 +2082,10 @@ pub(crate) fn sy2sb_cpu_f32(
 ) -> (Vec<f32>, Vec<CpuSy2sbPanel>) {
     let b = TWO_STAGE_BAND;
     let pool = stedc_pool();
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
 
     // Populate full symmetric `work` (n x n, column-major) from triangle `uplo`.
     let mut work = vec![0.0f32; n * n];
@@ -2368,7 +2115,7 @@ pub(crate) fn sy2sb_cpu_f32(
     let mut g_buf = vec![0.0f32; b * b];
     let mut m_buf = vec![0.0f32; b * b];
     let mut vw_buf = vec![0.0f32; max_mp * 2 * b];
-    let mut wv_buf = vec![0.0f32; max_mp * 2 * b];
+    let mut wvt_buf = vec![0.0f32; 2 * b * max_mp];
     let mut panels: Vec<CpuSy2sbPanel> = Vec::with_capacity(n.div_ceil(b));
 
     let mut k = 0usize;
@@ -2377,7 +2124,7 @@ pub(crate) fn sy2sb_cpu_f32(
         let m_p = n - r0;
         let jb = b.min(m_p - 1);
 
-        // 1. Panel Householder QR on work[r0..n, k..k+b] (norms in f64 for stability).
+        // 1. Panel Householder QR on work[r0..n, k..k+b] (norms in f64 for stability, AVX2 inner loops).
         let mut tau = [0.0f32; TWO_STAGE_BAND];
         for c in 0..jb {
             let col_base = (k + c) * n + r0;
@@ -2396,34 +2143,37 @@ pub(crate) fn sy2sb_cpu_f32(
             let tau_c = ((beta - alpha) / beta) as f32;
             let inv_d = (1.0 / (alpha - beta)) as f32;
             work[col_base + c] = beta as f32;
-            for r in (c + 1)..m_p {
-                work[col_base + r] *= inv_d;
+            for v in &mut work[col_base + c + 1..col_base + m_p] {
+                *v *= inv_d;
             }
             tau[c] = tau_c;
 
             // Apply H_c = I - tau_c * v * v^T to remaining panel columns (c + 1 .. b).
             for col in (c + 1)..b {
                 let dst_base = (k + col) * n + r0;
-                let mut dot = work[dst_base + c];
-                for r in (c + 1)..m_p {
-                    dot += work[col_base + r] * work[dst_base + r];
-                }
+                let (left_w, right_w) = work.split_at_mut(dst_base);
+                let v_tail = &left_w[col_base + c + 1..col_base + m_p];
+                let (d_head, d_tail) = right_w[c..m_p].split_first_mut().unwrap();
+                let dot = *d_head + dot_f32_fast(v_tail, d_tail, use_avx2);
                 let factor = tau_c * dot;
-                work[dst_base + c] -= factor;
-                for r in (c + 1)..m_p {
-                    work[dst_base + r] -= factor * work[col_base + r];
-                }
+                *d_head -= factor;
+                axpy_f32_fast(-factor, v_tail, d_tail, use_avx2);
             }
         }
 
-        // Extract unit-lower V (m_p x jb) and build upper-triangular compact-WY T (jb x jb).
+        // Extract unit-lower V (m_p x jb), pre-transposed V^T (jb x m_p), and compact-WY T (jb x jb).
         let mut v_panel = vec![0.0f32; m_p * jb];
+        let mut vt_panel = vec![0.0f32; jb * m_p];
         for c in 0..jb {
             let src_base = (k + c) * n + r0;
             let dst_base = c * m_p;
             v_panel[dst_base + c] = 1.0;
-            v_panel[dst_base + c + 1..dst_base + m_p]
-                .copy_from_slice(&work[src_base + c + 1..src_base + m_p]);
+            vt_panel[c + c * jb] = 1.0;
+            let src = &work[src_base + c + 1..src_base + m_p];
+            v_panel[dst_base + c + 1..dst_base + m_p].copy_from_slice(src);
+            for (dr, &val) in src.iter().enumerate() {
+                vt_panel[c + (c + 1 + dr) * jb] = val;
+            }
         }
 
         let mut t_panel = vec![0.0f32; jb * jb];
@@ -2437,11 +2187,7 @@ pub(crate) fn sy2sb_cpu_f32(
             let vc = &v_panel[c * m_p + c..c * m_p + m_p];
             for (q, g_slot) in gram_col.iter_mut().enumerate().take(c) {
                 let vq = &v_panel[q * m_p + c..q * m_p + m_p];
-                let mut acc = 0.0f32;
-                for (&a, &b_v) in vq.iter().zip(vc.iter()) {
-                    acc += a * b_v;
-                }
-                *g_slot = acc;
+                *g_slot = dot_f32_fast(vq, vc, use_avx2);
             }
             for i in 0..c {
                 let mut acc = 0.0f32;
@@ -2452,7 +2198,7 @@ pub(crate) fn sy2sb_cpu_f32(
             }
         }
 
-        // 2. P = A_trail * V (m_p x jb).
+        // 2. P = A_trail * V (m_p x jb) — row-strip parallel in `gemm_cpu_f32`.
         let trail_off = r0 + r0 * n;
         gemm_cpu_f32(
             Transpose::NoTrans,
@@ -2489,14 +2235,14 @@ pub(crate) fn sy2sb_cpu_f32(
             Some(pool),
         );
         gemm_cpu_f32(
-            Transpose::Trans,
+            Transpose::NoTrans,
             Transpose::NoTrans,
             jb,
             jb,
             m_p,
             1.0,
-            &v_panel,
-            m_p,
+            &vt_panel,
+            jb,
             &x_buf[..m_p * jb],
             m_p,
             0.0,
@@ -2537,35 +2283,52 @@ pub(crate) fn sy2sb_cpu_f32(
             Some(pool),
         );
 
-        // 4. Symmetric rank-2k trailing update: A_trail -= [V, W] * [W, V]^T.
+        // 4. Symmetric rank-2k trailing update: A_trail -= [V, W] * [W, V]^T (lower triangle only,
+        //    with pre-transposed `[W, V]^T` for 100% NoTrans AVX2 FMA, then mirror lower -> upper).
         let panel_elems = m_p * jb;
         vw_buf[..panel_elems].copy_from_slice(&v_panel);
         vw_buf[panel_elems..2 * panel_elems].copy_from_slice(&x_buf[..panel_elems]);
-        wv_buf[..panel_elems].copy_from_slice(&x_buf[..panel_elems]);
-        wv_buf[panel_elems..2 * panel_elems].copy_from_slice(&v_panel);
 
-        gemm_cpu_f32(
-            Transpose::NoTrans,
-            Transpose::Trans,
+        let two_jb = 2 * jb;
+        for c in 0..jb {
+            let w_col = &x_buf[c * m_p..(c + 1) * m_p];
+            for r in 0..m_p {
+                wvt_buf[r * two_jb + c] = w_col[r];
+            }
+        }
+        for r in 0..m_p {
+            wvt_buf[r * two_jb + jb..(r + 1) * two_jb]
+                .copy_from_slice(&vt_panel[r * jb..(r + 1) * jb]);
+        }
+
+        gemm_cpu_f32_lower(
             m_p,
-            m_p,
-            2 * jb,
+            two_jb,
             -1.0,
             &vw_buf[..2 * panel_elems],
             m_p,
-            &wv_buf[..2 * panel_elems],
-            m_p,
+            &wvt_buf[..two_jb * m_p],
+            two_jb,
             1.0,
             &mut work[trail_off..],
             n,
             Some(pool),
         );
 
+        // Mirror lower -> upper for the next trailing submatrix `work[r0+b..n, r0+b..n]`.
+        for c in b..m_p {
+            let col_off = (r0 + c) * n;
+            for r in (c + 1)..m_p {
+                work[(r0 + c) + (r0 + r) * n] = work[(r0 + r) + col_off];
+            }
+        }
+
         panels.push(CpuSy2sbPanel {
             r0,
             m_p,
             jb,
             v: v_panel,
+            vt: vt_panel,
             t: t_panel,
         });
         k += b;
@@ -2585,7 +2348,7 @@ pub(crate) fn sy2sb_cpu_f32(
 }
 
 /// Apply Stage-1 compact-WY Householder panels `Q <- Q_1 * Q` in-place on host `f32` `Q (n x n)`
-/// using multi-core L1-packed AVX2 BLAS-3 GEMM.
+/// using multi-core L1-packed AVX2 BLAS-3 GEMM (100% `NoTrans / NoTrans` via pre-transposed `V^T`).
 pub(crate) fn ormqr_cpu_f32(panels: &[CpuSy2sbPanel], q: &mut [f32], n: usize) {
     if panels.is_empty() || n == 0 {
         return;
@@ -2596,14 +2359,14 @@ pub(crate) fn ormqr_cpu_f32(panels: &[CpuSy2sbPanel], q: &mut [f32], n: usize) {
     for panel in panels.iter().rev() {
         let (r0, m_p, jb) = (panel.r0, panel.m_p, panel.jb);
         gemm_cpu_f32(
-            Transpose::Trans,
+            Transpose::NoTrans,
             Transpose::NoTrans,
             jb,
             n,
             m_p,
             1.0,
-            &panel.v,
-            m_p,
+            &panel.vt,
+            jb,
             &q[r0..],
             n,
             0.0,
