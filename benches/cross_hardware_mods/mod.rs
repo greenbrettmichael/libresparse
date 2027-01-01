@@ -297,7 +297,7 @@ pub fn time_median_ms<Func: FnMut()>(
             sync_device(client);
             let first_gpu_s = t_warm.elapsed().as_secs_f64();
             let target = if first_gpu_s < 0.025 {
-                ((0.06 / first_gpu_s.max(0.001)).ceil() as usize).clamp(warmup, 32)
+                ((0.20 / first_gpu_s.max(0.001)).ceil() as usize).clamp(warmup, 96)
             } else {
                 warmup
             };
