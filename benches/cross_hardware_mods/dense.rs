@@ -262,19 +262,20 @@ pub fn run<F: BenchFloat>(
 
                 let props = client.properties();
                 eprintln!(
-                    "[BAKEOFF_CAPS {}] plane_ops={} plane_size={}..={}",
+                    "[BAKEOFF_CAPS {}] plane_ops={} plane_size={}..={} max_smem={}",
                     client.name(),
                     props.features.plane.contains(cubecl::features::Plane::Ops),
                     props.hardware.plane_size_min,
                     props.hardware.plane_size_max,
+                    props.hardware.max_shared_memory_size,
                 );
                 let names = [
                     "V0_r8_base",
-                    "V1_8x8_ptr",
-                    "V2_8x8_bsv4_u4",
-                    "V3_64x64_k32_u4",
-                    "V4_64x64_db_u4",
-                    "V5_8x8_bsv2_u2",
+                    "V1_128x64_ptr_pad",
+                    "V2_64x128_ptr_pad",
+                    "V3_128x64_bsv4_rot",
+                    "V4_64x128_bsv4_rot",
+                    "V5_128x64_k8_db",
                 ];
                 let exe = std::env::current_exe().ok();
                 for (v, name) in names.iter().enumerate() {
@@ -351,6 +352,7 @@ pub fn run<F: BenchFloat>(
                         let mut send_cnt = 0usize;
                         let mut mov_cnt = 0usize;
                         let mut inner_lines = Vec::new();
+                        let mut send_lines = Vec::new();
                         let mut capture_left = 0usize;
                         let mut prev_lines: Vec<String> = Vec::new();
                         for line in err.lines() {
@@ -360,6 +362,7 @@ pub fn run<F: BenchFloat>(
                                 send_cnt = 0;
                                 mov_cnt = 0;
                                 inner_lines.clear();
+                                send_lines.clear();
                                 capture_left = 0;
                                 prev_lines.clear();
                                 last_summary.clear();
@@ -377,6 +380,9 @@ pub fn run<F: BenchFloat>(
                                 }
                             } else if t.starts_with("send") {
                                 send_cnt += 1;
+                                if send_lines.len() < 32 {
+                                    send_lines.push(t.to_string());
+                                }
                             } else if t.starts_with("mov ") || t.starts_with("mov(") {
                                 mov_cnt += 1;
                             }
@@ -399,6 +405,11 @@ pub fn run<F: BenchFloat>(
                             mov_cnt,
                             last_summary
                         );
+                        if v == 1 || v == 2 {
+                            for sl in &send_lines {
+                                eprintln!("[ISA_SEND {} {}] {}", client.name(), name, sl);
+                            }
+                        }
                         if v >= 1 {
                             for il in &inner_lines {
                                 eprintln!("[ISA_LOOP {} {}] {}", client.name(), name, il);
