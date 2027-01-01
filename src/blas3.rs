@@ -203,6 +203,31 @@ fn write_c_vec4<F: Float + CubeElement>(
 
 #[cube]
 #[allow(clippy::too_many_arguments)]
+fn write_c_vec2<F: Float + CubeElement>(
+    c: &mut [Vector<F, Const<2>>],
+    c_off2: usize,
+    ldc2: usize,
+    row2: usize,
+    col: usize,
+    m2: usize,
+    n: usize,
+    alpha2: Vector<F, Const<2>>,
+    beta2: Vector<F, Const<2>>,
+    acc: Vector<F, Const<2>>,
+    #[comptime] beta_is_zero: bool,
+) {
+    if row2 < m2 && col < n {
+        let idx = c_off2 + row2 + col * ldc2;
+        if comptime!(beta_is_zero) {
+            c[idx] = alpha2 * acc;
+        } else {
+            c[idx] = alpha2 * acc + beta2 * c[idx];
+        }
+    }
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
 fn write_syrk_vec4<F: Float + CubeElement>(
     c: &mut [Vector<F, Const<4>>],
     c_off4: usize,
@@ -3314,56 +3339,55 @@ fn gemm_tile64x128_k16_vec4_kernel<F: Float + CubeElement>(
     );
 }
 
-/// Direct-L1D, zero-SLM, barrier-free `64×128` (`8×8 = 64` outputs/thread, `8×16 = 128` threads)
-/// `vec4` GEMM kernel for `!trans_a` on narrow-subgroup Intel Xe-LP / UHD iGPUs (Mesa ANV).
+/// Double-buffered `64×128×8` (`2×16 = 32` outputs/thread, `32×8 = 256` threads, `12.0 KB` SLM)
+/// GEMM kernel for `!trans_a` on narrow-subgroup Intel Xe-LP / UHD iGPUs (Mesa ANV).
 ///
-/// Why this breaks past Intel Xe-LP's ~415 GF/s SLM wall:
-/// - Each Gen12LP Dual-Subslice (16 EUs = 256 FLOPs/cycle) has only `64 B/cycle` SLM bandwidth
-///   (`0.25 B/FLOP`), so any SLM-staged `RN=8` tile saturates SLM on `A` reads alone (`2/8 = 0.25
-///   B/FLOP`) plus SLM writes and two barriers.
-/// - By contrast, Xe-LP's L1D cache provides **`128 B/cycle` per DSS** (2× SLM) and expands to
-///   the full **192 KB/DSS** when zero SLM is allocated.
-/// - Launching `CubeDim::new_2d(8, 16)` aligns `tx = UNIT_POS_X` (`0..7`) with one full SIMD8
-///   subgroup (`128` GRFs/thread -> `64` accumulators + `8` `A` regs + uniform `B` fit with zero
-///   spilling) and makes `ty = UNIT_POS_Y` (`0..15`) subgroup-uniform so `B` loads are uniform
-///   `vec4` reads (`0.0156 B/FLOP` amortized across 4 K-steps) while `A` reads are 100% coalesced
-///   (`0.125 B/FLOP` -> only 50% of L1D bandwidth) with zero `sync_cube()` barriers and 100% EU
-///   thread occupancy (7 workgroups/DSS = 112 HW threads).
+/// Architectural rationale (Gen12LP / Xe-LP: 16 EUs/DSS = 256 FLOPs/cycle, 64 B/cycle SLM = 0.25 B/FLOP):
+/// - `CubeDim::new_2d(32, 8)` maps `tx = UNIT_POS_X` (`0..31`) across 64 rows (`2` rows/thread via
+///   `vec2`) and `ty = UNIT_POS_Y` (`0..7`) across 128 columns (`16` cols/subgroup).
+/// - `ty` is 100% subgroup-uniform in SIMD8, SIMD16, and SIMD32, so all `B` SLM reads are uniform
+///   broadcasts (`0.0625 B/FLOP`).
+/// - Reading 1 `vec2` of `A` per thread per K-step cuts divergent `A` SLM read bandwidth in half vs
+///   `4×8` (`8 B / 64 FLOPs = 0.125 B/FLOP`), bringing total SLM traffic (`0.125 A + 0.0625 B + 0.047
+///   writes = 0.234 B/FLOP`) below Gen12LP's `0.25 B/FLOP` SLM ridge point.
+/// - `16 × vec2` = 32 scalar accumulators fit cleanly inside Gen12LP's 64 SIMD16 registers (128 GRFs)
+///   with zero spilling, while 2-stage double buffering hides global memory latency with a single
+///   `sync_cube()` per `K = 8` tile and `as_v2`/`bs_v4` stores are bank-conflict-free (`tid` direct).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn gemm_intel_l1_64x128_vec4_kernel<F: Float + CubeElement>(
-    a: &[Vector<F, Const<4>>],
+fn gemm_intel_2x16_db_vec4_kernel<F: Float + CubeElement>(
+    a: &[Vector<F, Const<2>>],
     b: &[Vector<F, Const<4>>],
-    c: &mut [Vector<F, Const<4>>],
+    c: &mut [Vector<F, Const<2>>],
     alpha: InputScalar,
     beta: InputScalar,
     m_u32: u32,
     n_u32: u32,
     k_u32: u32,
-    a_off4_u32: u32,
-    lda4_u32: u32,
+    a_off2_u32: u32,
+    lda2_u32: u32,
     b_off4_u32: u32,
     ldb4_u32: u32,
-    c_off4_u32: u32,
-    ldc4_u32: u32,
+    c_off2_u32: u32,
+    ldc2_u32: u32,
     #[comptime] trans_b: bool,
     #[comptime] beta_is_zero: bool,
 ) {
-    let tx = UNIT_POS_X as usize; // 0..7 -> exact SIMD8 lane along M (8 rows/lane = 64 rows)
-    let ty = UNIT_POS_Y as usize; // 0..15 -> uniform across SIMD8 (8 cols/subgroup = 128 cols)
+    let tx = UNIT_POS_X as usize; // 0..31 -> 2 rows/thread = 64 rows
+    let ty = UNIT_POS_Y as usize; // 0..7  -> subgroup-uniform, 16 cols/subgroup = 128 cols
+    let tid = ty * 32usize + tx; // 0..255
 
-    let m = m_u32 as usize;
-    let m4 = m >> 2usize;
+    let m2 = (m_u32 as usize) >> 1usize;
     let n = n_u32 as usize;
     let n4 = n >> 2usize;
     let k = k_u32 as usize;
     let k4 = k >> 2usize;
-    let a_off4 = a_off4_u32 as usize;
-    let lda4 = lda4_u32 as usize;
+    let a_off2 = a_off2_u32 as usize;
+    let lda2 = lda2_u32 as usize;
     let b_off4 = b_off4_u32 as usize;
     let ldb4 = ldb4_u32 as usize;
 
-    // L3-friendly CTA swizzling (GROUP_M = 8) so concurrent workgroups share B columns in L1/L3.
+    // L3-friendly CTA swizzling (GROUP_M = 8) so concurrent workgroups share B columns in L3.
     let gx = CUBE_COUNT_X as usize;
     let gy = CUBE_COUNT_Y as usize;
     let linear = (CUBE_POS_Y as usize) * gx + (CUBE_POS_X as usize);
@@ -3376,439 +3400,585 @@ fn gemm_intel_l1_64x128_vec4_kernel<F: Float + CubeElement>(
     let bm = first_m + (rem % group_m);
     let bn = rem / group_m;
 
-    let row_start4 = bm * 16usize;
+    let row_start2 = bm * 32usize;
     let col_start = bn * 128usize;
     let col_start4 = bn * 32usize;
 
+    // 2 stages × 8 K × 32 vec2 (4,096 B) + 2 stages × 256 vec4 (8,192 B) = 12,288 B (12.0 KB <= 16 KB WGSL).
+    let mut as_v2 = Shared::<[Vector<F, Const<2>>]>::new_slice(512usize);
+    let mut bs_v4 = Shared::<[Vector<F, Const<4>>]>::new_slice(512usize);
+
+    let zero2 = Vector::<F, Const<2>>::new(F::new(0.0_f32));
     let zero4 = Vector::<F, Const<4>>::new(F::new(0.0_f32));
-    let mut c0_lo = zero4;
-    let mut c0_hi = zero4;
-    let mut c1_lo = zero4;
-    let mut c1_hi = zero4;
-    let mut c2_lo = zero4;
-    let mut c2_hi = zero4;
-    let mut c3_lo = zero4;
-    let mut c3_hi = zero4;
-    let mut c4_lo = zero4;
-    let mut c4_hi = zero4;
-    let mut c5_lo = zero4;
-    let mut c5_hi = zero4;
-    let mut c6_lo = zero4;
-    let mut c6_hi = zero4;
-    let mut c7_lo = zero4;
-    let mut c7_hi = zero4;
 
-    let r4_lo = row_start4 + tx;
-    let r4_hi = r4_lo + 8usize;
-    let g0 = col_start + ty * 8usize;
-    let full_mn = (row_start4 + 16usize <= m4) && (col_start + 128usize <= n);
+    let mut c0 = zero2;
+    let mut c1 = zero2;
+    let mut c2 = zero2;
+    let mut c3 = zero2;
+    let mut c4 = zero2;
+    let mut c5 = zero2;
+    let mut c6 = zero2;
+    let mut c7 = zero2;
+    let mut c8 = zero2;
+    let mut c9 = zero2;
+    let mut c10 = zero2;
+    let mut c11 = zero2;
+    let mut c12 = zero2;
+    let mut c13 = zero2;
+    let mut c14 = zero2;
+    let mut c15 = zero2;
 
-    if full_mn {
-        let mut a_idx = a_off4 + r4_lo;
-        if comptime!(!trans_b) {
-            let b_base = b_off4 + g0 * ldb4;
-            let mut k4_it = 0usize;
-            while k4_it < k4 {
-                let mut bp = b_base + k4_it;
-                let bv0 = b[bp];
-                bp += ldb4;
-                let bv1 = b[bp];
-                bp += ldb4;
-                let bv2 = b[bp];
-                bp += ldb4;
-                let bv3 = b[bp];
-                bp += ldb4;
-                let bv4 = b[bp];
-                bp += ldb4;
-                let bv5 = b[bp];
-                bp += ldb4;
-                let bv6 = b[bp];
-                bp += ldb4;
-                let bv7 = b[bp];
+    // Precomputed loader invariants.
+    let g_row2_a = row_start2 + tx;
+    let a_ok = g_row2_a < m2;
 
-                #[unroll]
-                for u in 0..4usize {
-                    let a_lo = a[a_idx];
-                    let a_hi = a[a_idx + 8usize];
-                    let b0 = Vector::<F, Const<4>>::new(bv0.extract(u));
-                    let b1 = Vector::<F, Const<4>>::new(bv1.extract(u));
-                    let b2 = Vector::<F, Const<4>>::new(bv2.extract(u));
-                    let b3 = Vector::<F, Const<4>>::new(bv3.extract(u));
-                    let b4 = Vector::<F, Const<4>>::new(bv4.extract(u));
-                    let b5 = Vector::<F, Const<4>>::new(bv5.extract(u));
-                    let b6 = Vector::<F, Const<4>>::new(bv6.extract(u));
-                    let b7 = Vector::<F, Const<4>>::new(bv7.extract(u));
+    let kh_b = tid & 1usize; // 0..1 (2 vec4 along K = 8)
+    let col_b = tid >> 1usize; // 0..127
+    let g_col_b = col_start + col_b;
+    let b_nt_ok = g_col_b < n;
 
-                    c0_lo = fma(a_lo, b0, c0_lo);
-                    c0_hi = fma(a_hi, b0, c0_hi);
-                    c1_lo = fma(a_lo, b1, c1_lo);
-                    c1_hi = fma(a_hi, b1, c1_hi);
-                    c2_lo = fma(a_lo, b2, c2_lo);
-                    c2_hi = fma(a_hi, b2, c2_hi);
-                    c3_lo = fma(a_lo, b3, c3_lo);
-                    c3_hi = fma(a_hi, b3, c3_hi);
-                    c4_lo = fma(a_lo, b4, c4_lo);
-                    c4_hi = fma(a_hi, b4, c4_hi);
-                    c5_lo = fma(a_lo, b5, c5_lo);
-                    c5_hi = fma(a_hi, b5, c5_hi);
-                    c6_lo = fma(a_lo, b6, c6_lo);
-                    c6_hi = fma(a_hi, b6, c6_hi);
-                    c7_lo = fma(a_lo, b7, c7_lo);
-                    c7_hi = fma(a_hi, b7, c7_hi);
-                    a_idx += lda4;
-                }
-                k4_it += 1usize;
-            }
+    let g_col4_b = col_start4 + tx;
+    let b_t_ok = g_col4_b < n4;
+
+    if k > 0usize {
+        // Prologue: load first K = 8 tile (k0 = 0) into stage 0.
+        let va0 = if a_ok && ty < k {
+            a[a_off2 + g_row2_a + ty * lda2]
         } else {
-            let mut b_idx = b_off4 + col_start4 + ty * 2usize;
-            let mut k_it = 0usize;
-            while k_it < k {
-                let a_lo = a[a_idx];
-                let a_hi = a[a_idx + 8usize];
-                let bv0 = b[b_idx];
-                let bv1 = b[b_idx + 1usize];
-                let b0 = Vector::<F, Const<4>>::new(bv0.extract(0usize));
-                let b1 = Vector::<F, Const<4>>::new(bv0.extract(1usize));
-                let b2 = Vector::<F, Const<4>>::new(bv0.extract(2usize));
-                let b3 = Vector::<F, Const<4>>::new(bv0.extract(3usize));
-                let b4 = Vector::<F, Const<4>>::new(bv1.extract(0usize));
-                let b5 = Vector::<F, Const<4>>::new(bv1.extract(1usize));
-                let b6 = Vector::<F, Const<4>>::new(bv1.extract(2usize));
-                let b7 = Vector::<F, Const<4>>::new(bv1.extract(3usize));
+            zero2
+        };
+        as_v2[tid] = va0;
 
-                c0_lo = fma(a_lo, b0, c0_lo);
-                c0_hi = fma(a_hi, b0, c0_hi);
-                c1_lo = fma(a_lo, b1, c1_lo);
-                c1_hi = fma(a_hi, b1, c1_hi);
-                c2_lo = fma(a_lo, b2, c2_lo);
-                c2_hi = fma(a_hi, b2, c2_hi);
-                c3_lo = fma(a_lo, b3, c3_lo);
-                c3_hi = fma(a_hi, b3, c3_hi);
-                c4_lo = fma(a_lo, b4, c4_lo);
-                c4_hi = fma(a_hi, b4, c4_hi);
-                c5_lo = fma(a_lo, b5, c5_lo);
-                c5_hi = fma(a_hi, b5, c5_hi);
-                c6_lo = fma(a_lo, b6, c6_lo);
-                c6_hi = fma(a_hi, b6, c6_hi);
-                c7_lo = fma(a_lo, b7, c7_lo);
-                c7_hi = fma(a_hi, b7, c7_hi);
-                a_idx += lda4;
-                b_idx += ldb4;
-                k_it += 1usize;
+        let vb0 = if comptime!(!trans_b) {
+            if b_nt_ok && kh_b < k4 {
+                b[b_off4 + kh_b + g_col_b * ldb4]
+            } else {
+                zero4
             }
+        } else if b_t_ok && ty < k {
+            b[b_off4 + g_col4_b + ty * ldb4]
+        } else {
+            zero4
+        };
+        bs_v4[tid] = vb0;
+
+        sync_cube();
+
+        let mut stage = 0usize;
+        let mut k0 = 0usize;
+        while k0 + 8usize < k {
+            let k_next = k0 + 8usize;
+
+            // Software-pipelined global prefetch for next K = 8 tile.
+            let g_k_a = k_next + ty;
+            let pref_a = if a_ok && g_k_a < k {
+                a[a_off2 + g_row2_a + g_k_a * lda2]
+            } else {
+                zero2
+            };
+            let pref_b = if comptime!(!trans_b) {
+                let g_k4_b = (k_next >> 2usize) + kh_b;
+                if b_nt_ok && g_k4_b < k4 {
+                    b[b_off4 + g_k4_b + g_col_b * ldb4]
+                } else {
+                    zero4
+                }
+            } else {
+                let g_k_b = k_next + ty;
+                if b_t_ok && g_k_b < k {
+                    b[b_off4 + g_col4_b + g_k_b * ldb4]
+                } else {
+                    zero4
+                }
+            };
+
+            let src_base = stage * 256usize;
+            if comptime!(!trans_b) {
+                #[unroll]
+                for k4_half in 0..2usize {
+                    let a_base = src_base + k4_half * 128usize + tx;
+                    let a0 = as_v2[a_base];
+                    let a1 = as_v2[a_base + 32usize];
+                    let a2 = as_v2[a_base + 64usize];
+                    let a3 = as_v2[a_base + 96usize];
+                    let b_base = src_base + ty * 32usize + k4_half;
+
+                    let bv0 = bs_v4[b_base];
+                    let bv1 = bs_v4[b_base + 2usize];
+                    c0 = fma(a0, Vector::<F, Const<2>>::new(bv0.extract(0usize)), c0);
+                    c1 = fma(a0, Vector::<F, Const<2>>::new(bv1.extract(0usize)), c1);
+                    c0 = fma(a1, Vector::<F, Const<2>>::new(bv0.extract(1usize)), c0);
+                    c1 = fma(a1, Vector::<F, Const<2>>::new(bv1.extract(1usize)), c1);
+                    c0 = fma(a2, Vector::<F, Const<2>>::new(bv0.extract(2usize)), c0);
+                    c1 = fma(a2, Vector::<F, Const<2>>::new(bv1.extract(2usize)), c1);
+                    c0 = fma(a3, Vector::<F, Const<2>>::new(bv0.extract(3usize)), c0);
+                    c1 = fma(a3, Vector::<F, Const<2>>::new(bv1.extract(3usize)), c1);
+
+                    let bv2 = bs_v4[b_base + 4usize];
+                    let bv3 = bs_v4[b_base + 6usize];
+                    c2 = fma(a0, Vector::<F, Const<2>>::new(bv2.extract(0usize)), c2);
+                    c3 = fma(a0, Vector::<F, Const<2>>::new(bv3.extract(0usize)), c3);
+                    c2 = fma(a1, Vector::<F, Const<2>>::new(bv2.extract(1usize)), c2);
+                    c3 = fma(a1, Vector::<F, Const<2>>::new(bv3.extract(1usize)), c3);
+                    c2 = fma(a2, Vector::<F, Const<2>>::new(bv2.extract(2usize)), c2);
+                    c3 = fma(a2, Vector::<F, Const<2>>::new(bv3.extract(2usize)), c3);
+                    c2 = fma(a3, Vector::<F, Const<2>>::new(bv2.extract(3usize)), c2);
+                    c3 = fma(a3, Vector::<F, Const<2>>::new(bv3.extract(3usize)), c3);
+
+                    let bv4 = bs_v4[b_base + 8usize];
+                    let bv5 = bs_v4[b_base + 10usize];
+                    c4 = fma(a0, Vector::<F, Const<2>>::new(bv4.extract(0usize)), c4);
+                    c5 = fma(a0, Vector::<F, Const<2>>::new(bv5.extract(0usize)), c5);
+                    c4 = fma(a1, Vector::<F, Const<2>>::new(bv4.extract(1usize)), c4);
+                    c5 = fma(a1, Vector::<F, Const<2>>::new(bv5.extract(1usize)), c5);
+                    c4 = fma(a2, Vector::<F, Const<2>>::new(bv4.extract(2usize)), c4);
+                    c5 = fma(a2, Vector::<F, Const<2>>::new(bv5.extract(2usize)), c5);
+                    c4 = fma(a3, Vector::<F, Const<2>>::new(bv4.extract(3usize)), c4);
+                    c5 = fma(a3, Vector::<F, Const<2>>::new(bv5.extract(3usize)), c5);
+
+                    let bv6 = bs_v4[b_base + 12usize];
+                    let bv7 = bs_v4[b_base + 14usize];
+                    c6 = fma(a0, Vector::<F, Const<2>>::new(bv6.extract(0usize)), c6);
+                    c7 = fma(a0, Vector::<F, Const<2>>::new(bv7.extract(0usize)), c7);
+                    c6 = fma(a1, Vector::<F, Const<2>>::new(bv6.extract(1usize)), c6);
+                    c7 = fma(a1, Vector::<F, Const<2>>::new(bv7.extract(1usize)), c7);
+                    c6 = fma(a2, Vector::<F, Const<2>>::new(bv6.extract(2usize)), c6);
+                    c7 = fma(a2, Vector::<F, Const<2>>::new(bv7.extract(2usize)), c7);
+                    c6 = fma(a3, Vector::<F, Const<2>>::new(bv6.extract(3usize)), c6);
+                    c7 = fma(a3, Vector::<F, Const<2>>::new(bv7.extract(3usize)), c7);
+
+                    let bv8 = bs_v4[b_base + 16usize];
+                    let bv9 = bs_v4[b_base + 18usize];
+                    c8 = fma(a0, Vector::<F, Const<2>>::new(bv8.extract(0usize)), c8);
+                    c9 = fma(a0, Vector::<F, Const<2>>::new(bv9.extract(0usize)), c9);
+                    c8 = fma(a1, Vector::<F, Const<2>>::new(bv8.extract(1usize)), c8);
+                    c9 = fma(a1, Vector::<F, Const<2>>::new(bv9.extract(1usize)), c9);
+                    c8 = fma(a2, Vector::<F, Const<2>>::new(bv8.extract(2usize)), c8);
+                    c9 = fma(a2, Vector::<F, Const<2>>::new(bv9.extract(2usize)), c9);
+                    c8 = fma(a3, Vector::<F, Const<2>>::new(bv8.extract(3usize)), c8);
+                    c9 = fma(a3, Vector::<F, Const<2>>::new(bv9.extract(3usize)), c9);
+
+                    let bv10 = bs_v4[b_base + 20usize];
+                    let bv11 = bs_v4[b_base + 22usize];
+                    c10 = fma(a0, Vector::<F, Const<2>>::new(bv10.extract(0usize)), c10);
+                    c11 = fma(a0, Vector::<F, Const<2>>::new(bv11.extract(0usize)), c11);
+                    c10 = fma(a1, Vector::<F, Const<2>>::new(bv10.extract(1usize)), c10);
+                    c11 = fma(a1, Vector::<F, Const<2>>::new(bv11.extract(1usize)), c11);
+                    c10 = fma(a2, Vector::<F, Const<2>>::new(bv10.extract(2usize)), c10);
+                    c11 = fma(a2, Vector::<F, Const<2>>::new(bv11.extract(2usize)), c11);
+                    c10 = fma(a3, Vector::<F, Const<2>>::new(bv10.extract(3usize)), c10);
+                    c11 = fma(a3, Vector::<F, Const<2>>::new(bv11.extract(3usize)), c11);
+
+                    let bv12 = bs_v4[b_base + 24usize];
+                    let bv13 = bs_v4[b_base + 26usize];
+                    c12 = fma(a0, Vector::<F, Const<2>>::new(bv12.extract(0usize)), c12);
+                    c13 = fma(a0, Vector::<F, Const<2>>::new(bv13.extract(0usize)), c13);
+                    c12 = fma(a1, Vector::<F, Const<2>>::new(bv12.extract(1usize)), c12);
+                    c13 = fma(a1, Vector::<F, Const<2>>::new(bv13.extract(1usize)), c13);
+                    c12 = fma(a2, Vector::<F, Const<2>>::new(bv12.extract(2usize)), c12);
+                    c13 = fma(a2, Vector::<F, Const<2>>::new(bv13.extract(2usize)), c13);
+                    c12 = fma(a3, Vector::<F, Const<2>>::new(bv12.extract(3usize)), c12);
+                    c13 = fma(a3, Vector::<F, Const<2>>::new(bv13.extract(3usize)), c13);
+
+                    let bv14 = bs_v4[b_base + 28usize];
+                    let bv15 = bs_v4[b_base + 30usize];
+                    c14 = fma(a0, Vector::<F, Const<2>>::new(bv14.extract(0usize)), c14);
+                    c15 = fma(a0, Vector::<F, Const<2>>::new(bv15.extract(0usize)), c15);
+                    c14 = fma(a1, Vector::<F, Const<2>>::new(bv14.extract(1usize)), c14);
+                    c15 = fma(a1, Vector::<F, Const<2>>::new(bv15.extract(1usize)), c15);
+                    c14 = fma(a2, Vector::<F, Const<2>>::new(bv14.extract(2usize)), c14);
+                    c15 = fma(a2, Vector::<F, Const<2>>::new(bv15.extract(2usize)), c15);
+                    c14 = fma(a3, Vector::<F, Const<2>>::new(bv14.extract(3usize)), c14);
+                    c15 = fma(a3, Vector::<F, Const<2>>::new(bv15.extract(3usize)), c15);
+                }
+            } else {
+                #[unroll]
+                for kk in 0..8usize {
+                    let av = as_v2[src_base + kk * 32usize + tx];
+                    let b_base = src_base + kk * 32usize + ty * 4usize;
+
+                    let bv0 = bs_v4[b_base];
+                    c0 = fma(av, Vector::<F, Const<2>>::new(bv0.extract(0usize)), c0);
+                    c1 = fma(av, Vector::<F, Const<2>>::new(bv0.extract(1usize)), c1);
+                    c2 = fma(av, Vector::<F, Const<2>>::new(bv0.extract(2usize)), c2);
+                    c3 = fma(av, Vector::<F, Const<2>>::new(bv0.extract(3usize)), c3);
+
+                    let bv1 = bs_v4[b_base + 1usize];
+                    c4 = fma(av, Vector::<F, Const<2>>::new(bv1.extract(0usize)), c4);
+                    c5 = fma(av, Vector::<F, Const<2>>::new(bv1.extract(1usize)), c5);
+                    c6 = fma(av, Vector::<F, Const<2>>::new(bv1.extract(2usize)), c6);
+                    c7 = fma(av, Vector::<F, Const<2>>::new(bv1.extract(3usize)), c7);
+
+                    let bv2 = bs_v4[b_base + 2usize];
+                    c8 = fma(av, Vector::<F, Const<2>>::new(bv2.extract(0usize)), c8);
+                    c9 = fma(av, Vector::<F, Const<2>>::new(bv2.extract(1usize)), c9);
+                    c10 = fma(av, Vector::<F, Const<2>>::new(bv2.extract(2usize)), c10);
+                    c11 = fma(av, Vector::<F, Const<2>>::new(bv2.extract(3usize)), c11);
+
+                    let bv3 = bs_v4[b_base + 3usize];
+                    c12 = fma(av, Vector::<F, Const<2>>::new(bv3.extract(0usize)), c12);
+                    c13 = fma(av, Vector::<F, Const<2>>::new(bv3.extract(1usize)), c13);
+                    c14 = fma(av, Vector::<F, Const<2>>::new(bv3.extract(2usize)), c14);
+                    c15 = fma(av, Vector::<F, Const<2>>::new(bv3.extract(3usize)), c15);
+                }
+            }
+
+            let next_stage = 1usize - stage;
+            let dst_base = next_stage * 256usize;
+            as_v2[dst_base + tid] = pref_a;
+            bs_v4[dst_base + tid] = pref_b;
+
+            sync_cube();
+            stage = next_stage;
+            k0 = k_next;
         }
-    } else {
-        let a_lo_ok = r4_lo < m4;
-        let a_hi_ok = r4_hi < m4;
-        let mut a_idx = a_off4 + r4_lo;
+
+        // Epilogue compute: final K = 8 tile in `stage`.
+        let src_base = stage * 256usize;
         if comptime!(!trans_b) {
-            let b_base = b_off4 + g0 * ldb4;
-            let mut k4_it = 0usize;
-            while k4_it < k4 {
-                let mut bp = b_base + k4_it;
-                let bv0 = if g0 < n { b[bp] } else { zero4 };
-                bp += ldb4;
-                let bv1 = if g0 + 1usize < n { b[bp] } else { zero4 };
-                bp += ldb4;
-                let bv2 = if g0 + 2usize < n { b[bp] } else { zero4 };
-                bp += ldb4;
-                let bv3 = if g0 + 3usize < n { b[bp] } else { zero4 };
-                bp += ldb4;
-                let bv4 = if g0 + 4usize < n { b[bp] } else { zero4 };
-                bp += ldb4;
-                let bv5 = if g0 + 5usize < n { b[bp] } else { zero4 };
-                bp += ldb4;
-                let bv6 = if g0 + 6usize < n { b[bp] } else { zero4 };
-                bp += ldb4;
-                let bv7 = if g0 + 7usize < n { b[bp] } else { zero4 };
+            #[unroll]
+            for k4_half in 0..2usize {
+                let a_base = src_base + k4_half * 128usize + tx;
+                let a0 = as_v2[a_base];
+                let a1 = as_v2[a_base + 32usize];
+                let a2 = as_v2[a_base + 64usize];
+                let a3 = as_v2[a_base + 96usize];
+                let b_base = src_base + ty * 32usize + k4_half;
 
-                #[unroll]
-                for u in 0..4usize {
-                    let a_lo = if a_lo_ok { a[a_idx] } else { zero4 };
-                    let a_hi = if a_hi_ok { a[a_idx + 8usize] } else { zero4 };
-                    let b0 = Vector::<F, Const<4>>::new(bv0.extract(u));
-                    let b1 = Vector::<F, Const<4>>::new(bv1.extract(u));
-                    let b2 = Vector::<F, Const<4>>::new(bv2.extract(u));
-                    let b3 = Vector::<F, Const<4>>::new(bv3.extract(u));
-                    let b4 = Vector::<F, Const<4>>::new(bv4.extract(u));
-                    let b5 = Vector::<F, Const<4>>::new(bv5.extract(u));
-                    let b6 = Vector::<F, Const<4>>::new(bv6.extract(u));
-                    let b7 = Vector::<F, Const<4>>::new(bv7.extract(u));
+                let bv0 = bs_v4[b_base];
+                let bv1 = bs_v4[b_base + 2usize];
+                c0 = fma(a0, Vector::<F, Const<2>>::new(bv0.extract(0usize)), c0);
+                c1 = fma(a0, Vector::<F, Const<2>>::new(bv1.extract(0usize)), c1);
+                c0 = fma(a1, Vector::<F, Const<2>>::new(bv0.extract(1usize)), c0);
+                c1 = fma(a1, Vector::<F, Const<2>>::new(bv1.extract(1usize)), c1);
+                c0 = fma(a2, Vector::<F, Const<2>>::new(bv0.extract(2usize)), c0);
+                c1 = fma(a2, Vector::<F, Const<2>>::new(bv1.extract(2usize)), c1);
+                c0 = fma(a3, Vector::<F, Const<2>>::new(bv0.extract(3usize)), c0);
+                c1 = fma(a3, Vector::<F, Const<2>>::new(bv1.extract(3usize)), c1);
 
-                    c0_lo = fma(a_lo, b0, c0_lo);
-                    c0_hi = fma(a_hi, b0, c0_hi);
-                    c1_lo = fma(a_lo, b1, c1_lo);
-                    c1_hi = fma(a_hi, b1, c1_hi);
-                    c2_lo = fma(a_lo, b2, c2_lo);
-                    c2_hi = fma(a_hi, b2, c2_hi);
-                    c3_lo = fma(a_lo, b3, c3_lo);
-                    c3_hi = fma(a_hi, b3, c3_hi);
-                    c4_lo = fma(a_lo, b4, c4_lo);
-                    c4_hi = fma(a_hi, b4, c4_hi);
-                    c5_lo = fma(a_lo, b5, c5_lo);
-                    c5_hi = fma(a_hi, b5, c5_hi);
-                    c6_lo = fma(a_lo, b6, c6_lo);
-                    c6_hi = fma(a_hi, b6, c6_hi);
-                    c7_lo = fma(a_lo, b7, c7_lo);
-                    c7_hi = fma(a_hi, b7, c7_hi);
-                    a_idx += lda4;
-                }
-                k4_it += 1usize;
+                let bv2 = bs_v4[b_base + 4usize];
+                let bv3 = bs_v4[b_base + 6usize];
+                c2 = fma(a0, Vector::<F, Const<2>>::new(bv2.extract(0usize)), c2);
+                c3 = fma(a0, Vector::<F, Const<2>>::new(bv3.extract(0usize)), c3);
+                c2 = fma(a1, Vector::<F, Const<2>>::new(bv2.extract(1usize)), c2);
+                c3 = fma(a1, Vector::<F, Const<2>>::new(bv3.extract(1usize)), c3);
+                c2 = fma(a2, Vector::<F, Const<2>>::new(bv2.extract(2usize)), c2);
+                c3 = fma(a2, Vector::<F, Const<2>>::new(bv3.extract(2usize)), c3);
+                c2 = fma(a3, Vector::<F, Const<2>>::new(bv2.extract(3usize)), c2);
+                c3 = fma(a3, Vector::<F, Const<2>>::new(bv3.extract(3usize)), c3);
+
+                let bv4 = bs_v4[b_base + 8usize];
+                let bv5 = bs_v4[b_base + 10usize];
+                c4 = fma(a0, Vector::<F, Const<2>>::new(bv4.extract(0usize)), c4);
+                c5 = fma(a0, Vector::<F, Const<2>>::new(bv5.extract(0usize)), c5);
+                c4 = fma(a1, Vector::<F, Const<2>>::new(bv4.extract(1usize)), c4);
+                c5 = fma(a1, Vector::<F, Const<2>>::new(bv5.extract(1usize)), c5);
+                c4 = fma(a2, Vector::<F, Const<2>>::new(bv4.extract(2usize)), c4);
+                c5 = fma(a2, Vector::<F, Const<2>>::new(bv5.extract(2usize)), c5);
+                c4 = fma(a3, Vector::<F, Const<2>>::new(bv4.extract(3usize)), c4);
+                c5 = fma(a3, Vector::<F, Const<2>>::new(bv5.extract(3usize)), c5);
+
+                let bv6 = bs_v4[b_base + 12usize];
+                let bv7 = bs_v4[b_base + 14usize];
+                c6 = fma(a0, Vector::<F, Const<2>>::new(bv6.extract(0usize)), c6);
+                c7 = fma(a0, Vector::<F, Const<2>>::new(bv7.extract(0usize)), c7);
+                c6 = fma(a1, Vector::<F, Const<2>>::new(bv6.extract(1usize)), c6);
+                c7 = fma(a1, Vector::<F, Const<2>>::new(bv7.extract(1usize)), c7);
+                c6 = fma(a2, Vector::<F, Const<2>>::new(bv6.extract(2usize)), c6);
+                c7 = fma(a2, Vector::<F, Const<2>>::new(bv7.extract(2usize)), c7);
+                c6 = fma(a3, Vector::<F, Const<2>>::new(bv6.extract(3usize)), c6);
+                c7 = fma(a3, Vector::<F, Const<2>>::new(bv7.extract(3usize)), c7);
+
+                let bv8 = bs_v4[b_base + 16usize];
+                let bv9 = bs_v4[b_base + 18usize];
+                c8 = fma(a0, Vector::<F, Const<2>>::new(bv8.extract(0usize)), c8);
+                c9 = fma(a0, Vector::<F, Const<2>>::new(bv9.extract(0usize)), c9);
+                c8 = fma(a1, Vector::<F, Const<2>>::new(bv8.extract(1usize)), c8);
+                c9 = fma(a1, Vector::<F, Const<2>>::new(bv9.extract(1usize)), c9);
+                c8 = fma(a2, Vector::<F, Const<2>>::new(bv8.extract(2usize)), c8);
+                c9 = fma(a2, Vector::<F, Const<2>>::new(bv9.extract(2usize)), c9);
+                c8 = fma(a3, Vector::<F, Const<2>>::new(bv8.extract(3usize)), c8);
+                c9 = fma(a3, Vector::<F, Const<2>>::new(bv9.extract(3usize)), c9);
+
+                let bv10 = bs_v4[b_base + 20usize];
+                let bv11 = bs_v4[b_base + 22usize];
+                c10 = fma(a0, Vector::<F, Const<2>>::new(bv10.extract(0usize)), c10);
+                c11 = fma(a0, Vector::<F, Const<2>>::new(bv11.extract(0usize)), c11);
+                c10 = fma(a1, Vector::<F, Const<2>>::new(bv10.extract(1usize)), c10);
+                c11 = fma(a1, Vector::<F, Const<2>>::new(bv11.extract(1usize)), c11);
+                c10 = fma(a2, Vector::<F, Const<2>>::new(bv10.extract(2usize)), c10);
+                c11 = fma(a2, Vector::<F, Const<2>>::new(bv11.extract(2usize)), c11);
+                c10 = fma(a3, Vector::<F, Const<2>>::new(bv10.extract(3usize)), c10);
+                c11 = fma(a3, Vector::<F, Const<2>>::new(bv11.extract(3usize)), c11);
+
+                let bv12 = bs_v4[b_base + 24usize];
+                let bv13 = bs_v4[b_base + 26usize];
+                c12 = fma(a0, Vector::<F, Const<2>>::new(bv12.extract(0usize)), c12);
+                c13 = fma(a0, Vector::<F, Const<2>>::new(bv13.extract(0usize)), c13);
+                c12 = fma(a1, Vector::<F, Const<2>>::new(bv12.extract(1usize)), c12);
+                c13 = fma(a1, Vector::<F, Const<2>>::new(bv13.extract(1usize)), c13);
+                c12 = fma(a2, Vector::<F, Const<2>>::new(bv12.extract(2usize)), c12);
+                c13 = fma(a2, Vector::<F, Const<2>>::new(bv13.extract(2usize)), c13);
+                c12 = fma(a3, Vector::<F, Const<2>>::new(bv12.extract(3usize)), c12);
+                c13 = fma(a3, Vector::<F, Const<2>>::new(bv13.extract(3usize)), c13);
+
+                let bv14 = bs_v4[b_base + 28usize];
+                let bv15 = bs_v4[b_base + 30usize];
+                c14 = fma(a0, Vector::<F, Const<2>>::new(bv14.extract(0usize)), c14);
+                c15 = fma(a0, Vector::<F, Const<2>>::new(bv15.extract(0usize)), c15);
+                c14 = fma(a1, Vector::<F, Const<2>>::new(bv14.extract(1usize)), c14);
+                c15 = fma(a1, Vector::<F, Const<2>>::new(bv15.extract(1usize)), c15);
+                c14 = fma(a2, Vector::<F, Const<2>>::new(bv14.extract(2usize)), c14);
+                c15 = fma(a2, Vector::<F, Const<2>>::new(bv15.extract(2usize)), c15);
+                c14 = fma(a3, Vector::<F, Const<2>>::new(bv14.extract(3usize)), c14);
+                c15 = fma(a3, Vector::<F, Const<2>>::new(bv15.extract(3usize)), c15);
             }
         } else {
-            let g4 = col_start4 + ty * 2usize;
-            let b0_ok = g4 < n4;
-            let b1_ok = g4 + 1usize < n4;
-            let mut b_idx = b_off4 + g4;
-            let mut k_it = 0usize;
-            while k_it < k {
-                let a_lo = if a_lo_ok { a[a_idx] } else { zero4 };
-                let a_hi = if a_hi_ok { a[a_idx + 8usize] } else { zero4 };
-                let bv0 = if b0_ok { b[b_idx] } else { zero4 };
-                let bv1 = if b1_ok { b[b_idx + 1usize] } else { zero4 };
-                let b0 = Vector::<F, Const<4>>::new(bv0.extract(0usize));
-                let b1 = Vector::<F, Const<4>>::new(bv0.extract(1usize));
-                let b2 = Vector::<F, Const<4>>::new(bv0.extract(2usize));
-                let b3 = Vector::<F, Const<4>>::new(bv0.extract(3usize));
-                let b4 = Vector::<F, Const<4>>::new(bv1.extract(0usize));
-                let b5 = Vector::<F, Const<4>>::new(bv1.extract(1usize));
-                let b6 = Vector::<F, Const<4>>::new(bv1.extract(2usize));
-                let b7 = Vector::<F, Const<4>>::new(bv1.extract(3usize));
+            #[unroll]
+            for kk in 0..8usize {
+                let av = as_v2[src_base + kk * 32usize + tx];
+                let b_base = src_base + kk * 32usize + ty * 4usize;
 
-                c0_lo = fma(a_lo, b0, c0_lo);
-                c0_hi = fma(a_hi, b0, c0_hi);
-                c1_lo = fma(a_lo, b1, c1_lo);
-                c1_hi = fma(a_hi, b1, c1_hi);
-                c2_lo = fma(a_lo, b2, c2_lo);
-                c2_hi = fma(a_hi, b2, c2_hi);
-                c3_lo = fma(a_lo, b3, c3_lo);
-                c3_hi = fma(a_hi, b3, c3_hi);
-                c4_lo = fma(a_lo, b4, c4_lo);
-                c4_hi = fma(a_hi, b4, c4_hi);
-                c5_lo = fma(a_lo, b5, c5_lo);
-                c5_hi = fma(a_hi, b5, c5_hi);
-                c6_lo = fma(a_lo, b6, c6_lo);
-                c6_hi = fma(a_hi, b6, c6_hi);
-                c7_lo = fma(a_lo, b7, c7_lo);
-                c7_hi = fma(a_hi, b7, c7_hi);
-                a_idx += lda4;
-                b_idx += ldb4;
-                k_it += 1usize;
+                let bv0 = bs_v4[b_base];
+                c0 = fma(av, Vector::<F, Const<2>>::new(bv0.extract(0usize)), c0);
+                c1 = fma(av, Vector::<F, Const<2>>::new(bv0.extract(1usize)), c1);
+                c2 = fma(av, Vector::<F, Const<2>>::new(bv0.extract(2usize)), c2);
+                c3 = fma(av, Vector::<F, Const<2>>::new(bv0.extract(3usize)), c3);
+
+                let bv1 = bs_v4[b_base + 1usize];
+                c4 = fma(av, Vector::<F, Const<2>>::new(bv1.extract(0usize)), c4);
+                c5 = fma(av, Vector::<F, Const<2>>::new(bv1.extract(1usize)), c5);
+                c6 = fma(av, Vector::<F, Const<2>>::new(bv1.extract(2usize)), c6);
+                c7 = fma(av, Vector::<F, Const<2>>::new(bv1.extract(3usize)), c7);
+
+                let bv2 = bs_v4[b_base + 2usize];
+                c8 = fma(av, Vector::<F, Const<2>>::new(bv2.extract(0usize)), c8);
+                c9 = fma(av, Vector::<F, Const<2>>::new(bv2.extract(1usize)), c9);
+                c10 = fma(av, Vector::<F, Const<2>>::new(bv2.extract(2usize)), c10);
+                c11 = fma(av, Vector::<F, Const<2>>::new(bv2.extract(3usize)), c11);
+
+                let bv3 = bs_v4[b_base + 3usize];
+                c12 = fma(av, Vector::<F, Const<2>>::new(bv3.extract(0usize)), c12);
+                c13 = fma(av, Vector::<F, Const<2>>::new(bv3.extract(1usize)), c13);
+                c14 = fma(av, Vector::<F, Const<2>>::new(bv3.extract(2usize)), c14);
+                c15 = fma(av, Vector::<F, Const<2>>::new(bv3.extract(3usize)), c15);
             }
         }
     }
 
-    let c_off4 = c_off4_u32 as usize;
-    let ldc4 = ldc4_u32 as usize;
-    let alpha4 = Vector::<F, Const<4>>::new(alpha.get::<F>());
-    let beta4 = Vector::<F, Const<4>>::new(beta.get::<F>());
+    let c_off2 = c_off2_u32 as usize;
+    let ldc2 = ldc2_u32 as usize;
+    let alpha2 = Vector::<F, Const<2>>::new(alpha.get::<F>());
+    let beta2 = Vector::<F, Const<2>>::new(beta.get::<F>());
+    let r2 = row_start2 + tx;
+    let g0 = col_start + ty * 16usize;
 
-    write_c_vec4(
+    write_c_vec2(
         c,
-        c_off4,
-        ldc4,
-        r4_lo,
+        c_off2,
+        ldc2,
+        r2,
         g0,
-        m4,
+        m2,
         n,
-        alpha4,
-        beta4,
-        c0_lo,
+        alpha2,
+        beta2,
+        c0,
         beta_is_zero,
     );
-    write_c_vec4(
+    write_c_vec2(
         c,
-        c_off4,
-        ldc4,
-        r4_hi,
-        g0,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c0_hi,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_lo,
+        c_off2,
+        ldc2,
+        r2,
         g0 + 1usize,
-        m4,
+        m2,
         n,
-        alpha4,
-        beta4,
-        c1_lo,
+        alpha2,
+        beta2,
+        c1,
         beta_is_zero,
     );
-    write_c_vec4(
+    write_c_vec2(
         c,
-        c_off4,
-        ldc4,
-        r4_hi,
-        g0 + 1usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c1_hi,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_lo,
+        c_off2,
+        ldc2,
+        r2,
         g0 + 2usize,
-        m4,
+        m2,
         n,
-        alpha4,
-        beta4,
-        c2_lo,
+        alpha2,
+        beta2,
+        c2,
         beta_is_zero,
     );
-    write_c_vec4(
+    write_c_vec2(
         c,
-        c_off4,
-        ldc4,
-        r4_hi,
-        g0 + 2usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c2_hi,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_lo,
+        c_off2,
+        ldc2,
+        r2,
         g0 + 3usize,
-        m4,
+        m2,
         n,
-        alpha4,
-        beta4,
-        c3_lo,
+        alpha2,
+        beta2,
+        c3,
         beta_is_zero,
     );
-    write_c_vec4(
+    write_c_vec2(
         c,
-        c_off4,
-        ldc4,
-        r4_hi,
-        g0 + 3usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c3_hi,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_lo,
+        c_off2,
+        ldc2,
+        r2,
         g0 + 4usize,
-        m4,
+        m2,
         n,
-        alpha4,
-        beta4,
-        c4_lo,
+        alpha2,
+        beta2,
+        c4,
         beta_is_zero,
     );
-    write_c_vec4(
+    write_c_vec2(
         c,
-        c_off4,
-        ldc4,
-        r4_hi,
-        g0 + 4usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c4_hi,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_lo,
+        c_off2,
+        ldc2,
+        r2,
         g0 + 5usize,
-        m4,
+        m2,
         n,
-        alpha4,
-        beta4,
-        c5_lo,
+        alpha2,
+        beta2,
+        c5,
         beta_is_zero,
     );
-    write_c_vec4(
+    write_c_vec2(
         c,
-        c_off4,
-        ldc4,
-        r4_hi,
-        g0 + 5usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c5_hi,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_lo,
+        c_off2,
+        ldc2,
+        r2,
         g0 + 6usize,
-        m4,
+        m2,
         n,
-        alpha4,
-        beta4,
-        c6_lo,
+        alpha2,
+        beta2,
+        c6,
         beta_is_zero,
     );
-    write_c_vec4(
+    write_c_vec2(
         c,
-        c_off4,
-        ldc4,
-        r4_hi,
-        g0 + 6usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c6_hi,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_lo,
+        c_off2,
+        ldc2,
+        r2,
         g0 + 7usize,
-        m4,
+        m2,
         n,
-        alpha4,
-        beta4,
-        c7_lo,
+        alpha2,
+        beta2,
+        c7,
         beta_is_zero,
     );
-    write_c_vec4(
+    write_c_vec2(
         c,
-        c_off4,
-        ldc4,
-        r4_hi,
-        g0 + 7usize,
-        m4,
+        c_off2,
+        ldc2,
+        r2,
+        g0 + 8usize,
+        m2,
         n,
-        alpha4,
-        beta4,
-        c7_hi,
+        alpha2,
+        beta2,
+        c8,
+        beta_is_zero,
+    );
+    write_c_vec2(
+        c,
+        c_off2,
+        ldc2,
+        r2,
+        g0 + 9usize,
+        m2,
+        n,
+        alpha2,
+        beta2,
+        c9,
+        beta_is_zero,
+    );
+    write_c_vec2(
+        c,
+        c_off2,
+        ldc2,
+        r2,
+        g0 + 10usize,
+        m2,
+        n,
+        alpha2,
+        beta2,
+        c10,
+        beta_is_zero,
+    );
+    write_c_vec2(
+        c,
+        c_off2,
+        ldc2,
+        r2,
+        g0 + 11usize,
+        m2,
+        n,
+        alpha2,
+        beta2,
+        c11,
+        beta_is_zero,
+    );
+    write_c_vec2(
+        c,
+        c_off2,
+        ldc2,
+        r2,
+        g0 + 12usize,
+        m2,
+        n,
+        alpha2,
+        beta2,
+        c12,
+        beta_is_zero,
+    );
+    write_c_vec2(
+        c,
+        c_off2,
+        ldc2,
+        r2,
+        g0 + 13usize,
+        m2,
+        n,
+        alpha2,
+        beta2,
+        c13,
+        beta_is_zero,
+    );
+    write_c_vec2(
+        c,
+        c_off2,
+        ldc2,
+        r2,
+        g0 + 14usize,
+        m2,
+        n,
+        alpha2,
+        beta2,
+        c14,
+        beta_is_zero,
+    );
+    write_c_vec2(
+        c,
+        c_off2,
+        ldc2,
+        r2,
+        g0 + 15usize,
+        m2,
+        n,
+        alpha2,
+        beta2,
+        c15,
         beta_is_zero,
     );
 }
@@ -9763,9 +9933,9 @@ pub(crate) fn gemm_submatrix<F: Float + CubeElement + num_traits::Float>(
     {
         if hw.plane_size_min < 32 {
             // Narrow-subgroup / narrow-GRF iGPUs (e.g. Intel UHD / Xe-LP Mesa ANV):
-            // - For `!trans_a`: use the direct-L1D zero-SLM 64×128 (8×8/thread, 8×16 SIMD8)
-            //   kernel to bypass Intel's 64 B/cycle DSS SLM ceiling (128 B/cycle L1D, 192 KB
-            //   full L1D, zero barriers, 7 WGs/DSS occupancy).
+            // - For `!trans_a`: use the double-buffered 64×128×8 (2×16/thread, 32×8, 12.0 KB SLM)
+            //   kernel that stays below Gen12LP's 0.25 B/FLOP DSS SLM ceiling (`0.125 A + 0.0625 B
+            //   + 0.047 writes = 0.234 B/FLOP`) with 32 accumulators (zero GRF spilling).
             // - For `trans_a`: fall back to the single-buffered 64×128×16 SLM-transposing kernel.
             let gx64 = m.div_ceil(TILE_M);
             let gy128 = n.div_ceil(TILE128);
@@ -9773,24 +9943,24 @@ pub(crate) fn gemm_submatrix<F: Float + CubeElement + num_traits::Float>(
             if blocks64x128 >= 4 {
                 if trans_a == Transpose::NoTrans {
                     unsafe {
-                        gemm_intel_l1_64x128_vec4_kernel::launch_unchecked::<F>(
+                        gemm_intel_2x16_db_vec4_kernel::launch_unchecked::<F>(
                             client,
                             CubeCount::Static(gx64 as u32, gy128 as u32, 1),
-                            CubeDim::new_2d(8, 16),
-                            a.as_vec4_arg(),
+                            CubeDim::new_2d(32, 8),
+                            a.as_vec_arg(2),
                             b.as_vec4_arg(),
-                            c.as_vec4_arg(),
+                            c.as_vec_arg(2),
                             InputScalar::new(alpha, F::elem_type_native()),
                             InputScalar::new(beta, F::elem_type_native()),
                             m as u32,
                             n as u32,
                             k as u32,
-                            (a_offset >> 2) as u32,
-                            (lda >> 2) as u32,
+                            (a_offset >> 1) as u32,
+                            (lda >> 1) as u32,
                             (b_offset >> 2) as u32,
                             (ldb >> 2) as u32,
-                            (c_offset >> 2) as u32,
-                            (ldc >> 2) as u32,
+                            (c_offset >> 1) as u32,
+                            (ldc >> 1) as u32,
                             trans_b == Transpose::Trans,
                             beta_is_zero,
                         );

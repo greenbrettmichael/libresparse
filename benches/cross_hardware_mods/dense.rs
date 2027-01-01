@@ -219,9 +219,27 @@ pub fn run<F: BenchFloat>(
                 )
                 .unwrap();
             });
+            let ms_batch10 = time_median_ms(client, 2, 5, || {
+                for _ in 0..10 {
+                    let av = a.submatrix(128, 128, n, n).unwrap();
+                    let bv = b.submatrix(128, 128, n, n).unwrap();
+                    let mut cv = c.submatrix_mut(128, 128, n, n).unwrap();
+                    gemm_view(
+                        client,
+                        Transpose::NoTrans,
+                        Transpose::NoTrans,
+                        one,
+                        av,
+                        bv,
+                        zero,
+                        &mut cv,
+                    )
+                    .unwrap();
+                }
+            }) / 10.0;
             let hw = &client.properties().hardware;
             eprintln!(
-                "[DIAG gemm_view_1024 {}] client={} plane=({}..{}) smem={} sms={:?} | view={:.3}ms warm_view={:.3}ms packed1024={:.3}ms",
+                "[DIAG gemm_view_1024 {}] client={} plane=({}..{}) smem={} sms={:?} | view={:.3}ms warm_view={:.3}ms packed1024={:.3}ms batch10={:.3}ms",
                 prec,
                 client.name(),
                 hw.plane_size_min,
@@ -230,7 +248,8 @@ pub fn run<F: BenchFloat>(
                 hw.num_streaming_multiprocessors,
                 ms,
                 ms_warm,
-                ms_packed
+                ms_packed,
+                ms_batch10
             );
             let flops = 2.0 * (n as f64).powi(3);
             let gflops = (flops / 1e9) / (ms * 1e-3);
