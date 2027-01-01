@@ -3781,214 +3781,245 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
     let ldc4 = ldc4_u32 as usize;
     let alpha4 = Vector::<F, Const<4>>::new(alpha.get::<F>());
     let beta4 = Vector::<F, Const<4>>::new(beta.get::<F>());
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_lo,
-        g0,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c0_lo,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_hi,
-        g0,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c0_hi,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_lo,
-        g0 + 1usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c1_lo,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_hi,
-        g0 + 1usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c1_hi,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_lo,
-        g0 + 2usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c2_lo,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_hi,
-        g0 + 2usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c2_hi,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_lo,
-        g0 + 3usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c3_lo,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_hi,
-        g0 + 3usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c3_hi,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_lo,
-        g0 + 4usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c4_lo,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_hi,
-        g0 + 4usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c4_hi,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_lo,
-        g0 + 5usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c5_lo,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_hi,
-        g0 + 5usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c5_hi,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_lo,
-        g0 + 6usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c6_lo,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_hi,
-        g0 + 6usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c6_hi,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_lo,
-        g0 + 7usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c7_lo,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_hi,
-        g0 + 7usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c7_hi,
-        beta_is_zero,
-    );
+    let mut fast_epi = false;
+    if comptime!(beta_is_zero) {
+        fast_epi = r4_hi < m4 && g0 + 7usize < n;
+    }
+    if fast_epi {
+        let mut idx = c_off4 + r4_lo + g0 * ldc4;
+        c[idx] = alpha4 * c0_lo;
+        c[idx + 8usize] = alpha4 * c0_hi;
+        idx += ldc4;
+        c[idx] = alpha4 * c1_lo;
+        c[idx + 8usize] = alpha4 * c1_hi;
+        idx += ldc4;
+        c[idx] = alpha4 * c2_lo;
+        c[idx + 8usize] = alpha4 * c2_hi;
+        idx += ldc4;
+        c[idx] = alpha4 * c3_lo;
+        c[idx + 8usize] = alpha4 * c3_hi;
+        idx += ldc4;
+        c[idx] = alpha4 * c4_lo;
+        c[idx + 8usize] = alpha4 * c4_hi;
+        idx += ldc4;
+        c[idx] = alpha4 * c5_lo;
+        c[idx + 8usize] = alpha4 * c5_hi;
+        idx += ldc4;
+        c[idx] = alpha4 * c6_lo;
+        c[idx + 8usize] = alpha4 * c6_hi;
+        idx += ldc4;
+        c[idx] = alpha4 * c7_lo;
+        c[idx + 8usize] = alpha4 * c7_hi;
+    } else {
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_lo,
+            g0,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c0_lo,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_hi,
+            g0,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c0_hi,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_lo,
+            g0 + 1usize,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c1_lo,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_hi,
+            g0 + 1usize,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c1_hi,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_lo,
+            g0 + 2usize,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c2_lo,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_hi,
+            g0 + 2usize,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c2_hi,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_lo,
+            g0 + 3usize,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c3_lo,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_hi,
+            g0 + 3usize,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c3_hi,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_lo,
+            g0 + 4usize,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c4_lo,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_hi,
+            g0 + 4usize,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c4_hi,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_lo,
+            g0 + 5usize,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c5_lo,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_hi,
+            g0 + 5usize,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c5_hi,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_lo,
+            g0 + 6usize,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c6_lo,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_hi,
+            g0 + 6usize,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c6_hi,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_lo,
+            g0 + 7usize,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c7_lo,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_hi,
+            g0 + 7usize,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c7_hi,
+            beta_is_zero,
+        );
+    }
 }
 
 /// Double-buffered 128-bit vectorized `64×64×16` (`4×4`/thread) GEMM kernel with optional Split-K.
