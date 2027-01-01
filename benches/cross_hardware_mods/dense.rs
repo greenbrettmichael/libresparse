@@ -238,12 +238,17 @@ pub fn run<F: BenchFloat>(
                 }
             }) / 10.0;
             let hw = &client.properties().hardware;
+            let has_plane_ops = client
+                .features()
+                .plane
+                .contains(cubecl::features::Plane::Ops);
             eprintln!(
-                "[DIAG gemm_view_1024 {}] client={} plane=({}..{}) smem={} sms={:?} | view={:.3}ms warm_view={:.3}ms packed1024={:.3}ms batch10={:.3}ms",
+                "[DIAG gemm_view_1024 {}] client={} plane=({}..{}) plane_ops={} smem={} sms={:?} | view={:.3}ms warm_view={:.3}ms packed1024={:.3}ms batch10={:.3}ms",
                 prec,
                 client.name(),
                 hw.plane_size_min,
                 hw.plane_size_max,
+                has_plane_ops,
                 hw.max_shared_memory_size,
                 hw.num_streaming_multiprocessors,
                 ms,
