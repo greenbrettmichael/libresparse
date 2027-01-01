@@ -7069,6 +7069,7 @@ fn potrf_lower_cpu_f32(l: &mut [f32], n: usize, ld: usize, pool: &StedcPool) -> 
             let do_rows = |r_start: usize, r_end: usize| {
                 let lp = l_ptr as *mut f32;
                 let tp = l21_t_ptr as *mut f32;
+                #[allow(unused_mut)]
                 let mut r0 = r_start;
                 #[cfg(target_arch = "x86_64")]
                 if use_avx2 {
