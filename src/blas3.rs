@@ -3451,6 +3451,7 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
     tile_k_u32: u32,
     #[comptime] exact_tiles: bool,
     #[comptime] tri_mode: u32,
+    #[comptime] alpha_is_one: bool,
     #[comptime] beta_is_zero: bool,
 ) {
     let tid = (UNIT_POS_Y as usize) * 8usize + (UNIT_POS_X as usize);
@@ -3462,21 +3463,24 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
     let (mut a_idx0, mut b_idx0, full_mn, k_start, k_end) = {
         let m4 = (m_u32 as usize) >> 2usize;
         let n = n_u32 as usize;
-        let gx = CUBE_COUNT_X as usize;
-        let gy = CUBE_COUNT_Y as usize;
-        let linear = (CUBE_POS_Y as usize) * gx + (CUBE_POS_X as usize);
-        let group_size = 2usize * gx;
-        let group_id = linear / group_size;
-        let first_n = group_id * 2usize;
-        let rem_n = gy - first_n;
-        let group_n = if rem_n < 2usize { rem_n } else { 2usize };
-        let rem = linear - group_id * group_size;
-        let bn = first_n + (rem % group_n);
-        let bm_raw = rem / group_n;
-        let bm = if comptime!(tri_mode == 1u32) {
-            (gx - 1usize) - bm_raw
+        let (bm, bn) = if comptime!(tri_mode == 1u32) {
+            (
+                (((m_u32 as usize) + 63usize) >> 6usize) - 1usize - (CUBE_POS_Y as usize),
+                CUBE_POS_X as usize,
+            )
+        } else if comptime!(tri_mode == 2u32) {
+            (CUBE_POS_Y as usize, CUBE_POS_X as usize)
         } else {
-            bm_raw
+            let gx = CUBE_COUNT_X as usize;
+            let gy = CUBE_COUNT_Y as usize;
+            let linear = (CUBE_POS_Y as usize) * gx + (CUBE_POS_X as usize);
+            let group_size = 2usize * gx;
+            let group_id = linear / group_size;
+            let first_n = group_id * 2usize;
+            let rem_n = gy - first_n;
+            let group_n = if rem_n < 2usize { rem_n } else { 2usize };
+            let rem = linear - group_id * group_size;
+            (rem / group_n, first_n + (rem % group_n))
         };
         let mut ks = 0usize;
         if comptime!(tri_mode == 2u32) {
@@ -3552,21 +3556,24 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
             } else {
                 let m4 = (m_u32 as usize) >> 2usize;
                 let n = n_u32 as usize;
-                let gx = CUBE_COUNT_X as usize;
-                let gy = CUBE_COUNT_Y as usize;
-                let linear = (CUBE_POS_Y as usize) * gx + (CUBE_POS_X as usize);
-                let group_size = 2usize * gx;
-                let group_id = linear / group_size;
-                let first_n = group_id * 2usize;
-                let rem_n = gy - first_n;
-                let group_n = if rem_n < 2usize { rem_n } else { 2usize };
-                let rem = linear - group_id * group_size;
-                let bn = first_n + (rem % group_n);
-                let bm_raw = rem / group_n;
-                let bm = if comptime!(tri_mode == 1u32) {
-                    (gx - 1usize) - bm_raw
+                let (bm, bn) = if comptime!(tri_mode == 1u32) {
+                    (
+                        (((m_u32 as usize) + 63usize) >> 6usize) - 1usize - (CUBE_POS_Y as usize),
+                        CUBE_POS_X as usize,
+                    )
+                } else if comptime!(tri_mode == 2u32) {
+                    (CUBE_POS_Y as usize, CUBE_POS_X as usize)
                 } else {
-                    bm_raw
+                    let gx = CUBE_COUNT_X as usize;
+                    let gy = CUBE_COUNT_Y as usize;
+                    let linear = (CUBE_POS_Y as usize) * gx + (CUBE_POS_X as usize);
+                    let group_size = 2usize * gx;
+                    let group_id = linear / group_size;
+                    let first_n = group_id * 2usize;
+                    let rem_n = gy - first_n;
+                    let group_n = if rem_n < 2usize { rem_n } else { 2usize };
+                    let rem = linear - group_id * group_size;
+                    (rem / group_n, first_n + (rem % group_n))
                 };
                 let va_m = tid & 15usize;
                 let va_k0 = tid >> 4usize;
@@ -3621,21 +3628,26 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
                 } else {
                     let m4 = (m_u32 as usize) >> 2usize;
                     let n = n_u32 as usize;
-                    let gx = CUBE_COUNT_X as usize;
-                    let gy = CUBE_COUNT_Y as usize;
-                    let linear = (CUBE_POS_Y as usize) * gx + (CUBE_POS_X as usize);
-                    let group_size = 2usize * gx;
-                    let group_id = linear / group_size;
-                    let first_n = group_id * 2usize;
-                    let rem_n = gy - first_n;
-                    let group_n = if rem_n < 2usize { rem_n } else { 2usize };
-                    let rem = linear - group_id * group_size;
-                    let bn = first_n + (rem % group_n);
-                    let bm_raw = rem / group_n;
-                    let bm = if comptime!(tri_mode == 1u32) {
-                        (gx - 1usize) - bm_raw
+                    let (bm, bn) = if comptime!(tri_mode == 1u32) {
+                        (
+                            (((m_u32 as usize) + 63usize) >> 6usize)
+                                - 1usize
+                                - (CUBE_POS_Y as usize),
+                            CUBE_POS_X as usize,
+                        )
+                    } else if comptime!(tri_mode == 2u32) {
+                        (CUBE_POS_Y as usize, CUBE_POS_X as usize)
                     } else {
-                        bm_raw
+                        let gx = CUBE_COUNT_X as usize;
+                        let gy = CUBE_COUNT_Y as usize;
+                        let linear = (CUBE_POS_Y as usize) * gx + (CUBE_POS_X as usize);
+                        let group_size = 2usize * gx;
+                        let group_id = linear / group_size;
+                        let first_n = group_id * 2usize;
+                        let rem_n = gy - first_n;
+                        let group_n = if rem_n < 2usize { rem_n } else { 2usize };
+                        let rem = linear - group_id * group_size;
+                        (rem / group_n, first_n + (rem % group_n))
                     };
                     let va_m = tid & 15usize;
                     let va_k0 = tid >> 4usize;
@@ -3741,240 +3753,325 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
         }
     }
 
-    let gx_e = CUBE_COUNT_X as usize;
-    let gy_e = CUBE_COUNT_Y as usize;
-    let lin_e = (CUBE_POS_Y as usize) * gx_e + (CUBE_POS_X as usize);
-    let grp_sz_e = 2usize * gx_e;
-    let grp_id_e = lin_e / grp_sz_e;
-    let first_n_e = grp_id_e * 2usize;
-    let rem_n_e = gy_e - first_n_e;
-    let grp_n_e = if rem_n_e < 2usize { rem_n_e } else { 2usize };
-    let rem_e = lin_e - grp_id_e * grp_sz_e;
-    let bn_e = first_n_e + (rem_e % grp_n_e);
-    let bm_e_raw = rem_e / grp_n_e;
-    let bm_e = if comptime!(tri_mode == 1u32) {
-        (gx_e - 1usize) - bm_e_raw
+    let (bm_e, bn_e) = if comptime!(tri_mode == 1u32) {
+        (
+            (((m_u32 as usize) + 63usize) >> 6usize) - 1usize - (CUBE_POS_Y as usize),
+            CUBE_POS_X as usize,
+        )
+    } else if comptime!(tri_mode == 2u32) {
+        (CUBE_POS_Y as usize, CUBE_POS_X as usize)
     } else {
-        bm_e_raw
+        let gx_e = CUBE_COUNT_X as usize;
+        let gy_e = CUBE_COUNT_Y as usize;
+        let lin_e = (CUBE_POS_Y as usize) * gx_e + (CUBE_POS_X as usize);
+        let grp_sz_e = 2usize * gx_e;
+        let grp_id_e = lin_e / grp_sz_e;
+        let first_n_e = grp_id_e * 2usize;
+        let rem_n_e = gy_e - first_n_e;
+        let grp_n_e = if rem_n_e < 2usize { rem_n_e } else { 2usize };
+        let rem_e = lin_e - grp_id_e * grp_sz_e;
+        (rem_e / grp_n_e, first_n_e + (rem_e % grp_n_e))
     };
 
     let r4_lo = bm_e * 16usize + (tid & 7usize);
-    let r4_hi = r4_lo + 8usize;
     let g0 = bn_e * 128usize + (tid >> 3usize) * 8usize;
-    let m4 = (m_u32 as usize) >> 2usize;
-    let n = n_u32 as usize;
     let c_off4 = c_off4_u32 as usize;
     let ldc4 = ldc4_u32 as usize;
-    let alpha4 = Vector::<F, Const<4>>::new(alpha.get::<F>());
-    let beta4 = Vector::<F, Const<4>>::new(beta.get::<F>());
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_lo,
-        g0,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c0_lo,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_hi,
-        g0,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c0_hi,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_lo,
-        g0 + 1usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c1_lo,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_hi,
-        g0 + 1usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c1_hi,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_lo,
-        g0 + 2usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c2_lo,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_hi,
-        g0 + 2usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c2_hi,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_lo,
-        g0 + 3usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c3_lo,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_hi,
-        g0 + 3usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c3_hi,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_lo,
-        g0 + 4usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c4_lo,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_hi,
-        g0 + 4usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c4_hi,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_lo,
-        g0 + 5usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c5_lo,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_hi,
-        g0 + 5usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c5_hi,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_lo,
-        g0 + 6usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c6_lo,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_hi,
-        g0 + 6usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c6_hi,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_lo,
-        g0 + 7usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c7_lo,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4_hi,
-        g0 + 7usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c7_hi,
-        beta_is_zero,
-    );
+    if comptime!(exact_tiles) {
+        let mut idx = c_off4 + r4_lo + g0 * ldc4;
+        if comptime!(beta_is_zero) {
+            if comptime!(alpha_is_one) {
+                c[idx] = c0_lo;
+                c[idx + 8usize] = c0_hi;
+                idx += ldc4;
+                c[idx] = c1_lo;
+                c[idx + 8usize] = c1_hi;
+                idx += ldc4;
+                c[idx] = c2_lo;
+                c[idx + 8usize] = c2_hi;
+                idx += ldc4;
+                c[idx] = c3_lo;
+                c[idx + 8usize] = c3_hi;
+                idx += ldc4;
+                c[idx] = c4_lo;
+                c[idx + 8usize] = c4_hi;
+                idx += ldc4;
+                c[idx] = c5_lo;
+                c[idx + 8usize] = c5_hi;
+                idx += ldc4;
+                c[idx] = c6_lo;
+                c[idx + 8usize] = c6_hi;
+                idx += ldc4;
+                c[idx] = c7_lo;
+                c[idx + 8usize] = c7_hi;
+            } else {
+                let alpha4 = Vector::<F, Const<4>>::new(alpha.get::<F>());
+                c[idx] = alpha4 * c0_lo;
+                c[idx + 8usize] = alpha4 * c0_hi;
+                idx += ldc4;
+                c[idx] = alpha4 * c1_lo;
+                c[idx + 8usize] = alpha4 * c1_hi;
+                idx += ldc4;
+                c[idx] = alpha4 * c2_lo;
+                c[idx + 8usize] = alpha4 * c2_hi;
+                idx += ldc4;
+                c[idx] = alpha4 * c3_lo;
+                c[idx + 8usize] = alpha4 * c3_hi;
+                idx += ldc4;
+                c[idx] = alpha4 * c4_lo;
+                c[idx + 8usize] = alpha4 * c4_hi;
+                idx += ldc4;
+                c[idx] = alpha4 * c5_lo;
+                c[idx + 8usize] = alpha4 * c5_hi;
+                idx += ldc4;
+                c[idx] = alpha4 * c6_lo;
+                c[idx + 8usize] = alpha4 * c6_hi;
+                idx += ldc4;
+                c[idx] = alpha4 * c7_lo;
+                c[idx + 8usize] = alpha4 * c7_hi;
+            }
+        } else {
+            let alpha4 = Vector::<F, Const<4>>::new(alpha.get::<F>());
+            let beta4 = Vector::<F, Const<4>>::new(beta.get::<F>());
+            c[idx] = fma(alpha4, c0_lo, beta4 * c[idx]);
+            c[idx + 8usize] = fma(alpha4, c0_hi, beta4 * c[idx + 8usize]);
+            idx += ldc4;
+            c[idx] = fma(alpha4, c1_lo, beta4 * c[idx]);
+            c[idx + 8usize] = fma(alpha4, c1_hi, beta4 * c[idx + 8usize]);
+            idx += ldc4;
+            c[idx] = fma(alpha4, c2_lo, beta4 * c[idx]);
+            c[idx + 8usize] = fma(alpha4, c2_hi, beta4 * c[idx + 8usize]);
+            idx += ldc4;
+            c[idx] = fma(alpha4, c3_lo, beta4 * c[idx]);
+            c[idx + 8usize] = fma(alpha4, c3_hi, beta4 * c[idx + 8usize]);
+            idx += ldc4;
+            c[idx] = fma(alpha4, c4_lo, beta4 * c[idx]);
+            c[idx + 8usize] = fma(alpha4, c4_hi, beta4 * c[idx + 8usize]);
+            idx += ldc4;
+            c[idx] = fma(alpha4, c5_lo, beta4 * c[idx]);
+            c[idx + 8usize] = fma(alpha4, c5_hi, beta4 * c[idx + 8usize]);
+            idx += ldc4;
+            c[idx] = fma(alpha4, c6_lo, beta4 * c[idx]);
+            c[idx + 8usize] = fma(alpha4, c6_hi, beta4 * c[idx + 8usize]);
+            idx += ldc4;
+            c[idx] = fma(alpha4, c7_lo, beta4 * c[idx]);
+            c[idx + 8usize] = fma(alpha4, c7_hi, beta4 * c[idx + 8usize]);
+        }
+    } else {
+        let r4_hi = r4_lo + 8usize;
+        let m4 = (m_u32 as usize) >> 2usize;
+        let n = n_u32 as usize;
+        let alpha4 = Vector::<F, Const<4>>::new(alpha.get::<F>());
+        let beta4 = Vector::<F, Const<4>>::new(beta.get::<F>());
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_lo,
+            g0,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c0_lo,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_hi,
+            g0,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c0_hi,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_lo,
+            g0 + 1usize,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c1_lo,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_hi,
+            g0 + 1usize,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c1_hi,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_lo,
+            g0 + 2usize,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c2_lo,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_hi,
+            g0 + 2usize,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c2_hi,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_lo,
+            g0 + 3usize,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c3_lo,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_hi,
+            g0 + 3usize,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c3_hi,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_lo,
+            g0 + 4usize,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c4_lo,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_hi,
+            g0 + 4usize,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c4_hi,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_lo,
+            g0 + 5usize,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c5_lo,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_hi,
+            g0 + 5usize,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c5_hi,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_lo,
+            g0 + 6usize,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c6_lo,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_hi,
+            g0 + 6usize,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c6_hi,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_lo,
+            g0 + 7usize,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c7_lo,
+            beta_is_zero,
+        );
+        write_c_vec4(
+            c,
+            c_off4,
+            ldc4,
+            r4_hi,
+            g0 + 7usize,
+            m4,
+            n,
+            alpha4,
+            beta4,
+            c7_hi,
+            beta_is_zero,
+        );
+    }
 }
 
 /// Double-buffered 128-bit vectorized `64×64×16` (`4×4`/thread) GEMM kernel with optional Split-K.
@@ -9997,9 +10094,15 @@ fn gemm_submatrix_impl<F: Float + CubeElement + num_traits::Float>(
                     if is_nn && has_plane_ops && hw.plane_size_min == 8 {
                         let tile_k_8_u32 = k.min(8) as u32;
                         let exact_tiles_8 = (m & 63) == 0 && (n & 127) == 0 && (k & 7) == 0;
+                        let alpha_is_one = alpha == F::new(1.0);
+                        let grid = if tri_a_mode != 0 {
+                            CubeCount::Static(gy128 as u32, gx64 as u32, 1)
+                        } else {
+                            CubeCount::Static(gx64 as u32, gy128 as u32, 1)
+                        };
                         gemm_intel_k8_nn_kernel::launch_unchecked::<F>(
                             client,
-                            CubeCount::Static(gx64 as u32, gy128 as u32, 1),
+                            grid,
                             CubeDim::new_2d(8, 16),
                             a.as_vec4_arg(),
                             b.as_vec4_arg(),
@@ -10018,6 +10121,7 @@ fn gemm_submatrix_impl<F: Float + CubeElement + num_traits::Float>(
                             tile_k_8_u32,
                             exact_tiles_8,
                             tri_a_mode,
+                            alpha_is_one,
                             beta_is_zero,
                         );
                     } else {
@@ -12079,10 +12183,15 @@ mod intel_k8_nn_tests {
                 let gx64 = m.div_ceil(TILE_M) as u32;
                 let gy128 = n.div_ceil(TILE128) as u32;
                 let exact_tiles = (m & 63) == 0 && (n & 127) == 0 && (k & 7) == 0;
+                let grid = if tri_mode != 0 {
+                    CubeCount::Static(gy128, gx64, 1)
+                } else {
+                    CubeCount::Static(gx64, gy128, 1)
+                };
                 unsafe {
                     gemm_intel_k8_nn_kernel::launch_unchecked::<f32>(
                         client,
-                        CubeCount::Static(gx64, gy128, 1),
+                        grid,
                         CubeDim::new_2d(8, 16),
                         a_gpu.raw_buf().as_vec4_arg(),
                         b_gpu.raw_buf().as_vec4_arg(),
@@ -12101,6 +12210,7 @@ mod intel_k8_nn_tests {
                         k.min(8) as u32,
                         exact_tiles,
                         tri_mode,
+                        true,
                         true,
                     );
                 }

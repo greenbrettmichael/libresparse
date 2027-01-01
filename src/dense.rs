@@ -55,29 +55,6 @@ fn dense_identity_kernel<F: Float>(out: &mut [F], n: u32, ld: u32) {
 }
 
 #[cube(launch_unchecked)]
-fn dense_copy_strided_kernel<F: Float>(
-    src: &[F],
-    dst: &mut [F],
-    nrows: u32,
-    ncols: u32,
-    src_ld: u32,
-    dst_ld: u32,
-) {
-    let mut idx = ABSOLUTE_POS;
-    let stride = (CUBE_COUNT_X * CUBE_DIM_X) as usize;
-    let m = nrows as usize;
-    let total = m * (ncols as usize);
-    let sld = src_ld as usize;
-    let dld = dst_ld as usize;
-    while idx < total {
-        let row = idx % m;
-        let col = idx / m;
-        dst[row + col * dld] = src[row + col * sld];
-        idx += stride;
-    }
-}
-
-#[cube(launch_unchecked)]
 fn dense_scale_submatrix_kernel<F: Float + CubeElement>(
     a: &mut [F],
     alpha: InputScalar,
@@ -695,20 +672,17 @@ impl<F: Float + CubeElement> DenseMatrix<F> {
         if total == 0 {
             return Ok(());
         }
-        let (cube_count, cube_dim) = launch_config_1d(total);
-        unsafe {
-            dense_copy_strided_kernel::launch_unchecked::<F>(
-                client,
-                cube_count,
-                cube_dim,
-                src.as_array_arg(),
-                self.as_array_arg(),
-                self.nrows as u32,
-                self.ncols as u32,
-                src.ld as u32,
-                self.ld as u32,
-            );
-        }
+        copy_submatrix_2d::<F>(
+            client,
+            src.raw_buf(),
+            0,
+            src.ld,
+            self.raw_buf(),
+            0,
+            self.ld,
+            self.nrows,
+            self.ncols,
+        );
         Ok(())
     }
 
@@ -1175,8 +1149,8 @@ pub(crate) fn copy_submatrix_2d<F: Float + CubeElement>(
         unsafe {
             copy_submatrix_2d_vec4_kernel::launch_unchecked::<F>(
                 client,
-                CubeCount::Static(nrows4.div_ceil(16) as u32, ncols.div_ceil(16) as u32, 1),
-                CubeDim::new_2d(16, 16),
+                CubeCount::Static(nrows4.div_ceil(16) as u32, ncols.div_ceil(8) as u32, 1),
+                CubeDim::new_2d(16, 8),
                 src.as_vec4_arg(),
                 dst.as_vec4_arg(),
                 (src_off >> 2) as u32,
@@ -1723,11 +1697,6 @@ impl<'a, F: Float> DenseView<'a, F> {
     }
 
     #[inline]
-    pub(crate) fn as_array_arg(&self) -> BufferArg {
-        self.matrix.as_array_arg()
-    }
-
-    #[inline]
     pub(crate) fn raw_buf(&self) -> RawBuf<'_> {
         self.matrix.raw_buf()
     }
@@ -1942,11 +1911,6 @@ impl<'a, F: Float> DenseViewMut<'a, F> {
     }
 
     #[inline]
-    pub(crate) fn as_array_arg(&self) -> BufferArg {
-        self.matrix.as_array_arg()
-    }
-
-    #[inline]
     pub(crate) fn raw_buf(&self) -> RawBuf<'_> {
         self.matrix.raw_buf()
     }
@@ -2038,22 +2002,17 @@ impl<'a, F: Float + CubeElement> DenseViewMut<'a, F> {
         if total == 0 {
             return Ok(());
         }
-        let (cc, cd) = launch_config_1d(total);
-        unsafe {
-            copy_submatrix_2d_kernel::launch_unchecked::<F>(
-                client,
-                cc,
-                cd,
-                src.as_array_arg(),
-                self.as_array_arg(),
-                src.linear_offset() as u32,
-                src.ld() as u32,
-                self.linear_offset() as u32,
-                self.ld() as u32,
-                self.nrows as u32,
-                self.ncols as u32,
-            );
-        }
+        copy_submatrix_2d::<F>(
+            client,
+            src.raw_buf(),
+            src.linear_offset(),
+            src.ld(),
+            self.raw_buf(),
+            self.linear_offset(),
+            self.ld(),
+            self.nrows,
+            self.ncols,
+        );
         Ok(())
     }
 

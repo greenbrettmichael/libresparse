@@ -7389,7 +7389,15 @@ fn trtri_combine_step1_kernel<F: Float>(
     let mut c11 = zero;
 
     let mut k0 = 0usize;
-    while k0 < cur {
+    if comptime!(is_lower) {
+        k0 = col0;
+    }
+    let k_end = if comptime!(is_lower) {
+        cur
+    } else {
+        col0 + 32usize
+    };
+    while k0 < k_end {
         let ar0 = a_r_base + row0 + tx;
         let ar1 = ar0 + 16usize;
         let ac = a_c_base + k0 + ty;
@@ -7489,7 +7497,15 @@ fn trtri_combine_step2_kernel<F: Float>(
     let mut c11 = zero;
 
     let mut k0 = 0usize;
-    while k0 < cur {
+    if comptime!(!is_lower) {
+        k0 = row0;
+    }
+    let k_end = if comptime!(is_lower) {
+        row0 + 32usize
+    } else {
+        cur
+    };
+    while k0 < k_end {
         let ar0 = row0 + tx;
         let ar1 = ar0 + 16usize;
         let ac = k0 + ty;
