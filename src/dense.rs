@@ -1121,6 +1121,30 @@ fn copy_submatrix_2d_kernel<F: Float + CubeElement>(
     }
 }
 
+#[cube(launch_unchecked)]
+fn copy_submatrix_2d_vec4_kernel<F: Float + CubeElement>(
+    src: &[Vector<F, Const<4>>],
+    dst: &mut [Vector<F, Const<4>>],
+    src_off4_u32: u32,
+    src_ld4_u32: u32,
+    dst_off4_u32: u32,
+    dst_ld4_u32: u32,
+    nrows4_u32: u32,
+    ncols_u32: u32,
+) {
+    let row4 = ABSOLUTE_POS_X as usize;
+    let col = ABSOLUTE_POS_Y as usize;
+    let nrows4 = nrows4_u32 as usize;
+    let ncols = ncols_u32 as usize;
+    if row4 < nrows4 && col < ncols {
+        let src_off4 = src_off4_u32 as usize;
+        let src_ld4 = src_ld4_u32 as usize;
+        let dst_off4 = dst_off4_u32 as usize;
+        let dst_ld4 = dst_ld4_u32 as usize;
+        dst[dst_off4 + row4 + col * dst_ld4] = src[src_off4 + row4 + col * src_ld4];
+    }
+}
+
 /// Copies an `nrows × ncols` column-major submatrix between two raw device buffers.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn copy_submatrix_2d<F: Float + CubeElement>(
@@ -1136,6 +1160,33 @@ pub(crate) fn copy_submatrix_2d<F: Float + CubeElement>(
 ) {
     let total = nrows * ncols;
     if total == 0 {
+        return;
+    }
+    if core::mem::size_of::<F>() == 4
+        && (nrows & 3) == 0
+        && (src_off & 3) == 0
+        && (src_ld & 3) == 0
+        && (dst_off & 3) == 0
+        && (dst_ld & 3) == 0
+        && (src.len & 3) == 0
+        && (dst.len & 3) == 0
+    {
+        let nrows4 = nrows >> 2;
+        unsafe {
+            copy_submatrix_2d_vec4_kernel::launch_unchecked::<F>(
+                client,
+                CubeCount::Static(nrows4.div_ceil(16) as u32, ncols.div_ceil(16) as u32, 1),
+                CubeDim::new_2d(16, 16),
+                src.as_vec4_arg(),
+                dst.as_vec4_arg(),
+                (src_off >> 2) as u32,
+                (src_ld >> 2) as u32,
+                (dst_off >> 2) as u32,
+                (dst_ld >> 2) as u32,
+                nrows4 as u32,
+                ncols as u32,
+            );
+        }
         return;
     }
     let (cc, cd) = launch_config_1d(total);
