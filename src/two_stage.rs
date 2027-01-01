@@ -23,7 +23,8 @@ use crate::blas3::{gemm_submatrix, gemm_tri_submatrix};
 use crate::dense::{DenseMatrix, RawBuf};
 use crate::descriptors::{Transpose, Uplo};
 use crate::eigen::{
-    StedcPool, gemm_cpu_f32, gemm_cpu_f32_lower, mirror_lower_to_upper_sub_kernel, stedc_pool,
+    StedcPool, gemm_cpu_f32, gemm_cpu_f32_lower, mirror_lower_to_upper_cpu_f32,
+    mirror_lower_to_upper_sub_kernel, padded_ld_f32, stedc_pool,
 };
 use crate::error::Result;
 use crate::types::{DeviceVec, launch_config_1d};
@@ -2070,15 +2071,256 @@ fn axpy_f32_fast(alpha: f32, x: &[f32], y: &mut [f32], use_avx2: bool) {
     }
 }
 
-/// Multi-core L1-packed AVX2 CPU Stage-1 symmetric-to-band reduction (`f32`, bandwidth `b = 32`).
-///
-/// Used on low-CU integrated GPUs (`is_low_cu_igpu`) for small-to-medium `f32` matrices
-/// (`n <= 512`), eliminating ~90 Vulkan/WGSL dispatches while preserving identical two-stage
-/// math and `f64` Householder norms.
-pub(crate) fn sy2sb_cpu_f32(
-    a_col_major: &[f32],
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn norm_sq_f32_as_f64_avx2(x: &[f32]) -> f64 {
+    use std::arch::x86_64::*;
+    let len = x.len();
+    let mut acc0 = _mm256_setzero_pd();
+    let mut acc1 = _mm256_setzero_pd();
+    let mut i = 0usize;
+    while i + 8 <= len {
+        unsafe {
+            let xp = x.as_ptr().add(i);
+            let d0 = _mm256_cvtps_pd(_mm_loadu_ps(xp));
+            let d1 = _mm256_cvtps_pd(_mm_loadu_ps(xp.add(4)));
+            acc0 = _mm256_fmadd_pd(d0, d0, acc0);
+            acc1 = _mm256_fmadd_pd(d1, d1, acc1);
+        }
+        i += 8;
+    }
+    let mut sum = unsafe { hsum256_pd(_mm256_add_pd(acc0, acc1)) };
+    while i < len {
+        let v = x[i] as f64;
+        sum += v * v;
+        i += 1;
+    }
+    sum
+}
+
+#[inline]
+fn norm_sq_f32_as_f64_fast(x: &[f32], use_avx2: bool) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        // SAFETY: caller verified AVX2 + FMA runtime support.
+        return unsafe { norm_sq_f32_as_f64_avx2(x) };
+    }
+    let _ = use_avx2;
+    let mut sum = 0.0f64;
+    for &v in x {
+        let vf = v as f64;
+        sum += vf * vf;
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn scale_f32_avx2(alpha: f32, x: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let len = x.len();
+    let va = _mm256_set1_ps(alpha);
+    let mut i = 0usize;
+    while i + 16 <= len {
+        unsafe {
+            let xp = x.as_mut_ptr().add(i);
+            _mm256_storeu_ps(xp, _mm256_mul_ps(va, _mm256_loadu_ps(xp)));
+            _mm256_storeu_ps(xp.add(8), _mm256_mul_ps(va, _mm256_loadu_ps(xp.add(8))));
+        }
+        i += 16;
+    }
+    while i + 8 <= len {
+        unsafe {
+            let xp = x.as_mut_ptr().add(i);
+            _mm256_storeu_ps(xp, _mm256_mul_ps(va, _mm256_loadu_ps(xp)));
+        }
+        i += 8;
+    }
+    while i < len {
+        x[i] *= alpha;
+        i += 1;
+    }
+}
+
+#[inline]
+fn scale_f32_fast(alpha: f32, x: &mut [f32], use_avx2: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        // SAFETY: caller verified AVX2 + FMA runtime support.
+        unsafe { scale_f32_avx2(alpha, x) };
+        return;
+    }
+    let _ = use_avx2;
+    for v in x {
+        *v *= alpha;
+    }
+}
+
+/// Apply a single Householder reflector `H = I - tau * [1; v_tail] * [1; v_tail]^T` simultaneously
+/// to 4 disjoint panel columns `d0..d3` (each of length `1 + v_tail.len()`), reading `v_tail`
+/// once for the 4 dot products and once for the 4 AXPY updates.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn householder_apply_4cols_f32_avx2(
+    v_tail: *const f32,
+    tail_len: usize,
+    tau_c: f32,
+    d0: *mut f32,
+    d1: *mut f32,
+    d2: *mut f32,
+    d3: *mut f32,
+) {
+    use std::arch::x86_64::*;
+    let mut a0 = _mm256_setzero_ps();
+    let mut a1 = _mm256_setzero_ps();
+    let mut a2 = _mm256_setzero_ps();
+    let mut a3 = _mm256_setzero_ps();
+    let mut b0 = _mm256_setzero_ps();
+    let mut b1 = _mm256_setzero_ps();
+    let mut b2 = _mm256_setzero_ps();
+    let mut b3 = _mm256_setzero_ps();
+
+    let t0 = unsafe { d0.add(1) };
+    let t1 = unsafe { d1.add(1) };
+    let t2 = unsafe { d2.add(1) };
+    let t3 = unsafe { d3.add(1) };
+
+    let mut i = 0usize;
+    while i + 16 <= tail_len {
+        unsafe {
+            let v0 = _mm256_loadu_ps(v_tail.add(i));
+            let v1 = _mm256_loadu_ps(v_tail.add(i + 8));
+            a0 = _mm256_fmadd_ps(v0, _mm256_loadu_ps(t0.add(i)), a0);
+            b0 = _mm256_fmadd_ps(v1, _mm256_loadu_ps(t0.add(i + 8)), b0);
+            a1 = _mm256_fmadd_ps(v0, _mm256_loadu_ps(t1.add(i)), a1);
+            b1 = _mm256_fmadd_ps(v1, _mm256_loadu_ps(t1.add(i + 8)), b1);
+            a2 = _mm256_fmadd_ps(v0, _mm256_loadu_ps(t2.add(i)), a2);
+            b2 = _mm256_fmadd_ps(v1, _mm256_loadu_ps(t2.add(i + 8)), b2);
+            a3 = _mm256_fmadd_ps(v0, _mm256_loadu_ps(t3.add(i)), a3);
+            b3 = _mm256_fmadd_ps(v1, _mm256_loadu_ps(t3.add(i + 8)), b3);
+        }
+        i += 16;
+    }
+    while i + 8 <= tail_len {
+        unsafe {
+            let v0 = _mm256_loadu_ps(v_tail.add(i));
+            a0 = _mm256_fmadd_ps(v0, _mm256_loadu_ps(t0.add(i)), a0);
+            a1 = _mm256_fmadd_ps(v0, _mm256_loadu_ps(t1.add(i)), a1);
+            a2 = _mm256_fmadd_ps(v0, _mm256_loadu_ps(t2.add(i)), a2);
+            a3 = _mm256_fmadd_ps(v0, _mm256_loadu_ps(t3.add(i)), a3);
+        }
+        i += 8;
+    }
+    let mut s0 = unsafe { *d0 + hsum256_ps(_mm256_add_ps(a0, b0)) };
+    let mut s1 = unsafe { *d1 + hsum256_ps(_mm256_add_ps(a1, b1)) };
+    let mut s2 = unsafe { *d2 + hsum256_ps(_mm256_add_ps(a2, b2)) };
+    let mut s3 = unsafe { *d3 + hsum256_ps(_mm256_add_ps(a3, b3)) };
+    while i < tail_len {
+        unsafe {
+            let vi = *v_tail.add(i);
+            s0 = vi.mul_add(*t0.add(i), s0);
+            s1 = vi.mul_add(*t1.add(i), s1);
+            s2 = vi.mul_add(*t2.add(i), s2);
+            s3 = vi.mul_add(*t3.add(i), s3);
+        }
+        i += 1;
+    }
+
+    let f0 = -tau_c * s0;
+    let f1 = -tau_c * s1;
+    let f2 = -tau_c * s2;
+    let f3 = -tau_c * s3;
+    unsafe {
+        *d0 += f0;
+        *d1 += f1;
+        *d2 += f2;
+        *d3 += f3;
+    }
+
+    let vf0 = _mm256_set1_ps(f0);
+    let vf1 = _mm256_set1_ps(f1);
+    let vf2 = _mm256_set1_ps(f2);
+    let vf3 = _mm256_set1_ps(f3);
+    let mut j = 0usize;
+    while j + 16 <= tail_len {
+        unsafe {
+            let v0 = _mm256_loadu_ps(v_tail.add(j));
+            let v1 = _mm256_loadu_ps(v_tail.add(j + 8));
+            _mm256_storeu_ps(
+                t0.add(j),
+                _mm256_fmadd_ps(vf0, v0, _mm256_loadu_ps(t0.add(j))),
+            );
+            _mm256_storeu_ps(
+                t0.add(j + 8),
+                _mm256_fmadd_ps(vf0, v1, _mm256_loadu_ps(t0.add(j + 8))),
+            );
+            _mm256_storeu_ps(
+                t1.add(j),
+                _mm256_fmadd_ps(vf1, v0, _mm256_loadu_ps(t1.add(j))),
+            );
+            _mm256_storeu_ps(
+                t1.add(j + 8),
+                _mm256_fmadd_ps(vf1, v1, _mm256_loadu_ps(t1.add(j + 8))),
+            );
+            _mm256_storeu_ps(
+                t2.add(j),
+                _mm256_fmadd_ps(vf2, v0, _mm256_loadu_ps(t2.add(j))),
+            );
+            _mm256_storeu_ps(
+                t2.add(j + 8),
+                _mm256_fmadd_ps(vf2, v1, _mm256_loadu_ps(t2.add(j + 8))),
+            );
+            _mm256_storeu_ps(
+                t3.add(j),
+                _mm256_fmadd_ps(vf3, v0, _mm256_loadu_ps(t3.add(j))),
+            );
+            _mm256_storeu_ps(
+                t3.add(j + 8),
+                _mm256_fmadd_ps(vf3, v1, _mm256_loadu_ps(t3.add(j + 8))),
+            );
+        }
+        j += 16;
+    }
+    while j + 8 <= tail_len {
+        unsafe {
+            let v0 = _mm256_loadu_ps(v_tail.add(j));
+            _mm256_storeu_ps(
+                t0.add(j),
+                _mm256_fmadd_ps(vf0, v0, _mm256_loadu_ps(t0.add(j))),
+            );
+            _mm256_storeu_ps(
+                t1.add(j),
+                _mm256_fmadd_ps(vf1, v0, _mm256_loadu_ps(t1.add(j))),
+            );
+            _mm256_storeu_ps(
+                t2.add(j),
+                _mm256_fmadd_ps(vf2, v0, _mm256_loadu_ps(t2.add(j))),
+            );
+            _mm256_storeu_ps(
+                t3.add(j),
+                _mm256_fmadd_ps(vf3, v0, _mm256_loadu_ps(t3.add(j))),
+            );
+        }
+        j += 8;
+    }
+    while j < tail_len {
+        unsafe {
+            let vj = *v_tail.add(j);
+            *t0.add(j) = f0.mul_add(vj, *t0.add(j));
+            *t1.add(j) = f1.mul_add(vj, *t1.add(j));
+            *t2.add(j) = f2.mul_add(vj, *t2.add(j));
+            *t3.add(j) = f3.mul_add(vj, *t3.add(j));
+        }
+        j += 1;
+    }
+}
+
+/// Multi-core L1-packed AVX2 CPU Stage-1 symmetric-to-band reduction (`f32`, bandwidth `b = 32`)
+/// operating in-place on a full symmetric column-major `n x n` workspace (`ld >= n`).
+pub(crate) fn sy2sb_cpu_f32_in_place(
+    work: &mut [f32],
     n: usize,
-    uplo: Uplo,
+    ld: usize,
 ) -> (Vec<f32>, Vec<CpuSy2sbPanel>) {
     let b = TWO_STAGE_BAND;
     let pool = stedc_pool();
@@ -2086,28 +2328,6 @@ pub(crate) fn sy2sb_cpu_f32(
     let use_avx2 = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
     #[cfg(not(target_arch = "x86_64"))]
     let use_avx2 = false;
-
-    // Populate full symmetric `work` (n x n, column-major) from triangle `uplo`.
-    let mut work = vec![0.0f32; n * n];
-    if uplo == Uplo::Lower {
-        for c in 0..n {
-            work[c + c * n] = a_col_major[c + c * n];
-            for r in (c + 1)..n {
-                let v = a_col_major[r + c * n];
-                work[r + c * n] = v;
-                work[c + r * n] = v;
-            }
-        }
-    } else {
-        for c in 0..n {
-            for r in 0..c {
-                let v = a_col_major[r + c * n];
-                work[r + c * n] = v;
-                work[c + r * n] = v;
-            }
-            work[c + c * n] = a_col_major[c + c * n];
-        }
-    }
 
     let max_mp = n.saturating_sub(b);
     let mut p_buf = vec![0.0f32; max_mp * b];
@@ -2124,16 +2344,12 @@ pub(crate) fn sy2sb_cpu_f32(
         let m_p = n - r0;
         let jb = b.min(m_p - 1);
 
-        // 1. Panel Householder QR on work[r0..n, k..k+b] (norms in f64 for stability, AVX2 inner loops).
+        // 1. Panel Householder QR on work[r0..n, k..k+b] (f64 norms + 4-col batched AVX2 apply).
         let mut tau = [0.0f32; TWO_STAGE_BAND];
         for c in 0..jb {
-            let col_base = (k + c) * n + r0;
+            let col_base = (k + c) * ld + r0;
             let alpha = work[col_base + c] as f64;
-            let mut xnorm2 = 0.0f64;
-            for r in (c + 1)..m_p {
-                let val = work[col_base + r] as f64;
-                xnorm2 += val * val;
-            }
+            let xnorm2 = norm_sq_f32_as_f64_fast(&work[col_base + c + 1..col_base + m_p], use_avx2);
             if xnorm2 == 0.0 {
                 tau[c] = 0.0;
                 continue;
@@ -2143,14 +2359,31 @@ pub(crate) fn sy2sb_cpu_f32(
             let tau_c = ((beta - alpha) / beta) as f32;
             let inv_d = (1.0 / (alpha - beta)) as f32;
             work[col_base + c] = beta as f32;
-            for v in &mut work[col_base + c + 1..col_base + m_p] {
-                *v *= inv_d;
-            }
+            scale_f32_fast(inv_d, &mut work[col_base + c + 1..col_base + m_p], use_avx2);
             tau[c] = tau_c;
 
             // Apply H_c = I - tau_c * v * v^T to remaining panel columns (c + 1 .. b).
-            for col in (c + 1)..b {
-                let dst_base = (k + col) * n + r0;
+            let mut col = c + 1;
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                let tail_len = m_p - c - 1;
+                let w_ptr = work.as_mut_ptr();
+                while col + 4 <= b {
+                    // SAFETY: column `k + c` and columns `k + col .. k + col + 3` are strictly
+                    // disjoint (`col > c`) and within `work[0..ld * n]`.
+                    unsafe {
+                        let v_tail = w_ptr.add(col_base + c + 1) as *const f32;
+                        let d0 = w_ptr.add((k + col) * ld + r0 + c);
+                        let d1 = w_ptr.add((k + col + 1) * ld + r0 + c);
+                        let d2 = w_ptr.add((k + col + 2) * ld + r0 + c);
+                        let d3 = w_ptr.add((k + col + 3) * ld + r0 + c);
+                        householder_apply_4cols_f32_avx2(v_tail, tail_len, tau_c, d0, d1, d2, d3);
+                    }
+                    col += 4;
+                }
+            }
+            while col < b {
+                let dst_base = (k + col) * ld + r0;
                 let (left_w, right_w) = work.split_at_mut(dst_base);
                 let v_tail = &left_w[col_base + c + 1..col_base + m_p];
                 let (d_head, d_tail) = right_w[c..m_p].split_first_mut().unwrap();
@@ -2158,6 +2391,7 @@ pub(crate) fn sy2sb_cpu_f32(
                 let factor = tau_c * dot;
                 *d_head -= factor;
                 axpy_f32_fast(-factor, v_tail, d_tail, use_avx2);
+                col += 1;
             }
         }
 
@@ -2165,7 +2399,7 @@ pub(crate) fn sy2sb_cpu_f32(
         let mut v_panel = vec![0.0f32; m_p * jb];
         let mut vt_panel = vec![0.0f32; jb * m_p];
         for c in 0..jb {
-            let src_base = (k + c) * n + r0;
+            let src_base = (k + c) * ld + r0;
             let dst_base = c * m_p;
             v_panel[dst_base + c] = 1.0;
             vt_panel[c + c * jb] = 1.0;
@@ -2199,7 +2433,7 @@ pub(crate) fn sy2sb_cpu_f32(
         }
 
         // 2. P = A_trail * V (m_p x jb) — row-strip parallel in `gemm_cpu_f32`.
-        let trail_off = r0 + r0 * n;
+        let trail_off = r0 + r0 * ld;
         gemm_cpu_f32(
             Transpose::NoTrans,
             Transpose::NoTrans,
@@ -2208,7 +2442,7 @@ pub(crate) fn sy2sb_cpu_f32(
             m_p,
             1.0,
             &work[trail_off..],
-            n,
+            ld,
             &v_panel,
             m_p,
             0.0,
@@ -2218,6 +2452,8 @@ pub(crate) fn sy2sb_cpu_f32(
         );
 
         // 3. W = P * T - 0.5 * V * (T^T * V^T * P * T) (m_p x jb, stored in x_buf).
+        //    These `m_p x 32 * 32 x 32` products are ~0.5-1.0 MFLOP (~12 us serial AVX2), so
+        //    running them serially avoids 30 thread-pool barrier round-trips per reduction.
         gemm_cpu_f32(
             Transpose::NoTrans,
             Transpose::NoTrans,
@@ -2232,7 +2468,7 @@ pub(crate) fn sy2sb_cpu_f32(
             0.0,
             &mut x_buf[..m_p * jb],
             m_p,
-            Some(pool),
+            None,
         );
         gemm_cpu_f32(
             Transpose::NoTrans,
@@ -2280,25 +2516,31 @@ pub(crate) fn sy2sb_cpu_f32(
             1.0,
             &mut x_buf[..m_p * jb],
             m_p,
-            Some(pool),
+            None,
         );
 
         // 4. Symmetric rank-2k trailing update: A_trail -= [V, W] * [W, V]^T (lower triangle only,
-        //    with pre-transposed `[W, V]^T` for 100% NoTrans AVX2 FMA, then mirror lower -> upper).
+        //    with pre-transposed `[W, V]^T` for 100% NoTrans AVX2 FMA, then blocked parallel mirror).
         let panel_elems = m_p * jb;
         vw_buf[..panel_elems].copy_from_slice(&v_panel);
         vw_buf[panel_elems..2 * panel_elems].copy_from_slice(&x_buf[..panel_elems]);
 
         let two_jb = 2 * jb;
-        for c in 0..jb {
-            let w_col = &x_buf[c * m_p..(c + 1) * m_p];
-            for r in 0..m_p {
-                wvt_buf[r * two_jb + c] = w_col[r];
+        const BT: usize = 16;
+        let mut r_blk = 0usize;
+        while r_blk < m_p {
+            let r_end = (r_blk + BT).min(m_p);
+            for c in 0..jb {
+                let w_col = &x_buf[c * m_p..];
+                for r in r_blk..r_end {
+                    wvt_buf[r * two_jb + c] = w_col[r];
+                }
             }
-        }
-        for r in 0..m_p {
-            wvt_buf[r * two_jb + jb..(r + 1) * two_jb]
-                .copy_from_slice(&vt_panel[r * jb..(r + 1) * jb]);
+            for r in r_blk..r_end {
+                wvt_buf[r * two_jb + jb..(r + 1) * two_jb]
+                    .copy_from_slice(&vt_panel[r * jb..(r + 1) * jb]);
+            }
+            r_blk = r_end;
         }
 
         gemm_cpu_f32_lower(
@@ -2311,16 +2553,14 @@ pub(crate) fn sy2sb_cpu_f32(
             two_jb,
             1.0,
             &mut work[trail_off..],
-            n,
+            ld,
             Some(pool),
         );
 
         // Mirror lower -> upper for the next trailing submatrix `work[r0+b..n, r0+b..n]`.
-        for c in b..m_p {
-            let col_off = (r0 + c) * n;
-            for r in (c + 1)..m_p {
-                work[(r0 + c) + (r0 + r) * n] = work[(r0 + r) + col_off];
-            }
+        if m_p > b {
+            let next_off = (r0 + b) + (r0 + b) * ld;
+            mirror_lower_to_upper_cpu_f32(&mut work[next_off..], m_p - b, ld, Some(pool));
         }
 
         panels.push(CpuSy2sbPanel {
@@ -2340,16 +2580,133 @@ pub(crate) fn sy2sb_cpu_f32(
     for c in 0..n {
         let max_d = b.min(n - 1 - c);
         for d in 0..=max_d {
-            band_out[c * stride_b + d] = work[(c + d) + c * n];
+            band_out[c * stride_b + d] = work[(c + d) + c * ld];
         }
     }
 
     (band_out, panels)
 }
 
-/// Apply Stage-1 compact-WY Householder panels `Q <- Q_1 * Q` in-place on host `f32` `Q (n x n)`
-/// using multi-core L1-packed AVX2 BLAS-3 GEMM (100% `NoTrans / NoTrans` via pre-transposed `V^T`).
-pub(crate) fn ormqr_cpu_f32(panels: &[CpuSy2sbPanel], q: &mut [f32], n: usize) {
+/// Multi-core L1-packed AVX2 CPU Stage-1 symmetric-to-band reduction (`f32`, bandwidth `b = 32`).
+///
+/// Used on low-CU integrated GPUs (`is_low_cu_igpu`) for small-to-medium `f32` matrices
+/// (`n <= 512`), eliminating ~90 Vulkan/WGSL dispatches while preserving identical two-stage
+/// math and `f64` Householder norms.
+pub(crate) fn sy2sb_cpu_f32(
+    a_col_major: &[f32],
+    ld_a: usize,
+    n: usize,
+    uplo: Uplo,
+) -> (Vec<f32>, Vec<CpuSy2sbPanel>) {
+    let pool = stedc_pool();
+    let ld = padded_ld_f32(n);
+    let mut work = vec![0.0f32; ld * n];
+    if uplo == Uplo::Lower {
+        if pool.n_workers > 1 && n >= 128 {
+            let work_ptr = work.as_mut_ptr() as usize;
+            let cols_per = n.div_ceil(pool.n_workers * 2).max(8);
+            let tasks = n.div_ceil(cols_per);
+            pool.parallel_for(tasks, |ti| {
+                let c0 = ti * cols_per;
+                let c1 = (c0 + cols_per).min(n);
+                for c in c0..c1 {
+                    let src = &a_col_major[c + c * ld_a..n + c * ld_a];
+                    // SAFETY: distinct columns `c` across tasks `ti`.
+                    unsafe {
+                        let dst = core::slice::from_raw_parts_mut(
+                            (work_ptr as *mut f32).add(c + c * ld),
+                            n - c,
+                        );
+                        dst.copy_from_slice(src);
+                    }
+                }
+            });
+        } else {
+            for c in 0..n {
+                work[c + c * ld..n + c * ld]
+                    .copy_from_slice(&a_col_major[c + c * ld_a..n + c * ld_a]);
+            }
+        }
+        mirror_lower_to_upper_cpu_f32(&mut work, n, ld, Some(pool));
+    } else {
+        const T: usize = 16;
+        let nt = n.div_ceil(T);
+        let work_ptr = work.as_mut_ptr() as usize;
+        let do_upper_tile = |tc: usize, tr: usize| {
+            let c0 = tc * T;
+            let c1 = (c0 + T).min(n);
+            let r0 = tr * T;
+            let r1 = (r0 + T).min(n);
+            let ptr = work_ptr as *mut f32;
+            if tr == tc {
+                for c in c0..c1 {
+                    unsafe {
+                        *ptr.add(c + c * ld) = a_col_major[c + c * ld_a];
+                    }
+                    for r in r0..c {
+                        let v = a_col_major[r + c * ld_a];
+                        unsafe {
+                            *ptr.add(r + c * ld) = v;
+                            *ptr.add(c + r * ld) = v;
+                        }
+                    }
+                }
+            } else {
+                for c in c0..c1 {
+                    for r in r0..r1 {
+                        let v = a_col_major[r + c * ld_a];
+                        unsafe {
+                            *ptr.add(r + c * ld) = v;
+                            *ptr.add(c + r * ld) = v;
+                        }
+                    }
+                }
+            }
+        };
+        if pool.n_workers > 1 && n >= 128 {
+            let total_tiles = nt * (nt + 1) / 2;
+            let tiles_per = total_tiles.div_ceil(pool.n_workers * 2).max(1);
+            let tasks = total_tiles.div_ceil(tiles_per);
+            pool.parallel_for(tasks, |ti| {
+                let t_start = ti * tiles_per;
+                let t_end = (t_start + tiles_per).min(total_tiles);
+                let mut idx = t_start;
+                let mut tr = 0usize;
+                let mut acc = 0usize;
+                while tr < nt {
+                    let cnt = nt - tr;
+                    if idx < acc + cnt {
+                        break;
+                    }
+                    acc += cnt;
+                    tr += 1;
+                }
+                let mut tc = tr + (idx - acc);
+                while idx < t_end {
+                    do_upper_tile(tc, tr);
+                    idx += 1;
+                    tc += 1;
+                    if tc == nt {
+                        tr += 1;
+                        tc = tr;
+                    }
+                }
+            });
+        } else {
+            for tr in 0..nt {
+                for tc in tr..nt {
+                    do_upper_tile(tc, tr);
+                }
+            }
+        }
+    }
+    sy2sb_cpu_f32_in_place(&mut work, n, ld)
+}
+
+/// Apply Stage-1 compact-WY Householder panels `Q <- Q_1 * Q` in-place on host `f32` `Q (n x n,
+/// ld = ldq)` using multi-core L1-packed AVX2 BLAS-3 GEMM (100% `NoTrans / NoTrans` via
+/// pre-transposed `V^T`).
+pub(crate) fn ormqr_cpu_f32(panels: &[CpuSy2sbPanel], q: &mut [f32], n: usize, ldq: usize) {
     if panels.is_empty() || n == 0 {
         return;
     }
@@ -2368,7 +2725,7 @@ pub(crate) fn ormqr_cpu_f32(panels: &[CpuSy2sbPanel], q: &mut [f32], n: usize) {
             &panel.vt,
             jb,
             &q[r0..],
-            n,
+            ldq,
             0.0,
             &mut z_buf[..jb * n],
             jb,
@@ -2403,7 +2760,7 @@ pub(crate) fn ormqr_cpu_f32(panels: &[CpuSy2sbPanel], q: &mut [f32], n: usize) {
             jb,
             1.0,
             &mut q[r0..],
-            n,
+            ldq,
             Some(pool),
         );
     }
@@ -4839,25 +5196,532 @@ pub(crate) fn ormsb_uploaded_gpu<F: Float + CubeElement + num_traits::Float>(
     }
 }
 
-/// Apply all Stage-2 Householder blocks (`0..total_blks`) in-place to 4 zero-padded `f32` columns
-/// (`z0..z3`, each length `ldz + 32`) using AVX2 + FMA. Keeps all 4 columns (`~8.7 KB` at `n=512`)
-/// resident in L1D cache across the entire back-transform sweep.
+#[cfg(target_arch = "x86_64")]
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+struct F32x8([f32; 8]);
+
+/// Apply a single Stage-2 compact-WY Householder block `(V, T)` to 2 interleaved 8-column strips
+/// (`16` columns total) in pure 256-bit AVX2 FMA with zero horizontal reductions, using a 4-`t`
+/// sliding window to cut `Z` loads/stores by 4x and share every `V`/`T` broadcast across 16 columns.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn ormsb_apply_4cols_f32_avx2(
-    z0: &mut [f32],
-    z1: &mut [f32],
-    z2: &mut [f32],
-    z3: &mut [f32],
+unsafe fn ormsb_block_2strips_f32_avx2(
+    z_a: &mut [F32x8],
+    z_b: &mut [F32x8],
+    r0: usize,
+    m: usize,
+    v_ptr: *const f32,
+    t_ptr: *const f32,
+) {
+    use core::arch::x86_64::*;
+    let mut wa = [F32x8([0.0f32; 8]); TWO_STAGE_BAND];
+    let mut wb = [F32x8([0.0f32; 8]); TWO_STAGE_BAND];
+    let mut nya = [F32x8([0.0f32; 8]); TWO_STAGE_BAND];
+    let mut nyb = [F32x8([0.0f32; 8]); TWO_STAGE_BAND];
+    let neg_zero = _mm256_set1_ps(-0.0f32);
+
+    // 1. W = V^T * Z (`m x 16`).
+    let mut t0 = 0usize;
+    while t0 + 4 <= m {
+        unsafe {
+            let vp0 = v_ptr.add(t0 * TWO_STAGE_BAND);
+            let vp1 = vp0.add(TWO_STAGE_BAND);
+            let vp2 = vp1.add(TWO_STAGE_BAND);
+            let vp3 = vp2.add(TWO_STAGE_BAND);
+            let za = z_a.as_ptr().add(r0 + t0) as *const f32;
+            let zb = z_b.as_ptr().add(r0 + t0) as *const f32;
+
+            // r_off = 0
+            let za0 = _mm256_load_ps(za);
+            let zb0 = _mm256_load_ps(zb);
+            let v = _mm256_broadcast_ss(&*vp0);
+            let mut w0a = _mm256_mul_ps(v, za0);
+            let mut w0b = _mm256_mul_ps(v, zb0);
+
+            // r_off = 1
+            let za1 = _mm256_load_ps(za.add(8));
+            let zb1 = _mm256_load_ps(zb.add(8));
+            let v = _mm256_broadcast_ss(&*vp0.add(1));
+            w0a = _mm256_fmadd_ps(v, za1, w0a);
+            w0b = _mm256_fmadd_ps(v, zb1, w0b);
+            let v = _mm256_broadcast_ss(&*vp1);
+            let mut w1a = _mm256_mul_ps(v, za1);
+            let mut w1b = _mm256_mul_ps(v, zb1);
+
+            // r_off = 2
+            let za2 = _mm256_load_ps(za.add(16));
+            let zb2 = _mm256_load_ps(zb.add(16));
+            let v = _mm256_broadcast_ss(&*vp0.add(2));
+            w0a = _mm256_fmadd_ps(v, za2, w0a);
+            w0b = _mm256_fmadd_ps(v, zb2, w0b);
+            let v = _mm256_broadcast_ss(&*vp1.add(1));
+            w1a = _mm256_fmadd_ps(v, za2, w1a);
+            w1b = _mm256_fmadd_ps(v, zb2, w1b);
+            let v = _mm256_broadcast_ss(&*vp2);
+            let mut w2a = _mm256_mul_ps(v, za2);
+            let mut w2b = _mm256_mul_ps(v, zb2);
+
+            let mut w3a = _mm256_setzero_ps();
+            let mut w3b = _mm256_setzero_ps();
+
+            // Main window: r_off in 3..32
+            for r_off in 3..TWO_STAGE_BAND {
+                let zr_a = _mm256_load_ps(za.add(r_off * 8));
+                let zr_b = _mm256_load_ps(zb.add(r_off * 8));
+                let v0 = _mm256_broadcast_ss(&*vp0.add(r_off));
+                w0a = _mm256_fmadd_ps(v0, zr_a, w0a);
+                w0b = _mm256_fmadd_ps(v0, zr_b, w0b);
+                let v1 = _mm256_broadcast_ss(&*vp1.add(r_off - 1));
+                w1a = _mm256_fmadd_ps(v1, zr_a, w1a);
+                w1b = _mm256_fmadd_ps(v1, zr_b, w1b);
+                let v2 = _mm256_broadcast_ss(&*vp2.add(r_off - 2));
+                w2a = _mm256_fmadd_ps(v2, zr_a, w2a);
+                w2b = _mm256_fmadd_ps(v2, zr_b, w2b);
+                let v3 = _mm256_broadcast_ss(&*vp3.add(r_off - 3));
+                w3a = _mm256_fmadd_ps(v3, zr_a, w3a);
+                w3b = _mm256_fmadd_ps(v3, zr_b, w3b);
+            }
+
+            // Epilogue: r_off = 32, 33, 34
+            let za32 = _mm256_load_ps(za.add(TWO_STAGE_BAND * 8));
+            let zb32 = _mm256_load_ps(zb.add(TWO_STAGE_BAND * 8));
+            let v1 = _mm256_broadcast_ss(&*vp1.add(TWO_STAGE_BAND - 1));
+            w1a = _mm256_fmadd_ps(v1, za32, w1a);
+            w1b = _mm256_fmadd_ps(v1, zb32, w1b);
+            let v2 = _mm256_broadcast_ss(&*vp2.add(TWO_STAGE_BAND - 2));
+            w2a = _mm256_fmadd_ps(v2, za32, w2a);
+            w2b = _mm256_fmadd_ps(v2, zb32, w2b);
+            let v3 = _mm256_broadcast_ss(&*vp3.add(TWO_STAGE_BAND - 3));
+            w3a = _mm256_fmadd_ps(v3, za32, w3a);
+            w3b = _mm256_fmadd_ps(v3, zb32, w3b);
+
+            let za33 = _mm256_load_ps(za.add((TWO_STAGE_BAND + 1) * 8));
+            let zb33 = _mm256_load_ps(zb.add((TWO_STAGE_BAND + 1) * 8));
+            let v2 = _mm256_broadcast_ss(&*vp2.add(TWO_STAGE_BAND - 1));
+            w2a = _mm256_fmadd_ps(v2, za33, w2a);
+            w2b = _mm256_fmadd_ps(v2, zb33, w2b);
+            let v3 = _mm256_broadcast_ss(&*vp3.add(TWO_STAGE_BAND - 2));
+            w3a = _mm256_fmadd_ps(v3, za33, w3a);
+            w3b = _mm256_fmadd_ps(v3, zb33, w3b);
+
+            let za34 = _mm256_load_ps(za.add((TWO_STAGE_BAND + 2) * 8));
+            let zb34 = _mm256_load_ps(zb.add((TWO_STAGE_BAND + 2) * 8));
+            let v3 = _mm256_broadcast_ss(&*vp3.add(TWO_STAGE_BAND - 1));
+            w3a = _mm256_fmadd_ps(v3, za34, w3a);
+            w3b = _mm256_fmadd_ps(v3, zb34, w3b);
+
+            _mm256_store_ps(wa[t0].0.as_mut_ptr(), w0a);
+            _mm256_store_ps(wb[t0].0.as_mut_ptr(), w0b);
+            _mm256_store_ps(wa[t0 + 1].0.as_mut_ptr(), w1a);
+            _mm256_store_ps(wb[t0 + 1].0.as_mut_ptr(), w1b);
+            _mm256_store_ps(wa[t0 + 2].0.as_mut_ptr(), w2a);
+            _mm256_store_ps(wb[t0 + 2].0.as_mut_ptr(), w2b);
+            _mm256_store_ps(wa[t0 + 3].0.as_mut_ptr(), w3a);
+            _mm256_store_ps(wb[t0 + 3].0.as_mut_ptr(), w3b);
+        }
+        t0 += 4;
+    }
+    for t in t0..m {
+        unsafe {
+            let vp = v_ptr.add(t * TWO_STAGE_BAND);
+            let za = z_a.as_ptr().add(r0 + t) as *const f32;
+            let zb = z_b.as_ptr().add(r0 + t) as *const f32;
+            let mut a0 = _mm256_setzero_ps();
+            let mut a1 = _mm256_setzero_ps();
+            let mut b0 = _mm256_setzero_ps();
+            let mut b1 = _mm256_setzero_ps();
+            let mut j = 0usize;
+            while j < TWO_STAGE_BAND {
+                let v0 = _mm256_broadcast_ss(&*vp.add(j));
+                let v1 = _mm256_broadcast_ss(&*vp.add(j + 1));
+                a0 = _mm256_fmadd_ps(v0, _mm256_load_ps(za.add(j * 8)), a0);
+                b0 = _mm256_fmadd_ps(v0, _mm256_load_ps(zb.add(j * 8)), b0);
+                a1 = _mm256_fmadd_ps(v1, _mm256_load_ps(za.add((j + 1) * 8)), a1);
+                b1 = _mm256_fmadd_ps(v1, _mm256_load_ps(zb.add((j + 1) * 8)), b1);
+                j += 2;
+            }
+            _mm256_store_ps(wa[t].0.as_mut_ptr(), _mm256_add_ps(a0, a1));
+            _mm256_store_ps(wb[t].0.as_mut_ptr(), _mm256_add_ps(b0, b1));
+        }
+    }
+
+    // 2. -Y = -(T * W) (`m x 16`, upper-triangular column-major T), 2 rows in registers.
+    let mut r = 0usize;
+    while r + 2 <= m {
+        unsafe {
+            let trr = _mm256_broadcast_ss(&*t_ptr.add(r * TWO_STAGE_BAND + r));
+            let mut y0a = _mm256_mul_ps(trr, _mm256_load_ps(wa[r].0.as_ptr()));
+            let mut y0b = _mm256_mul_ps(trr, _mm256_load_ps(wb[r].0.as_ptr()));
+            let mut y1a = _mm256_setzero_ps();
+            let mut y1b = _mm256_setzero_ps();
+            for q in (r + 1)..m {
+                let wqa = _mm256_load_ps(wa[q].0.as_ptr());
+                let wqb = _mm256_load_ps(wb[q].0.as_ptr());
+                let tc = t_ptr.add(q * TWO_STAGE_BAND + r);
+                let t0 = _mm256_broadcast_ss(&*tc);
+                let t1 = _mm256_broadcast_ss(&*tc.add(1));
+                y0a = _mm256_fmadd_ps(t0, wqa, y0a);
+                y0b = _mm256_fmadd_ps(t0, wqb, y0b);
+                y1a = _mm256_fmadd_ps(t1, wqa, y1a);
+                y1b = _mm256_fmadd_ps(t1, wqb, y1b);
+            }
+            _mm256_store_ps(nya[r].0.as_mut_ptr(), _mm256_xor_ps(y0a, neg_zero));
+            _mm256_store_ps(nyb[r].0.as_mut_ptr(), _mm256_xor_ps(y0b, neg_zero));
+            _mm256_store_ps(nya[r + 1].0.as_mut_ptr(), _mm256_xor_ps(y1a, neg_zero));
+            _mm256_store_ps(nyb[r + 1].0.as_mut_ptr(), _mm256_xor_ps(y1b, neg_zero));
+        }
+        r += 2;
+    }
+    if r < m {
+        unsafe {
+            let trr = _mm256_broadcast_ss(&*t_ptr.add(r * TWO_STAGE_BAND + r));
+            let y0a = _mm256_mul_ps(trr, _mm256_load_ps(wa[r].0.as_ptr()));
+            let y0b = _mm256_mul_ps(trr, _mm256_load_ps(wb[r].0.as_ptr()));
+            _mm256_store_ps(nya[r].0.as_mut_ptr(), _mm256_xor_ps(y0a, neg_zero));
+            _mm256_store_ps(nyb[r].0.as_mut_ptr(), _mm256_xor_ps(y0b, neg_zero));
+        }
+    }
+
+    // 3. Z += V * (-Y) (`m x 16`), 4-`t` sliding window.
+    let mut t0 = 0usize;
+    while t0 + 4 <= m {
+        unsafe {
+            let vp0 = v_ptr.add(t0 * TWO_STAGE_BAND);
+            let vp1 = vp0.add(TWO_STAGE_BAND);
+            let vp2 = vp1.add(TWO_STAGE_BAND);
+            let vp3 = vp2.add(TWO_STAGE_BAND);
+            let za = z_a.as_mut_ptr().add(r0 + t0) as *mut f32;
+            let zb = z_b.as_mut_ptr().add(r0 + t0) as *mut f32;
+
+            let y0a = _mm256_load_ps(nya[t0].0.as_ptr());
+            let y0b = _mm256_load_ps(nyb[t0].0.as_ptr());
+            let y1a = _mm256_load_ps(nya[t0 + 1].0.as_ptr());
+            let y1b = _mm256_load_ps(nyb[t0 + 1].0.as_ptr());
+            let y2a = _mm256_load_ps(nya[t0 + 2].0.as_ptr());
+            let y2b = _mm256_load_ps(nyb[t0 + 2].0.as_ptr());
+            let y3a = _mm256_load_ps(nya[t0 + 3].0.as_ptr());
+            let y3b = _mm256_load_ps(nyb[t0 + 3].0.as_ptr());
+
+            // r_off = 0
+            let v = _mm256_broadcast_ss(&*vp0);
+            _mm256_store_ps(za, _mm256_fmadd_ps(v, y0a, _mm256_load_ps(za)));
+            _mm256_store_ps(zb, _mm256_fmadd_ps(v, y0b, _mm256_load_ps(zb)));
+
+            // r_off = 1
+            let pa = za.add(8);
+            let pb = zb.add(8);
+            let v0 = _mm256_broadcast_ss(&*vp0.add(1));
+            let v1 = _mm256_broadcast_ss(&*vp1);
+            let mut ra = _mm256_fmadd_ps(v0, y0a, _mm256_load_ps(pa));
+            let mut rb = _mm256_fmadd_ps(v0, y0b, _mm256_load_ps(pb));
+            ra = _mm256_fmadd_ps(v1, y1a, ra);
+            rb = _mm256_fmadd_ps(v1, y1b, rb);
+            _mm256_store_ps(pa, ra);
+            _mm256_store_ps(pb, rb);
+
+            // r_off = 2
+            let pa = za.add(16);
+            let pb = zb.add(16);
+            let v0 = _mm256_broadcast_ss(&*vp0.add(2));
+            let v1 = _mm256_broadcast_ss(&*vp1.add(1));
+            let v2 = _mm256_broadcast_ss(&*vp2);
+            let mut ra = _mm256_fmadd_ps(v0, y0a, _mm256_load_ps(pa));
+            let mut rb = _mm256_fmadd_ps(v0, y0b, _mm256_load_ps(pb));
+            ra = _mm256_fmadd_ps(v1, y1a, ra);
+            rb = _mm256_fmadd_ps(v1, y1b, rb);
+            ra = _mm256_fmadd_ps(v2, y2a, ra);
+            rb = _mm256_fmadd_ps(v2, y2b, rb);
+            _mm256_store_ps(pa, ra);
+            _mm256_store_ps(pb, rb);
+
+            // Main window: r_off in 3..32
+            for r_off in 3..TWO_STAGE_BAND {
+                let pa = za.add(r_off * 8);
+                let pb = zb.add(r_off * 8);
+                let mut ra = _mm256_load_ps(pa);
+                let mut rb = _mm256_load_ps(pb);
+                let v0 = _mm256_broadcast_ss(&*vp0.add(r_off));
+                ra = _mm256_fmadd_ps(v0, y0a, ra);
+                rb = _mm256_fmadd_ps(v0, y0b, rb);
+                let v1 = _mm256_broadcast_ss(&*vp1.add(r_off - 1));
+                ra = _mm256_fmadd_ps(v1, y1a, ra);
+                rb = _mm256_fmadd_ps(v1, y1b, rb);
+                let v2 = _mm256_broadcast_ss(&*vp2.add(r_off - 2));
+                ra = _mm256_fmadd_ps(v2, y2a, ra);
+                rb = _mm256_fmadd_ps(v2, y2b, rb);
+                let v3 = _mm256_broadcast_ss(&*vp3.add(r_off - 3));
+                ra = _mm256_fmadd_ps(v3, y3a, ra);
+                rb = _mm256_fmadd_ps(v3, y3b, rb);
+                _mm256_store_ps(pa, ra);
+                _mm256_store_ps(pb, rb);
+            }
+
+            // Epilogue: r_off = 32, 33, 34
+            let pa = za.add(TWO_STAGE_BAND * 8);
+            let pb = zb.add(TWO_STAGE_BAND * 8);
+            let mut ra = _mm256_load_ps(pa);
+            let mut rb = _mm256_load_ps(pb);
+            let v1 = _mm256_broadcast_ss(&*vp1.add(TWO_STAGE_BAND - 1));
+            ra = _mm256_fmadd_ps(v1, y1a, ra);
+            rb = _mm256_fmadd_ps(v1, y1b, rb);
+            let v2 = _mm256_broadcast_ss(&*vp2.add(TWO_STAGE_BAND - 2));
+            ra = _mm256_fmadd_ps(v2, y2a, ra);
+            rb = _mm256_fmadd_ps(v2, y2b, rb);
+            let v3 = _mm256_broadcast_ss(&*vp3.add(TWO_STAGE_BAND - 3));
+            ra = _mm256_fmadd_ps(v3, y3a, ra);
+            rb = _mm256_fmadd_ps(v3, y3b, rb);
+            _mm256_store_ps(pa, ra);
+            _mm256_store_ps(pb, rb);
+
+            let pa = za.add((TWO_STAGE_BAND + 1) * 8);
+            let pb = zb.add((TWO_STAGE_BAND + 1) * 8);
+            let mut ra = _mm256_load_ps(pa);
+            let mut rb = _mm256_load_ps(pb);
+            let v2 = _mm256_broadcast_ss(&*vp2.add(TWO_STAGE_BAND - 1));
+            ra = _mm256_fmadd_ps(v2, y2a, ra);
+            rb = _mm256_fmadd_ps(v2, y2b, rb);
+            let v3 = _mm256_broadcast_ss(&*vp3.add(TWO_STAGE_BAND - 2));
+            ra = _mm256_fmadd_ps(v3, y3a, ra);
+            rb = _mm256_fmadd_ps(v3, y3b, rb);
+            _mm256_store_ps(pa, ra);
+            _mm256_store_ps(pb, rb);
+
+            let pa = za.add((TWO_STAGE_BAND + 2) * 8);
+            let pb = zb.add((TWO_STAGE_BAND + 2) * 8);
+            let v3 = _mm256_broadcast_ss(&*vp3.add(TWO_STAGE_BAND - 1));
+            _mm256_store_ps(pa, _mm256_fmadd_ps(v3, y3a, _mm256_load_ps(pa)));
+            _mm256_store_ps(pb, _mm256_fmadd_ps(v3, y3b, _mm256_load_ps(pb)));
+        }
+        t0 += 4;
+    }
+    for t in t0..m {
+        unsafe {
+            let vp = v_ptr.add(t * TWO_STAGE_BAND);
+            let za = z_a.as_mut_ptr().add(r0 + t) as *mut f32;
+            let zb = z_b.as_mut_ptr().add(r0 + t) as *mut f32;
+            let ya = _mm256_load_ps(nya[t].0.as_ptr());
+            let yb = _mm256_load_ps(nyb[t].0.as_ptr());
+            for j in 0..TWO_STAGE_BAND {
+                let v = _mm256_broadcast_ss(&*vp.add(j));
+                let pa = za.add(j * 8);
+                let pb = zb.add(j * 8);
+                _mm256_store_ps(pa, _mm256_fmadd_ps(v, ya, _mm256_load_ps(pa)));
+                _mm256_store_ps(pb, _mm256_fmadd_ps(v, yb, _mm256_load_ps(pb)));
+            }
+        }
+    }
+}
+
+/// Apply a single Stage-2 compact-WY Householder block `(V, T)` to 1 interleaved 8-column strip
+/// in pure 256-bit AVX2 FMA.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn ormsb_block_1strip_f32_avx2(
+    z_a: &mut [F32x8],
+    r0: usize,
+    m: usize,
+    v_ptr: *const f32,
+    t_ptr: *const f32,
+) {
+    use core::arch::x86_64::*;
+    let mut wa = [F32x8([0.0f32; 8]); TWO_STAGE_BAND];
+    let mut nya = [F32x8([0.0f32; 8]); TWO_STAGE_BAND];
+    let neg_zero = _mm256_set1_ps(-0.0f32);
+
+    let mut t0 = 0usize;
+    while t0 + 4 <= m {
+        unsafe {
+            let vp0 = v_ptr.add(t0 * TWO_STAGE_BAND);
+            let vp1 = vp0.add(TWO_STAGE_BAND);
+            let vp2 = vp1.add(TWO_STAGE_BAND);
+            let vp3 = vp2.add(TWO_STAGE_BAND);
+            let za = z_a.as_ptr().add(r0 + t0) as *const f32;
+
+            let za0 = _mm256_load_ps(za);
+            let mut w0 = _mm256_mul_ps(_mm256_broadcast_ss(&*vp0), za0);
+
+            let za1 = _mm256_load_ps(za.add(8));
+            w0 = _mm256_fmadd_ps(_mm256_broadcast_ss(&*vp0.add(1)), za1, w0);
+            let mut w1 = _mm256_mul_ps(_mm256_broadcast_ss(&*vp1), za1);
+
+            let za2 = _mm256_load_ps(za.add(16));
+            w0 = _mm256_fmadd_ps(_mm256_broadcast_ss(&*vp0.add(2)), za2, w0);
+            w1 = _mm256_fmadd_ps(_mm256_broadcast_ss(&*vp1.add(1)), za2, w1);
+            let mut w2 = _mm256_mul_ps(_mm256_broadcast_ss(&*vp2), za2);
+            let mut w3 = _mm256_setzero_ps();
+
+            for r_off in 3..TWO_STAGE_BAND {
+                let zr = _mm256_load_ps(za.add(r_off * 8));
+                w0 = _mm256_fmadd_ps(_mm256_broadcast_ss(&*vp0.add(r_off)), zr, w0);
+                w1 = _mm256_fmadd_ps(_mm256_broadcast_ss(&*vp1.add(r_off - 1)), zr, w1);
+                w2 = _mm256_fmadd_ps(_mm256_broadcast_ss(&*vp2.add(r_off - 2)), zr, w2);
+                w3 = _mm256_fmadd_ps(_mm256_broadcast_ss(&*vp3.add(r_off - 3)), zr, w3);
+            }
+
+            let za32 = _mm256_load_ps(za.add(TWO_STAGE_BAND * 8));
+            w1 = _mm256_fmadd_ps(_mm256_broadcast_ss(&*vp1.add(TWO_STAGE_BAND - 1)), za32, w1);
+            w2 = _mm256_fmadd_ps(_mm256_broadcast_ss(&*vp2.add(TWO_STAGE_BAND - 2)), za32, w2);
+            w3 = _mm256_fmadd_ps(_mm256_broadcast_ss(&*vp3.add(TWO_STAGE_BAND - 3)), za32, w3);
+
+            let za33 = _mm256_load_ps(za.add((TWO_STAGE_BAND + 1) * 8));
+            w2 = _mm256_fmadd_ps(_mm256_broadcast_ss(&*vp2.add(TWO_STAGE_BAND - 1)), za33, w2);
+            w3 = _mm256_fmadd_ps(_mm256_broadcast_ss(&*vp3.add(TWO_STAGE_BAND - 2)), za33, w3);
+
+            let za34 = _mm256_load_ps(za.add((TWO_STAGE_BAND + 2) * 8));
+            w3 = _mm256_fmadd_ps(_mm256_broadcast_ss(&*vp3.add(TWO_STAGE_BAND - 1)), za34, w3);
+
+            _mm256_store_ps(wa[t0].0.as_mut_ptr(), w0);
+            _mm256_store_ps(wa[t0 + 1].0.as_mut_ptr(), w1);
+            _mm256_store_ps(wa[t0 + 2].0.as_mut_ptr(), w2);
+            _mm256_store_ps(wa[t0 + 3].0.as_mut_ptr(), w3);
+        }
+        t0 += 4;
+    }
+    for t in t0..m {
+        unsafe {
+            let vp = v_ptr.add(t * TWO_STAGE_BAND);
+            let za = z_a.as_ptr().add(r0 + t) as *const f32;
+            let mut a0 = _mm256_setzero_ps();
+            let mut a1 = _mm256_setzero_ps();
+            let mut j = 0usize;
+            while j < TWO_STAGE_BAND {
+                a0 = _mm256_fmadd_ps(
+                    _mm256_broadcast_ss(&*vp.add(j)),
+                    _mm256_load_ps(za.add(j * 8)),
+                    a0,
+                );
+                a1 = _mm256_fmadd_ps(
+                    _mm256_broadcast_ss(&*vp.add(j + 1)),
+                    _mm256_load_ps(za.add((j + 1) * 8)),
+                    a1,
+                );
+                j += 2;
+            }
+            _mm256_store_ps(wa[t].0.as_mut_ptr(), _mm256_add_ps(a0, a1));
+        }
+    }
+
+    let mut r = 0usize;
+    while r + 2 <= m {
+        unsafe {
+            let trr = _mm256_broadcast_ss(&*t_ptr.add(r * TWO_STAGE_BAND + r));
+            let mut y0 = _mm256_mul_ps(trr, _mm256_load_ps(wa[r].0.as_ptr()));
+            let mut y1 = _mm256_setzero_ps();
+            for q in (r + 1)..m {
+                let wq = _mm256_load_ps(wa[q].0.as_ptr());
+                let tc = t_ptr.add(q * TWO_STAGE_BAND + r);
+                y0 = _mm256_fmadd_ps(_mm256_broadcast_ss(&*tc), wq, y0);
+                y1 = _mm256_fmadd_ps(_mm256_broadcast_ss(&*tc.add(1)), wq, y1);
+            }
+            _mm256_store_ps(nya[r].0.as_mut_ptr(), _mm256_xor_ps(y0, neg_zero));
+            _mm256_store_ps(nya[r + 1].0.as_mut_ptr(), _mm256_xor_ps(y1, neg_zero));
+        }
+        r += 2;
+    }
+    if r < m {
+        unsafe {
+            let trr = _mm256_broadcast_ss(&*t_ptr.add(r * TWO_STAGE_BAND + r));
+            let y0 = _mm256_mul_ps(trr, _mm256_load_ps(wa[r].0.as_ptr()));
+            _mm256_store_ps(nya[r].0.as_mut_ptr(), _mm256_xor_ps(y0, neg_zero));
+        }
+    }
+
+    let mut t0 = 0usize;
+    while t0 + 4 <= m {
+        unsafe {
+            let vp0 = v_ptr.add(t0 * TWO_STAGE_BAND);
+            let vp1 = vp0.add(TWO_STAGE_BAND);
+            let vp2 = vp1.add(TWO_STAGE_BAND);
+            let vp3 = vp2.add(TWO_STAGE_BAND);
+            let za = z_a.as_mut_ptr().add(r0 + t0) as *mut f32;
+
+            let y0 = _mm256_load_ps(nya[t0].0.as_ptr());
+            let y1 = _mm256_load_ps(nya[t0 + 1].0.as_ptr());
+            let y2 = _mm256_load_ps(nya[t0 + 2].0.as_ptr());
+            let y3 = _mm256_load_ps(nya[t0 + 3].0.as_ptr());
+
+            _mm256_store_ps(
+                za,
+                _mm256_fmadd_ps(_mm256_broadcast_ss(&*vp0), y0, _mm256_load_ps(za)),
+            );
+
+            let pa = za.add(8);
+            let mut ra = _mm256_fmadd_ps(_mm256_broadcast_ss(&*vp0.add(1)), y0, _mm256_load_ps(pa));
+            ra = _mm256_fmadd_ps(_mm256_broadcast_ss(&*vp1), y1, ra);
+            _mm256_store_ps(pa, ra);
+
+            let pa = za.add(16);
+            let mut ra = _mm256_fmadd_ps(_mm256_broadcast_ss(&*vp0.add(2)), y0, _mm256_load_ps(pa));
+            ra = _mm256_fmadd_ps(_mm256_broadcast_ss(&*vp1.add(1)), y1, ra);
+            ra = _mm256_fmadd_ps(_mm256_broadcast_ss(&*vp2), y2, ra);
+            _mm256_store_ps(pa, ra);
+
+            for r_off in 3..TWO_STAGE_BAND {
+                let pa = za.add(r_off * 8);
+                let mut ra = _mm256_load_ps(pa);
+                ra = _mm256_fmadd_ps(_mm256_broadcast_ss(&*vp0.add(r_off)), y0, ra);
+                ra = _mm256_fmadd_ps(_mm256_broadcast_ss(&*vp1.add(r_off - 1)), y1, ra);
+                ra = _mm256_fmadd_ps(_mm256_broadcast_ss(&*vp2.add(r_off - 2)), y2, ra);
+                ra = _mm256_fmadd_ps(_mm256_broadcast_ss(&*vp3.add(r_off - 3)), y3, ra);
+                _mm256_store_ps(pa, ra);
+            }
+
+            let pa = za.add(TWO_STAGE_BAND * 8);
+            let mut ra = _mm256_load_ps(pa);
+            ra = _mm256_fmadd_ps(_mm256_broadcast_ss(&*vp1.add(TWO_STAGE_BAND - 1)), y1, ra);
+            ra = _mm256_fmadd_ps(_mm256_broadcast_ss(&*vp2.add(TWO_STAGE_BAND - 2)), y2, ra);
+            ra = _mm256_fmadd_ps(_mm256_broadcast_ss(&*vp3.add(TWO_STAGE_BAND - 3)), y3, ra);
+            _mm256_store_ps(pa, ra);
+
+            let pa = za.add((TWO_STAGE_BAND + 1) * 8);
+            let mut ra = _mm256_load_ps(pa);
+            ra = _mm256_fmadd_ps(_mm256_broadcast_ss(&*vp2.add(TWO_STAGE_BAND - 1)), y2, ra);
+            ra = _mm256_fmadd_ps(_mm256_broadcast_ss(&*vp3.add(TWO_STAGE_BAND - 2)), y3, ra);
+            _mm256_store_ps(pa, ra);
+
+            let pa = za.add((TWO_STAGE_BAND + 2) * 8);
+            _mm256_store_ps(
+                pa,
+                _mm256_fmadd_ps(
+                    _mm256_broadcast_ss(&*vp3.add(TWO_STAGE_BAND - 1)),
+                    y3,
+                    _mm256_load_ps(pa),
+                ),
+            );
+        }
+        t0 += 4;
+    }
+    for t in t0..m {
+        unsafe {
+            let vp = v_ptr.add(t * TWO_STAGE_BAND);
+            let za = z_a.as_mut_ptr().add(r0 + t) as *mut f32;
+            let ya = _mm256_load_ps(nya[t].0.as_ptr());
+            for j in 0..TWO_STAGE_BAND {
+                let pa = za.add(j * 8);
+                _mm256_store_ps(
+                    pa,
+                    _mm256_fmadd_ps(_mm256_broadcast_ss(&*vp.add(j)), ya, _mm256_load_ps(pa)),
+                );
+            }
+        }
+    }
+}
+
+/// Block-outer sweep over all Stage-2 blocks (`0..total_blks`) across `n_strips` L2-resident
+/// 8-column interleaved strips (`pad_len` rows per strip), streaming each `(V, T)` block once
+/// from L3 into L1D across all strips owned by a worker.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn ormsb_apply_strips_f32_avx2(
+    z8: &mut [F32x8],
+    pad_len: usize,
+    n_strips: usize,
     vt_data: &[f32],
     meta: &[u32],
     total_blks: usize,
 ) {
-    use core::arch::x86_64::*;
     const BB: usize = TWO_STAGE_BAND * TWO_STAGE_BAND;
-    let mut w = [[0.0f32; 4]; TWO_STAGE_BAND];
-    let mut y = [[0.0f32; 4]; TWO_STAGE_BAND];
-
     for bi in 0..total_blks {
         let m_base = bi * 4;
         let r0 = meta[m_base] as usize;
@@ -4870,159 +5734,20 @@ unsafe fn ormsb_apply_4cols_f32_avx2(
         let v_ptr = unsafe { vt_data.as_ptr().add(vt_base) };
         let t_ptr = unsafe { vt_data.as_ptr().add(vt_base + BB) };
 
-        // 1. W = V^T * Z (`m x 4`).
-        for (t, w_t) in w.iter_mut().enumerate().take(m) {
+        let mut s = 0usize;
+        while s + 2 <= n_strips {
+            let (left, right) = z8[s * pad_len..(s + 2) * pad_len].split_at_mut(pad_len);
+            // SAFETY: caller verified AVX2 + FMA; `left` and `right` are disjoint `pad_len` strips.
             unsafe {
-                let vp = v_ptr.add(t * TWO_STAGE_BAND);
-                let v0 = _mm256_loadu_ps(vp);
-                let v1 = _mm256_loadu_ps(vp.add(8));
-                let v2 = _mm256_loadu_ps(vp.add(16));
-                let v3 = _mm256_loadu_ps(vp.add(24));
-                let off = r0 + t;
-
-                let p0 = z0.as_ptr().add(off);
-                let a0 = _mm256_fmadd_ps(
-                    v1,
-                    _mm256_loadu_ps(p0.add(8)),
-                    _mm256_mul_ps(v0, _mm256_loadu_ps(p0)),
-                );
-                let b0 = _mm256_fmadd_ps(
-                    v3,
-                    _mm256_loadu_ps(p0.add(24)),
-                    _mm256_mul_ps(v2, _mm256_loadu_ps(p0.add(16))),
-                );
-                w_t[0] = hsum256_ps(_mm256_add_ps(a0, b0));
-
-                let p1 = z1.as_ptr().add(off);
-                let a1 = _mm256_fmadd_ps(
-                    v1,
-                    _mm256_loadu_ps(p1.add(8)),
-                    _mm256_mul_ps(v0, _mm256_loadu_ps(p1)),
-                );
-                let b1 = _mm256_fmadd_ps(
-                    v3,
-                    _mm256_loadu_ps(p1.add(24)),
-                    _mm256_mul_ps(v2, _mm256_loadu_ps(p1.add(16))),
-                );
-                w_t[1] = hsum256_ps(_mm256_add_ps(a1, b1));
-
-                let p2 = z2.as_ptr().add(off);
-                let a2 = _mm256_fmadd_ps(
-                    v1,
-                    _mm256_loadu_ps(p2.add(8)),
-                    _mm256_mul_ps(v0, _mm256_loadu_ps(p2)),
-                );
-                let b2 = _mm256_fmadd_ps(
-                    v3,
-                    _mm256_loadu_ps(p2.add(24)),
-                    _mm256_mul_ps(v2, _mm256_loadu_ps(p2.add(16))),
-                );
-                w_t[2] = hsum256_ps(_mm256_add_ps(a2, b2));
-
-                let p3 = z3.as_ptr().add(off);
-                let a3 = _mm256_fmadd_ps(
-                    v1,
-                    _mm256_loadu_ps(p3.add(8)),
-                    _mm256_mul_ps(v0, _mm256_loadu_ps(p3)),
-                );
-                let b3 = _mm256_fmadd_ps(
-                    v3,
-                    _mm256_loadu_ps(p3.add(24)),
-                    _mm256_mul_ps(v2, _mm256_loadu_ps(p3.add(16))),
-                );
-                w_t[3] = hsum256_ps(_mm256_add_ps(a3, b3));
+                ormsb_block_2strips_f32_avx2(left, right, r0, m, v_ptr, t_ptr);
             }
+            s += 2;
         }
-
-        // 2. Y = T * W (`m x 4`, upper-triangular column-major T).
-        for y_r in y.iter_mut().take(m) {
-            *y_r = [0.0f32; 4];
-        }
-        for (q, w_q) in w.iter().enumerate().take(m) {
+        if s < n_strips {
+            let strip = &mut z8[s * pad_len..(s + 1) * pad_len];
+            // SAFETY: caller verified AVX2 + FMA.
             unsafe {
-                let wq = _mm_loadu_ps(w_q.as_ptr());
-                let tc = t_ptr.add(q * TWO_STAGE_BAND);
-                for (r, y_r) in y.iter_mut().enumerate().take(q + 1) {
-                    let trq = _mm_set1_ps(*tc.add(r));
-                    let cur = _mm_loadu_ps(y_r.as_ptr());
-                    _mm_storeu_ps(y_r.as_mut_ptr(), _mm_fmadd_ps(trq, wq, cur));
-                }
-            }
-        }
-
-        // 3. Z -= V * Y.
-        for (t, y_t) in y.iter().enumerate().take(m) {
-            unsafe {
-                let vp = v_ptr.add(t * TWO_STAGE_BAND);
-                let v0 = _mm256_loadu_ps(vp);
-                let v1 = _mm256_loadu_ps(vp.add(8));
-                let v2 = _mm256_loadu_ps(vp.add(16));
-                let v3 = _mm256_loadu_ps(vp.add(24));
-                let off = r0 + t;
-
-                let ny0 = _mm256_set1_ps(-y_t[0]);
-                let p0 = z0.as_mut_ptr().add(off);
-                _mm256_storeu_ps(p0, _mm256_fmadd_ps(v0, ny0, _mm256_loadu_ps(p0)));
-                _mm256_storeu_ps(
-                    p0.add(8),
-                    _mm256_fmadd_ps(v1, ny0, _mm256_loadu_ps(p0.add(8))),
-                );
-                _mm256_storeu_ps(
-                    p0.add(16),
-                    _mm256_fmadd_ps(v2, ny0, _mm256_loadu_ps(p0.add(16))),
-                );
-                _mm256_storeu_ps(
-                    p0.add(24),
-                    _mm256_fmadd_ps(v3, ny0, _mm256_loadu_ps(p0.add(24))),
-                );
-
-                let ny1 = _mm256_set1_ps(-y_t[1]);
-                let p1 = z1.as_mut_ptr().add(off);
-                _mm256_storeu_ps(p1, _mm256_fmadd_ps(v0, ny1, _mm256_loadu_ps(p1)));
-                _mm256_storeu_ps(
-                    p1.add(8),
-                    _mm256_fmadd_ps(v1, ny1, _mm256_loadu_ps(p1.add(8))),
-                );
-                _mm256_storeu_ps(
-                    p1.add(16),
-                    _mm256_fmadd_ps(v2, ny1, _mm256_loadu_ps(p1.add(16))),
-                );
-                _mm256_storeu_ps(
-                    p1.add(24),
-                    _mm256_fmadd_ps(v3, ny1, _mm256_loadu_ps(p1.add(24))),
-                );
-
-                let ny2 = _mm256_set1_ps(-y_t[2]);
-                let p2 = z2.as_mut_ptr().add(off);
-                _mm256_storeu_ps(p2, _mm256_fmadd_ps(v0, ny2, _mm256_loadu_ps(p2)));
-                _mm256_storeu_ps(
-                    p2.add(8),
-                    _mm256_fmadd_ps(v1, ny2, _mm256_loadu_ps(p2.add(8))),
-                );
-                _mm256_storeu_ps(
-                    p2.add(16),
-                    _mm256_fmadd_ps(v2, ny2, _mm256_loadu_ps(p2.add(16))),
-                );
-                _mm256_storeu_ps(
-                    p2.add(24),
-                    _mm256_fmadd_ps(v3, ny2, _mm256_loadu_ps(p2.add(24))),
-                );
-
-                let ny3 = _mm256_set1_ps(-y_t[3]);
-                let p3 = z3.as_mut_ptr().add(off);
-                _mm256_storeu_ps(p3, _mm256_fmadd_ps(v0, ny3, _mm256_loadu_ps(p3)));
-                _mm256_storeu_ps(
-                    p3.add(8),
-                    _mm256_fmadd_ps(v1, ny3, _mm256_loadu_ps(p3.add(8))),
-                );
-                _mm256_storeu_ps(
-                    p3.add(16),
-                    _mm256_fmadd_ps(v2, ny3, _mm256_loadu_ps(p3.add(16))),
-                );
-                _mm256_storeu_ps(
-                    p3.add(24),
-                    _mm256_fmadd_ps(v3, ny3, _mm256_loadu_ps(p3.add(24))),
-                );
+                ormsb_block_1strip_f32_avx2(strip, r0, m, v_ptr, t_ptr);
             }
         }
     }
@@ -5257,12 +5982,38 @@ fn ormsb_apply_1col_f64_scalar(
     }
 }
 
-/// Apply a Stage-2 [`BandBackTransform`] (`Q_2`) in-place to column-major host `f32` matrix
-/// `z` (`ldz x ncols`) in parallel across CPU AVX2 cores, avoiding GPU upload of `V+T` and
-/// eliminating low-CU iGPU barrier overhead when `Q` is already host-resident after CPU `stedc`.
-pub(crate) fn ormsb_cpu_f32(bt: &BandBackTransform, z: &mut [f32], ldz: usize, ncols: usize) {
+/// Shared implementation for CPU Stage-2 back-transformation `Z_out <- Q_2 * Z_in` (`nrows x ncols`,
+/// column-major `ld_in` -> `ld_out`). `z_in_ptr` and `z_out_ptr` may alias identically when
+/// `ld_in == ld_out`, because each worker packs its disjoint column slab into a private L2-resident
+/// 8-column-interleaved buffer before writing back to `z_out`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn ormsb_cpu_f32_raw(
+    bt: &BandBackTransform,
+    z_in_ptr: usize,
+    ld_in: usize,
+    z_out_ptr: usize,
+    ld_out: usize,
+    nrows: usize,
+    ncols: usize,
+) {
     let total_blks = bt.wave_meta.len() / 4;
-    if total_blks == 0 || ncols == 0 {
+    if ncols == 0 || nrows == 0 {
+        return;
+    }
+    if total_blks == 0 {
+        if z_in_ptr != z_out_ptr || ld_in != ld_out {
+            let in_p = z_in_ptr as *const f32;
+            let out_p = z_out_ptr as *mut f32;
+            for c in 0..ncols {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        in_p.add(c * ld_in),
+                        out_p.add(c * ld_out),
+                        nrows,
+                    );
+                }
+            }
+        }
         return;
     }
     let BandVtData::F32(ref vt_data) = bt.vt_data else {
@@ -5284,49 +6035,83 @@ pub(crate) fn ormsb_cpu_f32(bt: &BandBackTransform, z: &mut [f32], ldz: usize, n
         }
     };
 
-    let n_chunks = (pool.n_workers * 2).min(ncols.div_ceil(4)).max(1);
-    let cols_per = (ncols.div_ceil(n_chunks)).next_multiple_of(4).max(4);
-    let pad_len = ldz + TWO_STAGE_BAND;
+    // Uniform column partitioning across workers (multiple of 16 for 2-strip AVX2 pairing) so
+    // each worker streams `vt_data` once from L3 while keeping its `z8` strips resident in L2.
+    let n_tasks = pool.n_workers.min(ncols.div_ceil(16)).max(1);
+    let cols_per = ncols.div_ceil(n_tasks).next_multiple_of(16).max(16);
+    let tasks = ncols.div_ceil(cols_per);
+    let pad_len = nrows + TWO_STAGE_BAND;
 
-    pool.parallel_chunks_mut(z, cols_per * ldz, |_elem_start, chunk| {
-        let col_count = chunk.len() / ldz;
-        let mut c0 = vec![0.0f32; pad_len];
-        let mut c1 = vec![0.0f32; pad_len];
-        let mut c2 = vec![0.0f32; pad_len];
-        let mut c3 = vec![0.0f32; pad_len];
+    pool.parallel_for(tasks, |ti| {
+        let col_start = ti * cols_per;
+        let col_end = (col_start + cols_per).min(ncols);
+        let col_count = col_end - col_start;
+        let in_p = z_in_ptr as *const f32;
+        let out_p = z_out_ptr as *mut f32;
 
-        let mut lc = 0usize;
         #[cfg(target_arch = "x86_64")]
         if use_avx2 {
-            while lc + 4 <= col_count {
-                c0[..ldz].copy_from_slice(&chunk[lc * ldz..(lc + 1) * ldz]);
-                c1[..ldz].copy_from_slice(&chunk[(lc + 1) * ldz..(lc + 2) * ldz]);
-                c2[..ldz].copy_from_slice(&chunk[(lc + 2) * ldz..(lc + 3) * ldz]);
-                c3[..ldz].copy_from_slice(&chunk[(lc + 3) * ldz..(lc + 4) * ldz]);
-                c0[ldz..].fill(0.0);
-                c1[ldz..].fill(0.0);
-                c2[ldz..].fill(0.0);
-                c3[ldz..].fill(0.0);
-                // SAFETY: runtime check verified AVX2 + FMA.
-                unsafe {
-                    ormsb_apply_4cols_f32_avx2(
-                        &mut c0, &mut c1, &mut c2, &mut c3, vt_data, meta, total_blks,
-                    );
+            let n_strips = col_count.div_ceil(8);
+            let mut z8 = vec![F32x8([0.0f32; 8]); n_strips * pad_len];
+
+            // Pack worker's columns into 8-col interleaved strips (16-row blocked to avoid
+            // power-of-2 L1D aliasing when `ld_in == 512`).
+            const RB: usize = 16;
+            for s in 0..n_strips {
+                let c_base = col_start + s * 8;
+                let lanes = (col_end - c_base).min(8);
+                let strip = &mut z8[s * pad_len..s * pad_len + nrows];
+                let mut r0 = 0usize;
+                while r0 < nrows {
+                    let r1 = (r0 + RB).min(nrows);
+                    for lane in 0..lanes {
+                        let col_ptr = unsafe { in_p.add((c_base + lane) * ld_in) };
+                        for (r, dst) in strip[r0..r1].iter_mut().enumerate() {
+                            dst.0[lane] = unsafe { *col_ptr.add(r0 + r) };
+                        }
+                    }
+                    r0 = r1;
                 }
-                chunk[lc * ldz..(lc + 1) * ldz].copy_from_slice(&c0[..ldz]);
-                chunk[(lc + 1) * ldz..(lc + 2) * ldz].copy_from_slice(&c1[..ldz]);
-                chunk[(lc + 2) * ldz..(lc + 3) * ldz].copy_from_slice(&c2[..ldz]);
-                chunk[(lc + 3) * ldz..(lc + 4) * ldz].copy_from_slice(&c3[..ldz]);
-                lc += 4;
             }
+
+            // SAFETY: runtime check verified AVX2 + FMA.
+            unsafe {
+                ormsb_apply_strips_f32_avx2(&mut z8, pad_len, n_strips, vt_data, meta, total_blks);
+            }
+
+            // Unpack back to column-major `z_out` (`ld_out`).
+            for s in 0..n_strips {
+                let c_base = col_start + s * 8;
+                let lanes = (col_end - c_base).min(8);
+                let strip = &z8[s * pad_len..s * pad_len + nrows];
+                let mut r0 = 0usize;
+                while r0 < nrows {
+                    let r1 = (r0 + RB).min(nrows);
+                    for lane in 0..lanes {
+                        let col_ptr = unsafe { out_p.add((c_base + lane) * ld_out) };
+                        for (r, src) in strip[r0..r1].iter().enumerate() {
+                            unsafe {
+                                *col_ptr.add(r0 + r) = src.0[lane];
+                            }
+                        }
+                    }
+                    r0 = r1;
+                }
+            }
+            return;
         }
         let _ = use_avx2;
-        while lc < col_count {
-            c0[..ldz].copy_from_slice(&chunk[lc * ldz..(lc + 1) * ldz]);
-            c0[ldz..].fill(0.0);
+
+        let mut c0 = vec![0.0f32; pad_len];
+        for c in col_start..col_end {
+            unsafe {
+                core::ptr::copy_nonoverlapping(in_p.add(c * ld_in), c0.as_mut_ptr(), nrows);
+            }
+            c0[nrows..].fill(0.0);
             ormsb_apply_1col_f32_scalar(&mut c0, vt_data, meta, total_blks);
-            chunk[lc * ldz..(lc + 1) * ldz].copy_from_slice(&c0[..ldz]);
-            lc += 1;
+            unsafe {
+                core::ptr::copy_nonoverlapping(c0.as_ptr(), out_p.add(c * ld_out), nrows);
+            }
         }
     });
 
@@ -5334,6 +6119,43 @@ pub(crate) fn ormsb_cpu_f32(bt: &BandBackTransform, z: &mut [f32], ldz: usize, n
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         println!(
             "[SPECTRAL_PROFILE] ormsb(f32, ncols={ncols}, mode=cpu_avx2, blks={total_blks}): compute={ms:.3}ms"
+        );
+    }
+}
+
+/// Apply a Stage-2 [`BandBackTransform`] (`Q_2`) in-place to column-major host `f32` matrix
+/// `z` (`ldz x ncols`) in parallel across CPU AVX2 cores, avoiding GPU upload of `V+T` and
+/// eliminating low-CU iGPU barrier overhead when `Q` is already host-resident after CPU `stedc`.
+pub(crate) fn ormsb_cpu_f32(bt: &BandBackTransform, z: &mut [f32], ldz: usize, ncols: usize) {
+    let ptr = z.as_mut_ptr() as usize;
+    // SAFETY: `z` has length `>= ldz * ncols`, and workers own disjoint column slabs.
+    unsafe {
+        ormsb_cpu_f32_raw(bt, ptr, ldz, ptr, ldz, ldz, ncols);
+    }
+}
+
+/// Apply a Stage-2 [`BandBackTransform`] (`Q_2`) from compact column-major `z_in` (`nrows x ncols`,
+/// `ld = nrows`) directly into padded column-major `z_out` (`ld_out x ncols`, `ld_out >= nrows`).
+pub(crate) fn ormsb_cpu_f32_to_padded(
+    bt: &BandBackTransform,
+    z_in: &[f32],
+    nrows: usize,
+    z_out: &mut [f32],
+    ld_out: usize,
+    ncols: usize,
+) {
+    debug_assert!(z_in.len() >= nrows * ncols);
+    debug_assert!(z_out.len() >= ld_out * ncols);
+    // SAFETY: `z_in` and `z_out` are disjoint buffers of sufficient length.
+    unsafe {
+        ormsb_cpu_f32_raw(
+            bt,
+            z_in.as_ptr() as usize,
+            nrows,
+            z_out.as_mut_ptr() as usize,
+            ld_out,
+            nrows,
+            ncols,
         );
     }
 }

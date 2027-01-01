@@ -1621,11 +1621,34 @@ unsafe fn eval_secular_sum_avx2(d: &[f64], z2: &[f64], d_orig: f64, tau: f64) ->
     let v_orig = _mm256_set1_pd(d_orig);
     let v_tau = _mm256_set1_pd(tau);
     let v_one = _mm256_set1_pd(1.0);
-    let mut v_sum = _mm256_setzero_pd();
-    let mut v_dsum = _mm256_setzero_pd();
+    let mut v_sum0 = _mm256_setzero_pd();
+    let mut v_dsum0 = _mm256_setzero_pd();
+    let mut v_sum1 = _mm256_setzero_pd();
+    let mut v_dsum1 = _mm256_setzero_pd();
     let dp = d.as_ptr();
     let zp = z2.as_ptr();
     let mut j = 0usize;
+    while j + 8 <= n {
+        unsafe {
+            let vd0 = _mm256_loadu_pd(dp.add(j));
+            let vz0 = _mm256_loadu_pd(zp.add(j));
+            let vd1 = _mm256_loadu_pd(dp.add(j + 4));
+            let vz1 = _mm256_loadu_pd(zp.add(j + 4));
+            let diff0 = _mm256_sub_pd(_mm256_sub_pd(vd0, v_orig), v_tau);
+            let diff1 = _mm256_sub_pd(_mm256_sub_pd(vd1, v_orig), v_tau);
+            let inv0 = _mm256_div_pd(v_one, diff0);
+            let inv1 = _mm256_div_pd(v_one, diff1);
+            let t0 = _mm256_mul_pd(vz0, inv0);
+            let t1 = _mm256_mul_pd(vz1, inv1);
+            v_sum0 = _mm256_add_pd(v_sum0, t0);
+            v_dsum0 = _mm256_fmadd_pd(t0, inv0, v_dsum0);
+            v_sum1 = _mm256_add_pd(v_sum1, t1);
+            v_dsum1 = _mm256_fmadd_pd(t1, inv1, v_dsum1);
+        }
+        j += 8;
+    }
+    let mut v_sum = _mm256_add_pd(v_sum0, v_sum1);
+    let mut v_dsum = _mm256_add_pd(v_dsum0, v_dsum1);
     while j + 4 <= n {
         unsafe {
             let vd = _mm256_loadu_pd(dp.add(j));
@@ -2292,7 +2315,8 @@ fn download_handle_as_f64<F: Float + CubeElement + num_traits::Float>(
         .collect()
 }
 
-/// AVX2+FMA 8×4 register-blocked, L1-tiled CPU matmul microkernel for `matmul_cpu_block`.
+/// AVX2+FMA 8×6 register-blocked, L1-tiled CPU `f64` matmul microkernel for `matmul_cpu_block`
+/// (`KB = 128`, interleaved `b_pack`, zero-init on `p0 == 0` so `C` is not loaded redundantly).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn matmul_cpu_block_avx2(
@@ -2306,109 +2330,260 @@ unsafe fn matmul_cpu_block_avx2(
 ) {
     use std::arch::x86_64::*;
 
-    const KB: usize = 64;
-    let mut a_pack = [0.0f64; 8 * KB];
+    #[repr(align(32))]
+    struct Align32<T>(T);
+
+    const KB: usize = 128;
+    const NB: usize = 48;
+    let mut a_pack = Align32([0.0f64; 8 * KB]);
+    let mut b_pack = Align32([0.0f64; NB * KB]);
 
     let mut p0 = 0usize;
     while p0 < k {
         let pb = (k - p0).min(KB);
+        let first_k = p0 == 0;
 
-        let mut i = 0usize;
-        while i + 8 <= m {
-            for lp in 0..pb {
-                let src = unsafe { a.as_ptr().add((p0 + lp) * m + i) };
-                let dst = unsafe { a_pack.as_mut_ptr().add(lp * 8) };
-                unsafe {
-                    _mm256_storeu_pd(dst, _mm256_loadu_pd(src));
-                    _mm256_storeu_pd(dst.add(4), _mm256_loadu_pd(src.add(4)));
+        let mut j0_blk = 0usize;
+        while j0_blk < col_count {
+            let jb = (col_count - j0_blk).min(NB);
+            let j_abs = col_start + j0_blk;
+
+            // Pack B into 6-col, 4-col, and 1-col interleaved micro-panels.
+            let mut lj_p = 0usize;
+            while lj_p + 6 <= jb {
+                let off = lj_p * pb;
+                let j = j_abs + lj_p;
+                for lp in 0..pb {
+                    let dst = &mut b_pack.0[off + lp * 6..off + lp * 6 + 6];
+                    dst[0] = b[j * k + p0 + lp];
+                    dst[1] = b[(j + 1) * k + p0 + lp];
+                    dst[2] = b[(j + 2) * k + p0 + lp];
+                    dst[3] = b[(j + 3) * k + p0 + lp];
+                    dst[4] = b[(j + 4) * k + p0 + lp];
+                    dst[5] = b[(j + 5) * k + p0 + lp];
                 }
+                lj_p += 6;
+            }
+            if lj_p + 4 <= jb {
+                let off = lj_p * pb;
+                let j = j_abs + lj_p;
+                for lp in 0..pb {
+                    let dst = &mut b_pack.0[off + lp * 4..off + lp * 4 + 4];
+                    dst[0] = b[j * k + p0 + lp];
+                    dst[1] = b[(j + 1) * k + p0 + lp];
+                    dst[2] = b[(j + 2) * k + p0 + lp];
+                    dst[3] = b[(j + 3) * k + p0 + lp];
+                }
+                lj_p += 4;
+            }
+            while lj_p < jb {
+                let j = j_abs + lj_p;
+                b_pack.0[lj_p * pb..(lj_p + 1) * pb]
+                    .copy_from_slice(&b[j * k + p0..j * k + p0 + pb]);
+                lj_p += 1;
             }
 
-            let mut lj = 0usize;
-            while lj + 4 <= col_count {
-                let j0 = col_start + lj;
-                let b0 = &b[j0 * k + p0..j0 * k + p0 + pb];
-                let b1 = &b[(j0 + 1) * k + p0..(j0 + 1) * k + p0 + pb];
-                let b2 = &b[(j0 + 2) * k + p0..(j0 + 2) * k + p0 + pb];
-                let b3 = &b[(j0 + 3) * k + p0..(j0 + 3) * k + p0 + pb];
-
-                unsafe {
-                    let c0 = c_out.as_mut_ptr().add(lj * m + i);
-                    let c1 = c_out.as_mut_ptr().add((lj + 1) * m + i);
-                    let c2 = c_out.as_mut_ptr().add((lj + 2) * m + i);
-                    let c3 = c_out.as_mut_ptr().add((lj + 3) * m + i);
-
-                    let mut v00 = _mm256_loadu_pd(c0);
-                    let mut v10 = _mm256_loadu_pd(c0.add(4));
-                    let mut v01 = _mm256_loadu_pd(c1);
-                    let mut v11 = _mm256_loadu_pd(c1.add(4));
-                    let mut v02 = _mm256_loadu_pd(c2);
-                    let mut v12 = _mm256_loadu_pd(c2.add(4));
-                    let mut v03 = _mm256_loadu_pd(c3);
-                    let mut v13 = _mm256_loadu_pd(c3.add(4));
-
-                    for lp in 0..pb {
-                        let ap = a_pack.as_ptr().add(lp * 8);
-                        let va0 = _mm256_loadu_pd(ap);
-                        let va1 = _mm256_loadu_pd(ap.add(4));
-                        let vb0 = _mm256_set1_pd(b0[lp]);
-                        let vb1 = _mm256_set1_pd(b1[lp]);
-                        let vb2 = _mm256_set1_pd(b2[lp]);
-                        let vb3 = _mm256_set1_pd(b3[lp]);
-                        v00 = _mm256_fmadd_pd(va0, vb0, v00);
-                        v10 = _mm256_fmadd_pd(va1, vb0, v10);
-                        v01 = _mm256_fmadd_pd(va0, vb1, v01);
-                        v11 = _mm256_fmadd_pd(va1, vb1, v11);
-                        v02 = _mm256_fmadd_pd(va0, vb2, v02);
-                        v12 = _mm256_fmadd_pd(va1, vb2, v12);
-                        v03 = _mm256_fmadd_pd(va0, vb3, v03);
-                        v13 = _mm256_fmadd_pd(va1, vb3, v13);
+            let mut i = 0usize;
+            while i + 8 <= m {
+                for lp in 0..pb {
+                    let src = unsafe { a.as_ptr().add((p0 + lp) * m + i) };
+                    let dst = unsafe { a_pack.0.as_mut_ptr().add(lp * 8) };
+                    unsafe {
+                        _mm256_storeu_pd(dst, _mm256_loadu_pd(src));
+                        _mm256_storeu_pd(dst.add(4), _mm256_loadu_pd(src.add(4)));
                     }
-
-                    _mm256_storeu_pd(c0, v00);
-                    _mm256_storeu_pd(c0.add(4), v10);
-                    _mm256_storeu_pd(c1, v01);
-                    _mm256_storeu_pd(c1.add(4), v11);
-                    _mm256_storeu_pd(c2, v02);
-                    _mm256_storeu_pd(c2.add(4), v12);
-                    _mm256_storeu_pd(c3, v03);
-                    _mm256_storeu_pd(c3.add(4), v13);
                 }
-                lj += 4;
+
+                let mut lj = 0usize;
+                while lj + 6 <= jb {
+                    unsafe {
+                        let c0 = c_out.as_mut_ptr().add((j0_blk + lj) * m + i);
+                        let c1 = c_out.as_mut_ptr().add((j0_blk + lj + 1) * m + i);
+                        let c2 = c_out.as_mut_ptr().add((j0_blk + lj + 2) * m + i);
+                        let c3 = c_out.as_mut_ptr().add((j0_blk + lj + 3) * m + i);
+                        let c4 = c_out.as_mut_ptr().add((j0_blk + lj + 4) * m + i);
+                        let c5 = c_out.as_mut_ptr().add((j0_blk + lj + 5) * m + i);
+
+                        let (
+                            mut v00,
+                            mut v10,
+                            mut v01,
+                            mut v11,
+                            mut v02,
+                            mut v12,
+                            mut v03,
+                            mut v13,
+                            mut v04,
+                            mut v14,
+                            mut v05,
+                            mut v15,
+                        ) = if first_k {
+                            let z = _mm256_setzero_pd();
+                            (z, z, z, z, z, z, z, z, z, z, z, z)
+                        } else {
+                            (
+                                _mm256_loadu_pd(c0),
+                                _mm256_loadu_pd(c0.add(4)),
+                                _mm256_loadu_pd(c1),
+                                _mm256_loadu_pd(c1.add(4)),
+                                _mm256_loadu_pd(c2),
+                                _mm256_loadu_pd(c2.add(4)),
+                                _mm256_loadu_pd(c3),
+                                _mm256_loadu_pd(c3.add(4)),
+                                _mm256_loadu_pd(c4),
+                                _mm256_loadu_pd(c4.add(4)),
+                                _mm256_loadu_pd(c5),
+                                _mm256_loadu_pd(c5.add(4)),
+                            )
+                        };
+
+                        let mut bp = b_pack.0.as_ptr().add(lj * pb);
+                        let mut ap = a_pack.0.as_ptr();
+                        for _ in 0..pb {
+                            let va0 = _mm256_load_pd(ap);
+                            let va1 = _mm256_load_pd(ap.add(4));
+                            let vb0 = _mm256_broadcast_sd(&*bp);
+                            v00 = _mm256_fmadd_pd(va0, vb0, v00);
+                            v10 = _mm256_fmadd_pd(va1, vb0, v10);
+                            let vb1 = _mm256_broadcast_sd(&*bp.add(1));
+                            v01 = _mm256_fmadd_pd(va0, vb1, v01);
+                            v11 = _mm256_fmadd_pd(va1, vb1, v11);
+                            let vb2 = _mm256_broadcast_sd(&*bp.add(2));
+                            v02 = _mm256_fmadd_pd(va0, vb2, v02);
+                            v12 = _mm256_fmadd_pd(va1, vb2, v12);
+                            let vb3 = _mm256_broadcast_sd(&*bp.add(3));
+                            v03 = _mm256_fmadd_pd(va0, vb3, v03);
+                            v13 = _mm256_fmadd_pd(va1, vb3, v13);
+                            let vb4 = _mm256_broadcast_sd(&*bp.add(4));
+                            v04 = _mm256_fmadd_pd(va0, vb4, v04);
+                            v14 = _mm256_fmadd_pd(va1, vb4, v14);
+                            let vb5 = _mm256_broadcast_sd(&*bp.add(5));
+                            v05 = _mm256_fmadd_pd(va0, vb5, v05);
+                            v15 = _mm256_fmadd_pd(va1, vb5, v15);
+                            ap = ap.add(8);
+                            bp = bp.add(6);
+                        }
+
+                        _mm256_storeu_pd(c0, v00);
+                        _mm256_storeu_pd(c0.add(4), v10);
+                        _mm256_storeu_pd(c1, v01);
+                        _mm256_storeu_pd(c1.add(4), v11);
+                        _mm256_storeu_pd(c2, v02);
+                        _mm256_storeu_pd(c2.add(4), v12);
+                        _mm256_storeu_pd(c3, v03);
+                        _mm256_storeu_pd(c3.add(4), v13);
+                        _mm256_storeu_pd(c4, v04);
+                        _mm256_storeu_pd(c4.add(4), v14);
+                        _mm256_storeu_pd(c5, v05);
+                        _mm256_storeu_pd(c5.add(4), v15);
+                    }
+                    lj += 6;
+                }
+                if lj + 4 <= jb {
+                    unsafe {
+                        let c0 = c_out.as_mut_ptr().add((j0_blk + lj) * m + i);
+                        let c1 = c_out.as_mut_ptr().add((j0_blk + lj + 1) * m + i);
+                        let c2 = c_out.as_mut_ptr().add((j0_blk + lj + 2) * m + i);
+                        let c3 = c_out.as_mut_ptr().add((j0_blk + lj + 3) * m + i);
+
+                        let (
+                            mut v00,
+                            mut v10,
+                            mut v01,
+                            mut v11,
+                            mut v02,
+                            mut v12,
+                            mut v03,
+                            mut v13,
+                        ) = if first_k {
+                            let z = _mm256_setzero_pd();
+                            (z, z, z, z, z, z, z, z)
+                        } else {
+                            (
+                                _mm256_loadu_pd(c0),
+                                _mm256_loadu_pd(c0.add(4)),
+                                _mm256_loadu_pd(c1),
+                                _mm256_loadu_pd(c1.add(4)),
+                                _mm256_loadu_pd(c2),
+                                _mm256_loadu_pd(c2.add(4)),
+                                _mm256_loadu_pd(c3),
+                                _mm256_loadu_pd(c3.add(4)),
+                            )
+                        };
+
+                        let mut bp = b_pack.0.as_ptr().add(lj * pb);
+                        let mut ap = a_pack.0.as_ptr();
+                        for _ in 0..pb {
+                            let va0 = _mm256_load_pd(ap);
+                            let va1 = _mm256_load_pd(ap.add(4));
+                            let vb0 = _mm256_broadcast_sd(&*bp);
+                            let vb1 = _mm256_broadcast_sd(&*bp.add(1));
+                            let vb2 = _mm256_broadcast_sd(&*bp.add(2));
+                            let vb3 = _mm256_broadcast_sd(&*bp.add(3));
+                            v00 = _mm256_fmadd_pd(va0, vb0, v00);
+                            v10 = _mm256_fmadd_pd(va1, vb0, v10);
+                            v01 = _mm256_fmadd_pd(va0, vb1, v01);
+                            v11 = _mm256_fmadd_pd(va1, vb1, v11);
+                            v02 = _mm256_fmadd_pd(va0, vb2, v02);
+                            v12 = _mm256_fmadd_pd(va1, vb2, v12);
+                            v03 = _mm256_fmadd_pd(va0, vb3, v03);
+                            v13 = _mm256_fmadd_pd(va1, vb3, v13);
+                            ap = ap.add(8);
+                            bp = bp.add(4);
+                        }
+
+                        _mm256_storeu_pd(c0, v00);
+                        _mm256_storeu_pd(c0.add(4), v10);
+                        _mm256_storeu_pd(c1, v01);
+                        _mm256_storeu_pd(c1.add(4), v11);
+                        _mm256_storeu_pd(c2, v02);
+                        _mm256_storeu_pd(c2.add(4), v12);
+                        _mm256_storeu_pd(c3, v03);
+                        _mm256_storeu_pd(c3.add(4), v13);
+                    }
+                    lj += 4;
+                }
+                while lj < jb {
+                    unsafe {
+                        let cj = c_out.as_mut_ptr().add((j0_blk + lj) * m + i);
+                        let (mut v0, mut v1) = if first_k {
+                            (_mm256_setzero_pd(), _mm256_setzero_pd())
+                        } else {
+                            (_mm256_loadu_pd(cj), _mm256_loadu_pd(cj.add(4)))
+                        };
+                        let bp = b_pack.0.as_ptr().add(lj * pb);
+                        let mut ap = a_pack.0.as_ptr();
+                        for lp in 0..pb {
+                            let vb = _mm256_broadcast_sd(&*bp.add(lp));
+                            v0 = _mm256_fmadd_pd(_mm256_load_pd(ap), vb, v0);
+                            v1 = _mm256_fmadd_pd(_mm256_load_pd(ap.add(4)), vb, v1);
+                            ap = ap.add(8);
+                        }
+                        _mm256_storeu_pd(cj, v0);
+                        _mm256_storeu_pd(cj.add(4), v1);
+                    }
+                    lj += 1;
+                }
+                i += 8;
             }
-            while lj < col_count {
-                let j = col_start + lj;
-                let bj = &b[j * k + p0..j * k + p0 + pb];
-                unsafe {
-                    let cj = c_out.as_mut_ptr().add(lj * m + i);
-                    let mut v0 = _mm256_loadu_pd(cj);
-                    let mut v1 = _mm256_loadu_pd(cj.add(4));
+
+            if i < m {
+                for lj in 0..jb {
+                    let j = j_abs + lj;
+                    let bj = &b[j * k + p0..j * k + p0 + pb];
+                    let cj = &mut c_out[(j0_blk + lj) * m..(j0_blk + lj + 1) * m];
+                    if first_k {
+                        cj[i..m].fill(0.0);
+                    }
                     for (lp, &bval) in bj.iter().enumerate() {
-                        let ap = a_pack.as_ptr().add(lp * 8);
-                        let vb = _mm256_set1_pd(bval);
-                        v0 = _mm256_fmadd_pd(_mm256_loadu_pd(ap), vb, v0);
-                        v1 = _mm256_fmadd_pd(_mm256_loadu_pd(ap.add(4)), vb, v1);
-                    }
-                    _mm256_storeu_pd(cj, v0);
-                    _mm256_storeu_pd(cj.add(4), v1);
-                }
-                lj += 1;
-            }
-            i += 8;
-        }
-
-        if i < m {
-            for lj in 0..col_count {
-                let j = col_start + lj;
-                let bj = &b[j * k + p0..j * k + p0 + pb];
-                let cj = &mut c_out[lj * m..lj * m + m];
-                for (lp, &bval) in bj.iter().enumerate() {
-                    let a_col = &a[(p0 + lp) * m..(p0 + lp) * m + m];
-                    for ii in i..m {
-                        cj[ii] += a_col[ii] * bval;
+                        let a_col = &a[(p0 + lp) * m..(p0 + lp) * m + m];
+                        for ii in i..m {
+                            cj[ii] += a_col[ii] * bval;
+                        }
                     }
                 }
             }
+            j0_blk += jb;
         }
         p0 += pb;
     }
@@ -2528,164 +2703,6 @@ fn matmul_cpu(
     c
 }
 
-/// L1-packed `16 x 4` AVX2 + FMA `f32` micro-kernel for root `f32` Cuppen merges (2× wider SIMD
-/// and 2× smaller cache footprint than `f64`, with zero power-of-2 L1D cache set aliasing).
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn matmul_cpu_f32_block_avx2(
-    m: usize,
-    k: usize,
-    a: &[f32],
-    b: &[f32],
-    col_start: usize,
-    col_count: usize,
-    c_out: &mut [f32],
-) {
-    use std::arch::x86_64::*;
-
-    const KB: usize = 64;
-    let mut a_pack = [0.0f32; 16 * KB];
-
-    let mut p0 = 0usize;
-    while p0 < k {
-        let pb = (k - p0).min(KB);
-
-        let mut i = 0usize;
-        while i + 16 <= m {
-            for lp in 0..pb {
-                let src = unsafe { a.as_ptr().add((p0 + lp) * m + i) };
-                let dst = unsafe { a_pack.as_mut_ptr().add(lp * 16) };
-                unsafe {
-                    _mm256_storeu_ps(dst, _mm256_loadu_ps(src));
-                    _mm256_storeu_ps(dst.add(8), _mm256_loadu_ps(src.add(8)));
-                }
-            }
-
-            let mut lj = 0usize;
-            while lj + 4 <= col_count {
-                let j0 = col_start + lj;
-                let b0 = &b[j0 * k + p0..j0 * k + p0 + pb];
-                let b1 = &b[(j0 + 1) * k + p0..(j0 + 1) * k + p0 + pb];
-                let b2 = &b[(j0 + 2) * k + p0..(j0 + 2) * k + p0 + pb];
-                let b3 = &b[(j0 + 3) * k + p0..(j0 + 3) * k + p0 + pb];
-
-                unsafe {
-                    let c0 = c_out.as_mut_ptr().add(lj * m + i);
-                    let c1 = c_out.as_mut_ptr().add((lj + 1) * m + i);
-                    let c2 = c_out.as_mut_ptr().add((lj + 2) * m + i);
-                    let c3 = c_out.as_mut_ptr().add((lj + 3) * m + i);
-
-                    let mut v00 = _mm256_loadu_ps(c0);
-                    let mut v10 = _mm256_loadu_ps(c0.add(8));
-                    let mut v01 = _mm256_loadu_ps(c1);
-                    let mut v11 = _mm256_loadu_ps(c1.add(8));
-                    let mut v02 = _mm256_loadu_ps(c2);
-                    let mut v12 = _mm256_loadu_ps(c2.add(8));
-                    let mut v03 = _mm256_loadu_ps(c3);
-                    let mut v13 = _mm256_loadu_ps(c3.add(8));
-
-                    for lp in 0..pb {
-                        let ap = a_pack.as_ptr().add(lp * 16);
-                        let va0 = _mm256_loadu_ps(ap);
-                        let va1 = _mm256_loadu_ps(ap.add(8));
-                        let vb0 = _mm256_set1_ps(b0[lp]);
-                        let vb1 = _mm256_set1_ps(b1[lp]);
-                        let vb2 = _mm256_set1_ps(b2[lp]);
-                        let vb3 = _mm256_set1_ps(b3[lp]);
-                        v00 = _mm256_fmadd_ps(va0, vb0, v00);
-                        v10 = _mm256_fmadd_ps(va1, vb0, v10);
-                        v01 = _mm256_fmadd_ps(va0, vb1, v01);
-                        v11 = _mm256_fmadd_ps(va1, vb1, v11);
-                        v02 = _mm256_fmadd_ps(va0, vb2, v02);
-                        v12 = _mm256_fmadd_ps(va1, vb2, v12);
-                        v03 = _mm256_fmadd_ps(va0, vb3, v03);
-                        v13 = _mm256_fmadd_ps(va1, vb3, v13);
-                    }
-
-                    _mm256_storeu_ps(c0, v00);
-                    _mm256_storeu_ps(c0.add(8), v10);
-                    _mm256_storeu_ps(c1, v01);
-                    _mm256_storeu_ps(c1.add(8), v11);
-                    _mm256_storeu_ps(c2, v02);
-                    _mm256_storeu_ps(c2.add(8), v12);
-                    _mm256_storeu_ps(c3, v03);
-                    _mm256_storeu_ps(c3.add(8), v13);
-                }
-                lj += 4;
-            }
-            while lj < col_count {
-                let j = col_start + lj;
-                let bj = &b[j * k + p0..j * k + p0 + pb];
-                unsafe {
-                    let cj = c_out.as_mut_ptr().add(lj * m + i);
-                    let mut v0 = _mm256_loadu_ps(cj);
-                    let mut v1 = _mm256_loadu_ps(cj.add(8));
-                    for (lp, &bval) in bj.iter().enumerate() {
-                        let ap = a_pack.as_ptr().add(lp * 16);
-                        let vb = _mm256_set1_ps(bval);
-                        v0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap), vb, v0);
-                        v1 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(8)), vb, v1);
-                    }
-                    _mm256_storeu_ps(cj, v0);
-                    _mm256_storeu_ps(cj.add(8), v1);
-                }
-                lj += 1;
-            }
-            i += 16;
-        }
-
-        if i < m {
-            for lj in 0..col_count {
-                let j = col_start + lj;
-                let bj = &b[j * k + p0..j * k + p0 + pb];
-                let cj = &mut c_out[lj * m..lj * m + m];
-                for (lp, &bval) in bj.iter().enumerate() {
-                    let a_col = &a[(p0 + lp) * m..(p0 + lp) * m + m];
-                    for ii in i..m {
-                        cj[ii] += a_col[ii] * bval;
-                    }
-                }
-            }
-        }
-        p0 += pb;
-    }
-}
-
-fn matmul_cpu_f32_block(
-    m: usize,
-    k: usize,
-    a: &[f32],
-    b: &[f32],
-    col_start: usize,
-    col_count: usize,
-    c_out: &mut [f32],
-) {
-    if m == 0 || k == 0 || col_count == 0 {
-        return;
-    }
-    #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-        // SAFETY: runtime feature check verified AVX2 + FMA support.
-        unsafe {
-            matmul_cpu_f32_block_avx2(m, k, a, b, col_start, col_count, c_out);
-        }
-        return;
-    }
-    for lj in 0..col_count {
-        let j = col_start + lj;
-        let b_col = &b[j * k..(j + 1) * k];
-        let c_col = &mut c_out[lj * m..(lj + 1) * m];
-        for (p, &bpj) in b_col.iter().enumerate() {
-            if bpj != 0.0 {
-                let a_col = &a[p * m..(p + 1) * m];
-                for i in 0..m {
-                    c_col[i] += a_col[i] * bpj;
-                }
-            }
-        }
-    }
-}
-
 /// Column-major CPU `f32` matrix multiply `C (m x n) = A (m x k) * B (k x n)`.
 fn matmul_cpu_f32(
     m: usize,
@@ -2699,17 +2716,22 @@ fn matmul_cpu_f32(
     if m == 0 || n == 0 || k == 0 {
         return c;
     }
-    if let Some(pool) = pool.filter(|p| p.n_workers > 1 && n >= 32 && m * n * k >= 65_536) {
-        let n_chunks = (pool.n_workers * 2).min(n / 8).max(1);
-        let cols_per = n.div_ceil(n_chunks);
-        pool.parallel_chunks_mut(&mut c, cols_per * m, |elem_start, chunk| {
-            let col_start = elem_start / m;
-            let col_count = chunk.len() / m;
-            matmul_cpu_f32_block(m, k, a, b, col_start, col_count, chunk);
-        });
-    } else {
-        matmul_cpu_f32_block(m, k, a, b, 0, n, &mut c);
-    }
+    gemm_cpu_f32(
+        Transpose::NoTrans,
+        Transpose::NoTrans,
+        m,
+        n,
+        k,
+        1.0,
+        a,
+        m,
+        b,
+        k,
+        0.0,
+        &mut c,
+        m,
+        pool,
+    );
     c
 }
 
@@ -2744,71 +2766,160 @@ unsafe fn gemm_cpu_f32_block_avx2(
 ) {
     use std::arch::x86_64::*;
 
+    #[repr(align(32))]
+    struct Align32<T>(T);
+
     let row_end = row_start + row_count;
-    // Scale or zero active sub-block of C once up front.
-    if beta == 0.0 {
-        for lj in 0..col_count {
-            let j = col_start + lj;
-            let r0 = if lower_only {
-                (j & !15).max(row_start)
-            } else {
-                row_start
-            };
-            if r0 < row_end {
-                unsafe {
-                    core::ptr::write_bytes(c_base.add(j * ldc + r0), 0, row_end - r0);
-                }
-            }
-        }
-    } else if beta != 1.0 {
-        let v_beta = _mm256_set1_ps(beta);
-        for lj in 0..col_count {
-            let j = col_start + lj;
-            let mut r = if lower_only {
-                j.max(row_start)
-            } else {
-                row_start
-            };
-            let col_ptr = unsafe { c_base.add(j * ldc) };
-            while r + 8 <= row_end {
-                unsafe {
-                    let ptr = col_ptr.add(r);
-                    _mm256_storeu_ps(ptr, _mm256_mul_ps(_mm256_loadu_ps(ptr), v_beta));
-                }
-                r += 8;
-            }
-            while r < row_end {
-                unsafe {
-                    *col_ptr.add(r) *= beta;
-                }
-                r += 1;
-            }
-        }
-    }
     if k == 0 || alpha == 0.0 {
+        if beta == 0.0 {
+            for lj in 0..col_count {
+                let j = col_start + lj;
+                let r0 = if lower_only {
+                    (j & !15).max(row_start)
+                } else {
+                    row_start
+                };
+                if r0 < row_end {
+                    unsafe {
+                        core::ptr::write_bytes(c_base.add(j * ldc + r0), 0, row_end - r0);
+                    }
+                }
+            }
+        } else if beta != 1.0 {
+            let v_beta = _mm256_set1_ps(beta);
+            for lj in 0..col_count {
+                let j = col_start + lj;
+                let mut r = if lower_only {
+                    j.max(row_start)
+                } else {
+                    row_start
+                };
+                let col_ptr = unsafe { c_base.add(j * ldc) };
+                while r + 8 <= row_end {
+                    unsafe {
+                        let ptr = col_ptr.add(r);
+                        _mm256_storeu_ps(ptr, _mm256_mul_ps(_mm256_loadu_ps(ptr), v_beta));
+                    }
+                    r += 8;
+                }
+                while r < row_end {
+                    unsafe {
+                        *col_ptr.add(r) *= beta;
+                    }
+                    r += 1;
+                }
+            }
+        }
         return;
     }
 
-    const KB: usize = 64;
-    const NB_MAX: usize = 64;
-    let nb = if lower_only { 32usize } else { NB_MAX };
-    let mut a_pack = [0.0f32; 16 * KB];
-    let mut b_pack = [0.0f32; NB_MAX * KB];
+    const KB: usize = 128;
+    const NB_MAX: usize = 48;
+    let nb = if lower_only { 16usize } else { NB_MAX };
+    let mut a_pack = Align32([0.0f32; 16 * KB]);
+    let mut b_pack = Align32([0.0f32; NB_MAX * KB]);
+    let v_beta = _mm256_set1_ps(beta);
 
     let mut p0 = 0usize;
     while p0 < k {
         let pb = (k - p0).min(KB);
+        let first_k = p0 == 0;
 
         let mut j0_blk = 0usize;
         while j0_blk < col_count {
             let jb = (col_count - j0_blk).min(nb);
             let j_abs = col_start + j0_blk;
-            // Pack `alpha * op(B)[p0..p0+pb, j_abs..j_abs+jb]` into contiguous `b_pack[lj * pb + lp]`.
-            if !trans_b {
-                for lj in 0..jb {
-                    let j = j_abs + lj;
+
+            // Pack `alpha * op(B)[p0..p0+pb, j_abs..j_abs+jb]` into 6-col, 4-col, and 1-col
+            // interleaved micro-panels for contiguous single-cache-line broadcasts.
+            let mut lj_p = 0usize;
+            while lj_p + 6 <= jb {
+                let off = lj_p * pb;
+                let j = j_abs + lj_p;
+                if !trans_b {
+                    let b0 = &b[j * ldb + p0..j * ldb + p0 + pb];
+                    let b1 = &b[(j + 1) * ldb + p0..(j + 1) * ldb + p0 + pb];
+                    let b2 = &b[(j + 2) * ldb + p0..(j + 2) * ldb + p0 + pb];
+                    let b3 = &b[(j + 3) * ldb + p0..(j + 3) * ldb + p0 + pb];
+                    let b4 = &b[(j + 4) * ldb + p0..(j + 4) * ldb + p0 + pb];
+                    let b5 = &b[(j + 5) * ldb + p0..(j + 5) * ldb + p0 + pb];
+                    if alpha == 1.0 {
+                        for lp in 0..pb {
+                            let dst = &mut b_pack.0[off + lp * 6..off + lp * 6 + 6];
+                            dst[0] = b0[lp];
+                            dst[1] = b1[lp];
+                            dst[2] = b2[lp];
+                            dst[3] = b3[lp];
+                            dst[4] = b4[lp];
+                            dst[5] = b5[lp];
+                        }
+                    } else {
+                        for lp in 0..pb {
+                            let dst = &mut b_pack.0[off + lp * 6..off + lp * 6 + 6];
+                            dst[0] = b0[lp] * alpha;
+                            dst[1] = b1[lp] * alpha;
+                            dst[2] = b2[lp] * alpha;
+                            dst[3] = b3[lp] * alpha;
+                            dst[4] = b4[lp] * alpha;
+                            dst[5] = b5[lp] * alpha;
+                        }
+                    }
+                } else {
+                    for lp in 0..pb {
+                        let base = (p0 + lp) * ldb + j;
+                        let dst = &mut b_pack.0[off + lp * 6..off + lp * 6 + 6];
+                        dst[0] = b[base] * alpha;
+                        dst[1] = b[base + 1] * alpha;
+                        dst[2] = b[base + 2] * alpha;
+                        dst[3] = b[base + 3] * alpha;
+                        dst[4] = b[base + 4] * alpha;
+                        dst[5] = b[base + 5] * alpha;
+                    }
+                }
+                lj_p += 6;
+            }
+            if lj_p + 4 <= jb {
+                let off = lj_p * pb;
+                let j = j_abs + lj_p;
+                if !trans_b {
+                    let b0 = &b[j * ldb + p0..j * ldb + p0 + pb];
+                    let b1 = &b[(j + 1) * ldb + p0..(j + 1) * ldb + p0 + pb];
+                    let b2 = &b[(j + 2) * ldb + p0..(j + 2) * ldb + p0 + pb];
+                    let b3 = &b[(j + 3) * ldb + p0..(j + 3) * ldb + p0 + pb];
+                    if alpha == 1.0 {
+                        for lp in 0..pb {
+                            let dst = &mut b_pack.0[off + lp * 4..off + lp * 4 + 4];
+                            dst[0] = b0[lp];
+                            dst[1] = b1[lp];
+                            dst[2] = b2[lp];
+                            dst[3] = b3[lp];
+                        }
+                    } else {
+                        for lp in 0..pb {
+                            let dst = &mut b_pack.0[off + lp * 4..off + lp * 4 + 4];
+                            dst[0] = b0[lp] * alpha;
+                            dst[1] = b1[lp] * alpha;
+                            dst[2] = b2[lp] * alpha;
+                            dst[3] = b3[lp] * alpha;
+                        }
+                    }
+                } else {
+                    for lp in 0..pb {
+                        let base = (p0 + lp) * ldb + j;
+                        let dst = &mut b_pack.0[off + lp * 4..off + lp * 4 + 4];
+                        dst[0] = b[base] * alpha;
+                        dst[1] = b[base + 1] * alpha;
+                        dst[2] = b[base + 2] * alpha;
+                        dst[3] = b[base + 3] * alpha;
+                    }
+                }
+                lj_p += 4;
+            }
+            while lj_p < jb {
+                let j = j_abs + lj_p;
+                let dst = &mut b_pack.0[lj_p * pb..(lj_p + 1) * pb];
+                if !trans_b {
                     let src = &b[j * ldb + p0..j * ldb + p0 + pb];
-                    let dst = &mut b_pack[lj * pb..(lj + 1) * pb];
                     if alpha == 1.0 {
                         dst.copy_from_slice(src);
                     } else {
@@ -2816,15 +2927,12 @@ unsafe fn gemm_cpu_f32_block_avx2(
                             dst[lp] = src[lp] * alpha;
                         }
                     }
-                }
-            } else {
-                for lj in 0..jb {
-                    let j = j_abs + lj;
-                    let dst = &mut b_pack[lj * pb..(lj + 1) * pb];
+                } else {
                     for lp in 0..pb {
                         dst[lp] = b[(p0 + lp) * ldb + j] * alpha;
                     }
                 }
+                lj_p += 1;
             }
 
             let mut i = if lower_only {
@@ -2836,15 +2944,15 @@ unsafe fn gemm_cpu_f32_block_avx2(
                 if !trans_a {
                     for lp in 0..pb {
                         let src = unsafe { a.as_ptr().add((p0 + lp) * lda + i) };
-                        let dst = unsafe { a_pack.as_mut_ptr().add(lp * 16) };
+                        let dst = unsafe { a_pack.0.as_mut_ptr().add(lp * 16) };
                         unsafe {
-                            _mm256_storeu_ps(dst, _mm256_loadu_ps(src));
-                            _mm256_storeu_ps(dst.add(8), _mm256_loadu_ps(src.add(8)));
+                            _mm256_store_ps(dst, _mm256_loadu_ps(src));
+                            _mm256_store_ps(dst.add(8), _mm256_loadu_ps(src.add(8)));
                         }
                     }
                 } else {
                     for lp in 0..pb {
-                        let dst = &mut a_pack[lp * 16..(lp + 1) * 16];
+                        let dst = &mut a_pack.0[lp * 16..(lp + 1) * 16];
                         for r in 0..16 {
                             dst[r] = a[(i + r) * lda + (p0 + lp)];
                         }
@@ -2852,34 +2960,157 @@ unsafe fn gemm_cpu_f32_block_avx2(
                 }
 
                 let mut lj = 0usize;
-                while lj + 4 <= jb {
-                    let b0 = &b_pack[lj * pb..(lj + 1) * pb];
-                    let b1 = &b_pack[(lj + 1) * pb..(lj + 2) * pb];
-                    let b2 = &b_pack[(lj + 2) * pb..(lj + 3) * pb];
-                    let b3 = &b_pack[(lj + 3) * pb..(lj + 4) * pb];
+                while lj + 6 <= jb {
+                    unsafe {
+                        let c0 = c_base.add((j_abs + lj) * ldc + i);
+                        let c1 = c_base.add((j_abs + lj + 1) * ldc + i);
+                        let c2 = c_base.add((j_abs + lj + 2) * ldc + i);
+                        let c3 = c_base.add((j_abs + lj + 3) * ldc + i);
+                        let c4 = c_base.add((j_abs + lj + 4) * ldc + i);
+                        let c5 = c_base.add((j_abs + lj + 5) * ldc + i);
+
+                        let (
+                            mut v00,
+                            mut v10,
+                            mut v01,
+                            mut v11,
+                            mut v02,
+                            mut v12,
+                            mut v03,
+                            mut v13,
+                            mut v04,
+                            mut v14,
+                            mut v05,
+                            mut v15,
+                        ) = if first_k && beta == 0.0 {
+                            let z = _mm256_setzero_ps();
+                            (z, z, z, z, z, z, z, z, z, z, z, z)
+                        } else if first_k && beta != 1.0 {
+                            (
+                                _mm256_mul_ps(_mm256_loadu_ps(c0), v_beta),
+                                _mm256_mul_ps(_mm256_loadu_ps(c0.add(8)), v_beta),
+                                _mm256_mul_ps(_mm256_loadu_ps(c1), v_beta),
+                                _mm256_mul_ps(_mm256_loadu_ps(c1.add(8)), v_beta),
+                                _mm256_mul_ps(_mm256_loadu_ps(c2), v_beta),
+                                _mm256_mul_ps(_mm256_loadu_ps(c2.add(8)), v_beta),
+                                _mm256_mul_ps(_mm256_loadu_ps(c3), v_beta),
+                                _mm256_mul_ps(_mm256_loadu_ps(c3.add(8)), v_beta),
+                                _mm256_mul_ps(_mm256_loadu_ps(c4), v_beta),
+                                _mm256_mul_ps(_mm256_loadu_ps(c4.add(8)), v_beta),
+                                _mm256_mul_ps(_mm256_loadu_ps(c5), v_beta),
+                                _mm256_mul_ps(_mm256_loadu_ps(c5.add(8)), v_beta),
+                            )
+                        } else {
+                            (
+                                _mm256_loadu_ps(c0),
+                                _mm256_loadu_ps(c0.add(8)),
+                                _mm256_loadu_ps(c1),
+                                _mm256_loadu_ps(c1.add(8)),
+                                _mm256_loadu_ps(c2),
+                                _mm256_loadu_ps(c2.add(8)),
+                                _mm256_loadu_ps(c3),
+                                _mm256_loadu_ps(c3.add(8)),
+                                _mm256_loadu_ps(c4),
+                                _mm256_loadu_ps(c4.add(8)),
+                                _mm256_loadu_ps(c5),
+                                _mm256_loadu_ps(c5.add(8)),
+                            )
+                        };
+
+                        let mut bp = b_pack.0.as_ptr().add(lj * pb);
+                        let mut ap = a_pack.0.as_ptr();
+                        for _ in 0..pb {
+                            let va0 = _mm256_load_ps(ap);
+                            let va1 = _mm256_load_ps(ap.add(8));
+                            let vb0 = _mm256_broadcast_ss(&*bp);
+                            v00 = _mm256_fmadd_ps(va0, vb0, v00);
+                            v10 = _mm256_fmadd_ps(va1, vb0, v10);
+                            let vb1 = _mm256_broadcast_ss(&*bp.add(1));
+                            v01 = _mm256_fmadd_ps(va0, vb1, v01);
+                            v11 = _mm256_fmadd_ps(va1, vb1, v11);
+                            let vb2 = _mm256_broadcast_ss(&*bp.add(2));
+                            v02 = _mm256_fmadd_ps(va0, vb2, v02);
+                            v12 = _mm256_fmadd_ps(va1, vb2, v12);
+                            let vb3 = _mm256_broadcast_ss(&*bp.add(3));
+                            v03 = _mm256_fmadd_ps(va0, vb3, v03);
+                            v13 = _mm256_fmadd_ps(va1, vb3, v13);
+                            let vb4 = _mm256_broadcast_ss(&*bp.add(4));
+                            v04 = _mm256_fmadd_ps(va0, vb4, v04);
+                            v14 = _mm256_fmadd_ps(va1, vb4, v14);
+                            let vb5 = _mm256_broadcast_ss(&*bp.add(5));
+                            v05 = _mm256_fmadd_ps(va0, vb5, v05);
+                            v15 = _mm256_fmadd_ps(va1, vb5, v15);
+                            ap = ap.add(16);
+                            bp = bp.add(6);
+                        }
+
+                        _mm256_storeu_ps(c0, v00);
+                        _mm256_storeu_ps(c0.add(8), v10);
+                        _mm256_storeu_ps(c1, v01);
+                        _mm256_storeu_ps(c1.add(8), v11);
+                        _mm256_storeu_ps(c2, v02);
+                        _mm256_storeu_ps(c2.add(8), v12);
+                        _mm256_storeu_ps(c3, v03);
+                        _mm256_storeu_ps(c3.add(8), v13);
+                        _mm256_storeu_ps(c4, v04);
+                        _mm256_storeu_ps(c4.add(8), v14);
+                        _mm256_storeu_ps(c5, v05);
+                        _mm256_storeu_ps(c5.add(8), v15);
+                    }
+                    lj += 6;
+                }
+                if lj + 4 <= jb {
                     unsafe {
                         let c0 = c_base.add((j_abs + lj) * ldc + i);
                         let c1 = c_base.add((j_abs + lj + 1) * ldc + i);
                         let c2 = c_base.add((j_abs + lj + 2) * ldc + i);
                         let c3 = c_base.add((j_abs + lj + 3) * ldc + i);
 
-                        let mut v00 = _mm256_loadu_ps(c0);
-                        let mut v10 = _mm256_loadu_ps(c0.add(8));
-                        let mut v01 = _mm256_loadu_ps(c1);
-                        let mut v11 = _mm256_loadu_ps(c1.add(8));
-                        let mut v02 = _mm256_loadu_ps(c2);
-                        let mut v12 = _mm256_loadu_ps(c2.add(8));
-                        let mut v03 = _mm256_loadu_ps(c3);
-                        let mut v13 = _mm256_loadu_ps(c3.add(8));
+                        let (
+                            mut v00,
+                            mut v10,
+                            mut v01,
+                            mut v11,
+                            mut v02,
+                            mut v12,
+                            mut v03,
+                            mut v13,
+                        ) = if first_k && beta == 0.0 {
+                            let z = _mm256_setzero_ps();
+                            (z, z, z, z, z, z, z, z)
+                        } else if first_k && beta != 1.0 {
+                            (
+                                _mm256_mul_ps(_mm256_loadu_ps(c0), v_beta),
+                                _mm256_mul_ps(_mm256_loadu_ps(c0.add(8)), v_beta),
+                                _mm256_mul_ps(_mm256_loadu_ps(c1), v_beta),
+                                _mm256_mul_ps(_mm256_loadu_ps(c1.add(8)), v_beta),
+                                _mm256_mul_ps(_mm256_loadu_ps(c2), v_beta),
+                                _mm256_mul_ps(_mm256_loadu_ps(c2.add(8)), v_beta),
+                                _mm256_mul_ps(_mm256_loadu_ps(c3), v_beta),
+                                _mm256_mul_ps(_mm256_loadu_ps(c3.add(8)), v_beta),
+                            )
+                        } else {
+                            (
+                                _mm256_loadu_ps(c0),
+                                _mm256_loadu_ps(c0.add(8)),
+                                _mm256_loadu_ps(c1),
+                                _mm256_loadu_ps(c1.add(8)),
+                                _mm256_loadu_ps(c2),
+                                _mm256_loadu_ps(c2.add(8)),
+                                _mm256_loadu_ps(c3),
+                                _mm256_loadu_ps(c3.add(8)),
+                            )
+                        };
 
-                        for lp in 0..pb {
-                            let ap = a_pack.as_ptr().add(lp * 16);
-                            let va0 = _mm256_loadu_ps(ap);
-                            let va1 = _mm256_loadu_ps(ap.add(8));
-                            let vb0 = _mm256_set1_ps(b0[lp]);
-                            let vb1 = _mm256_set1_ps(b1[lp]);
-                            let vb2 = _mm256_set1_ps(b2[lp]);
-                            let vb3 = _mm256_set1_ps(b3[lp]);
+                        let mut bp = b_pack.0.as_ptr().add(lj * pb);
+                        let mut ap = a_pack.0.as_ptr();
+                        for _ in 0..pb {
+                            let va0 = _mm256_load_ps(ap);
+                            let va1 = _mm256_load_ps(ap.add(8));
+                            let vb0 = _mm256_broadcast_ss(&*bp);
+                            let vb1 = _mm256_broadcast_ss(&*bp.add(1));
+                            let vb2 = _mm256_broadcast_ss(&*bp.add(2));
+                            let vb3 = _mm256_broadcast_ss(&*bp.add(3));
                             v00 = _mm256_fmadd_ps(va0, vb0, v00);
                             v10 = _mm256_fmadd_ps(va1, vb0, v10);
                             v01 = _mm256_fmadd_ps(va0, vb1, v01);
@@ -2888,6 +3119,8 @@ unsafe fn gemm_cpu_f32_block_avx2(
                             v12 = _mm256_fmadd_ps(va1, vb2, v12);
                             v03 = _mm256_fmadd_ps(va0, vb3, v03);
                             v13 = _mm256_fmadd_ps(va1, vb3, v13);
+                            ap = ap.add(16);
+                            bp = bp.add(4);
                         }
 
                         _mm256_storeu_ps(c0, v00);
@@ -2902,16 +3135,25 @@ unsafe fn gemm_cpu_f32_block_avx2(
                     lj += 4;
                 }
                 while lj < jb {
-                    let bj = &b_pack[lj * pb..(lj + 1) * pb];
                     unsafe {
                         let cj = c_base.add((j_abs + lj) * ldc + i);
-                        let mut v0 = _mm256_loadu_ps(cj);
-                        let mut v1 = _mm256_loadu_ps(cj.add(8));
-                        for (lp, &bval) in bj.iter().enumerate() {
-                            let ap = a_pack.as_ptr().add(lp * 16);
-                            let vb = _mm256_set1_ps(bval);
-                            v0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap), vb, v0);
-                            v1 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(8)), vb, v1);
+                        let (mut v0, mut v1) = if first_k && beta == 0.0 {
+                            (_mm256_setzero_ps(), _mm256_setzero_ps())
+                        } else if first_k && beta != 1.0 {
+                            (
+                                _mm256_mul_ps(_mm256_loadu_ps(cj), v_beta),
+                                _mm256_mul_ps(_mm256_loadu_ps(cj.add(8)), v_beta),
+                            )
+                        } else {
+                            (_mm256_loadu_ps(cj), _mm256_loadu_ps(cj.add(8)))
+                        };
+                        let bp = b_pack.0.as_ptr().add(lj * pb);
+                        let mut ap = a_pack.0.as_ptr();
+                        for lp in 0..pb {
+                            let vb = _mm256_broadcast_ss(&*bp.add(lp));
+                            v0 = _mm256_fmadd_ps(_mm256_load_ps(ap), vb, v0);
+                            v1 = _mm256_fmadd_ps(_mm256_load_ps(ap.add(8)), vb, v1);
+                            ap = ap.add(16);
                         }
                         _mm256_storeu_ps(cj, v0);
                         _mm256_storeu_ps(cj.add(8), v1);
@@ -2925,40 +3167,168 @@ unsafe fn gemm_cpu_f32_block_avx2(
                 if !trans_a {
                     for lp in 0..pb {
                         let src = unsafe { a.as_ptr().add((p0 + lp) * lda + i) };
-                        let dst = unsafe { a_pack.as_mut_ptr().add(lp * 8) };
+                        let dst = unsafe { a_pack.0.as_mut_ptr().add(lp * 8) };
                         unsafe {
-                            _mm256_storeu_ps(dst, _mm256_loadu_ps(src));
+                            _mm256_store_ps(dst, _mm256_loadu_ps(src));
                         }
                     }
                 } else {
                     for lp in 0..pb {
-                        let dst = &mut a_pack[lp * 8..(lp + 1) * 8];
+                        let dst = &mut a_pack.0[lp * 8..(lp + 1) * 8];
                         for r in 0..8 {
                             dst[r] = a[(i + r) * lda + (p0 + lp)];
                         }
                     }
                 }
-                for lj in 0..jb {
-                    let bj = &b_pack[lj * pb..(lj + 1) * pb];
+                let mut lj = 0usize;
+                while lj + 6 <= jb {
+                    unsafe {
+                        let c0 = c_base.add((j_abs + lj) * ldc + i);
+                        let c1 = c_base.add((j_abs + lj + 1) * ldc + i);
+                        let c2 = c_base.add((j_abs + lj + 2) * ldc + i);
+                        let c3 = c_base.add((j_abs + lj + 3) * ldc + i);
+                        let c4 = c_base.add((j_abs + lj + 4) * ldc + i);
+                        let c5 = c_base.add((j_abs + lj + 5) * ldc + i);
+                        let (mut v0, mut v1, mut v2, mut v3, mut v4, mut v5) =
+                            if first_k && beta == 0.0 {
+                                let z = _mm256_setzero_ps();
+                                (z, z, z, z, z, z)
+                            } else if first_k && beta != 1.0 {
+                                (
+                                    _mm256_mul_ps(_mm256_loadu_ps(c0), v_beta),
+                                    _mm256_mul_ps(_mm256_loadu_ps(c1), v_beta),
+                                    _mm256_mul_ps(_mm256_loadu_ps(c2), v_beta),
+                                    _mm256_mul_ps(_mm256_loadu_ps(c3), v_beta),
+                                    _mm256_mul_ps(_mm256_loadu_ps(c4), v_beta),
+                                    _mm256_mul_ps(_mm256_loadu_ps(c5), v_beta),
+                                )
+                            } else {
+                                (
+                                    _mm256_loadu_ps(c0),
+                                    _mm256_loadu_ps(c1),
+                                    _mm256_loadu_ps(c2),
+                                    _mm256_loadu_ps(c3),
+                                    _mm256_loadu_ps(c4),
+                                    _mm256_loadu_ps(c5),
+                                )
+                            };
+                        let mut bp = b_pack.0.as_ptr().add(lj * pb);
+                        let mut ap = a_pack.0.as_ptr();
+                        for _ in 0..pb {
+                            let va = _mm256_load_ps(ap);
+                            v0 = _mm256_fmadd_ps(va, _mm256_broadcast_ss(&*bp), v0);
+                            v1 = _mm256_fmadd_ps(va, _mm256_broadcast_ss(&*bp.add(1)), v1);
+                            v2 = _mm256_fmadd_ps(va, _mm256_broadcast_ss(&*bp.add(2)), v2);
+                            v3 = _mm256_fmadd_ps(va, _mm256_broadcast_ss(&*bp.add(3)), v3);
+                            v4 = _mm256_fmadd_ps(va, _mm256_broadcast_ss(&*bp.add(4)), v4);
+                            v5 = _mm256_fmadd_ps(va, _mm256_broadcast_ss(&*bp.add(5)), v5);
+                            ap = ap.add(8);
+                            bp = bp.add(6);
+                        }
+                        _mm256_storeu_ps(c0, v0);
+                        _mm256_storeu_ps(c1, v1);
+                        _mm256_storeu_ps(c2, v2);
+                        _mm256_storeu_ps(c3, v3);
+                        _mm256_storeu_ps(c4, v4);
+                        _mm256_storeu_ps(c5, v5);
+                    }
+                    lj += 6;
+                }
+                if lj + 4 <= jb {
+                    unsafe {
+                        let c0 = c_base.add((j_abs + lj) * ldc + i);
+                        let c1 = c_base.add((j_abs + lj + 1) * ldc + i);
+                        let c2 = c_base.add((j_abs + lj + 2) * ldc + i);
+                        let c3 = c_base.add((j_abs + lj + 3) * ldc + i);
+                        let (mut v0, mut v1, mut v2, mut v3) = if first_k && beta == 0.0 {
+                            let z = _mm256_setzero_ps();
+                            (z, z, z, z)
+                        } else if first_k && beta != 1.0 {
+                            (
+                                _mm256_mul_ps(_mm256_loadu_ps(c0), v_beta),
+                                _mm256_mul_ps(_mm256_loadu_ps(c1), v_beta),
+                                _mm256_mul_ps(_mm256_loadu_ps(c2), v_beta),
+                                _mm256_mul_ps(_mm256_loadu_ps(c3), v_beta),
+                            )
+                        } else {
+                            (
+                                _mm256_loadu_ps(c0),
+                                _mm256_loadu_ps(c1),
+                                _mm256_loadu_ps(c2),
+                                _mm256_loadu_ps(c3),
+                            )
+                        };
+                        let mut bp = b_pack.0.as_ptr().add(lj * pb);
+                        let mut ap = a_pack.0.as_ptr();
+                        for _ in 0..pb {
+                            let va = _mm256_load_ps(ap);
+                            v0 = _mm256_fmadd_ps(va, _mm256_broadcast_ss(&*bp), v0);
+                            v1 = _mm256_fmadd_ps(va, _mm256_broadcast_ss(&*bp.add(1)), v1);
+                            v2 = _mm256_fmadd_ps(va, _mm256_broadcast_ss(&*bp.add(2)), v2);
+                            v3 = _mm256_fmadd_ps(va, _mm256_broadcast_ss(&*bp.add(3)), v3);
+                            ap = ap.add(8);
+                            bp = bp.add(4);
+                        }
+                        _mm256_storeu_ps(c0, v0);
+                        _mm256_storeu_ps(c1, v1);
+                        _mm256_storeu_ps(c2, v2);
+                        _mm256_storeu_ps(c3, v3);
+                    }
+                    lj += 4;
+                }
+                while lj < jb {
                     unsafe {
                         let cj = c_base.add((j_abs + lj) * ldc + i);
-                        let mut v0 = _mm256_loadu_ps(cj);
-                        for (lp, &bval) in bj.iter().enumerate() {
-                            let ap = a_pack.as_ptr().add(lp * 8);
-                            v0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap), _mm256_set1_ps(bval), v0);
+                        let mut v0 = if first_k && beta == 0.0 {
+                            _mm256_setzero_ps()
+                        } else if first_k && beta != 1.0 {
+                            _mm256_mul_ps(_mm256_loadu_ps(cj), v_beta)
+                        } else {
+                            _mm256_loadu_ps(cj)
+                        };
+                        let bp = b_pack.0.as_ptr().add(lj * pb);
+                        let mut ap = a_pack.0.as_ptr();
+                        for lp in 0..pb {
+                            v0 = _mm256_fmadd_ps(
+                                _mm256_load_ps(ap),
+                                _mm256_broadcast_ss(&*bp.add(lp)),
+                                v0,
+                            );
+                            ap = ap.add(8);
                         }
                         _mm256_storeu_ps(cj, v0);
                     }
+                    lj += 1;
                 }
                 i += 8;
             }
 
             if i < row_end {
                 for lj in 0..jb {
-                    let bj = &b_pack[lj * pb..(lj + 1) * pb];
-                    let cj = unsafe { c_base.add((j_abs + lj) * ldc) };
+                    let j = j_abs + lj;
+                    let cj = unsafe { c_base.add(j * ldc) };
+                    if first_k {
+                        if beta == 0.0 {
+                            for ii in i..row_end {
+                                unsafe {
+                                    *cj.add(ii) = 0.0;
+                                }
+                            }
+                        } else if beta != 1.0 {
+                            for ii in i..row_end {
+                                unsafe {
+                                    *cj.add(ii) *= beta;
+                                }
+                            }
+                        }
+                    }
                     if !trans_a {
-                        for (lp, &bval) in bj.iter().enumerate() {
+                        for lp in 0..pb {
+                            let bval = if !trans_b {
+                                b[j * ldb + p0 + lp]
+                            } else {
+                                b[(p0 + lp) * ldb + j]
+                            } * alpha;
                             let a_col = &a[(p0 + lp) * lda..(p0 + lp) * lda + row_end];
                             for ii in i..row_end {
                                 unsafe {
@@ -2971,7 +3341,12 @@ unsafe fn gemm_cpu_f32_block_avx2(
                             let a_row = &a[ii * lda + p0..ii * lda + p0 + pb];
                             let mut acc = unsafe { *cj.add(ii) };
                             for lp in 0..pb {
-                                acc += a_row[lp] * bj[lp];
+                                let bval = if !trans_b {
+                                    b[j * ldb + p0 + lp]
+                                } else {
+                                    b[(p0 + lp) * ldb + j]
+                                } * alpha;
+                                acc += a_row[lp] * bval;
                             }
                             unsafe {
                                 *cj.add(ii) = acc;
@@ -3266,6 +3641,262 @@ pub(crate) fn gemm_cpu_f32_lower(
             );
         }
     }
+}
+
+/// Return a column stride `>= n` that avoids power-of-2 L1D cache-set aliasing (e.g. `512 -> 520`
+/// floats = `2080` bytes) while preserving 8-float (32-byte) AVX2 alignment.
+#[inline]
+pub(crate) fn padded_ld_f32(n: usize) -> usize {
+    if n >= 64 && n.is_multiple_of(64) {
+        n + 8
+    } else {
+        n
+    }
+}
+
+/// Cache-blocked (`16 x 16`) multi-core out-of-place transpose of column-major `f32` matrix
+/// `src (nrows x ncols, ld = ld_src)` into `dst (ncols x nrows, ld = ld_dst)`:
+/// `dst[c + r * ld_dst] = src[r + c * ld_src]`.
+pub(crate) fn transpose_cpu_f32(
+    src: &[f32],
+    ld_src: usize,
+    dst: &mut [f32],
+    ld_dst: usize,
+    nrows: usize,
+    ncols: usize,
+    pool: Option<&StedcPool>,
+) {
+    if nrows == 0 || ncols == 0 {
+        return;
+    }
+    const T: usize = 16;
+    let dst_ptr = dst.as_mut_ptr() as usize;
+    let do_row_strip = |r0: usize, r1: usize| {
+        let mut c0 = 0usize;
+        while c0 < ncols {
+            let c1 = (c0 + T).min(ncols);
+            for r in r0..r1 {
+                // SAFETY: distinct `r` strips own disjoint columns `r` of `dst`.
+                let dst_col = unsafe { (dst_ptr as *mut f32).add(r * ld_dst) };
+                for c in c0..c1 {
+                    unsafe {
+                        *dst_col.add(c) = src[r + c * ld_src];
+                    }
+                }
+            }
+            c0 = c1;
+        }
+    };
+    if let Some(pool) = pool.filter(|p| p.n_workers > 1 && nrows >= 64 && nrows * ncols >= 32_768) {
+        let n_tiles = nrows.div_ceil(T);
+        let tiles_per = n_tiles.div_ceil(pool.n_workers * 2).max(1);
+        let tasks = n_tiles.div_ceil(tiles_per);
+        pool.parallel_for(tasks, |ti| {
+            let r0 = ti * tiles_per * T;
+            let r1 = (r0 + tiles_per * T).min(nrows);
+            let mut rb = r0;
+            while rb < r1 {
+                let re = (rb + T).min(r1);
+                do_row_strip(rb, re);
+                rb = re;
+            }
+        });
+    } else {
+        let mut r0 = 0usize;
+        while r0 < nrows {
+            let r1 = (r0 + T).min(nrows);
+            do_row_strip(r0, r1);
+            r0 = r1;
+        }
+    }
+}
+
+/// Cache-blocked (`16 x 16`) multi-core lower-to-upper mirror of square submatrix
+/// `mat[0..m, 0..m]` (`ld = ld_mat`): `mat[c + r * ld_mat] = mat[r + c * ld_mat]` for `r > c`.
+pub(crate) fn mirror_lower_to_upper_cpu_f32(
+    mat: &mut [f32],
+    m: usize,
+    ld_mat: usize,
+    pool: Option<&StedcPool>,
+) {
+    if m <= 1 {
+        return;
+    }
+    const T: usize = 16;
+    let nt = m.div_ceil(T);
+    let mat_ptr = mat.as_mut_ptr() as usize;
+    let do_tile = |tc: usize, tr: usize| {
+        let c0 = tc * T;
+        let c1 = (c0 + T).min(m);
+        let r0 = tr * T;
+        let r1 = (r0 + T).min(m);
+        let ptr = mat_ptr as *mut f32;
+        if tr == tc {
+            for c in c0..c1 {
+                for r in (c + 1)..r1 {
+                    unsafe {
+                        *ptr.add(c + r * ld_mat) = *ptr.add(r + c * ld_mat);
+                    }
+                }
+            }
+        } else {
+            for c in c0..c1 {
+                for r in r0..r1 {
+                    unsafe {
+                        *ptr.add(c + r * ld_mat) = *ptr.add(r + c * ld_mat);
+                    }
+                }
+            }
+        }
+    };
+
+    if let Some(pool) = pool.filter(|p| p.n_workers > 1 && m >= 128) {
+        // Assign disjoint upper/lower tile pairs `(tc, tr)` (`tr >= tc`) in column-tile strips.
+        let total_tiles = nt * (nt + 1) / 2;
+        let tiles_per = total_tiles.div_ceil(pool.n_workers * 2).max(1);
+        let tasks = total_tiles.div_ceil(tiles_per);
+        pool.parallel_for(tasks, |ti| {
+            let t_start = ti * tiles_per;
+            let t_end = (t_start + tiles_per).min(total_tiles);
+            // Map linear upper-triangular tile index `idx` -> `(tc, tr)` with `0 <= tc <= tr < nt`.
+            let mut idx = t_start;
+            let mut tc = 0usize;
+            let mut acc = 0usize;
+            while tc < nt {
+                let cnt = nt - tc;
+                if idx < acc + cnt {
+                    break;
+                }
+                acc += cnt;
+                tc += 1;
+            }
+            let mut tr = tc + (idx - acc);
+            while idx < t_end {
+                do_tile(tc, tr);
+                idx += 1;
+                tr += 1;
+                if tr == nt {
+                    tc += 1;
+                    tr = tc;
+                }
+            }
+        });
+    } else {
+        for tc in 0..nt {
+            for tr in tc..nt {
+                do_tile(tc, tr);
+            }
+        }
+    }
+}
+
+/// Cache-blocked (`16 x 16`) multi-core exact symmetrization `mat <- 0.5 * (mat + mat^T)`
+/// for square `m x m` (`ld = ld_mat`) column-major `f32` matrix.
+pub(crate) fn symmetrize_cpu_f32(
+    mat: &mut [f32],
+    m: usize,
+    ld_mat: usize,
+    pool: Option<&StedcPool>,
+) {
+    if m <= 1 {
+        return;
+    }
+    const T: usize = 16;
+    let nt = m.div_ceil(T);
+    let mat_ptr = mat.as_mut_ptr() as usize;
+    let do_tile = |tc: usize, tr: usize| {
+        let c0 = tc * T;
+        let c1 = (c0 + T).min(m);
+        let r0 = tr * T;
+        let r1 = (r0 + T).min(m);
+        let ptr = mat_ptr as *mut f32;
+        if tr == tc {
+            for c in c0..c1 {
+                for r in (c + 1)..r1 {
+                    unsafe {
+                        let a = *ptr.add(r + c * ld_mat);
+                        let b = *ptr.add(c + r * ld_mat);
+                        let v = 0.5 * (a + b);
+                        *ptr.add(r + c * ld_mat) = v;
+                        *ptr.add(c + r * ld_mat) = v;
+                    }
+                }
+            }
+        } else {
+            for c in c0..c1 {
+                for r in r0..r1 {
+                    unsafe {
+                        let a = *ptr.add(r + c * ld_mat);
+                        let b = *ptr.add(c + r * ld_mat);
+                        let v = 0.5 * (a + b);
+                        *ptr.add(r + c * ld_mat) = v;
+                        *ptr.add(c + r * ld_mat) = v;
+                    }
+                }
+            }
+        }
+    };
+
+    if let Some(pool) = pool.filter(|p| p.n_workers > 1 && m >= 128) {
+        let total_tiles = nt * (nt + 1) / 2;
+        let tiles_per = total_tiles.div_ceil(pool.n_workers * 2).max(1);
+        let tasks = total_tiles.div_ceil(tiles_per);
+        pool.parallel_for(tasks, |ti| {
+            let t_start = ti * tiles_per;
+            let t_end = (t_start + tiles_per).min(total_tiles);
+            let mut idx = t_start;
+            let mut tc = 0usize;
+            let mut acc = 0usize;
+            while tc < nt {
+                let cnt = nt - tc;
+                if idx < acc + cnt {
+                    break;
+                }
+                acc += cnt;
+                tc += 1;
+            }
+            let mut tr = tc + (idx - acc);
+            while idx < t_end {
+                do_tile(tc, tr);
+                idx += 1;
+                tr += 1;
+                if tr == nt {
+                    tc += 1;
+                    tr = tc;
+                }
+            }
+        });
+    } else {
+        for tc in 0..nt {
+            for tr in tc..nt {
+                do_tile(tc, tr);
+            }
+        }
+    }
+}
+
+/// Compact a padded column-major `n x n` matrix (`ld >= n`) into a contiguous `n x n` `Vec<f32>`.
+fn compact_padded_col_major_f32(src: &[f32], n: usize, ld: usize, pool: &StedcPool) -> Vec<f32> {
+    if ld == n {
+        return src[..n * n].to_vec();
+    }
+    let mut dst = vec![0.0f32; n * n];
+    if pool.n_workers > 1 && n >= 128 {
+        let cols_per = n.div_ceil(pool.n_workers * 2).max(8);
+        pool.parallel_chunks_mut(&mut dst, cols_per * n, |elem_start, chunk| {
+            let c0 = elem_start / n;
+            let cnt = chunk.len() / n;
+            for lc in 0..cnt {
+                let c = c0 + lc;
+                chunk[lc * n..(lc + 1) * n].copy_from_slice(&src[c * ld..c * ld + n]);
+            }
+        });
+    } else {
+        for c in 0..n {
+            dst[c * n..(c + 1) * n].copy_from_slice(&src[c * ld..c * ld + n]);
+        }
+    }
+    dst
 }
 
 /// Build permuted block-diagonal `Q_p (n x n)` directly in GPU VRAM from child eigenvector
@@ -3697,6 +4328,34 @@ unsafe fn compute_loewner_z_chunk_avx2(
         let mut v_prod = v_one;
 
         let mut r = 0usize;
+        while r + 16 <= j {
+            unsafe {
+                let n0 = _mm256_add_pd(
+                    _mm256_sub_pd(_mm256_loadu_pd(rdp.add(r)), v_dj),
+                    _mm256_loadu_pd(rtp.add(r)),
+                );
+                let d0 = _mm256_sub_pd(_mm256_loadu_pd(dp.add(r)), v_dj);
+                let n1 = _mm256_add_pd(
+                    _mm256_sub_pd(_mm256_loadu_pd(rdp.add(r + 4)), v_dj),
+                    _mm256_loadu_pd(rtp.add(r + 4)),
+                );
+                let d1 = _mm256_sub_pd(_mm256_loadu_pd(dp.add(r + 4)), v_dj);
+                let n2 = _mm256_add_pd(
+                    _mm256_sub_pd(_mm256_loadu_pd(rdp.add(r + 8)), v_dj),
+                    _mm256_loadu_pd(rtp.add(r + 8)),
+                );
+                let d2 = _mm256_sub_pd(_mm256_loadu_pd(dp.add(r + 8)), v_dj);
+                let n3 = _mm256_add_pd(
+                    _mm256_sub_pd(_mm256_loadu_pd(rdp.add(r + 12)), v_dj),
+                    _mm256_loadu_pd(rtp.add(r + 12)),
+                );
+                let d3 = _mm256_sub_pd(_mm256_loadu_pd(dp.add(r + 12)), v_dj);
+                let num = _mm256_mul_pd(_mm256_mul_pd(n0, n1), _mm256_mul_pd(n2, n3));
+                let den = _mm256_mul_pd(_mm256_mul_pd(d0, d1), _mm256_mul_pd(d2, d3));
+                v_prod = _mm256_mul_pd(v_prod, _mm256_div_pd(num, den));
+            }
+            r += 16;
+        }
         while r + 4 <= j {
             unsafe {
                 let rd = _mm256_loadu_pd(rdp.add(r));
@@ -3714,6 +4373,34 @@ unsafe fn compute_loewner_z_chunk_avx2(
         }
 
         let mut r2 = j + 1;
+        while r2 + 16 <= k {
+            unsafe {
+                let n0 = _mm256_add_pd(
+                    _mm256_sub_pd(_mm256_loadu_pd(rdp.add(r2 - 1)), v_dj),
+                    _mm256_loadu_pd(rtp.add(r2 - 1)),
+                );
+                let d0 = _mm256_sub_pd(_mm256_loadu_pd(dp.add(r2)), v_dj);
+                let n1 = _mm256_add_pd(
+                    _mm256_sub_pd(_mm256_loadu_pd(rdp.add(r2 + 3)), v_dj),
+                    _mm256_loadu_pd(rtp.add(r2 + 3)),
+                );
+                let d1 = _mm256_sub_pd(_mm256_loadu_pd(dp.add(r2 + 4)), v_dj);
+                let n2 = _mm256_add_pd(
+                    _mm256_sub_pd(_mm256_loadu_pd(rdp.add(r2 + 7)), v_dj),
+                    _mm256_loadu_pd(rtp.add(r2 + 7)),
+                );
+                let d2 = _mm256_sub_pd(_mm256_loadu_pd(dp.add(r2 + 8)), v_dj);
+                let n3 = _mm256_add_pd(
+                    _mm256_sub_pd(_mm256_loadu_pd(rdp.add(r2 + 11)), v_dj),
+                    _mm256_loadu_pd(rtp.add(r2 + 11)),
+                );
+                let d3 = _mm256_sub_pd(_mm256_loadu_pd(dp.add(r2 + 12)), v_dj);
+                let num = _mm256_mul_pd(_mm256_mul_pd(n0, n1), _mm256_mul_pd(n2, n3));
+                let den = _mm256_mul_pd(_mm256_mul_pd(d0, d1), _mm256_mul_pd(d2, d3));
+                v_prod = _mm256_mul_pd(v_prod, _mm256_div_pd(num, den));
+            }
+            r2 += 16;
+        }
         while r2 + 4 <= k {
             unsafe {
                 let rd = _mm256_loadu_pd(rdp.add(r2 - 1));
@@ -5766,28 +6453,24 @@ pub fn syevd<F: Float + CubeElement + num_traits::Float>(
     syevd_impl(client, job, uplo, a, None)
 }
 
-/// Host-resident multi-core AVX2 two-stage symmetric eigensolver (`f32`, `n <= 512`), shared by
-/// low-CU iGPU hybrid [`syevd`] and [`sygvd`] paths to avoid redundant GPU uploads/downloads.
-fn syevd_cpu_f32_host<F: Float + CubeElement + num_traits::Float>(
+/// Shared Stage-2 (`sb2st`) + `stedc` + `ormsb` + `ormqr` tail for host-resident multi-core AVX2
+/// `f32` symmetric eigensolvers (`n <= 512`). When `job == EigJob::ValuesAndVectors`, returns
+/// eigenvectors with column stride `out_ld` (`>= n`).
+#[allow(clippy::too_many_arguments)]
+fn syevd_cpu_f32_finish<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
     job: EigJob,
-    uplo: Uplo,
-    a_host_f32: &[f32],
+    band_host: &[f32],
+    panels: &[crate::two_stage::CpuSy2sbPanel],
     n: usize,
+    out_ld: usize,
+    prof: bool,
+    t_sy2sb: f64,
 ) -> Result<(Vec<f64>, Option<Vec<f32>>)> {
-    let prof = crate::two_stage::spectral_profile_on();
-    let t_sy2sb_0 = std::time::Instant::now();
-    let (band_host, panels) = crate::two_stage::sy2sb_cpu_f32(a_host_f32, n, uplo);
-    let t_sy2sb = if prof {
-        t_sy2sb_0.elapsed().as_secs_f64() * 1e3
-    } else {
-        0.0
-    };
-
     let b = crate::two_stage::TWO_STAGE_BAND;
     let t_sb2st_0 = std::time::Instant::now();
     let (d_f64, e_f64, bt) =
-        crate::two_stage::sb2st_cpu(&band_host, n, b, job == EigJob::ValuesAndVectors);
+        crate::two_stage::sb2st_cpu(band_host, n, b, job == EigJob::ValuesAndVectors);
     let t_sb2st = if prof {
         t_sb2st_0.elapsed().as_secs_f64() * 1e3
     } else {
@@ -5823,9 +6506,25 @@ fn syevd_cpu_f32_host<F: Float + CubeElement + num_traits::Float>(
             };
 
             let t_ormsb_0 = std::time::Instant::now();
-            if let Some(ref back) = bt {
-                crate::two_stage::ormsb_cpu_f32(back, &mut q_f32, n, n);
-            }
+            let mut q_out = if out_ld > n {
+                let mut q_pad = vec![0.0f32; out_ld * n];
+                if let Some(ref back) = bt {
+                    crate::two_stage::ormsb_cpu_f32_to_padded(
+                        back, &q_f32, n, &mut q_pad, out_ld, n,
+                    );
+                } else {
+                    for c in 0..n {
+                        q_pad[c * out_ld..c * out_ld + n]
+                            .copy_from_slice(&q_f32[c * n..(c + 1) * n]);
+                    }
+                }
+                q_pad
+            } else {
+                if let Some(ref back) = bt {
+                    crate::two_stage::ormsb_cpu_f32(back, &mut q_f32, n, n);
+                }
+                q_f32
+            };
             let t_ormsb = if prof {
                 t_ormsb_0.elapsed().as_secs_f64() * 1e3
             } else {
@@ -5833,7 +6532,7 @@ fn syevd_cpu_f32_host<F: Float + CubeElement + num_traits::Float>(
             };
 
             let t_ormqr_0 = std::time::Instant::now();
-            crate::two_stage::ormqr_cpu_f32(&panels, &mut q_f32, n);
+            crate::two_stage::ormqr_cpu_f32(panels, &mut q_out, n, out_ld);
             if prof {
                 let t_ormqr = t_ormqr_0.elapsed().as_secs_f64() * 1e3;
                 let tot = t_sy2sb + t_sb2st + t_stedc + t_ormsb + t_ormqr;
@@ -5841,9 +6540,52 @@ fn syevd_cpu_f32_host<F: Float + CubeElement + num_traits::Float>(
                     "[SPECTRAL_PROFILE] syevd_cpu_f32_host(n={n}): sum={tot:.3}ms | sy2sb={t_sy2sb:.3} sb2st={t_sb2st:.3} stedc={t_stedc:.3} ormsb={t_ormsb:.3} ormqr={t_ormqr:.3}",
                 );
             }
-            Ok((vals, Some(q_f32)))
+            Ok((vals, Some(q_out)))
         }
     }
+}
+
+/// Host-resident multi-core AVX2 two-stage symmetric eigensolver (`f32`, `n <= 512`), reading
+/// triangle `uplo` of `a_host_f32` (`ld_a x n`).
+fn syevd_cpu_f32_host<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    job: EigJob,
+    uplo: Uplo,
+    a_host_f32: &[f32],
+    ld_a: usize,
+    n: usize,
+    out_ld: usize,
+) -> Result<(Vec<f64>, Option<Vec<f32>>)> {
+    let prof = crate::two_stage::spectral_profile_on();
+    let t_sy2sb_0 = std::time::Instant::now();
+    let (band_host, panels) = crate::two_stage::sy2sb_cpu_f32(a_host_f32, ld_a, n, uplo);
+    let t_sy2sb = if prof {
+        t_sy2sb_0.elapsed().as_secs_f64() * 1e3
+    } else {
+        0.0
+    };
+    syevd_cpu_f32_finish::<F>(client, job, &band_host, &panels, n, out_ld, prof, t_sy2sb)
+}
+
+/// Host-resident multi-core AVX2 two-stage symmetric eigensolver (`f32`, `n <= 512`) operating
+/// in-place on an already-symmetrized `work` matrix (`ld x n`).
+fn syevd_cpu_f32_host_in_place<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    job: EigJob,
+    work: &mut [f32],
+    n: usize,
+    ld: usize,
+    out_ld: usize,
+) -> Result<(Vec<f64>, Option<Vec<f32>>)> {
+    let prof = crate::two_stage::spectral_profile_on();
+    let t_sy2sb_0 = std::time::Instant::now();
+    let (band_host, panels) = crate::two_stage::sy2sb_cpu_f32_in_place(work, n, ld);
+    let t_sy2sb = if prof {
+        t_sy2sb_0.elapsed().as_secs_f64() * 1e3
+    } else {
+        0.0
+    };
+    syevd_cpu_f32_finish::<F>(client, job, &band_host, &panels, n, out_ld, prof, t_sy2sb)
 }
 
 fn syevd_impl<F: Float + CubeElement + num_traits::Float>(
@@ -5904,21 +6646,31 @@ fn syevd_impl<F: Float + CubeElement + num_traits::Float>(
             let _ = crate::context::sync_device(client);
         }
         let t_all = std::time::Instant::now();
-        let a_host_f = a.to_col_major_vec(client)?;
+        let a_bytes = client
+            .read_one(a.handle().clone())
+            .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
         if let Some(status) = deferred_potrf_check {
             status.check(client)?;
         }
-        let a_host_f32 = f32::from_bytes(F::as_bytes(&a_host_f));
+        let ld_a = a.ld();
+        let a_host_f32 = f32::from_bytes(&a_bytes);
         let t_d2h = if prof {
             t_all.elapsed().as_secs_f64() * 1e3
         } else {
             0.0
         };
 
-        let (vals, q_opt) = syevd_cpu_f32_host::<F>(client, job, uplo, a_host_f32, n)?;
+        let ldq = padded_ld_f32(n);
+        let (vals, q_opt) = syevd_cpu_f32_host::<F>(client, job, uplo, a_host_f32, ld_a, n, ldq)?;
         let t_h2d_0 = std::time::Instant::now();
+        let pool = stedc_pool();
         let q_dev = q_opt.map(|q_f32| {
-            let q_h = client.create_from_slice(f32::as_bytes(&q_f32));
+            let q_h = if ldq == n {
+                client.create_from_slice(f32::as_bytes(&q_f32))
+            } else {
+                let compact = compact_padded_col_major_f32(&q_f32, n, ldq, pool);
+                client.create_from_slice(f32::as_bytes(&compact))
+            };
             DenseMatrix::from_raw_handle(q_h, n, n)
         });
         if prof {
@@ -6294,78 +7046,194 @@ fn symmetrize_average_kernel<F: Float>(src: &[F], dst: &mut [F], n_u32: u32) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+struct F32x8Align([f32; 8]);
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn potrf_right_trsm_16rows_avx2(
+    l_ptr: *mut f32,
+    ld: usize,
+    r_base: usize,
+    k: usize,
+    jb: usize,
+    l11_rm: &[f32],
+    inv_diag: &[f32],
+    l21_t_ptr: *mut f32,
+    r0: usize,
+) {
+    use core::arch::x86_64::*;
+    let mut tmp0 = [F32x8Align([0.0f32; 8]); 64];
+    let mut tmp1 = [F32x8Align([0.0f32; 8]); 64];
+    for j in 0..jb {
+        unsafe {
+            let dst = l_ptr.add(r_base + (k + j) * ld);
+            let mut a0 = _mm256_loadu_ps(dst);
+            let mut a1 = _mm256_loadu_ps(dst.add(8));
+            let row_off = j * jb;
+            for p in 0..j {
+                let ljp = _mm256_broadcast_ss(&*l11_rm.as_ptr().add(row_off + p));
+                a0 = _mm256_fnmadd_ps(ljp, _mm256_load_ps(tmp0[p].0.as_ptr()), a0);
+                a1 = _mm256_fnmadd_ps(ljp, _mm256_load_ps(tmp1[p].0.as_ptr()), a1);
+            }
+            let inv = _mm256_broadcast_ss(&*inv_diag.as_ptr().add(j));
+            a0 = _mm256_mul_ps(a0, inv);
+            a1 = _mm256_mul_ps(a1, inv);
+            _mm256_storeu_ps(dst, a0);
+            _mm256_storeu_ps(dst.add(8), a1);
+            _mm256_store_ps(tmp0[j].0.as_mut_ptr(), a0);
+            _mm256_store_ps(tmp1[j].0.as_mut_ptr(), a1);
+        }
+    }
+    for dr in 0..8 {
+        unsafe {
+            let col_dst = l21_t_ptr.add((r0 + dr) * jb);
+            for j in 0..jb {
+                *col_dst.add(j) = tmp0[j].0[dr];
+            }
+        }
+    }
+    for dr in 0..8 {
+        unsafe {
+            let col_dst = l21_t_ptr.add((r0 + 8 + dr) * jb);
+            for j in 0..jb {
+                *col_dst.add(j) = tmp1[j].0[dr];
+            }
+        }
+    }
+}
+
 /// Blocked multi-core AVX2 in-place lower Cholesky factorization `B = L L^T` (`f32`, column-major,
-/// `n x n`, `ld = n`), zeroing the strict upper triangle on exit.
-fn potrf_lower_cpu_f32(l: &mut [f32], n: usize, pool: &StedcPool) -> Result<()> {
-    const NB: usize = 32;
+/// `n x n`, `ld >= n`), zeroing the strict upper triangle on exit.
+fn potrf_lower_cpu_f32(l: &mut [f32], n: usize, ld: usize, pool: &StedcPool) -> Result<()> {
+    const NB: usize = 64;
     let mut l21_t = vec![0.0f32; NB * n];
+    let mut p_f64 = [0.0f64; NB * NB];
+    let mut l11_rm = [0.0f32; NB * NB];
+    let mut inv_diag = [0.0f32; NB];
+    let use_avx2 = has_avx2_fma();
 
     let mut k = 0usize;
     while k < n {
         let jb = (n - k).min(NB);
 
-        // 1. Panel Cholesky on L[k..k+jb, k..k+jb] in f64 for maximum pivot accuracy.
+        // 1. Panel Cholesky on L[k..k+jb, k..k+jb] in contiguous stack buffer (`f64` accuracy).
         for j in 0..jb {
-            let mut sum = l[(k + j) + (k + j) * n] as f64;
+            let col_off = (k + j) * ld + k;
+            for i in j..jb {
+                p_f64[i + j * jb] = l[col_off + i] as f64;
+            }
+        }
+        for j in 0..jb {
+            let mut sum = p_f64[j + j * jb];
             for p in 0..j {
-                let v = l[(k + j) + (k + p) * n] as f64;
+                let v = p_f64[j + p * jb];
                 sum -= v * v;
             }
             if sum <= 0.0 || sum.is_nan() {
                 return Err(LibreSparseError::NotPositiveDefinite { pivot: k + j + 1 });
             }
             let diag = sum.sqrt();
-            let inv_diag = 1.0 / diag;
-            l[(k + j) + (k + j) * n] = diag as f32;
+            let inv_d = 1.0 / diag;
+            p_f64[j + j * jb] = diag;
+            inv_diag[j] = inv_d as f32;
+            l11_rm[j * jb + j] = diag as f32;
+            for p in 0..j {
+                l11_rm[j * jb + p] = p_f64[j + p * jb] as f32;
+            }
             for i in (j + 1)..jb {
-                let mut s = l[(k + i) + (k + j) * n] as f64;
+                let mut s = p_f64[i + j * jb];
                 for p in 0..j {
-                    s -= (l[(k + i) + (k + p) * n] as f64) * (l[(k + j) + (k + p) * n] as f64);
+                    s -= p_f64[i + p * jb] * p_f64[j + p * jb];
                 }
-                l[(k + i) + (k + j) * n] = (s * inv_diag) as f32;
+                p_f64[i + j * jb] = s * inv_d;
+            }
+        }
+        for j in 0..jb {
+            let col_off = (k + j) * ld + k;
+            for i in j..jb {
+                l[col_off + i] = p_f64[i + j * jb] as f32;
             }
         }
 
         let next_k = k + jb;
         if next_k < n {
             let m_rem = n - next_k;
-            // 2. Panel right TRSM: L21 <- L21 * L11^{-T}.
-            for j in 0..jb {
-                let inv_diag = 1.0f32 / l[(k + j) + (k + j) * n];
-                let dst_off = next_k + (k + j) * n;
-                for p in 0..j {
-                    let ljp = l[(k + j) + (k + p) * n];
-                    if ljp != 0.0 {
-                        let src_off = next_k + (k + p) * n;
-                        for r in 0..m_rem {
-                            l[dst_off + r] -= ljp * l[src_off + r];
+            // 2. Parallel AVX2 row-strip right TRSM: L21 <- L21 * L11^{-T}, fused with l21_t pack.
+            let l_ptr = l.as_mut_ptr() as usize;
+            let l21_t_ptr = l21_t.as_mut_ptr() as usize;
+            let l11_ref = &l11_rm[..jb * jb];
+            let inv_ref = &inv_diag[..jb];
+            let do_rows = |r_start: usize, r_end: usize| {
+                let lp = l_ptr as *mut f32;
+                let tp = l21_t_ptr as *mut f32;
+                let mut r0 = r_start;
+                #[cfg(target_arch = "x86_64")]
+                if use_avx2 {
+                    while r0 + 16 <= r_end {
+                        // SAFETY: distinct row strips `[r_start..r_end]` own disjoint rows of
+                        // `L[next_k.., k..k+jb]` and disjoint columns of `l21_t`.
+                        unsafe {
+                            potrf_right_trsm_16rows_avx2(
+                                lp,
+                                ld,
+                                next_k + r0,
+                                k,
+                                jb,
+                                l11_ref,
+                                inv_ref,
+                                tp,
+                                r0,
+                            );
+                        }
+                        r0 += 16;
+                    }
+                }
+                let _ = use_avx2;
+                for r in r0..r_end {
+                    let mut row_tmp = [0.0f32; NB];
+                    for j in 0..jb {
+                        let mut sum = unsafe { *lp.add(next_k + r + (k + j) * ld) };
+                        let row_off = j * jb;
+                        for p in 0..j {
+                            sum -= l11_ref[row_off + p] * row_tmp[p];
+                        }
+                        let val = sum * inv_ref[j];
+                        row_tmp[j] = val;
+                        unsafe {
+                            *lp.add(next_k + r + (k + j) * ld) = val;
+                            *tp.add(r * jb + j) = val;
                         }
                     }
                 }
-                for r in 0..m_rem {
-                    l[dst_off + r] *= inv_diag;
-                }
+            };
+            if pool.n_workers > 1 && m_rem >= 64 {
+                let rows_per = m_rem.div_ceil(pool.n_workers).next_multiple_of(16).max(16);
+                let tasks = m_rem.div_ceil(rows_per);
+                pool.parallel_for(tasks, |ti| {
+                    let r_start = ti * rows_per;
+                    let r_end = (r_start + rows_per).min(m_rem);
+                    do_rows(r_start, r_end);
+                });
+            } else {
+                do_rows(0, m_rem);
             }
 
             // 3. Trailing lower-triangle SYRK: L22 <- L22 - L21 * L21^T.
-            for p in 0..jb {
-                let col = &l[next_k + (k + p) * n..next_k + (k + p) * n + m_rem];
-                for r in 0..m_rem {
-                    l21_t[p + r * jb] = col[r];
-                }
-            }
-            let (l_left, l_right) = l.split_at_mut(next_k * n);
+            let (l_left, l_right) = l.split_at_mut(next_k * ld);
             gemm_cpu_f32_lower(
                 m_rem,
                 jb,
                 -1.0,
-                &l_left[next_k + k * n..],
-                n,
+                &l_left[next_k + k * ld..],
+                ld,
                 &l21_t[..jb * m_rem],
                 jb,
                 1.0,
                 &mut l_right[next_k..],
-                n,
+                ld,
                 Some(pool),
             );
         }
@@ -6375,43 +7243,194 @@ fn potrf_lower_cpu_f32(l: &mut [f32], n: usize, pool: &StedcPool) -> Result<()> 
 
     // Zero strict upper triangle so `l` can be multiplied directly as a dense factor (`ITYPE = 2, 3`).
     for c in 1..n {
-        l[c * n..c * n + c].fill(0.0);
+        l[c * ld..c * ld + c].fill(0.0);
     }
     Ok(())
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn trsm_diag_notrans_16cols_avx2(
+    l11_rm: &[f32],
+    inv_diag: &[f32],
+    jb: usize,
+    b_ptr: *mut f32,
+    ld_b: usize,
+    k: usize,
+    bt_ptr: *mut f32,
+    j0: usize,
+) {
+    use core::arch::x86_64::*;
+    let mut b0 = [F32x8Align([0.0f32; 8]); 64];
+    let mut b1 = [F32x8Align([0.0f32; 8]); 64];
+    for lane in 0..8 {
+        unsafe {
+            let col0 = b_ptr.add((j0 + lane) * ld_b + k);
+            let col1 = b_ptr.add((j0 + 8 + lane) * ld_b + k);
+            for i in 0..jb {
+                b0[i].0[lane] = *col0.add(i);
+                b1[i].0[lane] = *col1.add(i);
+            }
+        }
+    }
+    for i in 0..jb {
+        unsafe {
+            let mut s0 = _mm256_load_ps(b0[i].0.as_ptr());
+            let mut s1 = _mm256_load_ps(b1[i].0.as_ptr());
+            let row_off = i * jb;
+            for p in 0..i {
+                let lip = _mm256_broadcast_ss(&*l11_rm.as_ptr().add(row_off + p));
+                s0 = _mm256_fnmadd_ps(lip, _mm256_load_ps(b0[p].0.as_ptr()), s0);
+                s1 = _mm256_fnmadd_ps(lip, _mm256_load_ps(b1[p].0.as_ptr()), s1);
+            }
+            let inv = _mm256_broadcast_ss(&*inv_diag.as_ptr().add(i));
+            _mm256_store_ps(b0[i].0.as_mut_ptr(), _mm256_mul_ps(s0, inv));
+            _mm256_store_ps(b1[i].0.as_mut_ptr(), _mm256_mul_ps(s1, inv));
+        }
+    }
+    for lane in 0..8 {
+        unsafe {
+            let col0 = b_ptr.add((j0 + lane) * ld_b + k);
+            let col1 = b_ptr.add((j0 + 8 + lane) * ld_b + k);
+            let bt0 = bt_ptr.add((j0 + lane) * jb);
+            let bt1 = bt_ptr.add((j0 + 8 + lane) * jb);
+            for i in 0..jb {
+                let v0 = b0[i].0[lane];
+                let v1 = b1[i].0[lane];
+                *col0.add(i) = v0;
+                *bt0.add(i) = v0;
+                *col1.add(i) = v1;
+                *bt1.add(i) = v1;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn trsm_diag_trans_16cols_avx2(
+    l11_trm: &[f32],
+    inv_diag: &[f32],
+    jb: usize,
+    b_ptr: *mut f32,
+    ld_b: usize,
+    k: usize,
+    bb_ptr: *mut f32,
+    j0: usize,
+) {
+    use core::arch::x86_64::*;
+    let mut b0 = [F32x8Align([0.0f32; 8]); 64];
+    let mut b1 = [F32x8Align([0.0f32; 8]); 64];
+    for lane in 0..8 {
+        unsafe {
+            let col0 = b_ptr.add((j0 + lane) * ld_b + k);
+            let col1 = b_ptr.add((j0 + 8 + lane) * ld_b + k);
+            for i in 0..jb {
+                b0[i].0[lane] = *col0.add(i);
+                b1[i].0[lane] = *col1.add(i);
+            }
+        }
+    }
+    for i in (0..jb).rev() {
+        unsafe {
+            let mut s0 = _mm256_load_ps(b0[i].0.as_ptr());
+            let mut s1 = _mm256_load_ps(b1[i].0.as_ptr());
+            let row_off = i * jb;
+            for p in (i + 1)..jb {
+                let lpi = _mm256_broadcast_ss(&*l11_trm.as_ptr().add(row_off + p));
+                s0 = _mm256_fnmadd_ps(lpi, _mm256_load_ps(b0[p].0.as_ptr()), s0);
+                s1 = _mm256_fnmadd_ps(lpi, _mm256_load_ps(b1[p].0.as_ptr()), s1);
+            }
+            let inv = _mm256_broadcast_ss(&*inv_diag.as_ptr().add(i));
+            _mm256_store_ps(b0[i].0.as_mut_ptr(), _mm256_mul_ps(s0, inv));
+            _mm256_store_ps(b1[i].0.as_mut_ptr(), _mm256_mul_ps(s1, inv));
+        }
+    }
+    for lane in 0..8 {
+        unsafe {
+            let col0 = b_ptr.add((j0 + lane) * ld_b + k);
+            let col1 = b_ptr.add((j0 + 8 + lane) * ld_b + k);
+            let bb0 = bb_ptr.add((j0 + lane) * jb);
+            let bb1 = bb_ptr.add((j0 + 8 + lane) * jb);
+            for i in 0..jb {
+                let v0 = b0[i].0[lane];
+                let v1 = b1[i].0[lane];
+                *col0.add(i) = v0;
+                *bb0.add(i) = v0;
+                *col1.add(i) = v1;
+                *bb1.add(i) = v1;
+            }
+        }
+    }
+}
+
 /// Blocked multi-core AVX2 in-place triangular solve `L X = B` (`Side::Left`, `Uplo::Lower`,
-/// `Transpose::NoTrans`, `f32`, column-major `n x n`).
-fn trsm_left_lower_notrans_cpu_f32(l: &[f32], b: &mut [f32], n: usize, pool: &StedcPool) {
-    const NB: usize = 32;
+/// `Transpose::NoTrans`, `f32`, column-major `n x n`, `ld_l >= n`, `ld_b >= n`).
+fn trsm_left_lower_notrans_cpu_f32(
+    l: &[f32],
+    ld_l: usize,
+    b: &mut [f32],
+    ld_b: usize,
+    n: usize,
+    pool: &StedcPool,
+) {
+    const NB: usize = 64;
     let mut b_top = vec![0.0f32; NB * n];
+    let mut l11_rm = [0.0f32; NB * NB];
+    let mut inv_diag = [0.0f32; NB];
+    let use_avx2 = has_avx2_fma();
 
     let mut k = 0usize;
     while k < n {
         let jb = (n - k).min(NB);
+        for i in 0..jb {
+            let row_off = i * jb;
+            for p in 0..=i {
+                l11_rm[row_off + p] = l[(k + i) + (k + p) * ld_l];
+            }
+            inv_diag[i] = 1.0 / l11_rm[row_off + i];
+        }
+
         // Solve diagonal block L[k..k+jb, k..k+jb] * B[k..k+jb, :] = B[k..k+jb, :] and pack b_top.
         let b_ptr = b.as_mut_ptr() as usize;
         let bt_ptr = b_top.as_mut_ptr() as usize;
-        let cols_per = n.div_ceil(pool.n_workers * 2).max(8);
+        let l11_ref = &l11_rm[..jb * jb];
+        let inv_ref = &inv_diag[..jb];
+        let cols_per = n.div_ceil(pool.n_workers).next_multiple_of(16).max(16);
         let tasks = n.div_ceil(cols_per);
         pool.parallel_for(tasks, |ti| {
             let c0 = ti * cols_per;
             let c1 = (c0 + cols_per).min(n);
-            for j in c0..c1 {
-                // SAFETY: distinct column slabs `[c0..c1]` across tasks `ti`.
+            let bp = b_ptr as *mut f32;
+            let btp = bt_ptr as *mut f32;
+            let mut j = c0;
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                while j + 16 <= c1 {
+                    // SAFETY: distinct column slabs `[c0..c1]` across tasks `ti`.
+                    unsafe {
+                        trsm_diag_notrans_16cols_avx2(l11_ref, inv_ref, jb, bp, ld_b, k, btp, j);
+                    }
+                    j += 16;
+                }
+            }
+            let _ = use_avx2;
+            while j < c1 {
                 unsafe {
-                    let b_col = (b_ptr as *mut f32).add(j * n + k);
-                    let bt_col = (bt_ptr as *mut f32).add(j * jb);
+                    let b_col = bp.add(j * ld_b + k);
+                    let bt_col = btp.add(j * jb);
                     for i in 0..jb {
                         let mut sum = *b_col.add(i);
+                        let row_off = i * jb;
                         for p in 0..i {
-                            sum -= l[(k + i) + (k + p) * n] * *b_col.add(p);
+                            sum -= l11_ref[row_off + p] * *bt_col.add(p);
                         }
-                        let val = sum / l[(k + i) + (k + i) * n];
+                        let val = sum * inv_ref[i];
                         *b_col.add(i) = val;
                         *bt_col.add(i) = val;
                     }
                 }
+                j += 1;
             }
         });
 
@@ -6425,13 +7444,13 @@ fn trsm_left_lower_notrans_cpu_f32(l: &[f32], b: &mut [f32], n: usize, pool: &St
                 n,
                 jb,
                 -1.0,
-                &l[next_k + k * n..],
-                n,
+                &l[next_k + k * ld_l..],
+                ld_l,
                 &b_top[..jb * n],
                 jb,
                 1.0,
                 &mut b[next_k..],
-                n,
+                ld_b,
                 Some(pool),
             );
         }
@@ -6440,51 +7459,80 @@ fn trsm_left_lower_notrans_cpu_f32(l: &[f32], b: &mut [f32], n: usize, pool: &St
 }
 
 /// Blocked multi-core AVX2 in-place triangular solve `L^T X = B` (`Side::Left`, `Uplo::Lower`,
-/// `Transpose::Trans`, `f32`, column-major `n x n`).
-fn trsm_left_lower_trans_cpu_f32(l: &[f32], b: &mut [f32], n: usize, pool: &StedcPool) {
-    const NB: usize = 32;
+/// `Transpose::Trans`, `f32`, column-major `n x n`, `ld_l >= n`, `ld_b >= n`).
+fn trsm_left_lower_trans_cpu_f32(
+    l: &[f32],
+    ld_l: usize,
+    b: &mut [f32],
+    ld_b: usize,
+    n: usize,
+    pool: &StedcPool,
+) {
+    const NB: usize = 64;
     let mut b_bot = vec![0.0f32; NB * n];
     let mut lt_panel = vec![0.0f32; n * NB];
+    let mut l11_trm = [0.0f32; NB * NB];
+    let mut inv_diag = [0.0f32; NB];
+    let use_avx2 = has_avx2_fma();
 
     let mut k = n;
     while k > 0 {
         let jb = k.min(NB);
         k -= jb;
 
+        for i in 0..jb {
+            let col_off = (k + i) * ld_l + k;
+            let row_off = i * jb;
+            l11_trm[row_off + i..row_off + jb].copy_from_slice(&l[col_off + i..col_off + jb]);
+            inv_diag[i] = 1.0 / l11_trm[row_off + i];
+        }
+
         // Solve diagonal block L[k..k+jb, k..k+jb]^T * B[k..k+jb, :] = B[k..k+jb, :] and pack b_bot.
         let b_ptr = b.as_mut_ptr() as usize;
         let bb_ptr = b_bot.as_mut_ptr() as usize;
-        let cols_per = n.div_ceil(pool.n_workers * 2).max(8);
+        let l11_ref = &l11_trm[..jb * jb];
+        let inv_ref = &inv_diag[..jb];
+        let cols_per = n.div_ceil(pool.n_workers).next_multiple_of(16).max(16);
         let tasks = n.div_ceil(cols_per);
         pool.parallel_for(tasks, |ti| {
             let c0 = ti * cols_per;
             let c1 = (c0 + cols_per).min(n);
-            for j in c0..c1 {
-                // SAFETY: distinct column slabs `[c0..c1]` across tasks `ti`.
+            let bp = b_ptr as *mut f32;
+            let bbp = bb_ptr as *mut f32;
+            let mut j = c0;
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                while j + 16 <= c1 {
+                    // SAFETY: distinct column slabs `[c0..c1]` across tasks `ti`.
+                    unsafe {
+                        trsm_diag_trans_16cols_avx2(l11_ref, inv_ref, jb, bp, ld_b, k, bbp, j);
+                    }
+                    j += 16;
+                }
+            }
+            let _ = use_avx2;
+            while j < c1 {
                 unsafe {
-                    let b_col = (b_ptr as *mut f32).add(j * n + k);
-                    let bb_col = (bb_ptr as *mut f32).add(j * jb);
+                    let b_col = bp.add(j * ld_b + k);
+                    let bb_col = bbp.add(j * jb);
                     for i in (0..jb).rev() {
                         let mut sum = *b_col.add(i);
+                        let row_off = i * jb;
                         for p in (i + 1)..jb {
-                            sum -= l[(k + p) + (k + i) * n] * *b_col.add(p);
+                            sum -= l11_ref[row_off + p] * *bb_col.add(p);
                         }
-                        let val = sum / l[(k + i) + (k + i) * n];
+                        let val = sum * inv_ref[i];
                         *b_col.add(i) = val;
                         *bb_col.add(i) = val;
                     }
                 }
+                j += 1;
             }
         });
 
         if k > 0 {
-            // Pre-transpose L[k..k+jb, 0..k] (jb x k) into contiguous lt_panel (k x jb).
-            for p in 0..jb {
-                let dst = &mut lt_panel[p * k..(p + 1) * k];
-                for r in 0..k {
-                    dst[r] = l[(k + p) + r * n];
-                }
-            }
+            // Parallel blocked transpose of L[k..k+jb, 0..k] (jb x k) into contiguous lt_panel (k x jb).
+            transpose_cpu_f32(&l[k..], ld_l, &mut lt_panel[..k * jb], k, jb, k, Some(pool));
             gemm_cpu_f32(
                 Transpose::NoTrans,
                 Transpose::NoTrans,
@@ -6498,7 +7546,7 @@ fn trsm_left_lower_trans_cpu_f32(l: &[f32], b: &mut [f32], n: usize, pool: &Sted
                 jb,
                 1.0,
                 b,
-                n,
+                ld_b,
                 Some(pool),
             );
         }
@@ -6620,17 +7668,20 @@ pub fn sygvd<F: Float + CubeElement + num_traits::Float>(
         && core::any::TypeId::of::<F>() == core::any::TypeId::of::<f32>()
     {
         // Hybrid low-CU iGPU path for small-to-medium f32 generalized eigensolvers (n <= 512):
-        // Runs blocked AVX2 potrf + trsm reduction + in-L3 syevd_cpu_f32_host + back-transform
-        // with a single download of (A, B) and a single upload of (eigenvalues, X).
+        // Batched D2H download of (A, B), cache-padded NB=64 AVX2 potrf + trsm reduction +
+        // in-place syevd_cpu_f32_host_in_place + AVX2 back-transform + single upload of X.
         let prof = crate::two_stage::spectral_profile_on();
         if prof {
             let _ = crate::context::sync_device(client);
         }
         let t_all = std::time::Instant::now();
-        let a_host_f = a.to_col_major_vec(client)?;
-        let b_host_f = b.to_col_major_vec(client)?;
-        let a_in = f32::from_bytes(F::as_bytes(&a_host_f));
-        let b_in = f32::from_bytes(F::as_bytes(&b_host_f));
+        let bufs = client
+            .read(vec![a.handle().clone(), b.handle().clone()])
+            .map_err(|e| LibreSparseError::DeviceError(format!("{e:?}")))?;
+        let ld_a = a.ld();
+        let ld_b = b.ld();
+        let a_in = f32::from_bytes(&bufs[0]);
+        let b_in = f32::from_bytes(&bufs[1]);
         let t_d2h = if prof {
             t_all.elapsed().as_secs_f64() * 1e3
         } else {
@@ -6638,35 +7689,125 @@ pub fn sygvd<F: Float + CubeElement + num_traits::Float>(
         };
 
         let t_potrf_0 = std::time::Instant::now();
-        let mut a_sym = vec![0.0f32; n * n];
-        let mut b_low = vec![0.0f32; n * n];
+        let pool = stedc_pool();
+        let ld = padded_ld_f32(n);
+        let mut a_sym = vec![0.0f32; ld * n];
+        let mut b_low = vec![0.0f32; ld * n];
         if uplo == Uplo::Lower {
-            for c in 0..n {
-                a_sym[c + c * n] = a_in[c + c * n];
-                b_low[c + c * n] = b_in[c + c * n];
-                for r in (c + 1)..n {
-                    let av = a_in[r + c * n];
-                    a_sym[r + c * n] = av;
-                    a_sym[c + r * n] = av;
-                    b_low[r + c * n] = b_in[r + c * n];
+            if pool.n_workers > 1 && n >= 128 {
+                let a_ptr = a_sym.as_mut_ptr() as usize;
+                let b_ptr = b_low.as_mut_ptr() as usize;
+                let cols_per = n.div_ceil(pool.n_workers * 2).max(8);
+                let tasks = n.div_ceil(cols_per);
+                pool.parallel_for(tasks, |ti| {
+                    let c0 = ti * cols_per;
+                    let c1 = (c0 + cols_per).min(n);
+                    for c in c0..c1 {
+                        let len = n - c;
+                        // SAFETY: distinct columns `c` across tasks `ti`.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                a_in.as_ptr().add(c + c * ld_a),
+                                (a_ptr as *mut f32).add(c + c * ld),
+                                len,
+                            );
+                            core::ptr::copy_nonoverlapping(
+                                b_in.as_ptr().add(c + c * ld_b),
+                                (b_ptr as *mut f32).add(c + c * ld),
+                                len,
+                            );
+                        }
+                    }
+                });
+            } else {
+                for c in 0..n {
+                    a_sym[c + c * ld..n + c * ld]
+                        .copy_from_slice(&a_in[c + c * ld_a..n + c * ld_a]);
+                    b_low[c + c * ld..n + c * ld]
+                        .copy_from_slice(&b_in[c + c * ld_b..n + c * ld_b]);
                 }
             }
+            mirror_lower_to_upper_cpu_f32(&mut a_sym, n, ld, Some(pool));
         } else {
-            for c in 0..n {
-                a_sym[c + c * n] = a_in[c + c * n];
-                b_low[c + c * n] = b_in[c + c * n];
-                for r in 0..c {
-                    let av = a_in[r + c * n];
-                    a_sym[r + c * n] = av;
-                    a_sym[c + r * n] = av;
-                    // Transpose upper triangle of symmetric B into lower triangle (`L = U^T`).
-                    b_low[c + r * n] = b_in[r + c * n];
+            const T: usize = 16;
+            let nt = n.div_ceil(T);
+            let a_ptr = a_sym.as_mut_ptr() as usize;
+            let b_ptr = b_low.as_mut_ptr() as usize;
+            let do_upper_tile = |tc: usize, tr: usize| {
+                let c0 = tc * T;
+                let c1 = (c0 + T).min(n);
+                let r0 = tr * T;
+                let r1 = (r0 + T).min(n);
+                let ap = a_ptr as *mut f32;
+                let bp = b_ptr as *mut f32;
+                if tr == tc {
+                    for c in c0..c1 {
+                        unsafe {
+                            *ap.add(c + c * ld) = a_in[c + c * ld_a];
+                            *bp.add(c + c * ld) = b_in[c + c * ld_b];
+                        }
+                        for r in r0..c {
+                            let av = a_in[r + c * ld_a];
+                            unsafe {
+                                *ap.add(r + c * ld) = av;
+                                *ap.add(c + r * ld) = av;
+                                // Transpose upper triangle of symmetric B into lower (`L = U^T`).
+                                *bp.add(c + r * ld) = b_in[r + c * ld_b];
+                            }
+                        }
+                    }
+                } else {
+                    for c in c0..c1 {
+                        for r in r0..r1 {
+                            let av = a_in[r + c * ld_a];
+                            unsafe {
+                                *ap.add(r + c * ld) = av;
+                                *ap.add(c + r * ld) = av;
+                                *bp.add(c + r * ld) = b_in[r + c * ld_b];
+                            }
+                        }
+                    }
+                }
+            };
+            if pool.n_workers > 1 && n >= 128 {
+                let total_tiles = nt * (nt + 1) / 2;
+                let tiles_per = total_tiles.div_ceil(pool.n_workers * 2).max(1);
+                let tasks = total_tiles.div_ceil(tiles_per);
+                pool.parallel_for(tasks, |ti| {
+                    let t_start = ti * tiles_per;
+                    let t_end = (t_start + tiles_per).min(total_tiles);
+                    let mut idx = t_start;
+                    let mut tr = 0usize;
+                    let mut acc = 0usize;
+                    while tr < nt {
+                        let cnt = nt - tr;
+                        if idx < acc + cnt {
+                            break;
+                        }
+                        acc += cnt;
+                        tr += 1;
+                    }
+                    let mut tc = tr + (idx - acc);
+                    while idx < t_end {
+                        do_upper_tile(tc, tr);
+                        idx += 1;
+                        tc += 1;
+                        if tc == nt {
+                            tr += 1;
+                            tc = tr;
+                        }
+                    }
+                });
+            } else {
+                for tr in 0..nt {
+                    for tc in tr..nt {
+                        do_upper_tile(tc, tr);
+                    }
                 }
             }
         }
 
-        let pool = stedc_pool();
-        potrf_lower_cpu_f32(&mut b_low, n, pool)?;
+        potrf_lower_cpu_f32(&mut b_low, n, ld, pool)?;
         let t_potrf = if prof {
             t_potrf_0.elapsed().as_secs_f64() * 1e3
         } else {
@@ -6674,21 +7815,17 @@ pub fn sygvd<F: Float + CubeElement + num_traits::Float>(
         };
 
         let t_red_0 = std::time::Instant::now();
-        let mut c_mat = vec![0.0f32; n * n];
+        let mut c_mat = vec![0.0f32; ld * n];
         match itype {
             GenEigType::AxEqLambdaBx => {
                 // C = L^{-1} A L^{-T} (identical to U^{-T} A U^{-1} since L = U^T).
-                trsm_left_lower_notrans_cpu_f32(&b_low, &mut a_sym, n, pool);
-                for c in 0..n {
-                    for r in 0..n {
-                        c_mat[c + r * n] = a_sym[r + c * n];
-                    }
-                }
-                trsm_left_lower_notrans_cpu_f32(&b_low, &mut c_mat, n, pool);
+                trsm_left_lower_notrans_cpu_f32(&b_low, ld, &mut a_sym, ld, n, pool);
+                transpose_cpu_f32(&a_sym, ld, &mut c_mat, ld, n, n, Some(pool));
+                trsm_left_lower_notrans_cpu_f32(&b_low, ld, &mut c_mat, ld, n, pool);
             }
             GenEigType::AbxEqLambdaX | GenEigType::BaxEqLambdaX => {
                 // C = L^T A L (identical to U A U^T since L = U^T).
-                let mut tmp = vec![0.0f32; n * n];
+                let mut tmp = vec![0.0f32; ld * n];
                 gemm_cpu_f32(
                     Transpose::NoTrans,
                     Transpose::NoTrans,
@@ -6697,20 +7834,16 @@ pub fn sygvd<F: Float + CubeElement + num_traits::Float>(
                     n,
                     1.0,
                     &a_sym,
-                    n,
+                    ld,
                     &b_low,
-                    n,
+                    ld,
                     0.0,
                     &mut tmp,
-                    n,
+                    ld,
                     Some(pool),
                 );
-                let mut lt = vec![0.0f32; n * n];
-                for c in 0..n {
-                    for r in c..n {
-                        lt[c + r * n] = b_low[r + c * n];
-                    }
-                }
+                let mut lt = vec![0.0f32; ld * n];
+                transpose_cpu_f32(&b_low, ld, &mut lt, ld, n, n, Some(pool));
                 gemm_cpu_f32(
                     Transpose::NoTrans,
                     Transpose::NoTrans,
@@ -6719,24 +7852,18 @@ pub fn sygvd<F: Float + CubeElement + num_traits::Float>(
                     n,
                     1.0,
                     &lt,
-                    n,
+                    ld,
                     &tmp,
-                    n,
+                    ld,
                     0.0,
                     &mut c_mat,
-                    n,
+                    ld,
                     Some(pool),
                 );
             }
         }
         // Symmetrize C <- 0.5 * (C + C^T) to eliminate floating-point asymmetry.
-        for c in 0..n {
-            for r in (c + 1)..n {
-                let v = 0.5 * (c_mat[r + c * n] + c_mat[c + r * n]);
-                c_mat[r + c * n] = v;
-                c_mat[c + r * n] = v;
-            }
-        }
+        symmetrize_cpu_f32(&mut c_mat, n, ld, Some(pool));
         let t_red = if prof {
             t_red_0.elapsed().as_secs_f64() * 1e3
         } else {
@@ -6744,7 +7871,8 @@ pub fn sygvd<F: Float + CubeElement + num_traits::Float>(
         };
 
         let t_syevd_0 = std::time::Instant::now();
-        let (vals_f64, y_opt) = syevd_cpu_f32_host::<F>(client, job, Uplo::Lower, &c_mat, n)?;
+        let (vals_f64, y_opt) =
+            syevd_cpu_f32_host_in_place::<F>(client, job, &mut c_mat, n, ld, ld)?;
         let t_syevd = if prof {
             t_syevd_0.elapsed().as_secs_f64() * 1e3
         } else {
@@ -6756,8 +7884,12 @@ pub fn sygvd<F: Float + CubeElement + num_traits::Float>(
             let x_f32 = match itype {
                 GenEigType::AxEqLambdaBx | GenEigType::AbxEqLambdaX => {
                     // X = L^{-T} Y (identical to U^{-1} Y since L = U^T).
-                    trsm_left_lower_trans_cpu_f32(&b_low, &mut y_f32, n, pool);
-                    y_f32
+                    trsm_left_lower_trans_cpu_f32(&b_low, ld, &mut y_f32, ld, n, pool);
+                    if ld == n {
+                        y_f32
+                    } else {
+                        compact_padded_col_major_f32(&y_f32, n, ld, pool)
+                    }
                 }
                 GenEigType::BaxEqLambdaX => {
                     // X = L Y (identical to U^T Y since L = U^T).
@@ -6770,9 +7902,9 @@ pub fn sygvd<F: Float + CubeElement + num_traits::Float>(
                         n,
                         1.0,
                         &b_low,
-                        n,
+                        ld,
                         &y_f32,
-                        n,
+                        ld,
                         0.0,
                         &mut x_out,
                         n,
