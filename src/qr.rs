@@ -4683,6 +4683,279 @@ fn apply_larfb_wide_offset<F: Float + CubeElement + num_traits::Float>(
     }
 }
 
+struct PreparedOrmqrPanel<F: Float> {
+    j0: usize,
+    jb: usize,
+    pm: usize,
+    y_dev: DeviceVec<F>,
+    t_dev: DeviceVec<F>,
+}
+
+/// Pre-built wide compact-WY panels `(Y_p, T_p)` for [`ormqr_submatrix`], allowing callers such as
+/// two-stage `syevd` and `gesvd` to submit Stage-1 `extract_y + syrk + larft` work to the GPU
+/// asynchronously (via `client.flush()`) while the CPU executes Stage-2 bulge-chasing and `stedc`.
+pub(crate) struct PreparedOrmqrPanels<F: Float> {
+    wide_nb: usize,
+    panels: Vec<PreparedOrmqrPanel<F>>,
+}
+
+impl<F: Float + CubeElement + num_traits::Float> PreparedOrmqrPanels<F> {
+    /// Apply the pre-built wide compact-WY panels (`Q` or `Q^T`) to `c_buf` starting at
+    /// `c_base_offset` (`ldc x cn`) via 3 BLAS-3 GEMMs per panel.
+    pub(crate) fn apply(
+        &self,
+        client: &Client,
+        trans: Transpose,
+        c_buf: RawBuf<'_>,
+        c_base_offset: usize,
+        ldc: usize,
+        cn: usize,
+    ) {
+        if self.panels.is_empty() || cn == 0 {
+            return;
+        }
+        let w_scratch = DeviceVec::<F>::uninit(client, self.wide_nb * cn);
+        let z_scratch = DeviceVec::<F>::uninit(client, self.wide_nb * cn);
+        let w_buf = RawBuf::new(w_scratch.handle(), w_scratch.len());
+        let z_buf = RawBuf::new(z_scratch.handle(), z_scratch.len());
+
+        let run_panel = |p: &PreparedOrmqrPanel<F>| {
+            let y_buf = RawBuf::new(p.y_dev.handle(), p.y_dev.len());
+            let t_buf = RawBuf::new(p.t_dev.handle(), p.t_dev.len());
+            apply_larfb_wide_from_yt::<F>(
+                client,
+                trans,
+                p.pm,
+                p.jb,
+                cn,
+                y_buf,
+                t_buf,
+                c_buf,
+                c_base_offset + p.j0,
+                ldc,
+                w_buf,
+                z_buf,
+            );
+        };
+
+        match trans {
+            Transpose::Trans => {
+                for p in &self.panels {
+                    run_panel(p);
+                }
+            }
+            Transpose::NoTrans => {
+                for p in self.panels.iter().rev() {
+                    run_panel(p);
+                }
+            }
+        }
+    }
+}
+
+/// Pre-compute all wide (`jb <= 128`) compact-WY panels `(Y_p, T_p)` for a subsequent
+/// [`ormqr_submatrix`] call. Returns `None` when the problem does not use the wide non-fused path
+/// (`cn <= 256` or `k <= QR_BLOCK_SIZE`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_ormqr_wide_panels<F: Float + CubeElement + num_traits::Float>(
+    client: &Client,
+    m_sub: usize,
+    k: usize,
+    cn: usize,
+    qr_buf: RawBuf<'_>,
+    qr_offset: usize,
+    lda: usize,
+    tau_buf: RawBuf<'_>,
+) -> Option<PreparedOrmqrPanels<F>> {
+    if m_sub == 0 || k == 0 || cn <= 256 || k <= QR_BLOCK_SIZE {
+        return None;
+    }
+    let is_f32 = core::mem::size_of::<F>() == 4;
+    let wide_nb = if is_f32 {
+        if cn >= 64 && k >= 256 {
+            128
+        } else {
+            QR_MACRO_NB_F32
+        }
+    } else {
+        QR_MACRO_NB_F64
+    };
+
+    let (use_plane, num_warps) = plane_reduce_params(client);
+    let use_plane32 = use_plane && num_warps == 8;
+    let g_scratch = DeviceVec::<F>::uninit(client, wide_nb * wide_nb);
+    let tmp_scratch = DeviceVec::<F>::uninit(client, wide_nb * wide_nb);
+    let g_buf = RawBuf::new(g_scratch.handle(), g_scratch.len());
+    let tmp_buf = RawBuf::new(tmp_scratch.handle(), tmp_scratch.len());
+
+    let num_panels = k.div_ceil(wide_nb);
+    let mut panels = Vec::with_capacity(num_panels);
+
+    for p in 0..num_panels {
+        let j0 = p * wide_nb;
+        let jb = wide_nb.min(k - j0);
+        let pm = m_sub - j0;
+        if pm == 0 || jb == 0 {
+            continue;
+        }
+        let y_dev = DeviceVec::<F>::uninit(client, (pm * jb).next_multiple_of(4));
+        let t_dev = DeviceVec::<F>::uninit(client, (jb * jb).next_multiple_of(4));
+        let y_buf = RawBuf::new(y_dev.handle(), y_dev.len());
+        let t_buf = RawBuf::new(t_dev.handle(), t_dev.len());
+
+        // 1. Extract unit-lower Y_p (pm x jb).
+        unsafe {
+            extract_y_wide_kernel::launch_unchecked::<F>(
+                client,
+                CubeCount::Static(jb as u32, 1, 1),
+                CubeDim::new_1d(256),
+                qr_buf.as_arg(),
+                y_buf.as_arg(),
+                qr_offset as u32,
+                pm as u32,
+                j0 as u32,
+                lda as u32,
+            );
+        }
+
+        // 2. Gram matrix G = Y_p^T * Y_p (jb x jb).
+        if is_f32 {
+            syrk_submatrix(
+                client,
+                Uplo::Upper,
+                Transpose::Trans,
+                jb,
+                pm,
+                F::new(1.0),
+                y_buf,
+                0,
+                pm,
+                F::new(0.0),
+                g_buf,
+                0,
+                jb,
+            );
+        } else {
+            gemm_submatrix(
+                client,
+                Transpose::Trans,
+                Transpose::NoTrans,
+                jb,
+                jb,
+                pm,
+                F::new(1.0),
+                y_buf,
+                0,
+                pm,
+                y_buf,
+                0,
+                pm,
+                F::new(0.0),
+                g_buf,
+                0,
+                jb,
+            );
+        }
+
+        // 3. Build upper-triangular compact-WY factor T_p (jb x jb).
+        let use_fused_larft = jb <= 128 && (is_f32 || use_plane32);
+        if use_fused_larft {
+            let num_blks = jb.div_ceil(64) as u32;
+            unsafe {
+                larft_64_blocks_kernel::launch_unchecked::<F>(
+                    client,
+                    CubeCount::Static(num_blks, 1, 1),
+                    CubeDim::new_1d(256),
+                    g_buf.as_arg(),
+                    tau_buf.as_arg(),
+                    t_buf.as_arg(),
+                    j0 as u32,
+                    jb as u32,
+                );
+            }
+            if jb > 64 {
+                let num_tiles = (jb - 64).div_ceil(32) as u32;
+                unsafe {
+                    larft_merge_64_kernel::launch_unchecked::<F>(
+                        client,
+                        CubeCount::Static(num_tiles, 1, 1),
+                        CubeDim::new_1d(256),
+                        g_buf.as_arg(),
+                        t_buf.as_arg(),
+                        jb as u32,
+                    );
+                }
+            }
+        } else {
+            let num_diag = jb.div_ceil(QR_BLOCK_SIZE) as u32;
+            unsafe {
+                larft_diag_blocks_kernel::launch_unchecked::<F>(
+                    client,
+                    CubeCount::Static(num_diag, 1, 1),
+                    CubeDim::new_1d(QR_BLOCK_SIZE as u32),
+                    g_buf.as_arg(),
+                    tau_buf.as_arg(),
+                    t_buf.as_arg(),
+                    j0 as u32,
+                    jb as u32,
+                );
+            }
+            if jb > QR_BLOCK_SIZE {
+                let b1_len = (jb - QR_BLOCK_SIZE).min(QR_BLOCK_SIZE);
+                merge_wy_t_blocks::<F>(
+                    client,
+                    g_buf,
+                    t_buf,
+                    tmp_buf,
+                    jb,
+                    0,
+                    QR_BLOCK_SIZE,
+                    QR_BLOCK_SIZE,
+                    b1_len,
+                );
+            }
+            if jb > 3 * QR_BLOCK_SIZE {
+                let b3_len = jb - 3 * QR_BLOCK_SIZE;
+                merge_wy_t_blocks::<F>(
+                    client,
+                    g_buf,
+                    t_buf,
+                    tmp_buf,
+                    jb,
+                    2 * QR_BLOCK_SIZE,
+                    QR_BLOCK_SIZE,
+                    3 * QR_BLOCK_SIZE,
+                    b3_len,
+                );
+            }
+            if jb > 2 * QR_BLOCK_SIZE {
+                let right_len = jb - 2 * QR_BLOCK_SIZE;
+                merge_wy_t_blocks::<F>(
+                    client,
+                    g_buf,
+                    t_buf,
+                    tmp_buf,
+                    jb,
+                    0,
+                    2 * QR_BLOCK_SIZE,
+                    2 * QR_BLOCK_SIZE,
+                    right_len,
+                );
+            }
+        }
+
+        panels.push(PreparedOrmqrPanel {
+            j0,
+            jb,
+            pm,
+            y_dev,
+            t_dev,
+        });
+    }
+
+    Some(PreparedOrmqrPanels { wide_nb, panels })
+}
+
 /// Apply `k` Householder reflectors stored in column-major submatrix `qr` starting at linear offset
 /// `qr_offset` (`m_sub x k`, leading dimension `lda`, implicit unit diagonal) with scalars
 /// `tau[0..k]` from the left to the `m_sub x cn` submatrix of `c` starting at `c_base_offset`

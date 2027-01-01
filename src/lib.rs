@@ -174,6 +174,7 @@ mod tensor;
 mod tensor_core;
 mod trace;
 mod traits;
+mod two_stage;
 mod types;
 mod vbatched;
 mod vbsr;

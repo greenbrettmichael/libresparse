@@ -68,7 +68,7 @@ mod syevd_gesvd_suite {
     fn test_syevd<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-10 } else { 2e-3 };
 
-        for &n in &[1usize, 2, 16, 70, 150, 512] {
+        for &n in &[1usize, 2, 16, 70, 97, 150, 512] {
             // Build symmetric matrix with repeated/clustered + negative/positive eigenvalues
             let mut a_sym = vec![0.0f64; n * n];
             if n == 16 {
@@ -123,7 +123,7 @@ mod syevd_gesvd_suite {
 
             // Test both Lower and Upper (putting garbage in unread triangle)
             for &uplo in &[Uplo::Lower, Uplo::Upper] {
-                if n >= 150 && uplo == Uplo::Upper {
+                if n > 150 && uplo == Uplo::Upper {
                     continue; // keep test runtime brisk
                 }
                 let mut a_in = vec![F::from_f64_lossy(0.0); n * n];
@@ -264,11 +264,15 @@ mod syevd_gesvd_suite {
             (1usize, 1usize, false, false),
             (16, 16, false, false),
             (75, 75, false, false),
-            (140, 140, false, false),
-            (200, 45, false, false), // tall -> Chan's R-SVD
-            (40, 150, false, false), // wide -> transpose + Chan's R-SVD
-            (32, 32, true, false),   // rank-deficient (rank 10)
-            (12, 12, false, true),   // all-zero matrix
+            (97, 97, false, false),   // exact two-stage ge2gb boundary
+            (128, 128, true, false),  // rank-deficient two-stage (tests top-k fallback -> MGS)
+            (140, 140, false, false), // non-multiple-of-32 two-stage
+            (160, 110, false, false), // non-square m > n directly on two-stage (m <= 1.6*n)
+            (200, 45, false, false),  // tall -> Chan's R-SVD
+            (40, 150, false, false),  // wide -> transpose + Chan's R-SVD
+            (32, 32, true, false),    // rank-deficient (rank 10)
+            (12, 12, false, true),    // all-zero matrix
+            (512, 512, false, false), // benchmark target size
         ];
 
         for &(m, n, rank_def, all_zero) in &shapes {
@@ -300,8 +304,8 @@ mod syevd_gesvd_suite {
 
             let res = gesvd(client, SvdJob::Thin, &a_dev).unwrap();
             let s = res.singular_values.to_vec(client).unwrap();
-            let u = res.u.unwrap().to_col_major_vec(client).unwrap();
-            let vt = res.vt.unwrap().to_col_major_vec(client).unwrap();
+            let u_dev = res.u.unwrap();
+            let vt_dev = res.vt.unwrap();
 
             // Singular values non-negative and descending
             for i in 0..k {
@@ -319,58 +323,135 @@ mod syevd_gesvd_suite {
                 assert!(rel_err(&s_v, &s) < tol);
             }
 
-            // U^T U = I_k
-            let mut max_u_orth = 0.0f64;
-            for c1 in 0..k {
-                for c2 in 0..=c1 {
-                    let mut dot = 0.0;
-                    for r in 0..m {
-                        dot += u[r + c1 * m].to_f64_val() * u[r + c2 * m].to_f64_val();
+            let (max_u_orth, max_v_orth, rel_recon) = if k > 150 {
+                // Verify large shapes on GPU via gemm to keep test runtime fast.
+                let mut utu = DenseMatrix::<F>::zeros(client, k, k);
+                gemm(
+                    client,
+                    Transpose::Trans,
+                    Transpose::NoTrans,
+                    F::from_f64_lossy(1.0),
+                    &u_dev,
+                    &u_dev,
+                    F::from_f64_lossy(0.0),
+                    &mut utu,
+                )
+                .unwrap();
+                let utu_h = utu.to_col_major_vec(client).unwrap();
+                let mut max_u = 0.0f64;
+                for c2 in 0..k {
+                    for c1 in 0..k {
+                        let tgt = if c1 == c2 { 1.0 } else { 0.0 };
+                        max_u = max_u.max((utu_h[c1 + c2 * k].to_f64_val() - tgt).abs());
                     }
-                    let tgt = if c1 == c2 { 1.0 } else { 0.0 };
-                    max_u_orth = max_u_orth.max((dot - tgt).abs());
                 }
-            }
+
+                let mut vtv = DenseMatrix::<F>::zeros(client, k, k);
+                gemm(
+                    client,
+                    Transpose::NoTrans,
+                    Transpose::Trans,
+                    F::from_f64_lossy(1.0),
+                    &vt_dev,
+                    &vt_dev,
+                    F::from_f64_lossy(0.0),
+                    &mut vtv,
+                )
+                .unwrap();
+                let vtv_h = vtv.to_col_major_vec(client).unwrap();
+                let mut max_v = 0.0f64;
+                for c2 in 0..k {
+                    for c1 in 0..k {
+                        let tgt = if c1 == c2 { 1.0 } else { 0.0 };
+                        max_v = max_v.max((vtv_h[c1 + c2 * k].to_f64_val() - tgt).abs());
+                    }
+                }
+
+                let mut u_scaled = u_dev.to_col_major_vec(client).unwrap();
+                for col in 0..k {
+                    let sv = s[col].to_f64_val();
+                    for row in 0..m {
+                        u_scaled[row + col * m] =
+                            F::from_f64_lossy(u_scaled[row + col * m].to_f64_val() * sv);
+                    }
+                }
+                let us_dev = DenseMatrix::from_col_major(client, m, k, &u_scaled).unwrap();
+                let mut recon_dev = DenseMatrix::<F>::zeros(client, m, n);
+                gemm(
+                    client,
+                    Transpose::NoTrans,
+                    Transpose::NoTrans,
+                    F::from_f64_lossy(1.0),
+                    &us_dev,
+                    &vt_dev,
+                    F::from_f64_lossy(0.0),
+                    &mut recon_dev,
+                )
+                .unwrap();
+                let recon_h = recon_dev.to_col_major_vec(client).unwrap();
+                let mut err_sq = 0.0f64;
+                let mut a_sq = 0.0f64;
+                for idx in 0..(m * n) {
+                    let aij = a_f64[idx];
+                    a_sq += aij * aij;
+                    let diff = aij - recon_h[idx].to_f64_val();
+                    err_sq += diff * diff;
+                }
+                (max_u, max_v, err_sq.sqrt() / a_sq.sqrt().max(1.0))
+            } else {
+                let u = u_dev.to_col_major_vec(client).unwrap();
+                let vt = vt_dev.to_col_major_vec(client).unwrap();
+
+                let mut max_u = 0.0f64;
+                for c1 in 0..k {
+                    for c2 in 0..=c1 {
+                        let mut dot = 0.0;
+                        for r in 0..m {
+                            dot += u[r + c1 * m].to_f64_val() * u[r + c2 * m].to_f64_val();
+                        }
+                        let tgt = if c1 == c2 { 1.0 } else { 0.0 };
+                        max_u = max_u.max((dot - tgt).abs());
+                    }
+                }
+
+                let mut max_v = 0.0f64;
+                for r1 in 0..k {
+                    for r2 in 0..=r1 {
+                        let mut dot = 0.0;
+                        for c in 0..n {
+                            dot += vt[r1 + c * k].to_f64_val() * vt[r2 + c * k].to_f64_val();
+                        }
+                        let tgt = if r1 == r2 { 1.0 } else { 0.0 };
+                        max_v = max_v.max((dot - tgt).abs());
+                    }
+                }
+
+                let mut err_sq = 0.0f64;
+                let mut a_sq = 0.0f64;
+                for j in 0..n {
+                    for i in 0..m {
+                        let mut recon = 0.0;
+                        for p in 0..k {
+                            recon += u[i + p * m].to_f64_val()
+                                * s[p].to_f64_val()
+                                * vt[p + j * k].to_f64_val();
+                        }
+                        let aij = a_f64[i + j * m];
+                        a_sq += aij * aij;
+                        let diff = aij - recon;
+                        err_sq += diff * diff;
+                    }
+                }
+                (max_u, max_v, err_sq.sqrt() / a_sq.sqrt().max(1.0))
+            };
             assert!(
                 max_u_orth < tol,
                 "gesvd {m}x{n} U orthogonality error={max_u_orth}"
             );
-
-            // Vt * Vt^T = I_k
-            let mut max_v_orth = 0.0f64;
-            for r1 in 0..k {
-                for r2 in 0..=r1 {
-                    let mut dot = 0.0;
-                    for c in 0..n {
-                        dot += vt[r1 + c * k].to_f64_val() * vt[r2 + c * k].to_f64_val();
-                    }
-                    let tgt = if r1 == r2 { 1.0 } else { 0.0 };
-                    max_v_orth = max_v_orth.max((dot - tgt).abs());
-                }
-            }
             assert!(
                 max_v_orth < tol,
                 "gesvd {m}x{n} Vt orthogonality error={max_v_orth}"
             );
-
-            // ||A - U * diag(S) * Vt||_F / (||A||_F + 1)
-            let mut err_sq = 0.0f64;
-            let mut a_sq = 0.0f64;
-            for j in 0..n {
-                for i in 0..m {
-                    let mut recon = 0.0;
-                    for p in 0..k {
-                        recon += u[i + p * m].to_f64_val()
-                            * s[p].to_f64_val()
-                            * vt[p + j * k].to_f64_val();
-                    }
-                    let aij = a_f64[i + j * m];
-                    a_sq += aij * aij;
-                    let diff = aij - recon;
-                    err_sq += diff * diff;
-                }
-            }
-            let rel_recon = err_sq.sqrt() / a_sq.sqrt().max(1.0);
             assert!(
                 rel_recon < tol,
                 "gesvd {m}x{n} (rank_def={rank_def}, zero={all_zero}) recon error={rel_recon}"
@@ -528,7 +609,36 @@ mod sygvd_suite {
             "expected NotPositiveDefinite for indefinite B"
         );
 
-        for &n in &[1usize, 8, 64, 128] {
+        // Non-SPD B at n = 150 (exercises deferred potrf check on the two-stage + TriDiagInverses path).
+        {
+            let nb = 150usize;
+            let mut a_nb = vec![F::from_f64_lossy(0.0); nb * nb];
+            let mut b_nb = vec![F::from_f64_lossy(0.0); nb * nb];
+            for i in 0..nb {
+                a_nb[i + i * nb] = F::from_f64_lossy(1.0);
+                b_nb[i + i * nb] = if i == nb - 1 {
+                    F::from_f64_lossy(-1.0)
+                } else {
+                    F::from_f64_lossy(2.0)
+                };
+            }
+            let a_nb_dev = DenseMatrix::from_col_major(client, nb, nb, &a_nb).unwrap();
+            let b_nb_dev = DenseMatrix::from_col_major(client, nb, nb, &b_nb).unwrap();
+            let err_nb = sygvd(
+                client,
+                GenEigType::AxEqLambdaBx,
+                EigJob::ValuesAndVectors,
+                Uplo::Lower,
+                &a_nb_dev,
+                &b_nb_dev,
+            );
+            assert!(
+                matches!(err_nb, Err(LibreSparseError::NotPositiveDefinite { .. })),
+                "expected NotPositiveDefinite for n=150 indefinite B"
+            );
+        }
+
+        for &n in &[1usize, 8, 64, 128, 150] {
             // Build symmetric A and well-conditioned SPD B = M^T M + (n*0.25) I.
             let mut a_sym = vec![0.0f64; n * n];
             let mut m_raw = vec![0.0f64; n * n];
@@ -550,7 +660,7 @@ mod sygvd_suite {
                 b_spd[i + i * n] += 2.0;
             }
 
-            // Only test all 6 (itype x uplo) on n <= 64, and a representative set on n = 128 to keep test crisp.
+            // Test all 6 (itype x uplo) on n <= 64, and representative sets on n = 128 / 150.
             let combos: Vec<(GenEigType, Uplo)> = if n <= 64 {
                 vec![
                     (GenEigType::AxEqLambdaBx, Uplo::Lower),
@@ -560,11 +670,17 @@ mod sygvd_suite {
                     (GenEigType::BaxEqLambdaX, Uplo::Lower),
                     (GenEigType::BaxEqLambdaX, Uplo::Upper),
                 ]
+            } else if n == 128 {
+                vec![
+                    (GenEigType::AxEqLambdaBx, Uplo::Lower),
+                    (GenEigType::AxEqLambdaBx, Uplo::Upper),
+                    (GenEigType::AbxEqLambdaX, Uplo::Upper),
+                    (GenEigType::BaxEqLambdaX, Uplo::Lower),
+                ]
             } else {
                 vec![
                     (GenEigType::AxEqLambdaBx, Uplo::Lower),
-                    (GenEigType::AbxEqLambdaX, Uplo::Upper),
-                    (GenEigType::BaxEqLambdaX, Uplo::Lower),
+                    (GenEigType::AbxEqLambdaX, Uplo::Lower),
                 ]
             };
 
