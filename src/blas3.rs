@@ -3507,7 +3507,7 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
         let (pa0, pb0, pb1) = if comptime!(exact_tiles) {
             (a[a_idx0], b[b_idx0], b[b_idx0 + ldb4])
         } else {
-            let fast_t = full_mn && (0usize + 8usize <= k);
+            let fast_t = full_mn && (8usize <= k);
             if fast_t {
                 (a[a_idx0], b[b_idx0], b[b_idx0 + ldb4])
             } else {
@@ -3527,14 +3527,10 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
                 let va_m = tid & 15usize;
                 let va_k0 = tid >> 4usize;
                 let a_ok = bm * 16usize + va_m < m4;
-                let k_ok = (0usize >> 2usize) + (tid >> 6usize) < (k >> 2usize);
+                let k_ok = (tid >> 6usize) < (k >> 2usize);
                 let cb = bn * 128usize + (tid & 63usize) * 2usize;
                 (
-                    if a_ok && 0usize + va_k0 < k {
-                        a[a_idx0]
-                    } else {
-                        zero4
-                    },
+                    if a_ok && va_k0 < k { a[a_idx0] } else { zero4 },
                     if k_ok && cb < n { b[b_idx0] } else { zero4 },
                     if k_ok && cb + 1usize < n {
                         b[b_idx0 + ldb4]
@@ -3710,7 +3706,7 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
         c_off4,
         ldc4,
         r4_lo,
-        g0 + 0usize,
+        g0,
         m4,
         n,
         alpha4,
@@ -3723,7 +3719,7 @@ fn gemm_intel_k8_nn_kernel<F: Float + CubeElement>(
         c_off4,
         ldc4,
         r4_hi,
-        g0 + 0usize,
+        g0,
         m4,
         n,
         alpha4,
