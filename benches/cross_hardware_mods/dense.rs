@@ -149,6 +149,41 @@ pub fn run<F: BenchFloat>(
 
     // 5. BLAS-3 gemm_view submatrix (1024^3 inside 1536^2)
     if should_run("blas3_gemm_view_1024", filter) {
+        if prec == "f32"
+            && let Ok(v_str) = std::env::var("LIBRESPARSE_DUMP_ISA")
+        {
+            let v: usize = v_str.parse().unwrap_or(0);
+            libresparse::INTEL_GEMM_VARIANT.store(v, std::sync::atomic::Ordering::Relaxed);
+            let n_small = 256usize;
+            let ap = DenseMatrix::from_col_major(
+                client,
+                n_small,
+                n_small,
+                &make_nonsym_dense::<F>(n_small, n_small, 15),
+            )
+            .unwrap();
+            let bp = DenseMatrix::from_col_major(
+                client,
+                n_small,
+                n_small,
+                &make_nonsym_dense::<F>(n_small, n_small, 16),
+            )
+            .unwrap();
+            let mut cp = DenseMatrix::<F>::zeros(client, n_small, n_small);
+            libresparse::gemm(
+                client,
+                Transpose::NoTrans,
+                Transpose::NoTrans,
+                F::from_f64_lossy(1.0),
+                &ap,
+                &bp,
+                F::from_f64_lossy(0.0),
+                &mut cp,
+            )
+            .unwrap();
+            let _ = cp.to_col_major_vec(client);
+            std::process::exit(0);
+        }
         let cell = run_guarded(|| {
             let big = 1536usize;
             let n = 1024usize;
@@ -185,28 +220,33 @@ pub fn run<F: BenchFloat>(
                 )
                 .unwrap();
             });
-            let ms_warm = time_median_ms(client, 20, 9, || {
-                let av = a.submatrix(128, 128, n, n).unwrap();
-                let bv = b.submatrix(128, 128, n, n).unwrap();
-                let mut cv = c.submatrix_mut(128, 128, n, n).unwrap();
-                gemm_view(
+            let hw = &client.properties().hardware;
+            if hw.plane_size_min < 32 && prec == "f32" {
+                let ap =
+                    DenseMatrix::from_col_major(client, n, n, &make_nonsym_dense::<F>(n, n, 15))
+                        .unwrap();
+                let bp =
+                    DenseMatrix::from_col_major(client, n, n, &make_nonsym_dense::<F>(n, n, 16))
+                        .unwrap();
+                let mut cp = DenseMatrix::<F>::zeros(client, n, n);
+                let n2 = 2048usize;
+                let a2 = DenseMatrix::from_col_major(
                     client,
-                    Transpose::NoTrans,
-                    Transpose::NoTrans,
-                    one,
-                    av,
-                    bv,
-                    zero,
-                    &mut cv,
+                    n2,
+                    n2,
+                    &make_nonsym_dense::<F>(n2, n2, 17),
                 )
                 .unwrap();
-            });
-            let ap = DenseMatrix::from_col_major(client, n, n, &make_nonsym_dense::<F>(n, n, 15))
+                let b2 = DenseMatrix::from_col_major(
+                    client,
+                    n2,
+                    n2,
+                    &make_nonsym_dense::<F>(n2, n2, 18),
+                )
                 .unwrap();
-            let bp = DenseMatrix::from_col_major(client, n, n, &make_nonsym_dense::<F>(n, n, 16))
-                .unwrap();
-            let mut cp = DenseMatrix::<F>::zeros(client, n, n);
-            let ms_packed = time_median_ms(client, 20, 9, || {
+                let mut c2 = DenseMatrix::<F>::zeros(client, n2, n2);
+
+                libresparse::INTEL_GEMM_VARIANT.store(0, std::sync::atomic::Ordering::Relaxed);
                 libresparse::gemm(
                     client,
                     Transpose::NoTrans,
@@ -218,44 +258,133 @@ pub fn run<F: BenchFloat>(
                     &mut cp,
                 )
                 .unwrap();
-            });
-            let ms_batch10 = time_median_ms(client, 2, 5, || {
-                for _ in 0..10 {
-                    let av = a.submatrix(128, 128, n, n).unwrap();
-                    let bv = b.submatrix(128, 128, n, n).unwrap();
-                    let mut cv = c.submatrix_mut(128, 128, n, n).unwrap();
-                    gemm_view(
+                let c_ref = cp.to_col_major_vec(client).unwrap();
+
+                let names = [
+                    "V0_r8_base",
+                    "V1_unroll16_hoist",
+                    "V2_simd16_4x8",
+                    "V3_8x8_k32",
+                    "V4_simd8_4x16",
+                ];
+                let exe = std::env::current_exe().ok();
+                for (v, name) in names.iter().enumerate() {
+                    libresparse::INTEL_GEMM_VARIANT.store(v, std::sync::atomic::Ordering::Relaxed);
+                    libresparse::gemm(
                         client,
                         Transpose::NoTrans,
                         Transpose::NoTrans,
                         one,
-                        av,
-                        bv,
+                        &ap,
+                        &bp,
                         zero,
-                        &mut cv,
+                        &mut cp,
                     )
                     .unwrap();
+                    let c_got = cp.to_col_major_vec(client).unwrap();
+                    let mut max_diff = 0.0_f64;
+                    for (x, y) in c_ref.iter().zip(c_got.iter()) {
+                        let d = (x.to_f64().unwrap_or(0.0) - y.to_f64().unwrap_or(0.0)).abs();
+                        if d > max_diff {
+                            max_diff = d;
+                        }
+                    }
+                    let ms1024 = time_median_ms(client, 4, 7, || {
+                        libresparse::gemm(
+                            client,
+                            Transpose::NoTrans,
+                            Transpose::NoTrans,
+                            one,
+                            &ap,
+                            &bp,
+                            zero,
+                            &mut cp,
+                        )
+                        .unwrap();
+                    });
+                    let ms2048 = time_median_ms(client, 2, 5, || {
+                        libresparse::gemm(
+                            client,
+                            Transpose::NoTrans,
+                            Transpose::NoTrans,
+                            one,
+                            &a2,
+                            &b2,
+                            zero,
+                            &mut c2,
+                        )
+                        .unwrap();
+                    });
+                    let gf1024 = (2.0 * (n as f64).powi(3) / 1e9) / (ms1024 * 1e-3);
+                    let gf2048 = (2.0 * (n2 as f64).powi(3) / 1e9) / (ms2048 * 1e-3);
+                    eprintln!(
+                        "[BAKEOFF {} {}] 1024={:.3}ms ({:.1} GF/s) | 2048={:.3}ms ({:.1} GF/s) | max_diff={:.2e}",
+                        client.name(),
+                        name,
+                        ms1024,
+                        gf1024,
+                        ms2048,
+                        gf2048,
+                        max_diff
+                    );
+                    if let Some(ref exe_path) = exe
+                        && let Ok(out) = std::process::Command::new(exe_path)
+                            .args(["--suite", "deep", "--only", "blas3_gemm_view_1024"])
+                            .env_remove("LIBRESPARSE_BENCH_JSON")
+                            .env("MESA_SHADER_CACHE_DISABLE", "true")
+                            .env("INTEL_DEBUG", "cs")
+                            .env("LIBRESPARSE_DUMP_ISA", v.to_string())
+                            .output()
+                    {
+                        let err = String::from_utf8_lossy(&out.stderr);
+                        let mut summaries = Vec::new();
+                        let mut mad_cnt = 0usize;
+                        let mut send_cnt = 0usize;
+                        let mut mov_cnt = 0usize;
+                        let mut inner_lines = Vec::new();
+                        let mut capture_left = 0usize;
+                        for line in err.lines() {
+                            let t = line.trim();
+                            if t.starts_with("CS SIMD")
+                                || t.starts_with("Native code for")
+                                || t.contains("spills")
+                            {
+                                summaries.push(t.to_string());
+                            }
+                            if t.starts_with("mad(") {
+                                mad_cnt += 1;
+                                if inner_lines.is_empty() {
+                                    capture_left = 75;
+                                }
+                            } else if t.starts_with("send") {
+                                send_cnt += 1;
+                            } else if t.starts_with("mov(") {
+                                mov_cnt += 1;
+                            }
+                            if capture_left > 0 {
+                                inner_lines.push(t.to_string());
+                                capture_left -= 1;
+                            }
+                        }
+                        eprintln!(
+                            "[ISA {} {}] stderr_bytes={} mad={} send={} mov={} | {}",
+                            client.name(),
+                            name,
+                            err.len(),
+                            mad_cnt,
+                            send_cnt,
+                            mov_cnt,
+                            summaries.join(" || ")
+                        );
+                        if v == 0 || v == 2 || v == 4 {
+                            for il in &inner_lines {
+                                eprintln!("[ISA_LOOP {} {}] {}", client.name(), name, il);
+                            }
+                        }
+                    }
                 }
-            }) / 10.0;
-            let hw = &client.properties().hardware;
-            let has_plane_ops = client
-                .features()
-                .plane
-                .contains(cubecl::features::Plane::Ops);
-            eprintln!(
-                "[DIAG gemm_view_1024 {}] client={} plane=({}..{}) plane_ops={} smem={} sms={:?} | view={:.3}ms warm_view={:.3}ms packed1024={:.3}ms batch10={:.3}ms",
-                prec,
-                client.name(),
-                hw.plane_size_min,
-                hw.plane_size_max,
-                has_plane_ops,
-                hw.max_shared_memory_size,
-                hw.num_streaming_multiprocessors,
-                ms,
-                ms_warm,
-                ms_packed,
-                ms_batch10
-            );
+                libresparse::INTEL_GEMM_VARIANT.store(0, std::sync::atomic::Ordering::Relaxed);
+            }
             let flops = 2.0 * (n as f64).powi(3);
             let gflops = (flops / 1e9) / (ms * 1e-3);
             CellResult::Ok {
