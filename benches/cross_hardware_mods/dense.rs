@@ -262,11 +262,11 @@ pub fn run<F: BenchFloat>(
 
                 let names = [
                     "V0_r8_base",
-                    "V1_8x8_topdown",
-                    "V2_simd16_4x8_bsv2",
-                    "V3_simd16_4x4_pref",
-                    "V4_simd8_4x16_2loop",
-                    "V5_simd16_4x8_bsv4",
+                    "V1_8x8_step1",
+                    "V2_8x8_step1_pref",
+                    "V3_128x64_lx32_4x8",
+                    "V4_64x128_simd16_4x8",
+                    "V5_128x64_lx32_pref",
                 ];
                 let exe = std::env::current_exe().ok();
                 for (v, name) in names.iter().enumerate() {
@@ -391,7 +391,7 @@ pub fn run<F: BenchFloat>(
                             mov_cnt,
                             last_summary
                         );
-                        if v == 0 || v == 2 || v == 3 || v == 4 || v == 5 {
+                        if v >= 1 {
                             for il in &inner_lines {
                                 eprintln!("[ISA_LOOP {} {}] {}", client.name(), name, il);
                             }
