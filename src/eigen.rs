@@ -2131,25 +2131,8 @@ impl StedcPool {
         }
     }
 
-    pub(crate) fn parallel_for<FnTask: Fn(usize) + Sync>(&self, n_tasks: usize, f: FnTask) {
+    fn dispatch_locked<FnTask: Fn(usize) + Sync>(&self, n_tasks: usize, f: FnTask) {
         use std::sync::atomic::Ordering;
-
-        if n_tasks == 0 {
-            return;
-        }
-        if n_tasks == 1 || self.n_workers <= 1 {
-            for i in 0..n_tasks {
-                f(i);
-            }
-            return;
-        }
-        let Ok(_busy_guard) = self.busy.try_lock() else {
-            // Concurrent caller (e.g. parallel test runner): execute serially without deadlocking.
-            for i in 0..n_tasks {
-                f(i);
-            }
-            return;
-        };
 
         let bg = self.n_workers - 1;
         let active_bg = (n_tasks - 1).min(bg);
@@ -2203,6 +2186,46 @@ impl StedcPool {
             }
             f(idx);
         }
+    }
+
+    pub(crate) fn parallel_for<FnTask: Fn(usize) + Sync>(&self, n_tasks: usize, f: FnTask) {
+        if n_tasks == 0 {
+            return;
+        }
+        if n_tasks == 1 || self.n_workers <= 1 {
+            for i in 0..n_tasks {
+                f(i);
+            }
+            return;
+        }
+        let Ok(_busy_guard) = self.busy.try_lock() else {
+            // Concurrent caller (e.g. parallel test runner): execute serially without deadlocking.
+            for i in 0..n_tasks {
+                f(i);
+            }
+            return;
+        };
+        self.dispatch_locked(n_tasks, f);
+    }
+
+    /// Execute `n_tasks` concurrently on `n_tasks` distinct OS threads (main + `n_tasks - 1`
+    /// workers), returning `true` if dispatched or `false` if the pool is currently busy (or
+    /// `n_tasks <= 1 || n_tasks > self.n_workers`). Required by pipelined algorithms with
+    /// inter-task synchronization (`sb2st_cpu`, `gb2bd_cpu`) so concurrent callers fall back to a
+    /// sequential sweep instead of deadlocking inside `parallel_for`'s serial fallback.
+    pub(crate) fn try_parallel_exact<FnTask: Fn(usize) + Sync>(
+        &self,
+        n_tasks: usize,
+        f: FnTask,
+    ) -> bool {
+        if n_tasks <= 1 || n_tasks > self.n_workers {
+            return false;
+        }
+        let Ok(_busy_guard) = self.busy.try_lock() else {
+            return false;
+        };
+        self.dispatch_locked(n_tasks, f);
+        true
     }
 
     pub(crate) fn parallel_chunks_mut<T: Send, FnChunk: Fn(usize, &mut [T]) + Sync>(

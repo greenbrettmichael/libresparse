@@ -4462,17 +4462,9 @@ pub(crate) fn sb2st_cpu<F: Float + num_traits::Float>(
             }
         };
 
-        if max_threads <= 1 {
-            for k in 0..n_sweeps {
-                let mut s = 0usize;
-                while k + 1 + s * b < n {
-                    run_step(k, s);
-                    s += 1;
-                }
-            }
-        } else {
-            let prog_ref = &progress;
-            pool.parallel_for(max_threads, |tid| {
+        let prog_ref = &progress;
+        let ran_parallel = max_threads > 1
+            && pool.try_parallel_exact(max_threads, |tid| {
                 let mut k = tid;
                 while k < n_sweeps {
                     let mut s = 0usize;
@@ -4491,6 +4483,14 @@ pub(crate) fn sb2st_cpu<F: Float + num_traits::Float>(
                     k += max_threads;
                 }
             });
+        if !ran_parallel {
+            for k in 0..n_sweeps {
+                let mut s = 0usize;
+                while k + 1 + s * b < n {
+                    run_step(k, s);
+                    s += 1;
+                }
+            }
         }
 
         d[n - 2] = ab[(n - 2) * ld_ab] as f64;
@@ -4591,17 +4591,9 @@ pub(crate) fn sb2st_cpu<F: Float + num_traits::Float>(
             }
         };
 
-        if max_threads <= 1 {
-            for k in 0..n_sweeps {
-                let mut s = 0usize;
-                while k + 1 + s * b < n {
-                    run_step(k, s);
-                    s += 1;
-                }
-            }
-        } else {
-            let prog_ref = &progress;
-            pool.parallel_for(max_threads, |tid| {
+        let prog_ref = &progress;
+        let ran_parallel = max_threads > 1
+            && pool.try_parallel_exact(max_threads, |tid| {
                 let mut k = tid;
                 while k < n_sweeps {
                     let mut s = 0usize;
@@ -4620,6 +4612,14 @@ pub(crate) fn sb2st_cpu<F: Float + num_traits::Float>(
                     k += max_threads;
                 }
             });
+        if !ran_parallel {
+            for k in 0..n_sweeps {
+                let mut s = 0usize;
+                while k + 1 + s * b < n {
+                    run_step(k, s);
+                    s += 1;
+                }
+            }
         }
 
         d[n - 2] = ab[(n - 2) * ld_ab];
@@ -8617,17 +8617,9 @@ pub(crate) fn gb2bd_cpu<F: Float + num_traits::Float>(
             }
         };
 
-        if max_threads <= 1 {
-            for k in 0..n_sweeps {
-                let mut s = 0usize;
-                while k + 1 + s * b < n {
-                    run_step(k, s);
-                    s += 1;
-                }
-            }
-        } else {
-            let prog_ref = &progress;
-            pool.parallel_for(max_threads, |tid| {
+        let prog_ref = &progress;
+        let ran_parallel = max_threads > 1
+            && pool.try_parallel_exact(max_threads, |tid| {
                 let mut k = tid;
                 while k < n_sweeps {
                     let mut s = 0usize;
@@ -8646,6 +8638,14 @@ pub(crate) fn gb2bd_cpu<F: Float + num_traits::Float>(
                     k += max_threads;
                 }
             });
+        if !ran_parallel {
+            for k in 0..n_sweeps {
+                let mut s = 0usize;
+                while k + 1 + s * b < n {
+                    run_step(k, s);
+                    s += 1;
+                }
+            }
         }
 
         d[n - 2] = ab[(n - 2) * ld_ab + b] as f64;
@@ -8781,17 +8781,9 @@ pub(crate) fn gb2bd_cpu<F: Float + num_traits::Float>(
             }
         };
 
-        if max_threads <= 1 {
-            for k in 0..n_sweeps {
-                let mut s = 0usize;
-                while k + 1 + s * b < n {
-                    run_step(k, s);
-                    s += 1;
-                }
-            }
-        } else {
-            let prog_ref = &progress;
-            pool.parallel_for(max_threads, |tid| {
+        let prog_ref = &progress;
+        let ran_parallel = max_threads > 1
+            && pool.try_parallel_exact(max_threads, |tid| {
                 let mut k = tid;
                 while k < n_sweeps {
                     let mut s = 0usize;
@@ -8810,6 +8802,14 @@ pub(crate) fn gb2bd_cpu<F: Float + num_traits::Float>(
                     k += max_threads;
                 }
             });
+        if !ran_parallel {
+            for k in 0..n_sweeps {
+                let mut s = 0usize;
+                while k + 1 + s * b < n {
+                    run_step(k, s);
+                    s += 1;
+                }
+            }
         }
 
         d[n - 2] = ab[(n - 2) * ld_ab + b];
