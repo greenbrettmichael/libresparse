@@ -7947,7 +7947,13 @@ pub(crate) fn trsm_right_with_inverses<F: Float + CubeElement + num_traits::Floa
 }
 
 /// Solve `op(A) * X = B` in place (`B` overwritten with `X`) using pre-inverted diagonal blocks
-/// (`inv`), pure BLAS-3 GEMMs, and a single L3-resident `macro_blk × n` scratch panel.
+/// (`inv`) and recursive binary-split BLAS-3 GEMMs.
+///
+/// Compared to iterative right-looking panel updates, recursive binary splitting executes the
+/// exact same FLOP count and leaf diagonal solves while shrinking trailing `beta = 1` `C`
+/// read+write DRAM traffic from `O((m / macro_blk)^2)` to `O(log2(m / macro_blk))` (3.75× less
+/// memory traffic at `m = 2048, macro_blk = 128`) and concentrating 50% of all FLOPs into a
+/// single `m/2 × n × m/2` peak-throughput GEMM.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn trsm_left_inplace_with_inverses<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
@@ -7972,70 +7978,37 @@ pub(crate) fn trsm_left_inplace_with_inverses<F: Float + CubeElement + num_trait
     let tmp_handle = client.empty(tmp_elems * core::mem::size_of::<F>());
     let tmp_raw = RawBuf::new(&tmp_handle, tmp_elems);
 
-    let one = F::new(1.0);
-    let zero = F::new(0.0);
-    let neg_one = F::new(-1.0);
-
     let is_lower_op = (uplo == Uplo::Lower && trans == Transpose::NoTrans)
         || (uplo == Uplo::Upper && trans == Transpose::Trans);
 
-    if is_lower_op {
-        for b_idx in 0..num_macro {
-            let k = b_idx * macro_blk;
-            let jb = macro_blk.min(m - k);
-            let inv_off = b_idx * macro_blk * macro_blk;
-            gemm_submatrix(
-                client,
-                trans,
-                Transpose::NoTrans,
-                jb,
-                n,
-                jb,
-                one,
-                inv_raw,
-                inv_off,
-                macro_blk,
-                b_raw,
-                b_offset + k,
-                ldb,
-                zero,
-                tmp_raw,
-                0,
-                tmp_ld,
-            );
-            copy_submatrix_2d::<F>(client, tmp_raw, 0, tmp_ld, b_raw, b_offset + k, ldb, jb, n);
-            let rem = m - (k + jb);
-            if rem > 0 {
-                let a_sub_off = match trans {
-                    Transpose::NoTrans => a_offset + (k + jb) + k * lda,
-                    Transpose::Trans => a_offset + k + (k + jb) * lda,
-                };
-                gemm_submatrix(
-                    client,
-                    trans,
-                    Transpose::NoTrans,
-                    rem,
-                    n,
-                    jb,
-                    neg_one,
-                    a_raw,
-                    a_sub_off,
-                    lda,
-                    tmp_raw,
-                    0,
-                    tmp_ld,
-                    one,
-                    b_raw,
-                    b_offset + k + jb,
-                    ldb,
-                );
-            }
+    #[allow(clippy::too_many_arguments)]
+    fn solve_rec<F: Float + CubeElement + num_traits::Float>(
+        client: &Client,
+        trans: Transpose,
+        is_lower_op: bool,
+        m: usize,
+        n: usize,
+        macro_blk: usize,
+        a_raw: RawBuf<'_>,
+        a_offset: usize,
+        lda: usize,
+        inv_raw: RawBuf<'_>,
+        b_raw: RawBuf<'_>,
+        b_offset: usize,
+        ldb: usize,
+        tmp_raw: RawBuf<'_>,
+        tmp_ld: usize,
+        start_blk: usize,
+        count: usize,
+    ) {
+        if count == 0 {
+            return;
         }
-    } else {
-        for b_idx in (0..num_macro).rev() {
-            let k = b_idx * macro_blk;
-            let jb = macro_blk.min(m - k);
-            let inv_off = b_idx * macro_blk * macro_blk;
+        let k = start_blk * macro_blk;
+        let len = (count * macro_blk).min(m - k);
+        if count == 1 {
+            let jb = len;
+            let inv_off = start_blk * macro_blk * macro_blk;
             gemm_submatrix(
                 client,
                 trans,
@@ -8043,50 +8016,175 @@ pub(crate) fn trsm_left_inplace_with_inverses<F: Float + CubeElement + num_trait
                 jb,
                 n,
                 jb,
-                one,
+                F::new(1.0),
                 inv_raw,
                 inv_off,
                 macro_blk,
                 b_raw,
                 b_offset + k,
                 ldb,
-                zero,
+                F::new(0.0),
                 tmp_raw,
                 0,
                 tmp_ld,
             );
             copy_submatrix_2d::<F>(client, tmp_raw, 0, tmp_ld, b_raw, b_offset + k, ldb, jb, n);
-            if k > 0 {
-                let a_sub_off = match trans {
-                    Transpose::NoTrans => a_offset + k * lda,
-                    Transpose::Trans => a_offset + k,
-                };
-                gemm_submatrix(
-                    client,
-                    trans,
-                    Transpose::NoTrans,
-                    k,
-                    n,
-                    jb,
-                    neg_one,
-                    a_raw,
-                    a_sub_off,
-                    lda,
-                    tmp_raw,
-                    0,
-                    tmp_ld,
-                    one,
-                    b_raw,
-                    b_offset,
-                    ldb,
-                );
-            }
+            return;
+        }
+
+        let mid = count / 2;
+        let split = mid * macro_blk;
+        let rem = len - split;
+        if is_lower_op {
+            solve_rec::<F>(
+                client,
+                trans,
+                is_lower_op,
+                m,
+                n,
+                macro_blk,
+                a_raw,
+                a_offset,
+                lda,
+                inv_raw,
+                b_raw,
+                b_offset,
+                ldb,
+                tmp_raw,
+                tmp_ld,
+                start_blk,
+                mid,
+            );
+            let a_sub_off = match trans {
+                Transpose::NoTrans => a_offset + (k + split) + k * lda,
+                Transpose::Trans => a_offset + k + (k + split) * lda,
+            };
+            gemm_submatrix(
+                client,
+                trans,
+                Transpose::NoTrans,
+                rem,
+                n,
+                split,
+                F::new(-1.0),
+                a_raw,
+                a_sub_off,
+                lda,
+                b_raw,
+                b_offset + k,
+                ldb,
+                F::new(1.0),
+                b_raw,
+                b_offset + k + split,
+                ldb,
+            );
+            solve_rec::<F>(
+                client,
+                trans,
+                is_lower_op,
+                m,
+                n,
+                macro_blk,
+                a_raw,
+                a_offset,
+                lda,
+                inv_raw,
+                b_raw,
+                b_offset,
+                ldb,
+                tmp_raw,
+                tmp_ld,
+                start_blk + mid,
+                count - mid,
+            );
+        } else {
+            solve_rec::<F>(
+                client,
+                trans,
+                is_lower_op,
+                m,
+                n,
+                macro_blk,
+                a_raw,
+                a_offset,
+                lda,
+                inv_raw,
+                b_raw,
+                b_offset,
+                ldb,
+                tmp_raw,
+                tmp_ld,
+                start_blk + mid,
+                count - mid,
+            );
+            let a_sub_off = match trans {
+                Transpose::NoTrans => a_offset + k + (k + split) * lda,
+                Transpose::Trans => a_offset + (k + split) + k * lda,
+            };
+            gemm_submatrix(
+                client,
+                trans,
+                Transpose::NoTrans,
+                split,
+                n,
+                rem,
+                F::new(-1.0),
+                a_raw,
+                a_sub_off,
+                lda,
+                b_raw,
+                b_offset + k + split,
+                ldb,
+                F::new(1.0),
+                b_raw,
+                b_offset + k,
+                ldb,
+            );
+            solve_rec::<F>(
+                client,
+                trans,
+                is_lower_op,
+                m,
+                n,
+                macro_blk,
+                a_raw,
+                a_offset,
+                lda,
+                inv_raw,
+                b_raw,
+                b_offset,
+                ldb,
+                tmp_raw,
+                tmp_ld,
+                start_blk,
+                mid,
+            );
         }
     }
+
+    solve_rec::<F>(
+        client,
+        trans,
+        is_lower_op,
+        m,
+        n,
+        macro_blk,
+        a_raw,
+        a_offset,
+        lda,
+        inv_raw,
+        b_raw,
+        b_offset,
+        ldb,
+        tmp_raw,
+        tmp_ld,
+        0,
+        num_macro,
+    );
 }
 
 /// Solve `X * op(A) = B` in place (`B` overwritten with `X`) using pre-inverted diagonal blocks
-/// (`inv`), pure BLAS-3 GEMMs, and a single L3-resident `m × macro_blk` scratch panel.
+/// (`inv`) and recursive binary-split BLAS-3 GEMMs.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn trsm_right_inplace_with_inverses<F: Float + CubeElement + num_traits::Float>(
     client: &Client,
@@ -8111,80 +8209,37 @@ pub(crate) fn trsm_right_inplace_with_inverses<F: Float + CubeElement + num_trai
     let tmp_handle = client.empty(tmp_elems * core::mem::size_of::<F>());
     let tmp_raw = RawBuf::new(&tmp_handle, tmp_elems);
 
-    let one = F::new(1.0);
-    let zero = F::new(0.0);
-    let neg_one = F::new(-1.0);
-
     let is_upper_op = (uplo == Uplo::Lower && trans == Transpose::Trans)
         || (uplo == Uplo::Upper && trans == Transpose::NoTrans);
 
-    if is_upper_op {
-        for b_idx in 0..num_macro {
-            let k = b_idx * macro_blk;
-            let jb = macro_blk.min(n - k);
-            let inv_off = b_idx * macro_blk * macro_blk;
-            gemm_submatrix(
-                client,
-                Transpose::NoTrans,
-                trans,
-                m,
-                jb,
-                jb,
-                one,
-                b_raw,
-                b_offset + k * ldb,
-                ldb,
-                inv_raw,
-                inv_off,
-                macro_blk,
-                zero,
-                tmp_raw,
-                0,
-                tmp_ld,
-            );
-            copy_submatrix_2d::<F>(
-                client,
-                tmp_raw,
-                0,
-                tmp_ld,
-                b_raw,
-                b_offset + k * ldb,
-                ldb,
-                m,
-                jb,
-            );
-            let rem = n - (k + jb);
-            if rem > 0 {
-                let a_sub_off = match trans {
-                    Transpose::Trans => a_offset + (k + jb) + k * lda,
-                    Transpose::NoTrans => a_offset + k + (k + jb) * lda,
-                };
-                gemm_submatrix(
-                    client,
-                    Transpose::NoTrans,
-                    trans,
-                    m,
-                    rem,
-                    jb,
-                    neg_one,
-                    tmp_raw,
-                    0,
-                    tmp_ld,
-                    a_raw,
-                    a_sub_off,
-                    lda,
-                    one,
-                    b_raw,
-                    b_offset + (k + jb) * ldb,
-                    ldb,
-                );
-            }
+    #[allow(clippy::too_many_arguments)]
+    fn solve_rec<F: Float + CubeElement + num_traits::Float>(
+        client: &Client,
+        trans: Transpose,
+        is_upper_op: bool,
+        m: usize,
+        n: usize,
+        macro_blk: usize,
+        a_raw: RawBuf<'_>,
+        a_offset: usize,
+        lda: usize,
+        inv_raw: RawBuf<'_>,
+        b_raw: RawBuf<'_>,
+        b_offset: usize,
+        ldb: usize,
+        tmp_raw: RawBuf<'_>,
+        tmp_ld: usize,
+        start_blk: usize,
+        count: usize,
+    ) {
+        if count == 0 {
+            return;
         }
-    } else {
-        for b_idx in (0..num_macro).rev() {
-            let k = b_idx * macro_blk;
-            let jb = macro_blk.min(n - k);
-            let inv_off = b_idx * macro_blk * macro_blk;
+        let k = start_blk * macro_blk;
+        let len = (count * macro_blk).min(n - k);
+        if count == 1 {
+            let jb = len;
+            let inv_off = start_blk * macro_blk * macro_blk;
             gemm_submatrix(
                 client,
                 Transpose::NoTrans,
@@ -8192,14 +8247,14 @@ pub(crate) fn trsm_right_inplace_with_inverses<F: Float + CubeElement + num_trai
                 m,
                 jb,
                 jb,
-                one,
+                F::new(1.0),
                 b_raw,
                 b_offset + k * ldb,
                 ldb,
                 inv_raw,
                 inv_off,
                 macro_blk,
-                zero,
+                F::new(0.0),
                 tmp_raw,
                 0,
                 tmp_ld,
@@ -8215,33 +8270,158 @@ pub(crate) fn trsm_right_inplace_with_inverses<F: Float + CubeElement + num_trai
                 m,
                 jb,
             );
-            if k > 0 {
-                let a_sub_off = match trans {
-                    Transpose::NoTrans => a_offset + k,
-                    Transpose::Trans => a_offset + k * lda,
-                };
-                gemm_submatrix(
-                    client,
-                    Transpose::NoTrans,
-                    trans,
-                    m,
-                    k,
-                    jb,
-                    neg_one,
-                    tmp_raw,
-                    0,
-                    tmp_ld,
-                    a_raw,
-                    a_sub_off,
-                    lda,
-                    one,
-                    b_raw,
-                    b_offset,
-                    ldb,
-                );
-            }
+            return;
+        }
+
+        let mid = count / 2;
+        let split = mid * macro_blk;
+        let rem = len - split;
+        if is_upper_op {
+            solve_rec::<F>(
+                client,
+                trans,
+                is_upper_op,
+                m,
+                n,
+                macro_blk,
+                a_raw,
+                a_offset,
+                lda,
+                inv_raw,
+                b_raw,
+                b_offset,
+                ldb,
+                tmp_raw,
+                tmp_ld,
+                start_blk,
+                mid,
+            );
+            let a_sub_off = match trans {
+                Transpose::Trans => a_offset + (k + split) + k * lda,
+                Transpose::NoTrans => a_offset + k + (k + split) * lda,
+            };
+            gemm_submatrix(
+                client,
+                Transpose::NoTrans,
+                trans,
+                m,
+                rem,
+                split,
+                F::new(-1.0),
+                b_raw,
+                b_offset + k * ldb,
+                ldb,
+                a_raw,
+                a_sub_off,
+                lda,
+                F::new(1.0),
+                b_raw,
+                b_offset + (k + split) * ldb,
+                ldb,
+            );
+            solve_rec::<F>(
+                client,
+                trans,
+                is_upper_op,
+                m,
+                n,
+                macro_blk,
+                a_raw,
+                a_offset,
+                lda,
+                inv_raw,
+                b_raw,
+                b_offset,
+                ldb,
+                tmp_raw,
+                tmp_ld,
+                start_blk + mid,
+                count - mid,
+            );
+        } else {
+            solve_rec::<F>(
+                client,
+                trans,
+                is_upper_op,
+                m,
+                n,
+                macro_blk,
+                a_raw,
+                a_offset,
+                lda,
+                inv_raw,
+                b_raw,
+                b_offset,
+                ldb,
+                tmp_raw,
+                tmp_ld,
+                start_blk + mid,
+                count - mid,
+            );
+            let a_sub_off = match trans {
+                Transpose::NoTrans => a_offset + (k + split) + k * lda,
+                Transpose::Trans => a_offset + k + (k + split) * lda,
+            };
+            gemm_submatrix(
+                client,
+                Transpose::NoTrans,
+                trans,
+                m,
+                split,
+                rem,
+                F::new(-1.0),
+                b_raw,
+                b_offset + (k + split) * ldb,
+                ldb,
+                a_raw,
+                a_sub_off,
+                lda,
+                F::new(1.0),
+                b_raw,
+                b_offset + k * ldb,
+                ldb,
+            );
+            solve_rec::<F>(
+                client,
+                trans,
+                is_upper_op,
+                m,
+                n,
+                macro_blk,
+                a_raw,
+                a_offset,
+                lda,
+                inv_raw,
+                b_raw,
+                b_offset,
+                ldb,
+                tmp_raw,
+                tmp_ld,
+                start_blk,
+                mid,
+            );
         }
     }
+
+    solve_rec::<F>(
+        client,
+        trans,
+        is_upper_op,
+        m,
+        n,
+        macro_blk,
+        a_raw,
+        a_offset,
+        lda,
+        inv_raw,
+        b_raw,
+        b_offset,
+        ldb,
+        tmp_raw,
+        tmp_ld,
+        0,
+        num_macro,
+    );
 }
 
 /// Solve `A X = B` in place for multiple column-major right-hand sides `b` given a Cholesky
