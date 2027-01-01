@@ -260,13 +260,21 @@ pub fn run<F: BenchFloat>(
                 .unwrap();
                 let c_ref = cp.to_col_major_vec(client).unwrap();
 
+                let props = client.properties();
+                eprintln!(
+                    "[BAKEOFF_CAPS {}] plane_ops={} plane_size={}..={}",
+                    client.name(),
+                    props.features.plane.contains(cubecl::features::Plane::Ops),
+                    props.hardware.plane_size_min,
+                    props.hardware.plane_size_max,
+                );
                 let names = [
                     "V0_r8_base",
-                    "V1_8x8_step1",
-                    "V2_8x8_step1_pref",
-                    "V3_128x64_lx32_4x8",
-                    "V4_64x128_simd16_4x8",
-                    "V5_128x64_lx32_pref",
+                    "V1_8x8_pb",
+                    "V2_8x8_pb_pref",
+                    "V3_simd16_4x8_pb",
+                    "V4_simd16_4x8_pb_pref",
+                    "V5_8x12_no_pb",
                 ];
                 let exe = std::env::current_exe().ok();
                 for (v, name) in names.iter().enumerate() {

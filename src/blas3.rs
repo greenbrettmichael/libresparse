@@ -3421,11 +3421,11 @@ fn gemm_intel_soa8x8_k16_kernel<F: Float + CubeElement>(
     );
 }
 
-/// Bakeoff V1: `64×128×16` `SIMD8` `8×8`, `CubeDim(8, 16)`, `as_v4+bs_v4`, runtime `tile_k`
-/// (`step 1`, NEVER unrolled by NIR -> ~86 regs, `top-down`, zero `@6/@7` stalls, NN only).
+/// Bakeoff V1: `64×128×16` `SIMD8` `8×8`, `CubeDim(8, 16)`, `as_v4 + bs_f` + `plane_broadcast`
+/// -> ONLY `72` SLM dwords per 64 `mad(8)` (`1.125` dw/FMA, information-theoretic optimum, NN only).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn gemm_intel_v1_8x8_step1_kernel<F: Float + CubeElement>(
+fn gemm_intel_v1_8x8_pb_kernel<F: Float + CubeElement>(
     a: &[Vector<F, Const<4>>],
     b: &[Vector<F, Const<4>>],
     c: &mut [Vector<F, Const<4>>],
@@ -3470,18 +3470,18 @@ fn gemm_intel_v1_8x8_step1_kernel<F: Float + CubeElement>(
         let va_m = tid & 15usize;
         let va_k0 = tid >> 4usize;
         let k4_loc = tid & 3usize;
-        let r_c0 = tid >> 2usize;
+        let col_b0 = (tid >> 2usize) * 4usize;
         (
             (a_off4_u32 as usize) + (row_start4 + va_m) + va_k0 * lda4,
             va_k0 * 16usize + va_m,
-            (b_off4_u32 as usize) + k4_loc + (col_start + r_c0 * 4usize) * ldb4,
-            (k4_loc * 4usize) * 32usize + r_c0,
+            (b_off4_u32 as usize) + k4_loc + (col_start + col_b0) * ldb4,
+            (k4_loc * 4usize) * 128usize + col_b0,
             (row_start4 + 16usize <= m4) && (col_start + 128usize <= n),
         )
     };
 
     let mut as_v4 = Shared::<[Vector<F, Const<4>>]>::new_slice(256usize);
-    let mut bs_v4 = Shared::<[Vector<F, Const<4>>]>::new_slice(512usize);
+    let mut bs_f = Shared::<[F]>::new_slice(2048usize);
 
     let zero4 = Vector::<F, Const<4>>::new(F::new(0.0_f32));
     let mut c0_lo = zero4;
@@ -3503,7 +3503,7 @@ fn gemm_intel_v1_8x8_step1_kernel<F: Float + CubeElement>(
 
     let mut a_idx0 = a_idx_i;
     let mut b_idx0 = b_idx_i;
-    let b_col_v4 = ty * 2usize;
+    let b_lane_col = ty * 8usize + tx;
 
     let mut k0 = 0usize;
     while k0 < k {
@@ -3575,30 +3575,22 @@ fn gemm_intel_v1_8x8_step1_kernel<F: Float + CubeElement>(
                 },
             )
         };
-        let mut t0 = Vector::<F, Const<4>>::empty();
-        t0.insert(0usize, vb0.extract(0usize));
-        t0.insert(1usize, vb1.extract(0usize));
-        t0.insert(2usize, vb2.extract(0usize));
-        t0.insert(3usize, vb3.extract(0usize));
-        bs_v4[bs_dst0] = t0;
-        let mut t1 = Vector::<F, Const<4>>::empty();
-        t1.insert(0usize, vb0.extract(1usize));
-        t1.insert(1usize, vb1.extract(1usize));
-        t1.insert(2usize, vb2.extract(1usize));
-        t1.insert(3usize, vb3.extract(1usize));
-        bs_v4[bs_dst0 + 32usize] = t1;
-        let mut t2 = Vector::<F, Const<4>>::empty();
-        t2.insert(0usize, vb0.extract(2usize));
-        t2.insert(1usize, vb1.extract(2usize));
-        t2.insert(2usize, vb2.extract(2usize));
-        t2.insert(3usize, vb3.extract(2usize));
-        bs_v4[bs_dst0 + 64usize] = t2;
-        let mut t3 = Vector::<F, Const<4>>::empty();
-        t3.insert(0usize, vb0.extract(3usize));
-        t3.insert(1usize, vb1.extract(3usize));
-        t3.insert(2usize, vb2.extract(3usize));
-        t3.insert(3usize, vb3.extract(3usize));
-        bs_v4[bs_dst0 + 96usize] = t3;
+        bs_f[bs_dst0] = vb0.extract(0usize);
+        bs_f[bs_dst0 + 1usize] = vb1.extract(0usize);
+        bs_f[bs_dst0 + 2usize] = vb2.extract(0usize);
+        bs_f[bs_dst0 + 3usize] = vb3.extract(0usize);
+        bs_f[bs_dst0 + 128usize] = vb0.extract(1usize);
+        bs_f[bs_dst0 + 129usize] = vb1.extract(1usize);
+        bs_f[bs_dst0 + 130usize] = vb2.extract(1usize);
+        bs_f[bs_dst0 + 131usize] = vb3.extract(1usize);
+        bs_f[bs_dst0 + 256usize] = vb0.extract(2usize);
+        bs_f[bs_dst0 + 257usize] = vb1.extract(2usize);
+        bs_f[bs_dst0 + 258usize] = vb2.extract(2usize);
+        bs_f[bs_dst0 + 259usize] = vb3.extract(2usize);
+        bs_f[bs_dst0 + 384usize] = vb0.extract(3usize);
+        bs_f[bs_dst0 + 385usize] = vb1.extract(3usize);
+        bs_f[bs_dst0 + 386usize] = vb2.extract(3usize);
+        bs_f[bs_dst0 + 387usize] = vb3.extract(3usize);
 
         sync_cube();
 
@@ -3607,33 +3599,30 @@ fn gemm_intel_v1_8x8_step1_kernel<F: Float + CubeElement>(
             let a_row = k_it * 16usize + tx;
             let a_lo = as_v4[a_row];
             let a_hi = as_v4[a_row + 8usize];
+            let b_lane = bs_f[k_it * 128usize + b_lane_col];
 
-            let b_row = k_it * 32usize + b_col_v4;
-            let bv0 = bs_v4[b_row];
-            let s0 = Vector::<F, Const<4>>::new(bv0.extract(0usize));
+            let s0 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 0u32));
             c0_lo = fma(a_lo, s0, c0_lo);
             c0_hi = fma(a_hi, s0, c0_hi);
-            let s1 = Vector::<F, Const<4>>::new(bv0.extract(1usize));
+            let s1 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 1u32));
             c1_lo = fma(a_lo, s1, c1_lo);
             c1_hi = fma(a_hi, s1, c1_hi);
-            let s2 = Vector::<F, Const<4>>::new(bv0.extract(2usize));
+            let s2 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 2u32));
             c2_lo = fma(a_lo, s2, c2_lo);
             c2_hi = fma(a_hi, s2, c2_hi);
-            let s3 = Vector::<F, Const<4>>::new(bv0.extract(3usize));
+            let s3 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 3u32));
             c3_lo = fma(a_lo, s3, c3_lo);
             c3_hi = fma(a_hi, s3, c3_hi);
-
-            let bv1 = bs_v4[b_row + 1usize];
-            let s4 = Vector::<F, Const<4>>::new(bv1.extract(0usize));
+            let s4 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 4u32));
             c4_lo = fma(a_lo, s4, c4_lo);
             c4_hi = fma(a_hi, s4, c4_hi);
-            let s5 = Vector::<F, Const<4>>::new(bv1.extract(1usize));
+            let s5 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 5u32));
             c5_lo = fma(a_lo, s5, c5_lo);
             c5_hi = fma(a_hi, s5, c5_hi);
-            let s6 = Vector::<F, Const<4>>::new(bv1.extract(2usize));
+            let s6 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 6u32));
             c6_lo = fma(a_lo, s6, c6_lo);
             c6_hi = fma(a_hi, s6, c6_hi);
-            let s7 = Vector::<F, Const<4>>::new(bv1.extract(3usize));
+            let s7 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 7u32));
             c7_lo = fma(a_lo, s7, c7_lo);
             c7_hi = fma(a_hi, s7, c7_hi);
 
@@ -3878,11 +3867,11 @@ fn gemm_intel_v1_8x8_step1_kernel<F: Float + CubeElement>(
     );
 }
 
-/// Bakeoff V2: `64×128×16` `SIMD8` `8×8`, `CubeDim(8, 16)`, `as_v4+bs_v4`, runtime `tile_k` +
-/// software-pipelined `na_lo/na_hi/nb0/nb1` register prefetch hiding 100% of SLM latency (NN only).
+/// Bakeoff V2: `64×128×16` `SIMD8` `8×8`, `CubeDim(8, 16)`, `as_v4 + bs_f` + `plane_broadcast` +
+/// software-pipelined `na_lo/na_hi/nb_lane` prefetch (only +9 regs, zero SLM stalls, NN only).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn gemm_intel_v2_8x8_step1_pref_kernel<F: Float + CubeElement>(
+fn gemm_intel_v2_8x8_pb_pref_kernel<F: Float + CubeElement>(
     a: &[Vector<F, Const<4>>],
     b: &[Vector<F, Const<4>>],
     c: &mut [Vector<F, Const<4>>],
@@ -3927,18 +3916,18 @@ fn gemm_intel_v2_8x8_step1_pref_kernel<F: Float + CubeElement>(
         let va_m = tid & 15usize;
         let va_k0 = tid >> 4usize;
         let k4_loc = tid & 3usize;
-        let r_c0 = tid >> 2usize;
+        let col_b0 = (tid >> 2usize) * 4usize;
         (
             (a_off4_u32 as usize) + (row_start4 + va_m) + va_k0 * lda4,
             va_k0 * 16usize + va_m,
-            (b_off4_u32 as usize) + k4_loc + (col_start + r_c0 * 4usize) * ldb4,
-            (k4_loc * 4usize) * 32usize + r_c0,
+            (b_off4_u32 as usize) + k4_loc + (col_start + col_b0) * ldb4,
+            (k4_loc * 4usize) * 128usize + col_b0,
             (row_start4 + 16usize <= m4) && (col_start + 128usize <= n),
         )
     };
 
     let mut as_v4 = Shared::<[Vector<F, Const<4>>]>::new_slice(256usize);
-    let mut bs_v4 = Shared::<[Vector<F, Const<4>>]>::new_slice(512usize);
+    let mut bs_f = Shared::<[F]>::new_slice(2048usize);
 
     let zero4 = Vector::<F, Const<4>>::new(F::new(0.0_f32));
     let mut c0_lo = zero4;
@@ -3960,7 +3949,7 @@ fn gemm_intel_v2_8x8_step1_pref_kernel<F: Float + CubeElement>(
 
     let mut a_idx0 = a_idx_i;
     let mut b_idx0 = b_idx_i;
-    let b_col_v4 = ty * 2usize;
+    let b_lane_col = ty * 8usize + tx;
 
     let mut k0 = 0usize;
     while k0 < k {
@@ -4032,101 +4021,88 @@ fn gemm_intel_v2_8x8_step1_pref_kernel<F: Float + CubeElement>(
                 },
             )
         };
-        let mut t0 = Vector::<F, Const<4>>::empty();
-        t0.insert(0usize, vb0.extract(0usize));
-        t0.insert(1usize, vb1.extract(0usize));
-        t0.insert(2usize, vb2.extract(0usize));
-        t0.insert(3usize, vb3.extract(0usize));
-        bs_v4[bs_dst0] = t0;
-        let mut t1 = Vector::<F, Const<4>>::empty();
-        t1.insert(0usize, vb0.extract(1usize));
-        t1.insert(1usize, vb1.extract(1usize));
-        t1.insert(2usize, vb2.extract(1usize));
-        t1.insert(3usize, vb3.extract(1usize));
-        bs_v4[bs_dst0 + 32usize] = t1;
-        let mut t2 = Vector::<F, Const<4>>::empty();
-        t2.insert(0usize, vb0.extract(2usize));
-        t2.insert(1usize, vb1.extract(2usize));
-        t2.insert(2usize, vb2.extract(2usize));
-        t2.insert(3usize, vb3.extract(2usize));
-        bs_v4[bs_dst0 + 64usize] = t2;
-        let mut t3 = Vector::<F, Const<4>>::empty();
-        t3.insert(0usize, vb0.extract(3usize));
-        t3.insert(1usize, vb1.extract(3usize));
-        t3.insert(2usize, vb2.extract(3usize));
-        t3.insert(3usize, vb3.extract(3usize));
-        bs_v4[bs_dst0 + 96usize] = t3;
+        bs_f[bs_dst0] = vb0.extract(0usize);
+        bs_f[bs_dst0 + 1usize] = vb1.extract(0usize);
+        bs_f[bs_dst0 + 2usize] = vb2.extract(0usize);
+        bs_f[bs_dst0 + 3usize] = vb3.extract(0usize);
+        bs_f[bs_dst0 + 128usize] = vb0.extract(1usize);
+        bs_f[bs_dst0 + 129usize] = vb1.extract(1usize);
+        bs_f[bs_dst0 + 130usize] = vb2.extract(1usize);
+        bs_f[bs_dst0 + 131usize] = vb3.extract(1usize);
+        bs_f[bs_dst0 + 256usize] = vb0.extract(2usize);
+        bs_f[bs_dst0 + 257usize] = vb1.extract(2usize);
+        bs_f[bs_dst0 + 258usize] = vb2.extract(2usize);
+        bs_f[bs_dst0 + 259usize] = vb3.extract(2usize);
+        bs_f[bs_dst0 + 384usize] = vb0.extract(3usize);
+        bs_f[bs_dst0 + 385usize] = vb1.extract(3usize);
+        bs_f[bs_dst0 + 386usize] = vb2.extract(3usize);
+        bs_f[bs_dst0 + 387usize] = vb3.extract(3usize);
 
         sync_cube();
 
         let mut a_lo = as_v4[tx];
         let mut a_hi = as_v4[tx + 8usize];
-        let mut bv0 = bs_v4[b_col_v4];
-        let mut bv1 = bs_v4[b_col_v4 + 1usize];
+        let mut b_lane = bs_f[b_lane_col];
 
         let mut k_it = 1usize;
         while k_it < tile_k {
             let a_row = k_it * 16usize + tx;
-            let b_row = k_it * 32usize + b_col_v4;
             let na_lo = as_v4[a_row];
             let na_hi = as_v4[a_row + 8usize];
-            let nb0 = bs_v4[b_row];
-            let nb1 = bs_v4[b_row + 1usize];
+            let nb_lane = bs_f[k_it * 128usize + b_lane_col];
 
-            let s0 = Vector::<F, Const<4>>::new(bv0.extract(0usize));
+            let s0 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 0u32));
             c0_lo = fma(a_lo, s0, c0_lo);
             c0_hi = fma(a_hi, s0, c0_hi);
-            let s1 = Vector::<F, Const<4>>::new(bv0.extract(1usize));
+            let s1 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 1u32));
             c1_lo = fma(a_lo, s1, c1_lo);
             c1_hi = fma(a_hi, s1, c1_hi);
-            let s2 = Vector::<F, Const<4>>::new(bv0.extract(2usize));
+            let s2 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 2u32));
             c2_lo = fma(a_lo, s2, c2_lo);
             c2_hi = fma(a_hi, s2, c2_hi);
-            let s3 = Vector::<F, Const<4>>::new(bv0.extract(3usize));
+            let s3 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 3u32));
             c3_lo = fma(a_lo, s3, c3_lo);
             c3_hi = fma(a_hi, s3, c3_hi);
-
-            let s4 = Vector::<F, Const<4>>::new(bv1.extract(0usize));
+            let s4 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 4u32));
             c4_lo = fma(a_lo, s4, c4_lo);
             c4_hi = fma(a_hi, s4, c4_hi);
-            let s5 = Vector::<F, Const<4>>::new(bv1.extract(1usize));
+            let s5 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 5u32));
             c5_lo = fma(a_lo, s5, c5_lo);
             c5_hi = fma(a_hi, s5, c5_hi);
-            let s6 = Vector::<F, Const<4>>::new(bv1.extract(2usize));
+            let s6 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 6u32));
             c6_lo = fma(a_lo, s6, c6_lo);
             c6_hi = fma(a_hi, s6, c6_hi);
-            let s7 = Vector::<F, Const<4>>::new(bv1.extract(3usize));
+            let s7 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 7u32));
             c7_lo = fma(a_lo, s7, c7_lo);
             c7_hi = fma(a_hi, s7, c7_hi);
 
             a_lo = na_lo;
             a_hi = na_hi;
-            bv0 = nb0;
-            bv1 = nb1;
+            b_lane = nb_lane;
             k_it += 1usize;
         }
-        let s0 = Vector::<F, Const<4>>::new(bv0.extract(0usize));
+        let s0 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 0u32));
         c0_lo = fma(a_lo, s0, c0_lo);
         c0_hi = fma(a_hi, s0, c0_hi);
-        let s1 = Vector::<F, Const<4>>::new(bv0.extract(1usize));
+        let s1 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 1u32));
         c1_lo = fma(a_lo, s1, c1_lo);
         c1_hi = fma(a_hi, s1, c1_hi);
-        let s2 = Vector::<F, Const<4>>::new(bv0.extract(2usize));
+        let s2 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 2u32));
         c2_lo = fma(a_lo, s2, c2_lo);
         c2_hi = fma(a_hi, s2, c2_hi);
-        let s3 = Vector::<F, Const<4>>::new(bv0.extract(3usize));
+        let s3 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 3u32));
         c3_lo = fma(a_lo, s3, c3_lo);
         c3_hi = fma(a_hi, s3, c3_hi);
-        let s4 = Vector::<F, Const<4>>::new(bv1.extract(0usize));
+        let s4 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 4u32));
         c4_lo = fma(a_lo, s4, c4_lo);
         c4_hi = fma(a_hi, s4, c4_hi);
-        let s5 = Vector::<F, Const<4>>::new(bv1.extract(1usize));
+        let s5 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 5u32));
         c5_lo = fma(a_lo, s5, c5_lo);
         c5_hi = fma(a_hi, s5, c5_hi);
-        let s6 = Vector::<F, Const<4>>::new(bv1.extract(2usize));
+        let s6 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 6u32));
         c6_lo = fma(a_lo, s6, c6_lo);
         c6_hi = fma(a_hi, s6, c6_hi);
-        let s7 = Vector::<F, Const<4>>::new(bv1.extract(3usize));
+        let s7 = Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 7u32));
         c7_lo = fma(a_lo, s7, c7_lo);
         c7_hi = fma(a_hi, s7, c7_hi);
 
@@ -4368,331 +4344,11 @@ fn gemm_intel_v2_8x8_step1_pref_kernel<F: Float + CubeElement>(
     );
 }
 
-/// Bakeoff V3: `128×64×16` `CubeDim(32, 8)` (`local_size_x = 32` -> `ty` 100% subgroup-uniform
-/// for Mesa NIR `oword_block_read` `send.dc0`!) + `4×8` TRUE `SIMD16`, runtime `tile_k` (NN only).
+/// Bakeoff V3: `64×128×16` TRUE `SIMD16` `4×8`, `CubeDim(16, 16)`, `as_v4 + bs_f` +
+/// `plane_broadcast` -> ONLY `2` SLM sends (`80` dw = `1.25` dw/FMA), `32` `mad(16)` (NN only).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn gemm_intel_v3_128x64_lx32_4x8_kernel<F: Float + CubeElement>(
-    a: &[Vector<F, Const<4>>],
-    b: &[Vector<F, Const<4>>],
-    c: &mut [Vector<F, Const<4>>],
-    alpha: InputScalar,
-    beta: InputScalar,
-    m_u32: u32,
-    n_u32: u32,
-    k_u32: u32,
-    a_off4_u32: u32,
-    lda4_u32: u32,
-    b_off4_u32: u32,
-    ldb4_u32: u32,
-    c_off4_u32: u32,
-    ldc4_u32: u32,
-    tile_k_u32: u32,
-    #[comptime] beta_is_zero: bool,
-) {
-    let tx = UNIT_POS_X as usize;
-    let ty = UNIT_POS_Y as usize;
-    let tid = ty * 32usize + tx;
-    let k = k_u32 as usize;
-    let lda4 = lda4_u32 as usize;
-    let ldb4 = ldb4_u32 as usize;
-    let tile_k = tile_k_u32 as usize;
-
-    let (a_idx_i, b_idx_i, bs_dst0, full_mn) = {
-        let m4 = (m_u32 as usize) >> 2usize;
-        let n = n_u32 as usize;
-        let gx = CUBE_COUNT_X as usize;
-        let gy = CUBE_COUNT_Y as usize;
-        let linear = (CUBE_POS_Y as usize) * gx + (CUBE_POS_X as usize);
-        let group_size = 8usize * gy;
-        let group_id = linear / group_size;
-        let first_m = group_id * 8usize;
-        let rem_m = gx - first_m;
-        let group_m = if rem_m < 8usize { rem_m } else { 8usize };
-        let rem = linear - group_id * group_size;
-        let bm = first_m + (rem % group_m);
-        let bn = rem / group_m;
-        let row_start4 = bm * 32usize;
-        let col_start = bn * 64usize;
-        let k4_loc = tid & 3usize;
-        let r_c0 = tid >> 2usize;
-        (
-            (a_off4_u32 as usize) + (row_start4 + tx) + ty * lda4,
-            (b_off4_u32 as usize) + k4_loc + (col_start + r_c0 * 4usize) * ldb4,
-            (k4_loc * 4usize) * 16usize + r_c0,
-            (row_start4 + 32usize <= m4) && (col_start + 64usize <= n),
-        )
-    };
-
-    let mut as_v4 = Shared::<[Vector<F, Const<4>>]>::new_slice(512usize);
-    let mut bs_v4 = Shared::<[Vector<F, Const<4>>]>::new_slice(256usize);
-
-    let zero4 = Vector::<F, Const<4>>::new(F::new(0.0_f32));
-    let mut c0 = zero4;
-    let mut c1 = zero4;
-    let mut c2 = zero4;
-    let mut c3 = zero4;
-    let mut c4 = zero4;
-    let mut c5 = zero4;
-    let mut c6 = zero4;
-    let mut c7 = zero4;
-
-    let mut a_idx0 = a_idx_i;
-    let mut b_idx0 = b_idx_i;
-    let b_col_v4 = ty * 2usize;
-
-    let mut k0 = 0usize;
-    while k0 < k {
-        let full_tile = full_mn && (k0 + 16usize <= k);
-        let (va0, va1) = if full_tile {
-            (a[a_idx0], a[a_idx0 + 8usize * lda4])
-        } else {
-            let m4 = (m_u32 as usize) >> 2usize;
-            let gx = CUBE_COUNT_X as usize;
-            let gy = CUBE_COUNT_Y as usize;
-            let linear = (CUBE_POS_Y as usize) * gx + (CUBE_POS_X as usize);
-            let group_size = 8usize * gy;
-            let group_id = linear / group_size;
-            let first_m = group_id * 8usize;
-            let rem_m = gx - first_m;
-            let group_m = if rem_m < 8usize { rem_m } else { 8usize };
-            let bm = first_m + ((linear - group_id * group_size) % group_m);
-            let a_ok = bm * 32usize + tx < m4;
-            (
-                if a_ok && k0 + ty < k {
-                    a[a_idx0]
-                } else {
-                    zero4
-                },
-                if a_ok && k0 + ty + 8usize < k {
-                    a[a_idx0 + 8usize * lda4]
-                } else {
-                    zero4
-                },
-            )
-        };
-        as_v4[tid] = va0;
-        as_v4[tid + 256usize] = va1;
-
-        if ty < 2usize {
-            let b_idx2 = b_idx0 + 2usize * ldb4;
-            let (vb0, vb1, vb2, vb3) = if full_tile {
-                (b[b_idx0], b[b_idx0 + ldb4], b[b_idx2], b[b_idx2 + ldb4])
-            } else {
-                let n = n_u32 as usize;
-                let gx = CUBE_COUNT_X as usize;
-                let gy = CUBE_COUNT_Y as usize;
-                let linear = (CUBE_POS_Y as usize) * gx + (CUBE_POS_X as usize);
-                let group_size = 8usize * gy;
-                let group_id = linear / group_size;
-                let first_m = group_id * 8usize;
-                let rem_m = gx - first_m;
-                let group_m = if rem_m < 8usize { rem_m } else { 8usize };
-                let bn = (linear - group_id * group_size) / group_m;
-                let k_ok = (k0 >> 2usize) + (tid & 3usize) < (k >> 2usize);
-                let cb = bn * 64usize + (tid >> 2usize) * 4usize;
-                (
-                    if k_ok && cb < n { b[b_idx0] } else { zero4 },
-                    if k_ok && cb + 1usize < n {
-                        b[b_idx0 + ldb4]
-                    } else {
-                        zero4
-                    },
-                    if k_ok && cb + 2usize < n {
-                        b[b_idx2]
-                    } else {
-                        zero4
-                    },
-                    if k_ok && cb + 3usize < n {
-                        b[b_idx2 + ldb4]
-                    } else {
-                        zero4
-                    },
-                )
-            };
-            let mut t0 = Vector::<F, Const<4>>::empty();
-            t0.insert(0usize, vb0.extract(0usize));
-            t0.insert(1usize, vb1.extract(0usize));
-            t0.insert(2usize, vb2.extract(0usize));
-            t0.insert(3usize, vb3.extract(0usize));
-            bs_v4[bs_dst0] = t0;
-            let mut t1 = Vector::<F, Const<4>>::empty();
-            t1.insert(0usize, vb0.extract(1usize));
-            t1.insert(1usize, vb1.extract(1usize));
-            t1.insert(2usize, vb2.extract(1usize));
-            t1.insert(3usize, vb3.extract(1usize));
-            bs_v4[bs_dst0 + 16usize] = t1;
-            let mut t2 = Vector::<F, Const<4>>::empty();
-            t2.insert(0usize, vb0.extract(2usize));
-            t2.insert(1usize, vb1.extract(2usize));
-            t2.insert(2usize, vb2.extract(2usize));
-            t2.insert(3usize, vb3.extract(2usize));
-            bs_v4[bs_dst0 + 32usize] = t2;
-            let mut t3 = Vector::<F, Const<4>>::empty();
-            t3.insert(0usize, vb0.extract(3usize));
-            t3.insert(1usize, vb1.extract(3usize));
-            t3.insert(2usize, vb2.extract(3usize));
-            t3.insert(3usize, vb3.extract(3usize));
-            bs_v4[bs_dst0 + 48usize] = t3;
-        }
-
-        sync_cube();
-
-        let mut k_it = 0usize;
-        while k_it < tile_k {
-            let av = as_v4[k_it * 32usize + tx];
-            let b_row = k_it * 16usize + b_col_v4;
-            let bv0 = bs_v4[b_row];
-            c0 = fma(av, Vector::<F, Const<4>>::new(bv0.extract(0usize)), c0);
-            c1 = fma(av, Vector::<F, Const<4>>::new(bv0.extract(1usize)), c1);
-            c2 = fma(av, Vector::<F, Const<4>>::new(bv0.extract(2usize)), c2);
-            c3 = fma(av, Vector::<F, Const<4>>::new(bv0.extract(3usize)), c3);
-            let bv1 = bs_v4[b_row + 1usize];
-            c4 = fma(av, Vector::<F, Const<4>>::new(bv1.extract(0usize)), c4);
-            c5 = fma(av, Vector::<F, Const<4>>::new(bv1.extract(1usize)), c5);
-            c6 = fma(av, Vector::<F, Const<4>>::new(bv1.extract(2usize)), c6);
-            c7 = fma(av, Vector::<F, Const<4>>::new(bv1.extract(3usize)), c7);
-            k_it += 1usize;
-        }
-
-        sync_cube();
-        a_idx0 += 16usize * lda4;
-        b_idx0 += 4usize;
-        k0 += 16usize;
-    }
-
-    let gx_e = CUBE_COUNT_X as usize;
-    let gy_e = CUBE_COUNT_Y as usize;
-    let lin_e = (CUBE_POS_Y as usize) * gx_e + (CUBE_POS_X as usize);
-    let grp_sz_e = 8usize * gy_e;
-    let grp_id_e = lin_e / grp_sz_e;
-    let first_m_e = grp_id_e * 8usize;
-    let rem_m_e = gx_e - first_m_e;
-    let grp_m_e = if rem_m_e < 8usize { rem_m_e } else { 8usize };
-    let rem_e = lin_e - grp_id_e * grp_sz_e;
-    let bm_e = first_m_e + (rem_e % grp_m_e);
-    let bn_e = rem_e / grp_m_e;
-
-    let r4 = bm_e * 32usize + tx;
-    let g0 = bn_e * 64usize + ty * 8usize;
-    let m4 = (m_u32 as usize) >> 2usize;
-    let n = n_u32 as usize;
-    let c_off4 = c_off4_u32 as usize;
-    let ldc4 = ldc4_u32 as usize;
-    let alpha4 = Vector::<F, Const<4>>::new(alpha.get::<F>());
-    let beta4 = Vector::<F, Const<4>>::new(beta.get::<F>());
-
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4,
-        g0,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c0,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4,
-        g0 + 1usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c1,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4,
-        g0 + 2usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c2,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4,
-        g0 + 3usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c3,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4,
-        g0 + 4usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c4,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4,
-        g0 + 5usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c5,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4,
-        g0 + 6usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c6,
-        beta_is_zero,
-    );
-    write_c_vec4(
-        c,
-        c_off4,
-        ldc4,
-        r4,
-        g0 + 7usize,
-        m4,
-        n,
-        alpha4,
-        beta4,
-        c7,
-        beta_is_zero,
-    );
-}
-
-/// Bakeoff V4: `64×128×16` `CubeDim(16, 16)`, `4×8` TRUE `SIMD16`, `as_v4+bs_v2` (minimal loader
-/// regs), runtime `tile_k` prevents NIR unroll -> 2 loops, `SIMD16`, `0:0` spills (NN only).
-#[cube(launch_unchecked)]
-#[allow(clippy::too_many_arguments)]
-fn gemm_intel_v4_64x128_simd16_4x8_kernel<F: Float + CubeElement>(
+fn gemm_intel_v3_simd16_4x8_pb_kernel<F: Float + CubeElement>(
     a: &[Vector<F, Const<4>>],
     b: &[Vector<F, Const<4>>],
     c: &mut [Vector<F, Const<4>>],
@@ -4735,17 +4391,17 @@ fn gemm_intel_v4_64x128_simd16_4x8_kernel<F: Float + CubeElement>(
         let row_start4 = bm * 16usize;
         let col_start = bn * 128usize;
         let k4_loc = tid & 3usize;
-        let pair_idx = tid >> 2usize;
+        let col_b0 = (tid >> 2usize) * 2usize;
         (
             (a_off4_u32 as usize) + (row_start4 + tx) + ty * lda4,
-            (b_off4_u32 as usize) + k4_loc + (col_start + pair_idx * 2usize) * ldb4,
-            (k4_loc * 4usize) * 64usize + pair_idx,
+            (b_off4_u32 as usize) + k4_loc + (col_start + col_b0) * ldb4,
+            (k4_loc * 4usize) * 128usize + col_b0,
             (row_start4 + 16usize <= m4) && (col_start + 128usize <= n),
         )
     };
 
     let mut as_v4 = Shared::<[Vector<F, Const<4>>]>::new_slice(256usize);
-    let mut bs_v2 = Shared::<[Vector<F, Const<2>>]>::new_slice(1024usize);
+    let mut bs_f = Shared::<[F]>::new_slice(2048usize);
 
     let zero4 = Vector::<F, Const<4>>::new(F::new(0.0_f32));
     let mut c0 = zero4;
@@ -4759,7 +4415,7 @@ fn gemm_intel_v4_64x128_simd16_4x8_kernel<F: Float + CubeElement>(
 
     let mut a_idx0 = a_idx_i;
     let mut b_idx0 = b_idx_i;
-    let b_col_v2 = ty * 4usize;
+    let b_lane_col = ty * 8usize + (tx & 7usize);
 
     let mut k0 = 0usize;
     while k0 < k {
@@ -4809,41 +4465,61 @@ fn gemm_intel_v4_64x128_simd16_4x8_kernel<F: Float + CubeElement>(
                 },
             )
         };
-        let mut t0 = Vector::<F, Const<2>>::empty();
-        t0.insert(0usize, vb0.extract(0usize));
-        t0.insert(1usize, vb1.extract(0usize));
-        bs_v2[bs_dst0] = t0;
-        let mut t1 = Vector::<F, Const<2>>::empty();
-        t1.insert(0usize, vb0.extract(1usize));
-        t1.insert(1usize, vb1.extract(1usize));
-        bs_v2[bs_dst0 + 64usize] = t1;
-        let mut t2 = Vector::<F, Const<2>>::empty();
-        t2.insert(0usize, vb0.extract(2usize));
-        t2.insert(1usize, vb1.extract(2usize));
-        bs_v2[bs_dst0 + 128usize] = t2;
-        let mut t3 = Vector::<F, Const<2>>::empty();
-        t3.insert(0usize, vb0.extract(3usize));
-        t3.insert(1usize, vb1.extract(3usize));
-        bs_v2[bs_dst0 + 192usize] = t3;
+        bs_f[bs_dst0] = vb0.extract(0usize);
+        bs_f[bs_dst0 + 1usize] = vb1.extract(0usize);
+        bs_f[bs_dst0 + 128usize] = vb0.extract(1usize);
+        bs_f[bs_dst0 + 129usize] = vb1.extract(1usize);
+        bs_f[bs_dst0 + 256usize] = vb0.extract(2usize);
+        bs_f[bs_dst0 + 257usize] = vb1.extract(2usize);
+        bs_f[bs_dst0 + 384usize] = vb0.extract(3usize);
+        bs_f[bs_dst0 + 385usize] = vb1.extract(3usize);
 
         sync_cube();
 
         let mut k_it = 0usize;
         while k_it < tile_k {
             let av = as_v4[k_it * 16usize + tx];
-            let b_row = k_it * 64usize + b_col_v2;
-            let bv0 = bs_v2[b_row];
-            c0 = fma(av, Vector::<F, Const<4>>::new(bv0.extract(0usize)), c0);
-            c1 = fma(av, Vector::<F, Const<4>>::new(bv0.extract(1usize)), c1);
-            let bv1 = bs_v2[b_row + 1usize];
-            c2 = fma(av, Vector::<F, Const<4>>::new(bv1.extract(0usize)), c2);
-            c3 = fma(av, Vector::<F, Const<4>>::new(bv1.extract(1usize)), c3);
-            let bv2 = bs_v2[b_row + 2usize];
-            c4 = fma(av, Vector::<F, Const<4>>::new(bv2.extract(0usize)), c4);
-            c5 = fma(av, Vector::<F, Const<4>>::new(bv2.extract(1usize)), c5);
-            let bv3 = bs_v2[b_row + 3usize];
-            c6 = fma(av, Vector::<F, Const<4>>::new(bv3.extract(0usize)), c6);
-            c7 = fma(av, Vector::<F, Const<4>>::new(bv3.extract(1usize)), c7);
+            let b_lane = bs_f[k_it * 128usize + b_lane_col];
+            c0 = fma(
+                av,
+                Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 0u32)),
+                c0,
+            );
+            c1 = fma(
+                av,
+                Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 1u32)),
+                c1,
+            );
+            c2 = fma(
+                av,
+                Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 2u32)),
+                c2,
+            );
+            c3 = fma(
+                av,
+                Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 3u32)),
+                c3,
+            );
+            c4 = fma(
+                av,
+                Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 4u32)),
+                c4,
+            );
+            c5 = fma(
+                av,
+                Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 5u32)),
+                c5,
+            );
+            c6 = fma(
+                av,
+                Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 6u32)),
+                c6,
+            );
+            c7 = fma(
+                av,
+                Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 7u32)),
+                c7,
+            );
             k_it += 1usize;
         }
 
@@ -4980,11 +4656,11 @@ fn gemm_intel_v4_64x128_simd16_4x8_kernel<F: Float + CubeElement>(
     );
 }
 
-/// Bakeoff V5: `128×64×16` `CubeDim(32, 8)` (`local_size_x = 32` -> uniform `ty` `oword_block_read`)
-/// + `4×8` TRUE `SIMD16` + `a_nxt` prefetch + hoisted `bv0/bv1` (NN only).
+/// Bakeoff V4: `64×128×16` TRUE `SIMD16` `4×8`, `CubeDim(16, 16)`, `as_v4 + bs_f` +
+/// `plane_broadcast` + software-pipelined `na/nb_lane` prefetch (only ~84 GRFs in SIMD16, NN only).
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]
-fn gemm_intel_v5_128x64_lx32_pref_kernel<F: Float + CubeElement>(
+fn gemm_intel_v4_simd16_4x8_pb_pref_kernel<F: Float + CubeElement>(
     a: &[Vector<F, Const<4>>],
     b: &[Vector<F, Const<4>>],
     c: &mut [Vector<F, Const<4>>],
@@ -5004,7 +4680,7 @@ fn gemm_intel_v5_128x64_lx32_pref_kernel<F: Float + CubeElement>(
 ) {
     let tx = UNIT_POS_X as usize;
     let ty = UNIT_POS_Y as usize;
-    let tid = ty * 32usize + tx;
+    let tid = ty * 16usize + tx;
     let k = k_u32 as usize;
     let lda4 = lda4_u32 as usize;
     let ldb4 = ldb4_u32 as usize;
@@ -5024,20 +4700,20 @@ fn gemm_intel_v5_128x64_lx32_pref_kernel<F: Float + CubeElement>(
         let rem = linear - group_id * group_size;
         let bm = first_m + (rem % group_m);
         let bn = rem / group_m;
-        let row_start4 = bm * 32usize;
-        let col_start = bn * 64usize;
+        let row_start4 = bm * 16usize;
+        let col_start = bn * 128usize;
         let k4_loc = tid & 3usize;
-        let pair_idx = tid >> 2usize;
+        let col_b0 = (tid >> 2usize) * 2usize;
         (
             (a_off4_u32 as usize) + (row_start4 + tx) + ty * lda4,
-            (b_off4_u32 as usize) + k4_loc + (col_start + pair_idx * 2usize) * ldb4,
-            (k4_loc * 4usize) * 32usize + pair_idx,
-            (row_start4 + 32usize <= m4) && (col_start + 64usize <= n),
+            (b_off4_u32 as usize) + k4_loc + (col_start + col_b0) * ldb4,
+            (k4_loc * 4usize) * 128usize + col_b0,
+            (row_start4 + 16usize <= m4) && (col_start + 128usize <= n),
         )
     };
 
-    let mut as_v4 = Shared::<[Vector<F, Const<4>>]>::new_slice(512usize);
-    let mut bs_v2 = Shared::<[Vector<F, Const<2>>]>::new_slice(512usize);
+    let mut as_v4 = Shared::<[Vector<F, Const<4>>]>::new_slice(256usize);
+    let mut bs_f = Shared::<[F]>::new_slice(2048usize);
 
     let zero4 = Vector::<F, Const<4>>::new(F::new(0.0_f32));
     let mut c0 = zero4;
@@ -5051,13 +4727,13 @@ fn gemm_intel_v5_128x64_lx32_pref_kernel<F: Float + CubeElement>(
 
     let mut a_idx0 = a_idx_i;
     let mut b_idx0 = b_idx_i;
-    let b_col_v2 = ty * 4usize;
+    let b_lane_col = ty * 8usize + (tx & 7usize);
 
     let mut k0 = 0usize;
     while k0 < k {
         let full_tile = full_mn && (k0 + 16usize <= k);
-        let (va0, va1) = if full_tile {
-            (a[a_idx0], a[a_idx0 + 8usize * lda4])
+        let va0 = if full_tile {
+            a[a_idx0]
         } else {
             let m4 = (m_u32 as usize) >> 2usize;
             let gx = CUBE_COUNT_X as usize;
@@ -5069,101 +4745,139 @@ fn gemm_intel_v5_128x64_lx32_pref_kernel<F: Float + CubeElement>(
             let rem_m = gx - first_m;
             let group_m = if rem_m < 8usize { rem_m } else { 8usize };
             let bm = first_m + ((linear - group_id * group_size) % group_m);
-            let a_ok = bm * 32usize + tx < m4;
+            if bm * 16usize + tx < m4 && k0 + ty < k {
+                a[a_idx0]
+            } else {
+                zero4
+            }
+        };
+        as_v4[tid] = va0;
+
+        let (vb0, vb1) = if full_tile {
+            (b[b_idx0], b[b_idx0 + ldb4])
+        } else {
+            let n = n_u32 as usize;
+            let gx = CUBE_COUNT_X as usize;
+            let gy = CUBE_COUNT_Y as usize;
+            let linear = (CUBE_POS_Y as usize) * gx + (CUBE_POS_X as usize);
+            let group_size = 8usize * gy;
+            let group_id = linear / group_size;
+            let first_m = group_id * 8usize;
+            let rem_m = gx - first_m;
+            let group_m = if rem_m < 8usize { rem_m } else { 8usize };
+            let bn = (linear - group_id * group_size) / group_m;
+            let k_ok = (k0 >> 2usize) + (tid & 3usize) < (k >> 2usize);
+            let cb = bn * 128usize + (tid >> 2usize) * 2usize;
             (
-                if a_ok && k0 + ty < k {
-                    a[a_idx0]
-                } else {
-                    zero4
-                },
-                if a_ok && k0 + ty + 8usize < k {
-                    a[a_idx0 + 8usize * lda4]
+                if k_ok && cb < n { b[b_idx0] } else { zero4 },
+                if k_ok && cb + 1usize < n {
+                    b[b_idx0 + ldb4]
                 } else {
                     zero4
                 },
             )
         };
-        as_v4[tid] = va0;
-        as_v4[tid + 256usize] = va1;
-
-        if ty < 4usize {
-            let (vb0, vb1) = if full_tile {
-                (b[b_idx0], b[b_idx0 + ldb4])
-            } else {
-                let n = n_u32 as usize;
-                let gx = CUBE_COUNT_X as usize;
-                let gy = CUBE_COUNT_Y as usize;
-                let linear = (CUBE_POS_Y as usize) * gx + (CUBE_POS_X as usize);
-                let group_size = 8usize * gy;
-                let group_id = linear / group_size;
-                let first_m = group_id * 8usize;
-                let rem_m = gx - first_m;
-                let group_m = if rem_m < 8usize { rem_m } else { 8usize };
-                let bn = (linear - group_id * group_size) / group_m;
-                let k_ok = (k0 >> 2usize) + (tid & 3usize) < (k >> 2usize);
-                let cb = bn * 64usize + (tid >> 2usize) * 2usize;
-                (
-                    if k_ok && cb < n { b[b_idx0] } else { zero4 },
-                    if k_ok && cb + 1usize < n {
-                        b[b_idx0 + ldb4]
-                    } else {
-                        zero4
-                    },
-                )
-            };
-            let mut t0 = Vector::<F, Const<2>>::empty();
-            t0.insert(0usize, vb0.extract(0usize));
-            t0.insert(1usize, vb1.extract(0usize));
-            bs_v2[bs_dst0] = t0;
-            let mut t1 = Vector::<F, Const<2>>::empty();
-            t1.insert(0usize, vb0.extract(1usize));
-            t1.insert(1usize, vb1.extract(1usize));
-            bs_v2[bs_dst0 + 32usize] = t1;
-            let mut t2 = Vector::<F, Const<2>>::empty();
-            t2.insert(0usize, vb0.extract(2usize));
-            t2.insert(1usize, vb1.extract(2usize));
-            bs_v2[bs_dst0 + 64usize] = t2;
-            let mut t3 = Vector::<F, Const<2>>::empty();
-            t3.insert(0usize, vb0.extract(3usize));
-            t3.insert(1usize, vb1.extract(3usize));
-            bs_v2[bs_dst0 + 96usize] = t3;
-        }
+        bs_f[bs_dst0] = vb0.extract(0usize);
+        bs_f[bs_dst0 + 1usize] = vb1.extract(0usize);
+        bs_f[bs_dst0 + 128usize] = vb0.extract(1usize);
+        bs_f[bs_dst0 + 129usize] = vb1.extract(1usize);
+        bs_f[bs_dst0 + 256usize] = vb0.extract(2usize);
+        bs_f[bs_dst0 + 257usize] = vb1.extract(2usize);
+        bs_f[bs_dst0 + 384usize] = vb0.extract(3usize);
+        bs_f[bs_dst0 + 385usize] = vb1.extract(3usize);
 
         sync_cube();
 
         let mut av = as_v4[tx];
+        let mut b_lane = bs_f[b_lane_col];
         let mut k_it = 1usize;
         while k_it < tile_k {
-            let na = as_v4[k_it * 32usize + tx];
-            let b_row = (k_it - 1usize) * 32usize + b_col_v2;
-            let bv0 = bs_v2[b_row];
-            let bv1 = bs_v2[b_row + 1usize];
-            let bv2 = bs_v2[b_row + 2usize];
-            let bv3 = bs_v2[b_row + 3usize];
-            c0 = fma(av, Vector::<F, Const<4>>::new(bv0.extract(0usize)), c0);
-            c1 = fma(av, Vector::<F, Const<4>>::new(bv0.extract(1usize)), c1);
-            c2 = fma(av, Vector::<F, Const<4>>::new(bv1.extract(0usize)), c2);
-            c3 = fma(av, Vector::<F, Const<4>>::new(bv1.extract(1usize)), c3);
-            c4 = fma(av, Vector::<F, Const<4>>::new(bv2.extract(0usize)), c4);
-            c5 = fma(av, Vector::<F, Const<4>>::new(bv2.extract(1usize)), c5);
-            c6 = fma(av, Vector::<F, Const<4>>::new(bv3.extract(0usize)), c6);
-            c7 = fma(av, Vector::<F, Const<4>>::new(bv3.extract(1usize)), c7);
+            let na = as_v4[k_it * 16usize + tx];
+            let nb = bs_f[k_it * 128usize + b_lane_col];
+            c0 = fma(
+                av,
+                Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 0u32)),
+                c0,
+            );
+            c1 = fma(
+                av,
+                Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 1u32)),
+                c1,
+            );
+            c2 = fma(
+                av,
+                Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 2u32)),
+                c2,
+            );
+            c3 = fma(
+                av,
+                Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 3u32)),
+                c3,
+            );
+            c4 = fma(
+                av,
+                Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 4u32)),
+                c4,
+            );
+            c5 = fma(
+                av,
+                Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 5u32)),
+                c5,
+            );
+            c6 = fma(
+                av,
+                Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 6u32)),
+                c6,
+            );
+            c7 = fma(
+                av,
+                Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 7u32)),
+                c7,
+            );
             av = na;
+            b_lane = nb;
             k_it += 1usize;
         }
-        let b_row_last = (tile_k - 1usize) * 32usize + b_col_v2;
-        let bv0 = bs_v2[b_row_last];
-        let bv1 = bs_v2[b_row_last + 1usize];
-        let bv2 = bs_v2[b_row_last + 2usize];
-        let bv3 = bs_v2[b_row_last + 3usize];
-        c0 = fma(av, Vector::<F, Const<4>>::new(bv0.extract(0usize)), c0);
-        c1 = fma(av, Vector::<F, Const<4>>::new(bv0.extract(1usize)), c1);
-        c2 = fma(av, Vector::<F, Const<4>>::new(bv1.extract(0usize)), c2);
-        c3 = fma(av, Vector::<F, Const<4>>::new(bv1.extract(1usize)), c3);
-        c4 = fma(av, Vector::<F, Const<4>>::new(bv2.extract(0usize)), c4);
-        c5 = fma(av, Vector::<F, Const<4>>::new(bv2.extract(1usize)), c5);
-        c6 = fma(av, Vector::<F, Const<4>>::new(bv3.extract(0usize)), c6);
-        c7 = fma(av, Vector::<F, Const<4>>::new(bv3.extract(1usize)), c7);
+        c0 = fma(
+            av,
+            Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 0u32)),
+            c0,
+        );
+        c1 = fma(
+            av,
+            Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 1u32)),
+            c1,
+        );
+        c2 = fma(
+            av,
+            Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 2u32)),
+            c2,
+        );
+        c3 = fma(
+            av,
+            Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 3u32)),
+            c3,
+        );
+        c4 = fma(
+            av,
+            Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 4u32)),
+            c4,
+        );
+        c5 = fma(
+            av,
+            Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 5u32)),
+            c5,
+        );
+        c6 = fma(
+            av,
+            Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 6u32)),
+            c6,
+        );
+        c7 = fma(
+            av,
+            Vector::<F, Const<4>>::new(plane_broadcast(b_lane, 7u32)),
+            c7,
+        );
 
         sync_cube();
         a_idx0 += 16usize * lda4;
@@ -5183,8 +4897,8 @@ fn gemm_intel_v5_128x64_lx32_pref_kernel<F: Float + CubeElement>(
     let bm_e = first_m_e + (rem_e % grp_m_e);
     let bn_e = rem_e / grp_m_e;
 
-    let r4 = bm_e * 32usize + tx;
-    let g0 = bn_e * 64usize + ty * 8usize;
+    let r4 = bm_e * 16usize + tx;
+    let g0 = bn_e * 128usize + ty * 8usize;
     let m4 = (m_u32 as usize) >> 2usize;
     let n = n_u32 as usize;
     let c_off4 = c_off4_u32 as usize;
@@ -5294,6 +5008,667 @@ fn gemm_intel_v5_128x64_lx32_pref_kernel<F: Float + CubeElement>(
         alpha4,
         beta4,
         c7,
+        beta_is_zero,
+    );
+}
+
+/// Bakeoff V5: `64×96×16` `SIMD8` `8×12` (`96` accs, `1.667` dw/FMA, NO subgroup ops — 100% pure
+/// WebGPU fallback), `CubeDim(8, 8)`, `10 KB` SLM, `as_v4 + bs_v4`, runtime `tile_k` (NN only).
+#[cube(launch_unchecked)]
+#[allow(clippy::too_many_arguments)]
+fn gemm_intel_v5_8x12_no_pb_kernel<F: Float + CubeElement>(
+    a: &[Vector<F, Const<4>>],
+    b: &[Vector<F, Const<4>>],
+    c: &mut [Vector<F, Const<4>>],
+    alpha: InputScalar,
+    beta: InputScalar,
+    m_u32: u32,
+    n_u32: u32,
+    k_u32: u32,
+    a_off4_u32: u32,
+    lda4_u32: u32,
+    b_off4_u32: u32,
+    ldb4_u32: u32,
+    c_off4_u32: u32,
+    ldc4_u32: u32,
+    tile_k_u32: u32,
+    #[comptime] beta_is_zero: bool,
+) {
+    let tx = UNIT_POS_X as usize;
+    let ty = UNIT_POS_Y as usize;
+    let tid = ty * 8usize + tx;
+    let k = k_u32 as usize;
+    let lda4 = lda4_u32 as usize;
+    let ldb4 = ldb4_u32 as usize;
+    let tile_k = tile_k_u32 as usize;
+
+    let (a_idx_i, as_dst0, b_idx_i, bs_dst0, full_mn) = {
+        let m4 = (m_u32 as usize) >> 2usize;
+        let n = n_u32 as usize;
+        let gx = CUBE_COUNT_X as usize;
+        let gy = CUBE_COUNT_Y as usize;
+        let linear = (CUBE_POS_Y as usize) * gx + (CUBE_POS_X as usize);
+        let group_size = 8usize * gy;
+        let group_id = linear / group_size;
+        let first_m = group_id * 8usize;
+        let rem_m = gx - first_m;
+        let group_m = if rem_m < 8usize { rem_m } else { 8usize };
+        let rem = linear - group_id * group_size;
+        let bm = first_m + (rem % group_m);
+        let bn = rem / group_m;
+        let row_start4 = bm * 16usize;
+        let col_start = bn * 96usize;
+        let va_m = tid & 15usize;
+        let va_k0 = tid >> 4usize;
+        let k4_loc = tid & 3usize;
+        let r_c0 = tid >> 2usize;
+        (
+            (a_off4_u32 as usize) + (row_start4 + va_m) + va_k0 * lda4,
+            va_k0 * 16usize + va_m,
+            (b_off4_u32 as usize) + k4_loc + (col_start + r_c0 * 4usize) * ldb4,
+            (k4_loc * 4usize) * 24usize + r_c0,
+            (row_start4 + 16usize <= m4) && (col_start + 96usize <= n),
+        )
+    };
+
+    let mut as_v4 = Shared::<[Vector<F, Const<4>>]>::new_slice(256usize);
+    let mut bs_v4 = Shared::<[Vector<F, Const<4>>]>::new_slice(384usize);
+
+    let zero4 = Vector::<F, Const<4>>::new(F::new(0.0_f32));
+    let mut c0_lo = zero4;
+    let mut c1_lo = zero4;
+    let mut c2_lo = zero4;
+    let mut c3_lo = zero4;
+    let mut c4_lo = zero4;
+    let mut c5_lo = zero4;
+    let mut c6_lo = zero4;
+    let mut c7_lo = zero4;
+    let mut c8_lo = zero4;
+    let mut c9_lo = zero4;
+    let mut c10_lo = zero4;
+    let mut c11_lo = zero4;
+    let mut c0_hi = zero4;
+    let mut c1_hi = zero4;
+    let mut c2_hi = zero4;
+    let mut c3_hi = zero4;
+    let mut c4_hi = zero4;
+    let mut c5_hi = zero4;
+    let mut c6_hi = zero4;
+    let mut c7_hi = zero4;
+    let mut c8_hi = zero4;
+    let mut c9_hi = zero4;
+    let mut c10_hi = zero4;
+    let mut c11_hi = zero4;
+
+    let mut a_idx0 = a_idx_i;
+    let mut b_idx0 = b_idx_i;
+    let b_col_v4 = ty * 3usize;
+
+    let mut k0 = 0usize;
+    while k0 < k {
+        let full_tile = full_mn && (k0 + 16usize <= k);
+        let a_s4 = 4usize * lda4;
+        if full_tile {
+            as_v4[as_dst0] = a[a_idx0];
+            as_v4[as_dst0 + 64usize] = a[a_idx0 + a_s4];
+            as_v4[as_dst0 + 128usize] = a[a_idx0 + 2usize * a_s4];
+            as_v4[as_dst0 + 192usize] = a[a_idx0 + 3usize * a_s4];
+        } else {
+            let m4 = (m_u32 as usize) >> 2usize;
+            let gx = CUBE_COUNT_X as usize;
+            let gy = CUBE_COUNT_Y as usize;
+            let linear = (CUBE_POS_Y as usize) * gx + (CUBE_POS_X as usize);
+            let group_size = 8usize * gy;
+            let group_id = linear / group_size;
+            let first_m = group_id * 8usize;
+            let rem_m = gx - first_m;
+            let group_m = if rem_m < 8usize { rem_m } else { 8usize };
+            let bm = first_m + ((linear - group_id * group_size) % group_m);
+            let va_m = tid & 15usize;
+            let va_k0 = tid >> 4usize;
+            let a_ok = bm * 16usize + va_m < m4;
+            as_v4[as_dst0] = if a_ok && k0 + va_k0 < k {
+                a[a_idx0]
+            } else {
+                zero4
+            };
+            as_v4[as_dst0 + 64usize] = if a_ok && k0 + va_k0 + 4usize < k {
+                a[a_idx0 + a_s4]
+            } else {
+                zero4
+            };
+            as_v4[as_dst0 + 128usize] = if a_ok && k0 + va_k0 + 8usize < k {
+                a[a_idx0 + 2usize * a_s4]
+            } else {
+                zero4
+            };
+            as_v4[as_dst0 + 192usize] = if a_ok && k0 + va_k0 + 12usize < k {
+                a[a_idx0 + 3usize * a_s4]
+            } else {
+                zero4
+            };
+        }
+
+        // B pass 1: blocks 0..64 (cols 0..64)
+        {
+            let b_idx2 = b_idx0 + 2usize * ldb4;
+            let (vb0, vb1, vb2, vb3) = if full_tile {
+                (b[b_idx0], b[b_idx0 + ldb4], b[b_idx2], b[b_idx2 + ldb4])
+            } else {
+                let n = n_u32 as usize;
+                let gx = CUBE_COUNT_X as usize;
+                let gy = CUBE_COUNT_Y as usize;
+                let linear = (CUBE_POS_Y as usize) * gx + (CUBE_POS_X as usize);
+                let group_size = 8usize * gy;
+                let group_id = linear / group_size;
+                let first_m = group_id * 8usize;
+                let rem_m = gx - first_m;
+                let group_m = if rem_m < 8usize { rem_m } else { 8usize };
+                let bn = (linear - group_id * group_size) / group_m;
+                let k_ok = (k0 >> 2usize) + (tid & 3usize) < (k >> 2usize);
+                let cb = bn * 96usize + (tid >> 2usize) * 4usize;
+                (
+                    if k_ok && cb < n { b[b_idx0] } else { zero4 },
+                    if k_ok && cb + 1usize < n {
+                        b[b_idx0 + ldb4]
+                    } else {
+                        zero4
+                    },
+                    if k_ok && cb + 2usize < n {
+                        b[b_idx2]
+                    } else {
+                        zero4
+                    },
+                    if k_ok && cb + 3usize < n {
+                        b[b_idx2 + ldb4]
+                    } else {
+                        zero4
+                    },
+                )
+            };
+            let mut t0 = Vector::<F, Const<4>>::empty();
+            t0.insert(0usize, vb0.extract(0usize));
+            t0.insert(1usize, vb1.extract(0usize));
+            t0.insert(2usize, vb2.extract(0usize));
+            t0.insert(3usize, vb3.extract(0usize));
+            bs_v4[bs_dst0] = t0;
+            let mut t1 = Vector::<F, Const<4>>::empty();
+            t1.insert(0usize, vb0.extract(1usize));
+            t1.insert(1usize, vb1.extract(1usize));
+            t1.insert(2usize, vb2.extract(1usize));
+            t1.insert(3usize, vb3.extract(1usize));
+            bs_v4[bs_dst0 + 24usize] = t1;
+            let mut t2 = Vector::<F, Const<4>>::empty();
+            t2.insert(0usize, vb0.extract(2usize));
+            t2.insert(1usize, vb1.extract(2usize));
+            t2.insert(2usize, vb2.extract(2usize));
+            t2.insert(3usize, vb3.extract(2usize));
+            bs_v4[bs_dst0 + 48usize] = t2;
+            let mut t3 = Vector::<F, Const<4>>::empty();
+            t3.insert(0usize, vb0.extract(3usize));
+            t3.insert(1usize, vb1.extract(3usize));
+            t3.insert(2usize, vb2.extract(3usize));
+            t3.insert(3usize, vb3.extract(3usize));
+            bs_v4[bs_dst0 + 72usize] = t3;
+        }
+
+        // B pass 2: blocks 64..96 (cols 64..96) by tid < 32
+        if tid < 32usize {
+            let b_hi = b_idx0 + 64usize * ldb4;
+            let b_hi2 = b_hi + 2usize * ldb4;
+            let (vb0, vb1, vb2, vb3) = if full_tile {
+                (b[b_hi], b[b_hi + ldb4], b[b_hi2], b[b_hi2 + ldb4])
+            } else {
+                let n = n_u32 as usize;
+                let gx = CUBE_COUNT_X as usize;
+                let gy = CUBE_COUNT_Y as usize;
+                let linear = (CUBE_POS_Y as usize) * gx + (CUBE_POS_X as usize);
+                let group_size = 8usize * gy;
+                let group_id = linear / group_size;
+                let first_m = group_id * 8usize;
+                let rem_m = gx - first_m;
+                let group_m = if rem_m < 8usize { rem_m } else { 8usize };
+                let bn = (linear - group_id * group_size) / group_m;
+                let k_ok = (k0 >> 2usize) + (tid & 3usize) < (k >> 2usize);
+                let cb = bn * 96usize + 64usize + (tid >> 2usize) * 4usize;
+                (
+                    if k_ok && cb < n { b[b_hi] } else { zero4 },
+                    if k_ok && cb + 1usize < n {
+                        b[b_hi + ldb4]
+                    } else {
+                        zero4
+                    },
+                    if k_ok && cb + 2usize < n {
+                        b[b_hi2]
+                    } else {
+                        zero4
+                    },
+                    if k_ok && cb + 3usize < n {
+                        b[b_hi2 + ldb4]
+                    } else {
+                        zero4
+                    },
+                )
+            };
+            let dst_hi = bs_dst0 + 16usize;
+            let mut t0 = Vector::<F, Const<4>>::empty();
+            t0.insert(0usize, vb0.extract(0usize));
+            t0.insert(1usize, vb1.extract(0usize));
+            t0.insert(2usize, vb2.extract(0usize));
+            t0.insert(3usize, vb3.extract(0usize));
+            bs_v4[dst_hi] = t0;
+            let mut t1 = Vector::<F, Const<4>>::empty();
+            t1.insert(0usize, vb0.extract(1usize));
+            t1.insert(1usize, vb1.extract(1usize));
+            t1.insert(2usize, vb2.extract(1usize));
+            t1.insert(3usize, vb3.extract(1usize));
+            bs_v4[dst_hi + 24usize] = t1;
+            let mut t2 = Vector::<F, Const<4>>::empty();
+            t2.insert(0usize, vb0.extract(2usize));
+            t2.insert(1usize, vb1.extract(2usize));
+            t2.insert(2usize, vb2.extract(2usize));
+            t2.insert(3usize, vb3.extract(2usize));
+            bs_v4[dst_hi + 48usize] = t2;
+            let mut t3 = Vector::<F, Const<4>>::empty();
+            t3.insert(0usize, vb0.extract(3usize));
+            t3.insert(1usize, vb1.extract(3usize));
+            t3.insert(2usize, vb2.extract(3usize));
+            t3.insert(3usize, vb3.extract(3usize));
+            bs_v4[dst_hi + 72usize] = t3;
+        }
+
+        sync_cube();
+
+        let mut k_it = 0usize;
+        while k_it < tile_k {
+            let a_row = k_it * 16usize + tx;
+            let a_lo = as_v4[a_row];
+            let a_hi = as_v4[a_row + 8usize];
+            let b_row = k_it * 24usize + b_col_v4;
+
+            let bv0 = bs_v4[b_row];
+            let s0 = Vector::<F, Const<4>>::new(bv0.extract(0usize));
+            c0_lo = fma(a_lo, s0, c0_lo);
+            c0_hi = fma(a_hi, s0, c0_hi);
+            let s1 = Vector::<F, Const<4>>::new(bv0.extract(1usize));
+            c1_lo = fma(a_lo, s1, c1_lo);
+            c1_hi = fma(a_hi, s1, c1_hi);
+            let s2 = Vector::<F, Const<4>>::new(bv0.extract(2usize));
+            c2_lo = fma(a_lo, s2, c2_lo);
+            c2_hi = fma(a_hi, s2, c2_hi);
+            let s3 = Vector::<F, Const<4>>::new(bv0.extract(3usize));
+            c3_lo = fma(a_lo, s3, c3_lo);
+            c3_hi = fma(a_hi, s3, c3_hi);
+
+            let bv1 = bs_v4[b_row + 1usize];
+            let s4 = Vector::<F, Const<4>>::new(bv1.extract(0usize));
+            c4_lo = fma(a_lo, s4, c4_lo);
+            c4_hi = fma(a_hi, s4, c4_hi);
+            let s5 = Vector::<F, Const<4>>::new(bv1.extract(1usize));
+            c5_lo = fma(a_lo, s5, c5_lo);
+            c5_hi = fma(a_hi, s5, c5_hi);
+            let s6 = Vector::<F, Const<4>>::new(bv1.extract(2usize));
+            c6_lo = fma(a_lo, s6, c6_lo);
+            c6_hi = fma(a_hi, s6, c6_hi);
+            let s7 = Vector::<F, Const<4>>::new(bv1.extract(3usize));
+            c7_lo = fma(a_lo, s7, c7_lo);
+            c7_hi = fma(a_hi, s7, c7_hi);
+
+            let bv2 = bs_v4[b_row + 2usize];
+            let s8 = Vector::<F, Const<4>>::new(bv2.extract(0usize));
+            c8_lo = fma(a_lo, s8, c8_lo);
+            c8_hi = fma(a_hi, s8, c8_hi);
+            let s9 = Vector::<F, Const<4>>::new(bv2.extract(1usize));
+            c9_lo = fma(a_lo, s9, c9_lo);
+            c9_hi = fma(a_hi, s9, c9_hi);
+            let s10 = Vector::<F, Const<4>>::new(bv2.extract(2usize));
+            c10_lo = fma(a_lo, s10, c10_lo);
+            c10_hi = fma(a_hi, s10, c10_hi);
+            let s11 = Vector::<F, Const<4>>::new(bv2.extract(3usize));
+            c11_lo = fma(a_lo, s11, c11_lo);
+            c11_hi = fma(a_hi, s11, c11_hi);
+
+            k_it += 1usize;
+        }
+
+        sync_cube();
+        a_idx0 += 16usize * lda4;
+        b_idx0 += 4usize;
+        k0 += 16usize;
+    }
+
+    let gx_e = CUBE_COUNT_X as usize;
+    let gy_e = CUBE_COUNT_Y as usize;
+    let lin_e = (CUBE_POS_Y as usize) * gx_e + (CUBE_POS_X as usize);
+    let grp_sz_e = 8usize * gy_e;
+    let grp_id_e = lin_e / grp_sz_e;
+    let first_m_e = grp_id_e * 8usize;
+    let rem_m_e = gx_e - first_m_e;
+    let grp_m_e = if rem_m_e < 8usize { rem_m_e } else { 8usize };
+    let rem_e = lin_e - grp_id_e * grp_sz_e;
+    let bm_e = first_m_e + (rem_e % grp_m_e);
+    let bn_e = rem_e / grp_m_e;
+
+    let r4_lo = bm_e * 16usize + tx;
+    let r4_hi = r4_lo + 8usize;
+    let g0 = bn_e * 96usize + ty * 12usize;
+    let m4 = (m_u32 as usize) >> 2usize;
+    let n = n_u32 as usize;
+    let c_off4 = c_off4_u32 as usize;
+    let ldc4 = ldc4_u32 as usize;
+    let alpha4 = Vector::<F, Const<4>>::new(alpha.get::<F>());
+    let beta4 = Vector::<F, Const<4>>::new(beta.get::<F>());
+
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4_lo,
+        g0,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c0_lo,
+        beta_is_zero,
+    );
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4_hi,
+        g0,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c0_hi,
+        beta_is_zero,
+    );
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4_lo,
+        g0 + 1usize,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c1_lo,
+        beta_is_zero,
+    );
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4_hi,
+        g0 + 1usize,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c1_hi,
+        beta_is_zero,
+    );
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4_lo,
+        g0 + 2usize,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c2_lo,
+        beta_is_zero,
+    );
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4_hi,
+        g0 + 2usize,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c2_hi,
+        beta_is_zero,
+    );
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4_lo,
+        g0 + 3usize,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c3_lo,
+        beta_is_zero,
+    );
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4_hi,
+        g0 + 3usize,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c3_hi,
+        beta_is_zero,
+    );
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4_lo,
+        g0 + 4usize,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c4_lo,
+        beta_is_zero,
+    );
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4_hi,
+        g0 + 4usize,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c4_hi,
+        beta_is_zero,
+    );
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4_lo,
+        g0 + 5usize,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c5_lo,
+        beta_is_zero,
+    );
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4_hi,
+        g0 + 5usize,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c5_hi,
+        beta_is_zero,
+    );
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4_lo,
+        g0 + 6usize,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c6_lo,
+        beta_is_zero,
+    );
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4_hi,
+        g0 + 6usize,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c6_hi,
+        beta_is_zero,
+    );
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4_lo,
+        g0 + 7usize,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c7_lo,
+        beta_is_zero,
+    );
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4_hi,
+        g0 + 7usize,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c7_hi,
+        beta_is_zero,
+    );
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4_lo,
+        g0 + 8usize,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c8_lo,
+        beta_is_zero,
+    );
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4_hi,
+        g0 + 8usize,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c8_hi,
+        beta_is_zero,
+    );
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4_lo,
+        g0 + 9usize,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c9_lo,
+        beta_is_zero,
+    );
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4_hi,
+        g0 + 9usize,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c9_hi,
+        beta_is_zero,
+    );
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4_lo,
+        g0 + 10usize,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c10_lo,
+        beta_is_zero,
+    );
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4_hi,
+        g0 + 10usize,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c10_hi,
+        beta_is_zero,
+    );
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4_lo,
+        g0 + 11usize,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c11_lo,
+        beta_is_zero,
+    );
+    write_c_vec4(
+        c,
+        c_off4,
+        ldc4,
+        r4_hi,
+        g0 + 11usize,
+        m4,
+        n,
+        alpha4,
+        beta4,
+        c11_hi,
         beta_is_zero,
     );
 }
@@ -11253,10 +11628,15 @@ pub(crate) fn gemm_submatrix<F: Float + CubeElement + num_traits::Float>(
             if blocks64x128 >= 4 {
                 let variant = INTEL_GEMM_VARIANT.load(std::sync::atomic::Ordering::Relaxed);
                 let is_nn = trans_a == Transpose::NoTrans && trans_b == Transpose::NoTrans;
+                let has_plane_ops = client
+                    .properties()
+                    .features
+                    .plane
+                    .contains(cubecl::features::Plane::Ops);
                 let tile_k_u32 = k.min(16) as u32;
                 unsafe {
-                    if is_nn && variant == 1 {
-                        gemm_intel_v1_8x8_step1_kernel::launch_unchecked::<F>(
+                    if is_nn && has_plane_ops && variant == 1 {
+                        gemm_intel_v1_8x8_pb_kernel::launch_unchecked::<F>(
                             client,
                             CubeCount::Static(gx64 as u32, gy128 as u32, 1),
                             CubeDim::new_2d(8, 16),
@@ -11277,8 +11657,8 @@ pub(crate) fn gemm_submatrix<F: Float + CubeElement + num_traits::Float>(
                             tile_k_u32,
                             beta_is_zero,
                         );
-                    } else if is_nn && variant == 2 {
-                        gemm_intel_v2_8x8_step1_pref_kernel::launch_unchecked::<F>(
+                    } else if is_nn && has_plane_ops && variant == 2 {
+                        gemm_intel_v2_8x8_pb_pref_kernel::launch_unchecked::<F>(
                             client,
                             CubeCount::Static(gx64 as u32, gy128 as u32, 1),
                             CubeDim::new_2d(8, 16),
@@ -11299,13 +11679,11 @@ pub(crate) fn gemm_submatrix<F: Float + CubeElement + num_traits::Float>(
                             tile_k_u32,
                             beta_is_zero,
                         );
-                    } else if is_nn && variant == 3 {
-                        let gx128 = m.div_ceil(TILE128);
-                        let gy64 = n.div_ceil(TILE_M);
-                        gemm_intel_v3_128x64_lx32_4x8_kernel::launch_unchecked::<F>(
+                    } else if is_nn && has_plane_ops && variant == 3 {
+                        gemm_intel_v3_simd16_4x8_pb_kernel::launch_unchecked::<F>(
                             client,
-                            CubeCount::Static(gx128 as u32, gy64 as u32, 1),
-                            CubeDim::new_2d(32, 8),
+                            CubeCount::Static(gx64 as u32, gy128 as u32, 1),
+                            CubeDim::new_2d(16, 16),
                             a.as_vec4_arg(),
                             b.as_vec4_arg(),
                             c.as_vec4_arg(),
@@ -11323,8 +11701,8 @@ pub(crate) fn gemm_submatrix<F: Float + CubeElement + num_traits::Float>(
                             tile_k_u32,
                             beta_is_zero,
                         );
-                    } else if is_nn && variant == 4 {
-                        gemm_intel_v4_64x128_simd16_4x8_kernel::launch_unchecked::<F>(
+                    } else if is_nn && has_plane_ops && variant == 4 {
+                        gemm_intel_v4_simd16_4x8_pb_pref_kernel::launch_unchecked::<F>(
                             client,
                             CubeCount::Static(gx64 as u32, gy128 as u32, 1),
                             CubeDim::new_2d(16, 16),
@@ -11346,12 +11724,11 @@ pub(crate) fn gemm_submatrix<F: Float + CubeElement + num_traits::Float>(
                             beta_is_zero,
                         );
                     } else if is_nn && variant == 5 {
-                        let gx128 = m.div_ceil(TILE128);
-                        let gy64 = n.div_ceil(TILE_M);
-                        gemm_intel_v5_128x64_lx32_pref_kernel::launch_unchecked::<F>(
+                        let gy96 = n.div_ceil(96);
+                        gemm_intel_v5_8x12_no_pb_kernel::launch_unchecked::<F>(
                             client,
-                            CubeCount::Static(gx128 as u32, gy64 as u32, 1),
-                            CubeDim::new_2d(32, 8),
+                            CubeCount::Static(gx64 as u32, gy96 as u32, 1),
+                            CubeDim::new_2d(8, 8),
                             a.as_vec4_arg(),
                             b.as_vec4_arg(),
                             c.as_vec4_arg(),
