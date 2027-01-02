@@ -3095,7 +3095,7 @@ fn mma_128_stage_vec<Mma: Float + CubeElement, V: Size>(
     #[comptime] ld_sa: usize,
     #[comptime] ld_sb: usize,
 ) {
-    let vlen = comptime!(V::value());
+    let vlen = V::value();
     let vshift = comptime!(vlen.trailing_zeros() as usize);
     let ld_sa_v = comptime!(ld_sa / vlen);
     let ld_sb_v = comptime!(ld_sb / vlen);
@@ -3337,7 +3337,7 @@ fn gemm_wmma_128_fast_kernel<
     let bm = comptime!(128usize);
     let bn = comptime!(128usize);
     let bk = comptime!(k_wmma * bk_steps);
-    let vlen = comptime!(V::value());
+    let vlen = V::value();
     let vshift = comptime!(vlen.trailing_zeros() as usize);
     let n_loads = comptime!(bk / (2usize * vlen));
 
