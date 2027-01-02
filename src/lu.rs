@@ -266,8 +266,8 @@ fn getf2_panel_kernel<F: Float>(
         }
 
         if comptime!(use_plane) {
-            let lane = UNIT_POS_PLANE as usize;
-            let warp = PLANE_POS as usize;
+            let lane = tid & 31usize;
+            let warp = tid >> 5usize;
 
             let ov16 = plane_shuffle_xor(best_v, 16u32);
             let oi16 = plane_shuffle_xor(best_r, 16u32);
@@ -668,8 +668,8 @@ fn getf2_panel_reg_kernel<F: Float>(
             }
 
             let (max_v, piv_r) = if comptime!(use_plane) {
-                let lane = UNIT_POS_PLANE as usize;
-                let warp = PLANE_POS as usize;
+                let lane = tid & 31usize;
+                let warp = tid >> 5usize;
                 let wmax = plane_max(best_v);
                 let cand_r = if best_v == wmax { best_r } else { m_rem as u32 };
                 let widx = plane_min(cand_r);
@@ -976,8 +976,8 @@ fn calu_local_lu_kernel<F: Float>(
                 }
 
                 let piv = if comptime!(use_plane) {
-                    let lane = UNIT_POS_PLANE as usize;
-                    let warp = PLANE_POS as usize;
+                    let lane = tid & 31usize;
+                    let warp = tid >> 5usize;
                     let wmax = plane_max(best_v);
                     let cand_i = if best_v == wmax {
                         best_i
@@ -1165,8 +1165,8 @@ fn calu_reduce_lu_kernel<F: Float>(
             }
 
             let (max_v, piv_r) = if comptime!(use_plane) {
-                let lane = UNIT_POS_PLANE as usize;
-                let warp = PLANE_POS as usize;
+                let lane = tid & 31usize;
+                let warp = tid >> 5usize;
                 let wmax = plane_max(best_v);
                 let cand_r = if best_v == wmax {
                     best_r
@@ -1913,15 +1913,16 @@ fn getrf_device_status_impl<F: Float + CubeElement + num_traits::Float>(
     let (use_plane_raw, num_warps) = plane_reduce_params(client);
     let use_plane = use_plane_raw && num_warps == 8;
     let hw = &client.properties().hardware;
-    // On `wgpu<wgsl>`, CubeCL's WGSL backend + Naga emits no SSA mem2reg for the 16x-unrolled
-    // `getf2_panel_reg_kernel`, producing a >10K-line SPIR-V shader (~160 `OpVariable Function`
-    // slots). At `@workgroup_size(512)` (128 regs/thread cap on Ada SM 8.9), this forces heavy
-    // spilling and triggers an NVIDIA Vulkan shader-compiler miscompilation of `subgroupMin`
-    // (`OpGroupNonUniformUMin` returning `u32::MAX` / `m_rem`). Keep WGSL at `<= 256` threads
-    // (routing `m_rem >= 513` through the `<= 256`-thread CALU path) while preserving the
-    // 512-thread path on CUDA, direct SPIR-V (`wgpu-spirv`), and Metal.
-    let is_wgsl = client.name().contains("wgsl");
-    let can_512 = use_plane && !is_wgsl && hw.max_units_per_cube >= 512 && hw.max_cube_dim.0 >= 512;
+    // On non-Apple `wgpu<wgsl>`, CubeCL's WGSL backend + Naga emits no SSA mem2reg for the
+    // 16x-unrolled `getf2_panel_reg_kernel`, producing a >10K-line SPIR-V shader (~160
+    // `OpVariable Function` slots). At `@workgroup_size(512)` (128 regs/thread cap on Ada SM 8.9),
+    // this forces heavy spilling and triggers an NVIDIA Vulkan shader-compiler miscompilation of
+    // `subgroupMin` (`OpGroupNonUniformUMin` returning `u32::MAX` / `m_rem`). Keep non-Apple WGSL
+    // at `<= 256` threads (routing `m_rem >= 513` through the `<= 256`-thread CALU path) while
+    // preserving the 512-thread path on CUDA, direct SPIR-V (`wgpu-spirv`), and Apple Metal/WGSL.
+    let disable_512_wgsl = cfg!(not(target_vendor = "apple")) && client.name().contains("wgsl");
+    let can_512 =
+        use_plane && !disable_512_wgsl && hw.max_units_per_cube >= 512 && hw.max_cube_dim.0 >= 512;
     let reg_max_m = if is_f32 && can_512 {
         1024usize
     } else {
