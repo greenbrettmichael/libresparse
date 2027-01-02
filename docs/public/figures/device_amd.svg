@@ -40,19 +40,19 @@
   <text x="52" y="163.5" class="dir-hi">↑ GF/s · higher is better</text>
   <rect x="234.0" y="115.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
   <rect x="234.0" y="115.0" width="456.0" height="14" rx="3" fill="#dc2626"/>
-  <text x="700.0" y="125.5" class="val-win">★ 1,587 GF/s</text>
-  <text x="782.8" y="125.2" class="val-f64">f64: 81.68 GF/s</text>
+  <text x="700.0" y="125.5" class="val-win">★ 1,590 GF/s</text>
+  <text x="782.8" y="125.2" class="val-f64">f64: 81.87 GF/s</text>
   <rect x="234.0" y="135.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="135.0" width="452.1" height="14" rx="3" fill="#ea580c"/>
-  <text x="700.0" y="145.5" class="val">1,573 GF/s</text>
-  <text x="770.0" y="145.2" class="val-f64">f64: 81.34 GF/s</text>
+  <rect x="234.0" y="135.0" width="450.8" height="14" rx="3" fill="#ea580c"/>
+  <text x="700.0" y="145.5" class="val">1,572 GF/s</text>
+  <text x="770.0" y="145.2" class="val-f64">f64: 81.61 GF/s</text>
   <rect x="234.0" y="155.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="155.0" width="451.4" height="14" rx="3" fill="#9333ea"/>
-  <text x="700.0" y="165.5" class="val">1,571 GF/s</text>
+  <rect x="234.0" y="155.0" width="452.8" height="14" rx="3" fill="#9333ea"/>
+  <text x="700.0" y="165.5" class="val">1,579 GF/s</text>
   <rect x="234.0" y="175.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="175.0" width="286.8" height="14" rx="3" fill="#b91c1c"/>
-  <text x="700.0" y="185.5" class="val">997.9 GF/s</text>
-  <text x="770.0" y="185.2" class="val-f64">f64: 81.71 GF/s</text>
+  <rect x="234.0" y="175.0" width="285.2" height="14" rx="3" fill="#b91c1c"/>
+  <text x="700.0" y="185.5" class="val">994.8 GF/s</text>
+  <text x="770.0" y="185.2" class="val-f64">f64: 80.76 GF/s</text>
   <rect x="12" y="202" width="936" height="98" rx="6" fill="#f8fafc"/>
   <line x1="16" y1="202" x2="944" y2="202" stroke="#eef2f6"/>
   <rect x="22" y="216" width="18" height="16" rx="4" fill="#dc2626" opacity="0.14"/>
@@ -63,19 +63,19 @@
   <text x="52" y="261.5" class="dir-hi">↑ GF/s · higher is better</text>
   <rect x="234.0" y="213.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
   <rect x="234.0" y="213.0" width="456.0" height="14" rx="3" fill="#dc2626"/>
-  <text x="700.0" y="223.5" class="val-win">★ 329.8 GF/s</text>
-  <text x="782.8" y="223.2" class="val-f64">f64: 61.29 GF/s</text>
+  <text x="700.0" y="223.5" class="val-win">★ 338.5 GF/s</text>
+  <text x="782.8" y="223.2" class="val-f64">f64: 61.96 GF/s</text>
   <rect x="234.0" y="233.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="233.0" width="236.5" height="14" rx="3" fill="#ea580c"/>
-  <text x="700.0" y="243.5" class="val">171.0 GF/s</text>
-  <text x="770.0" y="243.2" class="val-f64">f64: 51.16 GF/s</text>
+  <rect x="234.0" y="233.0" width="281.7" height="14" rx="3" fill="#ea580c"/>
+  <text x="700.0" y="243.5" class="val">209.1 GF/s</text>
+  <text x="770.0" y="243.2" class="val-f64">f64: 56.59 GF/s</text>
   <rect x="234.0" y="253.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="253.0" width="232.8" height="14" rx="3" fill="#9333ea"/>
-  <text x="700.0" y="263.5" class="val">168.4 GF/s</text>
+  <rect x="234.0" y="253.0" width="275.9" height="14" rx="3" fill="#9333ea"/>
+  <text x="700.0" y="263.5" class="val">204.8 GF/s</text>
   <rect x="234.0" y="273.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="273.0" width="152.7" height="14" rx="3" fill="#b91c1c"/>
-  <text x="700.0" y="283.5" class="val">110.5 GF/s</text>
-  <text x="770.0" y="283.2" class="val-f64">f64: 28.46 GF/s</text>
+  <rect x="234.0" y="273.0" width="147.6" height="14" rx="3" fill="#b91c1c"/>
+  <text x="700.0" y="283.5" class="val">109.5 GF/s</text>
+  <text x="770.0" y="283.2" class="val-f64">f64: 28.30 GF/s</text>
   <line x1="16" y1="300" x2="944" y2="300" stroke="#eef2f6"/>
   <rect x="22" y="314" width="18" height="16" rx="4" fill="#dc2626" opacity="0.14"/>
   <text x="31" y="326" text-anchor="middle" class="num-badge">3</text>
@@ -84,20 +84,20 @@
   <rect x="46" y="349" width="118" height="15" rx="4" fill="#eff6ff"/>
   <text x="52" y="359.5" class="dir-hi">↑ GB/s · higher is better</text>
   <rect x="234.0" y="311.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="311.0" width="432.1" height="14" rx="3" fill="#dc2626"/>
-  <text x="700.0" y="321.5" class="val">32.24 GB/s</text>
-  <text x="770.0" y="321.2" class="val-f64">f64: 32.81 GB/s</text>
+  <rect x="234.0" y="311.0" width="433.1" height="14" rx="3" fill="#dc2626"/>
+  <text x="700.0" y="321.5" class="val">32.58 GB/s</text>
+  <text x="770.0" y="321.2" class="val-f64">f64: 32.69 GB/s</text>
   <rect x="234.0" y="331.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="331.0" width="358.2" height="14" rx="3" fill="#ea580c"/>
-  <text x="700.0" y="341.5" class="val">26.73 GB/s</text>
-  <text x="770.0" y="341.2" class="val-f64">f64: 29.42 GB/s</text>
+  <rect x="234.0" y="331.0" width="323.8" height="14" rx="3" fill="#ea580c"/>
+  <text x="700.0" y="341.5" class="val">24.36 GB/s</text>
+  <text x="770.0" y="341.2" class="val-f64">f64: 28.02 GB/s</text>
   <rect x="234.0" y="351.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="351.0" width="391.7" height="14" rx="3" fill="#9333ea"/>
-  <text x="700.0" y="361.5" class="val">29.24 GB/s</text>
+  <rect x="234.0" y="351.0" width="392.0" height="14" rx="3" fill="#9333ea"/>
+  <text x="700.0" y="361.5" class="val">29.50 GB/s</text>
   <rect x="234.0" y="371.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
   <rect x="234.0" y="371.0" width="456.0" height="14" rx="3" fill="#b91c1c"/>
-  <text x="700.0" y="381.5" class="val-win">★ 34.03 GB/s</text>
-  <text x="782.8" y="381.2" class="val-f64">f64: 32.79 GB/s</text>
+  <text x="700.0" y="381.5" class="val-win">★ 34.31 GB/s</text>
+  <text x="782.8" y="381.2" class="val-f64">f64: 32.81 GB/s</text>
   <rect x="12" y="398" width="936" height="98" rx="6" fill="#f8fafc"/>
   <line x1="16" y1="398" x2="944" y2="398" stroke="#eef2f6"/>
   <rect x="22" y="412" width="18" height="16" rx="4" fill="#dc2626" opacity="0.14"/>
@@ -107,16 +107,16 @@
   <rect x="46" y="447" width="112" height="15" rx="4" fill="#ecfdf5"/>
   <text x="52" y="457.5" class="dir-lo">↓ ms · lower is better</text>
   <rect x="234.0" y="409.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="409.0" width="393.8" height="14" rx="3" fill="#dc2626"/>
-  <text x="700.0" y="419.5" class="val-win">★ 6.114 ms</text>
-  <text x="770.0" y="419.2" class="val-f64">f64: 13.37 ms</text>
+  <rect x="234.0" y="409.0" width="401.3" height="14" rx="3" fill="#dc2626"/>
+  <text x="700.0" y="419.5" class="val-win">★ 6.026 ms</text>
+  <text x="770.0" y="419.2" class="val-f64">f64: 13.00 ms</text>
   <rect x="234.0" y="429.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
   <rect x="234.0" y="429.0" width="456.0" height="14" rx="3" fill="#ea580c"/>
-  <text x="700.0" y="439.5" class="val">7.079 ms</text>
-  <text x="757.2" y="439.2" class="val-f64">f64: 15.19 ms</text>
+  <text x="700.0" y="439.5" class="val">6.848 ms</text>
+  <text x="757.2" y="439.2" class="val-f64">f64: 15.08 ms</text>
   <rect x="234.0" y="449.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="449.0" width="454.7" height="14" rx="3" fill="#9333ea"/>
-  <text x="700.0" y="459.5" class="val">7.059 ms</text>
+  <rect x="234.0" y="449.0" width="455.1" height="14" rx="3" fill="#9333ea"/>
+  <text x="700.0" y="459.5" class="val">6.835 ms</text>
   <rect x="234.0" y="469.0" width="6" height="14" rx="2" fill="#b91c1c"/>
   <rect x="244.0" y="468.5" width="446.0" height="15" rx="3.5" fill="#fef3c7" stroke="#f59e0b" stroke-width="0.8"/>
   <text x="251.0" y="479.2" class="pill-unsup">UNSUPPORTED — ROCm has no native GPU sparse direct Cholesky solver</text>
@@ -129,19 +129,19 @@
   <rect x="46" y="545" width="112" height="15" rx="4" fill="#ecfdf5"/>
   <text x="52" y="555.5" class="dir-lo">↓ ms · lower is better</text>
   <rect x="234.0" y="507.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="507.0" width="285.0" height="14" rx="3" fill="#dc2626"/>
-  <text x="700.0" y="517.5" class="val-win">★ 29.53 ms</text>
-  <text x="770.0" y="517.2" class="val-f64">f64: 62.04 ms</text>
+  <rect x="234.0" y="507.0" width="288.4" height="14" rx="3" fill="#dc2626"/>
+  <text x="700.0" y="517.5" class="val-win">★ 29.64 ms</text>
+  <text x="770.0" y="517.2" class="val-f64">f64: 61.86 ms</text>
   <rect x="234.0" y="527.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="527.0" width="403.1" height="14" rx="3" fill="#ea580c"/>
-  <text x="700.0" y="537.5" class="val">41.76 ms</text>
-  <text x="757.2" y="537.2" class="val-f64">f64: 75.83 ms</text>
+  <rect x="234.0" y="527.0" width="388.9" height="14" rx="3" fill="#ea580c"/>
+  <text x="700.0" y="537.5" class="val">39.96 ms</text>
+  <text x="757.2" y="537.2" class="val-f64">f64: 78.17 ms</text>
   <rect x="234.0" y="547.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
   <rect x="234.0" y="547.0" width="456.0" height="14" rx="3" fill="#9333ea"/>
-  <text x="700.0" y="557.5" class="val">47.24 ms</text>
+  <text x="700.0" y="557.5" class="val">46.86 ms</text>
   <rect x="234.0" y="567.0" width="456.0" height="14" rx="3" fill="#eef2f6"/>
-  <rect x="234.0" y="567.0" width="454.2" height="14" rx="3" fill="#b91c1c"/>
-  <text x="700.0" y="577.5" class="val">47.06 ms</text>
-  <text x="757.2" y="577.2" class="val-f64">f64: 78.42 ms</text>
-  <text x="24" y="616" class="footnote">Source: benches/data/cross_hardware.json (amd) · Generated 2026-12-30T04:11:20Z · ★ = fastest measured option per workload</text>
+  <rect x="234.0" y="567.0" width="452.6" height="14" rx="3" fill="#b91c1c"/>
+  <text x="700.0" y="577.5" class="val">46.51 ms</text>
+  <text x="757.2" y="577.2" class="val-f64">f64: 78.44 ms</text>
+  <text x="24" y="616" class="footnote">Source: benches/data/cross_hardware.json (amd) · Generated 2027-01-02T15:45:16Z · ★ = fastest measured option per workload</text>
 </svg>
