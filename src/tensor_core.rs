@@ -4368,7 +4368,17 @@ fn launch_wmma_gemm<
             CubeCount::Static((t * (t + 1) / 2) as u32, 1, 1)
         };
         if use_vec4 && c_vec4 && max_smem >= 29_696 {
-            let bk_steps = if max_smem >= 46_080 { 2usize } else { 1usize };
+            // For 16×16×16 (`k_wmma == 16`, `f16`/`bf16`), `bk_steps = 1` (`BK = 16`) keeps total
+            // double-buffered SMEM (`s_a + s_b + s_c`) at ~28.5 KB so 2 CTAs/SM fit concurrently
+            // inside a 64 KB SMEM carveout (overlapping barriers with Tensor Core execution) and
+            // halves prefetch register pressure (`1` `vec8` load per tile per thread on CUDA).
+            let bk_steps = if k_wmma == 16 {
+                1usize
+            } else if max_smem >= 46_080 {
+                2usize
+            } else {
+                1usize
+            };
             let bk = k_wmma * bk_steps;
             let ld_sa = if ta { bk + pad } else { 128 + pad };
             let s_a_stage = if ta { 128 * ld_sa } else { ld_sa * bk };
@@ -6426,7 +6436,7 @@ fn launch_cmma8_gemm<
         CubeCount::Static((t * (t + 1) / 2) as u32, 1, 1)
     };
 
-    if plane_dim == 32 && a_vec4 && b_vec4 && c_vec4 && max_smem >= 24_576 {
+    if plane_dim == 32 && a_vec4 && b_vec4 && c_vec4 && max_smem >= 14_336 {
         unsafe {
             gemm_cmma8_64_fast_kernel::launch_unchecked::<InA, InB, Mma, Out>(
                 client,
@@ -6538,7 +6548,7 @@ pub(crate) fn gemm_submatrix_lowp(
         {
             launch_cmma8_gemm::<f32, f32, f16, f32>(
                 client, plane_dim, trans_a, trans_b, m, n, k, alpha, a, a_offset, lda, b, b_offset,
-                ldb, beta, c, c_offset, ldc, 4, 8, 0,
+                ldb, beta, c, c_offset, ldc, 2, 8, 0,
             );
             return;
         }
@@ -6667,7 +6677,7 @@ pub(crate) fn syrk_submatrix_lowp(
         {
             launch_cmma8_gemm::<f32, f32, f16, f32>(
                 client, plane_dim, ta, tb, n, n, k, alpha, a, a_offset, lda, a, a_offset, lda,
-                beta, c, c_offset, ldc, 4, 8, tri_mode,
+                beta, c, c_offset, ldc, 2, 8, tri_mode,
             );
             return;
         }
@@ -6951,7 +6961,7 @@ pub fn gemm_f16(
                 c.raw_buf(),
                 0,
                 c.ld(),
-                4,
+                2,
                 8,
                 0,
             );
@@ -7077,7 +7087,7 @@ pub fn gemm_f16_out_f16(
                 c.raw_buf(),
                 0,
                 c.ld(),
-                4,
+                2,
                 8,
                 0,
             );
@@ -7208,7 +7218,7 @@ pub fn gemm_bf16(
                 c.raw_buf(),
                 0,
                 c.ld(),
-                2,
+                1,
                 4,
                 0,
             );
@@ -7333,7 +7343,7 @@ pub fn gemm_bf16_out_bf16(
                 c.raw_buf(),
                 0,
                 c.ld(),
-                2,
+                1,
                 4,
                 0,
             );

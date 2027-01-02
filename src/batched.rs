@@ -3768,7 +3768,11 @@ fn getrf_batched_smem_kernel<F: Float>(
         }
     }
     let mut fail_col = 0u32;
-    sync_cube();
+    if comptime!(use_plane) {
+        sync_plane();
+    } else {
+        sync_cube();
+    }
 
     let mut k = 0usize;
     while k < n {
@@ -3878,7 +3882,11 @@ fn getrf_batched_smem_kernel<F: Float>(
             s_a[a_off + tx * sm_stride + k] = v_piv;
             s_a[a_off + tx * sm_stride + piv] = tmp;
         }
-        sync_cube();
+        if comptime!(use_plane) {
+            sync_plane();
+        } else {
+            sync_cube();
+        }
 
         // Scale sub-diagonal column k and perform rank-1 trailing update.
         if valid_b && inv_diag != F::new(0.0_f32) && tx > k && tx < n {
@@ -3892,7 +3900,11 @@ fn getrf_batched_smem_kernel<F: Float>(
                 c += 1;
             }
         }
-        sync_cube();
+        if comptime!(use_plane) {
+            sync_plane();
+        } else {
+            sync_cube();
+        }
         k += 1;
     }
 
@@ -4933,8 +4945,10 @@ pub fn getrf_strided_batched_device_status<F: Float + CubeElement>(
             a.ncols()
         )));
     }
-    let pivots = DeviceVec::<u32>::zeros(client, batch * n);
-    let info = DeviceVec::<u32>::zeros(client, batch);
+    // Every `getrf` kernel branch unconditionally writes all `batch * n` pivot entries and all
+    // `batch` status entries, so uninitialized buffers avoid two redundant zero-fill launches.
+    let pivots = DeviceVec::<u32>::uninit(client, batch * n);
+    let info = DeviceVec::<u32>::uninit(client, batch);
     if batch == 0 || n == 0 {
         return Ok((
             BatchedLuPivots {
@@ -5380,7 +5394,7 @@ fn getrs_batched_warp_kernel<F: Float>(
                     }
                 }
             }
-            sync_cube();
+            sync_plane();
 
             // Parallel across columns 0..w: apply forward row swaps P * B in SMEM.
             if valid_b && tx < w {
@@ -5396,7 +5410,7 @@ fn getrs_batched_warp_kernel<F: Float>(
                     k += 1;
                 }
             }
-            sync_cube();
+            sync_plane();
 
             // Load permuted rows into registers.
             if valid_b && r0 < n {
@@ -5846,7 +5860,7 @@ fn getrs_batched_warp_kernel<F: Float>(
                     }
                 }
             }
-            sync_cube();
+            sync_plane();
 
             if valid_b && tx < w {
                 let col_off = b_off + tx * sm_n;
@@ -5862,7 +5876,7 @@ fn getrs_batched_warp_kernel<F: Float>(
                     step += 1;
                 }
             }
-            sync_cube();
+            sync_plane();
 
             if valid_b && r0 < n {
                 let mut lc = 0usize;
@@ -5884,7 +5898,7 @@ fn getrs_batched_warp_kernel<F: Float>(
 
         c0 += col_tile;
         if c0 < nrhs {
-            sync_cube();
+            sync_plane();
         }
     }
 }
