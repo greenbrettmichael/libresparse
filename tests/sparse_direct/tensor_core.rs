@@ -303,14 +303,24 @@ fn check_gemm_mixed(client: &Client) {
 
 fn check_gemm_native_f16_bf16(client: &Client, test_bf16: bool) {
     let mut rng = Lcg::new(0x1122_3344_5566_7788);
-    let shapes = [(45usize, 59usize, 37usize), (144usize, 136usize, 80usize)];
+    // Cover scalar unaligned (<64), medium aligned (64x64 / 8x8x8 fast), and large >=768x768
+    // shapes (`g128 >= 32`) exercising both 128x128 `vec8` (full & boundary) and `vec4` paths.
+    let shapes = [
+        (45usize, 59usize, 37usize),
+        (144usize, 136usize, 80usize),
+        (768usize, 768usize, 96usize),
+        (776usize, 772usize, 68usize),
+    ];
 
     for &(m, n, k) in &shapes {
-        for &(ta, tb) in &[
+        let is_large = m >= 512;
+        let trans_pairs: &[(Transpose, Transpose)] = &[
             (Transpose::NoTrans, Transpose::NoTrans),
             (Transpose::NoTrans, Transpose::Trans),
             (Transpose::Trans, Transpose::NoTrans),
-        ] {
+            (Transpose::Trans, Transpose::Trans),
+        ];
+        for &(ta, tb) in trans_pairs {
             let (ar, ac) = match ta {
                 Transpose::NoTrans => (m, k),
                 Transpose::Trans => (k, m),
@@ -323,6 +333,13 @@ fn check_gemm_native_f16_bf16(client: &Client, test_bf16: bool) {
             let b_f64: Vec<f64> = (0..br * bc).map(|_| rng.next_f64()).collect();
             let c0_f64: Vec<f64> = (0..m * n).map(|_| rng.next_f64()).collect();
 
+            let (alpha, beta) =
+                if is_large && matches!((ta, tb), (Transpose::NoTrans, Transpose::NoTrans)) {
+                    (1.0f32, 0.0f32)
+                } else {
+                    (1.0f32, 0.5f32)
+                };
+
             let mut expected = c0_f64.clone();
             host_gemm_f64(
                 ta,
@@ -330,12 +347,12 @@ fn check_gemm_native_f16_bf16(client: &Client, test_bf16: bool) {
                 m,
                 n,
                 k,
-                1.0,
+                alpha as f64,
                 &a_f64,
                 ar,
                 &b_f64,
                 br,
-                0.5,
+                beta as f64,
                 &mut expected,
                 m,
             );
@@ -349,16 +366,16 @@ fn check_gemm_native_f16_bf16(client: &Client, test_bf16: bool) {
             let a_dev = DenseMatrix::from_col_major(client, ar, ac, &a_h).unwrap();
             let b_dev = DenseMatrix::from_col_major(client, br, bc, &b_h).unwrap();
             let mut c_f32 = DenseMatrix::from_col_major(client, m, n, &c0_f32).unwrap();
-            gemm_f16(client, ta, tb, 1.0, &a_dev, &b_dev, 0.5, &mut c_f32).unwrap();
+            gemm_f16(client, ta, tb, alpha, &a_dev, &b_dev, beta, &mut c_f32).unwrap();
             let got_f32 = c_f32.to_col_major_vec(client).unwrap();
             let err_f16 = rel_frob_err_f32(&got_f32, &expected);
             assert!(
                 err_f16 < 5.0e-3,
-                "gemm_f16({ta:?}, {tb:?}, {m}x{n}x{k}) relerr={err_f16:.3e}"
+                "gemm_f16({ta:?}, {tb:?}, {m}x{n}x{k}, beta={beta}) relerr={err_f16:.3e}"
             );
 
             let mut c_h = DenseMatrix::from_col_major(client, m, n, &c0_h).unwrap();
-            gemm_f16_out_f16(client, ta, tb, 1.0, &a_dev, &b_dev, 0.5, &mut c_h).unwrap();
+            gemm_f16_out_f16(client, ta, tb, alpha, &a_dev, &b_dev, beta, &mut c_h).unwrap();
             let got_h: Vec<f32> = c_h
                 .to_col_major_vec(client)
                 .unwrap()
@@ -368,7 +385,7 @@ fn check_gemm_native_f16_bf16(client: &Client, test_bf16: bool) {
             let err_f16_out = rel_frob_err_f32(&got_h, &expected);
             assert!(
                 err_f16_out < 5.0e-3,
-                "gemm_f16_out_f16({ta:?}, {tb:?}, {m}x{n}x{k}) relerr={err_f16_out:.3e}"
+                "gemm_f16_out_f16({ta:?}, {tb:?}, {m}x{n}x{k}, beta={beta}) relerr={err_f16_out:.3e}"
             );
 
             if test_bf16 {
@@ -379,16 +396,16 @@ fn check_gemm_native_f16_bf16(client: &Client, test_bf16: bool) {
                 let a_dev = DenseMatrix::from_col_major(client, ar, ac, &a_bf).unwrap();
                 let b_dev = DenseMatrix::from_col_major(client, br, bc, &b_bf).unwrap();
                 let mut c_f32 = DenseMatrix::from_col_major(client, m, n, &c0_f32).unwrap();
-                gemm_bf16(client, ta, tb, 1.0, &a_dev, &b_dev, 0.5, &mut c_f32).unwrap();
+                gemm_bf16(client, ta, tb, alpha, &a_dev, &b_dev, beta, &mut c_f32).unwrap();
                 let got_f32 = c_f32.to_col_major_vec(client).unwrap();
                 let err_bf16 = rel_frob_err_f32(&got_f32, &expected);
                 assert!(
                     err_bf16 < 3.0e-2,
-                    "gemm_bf16({ta:?}, {tb:?}, {m}x{n}x{k}) relerr={err_bf16:.3e}"
+                    "gemm_bf16({ta:?}, {tb:?}, {m}x{n}x{k}, beta={beta}) relerr={err_bf16:.3e}"
                 );
 
                 let mut c_bf = DenseMatrix::from_col_major(client, m, n, &c0_bf).unwrap();
-                gemm_bf16_out_bf16(client, ta, tb, 1.0, &a_dev, &b_dev, 0.5, &mut c_bf).unwrap();
+                gemm_bf16_out_bf16(client, ta, tb, alpha, &a_dev, &b_dev, beta, &mut c_bf).unwrap();
                 let got_bf: Vec<f32> = c_bf
                     .to_col_major_vec(client)
                     .unwrap()
@@ -398,7 +415,7 @@ fn check_gemm_native_f16_bf16(client: &Client, test_bf16: bool) {
                 let err_bf16_out = rel_frob_err_f32(&got_bf, &expected);
                 assert!(
                     err_bf16_out < 3.0e-2,
-                    "gemm_bf16_out_bf16({ta:?}, {tb:?}, {m}x{n}x{k}) relerr={err_bf16_out:.3e}"
+                    "gemm_bf16_out_bf16({ta:?}, {tb:?}, {m}x{n}x{k}, beta={beta}) relerr={err_bf16_out:.3e}"
                 );
             }
         }
