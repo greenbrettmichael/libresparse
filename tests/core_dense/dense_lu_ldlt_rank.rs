@@ -72,7 +72,7 @@ mod dense_lu_suite {
     fn test_dense_lu<F: TestFloat>(client: &Client) {
         let tol = if F::is_f64() { 1e-10 } else { 1e-3 };
 
-        for &n in &[17usize, 70, 195, 577] {
+        for &n in &[17usize, 70, 195, 513, 577] {
             // Non-symmetric matrix with ZERO diagonal (forces partial pivoting on every step!).
             let mut a_host = vec![F::from_f64_lossy(0.0); n * n];
             for j in 0..n {
@@ -1150,12 +1150,11 @@ mod sytrf_rank_suite {
 }
 
 macro_rules! backend_suite {
-    ($mod_name:ident, $runtime:ty, $get_client:expr, $float:ty $(, $(#[$dense_lu_meta:meta])*)?) => {
+    ($mod_name:ident, $runtime:ty, $get_client:expr, $float:ty) => {
         mod $mod_name {
             use super::*;
 
             #[test]
-            $($(#[$dense_lu_meta])*)?
             fn dense_lu() {
                 let client = $get_client;
                 dense_lu_suite::check_dense_lu::<$float>(&client);
@@ -1211,11 +1210,7 @@ backend_suite!(
     wgpu_f32,
     cubecl::wgpu::WgpuRuntime,
     crate::common::shared_wgpu_client(),
-    f32,
-    #[cfg_attr(
-        not(feature = "wgpu-spirv"),
-        ignore = "flaky on NVIDIA WebGPU WGSL (lu_solve n=577); tracked in #30"
-    )]
+    f32
 );
 
 #[cfg(all(feature = "metal-native", target_vendor = "apple"))]
