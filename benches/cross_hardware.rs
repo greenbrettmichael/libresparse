@@ -31,7 +31,6 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::time::Instant;
 
 use cubecl::prelude::*;
 use libresparse::low_level::{DotScratch, dot_into_with_scratch};
@@ -45,7 +44,10 @@ use libresparse::{
 #[path = "cross_hardware_mods/mod.rs"]
 mod mods;
 
-use mods::{BenchFloat, CORE_WORKLOAD_IDS, CellResult, DEEP_WORKLOAD_IDS, run_deep_suite};
+use mods::{
+    BenchFloat, CORE_WORKLOAD_IDS, CellResult, DEEP_WORKLOAD_IDS, run_deep_suite, time_median_ms,
+    time_median_with_setup_ms,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SuiteMode {
@@ -68,20 +70,6 @@ impl SuiteMode {
     fn run_deep(self) -> bool {
         matches!(self, Self::Deep | Self::All)
     }
-}
-
-fn median_secs(mut samples: Vec<f64>) -> f64 {
-    samples.sort_by(|a, b| a.total_cmp(b));
-    let mid = samples.len() / 2;
-    if samples.len() % 2 == 1 {
-        samples[mid]
-    } else {
-        0.5 * (samples[mid - 1] + samples[mid])
-    }
-}
-
-fn sync_device(client: &Client) {
-    cubecl::future::block_on(client.sync()).expect("device sync failed");
 }
 
 fn cleanup_pool(client: &Client) {
@@ -300,6 +288,28 @@ fn record_and_print(
         .insert(precision.to_string(), cell);
 }
 
+/// Read a dense matrix back once after timing so CubeCL's lazy execution-failure
+/// poisoning (e.g. a shared-memory or launch error that skips subsequent kernels
+/// without failing `client.sync()`) surfaces as `CellResult::Error` instead of
+/// recording a bogus fast `"ok"` timing.
+fn verify_dense_output<F: BenchFloat>(client: &Client, mat: &DenseMatrix<F>, name: &str) {
+    let v = mat
+        .to_col_major_vec(client)
+        .unwrap_or_else(|e| panic!("{name}: output readback failed: {e}"));
+    if let Some(&first) = v.first() {
+        assert!(first.is_finite(), "{name}: non-finite output value");
+    }
+}
+
+fn verify_vec_output<F: BenchFloat>(client: &Client, vec: &DeviceVec<F>, name: &str) {
+    let v = vec
+        .to_vec(client)
+        .unwrap_or_else(|e| panic!("{name}: output readback failed: {e}"));
+    if let Some(&first) = v.first() {
+        assert!(first.is_finite(), "{name}: non-finite output value");
+    }
+}
+
 fn run_precision_suite<F: BenchFloat>(
     client: &Client,
     filter: &Option<Vec<String>>,
@@ -307,6 +317,7 @@ fn run_precision_suite<F: BenchFloat>(
 ) {
     let prec = F::NAME;
     let warmup_heavy = 5usize;
+    let warmup_fast = 2usize;
     let iters_heavy = 5usize;
     let iters_fast = 7usize;
 
@@ -320,7 +331,7 @@ fn run_precision_suite<F: BenchFloat>(
             let a = DenseMatrix::from_col_major(client, n, n, &a_h).unwrap();
             let b = DenseMatrix::from_col_major(client, n, n, &b_h).unwrap();
             let mut c = DenseMatrix::<F>::zeros(client, n, n);
-            for _ in 0..warmup_heavy {
+            let time_ms = time_median_ms(client, warmup_heavy, iters_heavy, || {
                 gemm(
                     client,
                     Transpose::NoTrans,
@@ -332,29 +343,12 @@ fn run_precision_suite<F: BenchFloat>(
                     &mut c,
                 )
                 .unwrap();
-                sync_device(client);
-            }
-            let mut times = Vec::with_capacity(iters_heavy);
-            for _ in 0..iters_heavy {
-                let t0 = Instant::now();
-                gemm(
-                    client,
-                    Transpose::NoTrans,
-                    Transpose::NoTrans,
-                    F::from_f64_lossy(1.0),
-                    &a,
-                    &b,
-                    F::from_f64_lossy(0.0),
-                    &mut c,
-                )
-                .unwrap();
-                sync_device(client);
-                times.push(t0.elapsed().as_secs_f64());
-            }
-            let s = median_secs(times);
+            });
+            verify_dense_output(client, &c, "dense_gemm_2048");
+            let s = time_ms * 1e-3;
             let gf = (2.0 * (n as f64).powi(3)) / s / 1e9;
             CellResult::Ok {
-                time_ms: s * 1e3,
+                time_ms,
                 gflops: Some(gf),
                 gb_s: None,
                 iterations: None,
@@ -371,7 +365,7 @@ fn run_precision_suite<F: BenchFloat>(
             let a_h = make_nonsym_dense::<F>(n, n, 11);
             let a = DenseMatrix::from_col_major(client, n, n, &a_h).unwrap();
             let mut c = DenseMatrix::<F>::zeros(client, n, n);
-            for _ in 0..warmup_heavy {
+            let time_ms = time_median_ms(client, warmup_heavy, iters_heavy, || {
                 syrk(
                     client,
                     Uplo::Lower,
@@ -382,28 +376,12 @@ fn run_precision_suite<F: BenchFloat>(
                     &mut c,
                 )
                 .unwrap();
-                sync_device(client);
-            }
-            let mut times = Vec::with_capacity(iters_heavy);
-            for _ in 0..iters_heavy {
-                let t0 = Instant::now();
-                syrk(
-                    client,
-                    Uplo::Lower,
-                    Transpose::NoTrans,
-                    F::from_f64_lossy(1.0),
-                    &a,
-                    F::from_f64_lossy(0.0),
-                    &mut c,
-                )
-                .unwrap();
-                sync_device(client);
-                times.push(t0.elapsed().as_secs_f64());
-            }
-            let s = median_secs(times);
+            });
+            verify_dense_output(client, &c, "dense_syrk_2048");
+            let s = time_ms * 1e-3;
             let gf = (n as f64).powi(3) / s / 1e9;
             CellResult::Ok {
-                time_ms: s * 1e3,
+                time_ms,
                 gflops: Some(gf),
                 gb_s: None,
                 iterations: None,
@@ -422,32 +400,30 @@ fn run_precision_suite<F: BenchFloat>(
             let b_h = make_nonsym_dense::<F>(n, nrhs, 33);
             let a_src = DenseMatrix::from_col_major(client, n, n, &a_h).unwrap();
             let b_src = DenseMatrix::from_col_major(client, n, nrhs, &b_h).unwrap();
-            let mut a_work = DenseMatrix::<F>::uninit(client, n, n);
-            let mut b_work = DenseMatrix::<F>::uninit(client, n, nrhs);
-
-            for _ in 0..warmup_heavy {
-                a_work.copy_from(client, &a_src).unwrap();
-                b_work.copy_from(client, &b_src).unwrap();
-                let _ = potrf_device_status(client, &mut a_work).unwrap();
-                potrs(client, &a_work, &mut b_work).unwrap();
-                sync_device(client);
-            }
-
-            let mut times = Vec::with_capacity(iters_heavy);
-            for _ in 0..iters_heavy {
-                a_work.copy_from(client, &a_src).unwrap();
-                b_work.copy_from(client, &b_src).unwrap();
-                sync_device(client);
-                let t0 = Instant::now();
-                let _ = potrf_device_status(client, &mut a_work).unwrap();
-                potrs(client, &a_work, &mut b_work).unwrap();
-                sync_device(client);
-                times.push(t0.elapsed().as_secs_f64());
-            }
-            let s = median_secs(times);
+            let mut work = (
+                DenseMatrix::<F>::uninit(client, n, n),
+                DenseMatrix::<F>::uninit(client, n, nrhs),
+            );
+            let time_ms = time_median_with_setup_ms(
+                client,
+                warmup_heavy,
+                iters_heavy,
+                &mut work,
+                |(a_work, b_work)| {
+                    a_work.copy_from(client, &a_src).unwrap();
+                    b_work.copy_from(client, &b_src).unwrap();
+                },
+                |(a_work, b_work)| {
+                    let _ = potrf_device_status(client, a_work).unwrap();
+                    potrs(client, a_work, b_work).unwrap();
+                },
+            );
+            verify_dense_output(client, &work.0, "dense_cholesky_2048 (factor)");
+            verify_dense_output(client, &work.1, "dense_cholesky_2048 (solve)");
+            let s = time_ms * 1e-3;
             let flops = (n as f64).powi(3) / 3.0 + 2.0 * (n as f64).powi(2) * (nrhs as f64);
             CellResult::Ok {
-                time_ms: s * 1e3,
+                time_ms,
                 gflops: Some(flops / s / 1e9),
                 gb_s: None,
                 iterations: None,
@@ -466,32 +442,30 @@ fn run_precision_suite<F: BenchFloat>(
             let b_h = make_nonsym_dense::<F>(n, nrhs, 55);
             let a_src = DenseMatrix::from_col_major(client, n, n, &a_h).unwrap();
             let b_src = DenseMatrix::from_col_major(client, n, nrhs, &b_h).unwrap();
-            let mut a_work = DenseMatrix::<F>::uninit(client, n, n);
-            let mut b_work = DenseMatrix::<F>::uninit(client, n, nrhs);
-
-            for _ in 0..warmup_heavy {
-                a_work.copy_from(client, &a_src).unwrap();
-                b_work.copy_from(client, &b_src).unwrap();
-                let (piv, _) = getrf_device_status(client, &mut a_work).unwrap();
-                getrs(client, Transpose::NoTrans, &a_work, &piv, &mut b_work).unwrap();
-                sync_device(client);
-            }
-
-            let mut times = Vec::with_capacity(iters_heavy);
-            for _ in 0..iters_heavy {
-                a_work.copy_from(client, &a_src).unwrap();
-                b_work.copy_from(client, &b_src).unwrap();
-                sync_device(client);
-                let t0 = Instant::now();
-                let (piv, _) = getrf_device_status(client, &mut a_work).unwrap();
-                getrs(client, Transpose::NoTrans, &a_work, &piv, &mut b_work).unwrap();
-                sync_device(client);
-                times.push(t0.elapsed().as_secs_f64());
-            }
-            let s = median_secs(times);
+            let mut work = (
+                DenseMatrix::<F>::uninit(client, n, n),
+                DenseMatrix::<F>::uninit(client, n, nrhs),
+            );
+            let time_ms = time_median_with_setup_ms(
+                client,
+                warmup_heavy,
+                iters_heavy,
+                &mut work,
+                |(a_work, b_work)| {
+                    a_work.copy_from(client, &a_src).unwrap();
+                    b_work.copy_from(client, &b_src).unwrap();
+                },
+                |(a_work, b_work)| {
+                    let (piv, _) = getrf_device_status(client, a_work).unwrap();
+                    getrs(client, Transpose::NoTrans, a_work, &piv, b_work).unwrap();
+                },
+            );
+            verify_dense_output(client, &work.0, "dense_lu_2048 (factor)");
+            verify_dense_output(client, &work.1, "dense_lu_2048 (solve)");
+            let s = time_ms * 1e-3;
             let flops = 2.0 * (n as f64).powi(3) / 3.0 + 2.0 * (n as f64).powi(2) * (nrhs as f64);
             CellResult::Ok {
-                time_ms: s * 1e3,
+                time_ms,
                 gflops: Some(flops / s / 1e9),
                 gb_s: None,
                 iterations: None,
@@ -508,26 +482,23 @@ fn run_precision_suite<F: BenchFloat>(
             let a_h = make_nonsym_dense::<F>(n, n, 66);
             let a_src = DenseMatrix::from_col_major(client, n, n, &a_h).unwrap();
             let mut a_work = DenseMatrix::<F>::uninit(client, n, n);
-
-            for _ in 0..warmup_heavy {
-                a_work.copy_from(client, &a_src).unwrap();
-                let _ = geqrf(client, &mut a_work).unwrap();
-                sync_device(client);
-            }
-
-            let mut times = Vec::with_capacity(iters_heavy);
-            for _ in 0..iters_heavy {
-                a_work.copy_from(client, &a_src).unwrap();
-                sync_device(client);
-                let t0 = Instant::now();
-                let _ = geqrf(client, &mut a_work).unwrap();
-                sync_device(client);
-                times.push(t0.elapsed().as_secs_f64());
-            }
-            let s = median_secs(times);
+            let time_ms = time_median_with_setup_ms(
+                client,
+                warmup_heavy,
+                iters_heavy,
+                &mut a_work,
+                |a_work| {
+                    a_work.copy_from(client, &a_src).unwrap();
+                },
+                |a_work| {
+                    let _ = geqrf(client, a_work).unwrap();
+                },
+            );
+            verify_dense_output(client, &a_work, "dense_qr_2048");
+            let s = time_ms * 1e-3;
             let flops = 4.0 * (n as f64).powi(3) / 3.0;
             CellResult::Ok {
-                time_ms: s * 1e3,
+                time_ms,
                 gflops: Some(flops / s / 1e9),
                 gb_s: None,
                 iterations: None,
@@ -553,20 +524,17 @@ fn run_precision_suite<F: BenchFloat>(
             let mut out_s = DeviceScalar::<F>::uninit(client);
             let mut scratch = DotScratch::<F>::new(client, n_vec);
 
-            dot_into_with_scratch(client, &x, &y, &mut out_s, &mut scratch).unwrap();
-            sync_device(client);
-
-            let mut times = Vec::with_capacity(iters_fast);
-            for _ in 0..iters_fast {
-                let t0 = Instant::now();
+            let time_ms = time_median_ms(client, warmup_fast, iters_fast, || {
                 dot_into_with_scratch(client, &x, &y, &mut out_s, &mut scratch).unwrap();
-                sync_device(client);
-                times.push(t0.elapsed().as_secs_f64());
-            }
-            let s = median_secs(times);
+            });
+            let dot_val = out_s
+                .to_host(client)
+                .unwrap_or_else(|e| panic!("blas1_dot_16m: output readback failed: {e}"));
+            assert!(dot_val.is_finite(), "blas1_dot_16m: non-finite output");
+            let s = time_ms * 1e-3;
             let bw = (2.0 * (n_vec as f64) * (elem_bytes as f64)) / s / 1e9;
             CellResult::Ok {
-                time_ms: s * 1e3,
+                time_ms,
                 gflops: None,
                 gb_s: Some(bw),
                 iterations: None,
@@ -589,20 +557,7 @@ fn run_precision_suite<F: BenchFloat>(
             let x = DeviceVec::from_slice(client, &x_h);
             let mut y = DeviceVec::<F>::zeros(client, n);
 
-            csr_spmv(
-                client,
-                F::from_f64_lossy(1.0),
-                &a,
-                &x,
-                F::from_f64_lossy(0.0),
-                &mut y,
-            )
-            .unwrap();
-            sync_device(client);
-
-            let mut times = Vec::with_capacity(iters_fast);
-            for _ in 0..iters_fast {
-                let t0 = Instant::now();
+            let time_ms = time_median_ms(client, warmup_fast, iters_fast, || {
                 csr_spmv(
                     client,
                     F::from_f64_lossy(1.0),
@@ -612,13 +567,12 @@ fn run_precision_suite<F: BenchFloat>(
                     &mut y,
                 )
                 .unwrap();
-                sync_device(client);
-                times.push(t0.elapsed().as_secs_f64());
-            }
-            let s = median_secs(times);
+            });
+            verify_vec_output(client, &y, "csr_spmv_3d_80");
+            let s = time_ms * 1e-3;
             let bytes = (nnz * (elem_bytes + 4) + (n + 1) * 4 + 2 * n * elem_bytes) as f64;
             CellResult::Ok {
-                time_ms: s * 1e3,
+                time_ms,
                 gflops: None,
                 gb_s: Some(bytes / s / 1e9),
                 iterations: None,
@@ -639,21 +593,7 @@ fn run_precision_suite<F: BenchFloat>(
             let b = DenseMatrix::from_col_major(client, n, ncols, &b_h).unwrap();
             let mut c = DenseMatrix::<F>::zeros(client, n, ncols);
 
-            csr_spmm(
-                client,
-                Transpose::NoTrans,
-                F::from_f64_lossy(1.0),
-                &a,
-                &b,
-                F::from_f64_lossy(0.0),
-                &mut c,
-            )
-            .unwrap();
-            sync_device(client);
-
-            let mut times = Vec::with_capacity(iters_fast);
-            for _ in 0..iters_fast {
-                let t0 = Instant::now();
+            let time_ms = time_median_ms(client, warmup_fast, iters_fast, || {
                 csr_spmm(
                     client,
                     Transpose::NoTrans,
@@ -664,13 +604,12 @@ fn run_precision_suite<F: BenchFloat>(
                     &mut c,
                 )
                 .unwrap();
-                sync_device(client);
-                times.push(t0.elapsed().as_secs_f64());
-            }
-            let s = median_secs(times);
+            });
+            verify_dense_output(client, &c, "csr_spmm_2d_256_k32");
+            let s = time_ms * 1e-3;
             let gf = (2.0 * (nnz as f64) * (ncols as f64)) / s / 1e9;
             CellResult::Ok {
-                time_ms: s * 1e3,
+                time_ms,
                 gflops: Some(gf),
                 gb_s: None,
                 iterations: None,
@@ -685,19 +624,18 @@ fn run_precision_suite<F: BenchFloat>(
         let cell = run_guarded(|| {
             let (n, rp, ci, vals) = build_poisson_2d::<F>(128, 0.25);
             let a = CsrMatrix::from_host(client, n, n, &rp, &ci, &vals).unwrap();
-            let _ = csr_spgemm(client, &a, &a).unwrap();
-            sync_device(client);
-
-            let mut times = Vec::with_capacity(iters_heavy);
-            for _ in 0..iters_heavy {
-                let t0 = Instant::now();
+            let time_ms = time_median_ms(client, warmup_fast, iters_heavy, || {
                 let _ = csr_spgemm(client, &a, &a).unwrap();
-                sync_device(client);
-                times.push(t0.elapsed().as_secs_f64());
+            });
+            let c_check = csr_spgemm(client, &a, &a).unwrap();
+            let (_, _, c_vals) = c_check
+                .to_host(client)
+                .unwrap_or_else(|e| panic!("csr_spgemm_2d_128: output readback failed: {e}"));
+            if let Some(&first) = c_vals.first() {
+                assert!(first.is_finite(), "csr_spgemm_2d_128: non-finite output");
             }
-            let s = median_secs(times);
             CellResult::Ok {
-                time_ms: s * 1e3,
+                time_ms,
                 gflops: None,
                 gb_s: None,
                 iterations: None,
@@ -720,21 +658,13 @@ fn run_precision_suite<F: BenchFloat>(
             let mut solver =
                 SparseCholesky::<F>::analyze(client, n, &rp, &ci, Ordering::Auto).unwrap();
 
-            solver.factorize_device_status(client, &a).unwrap();
-            solver.solve(client, &b, &mut x).unwrap();
-            sync_device(client);
-
-            let mut times = Vec::with_capacity(iters_heavy);
-            for _ in 0..iters_heavy {
-                let t0 = Instant::now();
+            let time_ms = time_median_ms(client, warmup_fast, iters_heavy, || {
                 solver.factorize_device_status(client, &a).unwrap();
                 solver.solve(client, &b, &mut x).unwrap();
-                sync_device(client);
-                times.push(t0.elapsed().as_secs_f64());
-            }
-            let s = median_secs(times);
+            });
+            verify_vec_output(client, &x, "sparse_cholesky_2d_128");
             CellResult::Ok {
-                time_ms: s * 1e3,
+                time_ms,
                 gflops: None,
                 gb_s: None,
                 iterations: None,
@@ -754,7 +684,6 @@ fn run_precision_suite<F: BenchFloat>(
                 .map(|i| F::from_f64_lossy(det_val(i as u64 + 123)))
                 .collect();
             let b = DeviceVec::from_slice(client, &b_h);
-            let mut x = DeviceVec::<F>::zeros(client, n);
             let cfg = IterativeConfig {
                 max_iters: 500,
                 rtol: if F::IS_F64 { 1e-6 } else { 1e-5 },
@@ -762,24 +691,26 @@ fn run_precision_suite<F: BenchFloat>(
                 check_interval: 10,
             };
 
-            let rep0 = pcg_solve(client, &a, &precond, &b, &mut x, &cfg).unwrap();
-            sync_device(client);
-
-            let mut times = Vec::with_capacity(3);
-            for _ in 0..3 {
-                x = DeviceVec::<F>::zeros(client, n);
-                sync_device(client);
-                let t0 = Instant::now();
-                let _ = pcg_solve(client, &a, &precond, &b, &mut x, &cfg).unwrap();
-                sync_device(client);
-                times.push(t0.elapsed().as_secs_f64());
-            }
-            let s = median_secs(times);
+            let mut state = (DeviceVec::<F>::zeros(client, n), 0usize);
+            let time_ms = time_median_with_setup_ms(
+                client,
+                warmup_fast,
+                3,
+                &mut state,
+                |(x, _)| {
+                    *x = DeviceVec::<F>::zeros(client, n);
+                },
+                |(x, iters)| {
+                    let rep = pcg_solve(client, &a, &precond, &b, x, &cfg).unwrap();
+                    *iters = rep.iterations;
+                },
+            );
+            verify_vec_output(client, &state.0, "pcg_jacobi_2d_256");
             CellResult::Ok {
-                time_ms: s * 1e3,
+                time_ms,
                 gflops: None,
                 gb_s: None,
-                iterations: Some(rep0.iterations),
+                iterations: Some(state.1),
             }
         });
         record_and_print(results, "pcg_jacobi_2d_256", prec, cell);
@@ -797,22 +728,7 @@ fn run_precision_suite<F: BenchFloat>(
             let b = BatchedDenseMatrix::from_col_major(client, batch, n, n, &b_h).unwrap();
             let mut c = BatchedDenseMatrix::<F>::zeros(client, batch, n, n);
 
-            gemm_strided_batched(
-                client,
-                Transpose::NoTrans,
-                Transpose::NoTrans,
-                F::from_f64_lossy(1.0),
-                &a,
-                &b,
-                F::from_f64_lossy(0.0),
-                &mut c,
-            )
-            .unwrap();
-            sync_device(client);
-
-            let mut times = Vec::with_capacity(iters_fast);
-            for _ in 0..iters_fast {
-                let t0 = Instant::now();
+            let time_ms = time_median_ms(client, warmup_fast, iters_fast, || {
                 gemm_strided_batched(
                     client,
                     Transpose::NoTrans,
@@ -824,13 +740,17 @@ fn run_precision_suite<F: BenchFloat>(
                     &mut c,
                 )
                 .unwrap();
-                sync_device(client);
-                times.push(t0.elapsed().as_secs_f64());
+            });
+            let c_check = c
+                .to_col_major_vec(client)
+                .unwrap_or_else(|e| panic!("batched_gemm_4096x16: output readback failed: {e}"));
+            if let Some(&first) = c_check.first() {
+                assert!(first.is_finite(), "batched_gemm_4096x16: non-finite output");
             }
-            let s = median_secs(times);
+            let s = time_ms * 1e-3;
             let flops = (batch as f64) * 2.0 * (n as f64).powi(3);
             CellResult::Ok {
-                time_ms: s * 1e3,
+                time_ms,
                 gflops: Some(flops / s / 1e9),
                 gb_s: None,
                 iterations: None,
