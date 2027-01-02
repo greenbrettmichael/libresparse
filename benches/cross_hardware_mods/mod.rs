@@ -319,6 +319,52 @@ pub fn time_median_ms<Func: FnMut()>(
     median_secs(times) * 1e3
 }
 
+pub fn time_median_with_setup_ms<S, Setup: FnMut(&mut S), Func: FnMut(&mut S)>(
+    client: &Client,
+    warmup: usize,
+    iters: usize,
+    state: &mut S,
+    mut setup: Setup,
+    mut f: Func,
+) -> f64 {
+    if warmup > 0 {
+        setup(state);
+        sync_device(client);
+        f(state);
+        sync_device(client);
+        if warmup >= 2 {
+            setup(state);
+            sync_device(client);
+            let t_warm = Instant::now();
+            f(state);
+            sync_device(client);
+            let first_gpu_s = t_warm.elapsed().as_secs_f64();
+            let target = if first_gpu_s < 0.025 {
+                ((0.20 / first_gpu_s.max(0.001)).ceil() as usize).clamp(warmup, 96)
+            } else {
+                warmup
+            };
+            for _ in 2..target {
+                setup(state);
+                f(state);
+            }
+            if target > 2 {
+                sync_device(client);
+            }
+        }
+    }
+    let mut times = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        setup(state);
+        sync_device(client);
+        let t0 = Instant::now();
+        f(state);
+        sync_device(client);
+        times.push(t0.elapsed().as_secs_f64());
+    }
+    median_secs(times) * 1e3
+}
+
 pub fn make_nonsym_dense<F: BenchFloat>(m: usize, n: usize, seed_offset: u64) -> Vec<F> {
     let mut out = vec![F::from_f64_lossy(0.0); m * n];
     for j in 0..n {

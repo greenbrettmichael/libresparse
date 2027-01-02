@@ -19,7 +19,7 @@ use libresparse::{
 use super::{
     BenchFloat, CellResult, build_poisson_2d, cleanup_pool, det_val, make_diag_dom_dense,
     make_nonsym_dense, make_spd_dense, make_sym_indef_dense, record_and_print, run_guarded,
-    should_run, time_median_ms,
+    should_run, time_median_ms, time_median_with_setup_ms,
 };
 
 pub fn run<F: BenchFloat>(
@@ -559,14 +559,21 @@ pub fn run<F: BenchFloat>(
                 .collect();
             let a_init = BatchedDenseMatrix::from_col_major(client, batch, n, n, &all_a).unwrap();
             let b_init = BatchedDenseMatrix::from_col_major(client, batch, n, 4, &all_b).unwrap();
-            let mut a = a_init.clone_device(client);
-            let mut b = b_init.clone_device(client);
-            let ms = time_median_ms(client, 2, 5, || {
-                a = a_init.clone_device(client);
-                b = b_init.clone_device(client);
-                let (piv, _) = getrf_strided_batched_device_status(client, &mut a).unwrap();
-                getrs_strided_batched(client, Transpose::NoTrans, &a, &piv, &mut b).unwrap();
-            });
+            let mut state = (a_init.clone_device(client), b_init.clone_device(client));
+            let ms = time_median_with_setup_ms(
+                client,
+                2,
+                5,
+                &mut state,
+                |(a, b)| {
+                    a.copy_from(client, &a_init).unwrap();
+                    b.copy_from(client, &b_init).unwrap();
+                },
+                |(a, b)| {
+                    let (piv, _) = getrf_strided_batched_device_status(client, a).unwrap();
+                    getrs_strided_batched(client, Transpose::NoTrans, a, &piv, b).unwrap();
+                },
+            );
             CellResult::Ok {
                 time_ms: ms,
                 gflops: None,
