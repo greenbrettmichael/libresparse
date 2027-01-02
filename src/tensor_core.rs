@@ -4368,11 +4368,12 @@ fn launch_wmma_gemm<
             CubeCount::Static((t * (t + 1) / 2) as u32, 1, 1)
         };
         if use_vec4 && c_vec4 && max_smem >= 29_696 {
-            // For 16×16×16 (`k_wmma == 16`, `f16`/`bf16`), `bk_steps = 1` (`BK = 16`) keeps total
-            // double-buffered SMEM (`s_a + s_b + s_c`) at ~28.5 KB so 2 CTAs/SM fit concurrently
-            // inside a 64 KB SMEM carveout (overlapping barriers with Tensor Core execution) and
-            // halves prefetch register pressure (`1` `vec8` load per tile per thread on CUDA).
-            let bk_steps = if k_wmma == 16 {
+            // For 16×16×16 (`k_wmma == 16`) with `vec8` (CUDA/HIP), `bk_steps = 1` (`BK = 16`,
+            // `n_loads = 1`) keeps double-buffered SMEM (`s_a + s_b + s_c`) at ~28.5 KB so 2
+            // CTAs/SM fit concurrently inside a 64 KB SMEM carveout and halves prefetch registers.
+            // For `vec4` (Vulkan SPIR-V), `bk_steps = 2` halves `OpControlBarrier` frequency and
+            // is ~34% faster on NVIDIA Vulkan.
+            let bk_steps = if use_vec8 && k_wmma == 16 {
                 1usize
             } else if max_smem >= 46_080 {
                 2usize
