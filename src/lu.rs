@@ -1356,7 +1356,11 @@ fn calu_reduce_lu_kernel<F: Float>(
             ci += reduce_threads;
         }
     }
-    sync_storage();
+    // Pure single-workgroup WAR execution barrier: Step 3 only reads `a[col_q..col_q+cb]` and
+    // writes strictly disjoint rows `>= col_q+cb`, while Step 4 only writes `a[col_q..col_q+cb]`
+    // from shared memory `s_lu` (no global RAW dependency). Using `sync_cube()` avoids Metal's
+    // double `atomic_thread_fence(seq_cst, thread_scope_device)` emitted by `sync_storage()`.
+    sync_cube();
 
     // 4. Write the already-factored `cb x cb` block `L11`/`U11` into `A[col_q..col_q+cb, col_q..col_q+cb]`.
     let total_lu = cb * cb;

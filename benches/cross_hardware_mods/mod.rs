@@ -287,19 +287,22 @@ pub fn time_median_ms<Func: FnMut()>(
 ) -> f64 {
     if warmup > 0 {
         // Run the first call + sync to isolate one-time JIT shader compilation from GPU clock
-        // warmup (prevents laptop/APU GPUs from starting timed iterations at idle DPM clocks
-        // immediately after a ~200 ms CPU compilation stall).
+        // warmup (prevents Vulkan/Metal/APU GPUs from starting timed iterations at idle P8/P5
+        // clocks immediately after a CPU setup or shader compilation stall).
+        let t_first = Instant::now();
         f();
         sync_device(client);
-        if warmup >= 2 {
+        let first_call_s = t_first.elapsed().as_secs_f64();
+        if warmup >= 2 || first_call_s <= 1.5 {
             let t_warm = Instant::now();
             f();
             sync_device(client);
             let first_gpu_s = t_warm.elapsed().as_secs_f64();
-            let target = if first_gpu_s < 0.025 {
-                ((0.20 / first_gpu_s.max(0.001)).ceil() as usize).clamp(warmup, 96)
+            let base = warmup.max(2);
+            let target = if first_gpu_s < 0.080 {
+                ((0.25 / first_gpu_s.max(0.001)).ceil() as usize).clamp(base, 256)
             } else {
-                warmup
+                base
             };
             if target > 2 {
                 for _ in 2..target {
@@ -330,19 +333,22 @@ pub fn time_median_with_setup_ms<S, Setup: FnMut(&mut S), Func: FnMut(&mut S)>(
     if warmup > 0 {
         setup(state);
         sync_device(client);
+        let t_first = Instant::now();
         f(state);
         sync_device(client);
-        if warmup >= 2 {
+        let first_call_s = t_first.elapsed().as_secs_f64();
+        if warmup >= 2 || first_call_s <= 1.5 {
             setup(state);
             sync_device(client);
             let t_warm = Instant::now();
             f(state);
             sync_device(client);
             let first_gpu_s = t_warm.elapsed().as_secs_f64();
-            let target = if first_gpu_s < 0.025 {
-                ((0.20 / first_gpu_s.max(0.001)).ceil() as usize).clamp(warmup, 96)
+            let base = warmup.max(2);
+            let target = if first_gpu_s < 0.080 {
+                ((0.25 / first_gpu_s.max(0.001)).ceil() as usize).clamp(base, 256)
             } else {
-                warmup
+                base
             };
             for _ in 2..target {
                 setup(state);
