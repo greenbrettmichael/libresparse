@@ -288,6 +288,28 @@ fn record_and_print(
         .insert(precision.to_string(), cell);
 }
 
+/// Read a dense matrix back once after timing so CubeCL's lazy execution-failure
+/// poisoning (e.g. a shared-memory or launch error that skips subsequent kernels
+/// without failing `client.sync()`) surfaces as `CellResult::Error` instead of
+/// recording a bogus fast `"ok"` timing.
+fn verify_dense_output<F: BenchFloat>(client: &Client, mat: &DenseMatrix<F>, name: &str) {
+    let v = mat
+        .to_col_major_vec(client)
+        .unwrap_or_else(|e| panic!("{name}: output readback failed: {e}"));
+    if let Some(&first) = v.first() {
+        assert!(first.is_finite(), "{name}: non-finite output value");
+    }
+}
+
+fn verify_vec_output<F: BenchFloat>(client: &Client, vec: &DeviceVec<F>, name: &str) {
+    let v = vec
+        .to_vec(client)
+        .unwrap_or_else(|e| panic!("{name}: output readback failed: {e}"));
+    if let Some(&first) = v.first() {
+        assert!(first.is_finite(), "{name}: non-finite output value");
+    }
+}
+
 fn run_precision_suite<F: BenchFloat>(
     client: &Client,
     filter: &Option<Vec<String>>,
@@ -322,6 +344,7 @@ fn run_precision_suite<F: BenchFloat>(
                 )
                 .unwrap();
             });
+            verify_dense_output(client, &c, "dense_gemm_2048");
             let s = time_ms * 1e-3;
             let gf = (2.0 * (n as f64).powi(3)) / s / 1e9;
             CellResult::Ok {
@@ -354,6 +377,7 @@ fn run_precision_suite<F: BenchFloat>(
                 )
                 .unwrap();
             });
+            verify_dense_output(client, &c, "dense_syrk_2048");
             let s = time_ms * 1e-3;
             let gf = (n as f64).powi(3) / s / 1e9;
             CellResult::Ok {
@@ -394,6 +418,8 @@ fn run_precision_suite<F: BenchFloat>(
                     potrs(client, a_work, b_work).unwrap();
                 },
             );
+            verify_dense_output(client, &work.0, "dense_cholesky_2048 (factor)");
+            verify_dense_output(client, &work.1, "dense_cholesky_2048 (solve)");
             let s = time_ms * 1e-3;
             let flops = (n as f64).powi(3) / 3.0 + 2.0 * (n as f64).powi(2) * (nrhs as f64);
             CellResult::Ok {
@@ -434,6 +460,8 @@ fn run_precision_suite<F: BenchFloat>(
                     getrs(client, Transpose::NoTrans, a_work, &piv, b_work).unwrap();
                 },
             );
+            verify_dense_output(client, &work.0, "dense_lu_2048 (factor)");
+            verify_dense_output(client, &work.1, "dense_lu_2048 (solve)");
             let s = time_ms * 1e-3;
             let flops = 2.0 * (n as f64).powi(3) / 3.0 + 2.0 * (n as f64).powi(2) * (nrhs as f64);
             CellResult::Ok {
@@ -466,6 +494,7 @@ fn run_precision_suite<F: BenchFloat>(
                     let _ = geqrf(client, a_work).unwrap();
                 },
             );
+            verify_dense_output(client, &a_work, "dense_qr_2048");
             let s = time_ms * 1e-3;
             let flops = 4.0 * (n as f64).powi(3) / 3.0;
             CellResult::Ok {
@@ -498,6 +527,10 @@ fn run_precision_suite<F: BenchFloat>(
             let time_ms = time_median_ms(client, warmup_fast, iters_fast, || {
                 dot_into_with_scratch(client, &x, &y, &mut out_s, &mut scratch).unwrap();
             });
+            let dot_val = out_s
+                .to_host(client)
+                .unwrap_or_else(|e| panic!("blas1_dot_16m: output readback failed: {e}"));
+            assert!(dot_val.is_finite(), "blas1_dot_16m: non-finite output");
             let s = time_ms * 1e-3;
             let bw = (2.0 * (n_vec as f64) * (elem_bytes as f64)) / s / 1e9;
             CellResult::Ok {
@@ -535,6 +568,7 @@ fn run_precision_suite<F: BenchFloat>(
                 )
                 .unwrap();
             });
+            verify_vec_output(client, &y, "csr_spmv_3d_80");
             let s = time_ms * 1e-3;
             let bytes = (nnz * (elem_bytes + 4) + (n + 1) * 4 + 2 * n * elem_bytes) as f64;
             CellResult::Ok {
@@ -571,6 +605,7 @@ fn run_precision_suite<F: BenchFloat>(
                 )
                 .unwrap();
             });
+            verify_dense_output(client, &c, "csr_spmm_2d_256_k32");
             let s = time_ms * 1e-3;
             let gf = (2.0 * (nnz as f64) * (ncols as f64)) / s / 1e9;
             CellResult::Ok {
@@ -592,6 +627,13 @@ fn run_precision_suite<F: BenchFloat>(
             let time_ms = time_median_ms(client, warmup_fast, iters_heavy, || {
                 let _ = csr_spgemm(client, &a, &a).unwrap();
             });
+            let c_check = csr_spgemm(client, &a, &a).unwrap();
+            let (_, _, c_vals) = c_check
+                .to_host(client)
+                .unwrap_or_else(|e| panic!("csr_spgemm_2d_128: output readback failed: {e}"));
+            if let Some(&first) = c_vals.first() {
+                assert!(first.is_finite(), "csr_spgemm_2d_128: non-finite output");
+            }
             CellResult::Ok {
                 time_ms,
                 gflops: None,
@@ -620,6 +662,7 @@ fn run_precision_suite<F: BenchFloat>(
                 solver.factorize_device_status(client, &a).unwrap();
                 solver.solve(client, &b, &mut x).unwrap();
             });
+            verify_vec_output(client, &x, "sparse_cholesky_2d_128");
             CellResult::Ok {
                 time_ms,
                 gflops: None,
@@ -662,6 +705,7 @@ fn run_precision_suite<F: BenchFloat>(
                     *iters = rep.iterations;
                 },
             );
+            verify_vec_output(client, &state.0, "pcg_jacobi_2d_256");
             CellResult::Ok {
                 time_ms,
                 gflops: None,
@@ -697,6 +741,12 @@ fn run_precision_suite<F: BenchFloat>(
                 )
                 .unwrap();
             });
+            let c_check = c
+                .to_col_major_vec(client)
+                .unwrap_or_else(|e| panic!("batched_gemm_4096x16: output readback failed: {e}"));
+            if let Some(&first) = c_check.first() {
+                assert!(first.is_finite(), "batched_gemm_4096x16: non-finite output");
+            }
             let s = time_ms * 1e-3;
             let flops = (batch as f64) * 2.0 * (n as f64).powi(3);
             CellResult::Ok {
