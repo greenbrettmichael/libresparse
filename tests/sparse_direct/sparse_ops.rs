@@ -1278,11 +1278,14 @@ mod sparse_ops_ext_suite {
             let nnz = ci.len();
             let c0_f64: Vec<f64> = (0..nnz).map(|_| lcg(&mut seed)).collect();
 
-            for &(k, ta, tb, beta) in &[
-                (8usize, Transpose::NoTrans, Transpose::NoTrans, 0.0),
-                (64usize, Transpose::NoTrans, Transpose::Trans, 0.5),
-                (48usize, Transpose::Trans, Transpose::NoTrans, -0.25),
-                (40usize, Transpose::Trans, Transpose::Trans, 0.0),
+            for &(k, ta, tb, alpha, beta) in &[
+                (8usize, Transpose::NoTrans, Transpose::NoTrans, 1.75, 0.0),
+                (32usize, Transpose::NoTrans, Transpose::NoTrans, 1.0, 0.0),
+                (64usize, Transpose::NoTrans, Transpose::NoTrans, 1.0, 0.0),
+                (96usize, Transpose::NoTrans, Transpose::NoTrans, 1.0, 0.0),
+                (64usize, Transpose::NoTrans, Transpose::Trans, 1.75, 0.5),
+                (48usize, Transpose::Trans, Transpose::NoTrans, 1.75, -0.25),
+                (40usize, Transpose::Trans, Transpose::Trans, 1.75, 0.0),
             ] {
                 let (am, an) = match ta {
                     Transpose::NoTrans => (m, k),
@@ -1317,7 +1320,6 @@ mod sparse_ops_ext_suite {
                     &c0_f64.iter().map(|&v| F::from_f64(v)).collect::<Vec<_>>(),
                 )
                 .unwrap();
-                let alpha = 1.75;
                 csr_sddmm(
                     client,
                     ta,
@@ -1352,8 +1354,85 @@ mod sparse_ops_ext_suite {
                 }
                 assert!(
                     rel_err_slice(&got, &exp) < tol,
-                    "csr_sddmm k={k} failed: err={:.3e}",
+                    "csr_sddmm k={k} alpha={alpha} beta={beta} failed: err={:.3e}",
                     rel_err_slice(&got, &exp)
+                );
+            }
+
+            // Ring-buffer wraparound regression test (`20×20 = 400 > ring_cap=256`) for
+            // `csr_sptrsv` and `csr_spsm` (`nrhs = 16`).
+            {
+                let (gn, grp, gci, gvals) = build_2d_spd_grid(20, 20, 2.0);
+                let mut l_rp = vec![0i32; gn + 1];
+                let mut l_ci = Vec::new();
+                let mut l_val = Vec::new();
+                for i in 0..gn {
+                    for idx in (grp[i] as usize)..(grp[i + 1] as usize) {
+                        let c = gci[idx] as usize;
+                        if c <= i {
+                            l_ci.push(c as i32);
+                            l_val.push(if c == i { 3.5 } else { 0.35 * gvals[idx] });
+                        }
+                    }
+                    l_rp[i + 1] = l_ci.len() as i32;
+                }
+                let l_f: Vec<F> = l_val.iter().map(|&v| F::from_f64(v)).collect();
+                let l_csr = CsrMatrix::from_host(client, gn, gn, &l_rp, &l_ci, &l_f).unwrap();
+                let l_ana =
+                    CsrTriangularAnalysis::analyze_csr(client, &l_csr, Uplo::Lower).unwrap();
+
+                let nrhs = 16usize;
+                let x_true_f64: Vec<f64> = (0..gn * nrhs).map(|_| lcg(&mut seed)).collect();
+                let x_true: Vec<F> = x_true_f64.iter().map(|&v| F::from_f64(v)).collect();
+                let x_true_mat = DenseMatrix::from_col_major(client, gn, nrhs, &x_true).unwrap();
+                let mut b_mat = DenseMatrix::zeros(client, gn, nrhs);
+                csr_spmm(
+                    client,
+                    Transpose::NoTrans,
+                    F::from_f64(1.0),
+                    &l_csr,
+                    &x_true_mat,
+                    F::from_f64(0.0),
+                    &mut b_mat,
+                )
+                .unwrap();
+
+                // Single-RHS SpTRSV via ring wraparound
+                let b_col0_f64 = dense_to_f64(client, &b_mat);
+                let b_vec = DeviceVec::from_slice(
+                    client,
+                    &b_col0_f64[..gn]
+                        .iter()
+                        .map(|&v| F::from_f64(v))
+                        .collect::<Vec<_>>(),
+                );
+                let mut x_vec = DeviceVec::<F>::zeros(client, gn);
+                libresparse::csr_sptrsv(client, &l_csr, &l_ana, Diag::NonUnit, &b_vec, &mut x_vec)
+                    .unwrap();
+                let got_v = vec_to_f64(client, &x_vec);
+                assert!(
+                    rel_err_slice(&got_v, &x_true_f64[..gn]) < tol,
+                    "csr_sptrsv 20x20 ring wraparound failed: err={:.3e}",
+                    rel_err_slice(&got_v, &x_true_f64[..gn])
+                );
+
+                // Multi-RHS SpSM (nrhs = 16) via ring wraparound
+                let mut x_out = DenseMatrix::zeros(client, gn, nrhs);
+                csr_spsm(
+                    client,
+                    &l_ana,
+                    &l_csr,
+                    Diag::NonUnit,
+                    F::from_f64(1.0),
+                    &b_mat,
+                    &mut x_out,
+                )
+                .unwrap();
+                let got_m = dense_to_f64(client, &x_out);
+                assert!(
+                    rel_err_slice(&got_m, &x_true_f64) < tol,
+                    "csr_spsm 20x20 nrhs=16 ring wraparound failed: err={:.3e}",
+                    rel_err_slice(&got_m, &x_true_f64)
                 );
             }
 
